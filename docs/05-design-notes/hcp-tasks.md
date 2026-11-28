@@ -1,6 +1,6 @@
 # The Human Context Protocol in the VTA: V0 task checklist
 
-**Status:** in progress; 3 of 15 V0 tasks done (X0b, A1, A2).
+**Status:** in progress; 4 of 15 V0 tasks done (X0b, A1, A2, A8).
 **Companion to:** [hcp.md](hcp.md) (the design) and
 [hcp-plan.md](hcp-plan.md) (the plan this is generated from). The demo week
 is [tasks/hcp-demo-plan.md](../../tasks/hcp-demo-plan.md).
@@ -186,7 +186,7 @@ by raising a count or growing an allowlist.
     only if an action helper is needed.
   - Deps: A2.
 
-- [ ] **A8 — Spine wiring.**
+- [x] **A8 — Spine wiring.**
   - Acceptance: with the feature, discovery lists the six served `hcp/*`
     tasks, and without it none; `hcp/grants/revoked` has a `TASK_*` const and
     is not served; `hcp/*` over REST is refused; a missing proof is refused;

@@ -80,6 +80,15 @@ where
     BINDING.scope(binding, f).await
 }
 
+/// The binding that carried the current Trust Task — `"https"`, `"didcomm"` or
+/// `"tsp"` — or `None` outside an entry point's scope. A handler whose
+/// authority depends on the transport authenticating its sender (`hcp/*`,
+/// docs/05-design-notes/hcp.md §4.2) reads `None` as "not authenticated".
+#[cfg_attr(not(feature = "hcp"), allow(dead_code))]
+pub(crate) fn binding() -> Option<&'static str> {
+    BINDING.try_with(|b| *b).ok()
+}
+
 /// The audit `channel` for a Trust Task handler: `trust-task/<binding>` when an
 /// entry point recorded the binding, and the bare surface name otherwise.
 ///

@@ -5733,6 +5733,21 @@ fn table() -> Vec<(&'static str, Conformance)> {
         ));
     }
 
+    // The `hcp/*` tasks (feature `hcp`), gated with their dispatch entries.
+    #[cfg(feature = "hcp")]
+    for (uri, req, resp) in hcp_witnesses() {
+        t.push((
+            uri,
+            Conformance::Checked(Witness {
+                request: req.0,
+                parse_request: req.1,
+                validate_request: req.2,
+                response: resp.0,
+                parse_response: resp.1,
+            }),
+        ));
+    }
+
     // Gated with their dispatch entries: the sweep requires the two to agree in
     // both directions.
     #[cfg(feature = "webs")]
@@ -5750,6 +5765,127 @@ fn table() -> Vec<(&'static str, Conformance)> {
     }
 
     t
+}
+
+/// The six served `hcp/*` 0.1 tasks (docs/05-design-notes/hcp.md). Requests
+/// are written raw against the schema; the query, create, audit and summary
+/// responses are the provider's own (`vta_hcp::stub::fixtures`, what the
+/// handlers answer with until A3–A6), the grant response a raw grant with the
+/// token the handler copies out.
+#[cfg(feature = "hcp")]
+fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
+    use specs::hcp;
+    use vta_hcp::stub::fixtures;
+
+    const PURPOSE: &str = "https://registry.trustoverip.org/dtg/purpose/task-execution/1";
+    const TOKEN: &str = "u6Lq0n9yR3bN8h1sQ2pV4wX7zA5cD0eF3gH6jK9mP2s";
+    let now = dt();
+    let policy = vta_hcp::HcpPolicy::default();
+    let access = json!([{
+        "type": "https://hcp.example/spec/authorization/context-access",
+        "actions": ["read"],
+        "categories": ["preferences"],
+        "purposes": [{ "code": PURPOSE, "description": "Book travel" }],
+    }]);
+    let entry = json!({
+        "schema": "https://hcp.example/spec/entry/2.0",
+        "subject": { "id": "urn:x:subject" },
+        "content": { "profile": fixtures::TEXT_PROFILE, "value": "Vegetarian" },
+        "assertion": { "declarationType": "person-declared" },
+        "classification": { "categories": ["preferences"] },
+        "record": { "provenance": { "source": "person-input" } },
+    });
+    let cats = vec!["preferences".to_string()];
+    let until = fixtures::use_until(now, None);
+    vec![
+        (
+            uris::TASK_HCP_GRANTS_REQUEST_0_1,
+            (
+                json!({ "access": access }),
+                parses::<hcp::grants::request::v0_1::Payload>,
+                validates::<hcp::grants::request::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "accessToken": TOKEN,
+                    "tokenExpiresAt": "2026-07-29T04:00:00Z",
+                    "grant": {
+                        "grantId": fixtures::GRANT_ID,
+                        "subject": { "id": "urn:vti:hcp:subject:00" },
+                        "authorizingPrincipal": { "id": "urn:vti:hcp:subject:00" },
+                        "client": {
+                            "id": "did:example:agent",
+                            "name": fixtures::CLIENT_NAME,
+                            "operator": { "id": fixtures::OPERATOR_ID, "name": fixtures::OPERATOR_NAME },
+                        },
+                        "access": access,
+                        "grantType": "temporary",
+                        "issuedAt": TS,
+                        "expiresAt": "2026-07-29T04:00:00Z",
+                        "status": "active",
+                    },
+                }),
+                parses::<hcp::grants::request::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_QUERY_0_1,
+            (
+                json!({ "accessToken": TOKEN, "purpose": PURPOSE, "query": "seat" }),
+                parses::<hcp::entries::query::v0_1::Payload>,
+                validates::<hcp::entries::query::v0_1::Payload>,
+            ),
+            (
+                to_v(fixtures::query_response("ref-1", &cats, until, now).expect("query fixture")),
+                parses::<hcp::entries::query::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_CREATE_0_1,
+            (
+                entry,
+                parses::<hcp::entries::create::v0_1::Payload>,
+                validates::<hcp::entries::create::v0_1::Payload>,
+            ),
+            (
+                to_v(fixtures::create_response("ref-1", &cats, until).expect("create fixture")),
+                parses::<hcp::entries::create::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_GRANTS_REVOKE_0_1,
+            (
+                json!({ "grantId": fixtures::GRANT_ID }),
+                parses::<hcp::grants::revoke::v0_1::Payload>,
+                validates::<hcp::grants::revoke::v0_1::Payload>,
+            ),
+            (json!({}), parses::<hcp::grants::revoke::v0_1::Response>),
+        ),
+        (
+            uris::TASK_HCP_AUDIT_READ_0_1,
+            (
+                json!({}),
+                parses::<hcp::audit::read::v0_1::Payload>,
+                validates::<hcp::audit::read::v0_1::Payload>,
+            ),
+            (
+                to_v(fixtures::audit_response(&policy, now).expect("audit fixture")),
+                parses::<hcp::audit::read::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+            (
+                json!({}),
+                parses::<hcp::disclosures::summary::v0_1::Payload>,
+                validates::<hcp::disclosures::summary::v0_1::Payload>,
+            ),
+            (
+                to_v(fixtures::summary_response(&policy, now).expect("summary fixture")),
+                parses::<hcp::disclosures::summary::v0_1::Response>,
+            ),
+        ),
+    ]
 }
 
 /// `vta/webs/dids/*/0.1` and `create/0.2` — the did:webs lifecycle.

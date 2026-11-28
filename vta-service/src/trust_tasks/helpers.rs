@@ -309,6 +309,25 @@ pub(super) fn reject_declared(
     )
 }
 
+/// [`reject_declared`], sent with the `retryable` the specification declares
+/// for the code (SPEC §8.4: the value an emitter SHOULD send), where
+/// `reject_declared` leaves the framework's default for an extended code.
+#[cfg_attr(not(feature = "hcp"), allow(dead_code))]
+pub(super) fn reject_declared_as_declared(
+    doc: &TrustTask<Value>,
+    code: trust_tasks_rs::DeclaredErrorCode,
+    message: impl Into<String>,
+) -> TrustTaskOutcome {
+    let payload = trust_tasks_rs::ErrorPayload::new(TrustTaskCode::Extended {
+        slug: code.namespace().to_string(),
+        local: code.local().to_string(),
+    })
+    .with_message(message)
+    .with_retryable(code.retryable);
+    let routed = doc.reject_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload);
+    error_response(routed)
+}
+
 /// No reply at all. Every transport reads an empty body as "nothing goes back"
 /// (`accept_from_proven_sender`). For a fire-and-forget task that was accepted
 /// but not yet performed, where an acknowledgement would claim too much — the

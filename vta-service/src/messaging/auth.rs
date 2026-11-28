@@ -123,6 +123,17 @@ pub(crate) async fn resolve_trust_task_sender(
             ceremony::ceremony_claims(sender_did),
             Standing::ZeroAuthority,
         )),
+        // The HCP Context Client (`hcp::is_context_client_task`): the agent
+        // client holds no ACL entry by design (an entry confers authority under
+        // VTI-ACL-001, and its authority is the grant). Admitted only here,
+        // after the ACL refused it, on a claim that reaches nothing; the
+        // handler reads only the proven sender, and authority comes from the
+        // grant token or the held request (docs/05-design-notes/hcp.md §4.3).
+        #[cfg(feature = "hcp")]
+        Some(uri) if crate::trust_tasks::hcp::is_context_client_task(uri) => Ok((
+            ceremony::ceremony_claims(sender_did),
+            Standing::ZeroAuthority,
+        )),
         Some(uri) if crate::trust_tasks::credential_exchange::is_counterparty_task(uri) => {
             tracing::debug!(
                 sender = %sender_did,

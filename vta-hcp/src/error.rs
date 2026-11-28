@@ -89,6 +89,10 @@ pub enum NotPermittedCause {
     /// A Context Client's token on a governance task (`hcp/grants/revoke`,
     /// "Authorization").
     ContextClientOnGovernance,
+    /// A request over a transport that does not authenticate its sender (REST
+    /// in V0): neither a token's binding nor the Management Client's identity
+    /// can be checked (hcp.md §4.2, §11 decision 5).
+    UnboundTransport,
 }
 
 /// A failure of an HCP operation.
