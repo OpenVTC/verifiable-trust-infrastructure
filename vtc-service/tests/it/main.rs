@@ -53,6 +53,7 @@ mod community_events;
 mod community_events_anonymous;
 mod community_events_door;
 mod community_events_series;
+mod community_events_ticket_door;
 mod community_logo;
 mod community_profile;
 mod community_rooms;

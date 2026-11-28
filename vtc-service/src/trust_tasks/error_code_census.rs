@@ -3535,6 +3535,60 @@ fn witnesses() -> Vec<Witness> {
             "vti_evt_171_tickets_are_issued_and_revoked"
         ),
         witness!(
+            s::events::checkin::ticket_session::start::v0_1::error_codes::NOT_PUBLISHED,
+            crate::trust_tasks::community_event_tasks::DOOR_START_ERR_NOT_PUBLISHED,
+            "community_events_ticket_door.rs",
+            "vti_evt_173_the_door_tasks_answer_with_their_declared_codes"
+        ),
+        witness!(
+            s::events::checkin::ticket_session::start::v0_1::error_codes::EVENT_CANCELLED,
+            crate::trust_tasks::community_event_tasks::DOOR_START_ERR_EVENT_CANCELLED,
+            "community_events_ticket_door.rs",
+            "vti_evt_173_the_door_tasks_answer_with_their_declared_codes"
+        ),
+        witness!(
+            s::events::checkin::ticket_session::start::v0_1::error_codes::EVENT_ENDED,
+            crate::trust_tasks::community_event_tasks::DOOR_START_ERR_EVENT_ENDED,
+            "community_events_ticket_door.rs",
+            "vti_evt_173_the_door_tasks_answer_with_their_declared_codes"
+        ),
+        witness!(
+            s::events::checkin::ticket_session::start::v0_1::error_codes::TICKETS_NOT_ISSUED,
+            crate::trust_tasks::community_event_tasks::DOOR_START_ERR_TICKETS_NOT_ISSUED,
+            "community_events_ticket_door.rs",
+            "vti_evt_173_the_door_tasks_answer_with_their_declared_codes"
+        ),
+        witness!(
+            s::events::checkin::ticket_session::start::v0_1::error_codes::OCCURRENCE_REQUIRED,
+            crate::trust_tasks::community_event_tasks::DOOR_START_ERR_OCCURRENCE_REQUIRED,
+            "community_events_ticket_door.rs",
+            "vti_evt_195_a_series_ticket_admits_once_per_occurrence"
+        ),
+        witness!(
+            s::events::checkin::ticket_session::start::v0_1::error_codes::OCCURRENCE_UNKNOWN,
+            crate::trust_tasks::community_event_tasks::DOOR_START_ERR_OCCURRENCE_UNKNOWN,
+            "community_events_ticket_door.rs",
+            "vti_evt_195_a_series_ticket_admits_once_per_occurrence"
+        ),
+        witness!(
+            s::events::checkin::ticket_session::start::v0_1::error_codes::OCCURRENCE_CANCELLED,
+            crate::trust_tasks::community_event_tasks::DOOR_START_ERR_OCCURRENCE_CANCELLED,
+            "community_events_ticket_door.rs",
+            "vti_evt_195_a_series_ticket_admits_once_per_occurrence"
+        ),
+        witness!(
+            s::events::checkin::ticket_session::start::v0_1::error_codes::VERIFIER_NOT_CONFIGURED,
+            crate::trust_tasks::community_event_tasks::DOOR_START_ERR_VERIFIER_NOT_CONFIGURED,
+            "community_events_ticket_door.rs",
+            "vti_evt_173_the_door_tasks_answer_with_their_declared_codes"
+        ),
+        witness!(
+            s::events::checkin::ticket_session::status::v0_1::error_codes::SESSION_NOT_FOUND,
+            crate::trust_tasks::community_event_tasks::DOOR_STATUS_ERR_SESSION_NOT_FOUND,
+            "community_events_ticket_door.rs",
+            "vti_evt_173_the_door_tasks_answer_with_their_declared_codes"
+        ),
+        witness!(
             s::events::attendance::show::v0_1::error_codes::RANGE_INVALID,
             crate::trust_tasks::community_event_tasks::ATTENDANCE_ERR_RANGE_INVALID,
             "community_events_door.rs",

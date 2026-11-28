@@ -1207,7 +1207,8 @@ fn build_unauth_routes(trust_xff_cidrs: &[IpNetwork]) -> OpenApiRouter<AppState>
         // the signed request object, post the encrypted response. A declared
         // foreign-protocol exception (VTI-OPS-095) — the wallet speaks
         // OpenID4VP and signs no Trust Task; the session is opened and read
-        // through `vtc/join-requests/wallet-session/*`. Unbound, and behind
+        // through `vtc/join-requests/wallet-session/*` — or, for an event's door,
+        // `vtc/events/checkin/ticket-session/*` (VTI-EVT-173). Unbound, and behind
         // the governor. The response reads its own body against
         // `[oid4vp] max_response_bytes`, not this chain's cap.
         .routes(routes!(oid4vp::request_object))

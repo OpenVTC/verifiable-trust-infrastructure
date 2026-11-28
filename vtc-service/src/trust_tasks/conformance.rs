@@ -3534,6 +3534,18 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"eventId": "evt_Sd8Kq2Lm4Rt8Vx1Z", "credential": {"@context": ["https://www.w3.org/ns/credentials/v2"], "type": ["VerifiableCredential", "EventTicket"], "issuer": "did:example:event", "validFrom": "2026-11-28T10:00:00Z", "validUntil": "2026-11-30T20:00:00Z", "credentialSubject": {"id": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", "event": "evt_Sd8Kq2Lm4Rt8Vx1Z"}}, "validUntil": "2026-11-30T20:00:00Z"}"##).unwrap()
         ),
         checked!(
+            s::events::checkin::ticket_session::start::v0_1::Payload,
+            s::events::checkin::ticket_session::start::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_Sd8Kq2Lm4Rt8Vx1Z", "clientIdPrefix": "decentralized_identifier"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"sessionId": "Qm7Lk2Tn9Bv4Xs1Hr8Wp3Zd6", "eventId": "evt_Sd8Kq2Lm4Rt8Vx1Z", "walletUri": "swiyu-verify://?client_id=decentralized_identifier%3Adid%3Aexample%3Averifier&request_uri=https%3A%2F%2Fvtc.example%2Fv1%2Foid4vp%2Frequest%2FQm7Lk2Tn9Bv4Xs1Hr8Wp3Zd6", "clientId": "decentralized_identifier:did:example:verifier", "expiresAt": "2026-11-30T18:30:01Z"}"##).unwrap()
+        ),
+        checked!(
+            s::events::checkin::ticket_session::status::v0_1::Payload,
+            s::events::checkin::ticket_session::status::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"sessionId": "Qm7Lk2Tn9Bv4Xs1Hr8Wp3Zd6"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"sessionId": "Qm7Lk2Tn9Bv4Xs1Hr8Wp3Zd6", "eventId": "evt_Sd8Kq2Lm4Rt8Vx1Z", "state": "admitted", "checkIn": {"registrationId": "reg_Hk3Wq9Ls2Dn6Hy4B", "entryId": "dir_Pr1yaNatarajan00", "registrantKind": "member", "method": "ticket", "checkedInAt": "2026-11-30T18:25:31Z", "counts": true}}"##).unwrap()
+        ),
+        checked!(
             s::events::report::v0_1::Payload,
             s::events::report::v0_1::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_FreeLaserCutting001", "reason": "misleading", "note": "Listed as a free workshop; the description asks people to pay a third party to book."}"##).unwrap(),

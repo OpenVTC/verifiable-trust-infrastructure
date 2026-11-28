@@ -34,6 +34,7 @@ pub mod identity;
 pub mod invitations;
 pub mod policy;
 pub mod series;
+pub mod ticket_door;
 pub mod tickets;
 
 use std::collections::BTreeSet;
@@ -804,6 +805,8 @@ pub enum CheckInMethod {
     Staff,
     #[serde(rename = "self")]
     SelfCheckIn,
+    /// A ticket presented at the door over OpenID4VP (VTI-EVT-173).
+    Ticket,
 }
 
 impl CheckInMethod {
@@ -813,6 +816,7 @@ impl CheckInMethod {
             Self::Challenge => "challenge",
             Self::Staff => "staff",
             Self::SelfCheckIn => "self",
+            Self::Ticket => "ticket",
         }
     }
 }
@@ -1017,6 +1021,7 @@ pub async fn delete_event(ks: &KeyspaceHandle, id: &str) -> Result<(), AppError>
         ks.remove(mreg_key(&reg.entry_id, &held)).await?;
         ks.remove(reg_key(id, &reg.slot())).await?;
     }
+    ticket_door::forget_used(ks, id).await?;
     ks.remove(evt_key(id)).await
 }
 
@@ -2001,6 +2006,36 @@ pub fn roster_item(reg: &Registration) -> Value {
 #[must_use]
 pub fn event_ref(ev: &EventRecord) -> Value {
     event_ref_for(ev, None)
+}
+
+/// `EventCheckIn` as door staff and the registrant see it.
+/// A registrant's check-in to `occurrence` (VTI-EVT-195), or to the event.
+#[must_use]
+pub fn check_in_wire_for(reg: &Registration, occurrence: Option<&str>) -> Value {
+    let Some(c) = reg.check_in_for(occurrence) else {
+        return Value::Null;
+    };
+    let kind = if reg.guest {
+        "guest"
+    } else if reg.registrant_did.is_some() {
+        "partner"
+    } else {
+        "member"
+    };
+    let mut o = Map::new();
+    o.insert("registrationId".into(), json!(reg.registration_id));
+    o.insert("registrantKind".into(), json!(kind));
+    match &reg.registrant_did {
+        Some(did) => o.insert("registrantDid".into(), json!(did)),
+        None => o.insert("entryId".into(), json!(reg.entry_id)),
+    };
+    o.insert("method".into(), json!(c.method.as_str()));
+    o.insert("checkedInAt".into(), json!(stamp(c.at)));
+    if let Some(by) = &c.by {
+        o.insert("checkedInBy".into(), json!(by));
+    }
+    o.insert("counts".into(), json!(c.counts));
+    Value::Object(o)
 }
 
 /// `EventRef` for a receipt concerning one occurrence of a series registered by occurrence

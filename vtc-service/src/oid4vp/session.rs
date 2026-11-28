@@ -183,6 +183,60 @@ pub struct WalletSession {
     /// (start consumer rule 11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_until: Option<DateTime<Utc>>,
+    /// Set on an event's **door session** (`vtc/events/checkin/ticket-session/start/0.1`,
+    /// VTI-EVT-173): the session asks for that event's ticket, its opener (`applicant_did`)
+    /// is the door, and it ends in a door outcome rather than join evidence. `None` on a join
+    /// session. A door session leaves the criterion fields empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub door: Option<DoorBinding>,
+}
+
+/// What an event's door session is for, and how it ended (VTI-EVT-173).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoorBinding {
+    pub event_id: String,
+    /// On a series: the occurrence the door is for, by its original start (VTI-EVT-195).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<String>,
+    /// The answer, once a wallet has given one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<DoorOutcome>,
+}
+
+/// How a door session was answered (`ticket-session/start/0.1` consumer rules 4 – 7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DoorOutcome {
+    /// The ticket admitted its holder: the check-in recorded, as `checkin/list` names it.
+    Admitted(Value),
+    /// The ticket did not admit, for the first reason that applied.
+    Refused(TicketRefusal),
+}
+
+/// `TicketRefusal`: why a presented ticket did not admit, in the order the door checks
+/// (`ticket-session/start/0.1` consumer rule 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TicketRefusal {
+    TicketInvalid,
+    WrongEvent,
+    TicketRevoked,
+    NotGoing,
+    TicketUsed,
+}
+
+impl TicketRefusal {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TicketInvalid => "ticketInvalid",
+            Self::WrongEvent => "wrongEvent",
+            Self::TicketRevoked => "ticketRevoked",
+            Self::NotGoing => "notGoing",
+            Self::TicketUsed => "ticketUsed",
+        }
+    }
 }
 
 impl std::fmt::Debug for WalletSession {
@@ -287,7 +341,7 @@ pub async fn open_count(
     Ok(list(ks)
         .await?
         .iter()
-        .filter(|s| s.applicant_did == applicant_did && s.open_at(now))
+        .filter(|s| s.door.is_none() && s.applicant_did == applicant_did && s.open_at(now))
         .count())
 }
 
@@ -367,6 +421,31 @@ pub async fn finish(
     Ok(session)
 }
 
+/// Record the outcome of a claimed door session (VTI-EVT-173): an admission closes it
+/// `presented`, a refusal `refused`. Nothing of the presentation is kept
+/// (`ticket-session/start/0.1` consumer rule 8).
+pub async fn finish_door(
+    ks: &KeyspaceHandle,
+    id: &str,
+    outcome: DoorOutcome,
+    now: DateTime<Utc>,
+) -> Result<WalletSession, AppError> {
+    let _guard = SESSION_LOCK.lock().await;
+    let mut session = get(ks, id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("door session {id} vanished")))?;
+    let phase = match outcome {
+        DoorOutcome::Admitted(_) => SessionPhase::Presented,
+        DoorOutcome::Refused(_) => SessionPhase::Refused,
+    };
+    session.close(phase, now);
+    if let Some(door) = session.door.as_mut() {
+        door.outcome = Some(outcome);
+    }
+    ks.insert(storage_key(id), &session).await?;
+    Ok(session)
+}
+
 /// Evidence `applicant_did` holds for their next submission at `now`: their
 /// `presented` sessions bound to no join request whose hold has not lapsed
 /// (`wallet-session/start/0.1` consumer rule 11).
@@ -379,7 +458,8 @@ pub async fn held_for(
         .await?
         .into_iter()
         .filter(|s| {
-            s.applicant_did == applicant_did
+            s.door.is_none()
+                && s.applicant_did == applicant_did
                 && s.phase == SessionPhase::Presented
                 && s.request_id.is_none()
                 && s.evidence.is_some()
@@ -432,6 +512,9 @@ pub async fn sweep(ks: &KeyspaceHandle, now: DateTime<Utc>) -> Result<(usize, us
         } else if session.phase == SessionPhase::Verifying && now >= session.expires_at {
             session.close(SessionPhase::Refused, now);
             session.reason = Some(RefusalReason::PresentationInvalid);
+            if let Some(door) = session.door.as_mut() {
+                door.outcome = Some(DoorOutcome::Refused(TicketRefusal::TicketInvalid));
+            }
             ks.insert(storage_key(&session.id), &session).await?;
             expired += 1;
         } else if session.drop_after().is_some_and(|t| now >= t) {
@@ -471,6 +554,7 @@ mod tests {
             expires_at: now + Duration::minutes(10),
             closed_at: None,
             held_until: None,
+            door: None,
         }
     }
 

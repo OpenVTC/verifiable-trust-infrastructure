@@ -831,6 +831,18 @@ type_uri = "https://trusttasks.org/spec/vtc/events/checkin/record/0.2"
 digest = "sha256:b22b04e6614ec672fc90833b15d221493bb58cbfcfc11e3b26f3cd941aea9e60"
 
 [[task]]
+slug = "vtc/events/checkin/ticket-session/start"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/checkin/ticket-session/start/0.1"
+digest = "sha256:95861e4ef60c6fd71f81f5d541ba0c6fc6fc763989ff380e68441dc052f9fda6"
+
+[[task]]
+slug = "vtc/events/checkin/ticket-session/status"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/checkin/ticket-session/status/0.1"
+digest = "sha256:1ab9206a436e703bc6b3171ec493cf07e0f2e7d9b115dc3724b8faa9257f0c84"
+
+[[task]]
 slug = "vtc/events/classes/enrol"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/classes/enrol/0.1"

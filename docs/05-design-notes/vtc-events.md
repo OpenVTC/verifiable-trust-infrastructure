@@ -6,9 +6,9 @@ and persona registration and the member's agent side (`vta/pcs/member/*`) are se
 the experimental `[events] anonymous` setting and the `vetting-pcs` build feature, on
 `vti_vetting_pcs::events` — new protocol code over the audited PCS primitives, itself
 unaudited.
-Phase 3 and phases 6 on are design. Phase 4 departs from this note in
-one place: the community does not check tickets by OpenID4VP at its own door — its door
-check-in stands in for that. Guests are charged to the VTC's operation budget for signers
+Phase 3 and phases 6 on are design. The community checks tickets at its own door with its
+OpenID4VP verifier (`community_events::ticket_door`, VTI-EVT-173). Guests are charged to the
+VTC's operation budget for signers
 without standing (VTI-TRN-029), on the shared Trust Task spine. Per the
 spec-first rule, nothing here was implemented before (1) a VTI specification chapter
 (proposed `spec/12e-vtc-events.md`, requirements `VTI-EVT-*`) and the notification kind

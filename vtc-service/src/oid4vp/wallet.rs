@@ -218,6 +218,66 @@ pub async fn start(
     };
 
     // Rule 3: the identity the prefix names.
+    let verifier = resolve_verifier(state, prefix, &cfg, public_url).await?;
+
+    // Rule 12: a bound on what one applicant holds open.
+    if session::open_count(&state.oid4vp_sessions_ks, applicant_did, now).await?
+        >= cfg.max_open_sessions
+    {
+        return Err(StartRefusal::TooManySessions);
+    }
+
+    // Rules 5 and 6: fresh nonce, state and response key; the criterion's published query
+    // and nothing else.
+    let (mut session, wallet_uri) = open_request(
+        &verifier,
+        &cfg,
+        community_name,
+        applicant_did,
+        query,
+        published_query,
+        now,
+    )
+    .await?;
+    session.criterion_id = served.stored.id.clone();
+    session.requirements_digest = served.digest.clone();
+    session.credential_issuers = served
+        .stored
+        .credential_issuers
+        // Registration refuses a query without one; a row that has one
+        // anyway is read the restrictive way, as the join decision does.
+        .unwrap_or(crate::schemas::accepts::CredentialIssuers::Community);
+    session.request_id = request_id;
+    session::insert(&state.oid4vp_sessions_ks, &session).await?;
+    info!(
+        session = %session.id,
+        applicant = %applicant_did,
+        criterion = %session.criterion_id,
+        identity = %session.identity_id,
+        "OpenID4VP wallet session opened"
+    );
+    Ok(Started {
+        session,
+        wallet_uri,
+    })
+}
+
+/// The verifier identity a session presents itself as, its signer, and the community's
+/// public URL a wallet reaches it at.
+pub(crate) struct Verifier {
+    identity: VerifierIdentityRecord,
+    signer: std::sync::Arc<dyn super::VerifierSigner>,
+    public_url: String,
+}
+
+/// Resolve the verifier a session presents itself as: the identity `prefix` names (or the
+/// default), a signer for it, and an https public URL. `VerifierNotConfigured` otherwise.
+pub(crate) async fn resolve_verifier(
+    state: &AppState,
+    prefix: Option<&str>,
+    cfg: &crate::config::Oid4vpConfig,
+    public_url: Option<String>,
+) -> Result<Verifier, StartRefusal> {
     let identity = choose_identity(state, prefix, cfg.default_identity.as_deref()).await?;
     let signer = state
         .oid4vp_signers
@@ -231,16 +291,28 @@ pub async fn start(
                 "this community has no https public_url for a wallet to reach".into(),
             )
         })?;
-    let public_url = public_url.trim_end_matches('/');
+    Ok(Verifier {
+        identity,
+        signer,
+        public_url: public_url.trim_end_matches('/').to_string(),
+    })
+}
 
-    // Rule 12: a bound on what one applicant holds open.
-    if session::open_count(&state.oid4vp_sessions_ks, applicant_did, now).await?
-        >= cfg.max_open_sessions
-    {
-        return Err(StartRefusal::TooManySessions);
-    }
-
-    // Rule 5: nonce, state and response key, all fresh.
+/// Build and sign a request object for `query` under `verifier`, with a nonce, `state` and
+/// response key generated for this session alone, and the session that will answer it — not
+/// yet stored, its criterion fields empty for the caller to fill. Returns the session and
+/// the wallet invocation URI.
+pub(crate) async fn open_request(
+    verifier: &Verifier,
+    cfg: &crate::config::Oid4vpConfig,
+    community_name: Option<String>,
+    opener_did: &str,
+    query: DcqlQuery,
+    published_query: Value,
+    now: DateTime<Utc>,
+) -> Result<(WalletSession, String), StartRefusal> {
+    let identity = &verifier.identity;
+    let public_url = verifier.public_url.as_str();
     let id = session::random_token(24);
     let nonce = session::random_token(16);
     let wallet_state = session::random_token(16);
@@ -265,7 +337,6 @@ pub async fn start(
         // to (the cross-device relay mitigation the specification names).
         additional.insert("client_name".into(), json!(name));
     }
-    // Rule 6: the criterion's published query and nothing else.
     let mut request = RequestObject::direct_post_jwt(
         &client_id,
         response_uri,
@@ -297,7 +368,7 @@ pub async fn start(
     });
     request.iat = Some(now.timestamp());
     request.exp = Some(expires_at.timestamp());
-    let jar = sign_request_object(&request, &identity, signer.as_ref()).await?;
+    let jar = sign_request_object(&request, identity, verifier.signer.as_ref()).await?;
 
     let wallet_uri = RequestObject::wallet_invocation_uri(
         cfg.wallet_uri_scheme
@@ -310,16 +381,11 @@ pub async fn start(
 
     let session = WalletSession {
         id,
-        applicant_did: applicant_did.to_string(),
-        criterion_id: served.stored.id.clone(),
-        requirements_digest: served.digest.clone(),
-        credential_issuers: served
-            .stored
-            .credential_issuers
-            // Registration refuses a query without one; a row that has one
-            // anyway is read the restrictive way, as the join decision does.
-            .unwrap_or(crate::schemas::accepts::CredentialIssuers::Community),
-        request_id,
+        applicant_did: opener_did.to_string(),
+        criterion_id: String::new(),
+        requirements_digest: String::new(),
+        credential_issuers: crate::schemas::accepts::CredentialIssuers::Community,
+        request_id: None,
         identity_id: identity.id.clone(),
         client_id: client_id.to_string(),
         dcql_query: published_query,
@@ -336,19 +402,9 @@ pub async fn start(
         expires_at,
         closed_at: None,
         held_until: None,
+        door: None,
     };
-    session::insert(&state.oid4vp_sessions_ks, &session).await?;
-    info!(
-        session = %session.id,
-        applicant = %applicant_did,
-        criterion = %session.criterion_id,
-        identity = %session.identity_id,
-        "OpenID4VP wallet session opened"
-    );
-    Ok(Started {
-        session,
-        wallet_uri,
-    })
+    Ok((session, wallet_uri))
 }
 
 /// Sign a request object as a JAR through the identity's [`super::VerifierSigner`]
@@ -399,6 +455,20 @@ pub async fn receive(
     else {
         return Ok(WalletAnswer::NoSession);
     };
+    if claimed.door.is_some() {
+        // An event's door: the wallet presents a ticket, and the session ends admitted or
+        // refused (VTI-EVT-173), never as join evidence.
+        let response = decrypt_answer(&claimed, form_body).map(|r| r.vp_token);
+        let outcome =
+            crate::community_events::ticket_door::answer(state, &claimed, response, now).await?;
+        let admitted = matches!(outcome, session::DoorOutcome::Admitted(_));
+        session::finish_door(&state.oid4vp_sessions_ks, id, outcome, now).await?;
+        return Ok(if admitted {
+            WalletAnswer::Presented
+        } else {
+            WalletAnswer::Refused(RefusalReason::PresentationInvalid)
+        });
+    }
     let hold = Duration::seconds(state.config.read().await.oid4vp.evidence_hold_secs as i64);
     let outcome = verify_answer(state, &claimed, form_body, now).await;
     let answer = match &outcome {
@@ -444,20 +514,17 @@ pub async fn receive(
     Ok(answer)
 }
 
-/// Steps 2–6. Every failure is a [`RefusalReason`]; the detail goes to the
-/// log, never to the wallet.
-async fn verify_answer(
-    state: &AppState,
+/// Step 2: decrypt a wallet's `direct_post.jwt` body under `session`'s response key,
+/// allowing only its `enc` values, and check it echoes the session's `state`. A wallet's
+/// OpenID4VP error is `walletDeclined`; anything unreadable `presentationInvalid`.
+pub(crate) fn decrypt_answer(
     session: &WalletSession,
     form_body: &[u8],
-    now: DateTime<Utc>,
-) -> Result<WalletEvidence, RefusalReason> {
+) -> Result<affinidi_openid4vp::response::AuthorizationResponse, RefusalReason> {
     let invalid = |what: &str, detail: &dyn std::fmt::Display| {
         warn!(session = %session.id, %detail, "wallet response refused: {what}");
         RefusalReason::PresentationInvalid
     };
-
-    // 2. Decrypt under the session's key, allowing only its `enc` values.
     let scalar = session
         .response_key
         .as_deref()
@@ -492,6 +559,25 @@ async fn verify_answer(
     if response.state.as_deref() != Some(session.state.as_str()) {
         return Err(invalid("state", &"does not echo the session's"));
     }
+
+    Ok(response)
+}
+
+/// Steps 2–6. Every failure is a [`RefusalReason`]; the detail goes to the
+/// log, never to the wallet.
+async fn verify_answer(
+    state: &AppState,
+    session: &WalletSession,
+    form_body: &[u8],
+    now: DateTime<Utc>,
+) -> Result<WalletEvidence, RefusalReason> {
+    let invalid = |what: &str, detail: &dyn std::fmt::Display| {
+        warn!(session = %session.id, %detail, "wallet response refused: {what}");
+        RefusalReason::PresentationInvalid
+    };
+
+    // 2. Decrypt under the session's key, allowing only its `enc` values.
+    let response = decrypt_answer(session, form_body)?;
 
     // 3. Each presentation, bound to this session's nonce and client_id.
     let mut verified = Vec::new();
