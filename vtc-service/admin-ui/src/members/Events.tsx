@@ -699,8 +699,15 @@ export function EventPage({ eventId, challenge }: { eventId: string; challenge?:
               {roster.isError && <p className="muted">{refusal(roster.error)}</p>}
               <ul>
                 {(roster.data ?? []).map((r) => (
-                  <li key={r.entryId}>
-                    <a href={`#/directory/${encodeURIComponent(r.entryId)}`}>{r.entryId}</a>{" "}
+                  <li key={r.entryId ?? r.registrantDid}>
+                    {r.entryId ? (
+                      <a href={`#/directory/${encodeURIComponent(r.entryId)}`}>{r.entryId}</a>
+                    ) : (
+                      // VTI-EVT-230: a persona, by its persona identifier — never the member.
+                      <span title={r.registrantDid}>
+                        <span className="muted">persona</span> <code>{r.registrantDid}</code>
+                      </span>
+                    )}{" "}
                     <span className="muted">
                       {r.status === "maybe" ? "maybe" : "going"}
                       {r.guests ? ` · +${r.guests}` : ""}

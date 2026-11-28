@@ -1182,7 +1182,7 @@ When adding a flow, add it here and a line to the root index.
   (`crate::community_events`, records in the `events` keyspace, backed up). Phases 1 – 2 of
   `docs/05-design-notes/vtc-events.md`, and phase 4 (identity, guests, the door, tickets,
   attendance), and phase 5 (series; anonymous and persona registration). `create`/`update`/`publish`/`cancel`/
-  `show`/`list` are served at 0.4, `mine/list` and `registrations/*` at 0.3, `calendars/*`,
+  `show`/`list` and `registrations/list` are served at 0.4, `mine/list` and the other `registrations/*` at 0.3, `calendars/*`,
   `invitations/links/create`, `checkin/*` and `access/show` at 0.2, the rest at 0.1; no earlier
   version is served.
 - **Invariants to preserve**: the **roster setting is fixed at publish** — an update that
@@ -1297,8 +1297,12 @@ When adding a flow, add it here and a line to the root index.
   (`pcs-att:<sha256>`) before the registration changes (so a resend after a refusal is
   `attestationReplayed`), and keys the registration by `tag:<tag>`: no DID, no entry, audit by
   tag only, hosts see a count only, never an attendance tally. A persona (`personas/*`) is a
-  `registrant_did` registration whose tag is indexed (`pcs-tag:<event>:<tag>`) so one member
-  holds one place; refused on `identified` events and unprovable audiences; never counted
+  `registrant_did` registration marked `persona: true` whose tag is indexed
+  (`pcs-tag:<event>:<tag>`) so one member holds one place. On a `visible` roster
+  (`registrations/list/0.4`) it is named by `registrantDid` — never the member's entry — after
+  those named by `entryId`; `othersGoing` counts only partners' members and guests, and an
+  anonymous registration is neither named nor counted (`community_events::roster_names` /
+  `roster_counts_only`). Refused on `identified` events and unprovable audiences; never counted
   toward attendance or offered a badge (`door::check_in_counts`). `anonymity` on every event
   answer is computed when read (`event_wire_live`), never stored — only the event's PCS
   identity, minted at publish, is.

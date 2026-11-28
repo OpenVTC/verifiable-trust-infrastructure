@@ -1114,7 +1114,7 @@ const SPINE_DOCUMENT_TYPES: &[&str] = &[
     "https://trusttasks.org/spec/vtc/events/access/show/0.2",
     "https://trusttasks.org/spec/vtc/events/registrations/register/0.3",
     "https://trusttasks.org/spec/vtc/events/registrations/withdraw/0.3",
-    "https://trusttasks.org/spec/vtc/events/registrations/list/0.3",
+    "https://trusttasks.org/spec/vtc/events/registrations/list/0.4",
     "https://trusttasks.org/spec/vtc/events/registrations/decide/0.3",
     "https://trusttasks.org/spec/vtc/events/registrations/remove/0.3",
     "https://trusttasks.org/spec/vtc/events/occurrences/update/0.1",

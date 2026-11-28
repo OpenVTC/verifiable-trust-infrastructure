@@ -994,9 +994,9 @@ digest = "sha256:c82f334e407401a5d24ebaa30b6af3063d9f1a018d46bdf2304acee380e4774
 
 [[task]]
 slug = "vtc/events/registrations/list"
-version = "0.3"
-type_uri = "https://trusttasks.org/spec/vtc/events/registrations/list/0.3"
-digest = "sha256:1761fdf60973078dc70a004954817e925e211a858e547763f8f0405485234520"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/vtc/events/registrations/list/0.4"
+digest = "sha256:253265f9faed9824d65811dd38d9a76f13d3cf32a34d6dde32763f4b450dc243"
 
 [[task]]
 slug = "vtc/events/registrations/register"

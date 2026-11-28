@@ -49,7 +49,7 @@ const WITHDRAW_ERR_OCCURRENCE_REQUIRED: &str =
 const WITHDRAW_ERR_OCCURRENCE_UNKNOWN: &str =
     e::registrations::withdraw::v0_3::error_codes::OCCURRENCE_UNKNOWN.code;
 const REG_LIST_ERR_OCCURRENCE_UNKNOWN: &str =
-    e::registrations::list::v0_3::error_codes::OCCURRENCE_UNKNOWN.code;
+    e::registrations::list::v0_4::error_codes::OCCURRENCE_UNKNOWN.code;
 const CHALLENGE_ERR_OCCURRENCE_REQUIRED: &str =
     e::checkin::challenge::v0_2::error_codes::OCCURRENCE_REQUIRED.code;
 const CHALLENGE_ERR_OCCURRENCE_UNKNOWN: &str =
@@ -95,10 +95,11 @@ const NOWHERE: &str = "1999-01-01T00:00:00";
 
 fn uri(task: &str) -> String {
     let v = match task {
-        "create" | "update" | "show" | "list" | "publish" | "cancel" => "0.4",
+        "create" | "update" | "show" | "list" | "publish" | "cancel" | "registrations/list" => {
+            "0.4"
+        }
         "registrations/register"
         | "registrations/withdraw"
-        | "registrations/list"
         | "registrations/decide"
         | "registrations/remove"
         | "mine/list" => "0.3",
