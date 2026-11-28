@@ -1260,8 +1260,17 @@ When adding a flow, add it here and a line to the root index.
   (`community_events::tickets`): signed via `keys/sign-document` by the event's identity or the
   community, slot in the community's revocation list; the sweeper is the one issuer and
   revoker (and re-issues to a registrant going again); `tickets/show` may issue an owed one at
-  once and revokes its spare if it lost a race. The community does **not** check tickets by
-  OpenID4VP at its door (recorded).
+  once and revokes its spare if it lost a race. **The ticket door**
+  (`community_events::ticket_door`, VTI-EVT-173, `checkin/ticket-session/{start,status}/0.1`):
+  a door session is an `oid4vp_sessions` row with `door: Some(DoorBinding)` — opener in
+  `applicant_did`, criterion fields empty — so join code must keep filtering `door.is_none()`
+  (`open_count`, `held_for`, the join status task). `wallet::receive` branches to
+  `ticket_door::answer` for it. Refusals in the specification's order (`ticketInvalid`,
+  `wrongEvent`, `ticketRevoked`, `notGoing`, `ticketUsed`); the used-ticket record
+  (`tkused:<event>:<occurrence|->:<sha256(ticket id)>`) is written under
+  `community_events::WRITE_LOCK` with the check-in (method `ticket`, counts like `challenge`).
+  Pass `verify_vp_token_with_anchors` the DCQL **map** (`{ "ticket": [vp] }`): a bare VP
+  object is read as a map of presentations.
 - **Phase 5 — series** (VTI-EVT-190 – 198, `community_events::series`): `recurrence` is one
   rule of the JSCalendar subset plus overrides keyed by **original start**; occurrences are
   expanded on read only (≤ 400 days, `series::within`), never stored. Never key anything by an

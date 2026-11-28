@@ -147,7 +147,9 @@ pub(super) async fn handle_status(
         Err(e) => return app_error_to_reject(&doc, &e),
     };
     // Consumer rule 1: unknown and somebody else's are the same answer.
-    let Some(s) = found.filter(|s| s.applicant_did == applicant_did) else {
+    // An event's door session (VTI-EVT-173) is no join session: read with
+    // `vtc/events/checkin/ticket-session/status`.
+    let Some(s) = found.filter(|s| s.door.is_none() && s.applicant_did == applicant_did) else {
         return not_found(&doc);
     };
 

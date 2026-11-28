@@ -13,6 +13,7 @@
 //! | `registrations/list/0.1` | hosts (every registration), or a registrant on a `visible` roster |
 //! | `registrations/{decide,remove}/0.1`, `hosts/{appoint,remove}/0.1` | the event's hosts — never a portal key |
 //! | `report/0.1` | a member of the event's audience |
+//! | `checkin/ticket-session/{start,status}/0.1` | the event's door staff and hosts — never a portal key (VTI-EVT-173, [`ce::ticket_door`]) |
 //!
 //! Member acts accept a document signed by the portal's sign-in key for the member's live
 //! session (`member_portal::delegation`, VTI-EVT-095); host acts take the signer's own key only.
@@ -32,7 +33,10 @@ use vti_specs::vtc::events::{
     calendars::{create::v0_2 as cal_create, list::v0_2 as cal_list, update::v0_2 as cal_update},
     cancel::v0_4 as ev_cancel,
     checkin::{
-        challenge::v0_2 as chk_challenge, list::v0_2 as chk_list, record::v0_2 as chk_record,
+        challenge::v0_2 as chk_challenge,
+        list::v0_2 as chk_list,
+        record::v0_2 as chk_record,
+        ticket_session::{start::v0_1 as door_start, status::v0_1 as door_status},
     },
     create::v0_4 as ev_create,
     delete::v0_1 as ev_delete,
@@ -74,7 +78,7 @@ use super::helpers::{
 use super::{JoinAuthCtx, parse_spec_payload};
 use crate::community_events::{
     self as ce, Calendar, CalendarState, EventRecord, Lifecycle, Mode, RegStatus, Registration,
-    Report, Roster, Viewer, When, WhenError, hosts,
+    Report, Roster, Viewer, When, WhenError, check_in_wire_for, hosts,
 };
 use crate::server::AppState;
 
@@ -226,6 +230,15 @@ codes! {
     SPLIT_ERR_RECURRENCE_INVALID = series_split::RECURRENCE_INVALID;
     SPLIT_ERR_WHEN_INVALID = series_split::WHEN_INVALID;
     TICKETS_ERR_NO_TICKETS = tkt_show::NO_TICKETS;
+    DOOR_START_ERR_NOT_PUBLISHED = door_start::NOT_PUBLISHED;
+    DOOR_START_ERR_EVENT_CANCELLED = door_start::EVENT_CANCELLED;
+    DOOR_START_ERR_EVENT_ENDED = door_start::EVENT_ENDED;
+    DOOR_START_ERR_TICKETS_NOT_ISSUED = door_start::TICKETS_NOT_ISSUED;
+    DOOR_START_ERR_OCCURRENCE_REQUIRED = door_start::OCCURRENCE_REQUIRED;
+    DOOR_START_ERR_OCCURRENCE_UNKNOWN = door_start::OCCURRENCE_UNKNOWN;
+    DOOR_START_ERR_OCCURRENCE_CANCELLED = door_start::OCCURRENCE_CANCELLED;
+    DOOR_START_ERR_VERIFIER_NOT_CONFIGURED = door_start::VERIFIER_NOT_CONFIGURED;
+    DOOR_STATUS_ERR_SESSION_NOT_FOUND = door_status::SESSION_NOT_FOUND;
     TICKETS_ERR_NOT_GOING = tkt_show::NOT_GOING;
     ATTENDANCE_ERR_RANGE_INVALID = att_show::RANGE_INVALID;
     GUEST_ERR_GUESTS_NOT_ADMITTED = guest_register::GUESTS_NOT_ADMITTED;
@@ -360,6 +373,10 @@ pub(super) fn register(routes: Routes) -> Routes {
     let routes =
         on!(routes, chk_list::Payload => |state, ctx, doc| handle_check_ins(state, ctx, doc));
     let routes = on!(routes, tkt_show::Payload => |state, ctx, doc| handle_ticket(state, ctx, doc));
+    let routes =
+        on!(routes, door_start::Payload => |state, ctx, doc| handle_door_start(state, ctx, doc));
+    let routes =
+        on!(routes, door_status::Payload => |state, ctx, doc| handle_door_status(state, ctx, doc));
     let routes =
         on!(routes, att_show::Payload => |state, ctx, doc| handle_attendance(state, ctx, doc));
     let routes = on!(routes, guest_register::Payload => |state, ctx, doc| handle_guest_register(state, ctx, doc));
@@ -4603,35 +4620,6 @@ async fn handle_split(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
 
 // ─── the door (VTI-EVT-160 – 166) ────────────────────────────────────────
 
-/// `EventCheckIn` as door staff and the registrant see it.
-/// A registrant's check-in to `occurrence` (VTI-EVT-195), or to the event.
-fn check_in_wire_for(reg: &Registration, occurrence: Option<&str>) -> Value {
-    let Some(c) = reg.check_in_for(occurrence) else {
-        return Value::Null;
-    };
-    let kind = if reg.guest {
-        "guest"
-    } else if reg.registrant_did.is_some() {
-        "partner"
-    } else {
-        "member"
-    };
-    let mut o = Map::new();
-    o.insert("registrationId".into(), json!(reg.registration_id));
-    o.insert("registrantKind".into(), json!(kind));
-    match &reg.registrant_did {
-        Some(did) => o.insert("registrantDid".into(), json!(did)),
-        None => o.insert("entryId".into(), json!(reg.entry_id)),
-    };
-    o.insert("method".into(), json!(c.method.as_str()));
-    o.insert("checkedInAt".into(), json!(stamp(c.at)));
-    if let Some(by) = &c.by {
-        o.insert("checkedInBy".into(), json!(by));
-    }
-    o.insert("counts".into(), json!(c.counts));
-    Value::Object(o)
-}
-
 /// The event door staff act on: `notFound` unless the caller is its host or door staff
 /// (VTI-EVT-160).
 async fn staffed(state: &AppState, who: &Viewer, doc: &Doc) -> Result<Seen, TrustTaskOutcome> {
@@ -5094,6 +5082,161 @@ async fn handle_ticket(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             "validUntil": stamp(ticket.valid_until),
         }),
     )
+}
+
+// ─── the ticket door (VTI-EVT-173) ───────────────────────────────────────
+
+/// `checkin/ticket-session/start/0.1`: open an OpenID4VP door session asking for the event's
+/// ticket ([`ce::ticket_door`]). Door staff and hosts only, signing with their own key.
+async fn handle_door_start(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
+    let who = match host_signer(state, ctx, &doc).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    if let Err(r) = parse_spec_payload::<door_start::Payload>(&doc) {
+        return r;
+    }
+    let seen = match staffed(state, &who, &doc).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let now = Utc::now();
+    // Consumer rule 2, in its order: the event's state, its tickets, then the occurrence.
+    match seen.ev.status {
+        Lifecycle::Draft => {
+            return declared(
+                &doc,
+                DOOR_START_ERR_NOT_PUBLISHED,
+                "This event is not published.",
+            );
+        }
+        Lifecycle::Cancelled => {
+            return declared(
+                &doc,
+                DOOR_START_ERR_EVENT_CANCELLED,
+                "This event was cancelled.",
+            );
+        }
+        Lifecycle::Published if seen.ev.ended(now) => {
+            return declared(&doc, DOOR_START_ERR_EVENT_ENDED, "This event has ended.");
+        }
+        Lifecycle::Published => {}
+    }
+    if !seen.ev.tickets {
+        return declared(
+            &doc,
+            DOOR_START_ERR_TICKETS_NOT_ISSUED,
+            "This event issues no tickets; use a door challenge.",
+        );
+    }
+    // VTI-EVT-195: a door session is for one occurrence of a series.
+    let occurrence = match named_occurrence(&seen.ev, &doc.payload) {
+        Ok(Some(o)) => Some(o),
+        Ok(None) => current_occurrence(&seen.ev, now),
+        Err(problem) => {
+            return refuse_occurrence(
+                &doc,
+                problem,
+                DOOR_START_ERR_OCCURRENCE_REQUIRED,
+                DOOR_START_ERR_OCCURRENCE_UNKNOWN,
+            );
+        }
+    };
+    if let Some(o) = occurrence.as_ref().filter(|o| o.cancelled) {
+        return declared_with(
+            &doc,
+            DOOR_START_ERR_OCCURRENCE_CANCELLED,
+            "This occurrence was cancelled.",
+            json!({ "occurrence": o.original }),
+        );
+    }
+    let prefix = str_of(&doc.payload, "clientIdPrefix");
+    let (session, wallet_uri) =
+        match ce::ticket_door::open(state, &who.did, &seen.ev, occurrence.as_ref(), prefix, now)
+            .await
+        {
+            Ok(opened) => opened,
+            Err(crate::oid4vp::wallet::StartRefusal::VerifierNotConfigured(why)) => {
+                return declared(&doc, DOOR_START_ERR_VERIFIER_NOT_CONFIGURED, why);
+            }
+            Err(crate::oid4vp::wallet::StartRefusal::Other(e)) => {
+                return app_error_to_reject(&doc, &e);
+            }
+            Err(other) => {
+                return app_error_to_reject(&doc, &AppError::Internal(format!("{other:?}")));
+            }
+        };
+    let mut body = json!({
+        "sessionId": session.id,
+        "eventId": seen.ev.event_id,
+        "walletUri": wallet_uri,
+        "clientId": session.client_id,
+        "expiresAt": stamp(session.expires_at),
+    });
+    if let Some(o) = &occurrence {
+        body["occurrence"] = json!(o.original);
+    }
+    success_response(&doc, body)
+}
+
+/// `checkin/ticket-session/status/0.1`: where a door session stands. One refusal,
+/// `sessionNotFound`, for a session never opened, no longer kept, not a door session, or one
+/// for an event the caller is not door staff or a host of (consumer rule 1).
+async fn handle_door_status(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
+    let who = match host_signer(state, ctx, &doc).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    if let Err(r) = parse_spec_payload::<door_status::Payload>(&doc) {
+        return r;
+    }
+    let not_found = || {
+        declared(
+            &doc,
+            DOOR_STATUS_ERR_SESSION_NOT_FOUND,
+            "No door session you may read has this identifier.",
+        )
+    };
+    let id = str_of(&doc.payload, "sessionId").unwrap_or_default();
+    let Some(session) = tri!(
+        &doc,
+        crate::oid4vp::session::get(&state.oid4vp_sessions_ks, id).await
+    ) else {
+        return not_found();
+    };
+    let Some(door) = session.door.clone() else {
+        return not_found();
+    };
+    if !events_on(state).await {
+        return not_found();
+    }
+    let ks = &state.events_ks;
+    let Some(ev) = tri!(&doc, ce::get_event(ks, &door.event_id).await) else {
+        return not_found();
+    };
+    let cal = tri!(&doc, ce::get_calendar(ks, &ev.calendar_id).await);
+    if !who.door_staff(&ev, cal.as_ref()) {
+        return not_found();
+    }
+    let (state_name, outcome) = ce::ticket_door::state_of(&session, Utc::now());
+    let mut body = json!({
+        "sessionId": session.id,
+        "eventId": ev.event_id,
+        "state": state_name,
+    });
+    if let Some(o) = &door.occurrence {
+        body["occurrence"] = json!(o);
+    }
+    match outcome {
+        Some(crate::oid4vp::session::DoorOutcome::Admitted(check_in)) => {
+            body["checkIn"] = check_in.clone();
+        }
+        Some(crate::oid4vp::session::DoorOutcome::Refused(r)) => {
+            body["refusal"] = json!(r.as_str());
+        }
+        None => {}
+    }
+    success_response(&doc, body)
 }
 
 // ─── attendance (VTI-EVT-180 – 185) ──────────────────────────────────────

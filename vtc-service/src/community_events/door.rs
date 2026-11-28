@@ -132,7 +132,9 @@ pub fn check_in_counts(
         return false;
     }
     match method {
-        CheckInMethod::Challenge | CheckInMethod::Staff => true,
+        // A ticket presented at the door is the registrant's own act there, as a challenge is
+        // (VTI-EVT-173).
+        CheckInMethod::Challenge | CheckInMethod::Staff | CheckInMethod::Ticket => true,
         CheckInMethod::SelfCheckIn => cal.is_some_and(|c| c.self_check_in == SelfCheckIn::Counting),
     }
 }

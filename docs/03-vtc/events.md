@@ -219,9 +219,28 @@ An event may issue **tickets** (`tickets: true`, VTI-EVT-170 – 174): a W3C cre
 where it has one and by the community otherwise, with a slot in the community's revocation
 list. The events sweeper issues them, and revokes a ticket when its registrant withdraws, is
 removed or the event is cancelled; `tickets/show` answers the registrant their own ticket,
-issuing it at once if it is owed. The portal shows it and saves it for the member's wallet. A
-ticket is the registrant's to present elsewhere: this community does not check tickets at its
-own door, where the check-in above stands in for it.
+issuing it at once if it is owed. The portal shows it and saves it for the member's wallet.
+
+### The ticket door
+
+Door staff may check tickets with the community's OpenID4VP verifier (VTI-EVT-173):
+`checkin/ticket-session/start` opens a **door session** for the event (on a series, for one
+occurrence, named as a door challenge names it) and answers a `walletUri` for the door to show
+as a QR code; the registrant's wallet fetches the signed request, which asks for the event's
+ticket with a nonce made for that session alone, and presents it to `response_uri`; the door
+reads the outcome with `checkin/ticket-session/status` — `pending`, `admitted` with the
+check-in it recorded (method `ticket`, counted as a check-in over a challenge is), `refused`
+with the first reason that applied, or `expired`. The reasons, in the order they are checked:
+`ticketInvalid` (the presentation or the ticket does not verify, its holder is not its
+subject, or neither the community nor the event's identity issued it), `wrongEvent` (another
+event, or on a series registered by occurrence another occurrence), `ticketRevoked` (its slot
+in the community's list is set, or the event was cancelled), `notGoing`, and `ticketUsed`.
+A **used-ticket record** in `events` (`tkused:<event>:<occurrence>:<sha256 of the ticket id>`),
+written under the lock every check-in takes, makes a ticket admit once — once per occurrence
+for a ticket to a series registered as a whole. A session needs an installed verifier identity
+and an `https` `public_url` (`verifierNotConfigured` otherwise); it is answered once, kept in
+`oid4vp_sessions` like a join's wallet session, and nothing of the presentation is kept beyond
+the outcome.
 
 ## Attendance
 
