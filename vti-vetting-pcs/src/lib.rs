@@ -12,6 +12,11 @@
 //!   [`snapshot`]s. A VTA runs them as its principal's PCS engine (design §13 C7, the `vta/pcs/*`
 //!   Trust Tasks), so the client carrying the messages never holds a `usk`.
 //!
+//! [`events`] is anonymous and persona event registration (VTI-EVT-212 – 215, 230): the
+//! community's class key, an event's identity and the one attestation a registration carries,
+//! and the member's engine. **New protocol code over the audited primitives, itself
+//! unaudited.**
+//!
 //! [`vtc`] (feature `harness`) is an in-process community built from the community's half, for
 //! driving the member's half end to end in tests without a running VTC.
 //!
@@ -20,6 +25,7 @@
 pub mod applicant;
 pub mod community;
 pub mod error;
+pub mod events;
 pub mod issuer;
 pub mod meta;
 pub mod scheme;

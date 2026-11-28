@@ -765,8 +765,15 @@ When adding a flow, add it here and a line to the root index.
   identifier, tag or statement metadata. The community-side verifier
   (`vti_vetting_pcs::verifier`) is authoritative for the wire; a spec that
   disagrees with it is the one to fix (`idBinding` is hex, not multibase).
-- **Code**: `vti-vetting-pcs/src/{vetter,applicant,snapshot}.rs`,
-  `vta-service/src/operations/pcs.rs`, `vta-service/src/trust_tasks/pcs.rs`
+- **The member's events engine** (`vta/pcs/member/*`, VTI-EVT-212 – 215, 230;
+  `operations::pcs_member`): one key per (context, community) whose seed comes through
+  `key_custody::derive_pcs_events_seed` under its own domain (`vta/pcs/events-key/v1`, custody
+  rule beside the vetting key's) — never the hidden-vetting key. Blinding state and class
+  credentials wrapped in `pcs_engine`; an anonymous document signed by a one-time `did:key`
+  dropped before the answer, a persona document through the oracle, never as the member's own
+  DID. Audit names the community only — never the event, tag or persona.
+- **Code**: `vti-vetting-pcs/src/{vetter,applicant,snapshot,events}.rs`,
+  `vta-service/src/operations/{pcs,pcs_member}.rs`, `vta-service/src/trust_tasks/pcs.rs`
   (+ `pcs_tests.rs`, the end-to-end run against `vtc::Vtc`),
   `vta-keys/src/custody.rs` (`authorize_pcs_derivation`),
   `vta_sdk::client::pcs`, `vta-mobile-core/src/pcs.rs`.

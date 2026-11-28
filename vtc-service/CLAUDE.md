@@ -1175,13 +1175,13 @@ When adding a flow, add it here and a line to the root index.
   `admin-ui/src/plugins/badges.tsx`, `admin-ui/src/members/Badges.tsx`.
 - **Docs**: `docs/03-vtc/badges.md`, `docs/05-design-notes/vtc-badges.md`.
 
-### VTC community events (`vtc/events/*`, VTI-EVT-001 – 218)
+### VTC community events (`vtc/events/*`, VTI-EVT-001 – 232)
 - **What**: Calendars (the community's own, made on first need, and one per group), events
   in them, registrations, hosts by appointment, reports, invitations (audience, host, member,
   link), opt-outs, announcements, partner communities, and the `event` notification kind
   (`crate::community_events`, records in the `events` keyspace, backed up). Phases 1 – 2 of
   `docs/05-design-notes/vtc-events.md`, and phase 4 (identity, guests, the door, tickets,
-  attendance), and phase 5 (series; anonymous drafting). `create`/`update`/`publish`/`cancel`/
+  attendance), and phase 5 (series; anonymous and persona registration). `create`/`update`/`publish`/`cancel`/
   `show`/`list` are served at 0.4, `mine/list` and `registrations/*` at 0.3, `calendars/*`,
   `invitations/links/create`, `checkin/*` and `access/show` at 0.2, the rest at 0.1; no earlier
   version is served.
@@ -1274,11 +1274,25 @@ When adding a flow, add it here and a line to the root index.
   `until` and carries registrations (copy series-wide, move per-occurrence, renamed by
   position). Door challenges are scoped `event@occurrence`. A series' notification states only
   its next occurrence (`Notice::occurrence`) and is revised when it ends.
-- **Anonymous** (VTI-EVT-210 – 218): **experimental**, `[events] anonymous` (file only, off by
-  default). Only drafting is served: `audienceNotProvable` before `anonymityUnavailable`;
-  `class_holders` is 0 because no class credential is issued yet, so publish is always
-  `anonymitySetTooSmall`. Classes, anonymous and persona registration and the VTA member
-  engine are pinned, not served — don't serve one without the others' censuses.
+- **Anonymous and persona** (VTI-EVT-210 – 218, 230 – 232; `community_events::anonymity`,
+  `trust_tasks/community_event_anonymous_tasks.rs`): **experimental**, built only with
+  `vetting-pcs`, served only under `[events] anonymous` (file only, off by default); the
+  cryptography (`vti_vetting_pcs::events`) is unaudited protocol code over audited primitives.
+  Class credentials (`classes/{show,enrol}`) are issued blind, once per class and period
+  (`pcs-class:<label>:<entry>`), to the one PCS identifier a membership is bound to for life
+  (`pcs-id:<entry>`) — never let a member enrol a second identifier: one key is one tag.
+  `classes/enrol` takes the member's own key, never the portal's. The anonymous door
+  (`anonymous/{register,withdraw,checkin}`) takes only a key the community does not know
+  (no ACL entry, not the portal's) — charged to the without-standing budget by the spine —
+  verifies the attestation before reading any registration, records it carried
+  (`pcs-att:<sha256>`) before the registration changes (so a resend after a refusal is
+  `attestationReplayed`), and keys the registration by `tag:<tag>`: no DID, no entry, audit by
+  tag only, hosts see a count only, never an attendance tally. A persona (`personas/*`) is a
+  `registrant_did` registration whose tag is indexed (`pcs-tag:<event>:<tag>`) so one member
+  holds one place; refused on `identified` events and unprovable audiences; never counted
+  toward attendance or offered a badge (`door::check_in_counts`). `anonymity` on every event
+  answer is computed when read (`event_wire_live`), never stored — only the event's PCS
+  identity, minted at publish, is.
 - **Not yet**: the VTA calendar (`vta/calendar/*`), meetings, booking pages — see the design
   note. A revoked invitation is kept, so the sweeper never re-invites from it.
 - **Code**: `vtc-service/src/community_events/{mod,hosts,policy,invitations,identity,door,tickets,series}.rs`,

@@ -359,7 +359,7 @@ jobs:
       - name: hidden vetting and elections (vetting-pcs, voting)
         env:
           FULL: ${{ github.event_name != 'pull_request' }}
-          FEATURE_TESTS: "test(/election|board|vetting|pcs|voting|join|trust_task_manifest|conformance|vm_resolver|discovery|census|error_code|retention|notification/)"
+          FEATURE_TESTS: "test(/election|board|vetting|pcs|voting|join|trust_task_manifest|conformance|vm_resolver|discovery|census|error_code|retention|notification|community_event|anonymity/)"
         run: |
           cargo clippy -p vtc-service --features vetting-pcs,voting --all-targets -- -D warnings
           if [ "$FULL" = true ]; then

@@ -26,6 +26,8 @@
 //! a zone's rules moves nothing a host chose. A local time a zone skips (the hour clocks go
 //! forward) moves forward to the first time that exists; one it repeats takes the first.
 
+#[cfg(feature = "vetting-pcs")]
+pub mod anonymity;
 pub mod door;
 pub mod hosts;
 pub mod identity;
@@ -78,9 +80,10 @@ pub struct EventsConfig {
     /// **Experimental.** Anonymous registration (VTI-EVT-210 – 218): whether this community
     /// runs its predicate credential system for its members, so an event may have the roster
     /// setting `anonymous`. Off by default, and set only in the configuration file — never by
-    /// `config/patch`. Class credentials are not issued yet (`vtc/events/classes/*` is not
-    /// served), so no member holds one and an `anonymous` event is never published: its
-    /// publication is refused `anonymitySetTooSmall` (VTI-EVT-217).
+    /// `config/patch`. Class credentials, anonymous and persona registration are served only in
+    /// a build with `vetting-pcs` (`community_events::anonymity`); without it no member holds a
+    /// class credential and an `anonymous` event's publication is refused
+    /// `anonymitySetTooSmall` (VTI-EVT-217).
     #[serde(default)]
     pub anonymous: bool,
     /// The fewest holders of a live class of an `anonymous` event's audience for it to be
@@ -134,9 +137,9 @@ impl EventsConfig {
 pub const MIN_ANONYMITY_FLOOR: u32 = 10;
 
 /// How many members hold a class credential for a live class of `audience` in the current
-/// period (VTI-EVT-217). This community issues no class credential yet
-/// (`vtc/events/classes/enrol` is not served — VTI-EVT-212 is recorded as unmet), so no member
-/// holds one, and an `anonymous` event is never published.
+/// period (VTI-EVT-217), in a build without `vetting-pcs`: no class credential is issued
+/// there, so none, and an `anonymous` event is never published. With the feature the count
+/// is `anonymity::holders`.
 #[must_use]
 pub fn class_holders(_audience: &Value) -> u64 {
     0
@@ -1581,6 +1584,12 @@ pub struct Viewer {
     pub guest: bool,
     /// Set by `guests/register` once the event's admission (VTI-EVT-150, 151) let this guest in.
     pub guest_admitted: bool,
+    /// A member acting under a persona identifier (VTI-EVT-230): the signer is the persona,
+    /// and the community never learns whose it is.
+    pub persona: bool,
+    /// Set by `personas/register` once the attestation proved the persona a member of the
+    /// event's audience (VTI-EVT-230).
+    pub persona_admitted: bool,
     entry: Option<VtcAclEntry>,
 }
 
@@ -1616,6 +1625,8 @@ impl Viewer {
             partner: None,
             guest: false,
             guest_admitted: false,
+            persona: false,
+            persona_admitted: false,
             entry,
         })
     }
@@ -1944,9 +1955,11 @@ pub fn registration_wire(reg: &Registration, regs: &[Registration]) -> Value {
     if let Some(occ) = &reg.occurrence {
         o.insert("occurrence".into(), json!(occ));
     }
-    match &reg.registrant_did {
-        Some(did) => o.insert("registrantDid".into(), json!(did)),
-        None => o.insert("entryId".into(), json!(reg.entry_id)),
+    match (&reg.registrant_did, reg.entry_id.strip_prefix("tag:")) {
+        (Some(did), _) => o.insert("registrantDid".into(), json!(did)),
+        // An anonymous registration's only identifier is its tag (VTI-EVT-213).
+        (None, Some(tag)) => o.insert("tag".into(), json!(tag)),
+        (None, None) => o.insert("entryId".into(), json!(reg.entry_id)),
     };
     o.insert("status".into(), json!(reg.status.as_str()));
     o.insert("guests".into(), json!(reg.guests));

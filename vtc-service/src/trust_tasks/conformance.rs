@@ -180,6 +180,14 @@ fn collect_from_dir(dir: &Path, out: &mut BTreeSet<String>) {
         {
             continue;
         }
+        // Anonymous and persona registration are compiled only with `vetting-pcs` too.
+        if !cfg!(feature = "vetting-pcs")
+            && path
+                .file_name()
+                .is_some_and(|n| n == "community_event_anonymous_tasks.rs")
+        {
+            continue;
+        }
         let text = std::fs::read_to_string(&path).expect("read source file");
         for (idx, _) in text.match_indices(VTC_PREFIX) {
             if idx == 0 || !text[..idx].ends_with('"') {
@@ -4424,6 +4432,8 @@ fn table() -> Vec<Conformance> {
     ];
     #[cfg(feature = "vetting-pcs")]
     table.extend(pcs_witnesses());
+    #[cfg(feature = "vetting-pcs")]
+    table.extend(anonymous_event_witnesses());
     #[cfg(feature = "voting")]
     table.extend(election_witnesses());
     table
@@ -4532,6 +4542,86 @@ fn election_witnesses() -> Vec<Conformance> {
 /// alphabet; whether the library's real encoding of a root request and a token batch meets
 /// these schemas is asserted against live output in `vetting::pcs_issue`'s enrolment test,
 /// where one exists.
+/// Anonymous and persona registration (`vtc/events/{classes,anonymous,personas}/*`,
+/// VTI-EVT-210 – 232), witnessed only where they are bound (`vetting-pcs`).
+#[cfg(feature = "vetting-pcs")]
+fn anonymous_event_witnesses() -> Vec<Conformance> {
+    use vti_specs::vtc::events as s;
+    let v = |text: &str| serde_json::from_str::<Value>(text).expect("fixture JSON");
+    const EVENT_REF: &str = r#"{"eventId": "evt_QuietMeetingNov2026", "title": "Quiet meeting", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H"}, "status": "published", "sequence": 0}"#;
+    const ATT: &str = r#"{"suite": "ps-ddh-bls12381", "attestation": "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK", "tag": "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK", "classLabel": "member/2026-11"}"#;
+    let registration = r#"{"registrationId": "reg_PersonaRegNov2026x", "eventId": "evt_QuietMeetingNov2026", "registrantDid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", "status": "going", "guests": 0, "roster": "hidden", "eventSequence": 0, "createdAt": "2026-11-28T12:00:01Z", "updatedAt": "2026-11-28T12:00:01Z"}"#;
+    vec![
+        checked!(
+            s::classes::show::v0_1::Payload,
+            s::classes::show::v0_1::Response,
+            v("{}"),
+            v(
+                r#"{"suite": "ps-ddh-bls12381", "verificationKey": "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK", "deployment": "did:webvh:community.example#events-pcs", "period": "2026-11", "periodEndsAt": "2026-12-01T00:00:00Z", "classes": ["member/2026-11", "group/grp_ElectronicsGrp00001/2026-11"], "floor": 10}"#
+            )
+        ),
+        checked!(
+            s::classes::enrol::v0_1::Payload,
+            s::classes::enrol::v0_1::Response,
+            v(
+                r#"{"period": "2026-11", "pcsIdentity": "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK", "requests": [{"classLabel": "member/2026-11", "request": "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK"}]}"#
+            ),
+            v(
+                r#"{"period": "2026-11", "preCredentials": [{"classLabel": "member/2026-11", "preCredential": "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK"}]}"#
+            )
+        ),
+        checked!(
+            s::anonymous::register::v0_1::Payload,
+            s::anonymous::register::v0_1::Response,
+            v(&format!(
+                r#"{{"eventId": "evt_QuietMeetingNov2026", "status": "going", "attestation": {ATT}}}"#
+            )),
+            v(&format!(
+                r#"{{"tag": "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK", "status": "going", "guests": 0, "event": {EVENT_REF}}}"#
+            ))
+        ),
+        checked!(
+            s::anonymous::withdraw::v0_1::Payload,
+            s::anonymous::withdraw::v0_1::Response,
+            v(&format!(
+                r#"{{"eventId": "evt_QuietMeetingNov2026", "attestation": {ATT}}}"#
+            )),
+            v(&format!(
+                r#"{{"tag": "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK", "status": "withdrawn", "guests": 0, "event": {EVENT_REF}, "changed": true}}"#
+            ))
+        ),
+        checked!(
+            s::anonymous::checkin::v0_1::Payload,
+            s::anonymous::checkin::v0_1::Response,
+            v(&format!(
+                r#"{{"eventId": "evt_QuietMeetingNov2026", "challenge": "q7Lm2pXv9Rt4Bn8Wc3Jk1A", "attestation": {ATT}}}"#
+            )),
+            v(
+                r#"{"tag": "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK", "checkedInAt": "2026-11-30T18:35:00Z"}"#
+            )
+        ),
+        checked!(
+            s::personas::register::v0_1::Payload,
+            s::personas::register::v0_1::Response,
+            v(&format!(
+                r#"{{"eventId": "evt_QuietMeetingNov2026", "status": "going", "attestation": {ATT}}}"#
+            )),
+            v(&format!(
+                r#"{{"registration": {registration}, "event": {EVENT_REF}, "wasCreated": true}}"#
+            ))
+        ),
+        checked!(
+            s::personas::withdraw::v0_1::Payload,
+            s::personas::withdraw::v0_1::Response,
+            v(r#"{"eventId": "evt_QuietMeetingNov2026"}"#),
+            v(&format!(
+                r#"{{"registration": {}, "event": {EVENT_REF}, "changed": true}}"#,
+                registration.replace("\"going\"", "\"withdrawn\"")
+            ))
+        ),
+    ]
+}
+
 #[cfg(feature = "vetting-pcs")]
 fn pcs_witnesses() -> Vec<Conformance> {
     use vti_specs::vtc as s;

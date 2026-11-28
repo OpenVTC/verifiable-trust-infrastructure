@@ -2531,6 +2531,20 @@ pub const TASK_VTA_PCS_VOTER_READ_0_6: &str =
 pub const TASK_VTA_PCS_VOTER_READ_0_7: &str =
     <vti_specs::vta::pcs::voter::read::v0_7::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `vta/pcs/member/enrol-request/0.1` — blinded requests for the community's event classes,
+/// as a `vtc/events/classes/enrol` request signed as the member (VTI-EVT-212).
+pub const TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1: &str =
+    <vti_specs::vta::pcs::member::enrol_request::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/pcs/member/enrol-accept/0.1` — unblind the community's answer into class credentials.
+pub const TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_1: &str =
+    <vti_specs::vta::pcs::member::enrol_accept::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/pcs/member/attest/0.1` — an anonymous or persona events document, with its attestation
+/// to the event's identity (VTI-EVT-213 – 215, 230).
+pub const TASK_VTA_PCS_MEMBER_ATTEST_0_1: &str =
+    <vti_specs::vta::pcs::member::attest::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `vta/pcs/voter/accept/0.1` — unblind the community's answer into the ticket.
 pub const TASK_VTA_PCS_VOTER_ACCEPT_0_1: &str =
     <vti_specs::vta::pcs::voter::accept::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
@@ -3099,6 +3113,9 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_PCS_VOTER_READ_0_3,
     TASK_VTA_PCS_VOTER_READ_0_6,
     TASK_VTA_PCS_VOTER_READ_0_7,
+    TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1,
+    TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_1,
+    TASK_VTA_PCS_MEMBER_ATTEST_0_1,
     TASK_VTA_PCS_VOTER_ACCEPT_0_1,
     TASK_VTA_PCS_VOTE_0_2,
     TASK_VTA_PCS_VOTE_0_3,

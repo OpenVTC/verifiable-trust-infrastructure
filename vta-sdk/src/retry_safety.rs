@@ -534,6 +534,16 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_PCS_VOTER_READ_0_3, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTER_READ_0_6, RetrySafe),
     (trust_tasks::TASK_VTA_PCS_VOTER_READ_0_7, RetrySafe),
+    // ── Member events engine (`vta/pcs/member/*`) ───────────────────────
+    // Each request draws fresh blinding state and replaces the last for its classes, so a
+    // retry must get the original document, whose answer the kept state unblinds.
+    (trust_tasks::TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1, Keyed),
+    // A repeat finds no enrolment in flight; keyed so it gets the original answer.
+    (trust_tasks::TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_1, Keyed),
+    // Each execution is a new attestation under a new one-time key: keyed so a retry is
+    // answered with the same document rather than a second one the community would take as
+    // another document.
+    (trust_tasks::TASK_VTA_PCS_MEMBER_ATTEST_0_1, Keyed),
     // A repeat finds no request in flight; keyed so it gets the original answer.
     (trust_tasks::TASK_VTA_PCS_VOTER_ACCEPT_0_1, Keyed),
     // Each execution is a new cast, signed by a new one-time key: keyed so a

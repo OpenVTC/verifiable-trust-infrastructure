@@ -282,7 +282,7 @@ occurrences. Any other rule part, both ends or neither, or a rule that gives no 
   when that occurrence ends, moves or is cancelled.
 
 `identified` (fixed at publish — `identifiedLocked`) records that registration must be
-identified; persona registration (VTI-EVT-230), which it would refuse, is not offered yet.
+identified: persona registration (below) is then refused `identifiedRequired` (VTI-EVT-231).
 
 ## Anonymous registration (experimental)
 
@@ -293,12 +293,73 @@ groups, no roles, rule, partners or guests, and no approval, questions, tickets 
 badge (`audienceNotProvable`, asked first); with the setting off, `anonymityUnavailable`.
 `registrations/register` refuses an anonymous event `anonymousEvent`.
 
-**What is not built yet:** class credentials (`vtc/events/classes/*`), anonymous
-registration (`vtc/events/anonymous/*`), persona registration (`vtc/events/personas/*`) and
-the member's agent side (`vta/pcs/member/*`) are pinned but not served. No member therefore
-holds a class credential, and publishing an anonymous event is refused
-`anonymitySetTooSmall` (details: `holderCount`, `floor`) — a draft can be kept, never
-published.
+The cryptography (`vti_vetting_pcs::events`) is **new protocol code over the audited PCS
+primitives, and is itself unaudited**; it is built only with the `vetting-pcs` feature. A
+build without it answers every task below `unsupportedType`, and an anonymous event is never
+published there (`anonymitySetTooSmall`).
+
+### Class credentials (`vtc/events/classes/{show,enrol}/0.1`, VTI-EVT-212)
+
+The community issues each active member, **blind**, a class credential for the membership
+(`member/<period>`) and one for each group they belong to (`group/<groupId>/<period>`) —
+labels every holder shares, never one per member. A period is a calendar month (UTC);
+`classes/show` states it and when it ends. `classes/enrol` takes the member's PCS identifier
+and one blinded request per class, signed by the member's own key (the member's agent, never
+the portal's key), and answers the pre-credentials. It refuses a class the member does not
+hold now (`classNotHeld`), a second credential for a class this period (`alreadyIssued`),
+another period (`periodNotCurrent`), and a request that does not verify for the identifier —
+or an identifier other than the one the membership is bound to for life (`requestInvalid`):
+one member is one key, so one member is one tag. The class key is HKDF from the credential
+signer's derivation root (`vtc-events-pcs-secret/v1`), unrelated to hidden vetting's and
+voting's.
+
+**Revocation is the period running out**: a member who leaves keeps their credential until
+the period ends, and every anonymous event says so (VTI-EVT-218).
+
+### Publishing (VTI-EVT-213, 217)
+
+An anonymous event is published only when the members holding a credential for a live class of
+its audience this period reach the floor (`[events] anonymity_floor`, never below 10);
+publishing makes it an identity of its own in the PCS (`anonymity.pcsIdentity`), derived from
+the community's secret and the event. Every read of the event shows `anonymity` — the
+identity, the live classes, the holder count, the period and when it ends — computed when
+read, never stored.
+
+### Registering, withdrawing, checking in (`vtc/events/anonymous/*/0.1`, VTI-EVT-213 – 216)
+
+Each document carries an attestation made by the member's agent with a class credential, to
+the event's identity, **bound to the document**: the event, the Trust Task type, the
+document's `id` and its signer (and at the door, the challenge). It is signed by a key made for
+that document alone — a key the community knows (an access-control entry) or the portal's
+delegated key is refused — and the spine charges it to the budget for signers without standing
+(VTI-TRN-029). The community verifies the attestation under its own key and that its class is a
+live class of the audience (`attestationInvalid`, `classNotInAudience`), refuses one it has seen
+before (`attestationReplayed` — a resend of a refused document included), and keeps **one
+registration per tag**: the registration's only identifier, the same for one member at one
+event and unlinkable between events. A second attestation from the same member changes the
+same registration; withdraw and check in take a fresh one with the same tag. The hosts see a
+count only; nothing is audited but the tag. Check-in is bound to a door challenge and accepted
+only while the event runs; it never counts toward anyone's attendance.
+
+### Persona registration (`vtc/events/personas/{register,withdraw}/0.1`, VTI-EVT-230 – 232)
+
+On an event that is not `identified` and whose audience is provable, a member may register
+under any other identifier of theirs: the persona signs, and the attestation (as above) proves
+it a member of the audience without saying whose. Its tag stops one member taking two places
+under two personas (`alreadyRegistered`). The hosts see the persona's DID (`registrantDid`);
+the roster counts it as others going. It never counts toward attendance, and no attendance
+badge is offered for it. Refused `identifiedRequired` on an identified event and
+`audienceNotProvable` where the audience names roles, a rule or partners (or the community does
+not run anonymous registration); otherwise held to every rule of `registrations/register`.
+`personas/withdraw` needs no attestation.
+
+### The member's side
+
+The member's VTA holds the key and makes the documents (`vta/pcs/member/*`,
+[`docs/02-vta/pcs-engine.md`](../02-vta/pcs-engine.md#the-members-events-round)); the client
+carries them, from a connection that does not name the member, after a pause. The portal shows
+an anonymous event and the persona choice but registers for neither: its key is one the
+community knows.
 
 ## Configuration
 
