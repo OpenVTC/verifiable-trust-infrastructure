@@ -958,44 +958,361 @@ async fn hcp_5_2_a_redelivered_grant_request_gets_a_new_token_for_the_same_grant
     assert!(!records_response(uris::TASK_HCP_GRANTS_REQUEST_0_1));
 }
 
-/// hcp.md §8: the client's acknowledgement of a notice, from a sender with no
-/// ACL entry, reaches the provider (which records `revocation.notified`) and
-/// is answered with nothing.
-#[tokio::test]
-async fn hcp_8_the_notice_acknowledgement_is_admitted_and_recorded() {
-    let vta = vta().await;
-    let ack = document(
-        &vta,
+// ---- revocation and the notice (A5) ------------------------------------------------
+
+/// The agent is granted and queries, so it holds an entry disclosed under the
+/// grant; Keyring revokes it. The revoke's reply and the notice pushed.
+async fn granted_queried_revoked(vta: &Vta, thread: &str) -> (String, Value, Value) {
+    let (token, grant_id) = grant(vta, thread).await;
+    let q = document(
+        vta,
         AGENT,
-        &format!("{}#response", uris::TASK_HCP_GRANTS_REVOKED_0_1),
-        json!({}),
-        Some("urn:uuid:notice-1"),
+        uris::TASK_HCP_ENTRIES_QUERY_0_1,
+        query(&token),
+        None,
     );
-    let outcome = transport::with_binding(
+    assert!(
+        tsp(vta, AGENT, &q)
+            .await
+            .pointer("/payload/entries")
+            .is_some()
+    );
+    crate::messaging::push::take_pushes(&vta.state);
+    let revoke = document(
+        vta,
+        ADMIN,
+        uris::TASK_HCP_GRANTS_REVOKE_0_1,
+        json!({ "grantId": grant_id }),
+        None,
+    );
+    let reply = didcomm(vta, ADMIN, &revoke).await;
+    let notices: Vec<_> = crate::messaging::push::take_pushes(&vta.state)
+        .into_iter()
+        .filter(|p| p.body["type"] == uris::TASK_HCP_GRANTS_REVOKED_0_1)
+        .collect();
+    assert_eq!(notices.len(), 1, "one notice: {reply}");
+    assert_eq!(notices[0].recipient_did, did(AGENT));
+    (grant_id, reply, notices[0].body.clone())
+}
+
+/// A client's document on the notice's thread, from `seed`, over TSP.
+async fn answer_notice(
+    vta: &Vta,
+    seed: u8,
+    notice: &Value,
+    type_uri: &str,
+    payload: Value,
+) -> Vec<u8> {
+    let mut doc = TrustTask::new(
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        type_uri.parse().unwrap(),
+        payload,
+    );
+    doc.issuer = Some(did(seed));
+    doc.recipient = Some(vta.vta_did.clone());
+    doc.issued_at = Some(chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0));
+    doc.thread_id = notice["threadId"].as_str().map(str::to_owned);
+    sign_as_for(seed, "authentication", &mut doc);
+    transport::with_binding(
         "tsp",
         accept_from_proven_sender(
             &vta.state,
-            &did(AGENT),
-            &bytes(&ack),
+            &did(seed),
+            &bytes(&doc),
             TransportConfidentiality::EndToEnd,
         ),
     )
-    .await;
+    .await
+    .body
+}
+
+fn notice_id(notice: &Value) -> vta_hcp::model::NoticeId {
+    vta_hcp::model::NoticeId::new(notice["payload"]["noticeId"].as_str().unwrap())
+}
+
+async fn notice_state(vta: &Vta, notice: &Value) -> vta_hcp::model::NoticeState {
+    vta.state
+        .hcp
+        .stores
+        .notice(&notice_id(notice))
+        .await
+        .unwrap()
+        .unwrap()
+        .state
+}
+
+/// hcp.md §8, the suite's "Delivery rules carried from HCP": a revoke of a
+/// grant whose client holds a disclosed entry pushes one signed
+/// `hcp/grants/revoked` to the client's registered VID, its `threadId` the
+/// `noticeId`, and the notice stays pending until the client answers.
+#[tokio::test]
+async fn hcp_6_2_3_a_revoke_pushes_a_signed_notice_threaded_on_its_notice_id() {
+    let vta = vta().await;
+    let (grant_id, reply, notice) = granted_queried_revoked(&vta, "urn:uuid:thread-notice").await;
+    assert!(code(&reply).is_none(), "revoked: {reply}");
+    assert_eq!(notice["threadId"], notice["payload"]["noticeId"]);
+    assert_eq!(notice["payload"]["grantId"], grant_id);
+    assert_eq!(notice["issuer"], vta.vta_did);
+    assert!(notice.get("proof").is_some(), "signed");
+    <vti_specs::hcp::grants::revoked::v0_1::Payload as trust_tasks_rs::validate::ValidatedPayload>::validate_value(
+        &notice["payload"],
+    )
+    .expect("a valid notice");
+    assert!(matches!(
+        notice_state(&vta, &notice).await,
+        vta_hcp::model::NoticeState::Pending { attempts: 1 }
+    ));
+    assert!(hcp::notice_still_owed(&vta.state, &notice).await);
+}
+
+/// hcp.md §8: the client's acknowledgement — from a sender with no ACL entry —
+/// ends the notice `delivered`, records `revocation.notified` once and stops
+/// the retries; one from another VID is ignored. Answered with nothing.
+#[tokio::test]
+async fn hcp_6_2_3_the_clients_acknowledgement_stops_the_retries_and_is_recorded() {
+    let vta = vta().await;
+    let (_, _, notice) = granted_queried_revoked(&vta, "urn:uuid:thread-ack").await;
+    let ack = format!("{}#response", uris::TASK_HCP_GRANTS_REVOKED_0_1);
+    let body = answer_notice(&vta, OTHER_AGENT, &notice, &ack, json!({})).await;
+    assert!(body.is_empty());
     assert!(
-        outcome.body.is_empty(),
-        "{}",
-        String::from_utf8_lossy(&outcome.body)
+        hcp::notice_still_owed(&vta.state, &notice).await,
+        "a stranger's acknowledgement counts for nothing"
     );
+    for _ in 0..2 {
+        let body = answer_notice(&vta, AGENT, &notice, &ack, json!({})).await;
+        assert!(body.is_empty(), "{}", String::from_utf8_lossy(&body));
+    }
+    assert!(matches!(
+        notice_state(&vta, &notice).await,
+        vta_hcp::model::NoticeState::Delivered { .. }
+    ));
+    assert!(
+        !hcp::notice_still_owed(&vta.state, &notice).await,
+        "the retries stop"
+    );
+    let notified: Vec<IndexRow> = index(&vta)
+        .await
+        .into_iter()
+        .filter(|r| r.event.kind == HcpEventKind::RevocationNotified)
+        .collect();
+    assert_eq!(notified.len(), 1);
+    assert_eq!(notified[0].event.outcome, EventOutcome::Delivered);
+    assert_eq!(
+        notified[0].event.notice_id.as_ref(),
+        Some(&notice_id(&notice))
+    );
+}
+
+/// `hcp/grants/revoked`, "Errors": the client's non-retryable error on the
+/// notice's thread abandons delivery (`revocation.notified`, `abandoned`); a
+/// retryable `unavailable` leaves it to be retried.
+#[tokio::test]
+async fn hcp_6_2_4_a_clients_non_retryable_error_abandons_the_notice() {
+    let vta = vta().await;
+    let (_, _, notice) = granted_queried_revoked(&vta, "urn:uuid:thread-refused").await;
+    let error_type = "https://trusttasks.org/spec/trust-task-error/0.5";
+    answer_notice(
+        &vta,
+        AGENT,
+        &notice,
+        error_type,
+        json!({ "code": "unavailable", "message": "busy", "retryable": true }),
+    )
+    .await;
+    assert!(hcp::notice_still_owed(&vta.state, &notice).await, "retried");
+    answer_notice(
+        &vta,
+        AGENT,
+        &notice,
+        error_type,
+        json!({ "code": "permissionDenied", "message": "no", "retryable": false }),
+    )
+    .await;
+    assert!(matches!(
+        notice_state(&vta, &notice).await,
+        vta_hcp::model::NoticeState::Abandoned { .. }
+    ));
+    assert!(!hcp::notice_still_owed(&vta.state, &notice).await);
     let row = index(&vta)
         .await
         .into_iter()
         .find(|r| r.event.kind == HcpEventKind::RevocationNotified)
         .expect("revocation.notified");
-    assert_eq!(row.event.outcome, EventOutcome::Delivered);
-    assert_eq!(
-        row.event.notice_id.as_ref().map(|n| n.as_str()),
-        Some("urn:uuid:notice-1")
+    assert_eq!(row.event.outcome, EventOutcome::Abandoned);
+}
+
+/// `hcp/grants/revoked`, "When a notice is sent": a client holding no entry
+/// disclosed under the grant is not told.
+#[tokio::test]
+async fn hcp_6_2_3_a_client_holding_no_disclosed_entry_is_not_notified() {
+    let vta = vta().await;
+    let (_, grant_id) = grant(&vta, "urn:uuid:thread-quiet").await;
+    crate::messaging::push::take_pushes(&vta.state);
+    let revoke = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_GRANTS_REVOKE_0_1,
+        json!({ "grantId": grant_id }),
+        None,
     );
+    assert!(code(&didcomm(&vta, ADMIN, &revoke).await).is_none());
+    assert!(
+        crate::messaging::push::take_pushes(&vta.state)
+            .iter()
+            .all(|p| p.body["type"] != uris::TASK_HCP_GRANTS_REVOKED_0_1)
+    );
+    assert!(vta.state.hcp.stores.notices().await.unwrap().is_empty());
+}
+
+/// Question 15: a repeat revoke succeeds with no second event or notice; an
+/// unknown `grantId` is `permissionDenied` with a row.
+#[tokio::test]
+async fn hcp_question_15_a_repeat_revoke_succeeds_quietly_and_an_unknown_grant_is_denied() {
+    let vta = vta().await;
+    let (grant_id, _, _) = granted_queried_revoked(&vta, "urn:uuid:thread-repeat").await;
+    let again = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_GRANTS_REVOKE_0_1,
+        json!({ "grantId": grant_id }),
+        None,
+    );
+    assert!(code(&didcomm(&vta, ADMIN, &again).await).is_none());
+    assert!(
+        crate::messaging::push::take_pushes(&vta.state)
+            .iter()
+            .all(|p| p.body["type"] != uris::TASK_HCP_GRANTS_REVOKED_0_1),
+        "no second notice"
+    );
+    let revoked = index(&vta)
+        .await
+        .into_iter()
+        .filter(|r| {
+            r.event.kind == HcpEventKind::GrantRevoked && r.event.outcome == EventOutcome::Success
+        })
+        .count();
+    assert_eq!(revoked, 1, "no second event");
+
+    let unknown = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_GRANTS_REVOKE_0_1,
+        json!({ "grantId": "urn:uuid:00000000-0000-4000-8000-0000000000ff" }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &unknown).await;
+    assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
+    let row = denied_row(&vta, HcpEventKind::GrantRevoked).await;
+    assert_eq!(
+        row.event.refusal.as_deref(),
+        Some("NotPermitted(UnknownGrant)")
+    );
+}
+
+/// HCP 6.2.1, decision 8, VTI-TRN-029's recorded divergence: the person's
+/// revoke succeeds with the Management Client's operation budget exhausted,
+/// which refuses every other task it sends.
+#[tokio::test]
+async fn hcp_6_2_1_a_revoke_succeeds_under_an_exhausted_operation_budget() {
+    let mut vta = vta().await;
+    let (_, grant_id) = grant(&vta, "urn:uuid:thread-budget").await;
+    let mut server = vta_config::ServerConfig::default();
+    server.operation_rate_limit_per_subject_per_sec = Some(1);
+    vta.state.operation_budget =
+        std::sync::Arc::new(super::super::operation_budget::OperationBudget::with_clock(
+            &server,
+            super::super::operation_budget::BudgetClock::manual(),
+        ));
+    let mut exhausted = false;
+    for _ in 0..50 {
+        let read = document(&vta, ADMIN, uris::TASK_HCP_AUDIT_READ_0_1, json!({}), None);
+        if code(&didcomm(&vta, ADMIN, &read).await) == Some("unavailable") {
+            exhausted = true;
+            break;
+        }
+    }
+    assert!(exhausted, "the budget refuses the admin's other tasks");
+    let revoke = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_GRANTS_REVOKE_0_1,
+        json!({ "grantId": grant_id }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &revoke).await;
+    assert!(
+        code(&reply).is_none(),
+        "revoked under an exhausted budget: {reply}"
+    );
+    assert!(
+        vta.state
+            .hcp
+            .stores
+            .tombstone(&vta_hcp::model::GrantId::new(grant_id))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// HCP 6.2.3, decision 8: no operator rule can condition a revoke. With
+/// enforcement on and a consent rule naming both, `hcp/audit/read` is held by
+/// the gate while `hcp/grants/revoke` goes through.
+#[tokio::test]
+async fn hcp_6_2_3_an_operator_policy_cannot_gate_a_revoke() {
+    let vta = vta().await;
+    let (_, grant_id) = grant(&vta, "urn:uuid:thread-policy").await;
+    vta.state.config.write().await.policy.enforcement = true;
+    crate::policy::seed_declarative_approvals(
+        &vta.state.policy_ks,
+        &[
+            vta_sdk::approvals::ApprovalRule::consent(uris::TASK_HCP_GRANTS_REVOKE_0_1, "ops"),
+            vta_sdk::approvals::ApprovalRule::consent(uris::TASK_HCP_AUDIT_READ_0_1, "ops"),
+        ],
+        &std::collections::HashMap::from([(
+            "ops".to_string(),
+            vec!["did:key:zApprover".to_string()],
+        )]),
+        &chrono::Utc::now().to_rfc3339(),
+    )
+    .await
+    .unwrap();
+    let read = document(&vta, ADMIN, uris::TASK_HCP_AUDIT_READ_0_1, json!({}), None);
+    let reply = didcomm(&vta, ADMIN, &read).await;
+    assert!(
+        code(&reply).is_some(),
+        "the gate holds an ungated task: {reply}"
+    );
+    let revoke = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_GRANTS_REVOKE_0_1,
+        json!({ "grantId": grant_id }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &revoke).await;
+    assert!(code(&reply).is_none(), "never gated: {reply}");
+}
+
+/// The census of the code-level exemption (hcp.md §8, decision 8): exactly the
+/// person's HCP revocation is unconditioned, and it is a governance task only
+/// the Management Client reaches — never one the context-client hook admits.
+#[test]
+fn hcp_decision_8_unconditioned_census() {
+    let unconditioned: Vec<&str> = dispatched_uris()
+        .into_iter()
+        .filter(|u| is_unconditioned(u))
+        .collect();
+    assert_eq!(unconditioned, vec![uris::TASK_HCP_GRANTS_REVOKE_0_1]);
+    assert_eq!(UNCONDITIONED_URIS, &[uris::TASK_HCP_GRANTS_REVOKE_0_1]);
+    for u in UNCONDITIONED_URIS {
+        assert!(
+            !hcp::is_context_client_task(u),
+            "{u} is admitted only from the admin"
+        );
+        assert!(!is_public_task(u));
+    }
 }
 
 // ---- the token-retention census ----------------------------------------------------

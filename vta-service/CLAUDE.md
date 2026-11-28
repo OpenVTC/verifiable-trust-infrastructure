@@ -1285,8 +1285,21 @@ When adding a flow, add it here and a line to the root index.
   racing resubmissions get one grant); the decision handler hands the decision
   to the provider (`hcp::consent_decided` → `record_decision`, which registers
   the client) — never answer a hold from the policy gate's
-  `auth:consent_required`. Seams left for A5 (the notice push, the error answer
-  to a notice, the operation-budget exemption) are marked in `hcp.rs`.
+  `auth:consent_required`. **Revocation (A5)**: `grants/revoke` is on the
+  code-level `trust_tasks::UNCONDITIONED_URIS` (census
+  `hcp_decision_8_unconditioned_census`): the operation budget never charges
+  it to a client with standing and the policy gate never evaluates it — never
+  make either a setting, and never exempt a caller without standing. A revoke
+  that owes a notice pushes one signed `hcp/grants/revoked` (`threadId` =
+  `noticeId`) through `messaging::push::push_trust_task_until_answered`: the
+  push engine repeats it as a fresh document per attempt until
+  `PushReissuer::still_owed` (`hcp::notice_still_owed`) says the provider no
+  longer owes it, or 24 hours pass; never a second retry loop. Delivered means
+  acknowledged: the `#response` from the notice VID (`handle_notice_answer`), or
+  a non-retryable `trust-task-error` on the notice thread abandons it
+  (`hcp::notice_error`, ahead of the spine's "terminal, not answered" drop); a
+  mediator hand-off or a receipt settles nothing. `push::sweep` runs
+  `hcp::expire_notices` to record the 24-hour abandonment.
 - **Code**: `vta-service/src/trust_tasks/{hcp,hcp_tests}.rs`,
   `vta-service/src/messaging/auth.rs`, `vta-service/src/operations/hcp.rs`,
   `vta-hcp/`, `vta_sdk::trust_tasks::HCP_URIS`, `vta_sdk::retry_safety`.

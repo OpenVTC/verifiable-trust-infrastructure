@@ -617,15 +617,26 @@ notice (HCP 6.2.2, 6.2.3).
   nothing for it to stop using.
 - **Never rate-limited.** HCP forbids rate-limiting revocation (HCP 6.2.1)
   and limiting, delaying or conditioning it (HCP 6.2.3). `hcp/grants/revoke` is on a code-level
-  exempt-URI list for `operation_budget` and the REST limiters, never a
-  setting, with a census test. VTI-TRN-029 requires a node to bound what any
+  exempt-URI list (`trust_tasks::UNCONDITIONED_URIS`), never a setting, with a
+  census test (`hcp_decision_8_unconditioned_census`): the operation budget
+  never charges it to a client with standing, and the policy gate never
+  evaluates it, whatever an operator's rules or Rego policies say. A sender
+  without standing is still charged to the unauthenticated budget, so the list
+  is no way past it, and `hcp/*` over REST is refused before any limiter
+  matters. VTI-TRN-029 requires a node to bound what any
   one subject can consume; this exemption is recorded as a divergence (§12).
 - **One retry owner.** The notice `hcp/grants/revoked` goes out through
-  `push_trust_task`, and its schedule extends `PushReissuer`'s; there is no
-  second retry loop (see [retry-and-idempotency.md](retry-and-idempotency.md)).
+  `push_trust_task_until_answered`, the push engine's schedule for a document
+  the recipient must answer: delivery evidence does not settle it, and each
+  settled attempt is followed by another after a backoff doubling from one
+  minute (`answer_backoff`: about 0, 1, 3, 7, 15, 31 and 63 minutes, capped at
+  4 hours) until `PushReissuer::still_owed` says the notice is answered or the
+  24 hours pass. There is no second retry loop (see
+  [retry-and-idempotency.md](retry-and-idempotency.md)); the provider's
+  `notify::expire_due`, run on the engine's sweep, only records the end.
 - **Fresh document per attempt, stable `noticeId`.** Each attempt is re-signed
-  with a new `id` and `issuedAt` (`PushReissuer` today re-issues only past the
-  acceptance window; A5 makes it every attempt for this notice), so the
+  with a new `id` and `issuedAt` (`PushReissuer`, on every scheduled attempt
+  of such a push, not only past the acceptance window), so the
   replay and acceptance-window rules (VTI-OPS-024, VTI-OPS-026) and HCP's
   300-second `iat` check hold; the `threadId` and payload stay the same, and
   the client de-duplicates on `noticeId`, keeping each for at least 25 hours.

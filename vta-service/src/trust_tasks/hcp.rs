@@ -823,7 +823,8 @@ async fn governance(
 }
 
 /// `hcp/grants/revoke/0.1` (HCP 6.2): the Management Client revokes a grant.
-/// Takes effect at once; the notice it may owe is A5's to send.
+/// Takes effect at once, never refused by an operation budget or an operator's
+/// policy (`super::UNCONDITIONED_URIS`), and pushes the notice it owes.
 pub(super) async fn handle_grants_revoke(
     state: &AppState,
     auth: &AuthClaims,
@@ -841,14 +842,10 @@ pub(super) async fn handle_grants_revoke(
     };
     match state.hcp.provider.revoke_grant(&ctx, &by, &payload).await {
         Ok(outcome) => {
-            // The A5 seam: `outcome.notice` is the `hcp/grants/revoked` notice
-            // to push through `push_trust_task`, a fresh document per attempt
-            // under one `noticeId` (hcp.md §8). `StubHcp` owes none.
+            // The revocation has taken effect; the notice it may owe is sent
+            // after, and its failure never changes this answer (HCP 6.2.3).
             if let Some(plan) = &outcome.notice {
-                tracing::warn!(
-                    notice = %plan.notice_id,
-                    "an hcp revocation notice is owed and not yet sent (A5)"
-                );
+                send_notice(state, plan).await;
             }
             match grants_revoke::Response::builder().try_into() {
                 Ok(response) => {
@@ -860,6 +857,180 @@ pub(super) async fn handle_grants_revoke(
         }
         Err(e) => to_wire(&doc, &e),
     }
+}
+
+/// How long a revocation notice is retried after its first attempt: 24 hours,
+/// and no attempt after (`hcp/grants/revoked`, "Delivery rules carried from
+/// HCP").
+const NOTICE_DELIVER_BY: std::time::Duration = vta_hcp::policy::NOTICE_GIVE_UP_AFTER;
+
+/// Sign and push the first attempt at a revocation notice (hcp.md §8): a
+/// `hcp/grants/revoked` document to the client's registered VID, its
+/// `threadId` the `noticeId`, through the push engine's one retry loop, which
+/// sends every further attempt as a fresh document until the client answers or
+/// 24 hours pass. Best effort: a notice that cannot be sent is logged, and the
+/// provider abandons it at 24 hours (`expire_notices`).
+async fn send_notice(state: &AppState, plan: &vta_hcp::provider::NoticePlan) {
+    let Some(vta_did) = state.config.read().await.vta_did.clone() else {
+        tracing::warn!(notice = %plan.notice_id, "no VTA DID; the hcp revocation notice is not sent");
+        return;
+    };
+    let mut doc = serde_json::json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": TASK_HCP_GRANTS_REVOKED_0_1,
+        "issuer": vta_did,
+        "recipient": plan.recipient.as_str(),
+        "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "threadId": plan.notice_id.as_str(),
+        "payload": {
+            "noticeId": plan.notice_id.as_str(),
+            "grantId": plan.grant_id.as_str(),
+            "revokedAt": plan.revoked_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        },
+    });
+    if !super::sign_outbound_request(state, &mut doc).await {
+        tracing::warn!(notice = %plan.notice_id, "the hcp revocation notice could not be signed");
+        return;
+    }
+    notice_attempted(state, &doc).await;
+    match crate::messaging::push::push_trust_task_until_answered(
+        state,
+        plan.recipient.as_str(),
+        doc,
+        NOTICE_DELIVER_BY,
+    )
+    .await
+    {
+        // Queued, not delivered: delivered means the client acknowledged.
+        Ok(push) => {
+            tracing::info!(notice = %plan.notice_id, push = %push, "hcp revocation notice queued")
+        }
+        Err(e) => {
+            tracing::warn!(notice = %plan.notice_id, error = %e, "hcp revocation notice not queued")
+        }
+    }
+}
+
+/// The notice a pushed `hcp/grants/revoked` document belongs to, or `None`
+/// for any other document.
+fn notice_of(document: &Value) -> Option<NoticeId> {
+    let ty = document.get("type").and_then(Value::as_str)?;
+    if bare(ty) != TASK_HCP_GRANTS_REVOKED_0_1 {
+        return None;
+    }
+    document
+        .pointer("/payload/noticeId")
+        .and_then(Value::as_str)
+        .map(NoticeId::new)
+}
+
+/// Whether the push engine should make another attempt at `document` (its
+/// [`PushReissuer::still_owed`](vti_common::trust_task_push::PushReissuer)):
+/// for a revocation notice, only while the provider holds it pending and
+/// inside its 24 hours. Any other document is owed as ever.
+pub(crate) async fn notice_still_owed(state: &AppState, document: &Value) -> bool {
+    let Some(notice) = notice_of(document) else {
+        return true;
+    };
+    match vta_hcp::notify::still_owed(&state.hcp.stores, &notice, Utc::now()).await {
+        Ok(owed) => owed,
+        Err(e) => {
+            // A store fault is not an answer: keep the notice going.
+            tracing::warn!(notice = %notice, error = %e, "hcp notice state not read");
+            true
+        }
+    }
+}
+
+/// Count an attempt at a revocation notice as it is signed.
+pub(crate) async fn notice_attempted(state: &AppState, document: &Value) {
+    if let Some(notice) = notice_of(document)
+        && let Err(e) = vta_hcp::notify::attempted(&state.hcp.stores, &notice).await
+    {
+        tracing::warn!(notice = %notice, error = %e, "hcp notice attempt not counted");
+    }
+}
+
+/// Abandon every revocation notice unanswered 24 hours after its first attempt,
+/// recording `revocation.notified` (`abandoned`) for each (HCP 6.2.4). Run on
+/// the push engine's sweep, which has stopped sending them; not a second retry
+/// loop.
+pub(crate) async fn expire_notices(state: &AppState) {
+    let vta_did = state
+        .config
+        .read()
+        .await
+        .vta_did
+        .clone()
+        .unwrap_or_default();
+    let origin = RequestOrigin::new(
+        Vid::new(vta_did.clone()),
+        Some(Vid::new(vta_did)),
+        Transport::Didcomm,
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        None,
+    );
+    let ctx = ctx(state, &origin);
+    match vta_hcp::notify::expire_due(&ctx).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(
+            abandoned = n,
+            "hcp revocation notices abandoned unanswered after 24 hours"
+        ),
+        Err(e) => tracing::warn!(error = %e, "hcp revocation notices not checked for expiry"),
+    }
+}
+
+/// A client's `trust-task-error` on a revocation notice's thread (hcp.md §8;
+/// `hcp/grants/revoked`, "Errors"): a non-retryable one abandons delivery; a
+/// retryable one (`unavailable`) leaves the notice to be retried. Honoured only
+/// from the transport-authenticated sender the notice went to (the provider
+/// checks). `true` when the error answered a notice, so the spine consumes it.
+pub(crate) async fn notice_error(state: &AppState, sender: &str, body: &[u8]) -> bool {
+    let Ok(doc) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let Some(thread) = doc.get("threadId").and_then(Value::as_str) else {
+        return false;
+    };
+    let notice = NoticeId::new(thread);
+    match state.hcp.stores.notice(&notice).await {
+        Ok(Some(_)) => {}
+        _ => return false,
+    }
+    let retryable = doc
+        .pointer("/payload/retryable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let code = doc
+        .pointer("/payload/code")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if retryable || code == "unavailable" {
+        tracing::info!(notice = %notice, code, "client asked for the hcp notice to be retried");
+        return true;
+    }
+    let transport = match super::transport::binding() {
+        Some("tsp") => Transport::Tsp,
+        _ => Transport::Didcomm,
+    };
+    let origin = RequestOrigin::new(
+        Vid::new(sender),
+        None,
+        transport,
+        doc.get("id").and_then(Value::as_str).unwrap_or_default(),
+        Some(thread.to_owned()),
+    );
+    let ctx = ctx(state, &origin);
+    if let Err(e) = state
+        .hcp
+        .provider
+        .notice_answered(&ctx, &notice, NoticeAnswer::Refused)
+        .await
+    {
+        tracing::warn!(notice = %notice, error = %e, "hcp notice refusal not recorded");
+    }
+    true
 }
 
 /// `hcp/audit/read/0.1` (HCP 8.1): the Management Client reads the HCP audit log.
@@ -918,9 +1089,9 @@ pub(super) async fn handle_disclosures_summary(
 /// the retries. Answered with nothing: it is itself an answer.
 ///
 /// The notice is named by the acknowledgement's `threadId`: every attempt at one
-/// notice carries the same `threadId`, which A5 sets to the notice's
-/// `noticeId`. A client's non-retryable error to a notice (which abandons
-/// delivery) arrives as a `trust-task-error` and is A5's to route.
+/// notice carries the same `threadId`, the notice's `noticeId`. A client's
+/// non-retryable error to a notice arrives as a `trust-task-error` and is routed
+/// by [`notice_error`].
 pub(super) async fn handle_notice_answer(
     state: &AppState,
     auth: &AuthClaims,

@@ -43,6 +43,8 @@
 //! - [`policy`]: the provider policy (lifetimes, caps, configured purposes).
 //! - [`request`]: `hcp/grants/request`, the hold and the person's decision
 //!   (A3).
+//! - [`revoke`] and [`notify`]: `hcp/grants/revoke` and the revocation
+//!   notice's record and end (A5).
 //! - [`vta_provider`]: [`VtaHcp`], the real provider: each method calls its
 //!   task module, and the tasks not yet landed are answered by the stub.
 //! - [`stub`]: [`StubHcp`], fixture answers for every served task, so the
@@ -68,9 +70,11 @@ pub mod ctx;
 pub mod error;
 pub mod events;
 pub mod model;
+pub mod notify;
 pub mod policy;
 pub mod provider;
 pub mod request;
+pub mod revoke;
 pub mod store;
 pub mod stub;
 pub mod token;
@@ -78,6 +82,8 @@ pub mod vta_provider;
 
 #[cfg(test)]
 mod request_tests;
+#[cfg(test)]
+mod revoke_tests;
 #[cfg(test)]
 mod tests;
 

@@ -216,6 +216,13 @@ async fn decide(
         return None;
     }
 
+    // The person's HCP revocation: no operator rule or policy may limit, delay
+    // or condition it (HCP 6.2.1, 6.2.3; `super::UNCONDITIONED_URIS`). Before
+    // the enforcement switch, so no setting reaches it.
+    if super::is_unconditioned(type_uri) {
+        return None;
+    }
+
     // The rules are the only trigger — only when enforcement is enabled.
     if !state.config.read().await.policy.enforcement {
         return None;

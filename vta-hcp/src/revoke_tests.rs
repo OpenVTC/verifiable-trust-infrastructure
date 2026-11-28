@@ -1,0 +1,343 @@
+//! The A5 acceptance tests (docs/05-design-notes/hcp-tasks.md) for the
+//! provider's half: `hcp/grants/revoke`, who is told, and the notice's record
+//! and end. The delivery itself (the push engine's schedule, a fresh document
+//! per attempt) is tested in `vti-common`'s `trust_task_push` and through the
+//! spine in `vta-service`. Every refusal test asserts the wire code, the typed
+//! error and the audit row.
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration, Utc};
+use serde_json::json;
+use trust_tasks_rs::StandardCode;
+
+use crate::check::verify_grant;
+use crate::ctx::{ManagementAuthority, RequestOrigin, Transport, Vid};
+use crate::error::{HcpError, InvalidTokenCause, NotPermittedCause, RefusalCode};
+use crate::events::{EventOutcome, HcpEventKind, IndexRow};
+use crate::model::{GrantId, NoticeId, NoticeState};
+use crate::provider::{HcpProvider, IssuedGrant, NoticeAnswer, RevokeOutcome};
+use crate::tests::{
+    ADMIN, AGENT, DeadSink, Harness, OTHER, admin_origin, agent_origin, issue, read_preferences,
+};
+use crate::wire::{entries_query, grants_revoke};
+use crate::{StubHcp, VtaHcp};
+
+fn revoke_uri() -> &'static str {
+    <grants_revoke::Payload as trust_tasks_rs::Payload>::TYPE_URI
+}
+
+fn by(origin: &RequestOrigin) -> ManagementAuthority {
+    ManagementAuthority::from_enrolled_admin(origin, &Vid::new(ADMIN)).unwrap()
+}
+
+async fn revoke(
+    h: &Harness,
+    grant_id: &str,
+    now: DateTime<Utc>,
+) -> Result<RevokeOutcome, HcpError> {
+    let admin = admin_origin();
+    let p: grants_revoke::Payload = serde_json::from_value(json!({ "grantId": grant_id })).unwrap();
+    VtaHcp::default()
+        .revoke_grant(&h.ctx(&admin, now), &by(&admin), &p)
+        .await
+}
+
+/// The agent queries under `issued`, so it holds a disclosed entry.
+async fn disclose(h: &Harness, thread: &str, issued: &IssuedGrant, now: DateTime<Utc>) {
+    let origin = agent_origin(thread);
+    let ctx = h.ctx(&origin, now);
+    let grant = verify_grant(&ctx, &issued.token, &read_preferences())
+        .await
+        .unwrap();
+    let q: entries_query::Payload = serde_json::from_value(json!({
+        "accessToken": issued.token.expose(),
+        "purpose": crate::tests::PURPOSE,
+        "query": "seat",
+    }))
+    .unwrap();
+    StubHcp.query_entries(&ctx, &grant, &q).await.unwrap();
+}
+
+fn grant_id(issued: &IssuedGrant) -> String {
+    issued.grant.grant_id.to_string()
+}
+
+async fn rows(h: &Harness, kind: HcpEventKind) -> Vec<IndexRow> {
+    h.index()
+        .await
+        .into_iter()
+        .filter(|r| r.event.kind == kind)
+        .collect()
+}
+
+fn client_origin(vid: &str) -> RequestOrigin {
+    RequestOrigin::new(
+        Vid::new(vid),
+        Some(Vid::new(vid)),
+        Transport::Tsp,
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        None,
+    )
+}
+
+/// A revoked grant, its client holding a disclosed entry: the notice owed.
+async fn revoked_with_notice(
+    h: &Harness,
+    thread: &str,
+    now: DateTime<Utc>,
+) -> (IssuedGrant, NoticeId) {
+    let issued = issue(h, thread, now).await;
+    disclose(h, thread, &issued, now).await;
+    let out = revoke(h, &grant_id(&issued), now).await.unwrap();
+    assert!(out.revoked_now);
+    let plan = out
+        .notice
+        .expect("a client holding a disclosed entry is told");
+    (issued, plan.notice_id)
+}
+
+// ---- revoke -------------------------------------------------------------------
+
+/// HCP 6.2.2, hcp.md §8: a revoke takes effect at once — the grant's tokens
+/// are `hcp:invalidToken` — with one `grant.revoked`, and a notice planned to
+/// the client's registered VID, recorded pending.
+#[tokio::test]
+async fn hcp_6_2_2_a_revoke_takes_effect_at_once_and_plans_one_notice() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let issued = issue(&h, "t-revoke", now).await;
+    disclose(&h, "t-revoke", &issued, now).await;
+    let out = revoke(&h, &grant_id(&issued), now).await.unwrap();
+    assert!(out.revoked_now);
+    let plan = out.notice.unwrap();
+    assert_eq!(plan.recipient, Vid::new(AGENT));
+    assert_eq!(plan.grant_id.as_str(), grant_id(&issued));
+    let record = h.stores.notice(&plan.notice_id).await.unwrap().unwrap();
+    assert_eq!(record.state, NoticeState::Pending { attempts: 0 });
+    assert_eq!(rows(&h, HcpEventKind::GrantRevoked).await.len(), 1);
+
+    let origin = agent_origin("t-revoke");
+    let err = verify_grant(&h.ctx(&origin, now), &issued.token, &read_preferences())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        HcpError::InvalidToken(InvalidTokenCause::Revoked)
+    ));
+}
+
+/// Question 15: revoking a revoked grant succeeds with no second event and no
+/// second notice; so does revoking an expired one, which needs neither.
+#[tokio::test]
+async fn hcp_question_15_a_repeat_or_expired_revoke_succeeds_with_no_event_or_notice() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let (issued, _) = revoked_with_notice(&h, "t-repeat", now).await;
+    let again = revoke(&h, &grant_id(&issued), now).await.unwrap();
+    assert!(!again.revoked_now);
+    assert!(again.notice.is_none());
+    assert_eq!(rows(&h, HcpEventKind::GrantRevoked).await.len(), 1);
+    assert_eq!(h.stores.notices().await.unwrap().len(), 1);
+
+    let expired = issue(&h, "t-expired", now).await;
+    disclose(&h, "t-expired", &expired, now).await;
+    let out = revoke(&h, &grant_id(&expired), now + Duration::hours(5))
+        .await
+        .unwrap();
+    assert!(!out.revoked_now && out.notice.is_none());
+    assert_eq!(rows(&h, HcpEventKind::GrantRevoked).await.len(), 1);
+}
+
+/// Question 15: an unknown `grantId` is `permissionDenied`, with the one
+/// message and a row, and changes nothing.
+#[tokio::test]
+async fn hcp_question_15_an_unknown_grant_is_permission_denied() {
+    let h = Harness::new();
+    let err = revoke(&h, GrantId::mint().as_str(), Utc::now())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        HcpError::NotPermitted(NotPermittedCause::UnknownGrant)
+    ));
+    assert_eq!(
+        err.refusal(revoke_uri()).code(),
+        RefusalCode::Standard(StandardCode::PermissionDenied)
+    );
+    let row = rows(&h, HcpEventKind::GrantRevoked).await.pop().unwrap();
+    assert_eq!(row.event.outcome, EventOutcome::Denied);
+    assert_eq!(
+        row.event.refusal.as_deref(),
+        Some("NotPermitted(UnknownGrant)")
+    );
+    assert!(h.stores.notices().await.unwrap().is_empty());
+}
+
+/// HCP 6.2.1: a revoke is never refused for want of an audit row; the
+/// tombstone stands and the notice is still planned.
+#[tokio::test]
+async fn hcp_6_2_1_a_revoke_succeeds_with_the_audit_trail_down() {
+    let mut h = Harness::new();
+    let now = Utc::now();
+    let issued = issue(&h, "t-dead", now).await;
+    disclose(&h, "t-dead", &issued, now).await;
+    h.audit = Arc::new(DeadSink);
+    let out = revoke(&h, &grant_id(&issued), now).await.unwrap();
+    assert!(out.revoked_now);
+    assert!(out.notice.is_some());
+    assert!(
+        h.stores
+            .tombstone(&GrantId::new(grant_id(&issued)))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// `hcp/grants/revoked`, "When a notice is sent": a client holding no entry
+/// disclosed under the grant is not told.
+#[tokio::test]
+async fn hcp_6_2_3_a_client_holding_no_disclosed_entry_is_not_notified() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let issued = issue(&h, "t-quiet", now).await;
+    let out = revoke(&h, &grant_id(&issued), now).await.unwrap();
+    assert!(out.revoked_now);
+    assert!(out.notice.is_none());
+    assert!(h.stores.notices().await.unwrap().is_empty());
+}
+
+// ---- the notice's end -----------------------------------------------------------
+
+/// hcp.md §8: the client's acknowledgement ends the notice `delivered` and
+/// records `revocation.notified` once; a second acknowledgement changes
+/// nothing, and one from another VID is ignored.
+#[tokio::test]
+async fn hcp_6_2_3_the_clients_acknowledgement_records_revocation_notified_once() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let (_, notice) = revoked_with_notice(&h, "t-ack", now).await;
+    let p = VtaHcp::default();
+    let stranger = client_origin(OTHER);
+    p.notice_answered(&h.ctx(&stranger, now), &notice, NoticeAnswer::Acknowledged)
+        .await
+        .unwrap();
+    assert!(matches!(
+        h.stores.notice(&notice).await.unwrap().unwrap().state,
+        NoticeState::Pending { .. }
+    ));
+    assert!(
+        crate::notify::still_owed(&h.stores, &notice, now)
+            .await
+            .unwrap()
+    );
+
+    let client = client_origin(AGENT);
+    for _ in 0..2 {
+        p.notice_answered(&h.ctx(&client, now), &notice, NoticeAnswer::Acknowledged)
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        h.stores.notice(&notice).await.unwrap().unwrap().state,
+        NoticeState::Delivered { .. }
+    ));
+    let notified = rows(&h, HcpEventKind::RevocationNotified).await;
+    assert_eq!(notified.len(), 1);
+    assert_eq!(notified[0].event.outcome, EventOutcome::Delivered);
+    assert_eq!(notified[0].event.notice_id.as_ref(), Some(&notice));
+    assert!(
+        !crate::notify::still_owed(&h.stores, &notice, now)
+            .await
+            .unwrap()
+    );
+}
+
+/// `hcp/grants/revoked`, "Errors": a non-retryable error from the client
+/// abandons delivery, recorded once.
+#[tokio::test]
+async fn hcp_6_2_4_a_non_retryable_error_abandons_the_notice() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let (_, notice) = revoked_with_notice(&h, "t-refused", now).await;
+    VtaHcp::default()
+        .notice_answered(
+            &h.ctx(&client_origin(AGENT), now),
+            &notice,
+            NoticeAnswer::Refused,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        h.stores.notice(&notice).await.unwrap().unwrap().state,
+        NoticeState::Abandoned { .. }
+    ));
+    let notified = rows(&h, HcpEventKind::RevocationNotified).await;
+    assert_eq!(notified.len(), 1);
+    assert_eq!(notified[0].event.outcome, EventOutcome::Abandoned);
+    assert!(
+        !crate::notify::still_owed(&h.stores, &notice, now)
+            .await
+            .unwrap()
+    );
+}
+
+/// The suite's 24-hour bound: a notice unanswered 24 hours after its first
+/// attempt is no longer owed and is abandoned, recorded once; a late
+/// acknowledgement does not turn it into a delivery.
+#[tokio::test]
+async fn hcp_6_2_4_a_notice_unanswered_for_24_hours_is_abandoned() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let (_, notice) = revoked_with_notice(&h, "t-silent", now).await;
+    let later = now + Duration::hours(24);
+    assert!(
+        crate::notify::still_owed(&h.stores, &notice, later - Duration::seconds(1))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !crate::notify::still_owed(&h.stores, &notice, later)
+            .await
+            .unwrap()
+    );
+    let vta = client_origin("did:example:vta");
+    assert_eq!(
+        crate::notify::expire_due(&h.ctx(&vta, later))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        crate::notify::expire_due(&h.ctx(&vta, later))
+            .await
+            .unwrap(),
+        0
+    );
+    VtaHcp::default()
+        .notice_answered(
+            &h.ctx(&client_origin(AGENT), later),
+            &notice,
+            NoticeAnswer::Acknowledged,
+        )
+        .await
+        .unwrap();
+    let notified = rows(&h, HcpEventKind::RevocationNotified).await;
+    assert_eq!(notified.len(), 1);
+    assert_eq!(notified[0].event.outcome, EventOutcome::Abandoned);
+}
+
+/// Each signed attempt is counted on the pending notice.
+#[tokio::test]
+async fn hcp_8_each_attempt_is_counted_on_the_pending_notice() {
+    let h = Harness::new();
+    let (_, notice) = revoked_with_notice(&h, "t-count", Utc::now()).await;
+    for _ in 0..3 {
+        crate::notify::attempted(&h.stores, &notice).await.unwrap();
+    }
+    assert_eq!(
+        h.stores.notice(&notice).await.unwrap().unwrap().state,
+        NoticeState::Pending { attempts: 3 }
+    );
+}

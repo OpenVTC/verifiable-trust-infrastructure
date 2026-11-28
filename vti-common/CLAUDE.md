@@ -35,7 +35,11 @@ by both `vta-service` (VTA) and `vtc-service` (VTC).
   not known to send receipts finishes `unconfirmable`, not escalated
   (VTI-TRN-042 as amended, VTI-TRN-060 – 064). The node lends its keyspace,
   outbox, resolver and messaging through a `PushContext`. What a node pushes,
-  and when, stay with the node.
+  and when, stay with the node. `push_trust_task_until_answered` is the same
+  engine for a document the recipient must answer (an HCP revocation notice):
+  delivery evidence does not settle it; each settled attempt is followed by a
+  fresh, re-signed document after `answer_backoff`, until the node's
+  `PushReissuer::still_owed` turns false or the deadline passes.
 - **Cryptographic primitives with no service-specific policy** — the HMAC
   pagination tokens, the audit-checkpoint signatures, and `slip10` (SLIP-0010
   Ed25519 derivation). See the note below on where the line falls.

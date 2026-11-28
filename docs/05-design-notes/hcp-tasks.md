@@ -1,6 +1,6 @@
 # The Human Context Protocol in the VTA: V0 task checklist
 
-**Status:** in progress; 9 of 15 V0 tasks done (X0, X0b, X1, X2, X5's VTA half, A1, A2, A3, A8).
+**Status:** in progress; 10 of 15 V0 tasks done (X0, X0b, X1, X2, X5's VTA half, A1, A2, A3, A5, A8).
 **Companion to:** [hcp.md](hcp.md) (the design) and
 [hcp-plan.md](hcp-plan.md) (the plan this is generated from). The demo week
 is [tasks/hcp-demo-plan.md](../../tasks/hcp-demo-plan.md).
@@ -157,7 +157,7 @@ by raising a count or growing an allowlist.
   - Files: `vta-hcp/src/{entries,query,refs}.rs`.
   - Deps: A2.
 
-- [ ] **A5 — `hcp/grants/revoke` and the notice.**
+- [x] **A5 — `hcp/grants/revoke` and the notice.**
   - Acceptance: revoke succeeds under an exhausted operation budget (the
     exemption is a code-level URI list with a census); attempts carry
     distinct `id` and `issuedAt` and the same `noticeId`; the client's

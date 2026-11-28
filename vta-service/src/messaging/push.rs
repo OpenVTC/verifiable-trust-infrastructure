@@ -77,10 +77,43 @@ pub async fn push_trust_task(
         .await
 }
 
-/// One pass over every push: settle, escalate, and expire.
+/// [`push_trust_task`] for a document its recipient must answer: an HCP
+/// revocation notice, repeated as a fresh document per attempt on the push
+/// engine's schedule until the client acknowledges it, refuses it for good, or
+/// `deliver_by` passes ([`trust_task_push::push_trust_task_until_answered`];
+/// hcp.md §8). The push engine stays the one retry owner.
+#[cfg_attr(not(feature = "hcp"), allow(dead_code))]
+pub async fn push_trust_task_until_answered(
+    state: &AppState,
+    recipient: &str,
+    document: Value,
+    deliver_by: Duration,
+) -> Result<String, AppError> {
+    #[cfg(test)]
+    state
+        .push_log
+        .lock()
+        .expect("push log")
+        .push((recipient.to_string(), document.clone()));
+    let wiring = state.didcomm_bridge.push_wiring();
+    trust_task_push::push_trust_task_until_answered(
+        &context(state, &wiring),
+        recipient,
+        document,
+        deliver_by,
+    )
+    .await
+}
+
+/// One pass over every push: settle, escalate, and expire. Then, with `hcp`,
+/// record the end of every revocation notice the engine has stopped sending
+/// for 24 hours after its first attempt (`vta_hcp::notify::expire_due`).
 pub async fn sweep(state: &AppState) -> Result<(), AppError> {
     let wiring = state.didcomm_bridge.push_wiring();
-    trust_task_push::sweep(&context(state, &wiring)).await
+    let swept = trust_task_push::sweep(&context(state, &wiring)).await;
+    #[cfg(feature = "hcp")]
+    crate::trust_tasks::hcp::expire_notices(state).await;
+    swept
 }
 
 /// Run [`sweep`] every [`SWEEP_INTERVAL`], for the life of the process. Spawn
@@ -122,15 +155,32 @@ fn context<'a>(
 /// The VTA signs a new attempt at a push as it signed the original: every push
 /// it originates is a request, under its operational key with `proofPurpose:
 /// authentication` ([`crate::trust_tasks::sign_outbound_request`]).
+///
+/// With `hcp`, a revocation notice is owed only while the provider says so
+/// (pending, inside its 24 hours), and each attempt signed is counted on it.
 #[async_trait::async_trait]
 impl PushReissuer for AppState {
     async fn sign_new_attempt(&self, _previous: &Value, next: &mut Value) -> Result<(), AppError> {
         if crate::trust_tasks::sign_outbound_request(self, next).await {
+            #[cfg(feature = "hcp")]
+            crate::trust_tasks::hcp::notice_attempted(self, next).await;
             Ok(())
         } else {
             Err(AppError::Internal(
                 "a new attempt at the push could not be signed".into(),
             ))
+        }
+    }
+
+    async fn still_owed(&self, document: &Value) -> bool {
+        #[cfg(feature = "hcp")]
+        {
+            crate::trust_tasks::hcp::notice_still_owed(self, document).await
+        }
+        #[cfg(not(feature = "hcp"))]
+        {
+            let _ = document;
+            true
         }
     }
 }
