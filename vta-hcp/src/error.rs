@@ -158,6 +158,7 @@ impl From<AppError> for HcpError {
 
 /// The code half of an [`HcpRefusal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RefusalCode {
     /// A framework code (SPEC §8.3).
     Standard(StandardCode),
