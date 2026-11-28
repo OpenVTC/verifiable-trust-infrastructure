@@ -363,6 +363,12 @@ Others:
   cross-repository dependencies (the `hcp/*` suite's release, Keyring, the DTG
   registry's purpose IRIs), the risks, and the path from an aligned pilot to
   the First-Party claim and Provider Interop.
+- **[The Human Context Protocol in the VTA — the V0 demo contract](05-design-notes/hcp-demo-contract.md)** —
+  what every V0 track builds against: the VTI and suite heads, the `hcp/*`
+  bundle digests, the fixtures and golden transcript, the DTG purpose IRIs and
+  the agreed client contract; links the three VTI specification drafts
+  (Appendix F entries, the `VTI-HCP-*` proposal, the Appendix H purpose-IRI
+  change) and the editor questions the demo's evidence answers.
 - **[Application-state store](05-design-notes/appstate-store.md)** — the
   proposed third store (beside the secrets and credential vaults) for
   versioned, namespaced, per-context application JSON: why agent memory

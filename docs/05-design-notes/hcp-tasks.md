@@ -1,6 +1,6 @@
 # The Human Context Protocol in the VTA: V0 task checklist
 
-**Status:** in progress; 4 of 15 V0 tasks done (X0b, A1, A2, A8).
+**Status:** in progress; 7 of 15 V0 tasks done (X0, X0b, X1, X2, A1, A2, A8).
 **Companion to:** [hcp.md](hcp.md) (the design) and
 [hcp-plan.md](hcp-plan.md) (the plan this is generated from). The demo week
 is [tasks/hcp-demo-plan.md](../../tasks/hcp-demo-plan.md).
@@ -24,7 +24,7 @@ by raising a count or growing an allowlist.
 
 ## Coordination
 
-- [ ] **X0 — Freeze.**
+- [x] **X0 — Freeze.**
   - Acceptance: every snapshot the plan names is re-checked and recorded; the
     cited VTI files are diffed against the snapshot the design read, and any
     that moved are re-read; the dtgwg-trust-tasks-tf `main` commit the suite
@@ -53,7 +53,7 @@ by raising a count or growing an allowlist.
     `docs/02-vta/feature-flags.md`, the CI workflow.
   - Deps: X0.
 
-- [ ] **X1 — VTI specification drafts.**
+- [x] **X1 — VTI specification drafts.**
   - Acceptance: three separate texts are drafted ([hcp.md](hcp.md) §12): the
     Appendix F divergence entries; the `VTI-HCP-*` change proposal; and the
     Appendix H change listing each purpose's DTG registry IRI as canonical,
@@ -62,7 +62,7 @@ by raising a count or growing an allowlist.
   - Verify: the three drafts are linked from the demo contract.
   - Deps: none; final text after A9.
 
-- [ ] **X2 — Editor questions.**
+- [x] **X2 — Editor questions.**
   - Acceptance: N1–N10 are already in the suite's
     `specs/hcp/_shared/0.1/QUESTIONS.md` as questions 44–52 and 16
     ([hcp.md](hcp.md) §12), each with the HCP section it reads and the
