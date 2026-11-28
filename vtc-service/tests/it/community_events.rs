@@ -83,11 +83,11 @@ const REGISTER_ERR_HOST_DECIDED: &str =
 const WITHDRAW_ERR_NOT_REGISTERED: &str =
     e::registrations::withdraw::v0_3::error_codes::NOT_REGISTERED.code;
 const REG_LIST_ERR_ROSTER_HIDDEN: &str =
-    e::registrations::list::v0_3::error_codes::ROSTER_HIDDEN.code;
+    e::registrations::list::v0_4::error_codes::ROSTER_HIDDEN.code;
 const REG_LIST_ERR_NOT_REGISTERED: &str =
-    e::registrations::list::v0_3::error_codes::NOT_REGISTERED.code;
+    e::registrations::list::v0_4::error_codes::NOT_REGISTERED.code;
 const REG_LIST_ERR_FILTER_NOT_PERMITTED: &str =
-    e::registrations::list::v0_3::error_codes::FILTER_NOT_PERMITTED.code;
+    e::registrations::list::v0_4::error_codes::FILTER_NOT_PERMITTED.code;
 const DECIDE_ERR_NOT_PENDING: &str = e::registrations::decide::v0_3::error_codes::NOT_PENDING.code;
 const DECIDE_ERR_FULL: &str = e::registrations::decide::v0_3::error_codes::FULL.code;
 const DECIDE_ERR_EVENT_CANCELLED: &str =
@@ -111,12 +111,19 @@ const COC_SHA: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b
 /// The served version of each task: 0.4 / 0.3 / 0.2 where phase 5 moved it (series), 0.2
 /// where phase 4 moved calendars and links, 0.1 otherwise.
 fn uri(task: &str) -> String {
-    const AT_0_4: &[&str] = &["create", "update", "show", "list", "publish", "cancel"];
+    const AT_0_4: &[&str] = &[
+        "create",
+        "update",
+        "show",
+        "list",
+        "publish",
+        "cancel",
+        "registrations/list",
+    ];
     const AT_0_3: &[&str] = &[
         "mine/list",
         "registrations/register",
         "registrations/withdraw",
-        "registrations/list",
         "registrations/decide",
         "registrations/remove",
     ];

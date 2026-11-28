@@ -10,7 +10,7 @@
 //! | `show`, `list/0.1`, `access/show/0.1`, `hosts/list/0.1` | the event's audience, a registrant, or a host |
 //! | `mine/list/0.1` | the caller, as themselves |
 //! | `registrations/{register,withdraw}/0.1` | the registrant |
-//! | `registrations/list/0.1` | hosts (every registration), or a registrant on a `visible` roster |
+//! | `registrations/list/0.4` | hosts (every registration), or a registrant on a `visible` roster |
 //! | `registrations/{decide,remove}/0.1`, `hosts/{appoint,remove}/0.1` | the event's hosts — never a portal key |
 //! | `report/0.1` | a member of the event's audience |
 //! | `checkin/ticket-session/{start,status}/0.1` | the event's door staff and hosts — never a portal key (VTI-EVT-173, [`ce::ticket_door`]) |
@@ -60,7 +60,7 @@ use vti_specs::vtc::events::{
     optouts::{list::v0_1 as opt_list, set::v0_1 as opt_set},
     publish::v0_4 as ev_publish,
     registrations::{
-        decide::v0_3 as reg_decide, list::v0_3 as reg_list, register::v0_3 as reg_register,
+        decide::v0_3 as reg_decide, list::v0_4 as reg_list, register::v0_3 as reg_register,
         remove::v0_3 as reg_remove, withdraw::v0_3 as reg_withdraw,
     },
     report::v0_1 as ev_report,
@@ -2870,6 +2870,8 @@ async fn register_as(
         entry_id: entry.clone(),
         registrant_did: partner.then(|| who.did.clone()),
         guest: partner && who.guest,
+        // VTI-EVT-230: a member under a persona — not a partner's member, not a guest.
+        persona: partner && who.persona && !who.guest && who.partner.is_none(),
         checked_in: prior.as_ref().and_then(|r| r.checked_in.clone()),
         ticket: prior.as_ref().and_then(|r| r.ticket.clone()),
         occurrence: original.map(str::to_string),
@@ -3140,20 +3142,29 @@ async fn handle_registrations(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
             "The roster is shown to registrants who are going or maybe.",
         );
     }
-    // VTI-EVT-134: a partner's member is counted, never named, on the roster.
+    // VTI-EVT-134, 153: a partner's member or a guest is counted, never named, on the roster;
+    // VTI-EVT-230: a persona is named by its persona identifier; VTI-EVT-213: an anonymous
+    // registration is never shown.
     let live = |r: &&Registration| matches!(r.status, RegStatus::Going | RegStatus::Maybe);
     let others_going = regs
         .iter()
         .filter(live)
-        .filter(|r| r.registrant_did.is_some())
+        .filter(|r| ce::roster_counts_only(r))
         .count();
     let mut all: Vec<Registration> = regs
         .iter()
         .filter(live)
-        .filter(|r| r.registrant_did.is_none())
+        .filter(|r| ce::roster_names(r))
         .cloned()
         .collect();
-    all.sort_by(|a, b| a.entry_id.cmp(&b.entry_id));
+    // Those named by `entryId` first, in its order, then personas by `registrantDid`.
+    all.sort_by(|a, b| {
+        let key = |r: &Registration| match (&r.registrant_did, r.persona) {
+            (Some(did), true) => (1u8, did.clone()),
+            _ => (0u8, r.entry_id.clone()),
+        };
+        key(a).cmp(&key(b))
+    });
     let binding = format!("registrations|roster|{}|{id}|{occ_key:?}", who.did);
     let (page_items, next) = match page(state, &doc, &binding, &all, 100).await {
         Ok(x) => x,

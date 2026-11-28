@@ -642,6 +642,7 @@ async fn handle_anon_register(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
         entry_id: key,
         registrant_did: None,
         guest: false,
+        persona: false,
         checked_in: prior.as_ref().and_then(|r| r.checked_in.clone()),
         ticket: None,
         occurrence: original.map(str::to_string),

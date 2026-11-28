@@ -136,8 +136,10 @@ const NOWHERE: &str = "1999-01-01T00:00:00";
 
 fn uri(task: &str) -> String {
     let v = match task {
-        "create" | "update" | "show" | "list" | "publish" | "cancel" => "0.4",
-        "registrations/register" | "registrations/list" | "registrations/decide" => "0.3",
+        "create" | "update" | "show" | "list" | "publish" | "cancel" | "registrations/list" => {
+            "0.4"
+        }
+        "registrations/register" | "registrations/decide" => "0.3",
         "checkin/challenge" => "0.2",
         _ => "0.1",
     };
@@ -1434,6 +1436,67 @@ async fn vti_evt_230_persona_registration() {
         PERSONA_ERR_AUDIENCE_NOT_PROVABLE,
         "{doc}"
     );
+}
+
+/// VTI-EVT-230 (the roster half), VTI-EVT-053: on a `visible` roster a persona registration is
+/// named by its persona identifier, never by the member's entry, and is not folded into
+/// `othersGoing`, which counts only partners' members and guests (VTI-EVT-134, VTI-EVT-153).
+#[tokio::test]
+async fn vti_evt_230_a_visible_roster_names_a_persona_by_its_identifier() {
+    let tv = community(true).await;
+    let chair = admin(&tv).await;
+    let hs = holders(&tv, 2).await;
+    let id = published(
+        &tv,
+        &chair,
+        json!({ "title": "Show and tell", "when": when_in(3), "roster": "visible", "registration": { "mode": "open" } }),
+    )
+    .await;
+    let ev = shown(&tv, &chair, &id).await;
+
+    // hs[0] registers under a persona; hs[1] registers as themselves.
+    let persona = Party::new();
+    let (status, doc) = as_persona(
+        &tv,
+        &hs[0],
+        &persona,
+        "personas/register",
+        &ev,
+        json!({ "eventId": id, "status": "going" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let (status, doc) = call(
+        &tv,
+        &hs[1].party,
+        &uri("registrations/register"),
+        json!({ "eventId": id, "status": "going" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let own_entry = payload(&doc)["registration"]["entryId"]
+        .as_str()
+        .expect("a member's registration names their entry")
+        .to_string();
+
+    let type_uri = uri("registrations/list");
+    let (status, doc) = call(&tv, &hs[1].party, &type_uri, json!({ "eventId": id })).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_conforms(&type_uri, &doc);
+    let body = payload(&doc);
+    assert_eq!(body["view"], "roster", "{doc}");
+    let roster = body["roster"].as_array().expect("a roster");
+    assert_eq!(roster.len(), 2, "{doc}");
+    // Those named by `entryId` first, then personas by `registrantDid`.
+    assert_eq!(roster[0]["entryId"], own_entry.as_str(), "{doc}");
+    assert!(roster[0].get("registrantDid").is_none(), "{doc}");
+    assert_eq!(roster[1]["registrantDid"], persona.did.as_str(), "{doc}");
+    assert!(roster[1].get("entryId").is_none(), "{doc}");
+    // Nothing on the roster leads to the persona's member.
+    let text = doc.to_string();
+    assert!(!text.contains(hs[0].party.did.as_str()), "{doc}");
+    assert_eq!(body["othersGoing"], 0, "{doc}");
 }
 
 /// VTI-EVT-230 with the registration rules of `register` (VTI-EVT-030 – 038, 194, 196): a persona

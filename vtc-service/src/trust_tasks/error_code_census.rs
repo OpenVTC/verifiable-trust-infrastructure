@@ -2755,7 +2755,7 @@ fn witnesses() -> Vec<Witness> {
             "vti_evt_195_each_occurrence_has_its_own_places"
         ),
         witness!(
-            s::events::registrations::list::v0_3::error_codes::OCCURRENCE_UNKNOWN,
+            s::events::registrations::list::v0_4::error_codes::OCCURRENCE_UNKNOWN,
             crate::trust_tasks::community_event_tasks::REG_LIST_ERR_OCCURRENCE_UNKNOWN,
             "community_events_series.rs",
             "vti_evt_195_each_occurrence_has_its_own_places"
@@ -3187,19 +3187,19 @@ fn witnesses() -> Vec<Witness> {
             "vti_evt_037_withdrawal_is_always_allowed"
         ),
         witness!(
-            s::events::registrations::list::v0_3::error_codes::ROSTER_HIDDEN,
+            s::events::registrations::list::v0_4::error_codes::ROSTER_HIDDEN,
             crate::trust_tasks::community_event_tasks::REG_LIST_ERR_ROSTER_HIDDEN,
             "community_events.rs",
             "vti_evt_053_who_sees_the_roster"
         ),
         witness!(
-            s::events::registrations::list::v0_3::error_codes::NOT_REGISTERED,
+            s::events::registrations::list::v0_4::error_codes::NOT_REGISTERED,
             crate::trust_tasks::community_event_tasks::REG_LIST_ERR_NOT_REGISTERED,
             "community_events.rs",
             "vti_evt_053_who_sees_the_roster"
         ),
         witness!(
-            s::events::registrations::list::v0_3::error_codes::FILTER_NOT_PERMITTED,
+            s::events::registrations::list::v0_4::error_codes::FILTER_NOT_PERMITTED,
             crate::trust_tasks::community_event_tasks::REG_LIST_ERR_FILTER_NOT_PERMITTED,
             "community_events.rs",
             "vti_evt_053_who_sees_the_roster"

@@ -665,10 +665,10 @@ spec_types! {
     EventsRegistrationsWithdraw02Payload(events::registrations::withdraw::v0_3::Payload);
     /// `vtc/events/registrations/withdraw/0.3#response`.
     EventsRegistrationsWithdraw02Response(events::registrations::withdraw::v0_3::Response);
-    /// `vtc/events/registrations/list/0.3` payload — an event's registrations or roster.
-    EventsRegistrationsList02Payload(events::registrations::list::v0_3::Payload);
-    /// `vtc/events/registrations/list/0.3#response`.
-    EventsRegistrationsList02Response(events::registrations::list::v0_3::Response);
+    /// `vtc/events/registrations/list/0.4` payload — an event's registrations or roster.
+    EventsRegistrationsList02Payload(events::registrations::list::v0_4::Payload);
+    /// `vtc/events/registrations/list/0.4#response`.
+    EventsRegistrationsList02Response(events::registrations::list::v0_4::Response);
     /// `vtc/events/registrations/decide/0.3` payload — a host decides a pending registration.
     EventsRegistrationsDecide02Payload(events::registrations::decide::v0_3::Payload);
     /// `vtc/events/registrations/decide/0.3#response`.
@@ -1022,6 +1022,22 @@ fn convert(node: &Value, prefix: &str) -> RefOr<Schema> {
             .strip_prefix("#/$defs/")
             .map_or_else(|| target.to_string(), |d| format!("{prefix}{d}"));
         return RefOr::Ref(Ref::from_schema_name(name));
+    }
+    // A `oneOf` beside an object's own `properties` only says which of them must be present
+    // (`oneOf: [{required: [a]}, {required: [b]}]`): render the object and the choice
+    // together, rather than the choice alone, which drops every property.
+    if obj.contains_key("oneOf") && obj.contains_key("properties") {
+        let mut rest = obj.clone();
+        let choice = rest.remove("oneOf").unwrap_or(Value::Null);
+        rest.remove("description");
+        let choice = Value::Object(Map::from_iter([("oneOf".to_string(), choice)]));
+        return RefOr::T(Schema::AllOf(
+            AllOfBuilder::new()
+                .description(description)
+                .item(convert(&Value::Object(rest), prefix))
+                .item(convert(&choice, prefix))
+                .build(),
+        ));
     }
     if let Some(items) = obj.get("oneOf").and_then(Value::as_array) {
         let builder = items

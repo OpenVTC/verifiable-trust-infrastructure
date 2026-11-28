@@ -180,11 +180,20 @@ describe("one event", () => {
     answer({
       [EVENTS_SHOW_TASK]: { event: event({ roster: "visible" }), myRegistration: registration({ roster: "visible" }) },
       [EVENTS_ACCESS_TASK]: { eventId: EVENT_ID, access: {}, sequence: 0 },
-      [EVENTS_ROSTER_TASK]: { eventId: EVENT_ID, view: "roster", roster: [{ entryId: ENTRY, status: "going", guests: 1 }] },
+      [EVENTS_ROSTER_TASK]: {
+        eventId: EVENT_ID,
+        view: "roster",
+        roster: [
+          { entryId: ENTRY, status: "going", guests: 1 },
+          { registrantDid: "did:key:z6MkPersona", status: "maybe", guests: 0 },
+        ],
+      },
     });
     renderPage(<EventPage eventId={EVENT_ID} />);
     expect(await screen.findByText("Who's going")).toBeTruthy();
     expect(await screen.findByText(ENTRY)).toBeTruthy();
+    // VTI-EVT-230: a persona is shown by its persona identifier.
+    expect(await screen.findByText("did:key:z6MkPersona")).toBeTruthy();
     expect(sent(EVENTS_ROSTER_TASK)).toHaveLength(1);
   });
 

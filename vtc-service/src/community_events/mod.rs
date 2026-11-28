@@ -765,6 +765,11 @@ pub struct Registration {
     /// A guest — a party who is no member (VTI-EVT-151); `registrant_did` names them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guest: bool,
+    /// A member registered under a persona (VTI-EVT-230); `registrant_did` is the persona
+    /// identifier, and nothing here leads to the member. Named on a `visible` roster by that
+    /// identifier, where a partner's member or a guest is only counted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persona: bool,
     /// Their check-in, where one is recorded (VTI-EVT-165). Who did not check in is never
     /// recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1995,11 +2000,40 @@ pub fn registration_wire(reg: &Registration, regs: &[Registration]) -> Value {
 /// What another registrant sees of one on a `visible` roster (VTI-EVT-053).
 #[must_use]
 pub fn roster_item(reg: &Registration) -> Value {
-    json!({
-        "entryId": reg.entry_id,
+    // VTI-EVT-230: a persona is named by its persona identifier, never by the member.
+    let mut item = json!({
         "status": reg.status.as_str(),
         "guests": reg.guests,
-    })
+    });
+    match (&reg.registrant_did, reg.persona) {
+        (Some(did), true) => item["registrantDid"] = json!(did),
+        _ => item["entryId"] = json!(reg.entry_id),
+    }
+    item
+}
+
+/// Who a `visible` roster names (VTI-EVT-053, 134, 153, 213, 230): a member registered by
+/// the identifier they are a member by, or a member registered under a persona. A partner's
+/// member and a guest are counted in `othersGoing`; an anonymous registration is neither
+/// named nor counted there.
+#[must_use]
+pub fn roster_names(reg: &Registration) -> bool {
+    // Only the PCS door (feature `vetting-pcs`) makes an anonymous registration.
+    #[cfg(feature = "vetting-pcs")]
+    if anonymity::is_anonymous_key(&reg.entry_id) {
+        return false;
+    }
+    match &reg.registrant_did {
+        None => true,
+        Some(_) => reg.persona && !reg.guest,
+    }
+}
+
+/// Whether a `visible` roster counts `reg` in `othersGoing` rather than naming it: a
+/// partner's member or a guest (VTI-EVT-134, VTI-EVT-153).
+#[must_use]
+pub fn roster_counts_only(reg: &Registration) -> bool {
+    reg.registrant_did.is_some() && !roster_names(reg)
 }
 
 /// `EventRef`: what a receipt says of the event (VTI-EVT-092).
@@ -2155,12 +2189,45 @@ mod tests {
             event_sequence: 0,
             note: None,
             guest: false,
+            persona: false,
             checked_in: None,
             ticket: None,
             occurrence: None,
             occurrence_check_ins: Default::default(),
             created_at: t,
             updated_at: t,
+        }
+    }
+
+    /// VTI-EVT-053, 134, 153, 213, 230: who a `visible` roster names, and who it only counts.
+    #[test]
+    fn vti_evt_230_roster_names_members_and_personas_and_counts_the_rest() {
+        let member = reg("m", RegStatus::Going, 0, 0);
+        assert!(roster_names(&member) && !roster_counts_only(&member));
+        assert_eq!(roster_item(&member)["entryId"], "dir_m");
+
+        let mut persona = reg("p", RegStatus::Going, 0, 0);
+        persona.entry_id = "did:key:zPersona".into();
+        persona.registrant_did = Some("did:key:zPersona".into());
+        persona.persona = true;
+        assert!(roster_names(&persona) && !roster_counts_only(&persona));
+        let item = roster_item(&persona);
+        assert_eq!(item["registrantDid"], "did:key:zPersona");
+        assert!(item.get("entryId").is_none());
+
+        let mut partner = reg("q", RegStatus::Going, 0, 0);
+        partner.registrant_did = Some("did:key:zPartner".into());
+        assert!(!roster_names(&partner) && roster_counts_only(&partner));
+
+        let mut guest = partner.clone();
+        guest.guest = true;
+        assert!(!roster_names(&guest) && roster_counts_only(&guest));
+
+        #[cfg(feature = "vetting-pcs")]
+        {
+            let mut anonymous = reg("a", RegStatus::Going, 0, 0);
+            anonymous.entry_id = anonymity::anonymous_key("tag0");
+            assert!(!roster_names(&anonymous) && !roster_counts_only(&anonymous));
         }
     }
 

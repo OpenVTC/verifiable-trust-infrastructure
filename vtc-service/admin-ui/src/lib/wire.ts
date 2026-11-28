@@ -718,7 +718,13 @@ export interface components {
             [key: string]: unknown;
         };
         /** @description Issuer to holder: the issued credential. Exactly one of `credential_response` (cleartext, known holder over an authenticated channel) or `sealed` (an armored sealed-transfer bundle, for a secret-bearing credential or an unknown holder). */
-        CredentialExchangeIssueV0_1Payload: unknown | unknown;
+        CredentialExchangeIssueV0_1Payload: {
+            /** @description A cleartext OID4VCI Credential Response, carried verbatim. Format-agnostic: the `credential` within is a JSON string (SD-JWT-VC compact serialization) or a JSON object (a W3C Data-Integrity VC with its proof), and the holder infers the format from the value's shape rather than a separate discriminator. snake_case member names are OID4VCI's own. */
+            credential_response?: Record<string, never>;
+            ext?: components["schemas"]["CredentialExchangeIssueV0_1Ext"];
+            /** @description An armored sealed-transfer bundle encrypted to the holder. Used when the credential is secret-bearing or the holder is not yet known (invite / air-gap). Only the holder can open it, and an out-of-band digest pins integrity — there is no trust-on-first-use. */
+            sealed?: string;
+        } & (unknown | unknown);
         /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
         CredentialExchangeRequestV0_1Ext: {
             [key: string]: unknown;
@@ -3425,7 +3431,14 @@ export interface components {
         /** @description Opaque identifier of a community group: `grp_` followed by 16 to 64 base64url characters. Random and community-scoped; not the group's DID. */
         VtcBadgesAwardsOfferV0_1GroupId: string;
         /** @description A badge's owner offers a community badge to one or more members, or to every member of a group. Each offer is an award in state `offered` that the member accepts or declines; nothing is admitted or issued until they accept. The outer document members are owned by the framework — SPEC §6.3. */
-        VtcBadgesAwardsOfferV0_1Payload: unknown | unknown;
+        VtcBadgesAwardsOfferV0_1Payload: {
+            badgeId: components["schemas"]["VtcBadgesAwardsOfferV0_1BadgeId"];
+            ext?: components["schemas"]["VtcBadgesAwardsOfferV0_1Ext"];
+            group?: components["schemas"]["VtcBadgesAwardsOfferV0_1GroupId"];
+            note?: components["schemas"]["VtcBadgesAwardsOfferV0_1AwardNote"];
+            /** @description The members to offer the badge to. Exactly one of `to` and `group` is present. */
+            to?: components["schemas"]["VtcBadgesAwardsOfferV0_1EntryId"][];
+        } & (unknown | unknown);
         /** @description The success response to a vtc/badges/awards/offer/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/badges/awards/offer/0.1#response. */
         VtcBadgesAwardsOfferV0_1Response: {
             /** @description The offers recorded, each in state `offered`. */
@@ -8964,7 +8977,12 @@ export interface components {
         /** @description The value of one field. Which shape a field takes is fixed by its definition's `type`: text-like types (`text`, `longText`, `url`, `email`, `phone`, `enum`, `date` as YYYY-MM-DD, `country` as ISO 3166-1 alpha-2, `did`) are strings; `multiEnum` and the base field `links` are arrays of strings; `image` and the base field `avatar` are a `CardBlobRef`; `claim` is a `VerifiedValue`; the derived base field `personhood` is a boolean. */
         VtcDirectoryEntriesShowV0_1FieldValue: string | boolean | string[] | components["schemas"]["VtcDirectoryEntriesShowV0_1CardBlobRef"] | components["schemas"]["VtcDirectoryEntriesShowV0_1VerifiedValue"];
         /** @description Read one directory entry, projected for the caller. Members address it by entry identifier; administrators may also address it by DID. The outer document members are owned by the framework — SPEC §6.3. */
-        VtcDirectoryEntriesShowV0_1Payload: unknown | unknown;
+        VtcDirectoryEntriesShowV0_1Payload: {
+            /** @description Administrators only: the member's membership DID. */
+            did?: string;
+            entryId?: components["schemas"]["VtcDirectoryEntriesShowV0_1EntryId"];
+            ext?: components["schemas"]["VtcDirectoryEntriesShowV0_1Ext"];
+        } & (unknown | unknown);
         /** @description The success response to a vtc/directory/entries/show/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/directory/entries/show/0.1#response. */
         VtcDirectoryEntriesShowV0_1Response: {
             entry: components["schemas"]["VtcDirectoryEntriesShowV0_1DirectoryEntry"];
@@ -13344,109 +13362,111 @@ export interface components {
             timeZone: components["schemas"]["VtcEventsRegistrationsDecideV0_3TimeZoneId"];
         };
         /** @description Opaque identifier of one directory entry: `dir_` followed by 16 to 64 base64url characters. Random, scoped to one community, and stable for the life of the membership — it survives a rotation of the member's DID, which is why groups, notes and cards are keyed by it. It MUST NOT be derived from, and MUST NOT reveal, any DID of the member, and the same person's entries in two communities MUST NOT share one. Compared by exact string equality. */
-        VtcEventsRegistrationsListV0_3EntryId: string;
+        VtcEventsRegistrationsListV0_4EntryId: string;
         /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
-        VtcEventsRegistrationsListV0_3EventId: string;
+        VtcEventsRegistrationsListV0_4EventId: string;
         /**
          * Format: date-time
          * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
          */
-        VtcEventsRegistrationsListV0_3EventInstant: string;
+        VtcEventsRegistrationsListV0_4EventInstant: string;
         /** @description A multibase (base58btc, `z…`) encoding of a predicate-credential-system value: an identity, a tag, an attestation, a key, a blinded request or a pre-credential. */
-        VtcEventsRegistrationsListV0_3EventMultibase: string;
+        VtcEventsRegistrationsListV0_4EventMultibase: string;
+        /** @description Another registrant as the roster view shows them: who, whether going or maybe, and how many guests. Exactly one of `entryId` (a member registered by the identifier they are a member by) and `registrantDid` (a member registered under a persona, VTI-EVT-230) names them. Never their answers, their acknowledgement or when they registered (VTI-EVT-053); never a persona's member. */
+        VtcEventsRegistrationsListV0_4EventRosterEntry: {
+            entryId?: components["schemas"]["VtcEventsRegistrationsListV0_4EntryId"];
+            /** @description Plus-ones the registrant brings; 0 where none. */
+            guests: number;
+            /** @description A member registered under a persona (VTI-EVT-230): the persona identifier they registered with, and nothing that leads to the member. Never a partner's member or a guest, who are counted in `othersGoing` and not named (VTI-EVT-134, VTI-EVT-153). */
+            registrantDid?: string;
+            /**
+             * @description Whether the registrant is going or maybe; the roster view shows no other status.
+             * @enum {string}
+             */
+            status: "going" | "maybe";
+        } & (unknown | unknown);
         /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
-        VtcEventsRegistrationsListV0_3Ext: {
+        VtcEventsRegistrationsListV0_4Ext: {
             [key: string]: unknown;
         };
         /** @description A local date and time with no offset, `YYYY-MM-DDTHH:MM:SS`, as JSCalendar's LocalDateTime. Read in the event's `timeZone`. */
-        VtcEventsRegistrationsListV0_3LocalDateTime: string;
-        /** @description List an event's registrations as the caller may see them: every registration, answers included, for the event's hosts; on a `visible` roster, for a registrant who is going or maybe, the others who are going or maybe — who, their status and their guests, nothing else. On a `hidden` roster nobody but the hosts reads any. The outer document members are owned by the framework — SPEC §6.3. */
-        VtcEventsRegistrationsListV0_3Payload: {
+        VtcEventsRegistrationsListV0_4LocalDateTime: string;
+        /** @description List an event's registrations as the caller may see them: every registration, answers included, for the event's hosts; on a `visible` roster, for a registrant who is going or maybe, the others who are going or maybe — who, their status and their guests, nothing else; a member registered under a persona is shown by the persona identifier and never as the member (VTI-EVT-230). On a `hidden` roster nobody but the hosts reads any. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsRegistrationsListV0_4Payload: {
             /** @description An opaque continuation token from a previous response's `nextCursor`, bound to the caller, the event and the filters; a responder MUST NOT accept a cursor it did not issue. */
             cursor?: string;
-            eventId: components["schemas"]["VtcEventsRegistrationsListV0_3EventId"];
-            ext?: components["schemas"]["VtcEventsRegistrationsListV0_3Ext"];
+            eventId: components["schemas"]["VtcEventsRegistrationsListV0_4EventId"];
+            ext?: components["schemas"]["VtcEventsRegistrationsListV0_4Ext"];
             /** @description The most items to return, at most 100; the responder chooses a default (50) and MAY return fewer. */
             limit?: number;
-            occurrence?: components["schemas"]["VtcEventsRegistrationsListV0_3LocalDateTime"];
+            occurrence?: components["schemas"]["VtcEventsRegistrationsListV0_4LocalDateTime"];
             /** @description Hosts only: only registrations in one of these statuses. Absent means every status for a host. Refused for the roster view, which is always `going` and `maybe`. */
-            statuses?: components["schemas"]["VtcEventsRegistrationsListV0_3RegistrationStatus"][];
+            statuses?: components["schemas"]["VtcEventsRegistrationsListV0_4RegistrationStatus"][];
         };
         /** @description One registrant's registration for one event. The registrant reads all of it; a host reads all of it; another registrant on a `visible` roster reads only `entryId`, `status` and `guests` (VTI-EVT-053). Exactly one of `entryId` (a member), `registrantDid` (a partner's member, a guest or a persona, VTI-EVT-134, 151, 230) and `tag` (an anonymous registrant, VTI-EVT-213) names the registrant. */
-        VtcEventsRegistrationsListV0_3Registration: {
-            answers?: components["schemas"]["VtcEventsRegistrationsListV0_3RegistrationAnswers"];
+        VtcEventsRegistrationsListV0_4Registration: {
+            answers?: components["schemas"]["VtcEventsRegistrationsListV0_4RegistrationAnswers"];
             /** @description The `sha256` of the code of conduct the registrant acknowledged. */
             codeOfConductAcknowledged?: string;
-            createdAt: components["schemas"]["VtcEventsRegistrationsListV0_3EventInstant"];
-            entryId?: components["schemas"]["VtcEventsRegistrationsListV0_3EntryId"];
-            eventId: components["schemas"]["VtcEventsRegistrationsListV0_3EventId"];
+            createdAt: components["schemas"]["VtcEventsRegistrationsListV0_4EventInstant"];
+            entryId?: components["schemas"]["VtcEventsRegistrationsListV0_4EntryId"];
+            eventId: components["schemas"]["VtcEventsRegistrationsListV0_4EventId"];
             /** @description The event's `sequence` when the registration last changed, so a registrant sees whether the event changed since. */
             eventSequence: number;
             /** @description Plus-ones the registrant brings. */
             guests: number;
             /** @description A host's note on a decline or removal, shown to the registrant. Plain text. */
             note?: string;
-            occurrence?: components["schemas"]["VtcEventsRegistrationsListV0_3LocalDateTime"];
+            occurrence?: components["schemas"]["VtcEventsRegistrationsListV0_4LocalDateTime"];
             /** @description A registrant who is not a member of the community — a partner's member (VTI-EVT-134) — by the DID they presented as. Shown to the event's hosts and to the registrant only. */
             registrantDid?: string;
-            registrationId: components["schemas"]["VtcEventsRegistrationsListV0_3RegistrationId"];
-            roster: components["schemas"]["VtcEventsRegistrationsListV0_3RosterSetting"];
-            status: components["schemas"]["VtcEventsRegistrationsListV0_3RegistrationStatus"];
-            tag?: components["schemas"]["VtcEventsRegistrationsListV0_3EventMultibase"];
-            updatedAt: components["schemas"]["VtcEventsRegistrationsListV0_3EventInstant"];
+            registrationId: components["schemas"]["VtcEventsRegistrationsListV0_4RegistrationId"];
+            roster: components["schemas"]["VtcEventsRegistrationsListV0_4RosterSetting"];
+            status: components["schemas"]["VtcEventsRegistrationsListV0_4RegistrationStatus"];
+            tag?: components["schemas"]["VtcEventsRegistrationsListV0_4EventMultibase"];
+            updatedAt: components["schemas"]["VtcEventsRegistrationsListV0_4EventInstant"];
             /** @description While `waitlisted`: the registrant's place in the queue, 1 first. */
             waitlistPosition?: number;
         };
         /** @description An answer to a question: a string for `text` and `choice`, a boolean for `boolean`. */
-        VtcEventsRegistrationsListV0_3RegistrationAnswer: string | boolean;
+        VtcEventsRegistrationsListV0_4RegistrationAnswer: string | boolean;
         /** @description Answers keyed by `questionId`. */
-        VtcEventsRegistrationsListV0_3RegistrationAnswers: {
-            [key: string]: components["schemas"]["VtcEventsRegistrationsListV0_3RegistrationAnswer"];
+        VtcEventsRegistrationsListV0_4RegistrationAnswers: {
+            [key: string]: components["schemas"]["VtcEventsRegistrationsListV0_4RegistrationAnswer"];
         };
         /** @description Opaque identifier of one registrant's registration for one event: `reg_` followed by 16 to 64 base64url characters. Random and unique within the community; a registrant has at most one registration per event (VTI-EVT-030). */
-        VtcEventsRegistrationsListV0_3RegistrationId: string;
+        VtcEventsRegistrationsListV0_4RegistrationId: string;
         /** @description A question's key within its event. */
-        VtcEventsRegistrationsListV0_3RegistrationQuestionId: string;
+        VtcEventsRegistrationsListV0_4RegistrationQuestionId: string;
         /**
          * @description Where a registration stands (VTI-EVT-032). `going`: has a place. `maybe`: has said maybe; holds no place. `pending`: awaits a host's decision. `waitlisted`: waits for a place, in order. `withdrawn`: the registrant withdrew. `declined`: a host declined a pending registration. `removed`: a host removed it.
          * @enum {string}
          */
-        VtcEventsRegistrationsListV0_3RegistrationStatus: "going" | "maybe" | "pending" | "waitlisted" | "withdrawn" | "declined" | "removed";
-        /** @description The success response to a vtc/events/registrations/list/0.3 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/registrations/list/0.3#response. `registrations` is present exactly when `view` is `host`, `roster` exactly when it is `roster`. */
-        VtcEventsRegistrationsListV0_3Response: {
-            eventId: components["schemas"]["VtcEventsRegistrationsListV0_3EventId"];
-            ext?: components["schemas"]["VtcEventsRegistrationsListV0_3Ext"];
+        VtcEventsRegistrationsListV0_4RegistrationStatus: "going" | "maybe" | "pending" | "waitlisted" | "withdrawn" | "declined" | "removed";
+        /** @description The success response to a vtc/events/registrations/list/0.4 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/registrations/list/0.4#response. `registrations` is present exactly when `view` is `host`, `roster` exactly when it is `roster`. */
+        VtcEventsRegistrationsListV0_4Response: {
+            eventId: components["schemas"]["VtcEventsRegistrationsListV0_4EventId"];
+            ext?: components["schemas"]["VtcEventsRegistrationsListV0_4Ext"];
             /** @description Continuation token for the next page; pass it back as `cursor`. Absent on the last page — never `null`. */
             nextCursor?: string;
-            /** @description Roster view only: registrants going or maybe who are not members of the community — partners' members — counted, never named (VTI-EVT-134). */
+            /** @description Roster view only: registrants going or maybe who are not members of the community — partners' members and guests — counted, never named (VTI-EVT-134, VTI-EVT-153). A persona registration is a member's and is named, by its persona identifier, in `roster`. */
             othersGoing?: number;
             /** @description Host view: registrations in order of `createdAt`, then `registrationId`; waitlisted ones carry `waitlistPosition`. */
-            registrations?: components["schemas"]["VtcEventsRegistrationsListV0_3Registration"][];
-            /** @description Roster view: registrants going or maybe, the caller included, in order of `entryId`. */
-            roster?: components["schemas"]["VtcEventsRegistrationsListV0_3RosterItem"][];
-            view: components["schemas"]["VtcEventsRegistrationsListV0_3View"];
-        };
-        /** @description Another registrant as the roster view shows them: who, whether going or maybe, and how many guests. Never their answers, their acknowledgement or when they registered (VTI-EVT-053). */
-        VtcEventsRegistrationsListV0_3RosterItem: {
-            entryId: components["schemas"]["VtcEventsRegistrationsListV0_3EntryId"];
-            /** @description Plus-ones the registrant brings; 0 where none. */
-            guests: number;
-            /**
-             * @description Whether the registrant is going or maybe; the roster view shows no other status.
-             * @enum {string}
-             */
-            status: "going" | "maybe";
+            registrations?: components["schemas"]["VtcEventsRegistrationsListV0_4Registration"][];
+            /** @description Roster view: registrants going or maybe, the caller included — those named by `entryId` first, in order of `entryId`, then those named by `registrantDid`, in order of `registrantDid`. */
+            roster?: components["schemas"]["VtcEventsRegistrationsListV0_4EventRosterEntry"][];
+            view: components["schemas"]["VtcEventsRegistrationsListV0_4View"];
         };
         /**
          * @description Who may see who is registered (VTI-EVT-050). `visible`: registrants who are going or maybe see each other. `hidden`: no registrant sees another; the event's hosts do. Fixed once the event is published (VTI-EVT-051) and recorded on each registration (VTI-EVT-052). `anonymous` (VTI-EVT-210): `hidden`, and no registration names a member — each is held by its tag (VTI-EVT-213); the hosts too see a count only.
          * @enum {string}
          */
-        VtcEventsRegistrationsListV0_3RosterSetting: "visible" | "hidden" | "anonymous";
+        VtcEventsRegistrationsListV0_4RosterSetting: "visible" | "hidden" | "anonymous";
         /**
          * @description Which view the caller was given. `host`: the event's hosts — every registration, all of it (VTI-EVT-073). `roster`: a registrant on a `visible` roster — who else is going or maybe (VTI-EVT-053).
          * @enum {string}
          */
-        VtcEventsRegistrationsListV0_3View: "host" | "roster";
+        VtcEventsRegistrationsListV0_4View: "host" | "roster";
         /** @description Opaque identifier of one directory entry: `dir_` followed by 16 to 64 base64url characters. Random, scoped to one community, and stable for the life of the membership — it survives a rotation of the member's DID, which is why groups, notes and cards are keyed by it. It MUST NOT be derived from, and MUST NOT reveal, any DID of the member, and the same person's entries in two communities MUST NOT share one. Compared by exact string equality. */
         VtcEventsRegistrationsRegisterV0_3EntryId: string;
         /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
