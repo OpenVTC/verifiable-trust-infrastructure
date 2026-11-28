@@ -261,6 +261,32 @@ trustee's request exactly as received, proof included (a `trusteeStep` entry, co
 so the community and every auditor verify each step as this trustee's. That signature is what
 stops a ballot box dealing in a trustee's name and holding the election key itself.
 
+## The member's events round
+
+`vta/pcs/member/{enrol-request,enrol-accept,attest}/0.1` (VTI-EVT-212 – 215, 230): anonymous and
+persona registration for community events, gated on `pcs-voter` in the context.
+
+1. `enrol-request` takes the community's `vtc/events/classes/show` answer verbatim and the
+   classes wanted, and answers the `vtc/events/classes/enrol` request **signed as the member**
+   (`memberDid`, a key this VTA holds that the caller may act as — else `memberUnknown`). The
+   first request makes the engine's key: one per (context, community), at a path allocated
+   under the context's base, its seed taken through `key_custody::derive_pcs_events_seed` under
+   its own domain (`vta/pcs/events-key/v1`) — never the hidden-vetting key, even at the same
+   node. The blinding state is kept wrapped until the answer comes.
+2. `enrol-accept` takes the community's answer verbatim and unblinds it into class
+   credentials, kept wrapped; the blinding state is dropped. A new period's credentials
+   replace the last's.
+3. `attest` takes the event as the community showed it (with `anonymity`), the operation
+   (`anonymousRegister`, `anonymousWithdraw`, `anonymousCheckin`, `personaRegister`) and its
+   payload, and answers the document with its attestation, bound to that document's `id` and
+   signer, and the tag. An anonymous document is signed by a `did:key` made here for it alone
+   and dropped before the answer; a persona document as `personaDid` through the oracle (never
+   the member's own DID). The client sends it unchanged, from a connection that does not name
+   the member, after a pause.
+
+The cryptography is `vti_vetting_pcs::events`: new, **unaudited** protocol code over the audited
+PCS primitives.
+
 ## Audit
 
 Every task that changes state or produces an artefact is audited (`pcs.*`): the

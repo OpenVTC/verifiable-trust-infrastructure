@@ -77,6 +77,7 @@ pub mod passkey_login;
 #[cfg(feature = "webvh")]
 pub mod passkey_vms;
 pub mod pcs;
+pub mod pcs_member;
 pub mod pcs_trustee;
 pub mod pcs_voter;
 /// Personas: the DIDs this agent holds for a person, and the key it signs with as each.

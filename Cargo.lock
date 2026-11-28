@@ -12973,6 +12973,7 @@ dependencies = [
  "thiserror 2.0.21",
  "vta-sdk",
  "vti-vetting-pcs",
+ "zeroize",
 ]
 
 [[package]]

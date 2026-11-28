@@ -132,6 +132,23 @@ pub enum PcsError {
     HeldInAnotherContext(String),
     /// The engine's current key holds something a community issued: it is never replaced.
     EngineEnrolled,
+    // The member's events engine (`vta/pcs/member/*`; operations::pcs_member).
+    /// `memberDid` is not a DID this agent holds an authentication key of that the caller may
+    /// act as, or the engine for this context and community belongs to another member DID.
+    MemberUnknown(String),
+    /// A class asked for is not one the community's parameters offer.
+    ClassNotOffered(String),
+    /// No enrolment is in flight for what the community answered.
+    NoEnrolmentPending,
+    /// The community's answer does not unblind under its key.
+    PreCredentialInvalid(String),
+    /// No class credential held is for a live class of the event.
+    NoCredential,
+    /// `personaDid` is not a DID this agent holds an authentication key of that the caller may
+    /// act as.
+    PersonaUnknown(String),
+    /// The operation, its payload or its signer do not fit together.
+    OperationInvalid(String),
     App(AppError),
 }
 
@@ -244,6 +261,27 @@ impl std::fmt::Display for PcsError {
                 "the engine's current key holds a class credential, tokens or attestations from \
                  the community, and a key a community has issued to is never replaced",
             ),
+            Self::MemberUnknown(did) => write!(
+                f,
+                "this agent holds no authentication key of {did} that you may act as, or its \
+                 events engine for this community is another member's"
+            ),
+            Self::ClassNotOffered(c) => write!(f, "the community does not offer {c} to you now"),
+            Self::NoEnrolmentPending => {
+                f.write_str("no enrolment is in flight for what the community answered")
+            }
+            Self::PreCredentialInvalid(e) => {
+                write!(f, "the community's answer does not unblind: {e}")
+            }
+            Self::NoCredential => f.write_str(
+                "no class credential held is for a live class of this event: enrol for this \
+                 period first",
+            ),
+            Self::PersonaUnknown(did) => write!(
+                f,
+                "this agent holds no authentication key of {did} that you may act as"
+            ),
+            Self::OperationInvalid(e) => write!(f, "the operation cannot be built: {e}"),
             Self::App(e) => write!(f, "{e}"),
         }
     }

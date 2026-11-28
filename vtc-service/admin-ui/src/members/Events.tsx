@@ -28,6 +28,8 @@ import {
   MapPin,
   Repeat,
   Ticket as TicketIcon,
+  UserRoundX,
+  VenetianMask,
   Users,
   X,
 } from "lucide-react";
@@ -93,6 +95,20 @@ function refusal(error: unknown): string {
 
 /** The roster setting, said plainly (VTI-EVT-050). */
 export function RosterNote({ roster, host = false }: { roster: CommunityEvent["roster"]; host?: boolean }) {
+  if (roster === "anonymous") {
+    return (
+      <div className="ev-roster-note">
+        <UserRoundX size={15} aria-hidden="true" />
+        <div>
+          <strong>Anonymous registration</strong>
+          <span>
+            A registration names nobody — not even to the hosts, who see a count only.{" "}
+            {host ? "" : "Set when this event was published; it can't be changed."}
+          </span>
+        </div>
+      </div>
+    );
+  }
   return roster === "visible" ? (
     <div className="ev-roster-note">
       <Eye size={15} aria-hidden="true" />
@@ -163,7 +179,7 @@ function EventCard({ item }: { item: ListedEvent }) {
         {item.myStatus && <StatusPill status={item.myStatus} />}
         <span className="ev-roster-chip">
           {ev.roster === "visible" ? <Eye size={12} aria-hidden="true" /> : <EyeOff size={12} aria-hidden="true" />}
-          {ev.roster === "visible" ? "Visible roster" : "Hidden roster"}
+          {ev.roster === "visible" ? "Visible roster" : ev.roster === "anonymous" ? "Anonymous" : "Hidden roster"}
           {count ? ` · ${count}` : ""}
           {ev.full ? " · Full" : ""}
         </span>
@@ -698,7 +714,12 @@ export function EventPage({ eventId, challenge }: { eventId: string; challenge?:
           <ReportForm eventId={ev.eventId} />
         </div>
         <aside className="ev-aside">
-          <Rsvp key={occurrence ?? "event"} ev={ev} mine={mine} occurrence={occurrence} onChange={refresh} />
+          {ev.roster === "anonymous" ? (
+            <AnonymousPanel ev={ev} />
+          ) : (
+            <Rsvp key={occurrence ?? "event"} ev={ev} mine={mine} occurrence={occurrence} onChange={refresh} />
+          )}
+          {ev.roster !== "anonymous" && ev.anonymity && !mine && <PersonaNote ev={ev} />}
           {going && ev.status === "published" && <CheckInPanel eventId={ev.eventId} challenge={challenge} />}
           {going && ev.status === "published" && ev.tickets && <TicketPanel eventId={ev.eventId} />}
           <RosterNote roster={ev.roster} />
@@ -750,6 +771,50 @@ function AccessPanel({ access, error, pending }: { access?: AccessDetails; error
 }
 
 const LIVE = new Set(["going", "maybe", "pending", "waitlisted"]);
+
+/** When a member's class credential lapses (VTI-EVT-218), said plainly. */
+function periodEnd(ev: CommunityEvent): string {
+  const at = ev.anonymity?.periodEndsAt;
+  return at ? new Date(at).toLocaleDateString(undefined, { day: "numeric", month: "long" }) : "";
+}
+
+/**
+ * An `anonymous` event (VTI-EVT-210 – 218). The portal never registers for it: the attestation
+ * is made by the member's agent and the document sent from the wallet over a connection that
+ * does not name the member (VTI-EVT-214) — this page signs with a key the community knows.
+ */
+function AnonymousPanel({ ev }: { ev: CommunityEvent }) {
+  const a = ev.anonymity;
+  return (
+    <section className="ev-rsvp" aria-label="Anonymous registration">
+      <h2>Register anonymously</h2>
+      <p className="muted">
+        Register from your wallet. It proves you are in this event's audience without saying who you are, and the
+        community keeps your registration under a number only your wallet can make again.
+      </p>
+      {a && (
+        <p className="muted">
+          You are one of {a.holderCount} members who could register. A member who leaves can still register until{" "}
+          {periodEnd(ev)}, when this period's credentials run out.
+        </p>
+      )}
+    </section>
+  );
+}
+
+/**
+ * An event a member may register for under another of their identifiers (VTI-EVT-230): the
+ * wallet does it, as a persona, with an attestation that keeps one member to one place.
+ */
+function PersonaNote({ ev }: { ev: CommunityEvent }) {
+  return (
+    <p className="muted ev-persona-note">
+      <VenetianMask size={14} aria-hidden="true" /> Rather not be recognised? Your wallet can register you under another of
+      your identifiers. The hosts and the roster see that identifier, never you; it doesn't count toward your attendance.
+      {ev.anonymity ? ` Your membership credential lasts until ${periodEnd(ev)}.` : ""}
+    </p>
+  );
+}
 
 function Rsvp({
   ev,

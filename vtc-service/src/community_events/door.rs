@@ -119,7 +119,13 @@ pub fn check_in_counts(
     reg: &Registration,
     method: CheckInMethod,
 ) -> bool {
-    if reg.registrant_did.is_some() || reg.guest {
+    // A partner's member, a guest, a persona (VTI-EVT-232) and an anonymous registrant
+    // (VTI-EVT-216) are never counted toward a member's attendance.
+    if reg.registrant_did.is_some()
+        || reg.guest
+        || reg.entry_id.starts_with("tag:")
+        || ev.roster == super::Roster::Anonymous
+    {
         return false;
     }
     if !event_counts(ev, cal) {

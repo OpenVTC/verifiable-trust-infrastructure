@@ -68,6 +68,7 @@
 //! | Accept a caller-chosen path for a new record | [`check_explicit_key_path`] |
 //! | Sign as a delegated identity (no record) | [`check_delegated_identity_path`] |
 //! | Derive a PCS member key's seed | [`authorize_pcs_derivation`] → [`AuthorizedPcsDerivation::seed`] |
+//! | Derive a member's events key's seed (VTI-EVT-212, its own domain) | [`authorize_pcs_derivation`] → [`AuthorizedPcsDerivation::events_seed`] |
 //! | Search a context's PCS member keys for one identifier | [`authorize_pcs_search`] → [`AuthorizedPcsSearch::find`] (bounded by [`PCS_SEARCH_MAX_DERIVATIONS`]) |
 //! | Derive an instance secret (the HCP `subject.id` and `ref` keys) | [`derive_instance_secret`] → a domain-separated 32-byte key |
 //! | Raw seed bytes | [`crate::seeds::load_seed_bytes`]. **Restricted:** see below |
@@ -458,6 +459,13 @@ impl AuthorizedRecordDerivation {
 /// new tag, never this one.
 pub const PCS_MEMBER_KEY_DOMAIN: &[u8] = b"vta/pcs/member-key/v1\0";
 
+/// The domain tag of a member's **events** key's seed (`vta/pcs/member/*`,
+/// VTI-EVT-212): the key a member's class credentials for anonymous and persona
+/// registration are bound to. Its own tag, so it is never the hidden-vetting key
+/// even at the same node — the specification requires it be derived for this
+/// purpose alone.
+pub const PCS_EVENTS_KEY_DOMAIN: &[u8] = b"vta/pcs/events-key/v1\0";
+
 /// A hidden-vetting (PCS) member key's derivation, authorized: its path is
 /// strictly inside the base of the context it belongs to. Constructed only by
 /// [`authorize_pcs_derivation`], so holding one proves rules 3 and 6 were
@@ -513,25 +521,51 @@ impl AuthorizedPcsDerivation {
         keys_ks: &KeyspaceHandle,
         seed_store: &dyn SeedStore,
     ) -> Result<Zeroizing<[u8; 32]>, AppError> {
+        Ok(pcs_member_seed_of(&self.node(keys_ks, seed_store).await?))
+    }
+
+    /// The 32-byte seed a member's **events** engine builds its key from
+    /// (VTI-EVT-212): SHA-256 of [`PCS_EVENTS_KEY_DOMAIN`] and the node — never
+    /// the hidden-vetting seed [`Self::seed`] gives the same node.
+    pub async fn events_seed(
+        self,
+        keys_ks: &KeyspaceHandle,
+        seed_store: &dyn SeedStore,
+    ) -> Result<Zeroizing<[u8; 32]>, AppError> {
+        Ok(domain_seed_of(
+            PCS_EVENTS_KEY_DOMAIN,
+            &self.node(keys_ks, seed_store).await?,
+        ))
+    }
+
+    /// The SLIP-0010 node at the authorized path. Private: only a domain-separated
+    /// hash of it ever leaves this module.
+    async fn node(
+        self,
+        keys_ks: &KeyspaceHandle,
+        seed_store: &dyn SeedStore,
+    ) -> Result<ExtendedSigningKey, AppError> {
         let seed = load_seed_bytes(keys_ks, seed_store, self.seed_id)
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))?;
         let root = ExtendedSigningKey::from_seed(&seed)
             .map_err(|e| key_derivation_error(format!("failed to create BIP-32 root key: {e}")))?;
-        let node = root
-            .derive(&self.path)
-            .map_err(|e| key_derivation_error(format!("derivation failed: {e}")))?;
-        Ok(pcs_member_seed_of(&node))
+        root.derive(&self.path)
+            .map_err(|e| key_derivation_error(format!("derivation failed: {e}")))
     }
 }
 
 /// SHA-256 of [`PCS_MEMBER_KEY_DOMAIN`] and the SLIP-0010 node: a PCS member
 /// key's seed. The one place the domain separation is computed.
 fn pcs_member_seed_of(node: &ExtendedSigningKey) -> Zeroizing<[u8; 32]> {
+    domain_seed_of(PCS_MEMBER_KEY_DOMAIN, node)
+}
+
+fn domain_seed_of(domain: &[u8], node: &ExtendedSigningKey) -> Zeroizing<[u8; 32]> {
     use sha2::{Digest, Sha256};
     let node_bytes = Zeroizing::new(*node.signing_key.as_bytes());
     let mut hasher = Sha256::new();
-    hasher.update(PCS_MEMBER_KEY_DOMAIN);
+    hasher.update(domain);
     hasher.update(node_bytes.as_slice());
     Zeroizing::new(hasher.finalize().into())
 }

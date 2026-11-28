@@ -1,9 +1,11 @@
 # VTC events, meetings and the member's calendar: design
 
-Status: **phases 1, 2 and 4 implemented, and phase 5 in part** (`vtc-service::community_events`,
-`docs/03-vtc/events.md`): recurring series are served in full; anonymous events can be
-drafted behind the experimental `[events] anonymous` setting but never published, since class
-credentials, anonymous and persona registration and the member's agent side are not built yet.
+Status: **phases 1, 2, 4 and 5 implemented** (`vtc-service::community_events`,
+`docs/03-vtc/events.md`): recurring series are served in full; class credentials, anonymous
+and persona registration and the member's agent side (`vta/pcs/member/*`) are served behind
+the experimental `[events] anonymous` setting and the `vetting-pcs` build feature, on
+`vti_vetting_pcs::events` — new protocol code over the audited PCS primitives, itself
+unaudited.
 Phase 3 and phases 6 on are design. Phase 4 departs from this note in
 one place: the community does not check tickets by OpenID4VP at its own door — its door
 check-in stands in for that. Guests are charged to the VTC's operation budget for signers

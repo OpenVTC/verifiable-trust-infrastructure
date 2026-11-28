@@ -2617,6 +2617,57 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         "proofPurpose": "authentication", "created": TS, "proofValue": PCS_B58 } } })
             ),
         ),
+        // The member's events engine (`vta/pcs/member/*`, VTI-EVT-212 – 215, 230).
+        (
+            uris::TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1,
+            checked!(
+                specs::vta::pcs::member::enrol_request::v0_1::Payload,
+                specs::vta::pcs::member::enrol_request::v0_1::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY, "memberDid": MEMBER_DID,
+                    "parameters": { "suite": "ps-ddh-bls12381", "verificationKey": PCS_B58, "deployment": "community#events-pcs",
+                        "period": "2026-11", "periodEndsAt": "2026-12-01T00:00:00Z", "classes": ["member/2026-11"], "floor": 10 },
+                    "classes": ["member/2026-11"] }),
+                json!({ "document": {
+                    "id": "urn:uuid:5a1e7c3d-2b9f-4e6a-8d01-7c4b2e9f6a13",
+                    "type": "https://trusttasks.org/spec/vtc/events/classes/enrol/0.1",
+                    "issuer": MEMBER_DID, "recipient": PCS_COMMUNITY, "issuedAt": TS,
+                    "payload": { "period": "2026-11", "pcsIdentity": PCS_B58,
+                        "requests": [{ "classLabel": "member/2026-11", "request": PCS_B58 }] } } })
+            ),
+        ),
+        (
+            uris::TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_1,
+            checked!(
+                specs::vta::pcs::member::enrol_accept::v0_1::Payload,
+                specs::vta::pcs::member::enrol_accept::v0_1::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY,
+                    "response": { "period": "2026-11", "preCredentials": [{ "classLabel": "member/2026-11", "preCredential": PCS_B58 }] } }),
+                json!({ "period": "2026-11", "classes": ["member/2026-11"] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_PCS_MEMBER_ATTEST_0_1,
+            checked!(
+                specs::vta::pcs::member::attest::v0_1::Payload,
+                specs::vta::pcs::member::attest::v0_1::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY, "operation": "anonymousRegister",
+                    "event": { "eventId": "evt_QuietMeetingNov2026", "calendarId": "cal_CommunityCalendar01", "kind": "event",
+                        "status": "published", "title": "Quiet meeting",
+                        "when": { "start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H" },
+                        "audience": { "scope": "members" }, "registration": { "mode": "open" }, "roster": "anonymous",
+                        "listed": true, "goingCount": { "exact": 0 }, "full": false, "sequence": 0,
+                        "createdAt": "2026-11-20T09:00:01Z", "updatedAt": "2026-11-20T09:00:01Z",
+                        "anonymity": { "suite": "ps-ddh-bls12381", "pcsIdentity": PCS_B58, "classes": ["member/2026-11"],
+                            "period": "2026-11", "periodEndsAt": "2026-12-01T00:00:00Z", "holderCount": 12 } },
+                    "payload": { "eventId": "evt_QuietMeetingNov2026", "status": "going" } }),
+                json!({ "tag": PCS_B58, "document": {
+                    "id": "urn:uuid:7c2e4a91-3d5b-4f8e-a6c0-1b9d8e2f4a57",
+                    "type": "https://trusttasks.org/spec/vtc/events/anonymous/register/0.1",
+                    "issuer": "did:key:z6MkpVoteCastKey2222222222222222222222222222222", "recipient": PCS_COMMUNITY, "issuedAt": TS,
+                    "payload": { "eventId": "evt_QuietMeetingNov2026", "status": "going",
+                        "attestation": { "suite": "ps-ddh-bls12381", "attestation": PCS_B58, "tag": PCS_B58, "classLabel": "member/2026-11" } } } })
+            ),
+        ),
         (
             uris::TASK_VTA_PCS_VOTER_READ_0_2,
             checked!(

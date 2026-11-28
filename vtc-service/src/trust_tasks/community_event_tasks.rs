@@ -298,8 +298,16 @@ const RESPOND_CODES: RegCodes = RegCodes {
     host_decided: RESPOND_ERR_HOST_DECIDED,
 };
 
+/// Anonymous and persona registration (VTI-EVT-210 – 218, 230 – 232), on the predicate
+/// credential system: built only with `vetting-pcs`.
+#[cfg(feature = "vetting-pcs")]
+#[path = "community_event_anonymous_tasks.rs"]
+pub(crate) mod anonymous;
+
 /// Register every task this family serves.
 pub(super) fn register(routes: Routes) -> Routes {
+    #[cfg(feature = "vetting-pcs")]
+    let routes = anonymous::register(routes);
     let routes = on!(routes, cal_create::Payload => |state, ctx, doc| handle_calendar_create(state, ctx, doc));
     let routes = on!(routes, cal_update::Payload => |state, ctx, doc| handle_calendar_update(state, ctx, doc));
     let routes =
@@ -705,6 +713,12 @@ async fn visible_event(state: &AppState, who: &Viewer, id: &str) -> Result<Optio
             .partner_admitted(&ev.audience)
             .then_some(Seen { ev, cal, host, own }));
     }
+    // A persona sees only the event it registered for, or the one its attestation admits it
+    // to (VTI-EVT-230).
+    if !who.active_member && who.persona {
+        let sees = own.is_some() || who.persona_admitted;
+        return Ok(sees.then_some(Seen { ev, cal, host, own }));
+    }
     // A guest sees only the event they registered for, or the one this request admits them
     // to (VTI-EVT-152).
     if !who.active_member && who.guest {
@@ -730,7 +744,7 @@ fn registrant_key(who: &Viewer) -> Option<String> {
     match (&who.entry_id, &who.partner) {
         (Some(e), _) => Some(e.clone()),
         (None, Some(_)) => Some(who.did.clone()),
-        (None, None) if who.guest => Some(who.did.clone()),
+        (None, None) if who.guest || who.persona => Some(who.did.clone()),
         (None, None) => None,
     }
 }
@@ -842,7 +856,37 @@ async fn partner_presentation(
 async fn wire_for(state: &AppState, seen: &Seen) -> Result<Value, AppError> {
     let regs = ce::registrations_of(&state.events_ks, &seen.ev.event_id).await?;
     let hosts = hosts::entries(state, &seen.ev.event_id).await?;
-    Ok(ce::event_wire(&seen.ev, seen.host, &regs, &hosts))
+    event_wire_live(state, &seen.ev, seen.host, &regs, &hosts).await
+}
+
+/// [`ce::event_wire`], with what a member's agent attests to (`anonymity`, VTI-EVT-213, 217,
+/// 218, 230) read now: the live classes, the holder count and the period change under a stored
+/// event, so they are never stored. Every answer carrying an `Event` goes through this.
+async fn event_wire_live(
+    state: &AppState,
+    ev: &EventRecord,
+    host: bool,
+    regs: &[Registration],
+    hosts: &[String],
+) -> Result<Value, AppError> {
+    let mut w = ce::event_wire(ev, host, regs, hosts);
+    #[cfg(feature = "vetting-pcs")]
+    let live = ce::anonymity::wire(state, ev).await?;
+    #[cfg(not(feature = "vetting-pcs"))]
+    let live: Option<Value> = {
+        let _ = state;
+        None
+    };
+    match (live, w.as_object_mut()) {
+        (Some(a), Some(o)) => {
+            o.insert("anonymity".into(), a);
+        }
+        (None, Some(o)) => {
+            o.remove("anonymity");
+        }
+        _ => {}
+    }
+    Ok(w)
 }
 
 async fn event_answer(state: &AppState, doc: &Doc, seen: &Seen) -> TrustTaskOutcome {
@@ -2001,6 +2045,9 @@ async fn handle_publish(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
             );
         }
         let floor = state.config.read().await.events.floor();
+        #[cfg(feature = "vetting-pcs")]
+        let holders = tri!(&doc, ce::anonymity::holders(state, &ev.audience).await);
+        #[cfg(not(feature = "vetting-pcs"))]
         let holders = ce::class_holders(&ev.audience);
         if holders < u64::from(floor) {
             return declared_with(
@@ -2019,6 +2066,18 @@ async fn handle_publish(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
         policy_refusal(state, &who, "publish", &cal, &ev, &ev.event_id).await
     ) {
         return declared(&doc, PUBLISH_ERR_POLICY_REFUSED, why);
+    }
+    // VTI-EVT-213: an anonymous event is made an identity of its own when it is published.
+    #[cfg(feature = "vetting-pcs")]
+    if ev.roster == Roster::Anonymous {
+        let issuer = tri!(&doc, ce::anonymity::issuer(state).await);
+        let identity = tri!(
+            &doc,
+            issuer
+                .event_identity(&ev.event_id)
+                .map_err(|e| AppError::Internal(format!("event identity: {e}")))
+        );
+        ev.anonymity = Some(json!({ "pcsIdentity": identity }));
     }
     ev.status = Lifecycle::Published;
     ev.published_at = Some(now);
@@ -2169,7 +2228,9 @@ async fn handle_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     };
     let regs = tri!(&doc, ce::registrations_of(&state.events_ks, id).await);
     let hosts = tri!(&doc, hosts::entries(state, id).await);
-    let mut body = json!({ "event": ce::event_wire(&seen.ev, seen.host, &regs, &hosts) });
+    let mut body = json!({
+        "event": tri!(&doc, event_wire_live(state, &seen.ev, seen.host, &regs, &hosts).await)
+    });
     if let Some(own) = &seen.own {
         body["myRegistration"] = ce::registration_wire(own, &regs);
     }
@@ -2338,7 +2399,8 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     for (_, ev, host, occ) in &rows {
         let regs = tri!(&doc, ce::registrations_of(ks, &ev.event_id).await);
         let hosts = tri!(&doc, hosts::entries(state, &ev.event_id).await);
-        let mut item = json!({ "event": ce::event_wire(ev, *host, &regs, &hosts) });
+        let mut item =
+            json!({ "event": tri!(&doc, event_wire_live(state, ev, *host, &regs, &hosts).await) });
         if let Some(r) = own_for(&ev.event_id, occ.as_ref().map(|o| o.original.as_str())) {
             item["myStatus"] = json!(r.status.as_str());
         }
@@ -2622,7 +2684,9 @@ async fn may_register(state: &AppState, who: &Viewer, seen: &Seen) -> Result<boo
         return Ok(true);
     }
     if !who.active_member {
-        return Ok(who.partner_admitted(&seen.ev.audience) || who.guest_admitted);
+        return Ok(who.partner_admitted(&seen.ev.audience)
+            || who.guest_admitted
+            || who.persona_admitted);
     }
     let schema = schema(state).await?;
     if who.in_audience(&seen.ev.audience, &schema) {
@@ -2704,7 +2768,7 @@ async fn register_as(
         .await
         .map_err(|e| app_error_to_reject(doc, &e))?;
     // A partner's member is named by the DID they presented as (VTI-EVT-134).
-    let partner = !who.active_member && (who.partner.is_some() || who.guest);
+    let partner = !who.active_member && (who.partner.is_some() || who.guest || who.persona);
     let entry = if partner {
         who.did.clone()
     } else {
@@ -3014,10 +3078,19 @@ async fn handle_registrations(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
             Ok(x) => x,
             Err(r) => return r,
         };
+        // VTI-EVT-210: on an anonymous event the hosts see a count only, as everyone does.
+        let shown: Vec<Value> = if seen.ev.roster == Roster::Anonymous {
+            Vec::new()
+        } else {
+            page_items
+                .iter()
+                .map(|r| ce::registration_wire(r, &regs))
+                .collect()
+        };
         let mut body = json!({
             "eventId": id,
             "view": "host",
-            "registrations": page_items.iter().map(|r| ce::registration_wire(r, &regs)).collect::<Vec<_>>(),
+            "registrations": shown,
         });
         if let Some(n) = next {
             body["nextCursor"] = json!(n);
@@ -4281,10 +4354,11 @@ async fn handle_occurrence_update(
     );
     let hosts = tri!(&doc, hosts::entries(state, &ev.event_id).await);
     let _ = cal;
+    let wire = tri!(&doc, event_wire_live(state, &ev, true, &regs, &hosts).await);
     success_response(
         &doc,
         json!({
-            "event": ce::event_wire(&ev, true, &regs, &hosts),
+            "event": wire,
             "occurrence": after.wire(),
         }),
     )
@@ -4513,12 +4587,17 @@ async fn handle_split(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
     let next_regs = tri!(&doc, ce::registrations_of(ks, &next.event_id).await);
     let ended_hosts = tri!(&doc, hosts::entries(state, &ev.event_id).await);
     let next_hosts = tri!(&doc, hosts::entries(state, &next.event_id).await);
+    let ended = tri!(
+        &doc,
+        event_wire_live(state, &ev, true, &ended_regs, &ended_hosts).await
+    );
+    let continuation = tri!(
+        &doc,
+        event_wire_live(state, &next, true, &next_regs, &next_hosts).await
+    );
     success_response(
         &doc,
-        json!({
-            "ended": ce::event_wire(&ev, true, &ended_regs, &ended_hosts),
-            "continuation": ce::event_wire(&next, true, &next_regs, &next_hosts),
-        }),
+        json!({ "ended": ended, "continuation": continuation }),
     )
 }
 

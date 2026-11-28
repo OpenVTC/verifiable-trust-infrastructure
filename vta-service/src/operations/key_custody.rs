@@ -253,6 +253,36 @@ pub async fn derive_pcs_member_seed(
     authorized.seed(keys_ks, seed_store).await
 }
 
+/// The seed of a member's **events** key (`vta/pcs/member/*`, VTI-EVT-212): the
+/// same custody as [`derive_pcs_member_seed`] — the path is held to the context's
+/// base and a refusal is audited — under the events key's own domain, so it is
+/// never the hidden-vetting key, even at the same path.
+#[allow(clippy::too_many_arguments)]
+pub async fn derive_pcs_events_seed(
+    contexts_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    seed_store: &dyn SeedStore,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    context_id: &str,
+    path: &str,
+    seed_id: Option<u32>,
+    channel: &str,
+) -> Result<zeroize::Zeroizing<[u8; 32]>, AppError> {
+    let base = get_context(contexts_ks, context_id)
+        .await?
+        .map(|c| c.base_path)
+        .unwrap_or_default();
+    let authorized = match custody::authorize_pcs_derivation(path, context_id, &base, seed_id) {
+        Ok(a) => a,
+        Err(v) => {
+            report(audit_sink, actor, &v, None, Some(context_id), channel).await;
+            return Err(v.into());
+        }
+    };
+    authorized.events_seed(keys_ks, seed_store).await
+}
+
 /// Audit action for a search over a context's PCS member keys.
 pub const PCS_KEY_SEARCH_ACTION: &str = "key.pcs_search";
 

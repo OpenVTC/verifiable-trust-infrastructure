@@ -1618,3 +1618,170 @@ mod voter_tests;
 #[cfg(test)]
 #[path = "pcs_trustee_tests.rs"]
 mod trustee_tests;
+
+// ─── The member's events engine (`vta/pcs/member/*`, VTI-EVT-212 – 215, 230) ────────────────
+
+/// Capability, payload and context for a member events task. The engine holds a key the member
+/// takes part anonymously with, as the voter role does, so it is gated on `pcs-voter`.
+async fn member_preamble<P: DeserializeOwned>(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+) -> Result<(String, String), TrustTaskOutcome> {
+    require_capability(state, auth, doc, Capability::PcsVoter, "pcs voter").await?;
+    parse_payload::<P>(doc)?;
+    let context = str_of(doc, "contextId").to_string();
+    require_context(doc, auth, &context)?;
+    Ok((context, str_of(doc, "community").to_string()))
+}
+
+/// `vta/pcs/member/enrol-request/0.1`: the blinded class requests, as a signed
+/// `vtc/events/classes/enrol` request for the client to send unchanged.
+pub(super) async fn handle_member_enrol_request(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use spec::member::enrol_request::v0_1 as t;
+    let (context, community) = match member_preamble::<t::Payload>(state, auth, &doc).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let classes: Vec<String> = doc.payload["classes"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    match crate::operations::pcs_member::enrol_request(
+        state,
+        &caller(auth),
+        auth,
+        &context,
+        &community,
+        str_of(&doc, "memberDid"),
+        &value_of(&doc, "parameters"),
+        &classes,
+    )
+    .await
+    {
+        Ok(document) => {
+            audit(
+                state,
+                "pcs.member.enrol_request",
+                auth,
+                &community,
+                &context,
+                None,
+            )
+            .await;
+            respond::<t::Response>(&doc, json!({ "document": document }))
+        }
+        Err(e) => refuse(&doc, e, |e| match e {
+            PcsError::UnsupportedSuite(_) => Some(t::error_codes::UNSUPPORTED_SUITE),
+            PcsError::ParametersInvalid(_) => Some(t::error_codes::PARAMETERS_INVALID),
+            PcsError::MemberUnknown(_) => Some(t::error_codes::MEMBER_UNKNOWN),
+            PcsError::ClassNotOffered(_) => Some(t::error_codes::CLASS_NOT_OFFERED),
+            _ => None,
+        }),
+    }
+}
+
+/// `vta/pcs/member/enrol-accept/0.1`: unblind the community's answer into class credentials.
+pub(super) async fn handle_member_enrol_accept(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use spec::member::enrol_accept::v0_1 as t;
+    let (context, community) = match member_preamble::<t::Payload>(state, auth, &doc).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match crate::operations::pcs_member::enrol_accept(
+        state,
+        &caller(auth),
+        &context,
+        &community,
+        &value_of(&doc, "response"),
+    )
+    .await
+    {
+        Ok(held) => {
+            audit(
+                state,
+                "pcs.member.enrol_accept",
+                auth,
+                &community,
+                &context,
+                None,
+            )
+            .await;
+            respond::<t::Response>(&doc, held)
+        }
+        Err(e) => refuse(&doc, e, |e| match e {
+            PcsError::UnsupportedSuite(_) => Some(t::error_codes::UNSUPPORTED_SUITE),
+            PcsError::ParametersInvalid(_) => Some(t::error_codes::PARAMETERS_INVALID),
+            PcsError::NoEnrolmentPending => Some(t::error_codes::NO_ENROLMENT_PENDING),
+            PcsError::PreCredentialInvalid(_) => Some(t::error_codes::PRE_CREDENTIAL_INVALID),
+            _ => None,
+        }),
+    }
+}
+
+/// `vta/pcs/member/attest/0.1`: the anonymous or persona document, with its attestation to the
+/// event's identity. Audited without the event, the tag or the persona: the row says only that
+/// the member's engine attested for this community.
+pub(super) async fn handle_member_attest(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use crate::operations::pcs_member::Operation;
+    use spec::member::attest::v0_1 as t;
+    let (context, community) = match member_preamble::<t::Payload>(state, auth, &doc).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let codes = |e: &PcsError| match e {
+        PcsError::UnsupportedSuite(_) => Some(t::error_codes::UNSUPPORTED_SUITE),
+        PcsError::ParametersInvalid(_) => Some(t::error_codes::PARAMETERS_INVALID),
+        PcsError::NoCredential => Some(t::error_codes::NO_CREDENTIAL),
+        PcsError::PersonaUnknown(_) => Some(t::error_codes::PERSONA_UNKNOWN),
+        PcsError::OperationInvalid(_) => Some(t::error_codes::OPERATION_INVALID),
+        _ => None,
+    };
+    let Some(operation) = Operation::parse(str_of(&doc, "operation")) else {
+        return refuse(
+            &doc,
+            PcsError::OperationInvalid("unknown operation".into()),
+            codes,
+        );
+    };
+    match crate::operations::pcs_member::attest(
+        state,
+        &caller(auth),
+        auth,
+        &context,
+        &community,
+        &value_of(&doc, "event"),
+        operation,
+        &value_of(&doc, "payload"),
+        doc.payload.get("personaDid").and_then(Value::as_str),
+    )
+    .await
+    {
+        Ok((document, tag)) => {
+            audit(state, "pcs.member.attest", auth, &community, &context, None).await;
+            respond::<t::Response>(&doc, json!({ "document": document, "tag": tag }))
+        }
+        Err(e) => refuse(&doc, e, codes),
+    }
+}
+
+#[cfg(test)]
+#[path = "pcs_member_tests.rs"]
+mod member_tests;

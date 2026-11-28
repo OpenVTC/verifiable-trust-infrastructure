@@ -3078,6 +3078,13 @@ dispatch_table! {
         [ Mutating Metadata true ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_VOTER_READ_0_7 => pcs::handle_voter_read
         [ None Metadata false ],
+    // The member's events engine (`vta/pcs/member/*`, VTI-EVT-212 – 215, 230).
+    vta_sdk::trust_tasks::TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1 => pcs::handle_member_enrol_request
+        [ Mutating Metadata true ],
+    vta_sdk::trust_tasks::TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_1 => pcs::handle_member_enrol_accept
+        [ Mutating Metadata true ],
+    vta_sdk::trust_tasks::TASK_VTA_PCS_MEMBER_ATTEST_0_1 => pcs::handle_member_attest
+        [ Mutating Metadata true ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_VOTER_READ_0_6 => pcs::handle_voter_read
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_VOTER_READ_0_3 => pcs::handle_voter_read
