@@ -43,6 +43,10 @@ import type {
   EventInvitationLink,
   EventAnnouncement,
   EventCheckinChallengeResponse,
+  EventOccurrencesUpdatePayload,
+  EventOccurrencesUpdateResponse,
+  EventSeriesSplitPayload,
+  EventSeriesSplitResponse,
   EventCheckinRecordResponse,
   EventCheckinListResponse,
   EventCheckIn,
@@ -54,16 +58,16 @@ export type { EventInvitation, EventInvitationLink, EventAnnouncement, EventChec
 export const CALENDARS_CREATE = "https://trusttasks.org/spec/vtc/events/calendars/create/0.2";
 export const CALENDARS_UPDATE = "https://trusttasks.org/spec/vtc/events/calendars/update/0.2";
 export const CALENDARS_LIST = "https://trusttasks.org/spec/vtc/events/calendars/list/0.2";
-export const CREATE = "https://trusttasks.org/spec/vtc/events/create/0.3";
-export const UPDATE = "https://trusttasks.org/spec/vtc/events/update/0.3";
-export const PUBLISH = "https://trusttasks.org/spec/vtc/events/publish/0.3";
-export const CANCEL = "https://trusttasks.org/spec/vtc/events/cancel/0.3";
+export const CREATE = "https://trusttasks.org/spec/vtc/events/create/0.4";
+export const UPDATE = "https://trusttasks.org/spec/vtc/events/update/0.4";
+export const PUBLISH = "https://trusttasks.org/spec/vtc/events/publish/0.4";
+export const CANCEL = "https://trusttasks.org/spec/vtc/events/cancel/0.4";
 export const DELETE = "https://trusttasks.org/spec/vtc/events/delete/0.1";
-export const SHOW = "https://trusttasks.org/spec/vtc/events/show/0.3";
-export const LIST = "https://trusttasks.org/spec/vtc/events/list/0.3";
-export const REGISTRATIONS_LIST = "https://trusttasks.org/spec/vtc/events/registrations/list/0.2";
-export const REGISTRATIONS_DECIDE = "https://trusttasks.org/spec/vtc/events/registrations/decide/0.2";
-export const REGISTRATIONS_REMOVE = "https://trusttasks.org/spec/vtc/events/registrations/remove/0.2";
+export const SHOW = "https://trusttasks.org/spec/vtc/events/show/0.4";
+export const LIST = "https://trusttasks.org/spec/vtc/events/list/0.4";
+export const REGISTRATIONS_LIST = "https://trusttasks.org/spec/vtc/events/registrations/list/0.3";
+export const REGISTRATIONS_DECIDE = "https://trusttasks.org/spec/vtc/events/registrations/decide/0.3";
+export const REGISTRATIONS_REMOVE = "https://trusttasks.org/spec/vtc/events/registrations/remove/0.3";
 export const HOSTS_APPOINT = "https://trusttasks.org/spec/vtc/events/hosts/appoint/0.1";
 export const HOSTS_REMOVE = "https://trusttasks.org/spec/vtc/events/hosts/remove/0.1";
 export const HOSTS_LIST = "https://trusttasks.org/spec/vtc/events/hosts/list/0.1";
@@ -74,9 +78,11 @@ export const LINKS_CREATE = "https://trusttasks.org/spec/vtc/events/invitations/
 export const LINKS_REVOKE = "https://trusttasks.org/spec/vtc/events/invitations/links/revoke/0.1";
 export const ANNOUNCEMENTS_SEND = "https://trusttasks.org/spec/vtc/events/announcements/send/0.1";
 export const ANNOUNCEMENTS_LIST = "https://trusttasks.org/spec/vtc/events/announcements/list/0.1";
-export const CHECKIN_CHALLENGE = "https://trusttasks.org/spec/vtc/events/checkin/challenge/0.1";
-export const CHECKIN_RECORD = "https://trusttasks.org/spec/vtc/events/checkin/record/0.1";
-export const CHECKIN_LIST = "https://trusttasks.org/spec/vtc/events/checkin/list/0.1";
+export const CHECKIN_CHALLENGE = "https://trusttasks.org/spec/vtc/events/checkin/challenge/0.2";
+export const CHECKIN_RECORD = "https://trusttasks.org/spec/vtc/events/checkin/record/0.2";
+export const CHECKIN_LIST = "https://trusttasks.org/spec/vtc/events/checkin/list/0.2";
+export const OCCURRENCES_UPDATE = "https://trusttasks.org/spec/vtc/events/occurrences/update/0.1";
+export const SERIES_SPLIT = "https://trusttasks.org/spec/vtc/events/series/split/0.1";
 
 /** Runs the community's calendars and every event (qualified: a group's calendar, or one event). */
 export const EVENTS_MANAGE = "vtc.events.manage";
@@ -157,6 +163,24 @@ export async function listEvents(filters: Omit<EventListPayload, "cursor" | "lim
 }
 
 export const showEvent = (eventId: string) => postSignedRead<EventShowResponse>(SHOW, { eventId });
+
+export type Occurrence = NonNullable<EventShowResponse["occurrences"]>[number];
+
+/** A series' occurrences from now for the next 400 days, expanded by the community (VTI-EVT-192). */
+export async function showOccurrences(eventId: string): Promise<Occurrence[]> {
+  const from = new Date();
+  const to = new Date(from.getTime() + 400 * 86400_000);
+  const iso = (d: Date) => d.toISOString().replace(/\.\d{3}Z$/, "Z");
+  const r = await postSignedRead<EventShowResponse>(SHOW, { eventId, from: iso(from), to: iso(to) });
+  return r.occurrences ?? [];
+}
+
+/** Change or cancel one occurrence of a series (VTI-EVT-193). */
+export const updateOccurrence = (p: EventOccurrencesUpdatePayload) =>
+  postSignedTrustTask<EventOccurrencesUpdateResponse>(OCCURRENCES_UPDATE, p);
+
+/** Change a series from one occurrence onward (VTI-EVT-197). */
+export const splitSeries = (p: EventSeriesSplitPayload) => postSignedTrustTask<EventSeriesSplitResponse>(SERIES_SPLIT, p);
 
 export const createEvent = (p: EventDraft) =>
   postSignedTrustTask<EventCreateResponse>(CREATE, p).then((r) => r.event);

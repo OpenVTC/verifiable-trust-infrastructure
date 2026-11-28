@@ -7,7 +7,7 @@
 //!
 //! # Receipts as received
 //!
-//! A community's signed reply to a registration (`vtc/events/registrations/register/0.2`
+//! A community's signed reply to a registration (`vtc/events/registrations/register/0.3`
 //! `#response` and its siblings) is the principal's evidence. A client that receives one hands
 //! it to the VTA with [`VtaClient::calendar_receipts_deposit_json`] **exactly as received** —
 //! the received JSON itself, never a value re-serialised from a typed form, which would no

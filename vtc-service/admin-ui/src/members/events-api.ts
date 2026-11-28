@@ -38,13 +38,13 @@ import type {
 import { send } from "./directory-api";
 
 export const EVENTS_CALENDARS_TASK = "https://trusttasks.org/spec/vtc/events/calendars/list/0.2";
-export const EVENTS_LIST_TASK = "https://trusttasks.org/spec/vtc/events/list/0.3";
-export const EVENTS_SHOW_TASK = "https://trusttasks.org/spec/vtc/events/show/0.3";
-export const EVENTS_MINE_TASK = "https://trusttasks.org/spec/vtc/events/mine/list/0.2";
-export const EVENTS_ACCESS_TASK = "https://trusttasks.org/spec/vtc/events/access/show/0.1";
-export const EVENTS_REGISTER_TASK = "https://trusttasks.org/spec/vtc/events/registrations/register/0.2";
-export const EVENTS_WITHDRAW_TASK = "https://trusttasks.org/spec/vtc/events/registrations/withdraw/0.2";
-export const EVENTS_ROSTER_TASK = "https://trusttasks.org/spec/vtc/events/registrations/list/0.2";
+export const EVENTS_LIST_TASK = "https://trusttasks.org/spec/vtc/events/list/0.4";
+export const EVENTS_SHOW_TASK = "https://trusttasks.org/spec/vtc/events/show/0.4";
+export const EVENTS_MINE_TASK = "https://trusttasks.org/spec/vtc/events/mine/list/0.3";
+export const EVENTS_ACCESS_TASK = "https://trusttasks.org/spec/vtc/events/access/show/0.2";
+export const EVENTS_REGISTER_TASK = "https://trusttasks.org/spec/vtc/events/registrations/register/0.3";
+export const EVENTS_WITHDRAW_TASK = "https://trusttasks.org/spec/vtc/events/registrations/withdraw/0.3";
+export const EVENTS_ROSTER_TASK = "https://trusttasks.org/spec/vtc/events/registrations/list/0.3";
 export const EVENTS_REPORT_TASK = "https://trusttasks.org/spec/vtc/events/report/0.1";
 export const EVENTS_INVITATIONS_TASK = "https://trusttasks.org/spec/vtc/events/invitations/list/0.1";
 export const EVENTS_RESPOND_TASK = "https://trusttasks.org/spec/vtc/events/invitations/respond/0.1";
@@ -53,7 +53,7 @@ export const EVENTS_OPTOUT_SET_TASK = "https://trusttasks.org/spec/vtc/events/op
 export const EVENTS_OPTOUT_LIST_TASK = "https://trusttasks.org/spec/vtc/events/optouts/list/0.1";
 export const EVENTS_ANNOUNCEMENTS_TASK = "https://trusttasks.org/spec/vtc/events/announcements/list/0.1";
 export const EVENTS_TICKET_TASK = "https://trusttasks.org/spec/vtc/events/tickets/show/0.1";
-export const EVENTS_CHECKIN_TASK = "https://trusttasks.org/spec/vtc/events/checkin/record/0.1";
+export const EVENTS_CHECKIN_TASK = "https://trusttasks.org/spec/vtc/events/checkin/record/0.2";
 export const EVENTS_ATTENDANCE_TASK = "https://trusttasks.org/spec/vtc/events/attendance/show/0.1";
 
 export type Calendar = EventCalendarsListResponse["items"][number];
@@ -98,16 +98,26 @@ export const showEvent = (eventId: string) => send<EventShowResponse>(EVENTS_SHO
 export const listMine = () => send<EventMineListResponse>(EVENTS_MINE_TASK, { limit: 100 }).then((r) => r.items);
 
 /** Where it happens, released to a registrant who is going (VTI-EVT-060). */
-export const showAccess = (eventId: string) =>
-  send<EventAccessShowResponse>(EVENTS_ACCESS_TASK, { eventId }).then((r) => r.access);
+export const showAccess = (eventId: string, occurrence?: string) =>
+  send<EventAccessShowResponse>(EVENTS_ACCESS_TASK, { eventId, ...(occurrence ? { occurrence } : {}) }).then((r) => r.access);
+
+export type Occurrence = NonNullable<EventShowResponse["occurrences"]>[number];
+
+/** A series' occurrences over the next 400 days, expanded by the community (VTI-EVT-192). */
+export const showOccurrences = (eventId: string) => {
+  const from = new Date();
+  const to = new Date(from.getTime() + 400 * 86400_000);
+  const iso = (d: Date) => d.toISOString().replace(/\.\d{3}Z$/, "Z");
+  return send<EventShowResponse>(EVENTS_SHOW_TASK, { eventId, from: iso(from), to: iso(to) }).then((r) => r.occurrences ?? []);
+};
 
 /** Register, or change a registration; the answer is the member's receipt (VTI-EVT-092). */
 export const register = (p: EventRegistrationsRegisterPayload) =>
   send<EventRegistrationsRegisterResponse>(EVENTS_REGISTER_TASK, p);
 
 /** Withdraw: always allowed (VTI-EVT-037). */
-export const withdraw = (eventId: string) =>
-  send<EventRegistrationsWithdrawResponse>(EVENTS_WITHDRAW_TASK, { eventId });
+export const withdraw = (eventId: string, occurrence?: string) =>
+  send<EventRegistrationsWithdrawResponse>(EVENTS_WITHDRAW_TASK, { eventId, ...(occurrence ? { occurrence } : {}) });
 
 /** Who else is going or maybe, on a `visible` roster only (VTI-EVT-053). */
 export const listRoster = (eventId: string) =>

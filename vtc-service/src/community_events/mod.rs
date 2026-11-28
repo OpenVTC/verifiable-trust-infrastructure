@@ -31,6 +31,7 @@ pub mod hosts;
 pub mod identity;
 pub mod invitations;
 pub mod policy;
+pub mod series;
 pub mod tickets;
 
 use std::collections::BTreeSet;
@@ -74,6 +75,18 @@ pub struct EventsConfig {
     /// Default 10.
     #[serde(default = "ten")]
     pub announcements_per_day: u32,
+    /// **Experimental.** Anonymous registration (VTI-EVT-210 – 218): whether this community
+    /// runs its predicate credential system for its members, so an event may have the roster
+    /// setting `anonymous`. Off by default, and set only in the configuration file — never by
+    /// `config/patch`. Class credentials are not issued yet (`vtc/events/classes/*` is not
+    /// served), so no member holds one and an `anonymous` event is never published: its
+    /// publication is refused `anonymitySetTooSmall` (VTI-EVT-217).
+    #[serde(default)]
+    pub anonymous: bool,
+    /// The fewest holders of a live class of an `anonymous` event's audience for it to be
+    /// published (VTI-EVT-217). Never below 10, whatever is configured.
+    #[serde(default = "ten")]
+    pub anonymity_floor: u32,
 }
 
 fn twenty() -> u32 {
@@ -98,6 +111,8 @@ impl Default for EventsConfig {
             answers_retention_days: 30,
             invitations_per_day: 20,
             announcements_per_day: 10,
+            anonymous: false,
+            anonymity_floor: 10,
         }
     }
 }
@@ -107,6 +122,24 @@ impl EventsConfig {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
+
+    /// The floor VTI-EVT-217 applies: the configured one, never below 10.
+    #[must_use]
+    pub fn floor(&self) -> u32 {
+        self.anonymity_floor.max(MIN_ANONYMITY_FLOOR)
+    }
+}
+
+/// The lowest floor an `anonymous` event's audience may have (VTI-EVT-217).
+pub const MIN_ANONYMITY_FLOOR: u32 = 10;
+
+/// How many members hold a class credential for a live class of `audience` in the current
+/// period (VTI-EVT-217). This community issues no class credential yet
+/// (`vtc/events/classes/enrol` is not served — VTI-EVT-212 is recorded as unmet), so no member
+/// holds one, and an `anonymous` event is never published.
+#[must_use]
+pub fn class_holders(_audience: &Value) -> u64 {
+    0
 }
 
 /// The count threshold when an event names none (VTI-EVT-054).
@@ -271,6 +304,8 @@ fn resolve_local(tz: &chrono_tz::Tz, local: NaiveDateTime) -> Option<DateTime<Ut
 pub enum Roster {
     Visible,
     Hidden,
+    /// `hidden`, and no registration names a member (VTI-EVT-210).
+    Anonymous,
 }
 
 impl Roster {
@@ -279,6 +314,7 @@ impl Roster {
         match self {
             Self::Visible => "visible",
             Self::Hidden => "hidden",
+            Self::Anonymous => "anonymous",
         }
     }
     #[must_use]
@@ -286,6 +322,7 @@ impl Roster {
         match s {
             "visible" => Some(Self::Visible),
             "hidden" => Some(Self::Hidden),
+            "anonymous" => Some(Self::Anonymous),
             _ => None,
         }
     }
@@ -478,6 +515,22 @@ pub struct EventRecord {
     /// The badge offered on check-in (VTI-EVT-186).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attendance_badge: Option<String>,
+    /// On a series: its rule and the changes to single occurrences, as received and checked
+    /// (VTI-EVT-190, 193).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurrence: Option<Value>,
+    /// On a series: what a registration is for, fixed at publish (VTI-EVT-194).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_scope: Option<RegScope>,
+    /// Registration must be identified, fixed at publish (VTI-EVT-231).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub identified: bool,
+    /// The series this one continues, or that continues it (VTI-EVT-197): `EventSeriesLink`s.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_to: Vec<Value>,
+    /// On a published `anonymous` event: `EventAnonymity` (VTI-EVT-213).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anonymity: Option<Value>,
     pub sequence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_reason: Option<String>,
@@ -489,6 +542,32 @@ pub struct EventRecord {
     pub updated_at: DateTime<Utc>,
     /// The creator's directory entry.
     pub created_by: String,
+}
+
+/// `EventRegistrationScope` (VTI-EVT-194).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RegScope {
+    Series,
+    Occurrence,
+}
+
+impl RegScope {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Series => "series",
+            Self::Occurrence => "occurrence",
+        }
+    }
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "series" => Some(Self::Series),
+            "occurrence" => Some(Self::Occurrence),
+            _ => None,
+        }
+    }
 }
 
 /// `RegistrationMode` (VTI-EVT-031).
@@ -568,7 +647,17 @@ impl EventRecord {
     /// Whether it has ended at `now` — read from its time, never stored (VTI-EVT-004).
     #[must_use]
     pub fn ended(&self, now: DateTime<Utc>) -> bool {
+        if self.recurrence.is_some() {
+            // A series has ended when its last occurrence has (VTI-EVT-194).
+            return series::all(self).is_ok_and(|all| all.iter().all(|o| o.end <= now));
+        }
         self.interval().is_ok_and(|(_, end)| end <= now)
+    }
+
+    /// Whether this is a series registered by occurrence (VTI-EVT-194).
+    #[must_use]
+    pub fn by_occurrence(&self) -> bool {
+        self.recurrence.is_some() && self.registration_scope == Some(RegScope::Occurrence)
     }
 
     #[must_use]
@@ -579,9 +668,27 @@ impl EventRecord {
     /// When registrations close: `closesAt`, or the event's start (VTI-EVT-038).
     #[must_use]
     pub fn closes_at(&self) -> Option<DateTime<Utc>> {
-        self.settings()
-            .closes_at
-            .or_else(|| self.interval().ok().map(|(s, _)| s))
+        self.closes_at_for(None)
+    }
+
+    /// When registrations for `occurrence` close: `closesAt`, or that occurrence's start. A
+    /// registration for a whole series stays open until its last occurrence starts, since it
+    /// counts for every occurrence not yet ended (VTI-EVT-194).
+    #[must_use]
+    pub fn closes_at_for(&self, occurrence: Option<&series::Occurrence>) -> Option<DateTime<Utc>> {
+        if let Some(t) = self.settings().closes_at {
+            return Some(t);
+        }
+        match (occurrence, &self.recurrence) {
+            (Some(o), _) => Some(o.start),
+            (None, Some(_)) => series::all(self)
+                .ok()?
+                .iter()
+                .filter(|o| !o.cancelled)
+                .map(|o| o.start)
+                .max(),
+            (None, None) => self.interval().ok().map(|(s, _)| s),
+        }
     }
 
     #[must_use]
@@ -661,6 +768,14 @@ pub struct Registration {
     /// Their ticket, kept exactly as issued (VTI-EVT-170, VTI-EVT-174).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<Ticket>,
+    /// On a series registered by occurrence: the occurrence, by its original start
+    /// (VTI-EVT-194). Part of the registration's key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<String>,
+    /// On a registration for a whole series: its check-in to each occurrence, by original
+    /// start (VTI-EVT-195). `checked_in` is used for every other registration.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub occurrence_check_ins: std::collections::BTreeMap<String, CheckIn>,
     pub status: RegStatus,
     pub guests: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -892,8 +1007,12 @@ pub async fn events(ks: &KeyspaceHandle) -> Result<Vec<EventRecord>, AppError> {
 pub async fn delete_event(ks: &KeyspaceHandle, id: &str) -> Result<(), AppError> {
     for reg in registrations_of(ks, id).await? {
         ks.remove(rid_key(&reg.registration_id)).await?;
-        ks.remove(mreg_key(&reg.entry_id, id)).await?;
-        ks.remove(reg_key(id, &reg.entry_id)).await?;
+        let held = match &reg.occurrence {
+            Some(o) => format!("{id}@{o}"),
+            None => id.to_string(),
+        };
+        ks.remove(mreg_key(&reg.entry_id, &held)).await?;
+        ks.remove(reg_key(id, &reg.slot())).await?;
     }
     ks.remove(evt_key(id)).await
 }
@@ -926,14 +1045,63 @@ pub async fn registration_by_id(
 /// # Errors
 /// A store failure.
 pub async fn put_registration(ks: &KeyspaceHandle, reg: &Registration) -> Result<(), AppError> {
+    let slot = reg.slot();
     ks.insert_raw(
         rid_key(&reg.registration_id),
-        format!("{} {}", reg.event_id, reg.entry_id).into_bytes(),
+        format!("{} {slot}", reg.event_id).into_bytes(),
     )
     .await?;
-    ks.insert_raw(mreg_key(&reg.entry_id, &reg.event_id), Vec::new())
+    let held = match &reg.occurrence {
+        Some(o) => format!("{}@{o}", reg.event_id),
+        None => reg.event_id.clone(),
+    };
+    ks.insert_raw(mreg_key(&reg.entry_id, &held), Vec::new())
         .await?;
-    ks.insert(reg_key(&reg.event_id, &reg.entry_id), reg).await
+    ks.insert(reg_key(&reg.event_id, &slot), reg).await
+}
+
+/// Remove one registration and its indexes, as moving it to a series' continuation does
+/// (VTI-EVT-197).
+///
+/// # Errors
+/// A store failure.
+pub async fn remove_registration(ks: &KeyspaceHandle, reg: &Registration) -> Result<(), AppError> {
+    let held = match &reg.occurrence {
+        Some(o) => format!("{}@{o}", reg.event_id),
+        None => reg.event_id.clone(),
+    };
+    ks.remove(rid_key(&reg.registration_id)).await?;
+    ks.remove(mreg_key(&reg.entry_id, &held)).await?;
+    ks.remove(reg_key(&reg.event_id, &reg.slot())).await
+}
+
+/// Where a registration is kept within its event: the registrant, and on a series registered
+/// by occurrence the occurrence too (VTI-EVT-194), so one registrant holds one registration
+/// per occurrence.
+#[must_use]
+pub fn slot(entry: &str, occurrence: Option<&str>) -> String {
+    match occurrence {
+        Some(o) => format!("{entry}@{o}"),
+        None => entry.to_string(),
+    }
+}
+
+impl Registration {
+    /// Its key within its event ([`slot`]).
+    #[must_use]
+    pub fn slot(&self) -> String {
+        slot(&self.entry_id, self.occurrence.as_deref())
+    }
+
+    /// Its check-in to `occurrence` (VTI-EVT-195): on a registration for a whole series, the
+    /// one recorded against that occurrence; otherwise its own.
+    #[must_use]
+    pub fn check_in_for(&self, occurrence: Option<&str>) -> Option<&CheckIn> {
+        match occurrence {
+            Some(o) if self.occurrence.is_none() => self.occurrence_check_ins.get(o),
+            _ => self.checked_in.as_ref(),
+        }
+    }
 }
 
 /// Every registration for `event`.
@@ -961,9 +1129,14 @@ pub async fn registrations_by(
         let Ok(key) = String::from_utf8(key) else {
             continue;
         };
-        if let Some(event) = key.strip_prefix(&prefix)
-            && let Some(r) = get_registration(ks, event, entry).await?
-        {
+        let Some(held) = key.strip_prefix(&prefix) else {
+            continue;
+        };
+        let (event, occurrence) = match held.split_once('@') {
+            Some((e, o)) => (e, Some(o)),
+            None => (held, None),
+        };
+        if let Some(r) = get_registration(ks, event, &slot(entry, occurrence)).await? {
             out.push(r);
         }
     }
@@ -1015,6 +1188,43 @@ pub fn places_taken(regs: &[Registration]) -> u32 {
         .filter(|r| r.status == RegStatus::Going)
         .map(|r| 1 + r.guests)
         .sum()
+}
+
+/// The registrations that hold places in `occurrence` (VTI-EVT-195): every one for the whole
+/// series, and those for that occurrence. `None` is the event itself (or a series registered
+/// as a whole), which every registration concerns.
+#[must_use]
+pub fn regs_for(regs: &[Registration], occurrence: Option<&str>) -> Vec<Registration> {
+    regs.iter()
+        .filter(|r| match (occurrence, &r.occurrence) {
+            (None, _) | (_, None) => true,
+            (Some(o), Some(ro)) => o == ro,
+        })
+        .cloned()
+        .collect()
+}
+
+/// [`promote`], applied to each occurrence on its own where the series is registered by
+/// occurrence (VTI-EVT-195), else to the event.
+#[must_use]
+pub fn promote_all(
+    ev: &EventRecord,
+    regs: &[Registration],
+    now: DateTime<Utc>,
+) -> Vec<Registration> {
+    if ev.registration_scope != Some(RegScope::Occurrence) {
+        return promote(ev, regs, now);
+    }
+    let mut occurrences: Vec<&str> = regs
+        .iter()
+        .filter_map(|r| r.occurrence.as_deref())
+        .collect();
+    occurrences.sort_unstable();
+    occurrences.dedup();
+    occurrences
+        .into_iter()
+        .flat_map(|o| promote(ev, &regs_for(regs, Some(o)), now))
+        .collect()
 }
 
 /// Whether `extra` more people fit.
@@ -1110,7 +1320,7 @@ pub async fn on_departure(
             && !ev.ended(now)
         {
             let regs = registrations_of(ks, &ev.event_id).await?;
-            for moved in promote(&ev, &regs, now) {
+            for moved in promote_all(&ev, &regs, now) {
                 put_registration(ks, &moved).await?;
             }
         }
@@ -1649,7 +1859,37 @@ pub fn event_wire(ev: &EventRecord, host: bool, regs: &[Registration], hosts: &[
     if let Some(b) = &ev.attendance_badge {
         o.insert("attendanceBadge".into(), json!(b));
     }
-    let going = places_taken(regs);
+    if let Some(r) = &ev.recurrence {
+        o.insert("recurrence".into(), recurrence_wire(r, host));
+        o.insert(
+            "registrationScope".into(),
+            json!(ev.registration_scope.unwrap_or(RegScope::Series).as_str()),
+        );
+    }
+    if ev.identified {
+        o.insert("identified".into(), json!(true));
+    }
+    if !ev.related_to.is_empty() {
+        o.insert("relatedTo".into(), json!(ev.related_to));
+    }
+    if let Some(a) = &ev.anonymity {
+        o.insert("anonymity".into(), a.clone());
+    }
+    // On a series registered by occurrence, the counts are its next occurrence's
+    // (VTI-EVT-195): each occurrence has its places on its own.
+    let counted = match (ev.registration_scope, &ev.recurrence) {
+        (Some(RegScope::Occurrence), Some(_)) => {
+            let now = Utc::now();
+            let next = series::all(ev).ok().and_then(|all| {
+                all.into_iter()
+                    .find(|o| !o.cancelled && o.end > now)
+                    .map(|o| o.original)
+            });
+            regs_for(regs, Some(next.as_deref().unwrap_or("")))
+        }
+        _ => regs.to_vec(),
+    };
+    let going = places_taken(&counted);
     if let Some(c) = count_for(ev, going, host) {
         o.insert("goingCount".into(), c);
     }
@@ -1672,12 +1912,38 @@ pub fn event_wire(ev: &EventRecord, host: bool, regs: &[Registration], hosts: &[
     Value::Object(o)
 }
 
+/// A series' recurrence as `host` may see it: an occurrence's access details only where the
+/// reader would see the event's (VTI-EVT-060).
+#[must_use]
+pub fn recurrence_wire(recurrence: &Value, host: bool) -> Value {
+    let mut r = recurrence.clone();
+    if !host
+        && let Some(over) = r
+            .get_mut("recurrenceOverrides")
+            .and_then(Value::as_object_mut)
+    {
+        for o in over.values_mut() {
+            let public = o
+                .pointer("/access/public")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !public && let Some(m) = o.as_object_mut() {
+                m.remove("access");
+            }
+        }
+    }
+    r
+}
+
 /// `Registration` in full: the registrant's and the hosts' view (VTI-EVT-053).
 #[must_use]
 pub fn registration_wire(reg: &Registration, regs: &[Registration]) -> Value {
     let mut o = Map::new();
     o.insert("registrationId".into(), json!(reg.registration_id));
     o.insert("eventId".into(), json!(reg.event_id));
+    if let Some(occ) = &reg.occurrence {
+        o.insert("occurrence".into(), json!(occ));
+    }
     match &reg.registrant_did {
         Some(did) => o.insert("registrantDid".into(), json!(did)),
         None => o.insert("entryId".into(), json!(reg.entry_id)),
@@ -1691,7 +1957,10 @@ pub fn registration_wire(reg: &Registration, regs: &[Registration]) -> Value {
         o.insert("codeOfConductAcknowledged".into(), json!(c));
     }
     if reg.status == RegStatus::Waitlisted
-        && let Some(p) = waitlist_position(regs, &reg.registration_id)
+        && let Some(p) = waitlist_position(
+            &regs_for(regs, reg.occurrence.as_deref()),
+            &reg.registration_id,
+        )
     {
         o.insert("waitlistPosition".into(), json!(p));
     }
@@ -1718,13 +1987,25 @@ pub fn roster_item(reg: &Registration) -> Value {
 /// `EventRef`: what a receipt says of the event (VTI-EVT-092).
 #[must_use]
 pub fn event_ref(ev: &EventRecord) -> Value {
+    event_ref_for(ev, None)
+}
+
+/// `EventRef` for a receipt concerning one occurrence of a series registered by occurrence
+/// (VTI-EVT-194): the occurrence named, and its time after any change to it.
+#[must_use]
+pub fn event_ref_for(ev: &EventRecord, occurrence: Option<&str>) -> Value {
+    let occ = occurrence.and_then(|o| series::find(ev, o).ok().flatten());
+    let when = occ.as_ref().map_or(&ev.when, |o| &o.when);
     let mut r = json!({
         "eventId": ev.event_id,
-        "title": ev.title,
-        "when": serde_json::to_value(&ev.when).unwrap_or(Value::Null),
+        "title": occ.as_ref().and_then(|o| o.title.clone()).unwrap_or_else(|| ev.title.clone()),
+        "when": serde_json::to_value(when).unwrap_or(Value::Null),
         "status": ev.status.as_str(),
         "sequence": ev.sequence,
     });
+    if let Some(o) = occurrence {
+        r["occurrence"] = json!(o);
+    }
     // What a registrant's agent needs to remind and to show where, without reading the event
     // itself (VTI-CAL-041, VTI-CAL-011): the hosts' suggested reminders and the coarse place.
     if !ev.suggested_reminder_minutes.is_empty() {
@@ -1828,6 +2109,8 @@ mod tests {
             guest: false,
             checked_in: None,
             ticket: None,
+            occurrence: None,
+            occurrence_check_ins: Default::default(),
             created_at: t,
             updated_at: t,
         }
@@ -1866,6 +2149,11 @@ mod tests {
             tickets: false,
             counts_attendance: None,
             attendance_badge: None,
+            recurrence: None,
+            registration_scope: None,
+            identified: false,
+            related_to: Vec::new(),
+            anonymity: None,
             created_by: "dir_creator".into(),
         }
     }

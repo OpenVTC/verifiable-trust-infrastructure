@@ -3361,7 +3361,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::vta::calendar::receipts::deposit::v0_1::Payload,
                 specs::vta::calendar::receipts::deposit::v0_1::Response,
                 json!({ "contextId": "personal",
-                        "document": { "type": "https://trusttasks.org/spec/vtc/events/registrations/register/0.2#response" } }),
+                        "document": { "type": "https://trusttasks.org/spec/vtc/events/registrations/register/0.3#response" } }),
                 json!({ "receipt": cal_receipt(), "alreadyKept": false })
             ),
         ),
@@ -7522,9 +7522,9 @@ fn cal_receipt() -> Value {
         "contextId": "personal",
         "community": CAL_COMMUNITY,
         "eventId": CAL_EVENT,
-        "replyType": "https://trusttasks.org/spec/vtc/events/registrations/register/0.2#response",
+        "replyType": "https://trusttasks.org/spec/vtc/events/registrations/register/0.3#response",
         "receivedAt": TS,
-        "document": { "type": "https://trusttasks.org/spec/vtc/events/registrations/register/0.2#response" }
+        "document": { "type": "https://trusttasks.org/spec/vtc/events/registrations/register/0.3#response" }
     })
 }
 

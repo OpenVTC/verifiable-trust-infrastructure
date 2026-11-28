@@ -1199,7 +1199,7 @@ When adding a flow, add it here and a line to the root index.
 
 ### The member's calendar (`vta/calendar/*/0.1`)
 - **What**: the principal's calendar across every trust context (VTI-CAL-001 – 071): `mine`
-  entries read from each community with `vtc/events/mine/list/0.2` as the context's membership
+  entries read from each community with `vtc/events/mine/list/0.3` as the context's membership
   identifier, `notified` entries from held `event` notifications; per-context settings (sync,
   default reminders, quiet hours); per-event alerts; reminders fired as a content-free device
   wake; private iCalendar feeds on `GET /calendar/feeds/{token}`; receipts (a community's

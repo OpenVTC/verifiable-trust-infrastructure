@@ -26,7 +26,7 @@ VTI-OPS-111 – 113); the design is [`docs/05-design-notes/vtc-events.md`](../05
 ## Two tiers, kept per context
 
 A **`mine`** entry is an event the principal registered for. The VTA reads it with
-`vtc/events/mine/list/0.2`, signed as the membership identifier its context holds a
+`vtc/events/mine/list/0.3`, signed as the membership identifier its context holds a
 `MembershipCredential` for (the smallest, when there are several), over HTTPS only — a
 persona-signed document travels only there. It reads only what changed since the last read
 (the read mark is kept per community and identifier; a changed identifier starts afresh), and

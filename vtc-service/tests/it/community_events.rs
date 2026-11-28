@@ -33,66 +33,66 @@ const CAL_UPDATE_ERR_GROUP_HAS_CALENDAR: &str =
     e::calendars::update::v0_2::error_codes::GROUP_HAS_CALENDAR.code;
 const CAL_UPDATE_ERR_SETTINGS_INVALID: &str =
     e::calendars::update::v0_2::error_codes::SETTINGS_INVALID.code;
-const CREATE_ERR_EVENTS_OFF: &str = e::create::v0_3::error_codes::EVENTS_OFF.code;
-const CREATE_ERR_CALENDAR_ARCHIVED: &str = e::create::v0_3::error_codes::CALENDAR_ARCHIVED.code;
-const CREATE_ERR_TIME_ZONE_UNKNOWN: &str = e::create::v0_3::error_codes::TIME_ZONE_UNKNOWN.code;
-const CREATE_ERR_WHEN_INVALID: &str = e::create::v0_3::error_codes::WHEN_INVALID.code;
-const CREATE_ERR_AUDIENCE_INVALID: &str = e::create::v0_3::error_codes::AUDIENCE_INVALID.code;
+const CREATE_ERR_EVENTS_OFF: &str = e::create::v0_4::error_codes::EVENTS_OFF.code;
+const CREATE_ERR_CALENDAR_ARCHIVED: &str = e::create::v0_4::error_codes::CALENDAR_ARCHIVED.code;
+const CREATE_ERR_TIME_ZONE_UNKNOWN: &str = e::create::v0_4::error_codes::TIME_ZONE_UNKNOWN.code;
+const CREATE_ERR_WHEN_INVALID: &str = e::create::v0_4::error_codes::WHEN_INVALID.code;
+const CREATE_ERR_AUDIENCE_INVALID: &str = e::create::v0_4::error_codes::AUDIENCE_INVALID.code;
 const CREATE_ERR_REGISTRATION_INVALID: &str =
-    e::create::v0_3::error_codes::REGISTRATION_INVALID.code;
-const CREATE_ERR_POLICY_REFUSED: &str = e::create::v0_3::error_codes::POLICY_REFUSED.code;
-const UPDATE_ERR_EVENTS_OFF: &str = e::update::v0_3::error_codes::EVENTS_OFF.code;
-const UPDATE_ERR_EVENT_CANCELLED: &str = e::update::v0_3::error_codes::EVENT_CANCELLED.code;
-const UPDATE_ERR_ROSTER_LOCKED: &str = e::update::v0_3::error_codes::ROSTER_LOCKED.code;
-const UPDATE_ERR_TIME_ZONE_UNKNOWN: &str = e::update::v0_3::error_codes::TIME_ZONE_UNKNOWN.code;
-const UPDATE_ERR_WHEN_INVALID: &str = e::update::v0_3::error_codes::WHEN_INVALID.code;
-const UPDATE_ERR_AUDIENCE_INVALID: &str = e::update::v0_3::error_codes::AUDIENCE_INVALID.code;
+    e::create::v0_4::error_codes::REGISTRATION_INVALID.code;
+const CREATE_ERR_POLICY_REFUSED: &str = e::create::v0_4::error_codes::POLICY_REFUSED.code;
+const UPDATE_ERR_EVENTS_OFF: &str = e::update::v0_4::error_codes::EVENTS_OFF.code;
+const UPDATE_ERR_EVENT_CANCELLED: &str = e::update::v0_4::error_codes::EVENT_CANCELLED.code;
+const UPDATE_ERR_ROSTER_LOCKED: &str = e::update::v0_4::error_codes::ROSTER_LOCKED.code;
+const UPDATE_ERR_TIME_ZONE_UNKNOWN: &str = e::update::v0_4::error_codes::TIME_ZONE_UNKNOWN.code;
+const UPDATE_ERR_WHEN_INVALID: &str = e::update::v0_4::error_codes::WHEN_INVALID.code;
+const UPDATE_ERR_AUDIENCE_INVALID: &str = e::update::v0_4::error_codes::AUDIENCE_INVALID.code;
 const UPDATE_ERR_REGISTRATION_INVALID: &str =
-    e::update::v0_3::error_codes::REGISTRATION_INVALID.code;
-const UPDATE_ERR_POLICY_REFUSED: &str = e::update::v0_3::error_codes::POLICY_REFUSED.code;
-const PUBLISH_ERR_EVENTS_OFF: &str = e::publish::v0_3::error_codes::EVENTS_OFF.code;
-const PUBLISH_ERR_NOT_DRAFT: &str = e::publish::v0_3::error_codes::NOT_DRAFT.code;
-const PUBLISH_ERR_CALENDAR_ARCHIVED: &str = e::publish::v0_3::error_codes::CALENDAR_ARCHIVED.code;
-const PUBLISH_ERR_EVENT_ENDED: &str = e::publish::v0_3::error_codes::EVENT_ENDED.code;
-const PUBLISH_ERR_POLICY_REFUSED: &str = e::publish::v0_3::error_codes::POLICY_REFUSED.code;
-const CANCEL_ERR_EVENTS_OFF: &str = e::cancel::v0_3::error_codes::EVENTS_OFF.code;
-const CANCEL_ERR_NOT_PUBLISHED: &str = e::cancel::v0_3::error_codes::NOT_PUBLISHED.code;
-const CANCEL_ERR_EVENT_ENDED: &str = e::cancel::v0_3::error_codes::EVENT_ENDED.code;
+    e::update::v0_4::error_codes::REGISTRATION_INVALID.code;
+const UPDATE_ERR_POLICY_REFUSED: &str = e::update::v0_4::error_codes::POLICY_REFUSED.code;
+const PUBLISH_ERR_EVENTS_OFF: &str = e::publish::v0_4::error_codes::EVENTS_OFF.code;
+const PUBLISH_ERR_NOT_DRAFT: &str = e::publish::v0_4::error_codes::NOT_DRAFT.code;
+const PUBLISH_ERR_CALENDAR_ARCHIVED: &str = e::publish::v0_4::error_codes::CALENDAR_ARCHIVED.code;
+const PUBLISH_ERR_EVENT_ENDED: &str = e::publish::v0_4::error_codes::EVENT_ENDED.code;
+const PUBLISH_ERR_POLICY_REFUSED: &str = e::publish::v0_4::error_codes::POLICY_REFUSED.code;
+const CANCEL_ERR_EVENTS_OFF: &str = e::cancel::v0_4::error_codes::EVENTS_OFF.code;
+const CANCEL_ERR_NOT_PUBLISHED: &str = e::cancel::v0_4::error_codes::NOT_PUBLISHED.code;
+const CANCEL_ERR_EVENT_ENDED: &str = e::cancel::v0_4::error_codes::EVENT_ENDED.code;
 const DELETE_ERR_EVENTS_OFF: &str = e::delete::v0_1::error_codes::EVENTS_OFF.code;
 const DELETE_ERR_NOT_DRAFT: &str = e::delete::v0_1::error_codes::NOT_DRAFT.code;
-const LIST_ERR_RANGE_INVALID: &str = e::list::v0_3::error_codes::RANGE_INVALID.code;
-const ACCESS_ERR_NOT_GOING: &str = e::access::show::v0_1::error_codes::NOT_GOING.code;
-const ACCESS_ERR_NOT_YET: &str = e::access::show::v0_1::error_codes::NOT_YET.code;
-const ACCESS_ERR_EVENT_CANCELLED: &str = e::access::show::v0_1::error_codes::EVENT_CANCELLED.code;
-const REGISTER_ERR_NOT_OPEN: &str = e::registrations::register::v0_2::error_codes::NOT_OPEN.code;
+const LIST_ERR_RANGE_INVALID: &str = e::list::v0_4::error_codes::RANGE_INVALID.code;
+const ACCESS_ERR_NOT_GOING: &str = e::access::show::v0_2::error_codes::NOT_GOING.code;
+const ACCESS_ERR_NOT_YET: &str = e::access::show::v0_2::error_codes::NOT_YET.code;
+const ACCESS_ERR_EVENT_CANCELLED: &str = e::access::show::v0_2::error_codes::EVENT_CANCELLED.code;
+const REGISTER_ERR_NOT_OPEN: &str = e::registrations::register::v0_3::error_codes::NOT_OPEN.code;
 const REGISTER_ERR_EVENT_CANCELLED: &str =
-    e::registrations::register::v0_2::error_codes::EVENT_CANCELLED.code;
+    e::registrations::register::v0_3::error_codes::EVENT_CANCELLED.code;
 const REGISTER_ERR_WINDOW_CLOSED: &str =
-    e::registrations::register::v0_2::error_codes::WINDOW_CLOSED.code;
-const REGISTER_ERR_FULL: &str = e::registrations::register::v0_2::error_codes::FULL.code;
+    e::registrations::register::v0_3::error_codes::WINDOW_CLOSED.code;
+const REGISTER_ERR_FULL: &str = e::registrations::register::v0_3::error_codes::FULL.code;
 const REGISTER_ERR_TOO_MANY_GUESTS: &str =
-    e::registrations::register::v0_2::error_codes::TOO_MANY_GUESTS.code;
+    e::registrations::register::v0_3::error_codes::TOO_MANY_GUESTS.code;
 const REGISTER_ERR_ANSWERS_INVALID: &str =
-    e::registrations::register::v0_2::error_codes::ANSWERS_INVALID.code;
+    e::registrations::register::v0_3::error_codes::ANSWERS_INVALID.code;
 const REGISTER_ERR_CODE_OF_CONDUCT_REQUIRED: &str =
-    e::registrations::register::v0_2::error_codes::CODE_OF_CONDUCT_REQUIRED.code;
+    e::registrations::register::v0_3::error_codes::CODE_OF_CONDUCT_REQUIRED.code;
 const REGISTER_ERR_MAYBE_NOT_ACCEPTED: &str =
-    e::registrations::register::v0_2::error_codes::MAYBE_NOT_ACCEPTED.code;
+    e::registrations::register::v0_3::error_codes::MAYBE_NOT_ACCEPTED.code;
 const REGISTER_ERR_HOST_DECIDED: &str =
-    e::registrations::register::v0_2::error_codes::HOST_DECIDED.code;
+    e::registrations::register::v0_3::error_codes::HOST_DECIDED.code;
 const WITHDRAW_ERR_NOT_REGISTERED: &str =
-    e::registrations::withdraw::v0_2::error_codes::NOT_REGISTERED.code;
+    e::registrations::withdraw::v0_3::error_codes::NOT_REGISTERED.code;
 const REG_LIST_ERR_ROSTER_HIDDEN: &str =
-    e::registrations::list::v0_2::error_codes::ROSTER_HIDDEN.code;
+    e::registrations::list::v0_3::error_codes::ROSTER_HIDDEN.code;
 const REG_LIST_ERR_NOT_REGISTERED: &str =
-    e::registrations::list::v0_2::error_codes::NOT_REGISTERED.code;
+    e::registrations::list::v0_3::error_codes::NOT_REGISTERED.code;
 const REG_LIST_ERR_FILTER_NOT_PERMITTED: &str =
-    e::registrations::list::v0_2::error_codes::FILTER_NOT_PERMITTED.code;
-const DECIDE_ERR_NOT_PENDING: &str = e::registrations::decide::v0_2::error_codes::NOT_PENDING.code;
-const DECIDE_ERR_FULL: &str = e::registrations::decide::v0_2::error_codes::FULL.code;
+    e::registrations::list::v0_3::error_codes::FILTER_NOT_PERMITTED.code;
+const DECIDE_ERR_NOT_PENDING: &str = e::registrations::decide::v0_3::error_codes::NOT_PENDING.code;
+const DECIDE_ERR_FULL: &str = e::registrations::decide::v0_3::error_codes::FULL.code;
 const DECIDE_ERR_EVENT_CANCELLED: &str =
-    e::registrations::decide::v0_2::error_codes::EVENT_CANCELLED.code;
-const REMOVE_ERR_EVENT_ENDED: &str = e::registrations::remove::v0_2::error_codes::EVENT_ENDED.code;
+    e::registrations::decide::v0_3::error_codes::EVENT_CANCELLED.code;
+const REMOVE_ERR_EVENT_ENDED: &str = e::registrations::remove::v0_3::error_codes::EVENT_ENDED.code;
 const APPOINT_ERR_NOT_ELIGIBLE: &str = e::hosts::appoint::v0_1::error_codes::NOT_ELIGIBLE.code;
 const APPOINT_ERR_ALREADY_HOST: &str = e::hosts::appoint::v0_1::error_codes::ALREADY_HOST.code;
 const APPOINT_ERR_EVENT_CANCELLED: &str =
@@ -108,23 +108,31 @@ const UNKNOWN_GROUP: &str = "grp_AAAAAAAAAAAAAAAAAAAAAA";
 const GROUP: &str = "grp_EngineeringGroup0001";
 const COC_SHA: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
-/// The served version of each task: 0.3 where phase 4 moved it, 0.2 where phase 2 did (and
-/// phase 4 moved calendars and links), 0.1 otherwise.
+/// The served version of each task: 0.4 / 0.3 / 0.2 where phase 5 moved it (series), 0.2
+/// where phase 4 moved calendars and links, 0.1 otherwise.
 fn uri(task: &str) -> String {
-    const AT_0_3: &[&str] = &["create", "update", "show", "list", "publish", "cancel"];
-    const AT_0_2: &[&str] = &[
+    const AT_0_4: &[&str] = &["create", "update", "show", "list", "publish", "cancel"];
+    const AT_0_3: &[&str] = &[
         "mine/list",
         "registrations/register",
         "registrations/withdraw",
         "registrations/list",
         "registrations/decide",
         "registrations/remove",
+    ];
+    const AT_0_2: &[&str] = &[
         "calendars/create",
         "calendars/update",
         "calendars/list",
         "invitations/links/create",
+        "checkin/challenge",
+        "checkin/record",
+        "checkin/list",
+        "access/show",
     ];
-    let v = if AT_0_3.contains(&task) {
+    let v = if AT_0_4.contains(&task) {
+        "0.4"
+    } else if AT_0_3.contains(&task) {
         "0.3"
     } else if AT_0_2.contains(&task) {
         "0.2"
@@ -1806,8 +1814,8 @@ const ANN_SEND_ERR_LIMIT_REACHED: &str =
     e::announcements::send::v0_1::error_codes::LIMIT_REACHED.code;
 const ANN_LIST_ERR_NOT_REGISTERED: &str =
     e::announcements::list::v0_1::error_codes::NOT_REGISTERED.code;
-const CREATE_ERR_PARTNER_INVALID: &str = e::create::v0_3::error_codes::PARTNER_INVALID.code;
-const UPDATE_ERR_PARTNER_INVALID: &str = e::update::v0_3::error_codes::PARTNER_INVALID.code;
+const CREATE_ERR_PARTNER_INVALID: &str = e::create::v0_4::error_codes::PARTNER_INVALID.code;
+const UPDATE_ERR_PARTNER_INVALID: &str = e::update::v0_4::error_codes::PARTNER_INVALID.code;
 
 /// `host` invites `who` to `id` by name.
 async fn invite_by_name(tv: &TestVtc, host: &Party, id: &str, who: &Party) {

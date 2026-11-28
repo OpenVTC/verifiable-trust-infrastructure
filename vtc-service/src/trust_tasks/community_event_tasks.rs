@@ -26,15 +26,15 @@ use trust_tasks_rs::{RejectReason, TrustTask};
 use vtc_audit::{AuditEvent, EventChangedData};
 use vti_common::error::AppError;
 use vti_specs::vtc::events::{
-    access::show::v0_1 as access_show,
+    access::show::v0_2 as access_show,
     announcements::{list::v0_1 as ann_list, send::v0_1 as ann_send},
     attendance::show::v0_1 as att_show,
     calendars::{create::v0_2 as cal_create, list::v0_2 as cal_list, update::v0_2 as cal_update},
-    cancel::v0_3 as ev_cancel,
+    cancel::v0_4 as ev_cancel,
     checkin::{
-        challenge::v0_1 as chk_challenge, list::v0_1 as chk_list, record::v0_1 as chk_record,
+        challenge::v0_2 as chk_challenge, list::v0_2 as chk_list, record::v0_2 as chk_record,
     },
-    create::v0_3 as ev_create,
+    create::v0_4 as ev_create,
     delete::v0_1 as ev_delete,
     guests::{register::v0_1 as guest_register, withdraw::v0_1 as guest_withdraw},
     hosts::{
@@ -50,18 +50,20 @@ use vti_specs::vtc::events::{
         revoke::v0_1 as inv_revoke,
         send::v0_1 as inv_send,
     },
-    list::v0_3 as ev_list,
-    mine::list::v0_2 as mine_list,
+    list::v0_4 as ev_list,
+    mine::list::v0_3 as mine_list,
+    occurrences::update::v0_1 as occ_update,
     optouts::{list::v0_1 as opt_list, set::v0_1 as opt_set},
-    publish::v0_3 as ev_publish,
+    publish::v0_4 as ev_publish,
     registrations::{
-        decide::v0_2 as reg_decide, list::v0_2 as reg_list, register::v0_2 as reg_register,
-        remove::v0_2 as reg_remove, withdraw::v0_2 as reg_withdraw,
+        decide::v0_3 as reg_decide, list::v0_3 as reg_list, register::v0_3 as reg_register,
+        remove::v0_3 as reg_remove, withdraw::v0_3 as reg_withdraw,
     },
     report::v0_1 as ev_report,
-    show::v0_3 as ev_show,
+    series::split::v0_1 as series_split,
+    show::v0_4 as ev_show,
     tickets::show::v0_1 as tkt_show,
-    update::v0_3 as ev_update,
+    update::v0_4 as ev_update,
 };
 
 use super::admin_tasks::member_signer;
@@ -102,6 +104,9 @@ codes! {
     CREATE_ERR_BADGE_NOT_FOUND = ev_create::BADGE_NOT_FOUND;
     CREATE_ERR_NO_KEY_HOLDER = ev_create::NO_KEY_HOLDER;
     CREATE_ERR_KEY_HOLDER_UNAVAILABLE = ev_create::KEY_HOLDER_UNAVAILABLE;
+    CREATE_ERR_RECURRENCE_INVALID = ev_create::RECURRENCE_INVALID;
+    CREATE_ERR_ANONYMITY_UNAVAILABLE = ev_create::ANONYMITY_UNAVAILABLE;
+    CREATE_ERR_AUDIENCE_NOT_PROVABLE = ev_create::AUDIENCE_NOT_PROVABLE;
     UPDATE_ERR_EVENTS_OFF = ev_update::EVENTS_OFF;
     UPDATE_ERR_EVENT_CANCELLED = ev_update::EVENT_CANCELLED;
     UPDATE_ERR_ROSTER_LOCKED = ev_update::ROSTER_LOCKED;
@@ -112,20 +117,32 @@ codes! {
     UPDATE_ERR_POLICY_REFUSED = ev_update::POLICY_REFUSED;
     UPDATE_ERR_PARTNER_INVALID = ev_update::PARTNER_INVALID;
     UPDATE_ERR_BADGE_NOT_FOUND = ev_update::BADGE_NOT_FOUND;
+    UPDATE_ERR_RECURRENCE_INVALID = ev_update::RECURRENCE_INVALID;
+    UPDATE_ERR_RECURRENCE_LOCKED = ev_update::RECURRENCE_LOCKED;
+    UPDATE_ERR_REGISTRATION_SCOPE_LOCKED = ev_update::REGISTRATION_SCOPE_LOCKED;
+    UPDATE_ERR_IDENTIFIED_LOCKED = ev_update::IDENTIFIED_LOCKED;
+    UPDATE_ERR_ANONYMITY_UNAVAILABLE = ev_update::ANONYMITY_UNAVAILABLE;
+    UPDATE_ERR_AUDIENCE_NOT_PROVABLE = ev_update::AUDIENCE_NOT_PROVABLE;
     PUBLISH_ERR_EVENTS_OFF = ev_publish::EVENTS_OFF;
     PUBLISH_ERR_NOT_DRAFT = ev_publish::NOT_DRAFT;
     PUBLISH_ERR_CALENDAR_ARCHIVED = ev_publish::CALENDAR_ARCHIVED;
     PUBLISH_ERR_EVENT_ENDED = ev_publish::EVENT_ENDED;
     PUBLISH_ERR_POLICY_REFUSED = ev_publish::POLICY_REFUSED;
+    PUBLISH_ERR_ANONYMITY_UNAVAILABLE = ev_publish::ANONYMITY_UNAVAILABLE;
+    PUBLISH_ERR_ANONYMITY_SET_TOO_SMALL = ev_publish::ANONYMITY_SET_TOO_SMALL;
     CANCEL_ERR_EVENTS_OFF = ev_cancel::EVENTS_OFF;
     CANCEL_ERR_NOT_PUBLISHED = ev_cancel::NOT_PUBLISHED;
     CANCEL_ERR_EVENT_ENDED = ev_cancel::EVENT_ENDED;
     DELETE_ERR_EVENTS_OFF = ev_delete::EVENTS_OFF;
     DELETE_ERR_NOT_DRAFT = ev_delete::NOT_DRAFT;
     LIST_ERR_RANGE_INVALID = ev_list::RANGE_INVALID;
+    SHOW_ERR_RANGE_INVALID = ev_show::RANGE_INVALID;
     ACCESS_ERR_NOT_GOING = access_show::NOT_GOING;
     ACCESS_ERR_NOT_YET = access_show::NOT_YET;
     ACCESS_ERR_EVENT_CANCELLED = access_show::EVENT_CANCELLED;
+    ACCESS_ERR_OCCURRENCE_REQUIRED = access_show::OCCURRENCE_REQUIRED;
+    ACCESS_ERR_OCCURRENCE_UNKNOWN = access_show::OCCURRENCE_UNKNOWN;
+    ACCESS_ERR_OCCURRENCE_CANCELLED = access_show::OCCURRENCE_CANCELLED;
     REGISTER_ERR_NOT_OPEN = reg_register::NOT_OPEN;
     REGISTER_ERR_EVENT_CANCELLED = reg_register::EVENT_CANCELLED;
     REGISTER_ERR_WINDOW_CLOSED = reg_register::WINDOW_CLOSED;
@@ -135,9 +152,16 @@ codes! {
     REGISTER_ERR_CODE_OF_CONDUCT_REQUIRED = reg_register::CODE_OF_CONDUCT_REQUIRED;
     REGISTER_ERR_MAYBE_NOT_ACCEPTED = reg_register::MAYBE_NOT_ACCEPTED;
     REGISTER_ERR_HOST_DECIDED = reg_register::HOST_DECIDED;
+    REGISTER_ERR_ANONYMOUS_EVENT = reg_register::ANONYMOUS_EVENT;
+    REGISTER_ERR_OCCURRENCE_REQUIRED = reg_register::OCCURRENCE_REQUIRED;
+    REGISTER_ERR_OCCURRENCE_UNKNOWN = reg_register::OCCURRENCE_UNKNOWN;
+    REGISTER_ERR_OCCURRENCE_CANCELLED = reg_register::OCCURRENCE_CANCELLED;
     WITHDRAW_ERR_NOT_REGISTERED = reg_withdraw::NOT_REGISTERED;
+    WITHDRAW_ERR_OCCURRENCE_REQUIRED = reg_withdraw::OCCURRENCE_REQUIRED;
+    WITHDRAW_ERR_OCCURRENCE_UNKNOWN = reg_withdraw::OCCURRENCE_UNKNOWN;
     REG_LIST_ERR_ROSTER_HIDDEN = reg_list::ROSTER_HIDDEN;
     REG_LIST_ERR_NOT_REGISTERED = reg_list::NOT_REGISTERED;
+    REG_LIST_ERR_OCCURRENCE_UNKNOWN = reg_list::OCCURRENCE_UNKNOWN;
     REG_LIST_ERR_FILTER_NOT_PERMITTED = reg_list::FILTER_NOT_PERMITTED;
     DECIDE_ERR_NOT_PENDING = reg_decide::NOT_PENDING;
     DECIDE_ERR_FULL = reg_decide::FULL;
@@ -180,6 +204,27 @@ codes! {
     CHECKIN_ERR_SELF_NOT_ALLOWED = chk_record::SELF_CHECK_IN_NOT_ALLOWED;
     CHECKIN_ERR_NOT_DURING_EVENT = chk_record::NOT_DURING_EVENT;
     CHECKIN_ERR_EVENT_CANCELLED = chk_record::EVENT_CANCELLED;
+    CHECKIN_ERR_OCCURRENCE_REQUIRED = chk_record::OCCURRENCE_REQUIRED;
+    CHECKIN_ERR_OCCURRENCE_UNKNOWN = chk_record::OCCURRENCE_UNKNOWN;
+    CHECKIN_ERR_OCCURRENCE_CANCELLED = chk_record::OCCURRENCE_CANCELLED;
+    CHECKINS_ERR_OCCURRENCE_UNKNOWN = chk_list::OCCURRENCE_UNKNOWN;
+    CHALLENGE_ERR_OCCURRENCE_REQUIRED = chk_challenge::OCCURRENCE_REQUIRED;
+    CHALLENGE_ERR_OCCURRENCE_UNKNOWN = chk_challenge::OCCURRENCE_UNKNOWN;
+    CHALLENGE_ERR_OCCURRENCE_CANCELLED = chk_challenge::OCCURRENCE_CANCELLED;
+    OCC_ERR_EVENTS_OFF = occ_update::EVENTS_OFF;
+    OCC_ERR_NOT_SERIES = occ_update::NOT_SERIES;
+    OCC_ERR_OCCURRENCE_UNKNOWN = occ_update::OCCURRENCE_UNKNOWN;
+    OCC_ERR_EVENT_CANCELLED = occ_update::EVENT_CANCELLED;
+    OCC_ERR_OCCURRENCE_ENDED = occ_update::OCCURRENCE_ENDED;
+    OCC_ERR_WHEN_INVALID = occ_update::WHEN_INVALID;
+    SPLIT_ERR_EVENTS_OFF = series_split::EVENTS_OFF;
+    SPLIT_ERR_NOT_SERIES = series_split::NOT_SERIES;
+    SPLIT_ERR_OCCURRENCE_UNKNOWN = series_split::OCCURRENCE_UNKNOWN;
+    SPLIT_ERR_FIRST_OCCURRENCE = series_split::FIRST_OCCURRENCE;
+    SPLIT_ERR_OCCURRENCE_ENDED = series_split::OCCURRENCE_ENDED;
+    SPLIT_ERR_EVENT_CANCELLED = series_split::EVENT_CANCELLED;
+    SPLIT_ERR_RECURRENCE_INVALID = series_split::RECURRENCE_INVALID;
+    SPLIT_ERR_WHEN_INVALID = series_split::WHEN_INVALID;
     TICKETS_ERR_NO_TICKETS = tkt_show::NO_TICKETS;
     TICKETS_ERR_NOT_GOING = tkt_show::NOT_GOING;
     ATTENDANCE_ERR_RANGE_INVALID = att_show::RANGE_INVALID;
@@ -297,6 +342,9 @@ pub(super) fn register(routes: Routes) -> Routes {
         on!(routes, inv_respond::Payload => |state, ctx, doc| handle_respond(state, ctx, doc));
     let routes =
         on!(routes, inv_revoke::Payload => |state, ctx, doc| handle_revoke(state, ctx, doc));
+    let routes = on!(routes, occ_update::Payload => |state, ctx, doc| handle_occurrence_update(state, ctx, doc));
+    let routes =
+        on!(routes, series_split::Payload => |state, ctx, doc| handle_split(state, ctx, doc));
     let routes =
         on!(routes, chk_challenge::Payload => |state, ctx, doc| handle_challenge(state, ctx, doc));
     let routes =
@@ -612,14 +660,37 @@ async fn visible_event(state: &AppState, who: &Viewer, id: &str) -> Result<Optio
     };
     let cal = ce::get_calendar(ks, &ev.calendar_id).await?;
     let host = who.hosts(&ev, cal.as_ref());
-    let own = match (&who.entry_id, &who.partner) {
-        (Some(e), _) => ce::get_registration(ks, id, e).await?,
-        (None, Some(_)) => ce::get_registration(ks, id, &who.did).await?,
-        (None, None) if who.guest => ce::get_registration(ks, id, &who.did)
+    // A guest's key is their DID, which holds only a guest's registration (VTI-EVT-151).
+    let guest_only = who.guest && who.entry_id.is_none() && who.partner.is_none();
+    let mut own = match registrant_key(who) {
+        Some(k) => ce::get_registration(ks, id, &k)
             .await?
-            .filter(|r| r.guest),
-        (None, None) => None,
+            .filter(|r| r.guest || !guest_only),
+        None => None,
     };
+    // On a series registered by occurrence a registrant holds one registration per occurrence
+    // (VTI-EVT-194): the one for the next occurrence not yet ended stands for them here.
+    if own.is_none()
+        && ev.by_occurrence()
+        && let Some(k) = registrant_key(who)
+    {
+        let mut held: Vec<Registration> = ce::registrations_of(ks, id)
+            .await?
+            .into_iter()
+            .filter(|r| r.entry_id == k && (r.guest || !guest_only))
+            .collect();
+        let now = Utc::now();
+        let ends: std::collections::HashMap<String, DateTime<Utc>> = ce::series::all(&ev)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|o| (o.original, o.end))
+            .collect();
+        held.sort_by_key(|r| {
+            let end = r.occurrence.as_ref().and_then(|o| ends.get(o)).copied();
+            (end.is_none_or(|e| e <= now), end)
+        });
+        own = held.into_iter().next();
+    }
     if host {
         return Ok(Some(Seen { ev, cal, host, own }));
     }
@@ -651,6 +722,74 @@ async fn visible_event(state: &AppState, who: &Viewer, id: &str) -> Result<Optio
     let sees =
         own.is_some() || (who.active_member && invited) || who.in_audience(&ev.audience, &schema);
     Ok(sees.then_some(Seen { ev, cal, host, own }))
+}
+
+/// The key a registrant's registrations are kept under: their directory entry, or — for a
+/// partner's member or a guest, who have none — the DID they sign as.
+fn registrant_key(who: &Viewer) -> Option<String> {
+    match (&who.entry_id, &who.partner) {
+        (Some(e), _) => Some(e.clone()),
+        (None, Some(_)) => Some(who.did.clone()),
+        (None, None) if who.guest => Some(who.did.clone()),
+        (None, None) => None,
+    }
+}
+
+/// Why a request's `occurrence` cannot be used (VTI-EVT-194).
+enum OccProblem {
+    Required,
+    Unknown,
+}
+
+/// The occurrence a request names, by its original start (VTI-EVT-191, 194). A series
+/// registered by occurrence needs one; naming one on an event that is no series, or one the
+/// rule does not give, is unknown. `Ok(None)`: the event, or the series as a whole.
+fn named_occurrence(
+    ev: &EventRecord,
+    payload: &Value,
+) -> Result<Option<ce::series::Occurrence>, OccProblem> {
+    match str_of(payload, "occurrence") {
+        None if ev.by_occurrence() => Err(OccProblem::Required),
+        None => Ok(None),
+        Some(_) if ev.recurrence.is_none() => Err(OccProblem::Unknown),
+        Some(o) => match ce::series::find(ev, o) {
+            Ok(Some(found)) => Ok(Some(found)),
+            _ => Err(OccProblem::Unknown),
+        },
+    }
+}
+
+/// The occurrence a request concerns where the series is registered as a whole and names
+/// none: the one running at `now`, else the next (VTI-EVT-195). `None` on an event that is no
+/// series, or a series with nothing left.
+fn current_occurrence(ev: &EventRecord, now: DateTime<Utc>) -> Option<ce::series::Occurrence> {
+    ev.recurrence.as_ref()?;
+    ce::series::all(ev)
+        .ok()?
+        .into_iter()
+        .filter(|o| o.end > now)
+        .min_by_key(|o| o.start)
+}
+
+fn refuse_occurrence(
+    doc: &Doc,
+    problem: OccProblem,
+    required: &str,
+    unknown: &str,
+) -> TrustTaskOutcome {
+    match problem {
+        OccProblem::Required => declared(
+            doc,
+            required,
+            "This series is registered by occurrence: name the occurrence by its original start.",
+        ),
+        OccProblem::Unknown => declared(
+            doc,
+            unknown,
+            "That is not an occurrence of this event: an occurrence is named by the original \
+             start its series' rule gives it.",
+        ),
+    }
 }
 
 /// Verify a partner member's presentation, if the request carries one, before any event is
@@ -802,6 +941,61 @@ fn check_registration(registration: &Value) -> Result<(), Invalid> {
         }
     }
     Ok(())
+}
+
+/// Why an `anonymous` event cannot be proven anonymously, if it cannot (VTI-EVT-211, 216): its
+/// audience names roles, a rule, partners or guests, or its registration takes approval, asks
+/// questions, issues tickets or names an attendance badge.
+fn anonymity_problem(ev: &EventRecord) -> Option<&'static str> {
+    if ev.roster != Roster::Anonymous {
+        return None;
+    }
+    let a = &ev.audience;
+    let names = |k: &str| {
+        a.get(k)
+            .and_then(Value::as_array)
+            .is_some_and(|v| !v.is_empty())
+    };
+    if !matches!(str_of(a, "scope"), Some("members" | "groups")) || names("roles") {
+        return Some("the audience names roles");
+    }
+    if a.get("rule").is_some() {
+        return Some("the audience names a rule");
+    }
+    if names("partners") {
+        return Some("the audience names partner communities");
+    }
+    if ev.guests != ce::GuestAdmission::None {
+        return Some("the event admits guests");
+    }
+    let s = ev.settings();
+    if s.mode == Mode::Approval {
+        return Some("registration takes approval");
+    }
+    if !s.questions.is_empty() {
+        return Some("registration asks questions");
+    }
+    if ev.tickets {
+        return Some("the event issues tickets");
+    }
+    if ev.attendance_badge.is_some() {
+        return Some("the event names an attendance badge");
+    }
+    None
+}
+
+/// Whether this community runs its predicate credential system for its members, so an event
+/// may be `anonymous` (VTI-EVT-210). Experimental, off by default: `[events] anonymous`.
+async fn anonymity_available(state: &AppState) -> bool {
+    state.config.read().await.events.anonymous
+}
+
+/// Check a series' recurrence against its time (VTI-EVT-190).
+fn check_recurrence(recurrence: Option<&Value>, when: &When) -> Result<(), String> {
+    match recurrence {
+        Some(r) => ce::series::check(r, when).map_err(|e| e.0),
+        None => Ok(()),
+    }
 }
 
 fn refuse_invalid(
@@ -1254,6 +1448,14 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             CREATE_ERR_REGISTRATION_INVALID,
         );
     }
+    if let Err(why) = check_recurrence(p.get("recurrence"), &when) {
+        return declared_with(
+            &doc,
+            CREATE_ERR_RECURRENCE_INVALID,
+            format!("The recurrence is not usable: {why}."),
+            json!({ "member": "recurrence", "reason": why }),
+        );
+    }
     let entry = tri!(&doc, own_entry(state, &who).await);
     let now = Utc::now();
     let ev = EventRecord {
@@ -1295,6 +1497,18 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         tickets: p.get("tickets").and_then(Value::as_bool).unwrap_or(false),
         counts_attendance: p.get("countsAttendance").and_then(Value::as_bool),
         attendance_badge: str_of(p, "attendanceBadge").map(str::to_string),
+        recurrence: p.get("recurrence").cloned(),
+        registration_scope: p.get("recurrence").and_then(|_| {
+            str_of(p, "registrationScope")
+                .and_then(ce::RegScope::parse)
+                .or(Some(ce::RegScope::Series))
+        }),
+        identified: p
+            .get("identified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        related_to: Vec::new(),
+        anonymity: None,
         sequence: 0,
         cancel_reason: None,
         published_at: None,
@@ -1303,6 +1517,23 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         updated_at: now,
         created_by: entry,
     };
+    // VTI-EVT-211, 216, then VTI-EVT-210: what cannot be proven anonymously is refused
+    // whether or not this community could run it.
+    if let Some(why) = anonymity_problem(&ev) {
+        return declared_with(
+            &doc,
+            CREATE_ERR_AUDIENCE_NOT_PROVABLE,
+            format!("An anonymous event's audience must be provable anonymously: {why}."),
+            json!({ "reason": why }),
+        );
+    }
+    if ev.roster == Roster::Anonymous && !anonymity_available(state).await {
+        return declared(
+            &doc,
+            CREATE_ERR_ANONYMITY_UNAVAILABLE,
+            "This community does not run anonymous registration.",
+        );
+    }
     // VTI-EVT-080, asked last.
     if let Some(bad) = tri!(&doc, partner_problem(state, &ev.audience).await) {
         return declared_with(
@@ -1458,12 +1689,69 @@ async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         }
         ev.roster = r;
     }
+    // VTI-EVT-194, 231: fixed at publish; the same value is no change.
+    if let Some(sc) = str_of(&p, "registrationScope").and_then(ce::RegScope::parse)
+        && ev.recurrence.is_some()
+        && Some(sc) != ev.registration_scope
+    {
+        if published {
+            return declared(
+                &doc,
+                UPDATE_ERR_REGISTRATION_SCOPE_LOCKED,
+                "What a registration is for was fixed when this series was published.",
+            );
+        }
+        ev.registration_scope = Some(sc);
+    }
+    if let Some(b) = p.get("identified").and_then(Value::as_bool)
+        && b != ev.identified
+    {
+        if published {
+            return declared(
+                &doc,
+                UPDATE_ERR_IDENTIFIED_LOCKED,
+                "Whether registration must be identified was fixed when this event was \
+                 published.",
+            );
+        }
+        ev.identified = b;
+    }
+    // VTI-EVT-193, 197: a published series' rule — and the time its occurrences are named by —
+    // change only by series/split, single occurrences by occurrences/update.
+    if let Some(v) = p.get("recurrence") {
+        let next = (!v.is_null()).then(|| v.clone());
+        if next != ev.recurrence {
+            if published {
+                return declared(
+                    &doc,
+                    UPDATE_ERR_RECURRENCE_LOCKED,
+                    "A published series' rule changes with vtc/events/series/split, and one \
+                     occurrence with vtc/events/occurrences/update.",
+                );
+            }
+            ev.registration_scope = next.as_ref().map(|_| {
+                str_of(&p, "registrationScope")
+                    .and_then(ce::RegScope::parse)
+                    .or(ev.registration_scope)
+                    .unwrap_or(ce::RegScope::Series)
+            });
+            ev.recurrence = next;
+        }
+    }
     let mut fields = Vec::new();
     let mut significant = false;
     if let Some(v) = p.get("when") {
         let Ok(w) = serde_json::from_value::<When>(v.clone()) else {
             return malformed(&doc, "`when` is malformed");
         };
+        if w != ev.when && published && ev.recurrence.is_some() {
+            return declared(
+                &doc,
+                UPDATE_ERR_RECURRENCE_LOCKED,
+                "A published series' occurrences are named by its start: change its time from \
+                 an occurrence onward with vtc/events/series/split.",
+            );
+        }
         if w != ev.when {
             significant = true;
         }
@@ -1581,6 +1869,29 @@ async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             UPDATE_ERR_REGISTRATION_INVALID,
         );
     }
+    if let Err(why) = check_recurrence(ev.recurrence.as_ref(), &ev.when) {
+        return declared_with(
+            &doc,
+            UPDATE_ERR_RECURRENCE_INVALID,
+            format!("The recurrence is not usable: {why}."),
+            json!({ "member": "recurrence", "reason": why }),
+        );
+    }
+    if let Some(why) = anonymity_problem(&ev) {
+        return declared_with(
+            &doc,
+            UPDATE_ERR_AUDIENCE_NOT_PROVABLE,
+            format!("An anonymous event's audience must be provable anonymously: {why}."),
+            json!({ "reason": why }),
+        );
+    }
+    if ev.roster == Roster::Anonymous && !anonymity_available(state).await {
+        return declared(
+            &doc,
+            UPDATE_ERR_ANONYMITY_UNAVAILABLE,
+            "This community does not run anonymous registration.",
+        );
+    }
     let Some(cal) = cal else {
         return not_found(&doc, "event");
     };
@@ -1603,7 +1914,7 @@ async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             &doc,
             ce::registrations_of(&state.events_ks, &ev.event_id).await
         );
-        for moved in ce::promote(&ev, &regs, ev.updated_at) {
+        for moved in ce::promote_all(&ev, &regs, ev.updated_at) {
             tri!(&doc, ce::put_registration(&state.events_ks, &moved).await);
             tri!(
                 &doc,
@@ -1678,6 +1989,30 @@ async fn handle_publish(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
             PUBLISH_ERR_EVENT_ENDED,
             "This event has already ended.",
         );
+    }
+    // VTI-EVT-210, 217: an anonymous event is published only where the community runs anonymous
+    // registration now, and its audience's holders reach the floor.
+    if ev.roster == Roster::Anonymous {
+        if !anonymity_available(state).await {
+            return declared(
+                &doc,
+                PUBLISH_ERR_ANONYMITY_UNAVAILABLE,
+                "This community does not run anonymous registration now.",
+            );
+        }
+        let floor = state.config.read().await.events.floor();
+        let holders = ce::class_holders(&ev.audience);
+        if holders < u64::from(floor) {
+            return declared_with(
+                &doc,
+                PUBLISH_ERR_ANONYMITY_SET_TOO_SMALL,
+                format!(
+                    "Only {holders} members hold a credential for this audience; an anonymous \
+                     event needs at least {floor}."
+                ),
+                json!({ "holderCount": holders, "floor": floor }),
+            );
+        }
     }
     if let Some(why) = tri!(
         &doc,
@@ -1817,6 +2152,17 @@ async fn handle_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     if let Err(r) = parse_spec_payload::<ev_show::Payload>(&doc) {
         return r;
     }
+    // VTI-EVT-192: both ends or neither, at most 400 days apart.
+    let range = match range_of(&doc.payload) {
+        Ok(r) => r,
+        Err(()) => {
+            return declared(
+                &doc,
+                SHOW_ERR_RANGE_INVALID,
+                "Give both `from` and `to`, `to` after `from` and at most 400 days later.",
+            );
+        }
+    };
     let id = str_of(&doc.payload, "eventId").unwrap_or_default();
     let Some(seen) = tri!(&doc, visible_event(state, &who, id).await) else {
         return not_found(&doc, "event");
@@ -1827,7 +2173,35 @@ async fn handle_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     if let Some(own) = &seen.own {
         body["myRegistration"] = ce::registration_wire(own, &regs);
     }
+    if let (Some((from, to)), Some(_)) = (range, &seen.ev.recurrence) {
+        let occurrences = tri!(
+            &doc,
+            ce::series::within(&seen.ev, from, to).map_err(when_error)
+        );
+        body["occurrences"] = Value::Array(occurrences.iter().map(|o| o.wire()).collect());
+    }
     success_response(&doc, body)
+}
+
+/// `from` and `to` (VTI-EVT-192): both or neither, `to` after `from`, at most 400 days later.
+fn range_of(p: &Value) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, ()> {
+    let at = |k: &str| {
+        str_of(p, k)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.with_timezone(&Utc))
+    };
+    match (at("from"), at("to")) {
+        (None, None) => Ok(None),
+        (Some(f), Some(t)) if t > f && t - f <= Duration::days(ce::series::MAX_WINDOW_DAYS) => {
+            Ok(Some((f, t)))
+        }
+        _ => Err(()),
+    }
+}
+
+/// A stored time that no longer reads (a zone a later database dropped) as a service error.
+fn when_error(e: WhenError) -> AppError {
+    AppError::Internal(format!("a stored event's time does not read: {e:?}"))
 }
 
 async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
@@ -1877,45 +2251,81 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         .into_iter()
         .map(|c| (c.calendar_id.clone(), c))
         .collect();
-    let own: std::collections::HashMap<String, Registration> = match &who.entry_id {
-        Some(e) => tri!(&doc, ce::registrations_by(ks, e).await)
-            .into_iter()
-            .map(|r| (r.event_id.clone(), r))
-            .collect(),
-        None => Default::default(),
+    let held: Vec<Registration> = match &who.entry_id {
+        Some(e) => tri!(&doc, ce::registrations_by(ks, e).await),
+        None => Vec::new(),
     };
-    let mut rows: Vec<(DateTime<Utc>, EventRecord, bool)> = Vec::new();
+    // The caller's registration for an event, or for one occurrence of a series registered by
+    // occurrence (VTI-EVT-194).
+    let own_for = |event: &str, occurrence: Option<&str>| -> Option<&Registration> {
+        held.iter()
+            .filter(|r| r.event_id == event)
+            .find(|r| occurrence.is_none_or(|o| r.occurrence.as_deref().is_none_or(|ro| ro == o)))
+    };
+    let mut rows: Vec<(
+        DateTime<Utc>,
+        EventRecord,
+        bool,
+        Option<ce::series::Occurrence>,
+    )> = Vec::new();
     for ev in tri!(&doc, ce::events(ks).await) {
         if calendar.is_some_and(|c| c != ev.calendar_id) || kind.is_some_and(|k| k != ev.kind) {
             continue;
         }
-        let Ok((start, end)) = ev.interval() else {
-            continue;
-        };
-        if from.is_some_and(|f| end <= f) || to.is_some_and(|t| start >= t) {
-            continue;
-        }
+        // A series listed within a range is one item per occurrence in it (VTI-EVT-192);
+        // otherwise one item spanning its first start to its last end.
+        let windows: Vec<(DateTime<Utc>, DateTime<Utc>, Option<ce::series::Occurrence>)> =
+            match (&ev.recurrence, from, to) {
+                (Some(_), Some(f), Some(t)) => match ce::series::within(&ev, f, t) {
+                    Ok(occ) => occ.into_iter().map(|o| (o.start, o.end, Some(o))).collect(),
+                    Err(_) => continue,
+                },
+                (Some(_), _, _) => match ce::series::all(&ev) {
+                    Ok(all) if !all.is_empty() => {
+                        let s = all.iter().map(|o| o.start).min().unwrap_or_default();
+                        let e = all.iter().map(|o| o.end).max().unwrap_or_default();
+                        vec![(s, e, None)]
+                    }
+                    _ => continue,
+                },
+                (None, _, _) => match ev.interval() {
+                    Ok((s, e)) => vec![(s, e, None)],
+                    Err(_) => continue,
+                },
+            };
         let host = who.hosts(&ev, cals.get(&ev.calendar_id));
-        let mine_reg = own.get(&ev.event_id);
-        let live_mine = mine_reg.is_some_and(|r| r.status.is_live());
-        if mine && !live_mine {
-            continue;
-        }
-        let shown = match ev.status {
-            Lifecycle::Draft => drafts && host,
-            Lifecycle::Cancelled => {
-                (cancelled || mine_reg.is_some())
-                    && (host || mine_reg.is_some() || who.in_audience(&ev.audience, &schema))
+        for (start, end, occ) in windows {
+            if from.is_some_and(|f| end <= f) || to.is_some_and(|t| start >= t) {
+                continue;
             }
-            Lifecycle::Published => {
-                host || mine_reg.is_some() || (ev.listed && who.in_audience(&ev.audience, &schema))
+            let mine_reg = own_for(&ev.event_id, occ.as_ref().map(|o| o.original.as_str()));
+            let live_mine = mine_reg.is_some_and(|r| r.status.is_live());
+            if mine && !live_mine {
+                continue;
             }
-        };
-        if shown {
-            rows.push((start, ev, host));
+            let shown = match ev.status {
+                Lifecycle::Draft => drafts && host,
+                Lifecycle::Cancelled => {
+                    (cancelled || mine_reg.is_some())
+                        && (host || mine_reg.is_some() || who.in_audience(&ev.audience, &schema))
+                }
+                Lifecycle::Published => {
+                    host || mine_reg.is_some()
+                        || (ev.listed && who.in_audience(&ev.audience, &schema))
+                }
+            };
+            if shown {
+                rows.push((start, ev.clone(), host, occ));
+            }
         }
     }
-    rows.sort_by(|a, b| (a.0, &a.1.event_id).cmp(&(b.0, &b.1.event_id)));
+    rows.sort_by(|a, b| {
+        (a.0, &a.1.event_id, a.3.as_ref().map(|o| &o.original)).cmp(&(
+            b.0,
+            &b.1.event_id,
+            b.3.as_ref().map(|o| &o.original),
+        ))
+    });
     let binding = format!(
         "list|{}|{from:?}|{to:?}|{calendar:?}|{kind:?}|{mine}|{drafts}|{cancelled}",
         who.did
@@ -1925,12 +2335,15 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         Err(r) => return r,
     };
     let mut items = Vec::with_capacity(rows.len());
-    for (_, ev, host) in &rows {
+    for (_, ev, host, occ) in &rows {
         let regs = tri!(&doc, ce::registrations_of(ks, &ev.event_id).await);
         let hosts = tri!(&doc, hosts::entries(state, &ev.event_id).await);
         let mut item = json!({ "event": ce::event_wire(ev, *host, &regs, &hosts) });
-        if let Some(r) = own.get(&ev.event_id) {
+        if let Some(r) = own_for(&ev.event_id, occ.as_ref().map(|o| o.original.as_str())) {
             item["myStatus"] = json!(r.status.as_str());
+        }
+        if let Some(o) = occ {
+            item["occurrence"] = o.wire();
         }
         items.push(item);
     }
@@ -1991,7 +2404,7 @@ async fn handle_mine(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         let regs = tri!(&doc, ce::registrations_of(ks, &ev.event_id).await);
         items.push(json!({
             "registration": ce::registration_wire(reg, &regs),
-            "event": ce::event_ref(ev),
+            "event": ce::event_ref_for(ev, reg.occurrence.as_deref()),
         }));
     }
     let mut body = json!({ "items": items });
@@ -2013,7 +2426,31 @@ async fn handle_access(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     let Some(seen) = tri!(&doc, visible_event(state, &who, id).await) else {
         return not_found(&doc, "event");
     };
-    let access = seen.ev.access.clone().unwrap_or_else(|| json!({}));
+    // VTI-EVT-195: an occurrence's access details are its own, released to those going to it.
+    let occ = match named_occurrence(&seen.ev, &doc.payload) {
+        Ok(Some(o)) => Some(o),
+        Ok(None) => current_occurrence(&seen.ev, Utc::now()),
+        Err(problem) => {
+            return refuse_occurrence(
+                &doc,
+                problem,
+                ACCESS_ERR_OCCURRENCE_REQUIRED,
+                ACCESS_ERR_OCCURRENCE_UNKNOWN,
+            );
+        }
+    };
+    let access = occ
+        .as_ref()
+        .and_then(|o| o.access.clone())
+        .or_else(|| seen.ev.access.clone())
+        .unwrap_or_else(|| json!({}));
+    let own = match (&occ, seen.ev.by_occurrence(), registrant_key(&who)) {
+        (Some(o), true, Some(k)) => tri!(
+            &doc,
+            ce::get_registration(&state.events_ks, id, &ce::slot(&k, Some(&o.original))).await
+        ),
+        _ => seen.own.clone(),
+    };
     if !seen.host {
         if seen.ev.status == Lifecycle::Cancelled {
             return declared(
@@ -2022,8 +2459,17 @@ async fn handle_access(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
                 "This event was cancelled.",
             );
         }
+        // VTI-EVT-196: nothing is released for a cancelled occurrence.
+        if let Some(o) = occ.as_ref().filter(|o| o.cancelled) {
+            return declared_with(
+                &doc,
+                ACCESS_ERR_OCCURRENCE_CANCELLED,
+                "This occurrence was cancelled.",
+                json!({ "occurrence": o.original }),
+            );
+        }
         // VTI-EVT-060.
-        let status = seen.own.as_ref().map(|r| r.status);
+        let status = own.as_ref().map(|r| r.status);
         if status != Some(RegStatus::Going) {
             return declared_with(
                 &doc,
@@ -2092,7 +2538,10 @@ fn answers_problem(questions: &[Value], answers: Option<&Value>) -> Option<Strin
 }
 
 fn receipt(reg: &Registration, regs: &[Registration], ev: &EventRecord) -> Value {
-    json!({ "registration": ce::registration_wire(reg, regs), "event": ce::event_ref(ev) })
+    json!({
+        "registration": ce::registration_wire(reg, regs),
+        "event": ce::event_ref_for(ev, reg.occurrence.as_deref()),
+    })
 }
 
 async fn handle_register(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
@@ -2109,15 +2558,56 @@ async fn handle_register(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
     let Some(seen) = tri!(&doc, visible_event(state, &who, id).await) else {
         return not_found(&doc, "event");
     };
+    // VTI-EVT-213: an anonymous event is registered for anonymously, never here.
+    if seen.ev.roster == Roster::Anonymous {
+        return declared(
+            &doc,
+            REGISTER_ERR_ANONYMOUS_EVENT,
+            "This event takes anonymous registrations only, by vtc/events/anonymous/register.",
+        );
+    }
+    let occurrence = match named_occurrence(&seen.ev, &p) {
+        Ok(o) => o,
+        Err(problem) => {
+            return refuse_occurrence(
+                &doc,
+                problem,
+                REGISTER_ERR_OCCURRENCE_REQUIRED,
+                REGISTER_ERR_OCCURRENCE_UNKNOWN,
+            );
+        }
+    };
+    // VTI-EVT-196: a cancelled occurrence takes no registration.
+    if let Some(o) = occurrence.as_ref().filter(|o| o.cancelled) {
+        return declared_with(
+            &doc,
+            REGISTER_ERR_OCCURRENCE_CANCELLED,
+            "This occurrence was cancelled.",
+            json!({ "occurrence": o.original }),
+        );
+    }
+    // On a series registered as a whole, an occurrence named is only checked: the
+    // registration is for every occurrence not yet ended (VTI-EVT-194).
+    let occurrence = occurrence.filter(|_| seen.ev.by_occurrence());
     let wanted = match str_of(&p, "status") {
         Some("maybe") => RegStatus::Maybe,
         _ => RegStatus::Going,
     };
-    let (reg, regs, created) =
-        match register_as(state, &doc, &who, &seen, wanted, &p, &REGISTER_CODES).await {
-            Ok(x) => x,
-            Err(r) => return r,
-        };
+    let (reg, regs, created) = match register_as(
+        state,
+        &doc,
+        &who,
+        &seen,
+        wanted,
+        &p,
+        &REGISTER_CODES,
+        occurrence.as_ref(),
+    )
+    .await
+    {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
     drop(_guard);
     let mut body = receipt(&reg, &regs, &seen.ev);
     body["wasCreated"] = json!(created);
@@ -2150,6 +2640,11 @@ async fn may_register(state: &AppState, who: &Viewer, seen: &Seen) -> Result<boo
 /// conduct acknowledgement (VTI-EVT-030 – 038), refusing with `codes` — `register`'s, or
 /// `invitations/respond`'s (VTI-EVT-104). The caller holds `community_events::WRITE_LOCK`.
 /// Returns the registration, every registration of the event after it, and whether it is new.
+///
+/// `occurrence` is the occurrence registered for on a series registered by occurrence
+/// (VTI-EVT-194), checked by the caller; where such a series is registered with none — through
+/// a task that names no occurrence — it is refused `not_open`.
+#[allow(clippy::too_many_arguments)]
 async fn register_as(
     state: &AppState,
     doc: &Doc,
@@ -2158,11 +2653,20 @@ async fn register_as(
     wanted: RegStatus,
     p: &Value,
     codes: &RegCodes,
+    occurrence: Option<&ce::series::Occurrence>,
 ) -> Result<(Registration, Vec<Registration>, bool), TrustTaskOutcome> {
     let ev = &seen.ev;
     let id = ev.event_id.as_str();
     if ev.status == Lifecycle::Draft {
         return Err(not_found(doc, "event"));
+    }
+    if ev.roster == Roster::Anonymous || (ev.by_occurrence() && occurrence.is_none()) {
+        return Err(declared(
+            doc,
+            codes.not_open,
+            "This event is registered for with vtc/events/registrations/register, naming the \
+             occurrence, or anonymously.",
+        ));
     }
     if ev.status == Lifecycle::Cancelled {
         return Err(declared(
@@ -2186,14 +2690,32 @@ async fn register_as(
     }
     let now = Utc::now();
     // VTI-EVT-038.
-    if settings.opens_at.is_some_and(|o| now < o) || ev.closes_at().is_some_and(|c| now >= c) {
+    if settings.opens_at.is_some_and(|o| now < o)
+        || ev.closes_at_for(occurrence).is_some_and(|c| now >= c)
+    {
         return Err(declared(
             doc,
             codes.window_closed,
             "Registrations are not open now.",
         ));
     }
-    if let Some(own) = &seen.own
+    let ks = &state.events_ks;
+    let mut regs = ce::registrations_of(ks, id)
+        .await
+        .map_err(|e| app_error_to_reject(doc, &e))?;
+    // A partner's member is named by the DID they presented as (VTI-EVT-134).
+    let partner = !who.active_member && (who.partner.is_some() || who.guest);
+    let entry = if partner {
+        who.did.clone()
+    } else {
+        own_entry(state, who)
+            .await
+            .map_err(|e| app_error_to_reject(doc, &e))?
+    };
+    let original = occurrence.map(|o| o.original.as_str());
+    let slot = ce::slot(&entry, original);
+    let previous = regs.iter().position(|r| r.slot() == slot);
+    if let Some(own) = previous.map(|i| &regs[i])
         && matches!(own.status, RegStatus::Declined | RegStatus::Removed)
     {
         return Err(declared_with(
@@ -2237,24 +2759,10 @@ async fn register_as(
             json!({ "sha256": sha }),
         ));
     }
-    let ks = &state.events_ks;
-    let mut regs = ce::registrations_of(ks, id)
-        .await
-        .map_err(|e| app_error_to_reject(doc, &e))?;
-    // A partner's member is named by the DID they presented as (VTI-EVT-134).
-    let partner = !who.active_member && (who.partner.is_some() || who.guest);
-    let entry = if partner {
-        who.did.clone()
-    } else {
-        own_entry(state, who)
-            .await
-            .map_err(|e| app_error_to_reject(doc, &e))?
-    };
-    let previous = regs.iter().position(|r| r.entry_id == entry);
-    let others: Vec<Registration> = regs
-        .iter()
-        .filter(|r| r.entry_id != entry)
-        .cloned()
+    // Places are counted in the occurrence registered for (VTI-EVT-195).
+    let others: Vec<Registration> = ce::regs_for(&regs, original)
+        .into_iter()
+        .filter(|r| r.slot() != slot)
         .collect();
     let prior = previous.map(|i| regs[i].clone());
     // Where it lands (VTI-EVT-031, 033).
@@ -2283,6 +2791,11 @@ async fn register_as(
         guest: partner && who.guest,
         checked_in: prior.as_ref().and_then(|r| r.checked_in.clone()),
         ticket: prior.as_ref().and_then(|r| r.ticket.clone()),
+        occurrence: original.map(str::to_string),
+        occurrence_check_ins: prior
+            .as_ref()
+            .map(|r| r.occurrence_check_ins.clone())
+            .unwrap_or_default(),
         status,
         guests,
         answers: p.get("answers").cloned(),
@@ -2318,7 +2831,7 @@ async fn register_as(
             .map_err(fail)?;
     }
     // Going to maybe, or fewer guests, frees places (VTI-EVT-033).
-    for moved in ce::promote(ev, &regs, now) {
+    for moved in ce::promote_all(ev, &regs, now) {
         ce::put_registration(ks, &moved).await.map_err(fail)?;
         if let Some(r) = regs
             .iter_mut()
@@ -2349,17 +2862,30 @@ async fn handle_withdraw(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
     if let Err(r) = parse_spec_payload::<reg_withdraw::Payload>(&doc) {
         return r;
     }
-    withdraw_as(state, &doc, &who, WITHDRAW_ERR_NOT_REGISTERED).await
+    withdraw_as(
+        state,
+        &doc,
+        &who,
+        WITHDRAW_ERR_NOT_REGISTERED,
+        Some((
+            WITHDRAW_ERR_OCCURRENCE_REQUIRED,
+            WITHDRAW_ERR_OCCURRENCE_UNKNOWN,
+        )),
+    )
+    .await
 }
 
 /// Withdraw `who`'s registration for the event `doc` names (VTI-EVT-037): always allowed; a
 /// repeat, or a registration a host closed, changes nothing. Refuses `not_registered` — the
-/// task's own code — when they hold none.
+/// task's own code — when they hold none. `occurrence_codes` are the task's `occurrenceRequired`
+/// and `occurrenceUnknown`, where it names an occurrence (VTI-EVT-194); a task that names none
+/// answers a series registered by occurrence `not_registered`.
 async fn withdraw_as(
     state: &AppState,
     doc: &Doc,
     who: &Viewer,
     not_registered: &str,
+    occurrence_codes: Option<(&str, &str)>,
 ) -> TrustTaskOutcome {
     let doc = doc.clone();
     let who = who.clone();
@@ -2368,7 +2894,27 @@ async fn withdraw_as(
     let Some(seen) = tri!(&doc, visible_event(state, &who, id).await) else {
         return not_found(&doc, "event");
     };
-    let Some(mut reg) = seen.own.clone() else {
+    let occurrence = match (named_occurrence(&seen.ev, &doc.payload), occurrence_codes) {
+        (Ok(o), _) => o.filter(|_| seen.ev.by_occurrence()),
+        (Err(problem), Some((required, unknown))) => {
+            return refuse_occurrence(&doc, problem, required, unknown);
+        }
+        (Err(_), None) => {
+            return declared(
+                &doc,
+                not_registered,
+                "You hold no registration for this event.",
+            );
+        }
+    };
+    let held = match (&occurrence, registrant_key(&who)) {
+        (Some(o), Some(k)) => tri!(
+            &doc,
+            ce::get_registration(&state.events_ks, id, &ce::slot(&k, Some(&o.original))).await
+        ),
+        _ => seen.own.clone(),
+    };
+    let Some(mut reg) = held else {
         return declared(
             &doc,
             not_registered,
@@ -2376,8 +2922,9 @@ async fn withdraw_as(
         );
     };
     let ks = &state.events_ks;
-    // VTI-EVT-037: always allowed; a repeat, or a registration a host closed, changes nothing.
-    let changed = reg.status.is_live();
+    // VTI-EVT-037: always allowed; a repeat, or a registration a host closed, changes nothing —
+    // nor does withdrawing from a cancelled occurrence (VTI-EVT-196).
+    let changed = reg.status.is_live() && !occurrence.as_ref().is_some_and(|o| o.cancelled);
     let now = Utc::now();
     if changed {
         reg.status = RegStatus::Withdrawn;
@@ -2388,7 +2935,7 @@ async fn withdraw_as(
     }
     let mut regs = tri!(&doc, ce::registrations_of(ks, id).await);
     if changed && seen.ev.status == Lifecycle::Published && !seen.ev.ended(now) {
-        for moved in ce::promote(&seen.ev, &regs, now) {
+        for moved in ce::promote_all(&seen.ev, &regs, now) {
             tri!(&doc, ce::put_registration(ks, &moved).await);
             tri!(
                 &doc,
@@ -2423,6 +2970,22 @@ async fn handle_registrations(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
         return not_found(&doc, "event");
     };
     let regs = tri!(&doc, ce::registrations_of(&state.events_ks, id).await);
+    // VTI-EVT-195: one occurrence's registrations — those for it and those for the whole series.
+    let occurrence = match str_of(p, "occurrence") {
+        None => None,
+        Some(_) => match named_occurrence(&seen.ev, p) {
+            Ok(o) => o,
+            Err(_) => {
+                return declared(
+                    &doc,
+                    REG_LIST_ERR_OCCURRENCE_UNKNOWN,
+                    "That is not an occurrence of this event.",
+                );
+            }
+        },
+    };
+    let regs = ce::regs_for(&regs, occurrence.as_ref().map(|o| o.original.as_str()));
+    let occ_key = occurrence.as_ref().map(|o| o.original.clone());
     let statuses: Option<Vec<String>> = p.get("statuses").and_then(Value::as_array).map(|a| {
         a.iter()
             .filter_map(Value::as_str)
@@ -2443,7 +3006,10 @@ async fn handle_registrations(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
         all.sort_by(|a, b| {
             (a.created_at, &a.registration_id).cmp(&(b.created_at, &b.registration_id))
         });
-        let binding = format!("registrations|host|{}|{id}|{statuses:?}", who.did);
+        let binding = format!(
+            "registrations|host|{}|{id}|{statuses:?}|{occ_key:?}",
+            who.did
+        );
         let (page_items, next) = match page(state, &doc, &binding, &all, 100).await {
             Ok(x) => x,
             Err(r) => return r,
@@ -2466,7 +3032,7 @@ async fn handle_registrations(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
             "The roster shows who is going or maybe; only hosts filter.",
         );
     }
-    if seen.ev.roster == Roster::Hidden {
+    if seen.ev.roster != Roster::Visible {
         return declared(
             &doc,
             REG_LIST_ERR_ROSTER_HIDDEN,
@@ -2498,7 +3064,7 @@ async fn handle_registrations(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
         .cloned()
         .collect();
     all.sort_by(|a, b| a.entry_id.cmp(&b.entry_id));
-    let binding = format!("registrations|roster|{}|{id}", who.did);
+    let binding = format!("registrations|roster|{}|{id}|{occ_key:?}", who.did);
     let (page_items, next) = match page(state, &doc, &binding, &all, 100).await {
         Ok(x) => x,
         Err(r) => return r,
@@ -2639,7 +3205,7 @@ async fn handle_remove(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         tri!(&doc, ce::put_registration(ks, &reg).await);
         let regs = tri!(&doc, ce::registrations_of(ks, &reg.event_id).await);
         if seen.ev.status == Lifecycle::Published {
-            for moved in ce::promote(&seen.ev, &regs, now) {
+            for moved in ce::promote_all(&seen.ev, &regs, now) {
                 tri!(&doc, ce::put_registration(ks, &moved).await);
                 tri!(
                     &doc,
@@ -3162,7 +3728,8 @@ async fn handle_respond(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
                 RegStatus::Going
             };
             let (reg, regs, _) =
-                match register_as(state, &doc, &who, &seen, wanted, &p, &RESPOND_CODES).await {
+                match register_as(state, &doc, &who, &seen, wanted, &p, &RESPOND_CODES, None).await
+                {
                     Ok(x) => x,
                     Err(r) => return r,
                 };
@@ -3559,11 +4126,408 @@ async fn handle_revoke(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     )
 }
 
+// ─── series (VTI-EVT-190 – 198) ──────────────────────────────────────────
+
+/// The members of an occurrence a host may change (VTI-EVT-193), as an override carries them.
+const OVERRIDE_MEMBERS: &[&str] = &[
+    "start",
+    "duration",
+    "title",
+    "description",
+    "placeSummary",
+    "access",
+];
+
+async fn handle_occurrence_update(
+    state: &AppState,
+    ctx: &JoinAuthCtx,
+    doc: Doc,
+) -> TrustTaskOutcome {
+    let who = match host_signer(state, ctx, &doc).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    if let Err(r) = parse_spec_payload::<occ_update::Payload>(&doc) {
+        return r;
+    }
+    if !events_on(state).await {
+        return declared(
+            &doc,
+            OCC_ERR_EVENTS_OFF,
+            "Events are turned off in this community.",
+        );
+    }
+    let _guard = ce::WRITE_LOCK.lock().await;
+    let Seen { mut ev, cal, .. } = match hosted(state, &who, &doc).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let p = doc.payload.clone();
+    let Some(recurrence) = ev.recurrence.clone() else {
+        return declared(&doc, OCC_ERR_NOT_SERIES, "This event is not a series.");
+    };
+    if ev.status == Lifecycle::Cancelled {
+        return declared(
+            &doc,
+            OCC_ERR_EVENT_CANCELLED,
+            "A cancelled series does not change.",
+        );
+    }
+    let original = str_of(&p, "occurrence").unwrap_or_default().to_string();
+    let Some(before) = tri!(&doc, ce::series::find(&ev, &original).map_err(when_error)) else {
+        return declared(
+            &doc,
+            OCC_ERR_OCCURRENCE_UNKNOWN,
+            "That is not an occurrence of this series: an occurrence is named by the original \
+             start its rule gives it.",
+        );
+    };
+    let now = Utc::now();
+    if before.end <= now {
+        return declared(
+            &doc,
+            OCC_ERR_OCCURRENCE_ENDED,
+            "This occurrence has ended; an ended occurrence does not change.",
+        );
+    }
+    // The override, kept against the original start (VTI-EVT-193): members present replace
+    // the series' own; `cancelled: false` restores a cancelled occurrence.
+    let mut over = recurrence
+        .pointer(&format!(
+            "/recurrenceOverrides/{}",
+            original.replace('/', "~1")
+        ))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut fields = Vec::new();
+    for key in OVERRIDE_MEMBERS {
+        if let Some(v) = p.get(*key) {
+            over.insert((*key).to_string(), v.clone());
+            fields.push((*key).to_string());
+        }
+    }
+    match p.get("cancelled").and_then(Value::as_bool) {
+        Some(true) => {
+            over.insert("cancelled".into(), json!(true));
+            fields.push("cancelled".into());
+        }
+        Some(false) => {
+            over.remove("cancelled");
+            fields.push("restored".into());
+        }
+        None => {}
+    }
+    let mut next = recurrence.clone();
+    let overrides = next
+        .as_object_mut()
+        .map(|o| o.entry("recurrenceOverrides").or_insert_with(|| json!({})))
+        .and_then(Value::as_object_mut);
+    let Some(overrides) = overrides else {
+        return malformed(&doc, "the stored recurrence is not an object");
+    };
+    if over.is_empty() {
+        overrides.remove(&original);
+    } else {
+        overrides.insert(original.clone(), Value::Object(over));
+    }
+    if overrides.is_empty()
+        && let Some(o) = next.as_object_mut()
+    {
+        o.remove("recurrenceOverrides");
+    }
+    ev.recurrence = Some(next);
+    let after = match ce::series::find(&ev, &original) {
+        Ok(Some(o)) => o,
+        Ok(None) => return not_found(&doc, "occurrence"),
+        Err(WhenError::TimeZoneUnknown(z)) | Err(WhenError::Invalid(z)) => {
+            return declared_with(
+                &doc,
+                OCC_ERR_WHEN_INVALID,
+                format!("This occurrence's time is not valid in the series' zone: {z}."),
+                json!({ "occurrence": original }),
+            );
+        }
+    };
+    // VTI-EVT-193: the series' sequence rises where the occurrence's time, access details or
+    // status changed.
+    if ev.status == Lifecycle::Published
+        && (after.start != before.start
+            || after.end != before.end
+            || after.cancelled != before.cancelled
+            || after.access != before.access)
+    {
+        ev.sequence += 1;
+    }
+    ev.updated_at = now;
+    tri!(&doc, ce::put_event(&state.events_ks, &ev).await);
+    drop(_guard);
+    ce::kick();
+    tri!(
+        &doc,
+        audit(
+            state,
+            &who.did,
+            EventChangedData {
+                fields,
+                ..event_change(&ev.event_id, "occurrenceUpdated")
+            }
+        )
+        .await
+    );
+    let regs = tri!(
+        &doc,
+        ce::registrations_of(&state.events_ks, &ev.event_id).await
+    );
+    let hosts = tri!(&doc, hosts::entries(state, &ev.event_id).await);
+    let _ = cal;
+    success_response(
+        &doc,
+        json!({
+            "event": ce::event_wire(&ev, true, &regs, &hosts),
+            "occurrence": after.wire(),
+        }),
+    )
+}
+
+async fn handle_split(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
+    let who = match host_signer(state, ctx, &doc).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    if let Err(r) = parse_spec_payload::<series_split::Payload>(&doc) {
+        return r;
+    }
+    if !events_on(state).await {
+        return declared(
+            &doc,
+            SPLIT_ERR_EVENTS_OFF,
+            "Events are turned off in this community.",
+        );
+    }
+    let _guard = ce::WRITE_LOCK.lock().await;
+    let Seen { mut ev, cal, .. } = match hosted(state, &who, &doc).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let p = doc.payload.clone();
+    let Some(recurrence) = ev.recurrence.clone() else {
+        return declared(&doc, SPLIT_ERR_NOT_SERIES, "This event is not a series.");
+    };
+    if ev.status == Lifecycle::Cancelled {
+        return declared(
+            &doc,
+            SPLIT_ERR_EVENT_CANCELLED,
+            "A cancelled series does not change.",
+        );
+    }
+    let all = tri!(&doc, ce::series::all(&ev).map_err(when_error));
+    let from = str_of(&p, "from").unwrap_or_default().to_string();
+    let Some(idx) = all.iter().position(|o| o.original == from) else {
+        return declared(
+            &doc,
+            SPLIT_ERR_OCCURRENCE_UNKNOWN,
+            "That is not an occurrence of this series.",
+        );
+    };
+    if idx == 0 {
+        return declared(
+            &doc,
+            SPLIT_ERR_FIRST_OCCURRENCE,
+            "That is the series' first occurrence: change the series itself with \
+             vtc/events/update.",
+        );
+    }
+    let now = Utc::now();
+    if all[idx].end <= now {
+        return declared(
+            &doc,
+            SPLIT_ERR_OCCURRENCE_ENDED,
+            "That occurrence has ended.",
+        );
+    }
+    // The continuation's time: as given, else the series' time of day and duration from `from`.
+    let when: When = match p.get("when").cloned().map(serde_json::from_value::<When>) {
+        Some(Ok(w)) => w,
+        Some(Err(_)) => return malformed(&doc, "`when` is malformed"),
+        None => When {
+            start: from.clone(),
+            ..ev.when.clone()
+        },
+    };
+    if let Err(e) = when.interval() {
+        let why = match e {
+            WhenError::TimeZoneUnknown(z) => format!("{z} is not a time zone this community knows"),
+            WhenError::Invalid(m) => m,
+        };
+        return declared(&doc, SPLIT_ERR_WHEN_INVALID, why);
+    }
+    let continued = match p.get("recurrence") {
+        Some(r) => r.clone(),
+        None => ce::series::continued_from(&recurrence, &all, &from),
+    };
+    if let Err(why) = check_recurrence(Some(&continued), &when) {
+        return declared_with(
+            &doc,
+            SPLIT_ERR_RECURRENCE_INVALID,
+            format!("The continuation's recurrence is not usable: {why}."),
+            json!({ "member": "recurrence", "reason": why }),
+        );
+    }
+    let Some(ended) = ce::series::ended_before(&recurrence, &all, &from) else {
+        return declared(
+            &doc,
+            SPLIT_ERR_FIRST_OCCURRENCE,
+            "That is the series' first occurrence.",
+        );
+    };
+    let entry = tri!(&doc, own_entry(state, &who).await);
+    let mut next = ev.clone();
+    next.event_id = ce::new_event_id();
+    next.when = when;
+    next.recurrence = Some(continued);
+    next.related_to = vec![json!({ "eventId": ev.event_id, "relation": "continues" })];
+    // The identity is the first series' own (VTI-EVT-140); the continuation is given none.
+    next.identity = None;
+    next.sequence = 0;
+    next.published_at = (ev.status == Lifecycle::Published).then_some(now);
+    next.created_at = now;
+    next.updated_at = now;
+    next.created_by = entry;
+    if let Some(t) = str_of(&p, "title") {
+        next.title = t.to_string();
+    }
+    if let Some(v) = p.get("description") {
+        next.description = v.as_str().map(str::to_string);
+    }
+    if let Some(v) = p.get("placeSummary") {
+        next.place_summary = v.as_str().map(str::to_string);
+    }
+    if let Some(v) = p.get("access") {
+        next.access = (!v.is_null()).then(|| v.clone());
+    }
+    let next_all = tri!(&doc, ce::series::all(&next).map_err(when_error));
+    // The first series ends before `from` (VTI-EVT-197).
+    ev.recurrence = Some(ended);
+    ev.related_to
+        .retain(|l| str_of(l, "relation") != Some("continuedBy"));
+    ev.related_to
+        .push(json!({ "eventId": next.event_id, "relation": "continuedBy" }));
+    if ev.status == Lifecycle::Published {
+        ev.sequence += 1;
+    }
+    ev.updated_at = now;
+    let ks = &state.events_ks;
+    tri!(&doc, ce::put_event(ks, &next).await);
+    // Every registration concerning the continuation's occurrences is carried into it, with
+    // its state, guests and answers (VTI-EVT-197): one for the whole series is copied — it
+    // still holds the first series' earlier occurrences — and one for an occurrence from
+    // `from` on is moved, renamed to the occurrence in the same place of the continuation.
+    let rename: std::collections::HashMap<&str, &str> = all[idx..]
+        .iter()
+        .zip(next_all.iter())
+        .map(|(a, b)| (a.original.as_str(), b.original.as_str()))
+        .collect();
+    let mut carried = 0usize;
+    for reg in tri!(&doc, ce::registrations_of(ks, &ev.event_id).await) {
+        let target = match &reg.occurrence {
+            None => None,
+            Some(o) => match rename.get(o.as_str()) {
+                Some(n) => Some((*n).to_string()),
+                None => continue,
+            },
+        };
+        let mut copy = reg.clone();
+        copy.registration_id = ce::new_registration_id();
+        copy.event_id = next.event_id.clone();
+        copy.occurrence = target;
+        copy.ticket = None;
+        copy.event_sequence = 0;
+        copy.updated_at = now;
+        copy.occurrence_check_ins = reg
+            .occurrence_check_ins
+            .iter()
+            .filter_map(|(k, v)| {
+                rename
+                    .get(k.as_str())
+                    .map(|n| ((*n).to_string(), v.clone()))
+            })
+            .collect();
+        if reg.occurrence.is_some() {
+            copy.checked_in = reg.checked_in.clone();
+        }
+        tri!(&doc, ce::put_registration(ks, &copy).await);
+        if reg.occurrence.is_some() {
+            tri!(&doc, ce::remove_registration(ks, &reg).await);
+        } else if !reg.occurrence_check_ins.is_empty() {
+            let mut kept = reg.clone();
+            kept.occurrence_check_ins
+                .retain(|k, _| !rename.contains_key(k.as_str()));
+            tri!(&doc, ce::put_registration(ks, &kept).await);
+        }
+        carried += 1;
+    }
+    tri!(&doc, ce::put_event(ks, &ev).await);
+    drop(_guard);
+    let carried_hosts = tri!(
+        &doc,
+        hosts::carry(state, &ev.event_id, &next.event_id).await
+    );
+    // The caller hosts what they made, as a creator does (VTI-EVT-070).
+    if who.active_member && !carried_hosts.contains(&who.did) {
+        tri!(
+            &doc,
+            hosts::appoint(state, &who.did, &who.did, &next.event_id).await
+        );
+    }
+    ce::kick();
+    tri!(
+        &doc,
+        audit(
+            state,
+            &who.did,
+            EventChangedData {
+                fields: vec![format!("continuedBy:{}", next.event_id)],
+                ..event_change(&ev.event_id, "seriesSplit")
+            }
+        )
+        .await
+    );
+    tri!(
+        &doc,
+        audit(
+            state,
+            &who.did,
+            EventChangedData {
+                calendar_id: cal.as_ref().map(|c| c.calendar_id.clone()),
+                fields: vec![
+                    format!("continues:{}", ev.event_id),
+                    format!("carried:{carried}")
+                ],
+                ..event_change(&next.event_id, "created")
+            }
+        )
+        .await
+    );
+    let ended_regs = tri!(&doc, ce::registrations_of(ks, &ev.event_id).await);
+    let next_regs = tri!(&doc, ce::registrations_of(ks, &next.event_id).await);
+    let ended_hosts = tri!(&doc, hosts::entries(state, &ev.event_id).await);
+    let next_hosts = tri!(&doc, hosts::entries(state, &next.event_id).await);
+    success_response(
+        &doc,
+        json!({
+            "ended": ce::event_wire(&ev, true, &ended_regs, &ended_hosts),
+            "continuation": ce::event_wire(&next, true, &next_regs, &next_hosts),
+        }),
+    )
+}
+
 // ─── the door (VTI-EVT-160 – 166) ────────────────────────────────────────
 
 /// `EventCheckIn` as door staff and the registrant see it.
-fn check_in_wire(reg: &Registration) -> Value {
-    let Some(c) = &reg.checked_in else {
+/// A registrant's check-in to `occurrence` (VTI-EVT-195), or to the event.
+fn check_in_wire_for(reg: &Registration, occurrence: Option<&str>) -> Value {
+    let Some(c) = reg.check_in_for(occurrence) else {
         return Value::Null;
     };
     let kind = if reg.guest {
@@ -3630,6 +4594,27 @@ async fn handle_challenge(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trus
         Err(r) => return r,
     };
     let now = Utc::now();
+    // VTI-EVT-195: a door is opened for one occurrence of a series.
+    let occurrence = match named_occurrence(&seen.ev, &doc.payload) {
+        Ok(Some(o)) => Some(o),
+        Ok(None) => current_occurrence(&seen.ev, now),
+        Err(problem) => {
+            return refuse_occurrence(
+                &doc,
+                problem,
+                CHALLENGE_ERR_OCCURRENCE_REQUIRED,
+                CHALLENGE_ERR_OCCURRENCE_UNKNOWN,
+            );
+        }
+    };
+    if let Some(o) = occurrence.as_ref().filter(|o| o.cancelled) {
+        return declared_with(
+            &doc,
+            CHALLENGE_ERR_OCCURRENCE_CANCELLED,
+            "This occurrence was cancelled.",
+            json!({ "occurrence": o.original }),
+        );
+    }
     match seen.ev.status {
         Lifecycle::Draft => {
             return declared(
@@ -3652,12 +4637,26 @@ async fn handle_challenge(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trus
     }
     let (challenge, expires) = tri!(
         &doc,
-        ce::door::issue_challenge(&state.events_ks, &seen.ev.event_id, now).await
+        ce::door::issue_challenge(
+            &state.events_ks,
+            &door_scope(&seen.ev, occurrence.as_ref()),
+            now
+        )
+        .await
     );
     success_response(
         &doc,
         json!({ "eventId": seen.ev.event_id, "challenge": challenge, "expiresAt": stamp(expires) }),
     )
+}
+
+/// What a door challenge is issued for: the event, or one occurrence of a series (VTI-EVT-195),
+/// so a code shown at one occurrence admits nobody to another.
+fn door_scope(ev: &EventRecord, occurrence: Option<&ce::series::Occurrence>) -> String {
+    match occurrence {
+        Some(o) => format!("{}@{}", ev.event_id, o.original),
+        None => ev.event_id.clone(),
+    }
 }
 
 async fn handle_check_in(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
@@ -3682,7 +4681,7 @@ async fn handle_check_in(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
     let ks = &state.events_ks;
     let now = Utc::now();
     let _guard = ce::WRITE_LOCK.lock().await;
-    let (seen, mut reg, method, by) = if staff {
+    let (seen, mut reg, method, by, occurrence) = if staff {
         let seen = match staffed(state, &who, &doc).await {
             Ok(s) => s,
             Err(r) => return r,
@@ -3693,14 +4692,58 @@ async fn handle_check_in(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
         else {
             return not_found(&doc, "registration");
         };
+        // A registration for one occurrence names it (VTI-EVT-194).
+        let occurrence = match (&reg.occurrence, str_of(&p, "occurrence")) {
+            (Some(o), _) => match ce::series::find(&seen.ev, o) {
+                Ok(Some(found)) => Some(found),
+                _ => {
+                    return declared(
+                        &doc,
+                        CHECKIN_ERR_OCCURRENCE_UNKNOWN,
+                        "That is not an occurrence of this event.",
+                    );
+                }
+            },
+            (None, _) => match named_occurrence(&seen.ev, &p) {
+                Ok(Some(o)) => Some(o),
+                Ok(None) => current_occurrence(&seen.ev, now),
+                Err(problem) => {
+                    return refuse_occurrence(
+                        &doc,
+                        problem,
+                        CHECKIN_ERR_OCCURRENCE_REQUIRED,
+                        CHECKIN_ERR_OCCURRENCE_UNKNOWN,
+                    );
+                }
+            },
+        };
         let by = tri!(&doc, own_entry(state, &who).await);
-        (seen, reg, ce::CheckInMethod::Staff, Some(by))
+        (seen, reg, ce::CheckInMethod::Staff, Some(by), occurrence)
     } else {
         let id = str_of(&p, "eventId").unwrap_or_default();
         let Some(seen) = tri!(&doc, visible_event(state, &who, id).await) else {
             return not_found(&doc, "event");
         };
-        let Some(reg) = seen.own.clone() else {
+        let occurrence = match named_occurrence(&seen.ev, &p) {
+            Ok(Some(o)) => Some(o),
+            Ok(None) => current_occurrence(&seen.ev, now),
+            Err(problem) => {
+                return refuse_occurrence(
+                    &doc,
+                    problem,
+                    CHECKIN_ERR_OCCURRENCE_REQUIRED,
+                    CHECKIN_ERR_OCCURRENCE_UNKNOWN,
+                );
+            }
+        };
+        let held = match (&occurrence, seen.ev.by_occurrence(), registrant_key(&who)) {
+            (Some(o), true, Some(k)) => tri!(
+                &doc,
+                ce::get_registration(ks, id, &ce::slot(&k, Some(&o.original))).await
+            ),
+            _ => seen.own.clone(),
+        };
+        let Some(reg) = held else {
             return declared_with(
                 &doc,
                 CHECKIN_ERR_NOT_GOING,
@@ -3714,7 +4757,13 @@ async fn handle_check_in(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
                 // its time (VTI-EVT-162).
                 if !tri!(
                     &doc,
-                    ce::door::challenge_accepted(ks, &seen.ev.event_id, c, now).await
+                    ce::door::challenge_accepted(
+                        ks,
+                        &door_scope(&seen.ev, occurrence.as_ref()),
+                        c,
+                        now
+                    )
+                    .await
                 ) {
                     return declared(
                         &doc,
@@ -3736,10 +4785,13 @@ async fn handle_check_in(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
                         "This event's calendar does not allow check-in without a door challenge.",
                     );
                 }
-                let during = seen
-                    .ev
-                    .interval()
-                    .is_ok_and(|(start, end)| start <= now && now < end);
+                let during = match &occurrence {
+                    Some(o) => o.start <= now && now < o.end,
+                    None => seen
+                        .ev
+                        .interval()
+                        .is_ok_and(|(start, end)| start <= now && now < end),
+                };
                 if !during {
                     return declared(
                         &doc,
@@ -3750,13 +4802,22 @@ async fn handle_check_in(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
                 ce::CheckInMethod::SelfCheckIn
             }
         };
-        (seen, reg, method, None)
+        (seen, reg, method, None, occurrence)
     };
     if seen.ev.status == Lifecycle::Cancelled {
         return declared(
             &doc,
             CHECKIN_ERR_EVENT_CANCELLED,
             "This event was cancelled.",
+        );
+    }
+    // VTI-EVT-196.
+    if let Some(o) = occurrence.as_ref().filter(|o| o.cancelled) {
+        return declared_with(
+            &doc,
+            CHECKIN_ERR_OCCURRENCE_CANCELLED,
+            "This occurrence was cancelled.",
+            json!({ "occurrence": o.original }),
         );
     }
     if seen.ev.status != Lifecycle::Published {
@@ -3770,12 +4831,23 @@ async fn handle_check_in(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
             json!({ "status": reg.status.as_str() }),
         );
     }
-    if reg.checked_in.is_some() {
+    let original = occurrence.as_ref().map(|o| o.original.clone());
+    if reg.check_in_for(original.as_deref()).is_some() {
         return declared(&doc, CHECKIN_ERR_ALREADY_CHECKED_IN, "Already checked in.");
     }
     tri!(
         &doc,
-        ce::door::record(ks, &seen.ev, seen.cal.as_ref(), &mut reg, method, by, now).await
+        ce::door::record(
+            ks,
+            &seen.ev,
+            seen.cal.as_ref(),
+            &mut reg,
+            method,
+            by,
+            now,
+            occurrence.as_ref()
+        )
+        .await
     );
     drop(_guard);
     let badge = tri!(
@@ -3794,7 +4866,10 @@ async fn handle_check_in(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
         )
         .await
     );
-    let mut body = json!({ "checkIn": check_in_wire(&reg), "event": ce::event_ref(&seen.ev) });
+    let mut body = json!({
+        "checkIn": check_in_wire_for(&reg, original.as_deref()),
+        "event": ce::event_ref_for(&seen.ev, reg.occurrence.as_deref()),
+    });
     if let Some(b) = badge {
         body["badgeOffered"] = json!(b);
     }
@@ -3813,26 +4888,45 @@ async fn handle_check_ins(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trus
         Ok(s) => s,
         Err(r) => return r,
     };
-    let mut regs: Vec<Registration> = tri!(
-        &doc,
-        ce::registrations_of(&state.events_ks, &seen.ev.event_id).await
+    // VTI-EVT-195: one occurrence's check-ins; a series with none named, the current one.
+    let occurrence = match str_of(&doc.payload, "occurrence") {
+        None => current_occurrence(&seen.ev, Utc::now()),
+        Some(_) => match named_occurrence(&seen.ev, &doc.payload) {
+            Ok(o) => o,
+            Err(_) => {
+                return declared(
+                    &doc,
+                    CHECKINS_ERR_OCCURRENCE_UNKNOWN,
+                    "That is not an occurrence of this event.",
+                );
+            }
+        },
+    };
+    let original = occurrence.as_ref().map(|o| o.original.clone());
+    let occ = original.as_deref();
+    let mut regs: Vec<Registration> = ce::regs_for(
+        &tri!(
+            &doc,
+            ce::registrations_of(&state.events_ks, &seen.ev.event_id).await
+        ),
+        occ,
     )
     .into_iter()
-    .filter(|r| r.checked_in.is_some())
+    .filter(|r| r.check_in_for(occ).is_some())
     .collect();
     regs.sort_by(|a, b| {
-        let at = |r: &Registration| r.checked_in.as_ref().map(|c| c.at);
+        let at = |r: &Registration| r.check_in_for(occ).map(|c| c.at);
         (at(a), &a.registration_id).cmp(&(at(b), &b.registration_id))
     });
     let total = regs.len();
-    let binding = format!("checkins|{}|{}", who.did, seen.ev.event_id);
+    let binding = format!("checkins|{}|{}|{original:?}", who.did, seen.ev.event_id);
     let (page_items, next) = match page(state, &doc, &binding, &regs, 100).await {
         Ok(x) => x,
         Err(r) => return r,
     };
     let mut body = json!({
         "eventId": seen.ev.event_id,
-        "items": page_items.iter().map(check_in_wire).collect::<Vec<_>>(),
+        "items": page_items.iter().map(|r| check_in_wire_for(r, occ)).collect::<Vec<_>>(),
         "checkedIn": total,
     });
     if let Some(n) = next {
@@ -3882,7 +4976,7 @@ async fn handle_ticket(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
                 Ok(t) => {
                     let _guard = ce::WRITE_LOCK.lock().await;
                     let ks = &state.events_ks;
-                    match tri!(&doc, ce::get_registration(ks, id, &reg.entry_id).await) {
+                    match tri!(&doc, ce::get_registration(ks, id, &reg.slot()).await) {
                         Some(mut fresh)
                             if fresh.status == RegStatus::Going && fresh.ticket.is_none() =>
                         {
@@ -4049,7 +5143,7 @@ async fn handle_guest_register(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) ->
         _ => RegStatus::Going,
     };
     let (reg, regs, created) =
-        match register_as(state, &doc, &who, &seen, wanted, &p, &GUEST_CODES).await {
+        match register_as(state, &doc, &who, &seen, wanted, &p, &GUEST_CODES, None).await {
             Ok(x) => x,
             Err(r) => return r,
         };
@@ -4091,5 +5185,5 @@ async fn handle_guest_withdraw(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) ->
             "You hold no guest registration for this event.",
         );
     }
-    withdraw_as(state, &doc, &who, GUEST_WITHDRAW_ERR_NOT_REGISTERED).await
+    withdraw_as(state, &doc, &who, GUEST_WITHDRAW_ERR_NOT_REGISTERED, None).await
 }

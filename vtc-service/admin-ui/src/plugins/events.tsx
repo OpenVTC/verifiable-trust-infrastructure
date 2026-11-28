@@ -55,6 +55,9 @@ import {
   removeHost,
   removeRegistration,
   showEvent,
+  showOccurrences,
+  splitSeries,
+  updateOccurrence,
   timeZones,
   updateCalendar,
   updateEvent,
@@ -447,7 +450,7 @@ interface Form {
   cocSha: string;
   a11y: Record<"stepFree" | "captions" | "hearingLoop" | "quietSpace" | "remoteOption", boolean>;
   a11yNotes: string;
-  roster: "visible" | "hidden";
+  roster: "visible" | "hidden" | "anonymous";
   showCount: boolean;
   countThreshold: number;
   listed: boolean;
@@ -463,6 +466,16 @@ interface Form {
   /** `inherit` follows the calendar (VTI-EVT-180). */
   countsAttendance: "inherit" | "yes" | "no";
   attendanceBadge: string;
+  /** A series (VTI-EVT-190): how it repeats, `none` for a single event. */
+  repeat: "none" | "daily" | "weekly" | "monthly";
+  /** Every so many periods. */
+  repeatInterval: number;
+  /** How many occurrences in all. */
+  repeatCount: number;
+  /** What a registration is for, fixed at publish (VTI-EVT-194). */
+  regScope: "series" | "occurrence";
+  /** Changes to single occurrences, carried through an edit untouched. */
+  overrides?: Record<string, unknown>;
 }
 
 const A11Y_LABELS = [
@@ -521,6 +534,10 @@ function blankForm(calendarId: string): Form {
     tickets: false,
     countsAttendance: "inherit",
     attendanceBadge: "",
+    repeat: "none",
+    repeatInterval: 1,
+    repeatCount: 6,
+    regScope: "series",
   };
 }
 
@@ -583,6 +600,21 @@ function formOf(ev: CommunityEvent): Form {
     tickets: !!ev.tickets,
     countsAttendance: ev.countsAttendance === undefined ? "inherit" : ev.countsAttendance ? "yes" : "no",
     attendanceBadge: ev.attendanceBadge ?? "",
+    ...repeatOf(ev),
+  };
+}
+
+/** A series' rule as the form edits it. A rule the form cannot state (byDay, until…) keeps
+ * `repeat: "none"` off: the form shows it read-only and sends no recurrence. */
+function repeatOf(ev: CommunityEvent): Pick<Form, "repeat" | "repeatInterval" | "repeatCount" | "regScope" | "overrides"> {
+  const rule = ev.recurrence?.recurrenceRules?.[0];
+  const simple = rule && rule.frequency !== "yearly" && rule.count && !rule.byDay && !rule.byMonthDay && !rule.until;
+  return {
+    repeat: simple ? (rule.frequency as Form["repeat"]) : "none",
+    repeatInterval: rule?.interval ?? 1,
+    repeatCount: rule?.count ?? 6,
+    regScope: ev.registrationScope ?? "series",
+    overrides: ev.recurrence?.recurrenceOverrides as Record<string, unknown> | undefined,
   };
 }
 
@@ -653,6 +685,21 @@ function draftOf(f: Form): EventDraft {
     tickets: f.tickets,
     ...(f.countsAttendance !== "inherit" ? { countsAttendance: f.countsAttendance === "yes" } : {}),
     ...(f.attendanceBadge ? { attendanceBadge: f.attendanceBadge } : {}),
+    ...(f.repeat !== "none"
+      ? {
+          recurrence: {
+            recurrenceRules: [
+              {
+                frequency: f.repeat,
+                ...(f.repeatInterval > 1 ? { interval: f.repeatInterval } : {}),
+                count: Math.max(1, Math.min(1000, f.repeatCount)),
+              },
+            ],
+            ...(f.overrides && Object.keys(f.overrides).length ? { recurrenceOverrides: f.overrides } : {}),
+          },
+          registrationScope: f.regScope,
+        }
+      : {}),
   } as EventDraft;
 }
 
@@ -797,6 +844,53 @@ function EventForm({
           <input type="checkbox" checked={f.allDay} onChange={(e) => set({ allDay: e.target.checked, minutes: e.target.checked ? 1440 : 90 })} />
           <span className="checkbox-text">All day</span>
         </label>
+        <Field
+          label="Repeats"
+          hint={
+            published && f.repeat !== "none"
+              ? "A published series' rule changes from one occurrence onward (the Occurrences tab)."
+              : "A series is one event that recurs; each occurrence is named by the start the rule gives it."
+          }
+        >
+          <select aria-label="Repeats" value={f.repeat} disabled={published} onChange={(e) => set({ repeat: e.target.value as Form["repeat"] })}>
+            <option value="none">Does not repeat</option>
+            <option value="daily">Daily</option>
+            <option value="weekly">Weekly</option>
+            <option value="monthly">Monthly</option>
+          </select>
+        </Field>
+        {f.repeat !== "none" && (
+          <>
+            <Field label="Every">
+              <input
+                type="number"
+                min={1}
+                max={366}
+                aria-label="Every so many periods"
+                value={f.repeatInterval}
+                disabled={published}
+                onChange={(e) => set({ repeatInterval: Math.max(1, Number(e.target.value) || 1) })}
+              />
+            </Field>
+            <Field label="Occurrences">
+              <input
+                type="number"
+                min={1}
+                max={1000}
+                aria-label="Occurrences in all"
+                value={f.repeatCount}
+                disabled={published}
+                onChange={(e) => set({ repeatCount: Math.max(1, Number(e.target.value) || 1) })}
+              />
+            </Field>
+            <Field label="A registration is for" hint="Fixed when the series is published.">
+              <select aria-label="A registration is for" value={f.regScope} disabled={published} onChange={(e) => set({ regScope: e.target.value as Form["regScope"] })}>
+                <option value="series">The whole series</option>
+                <option value="occurrence">One occurrence</option>
+              </select>
+            </Field>
+          </>
+        )}
       </div>
 
       <h3>Where</h3>
@@ -1000,6 +1094,7 @@ function EventForm({
           <select aria-label="Roster" value={f.roster} disabled={published} onChange={(e) => set({ roster: e.target.value as Form["roster"] })}>
             <option value="hidden">Hidden: only hosts see who is coming</option>
             <option value="visible">Visible: registrants see each other</option>
+            <option value="anonymous">Anonymous (experimental): nobody, hosts included, sees who</option>
           </select>
         </Field>
         <div className="ev-lock" role="note">
@@ -1105,7 +1200,7 @@ function QuestionsField({ questions, onChange }: { questions: Question[]; onChan
 
 // ─── one event ────────────────────────────────────────────────────────────
 
-type Tab = "details" | "registrations" | "invitations" | "hosts" | "door";
+type Tab = "details" | "occurrences" | "registrations" | "invitations" | "hosts" | "door";
 
 function EventPage() {
   const { id = "" } = useParams();
@@ -1124,7 +1219,9 @@ function EventPage() {
     mutationFn: () => {
       const d = draftOf(form!);
       const { calendarId: _c, kind: _k, identity: _i, ...rest } = d;
-      const patch = { eventId, ...rest, ...(ev?.status === "published" ? { roster: undefined } : {}) };
+      // Fixed at publish (VTI-EVT-051, 194): a published event's roster, rule and scope are not sent.
+      const fixed = ev?.status === "published" ? { roster: undefined, recurrence: undefined, registrationScope: undefined, when: ev?.recurrence ? undefined : rest.when } : {};
+      const patch = { eventId, ...rest, ...fixed };
       return updateEvent(patch);
     },
     onSuccess: () => {
@@ -1213,6 +1310,7 @@ function EventPage() {
         {(
           [
             ["details", "Details"],
+            ...(ev.recurrence ? ([["occurrences", "Occurrences"]] as const) : []),
             ["registrations", "Registrations"],
             ["invitations", "Invitations"],
             ["hosts", "Hosts"],
@@ -1287,6 +1385,7 @@ function EventPage() {
         <InvitationsTab eventId={eventId} published={ev.status === "published"} guestsInvited={ev.guests === "invited"} />
       )}
       {tab === "hosts" && <HostsTab eventId={eventId} />}
+      {tab === "occurrences" && ev.recurrence && <OccurrencesTab eventId={eventId} published={ev.status === "published"} />}
       {tab === "door" && ev.status === "published" && <DoorTab eventId={eventId} />}
     </>
   );
@@ -1390,6 +1489,90 @@ function RegistrationsTab({ eventId }: { eventId: string }) {
           </tr>
         ))}
       </DataTable>
+    </section>
+  );
+}
+
+/** A series' occurrences for the next 400 days (VTI-EVT-192): cancel or restore one, or change the
+ * series from one onward (VTI-EVT-193, 197). */
+function OccurrencesTab({ eventId, published }: { eventId: string; published: boolean }) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const confirm = useConfirm();
+  const navigate = useNavigate();
+  const shown = useQuery({
+    queryKey: [...EVENTS_KEY, "occurrences", eventId],
+    queryFn: () => showOccurrences(eventId),
+    retry: false,
+  });
+  const refresh = () => void qc.invalidateQueries({ queryKey: EVENTS_KEY });
+  const change = useMutation({
+    mutationFn: (p: { occurrence: string; cancelled: boolean }) => updateOccurrence({ eventId, ...p }),
+    onSuccess: () => {
+      refresh();
+      toast.push("success", "Occurrence updated.");
+    },
+    onError: (err) => toast.pushFromError(err, "The occurrence was not changed"),
+  });
+  const split = useMutation({
+    mutationFn: (from: string) => splitSeries({ eventId, from }),
+    onSuccess: (r) => {
+      refresh();
+      toast.push("success", "The series now continues as a new one from that occurrence.");
+      navigate(`../${encodeURIComponent(r.continuation.eventId)}`);
+    },
+    onError: (err) => toast.pushFromError(err, "The series was not split"),
+  });
+  const items = shown.data ?? [];
+  return (
+    <section className="card form-stack">
+      <h3>Occurrences</h3>
+      <p className="muted">
+        Each occurrence is named by the start the series' rule gives it, however it is moved. Cancelling one keeps its
+        registrations and shows them cancelled.
+      </p>
+      {shown.isLoading && <p className="muted">Loading…</p>}
+      <ul className="ev-hosts">
+        {items.length === 0 && !shown.isLoading && <li className="muted">No occurrence in the next 400 days.</li>}
+        {items.map((o, i) => (
+          <li key={o.occurrence}>
+            <span>
+              {o.when.start.replace("T", " ").slice(0, 16)} {o.when.timeZone}
+              {o.when.start !== o.occurrence && <span className="muted"> (moved from {o.occurrence.replace("T", " ").slice(0, 16)})</span>}
+              {o.title && <span className="muted"> — {o.title}</span>}
+              {o.status === "cancelled" && <span className="chip"> cancelled</span>}
+            </span>
+            {published && (
+              <span>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => change.mutate({ occurrence: o.occurrence, cancelled: o.status !== "cancelled" })}
+                >
+                  {o.status === "cancelled" ? "Restore" : "Cancel"}
+                </button>
+                {i > 0 && (
+                  <button
+                    type="button"
+                    className="ghost"
+                    onClick={async () => {
+                      const ok = await confirm({
+                        title: "Change from here on?",
+                        message:
+                          "The series ends before this occurrence and continues as a new series from it, carrying its registrations. Edit the new series to make the change.",
+                        confirmLabel: "Split the series",
+                      });
+                      if (ok) split.mutate(o.occurrence);
+                    }}
+                  >
+                    This and following…
+                  </button>
+                )}
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
     </section>
   );
 }
@@ -1866,8 +2049,9 @@ function DoorTab({ eventId }: { eventId: string }) {
   );
 }
 
-const CHECKIN_METHOD_LABEL: Record<"challenge" | "staff" | "self", string> = {
+const CHECKIN_METHOD_LABEL: Record<"challenge" | "staff" | "self" | "ticket", string> = {
   challenge: "Scanned the door code",
+  ticket: "Showed their ticket",
   staff: "By door staff",
   self: "Checked themselves in",
 };

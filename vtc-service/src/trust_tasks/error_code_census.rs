@@ -2308,6 +2308,264 @@ fn witnesses() -> Vec<Witness> {
             "vti_brd_090_a_member_appointed_facilitator_runs_the_board_until_removed"
         ),
         witness!(
+            s::events::create::v0_4::error_codes::RECURRENCE_INVALID,
+            crate::trust_tasks::community_event_tasks::CREATE_ERR_RECURRENCE_INVALID,
+            "community_events_series.rs",
+            "vti_evt_190_a_series_expands_on_read_within_a_bounded_window"
+        ),
+        witness!(
+            s::events::create::v0_4::error_codes::ANONYMITY_UNAVAILABLE,
+            crate::trust_tasks::community_event_tasks::CREATE_ERR_ANONYMITY_UNAVAILABLE,
+            "community_events_series.rs",
+            "vti_evt_217_anonymous_events_need_a_provable_audience_and_the_floor"
+        ),
+        witness!(
+            s::events::create::v0_4::error_codes::AUDIENCE_NOT_PROVABLE,
+            crate::trust_tasks::community_event_tasks::CREATE_ERR_AUDIENCE_NOT_PROVABLE,
+            "community_events_series.rs",
+            "vti_evt_217_anonymous_events_need_a_provable_audience_and_the_floor"
+        ),
+        witness!(
+            s::events::update::v0_4::error_codes::RECURRENCE_INVALID,
+            crate::trust_tasks::community_event_tasks::UPDATE_ERR_RECURRENCE_INVALID,
+            "community_events_series.rs",
+            "vti_evt_190_a_series_expands_on_read_within_a_bounded_window"
+        ),
+        witness!(
+            s::events::update::v0_4::error_codes::RECURRENCE_LOCKED,
+            crate::trust_tasks::community_event_tasks::UPDATE_ERR_RECURRENCE_LOCKED,
+            "community_events_series.rs",
+            "vti_evt_194_rule_scope_and_identified_are_fixed_at_publish"
+        ),
+        witness!(
+            s::events::update::v0_4::error_codes::REGISTRATION_SCOPE_LOCKED,
+            crate::trust_tasks::community_event_tasks::UPDATE_ERR_REGISTRATION_SCOPE_LOCKED,
+            "community_events_series.rs",
+            "vti_evt_194_rule_scope_and_identified_are_fixed_at_publish"
+        ),
+        witness!(
+            s::events::update::v0_4::error_codes::IDENTIFIED_LOCKED,
+            crate::trust_tasks::community_event_tasks::UPDATE_ERR_IDENTIFIED_LOCKED,
+            "community_events_series.rs",
+            "vti_evt_194_rule_scope_and_identified_are_fixed_at_publish"
+        ),
+        witness!(
+            s::events::update::v0_4::error_codes::ANONYMITY_UNAVAILABLE,
+            crate::trust_tasks::community_event_tasks::UPDATE_ERR_ANONYMITY_UNAVAILABLE,
+            "community_events_series.rs",
+            "vti_evt_217_anonymous_events_need_a_provable_audience_and_the_floor"
+        ),
+        witness!(
+            s::events::update::v0_4::error_codes::AUDIENCE_NOT_PROVABLE,
+            crate::trust_tasks::community_event_tasks::UPDATE_ERR_AUDIENCE_NOT_PROVABLE,
+            "community_events_series.rs",
+            "vti_evt_217_anonymous_events_need_a_provable_audience_and_the_floor"
+        ),
+        witness!(
+            s::events::publish::v0_4::error_codes::ANONYMITY_UNAVAILABLE,
+            crate::trust_tasks::community_event_tasks::PUBLISH_ERR_ANONYMITY_UNAVAILABLE,
+            "community_events_series.rs",
+            "vti_evt_217_anonymous_events_need_a_provable_audience_and_the_floor"
+        ),
+        witness!(
+            s::events::publish::v0_4::error_codes::ANONYMITY_SET_TOO_SMALL,
+            crate::trust_tasks::community_event_tasks::PUBLISH_ERR_ANONYMITY_SET_TOO_SMALL,
+            "community_events_series.rs",
+            "vti_evt_217_anonymous_events_need_a_provable_audience_and_the_floor"
+        ),
+        witness!(
+            s::events::show::v0_4::error_codes::RANGE_INVALID,
+            crate::trust_tasks::community_event_tasks::SHOW_ERR_RANGE_INVALID,
+            "community_events_series.rs",
+            "vti_evt_190_a_series_expands_on_read_within_a_bounded_window"
+        ),
+        witness!(
+            s::events::registrations::register::v0_3::error_codes::ANONYMOUS_EVENT,
+            crate::trust_tasks::community_event_tasks::REGISTER_ERR_ANONYMOUS_EVENT,
+            "community_events_series.rs",
+            "vti_evt_217_anonymous_events_need_a_provable_audience_and_the_floor"
+        ),
+        witness!(
+            s::events::registrations::register::v0_3::error_codes::OCCURRENCE_REQUIRED,
+            crate::trust_tasks::community_event_tasks::REGISTER_ERR_OCCURRENCE_REQUIRED,
+            "community_events_series.rs",
+            "vti_evt_195_each_occurrence_has_its_own_places"
+        ),
+        witness!(
+            s::events::registrations::register::v0_3::error_codes::OCCURRENCE_UNKNOWN,
+            crate::trust_tasks::community_event_tasks::REGISTER_ERR_OCCURRENCE_UNKNOWN,
+            "community_events_series.rs",
+            "vti_evt_195_each_occurrence_has_its_own_places"
+        ),
+        witness!(
+            s::events::registrations::register::v0_3::error_codes::OCCURRENCE_CANCELLED,
+            crate::trust_tasks::community_event_tasks::REGISTER_ERR_OCCURRENCE_CANCELLED,
+            "community_events_series.rs",
+            "vti_evt_193_one_occurrence_changes_without_the_others"
+        ),
+        witness!(
+            s::events::registrations::withdraw::v0_3::error_codes::OCCURRENCE_REQUIRED,
+            crate::trust_tasks::community_event_tasks::WITHDRAW_ERR_OCCURRENCE_REQUIRED,
+            "community_events_series.rs",
+            "vti_evt_195_each_occurrence_has_its_own_places"
+        ),
+        witness!(
+            s::events::registrations::withdraw::v0_3::error_codes::OCCURRENCE_UNKNOWN,
+            crate::trust_tasks::community_event_tasks::WITHDRAW_ERR_OCCURRENCE_UNKNOWN,
+            "community_events_series.rs",
+            "vti_evt_195_each_occurrence_has_its_own_places"
+        ),
+        witness!(
+            s::events::registrations::list::v0_3::error_codes::OCCURRENCE_UNKNOWN,
+            crate::trust_tasks::community_event_tasks::REG_LIST_ERR_OCCURRENCE_UNKNOWN,
+            "community_events_series.rs",
+            "vti_evt_195_each_occurrence_has_its_own_places"
+        ),
+        witness!(
+            s::events::checkin::challenge::v0_2::error_codes::OCCURRENCE_REQUIRED,
+            crate::trust_tasks::community_event_tasks::CHALLENGE_ERR_OCCURRENCE_REQUIRED,
+            "community_events_series.rs",
+            "vti_evt_195_check_in_is_per_occurrence"
+        ),
+        witness!(
+            s::events::checkin::challenge::v0_2::error_codes::OCCURRENCE_UNKNOWN,
+            crate::trust_tasks::community_event_tasks::CHALLENGE_ERR_OCCURRENCE_UNKNOWN,
+            "community_events_series.rs",
+            "vti_evt_195_check_in_is_per_occurrence"
+        ),
+        witness!(
+            s::events::checkin::challenge::v0_2::error_codes::OCCURRENCE_CANCELLED,
+            crate::trust_tasks::community_event_tasks::CHALLENGE_ERR_OCCURRENCE_CANCELLED,
+            "community_events_series.rs",
+            "vti_evt_195_check_in_is_per_occurrence"
+        ),
+        witness!(
+            s::events::checkin::record::v0_2::error_codes::OCCURRENCE_REQUIRED,
+            crate::trust_tasks::community_event_tasks::CHECKIN_ERR_OCCURRENCE_REQUIRED,
+            "community_events_series.rs",
+            "vti_evt_195_check_in_is_per_occurrence"
+        ),
+        witness!(
+            s::events::checkin::record::v0_2::error_codes::OCCURRENCE_UNKNOWN,
+            crate::trust_tasks::community_event_tasks::CHECKIN_ERR_OCCURRENCE_UNKNOWN,
+            "community_events_series.rs",
+            "vti_evt_195_check_in_is_per_occurrence"
+        ),
+        witness!(
+            s::events::checkin::record::v0_2::error_codes::OCCURRENCE_CANCELLED,
+            crate::trust_tasks::community_event_tasks::CHECKIN_ERR_OCCURRENCE_CANCELLED,
+            "community_events_series.rs",
+            "vti_evt_195_check_in_is_per_occurrence"
+        ),
+        witness!(
+            s::events::checkin::list::v0_2::error_codes::OCCURRENCE_UNKNOWN,
+            crate::trust_tasks::community_event_tasks::CHECKINS_ERR_OCCURRENCE_UNKNOWN,
+            "community_events_series.rs",
+            "vti_evt_195_check_in_is_per_occurrence"
+        ),
+        witness!(
+            s::events::access::show::v0_2::error_codes::OCCURRENCE_REQUIRED,
+            crate::trust_tasks::community_event_tasks::ACCESS_ERR_OCCURRENCE_REQUIRED,
+            "community_events_series.rs",
+            "vti_evt_195_each_occurrence_has_its_own_places"
+        ),
+        witness!(
+            s::events::access::show::v0_2::error_codes::OCCURRENCE_UNKNOWN,
+            crate::trust_tasks::community_event_tasks::ACCESS_ERR_OCCURRENCE_UNKNOWN,
+            "community_events_series.rs",
+            "vti_evt_195_each_occurrence_has_its_own_places"
+        ),
+        witness!(
+            s::events::access::show::v0_2::error_codes::OCCURRENCE_CANCELLED,
+            crate::trust_tasks::community_event_tasks::ACCESS_ERR_OCCURRENCE_CANCELLED,
+            "community_events_series.rs",
+            "vti_evt_193_one_occurrence_changes_without_the_others"
+        ),
+        witness!(
+            s::events::occurrences::update::v0_1::error_codes::EVENTS_OFF,
+            crate::trust_tasks::community_event_tasks::OCC_ERR_EVENTS_OFF,
+            "community_events_series.rs",
+            "vti_evt_193_one_occurrence_changes_without_the_others"
+        ),
+        witness!(
+            s::events::occurrences::update::v0_1::error_codes::NOT_SERIES,
+            crate::trust_tasks::community_event_tasks::OCC_ERR_NOT_SERIES,
+            "community_events_series.rs",
+            "vti_evt_193_one_occurrence_changes_without_the_others"
+        ),
+        witness!(
+            s::events::occurrences::update::v0_1::error_codes::OCCURRENCE_UNKNOWN,
+            crate::trust_tasks::community_event_tasks::OCC_ERR_OCCURRENCE_UNKNOWN,
+            "community_events_series.rs",
+            "vti_evt_193_one_occurrence_changes_without_the_others"
+        ),
+        witness!(
+            s::events::occurrences::update::v0_1::error_codes::EVENT_CANCELLED,
+            crate::trust_tasks::community_event_tasks::OCC_ERR_EVENT_CANCELLED,
+            "community_events_series.rs",
+            "vti_evt_193_one_occurrence_changes_without_the_others"
+        ),
+        witness!(
+            s::events::occurrences::update::v0_1::error_codes::OCCURRENCE_ENDED,
+            crate::trust_tasks::community_event_tasks::OCC_ERR_OCCURRENCE_ENDED,
+            "community_events_series.rs",
+            "vti_evt_193_one_occurrence_changes_without_the_others"
+        ),
+        witness!(
+            s::events::occurrences::update::v0_1::error_codes::WHEN_INVALID,
+            crate::trust_tasks::community_event_tasks::OCC_ERR_WHEN_INVALID,
+            "community_events_series.rs",
+            "vti_evt_193_one_occurrence_changes_without_the_others"
+        ),
+        witness!(
+            s::events::series::split::v0_1::error_codes::EVENTS_OFF,
+            crate::trust_tasks::community_event_tasks::SPLIT_ERR_EVENTS_OFF,
+            "community_events_series.rs",
+            "vti_evt_197_this_and_following_carries_registrations"
+        ),
+        witness!(
+            s::events::series::split::v0_1::error_codes::NOT_SERIES,
+            crate::trust_tasks::community_event_tasks::SPLIT_ERR_NOT_SERIES,
+            "community_events_series.rs",
+            "vti_evt_197_this_and_following_carries_registrations"
+        ),
+        witness!(
+            s::events::series::split::v0_1::error_codes::OCCURRENCE_UNKNOWN,
+            crate::trust_tasks::community_event_tasks::SPLIT_ERR_OCCURRENCE_UNKNOWN,
+            "community_events_series.rs",
+            "vti_evt_197_this_and_following_carries_registrations"
+        ),
+        witness!(
+            s::events::series::split::v0_1::error_codes::FIRST_OCCURRENCE,
+            crate::trust_tasks::community_event_tasks::SPLIT_ERR_FIRST_OCCURRENCE,
+            "community_events_series.rs",
+            "vti_evt_197_this_and_following_carries_registrations"
+        ),
+        witness!(
+            s::events::series::split::v0_1::error_codes::OCCURRENCE_ENDED,
+            crate::trust_tasks::community_event_tasks::SPLIT_ERR_OCCURRENCE_ENDED,
+            "community_events_series.rs",
+            "vti_evt_197_this_and_following_carries_registrations"
+        ),
+        witness!(
+            s::events::series::split::v0_1::error_codes::EVENT_CANCELLED,
+            crate::trust_tasks::community_event_tasks::SPLIT_ERR_EVENT_CANCELLED,
+            "community_events_series.rs",
+            "vti_evt_197_this_and_following_carries_registrations"
+        ),
+        witness!(
+            s::events::series::split::v0_1::error_codes::RECURRENCE_INVALID,
+            crate::trust_tasks::community_event_tasks::SPLIT_ERR_RECURRENCE_INVALID,
+            "community_events_series.rs",
+            "vti_evt_197_this_and_following_carries_registrations"
+        ),
+        witness!(
+            s::events::series::split::v0_1::error_codes::WHEN_INVALID,
+            crate::trust_tasks::community_event_tasks::SPLIT_ERR_WHEN_INVALID,
+            "community_events_series.rs",
+            "vti_evt_197_this_and_following_carries_registrations"
+        ),
+        witness!(
             s::events::calendars::create::v0_2::error_codes::EVENTS_OFF,
             crate::trust_tasks::community_event_tasks::CAL_CREATE_ERR_EVENTS_OFF,
             "community_events.rs",
@@ -2356,139 +2614,139 @@ fn witnesses() -> Vec<Witness> {
             "vti_evt_013_calendars_are_run_by_their_authority"
         ),
         witness!(
-            s::events::create::v0_3::error_codes::EVENTS_OFF,
+            s::events::create::v0_4::error_codes::EVENTS_OFF,
             crate::trust_tasks::community_event_tasks::CREATE_ERR_EVENTS_OFF,
             "community_events.rs",
             "vti_evt_007_events_off_refuses_every_change"
         ),
         witness!(
-            s::events::create::v0_3::error_codes::CALENDAR_ARCHIVED,
+            s::events::create::v0_4::error_codes::CALENDAR_ARCHIVED,
             crate::trust_tasks::community_event_tasks::CREATE_ERR_CALENDAR_ARCHIVED,
             "community_events.rs",
             "vti_evt_014_an_archived_calendar_takes_no_events"
         ),
         witness!(
-            s::events::create::v0_3::error_codes::TIME_ZONE_UNKNOWN,
+            s::events::create::v0_4::error_codes::TIME_ZONE_UNKNOWN,
             crate::trust_tasks::community_event_tasks::CREATE_ERR_TIME_ZONE_UNKNOWN,
             "community_events.rs",
             "vti_evt_005_create_and_update_check_the_event"
         ),
         witness!(
-            s::events::create::v0_3::error_codes::WHEN_INVALID,
+            s::events::create::v0_4::error_codes::WHEN_INVALID,
             crate::trust_tasks::community_event_tasks::CREATE_ERR_WHEN_INVALID,
             "community_events.rs",
             "vti_evt_005_create_and_update_check_the_event"
         ),
         witness!(
-            s::events::create::v0_3::error_codes::AUDIENCE_INVALID,
+            s::events::create::v0_4::error_codes::AUDIENCE_INVALID,
             crate::trust_tasks::community_event_tasks::CREATE_ERR_AUDIENCE_INVALID,
             "community_events.rs",
             "vti_evt_005_create_and_update_check_the_event"
         ),
         witness!(
-            s::events::create::v0_3::error_codes::REGISTRATION_INVALID,
+            s::events::create::v0_4::error_codes::REGISTRATION_INVALID,
             crate::trust_tasks::community_event_tasks::CREATE_ERR_REGISTRATION_INVALID,
             "community_events.rs",
             "vti_evt_005_create_and_update_check_the_event"
         ),
         witness!(
-            s::events::create::v0_3::error_codes::POLICY_REFUSED,
+            s::events::create::v0_4::error_codes::POLICY_REFUSED,
             crate::trust_tasks::community_event_tasks::CREATE_ERR_POLICY_REFUSED,
             "community_events.rs",
             "vti_evt_080_the_events_policy_may_refuse"
         ),
         witness!(
-            s::events::update::v0_3::error_codes::EVENTS_OFF,
+            s::events::update::v0_4::error_codes::EVENTS_OFF,
             crate::trust_tasks::community_event_tasks::UPDATE_ERR_EVENTS_OFF,
             "community_events.rs",
             "vti_evt_007_events_off_refuses_every_change"
         ),
         witness!(
-            s::events::update::v0_3::error_codes::EVENT_CANCELLED,
+            s::events::update::v0_4::error_codes::EVENT_CANCELLED,
             crate::trust_tasks::community_event_tasks::UPDATE_ERR_EVENT_CANCELLED,
             "community_events.rs",
             "vti_evt_004_the_lifecycle"
         ),
         witness!(
-            s::events::update::v0_3::error_codes::ROSTER_LOCKED,
+            s::events::update::v0_4::error_codes::ROSTER_LOCKED,
             crate::trust_tasks::community_event_tasks::UPDATE_ERR_ROSTER_LOCKED,
             "community_events.rs",
             "vti_evt_051_roster_is_fixed_at_publish"
         ),
         witness!(
-            s::events::update::v0_3::error_codes::TIME_ZONE_UNKNOWN,
+            s::events::update::v0_4::error_codes::TIME_ZONE_UNKNOWN,
             crate::trust_tasks::community_event_tasks::UPDATE_ERR_TIME_ZONE_UNKNOWN,
             "community_events.rs",
             "vti_evt_005_create_and_update_check_the_event"
         ),
         witness!(
-            s::events::update::v0_3::error_codes::WHEN_INVALID,
+            s::events::update::v0_4::error_codes::WHEN_INVALID,
             crate::trust_tasks::community_event_tasks::UPDATE_ERR_WHEN_INVALID,
             "community_events.rs",
             "vti_evt_005_create_and_update_check_the_event"
         ),
         witness!(
-            s::events::update::v0_3::error_codes::AUDIENCE_INVALID,
+            s::events::update::v0_4::error_codes::AUDIENCE_INVALID,
             crate::trust_tasks::community_event_tasks::UPDATE_ERR_AUDIENCE_INVALID,
             "community_events.rs",
             "vti_evt_005_create_and_update_check_the_event"
         ),
         witness!(
-            s::events::update::v0_3::error_codes::REGISTRATION_INVALID,
+            s::events::update::v0_4::error_codes::REGISTRATION_INVALID,
             crate::trust_tasks::community_event_tasks::UPDATE_ERR_REGISTRATION_INVALID,
             "community_events.rs",
             "vti_evt_005_create_and_update_check_the_event"
         ),
         witness!(
-            s::events::update::v0_3::error_codes::POLICY_REFUSED,
+            s::events::update::v0_4::error_codes::POLICY_REFUSED,
             crate::trust_tasks::community_event_tasks::UPDATE_ERR_POLICY_REFUSED,
             "community_events.rs",
             "vti_evt_080_the_events_policy_may_refuse"
         ),
         witness!(
-            s::events::publish::v0_3::error_codes::EVENTS_OFF,
+            s::events::publish::v0_4::error_codes::EVENTS_OFF,
             crate::trust_tasks::community_event_tasks::PUBLISH_ERR_EVENTS_OFF,
             "community_events.rs",
             "vti_evt_007_events_off_refuses_every_change"
         ),
         witness!(
-            s::events::publish::v0_3::error_codes::NOT_DRAFT,
+            s::events::publish::v0_4::error_codes::NOT_DRAFT,
             crate::trust_tasks::community_event_tasks::PUBLISH_ERR_NOT_DRAFT,
             "community_events.rs",
             "vti_evt_004_the_lifecycle"
         ),
         witness!(
-            s::events::publish::v0_3::error_codes::CALENDAR_ARCHIVED,
+            s::events::publish::v0_4::error_codes::CALENDAR_ARCHIVED,
             crate::trust_tasks::community_event_tasks::PUBLISH_ERR_CALENDAR_ARCHIVED,
             "community_events.rs",
             "vti_evt_014_an_archived_calendar_takes_no_events"
         ),
         witness!(
-            s::events::publish::v0_3::error_codes::EVENT_ENDED,
+            s::events::publish::v0_4::error_codes::EVENT_ENDED,
             crate::trust_tasks::community_event_tasks::PUBLISH_ERR_EVENT_ENDED,
             "community_events.rs",
             "vti_evt_004_the_lifecycle"
         ),
         witness!(
-            s::events::publish::v0_3::error_codes::POLICY_REFUSED,
+            s::events::publish::v0_4::error_codes::POLICY_REFUSED,
             crate::trust_tasks::community_event_tasks::PUBLISH_ERR_POLICY_REFUSED,
             "community_events.rs",
             "vti_evt_080_the_events_policy_may_refuse"
         ),
         witness!(
-            s::events::cancel::v0_3::error_codes::EVENTS_OFF,
+            s::events::cancel::v0_4::error_codes::EVENTS_OFF,
             crate::trust_tasks::community_event_tasks::CANCEL_ERR_EVENTS_OFF,
             "community_events.rs",
             "vti_evt_007_events_off_refuses_every_change"
         ),
         witness!(
-            s::events::cancel::v0_3::error_codes::NOT_PUBLISHED,
+            s::events::cancel::v0_4::error_codes::NOT_PUBLISHED,
             crate::trust_tasks::community_event_tasks::CANCEL_ERR_NOT_PUBLISHED,
             "community_events.rs",
             "vti_evt_004_the_lifecycle"
         ),
         witness!(
-            s::events::cancel::v0_3::error_codes::EVENT_ENDED,
+            s::events::cancel::v0_4::error_codes::EVENT_ENDED,
             crate::trust_tasks::community_event_tasks::CANCEL_ERR_EVENT_ENDED,
             "community_events.rs",
             "vti_evt_004_the_lifecycle"
@@ -2506,127 +2764,127 @@ fn witnesses() -> Vec<Witness> {
             "vti_evt_004_the_lifecycle"
         ),
         witness!(
-            s::events::list::v0_3::error_codes::RANGE_INVALID,
+            s::events::list::v0_4::error_codes::RANGE_INVALID,
             crate::trust_tasks::community_event_tasks::LIST_ERR_RANGE_INVALID,
             "community_events.rs",
             "vti_evt_022_list_ranges_filters_and_order"
         ),
         witness!(
-            s::events::access::show::v0_1::error_codes::NOT_GOING,
+            s::events::access::show::v0_2::error_codes::NOT_GOING,
             crate::trust_tasks::community_event_tasks::ACCESS_ERR_NOT_GOING,
             "community_events.rs",
             "vti_evt_060_access_details_are_released"
         ),
         witness!(
-            s::events::access::show::v0_1::error_codes::NOT_YET,
+            s::events::access::show::v0_2::error_codes::NOT_YET,
             crate::trust_tasks::community_event_tasks::ACCESS_ERR_NOT_YET,
             "community_events.rs",
             "vti_evt_060_access_details_are_released"
         ),
         witness!(
-            s::events::access::show::v0_1::error_codes::EVENT_CANCELLED,
+            s::events::access::show::v0_2::error_codes::EVENT_CANCELLED,
             crate::trust_tasks::community_event_tasks::ACCESS_ERR_EVENT_CANCELLED,
             "community_events.rs",
             "vti_evt_060_access_details_are_released"
         ),
         witness!(
-            s::events::registrations::register::v0_2::error_codes::NOT_OPEN,
+            s::events::registrations::register::v0_3::error_codes::NOT_OPEN,
             crate::trust_tasks::community_event_tasks::REGISTER_ERR_NOT_OPEN,
             "community_events.rs",
             "vti_evt_031_register_refusals"
         ),
         witness!(
-            s::events::registrations::register::v0_2::error_codes::EVENT_CANCELLED,
+            s::events::registrations::register::v0_3::error_codes::EVENT_CANCELLED,
             crate::trust_tasks::community_event_tasks::REGISTER_ERR_EVENT_CANCELLED,
             "community_events.rs",
             "vti_evt_031_register_refusals"
         ),
         witness!(
-            s::events::registrations::register::v0_2::error_codes::WINDOW_CLOSED,
+            s::events::registrations::register::v0_3::error_codes::WINDOW_CLOSED,
             crate::trust_tasks::community_event_tasks::REGISTER_ERR_WINDOW_CLOSED,
             "community_events.rs",
             "vti_evt_031_register_refusals"
         ),
         witness!(
-            s::events::registrations::register::v0_2::error_codes::FULL,
+            s::events::registrations::register::v0_3::error_codes::FULL,
             crate::trust_tasks::community_event_tasks::REGISTER_ERR_FULL,
             "community_events.rs",
             "vti_evt_033_capacity_waitlist_and_promotion"
         ),
         witness!(
-            s::events::registrations::register::v0_2::error_codes::TOO_MANY_GUESTS,
+            s::events::registrations::register::v0_3::error_codes::TOO_MANY_GUESTS,
             crate::trust_tasks::community_event_tasks::REGISTER_ERR_TOO_MANY_GUESTS,
             "community_events.rs",
             "vti_evt_031_register_refusals"
         ),
         witness!(
-            s::events::registrations::register::v0_2::error_codes::ANSWERS_INVALID,
+            s::events::registrations::register::v0_3::error_codes::ANSWERS_INVALID,
             crate::trust_tasks::community_event_tasks::REGISTER_ERR_ANSWERS_INVALID,
             "community_events.rs",
             "vti_evt_031_register_refusals"
         ),
         witness!(
-            s::events::registrations::register::v0_2::error_codes::CODE_OF_CONDUCT_REQUIRED,
+            s::events::registrations::register::v0_3::error_codes::CODE_OF_CONDUCT_REQUIRED,
             crate::trust_tasks::community_event_tasks::REGISTER_ERR_CODE_OF_CONDUCT_REQUIRED,
             "community_events.rs",
             "vti_evt_031_register_refusals"
         ),
         witness!(
-            s::events::registrations::register::v0_2::error_codes::MAYBE_NOT_ACCEPTED,
+            s::events::registrations::register::v0_3::error_codes::MAYBE_NOT_ACCEPTED,
             crate::trust_tasks::community_event_tasks::REGISTER_ERR_MAYBE_NOT_ACCEPTED,
             "community_events.rs",
             "vti_evt_031_register_refusals"
         ),
         witness!(
-            s::events::registrations::register::v0_2::error_codes::HOST_DECIDED,
+            s::events::registrations::register::v0_3::error_codes::HOST_DECIDED,
             crate::trust_tasks::community_event_tasks::REGISTER_ERR_HOST_DECIDED,
             "community_events.rs",
             "vti_evt_031_register_refusals"
         ),
         witness!(
-            s::events::registrations::withdraw::v0_2::error_codes::NOT_REGISTERED,
+            s::events::registrations::withdraw::v0_3::error_codes::NOT_REGISTERED,
             crate::trust_tasks::community_event_tasks::WITHDRAW_ERR_NOT_REGISTERED,
             "community_events.rs",
             "vti_evt_037_withdrawal_is_always_allowed"
         ),
         witness!(
-            s::events::registrations::list::v0_2::error_codes::ROSTER_HIDDEN,
+            s::events::registrations::list::v0_3::error_codes::ROSTER_HIDDEN,
             crate::trust_tasks::community_event_tasks::REG_LIST_ERR_ROSTER_HIDDEN,
             "community_events.rs",
             "vti_evt_053_who_sees_the_roster"
         ),
         witness!(
-            s::events::registrations::list::v0_2::error_codes::NOT_REGISTERED,
+            s::events::registrations::list::v0_3::error_codes::NOT_REGISTERED,
             crate::trust_tasks::community_event_tasks::REG_LIST_ERR_NOT_REGISTERED,
             "community_events.rs",
             "vti_evt_053_who_sees_the_roster"
         ),
         witness!(
-            s::events::registrations::list::v0_2::error_codes::FILTER_NOT_PERMITTED,
+            s::events::registrations::list::v0_3::error_codes::FILTER_NOT_PERMITTED,
             crate::trust_tasks::community_event_tasks::REG_LIST_ERR_FILTER_NOT_PERMITTED,
             "community_events.rs",
             "vti_evt_053_who_sees_the_roster"
         ),
         witness!(
-            s::events::registrations::decide::v0_2::error_codes::NOT_PENDING,
+            s::events::registrations::decide::v0_3::error_codes::NOT_PENDING,
             crate::trust_tasks::community_event_tasks::DECIDE_ERR_NOT_PENDING,
             "community_events.rs",
             "vti_evt_073_hosts_decide_and_remove"
         ),
         witness!(
-            s::events::registrations::decide::v0_2::error_codes::FULL,
+            s::events::registrations::decide::v0_3::error_codes::FULL,
             crate::trust_tasks::community_event_tasks::DECIDE_ERR_FULL,
             "community_events.rs",
             "vti_evt_073_hosts_decide_and_remove"
         ),
         witness!(
-            s::events::registrations::decide::v0_2::error_codes::EVENT_CANCELLED,
+            s::events::registrations::decide::v0_3::error_codes::EVENT_CANCELLED,
             crate::trust_tasks::community_event_tasks::DECIDE_ERR_EVENT_CANCELLED,
             "community_events.rs",
             "vti_evt_073_hosts_decide_and_remove"
         ),
         witness!(
-            s::events::registrations::remove::v0_2::error_codes::EVENT_ENDED,
+            s::events::registrations::remove::v0_3::error_codes::EVENT_ENDED,
             crate::trust_tasks::community_event_tasks::REMOVE_ERR_EVENT_ENDED,
             "community_events.rs",
             "vti_evt_073_hosts_decide_and_remove"
@@ -2830,37 +3088,37 @@ fn witnesses() -> Vec<Witness> {
             "vti_evt_120_announcements"
         ),
         witness!(
-            s::events::create::v0_3::error_codes::PARTNER_INVALID,
+            s::events::create::v0_4::error_codes::PARTNER_INVALID,
             crate::trust_tasks::community_event_tasks::CREATE_ERR_PARTNER_INVALID,
             "community_events.rs",
             "vti_evt_130_partners_are_checked"
         ),
         witness!(
-            s::events::update::v0_3::error_codes::PARTNER_INVALID,
+            s::events::update::v0_4::error_codes::PARTNER_INVALID,
             crate::trust_tasks::community_event_tasks::UPDATE_ERR_PARTNER_INVALID,
             "community_events.rs",
             "vti_evt_130_partners_are_checked"
         ),
         witness!(
-            s::events::create::v0_3::error_codes::BADGE_NOT_FOUND,
+            s::events::create::v0_4::error_codes::BADGE_NOT_FOUND,
             crate::trust_tasks::community_event_tasks::CREATE_ERR_BADGE_NOT_FOUND,
             "community_events_door.rs",
             "vti_evt_186_the_attendance_badge_is_a_community_badge"
         ),
         witness!(
-            s::events::update::v0_3::error_codes::BADGE_NOT_FOUND,
+            s::events::update::v0_4::error_codes::BADGE_NOT_FOUND,
             crate::trust_tasks::community_event_tasks::UPDATE_ERR_BADGE_NOT_FOUND,
             "community_events_door.rs",
             "vti_evt_186_the_attendance_badge_is_a_community_badge"
         ),
         witness!(
-            s::events::create::v0_3::error_codes::NO_KEY_HOLDER,
+            s::events::create::v0_4::error_codes::NO_KEY_HOLDER,
             crate::trust_tasks::community_event_tasks::CREATE_ERR_NO_KEY_HOLDER,
             "community_events_door.rs",
             "vti_evt_141_an_identity_that_cannot_be_made_stores_nothing"
         ),
         witness!(
-            s::events::create::v0_3::error_codes::KEY_HOLDER_UNAVAILABLE,
+            s::events::create::v0_4::error_codes::KEY_HOLDER_UNAVAILABLE,
             crate::trust_tasks::community_event_tasks::CREATE_ERR_KEY_HOLDER_UNAVAILABLE,
             "community_events_door.rs",
             "vti_evt_141_an_identity_that_cannot_be_made_stores_nothing"
@@ -2872,55 +3130,55 @@ fn witnesses() -> Vec<Witness> {
             "vti_evt_151_guests_register_and_withdraw"
         ),
         witness!(
-            s::events::checkin::challenge::v0_1::error_codes::NOT_PUBLISHED,
+            s::events::checkin::challenge::v0_2::error_codes::NOT_PUBLISHED,
             crate::trust_tasks::community_event_tasks::CHALLENGE_ERR_NOT_PUBLISHED,
             "community_events_door.rs",
             "vti_evt_161_door_challenges"
         ),
         witness!(
-            s::events::checkin::challenge::v0_1::error_codes::EVENT_CANCELLED,
+            s::events::checkin::challenge::v0_2::error_codes::EVENT_CANCELLED,
             crate::trust_tasks::community_event_tasks::CHALLENGE_ERR_EVENT_CANCELLED,
             "community_events_door.rs",
             "vti_evt_161_door_challenges"
         ),
         witness!(
-            s::events::checkin::challenge::v0_1::error_codes::EVENT_ENDED,
+            s::events::checkin::challenge::v0_2::error_codes::EVENT_ENDED,
             crate::trust_tasks::community_event_tasks::CHALLENGE_ERR_EVENT_ENDED,
             "community_events_door.rs",
             "vti_evt_161_door_challenges"
         ),
         witness!(
-            s::events::checkin::record::v0_1::error_codes::ALREADY_CHECKED_IN,
+            s::events::checkin::record::v0_2::error_codes::ALREADY_CHECKED_IN,
             crate::trust_tasks::community_event_tasks::CHECKIN_ERR_ALREADY_CHECKED_IN,
             "community_events_door.rs",
             "vti_evt_162_check_in_over_a_challenge_and_by_staff"
         ),
         witness!(
-            s::events::checkin::record::v0_1::error_codes::CHALLENGE_INVALID,
+            s::events::checkin::record::v0_2::error_codes::CHALLENGE_INVALID,
             crate::trust_tasks::community_event_tasks::CHECKIN_ERR_CHALLENGE_INVALID,
             "community_events_door.rs",
             "vti_evt_162_check_in_over_a_challenge_and_by_staff"
         ),
         witness!(
-            s::events::checkin::record::v0_1::error_codes::EVENT_CANCELLED,
+            s::events::checkin::record::v0_2::error_codes::EVENT_CANCELLED,
             crate::trust_tasks::community_event_tasks::CHECKIN_ERR_EVENT_CANCELLED,
             "community_events_door.rs",
             "vti_evt_162_check_in_over_a_challenge_and_by_staff"
         ),
         witness!(
-            s::events::checkin::record::v0_1::error_codes::NOT_GOING,
+            s::events::checkin::record::v0_2::error_codes::NOT_GOING,
             crate::trust_tasks::community_event_tasks::CHECKIN_ERR_NOT_GOING,
             "community_events_door.rs",
             "vti_evt_162_check_in_over_a_challenge_and_by_staff"
         ),
         witness!(
-            s::events::checkin::record::v0_1::error_codes::NOT_DURING_EVENT,
+            s::events::checkin::record::v0_2::error_codes::NOT_DURING_EVENT,
             crate::trust_tasks::community_event_tasks::CHECKIN_ERR_NOT_DURING_EVENT,
             "community_events_door.rs",
             "vti_evt_164_self_check_in_follows_the_calendar"
         ),
         witness!(
-            s::events::checkin::record::v0_1::error_codes::SELF_CHECK_IN_NOT_ALLOWED,
+            s::events::checkin::record::v0_2::error_codes::SELF_CHECK_IN_NOT_ALLOWED,
             crate::trust_tasks::community_event_tasks::CHECKIN_ERR_SELF_NOT_ALLOWED,
             "community_events_door.rs",
             "vti_evt_164_self_check_in_follows_the_calendar"

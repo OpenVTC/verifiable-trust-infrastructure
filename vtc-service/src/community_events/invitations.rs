@@ -135,18 +135,38 @@ pub struct Notice {
     pub queued_revision: u64,
     /// The event `sequence` the latest revision states.
     pub sequence: u64,
+    /// On a series: the occurrence whose period the latest revision states, by original start
+    /// (VTI-EVT-198).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<String>,
 }
 
 impl Notice {
-    fn new(sequence: u64) -> Self {
+    fn new(ev: &EventRecord) -> Self {
         Self {
             notification_id: format!("ntf-{}", uuid::Uuid::new_v4().simple()),
             revision: 1,
             withdrawn: false,
             queued_revision: 0,
-            sequence,
+            sequence: ev.sequence,
+            occurrence: period(ev).and_then(|(_, _, o)| o),
         }
     }
+}
+
+/// The period a notification of `ev` states (VTI-EVT-198): the event's, or on a series its next
+/// occurrence not yet ended and not cancelled — never beyond it.
+fn period(ev: &EventRecord) -> Option<(DateTime<Utc>, DateTime<Utc>, Option<String>)> {
+    if ev.recurrence.is_none() {
+        return ev.interval().ok().map(|(s, e)| (s, e, None));
+    }
+    let now = Utc::now();
+    super::series::all(ev)
+        .ok()?
+        .into_iter()
+        .filter(|o| !o.cancelled && o.end > now)
+        .min_by_key(|o| o.start)
+        .map(|o| (o.start, o.end, Some(o.original)))
 }
 
 /// One member's invitation to one event (VTI-EVT-102).
@@ -375,7 +395,7 @@ pub async fn invite(
         answered_at: None,
         revoked: false,
         created_at: now,
-        notice: Notice::new(ev.sequence),
+        notice: Notice::new(ev),
     };
     put_invitation(ks, &inv).await?;
     Ok((inv, true))
@@ -670,7 +690,7 @@ pub fn payload(community: &str, ev: &EventRecord, audience: &str, notice: &Notic
         "status": if notice.withdrawn { "withdrawn" } else { "available" },
         "relayable": true,
     });
-    if let Ok((start, end)) = ev.interval() {
+    if let Some((start, end, _)) = period(ev) {
         n["validFrom"] = json!(stamp(start));
         n["validUntil"] = json!(stamp(end));
     }
@@ -688,9 +708,13 @@ fn advance(notice: &mut Notice, ev: &EventRecord, withdraw: bool) -> bool {
         notice.withdrawn = true;
         return true;
     }
-    if notice.sequence != ev.sequence {
+    // VTI-EVT-198: a series' notification is revised when the occurrence it states ends, as
+    // when it moves or is cancelled (which raise the sequence).
+    let occurrence = period(ev).and_then(|(_, _, o)| o);
+    if notice.sequence != ev.sequence || notice.occurrence != occurrence {
         notice.revision += 1;
         notice.sequence = ev.sequence;
+        notice.occurrence = occurrence;
         return true;
     }
     false
@@ -871,7 +895,7 @@ pub async fn settle(state: &AppState, now: DateTime<Utc>) -> Result<(), AppError
                     let p = PartnerNotice {
                         event_id: ev.event_id.clone(),
                         partner: partner.clone(),
-                        notice: Notice::new(ev.sequence),
+                        notice: Notice::new(&ev),
                     };
                     ks.insert(key.clone(), &p).await?;
                     p

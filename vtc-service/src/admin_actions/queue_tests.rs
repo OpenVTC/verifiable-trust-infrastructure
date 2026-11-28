@@ -649,6 +649,11 @@ async fn reported_event(state: &AppState) -> (String, String) {
         tickets: false,
         counts_attendance: None,
         attendance_badge: None,
+        recurrence: None,
+        registration_scope: None,
+        identified: false,
+        related_to: Vec::new(),
+        anonymity: None,
         created_by: "dir_creator0000000000".into(),
     };
     ce::put_event(&state.events_ks, &ev).await.unwrap();

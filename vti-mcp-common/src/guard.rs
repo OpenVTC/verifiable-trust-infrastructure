@@ -621,6 +621,18 @@ const DESTRUCTIVE_VERBS: &[&str] = &[
 const MUTATING_VERBS: &[&str] = &[
     // `vta/calendar/sync`: reads the principal's communities now and rewrites the calendar.
     "sync",
+    // `vta/pcs/member/enrol-request` / `enrol-accept`: the member's agent asks a community for,
+    // and accepts, a class credential for the period (VTI-EVT-212). It holds a blind credential
+    // and discloses nothing beyond membership of the class; destroys nothing.
+    "enrol-request",
+    "enrol-accept",
+    // `vtc/events/anonymous/checkin`: records an anonymous registrant's arrival under their tag
+    // (VTI-EVT-215), as `checkin/record` does for an identified one.
+    "checkin",
+    // `vtc/events/series/split`: ends a series before an occurrence and continues it as a new
+    // series carrying its registrations (VTI-EVT-197). Nothing is deleted: the first series
+    // keeps its earlier occurrences and the registrations are copied or moved, not dropped.
+    "split",
     // `did-management/account/expiry-notice`: a DID host warns the VTA that its
     // self-registered account is about to be disabled, has been, or is about to be
     // purged; the VTA records it and renews.
