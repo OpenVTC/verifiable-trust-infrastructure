@@ -1,0 +1,292 @@
+//! What an HCP operation runs with: [`HcpCtx`], and the facts the spine
+//! proved about the request ([`RequestOrigin`], [`ManagementAuthority`]).
+//!
+//! The spine (`vta-service/src/trust_tasks/hcp.rs`, task A8) authenticates;
+//! this crate decides. The spine verifies the transport sender (TSP or DIDComm
+//! authcrypt) and the document proof, then builds a [`RequestOrigin`] carrying
+//! what it proved and nothing it did not: a request with no proof has no
+//! proven issuer, and the per-request check refuses it when it carries a token
+//! (the suite's question 53; hcp.md §4.2, "A proof on every token-carrying
+//! request").
+//!
+//! The Context Client is admitted with no ACL entry and zero authority
+//! (hcp.md §4.3, §11 decision 6): nothing in a [`RequestOrigin`] is authority.
+//! Authority is a [`VerifiedGrant`](crate::VerifiedGrant), from a token, or a
+//! [`ManagementAuthority`], from the enrolled admin DID (§4.4).
+//!
+//! The `subject.id` and disclosure-`ref` secrets are reached only through key
+//! custody (hcp.md §3; the root `CLAUDE.md`, "Key custody"): this crate sees
+//! [`HcpKeys`], which `vta-service` implements over
+//! `operations::key_custody`, and never the secret.
+
+use std::fmt;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use vta_audit::SharedAuditSink;
+
+use crate::error::{HcpError, NotPermittedCause};
+use crate::model::{EntryId, GrantId};
+use crate::policy::HcpPolicy;
+use crate::store::HcpStores;
+
+/// A verifiable identifier (a DID) as the VTA compares it: exactly, octet for
+/// octet. A client's VID is its `client.id` (the suite's question 23).
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Vid(String);
+
+impl Vid {
+    /// Wrap an identifier as the spine received it.
+    #[must_use]
+    pub fn new(vid: impl Into<String>) -> Self {
+        Self(vid.into())
+    }
+
+    /// The identifier.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Vid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Vid({})", self.0)
+    }
+}
+
+impl fmt::Display for Vid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The transport a request arrived over. Recorded on every audit row (the
+/// `channel` of a `VtaOperation`), because the same request under the same
+/// authority must reach the same decision on every transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum Transport {
+    /// TSP 1.0 under the `tsp/0.3` binding: sealed and signed by the sender.
+    Tsp,
+    /// DIDComm v2 authcrypt.
+    Didcomm,
+    /// REST. `hcp/*` is refused over REST in V0 (hcp.md §4.2, §11 decision 5);
+    /// the variant exists so the refusal can be audited with its channel.
+    Rest,
+}
+
+impl Transport {
+    /// The audit `channel` string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tsp => "tsp",
+            Self::Didcomm => "didcomm",
+            Self::Rest => "rest",
+        }
+    }
+}
+
+/// What the spine proved about one `hcp/*` request document. Facts, not
+/// authority.
+#[derive(Debug, Clone)]
+pub struct RequestOrigin {
+    sender: Vid,
+    proven_issuer: Option<Vid>,
+    transport: Transport,
+    document_id: String,
+    thread_id: Option<String>,
+}
+
+impl RequestOrigin {
+    /// Built by the spine after the transport and proof checks.
+    ///
+    /// - `sender`: the transport-authenticated sender (TSP `VID_sndr`, the
+    ///   DIDComm authcrypt `skid`'s DID).
+    /// - `proven_issuer`: the document's `issuer`, **only** when its `proof`
+    ///   verified for `authentication` under that issuer's DID document;
+    ///   `None` when the document carried no proof.
+    /// - `document_id`, `thread_id`: the document's `id` and `threadId`.
+    #[must_use]
+    pub fn new(
+        sender: Vid,
+        proven_issuer: Option<Vid>,
+        transport: Transport,
+        document_id: impl Into<String>,
+        thread_id: Option<String>,
+    ) -> Self {
+        Self {
+            sender,
+            proven_issuer,
+            transport,
+            document_id: document_id.into(),
+            thread_id,
+        }
+    }
+
+    /// The transport-authenticated sender.
+    #[must_use]
+    pub fn sender(&self) -> &Vid {
+        &self.sender
+    }
+
+    /// The proven `issuer`, or `None` for a request with no proof.
+    #[must_use]
+    pub fn proven_issuer(&self) -> Option<&Vid> {
+        self.proven_issuer.as_ref()
+    }
+
+    /// The transport.
+    #[must_use]
+    pub fn transport(&self) -> Transport {
+        self.transport
+    }
+
+    /// The document's `id`.
+    #[must_use]
+    pub fn document_id(&self) -> &str {
+        &self.document_id
+    }
+
+    /// The document's `threadId`, if it set one.
+    #[must_use]
+    pub fn thread_id(&self) -> Option<&str> {
+        self.thread_id.as_deref()
+    }
+}
+
+/// The person's Management Client acting with no `accessToken` (hcp.md §4.4,
+/// §11 decision 7; the suite's question 56): Keyring, as the admin DID the
+/// person enrolled.
+///
+/// Built only by [`ManagementAuthority::from_enrolled_admin`], which holds the
+/// rule: the sender, the proven `issuer` and the enrolled admin DID are one
+/// identifier. The spine supplies the enrolled admin DID after its ACL check
+/// (the admin role through `act_scope()` and `require_capability`); any other
+/// issuer is refused `permissionDenied` with the fixed message.
+#[derive(Debug)]
+pub struct ManagementAuthority {
+    admin: Vid,
+}
+
+impl ManagementAuthority {
+    /// The Management Client, when `origin`'s sender and proven issuer are
+    /// both `enrolled_admin`; otherwise [`HcpError::NotPermitted`]. A request
+    /// with no proof is [`HcpError::ProofRequired`].
+    pub fn from_enrolled_admin(
+        origin: &RequestOrigin,
+        enrolled_admin: &Vid,
+    ) -> Result<Self, HcpError> {
+        let Some(issuer) = origin.proven_issuer() else {
+            return Err(HcpError::ProofRequired);
+        };
+        if origin.sender() != enrolled_admin || issuer != enrolled_admin {
+            return Err(HcpError::NotPermitted(
+                NotPermittedCause::NotManagementClient,
+            ));
+        }
+        Ok(Self {
+            admin: enrolled_admin.clone(),
+        })
+    }
+
+    /// The admin DID, for the audit row's actor.
+    #[must_use]
+    pub fn admin(&self) -> &Vid {
+        &self.admin
+    }
+}
+
+/// The HCP secrets, behind key custody.
+///
+/// `vta-service` implements this over `operations::key_custody`, so the
+/// secrets are derived and used there and never cross into this crate. Each
+/// output is a keyed hash: pairwise for `subject.id`, grant-scoped for `ref`.
+#[async_trait]
+pub trait HcpKeys: Send + Sync {
+    /// The person's `subject.id` as `client` sees it: an HMAC of the client VID
+    /// under the per-instance secret, so two clients see two identifiers and
+    /// cannot correlate the person (hcp.md §3, §11 decision 2).
+    async fn pairwise_subject_id(&self, client: &Vid) -> Result<String, HcpError>;
+
+    /// A disclosure's `ref` (HCP 7.4): an HMAC of the entry under the grant, so
+    /// two grants cannot correlate the same entry (hcp.md §6; task A4).
+    async fn disclosure_ref(&self, grant: &GrantId, entry: &EntryId) -> Result<String, HcpError>;
+}
+
+/// Everything one HCP operation may touch.
+///
+/// One per request, built by the spine. Fields are private so the set can
+/// grow without breaking a task module; each has an accessor.
+pub struct HcpCtx<'a> {
+    stores: &'a HcpStores,
+    audit: &'a SharedAuditSink,
+    keys: &'a dyn HcpKeys,
+    policy: &'a HcpPolicy,
+    origin: &'a RequestOrigin,
+    now: DateTime<Utc>,
+}
+
+impl<'a> HcpCtx<'a> {
+    /// Assemble the context for one request. `now` is read once, so every
+    /// check and every row of one request agree on the time.
+    #[must_use]
+    pub fn new(
+        stores: &'a HcpStores,
+        audit: &'a SharedAuditSink,
+        keys: &'a dyn HcpKeys,
+        policy: &'a HcpPolicy,
+        origin: &'a RequestOrigin,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            stores,
+            audit,
+            keys,
+            policy,
+            origin,
+            now,
+        }
+    }
+
+    /// The HCP keyspaces.
+    #[must_use]
+    pub fn stores(&self) -> &'a HcpStores {
+        self.stores
+    }
+
+    /// The chained audit sink. Write through [`crate::events`], never here
+    /// directly, so every row carries an `hcp.*` action and reaches the index.
+    #[must_use]
+    pub fn audit(&self) -> &'a SharedAuditSink {
+        self.audit
+    }
+
+    /// The custody-backed HCP secrets.
+    #[must_use]
+    pub fn keys(&self) -> &'a dyn HcpKeys {
+        self.keys
+    }
+
+    /// The provider policy.
+    #[must_use]
+    pub fn policy(&self) -> &'a HcpPolicy {
+        self.policy
+    }
+
+    /// What the spine proved about the request.
+    #[must_use]
+    pub fn origin(&self) -> &'a RequestOrigin {
+        self.origin
+    }
+
+    /// The request's one reading of the clock.
+    #[must_use]
+    pub fn now(&self) -> DateTime<Utc> {
+        self.now
+    }
+}

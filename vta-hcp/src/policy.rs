@@ -1,0 +1,74 @@
+//! The provider's policy: lifetimes, caps and the configured vocabulary
+//! (hcp.md §4.1, §5.2, §6, §11 decisions 9 and 16).
+//!
+//! The values HCP or the suite fixes are constants; the ones the VTA chooses
+//! are fields with those choices as defaults, so `vta-service` can fill them
+//! from configuration (purpose IRIs, the Client Operator) without a code
+//! change.
+
+use std::time::Duration;
+
+use crate::wire::grants_request;
+
+/// The longest a temporary grant may last (HCP 6.1.3).
+pub const MAX_TEMPORARY_GRANT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The most entries a query returns, whatever `maxEntries` asks (hcp.md §6).
+pub const MAX_ENTRIES_CAP: u64 = 20;
+
+/// The longest `useUntil` for a client with no notification endpoint
+/// (HCP 6.2.3, 7.6).
+pub const NO_ENDPOINT_USE_UNTIL: Duration = Duration::from_secs(60 * 60);
+
+/// The longest a revocation notice is retried after its first attempt
+/// (hcp.md §8; the suite's question 16).
+pub const NOTICE_GIVE_UP_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A purpose the VTA knows, by its DTG registry IRI, with the description the
+/// VTA shows in place of a request's (hcp.md §4.1, §11 decision 9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredPurpose {
+    /// The IRI, e.g. `https://registry.trustoverip.org/dtg/purpose/task-execution/1`.
+    pub code: String,
+    /// The VTA's description.
+    pub description: String,
+}
+
+/// The provider policy.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct HcpPolicy {
+    /// A temporary grant's lifetime when the request names no `expiresIn`
+    /// (4 hours; hcp.md §4.1). Capped at [`MAX_TEMPORARY_GRANT`].
+    pub default_grant_lifetime: Duration,
+    /// How long a hold waits on the person before it is denied (300 s;
+    /// hcp.md §5.2).
+    pub hold_lifetime: Duration,
+    /// How long after the first response a resubmission on the thread gets a
+    /// new token for the same grant (1 hour; the suite's question 39).
+    pub resubmit_window: Duration,
+    /// The `hint.retryAfter` a held request is answered with, in whole
+    /// seconds, 1 to 3600 (the suite's `$defs.NextStepHint`).
+    pub hold_retry_after_secs: u32,
+    /// `maxEntries` when a query names none (5; hcp.md §6).
+    pub default_max_entries: u64,
+    /// The purposes the VTA has descriptions for.
+    pub purposes: Vec<ConfiguredPurpose>,
+    /// The Client Operator recorded at registration (hcp.md §5.2), from VTA
+    /// configuration; `None` until configured.
+    pub client_operator: Option<grants_request::Named>,
+}
+
+impl Default for HcpPolicy {
+    fn default() -> Self {
+        Self {
+            default_grant_lifetime: Duration::from_secs(4 * 60 * 60),
+            hold_lifetime: Duration::from_secs(300),
+            resubmit_window: Duration::from_secs(60 * 60),
+            hold_retry_after_secs: 5,
+            default_max_entries: 5,
+            purposes: Vec::new(),
+            client_operator: None,
+        }
+    }
+}

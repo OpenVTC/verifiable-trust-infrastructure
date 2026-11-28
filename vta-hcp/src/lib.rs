@@ -3,15 +3,91 @@
 //! HCP lives in the VTA, as this subsystem crate behind `vta-service`'s `hcp`
 //! cargo feature, off by default; its wire types come from `vti-specs-hcp`
 //! (`docs/05-design-notes/hcp.md`, §3 and §11 decision 1). The VTA is the HCP
-//! Provider and Authorization Service: it holds the grants, the token hashes,
-//! the revocation tombstones, the held `hcp/grants/request`s, the entries,
-//! the directives and the notice schedule, under the `hcp_*` keyspaces
-//! `vta-keyspaces` names (§10).
-//!
-//! Empty for now: the skeleton (task X0b of
-//! `docs/05-design-notes/hcp-tasks.md`). The provider trait, its context and
-//! error types arrive with task A2.
+//! Provider and Authorization Service (HCP 3.2.4, 3.2.5): it holds the grants,
+//! the token hashes, the revocation tombstones, the held
+//! `hcp/grants/request`s, the entries, the directives and the notice schedule,
+//! under the `hcp_*` keyspaces `vta-keyspaces` names (§10).
 //!
 //! Like every subsystem crate it must not depend on `vta-service`, which
-//! depends on it; it reaches storage, audit and key custody through the crates
-//! below the spine.
+//! depends on it (`docs/05-design-notes/vta-service-decomposition.md`). It
+//! reaches storage through `vti-common`'s keyspace handles, audit through
+//! `vta-audit`'s chained sink, and key material not at all: the `subject.id`
+//! and disclosure-`ref` secrets stay behind [`HcpKeys`], which `vta-service`
+//! implements through its key custody (hcp.md §3, "reached only through key
+//! custody").
+//!
+//! # The contract (task A2 of `docs/05-design-notes/hcp-tasks.md`)
+//!
+//! - [`provider`]: the [`HcpProvider`] trait, one method per served
+//!   operation, and the request and outcome types around it. The spine
+//!   (`vta-service/src/trust_tasks/hcp.rs`) calls it; the task modules
+//!   (A3 `request`, A4 `entries`, A5 `revoke`/`notify`, A6
+//!   `audit`/`disclosures`) implement its methods as leaf modules.
+//! - [`ctx`]: [`HcpCtx`], everything an operation may touch, and
+//!   [`RequestOrigin`], what the spine proved about the sender.
+//! - [`error`]: [`HcpError`], and its one mapping to a declared wire code
+//!   ([`HcpRefusal`]). Never `scope-denied` or `invalid-token`: those are HCP's
+//!   HTTP names (HCP 5.5, 9.7), not codes on this wire (hcp.md §4.2, §11
+//!   decision 20).
+//! - [`check`]: the per-request check and [`VerifiedGrant`], the typestate
+//!   only it can build (hcp.md §4.2, "One check, one door").
+//! - [`token`]: opaque 256-bit access tokens, held [`zeroize::Zeroizing`] with a
+//!   redacting `Debug`; only their SHA-256 is stored (hcp.md §4.2).
+//! - [`model`]: the stored records (grants, tombstones, token rows, holds,
+//!   client registrations, entries, notices).
+//! - [`store`]: [`HcpStores`], the keyspace handles and the reads and writes
+//!   over them.
+//! - [`events`]: the HCP 8.1 event vocabulary as `hcp.*` `VtaOperation`
+//!   dotted actions, and the one door through which every task records them
+//!   (hcp.md §7).
+//! - [`policy`]: the provider policy (lifetimes, caps, configured purposes).
+//! - [`stub`]: [`StubHcp`], fixture answers for every served task, so the
+//!   spine wiring (A8) can land before the task modules.
+//!
+//! # Requirements held here
+//!
+//! - HCP 6.2.2: a revoked, expired or unknown token answers `hcp:invalidToken`
+//!   (`retryable: false`, the suite's `CONVENTIONS.md` §1).
+//! - HCP 5.5, SPEC §8.2.1: outside the grant answers `permissionDenied` with
+//!   one fixed message ([`error::PERMISSION_DENIED_MESSAGE`]).
+//! - The suite's token binding (questions 22, 49, 53): the token's client must
+//!   equal the transport sender and the proven `issuer`; a token-carrying
+//!   request with no proof is refused.
+//! - HCP 6.1.3, the suite's `hcp/grants/request` "Response":
+//!   `tokenExpiresAt` equals the grant's `expiresAt`.
+//! - VTI-AUD-003: audit before the state change, failing closed, except for
+//!   revocation and its notices (HCP 6.2.1, 6.2.3).
+//! - VTI-AUD-005: personal data in an audit row is referenced, not embedded.
+
+pub mod check;
+pub mod ctx;
+pub mod error;
+pub mod events;
+pub mod model;
+pub mod policy;
+pub mod provider;
+pub mod store;
+pub mod stub;
+pub mod token;
+
+pub use check::{CategoryDemand, Demand, VerifiedGrant};
+pub use ctx::{HcpCtx, HcpKeys, ManagementAuthority, RequestOrigin, Transport, Vid};
+pub use error::{HcpError, HcpRefusal, RefusalCode};
+pub use events::{HcpEvent, HcpEventKind};
+pub use policy::HcpPolicy;
+pub use provider::HcpProvider;
+pub use store::HcpStores;
+pub use stub::StubHcp;
+pub use token::{AccessToken, TokenHash};
+
+/// The generated `hcp/*` 0.1 wire types this crate speaks, at the paths the
+/// rest of the crate names them by.
+pub mod wire {
+    pub use vti_specs_hcp::hcp::audit::read::v0_1 as audit_read;
+    pub use vti_specs_hcp::hcp::disclosures::summary::v0_1 as disclosures_summary;
+    pub use vti_specs_hcp::hcp::entries::create::v0_1 as entries_create;
+    pub use vti_specs_hcp::hcp::entries::query::v0_1 as entries_query;
+    pub use vti_specs_hcp::hcp::grants::request::v0_1 as grants_request;
+    pub use vti_specs_hcp::hcp::grants::revoke::v0_1 as grants_revoke;
+    pub use vti_specs_hcp::hcp::grants::revoked::v0_1 as grants_revoked;
+}

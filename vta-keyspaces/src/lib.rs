@@ -486,9 +486,17 @@ pub const HCP_DIRECTIVES: &str = "hcp_directives";
 ///
 /// To be in [`BACKED_UP`].
 pub const HCP_NOTICES: &str = "hcp_notices";
+/// The HCP read index over the audit chain (hcp.md §7): one row per `hcp.*`
+/// `VtaOperation` the chained `audit` sink holds, keyed for
+/// `hcp/audit/read` and `hcp/disclosures/summary` (by grant, by client, by
+/// time). An index, never a record: the chain row is written first and is
+/// the evidence; an index row only points at what the chain already says.
+///
+/// To be in [`EXCLUDED_FROM_BACKUP`]: rebuilt from the audit chain.
+pub const HCP_AUDIT_INDEX: &str = "hcp_audit_index";
 
-/// Every HCP keyspace, in the order of hcp.md §10. Not yet part of [`ALL`]:
-/// see the section comment above.
+/// Every HCP keyspace, in the order of hcp.md §10, then the audit index
+/// (§7). Not yet part of [`ALL`]: see the section comment above.
 pub const HCP: &[&str] = &[
     HCP_GRANTS,
     HCP_TOKENS,
@@ -497,6 +505,7 @@ pub const HCP: &[&str] = &[
     HCP_ENTRIES,
     HCP_DIRECTIVES,
     HCP_NOTICES,
+    HCP_AUDIT_INDEX,
 ];
 
 /// Every production keyspace. Partitioned by [`BACKED_UP`] +
