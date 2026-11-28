@@ -685,6 +685,22 @@ impl MockVta {
             affinidi_messaging_test_mediator::TestMediatorBuilder,
         ) -> affinidi_messaging_test_mediator::TestMediatorBuilder,
     ) -> MockVta {
+        Self::start_with_transports_configured(customize, |_| {}).await
+    }
+
+    /// [`start_with_transports_using`](Self::start_with_transports_using), with
+    /// the VTA's own [`TestAppOptions`] passed through `configure_app` as well
+    /// — for a test that needs the app built as a deployment builds it (an
+    /// operation budget and the clock it reads, say). The transport identity
+    /// and `provisionable_vta` are the harness's and are set after
+    /// `configure_app` runs.
+    #[cfg(feature = "transport-harness")]
+    pub async fn start_with_transports_configured(
+        customize: impl FnOnce(
+            affinidi_messaging_test_mediator::TestMediatorBuilder,
+        ) -> affinidi_messaging_test_mediator::TestMediatorBuilder,
+        configure_app: impl FnOnce(&mut TestAppOptions),
+    ) -> MockVta {
         use affinidi_messaging_test_mediator::TestMediator;
         use affinidi_tdk::dids::{
             OneOrMany, PeerService, PeerServiceEndpoint, PeerServiceEndpointLong,
@@ -794,16 +810,15 @@ impl MockVta {
         // its own DID; ours has to be minted first because it embeds the
         // mediator's DID.
 
-        let (router, ctx) = build_test_app_with(TestAppOptions {
-            provisionable_vta: true,
-            vta_transport: Some(VtaTransportIdentity {
-                did: vta_did.clone(),
-                secrets: secrets.clone(),
-                mediator_did: mediator_did.clone(),
-            }),
-            ..Default::default()
-        })
-        .await;
+        let mut opts = TestAppOptions::default();
+        configure_app(&mut opts);
+        opts.provisionable_vta = true;
+        opts.vta_transport = Some(VtaTransportIdentity {
+            did: vta_did.clone(),
+            secrets: secrets.clone(),
+            mediator_did: mediator_did.clone(),
+        });
+        let (router, ctx) = build_test_app_with(opts).await;
 
         // The listener's own ATM + websocket — separate from `AppState.atm`,
         // which has none (one socket per DID).
@@ -1178,6 +1193,24 @@ impl MockVta {
         contexts: Vec<String>,
     ) {
         seed_acl_entry(&self.ctx.acl_ks, did, role, contexts).await;
+    }
+
+    /// Put `document` in the VTA's DID resolver cache as the document of `did`,
+    /// so a DID with no reachable host (a `did:webvh` on a test domain)
+    /// resolves in-process: for the proofs the VTA verifies and the pushes it
+    /// routes. The cache is shared by every clone of the resolver, the
+    /// messaging stack's included. Panics on a document the resolver cannot
+    /// read, or a mock with no resolver.
+    pub async fn seed_did_document(&self, did: &str, document: serde_json::Value) {
+        let doc: affinidi_tdk::did_common::Document =
+            serde_json::from_value(document).expect("a DID document the resolver can read");
+        let mut resolver = self
+            .ctx
+            .state
+            .did_resolver
+            .clone()
+            .expect("the mock VTA has a DID resolver");
+        resolver.add_did_document(did, doc).await;
     }
 
     /// Convenience: authorize `did` as a super-admin (admin role, no context

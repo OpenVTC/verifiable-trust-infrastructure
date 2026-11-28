@@ -195,29 +195,34 @@ HCP sections it reads and the assumption the suite takes. Beside them are
 the working demo, not before**; an answer changes the suite, and
 [hcp.md](hcp.md) follows it.
 
-The evidence for each comes from A9's transcript
-(`vta-service/tests/it/hcp_demo.rs`), unless the row says otherwise.
+The evidence for each comes from A9's transcript,
+[`vta-service/tests/it/hcp_demo.transcript.golden.txt`](../../vta-service/tests/it/hcp_demo.transcript.golden.txt),
+recorded by `vta-service/tests/it/hcp_demo.rs` from the agent client's and
+Keyring's fakes in the suite's transcript form, unless the row says otherwise.
+Its sections are cited below as "§n". Run it with `cargo test -p vta-service
+--features hcp,vta-test-support/transport-harness --test it -- hcp_demo::`.
 
 | Question | This work | HCP | Suite's assumption | Evidence from the V0 demo |
 |---|---|---|---|---|
-| 37 | | 1.6, 5.4, 9.1, 10.1, 6.1.9 | Another carriage may carry governance for a Management Client | Keyring's `hcp/grants/revoke`, `hcp/audit/read` and `hcp/disclosures/summary` over TSP, and a Context Client refused both reads |
+| 37 | | 1.6, 5.4, 9.1, 10.1, 6.1.9 | Another carriage may carry governance for a Management Client | Keyring's `hcp/grants/revoke` (§10) and `hcp/audit/read` (§9) over DIDComm, signed by the admin DID with no token. The Context Client refused both reads is A6's and not yet in the transcript |
 | 46 | N3 | 3.12, 3.11 inv. 14 | None yet | None from A9: the demo agent answers deterministically and sends nothing to a model provider, so it avoids the question |
-| 56 | | 3.2.3 | `accessToken` optional on governance and create; the issuer authenticated by its proof | Governance and `hcp/entries/create` with no token from the enrolled admin DID; the same from another issuer refused `permissionDenied` |
+| 56 | | 3.2.3 | `accessToken` optional on governance and create; the issuer authenticated by its proof | Governance with no token from the enrolled admin DID (§9, §10); `hcp/*` over REST refused `permissionDenied` even from it (§8). Another issuer refused is held by the spine's unit tests (`hcp_4_4_*`), not the transcript |
 | 44 | N1 | 10.5 | None yet | None: V0 has no stdio bridge, and `vta_call` refuses `hcp/*` |
 | 45 | N2 | 3.2.8, 12.1, 10.5 | The plugin's publisher | The `hcpClient` effect's `operator`, taken from VTA configuration, never from the request |
 | 47 | N4 | 10.1, 12.2 | None needed: not offered | None: no MCP Binding in V0 |
 | 48 | N5 | 20.2, 12.2 | None yet | None: no test hook in V0 |
-| 49 | N6 | 5.5, 9.3, 6.2.2 | `permissionDenied`, the one fixed message | Another VID's token refused `permissionDenied` with the fixed message, the audit row carrying `security_alert` |
+| 49 | N6 | 5.5, 9.3, 6.2.2 | `permissionDenied`, the one fixed message | Another VID's token refused `permissionDenied` with the fixed message, the audit row carrying `security_alert` (§6) |
 | 50 | N7 | 3.12, 6.1.5, 5.2.8 | Another person is such a party; sharing only under `onwardSharing` | None: rooms and onward sharing are V1 |
 | 51 | N8 | 6.4, A.3 | An absolute URI under the definer's domain, `deny` or `permit`, applied in code | None: directives are V1 |
-| 52 | N9 | 3.2.8, 6.1.5, 6.1.6, 12.2 | The suite keeps its refusal; the demo's departure is declared | A held request from an unregistered `issuer`, registered at approval with the name the person confirmed and the `issuer` VID as its notice VID |
-| 16 | N10 | 9.9 | A fresh document per attempt, a stable `noticeId`, nothing after 24 hours | The notice attempts: distinct `id` and `issuedAt`, one `noticeId`, the acknowledgement stopping the retries and recording `revocation.notified` |
+| 52 | N9 | 3.2.8, 6.1.5, 6.1.6, 12.2 | The suite keeps its refusal; the demo's departure is declared | A held request from an unregistered `did:webvh` `issuer` (§1), registered at approval with the name the person confirmed and the `issuer` VID as its notice VID (§2–§4) |
+| 16 | N10 | 9.9 | A fresh document per attempt, a stable `noticeId`, nothing after 24 hours | The notice's first attempt pushed to the registered VID with `threadId` = `noticeId` (§11), and the acknowledgement stopping the retries and recording `revocation.notified` (§12). Repeated attempts are held by the push engine's tests, not the transcript |
 
 The same transcript also evidences questions 2 (the revoked grant's token
-answered `hcp:invalidToken`), 39 (a decline and an expired hold, each followed
-by a resubmission answered `permissionDenied`), 58 (`minimization.method`
-`lexical` on every query) and 59 (the summary's `notification` reading `none`
-until the acknowledgement arrives).
+answered `hcp:invalidToken`, §13), 39 (a decline and an expired hold, each
+followed by a resubmission answered `permissionDenied`, §14 and §15) and 58
+(`minimization.method` `lexical` on the query, §5, from `StubHcp` until A4).
+Question 59 (the summary's `notification` reading `none` until the
+acknowledgement arrives) waits on A6's `hcp/disclosures/summary`.
 
 ## 5. Gate log (X4)
 
