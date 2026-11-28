@@ -1246,7 +1246,8 @@ When adding a flow, add it here and a line to the root index.
 ### HCP provider (`hcp/*/0.1`, feature `hcp`)
 - **What**: The VTA as Human Context Protocol Provider and Authorization
   Service (docs/05-design-notes/hcp.md). The provider is `vta-hcp`
-  (`AppState.hcp`, `StubHcp` until A3–A6 land); `trust_tasks/hcp.rs` is the
+  (`AppState.hcp`, `VtaHcp`: A3's `request` module, the stub for A4–A6's
+  tasks until they land, configured by `[hcp]`); `trust_tasks/hcp.rs` is the
   spine's half: it authenticates, the provider decides. Six tasks are served
   behind the feature (`grants/request`, `entries/{query,create}`,
   `grants/revoke`, `audit/read`, `disclosures/summary`); `grants/revoked` is
@@ -1272,9 +1273,20 @@ When adding a flow, add it here and a line to the root index.
   (`reissued_on_redelivery`), `retry_safety` never keys it, and no schema-error
   log quotes a token-carrying payload (`hcp::carries_token`) —
   `hcp_token_census` holds all of it. `vta_call` refuses `hcp/*` whatever its
-  flags (`vti_mcp_common::guard::never_bridged`). Seams left for A3 (consent
-  status, the held next step) and A5 (the notice push, the error answer to a
-  notice, the operation-budget exemption) are marked in `hcp.rs`.
+  flags (`vti_mcp_common::guard::never_bridged`). **The hold (A3)**: a held
+  `grants/request` answers `trust-task-next-step` (`helpers::next_step_response`,
+  `continuation: resubmit`, `hint.retryAfter`), never an error; a newly held
+  one raises a bound `task-consent/request` first (`hcp::raise_consent`,
+  `remote_approval`'s pattern: `store_bound_pending`, approver set
+  `hcp::HCP_APPROVER_SET`, the approver the `[hcp] management_client` or the
+  one unrestricted admin, else `unavailable`), keyed by (`threadId`, `issuer`,
+  payload digest), with `parentThreadId` = the held `threadId` and the six §5.1
+  effects. `hcp::consent_status` consumes the single-use consent grant (so two
+  racing resubmissions get one grant); the decision handler hands the decision
+  to the provider (`hcp::consent_decided` → `record_decision`, which registers
+  the client) — never answer a hold from the policy gate's
+  `auth:consent_required`. Seams left for A5 (the notice push, the error answer
+  to a notice, the operation-budget exemption) are marked in `hcp.rs`.
 - **Code**: `vta-service/src/trust_tasks/{hcp,hcp_tests}.rs`,
   `vta-service/src/messaging/auth.rs`, `vta-service/src/operations/hcp.rs`,
   `vta-hcp/`, `vta_sdk::trust_tasks::HCP_URIS`, `vta_sdk::retry_safety`.

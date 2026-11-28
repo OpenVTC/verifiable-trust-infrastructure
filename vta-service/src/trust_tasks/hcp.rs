@@ -5,9 +5,19 @@
 //! `docs/05-design-notes/hcp-tasks.md`, design in `docs/05-design-notes/hcp.md`).
 //!
 //! The VTA is the HCP Provider and Authorization Service. The provider itself
-//! is the `vta-hcp` crate, installed in `AppState.hcp` (`StubHcp` until the
-//! task modules land); this module is the spine's half: it authenticates and
-//! the provider decides (hcp.md §3, §4).
+//! is the `vta-hcp` crate, installed in `AppState.hcp` (`VtaHcp`); this module
+//! is the spine's half: it authenticates and the provider decides (hcp.md §3,
+//! §4).
+//!
+//! # The hold (task A3)
+//!
+//! A first `hcp/grants/request` is held: the provider stores the hold and
+//! returns a [`ConsentAsk`], and this module puts it to the person as a
+//! pending `task-consent/request` bound to the Management Client
+//! ([`raise_consent`]), then answers `trust-task-next-step`. A resubmission
+//! reads the person's decision from that record ([`consent_status`]), and the
+//! `task-consent/decision` handler hands the decision itself to the provider
+//! ([`consent_decided`]), which registers the client on approval.
 //!
 //! # Who reaches which task
 //!
@@ -75,9 +85,11 @@ use trust_tasks_rs::{StandardCode, TrustTask, TrustTaskCode};
 use vta_hcp::check::{Demand, verify_grant};
 use vta_hcp::error::NotPermittedCause;
 use vta_hcp::events::{self, HcpEvent, HcpEventKind};
+use vta_hcp::model::ConsentEvidence;
 use vta_hcp::model::NoticeId;
 use vta_hcp::provider::{
-    ConsentStatus, EntryAuthor, GrantRequest, GrantRequestOutcome, NoticeAnswer,
+    ConsentAsk, ConsentDecision, ConsentStatus, EntryAuthor, GrantRequest, GrantRequestOutcome,
+    NoticeAnswer,
 };
 use vta_hcp::{
     AccessToken, HcpCtx, HcpError, ManagementAuthority, RefusalCode, RequestOrigin, Transport, Vid,
@@ -99,7 +111,7 @@ use crate::auth::AuthClaims;
 use crate::server::AppState;
 
 use super::helpers::{
-    TrustTaskOutcome, not_implemented_yet, parse_payload, reject_declared_as_declared,
+    TrustTaskOutcome, next_step_response, parse_payload, reject_declared_as_declared,
     reject_with_code, silence, success_response,
 };
 
@@ -324,19 +336,318 @@ fn payload_digest(payload: &Value) -> Result<String, HcpError> {
     Ok(hex::encode(sha2::Sha256::digest(&canonical)))
 }
 
-/// Where the person's decision on this request's hold stands.
+/// The approver-set label a held request's `task-consent/request` carries. Not
+/// a policy set: the request is bound to one approver, the person's Management
+/// Client ([`management_client`]), and the decision handler accepts that
+/// approver's decision and no other (`remote_approval`'s pattern, hcp.md §5.1,
+/// decision 3).
+pub(crate) const HCP_APPROVER_SET: &str = "org.openvtc.hcp-management-client";
+
+/// What a held request's task-consent record is keyed by: the hold
+/// (`threadId`, proven `issuer`) and the payload digest, under the
+/// `hcp/grants/request` Type URI. The approval binds to exactly this request
+/// (VTI-APV-004); a changed payload, thread or issuer is another key.
+struct ConsentKey {
+    requester: String,
+    task_payload: Value,
+    internal: String,
+}
+
+fn consent_key(origin: &RequestOrigin, payload_digest: &str) -> Option<ConsentKey> {
+    let issuer = origin.proven_issuer()?;
+    let thread = origin.thread_id()?;
+    let task_payload = serde_json::json!({
+        "threadId": thread,
+        "issuer": issuer.as_str(),
+        "payloadDigest": payload_digest,
+    });
+    let internal =
+        crate::policy::consent::payload_digest(TASK_HCP_GRANTS_REQUEST_0_1, &task_payload).ok()?;
+    Some(ConsentKey {
+        requester: issuer.as_str().to_owned(),
+        task_payload,
+        internal,
+    })
+}
+
+fn now_secs() -> u64 {
+    u64::try_from(Utc::now().timestamp()).unwrap_or(0)
+}
+
+/// Where the person's decision on this request's hold stands, from the
+/// task-consent record bound to (`threadId`, `issuer`) and the payload digest
+/// (hcp.md §5.2):
 ///
-/// **The A3 seam.** The task-consent hold (hcp.md §5.2) reads the pending
-/// `task-consent/request` bound to (`threadId`, `issuer`) and the payload digest
-/// here, and the consent producer raises one for a newly held request
-/// (`GrantRequestOutcome::Held { ask: Some(..) }`, below). Until then nothing is
-/// ever raised, and `StubHcp` approves a first submission at once.
+/// - an approval's single-use consent grant is **consumed here**, so of two
+///   resubmissions racing on one approval exactly one is answered with the
+///   grant (VTI-APV-004);
+/// - a bound request marked denied is `Declined`;
+/// - a live pending is `Pending`;
+/// - a request raised and no longer pending (lapsed, or approved and spent) is
+///   `Expired`, which the provider reads only for a hold still pending;
+/// - nothing raised is `NotRaised`.
 async fn consent_status(
-    _state: &AppState,
-    _origin: &RequestOrigin,
-    _payload_digest: &str,
-) -> ConsentStatus {
-    ConsentStatus::NotRaised
+    state: &AppState,
+    origin: &RequestOrigin,
+    payload_digest: &str,
+) -> Result<ConsentStatus, HcpError> {
+    use crate::policy::consent;
+    let Some(key) = consent_key(origin, payload_digest) else {
+        return Ok(ConsentStatus::NotRaised);
+    };
+    let ks = &state.task_consent_ks;
+    let now = now_secs();
+    let internal = |e: crate::error::AppError| HcpError::Internal(format!("task consent: {e}"));
+    if let Some(grant) = consent::consume_grant(
+        ks,
+        &key.requester,
+        TASK_HCP_GRANTS_REQUEST_0_1,
+        &key.internal,
+        now,
+    )
+    .await
+    .map_err(internal)?
+    {
+        let decided_at = i64::try_from(grant.granted_at)
+            .ok()
+            .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+            .unwrap_or_else(Utc::now);
+        return Ok(ConsentStatus::Approved(ConsentEvidence {
+            modality: vta_hcp::request::TASK_CONSENT_MODALITY.to_owned(),
+            acr: None,
+            decided_at,
+        }));
+    }
+    let Some(mark) = consent::get_bound_mark(ks, &key.requester, &key.internal)
+        .await
+        .map_err(internal)?
+    else {
+        return Ok(ConsentStatus::NotRaised);
+    };
+    if mark.denied {
+        return Ok(ConsentStatus::Declined);
+    }
+    if consent::get_pending(ks, &key.internal, now)
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Ok(ConsentStatus::Pending);
+    }
+    Ok(ConsentStatus::Expired)
+}
+
+/// The person's Management Client, whom a held request is put to: `[hcp]
+/// management_client`, else the VTA's one unrestricted admin ACL entry
+/// (through `act_scope()`, never an empty context list). With none, or more
+/// than one and nothing configured, no person can be asked, and the request is
+/// answered `unavailable` (HCP 5.5 `subject-unavailable`).
+async fn management_client(state: &AppState) -> Result<String, HcpError> {
+    if let Some(did) = state.config.read().await.hcp.management_client.clone() {
+        return Ok(did);
+    }
+    let now = now_secs();
+    let entries = crate::acl::list_acl_entries(&state.acl_ks)
+        .await
+        .map_err(|e| HcpError::Internal(format!("acl: {e}")))?;
+    let mut admins = entries.into_iter().filter(|e| {
+        e.role == crate::acl::Role::Admin && e.act_scope().is_unrestricted() && !e.is_expired(now)
+    });
+    match (admins.next(), admins.next()) {
+        (Some(only), None) => Ok(only.did),
+        (first, _) => {
+            tracing::warn!(
+                admins = if first.is_some() { "several" } else { "none" },
+                "an hcp/grants/request cannot be put to the person: set [hcp] \
+                 management_client to the admin DID Keyring uses"
+            );
+            Err(HcpError::SubjectUnavailable)
+        }
+    }
+}
+
+/// Put a newly held request to the person (hcp.md §5.2, steps 5 and 7): a
+/// pending `task-consent/request` bound to the request's digest and to the
+/// Management Client, with the HCP 6.1.6 items as its effects and
+/// `parentThreadId` equal to the held `threadId`, signed by the VTA and pushed
+/// to Keyring. Raised once per hold: a request already raised is left alone, so
+/// a resubmission never re-rings the phone.
+async fn raise_consent(
+    state: &AppState,
+    origin: &RequestOrigin,
+    payload_digest: &str,
+    ask: &ConsentAsk,
+) -> Result<(), HcpError> {
+    use crate::policy::consent;
+    let internal = |e: crate::error::AppError| HcpError::Internal(format!("task consent: {e}"));
+    let key = consent_key(origin, payload_digest)
+        .ok_or(HcpError::Malformed("a grant request carries a threadId"))?;
+    let approver = management_client(state).await?;
+    let now = now_secs();
+    let expires_at = u64::try_from(ask.expires_at.timestamp()).unwrap_or(now);
+    // 256 bits: the replay nonce and the wire digest's salt.
+    let challenge = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let pending = consent::PendingTaskConsent {
+        digest: key.internal.clone(),
+        wire_digest: consent::wire_digest(
+            TASK_HCP_GRANTS_REQUEST_0_1,
+            &key.task_payload,
+            &challenge,
+        )
+        .map_err(internal)?,
+        correlator: format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        type_uri: TASK_HCP_GRANTS_REQUEST_0_1.to_owned(),
+        requester_did: key.requester.clone(),
+        approver_set: HCP_APPROVER_SET.to_owned(),
+        min_approvals: 1,
+        exclude_requester: true,
+        challenge,
+        approvals: Vec::new(),
+        state_pin: None,
+        guards: Default::default(),
+        subject_context: None,
+        requester_authorized: true,
+        bound_approver: Some(approver.clone()),
+        created_at: now,
+        expires_at,
+    };
+    // The mark outlives the hold by the resubmission window, so a decline is
+    // still read as one when the client next resubmits.
+    let keep_until = expires_at + state.hcp.policy.resubmit_window.as_secs();
+    if !consent::store_bound_pending(&state.task_consent_ks, &pending, keep_until)
+        .await
+        .map_err(internal)?
+    {
+        return Ok(());
+    }
+    let sent = async {
+        state
+            .hcp
+            .stores
+            .put_consent_hold(&key.internal, &ask.hold)
+            .await?;
+        let effects: Vec<crate::policy::effects::Effect> = ask
+            .effects
+            .iter()
+            .map(|e| serde_json::from_value(e.clone()))
+            .collect::<Result<_, _>>()
+            .map_err(|e| HcpError::Internal(format!("hcp effect: {e}")))?;
+        let class = super::class_for(TASK_HCP_GRANTS_REQUEST_0_1)
+            .ok_or_else(|| HcpError::Internal("hcp/grants/request is unclassified".into()))?;
+        super::consent_request::mint_signed_requests(
+            state,
+            &pending,
+            std::slice::from_ref(&approver),
+            class,
+            &effects,
+            None,
+            None,
+            Some(&ask.parent_thread_id),
+        )
+        .await
+        .map_err(internal)
+    }
+    .await;
+    match sent {
+        Ok(requests) => {
+            super::consent_request::push_signed_requests(state, &requests).await;
+            Ok(())
+        }
+        Err(e) => {
+            // Nobody was asked: withdraw it, so the next resubmission raises it
+            // again rather than waiting out a request no phone will see.
+            if let Err(d) = consent::discard_bound_pending(&state.task_consent_ks, &pending).await {
+                tracing::warn!(error = %d, "hcp consent request not withdrawn");
+            }
+            Err(e)
+        }
+    }
+}
+
+/// The answer to a held request (hcp.md §5.2, decision 4; the suite's rules 1
+/// and 5): a `trust-task-next-step` naming this task's request Type URI, with
+/// `continuation: resubmit` and `hint.retryAfter` in whole seconds — never an
+/// error.
+fn held_next_step(doc: &TrustTask<Value>, retry_after: std::num::NonZeroU32) -> TrustTaskOutcome {
+    let payload = serde_json::json!({
+        "expects": [{
+            "typeUri": format!("{TASK_HCP_GRANTS_REQUEST_0_1}#request"),
+            "reason": "The request is with the person, who has not decided yet.",
+            "hint": { "retryAfter": retry_after.get() },
+        }],
+        "continuation": "resubmit",
+        "inResponseTo": {
+            "typeUri": doc.type_uri.to_string(),
+            "id": doc.id,
+        },
+    });
+    match serde_json::from_value(payload) {
+        Ok(p) => next_step_response(doc, &p),
+        Err(e) => to_wire(doc, &HcpError::Internal(format!("next step: {e}"))),
+    }
+}
+
+/// The person's decision on a held request, from the `task-consent/decision`
+/// handler once it has recorded it (hcp.md §5.2, step 12): delivered to the
+/// provider, which registers the client on approval (decision 10) and ends the
+/// hold on a decline. Best effort: the consent record is already durable, and
+/// the next resubmission is answered from it either way.
+pub(crate) async fn consent_decided(
+    state: &AppState,
+    pending: &crate::policy::consent::PendingTaskConsent,
+    approver: &str,
+    approved: bool,
+) {
+    if pending.approver_set != HCP_APPROVER_SET {
+        return;
+    }
+    let hold = match state.hcp.stores.consent_hold(&pending.digest).await {
+        Ok(Some(h)) => h,
+        Ok(None) => {
+            tracing::warn!(digest = %pending.digest, "hcp consent decided for no recorded hold");
+            return;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "hcp consent hold not read");
+            return;
+        }
+    };
+    let origin = RequestOrigin::new(
+        Vid::new(approver),
+        Some(Vid::new(approver)),
+        match super::transport::binding() {
+            Some("tsp") => Transport::Tsp,
+            Some("didcomm") => Transport::Didcomm,
+            _ => Transport::Rest,
+        },
+        pending.correlator.clone(),
+        Some(hold.thread_id.clone()),
+    );
+    let ctx = ctx(state, &origin);
+    let decision = if approved {
+        ConsentDecision::Approved {
+            evidence: ConsentEvidence {
+                modality: vta_hcp::request::TASK_CONSENT_MODALITY.to_owned(),
+                acr: None,
+                decided_at: ctx.now(),
+            },
+            confirmed_name: vta_hcp::request::shown_client_name(&hold),
+        }
+    } else {
+        ConsentDecision::Declined
+    };
+    if let Err(e) = state
+        .hcp
+        .provider
+        .record_decision(&ctx, &hold, decision)
+        .await
+    {
+        tracing::warn!(error = %e, "hcp consent decision not recorded by the provider");
+    }
 }
 
 /// `hcp/grants/request/0.1` (HCP 6.1): from the agent client, on a
@@ -361,7 +672,10 @@ pub(super) async fn handle_grants_request(
         Ok(d) => d,
         Err(e) => return to_wire(&doc, &e),
     };
-    let consent = consent_status(state, &origin, &digest).await;
+    let consent = match consent_status(state, &origin, &digest).await {
+        Ok(c) => c,
+        Err(e) => return to_wire(&doc, &e),
+    };
     let request = GrantRequest {
         payload: &payload,
         payload_digest: &digest,
@@ -374,14 +688,17 @@ pub(super) async fn handle_grants_request(
             Ok(response) => success_response(&doc, response),
             Err(e) => to_wire(&doc, &e),
         },
-        // The A3 seam: a held request answers `trust-task-next-step` with
-        // `continuation: resubmit` and `hint.retryAfter`, never an error
-        // (hcp.md §5.2, §11 decision 4), and a newly raised hold pushes its
-        // `task-consent/request`. `StubHcp` never holds.
-        Ok(GrantRequestOutcome::Held { .. }) => not_implemented_yet(
-            doc,
-            "a held hcp/grants/request is answered by the task-consent hold (A3)",
-        ),
+        // A held request answers `trust-task-next-step`, never an error
+        // (hcp.md §5.2, decision 4); a newly held one is put to the person
+        // first, so the next step is never sent for a request nobody was asked.
+        Ok(GrantRequestOutcome::Held { retry_after, ask }) => {
+            if let Some(ask) = &ask
+                && let Err(e) = raise_consent(state, &origin, &digest, ask).await
+            {
+                return refuse(state, &ctx, &doc, e).await;
+            }
+            held_next_step(&doc, retry_after)
+        }
         Ok(_) => to_wire(
             &doc,
             &HcpError::Internal("unknown grant request outcome".into()),

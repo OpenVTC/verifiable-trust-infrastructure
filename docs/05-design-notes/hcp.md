@@ -331,6 +331,36 @@ Keyring's own governance tasks are **never held** for consent in V0: each is
 the person's own act, authenticated as above, and only `hcp/grants/request`
 from a Context Client is held (§5).
 
+### 4.5 Configuration (`[hcp]`)
+
+The VTA's half of X5. Read only by a VTA built with the `hcp` feature:
+
+```toml
+[hcp]
+# The purposes the VTA describes, by DTG registry IRI. A request naming one is
+# shown and granted with this description; a detail naming none is granted the
+# first. Default: the two registry drafts below.
+purposes = [
+  { code = "https://registry.trustoverip.org/dtg/purpose/task-execution/1",
+    description = "Carry out a task you asked the agent to do" },
+  { code = "https://registry.trustoverip.org/dtg/purpose/personalisation/1",
+    description = "Tailor the agent's answers to your preferences" },
+]
+# The admin DID a held hcp/grants/request is put to (Keyring). Unset: the one
+# unrestricted admin ACL entry; with none or several, a request answers
+# `unavailable` until this is set.
+management_client = "did:key:z6Mk..."
+
+# The Client Operator recorded at registration (§5.2). Unset: the client's own
+# VID, named as unconfigured.
+[hcp.client_operator]
+id = "https://operator.example"
+name = "Example Operator"
+```
+
+The lifetimes are the provider's own, not settings: a 300-second hold, a
+one-hour resubmission window, a 4-hour grant, a 5-second `retryAfter`.
+
 ## 5. Consent through task-consent
 
 ### 5.1 Why task-consent, not step-up
@@ -486,9 +516,9 @@ sequenceDiagram
   (SPEC §4.9.2, §4.13.3 rule 3), and Keyring accepts the request only when it
   equals the `threadId` it scanned. `hcp/grants/request` says the nested
   exchange's documents SHOULD carry it; the VTA always sets it on the
-  request. `parentThreadId` is an envelope member, so no schema changes. This is new work: today `consent_request.rs` builds the
-  document with `id`, `type`, `issuer`, `recipient`, `issuedAt` and `payload`,
-  and sets no thread member (A3), and Keyring keeps only the payload (its C1).
+  request. `parentThreadId` is an envelope member, so no schema changes:
+  `consent_request::mint_signed_requests` sets it under the signature (A3).
+  Keyring keeps only the payload today (its C1).
 - **Registration at first approval: a declared divergence from the suite.**
   HCP requires a registered client, and `hcp/grants/request`
   ("Authorization") says the provider MUST refuse a request whose `issuer` is
@@ -931,8 +961,11 @@ where this ends.
 - This note was checked against the `hcp/*` specifications on
   dtgwg-trust-tasks-tf `main` as of 2026-11-26 (#1380–#1382). They are
   drafts and may change in place; X0 records the digests V0 pins.
-- What the policy gate's consent path answers while a request is pending was
-  read only in part; A3 confirms it.
+- What the policy gate's consent path answers while a request is pending: A3
+  does not use it. A held request raises its own bound consent
+  (`trust_tasks::hcp::raise_consent`, `remote_approval`'s pattern) and answers
+  `trust-task-next-step`; the gate's `auth:consent_required` is never sent for
+  it.
 - The phone leg of the tunnelled demo environment, and the agent client's
   mediator receive loop, are reasoned from the code, not run.
 - The Rust OAuth libraries' maturity (V3). The OAuth RFCs cited in §9 (7009,

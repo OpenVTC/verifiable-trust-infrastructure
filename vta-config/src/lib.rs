@@ -64,6 +64,85 @@ impl Default for NotificationsConfig {
     }
 }
 
+/// The Human Context Protocol provider (`[hcp]`, read only by a VTA built
+/// with `vta-service`'s `hcp` feature; docs/05-design-notes/hcp.md §4.1, §5.2,
+/// decisions 9 and 10).
+///
+/// The purposes are named by their Trust Over IP DTG registry IRIs. The two
+/// defaults are the registry's draft entries, so a rename in the registry's
+/// review is a change here and nowhere else.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[non_exhaustive]
+pub struct HcpConfig {
+    /// The purposes the VTA has descriptions for. A request naming one of
+    /// these codes is shown, and granted, with this description in place of
+    /// its own; a request detail naming no purpose is granted the first.
+    #[serde(default = "default_hcp_purposes")]
+    pub purposes: Vec<HcpPurposeConfig>,
+    /// The Client Operator recorded when a client is registered at the
+    /// person's first approval (HCP 3.2.8, 6.1.5). Unset, a client is
+    /// registered with its own VID as the operator's identifier and a name
+    /// saying the operator was not configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_operator: Option<HcpNamedConfig>,
+    /// The person's Management Client (Keyring): the admin DID a held
+    /// `hcp/grants/request` is put to for consent. Unset, the VTA's one
+    /// unrestricted admin ACL entry; with none, or more than one, a request
+    /// cannot be held and is answered `unavailable` until this is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_client: Option<String>,
+}
+
+/// A purpose the VTA describes, by its IRI (`[[hcp.purposes]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HcpPurposeConfig {
+    /// The purpose's absolute IRI.
+    pub code: String,
+    /// The description shown to the person and carried in the grant.
+    pub description: String,
+}
+
+/// An organisation by identifier and name (`[hcp.client_operator]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HcpNamedConfig {
+    /// Its identifier.
+    pub id: String,
+    /// A name the person can recognise.
+    pub name: String,
+}
+
+/// The DTG registry's draft `task-execution/1` purpose (decision 9).
+pub const HCP_PURPOSE_TASK_EXECUTION: &str =
+    "https://registry.trustoverip.org/dtg/purpose/task-execution/1";
+/// The DTG registry's draft `personalisation/1` purpose (decision 9).
+pub const HCP_PURPOSE_PERSONALISATION: &str =
+    "https://registry.trustoverip.org/dtg/purpose/personalisation/1";
+
+fn default_hcp_purposes() -> Vec<HcpPurposeConfig> {
+    vec![
+        HcpPurposeConfig {
+            code: HCP_PURPOSE_TASK_EXECUTION.into(),
+            description: "Carry out a task you asked the agent to do".into(),
+        },
+        HcpPurposeConfig {
+            code: HCP_PURPOSE_PERSONALISATION.into(),
+            description: "Tailor the agent's answers to your preferences".into(),
+        },
+    ]
+}
+
+impl Default for HcpConfig {
+    fn default() -> Self {
+        Self {
+            purposes: default_hcp_purposes(),
+            client_operator: None,
+            management_client: None,
+        }
+    }
+}
+
 /// **Collection** of the principal's identifiers (`vta/collection/*`,
 /// VTI-NTF-080 – 098): the VTA holding the one mediator connection of each
 /// persona DID whose keys it holds and that no client has claimed.
@@ -384,6 +463,10 @@ pub struct AppConfig {
     /// operator's "collection by default" setting, off unless enabled.
     #[serde(default)]
     pub collection: CollectionConfig,
+    /// The Human Context Protocol provider (`[hcp]`), read only with the
+    /// `hcp` feature: purposes, the Client Operator, the Management Client.
+    #[serde(default)]
+    pub hcp: HcpConfig,
     #[serde(default)]
     pub secrets: SecretsConfig,
     /// Verifier DIDs the holder **auto-consents** to when answering a
@@ -2357,6 +2440,50 @@ mod validate_tests {
     /// booting) and is recorded as the retired key, which `validate` names in
     /// its own warning; it sets nothing. `suspend` (VTI-NTF-098) is off unless
     /// set.
+    /// hcp.md §4.1, decision 9: with no `[hcp]` section the VTA names the two
+    /// DTG registry draft purposes, each with a description; a section replaces
+    /// them and names the Client Operator and the Management Client.
+    #[test]
+    fn hcp_decision_9_purposes_default_to_the_dtg_registry_drafts_and_are_configurable() {
+        let (config, _dir) = load("");
+        let codes: Vec<&str> = config
+            .hcp
+            .purposes
+            .iter()
+            .map(|p| p.code.as_str())
+            .collect();
+        assert_eq!(
+            codes,
+            vec![HCP_PURPOSE_TASK_EXECUTION, HCP_PURPOSE_PERSONALISATION]
+        );
+        assert!(
+            config
+                .hcp
+                .purposes
+                .iter()
+                .all(|p| !p.description.is_empty())
+        );
+        assert!(config.hcp.client_operator.is_none());
+        assert!(config.hcp.management_client.is_none());
+
+        let (config, _dir) = load(
+            "[hcp]\nmanagement_client = \"did:key:z6MkKeyring\"\n\
+             purposes = [{ code = \"https://registry.trustoverip.org/dtg/purpose/task-execution/2\", description = \"Do a task\" }]\n\
+             [hcp.client_operator]\nid = \"https://operator.example\"\nname = \"Operator\"\n",
+        );
+        assert!(config.unknown_keys.is_empty(), "{:?}", config.unknown_keys);
+        assert_eq!(config.hcp.purposes.len(), 1);
+        assert!(config.hcp.purposes[0].code.ends_with("task-execution/2"));
+        assert_eq!(
+            config.hcp.client_operator.as_ref().map(|o| o.name.as_str()),
+            Some("Operator")
+        );
+        assert_eq!(
+            config.hcp.management_client.as_deref(),
+            Some("did:key:z6MkKeyring")
+        );
+    }
+
     #[test]
     fn vti_ntf_098_the_retired_collect_by_default_key_loads_and_sets_nothing() {
         for value in ["true", "false"] {

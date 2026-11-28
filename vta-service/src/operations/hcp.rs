@@ -5,9 +5,10 @@
 //! three things only the service can supply it:
 //!
 //! - [`HcpState`]: the HCP keyspaces (under the VTA's at-rest encryption), the
-//!   policy, the keys, and the provider as `Arc<dyn HcpProvider>`. The provider
-//!   is [`vta_hcp::StubHcp`] until the task modules (A3–A6) land; the spine
-//!   (A8) calls whatever is installed here.
+//!   policy (from `[hcp]`), the keys, and the provider as
+//!   `Arc<dyn HcpProvider>`: [`vta_hcp::VtaHcp`], whose task modules answer
+//!   what has landed (A3) and whose stub answers the rest until A4–A6; the
+//!   spine (A8) calls whatever is installed here.
 //! - [`CustodyHcpKeys`]: `vta_hcp::HcpKeys` over key custody. The
 //!   `subject.id` and disclosure-`ref` keys are instance secrets derived from
 //!   the seed through `vta_keys::custody::derive_instance_secret` (custody
@@ -24,7 +25,8 @@ use hmac::{KeyInit, Mac};
 use sha2::Sha256;
 
 use vta_hcp::model::{EntryId, GrantId};
-use vta_hcp::{HcpError, HcpKeys, HcpPolicy, HcpProvider, HcpStores, StubHcp, Vid};
+use vta_hcp::policy::ConfiguredPurpose;
+use vta_hcp::{HcpError, HcpKeys, HcpPolicy, HcpProvider, HcpStores, Vid, VtaHcp};
 use vti_common::store::KeyspaceHandle;
 
 use crate::error::AppError;
@@ -87,7 +89,7 @@ impl HcpKeys for CustodyHcpKeys {
 pub struct HcpState {
     /// The HCP keyspaces.
     pub stores: HcpStores,
-    /// The provider: `StubHcp` until A3–A6.
+    /// The provider: [`VtaHcp`].
     pub provider: Arc<dyn HcpProvider>,
     /// The provider policy.
     pub policy: Arc<HcpPolicy>,
@@ -97,27 +99,55 @@ pub struct HcpState {
 
 impl HcpState {
     /// Open the HCP keyspaces through `open` (which applies the VTA's at-rest
-    /// encryption) and install the stub provider. `vta_did` is the provider's
-    /// identifier in audit participants (HCP 8.2).
+    /// encryption) and install the provider. `vta_did` is the provider's
+    /// identifier in audit participants (HCP 8.2); `config` is `[hcp]`.
     pub fn build<F>(
         open: F,
         keys_ks: KeyspaceHandle,
         seed_store: Arc<dyn SeedStore>,
         vta_did: Option<String>,
+        config: &crate::config::HcpConfig,
     ) -> Result<Self, AppError>
     where
         F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
     {
         let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
-        let mut policy = HcpPolicy::default();
-        policy.provider_id = vta_did;
         Ok(Self {
             stores,
-            provider: Arc::new(StubHcp),
-            policy: Arc::new(policy),
+            provider: Arc::new(VtaHcp::default()),
+            policy: Arc::new(policy_from(config, vta_did)?),
             keys: Arc::new(CustodyHcpKeys::new(keys_ks, seed_store)),
         })
     }
+}
+
+/// The provider policy from `[hcp]` (task X5's VTA half; hcp.md §4.1,
+/// decision 9): the configured purposes and Client Operator. The lifetimes
+/// stay the provider's defaults: a 300-second hold, a one-hour resubmission
+/// window, a 4-hour grant, a 5-second `retryAfter`.
+pub fn policy_from(
+    config: &crate::config::HcpConfig,
+    vta_did: Option<String>,
+) -> Result<HcpPolicy, AppError> {
+    let mut policy = HcpPolicy::default();
+    policy.provider_id = vta_did;
+    policy.purposes = config
+        .purposes
+        .iter()
+        .map(|p| ConfiguredPurpose {
+            code: p.code.clone(),
+            description: p.description.clone(),
+        })
+        .collect();
+    policy.client_operator = config
+        .client_operator
+        .as_ref()
+        .map(|o| {
+            serde_json::from_value(serde_json::json!({ "id": o.id, "name": o.name }))
+                .map_err(|e| AppError::Config(format!("[hcp] client_operator: {e}")))
+        })
+        .transpose()?;
+    Ok(policy)
 }
 
 fn hcp_to_app(e: HcpError) -> AppError {

@@ -11,6 +11,7 @@
 //! | `hcp_tokens` | `token:<sha256 hex>` | [`TokenRecord`] |
 //! | `hcp_tombstones` | `tomb:<grantId>` | [`Tombstone`] |
 //! | `hcp_holds` | `hold:<threadId>\0<issuer>` | [`HoldRecord`] |
+//! | `hcp_holds` | `consent:<task-consent digest>` | the [`HoldKey`] that consent decides |
 //! | `hcp_entries` | `entry:<entryId>` | [`EntryRecord`] |
 //! | `hcp_notices` | `notice:<noticeId>` | [`NoticeRecord`] |
 //! | `hcp_audit_index` | see [`crate::events`] | index rows |
@@ -47,6 +48,9 @@ fn hold_prefix(thread_id: &str) -> String {
 }
 fn hold_key(key: &HoldKey) -> String {
     format!("{}{}", hold_prefix(&key.thread_id), key.issuer)
+}
+fn consent_key(digest: &str) -> String {
+    format!("consent:{digest}")
 }
 fn entry_key(id: &EntryId) -> String {
     format!("entry:{id}")
@@ -212,6 +216,18 @@ impl HcpStores {
     /// thread from another issuer is refused, rule 3).
     pub async fn holds_on_thread(&self, thread_id: &str) -> Result<Vec<HoldRecord>, HcpError> {
         all_under(&self.holds, &hold_prefix(thread_id)).await
+    }
+
+    /// Record which hold the pending task-consent request keyed by `digest`
+    /// decides, so the person's decision can be delivered to it (A3). Kept
+    /// beside the holds, and excluded from backup with them.
+    pub async fn put_consent_hold(&self, digest: &str, key: &HoldKey) -> Result<(), HcpError> {
+        Ok(self.holds.insert(consent_key(digest), key).await?)
+    }
+
+    /// The hold the task-consent request keyed by `digest` decides.
+    pub async fn consent_hold(&self, digest: &str) -> Result<Option<HoldKey>, HcpError> {
+        Ok(self.holds.get(consent_key(digest)).await?)
     }
 
     // ---- entries (`hcp_entries`) ------------------------------------------

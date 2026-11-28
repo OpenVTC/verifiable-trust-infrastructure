@@ -27,6 +27,12 @@ This crate must never depend on `vta-service`, which depends on it
 | A tombstone is never removed within one store; the first stands | `store::HcpStores::insert_tombstone` (`insert_if_absent`, no remove) |
 | Keyspaces by const only; backup, DID-deletion and context-deletion classified | `store::HcpStores::open_with` (`vta_keyspaces::HCP_*`); `vta-keyspaces` (`ALL`, `BACKED_UP`, `EXCLUDED_FROM_BACKUP`, `Unrelated` for both deletions) |
 | A backup keeps tombstones and drops token hashes, holds and the index | `vta-keyspaces` (`hcp_10_backup_keeps_tombstones_and_drops_token_hashes`); `vta-backup`'s round-trip census |
+| A held request answers a next step, never an error; the person is asked once per hold | `request::request_grant` (`GrantRequestOutcome::Held`, `ask` only when newly held or never raised); the spine's `trust_tasks::hcp::raise_consent` (`store_bound_pending`, raised once) |
+| Another `issuer` on a held thread is `permissionDenied` and leaves the hold; a changed payload is `malformedRequest` | `request::request_grant`, before any state is read for the decision |
+| Decline, timeout and an ended thread answer one `permissionDenied`; a thread never reopens | `request::request_grant` (`HoldState::Ended`, kept in `hcp_holds`) |
+| The client is registered at approval, never from the request, its `issuer` VID the notice VID (question 52) | `request::record_decision`; `request::shown_client_name`, `request::operator` |
+| The person is shown the six §5.1 effect kinds, each with a `summary` | `request::effects`, `request::EFFECT_KINDS` |
+| Within the hour, the same grant and a new token, no second `grant.issued` | `request::request_grant` (`HoldState::Approved`) |
 
 ## The contract other tasks build on
 
@@ -34,12 +40,28 @@ This crate must never depend on `vta-service`, which depends on it
 (`src/error.rs`), `VerifiedGrant` (`src/check.rs`), the stores and the
 `events` module. A3 (`request`), A4 (`entries`, `query`, `refs`), A5
 (`revoke`, `notify`) and A6 (`audit`, `disclosures`) are leaf modules that
-implement provider methods with only those. `StubHcp` (`src/stub.rs`)
-answers every method from fixtures until they land; its fixtures are
-validated against the pinned schemas in `src/tests.rs`.
+implement provider methods with only those.
+
+## The real provider, and where A4–A6 drop in
+
+`VtaHcp` (`src/vta_provider.rs`) is the provider `vta-service` installs. Each
+method calls its task module; a method whose task has not landed delegates to
+`StubHcp` (`src/stub.rs`), keeping the stub's fixture behaviour exactly:
+
+| Methods | Today | Replaced by |
+|---|---|---|
+| `request_grant`, `record_decision` | `request` (A3) | — |
+| `revoke_grant`, `notice_answered` | `StubHcp` | A5's `revoke`, `notify` |
+| `query_entries`, `create_entry` | `StubHcp` | A4's `entries` |
+| `read_audit`, `disclosures_summary` | `StubHcp` | A6's `audit`, `disclosures` |
+
+To land a task: add its module, replace that method's one-line delegation in
+`VtaHcp`, and leave `StubHcp` itself unchanged (its fixtures are the clients'
+fakes, validated against the pinned schemas in `src/tests.rs`).
 
 ## Tests
 
 `cargo nextest run -p vta-hcp --locked` and `cargo test -p vta-hcp --doc`.
 Test names carry the requirement (`hcp_6_2_2_…`, `vti_aud_003_…`); every
-refusal test asserts the wire code, the typed error and the audit row.
+refusal test asserts the wire code, the typed error and the audit row. A3's
+are in `src/request_tests.rs`, on the harness in `src/tests.rs`.

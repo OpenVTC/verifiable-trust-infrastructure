@@ -55,6 +55,13 @@ pub(super) const TASK_CONSENT_GRANTED_0_1: &str =
 /// Approvers barred by `excludeRequester` are dropped here rather than left for
 /// the device to refuse: there is no reason to ask someone a question whose
 /// answer we would not accept.
+///
+/// `parent_thread_id` names the exchange this consent is nested in (SPEC
+/// §4.9.2, §4.13.3 rule 3): a held `hcp/grants/request` sets it to the held
+/// request's `threadId`, which the approver checks against the thread it was
+/// shown (hcp.md §5.2, decision 19). It is an envelope member, under the
+/// signature.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn mint_signed_requests(
     state: &AppState,
     pending: &PendingTaskConsent,
@@ -63,6 +70,7 @@ pub(super) async fn mint_signed_requests(
     effects: &[Effect],
     subject: Option<&str>,
     origin: Option<&str>,
+    parent_thread_id: Option<&str>,
 ) -> Result<Vec<Value>, AppError> {
     let vta_did =
         state.config.read().await.vta_did.clone().ok_or_else(|| {
@@ -108,7 +116,7 @@ pub(super) async fn mint_signed_requests(
                 .map_err(|e| AppError::Internal(format!("serialize state pin: {e}")))?;
         }
 
-        let unsigned = json!({
+        let mut unsigned = json!({
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": TASK_CONSENT_REQUEST_0_1,
             "issuer": vta_did,
@@ -116,6 +124,9 @@ pub(super) async fn mint_signed_requests(
             "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             "payload": payload,
         });
+        if let Some(parent) = parent_thread_id {
+            unsigned["parentThreadId"] = json!(parent);
+        }
 
         let proof = DataIntegrityProof::sign(
             &unsigned,

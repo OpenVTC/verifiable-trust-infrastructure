@@ -1,6 +1,6 @@
 # The Human Context Protocol in the VTA: V0 task checklist
 
-**Status:** in progress; 7 of 15 V0 tasks done (X0, X0b, X1, X2, A1, A2, A8).
+**Status:** in progress; 9 of 15 V0 tasks done (X0, X0b, X1, X2, X5's VTA half, A1, A2, A3, A8).
 **Companion to:** [hcp.md](hcp.md) (the design) and
 [hcp-plan.md](hcp-plan.md) (the plan this is generated from). The demo week
 is [tasks/hcp-demo-plan.md](../../tasks/hcp-demo-plan.md).
@@ -71,7 +71,7 @@ by raising a count or growing an allowlist.
   - Verify: the questions are linked from the demo contract.
   - Deps: none.
 
-- [ ] **X5 — Purpose vocabulary.**
+- [x] **X5 — Purpose vocabulary.** *(VTA half: `[hcp] purposes`, hcp.md §4.5; the registry proposal is tracked outside VTI.)*
   - Acceptance: the definition format and the draft entries
     `task-execution/1` and `personalisation/1` are proposed to
     `trustoverip/dtgwg-vsc-registry`; the VTA's configuration names those
@@ -121,7 +121,7 @@ by raising a count or growing an allowlist.
     `vta-service/src/server.rs` (keyspaces and `AppState`).
   - Deps: A1.
 
-- [ ] **A3 — `hcp/grants/request` hold.**
+- [x] **A3 — `hcp/grants/request` hold.**
   - Acceptance: a held request answers `trust-task-next-step` with
     `continuation: resubmit` and `hint.retryAfter` in whole seconds, never an
     error; a document on the thread from another `issuer` gets

@@ -681,6 +681,7 @@ pub async fn build_app_state(
         keys_ks.clone(),
         seed_store.clone(),
         config.vta_did.clone(),
+        &config.hcp,
     )?;
     // Watches: each record holds its address's private keys.
     let room_key_watches_ks = apply_encryption(store.keyspace(crate::keyspaces::ROOM_KEY_WATCHES)?);

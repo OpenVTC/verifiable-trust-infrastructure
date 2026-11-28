@@ -161,6 +161,7 @@ pub fn test_app_config(data_dir: PathBuf) -> AppConfig {
         witness: Default::default(),
         notifications: Default::default(),
         collection: Default::default(),
+        hcp: Default::default(),
         policy: Default::default(),
         secrets: Default::default(),
         tee: Default::default(),
@@ -1528,6 +1529,7 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
             keys_ks.clone(),
             seed_store.clone(),
             None,
+            &config.read().await.hcp,
         )
         .unwrap(),
         operation_budget: std::sync::Arc::new(
