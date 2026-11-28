@@ -3,9 +3,9 @@
 //!
 //! | task | authority (read now) |
 //! |---|---|
-//! | `create/0.1` | `vtc.boards.manage` unqualified **and** `vtc.elections.manage` (VTI-BRD-002) |
-//! | `update/0.1` | `vtc.boards.manage` for the board; a new `template` as `create` |
-//! | `list/0.1`, `show/0.1`, `notes/list/0.1` | an active member, each board as their standing lets them see it, or a facilitator |
+//! | `create/0.1`, `0.2` | `vtc.boards.manage` unqualified **and** `vtc.elections.manage` (VTI-BRD-002) |
+//! | `update/0.1`, `0.2` | `vtc.boards.manage` for the board; a new `template` as `create` |
+//! | `list`, `show/0.1`, `0.2`, `notes/list/0.1` | an active member, each board as their standing lets them see it, or a facilitator |
 //! | `ideas/{propose,update,withdraw}/0.1` | a member of the board's audience; update and withdraw only the proposer |
 //! | `ideas/{decide,select}/0.1`, `notes/hide/0.1` | `vtc.boards.manage` for the board — never a portal key (VTI-BRD-051) |
 //! | `notes/{add,withdraw}/0.1` | a member of the board's audience; withdraw only the author |
@@ -16,6 +16,13 @@
 //! live session (`member_portal::delegation`, VTI-BRD-050); the facilitator tasks take the
 //! signer's own key only. A board the caller may not see is `notFound`, exactly as one that
 //! does not exist, on every task. None has a REST route.
+//!
+//! `create`, `update`, `list` and `show` 0.2 carry a board whose audience is an event: its
+//! registrants who are going, and its hosts (VTI-EVT-250). Under 0.1 such a board does not
+//! exist — 0.1 cannot state its audience — while the idea and note tasks, which never carry an
+//! audience, serve it at 0.1. On an event whose roster is `hidden` its authors are shown only to
+//! the event's hosts and to themselves; on an `anonymous` one to nobody, and it takes no post
+//! (VTI-EVT-251, [`boards::Who::may_post`]).
 
 use super::routing::{Routes, on};
 use chrono::{DateTime, Utc};
@@ -23,6 +30,7 @@ use serde_json::{Value, json};
 use trust_tasks_rs::{Payload, RejectReason, StandardCode, TrustTask, TrustTaskCode};
 use vtc_audit::{AuditEvent, BoardChangedData};
 use vti_common::error::AppError;
+#[allow(deprecated)]
 use vti_specs::vtc::boards::{
     create::v0_1 as board_create,
     delete::v0_1 as board_delete,
@@ -42,6 +50,11 @@ use vti_specs::vtc::boards::{
     show::v0_1 as board_show,
     update::v0_1 as board_update,
 };
+#[allow(deprecated)] // 0.1 is superseded by 0.2 (an event's audience), and still answered
+use vti_specs::vtc::boards::{
+    create::v0_2 as board_create2, list::v0_2 as board_list2, show::v0_2 as board_show2,
+    update::v0_2 as board_update2,
+};
 
 use super::admin_tasks::member_signer;
 use super::helpers::{
@@ -57,12 +70,20 @@ use crate::boards::{
 use crate::server::AppState;
 
 #[cfg(test)]
+#[allow(deprecated)]
 pub(crate) const SHOW_TYPE: &str = <board_show::Payload as Payload>::TYPE_URI;
+
+#[cfg(test)]
+pub(crate) const SHOW2_TYPE: &str = <board_show2::Payload as Payload>::TYPE_URI;
+
+#[cfg(test)]
+pub(crate) const LIST2_TYPE: &str = <board_list2::Payload as Payload>::TYPE_URI;
 
 #[cfg(test)]
 pub(crate) const NOTES_LIST_TYPE: &str = <notes_list::Payload as Payload>::TYPE_URI;
 
 #[cfg(test)]
+#[allow(deprecated)]
 pub(crate) const LIST_TYPE: &str = <board_list::Payload as Payload>::TYPE_URI;
 
 #[cfg(test)]
@@ -149,15 +170,24 @@ codes! {
 }
 
 /// Register every task this family serves (#2579).
+#[allow(deprecated)] // 0.1 is superseded by 0.2, and still answered
 pub(super) fn register(routes: Routes) -> Routes {
     let routes =
         on!(routes, board_create::Payload => |state, ctx, doc| handle_create(state, ctx, doc));
     let routes =
+        on!(routes, board_create2::Payload => |state, ctx, doc| handle_create(state, ctx, doc));
+    let routes =
         on!(routes, board_update::Payload => |state, ctx, doc| handle_update(state, ctx, doc));
+    let routes =
+        on!(routes, board_update2::Payload => |state, ctx, doc| handle_update(state, ctx, doc));
     let routes =
         on!(routes, board_delete::Payload => |state, ctx, doc| handle_delete(state, ctx, doc));
     let routes = on!(routes, board_list::Payload => |state, ctx, doc| handle_list(state, ctx, doc));
+    let routes =
+        on!(routes, board_list2::Payload => |state, ctx, doc| handle_list(state, ctx, doc));
     let routes = on!(routes, board_show::Payload => |state, ctx, doc| handle_show(state, ctx, doc));
+    let routes =
+        on!(routes, board_show2::Payload => |state, ctx, doc| handle_show(state, ctx, doc));
     let routes =
         on!(routes, ideas_propose::Payload => |state, ctx, doc| handle_propose(state, ctx, doc));
     let routes =
@@ -363,6 +393,41 @@ async fn template_check(_state: &AppState, _board: &Board) -> Result<(), (&'stat
     ))
 }
 
+/// Whether `doc` is a 0.1 document of a task 0.2 superseded: such a document can neither set
+/// nor read a board whose audience is an event (VTI-EVT-250).
+fn under_v1(doc: &TrustTask<Value>) -> bool {
+    doc.type_uri.to_string().ends_with("/0.1")
+}
+
+/// Whether `doc` may read `board` at all: a 0.1 read never sees a board whose audience is an
+/// event.
+fn version_reads(doc: &TrustTask<Value>, board: &Board) -> bool {
+    !(under_v1(doc) && board.audience.event_id().is_some())
+}
+
+/// Parse `doc` as the version of the task it names: `V1` for 0.1, `V2` for 0.2.
+fn parse_versioned<V1, V2>(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome>
+where
+    V1: Payload + serde::de::DeserializeOwned,
+    V2: Payload + serde::de::DeserializeOwned,
+{
+    if under_v1(doc) {
+        parse_spec_payload::<V1>(doc).map(drop)
+    } else {
+        parse_spec_payload::<V2>(doc).map(drop)
+    }
+}
+
+/// An event's audience names an event this community has (create item 4, as for a group).
+async fn event_exists(state: &AppState, audience: &BoardAudience) -> Result<bool, AppError> {
+    match audience.event_id() {
+        Some(id) => Ok(crate::community_events::get_event(&state.events_ks, id)
+            .await?
+            .is_some()),
+        None => Ok(true),
+    }
+}
+
 /// The board `board_id`, where `who` may see it.
 async fn visible_board(
     state: &AppState,
@@ -416,7 +481,7 @@ async fn idea_answer(
     idea: &Idea,
 ) -> TrustTaskOutcome {
     let facilitator = who.facilitates(&idea.board_id);
-    let authors = match Authors::for_viewer(state, who).await {
+    let authors = match Authors::for_viewer(state, who, &idea.board_id).await {
         Ok(a) => a,
         Err(e) => return app_error_to_reject(doc, &e),
     };
@@ -478,7 +543,8 @@ async fn board_answer(
 
 // ─── create, update ──────────────────────────────────────────────────────
 
-/// `create/0.1` (items 1 – 6).
+/// `create/0.1`, `0.2` (items 1 – 6).
+#[allow(deprecated)] // 0.1 is superseded by 0.2, and still answered
 async fn handle_create(
     state: &AppState,
     ctx: &JoinAuthCtx,
@@ -495,7 +561,7 @@ async fn handle_create(
             "creating a board takes vtc.boards.manage and vtc.elections.manage",
         );
     }
-    if let Err(r) = parse_spec_payload::<board_create::Payload>(&doc) {
+    if let Err(r) = parse_versioned::<board_create::Payload, board_create2::Payload>(&doc) {
         return r;
     }
     let p = &doc.payload;
@@ -546,6 +612,17 @@ async fn handle_create(
             Err(e) => return app_error_to_reject(&doc, &e),
         }
     }
+    // An event's audience names an event of this community (VTI-EVT-250).
+    match event_exists(state, &audience).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return app_error_to_reject(
+                &doc,
+                &AppError::NotFound("the audience names no event of this community".into()),
+            );
+        }
+        Err(e) => return app_error_to_reject(&doc, &e),
+    }
     let now = Utc::now();
     let board = Board {
         board_id: boards::new_board_id(),
@@ -586,7 +663,8 @@ async fn handle_create(
     board_answer(state, &doc, &who, &board).await
 }
 
-/// `update/0.1` (items 1 – 5).
+/// `update/0.1`, `0.2` (items 1 – 5).
+#[allow(deprecated)] // 0.1 is superseded by 0.2, and still answered
 async fn handle_update(
     state: &AppState,
     ctx: &JoinAuthCtx,
@@ -596,15 +674,15 @@ async fn handle_update(
         Ok(w) => w,
         Err(r) => return r,
     };
-    if let Err(r) = parse_spec_payload::<board_update::Payload>(&doc) {
+    if let Err(r) = parse_versioned::<board_update::Payload, board_update2::Payload>(&doc) {
         return r;
     }
     let p = &doc.payload;
     let board_id = str_of(p, "boardId").unwrap_or_default();
     let _guard = boards::WRITE_LOCK.lock().await;
     let mut board = match visible_board(state, &who, board_id).await {
-        Ok(Some(b)) => b,
-        Ok(None) => {
+        Ok(Some(b)) if version_reads(&doc, &b) => b,
+        Ok(_) => {
             return declared(
                 &doc,
                 UPDATE_ERR_NOT_FOUND,
@@ -648,6 +726,16 @@ async fn handle_update(
                     UPDATE_ERR_FIXED_AFTER_VOTING_OPENS,
                     "A board's audience is fixed once voting has opened.",
                 );
+            }
+            match event_exists(state, &a).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return app_error_to_reject(
+                        &doc,
+                        &AppError::NotFound("the audience names no event of this community".into()),
+                    );
+                }
+                Err(e) => return app_error_to_reject(&doc, &e),
             }
             board.audience = a;
             fields.push("audience".to_string());
@@ -993,7 +1081,8 @@ async fn handle_delete(
 
 // ─── reads ───────────────────────────────────────────────────────────────
 
-/// `list/0.1` (items 1 – 3).
+/// `list/0.1`, `0.2` (items 1 – 3).
+#[allow(deprecated)] // 0.1 is superseded by 0.2, and still answered
 async fn handle_list(
     state: &AppState,
     ctx: &JoinAuthCtx,
@@ -1010,7 +1099,7 @@ async fn handle_list(
             "boards are read by this community's active members and facilitators",
         );
     }
-    if let Err(r) = parse_spec_payload::<board_list::Payload>(&doc) {
+    if let Err(r) = parse_versioned::<board_list::Payload, board_list2::Payload>(&doc) {
         return r;
     }
     let p = &doc.payload;
@@ -1023,7 +1112,7 @@ async fn handle_list(
     let mut all: Vec<Board> = match boards::all_boards(&state.boards_ks).await {
         Ok(b) => b
             .into_iter()
-            .filter(|b| who.sees(b))
+            .filter(|b| who.sees(b) && version_reads(&doc, b))
             .filter(|b| {
                 b.status != BoardStatus::Archived
                     || (include_archived && who.facilitates(&b.board_id))
@@ -1067,7 +1156,8 @@ async fn handle_list(
     success_response(&doc, body)
 }
 
-/// `show/0.1` (items 1 – 6).
+/// `show/0.1`, `0.2` (items 1 – 6).
+#[allow(deprecated)] // 0.1 is superseded by 0.2, and still answered
 async fn handle_show(
     state: &AppState,
     ctx: &JoinAuthCtx,
@@ -1077,13 +1167,13 @@ async fn handle_show(
         Ok(w) => w,
         Err(r) => return r,
     };
-    if let Err(r) = parse_spec_payload::<board_show::Payload>(&doc) {
+    if let Err(r) = parse_versioned::<board_show::Payload, board_show2::Payload>(&doc) {
         return r;
     }
     let p = &doc.payload;
     let board = match visible_board(state, &who, str_of(p, "boardId").unwrap_or_default()).await {
-        Ok(Some(b)) => b,
-        Ok(None) => {
+        Ok(Some(b)) if version_reads(&doc, &b) => b,
+        Ok(_) => {
             return declared(
                 &doc,
                 SHOW_ERR_NOT_FOUND,
@@ -1145,7 +1235,7 @@ async fn handle_show(
         Ok(n) => n,
         Err(e) => return app_error_to_reject(&doc, &e),
     };
-    let authors = match Authors::for_viewer(state, &who).await {
+    let authors = match Authors::for_viewer(state, &who, &board.board_id).await {
         Ok(a) => a,
         Err(e) => return app_error_to_reject(&doc, &e),
     };
@@ -1207,7 +1297,7 @@ async fn handle_propose(
         Err(e) => return app_error_to_reject(&doc, &e),
     };
     // Item 1 (VTI-BRD-010).
-    if !who.in_audience(&board) {
+    if !who.may_post(&board) {
         return denied(
             &doc,
             "ideas are proposed by the members this board's audience admits",
@@ -1912,7 +2002,7 @@ async fn note_answer(
     who: &Who,
     note: &Note,
 ) -> TrustTaskOutcome {
-    let authors = match Authors::for_viewer(state, who).await {
+    let authors = match Authors::for_viewer(state, who, &note.board_id).await {
         Ok(a) => a,
         Err(e) => return app_error_to_reject(doc, &e),
     };
@@ -1946,7 +2036,7 @@ async fn handle_note_add(
         }
         Err(e) => return app_error_to_reject(&doc, &e),
     };
-    if !who.in_audience(&board) {
+    if !who.may_post(&board) {
         return denied(
             &doc,
             "notes are added by the members this board's audience admits",
@@ -2092,7 +2182,7 @@ async fn handle_notes_list(
     let limit = limit_of(p);
     let (start, end) = super::offset_cursor::window(start, limit, notes.len());
     let page = &notes[start..end];
-    let authors = match Authors::for_viewer(state, &who).await {
+    let authors = match Authors::for_viewer(state, &who, &board.board_id).await {
         Ok(a) => a,
         Err(e) => return app_error_to_reject(&doc, &e),
     };

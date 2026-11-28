@@ -3342,6 +3342,152 @@ async fn a_room_binding_admits_renews_and_withdraws_a_groups_members() {
     );
 }
 
+const EVENT_CREATE: &str = "https://trusttasks.org/spec/vtc/events/create/0.4";
+const EVENT_PUBLISH: &str = "https://trusttasks.org/spec/vtc/events/publish/0.4";
+const EVENT_REGISTER: &str = "https://trusttasks.org/spec/vtc/events/registrations/register/0.3";
+const EVENT_WITHDRAW: &str = "https://trusttasks.org/spec/vtc/events/registrations/withdraw/0.3";
+const ATTACH: &str = "https://trusttasks.org/spec/vtc/events/attachments/add/0.1";
+const DETACH: &str = "https://trusttasks.org/spec/vtc/events/attachments/remove/0.1";
+
+/// A published event with a visible roster, run by the community's administrator.
+async fn visible_event(fix: &Fixture) -> String {
+    let start = (Utc::now() + chrono::Duration::days(7)).format("%Y-%m-%dT%H:%M:%S");
+    let created = call_as(
+        fix,
+        &fix.admin,
+        EVENT_CREATE,
+        json!({
+            "title": "Soldering night",
+            "when": { "start": start.to_string(), "timeZone": "Etc/UTC", "duration": "PT2H" },
+            "roster": "visible",
+        }),
+    )
+    .await;
+    let id = created["payload"]["event"]["eventId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_string();
+    let published = call_as(fix, &fix.admin, EVENT_PUBLISH, json!({ "eventId": id })).await;
+    assert_eq!(
+        published["payload"]["event"]["status"], "published",
+        "{published}"
+    );
+    id
+}
+
+/// VTI-EVT-240 – 242: a room bound to an event's roster offers admission to each registrant
+/// going, records the attachment as the admission's source, owes the removal of one who
+/// withdraws, and is forgotten once its hosts detach it and nothing names it.
+#[tokio::test]
+async fn vti_evt_240_a_room_bound_to_an_events_roster_follows_it() {
+    let mut fix = fixture().await;
+    let room = create_room(&mut fix, "open").await;
+    let alice = member(&fix).await;
+    let id = visible_event(&fix).await;
+    let reg = call_as(
+        &fix,
+        &alice,
+        EVENT_REGISTER,
+        json!({ "eventId": id, "status": "going" }),
+    )
+    .await;
+    assert_eq!(reg["payload"]["registration"]["status"], "going", "{reg}");
+
+    let attached = call_as(
+        &fix,
+        &fix.admin,
+        ATTACH,
+        json!({ "eventId": id, "kind": "room", "roomId": room }),
+    )
+    .await;
+    let att = attached["payload"]["attachment"]["attachmentId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{attached}"))
+        .to_string();
+    assert_eq!(attached["payload"]["attachment"]["admits"], "going");
+
+    let report = reconcile(&fix).await;
+    assert_eq!(report.offered, vec![(room.clone(), alice.did.clone())]);
+    let rooms = &fix.vtc.state.community_rooms;
+    let record = rooms.member(&room, &alice.did).await.unwrap().unwrap();
+    assert_eq!(
+        record.sources,
+        vec![att.clone()],
+        "VTI-EVT-240: the binding is the source"
+    );
+    assert!(reconcile(&fix).await.offered.is_empty(), "offered once");
+
+    // VTI-EVT-241: a withdrawal owes the removal of an admission nothing else covers.
+    let withdrawn = call_as(&fix, &alice, EVENT_WITHDRAW, json!({ "eventId": id })).await;
+    assert_eq!(
+        withdrawn["payload"]["registration"]["status"], "withdrawn",
+        "{withdrawn}"
+    );
+    let report = reconcile(&fix).await;
+    assert_eq!(report.withdrawn, vec![(room.clone(), alice.did.clone())]);
+
+    // VTI-EVT-242: detached, it is forgotten once no admission names it.
+    let detached = call_as(&fix, &fix.admin, DETACH, json!({ "attachmentId": att })).await;
+    assert_eq!(
+        detached["payload"]["attachmentId"],
+        att.as_str(),
+        "{detached}"
+    );
+    let report = reconcile(&fix).await;
+    assert!(report.deleted.contains(&att), "{report:?}");
+    assert!(
+        vtc_service::community_events::attachments::get(&fix.vtc.state.events_ks, &att)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// VTI-EVT-241: a room binding stands after the event ends only until the community's
+/// retention period for event rooms runs out; then it covers nobody.
+#[tokio::test]
+async fn vti_evt_241_an_event_rooms_binding_ends_with_its_retention() {
+    let mut fix = fixture().await;
+    let room = create_room(&mut fix, "open").await;
+    let alice = member(&fix).await;
+    let id = visible_event(&fix).await;
+    call_as(
+        &fix,
+        &alice,
+        EVENT_REGISTER,
+        json!({ "eventId": id, "status": "going" }),
+    )
+    .await;
+    let attached = call_as(
+        &fix,
+        &fix.admin,
+        ATTACH,
+        json!({ "eventId": id, "kind": "room", "roomId": room }),
+    )
+    .await;
+    let att = attached["payload"]["attachment"]["attachmentId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(reconcile(&fix).await.offered.len(), 1);
+    // A day after the event ends, with no days of retention (the room's own authority, a year,
+    // still stands).
+    fix.vtc
+        .state
+        .config
+        .write()
+        .await
+        .events
+        .room_retention_days = 0;
+    let later = Utc::now() + chrono::Duration::days(8);
+    let report = vtc_service::groups::bindings::reconcile(&fix.vtc.state, later)
+        .await
+        .unwrap();
+    assert_eq!(report.withdrawn, vec![(room.clone(), alice.did.clone())]);
+    // Nothing names it any longer, so it goes in the same pass.
+    assert!(report.deleted.contains(&att), "{report:?}");
+}
+
 /// An administrator's direct admission is a source of its own: a binding that also
 /// covers the member never removes them when they leave the group.
 #[tokio::test]

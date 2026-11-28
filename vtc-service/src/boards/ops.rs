@@ -63,6 +63,11 @@ pub async fn manifest_for(
                 })?;
             json!({ "rule": "credential", "memberOf": group.group_did })
         }
+        // The registrants going when the idea is accepted, by name (VTI-EVT-250).
+        BoardAudience::Event { event_id } => {
+            let listed = crate::community_events::attachments::going_dids(state, event_id).await?;
+            json!({ "rule": "listed", "listed": listed })
+        }
     };
     let opens = board.voting.opens_at.max(now);
     // Tickets can be taken from the moment the idea is accepted, ahead of voting: taking a

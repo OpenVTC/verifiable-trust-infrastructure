@@ -34,6 +34,10 @@
 //!   with the same actions, valid `validFor` from now, which the member collects
 //!   from `vtc/rooms/offers/list/0.3` (bindings/add item 6).
 //!
+//! An event's hosts bind a room the same way (`vtc/events/attachments/add`, VTI-EVT-240): each
+//! such attachment is read here as a binding of group `event:<eventId>`, covering the event's
+//! registrants it admits ([`crate::community_events::attachments`]).
+//!
 //! A VTA that does not answer is retried on a capped, jittered backoff kept in
 //! memory: a restart retries at once, which a reconciler whose every step is
 //! idempotent may do.
@@ -48,6 +52,7 @@ use serde_json::{Value, json};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
+use crate::community_events::attachments::EVENT_SOURCE_PREFIX;
 use crate::rooms::community::{DepartureCause, MemberRecord, OwnedRoom, Renewal};
 use crate::server::AppState;
 
@@ -352,11 +357,13 @@ pub async fn reconcile(state: &AppState, now: DateTime<Utc>) -> Result<Report, A
 async fn reconcile_rooms(state: &AppState, now: DateTime<Utc>) -> Result<Report, AppError> {
     let mut report = Report::default();
     let ks = state.directory.ks();
-    let bindings: Vec<Binding> = all(ks)
+    let mut bindings: Vec<Binding> = all(ks)
         .await?
         .into_iter()
         .filter(|b| b.room().is_some())
         .collect();
+    // A room bound to an event's roster is a source as a group's binding is (VTI-EVT-240).
+    bindings.extend(crate::community_events::attachments::room_bindings(state, now).await?);
     if bindings.is_empty() {
         return Ok(report);
     }
@@ -375,7 +382,16 @@ async fn reconcile_rooms(state: &AppState, now: DateTime<Utc>) -> Result<Report,
     let mut covered: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut groups_seen: HashMap<String, BTreeSet<String>> = HashMap::new();
     for b in &bindings {
-        if b.state != Binding::ACTIVE || super::get(ks, &b.group_id).await?.is_none() {
+        if b.state != Binding::ACTIVE {
+            continue;
+        }
+        if b.group_id.starts_with(EVENT_SOURCE_PREFIX) {
+            let members =
+                crate::community_events::attachments::room_members(state, &b.binding_id).await?;
+            covered.insert(b.binding_id.clone(), members);
+            continue;
+        }
+        if super::get(ks, &b.group_id).await?.is_none() {
             continue;
         }
         let members = match groups_seen.get(&b.group_id) {
@@ -445,7 +461,11 @@ async fn reconcile_rooms(state: &AppState, now: DateTime<Utc>) -> Result<Report,
             .iter()
             .any(|r| r.state != MemberRecord::REMOVED && r.sources.contains(&b.binding_id));
         if !named {
-            delete(ks, &b.group_id, &b.binding_id).await?;
+            if b.group_id.starts_with(EVENT_SOURCE_PREFIX) {
+                crate::community_events::attachments::forget_removed(state, &b.binding_id).await?;
+            } else {
+                delete(ks, &b.group_id, &b.binding_id).await?;
+            }
             report.deleted.push(b.binding_id.clone());
         }
     }
@@ -531,7 +551,11 @@ async fn offer_or_cover(
     let mut row = crate::trust_tasks::community_room_tasks::change("memberOffered", room);
     row.member = Some(did.to_string());
     row.actions = rb.actions.clone();
-    row.reason = Some(format!("Group room binding {}.", b.binding_id));
+    row.reason = Some(if b.group_id.starts_with(EVENT_SOURCE_PREFIX) {
+        format!("Event room binding {}.", b.binding_id)
+    } else {
+        format!("Group room binding {}.", b.binding_id)
+    });
     crate::trust_tasks::community_room_tasks::audit(state, actor, row).await;
     report.offered.push((rb.room_id.clone(), did.to_string()));
     Ok(())

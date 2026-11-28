@@ -380,6 +380,42 @@ carries them, from a connection that does not name the member, after a pause. Th
 an anonymous event and the persona choice but registers for neither: its key is one the
 community knows.
 
+## Attachments and event boards
+
+An event's hosts attach things to it with `vtc/events/attachments/{add,remove,list}/0.1`
+(VTI-EVT-240 – 245):
+
+- **A room** (`room`) — a community room bound to the event's roster, exactly as a group's
+  room binding binds one: each registrant who is `going` (and, with `admits: goingAndMaybe`,
+  `maybe`) is offered admission, accepts with their own key package, and the attachment is
+  recorded as a source of the admission. A withdrawal or removal owes the removal of an
+  admission nothing else covers; not checking in never does. Only on a `visible` roster
+  (`rosterNotVisible`), and the signer must also hold `vtc.rooms.manage` for a room the
+  community owns (`roomNotManaged`). The binding stands for `[events] room_retention_days`
+  after the event ends, then goes as a detached one does.
+- **An opt-in room** (`optInRoom`) — on a `hidden` roster only (`optInNotAllowed`), with a
+  disclosure that those in it see each other. The community admits nobody to it of its own
+  accord; no task for a registrant's own request to enter is pinned yet, so it is listed and
+  nobody is admitted.
+- **A board** (`board`) whose audience is the event (`boardAudienceMismatch` otherwise).
+- **An election** (`election`) — a link; its roll, secrecy and result are its own.
+- **A material** (`material`) — a name and an `https` address, answered by `attachments/list`
+  only to the hosts and registrants going, as access details are (VTI-EVT-243). On a hidden
+  roster this is how slides and files reach attendees.
+
+`maybe` is admitted only on a `visible` roster (`maybeNotAdmitted`); the same room, board or
+election is attached once (`alreadyAttached`).
+
+**A board whose audience is an event** (`vtc/boards/{create,update,show,list}/0.2`, audience
+`{ "kind": "event", "eventId": … }`, VTI-EVT-250) is seen and used by the event's registrants
+who are `going` and its hosts, as the records stand at each read; a board facilitator always
+sees it. Under 0.1 such a board does not exist (0.1 cannot state its audience); the idea and
+note tasks serve it at 0.1. An idea's election is enfranchised by roll rule `listed`, naming the
+registrants going when the idea is accepted. On a `hidden` roster ideas and notes are shown
+without their authors to everyone but the event's hosts and the author; on an `anonymous` one to
+nobody, and the board takes no post — a post there needs proof of a registration by its tag,
+which no pinned task carries yet (VTI-EVT-251).
+
 ## Configuration
 
 ```toml
@@ -391,6 +427,7 @@ announcements_per_day = 10    # vtc/events/announcements/send, per event
 answers_retention_days = 30   # registration answers kept after an event ends
 anonymous = false             # EXPERIMENTAL: allow the `anonymous` roster (see below)
 anonymity_floor = 10          # fewest class-credential holders to publish one; never below 10
+room_retention_days = 90      # days a room bound to an event's roster stays bound after it ends
 ```
 
 `anonymous` and `anonymity_floor` are read from the configuration file only; nothing patches
