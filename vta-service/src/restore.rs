@@ -83,6 +83,10 @@ pub async fn apply_pending_restore(
     )
     .rebuild_blinded_indexes()
     .await?;
+    // The HCP read index is never backed up: rebuild it from the restored
+    // audit chain (docs/05-design-notes/hcp.md §7, §10).
+    #[cfg(feature = "hcp")]
+    crate::operations::hcp::rebuild_index_after_restore(|name| target.keyspace(name)).await?;
     ready.finish(&target).await?;
     info!(
         restore_id = %applied.provenance.restore_id,

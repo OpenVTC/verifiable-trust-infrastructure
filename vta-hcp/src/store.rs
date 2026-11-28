@@ -1,0 +1,258 @@
+//! [`HcpStores`]: the HCP keyspaces, and the reads and writes over them
+//! (hcp.md §10).
+//!
+//! Every keyspace is opened by its `vta_keyspaces::HCP_*` const, never a
+//! literal. Key formats are this module's, in one place:
+//!
+//! | Keyspace | Key | Value |
+//! |---|---|---|
+//! | `hcp_grants` | `grant:<grantId>` | [`GrantRecord`] |
+//! | `hcp_clients` | `client:<vid>` | [`ClientRegistration`] |
+//! | `hcp_tokens` | `token:<sha256 hex>` | [`TokenRecord`] |
+//! | `hcp_tombstones` | `tomb:<grantId>` | [`Tombstone`] |
+//! | `hcp_holds` | `hold:<threadId>\0<issuer>` | [`HoldRecord`] |
+//! | `hcp_entries` | `entry:<entryId>` | [`EntryRecord`] |
+//! | `hcp_notices` | `notice:<noticeId>` | [`NoticeRecord`] |
+//! | `hcp_audit_index` | see [`crate::events`] | index rows |
+//!
+//! A tombstone is written with `insert_if_absent` and never removed: the first
+//! revocation's time stands, and a repeat revoke finds it (`hcp/grants/revoke`,
+//! "Repeated requests").
+
+use vti_common::error::AppError;
+use vti_common::store::{KeyspaceHandle, Store};
+
+use crate::ctx::Vid;
+use crate::error::HcpError;
+use crate::model::{
+    ClientRegistration, EntryId, EntryRecord, GrantId, GrantRecord, HoldKey, HoldRecord, NoticeId,
+    NoticeRecord, TokenRecord, Tombstone,
+};
+use crate::token::TokenHash;
+
+fn grant_key(id: &GrantId) -> String {
+    format!("grant:{id}")
+}
+fn client_key(vid: &Vid) -> String {
+    format!("client:{vid}")
+}
+fn token_key(hash: &TokenHash) -> String {
+    format!("token:{}", hash.to_hex())
+}
+fn tomb_key(id: &GrantId) -> String {
+    format!("tomb:{id}")
+}
+fn hold_prefix(thread_id: &str) -> String {
+    format!("hold:{thread_id}\0")
+}
+fn hold_key(key: &HoldKey) -> String {
+    format!("{}{}", hold_prefix(&key.thread_id), key.issuer)
+}
+fn entry_key(id: &EntryId) -> String {
+    format!("entry:{id}")
+}
+fn notice_key(id: &NoticeId) -> String {
+    format!("notice:{id}")
+}
+
+/// Every value under `prefix`, decoded; a row that does not decode is an
+/// internal error, never skipped silently.
+async fn all_under<V: serde::de::DeserializeOwned>(
+    ks: &KeyspaceHandle,
+    prefix: &str,
+) -> Result<Vec<V>, HcpError> {
+    let rows = ks.prefix_iter_raw(prefix.to_owned()).await?;
+    rows.into_iter()
+        .map(|(_, v)| {
+            serde_json::from_slice(&v)
+                .map_err(|e| HcpError::Internal(format!("corrupt {prefix} row: {e}")))
+        })
+        .collect()
+}
+
+/// The HCP keyspace handles.
+#[derive(Clone)]
+pub struct HcpStores {
+    grants: KeyspaceHandle,
+    clients: KeyspaceHandle,
+    tokens: KeyspaceHandle,
+    tombstones: KeyspaceHandle,
+    holds: KeyspaceHandle,
+    entries: KeyspaceHandle,
+    directives: KeyspaceHandle,
+    notices: KeyspaceHandle,
+    audit_index: KeyspaceHandle,
+}
+
+impl HcpStores {
+    /// Open every HCP keyspace of `store` by its `vta_keyspaces` const.
+    pub fn open(store: &Store) -> Result<Self, HcpError> {
+        Self::open_with(|name| store.keyspace(name))
+    }
+
+    /// Open every HCP keyspace through `open`, by its `vta_keyspaces` const:
+    /// how `vta-service` applies its at-rest encryption, and how a restore
+    /// reaches the target store.
+    pub fn open_with<F>(open: F) -> Result<Self, HcpError>
+    where
+        F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
+    {
+        Ok(Self {
+            grants: open(vta_keyspaces::HCP_GRANTS)?,
+            clients: open(vta_keyspaces::HCP_CLIENTS)?,
+            tokens: open(vta_keyspaces::HCP_TOKENS)?,
+            tombstones: open(vta_keyspaces::HCP_TOMBSTONES)?,
+            holds: open(vta_keyspaces::HCP_HOLDS)?,
+            entries: open(vta_keyspaces::HCP_ENTRIES)?,
+            directives: open(vta_keyspaces::HCP_DIRECTIVES)?,
+            notices: open(vta_keyspaces::HCP_NOTICES)?,
+            audit_index: open(vta_keyspaces::HCP_AUDIT_INDEX)?,
+        })
+    }
+
+    /// `hcp_directives` (V1; nothing writes it in V0).
+    #[must_use]
+    pub fn directives(&self) -> &KeyspaceHandle {
+        &self.directives
+    }
+
+    /// `hcp_audit_index`, for [`crate::events`].
+    #[must_use]
+    pub fn audit_index(&self) -> &KeyspaceHandle {
+        &self.audit_index
+    }
+
+    // ---- grants (`hcp_grants`) and registrations (`hcp_clients`) ----------
+
+    /// A grant.
+    pub async fn grant(&self, id: &GrantId) -> Result<Option<GrantRecord>, HcpError> {
+        Ok(self.grants.get(grant_key(id)).await?)
+    }
+
+    /// Store a newly issued grant; `false` if the id is taken.
+    pub async fn insert_grant(&self, rec: &GrantRecord) -> Result<bool, HcpError> {
+        Ok(self
+            .grants
+            .insert_if_absent(grant_key(&rec.grant_id()), rec)
+            .await?)
+    }
+
+    /// Replace a stored grant (its `first_response_at`, say).
+    pub async fn put_grant(&self, rec: &GrantRecord) -> Result<(), HcpError> {
+        Ok(self.grants.insert(grant_key(&rec.grant_id()), rec).await?)
+    }
+
+    /// Every grant, newest first (for the summary and the audit read).
+    pub async fn grants(&self) -> Result<Vec<GrantRecord>, HcpError> {
+        let mut all: Vec<GrantRecord> = all_under(&self.grants, "grant:").await?;
+        all.sort_by_key(|a| std::cmp::Reverse(a.grant.issued_at.0));
+        Ok(all)
+    }
+
+    /// A client's registration.
+    pub async fn client(&self, client: &Vid) -> Result<Option<ClientRegistration>, HcpError> {
+        Ok(self.clients.get(client_key(client)).await?)
+    }
+
+    /// Record a client's registration; the first one stands (`false` if one
+    /// was already recorded).
+    pub async fn register_client(&self, reg: &ClientRegistration) -> Result<bool, HcpError> {
+        Ok(self
+            .clients
+            .insert_if_absent(client_key(&reg.client), reg)
+            .await?)
+    }
+
+    // ---- tokens (`hcp_tokens`) ---------------------------------------------
+
+    /// The token row for a presented token's hash.
+    pub async fn token(&self, hash: &TokenHash) -> Result<Option<TokenRecord>, HcpError> {
+        Ok(self.tokens.get(token_key(hash)).await?)
+    }
+
+    /// Store a freshly minted token's hash. A collision of 256 random bits is
+    /// treated as the failure it would be.
+    pub async fn insert_token(&self, hash: &TokenHash, rec: &TokenRecord) -> Result<(), HcpError> {
+        if self.tokens.insert_if_absent(token_key(hash), rec).await? {
+            Ok(())
+        } else {
+            Err(HcpError::Internal("token hash collision".into()))
+        }
+    }
+
+    // ---- tombstones (`hcp_tombstones`) -------------------------------------
+
+    /// The grant's tombstone, if revoked.
+    pub async fn tombstone(&self, id: &GrantId) -> Result<Option<Tombstone>, HcpError> {
+        Ok(self.tombstones.get(tomb_key(id)).await?)
+    }
+
+    /// Tombstone a grant. `false` when it was already revoked (the first
+    /// tombstone stands). There is no removal.
+    pub async fn insert_tombstone(&self, tomb: &Tombstone) -> Result<bool, HcpError> {
+        Ok(self
+            .tombstones
+            .insert_if_absent(tomb_key(&tomb.grant_id), tomb)
+            .await?)
+    }
+
+    // ---- holds (`hcp_holds`) ----------------------------------------------
+
+    /// A hold.
+    pub async fn hold(&self, key: &HoldKey) -> Result<Option<HoldRecord>, HcpError> {
+        Ok(self.holds.get(hold_key(key)).await?)
+    }
+
+    /// Store or replace a hold.
+    pub async fn put_hold(&self, rec: &HoldRecord) -> Result<(), HcpError> {
+        Ok(self.holds.insert(hold_key(&rec.key), rec).await?)
+    }
+
+    /// Every hold on `thread_id`, whatever its issuer (a document on a held
+    /// thread from another issuer is refused, rule 3).
+    pub async fn holds_on_thread(&self, thread_id: &str) -> Result<Vec<HoldRecord>, HcpError> {
+        all_under(&self.holds, &hold_prefix(thread_id)).await
+    }
+
+    // ---- entries (`hcp_entries`) ------------------------------------------
+
+    /// An entry.
+    pub async fn entry(&self, id: &EntryId) -> Result<Option<EntryRecord>, HcpError> {
+        Ok(self.entries.get(entry_key(id)).await?)
+    }
+
+    /// Store a new entry; `false` if the id is taken.
+    pub async fn insert_entry(&self, rec: &EntryRecord) -> Result<bool, HcpError> {
+        Ok(self
+            .entries
+            .insert_if_absent(entry_key(&rec.id), rec)
+            .await?)
+    }
+
+    /// Every entry, newest first.
+    pub async fn entries(&self) -> Result<Vec<EntryRecord>, HcpError> {
+        let mut all: Vec<EntryRecord> = all_under(&self.entries, "entry:").await?;
+        all.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(all)
+    }
+
+    // ---- notices (`hcp_notices`) ------------------------------------------
+
+    /// A notice.
+    pub async fn notice(&self, id: &NoticeId) -> Result<Option<NoticeRecord>, HcpError> {
+        Ok(self.notices.get(notice_key(id)).await?)
+    }
+
+    /// Store or replace a notice.
+    pub async fn put_notice(&self, rec: &NoticeRecord) -> Result<(), HcpError> {
+        Ok(self.notices.insert(notice_key(&rec.notice_id), rec).await?)
+    }
+
+    /// Every notice sent for `grant`, oldest first.
+    pub async fn notices_for(&self, grant: &GrantId) -> Result<Vec<NoticeRecord>, HcpError> {
+        let mut all: Vec<NoticeRecord> = all_under(&self.notices, "notice:").await?;
+        all.retain(|n| &n.grant_id == grant);
+        all.sort_by_key(|a| a.first_attempt_at);
+        Ok(all)
+    }
+}

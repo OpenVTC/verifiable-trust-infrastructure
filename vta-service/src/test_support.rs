@@ -1522,6 +1522,14 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
         external_accounts_ks: store.keyspace(crate::keyspaces::EXTERNAL_ACCOUNTS).unwrap(),
         external_secrets_ks: store.keyspace(crate::keyspaces::EXTERNAL_SECRETS).unwrap(),
         external_rate: std::sync::Arc::new(vta_external::rate::BindingRateLimiter::new()),
+        #[cfg(feature = "hcp")]
+        hcp: crate::operations::hcp::HcpState::build(
+            |name| store.keyspace(name),
+            keys_ks.clone(),
+            seed_store.clone(),
+            None,
+        )
+        .unwrap(),
         operation_budget: std::sync::Arc::new(
             crate::trust_tasks::operation_budget::OperationBudget::with_clock(
                 &config.read().await.server,

@@ -537,7 +537,5 @@ type_complexity = "allow"
 
 # Not called from this crate: `affinidi-tdk-common` is a version floor (see its
 # entry above) that keeps a second resolver-cache copy out of the graph.
-# `vta-hcp` is the `hcp` feature's dependency, which nothing calls until the
-# HCP operations land in this crate (HCP V0 task A2).
 [package.metadata.cargo-machete]
-ignored = ["affinidi-tdk-common", "vta-hcp"]
+ignored = ["affinidi-tdk-common"]

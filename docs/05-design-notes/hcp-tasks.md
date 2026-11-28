@@ -1,6 +1,6 @@
 # The Human Context Protocol in the VTA: V0 task checklist
 
-**Status:** in progress; 2 of 15 V0 tasks done (X0b, A1).
+**Status:** in progress; 3 of 15 V0 tasks done (X0b, A1, A2).
 **Companion to:** [hcp.md](hcp.md) (the design) and
 [hcp-plan.md](hcp-plan.md) (the plan this is generated from). The demo week
 is [tasks/hcp-demo-plan.md](../../tasks/hcp-demo-plan.md).
@@ -98,7 +98,7 @@ by raising a count or growing an allowlist.
     `build.rs`), `vti-specs/src/lib.rs`.
   - Deps: X0b.
 
-- [ ] **A2 — `vta-hcp` core, trait and stub.**
+- [x] **A2 — `vta-hcp` core, trait and stub.**
   - Acceptance: `HcpProvider`, `HcpCtx` and `HcpError` (`#[non_exhaustive]`,
     mapped through `reject_declared` to declared codes only) are frozen and
     `StubHcp` answers every fixture; revoked, expired and unknown tokens give
@@ -202,6 +202,12 @@ by raising a count or growing an allowlist.
     `every_public_task_is_proof_optional_and_read_only`, `error_code_census`,
     `response_record_census` and `payload_type_census` green, no allowlist
     grown.
+  - Also: a refusal with a declared code is sent with that code's
+    `retryable` (`with_retryable(code.retryable)`). The spine's
+    `reject_declared` drops it today, and `hcp:invalidToken` reads
+    `retryable: false` only because that is the default for an extended code.
+    A2's `HcpError::refusal` returns the declared code; its standard codes go
+    through `reject_with_code`.
   - Verify: `cargo nextest run -p vta-service --features hcp --locked` and the
     same without `hcp`; `cargo nextest run -p vta-sdk -p vta-mcp
     -p vti-mcp-common --locked`.

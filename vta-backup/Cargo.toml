@@ -53,6 +53,9 @@ async-trait = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# The HCP records, for the round trip that keeps tombstones and drops token
+# hashes (HCP V0 task A2). A dev-dependency only: it is no edge in the layers.
+vta-hcp = { path = "../vta-hcp" }
 toml = { workspace = true }
 
 [lints]

@@ -1,0 +1,351 @@
+//! The records the HCP provider stores (hcp.md §4.1, §5.2, §8, §10).
+//!
+//! A stored grant keeps the wire [`Grant`](grants_request::Grant) exactly as it
+//! was issued, beside the VTA's own bookkeeping, rather than a hand-written
+//! mirror of it (the root `CLAUDE.md`, "Trust Task wire types come from the
+//! generated `vti-specs` crates"). An entry keeps the `hcp/entries/create`
+//! payload it was written from, with the `accessToken` taken out before it is
+//! stored: a token is never stored, only its hash (hcp.md §4.2).
+//!
+//! Which keyspace holds what:
+//!
+//! | Record | Keyspace | Backup (§10) |
+//! |---|---|---|
+//! | [`GrantRecord`] | `hcp_grants` | backed up |
+//! | [`ClientRegistration`] | `hcp_clients` | backed up |
+//! | [`TokenRecord`] | `hcp_tokens` | excluded: never restored |
+//! | [`Tombstone`] | `hcp_tombstones` | backed up; never removed within one store |
+//! | [`HoldRecord`] | `hcp_holds` | excluded |
+//! | [`EntryRecord`] | `hcp_entries` | backed up |
+//! | [`NoticeRecord`] | `hcp_notices` | backed up |
+
+use std::fmt;
+use std::num::NonZeroU64;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::ctx::Vid;
+use crate::wire::{entries_create, grants_request};
+
+macro_rules! urn_id {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(String);
+
+        impl $name {
+            /// A fresh `urn:uuid:` identifier (v4).
+            #[must_use]
+            pub fn mint() -> Self {
+                Self(format!("urn:uuid:{}", uuid::Uuid::new_v4()))
+            }
+
+            /// Wrap an identifier as a request or a stored row carries it.
+            #[must_use]
+            pub fn new(id: impl Into<String>) -> Self {
+                Self(id.into())
+            }
+
+            /// The identifier.
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, concat!(stringify!($name), "({})"), self.0)
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
+urn_id!(
+    /// A grant's `grantId` (HCP 6.1.5): a URN, minted at issue.
+    GrantId
+);
+urn_id!(
+    /// An entry's id (HCP 4.2). Never on the wire to a Context Client, which
+    /// sees only a grant-scoped `ref` (HCP 7.4).
+    EntryId
+);
+urn_id!(
+    /// A revocation notice's `noticeId`: stable across every attempt, each a
+    /// fresh document (hcp.md §8; the suite's question 16).
+    NoticeId
+);
+
+/// How the person's affirmative act was made (HCP 6.1.6; carried on
+/// `grant.issued`, HCP 8.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsentEvidence {
+    /// The modality of the act: `task-consent` in V0 (Keyring's signed
+    /// `task-consent/decision`), `oauth` from V3.
+    pub modality: String,
+    /// The authentication context of the act, as Keyring reported it (the
+    /// biometric or passcode gate on the decision).
+    pub acr: Option<String>,
+    /// When the decision was accepted.
+    pub decided_at: DateTime<Utc>,
+}
+
+/// A grant as the VTA keeps it, in `hcp_grants` under `grant:<grantId>`.
+///
+/// Live-ness is not a field: the per-request check reads the tombstone, then
+/// the expiry, and only then this record. A restored grant comes back with no
+/// token (token hashes are never restored) and no hold, so nothing can use it
+/// until it expires: that is the "comes back suspended" of hcp.md §10.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantRecord {
+    /// The grant as issued on the wire, `status` included as it was at issue.
+    pub grant: grants_request::Grant,
+    /// The client VID, the token binding's anchor: the issuer of the request
+    /// the grant answered (`client.id`).
+    pub client: Vid,
+    /// The (`threadId`, `issuer`) the grant was issued on, for a resubmission
+    /// within the hour.
+    pub hold: HoldKey,
+    /// The person's act.
+    pub consent: ConsentEvidence,
+    /// When the first response for the grant was sent; a resubmission is
+    /// answered with a new token for the same grant until an hour after it.
+    pub first_response_at: DateTime<Utc>,
+}
+
+impl GrantRecord {
+    /// The grant's id.
+    #[must_use]
+    pub fn grant_id(&self) -> GrantId {
+        GrantId::new(self.grant.grant_id.to_string())
+    }
+
+    /// The grant's `expiresAt`, or `None` for a persistent grant (not issued in
+    /// V0).
+    #[must_use]
+    pub fn expires_at(&self) -> Option<DateTime<Utc>> {
+        self.grant.expires_at
+    }
+}
+
+/// A client registered at the person's first approval of its request
+/// (hcp.md §5.2, §11 decision 10; the suite's question 52), in `hcp_clients`
+/// under `client:<vid>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientRegistration {
+    /// The client VID (`client.id`).
+    pub client: Vid,
+    /// The name the person confirmed; never one the request supplied.
+    pub name: String,
+    /// The Client Operator, from VTA configuration.
+    pub operator: grants_request::Named,
+    /// Where revocation notices go (`hcp/grants/revoked`, "Parties"): the
+    /// `issuer` VID in V0.
+    pub notice_vid: Vid,
+    /// When the person approved.
+    pub registered_at: DateTime<Utc>,
+}
+
+/// One live token, in `hcp_tokens` under `token:<sha256 hex>`. The key is the
+/// hash; the value never holds the token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenRecord {
+    /// The grant the token was minted under.
+    pub grant_id: GrantId,
+    /// When it was minted. It expires with its grant (hcp.md §11 decision 21).
+    pub minted_at: DateTime<Utc>,
+}
+
+/// A revoked grant, in `hcp_tombstones` under `tomb:<grantId>`. Written before
+/// anything else a revocation does, and never removed (hcp.md §8).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tombstone {
+    /// The grant.
+    pub grant_id: GrantId,
+    /// When it was revoked.
+    pub revoked_at: DateTime<Utc>,
+    /// Who revoked it: the Management Client's admin DID in V0.
+    pub revoked_by: Vid,
+}
+
+/// A hold's key: (`threadId`, `issuer`) (hcp.md §5.2; the suite's
+/// `hcp/grants/request` "Holding while the person decides", rule 3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HoldKey {
+    /// The held request's `threadId`.
+    pub thread_id: String,
+    /// The held request's proven `issuer`.
+    pub issuer: Vid,
+}
+
+/// How a hold ended. Each end answers every later resubmission on the thread
+/// with the same `permissionDenied`, and the thread is never reopened
+/// (hcp.md §5.2, §11 decision 18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum HoldEnd {
+    /// The person declined.
+    Declined,
+    /// Not decided within the hold's lifetime (300 s, VTA policy).
+    TimedOut,
+    /// Approved, and the hour after the first response has passed, or the
+    /// grant ended.
+    Closed,
+}
+
+/// Where a hold stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "state")]
+#[non_exhaustive]
+pub enum HoldState {
+    /// Waiting on the person.
+    Pending,
+    /// Approved: the grant it produced.
+    Approved {
+        /// The grant.
+        grant_id: GrantId,
+    },
+    /// Ended; kept for as long as a resubmission on the thread would be
+    /// accepted.
+    Ended {
+        /// How.
+        end: HoldEnd,
+    },
+}
+
+/// A held `hcp/grants/request`, in `hcp_holds` under
+/// `hold:<threadId>\0<issuer>` (task A3 owns its life).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HoldRecord {
+    /// The key.
+    pub key: HoldKey,
+    /// Hex SHA-256 of the held request's canonical payload; a resubmission
+    /// whose payload differs is `malformedRequest`.
+    pub payload_digest: String,
+    /// The held request's payload, to issue the grant from on approval.
+    pub payload: grants_request::Payload,
+    /// When it was first received.
+    pub received_at: DateTime<Utc>,
+    /// When it times out undecided.
+    pub expires_at: DateTime<Utc>,
+    /// Where it stands.
+    pub state: HoldState,
+}
+
+/// Who wrote an entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+#[non_exhaustive]
+pub enum EntryAuthorRecord {
+    /// The person, through the Management Client, under no grant.
+    Person {
+        /// The admin DID.
+        admin: Vid,
+    },
+    /// A Context Client, under a grant.
+    Client {
+        /// The client VID.
+        client: Vid,
+        /// The grant.
+        grant_id: GrantId,
+    },
+}
+
+/// An entry, in `hcp_entries` under `entry:<entryId>` (task A4 owns its
+/// shape beyond this).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryRecord {
+    /// The entry's id.
+    pub id: EntryId,
+    /// Its linear version (HCP 5.2.4), from 1.
+    pub version: NonZeroU64,
+    /// The write it was created from, with `accessToken` removed.
+    pub write: entries_create::Payload,
+    /// Who wrote it.
+    pub author: EntryAuthorRecord,
+    /// When it was created.
+    pub created_at: DateTime<Utc>,
+}
+
+impl EntryRecord {
+    /// A version-1 entry from a create's payload. The payload's
+    /// `accessToken` is dropped here, so no stored entry ever holds one.
+    #[must_use]
+    pub fn new(
+        id: EntryId,
+        mut write: entries_create::Payload,
+        author: EntryAuthorRecord,
+        now: DateTime<Utc>,
+    ) -> Self {
+        write.access_token = None;
+        Self {
+            id,
+            version: NonZeroU64::MIN,
+            write,
+            author,
+            created_at: now,
+        }
+    }
+}
+
+/// Where a revocation notice stands (hcp.md §8). The summary's
+/// `notification` reads it: `delivered`, `abandoned`, or `none` while pending
+/// (HCP 6.2.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "state")]
+#[non_exhaustive]
+pub enum NoticeState {
+    /// Being sent; `attempts` so far.
+    Pending {
+        /// Attempts so far.
+        attempts: u32,
+    },
+    /// The client acknowledged it (the empty `#response`), from any attempt.
+    Delivered {
+        /// When.
+        at: DateTime<Utc>,
+    },
+    /// A non-retryable error, or 24 hours without an acknowledgement.
+    Abandoned {
+        /// When.
+        at: DateTime<Utc>,
+    },
+}
+
+/// A revocation notice's schedule, in `hcp_notices` under
+/// `notice:<noticeId>` (task A5 owns its life).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoticeRecord {
+    /// The stable `noticeId`.
+    pub notice_id: NoticeId,
+    /// The revoked grant.
+    pub grant_id: GrantId,
+    /// The client told.
+    pub client: Vid,
+    /// The VID it is told at (its registration's).
+    pub notice_vid: Vid,
+    /// When the grant was revoked (the notice's `revokedAt`).
+    pub revoked_at: DateTime<Utc>,
+    /// When the first attempt went out; nothing is sent 24 hours after it.
+    pub first_attempt_at: DateTime<Utc>,
+    /// Where it stands.
+    pub state: NoticeState,
+}

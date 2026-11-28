@@ -1,0 +1,283 @@
+//! [`HcpError`], and its one mapping onto the wire ([`HcpRefusal`]).
+//!
+//! The mapping follows each `hcp/*` 0.1 specification's `## Errors` table and
+//! the suite's `CONVENTIONS.md` §1 (hcp.md §4.2, §11 decision 20):
+//!
+//! | `HcpError` | Wire code | `message` |
+//! |---|---|---|
+//! | [`InvalidToken`](HcpError::InvalidToken) (revoked, expired, unknown) | `hcp:invalidToken`, `retryable: false`, as the task declares it | [`INVALID_TOKEN_MESSAGE`] |
+//! | [`OutsideGrant`](HcpError::OutsideGrant), [`WrongClient`](HcpError::WrongClient), [`NotPermitted`](HcpError::NotPermitted) | `permissionDenied` | [`PERMISSION_DENIED_MESSAGE`], whatever the reason (HCP 5.5, SPEC §8.2.1) |
+//! | [`ProofRequired`](HcpError::ProofRequired) | `proofRequired` | fixed |
+//! | [`Malformed`](HcpError::Malformed) | `malformedRequest` (HCP "invalid request"; there is no `invalidRequest`) | the cause's public wording |
+//! | [`CredentialInvalid`](HcpError::CredentialInvalid) | `hcp:credentialInvalid`, `retryable: false`, where declared | which check failed |
+//! | [`AuditUnavailable`](HcpError::AuditUnavailable), [`SubjectUnavailable`](HcpError::SubjectUnavailable) | `unavailable` | fixed |
+//! | [`Internal`](HcpError::Internal) | `internalError` | fixed; the cause goes to the log only |
+//!
+//! Every `message` is a `&'static str` chosen here, so no refusal can carry
+//! consumer-internal state, a contested value or a verifier's internals
+//! (SPEC §8.2.1). The typed cause stays on the error, for the audit row and
+//! the log.
+//!
+//! An extended code is only ever one the answered task **declares**: it is
+//! looked up in that task's generated `ERROR_CODES` (by Type URI), never
+//! written as a literal. HCP's own `invalid-token` and `scope-denied` are its
+//! HTTP names (HCP 5.5, 9.7) and are never sent on this wire.
+
+use trust_tasks_rs::{DeclaredErrorCode, StandardCode, TrustTaskCode};
+use vti_common::error::AppError;
+
+/// The one `message` of every `permissionDenied` (HCP 5.5; SPEC §8.2.1; the
+/// suite's `hcp/grants/request` "Errors": "Every `permissionDenied` carries
+/// the same fixed `message`, whatever the reason").
+pub const PERMISSION_DENIED_MESSAGE: &str = "permission denied";
+
+/// The one `message` of every `hcp:invalidToken`: revoked, expired and unknown
+/// read alike.
+pub const INVALID_TOKEN_MESSAGE: &str = "the access token is not valid";
+
+/// Why a token is not valid. Recorded on the audit row; never on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InvalidTokenCause {
+    /// No row in `hcp_tokens` for the token's hash (never minted, or lost to a
+    /// restore, which never brings token hashes back).
+    Unknown,
+    /// The grant is tombstoned (HCP 6.2.2; the suite's question 2).
+    Revoked,
+    /// The grant's `expiresAt` has passed.
+    Expired,
+    /// The token row names a grant that is not stored.
+    GrantMissing,
+}
+
+/// Why a request falls outside the grant. Recorded; never on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OutsideGrantCause {
+    /// A category the grant does not cover (HCP 5.2.1).
+    Category,
+    /// A purpose the grant does not name (HCP 6.1.5.2).
+    Purpose,
+    /// An action (`read`, `write`, `provenance`) the grant does not give.
+    Action,
+    /// An entry that does not exist, or is not visible under the grant.
+    UnknownEntry,
+}
+
+/// Why a request is not permitted, other than a grant's scope or a token's
+/// binding. Recorded; never on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotPermittedCause {
+    /// The person declined the held request.
+    Declined,
+    /// The hold passed its lifetime undecided: denied, never reopened
+    /// (hcp.md §5.2, §11 decision 18).
+    HoldExpired,
+    /// A resubmission after the hour following the first response, or after
+    /// the grant ended (the suite's `hcp/grants/request` "After approval").
+    ThreadEnded,
+    /// A document on a held or approved thread from another `issuer`; the
+    /// hold is unchanged.
+    ForeignIssuerOnThread,
+    /// A `grantId` the provider does not know, or the caller may not see
+    /// (`hcp/grants/revoke`, "Repeated requests").
+    UnknownGrant,
+    /// A governance task, or a create with no token, from an issuer that is
+    /// not the enrolled admin DID (hcp.md §4.4).
+    NotManagementClient,
+    /// A Context Client's token on a governance task (`hcp/grants/revoke`,
+    /// "Authorization").
+    ContextClientOnGovernance,
+}
+
+/// A failure of an HCP operation.
+///
+/// `#[non_exhaustive]`: the HCP work grows it, task by task. Map it to the
+/// wire only through [`HcpError::refusal`].
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum HcpError {
+    /// The token is revoked, expired or unknown → `hcp:invalidToken`.
+    #[error("invalid access token ({0:?})")]
+    InvalidToken(InvalidTokenCause),
+
+    /// The request falls outside the grant → `permissionDenied`.
+    #[error("outside the grant ({0:?})")]
+    OutsideGrant(OutsideGrantCause),
+
+    /// A live token presented by a VID other than its client's →
+    /// `permissionDenied`, revealing nothing else (the suite's token binding,
+    /// questions 22 and 49). An honest client never triggers it, so its audit
+    /// row carries `security_alert = true`.
+    #[error("token presented by a VID other than its client")]
+    WrongClient,
+
+    /// A token-carrying (or governance) request with no verified proof →
+    /// `proofRequired` (the suite's question 53).
+    #[error("request proof required")]
+    ProofRequired,
+
+    /// Refused for a reason the suite answers `permissionDenied` →
+    /// `permissionDenied`.
+    #[error("not permitted ({0:?})")]
+    NotPermitted(NotPermittedCause),
+
+    /// HCP "invalid request" → `malformedRequest`. The text is public
+    /// vocabulary, chosen at the call site from the specification's own words.
+    #[error("malformed request: {0}")]
+    Malformed(&'static str),
+
+    /// An entry's content credential failed verification →
+    /// `hcp:credentialInvalid`, where the task declares it. The text names
+    /// which check failed and nothing more (HCP 5.5).
+    #[error("credential invalid: {0}")]
+    CredentialInvalid(&'static str),
+
+    /// The audit row could not be written, so the operation did not happen
+    /// (VTI-AUD-003, fail closed) → `unavailable`. Never raised by a
+    /// revocation (HCP 6.2.1).
+    #[error("audit trail unavailable")]
+    AuditUnavailable,
+
+    /// HCP "subject unavailable" → `unavailable`.
+    #[error("subject unavailable")]
+    SubjectUnavailable,
+
+    /// A store, custody or encoding failure → `internalError`. The text is for
+    /// the log, never the wire.
+    #[error("internal: {0}")]
+    Internal(String),
+}
+
+impl From<AppError> for HcpError {
+    fn from(e: AppError) -> Self {
+        Self::Internal(e.to_string())
+    }
+}
+
+/// The code half of an [`HcpRefusal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RefusalCode {
+    /// A framework code (SPEC §8.3).
+    Standard(StandardCode),
+    /// A code the answered task declares (SPEC §8.5), from its generated
+    /// `ERROR_CODES`. Send it with the spine's `reject_declared`.
+    Declared(DeclaredErrorCode),
+}
+
+/// What the spine sends for an [`HcpError`]: a code the task may send, a fixed
+/// message, and whether the refusal is a security alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HcpRefusal {
+    code: RefusalCode,
+    message: &'static str,
+    security_alert: bool,
+}
+
+impl HcpRefusal {
+    /// The code.
+    #[must_use]
+    pub fn code(&self) -> RefusalCode {
+        self.code
+    }
+
+    /// The code as the framework's `TrustTaskCode`.
+    #[must_use]
+    pub fn trust_task_code(&self) -> TrustTaskCode {
+        match self.code {
+            RefusalCode::Standard(c) => TrustTaskCode::Standard(c),
+            RefusalCode::Declared(d) => TrustTaskCode::Extended {
+                slug: d.namespace().to_string(),
+                local: d.local().to_string(),
+            },
+        }
+    }
+
+    /// The fixed `message`.
+    #[must_use]
+    pub fn message(&self) -> &'static str {
+        self.message
+    }
+
+    /// Whether the refusal is one an honest client never triggers, logged and
+    /// audited with `security_alert = true` (hcp.md §7).
+    #[must_use]
+    pub fn security_alert(&self) -> bool {
+        self.security_alert
+    }
+}
+
+impl HcpError {
+    /// The refusal for this error, answering a request of `type_uri` (the
+    /// bare request Type URI of a pinned `hcp/*` task).
+    ///
+    /// A declared code the task does not declare is never sent: the refusal
+    /// falls back to the standard code with the same meaning to the client
+    /// (`permissionDenied` for a token, `taskFailed` for a credential).
+    #[must_use]
+    pub fn refusal(&self, type_uri: &str) -> HcpRefusal {
+        let standard = |code, message, security_alert| HcpRefusal {
+            code: RefusalCode::Standard(code),
+            message,
+            security_alert,
+        };
+        let denied = standard(
+            StandardCode::PermissionDenied,
+            PERMISSION_DENIED_MESSAGE,
+            false,
+        );
+        match self {
+            Self::InvalidToken(_) => match declared(type_uri, family::INVALID_TOKEN) {
+                Some(code) => HcpRefusal {
+                    code: RefusalCode::Declared(code),
+                    message: INVALID_TOKEN_MESSAGE,
+                    security_alert: false,
+                },
+                None => denied,
+            },
+            Self::OutsideGrant(_) | Self::NotPermitted(_) => denied,
+            Self::WrongClient => HcpRefusal {
+                security_alert: true,
+                ..denied
+            },
+            Self::ProofRequired => standard(
+                StandardCode::ProofRequired,
+                "a proof by the issuer is required",
+                false,
+            ),
+            Self::Malformed(why) => standard(StandardCode::MalformedRequest, why, false),
+            Self::CredentialInvalid(why) => match declared(type_uri, family::CREDENTIAL_INVALID) {
+                Some(code) => HcpRefusal {
+                    code: RefusalCode::Declared(code),
+                    message: why,
+                    security_alert: false,
+                },
+                None => standard(StandardCode::TaskFailed, why, false),
+            },
+            Self::AuditUnavailable | Self::SubjectUnavailable => {
+                standard(StandardCode::Unavailable, "temporarily unavailable", false)
+            }
+            Self::Internal(_) => standard(StandardCode::InternalError, "internal error", false),
+        }
+    }
+}
+
+/// The family codes of the suite's `CONVENTIONS.md` §1, named by one
+/// declaring task's generated constant (each is declared identically by every
+/// task that can reach it), never by a literal.
+mod family {
+    use vti_specs_hcp::hcp::entries::create::v0_1::error_codes;
+
+    pub(super) const INVALID_TOKEN: &str = error_codes::INVALID_TOKEN.code;
+    pub(super) const CREDENTIAL_INVALID: &str = error_codes::CREDENTIAL_INVALID.code;
+}
+
+/// `code` as the task at `type_uri` declares it, or `None` if it does not.
+fn declared(type_uri: &str, code: &str) -> Option<DeclaredErrorCode> {
+    vti_specs_hcp::schema_index::error_codes_for(type_uri)?
+        .iter()
+        .copied()
+        .find(|d| d.code == code)
+}

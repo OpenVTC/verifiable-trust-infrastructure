@@ -450,53 +450,78 @@ pub const ROOM_KEY_WATCHES: &str = "room_key_watches";
 // The Human Context Protocol provider (`vta-hcp`, `vta-service` feature `hcp`)
 // ---------------------------------------------------------------------------
 //
-// Declared, not yet opened. Each joins [`ALL`] — with its backup decision
-// (docs/05-design-notes/hcp.md §10), its DID-deletion effect and its
-// context-deletion purge — in the change that first stores a row in it (HCP V0
-// task A2 onward), so that no census classifies a keyspace nothing writes.
+// docs/05-design-notes/hcp.md §7 and §10. In [`ALL`] whatever the build's
+// features, like every other keyspace: an empty keyspace costs nothing, and a
+// backup taken by a build without `hcp` still carries what a build with it
+// wrote. HCP is one instance per VTA and its records carry no context id, so
+// a context deletion leaves every HCP keyspace as it is (`Unrelated`); and
+// its rows name client VIDs, never a DID the VTA holds keys for, so a DID
+// deletion does too (`Unrelated`).
 
-/// HCP grants (HCP 6.1.5): status, client, purposes and expiry.
+/// HCP grants (HCP 6.1.5), each the wire grant as issued plus the VTA's
+/// bookkeeping (`grant:<grantId>`).
 ///
-/// To be in [`BACKED_UP`]; a restored grant comes back suspended.
+/// In [`BACKED_UP`]. A restored grant comes back with no token (token hashes
+/// are never restored) and no hold, so nothing can use it until it expires:
+/// it comes back suspended by construction.
 pub const HCP_GRANTS: &str = "hcp_grants";
+/// The clients registered at the person's first approval (hcp.md §5.2): the
+/// name the person confirmed, the Client Operator, and the VID notices go to
+/// (`client:<vid>`).
+///
+/// In [`BACKED_UP`]: a registration is durable state, and a restored grant's
+/// notice needs its client's notice VID.
+pub const HCP_CLIENTS: &str = "hcp_clients";
 /// The SHA-256 of each HCP access token, mapped to its grant. Never the token.
 ///
-/// To be in [`EXCLUDED_FROM_BACKUP`]: a token hash is never restored.
+/// In [`EXCLUDED_FROM_BACKUP`]: a token hash is never restored (hcp.md §4.2).
 pub const HCP_TOKENS: &str = "hcp_tokens";
-/// Revoked HCP grant ids.
+/// Revoked HCP grant ids. Within one store a tombstone is never removed.
 ///
-/// Placed so that a restore can never drop one: a revocation a restore forgot
-/// would bring a revoked grant back.
+/// In [`BACKED_UP`]. A restore of an older backup can lose tombstones written
+/// after it was taken. That is harmless: token hashes and holds are never
+/// restored, so a grant revoked after the backup has no way in after the
+/// restore, until it expires.
 pub const HCP_TOMBSTONES: &str = "hcp_tombstones";
 /// Held `hcp/grants/request`s by (`threadId`, `issuer`), waiting on the
 /// person's decision, and the ended threads for as long as a resubmission on
 /// them would be accepted.
 ///
-/// To be in [`EXCLUDED_FROM_BACKUP`].
+/// In [`EXCLUDED_FROM_BACKUP`]: minutes-long, and a restored hold would let a
+/// resubmission mint a token for a restored grant.
 pub const HCP_HOLDS: &str = "hcp_holds";
 /// HCP entries, with linear versions.
 ///
-/// To be in [`BACKED_UP`].
+/// In [`BACKED_UP`]: the person's context.
 pub const HCP_ENTRIES: &str = "hcp_entries";
-/// HCP directives (V1).
+/// HCP directives (V1; nothing writes it in V0).
 ///
-/// To be in [`BACKED_UP`].
+/// In [`BACKED_UP`]: the person's choices.
 pub const HCP_DIRECTIVES: &str = "hcp_directives";
 /// The HCP notice schedule (`hcp/grants/revoked`), per `noticeId`.
 ///
-/// To be in [`BACKED_UP`].
+/// In [`BACKED_UP`]: the notice state the person is shown (HCP 6.2.4).
 pub const HCP_NOTICES: &str = "hcp_notices";
+/// The HCP read index over the audit chain (hcp.md §7): one row per `hcp.*`
+/// `VtaOperation` the chained `audit` sink holds, keyed for
+/// `hcp/audit/read` and `hcp/disclosures/summary`. An index, never a record:
+/// the chain row is written first and is the evidence.
+///
+/// In [`EXCLUDED_FROM_BACKUP`]: rebuilt from the audit chain
+/// (`vta_hcp::events::rebuild_index`, run after a restore).
+pub const HCP_AUDIT_INDEX: &str = "hcp_audit_index";
 
-/// Every HCP keyspace, in the order of hcp.md §10. Not yet part of [`ALL`]:
-/// see the section comment above.
+/// Every HCP keyspace, in the order of hcp.md §10.
 pub const HCP: &[&str] = &[
     HCP_GRANTS,
+    HCP_CLIENTS,
     HCP_TOKENS,
     HCP_TOMBSTONES,
     HCP_HOLDS,
     HCP_ENTRIES,
     HCP_DIRECTIVES,
     HCP_NOTICES,
+    HCP_AUDIT_INDEX,
 ];
 
 /// Every production keyspace. Partitioned by [`BACKED_UP`] +
@@ -546,6 +571,15 @@ pub const ALL: &[&str] = &[
     COLLECTION,
     ROOM_KEY_WATCHES,
     CALENDAR,
+    HCP_GRANTS,
+    HCP_CLIENTS,
+    HCP_TOKENS,
+    HCP_TOMBSTONES,
+    HCP_HOLDS,
+    HCP_ENTRIES,
+    HCP_DIRECTIVES,
+    HCP_NOTICES,
+    HCP_AUDIT_INDEX,
 ];
 
 /// Keyspaces a backup carries, **every row of each**, as a raw dump.
@@ -628,7 +662,15 @@ pub const BACKED_UP: &[&str] = &[
     COLLECTION,
     // Receipts the community will not hand out again (VTI-CAL-032), and the principal's
     // calendar choices.
-    CALENDAR,
+    CALENDAR, // The person's HCP grants, client registrations, revocations, entries,
+    // directives and notice state (hcp.md §10). A restored grant has no token
+    // and no hold, so it is suspended until it expires.
+    HCP_GRANTS,
+    HCP_CLIENTS,
+    HCP_TOMBSTONES,
+    HCP_ENTRIES,
+    HCP_DIRECTIVES,
+    HCP_NOTICES,
 ];
 
 /// Keyspaces deliberately **not** in a backup, each for a stated reason.
@@ -681,6 +723,14 @@ pub const EXCLUDED_FROM_BACKUP: &[&str] = &[
     // within 30 days, holds a per-watch address's key material, and the specification
     // asks that no copy of an address outlive its watch (Recipient item 6).
     ROOM_KEY_WATCHES,
+    // HCP access-token hashes: never restored (hcp.md §4.2), so a restore
+    // leaves every client to ask again.
+    HCP_TOKENS,
+    // Held HCP grant requests: minutes long, and a restored hold could mint a
+    // token for a restored grant.
+    HCP_HOLDS,
+    // The HCP read index: rebuilt from the audit chain, which is carried.
+    HCP_AUDIT_INDEX,
 ];
 
 /// Rows inside a [`BACKED_UP`] keyspace that belong to the **deployment**, not
@@ -758,6 +808,32 @@ mod tests {
             assert!(
                 HCP.contains(ks) || !ks.starts_with("hcp_"),
                 "{ks} takes the hcp_ prefix without being an HCP keyspace"
+            );
+        }
+    }
+
+    /// hcp.md §4.2 and §10: every HCP keyspace is a production keyspace; a
+    /// backup carries the tombstones and never a token hash, a hold or the
+    /// index (which is rebuilt from the chain).
+    #[test]
+    fn hcp_10_backup_keeps_tombstones_and_drops_token_hashes() {
+        for ks in HCP {
+            assert!(ALL.contains(ks), "{ks} is not in ALL");
+        }
+        for ks in [
+            HCP_GRANTS,
+            HCP_CLIENTS,
+            HCP_TOMBSTONES,
+            HCP_ENTRIES,
+            HCP_DIRECTIVES,
+            HCP_NOTICES,
+        ] {
+            assert!(BACKED_UP.contains(&ks), "{ks} must be backed up");
+        }
+        for ks in [HCP_TOKENS, HCP_HOLDS, HCP_AUDIT_INDEX] {
+            assert!(
+                EXCLUDED_FROM_BACKUP.contains(&ks),
+                "{ks} must never be restored"
             );
         }
     }
@@ -966,6 +1042,12 @@ pub const fn did_delete_effect(keyspace: &str) -> Option<DidDeleteEffect> {
         b"accepted_ids" => Unrelated,
         // Keyed by account, never by DID; the account row carries the bindings.
         b"external_secrets" => Unrelated,
+        // HCP rows name client VIDs (third parties' identifiers), never a DID
+        // this VTA holds keys for; the grant a client holds is revoked through
+        // `hcp/grants/revoke`, not by a DID deletion.
+        b"hcp_grants" | b"hcp_clients" | b"hcp_tokens" | b"hcp_tombstones" => Unrelated,
+        b"hcp_holds" | b"hcp_entries" | b"hcp_directives" | b"hcp_notices" => Unrelated,
+        b"hcp_audit_index" => Unrelated,
 
         _ => return None,
     })
@@ -1126,6 +1208,11 @@ pub const fn context_delete_effect(keyspace: &str) -> Option<ContextDeleteEffect
         b"service_state" | b"service_prev_config" | b"sealed_nonces" => Unrelated,
         b"backup_bundles" | b"drains" | b"bootstrap" => Unrelated,
         b"outbox" | b"trust_task_pushes" | b"relationships" => Unrelated,
+        // HCP is one instance per VTA (hcp.md §11 decision 2), and its records
+        // carry no context id in V0.
+        b"hcp_grants" | b"hcp_clients" | b"hcp_tokens" | b"hcp_tombstones" => Unrelated,
+        b"hcp_holds" | b"hcp_entries" | b"hcp_directives" | b"hcp_notices" => Unrelated,
+        b"hcp_audit_index" => Unrelated,
 
         _ => return None,
     })

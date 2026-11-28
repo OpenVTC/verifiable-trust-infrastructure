@@ -19,6 +19,38 @@ repository.workspace = true
 # (docs/05-design-notes/vta-service-decomposition.md), and `vta-service`
 # depends on it.
 [dependencies]
+# The generated `hcp/*` wire types and their declared error codes (task A1).
+# Directly, not through the `vti-specs` facade: this crate reads only `hcp/*`.
+vti-specs-hcp = { path = "../vti-specs-hcp", version = "0.1" }
+# The framework's code types (`StandardCode`, `DeclaredErrorCode`) a refusal
+# maps onto; the spine sends them.
+trust-tasks-rs = { workspace = true }
+# `KeyspaceHandle`, `Store` and `AppError`.
+vti-common = { path = "../vti-common", version = "0.73" }
+# The keyspace names (`HCP_*`), so no keyspace is named by a literal here.
+vta-keyspaces = { path = "../vta-keyspaces", version = "0.47" }
+# The chained audit sink the `hcp.*` events are written to (hcp.md §7).
+vta-audit = { path = "../vta-audit", version = "0.45" }
+# `AuditLogEntry`, the flat audit row `events::rebuild_index` also reads.
+vta-sdk = { path = "../vta-sdk", version = "0.97" }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+# `store::test_fixture`, which opens a test store from a template.
+vti-common = { path = "../vti-common", version = "0.73", features = ["test-support"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

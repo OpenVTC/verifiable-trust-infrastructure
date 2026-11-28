@@ -48,6 +48,14 @@ pub mod dids;
 /// `vta keys bundle` CLIs for cold-start environments where PNM can't
 /// reach the VTA over the network.
 pub mod export;
+/// Per-context key/value store for AI-agent memory. Backs the
+/// `vta/memory/{put,list,delete}/0.1` Trust Tasks. Entries are keyed
+/// `mem:<contextId>:<key>` in the [`MEMORY`](crate::keyspaces::MEMORY) keyspace;
+/// `list` is a `mem:<contextId>:` prefix scan.
+/// The Human Context Protocol provider's state, keys and restore hook
+/// (`vta-hcp`, feature `hcp`; docs/05-design-notes/hcp.md).
+#[cfg(feature = "hcp")]
+pub mod hcp;
 /// ACL-gated holder-key resolution for credential presentation — derive the
 /// VTA-managed subject key (kb-jwt signer + consent secret), refusing keys
 /// outside the caller's authorised context.
@@ -55,10 +63,6 @@ pub mod holder_keys;
 pub mod internal_authority;
 pub mod key_custody;
 pub mod keys;
-/// Per-context key/value store for AI-agent memory. Backs the
-/// `vta/memory/{put,list,delete}/0.1` Trust Tasks. Entries are keyed
-/// `mem:<contextId>:<key>` in the [`MEMORY`](crate::keyspaces::MEMORY) keyspace;
-/// `list` is a `mem:<contextId>:` prefix scan.
 pub mod memory;
 pub mod notifications;
 pub mod outbound;

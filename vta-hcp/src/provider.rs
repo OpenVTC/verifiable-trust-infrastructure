@@ -1,0 +1,294 @@
+//! [`HcpProvider`]: the operations the spine calls, one per served `hcp/*`
+//! task (task A2; hcp.md §3).
+//!
+//! # Who does what
+//!
+//! The spine (`vta-service/src/trust_tasks/hcp.rs`, A8) receives the
+//! document, verifies transport and proof, builds the
+//! [`RequestOrigin`](crate::RequestOrigin) and the
+//! [`HcpCtx`], and then, per task:
+//!
+//! | Task | Authority the spine establishes | Provider method |
+//! |---|---|---|
+//! | `hcp/grants/request` | none (zero-authority admission, hcp.md §4.3) | [`request_grant`](HcpProvider::request_grant) |
+//! | `task-consent/decision` on a held request | the decision's own checks | [`record_decision`](HcpProvider::record_decision) |
+//! | `hcp/entries/query` | [`verify_grant`](crate::check::verify_grant) | [`query_entries`](HcpProvider::query_entries) |
+//! | `hcp/entries/create` | `verify_grant`, or [`ManagementAuthority`] with no token | [`create_entry`](HcpProvider::create_entry) |
+//! | `hcp/grants/revoke` | [`ManagementAuthority`] | [`revoke_grant`](HcpProvider::revoke_grant) |
+//! | the `hcp/grants/revoked` acknowledgement | none (zero-authority admission) | [`notice_answered`](HcpProvider::notice_answered) |
+//! | `hcp/audit/read` | [`ManagementAuthority`] | [`read_audit`](HcpProvider::read_audit) |
+//! | `hcp/disclosures/summary` | [`ManagementAuthority`] | [`disclosures_summary`](HcpProvider::disclosures_summary) |
+//!
+//! A method that needs a grant takes a [`VerifiedGrant`], so it cannot be
+//! called without the check; a governance method takes a
+//! [`ManagementAuthority`]. Each method records its own event through
+//! [`crate::events`], refusals included, and returns [`HcpError`], which the
+//! spine maps with [`HcpError::refusal`].
+//!
+//! # Leaf modules
+//!
+//! The real provider implements each method by calling one function of a task
+//! module (A3 `request`, A4 `entries`, A5 `revoke` and `notify`, A6 `audit` and
+//! `disclosures`), which needs only this trait's types, the [`HcpCtx`], the
+//! [`HcpStores`](crate::HcpStores) and [`crate::events`]. [`StubHcp`](crate::StubHcp)
+//! answers every method from fixtures until those land.
+//!
+//! The trait is object-safe (`#[async_trait]`), so `vta-service` holds an
+//! `Arc<dyn HcpProvider>` in its `AppState` and swaps the stub for the real
+//! provider without touching the spine.
+
+use std::fmt;
+use std::num::NonZeroU32;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+
+use crate::check::VerifiedGrant;
+use crate::ctx::{HcpCtx, ManagementAuthority, Vid};
+use crate::error::HcpError;
+use crate::model::{ConsentEvidence, GrantId, HoldKey, NoticeId};
+use crate::token::AccessToken;
+use crate::wire::{
+    audit_read, disclosures_summary, entries_create, entries_query, grants_request, grants_revoke,
+};
+
+/// An `hcp/grants/request` as the provider sees it.
+#[derive(Debug)]
+pub struct GrantRequest<'a> {
+    /// The payload.
+    pub payload: &'a grants_request::Payload,
+    /// Hex SHA-256 of the payload's canonical JSON (RFC 8785), as the spine
+    /// computed it: the hold's identity check (a resubmission whose payload
+    /// differs is `malformedRequest`) and the task-consent binding.
+    pub payload_digest: &'a str,
+    /// Where the person's decision on this request's hold stands, as the spine
+    /// read it from its task-consent record. [`ConsentStatus::NotRaised`] for a
+    /// first submission.
+    pub consent: ConsentStatus,
+}
+
+/// Where the person's decision stands, as the spine's task-consent machinery
+/// knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConsentStatus {
+    /// No pending consent for this hold yet.
+    NotRaised,
+    /// Raised and undecided.
+    Pending,
+    /// Approved; the single-use consent grant is consumed by this request.
+    Approved(ConsentEvidence),
+    /// Declined.
+    Declined,
+    /// The pending request expired undecided.
+    Expired,
+}
+
+/// What the spine must ask the person: the pending `task-consent/request` to
+/// raise for a newly held request (hcp.md §5.1, §5.2; A3).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ConsentAsk {
+    /// The hold it decides.
+    pub hold: HoldKey,
+    /// `parentThreadId` for the consent request: the held request's
+    /// `threadId` (§11 decision 19).
+    pub parent_thread_id: String,
+    /// The HCP 6.1.6 items, as task-consent `Effect`s of the kinds hcp.md
+    /// §5.1 publishes (`hcpClient`, `hcpCategory`, `hcpPurpose`,
+    /// `hcpUseUntil`, `hcpGrantTerm`, `hcpDirectives`), as JSON values the
+    /// spine places in the request's `effects`.
+    pub effects: Vec<serde_json::Value>,
+    /// When the hold times out undecided (the producer's own `expiresAt`).
+    pub expires_at: DateTime<Utc>,
+}
+
+/// A grant issued for a response: the wire grant and the plaintext token.
+///
+/// `Debug` redacts the token (through [`AccessToken`]'s own `Debug`).
+pub struct IssuedGrant {
+    /// The grant, as issued.
+    pub grant: grants_request::Grant,
+    /// The newly minted token. Its hash is already stored.
+    pub token: AccessToken,
+    /// `tokenExpiresAt`: the grant's `expiresAt` (§11 decision 21).
+    pub token_expires_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for IssuedGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IssuedGrant")
+            .field("grant_id", &self.grant.grant_id)
+            .field("token", &self.token)
+            .field("token_expires_at", &self.token_expires_at)
+            .finish()
+    }
+}
+
+impl IssuedGrant {
+    /// The wire response. The one place the token's plaintext is copied out;
+    /// the spine must keep the result out of every retained copy (hcp.md §3,
+    /// "Retained copies").
+    pub fn into_response(self) -> Result<grants_request::Response, HcpError> {
+        grants_request::Response::builder()
+            .access_token(self.token.expose().to_owned())
+            .grant(self.grant)
+            .token_expires_at(grants_request::Instant(self.token_expires_at))
+            .try_into()
+            .map_err(|e| HcpError::Internal(format!("grant response: {e}")))
+    }
+}
+
+/// How an `hcp/grants/request` is answered.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum GrantRequestOutcome {
+    /// Held: answer `trust-task-next-step` with `continuation: resubmit` and
+    /// `hint.retryAfter` (never an error; hcp.md §11 decision 4).
+    Held {
+        /// `hint.retryAfter`, whole seconds, 1 to 3600.
+        retry_after: NonZeroU32,
+        /// The consent to raise, `Some` only when this request newly raised
+        /// the hold, so a resubmission never re-rings the phone.
+        ask: Option<ConsentAsk>,
+    },
+    /// Approved: the grant and a newly minted token.
+    Issued(Box<IssuedGrant>),
+}
+
+/// The person's decision on a held request, delivered by the spine's
+/// `task-consent/decision` handler.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum ConsentDecision {
+    /// Approved. The client registration is recorded now (hcp.md §5.2, §11
+    /// decision 10), with the name the person confirmed.
+    Approved {
+        /// The person's act.
+        evidence: ConsentEvidence,
+        /// The client's name as the person confirmed it.
+        confirmed_name: String,
+    },
+    /// Declined.
+    Declined,
+}
+
+/// Who writes an `hcp/entries/create`.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum EntryAuthor {
+    /// A Context Client under a grant (`accessToken` present).
+    Grant(Box<VerifiedGrant>),
+    /// The person through the Management Client (no `accessToken`).
+    Person(ManagementAuthority),
+}
+
+/// The notice a revocation must send (A5): the spine pushes
+/// `hcp/grants/revoked` through `push_trust_task`, a fresh document per
+/// attempt with this stable `noticeId`.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct NoticePlan {
+    /// The stable notice id.
+    pub notice_id: NoticeId,
+    /// The revoked grant.
+    pub grant_id: GrantId,
+    /// The VID the client registered for notices.
+    pub recipient: Vid,
+    /// The notice's `revokedAt`.
+    pub revoked_at: DateTime<Utc>,
+}
+
+/// How an `hcp/grants/revoke` came out. The wire response is empty either way.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct RevokeOutcome {
+    /// `true` when this request revoked the grant; `false` for a repeat (no
+    /// second event, no second notice).
+    pub revoked_now: bool,
+    /// The notice to send, when the client holds a disclosed entry and this
+    /// request revoked the grant.
+    pub notice: Option<NoticePlan>,
+}
+
+/// A client's answer to one `hcp/grants/revoked` attempt.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum NoticeAnswer {
+    /// The empty `#response`: delivered.
+    Acknowledged,
+    /// A non-retryable error: abandoned.
+    Refused,
+}
+
+/// The HCP provider.
+#[async_trait]
+pub trait HcpProvider: Send + Sync {
+    /// `hcp/grants/request` (A3): hold a first submission, answer a
+    /// resubmission from the decision, and within the hour after approval mint
+    /// a new token for the same grant.
+    async fn request_grant(
+        &self,
+        ctx: &HcpCtx<'_>,
+        request: GrantRequest<'_>,
+    ) -> Result<GrantRequestOutcome, HcpError>;
+
+    /// The person's decision on `hold` (A3). On approval, records the client
+    /// registration.
+    async fn record_decision(
+        &self,
+        ctx: &HcpCtx<'_>,
+        hold: &HoldKey,
+        decision: ConsentDecision,
+    ) -> Result<(), HcpError>;
+
+    /// `hcp/entries/query` (A4).
+    async fn query_entries(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &entries_query::Payload,
+    ) -> Result<entries_query::Response, HcpError>;
+
+    /// `hcp/entries/create` (A4). `person-declared` only (§11 decision 11).
+    async fn create_entry(
+        &self,
+        ctx: &HcpCtx<'_>,
+        author: EntryAuthor,
+        payload: entries_create::Payload,
+    ) -> Result<entries_create::Response, HcpError>;
+
+    /// `hcp/grants/revoke` (A5). Never refused for an audit failure or a rate
+    /// limit (HCP 6.2.1).
+    async fn revoke_grant(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &grants_revoke::Payload,
+    ) -> Result<RevokeOutcome, HcpError>;
+
+    /// A client's answer to a notice attempt (A5): records
+    /// `revocation.notified` once, and stops the retries.
+    async fn notice_answered(
+        &self,
+        ctx: &HcpCtx<'_>,
+        notice: &NoticeId,
+        answer: NoticeAnswer,
+    ) -> Result<(), HcpError>;
+
+    /// `hcp/audit/read` (A6).
+    async fn read_audit(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &audit_read::Payload,
+    ) -> Result<audit_read::Response, HcpError>;
+
+    /// `hcp/disclosures/summary` (A6), with each client's notice state.
+    async fn disclosures_summary(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &disclosures_summary::Payload,
+    ) -> Result<disclosures_summary::Response, HcpError>;
+}

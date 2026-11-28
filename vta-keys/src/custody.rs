@@ -52,6 +52,14 @@
 //!    the resource's context. Otherwise a vault entry naming the VTA's own key
 //!    makes the VTA sign as itself for whoever wrote the entry.
 //!
+//! 8. **The instance-secret subtree [`INSTANCE_SECRET_ROOT`] is
+//!    reserved.** Each instance secret is a domain-separated hash of one fixed
+//!    node in it ([`InstanceSecret`]), so it needs no stored secret and
+//!    survives a restore with the seed. No key record may be created there
+//!    (refused like rule 5) and `keys/derive-and-sign*` cannot reach it
+//!    (rule 5 confines it to [`DELEGATED_IDENTITY_ROOT`]), so the node itself
+//!    never leaves the VTA.
+//!
 //! ## The doors
 //!
 //! | Need | Use |
@@ -61,6 +69,7 @@
 //! | Sign as a delegated identity (no record) | [`check_delegated_identity_path`] |
 //! | Derive a PCS member key's seed | [`authorize_pcs_derivation`] → [`AuthorizedPcsDerivation::seed`] |
 //! | Search a context's PCS member keys for one identifier | [`authorize_pcs_search`] → [`AuthorizedPcsSearch::find`] (bounded by [`PCS_SEARCH_MAX_DERIVATIONS`]) |
+//! | Derive an instance secret (the HCP `subject.id` and `ref` keys) | [`derive_instance_secret`] → a domain-separated 32-byte key |
 //! | Raw seed bytes | [`crate::seeds::load_seed_bytes`]. **Restricted:** see below |
 //!
 //! [`RecordKey`] deliberately holds its BIP-32 root privately and exposes only
@@ -97,6 +106,11 @@ use crate::{KeyOrigin, KeyRecord, KeyType, encode_private_multibase, encode_publ
 /// documentation.
 pub const DELEGATED_IDENTITY_ROOT: &str = "m/26'/9'";
 
+/// The subtree reserved for instance secrets: keys the VTA derives for its own
+/// use and never as a key record or a signature (rule 8). See
+/// [`derive_instance_secret`].
+pub const INSTANCE_SECRET_ROOT: &str = "m/26'/10'";
+
 /// Why a derivation was refused. Every variant is a security refusal and
 /// converts to [`AppError::Forbidden`]. Callers that can see a violation should
 /// also report it (audit plus a `security_alert` log). `vta-service`'s
@@ -111,6 +125,9 @@ pub enum CustodyViolation {
     OutsideDelegatedRoot { path: String },
     /// A key record was requested inside [`DELEGATED_IDENTITY_ROOT`].
     InsideDelegatedRoot { path: String },
+    /// A key record was requested (or presented for derivation) inside
+    /// [`INSTANCE_SECRET_ROOT`]. Rule 8.
+    InsideInstanceSecretRoot { path: String },
     /// The path belongs to a different context than the one the key would be
     /// recorded under (or to a context when the key would be context-less, or
     /// to none when it names one).
@@ -160,6 +177,11 @@ impl fmt::Display for CustodyViolation {
                 "`{path}` is inside the delegated-identity subtree \
                  {DELEGATED_IDENTITY_ROOT}, which is sign-only: no key record may be \
                  created there. Use keys/derive-and-sign instead"
+            ),
+            Self::InsideInstanceSecretRoot { path } => write!(
+                f,
+                "`{path}` is inside the instance-secret subtree {INSTANCE_SECRET_ROOT}, \
+                 which is reserved: no key record may be created or derived there"
             ),
             Self::ForeignPath {
                 path,
@@ -290,6 +312,11 @@ where
             path: path.to_string(),
         });
     }
+    if is_in_instance_secret_root(&parsed) {
+        return Err(CustodyViolation::InsideInstanceSecretRoot {
+            path: path.to_string(),
+        });
+    }
     let owner = owning_context(&parsed, contexts);
     if owner != context_id {
         return Err(CustodyViolation::ForeignPath {
@@ -373,6 +400,11 @@ pub fn authorize_record_derivation(
         });
     }
     let path = parse_path(&record.derivation_path)?;
+    if is_in_instance_secret_root(&path) {
+        return Err(CustodyViolation::InsideInstanceSecretRoot {
+            path: record.derivation_path.clone(),
+        });
+    }
     if let Some(ctx) = record.context_id.as_deref() {
         let Some(base_str) = context_base else {
             return Err(CustodyViolation::RecordContextMissing {
@@ -502,6 +534,78 @@ fn pcs_member_seed_of(node: &ExtendedSigningKey) -> Zeroizing<[u8; 32]> {
     hasher.update(PCS_MEMBER_KEY_DOMAIN);
     hasher.update(node_bytes.as_slice());
     Zeroizing::new(hasher.finalize().into())
+}
+
+/// `path` is [`INSTANCE_SECRET_ROOT`] or below it.
+fn is_in_instance_secret_root(path: &DerivationPath) -> bool {
+    parse_path(INSTANCE_SECRET_ROOT)
+        .map(|root| *path == root || is_strictly_within(&root, path))
+        .unwrap_or(true)
+}
+
+/// An instance secret: a 32-byte key the VTA derives for its own use from a
+/// fixed node in [`INSTANCE_SECRET_ROOT`], under a domain tag of its own
+/// (rule 8). Each variant names its node and its tag; two secrets never share
+/// a tag, and no tag is shared with any other derived-node use
+/// ([`PCS_MEMBER_KEY_DOMAIN`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InstanceSecret {
+    /// The HCP pairwise `subject.id` key (hcp.md §3): `subject.id` is an HMAC
+    /// of the client VID under it, so each client sees a different identifier.
+    HcpSubjectId,
+    /// The HCP disclosure-`ref` key (hcp.md §6): a `ref` is an HMAC of the
+    /// entry under the grant, so two grants cannot correlate an entry.
+    HcpDisclosureRef,
+}
+
+impl InstanceSecret {
+    /// The node the secret is derived from. Both HCP keys share the HCP node
+    /// and differ by their tag.
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::HcpSubjectId | Self::HcpDisclosureRef => "m/26'/10'/0'",
+        }
+    }
+
+    /// The domain tag hashed before the node.
+    pub const fn domain(self) -> &'static [u8] {
+        match self {
+            Self::HcpSubjectId => b"vta/hcp/subject-id/v1\0",
+            Self::HcpDisclosureRef => b"vta/hcp/disclosure-ref/v1\0",
+        }
+    }
+}
+
+/// Rule 8: derive `which` from the first seed generation: SHA-256 of its
+/// domain tag and the SLIP-0010 node at its fixed path, so the secret and an
+/// Ed25519 key at that node are unrelated values. The seed bytes and the node
+/// are dropped (and zeroized) before this returns.
+///
+/// The path is fixed by `which`, never by a caller, so there is nothing to
+/// authorize beyond the caller's own reason to hold the secret. It is derived
+/// from generation 0 (as a record with no `seed_id` is), so it survives a seed
+/// rotation, and a backup and restore, unchanged.
+pub async fn derive_instance_secret(
+    keys_ks: &KeyspaceHandle,
+    seed_store: &dyn SeedStore,
+    which: InstanceSecret,
+) -> Result<Zeroizing<[u8; 32]>, AppError> {
+    use sha2::{Digest, Sha256};
+    let path = parse_path(which.path()).map_err(AppError::from)?;
+    let seed = load_seed_bytes(keys_ks, seed_store, None)
+        .await
+        .map_err(|e| AppError::Internal(format!("{e}")))?;
+    let root = ExtendedSigningKey::from_seed(&seed)
+        .map_err(|e| key_derivation_error(format!("failed to create BIP-32 root key: {e}")))?;
+    let node = root
+        .derive(&path)
+        .map_err(|e| key_derivation_error(format!("derivation failed: {e}")))?;
+    let node_bytes = Zeroizing::new(*node.signing_key.as_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(which.domain());
+    hasher.update(node_bytes.as_slice());
+    Ok(Zeroizing::new(hasher.finalize().into()))
 }
 
 /// The most PCS member keys one [`AuthorizedPcsSearch`] derives: candidate
@@ -947,5 +1051,84 @@ mod tests {
                 "{base} must be refused"
             );
         }
+    }
+
+    /// Rule 8: no key record may be created, or derived, in the
+    /// instance-secret subtree, so the node behind an instance secret never
+    /// leaves the VTA.
+    #[test]
+    fn no_key_record_lives_in_the_instance_secret_root() {
+        for path in ["m/26'/10'", "m/26'/10'/0'", "m/26'/10'/0'/3'"] {
+            assert!(
+                matches!(
+                    check_explicit_key_path(path, None, CONTEXTS.iter().copied()),
+                    Err(CustodyViolation::InsideInstanceSecretRoot { .. })
+                ),
+                "{path} must be refused"
+            );
+            let rec = record(None, path);
+            assert!(matches!(
+                authorize_record_derivation(&rec, None),
+                Err(CustodyViolation::InsideInstanceSecretRoot { .. })
+            ));
+        }
+        assert!(check_explicit_key_path("m/26'/11'/0'", None, CONTEXTS.iter().copied()).is_ok());
+        for which in [
+            InstanceSecret::HcpSubjectId,
+            InstanceSecret::HcpDisclosureRef,
+        ] {
+            assert!(is_in_instance_secret_root(&p(which.path())));
+            assert_ne!(which.domain(), PCS_MEMBER_KEY_DOMAIN);
+        }
+        assert_ne!(
+            InstanceSecret::HcpSubjectId.domain(),
+            InstanceSecret::HcpDisclosureRef.domain()
+        );
+    }
+
+    /// Rule 8: an instance secret is a pure function of the seed and its
+    /// variant, and is neither the node's Ed25519 key nor the other secret.
+    #[tokio::test]
+    async fn an_instance_secret_is_stable_and_domain_separated() {
+        type Fut<'a, T> =
+            std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, AppError>> + Send + 'a>>;
+        struct Mem(Vec<u8>);
+        impl SeedStore for Mem {
+            fn get(&self) -> Fut<'_, Option<Vec<u8>>> {
+                let s = self.0.clone();
+                Box::pin(async move { Ok(Some(s)) })
+            }
+            fn set(&self, _: &[u8]) -> Fut<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap();
+        let keys = store.keyspace("keys").unwrap();
+        let seed = Mem(vec![7u8; 32]);
+        let a = derive_instance_secret(&keys, &seed, InstanceSecret::HcpSubjectId)
+            .await
+            .unwrap();
+        let again = derive_instance_secret(&keys, &seed, InstanceSecret::HcpSubjectId)
+            .await
+            .unwrap();
+        let r = derive_instance_secret(&keys, &seed, InstanceSecret::HcpDisclosureRef)
+            .await
+            .unwrap();
+        assert_eq!(*a, *again);
+        assert_ne!(*a, *r);
+        let node = ExtendedSigningKey::from_seed(&[7u8; 32])
+            .unwrap()
+            .derive(&p(InstanceSecret::HcpSubjectId.path()))
+            .unwrap();
+        assert_ne!(*a, *node.signing_key.as_bytes());
+        let other =
+            derive_instance_secret(&keys, &Mem(vec![8u8; 32]), InstanceSecret::HcpSubjectId)
+                .await
+                .unwrap();
+        assert_ne!(*a, *other);
     }
 }
