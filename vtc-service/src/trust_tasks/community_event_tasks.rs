@@ -13,6 +13,7 @@
 //! | `registrations/list/0.1` | hosts (every registration), or a registrant on a `visible` roster |
 //! | `registrations/{decide,remove}/0.1`, `hosts/{appoint,remove}/0.1` | the event's hosts — never a portal key |
 //! | `report/0.1` | a member of the event's audience |
+//! | `attachments/{add,remove,list}/0.1` | hosts (a room also `vtc.rooms.manage`); `list` the event's audience, a material only hosts and registrants going ([`attachments`]) |
 //! | `checkin/ticket-session/{start,status}/0.1` | the event's door staff and hosts — never a portal key (VTI-EVT-173, [`ce::ticket_door`]) |
 //!
 //! Member acts accept a document signed by the portal's sign-in key for the member's live
@@ -317,10 +318,15 @@ const RESPOND_CODES: RegCodes = RegCodes {
 #[path = "community_event_anonymous_tasks.rs"]
 pub(crate) mod anonymous;
 
+/// What an event's hosts attach to it (VTI-EVT-240 – 245, 250).
+#[path = "community_event_attachment_tasks.rs"]
+pub(crate) mod attachments;
+
 /// Register every task this family serves.
 pub(super) fn register(routes: Routes) -> Routes {
     #[cfg(feature = "vetting-pcs")]
     let routes = anonymous::register(routes);
+    let routes = attachments::register(routes);
     let routes = on!(routes, cal_create::Payload => |state, ctx, doc| handle_calendar_create(state, ctx, doc));
     let routes = on!(routes, cal_update::Payload => |state, ctx, doc| handle_calendar_update(state, ctx, doc));
     let routes =

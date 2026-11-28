@@ -28,6 +28,7 @@
 
 #[cfg(feature = "vetting-pcs")]
 pub mod anonymity;
+pub mod attachments;
 pub mod door;
 pub mod hosts;
 pub mod identity;
@@ -91,6 +92,11 @@ pub struct EventsConfig {
     /// published (VTI-EVT-217). Never below 10, whatever is configured.
     #[serde(default = "ten")]
     pub anonymity_floor: u32,
+    /// Days after an event ends that a room bound to its roster stays bound (VTI-EVT-241):
+    /// what was said there is what the event produced. Then the binding is removed, and each
+    /// admission nothing else covers is withdrawn. Default 90.
+    #[serde(default = "ninety")]
+    pub room_retention_days: u32,
 }
 
 fn twenty() -> u32 {
@@ -106,6 +112,9 @@ fn ten() -> u32 {
 fn thirty() -> u32 {
     30
 }
+fn ninety() -> u32 {
+    90
+}
 
 impl Default for EventsConfig {
     fn default() -> Self {
@@ -117,6 +126,7 @@ impl Default for EventsConfig {
             announcements_per_day: 10,
             anonymous: false,
             anonymity_floor: 10,
+            room_retention_days: 90,
         }
     }
 }
@@ -1022,6 +1032,7 @@ pub async fn delete_event(ks: &KeyspaceHandle, id: &str) -> Result<(), AppError>
         ks.remove(reg_key(id, &reg.slot())).await?;
     }
     ticket_door::forget_used(ks, id).await?;
+    attachments::on_event_deleted(ks, id).await?;
     ks.remove(evt_key(id)).await
 }
 
@@ -1065,7 +1076,10 @@ pub async fn put_registration(ks: &KeyspaceHandle, reg: &Registration) -> Result
     };
     ks.insert_raw(mreg_key(&reg.entry_id, &held), Vec::new())
         .await?;
-    ks.insert(reg_key(&reg.event_id, &slot), reg).await
+    ks.insert(reg_key(&reg.event_id, &slot), reg).await?;
+    // A room bound to the event follows its roster (VTI-EVT-241).
+    crate::groups::bindings::kick();
+    Ok(())
 }
 
 /// Remove one registration and its indexes, as moving it to a series' continuation does

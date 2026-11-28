@@ -743,6 +743,14 @@ const DISPATCHED_WITHOUT_PROOF: &[(&str, &str)] = &[
         "reads one board the signer may see; the handler authorizes from the signer's own standing, so an unsigned caller is refused regardless",
     ),
     (
+        board_tasks::LIST2_TYPE,
+        "reads the boards the signer may see (0.2, an event's audience); the handler authorizes from the signer's own standing, so an unsigned caller is refused regardless",
+    ),
+    (
+        board_tasks::SHOW2_TYPE,
+        "reads one board the signer may see (0.2, an event's audience); the handler authorizes from the signer's own standing, so an unsigned caller is refused regardless",
+    ),
+    (
         board_tasks::NOTES_LIST_TYPE,
         "reads a board's notes as the signer may see them; the handler authorizes from the signer's own standing, so an unsigned caller is refused regardless",
     ),

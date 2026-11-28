@@ -1175,7 +1175,7 @@ When adding a flow, add it here and a line to the root index.
   `admin-ui/src/plugins/badges.tsx`, `admin-ui/src/members/Badges.tsx`.
 - **Docs**: `docs/03-vtc/badges.md`, `docs/05-design-notes/vtc-badges.md`.
 
-### VTC community events (`vtc/events/*`, VTI-EVT-001 – 232)
+### VTC community events (`vtc/events/*`, VTI-EVT-001 – 251)
 - **What**: Calendars (the community's own, made on first need, and one per group), events
   in them, registrations, hosts by appointment, reports, invitations (audience, host, member,
   link), opt-outs, announcements, partner communities, and the `event` notification kind
@@ -1271,6 +1271,24 @@ When adding a flow, add it here and a line to the root index.
   `community_events::WRITE_LOCK` with the check-in (method `ticket`, counts like `challenge`).
   Pass `verify_vp_token_with_anchors` the DCQL **map** (`{ "ticket": [vp] }`): a bare VP
   object is read as a map of presentations.
+- **Phase 6 — attachments and event boards** (VTI-EVT-240 – 251;
+  `community_events::attachments`, `trust_tasks/community_event_attachment_tasks.rs`). A `room`
+  attachment is read by the **group-binding reconciler** as a binding of group
+  `event:<eventId>` (`Attachment::as_binding`, `EVENT_SOURCE_PREFIX`) whose members are the
+  event's active member registrants going (and `maybe` with `goingAndMaybe`) on a `visible`
+  roster (`attachments::room_members`) — never a guest, partner's member or persona. Keep it
+  on that reconciler: one owner of offers, sources and withdrawals. Removal and the
+  `[events] room_retention_days` expiry put it into `removing`; it is forgotten once no
+  admission names it. `put_registration` kicks the reconciler. Records `eatt:` / `eatti:` in
+  `events` (`att:` is the attendance tally — never reuse it). `attachments/list` answers a
+  `material` only to hosts and registrants going. **Boards 0.2**: `BoardAudience::Event`;
+  `boards::Who::read` precomputes `EventStanding` (host, going, roster) for each event a board
+  names, so `in_audience` stays synchronous; `Who::may_post` refuses every post on an
+  `anonymous` event's board; `Authors::for_viewer` takes the board and hides authors on a
+  hidden roster (but to hosts and the author) and on an anonymous one (to all). A 0.1
+  `create`/`update`/`show`/`list` never sees an event-audience board (`version_reads`); the
+  idea and note tasks are 0.1 only and serve it. An idea's roll on such a board is `listed`
+  (`attachments::going_dids`). `vtc-client` and the admin UI stay on boards 0.1 deliberately.
 - **Phase 5 — series** (VTI-EVT-190 – 198, `community_events::series`): `recurrence` is one
   rule of the JSCalendar subset plus overrides keyed by **original start**; occurrences are
   expanded on read only (≤ 400 days, `series::within`), never stored. Never key anything by an

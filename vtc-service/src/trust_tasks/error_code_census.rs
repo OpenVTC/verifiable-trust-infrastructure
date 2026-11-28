@@ -3409,6 +3409,66 @@ fn witnesses() -> Vec<Witness> {
             "vti_evt_107_invitation_links"
         ),
         witness!(
+            s::events::attachments::add::v0_1::error_codes::EVENTS_OFF,
+            crate::trust_tasks::community_event_tasks::attachments::ATT_ADD_ERR_EVENTS_OFF,
+            "community_events_attachments.rs",
+            "vti_evt_240_attachment_refusals"
+        ),
+        witness!(
+            s::events::attachments::add::v0_1::error_codes::EVENT_CANCELLED,
+            crate::trust_tasks::community_event_tasks::attachments::ATT_ADD_ERR_EVENT_CANCELLED,
+            "community_events_attachments.rs",
+            "vti_evt_240_attachment_refusals"
+        ),
+        witness!(
+            s::events::attachments::add::v0_1::error_codes::ROSTER_NOT_VISIBLE,
+            crate::trust_tasks::community_event_tasks::attachments::ATT_ADD_ERR_ROSTER_NOT_VISIBLE,
+            "community_events_attachments.rs",
+            "vti_evt_240_attachment_refusals"
+        ),
+        witness!(
+            s::events::attachments::add::v0_1::error_codes::OPT_IN_NOT_ALLOWED,
+            crate::trust_tasks::community_event_tasks::attachments::ATT_ADD_ERR_OPT_IN_NOT_ALLOWED,
+            "community_events_attachments.rs",
+            "vti_evt_240_attachment_refusals"
+        ),
+        witness!(
+            s::events::attachments::add::v0_1::error_codes::MAYBE_NOT_ADMITTED,
+            crate::trust_tasks::community_event_tasks::attachments::ATT_ADD_ERR_MAYBE_NOT_ADMITTED,
+            "community_events_attachments.rs",
+            "vti_evt_240_attachment_refusals"
+        ),
+        witness!(
+            s::events::attachments::add::v0_1::error_codes::ROOM_NOT_MANAGED,
+            crate::trust_tasks::community_event_tasks::attachments::ATT_ADD_ERR_ROOM_NOT_MANAGED,
+            "community_events_attachments.rs",
+            "vti_evt_240_attachment_refusals"
+        ),
+        witness!(
+            s::events::attachments::add::v0_1::error_codes::BOARD_AUDIENCE_MISMATCH,
+            crate::trust_tasks::community_event_tasks::attachments::ATT_ADD_ERR_BOARD_AUDIENCE_MISMATCH,
+            "community_events_attachments.rs",
+            "vti_evt_240_attachment_refusals"
+        ),
+        witness!(
+            s::events::attachments::add::v0_1::error_codes::ELECTION_NOT_FOUND,
+            crate::trust_tasks::community_event_tasks::attachments::ATT_ADD_ERR_ELECTION_NOT_FOUND,
+            "community_events_attachments.rs",
+            "vti_evt_240_attachment_refusals"
+        ),
+        witness!(
+            s::events::attachments::add::v0_1::error_codes::ALREADY_ATTACHED,
+            crate::trust_tasks::community_event_tasks::attachments::ATT_ADD_ERR_ALREADY_ATTACHED,
+            "community_events_attachments.rs",
+            "vti_evt_240_attachment_refusals"
+        ),
+        witness!(
+            s::events::attachments::remove::v0_1::error_codes::ATTACHMENT_NOT_FOUND,
+            crate::trust_tasks::community_event_tasks::attachments::ATT_REMOVE_ERR_ATTACHMENT_NOT_FOUND,
+            "community_events_attachments.rs",
+            "vti_evt_240_attachment_refusals"
+        ),
+        witness!(
             s::events::announcements::send::v0_1::error_codes::NOT_PUBLISHED,
             crate::trust_tasks::community_event_tasks::ANN_SEND_ERR_NOT_PUBLISHED,
             "community_events.rs",
