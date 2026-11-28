@@ -583,7 +583,8 @@ async fn verify_answer(
     let mut verified = Vec::new();
     for (query_id, presentations) in &response.vp_token {
         for presentation in presentations {
-            let set = crate::credentials::verify_vp_token_with_anchors(
+            // One presentation, not a DCQL map: the response already parsed the map.
+            let set = crate::credentials::verify_presentation_entry(
                 presentation,
                 &session.client_id,
                 &session.nonce,
@@ -598,7 +599,7 @@ async fn verify_answer(
             } else {
                 LDP_VC_FORMAT
             };
-            for p in set.presentations {
+            for p in set {
                 verified.push((query_id.clone(), format, p));
             }
         }

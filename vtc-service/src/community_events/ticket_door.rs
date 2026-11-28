@@ -202,9 +202,8 @@ async fn verify_ticket(
         return Err(invalid(&"the vp_token does not carry one ticket"));
     }
     let vp = &presentations[0];
-    let set = crate::credentials::verify_vp_token_with_anchors(
-        // The DCQL map shape: a bare JSON object would be read as a map of presentations.
-        &json!({ TICKET_QUERY_ID: [vp] }),
+    let set = crate::credentials::verify_presentation_entry(
+        vp,
         &session.client_id,
         &session.nonce,
         state.did_resolver.as_ref(),
@@ -213,7 +212,7 @@ async fn verify_ticket(
     )
     .await
     .map_err(|e| invalid(&e))?;
-    let [p] = set.presentations.as_slice() else {
+    let [p] = set.as_slice() else {
         return Err(invalid(
             &"the presentation does not carry exactly one credential",
         ));

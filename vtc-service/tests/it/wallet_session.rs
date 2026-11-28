@@ -1113,3 +1113,100 @@ async fn wallet_evidence_on_a_pending_request_is_recorded_not_decided() {
     assert_eq!(recorded_wallet_items(&f, id).await, 1);
     assert!(!recorded_criterion(&f, id).await.met, "not re-decided");
 }
+
+/// A Data Integrity presentation answers a wallet session (#2868's finding): the
+/// response's `vp_token` is already the DCQL map, so each of its presentations is
+/// verified as one presentation — handing a bare Data Integrity VP to the map
+/// reader verified its fields as presentations and refused every one. The
+/// criterion offers either an SD-JWT VC (what opens a session) or an `ldp_vc`,
+/// and the wallet answers with the second.
+#[tokio::test]
+async fn a_data_integrity_presentation_answers_a_wallet_session() {
+    use vti_rooms_dtg::test_support::Party;
+    let f = fixture().await;
+    let mut criterion = AcceptsCriterion::new("membership", Admission::Review, "did:key:zAdmin");
+    criterion.query = Some(json!({
+        "credentials": [{
+            "id": "residence",
+            "format": "dc+sd-jwt",
+            "meta": { "vct_values": [VCT] },
+            "claims": [{ "path": ["givenName"] }]
+        }, {
+            "id": "membership",
+            "format": "ldp_vc",
+            "meta": { "type_values": ["MembershipCredential"] },
+            "claims": [{ "path": ["givenName"] }]
+        }],
+        "credential_sets": [{ "options": [["residence"], ["membership"]] }]
+    }));
+    criterion.credential_issuers = Some(CredentialIssuers::Any);
+    let stored = vtc_service::schemas::accepts::store_accepts(&f.vtc.state.schemas_ks, &criterion)
+        .await
+        .expect("store the criterion");
+    let digest = vtc_service::join::ops::manifest::manifest_criterion(stored)
+        .expect("served criterion")
+        .digest;
+
+    let (code, body) = start_session(&f, &APPLICANT_SEED, json!({ "criterion": digest })).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let session_id = body["payload"]["sessionId"].as_str().unwrap().to_string();
+    let (code, _, bytes) = get_request_object(&f, &session_id).await;
+    assert_eq!(code, StatusCode::OK);
+    let request = decode_segment(&String::from_utf8(bytes).unwrap(), 1);
+
+    // A credential from an Ed25519 `did:key` issuer, about the holder.
+    let (issuer, holder) = (Party::new(), Party::new());
+    let now = Utc::now();
+    let mut vc = json!({
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "id": format!("urn:uuid:{}", Uuid::new_v4()),
+        "type": ["VerifiableCredential", "MembershipCredential"],
+        "issuer": issuer.did,
+        "validFrom": (now - Duration::minutes(1)).to_rfc3339(),
+        "validUntil": (now + Duration::days(30)).to_rfc3339(),
+        "credentialSubject": { "id": holder.did, "givenName": "Alice" },
+    });
+    let proof = DataIntegrityProof::sign(
+        &vc,
+        &issuer.secret,
+        SignOptions::new().with_proof_purpose("assertionMethod"),
+    )
+    .await
+    .unwrap();
+    vc["proof"] = serde_json::to_value(proof).unwrap();
+    // The holder's presentation, bound to the request's nonce and client identifier.
+    let mut vp = json!({
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiablePresentation"],
+        "holder": holder.did,
+        "verifiableCredential": [vc],
+    });
+    let proof = DataIntegrityProof::sign(
+        &vp,
+        &holder.secret,
+        SignOptions::new()
+            .with_proof_purpose("authentication")
+            .with_challenge(request["nonce"].as_str().unwrap())
+            .with_domain(request["client_id"].as_str().unwrap().to_string()),
+    )
+    .await
+    .unwrap();
+    vp["proof"] = serde_json::to_value(proof).unwrap();
+
+    let form = encrypted_response(
+        &request,
+        &json!({ "vp_token": { "membership": [vp] }, "state": request["state"] }),
+    );
+    let (code, body) = post_response(&f, &session_id, form).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    let (code, body) = session_status(&f, &APPLICANT_SEED, &session_id).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let read: status::Response = serde_json::from_value(body["payload"].clone()).unwrap();
+    assert_eq!(read.state, status::ResponseState::Presented, "{body}");
+    let evidence = read.evidence.expect("evidence when presented");
+    assert!(evidence.satisfied);
+    assert_eq!(evidence.holder.as_str(), holder.did);
+    assert_eq!(evidence.credentials.len(), 1);
+    assert_eq!(evidence.credentials[0].format.as_str(), "ldp_vc");
+}
