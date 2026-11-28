@@ -543,6 +543,24 @@ type_uri = "https://trusttasks.org/spec/vta/pcs/attest/0.1"
 digest = "sha256:622f71bc61a1d3e06fad4e18196c4ff99408e4a4d8155088144b6a09dd6ab914"
 
 [[task]]
+slug = "vta/pcs/member/attest"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/pcs/member/attest/0.1"
+digest = "sha256:3cfa18f08c1a7d052d990fdedf93ab956ef60934a21dffa80b983609226c4271"
+
+[[task]]
+slug = "vta/pcs/member/enrol-accept"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/pcs/member/enrol-accept/0.1"
+digest = "sha256:872503d9ced540085283a47123991c8a91faee503a11f9a471d83c675f319408"
+
+[[task]]
+slug = "vta/pcs/member/enrol-request"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/pcs/member/enrol-request/0.1"
+digest = "sha256:d88fa3c744591fc413c4bb0d1c323b39ef9b14170cc557dfe3402d948d55b115"
+
+[[task]]
 slug = "vta/pcs/prove"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/pcs/prove/0.1"

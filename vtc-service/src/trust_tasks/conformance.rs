@@ -3364,8 +3364,8 @@ fn table() -> Vec<Conformance> {
         ),
         // Community events (VTI-EVT-*): each task's own request and response examples.
         checked!(
-            s::events::access::show::v0_1::Payload,
-            s::events::access::show::v0_1::Response,
+            s::events::access::show::v0_2::Payload,
+            s::events::access::show::v0_2::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611"}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611", "access": {"places": [{"name": "The Makerspace", "address": "Unit 4, Mill Lane, London", "description": "Door code 4719. Step-free entrance on the left."}], "revealAt": "2026-11-30T16:30:00Z"}, "sequence": 2}"##).unwrap()
         ),
@@ -3388,14 +3388,14 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"calendar": {"calendarId": "cal_ElectronicsCal00001", "name": "Electronics", "description": "Workshops and build nights run by the Electronics group.", "color": "#5B5BD6", "groupId": "grp_ElectronicsGrp00001", "defaultRoster": "hidden", "defaultReminderMinutes": [1440, 60], "state": "archived", "createdAt": "2026-11-19T15:00:01Z"}}"##).unwrap()
         ),
         checked!(
-            s::events::cancel::v0_3::Payload,
-            s::events::cancel::v0_3::Response,
+            s::events::cancel::v0_4::Payload,
+            s::events::cancel::v0_4::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_S0lderIntroNov2026", "reason": "The workshop leader is unwell. We will run it again in January."}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"event": {"eventId": "evt_S0lderIntroNov2026", "calendarId": "cal_ElectronicsCal00001", "kind": "event", "status": "cancelled", "title": "Intro to Soldering", "description": "Learn to solder through-hole parts and build a blinking LED badge to take home. Suitable for complete beginners.", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "placeSummary": "Riverside, near the station", "access": {"places": [{"name": "The Makerspace", "address": "Unit 4, Mill Lane, Riverside", "description": "Ring the bell; the door code is in your confirmation."}], "notes": "Wear closed shoes. Irons, solder and kits are provided."}, "audience": {"scope": "groups", "groups": ["grp_ElectronicsGrp00001"]}, "registration": {"mode": "approval", "capacity": 12, "waitlist": true, "plusOnes": 1, "questions": [{"questionId": "dietary", "label": "Any dietary needs?", "kind": "text"}, {"questionId": "experience", "label": "Have you soldered before?", "kind": "choice", "choices": ["Never", "A little", "Often"], "required": true}]}, "roster": "hidden", "showCount": true, "countThreshold": 5, "listed": true, "accessibility": {"stepFree": true, "quietSpace": true}, "suggestedReminderMinutes": [1440, 60], "hosts": ["dir_Pr1yaNatarajan00"], "goingCount": {"exact": 9}, "full": false, "sequence": 1, "createdAt": "2026-11-20T09:00:01Z", "updatedAt": "2026-11-28T12:00:01Z", "publishedAt": "2026-11-20T09:30:01Z", "cancelReason": "The workshop leader is unwell. We will run it again in January.", "cancelledAt": "2026-11-28T12:00:01Z"}}"##).unwrap()
         ),
         checked!(
-            s::events::create::v0_3::Payload,
-            s::events::create::v0_3::Response,
+            s::events::create::v0_4::Payload,
+            s::events::create::v0_4::Response,
             serde_json::from_str::<Value>(r##"{"calendarId": "cal_ElectronicsCal00001", "kind": "event", "title": "Intro to Soldering", "description": "Learn to solder through-hole parts and build a blinking LED badge to take home. Suitable for complete beginners.", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "placeSummary": "Riverside, near the station", "access": {"places": [{"name": "The Makerspace", "address": "Unit 4, Mill Lane, Riverside", "description": "Ring the bell; the door code is in your confirmation."}], "notes": "Wear closed shoes. Irons, solder and kits are provided."}, "audience": {"scope": "groups", "groups": ["grp_ElectronicsGrp00001"]}, "registration": {"mode": "approval", "capacity": 12, "waitlist": true, "plusOnes": 1, "questions": [{"questionId": "dietary", "label": "Any dietary needs?", "kind": "text"}, {"questionId": "experience", "label": "Have you soldered before?", "kind": "choice", "choices": ["Never", "A little", "Often"], "required": true}]}, "roster": "hidden", "showCount": true, "accessibility": {"stepFree": true, "quietSpace": true}}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"event": {"eventId": "evt_S0lderIntroNov2026", "calendarId": "cal_ElectronicsCal00001", "kind": "event", "status": "draft", "title": "Intro to Soldering", "description": "Learn to solder through-hole parts and build a blinking LED badge to take home. Suitable for complete beginners.", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "placeSummary": "Riverside, near the station", "access": {"places": [{"name": "The Makerspace", "address": "Unit 4, Mill Lane, Riverside", "description": "Ring the bell; the door code is in your confirmation."}], "notes": "Wear closed shoes. Irons, solder and kits are provided."}, "audience": {"scope": "groups", "groups": ["grp_ElectronicsGrp00001"]}, "registration": {"mode": "approval", "capacity": 12, "waitlist": true, "plusOnes": 1, "questions": [{"questionId": "dietary", "label": "Any dietary needs?", "kind": "text"}, {"questionId": "experience", "label": "Have you soldered before?", "kind": "choice", "choices": ["Never", "A little", "Often"], "required": true}]}, "roster": "hidden", "showCount": true, "countThreshold": 5, "listed": true, "accessibility": {"stepFree": true, "quietSpace": true}, "suggestedReminderMinutes": [1440, 60], "hosts": ["dir_Pr1yaNatarajan00"], "goingCount": {"exact": 0}, "full": false, "sequence": 0, "createdAt": "2026-11-20T09:00:01Z", "updatedAt": "2026-11-20T09:00:01Z"}}"##).unwrap()
         ),
@@ -3424,50 +3424,62 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611", "hosts": ["dir_PriyaNatarajan000"]}"##).unwrap()
         ),
         checked!(
-            s::events::list::v0_3::Payload,
-            s::events::list::v0_3::Response,
+            s::events::list::v0_4::Payload,
+            s::events::list::v0_4::Response,
             serde_json::from_str::<Value>(r##"{"from": "2026-11-30T00:00:00Z", "to": "2027-01-01T00:00:00Z", "limit": 50}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"items": [{"event": {"eventId": "evt_S0lderIntroNov2026", "calendarId": "cal_ElectronicsCal00001", "kind": "event", "status": "published", "title": "Intro to Soldering", "description": "Learn to solder through-hole parts and build a blinking LED badge to take home. Suitable for complete beginners.", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "placeSummary": "Riverside, near the station", "audience": {"scope": "groups", "groups": ["grp_ElectronicsGrp00001"]}, "registration": {"mode": "approval", "capacity": 12, "waitlist": true, "plusOnes": 1, "questions": [{"questionId": "dietary", "label": "Any dietary needs?", "kind": "text"}, {"questionId": "experience", "label": "Have you soldered before?", "kind": "choice", "choices": ["Never", "A little", "Often"], "required": true}]}, "roster": "hidden", "showCount": true, "countThreshold": 5, "listed": true, "accessibility": {"stepFree": true, "quietSpace": true}, "suggestedReminderMinutes": [1440, 60], "hosts": ["dir_Pr1yaNatarajan00"], "goingCount": {"exact": 9}, "full": false, "sequence": 0, "createdAt": "2026-11-20T09:00:01Z", "updatedAt": "2026-11-20T09:30:01Z", "publishedAt": "2026-11-20T09:30:01Z"}, "myStatus": "going"}]}"##).unwrap()
         ),
         checked!(
-            s::events::mine::list::v0_2::Payload,
-            s::events::mine::list::v0_2::Response,
+            s::events::mine::list::v0_3::Payload,
+            s::events::mine::list::v0_3::Response,
             serde_json::from_str::<Value>(r##"{"updatedSince": "2026-11-27T08:00:00Z"}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"items": [{"registration": {"registrationId": "reg_Kf3nP8qLs2Vx7Bd1", "eventId": "evt_IntroSoldering2611", "entryId": "dir_AdaLovelace000000", "status": "going", "guests": 1, "answers": {"dietary": "Vegetarian"}, "roster": "hidden", "eventSequence": 2, "createdAt": "2026-11-20T19:02:11Z", "updatedAt": "2026-11-27T09:15:40Z"}, "event": {"eventId": "evt_IntroSoldering2611", "title": "Intro to Soldering", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "status": "published", "sequence": 2}}]}"##).unwrap()
         ),
         checked!(
-            s::events::publish::v0_3::Payload,
-            s::events::publish::v0_3::Response,
+            s::events::occurrences::update::v0_1::Payload,
+            s::events::occurrences::update::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_BuildNightTuesday1", "occurrence": "2026-12-15T18:30:00", "cancelled": true, "reason": "The space is closed for the holidays."}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"event": {"eventId": "evt_BuildNightTuesday1", "calendarId": "cal_ElectronicsCal00001", "kind": "event", "status": "published", "title": "Build night", "when": {"start": "2026-12-01T18:30:00", "timeZone": "Europe/London", "duration": "PT2H"}, "audience": {"scope": "members"}, "registration": {"mode": "open", "capacity": 20, "waitlist": true}, "roster": "hidden", "listed": true, "recurrence": {"recurrenceRules": [{"frequency": "weekly", "byDay": [{"day": "tu"}], "count": 10}], "recurrenceOverrides": {"2026-12-15T18:30:00": {"cancelled": true}}}, "registrationScope": "occurrence", "goingCount": {"exact": 0}, "full": false, "sequence": 1, "createdAt": "2026-11-20T09:00:01Z", "updatedAt": "2026-11-28T12:00:01Z", "publishedAt": "2026-11-20T09:30:01Z"}, "occurrence": {"occurrence": "2026-12-15T18:30:00", "when": {"start": "2026-12-15T18:30:00", "timeZone": "Europe/London", "duration": "PT2H"}, "status": "cancelled"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::series::split::v0_1::Payload,
+            s::events::series::split::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_BuildNightTuesday1", "from": "2027-01-05T18:30:00", "when": {"start": "2027-01-07T18:30:00", "timeZone": "Europe/London", "duration": "PT2H"}, "recurrence": {"recurrenceRules": [{"frequency": "weekly", "byDay": [{"day": "th"}], "count": 5}]}, "reason": "Build night moves to Thursdays in the new year."}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"ended": {"eventId": "evt_BuildNightTuesday1", "calendarId": "cal_ElectronicsCal00001", "kind": "event", "status": "published", "title": "Build night", "when": {"start": "2026-12-01T18:30:00", "timeZone": "Europe/London", "duration": "PT2H"}, "audience": {"scope": "members"}, "registration": {"mode": "open", "capacity": 20, "waitlist": true}, "roster": "hidden", "listed": true, "recurrence": {"recurrenceRules": [{"frequency": "weekly", "byDay": [{"day": "tu"}], "until": "2026-12-29T18:30:00"}]}, "registrationScope": "occurrence", "relatedTo": [{"eventId": "evt_BuildNightThursday", "relation": "continuedBy"}], "goingCount": {"exact": 0}, "full": false, "sequence": 2, "createdAt": "2026-11-20T09:00:01Z", "updatedAt": "2026-11-28T12:00:01Z", "publishedAt": "2026-11-20T09:30:01Z"}, "continuation": {"eventId": "evt_BuildNightThursday", "calendarId": "cal_ElectronicsCal00001", "kind": "event", "status": "published", "title": "Build night", "when": {"start": "2027-01-07T18:30:00", "timeZone": "Europe/London", "duration": "PT2H"}, "audience": {"scope": "members"}, "registration": {"mode": "open", "capacity": 20, "waitlist": true}, "roster": "hidden", "listed": true, "recurrence": {"recurrenceRules": [{"frequency": "weekly", "byDay": [{"day": "th"}], "count": 5}]}, "registrationScope": "occurrence", "relatedTo": [{"eventId": "evt_BuildNightTuesday1", "relation": "continues"}], "goingCount": {"exact": 0}, "full": false, "sequence": 0, "createdAt": "2026-11-20T09:00:01Z", "updatedAt": "2026-11-28T12:00:01Z", "publishedAt": "2026-11-20T09:30:01Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::publish::v0_4::Payload,
+            s::events::publish::v0_4::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_S0lderIntroNov2026"}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"event": {"eventId": "evt_S0lderIntroNov2026", "calendarId": "cal_ElectronicsCal00001", "kind": "event", "status": "published", "title": "Intro to Soldering", "description": "Learn to solder through-hole parts and build a blinking LED badge to take home. Suitable for complete beginners.", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "placeSummary": "Riverside, near the station", "access": {"places": [{"name": "The Makerspace", "address": "Unit 4, Mill Lane, Riverside", "description": "Ring the bell; the door code is in your confirmation."}], "notes": "Wear closed shoes. Irons, solder and kits are provided."}, "audience": {"scope": "groups", "groups": ["grp_ElectronicsGrp00001"]}, "registration": {"mode": "approval", "capacity": 12, "waitlist": true, "plusOnes": 1, "questions": [{"questionId": "dietary", "label": "Any dietary needs?", "kind": "text"}, {"questionId": "experience", "label": "Have you soldered before?", "kind": "choice", "choices": ["Never", "A little", "Often"], "required": true}]}, "roster": "hidden", "showCount": true, "countThreshold": 5, "listed": true, "accessibility": {"stepFree": true, "quietSpace": true}, "suggestedReminderMinutes": [1440, 60], "hosts": ["dir_Pr1yaNatarajan00"], "goingCount": {"exact": 0}, "full": false, "sequence": 0, "createdAt": "2026-11-20T09:00:01Z", "updatedAt": "2026-11-20T09:30:01Z", "publishedAt": "2026-11-20T09:30:01Z"}}"##).unwrap()
         ),
         checked!(
-            s::events::registrations::decide::v0_2::Payload,
-            s::events::registrations::decide::v0_2::Response,
+            s::events::registrations::decide::v0_3::Payload,
+            s::events::registrations::decide::v0_3::Response,
             serde_json::from_str::<Value>(r##"{"registrationId": "reg_Kf3nP8qLs2Vx7Bd1", "decision": "approve"}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"decision": "approve", "registration": {"registrationId": "reg_Kf3nP8qLs2Vx7Bd1", "eventId": "evt_IntroSoldering2611", "entryId": "dir_AdaLovelace000000", "status": "going", "guests": 1, "answers": {"dietary": "Vegetarian", "step-free": true}, "codeOfConductAcknowledged": "3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b", "roster": "hidden", "eventSequence": 1, "createdAt": "2026-11-20T19:02:11Z", "updatedAt": "2026-11-21T08:05:01Z"}, "event": {"eventId": "evt_IntroSoldering2611", "title": "Intro to Soldering", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "status": "published", "sequence": 1}}"##).unwrap()
         ),
         checked!(
-            s::events::registrations::list::v0_2::Payload,
-            s::events::registrations::list::v0_2::Response,
+            s::events::registrations::list::v0_3::Payload,
+            s::events::registrations::list::v0_3::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611", "statuses": ["pending"]}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611", "view": "host", "registrations": [{"registrationId": "reg_Kf3nP8qLs2Vx7Bd1", "eventId": "evt_IntroSoldering2611", "entryId": "dir_AdaLovelace000000", "status": "pending", "guests": 1, "answers": {"dietary": "Vegetarian", "step-free": true}, "codeOfConductAcknowledged": "3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b", "roster": "hidden", "eventSequence": 1, "createdAt": "2026-11-20T19:02:11Z", "updatedAt": "2026-11-20T19:02:11Z"}]}"##).unwrap()
         ),
         checked!(
-            s::events::registrations::register::v0_2::Payload,
-            s::events::registrations::register::v0_2::Response,
+            s::events::registrations::register::v0_3::Payload,
+            s::events::registrations::register::v0_3::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611", "status": "going", "guests": 1, "answers": {"dietary": "Vegetarian", "step-free": true}, "codeOfConductAcknowledged": "3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b"}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"registration": {"registrationId": "reg_Kf3nP8qLs2Vx7Bd1", "eventId": "evt_IntroSoldering2611", "entryId": "dir_AdaLovelace000000", "status": "pending", "guests": 1, "answers": {"dietary": "Vegetarian", "step-free": true}, "codeOfConductAcknowledged": "3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b", "roster": "hidden", "eventSequence": 1, "createdAt": "2026-11-20T19:02:11Z", "updatedAt": "2026-11-20T19:02:11Z"}, "event": {"eventId": "evt_IntroSoldering2611", "title": "Intro to Soldering", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "status": "published", "sequence": 1}, "wasCreated": true}"##).unwrap()
         ),
         checked!(
-            s::events::registrations::remove::v0_2::Payload,
-            s::events::registrations::remove::v0_2::Response,
+            s::events::registrations::remove::v0_3::Payload,
+            s::events::registrations::remove::v0_3::Response,
             serde_json::from_str::<Value>(r##"{"registrationId": "reg_Mp5tW2nQx8Rv4Ck9", "note": "This session is for the Electronics group; the open Build Night is on Thursday."}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"registration": {"registrationId": "reg_Mp5tW2nQx8Rv4Ck9", "eventId": "evt_IntroSoldering2611", "entryId": "dir_DevSharma00000000", "status": "removed", "guests": 0, "roster": "hidden", "eventSequence": 1, "note": "This session is for the Electronics group; the open Build Night is on Thursday.", "createdAt": "2026-11-24T20:11:03Z", "updatedAt": "2026-11-25T12:00:01Z"}, "event": {"eventId": "evt_IntroSoldering2611", "title": "Intro to Soldering", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "status": "published", "sequence": 1}, "changed": true}"##).unwrap()
         ),
         checked!(
-            s::events::registrations::withdraw::v0_2::Payload,
-            s::events::registrations::withdraw::v0_2::Response,
+            s::events::registrations::withdraw::v0_3::Payload,
+            s::events::registrations::withdraw::v0_3::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611"}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"registration": {"registrationId": "reg_Kf3nP8qLs2Vx7Bd1", "eventId": "evt_IntroSoldering2611", "entryId": "dir_AdaLovelace000000", "status": "withdrawn", "guests": 1, "roster": "hidden", "eventSequence": 2, "createdAt": "2026-11-20T19:02:11Z", "updatedAt": "2026-11-29T21:40:01Z"}, "event": {"eventId": "evt_IntroSoldering2611", "title": "Intro to Soldering", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "status": "published", "sequence": 2}, "changed": true}"##).unwrap()
         ),
@@ -3478,20 +3490,20 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"tallies": [{"calendarId": "cal_Rm4Kd9Vt2Nx6Pq8L", "month": "2026-10", "count": 3}, {"calendarId": "cal_Rm4Kd9Vt2Nx6Pq8L", "month": "2026-11", "count": 4}], "total": 7}"##).unwrap()
         ),
         checked!(
-            s::events::checkin::challenge::v0_1::Payload,
-            s::events::checkin::challenge::v0_1::Response,
+            s::events::checkin::challenge::v0_2::Payload,
+            s::events::checkin::challenge::v0_2::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_Sd8Kq2Lm4Rt8Vx1Z"}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"eventId": "evt_Sd8Kq2Lm4Rt8Vx1Z", "challenge": "kQ3nV8xR2bZ7tL4pW9mD6sYc", "expiresAt": "2026-11-30T18:27:00Z"}"##).unwrap()
         ),
         checked!(
-            s::events::checkin::list::v0_1::Payload,
-            s::events::checkin::list::v0_1::Response,
+            s::events::checkin::list::v0_2::Payload,
+            s::events::checkin::list::v0_2::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_Sd8Kq2Lm4Rt8Vx1Z", "limit": 50}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"eventId": "evt_Sd8Kq2Lm4Rt8Vx1Z", "items": [{"registrationId": "reg_Hk3Wq9Ls2Dn6Hy4B", "entryId": "dir_Pr1yaNatarajan00", "registrantKind": "member", "method": "challenge", "checkedInAt": "2026-11-30T18:25:01Z", "counts": true}], "checkedIn": 1}"##).unwrap()
         ),
         checked!(
-            s::events::checkin::record::v0_1::Payload,
-            s::events::checkin::record::v0_1::Response,
+            s::events::checkin::record::v0_2::Payload,
+            s::events::checkin::record::v0_2::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_Sd8Kq2Lm4Rt8Vx1Z", "challenge": "kQ3nV8xR2bZ7tL4pW9mD6sYc"}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"checkIn": {"registrationId": "reg_Hk3Wq9Ls2Dn6Hy4B", "entryId": "dir_Pr1yaNatarajan00", "registrantKind": "member", "method": "challenge", "checkedInAt": "2026-11-30T18:25:01Z", "counts": true}, "event": {"eventId": "evt_Sd8Kq2Lm4Rt8Vx1Z", "title": "Intro to Soldering", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "status": "published", "sequence": 1}, "badgeOffered": "awd_Q7m2K9xVb4Tz8LpR"}"##).unwrap()
         ),
@@ -3587,14 +3599,14 @@ fn table() -> Vec<Conformance> {
         ),
 
         checked!(
-            s::events::show::v0_3::Payload,
-            s::events::show::v0_3::Response,
+            s::events::show::v0_4::Payload,
+            s::events::show::v0_4::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_S0lderIntroNov2026"}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"event": {"eventId": "evt_S0lderIntroNov2026", "calendarId": "cal_ElectronicsCal00001", "kind": "event", "status": "published", "title": "Intro to Soldering", "description": "Learn to solder through-hole parts and build a blinking LED badge to take home. Suitable for complete beginners.", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "placeSummary": "Riverside, near the station", "audience": {"scope": "groups", "groups": ["grp_ElectronicsGrp00001"]}, "registration": {"mode": "approval", "capacity": 12, "waitlist": true, "plusOnes": 1, "questions": [{"questionId": "dietary", "label": "Any dietary needs?", "kind": "text"}, {"questionId": "experience", "label": "Have you soldered before?", "kind": "choice", "choices": ["Never", "A little", "Often"], "required": true}]}, "roster": "hidden", "showCount": true, "countThreshold": 5, "listed": true, "accessibility": {"stepFree": true, "quietSpace": true}, "suggestedReminderMinutes": [1440, 60], "hosts": ["dir_Pr1yaNatarajan00"], "goingCount": {"exact": 9}, "full": false, "sequence": 0, "createdAt": "2026-11-20T09:00:01Z", "updatedAt": "2026-11-20T09:30:01Z", "publishedAt": "2026-11-20T09:30:01Z"}, "myRegistration": {"registrationId": "reg_Ad4L0vel4ceNov2026", "eventId": "evt_S0lderIntroNov2026", "entryId": "dir_AdaLovelace000001", "status": "going", "guests": 1, "answers": {"dietary": "Vegetarian", "experience": "Never"}, "roster": "hidden", "eventSequence": 0, "createdAt": "2026-11-21T08:12:00Z", "updatedAt": "2026-11-22T10:00:00Z"}}"##).unwrap()
         ),
         checked!(
-            s::events::update::v0_3::Payload,
-            s::events::update::v0_3::Response,
+            s::events::update::v0_4::Payload,
+            s::events::update::v0_4::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_S0lderIntroNov2026", "when": {"start": "2026-11-30T19:00:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "reason": "The room is booked until 19:00."}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"event": {"eventId": "evt_S0lderIntroNov2026", "calendarId": "cal_ElectronicsCal00001", "kind": "event", "status": "published", "title": "Intro to Soldering", "description": "Learn to solder through-hole parts and build a blinking LED badge to take home. Suitable for complete beginners.", "when": {"start": "2026-11-30T19:00:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "placeSummary": "Riverside, near the station", "access": {"places": [{"name": "The Makerspace", "address": "Unit 4, Mill Lane, Riverside", "description": "Ring the bell; the door code is in your confirmation."}], "notes": "Wear closed shoes. Irons, solder and kits are provided."}, "audience": {"scope": "groups", "groups": ["grp_ElectronicsGrp00001"]}, "registration": {"mode": "approval", "capacity": 12, "waitlist": true, "plusOnes": 1, "questions": [{"questionId": "dietary", "label": "Any dietary needs?", "kind": "text"}, {"questionId": "experience", "label": "Have you soldered before?", "kind": "choice", "choices": ["Never", "A little", "Often"], "required": true}]}, "roster": "hidden", "showCount": true, "countThreshold": 5, "listed": true, "accessibility": {"stepFree": true, "quietSpace": true}, "suggestedReminderMinutes": [1440, 60], "hosts": ["dir_Pr1yaNatarajan00"], "goingCount": {"exact": 0}, "full": false, "sequence": 1, "createdAt": "2026-11-20T09:00:01Z", "updatedAt": "2026-11-24T08:00:01Z", "publishedAt": "2026-11-20T09:30:01Z"}}"##).unwrap()
         ),

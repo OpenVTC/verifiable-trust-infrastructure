@@ -7,11 +7,12 @@ each change with a signed reply the member's own agent keeps as a receipt. Event
 authority: nothing about an event, a registration or an attendance is read by an
 authorization decision.
 
-Specification: the VTI Community Events chapter (VTI-EVT-001 – 186) and the `event`
+Specification: the VTI Community Events chapter (VTI-EVT-001 – 198, 210 – 218) and the `event`
 notification kind (VTI-NTF-064 – 067). Wire: the `vtc/events/*` Trust Tasks — `create`,
-`update`, `publish`, `cancel`, `show` and `list` at 0.3; `calendars/*`,
-`invitations/links/create`, `mine/list` and `registrations/*` at 0.2; the rest at 0.1. Earlier
-versions are no longer served. Design: [`vtc-events.md`](../05-design-notes/vtc-events.md),
+`update`, `publish`, `cancel`, `show` and `list` at 0.4; `mine/list` and `registrations/*` at
+0.3; `calendars/*`, `invitations/links/create`, `checkin/*` and `access/show` at 0.2; the rest
+(including `occurrences/update` and `series/split`) at 0.1. Earlier versions are no longer
+served. Design: [`vtc-events.md`](../05-design-notes/vtc-events.md),
 which also describes the later phases (the member's calendar across communities in their VTA,
 meetings, booking pages).
 
@@ -136,7 +137,7 @@ Every invitation is delivered as an `event` **notification** to the member's DID
 The community originates the `event` kind (VTI-NTF-064 – 067), as it does `election`: the
 notice row is written first, and the events sweeper is its only sender, through the durable
 member push (`notifications::push_signed`). A notification names the community, the event id,
-`vtc/events/show/0.3`, the audience (one member's DID, or a partner community's DID) and the
+`vtc/events/show/0.4`, the audience (one member's DID, or a partner community's DID) and the
 event's period — never its title, place, text or an announcement. A change of time or place
 (the event's `sequence`) sends a new revision; cancelling, an invitation revoked, or the member
 leaving the audience sends a withdrawal. Before each offering revision the sweeper re-checks
@@ -235,6 +236,70 @@ tally per member, calendar and month (VTI-EVT-185), which the member reads with
 (`badgeNotFound` otherwise) — is offered to each member checked in, as an award they accept or
 decline (VTI-EVT-186).
 
+## Recurring series
+
+An event becomes a **series** by carrying a `recurrence` (VTI-EVT-190 – 198): one JSCalendar
+rule — `frequency` daily, weekly, monthly or yearly, an `interval`, `byDay` (with
+`nthOfPeriod` on a monthly or yearly series, such as the second Tuesday), `byMonthDay`, and
+exactly one of `count` and `until` — and `recurrenceOverrides`, the changes to single
+occurrences. Any other rule part, both ends or neither, or a rule that gives no occurrence is
+`recurrenceInvalid`. The series' own `when` is its first occurrence.
+
+- **Occurrences are named by their original start** — the local date-time the rule gives, in
+  the series' zone, before any change. They are expanded only when read, never stored ahead:
+  `show` with `from` and `to` returns `occurrences`, and `list` with both returns one item per
+  occurrence in the window. A window must be both ends, `to` after `from`, at most 400 days
+  (`rangeInvalid`). Expansion keeps the local time across a daylight-saving change and
+  resolves a skipped or repeated local time as every event's does.
+- **One occurrence** is changed or cancelled with `vtc/events/occurrences/update` — start,
+  duration, title, description, place summary, access details, or `cancelled` (false
+  restores it). The change is kept against the original start and raises the series'
+  `sequence` where it moves the time, the access details or the status. An ended occurrence
+  never changes (`occurrenceEnded`).
+- **Registration scope** (`registrationScope`, fixed at publish — `registrationScopeLocked`):
+  `series` (the default) registers for every occurrence not yet ended; `occurrence`
+  registers for one, named by `occurrence` on `registrations/register`, `withdraw`,
+  `access/show` and the door tasks (`occurrenceRequired`, `occurrenceUnknown`). Capacity, the
+  waitlist, access details, check-in and attendance are each occurrence's own: a
+  registration for the whole series holds a place in each, and every occurrence checked into
+  is one event attended.
+- **A cancelled occurrence** keeps its registrations and shows them cancelled; it releases
+  no access details, opens no door, takes no registration or check-in
+  (`occurrenceCancelled`), counts no attendance, and a withdrawal from it changes nothing.
+- **This and following** is `vtc/events/series/split` from an occurrence (never the first —
+  `firstOccurrence`): the series ends before it (`until` set to the occurrence before) and
+  the change becomes a new series starting there, linked both ways in `relatedTo`
+  (`continues` / `continuedBy`). Without a new `recurrence` the continuation keeps the rule
+  (with `count` reduced by the occurrences before); without a new `when` it keeps the time of
+  day and duration. Registrations concerning the continuation are carried with their state,
+  guests and answers — one for the whole series is copied (it still holds the earlier
+  occurrences), one for an occurrence from there on is moved — and its hosts are appointed to
+  the continuation as they were. The continuation has no identity of its own and no ticket
+  is carried; the sweeper issues tickets where they are owed.
+- **A published series' rule and start** change only by `series/split`; `update` refuses them
+  `recurrenceLocked`.
+- **Notifications** of a series state no period beyond its next occurrence, and are revised
+  when that occurrence ends, moves or is cancelled.
+
+`identified` (fixed at publish — `identifiedLocked`) records that registration must be
+identified; persona registration (VTI-EVT-230), which it would refuse, is not offered yet.
+
+## Anonymous registration (experimental)
+
+An event may have the roster setting `anonymous` (VTI-EVT-210 – 218), but only where the
+community runs its predicate credential system for its members — `[events] anonymous = true`,
+off by default. Its audience must be provable anonymously: the community's members or named
+groups, no roles, rule, partners or guests, and no approval, questions, tickets or attendance
+badge (`audienceNotProvable`, asked first); with the setting off, `anonymityUnavailable`.
+`registrations/register` refuses an anonymous event `anonymousEvent`.
+
+**What is not built yet:** class credentials (`vtc/events/classes/*`), anonymous
+registration (`vtc/events/anonymous/*`), persona registration (`vtc/events/personas/*`) and
+the member's agent side (`vta/pcs/member/*`) are pinned but not served. No member therefore
+holds a class credential, and publishing an anonymous event is refused
+`anonymitySetTooSmall` (details: `holderCount`, `floor`) — a draft can be kept, never
+published.
+
 ## Configuration
 
 ```toml
@@ -244,7 +309,12 @@ reports_per_day = 10          # vtc/events/report, per member
 invitations_per_day = 20      # vtc/events/invitations/send, per inviter
 announcements_per_day = 10    # vtc/events/announcements/send, per event
 answers_retention_days = 30   # registration answers kept after an event ends
+anonymous = false             # EXPERIMENTAL: allow the `anonymous` roster (see below)
+anonymity_floor = 10          # fewest class-credential holders to publish one; never below 10
 ```
+
+`anonymous` and `anonymity_floor` are read from the configuration file only; nothing patches
+them at runtime.
 
 The community's `events` policy (Rego, purpose `events`, package `vtc.events`) is asked on
 create, update and publish, after the community's own checks, and may only refuse. The

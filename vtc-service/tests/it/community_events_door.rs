@@ -26,29 +26,29 @@ use crate::common::signed::{admin, call, party_with_role, payload};
 
 use vti_specs::vtc::events as e;
 
-const CREATE_ERR_BADGE_NOT_FOUND: &str = e::create::v0_3::error_codes::BADGE_NOT_FOUND.code;
-const CREATE_ERR_NO_KEY_HOLDER: &str = e::create::v0_3::error_codes::NO_KEY_HOLDER.code;
+const CREATE_ERR_BADGE_NOT_FOUND: &str = e::create::v0_4::error_codes::BADGE_NOT_FOUND.code;
+const CREATE_ERR_NO_KEY_HOLDER: &str = e::create::v0_4::error_codes::NO_KEY_HOLDER.code;
 const CREATE_ERR_KEY_HOLDER_UNAVAILABLE: &str =
-    e::create::v0_3::error_codes::KEY_HOLDER_UNAVAILABLE.code;
-const UPDATE_ERR_BADGE_NOT_FOUND: &str = e::update::v0_3::error_codes::BADGE_NOT_FOUND.code;
+    e::create::v0_4::error_codes::KEY_HOLDER_UNAVAILABLE.code;
+const UPDATE_ERR_BADGE_NOT_FOUND: &str = e::update::v0_4::error_codes::BADGE_NOT_FOUND.code;
 const LINKS_CREATE_ERR_GUESTS_NOT_ADMITTED: &str =
     e::invitations::links::create::v0_2::error_codes::GUESTS_NOT_ADMITTED.code;
 const CHALLENGE_ERR_NOT_PUBLISHED: &str =
-    e::checkin::challenge::v0_1::error_codes::NOT_PUBLISHED.code;
+    e::checkin::challenge::v0_2::error_codes::NOT_PUBLISHED.code;
 const CHALLENGE_ERR_EVENT_CANCELLED: &str =
-    e::checkin::challenge::v0_1::error_codes::EVENT_CANCELLED.code;
-const CHALLENGE_ERR_EVENT_ENDED: &str = e::checkin::challenge::v0_1::error_codes::EVENT_ENDED.code;
+    e::checkin::challenge::v0_2::error_codes::EVENT_CANCELLED.code;
+const CHALLENGE_ERR_EVENT_ENDED: &str = e::checkin::challenge::v0_2::error_codes::EVENT_ENDED.code;
 const CHECKIN_ERR_ALREADY_CHECKED_IN: &str =
-    e::checkin::record::v0_1::error_codes::ALREADY_CHECKED_IN.code;
+    e::checkin::record::v0_2::error_codes::ALREADY_CHECKED_IN.code;
 const CHECKIN_ERR_CHALLENGE_INVALID: &str =
-    e::checkin::record::v0_1::error_codes::CHALLENGE_INVALID.code;
+    e::checkin::record::v0_2::error_codes::CHALLENGE_INVALID.code;
 const CHECKIN_ERR_EVENT_CANCELLED: &str =
-    e::checkin::record::v0_1::error_codes::EVENT_CANCELLED.code;
+    e::checkin::record::v0_2::error_codes::EVENT_CANCELLED.code;
 const CHECKIN_ERR_NOT_DURING_EVENT: &str =
-    e::checkin::record::v0_1::error_codes::NOT_DURING_EVENT.code;
-const CHECKIN_ERR_NOT_GOING: &str = e::checkin::record::v0_1::error_codes::NOT_GOING.code;
+    e::checkin::record::v0_2::error_codes::NOT_DURING_EVENT.code;
+const CHECKIN_ERR_NOT_GOING: &str = e::checkin::record::v0_2::error_codes::NOT_GOING.code;
 const CHECKIN_ERR_SELF_NOT_ALLOWED: &str =
-    e::checkin::record::v0_1::error_codes::SELF_CHECK_IN_NOT_ALLOWED.code;
+    e::checkin::record::v0_2::error_codes::SELF_CHECK_IN_NOT_ALLOWED.code;
 const TICKETS_ERR_NO_TICKETS: &str = e::tickets::show::v0_1::error_codes::NO_TICKETS.code;
 const TICKETS_ERR_NOT_GOING: &str = e::tickets::show::v0_1::error_codes::NOT_GOING.code;
 const ATTENDANCE_ERR_RANGE_INVALID: &str =
@@ -82,12 +82,19 @@ const SIGN_DOCUMENT: &str = "https://trusttasks.org/spec/keys/sign-document/0.1"
 /// The served version of each task this file sends.
 fn uri(task: &str) -> String {
     let v = match task {
-        "create" | "update" | "show" | "publish" | "cancel" => "0.3",
+        "create" | "update" | "show" | "list" | "publish" | "cancel" => "0.4",
         "registrations/register"
         | "registrations/withdraw"
+        | "registrations/list"
         | "registrations/decide"
-        | "calendars/create"
-        | "invitations/links/create" => "0.2",
+        | "registrations/remove"
+        | "mine/list" => "0.3",
+        "calendars/create"
+        | "invitations/links/create"
+        | "checkin/challenge"
+        | "checkin/record"
+        | "checkin/list"
+        | "access/show" => "0.2",
         _ => "0.1",
     };
     format!("{SPEC}vtc/events/{task}/{v}")

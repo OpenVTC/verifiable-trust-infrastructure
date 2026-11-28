@@ -26,6 +26,7 @@ import {
   DoorOpen,
   Flag,
   MapPin,
+  Repeat,
   Ticket as TicketIcon,
   Users,
   X,
@@ -53,6 +54,7 @@ import {
   register,
   reportEvent,
   showAccess,
+  showOccurrences,
   showAttendance,
   showEvent,
   showTicket,
@@ -523,11 +525,24 @@ export function EventPage({ eventId, challenge }: { eventId: string; challenge?:
   const qc = useQueryClient();
   const shown = useQuery({ queryKey: [...EVENTS_KEY, "show", eventId], queryFn: () => showEvent(eventId), retry: false });
   const ev = shown.data?.event;
-  const mine = shown.data?.myRegistration;
+  // A series registered by occurrence (VTI-EVT-194): the member picks the occurrence, and
+  // registration, withdrawal and access details are that occurrence's own.
+  const byOccurrence = !!ev?.recurrence && ev.registrationScope === "occurrence";
+  const occurrences = useQuery({
+    queryKey: [...EVENTS_KEY, "occurrences", eventId],
+    queryFn: () => showOccurrences(eventId),
+    enabled: !!ev?.recurrence,
+    retry: false,
+  });
+  const upcoming = (occurrences.data ?? []).filter((o) => o.status !== "cancelled");
+  const [picked, setPicked] = useState<string | undefined>(undefined);
+  const occurrence = byOccurrence ? (picked ?? upcoming[0]?.occurrence) : undefined;
+  const shownMine = shown.data?.myRegistration;
+  const mine = byOccurrence && shownMine?.occurrence !== occurrence ? undefined : shownMine;
   const going = mine?.status === "going";
   const access = useQuery({
-    queryKey: [...EVENTS_KEY, "access", eventId],
-    queryFn: () => showAccess(eventId),
+    queryKey: [...EVENTS_KEY, "access", eventId, occurrence ?? ""],
+    queryFn: () => showAccess(eventId, occurrence),
     enabled: !!ev && going && ev.status !== "cancelled",
     retry: false,
   });
@@ -614,6 +629,37 @@ export function EventPage({ eventId, challenge }: { eventId: string; challenge?:
               </div>
             )}
           </dl>
+          {ev.recurrence && (occurrences.data ?? []).length > 0 && (
+            <section className="ev-occurrences" aria-label="Occurrences">
+              <h2>
+                <Repeat size={14} aria-hidden="true" /> {byOccurrence ? "Choose an occurrence" : "Upcoming"}
+              </h2>
+              <ul>
+                {(occurrences.data ?? []).slice(0, 12).map((o) => (
+                  <li key={o.occurrence}>
+                    {byOccurrence && o.status !== "cancelled" ? (
+                      <label className="checkbox">
+                        <input
+                          type="radio"
+                          name="occurrence"
+                          checked={occurrence === o.occurrence}
+                          onChange={() => setPicked(o.occurrence)}
+                        />
+                        <span className="checkbox-text">{formatWhen(o.when)}</span>
+                      </label>
+                    ) : (
+                      <span className={o.status === "cancelled" ? "muted" : undefined}>
+                        {formatWhen(o.when)}
+                        {o.status === "cancelled" ? " · cancelled" : ""}
+                      </span>
+                    )}
+                    {o.title && <span className="muted"> · {o.title}</span>}
+                  </li>
+                ))}
+              </ul>
+              {!byOccurrence && <p className="muted">Registering covers every occurrence still to come.</p>}
+            </section>
+          )}
           {going && <AccessPanel access={access.data} error={access.error} pending={access.isPending} />}
           {ev.description && <p className="ev-desc">{ev.description}</p>}
           {a11yItems.length > 0 || a11y?.notes ? (
@@ -652,7 +698,7 @@ export function EventPage({ eventId, challenge }: { eventId: string; challenge?:
           <ReportForm eventId={ev.eventId} />
         </div>
         <aside className="ev-aside">
-          <Rsvp ev={ev} mine={mine} onChange={refresh} />
+          <Rsvp key={occurrence ?? "event"} ev={ev} mine={mine} occurrence={occurrence} onChange={refresh} />
           {going && ev.status === "published" && <CheckInPanel eventId={ev.eventId} challenge={challenge} />}
           {going && ev.status === "published" && ev.tickets && <TicketPanel eventId={ev.eventId} />}
           <RosterNote roster={ev.roster} />
@@ -705,7 +751,17 @@ function AccessPanel({ access, error, pending }: { access?: AccessDetails; error
 
 const LIVE = new Set(["going", "maybe", "pending", "waitlisted"]);
 
-function Rsvp({ ev, mine, onChange }: { ev: CommunityEvent; mine?: MyRegistration; onChange: () => void }) {
+function Rsvp({
+  ev,
+  mine,
+  occurrence,
+  onChange,
+}: {
+  ev: CommunityEvent;
+  mine?: MyRegistration;
+  occurrence?: string;
+  onChange: () => void;
+}) {
   const confirm = useConfirm();
   const settings = ev.registration;
   const live = !!mine && LIVE.has(mine.status);
@@ -722,6 +778,7 @@ function Rsvp({ ev, mine, onChange }: { ev: CommunityEvent; mine?: MyRegistratio
     mutationFn: () =>
       register({
         eventId: ev.eventId,
+        ...(occurrence ? { occurrence } : {}),
         status: choice,
         ...(guests ? { guests } : {}),
         ...(Object.keys(answers).length ? { answers } : {}),
@@ -735,7 +792,7 @@ function Rsvp({ ev, mine, onChange }: { ev: CommunityEvent; mine?: MyRegistratio
     onError: (e) => setError(refusal(e)),
   });
   const leave = useMutation({
-    mutationFn: () => withdraw(ev.eventId),
+    mutationFn: () => withdraw(ev.eventId, occurrence),
     onSuccess: onChange,
     onError: (e) => setError(refusal(e)),
   });

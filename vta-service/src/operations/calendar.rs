@@ -5,7 +5,7 @@
 //! calendar, per trust context:
 //!
 //! - **mine** — events the principal holds a registration for, read from each community with
-//!   `vtc/events/mine/list/0.2` signed as the membership identifier held there and no other
+//!   `vtc/events/mine/list/0.3` signed as the membership identifier held there and no other
 //!   (VTI-CAL-011), incrementally by `updatedSince` (VTI-CAL-012), and only where the context's
 //!   `sync` setting is on (VTI-CAL-010, off until the principal chooses);
 //! - **notified** — events the VTA holds only an `event` notification for (VTI-NTF-064 – 067),
@@ -34,7 +34,7 @@ use crate::server::AppState;
 
 /// The type a community's own-registrations read is (VTI-CAL-011).
 pub const MINE_LIST_TYPE: &str =
-    <vti_specs::vtc::events::mine::list::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+    <vti_specs::vtc::events::mine::list::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// The most feeds one VTA keeps live (`feeds/create:limitReached`).
 pub const MAX_LIVE_FEEDS: usize = 32;
@@ -917,7 +917,7 @@ enum ReadOutcome {
     Unavailable(String),
 }
 
-/// One `vtc/events/mine/list/0.2` read, paged to the end, signed as `m.identifier` and sent to
+/// One `vtc/events/mine/list/0.3` read, paged to the end, signed as `m.identifier` and sent to
 /// `m.community` (VTI-CAL-011, 012).
 async fn read_community(
     state: &AppState,
@@ -969,7 +969,7 @@ async fn read_community(
             return Ok(ReadOutcome::Refused(code));
         }
         let p = reply.get("payload").cloned().unwrap_or(Value::Null);
-        if serde_json::from_value::<vti_specs::vtc::events::mine::list::v0_2::Response>(p.clone())
+        if serde_json::from_value::<vti_specs::vtc::events::mine::list::v0_3::Response>(p.clone())
             .is_err()
         {
             return Ok(ReadOutcome::Refused("responseInvalid".into()));

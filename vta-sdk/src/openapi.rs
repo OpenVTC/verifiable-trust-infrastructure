@@ -621,62 +621,62 @@ spec_types! {
     EventsCalendarsList02Payload(events::calendars::list::v0_2::Payload);
     /// `vtc/events/calendars/list/0.2#response`.
     EventsCalendarsList02Response(events::calendars::list::v0_2::Response);
-    /// `vtc/events/create/0.3` payload — a draft event.
-    EventsCreate03Payload(events::create::v0_3::Payload);
-    /// `vtc/events/create/0.3#response`.
-    EventsCreate03Response(events::create::v0_3::Response);
-    /// `vtc/events/update/0.3` payload — an event changed.
-    EventsUpdate03Payload(events::update::v0_3::Payload);
-    /// `vtc/events/update/0.3#response`.
-    EventsUpdate03Response(events::update::v0_3::Response);
-    /// `vtc/events/publish/0.3` payload — a draft published.
-    EventsPublish03Payload(events::publish::v0_3::Payload);
-    /// `vtc/events/publish/0.3#response`.
-    EventsPublish03Response(events::publish::v0_3::Response);
-    /// `vtc/events/cancel/0.3` payload — a published event cancelled.
-    EventsCancel03Payload(events::cancel::v0_3::Payload);
-    /// `vtc/events/cancel/0.3#response`.
-    EventsCancel03Response(events::cancel::v0_3::Response);
+    /// `vtc/events/create/0.4` payload — a draft event.
+    EventsCreate03Payload(events::create::v0_4::Payload);
+    /// `vtc/events/create/0.4#response`.
+    EventsCreate03Response(events::create::v0_4::Response);
+    /// `vtc/events/update/0.4` payload — an event changed.
+    EventsUpdate03Payload(events::update::v0_4::Payload);
+    /// `vtc/events/update/0.4#response`.
+    EventsUpdate03Response(events::update::v0_4::Response);
+    /// `vtc/events/publish/0.4` payload — a draft published.
+    EventsPublish03Payload(events::publish::v0_4::Payload);
+    /// `vtc/events/publish/0.4#response`.
+    EventsPublish03Response(events::publish::v0_4::Response);
+    /// `vtc/events/cancel/0.4` payload — a published event cancelled.
+    EventsCancel03Payload(events::cancel::v0_4::Payload);
+    /// `vtc/events/cancel/0.4#response`.
+    EventsCancel03Response(events::cancel::v0_4::Response);
     /// `vtc/events/delete/0.1` payload — a draft deleted.
     EventsDelete01Payload(events::delete::v0_1::Payload);
     /// `vtc/events/delete/0.1#response`.
     EventsDelete01Response(events::delete::v0_1::Response);
-    /// `vtc/events/show/0.3` payload — one event as the signer may see it.
-    EventsShow03Payload(events::show::v0_3::Payload);
-    /// `vtc/events/show/0.3#response`.
-    EventsShow03Response(events::show::v0_3::Response);
-    /// `vtc/events/list/0.3` payload — the events the signer may see.
-    EventsList03Payload(events::list::v0_3::Payload);
-    /// `vtc/events/list/0.3#response`.
-    EventsList03Response(events::list::v0_3::Response);
-    /// `vtc/events/mine/list/0.2` payload — the signer's own registrations.
-    EventsMineList02Payload(events::mine::list::v0_2::Payload);
-    /// `vtc/events/mine/list/0.2#response`.
-    EventsMineList02Response(events::mine::list::v0_2::Response);
-    /// `vtc/events/access/show/0.1` payload — where an event happens, to a registrant going.
-    EventsAccessShow01Payload(events::access::show::v0_1::Payload);
-    /// `vtc/events/access/show/0.1#response`.
-    EventsAccessShow01Response(events::access::show::v0_1::Response);
-    /// `vtc/events/registrations/register/0.2` payload — registering, or changing a registration.
-    EventsRegistrationsRegister02Payload(events::registrations::register::v0_2::Payload);
-    /// `vtc/events/registrations/register/0.2#response`.
-    EventsRegistrationsRegister02Response(events::registrations::register::v0_2::Response);
-    /// `vtc/events/registrations/withdraw/0.2` payload — withdrawing a registration.
-    EventsRegistrationsWithdraw02Payload(events::registrations::withdraw::v0_2::Payload);
-    /// `vtc/events/registrations/withdraw/0.2#response`.
-    EventsRegistrationsWithdraw02Response(events::registrations::withdraw::v0_2::Response);
-    /// `vtc/events/registrations/list/0.2` payload — an event's registrations or roster.
-    EventsRegistrationsList02Payload(events::registrations::list::v0_2::Payload);
-    /// `vtc/events/registrations/list/0.2#response`.
-    EventsRegistrationsList02Response(events::registrations::list::v0_2::Response);
-    /// `vtc/events/registrations/decide/0.2` payload — a host decides a pending registration.
-    EventsRegistrationsDecide02Payload(events::registrations::decide::v0_2::Payload);
-    /// `vtc/events/registrations/decide/0.2#response`.
-    EventsRegistrationsDecide02Response(events::registrations::decide::v0_2::Response);
-    /// `vtc/events/registrations/remove/0.2` payload — a host removes a registration.
-    EventsRegistrationsRemove02Payload(events::registrations::remove::v0_2::Payload);
-    /// `vtc/events/registrations/remove/0.2#response`.
-    EventsRegistrationsRemove02Response(events::registrations::remove::v0_2::Response);
+    /// `vtc/events/show/0.4` payload — one event as the signer may see it.
+    EventsShow03Payload(events::show::v0_4::Payload);
+    /// `vtc/events/show/0.4#response`.
+    EventsShow03Response(events::show::v0_4::Response);
+    /// `vtc/events/list/0.4` payload — the events the signer may see.
+    EventsList03Payload(events::list::v0_4::Payload);
+    /// `vtc/events/list/0.4#response`.
+    EventsList03Response(events::list::v0_4::Response);
+    /// `vtc/events/mine/list/0.3` payload — the signer's own registrations.
+    EventsMineList02Payload(events::mine::list::v0_3::Payload);
+    /// `vtc/events/mine/list/0.3#response`.
+    EventsMineList02Response(events::mine::list::v0_3::Response);
+    /// `vtc/events/access/show/0.2` payload — where an event happens, to a registrant going.
+    EventsAccessShow01Payload(events::access::show::v0_2::Payload);
+    /// `vtc/events/access/show/0.2#response`.
+    EventsAccessShow01Response(events::access::show::v0_2::Response);
+    /// `vtc/events/registrations/register/0.3` payload — registering, or changing a registration.
+    EventsRegistrationsRegister02Payload(events::registrations::register::v0_3::Payload);
+    /// `vtc/events/registrations/register/0.3#response`.
+    EventsRegistrationsRegister02Response(events::registrations::register::v0_3::Response);
+    /// `vtc/events/registrations/withdraw/0.3` payload — withdrawing a registration.
+    EventsRegistrationsWithdraw02Payload(events::registrations::withdraw::v0_3::Payload);
+    /// `vtc/events/registrations/withdraw/0.3#response`.
+    EventsRegistrationsWithdraw02Response(events::registrations::withdraw::v0_3::Response);
+    /// `vtc/events/registrations/list/0.3` payload — an event's registrations or roster.
+    EventsRegistrationsList02Payload(events::registrations::list::v0_3::Payload);
+    /// `vtc/events/registrations/list/0.3#response`.
+    EventsRegistrationsList02Response(events::registrations::list::v0_3::Response);
+    /// `vtc/events/registrations/decide/0.3` payload — a host decides a pending registration.
+    EventsRegistrationsDecide02Payload(events::registrations::decide::v0_3::Payload);
+    /// `vtc/events/registrations/decide/0.3#response`.
+    EventsRegistrationsDecide02Response(events::registrations::decide::v0_3::Response);
+    /// `vtc/events/registrations/remove/0.3` payload — a host removes a registration.
+    EventsRegistrationsRemove02Payload(events::registrations::remove::v0_3::Payload);
+    /// `vtc/events/registrations/remove/0.3#response`.
+    EventsRegistrationsRemove02Response(events::registrations::remove::v0_3::Response);
     /// `vtc/events/hosts/appoint/0.1` payload — appointing a host.
     EventsHostsAppoint01Payload(events::hosts::appoint::v0_1::Payload);
     /// `vtc/events/hosts/appoint/0.1#response`.
@@ -721,18 +721,26 @@ spec_types! {
     EventsInvitationsLinksRedeem01Payload(events::invitations::links::redeem::v0_1::Payload);
     /// `vtc/events/invitations/links/redeem/0.1#response`.
     EventsInvitationsLinksRedeem01Response(events::invitations::links::redeem::v0_1::Response);
-    /// `vtc/events/checkin/challenge/0.1` payload — a door challenge for door staff.
-    EventsCheckinChallenge01Payload(events::checkin::challenge::v0_1::Payload);
-    /// `vtc/events/checkin/challenge/0.1#response`.
-    EventsCheckinChallenge01Response(events::checkin::challenge::v0_1::Response);
-    /// `vtc/events/checkin/record/0.1` payload — a check-in recorded.
-    EventsCheckinRecord01Payload(events::checkin::record::v0_1::Payload);
-    /// `vtc/events/checkin/record/0.1#response`.
-    EventsCheckinRecord01Response(events::checkin::record::v0_1::Response);
-    /// `vtc/events/checkin/list/0.1` payload — an event's check-ins.
-    EventsCheckinList01Payload(events::checkin::list::v0_1::Payload);
-    /// `vtc/events/checkin/list/0.1#response`.
-    EventsCheckinList01Response(events::checkin::list::v0_1::Response);
+    /// `vtc/events/checkin/challenge/0.2` payload — a door challenge for door staff.
+    EventsCheckinChallenge01Payload(events::checkin::challenge::v0_2::Payload);
+    /// `vtc/events/checkin/challenge/0.2#response`.
+    EventsCheckinChallenge01Response(events::checkin::challenge::v0_2::Response);
+    /// `vtc/events/checkin/record/0.2` payload — a check-in recorded.
+    EventsCheckinRecord01Payload(events::checkin::record::v0_2::Payload);
+    /// `vtc/events/checkin/record/0.2#response`.
+    EventsCheckinRecord01Response(events::checkin::record::v0_2::Response);
+    /// `vtc/events/checkin/list/0.2` payload — an event's check-ins.
+    EventsCheckinList01Payload(events::checkin::list::v0_2::Payload);
+    /// `vtc/events/checkin/list/0.2#response`.
+    EventsCheckinList01Response(events::checkin::list::v0_2::Response);
+    /// `vtc/events/occurrences/update/0.1` payload — one occurrence of a series changed.
+    EventsOccurrencesUpdate01Payload(events::occurrences::update::v0_1::Payload);
+    /// `vtc/events/occurrences/update/0.1#response`.
+    EventsOccurrencesUpdate01Response(events::occurrences::update::v0_1::Response);
+    /// `vtc/events/series/split/0.1` payload — a series changed from one occurrence onward.
+    EventsSeriesSplit01Payload(events::series::split::v0_1::Payload);
+    /// `vtc/events/series/split/0.1#response`.
+    EventsSeriesSplit01Response(events::series::split::v0_1::Response);
     /// `vtc/events/tickets/show/0.1` payload — the signer's own ticket.
     EventsTicketsShow01Payload(events::tickets::show::v0_1::Payload);
     /// `vtc/events/tickets/show/0.1#response`.
@@ -1422,6 +1430,10 @@ mod tests {
         check::<EventsCheckinRecord01Response>();
         check::<EventsCheckinList01Payload>();
         check::<EventsCheckinList01Response>();
+        check::<EventsOccurrencesUpdate01Payload>();
+        check::<EventsOccurrencesUpdate01Response>();
+        check::<EventsSeriesSplit01Payload>();
+        check::<EventsSeriesSplit01Response>();
         check::<EventsTicketsShow01Payload>();
         check::<EventsTicketsShow01Response>();
         check::<EventsAttendanceShow01Payload>();

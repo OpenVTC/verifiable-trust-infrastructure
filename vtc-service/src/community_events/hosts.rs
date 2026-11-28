@@ -51,6 +51,21 @@ pub async fn appoint(
     appointment::appoint(state, KIND, granter, subject, event_id, None).await
 }
 
+/// Appoint every live host of `from` to host `to` as well, each delegated by the granter of
+/// their appointment to `from`: a series' continuation is hosted as the series was
+/// (VTI-EVT-197). Returns the DIDs appointed.
+///
+/// # Errors
+/// A store failure.
+pub async fn carry(state: &AppState, from: &str, to: &str) -> Result<Vec<String>, AppError> {
+    let mut carried = Vec::new();
+    for a in appointment::holders(state, KIND, from).await? {
+        appointment::appoint(state, KIND, &a.granter, &a.subject, to, None).await?;
+        carried.push(a.subject);
+    }
+    Ok(carried)
+}
+
 /// Remove `subject`'s appointment to host `event_id`. `false`: they held none.
 ///
 /// # Errors

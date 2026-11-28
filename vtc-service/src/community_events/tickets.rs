@@ -184,7 +184,7 @@ pub async fn sweep(state: &AppState, now: DateTime<Utc>) -> Result<(usize, usize
                     Ok(t) => {
                         let _guard = super::WRITE_LOCK.lock().await;
                         // Re-read: the registration may have changed while the VTA signed.
-                        match super::get_registration(ks, &ev.event_id, &reg.entry_id).await? {
+                        match super::get_registration(ks, &ev.event_id, &reg.slot()).await? {
                             Some(mut fresh)
                                 if fresh.status == RegStatus::Going && fresh.ticket.is_none() =>
                             {

@@ -20,7 +20,7 @@ const COMMUNITY: u8 = 51;
 const EVENT: &str = "evt_AAAAAAAAAAAAAAAA";
 const OTHER_EVENT: &str = "evt_BBBBBBBBBBBBBBBB";
 const REGISTER_RESPONSE: &str =
-    "https://trusttasks.org/spec/vtc/events/registrations/register/0.2#response";
+    "https://trusttasks.org/spec/vtc/events/registrations/register/0.3#response";
 
 async fn state() -> (AppState, tempfile::TempDir, String) {
     let (state, dir) = crate::test_support::build_signing_test_app_state().await;
@@ -583,7 +583,7 @@ async fn vti_cal_030_a_reply_not_addressed_here_or_not_signed_is_refused() {
         CTX,
         reply(
             &member,
-            "https://trusttasks.org/spec/vtc/events/list/0.3#response",
+            "https://trusttasks.org/spec/vtc/events/list/0.4#response",
         ),
     )
     .await;

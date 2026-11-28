@@ -1175,15 +1175,16 @@ When adding a flow, add it here and a line to the root index.
   `admin-ui/src/plugins/badges.tsx`, `admin-ui/src/members/Badges.tsx`.
 - **Docs**: `docs/03-vtc/badges.md`, `docs/05-design-notes/vtc-badges.md`.
 
-### VTC community events (`vtc/events/*`, VTI-EVT-001 – 186)
+### VTC community events (`vtc/events/*`, VTI-EVT-001 – 218)
 - **What**: Calendars (the community's own, made on first need, and one per group), events
   in them, registrations, hosts by appointment, reports, invitations (audience, host, member,
   link), opt-outs, announcements, partner communities, and the `event` notification kind
   (`crate::community_events`, records in the `events` keyspace, backed up). Phases 1 – 2 of
   `docs/05-design-notes/vtc-events.md`, and phase 4 (identity, guests, the door, tickets,
-  attendance). `create`/`update`/`publish`/`cancel`/`show`/`list` are served at 0.3,
-  `calendars/*`, `invitations/links/create`, `mine/list` and `registrations/*` at 0.2, the rest
-  at 0.1; no earlier version is served.
+  attendance), and phase 5 (series; anonymous drafting). `create`/`update`/`publish`/`cancel`/
+  `show`/`list` are served at 0.4, `mine/list` and `registrations/*` at 0.3, `calendars/*`,
+  `invitations/links/create`, `checkin/*` and `access/show` at 0.2, the rest at 0.1; no earlier
+  version is served.
 - **Invariants to preserve**: the **roster setting is fixed at publish** — an update that
   changes it on a published event is `rosterLocked`, never parked — and every registration
   records the setting it was made under (VTI-EVT-051/052). **Access details are released, not
@@ -1222,7 +1223,7 @@ When adding a flow, add it here and a line to the root index.
   anything is sent, and `settle` is its only sender** (`push_signed`), as for elections: a
   revision per `sequence` change, a withdrawal on cancel, revocation or leaving the audience,
   and the invitee re-checked before every offering revision. The notification carries only the
-  community, event id, `show/0.3`, audience DID and period — never a title, place or
+  community, event id, `show/0.4`, audience DID and period — never a title, place or
   announcement. Link codes are 256 random bits, kept only as their SHA-256 digest, answered
   once (`SECRET_RESPONSES`: the response is not recorded for redelivery), and every failure is
   the one `linkInvalid`.
@@ -1261,12 +1262,29 @@ When adding a flow, add it here and a line to the root index.
   revoker (and re-issues to a registrant going again); `tickets/show` may issue an owed one at
   once and revokes its spare if it lost a race. The community does **not** check tickets by
   OpenID4VP at its door (recorded).
+- **Phase 5 — series** (VTI-EVT-190 – 198, `community_events::series`): `recurrence` is one
+  rule of the JSCalendar subset plus overrides keyed by **original start**; occurrences are
+  expanded on read only (≤ 400 days, `series::within`), never stored. Never key anything by an
+  occurrence's *current* start. A registration's key within its event is its **slot**
+  (`entry` or `entry@occurrence`, `community_events::slot`) — never look one up by entry alone
+  on a series registered by occurrence. Capacity, waitlist and check-in are per occurrence
+  (`regs_for`, `promote_all`, `Registration::check_in_for`); a series-wide registration keeps
+  per-occurrence check-ins in `occurrence_check_ins`. `registrationScope`, `identified` and
+  (on a published series) the rule and `when` are fixed; `series/split` ends the series with
+  `until` and carries registrations (copy series-wide, move per-occurrence, renamed by
+  position). Door challenges are scoped `event@occurrence`. A series' notification states only
+  its next occurrence (`Notice::occurrence`) and is revised when it ends.
+- **Anonymous** (VTI-EVT-210 – 218): **experimental**, `[events] anonymous` (file only, off by
+  default). Only drafting is served: `audienceNotProvable` before `anonymityUnavailable`;
+  `class_holders` is 0 because no class credential is issued yet, so publish is always
+  `anonymitySetTooSmall`. Classes, anonymous and persona registration and the VTA member
+  engine are pinned, not served — don't serve one without the others' censuses.
 - **Not yet**: the VTA calendar (`vta/calendar/*`), meetings, booking pages — see the design
   note. A revoked invitation is kept, so the sweeper never re-invites from it.
-- **Code**: `vtc-service/src/community_events/{mod,hosts,policy,invitations,identity,door,tickets}.rs`,
+- **Code**: `vtc-service/src/community_events/{mod,hosts,policy,invitations,identity,door,tickets,series}.rs`,
   `vtc-service/src/trust_tasks/community_event_tasks.rs` (not `event_tasks.rs`, which is the
   console's live channel), `vtc-service/policies/default/events.rego`,
-  `vtc-service/tests/it/{community_events,community_events_door}.rs`.
+  `vtc-service/tests/it/{community_events,community_events_door,community_events_series}.rs`.
 - **Docs**: `docs/03-vtc/events.md`, `docs/05-design-notes/vtc-events.md`.
 
 ### VTC notifications (`notifications/*`, VTI-NTF-040 – 063)

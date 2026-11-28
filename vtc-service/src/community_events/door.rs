@@ -147,6 +147,7 @@ pub fn month_of(t: DateTime<Utc>) -> String {
 ///
 /// # Errors
 /// A store failure.
+#[allow(clippy::too_many_arguments)]
 pub async fn record(
     ks: &KeyspaceHandle,
     ev: &EventRecord,
@@ -155,18 +156,33 @@ pub async fn record(
     method: CheckInMethod,
     by: Option<String>,
     now: DateTime<Utc>,
+    occurrence: Option<&super::series::Occurrence>,
 ) -> Result<(), AppError> {
-    let counts = check_in_counts(ev, cal, reg, method);
-    reg.checked_in = Some(CheckIn {
+    // VTI-EVT-196: a cancelled occurrence counts no attendance.
+    let counts = check_in_counts(ev, cal, reg, method) && !occurrence.is_some_and(|o| o.cancelled);
+    let check_in = CheckIn {
         at: now,
         method,
         by,
         counts,
-    });
+    };
+    // VTI-EVT-195: a registration for a whole series is checked in to each occurrence on its
+    // own; every other one holds its single check-in.
+    match occurrence {
+        Some(o) if reg.occurrence.is_none() => {
+            reg.occurrence_check_ins
+                .insert(o.original.clone(), check_in);
+        }
+        _ => reg.checked_in = Some(check_in),
+    }
     reg.updated_at = now;
     super::put_registration(ks, reg).await?;
     if counts {
-        let start = ev.interval().map(|(s, _)| s).unwrap_or(now);
+        // Each occurrence checked in to is one event attended, in the month it starts.
+        let start = occurrence
+            .map(|o| o.start)
+            .or_else(|| ev.interval().ok().map(|(s, _)| s))
+            .unwrap_or(now);
         let key = tally_key(&reg.entry_id, &ev.calendar_id, &month_of(start));
         let n = ks
             .get_raw(key.clone())
