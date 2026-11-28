@@ -130,8 +130,12 @@ impl IssuedGrant {
     /// the spine must keep the result out of every retained copy (hcp.md §3,
     /// "Retained copies").
     pub fn into_response(self) -> Result<grants_request::Response, HcpError> {
-        let _ = self;
-        todo!("A2 phase 2: the generated builder, accessToken from `token.expose()`")
+        grants_request::Response::builder()
+            .access_token(self.token.expose().to_owned())
+            .grant(self.grant)
+            .token_expires_at(grants_request::Instant(self.token_expires_at))
+            .try_into()
+            .map_err(|e| HcpError::Internal(format!("grant response: {e}")))
     }
 }
 

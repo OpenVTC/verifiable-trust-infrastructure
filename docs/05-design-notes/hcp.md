@@ -1,6 +1,7 @@
 # The Human Context Protocol in the VTA: design
 
-**Status:** proposed. Design only: no code has landed. The gate this note set,
+**Status:** proposed; V0 in progress (tasks A1 and A2 of
+[hcp-tasks.md](hcp-tasks.md) have landed). The gate this note set,
 no HCP code on `main` before the `hcp/*` suite's first release, is met: the
 suite was released on 2026-11-27 (see below and [hcp-plan.md](hcp-plan.md) §5).
 **Companion to:** [hcp-plan.md](hcp-plan.md) (the milestones and work
@@ -758,13 +759,23 @@ purge declared. No bare keyspace literals.
 
 | Keyspace | Holds | Backup |
 |---|---|---|
-| `hcp_grants` | Grants (HCP 6.1.5): status, client, purposes, expiry | Backed up; a restored grant comes back suspended |
+| `hcp_grants` | Grants (HCP 6.1.5): status, client, purposes, expiry | Backed up; a restored grant comes back suspended, because no token hash or hold is restored with it |
+| `hcp_clients` | Client registrations made at the person's first approval (§5.2): the confirmed name, the Client Operator, the notice VID | Backed up |
 | `hcp_tokens` | SHA-256 of each token → grant | Excluded: never restored |
-| `hcp_tombstones` | Revoked grant ids | Placed so that a restore can never drop one |
+| `hcp_tombstones` | Revoked grant ids; never removed within one store | Backed up. A restore of an older backup can lose tombstones written after it; that is harmless, since token hashes and holds are never restored, so a restored grant has no way in until it expires |
 | `hcp_holds` | Held `grants/request` by (`threadId`, `issuer`), and ended threads for as long as a resubmission on them would be accepted (§5.2) | Excluded |
 | `hcp_entries` | Entries, with linear versions | Backed up |
 | `hcp_directives` | Directives (V1) | Backed up |
 | `hcp_notices` | The notice schedule per `noticeId` | Backed up |
+| `hcp_audit_index` | The HCP read index over the `hcp.*` audit rows (§7) | Excluded: rebuilt from the audit chain after a restore |
+
+HCP is one instance per VTA and its records carry no context id, so a context
+deletion leaves every HCP keyspace as it is; its rows name client VIDs, never a
+DID the VTA holds keys for, so a DID deletion does too (both `Unrelated` in
+`vta-keyspaces`). The `subject.id` and disclosure-`ref` keys are instance
+secrets derived from the seed at a fixed node in the reserved `m/26'/10'`
+subtree (`vta_keys::custody::derive_instance_secret`, custody rule 8), so they
+need no stored secret and survive a restore.
 
 `storage_encryption` is declared `server`. Custody of the keys is VTI's
 argument ([key-custody.md](key-custody.md)), not something HCP 4.8 is asked to

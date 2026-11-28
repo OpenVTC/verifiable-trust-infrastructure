@@ -11,9 +11,10 @@
 //!
 //! | Record | Keyspace | Backup (§10) |
 //! |---|---|---|
-//! | [`GrantRecord`], [`ClientRegistration`] | `hcp_grants` | backed up |
+//! | [`GrantRecord`] | `hcp_grants` | backed up |
+//! | [`ClientRegistration`] | `hcp_clients` | backed up |
 //! | [`TokenRecord`] | `hcp_tokens` | excluded: never restored |
-//! | [`Tombstone`] | `hcp_tombstones` | backed up: a restore never drops one |
+//! | [`Tombstone`] | `hcp_tombstones` | backed up; never removed within one store |
 //! | [`HoldRecord`] | `hcp_holds` | excluded |
 //! | [`EntryRecord`] | `hcp_entries` | backed up |
 //! | [`NoticeRecord`] | `hcp_notices` | backed up |
@@ -138,9 +139,8 @@ impl GrantRecord {
 }
 
 /// A client registered at the person's first approval of its request
-/// (hcp.md §5.2, §11 decision 10; the suite's question 52), in `hcp_grants`
-/// under `client:<vid>`: there is no client keyspace in §10, and a
-/// registration lives and is backed up exactly as the grants that name it.
+/// (hcp.md §5.2, §11 decision 10; the suite's question 52), in `hcp_clients`
+/// under `client:<vid>`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientRegistration {

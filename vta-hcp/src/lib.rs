@@ -70,6 +70,9 @@ pub mod store;
 pub mod stub;
 pub mod token;
 
+#[cfg(test)]
+mod tests;
+
 pub use check::{CategoryDemand, Demand, VerifiedGrant};
 pub use ctx::{HcpCtx, HcpKeys, ManagementAuthority, RequestOrigin, Transport, Vid};
 pub use error::{HcpError, HcpRefusal, RefusalCode};

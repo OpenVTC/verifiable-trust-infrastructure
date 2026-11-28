@@ -57,6 +57,9 @@ pub struct HcpPolicy {
     /// The Client Operator recorded at registration (hcp.md §5.2), from VTA
     /// configuration; `None` until configured.
     pub client_operator: Option<grants_request::Named>,
+    /// The HCP Provider's identifier in audit participants (HCP 8.2): the
+    /// VTA's DID, from configuration; `None` until configured.
+    pub provider_id: Option<String>,
 }
 
 impl Default for HcpPolicy {
@@ -69,6 +72,7 @@ impl Default for HcpPolicy {
             default_max_entries: 5,
             purposes: Vec::new(),
             client_operator: None,
+            provider_id: None,
         }
     }
 }

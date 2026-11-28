@@ -33,7 +33,7 @@
 use chrono::{DateTime, Utc};
 
 use crate::ctx::{HcpCtx, Vid};
-use crate::error::HcpError;
+use crate::error::{HcpError, InvalidTokenCause, OutsideGrantCause};
 use crate::model::{GrantId, GrantRecord};
 use crate::token::AccessToken;
 use crate::wire::grants_request;
@@ -104,6 +104,21 @@ impl Demand {
 ///
 /// Only [`verify_grant`] builds one. It lives for one request: not `Clone`,
 /// not `Serialize`, holds no token.
+///
+/// Nothing outside this module can build one, so a handler that takes one
+/// cannot be reached around the check:
+///
+/// ```compile_fail
+/// fn forge(record: vta_hcp::model::GrantRecord) -> vta_hcp::VerifiedGrant {
+///     vta_hcp::VerifiedGrant {
+///         client: record.client.clone(),
+///         record,
+///         categories: Vec::new(),
+///         purpose: None,
+///         checked_at: chrono::Utc::now(),
+///     }
+/// }
+/// ```
 #[derive(Debug)]
 pub struct VerifiedGrant {
     record: GrantRecord,
@@ -168,6 +183,100 @@ pub async fn verify_grant(
     token: &AccessToken,
     demand: &Demand,
 ) -> Result<VerifiedGrant, HcpError> {
-    let _ = (ctx, token, demand);
-    todo!("A2 phase 2: the seven steps in this module's docs")
+    let origin = ctx.origin();
+    let now = ctx.now();
+    let stores = ctx.stores();
+
+    // 1. Proof (question 53).
+    let Some(issuer) = origin.proven_issuer() else {
+        return Err(HcpError::ProofRequired);
+    };
+
+    // 2–3. Token, then its grant.
+    let Some(row) = stores.token(&token.hash()).await? else {
+        return Err(HcpError::InvalidToken(InvalidTokenCause::Unknown));
+    };
+    let Some(record) = stores.grant(&row.grant_id).await? else {
+        return Err(HcpError::InvalidToken(InvalidTokenCause::GrantMissing));
+    };
+
+    // 4. Tombstone (HCP 6.2.2), and a grant stored as anything but active.
+    if stores.tombstone(&row.grant_id).await?.is_some()
+        || record.grant.status != grants_request::GrantStatus::Active
+    {
+        return Err(HcpError::InvalidToken(InvalidTokenCause::Revoked));
+    }
+
+    // 5. Expiry. A persistent grant (none in V0) has no `expiresAt`; its
+    //    token still ends within 24 hours of minting (HCP 13.4).
+    let deadline = record
+        .expires_at()
+        .unwrap_or_else(|| row.minted_at + chrono::Duration::hours(24));
+    if now >= deadline {
+        return Err(HcpError::InvalidToken(InvalidTokenCause::Expired));
+    }
+
+    // 6. Binding: client == sender == proven issuer (questions 22, 49).
+    if origin.sender() != &record.client || issuer != &record.client {
+        return Err(HcpError::WrongClient);
+    }
+
+    // 7. Scope (HCP 5.2.1, 6.1.5.2).
+    let categories = scope(&record.grant.access, demand)?;
+    Ok(VerifiedGrant {
+        client: record.client.clone(),
+        record,
+        categories,
+        purpose: demand.purpose.clone(),
+        checked_at: now,
+    })
+}
+
+/// The categories `demand` may touch under `access`, or why it falls outside.
+fn scope(
+    access: &[grants_request::AccessDetail],
+    demand: &Demand,
+) -> Result<Vec<String>, HcpError> {
+    let action = demand.action.to_string();
+    let with_action: Vec<&grants_request::AccessDetail> = access
+        .iter()
+        .filter(|d| d.actions.iter().any(|a| a.to_string() == action))
+        .collect();
+    if with_action.is_empty() {
+        return Err(HcpError::OutsideGrant(OutsideGrantCause::Action));
+    }
+    let usable: Vec<&grants_request::AccessDetail> = match &demand.purpose {
+        None => with_action,
+        Some(p) => with_action
+            .into_iter()
+            .filter(|d| d.purposes.iter().any(|g| &g.code.0 == p))
+            .collect(),
+    };
+    if usable.is_empty() {
+        return Err(HcpError::OutsideGrant(OutsideGrantCause::Purpose));
+    }
+    let covered = |c: &str| {
+        usable
+            .iter()
+            .any(|d| d.categories.iter().any(|g| g.as_str() == c))
+    };
+    match &demand.categories {
+        CategoryDemand::Named(named) => {
+            if named.is_empty() || !named.iter().all(|c| covered(c)) {
+                return Err(HcpError::OutsideGrant(OutsideGrantCause::Category));
+            }
+            Ok(named.clone())
+        }
+        CategoryDemand::AnyGranted => {
+            let mut all: Vec<String> = Vec::new();
+            for d in &usable {
+                for c in &d.categories {
+                    if !all.iter().any(|x| x == c.as_str()) {
+                        all.push(c.to_string());
+                    }
+                }
+            }
+            Ok(all)
+        }
+    }
 }

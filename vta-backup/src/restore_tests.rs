@@ -301,6 +301,54 @@ async fn every_backed_up_keyspace_survives_a_round_trip() {
     }
 }
 
+/// hcp.md §4.2, §10 (task A2): a round trip keeps the HCP tombstones and
+/// drops the token hashes, written as the provider writes them.
+#[tokio::test]
+async fn hcp_10_a_round_trip_keeps_tombstones_and_drops_token_hashes() {
+    use vta_hcp::model::{GrantId, TokenRecord, Tombstone};
+    use vta_hcp::{AccessToken, HcpStores, Vid};
+
+    let source = open_test_store().await;
+    let source_target = target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED);
+    let hcp = HcpStores::open_with(|n| source_target.keyspace(n)).unwrap();
+    let grant = GrantId::mint();
+    let token = AccessToken::mint();
+    let now = chrono::Utc::now();
+    hcp.insert_token(
+        &token.hash(),
+        &TokenRecord {
+            grant_id: grant.clone(),
+            minted_at: now,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        hcp.insert_tombstone(&Tombstone {
+            grant_id: grant.clone(),
+            revoked_at: now,
+            revoked_by: Vid::new("did:key:z6MkAdmin"),
+        })
+        .await
+        .unwrap()
+    );
+    let mut config = test_app_config(source.data_dir.clone());
+    config.vta_did = Some("did:example:restored".into());
+    let payload = export_from(&source, BackupEnvironment::Plain, &config).await;
+
+    let target = open_test_store().await;
+    let (after, _, _) = restore_into(&target, BackupEnvironment::Plain, payload, None, false).await;
+    let restored = HcpStores::open_with(|n| after.keyspace(n)).unwrap();
+    assert!(
+        restored.tombstone(&grant).await.unwrap().is_some(),
+        "the tombstone came back"
+    );
+    assert!(
+        restored.token(&token.hash()).await.unwrap().is_none(),
+        "a token hash is never restored"
+    );
+}
+
 /// Plain → hardened: the restore lands under the storage key the *restored*
 /// seed yields, and the JWT key goes where a hardened VTA looks for it.
 #[tokio::test]

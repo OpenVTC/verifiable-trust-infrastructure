@@ -93,7 +93,8 @@ Layer 4 (longest internal chain 4):
 
 Layer 5 (longest internal chain 5):
   vta-config             → vta-sdk, vti-common, vti-secrets
-  vta-hcp                → vta-audit, vta-keyspaces, vti-common, vti-specs-hcp
+  vta-hcp                → vta-audit, vta-keyspaces, vta-sdk, vti-common,
+                           vti-specs-hcp
   vta-sweepers           → vta-audit, vta-vault, vti-common
   vtc-client             → vta-sdk, vti-rooms, vti-specs
   vti-oob-server         → vti-common, vti-specs-core, vti-trust-task-server
@@ -169,7 +170,7 @@ Layer 9 (longest internal chain 9):
 | `vti-voting-service` | **The voting service** (`publish = false`): a host service holding ballot boxes for any number of communities, never a roster; TSP > DIDComm, HTTPS only as the sessionless cast door (VTI-VOT-004) (detail: `vti-voting-service/CLAUDE.md`) |
 | `vta-external` | **External accounts** (`external/*`): identities the VTA holds at clouds and third-party services, issuing short-lived downscoped credentials. Design: `docs/05-design-notes/vta-external-accounts.md` |
 | `vta-webvh` | WebVH hosting infrastructure for the `did:webvh` lifecycle and its other consumers |
-| `vta-hcp` | **The Human Context Protocol provider**: the VTA as HCP Provider and Authorization Service (grants, token hashes, tombstones, holds, entries, directives, notices) behind `vta-service`'s `hcp` feature, off by default. A skeleton until the HCP V0 tasks land; never depends on `vta-service`. Design: `docs/05-design-notes/hcp.md` |
+| `vta-hcp` | **The Human Context Protocol provider**: the VTA as HCP Provider and Authorization Service (grants, token hashes, tombstones, holds, entries, directives, notices) behind `vta-service`'s `hcp` feature, off by default: the `HcpProvider` contract, the per-request check and `VerifiedGrant`, hashed tokens, the stores, the `hcp.*` audit vocabulary and the fixture `StubHcp` (A2); never depends on `vta-service` (detail: `vta-hcp/CLAUDE.md`). Design: `docs/05-design-notes/hcp.md` |
 | `vta-policy` | Policy subsystem: the regorus (Rego) engine + default bundle, the DTTE consent model, decision evaluators, policy storage |
 | `vta-tee` | TEE bootstrap: attestation providers (Nitro / SEV-SNP / simulated), KMS attest/decrypt, storage-key derivation, CMS unwrap, the DynamoDB anti-rollback anchor MAC, Mode-B admin bootstrap + carve-out, the mnemonic-export guard. Behind the `tee` feature — keeps the AWS SDK stack out of the default build graph |
 | `vta-backup` | Encrypted full-state export and staged, boot-applied restore, portable between plain / hardened / TEE VTAs. Transfer plumbing is node-neutral in `vti_common::backup_transfer`; seed adoption is injected via `RestoreCommitter` |

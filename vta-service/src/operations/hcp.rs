@@ -1,0 +1,196 @@
+//! The Human Context Protocol provider's place in the VTA (feature `hcp`;
+//! docs/05-design-notes/hcp.md, task A2 of hcp-tasks.md).
+//!
+//! The provider itself is the `vta-hcp` subsystem crate. This module holds the
+//! three things only the service can supply it:
+//!
+//! - [`HcpState`]: the HCP keyspaces (under the VTA's at-rest encryption), the
+//!   policy, the keys, and the provider as `Arc<dyn HcpProvider>`. The provider
+//!   is [`vta_hcp::StubHcp`] until the task modules (A3–A6) land; the spine
+//!   (A8) calls whatever is installed here.
+//! - [`CustodyHcpKeys`]: `vta_hcp::HcpKeys` over key custody. The
+//!   `subject.id` and disclosure-`ref` keys are instance secrets derived from
+//!   the seed through `vta_keys::custody::derive_instance_secret` (custody
+//!   rule 8), so they need no stored secret, survive a backup and restore, and
+//!   never enter `vta-hcp`. Each output is HMAC-SHA256 under its key.
+//! - [`rebuild_index_after_restore`]: the HCP read index is excluded from
+//!   backup (hcp.md §7, §10), so a restore rebuilds it from the audit chain it
+//!   carried.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use hmac::{KeyInit, Mac};
+use sha2::Sha256;
+
+use vta_hcp::model::{EntryId, GrantId};
+use vta_hcp::{HcpError, HcpKeys, HcpPolicy, HcpProvider, HcpStores, StubHcp, Vid};
+use vti_common::store::KeyspaceHandle;
+
+use crate::error::AppError;
+use crate::keys::custody::{InstanceSecret, derive_instance_secret};
+use crate::keys::seed_store::SeedStore;
+
+/// `HcpKeys` through key custody (hcp.md §3: "the `subject.id` secret,
+/// reached only through key custody").
+pub struct CustodyHcpKeys {
+    keys_ks: KeyspaceHandle,
+    seed_store: Arc<dyn SeedStore>,
+}
+
+impl CustodyHcpKeys {
+    /// Over the `keys` keyspace and the seed store.
+    #[must_use]
+    pub fn new(keys_ks: KeyspaceHandle, seed_store: Arc<dyn SeedStore>) -> Self {
+        Self {
+            keys_ks,
+            seed_store,
+        }
+    }
+
+    /// HMAC-SHA256 of `parts`, each length-prefixed, under `which`. The key is
+    /// derived for this call and dropped (zeroized) before it returns.
+    async fn mac(&self, which: InstanceSecret, parts: &[&[u8]]) -> Result<String, HcpError> {
+        let key = derive_instance_secret(&self.keys_ks, &*self.seed_store, which)
+            .await
+            .map_err(|e| HcpError::Internal(format!("hcp instance secret: {e}")))?;
+        let mut mac = <hmac::Hmac<Sha256> as KeyInit>::new_from_slice(key.as_slice())
+            .map_err(|e| HcpError::Internal(format!("hmac key: {e}")))?;
+        for p in parts {
+            mac.update(&(p.len() as u64).to_be_bytes());
+            mac.update(p);
+        }
+        Ok(hex::encode(mac.finalize().into_bytes()))
+    }
+}
+
+#[async_trait]
+impl HcpKeys for CustodyHcpKeys {
+    async fn pairwise_subject_id(&self, client: &Vid) -> Result<String, HcpError> {
+        let tag = self
+            .mac(InstanceSecret::HcpSubjectId, &[client.as_str().as_bytes()])
+            .await?;
+        Ok(format!("urn:vti:hcp:subject:{tag}"))
+    }
+
+    async fn disclosure_ref(&self, grant: &GrantId, entry: &EntryId) -> Result<String, HcpError> {
+        self.mac(
+            InstanceSecret::HcpDisclosureRef,
+            &[grant.as_str().as_bytes(), entry.as_str().as_bytes()],
+        )
+        .await
+    }
+}
+
+/// The HCP provider as `AppState` holds it.
+#[derive(Clone)]
+pub struct HcpState {
+    /// The HCP keyspaces.
+    pub stores: HcpStores,
+    /// The provider: `StubHcp` until A3–A6.
+    pub provider: Arc<dyn HcpProvider>,
+    /// The provider policy.
+    pub policy: Arc<HcpPolicy>,
+    /// The custody-backed HCP secrets.
+    pub keys: Arc<dyn HcpKeys>,
+}
+
+impl HcpState {
+    /// Open the HCP keyspaces through `open` (which applies the VTA's at-rest
+    /// encryption) and install the stub provider. `vta_did` is the provider's
+    /// identifier in audit participants (HCP 8.2).
+    pub fn build<F>(
+        open: F,
+        keys_ks: KeyspaceHandle,
+        seed_store: Arc<dyn SeedStore>,
+        vta_did: Option<String>,
+    ) -> Result<Self, AppError>
+    where
+        F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
+    {
+        let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
+        let mut policy = HcpPolicy::default();
+        policy.provider_id = vta_did;
+        Ok(Self {
+            stores,
+            provider: Arc::new(StubHcp),
+            policy: Arc::new(policy),
+            keys: Arc::new(CustodyHcpKeys::new(keys_ks, seed_store)),
+        })
+    }
+}
+
+fn hcp_to_app(e: HcpError) -> AppError {
+    AppError::Internal(format!("hcp: {e}"))
+}
+
+/// Rebuild the HCP read index from the restored audit chain (the index is
+/// never backed up). Run by the restore before its stage is dropped, so a crash
+/// re-runs it.
+pub async fn rebuild_index_after_restore<F>(open: F) -> Result<usize, AppError>
+where
+    F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
+{
+    let audit = open(crate::keyspaces::AUDIT)?;
+    let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
+    vta_hcp::events::rebuild_index(&audit, &stores)
+        .await
+        .map_err(hcp_to_app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Mem(Vec<u8>);
+    impl SeedStore for Mem {
+        fn get(
+            &self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Option<Vec<u8>>, AppError>> + Send + '_>,
+        > {
+            let s = self.0.clone();
+            Box::pin(async move { Ok(Some(s)) })
+        }
+        fn set(
+            &self,
+            _: &[u8],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AppError>> + Send + '_>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn keys(seed: u8) -> (tempfile::TempDir, CustodyHcpKeys) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = vti_common::store::test_fixture::open_with_keyspaces(
+            dir.path(),
+            &[crate::keyspaces::KEYS],
+        )
+        .unwrap();
+        let ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
+        (dir, CustodyHcpKeys::new(ks, Arc::new(Mem(vec![seed; 32]))))
+    }
+
+    /// hcp.md §3, §11 decision 2: `subject.id` is pairwise per client, stable
+    /// for a seed, and a `ref` is grant-scoped; both come through key custody.
+    #[tokio::test]
+    async fn hcp_3_subject_id_is_pairwise_and_ref_is_grant_scoped() {
+        let (_d, k) = keys(3);
+        let a = Vid::new("did:key:z6MkA");
+        let b = Vid::new("did:key:z6MkB");
+        let sa = k.pairwise_subject_id(&a).await.unwrap();
+        assert_eq!(sa, k.pairwise_subject_id(&a).await.unwrap());
+        assert_ne!(sa, k.pairwise_subject_id(&b).await.unwrap());
+        let (_d2, other_seed) = keys(4);
+        assert_ne!(sa, other_seed.pairwise_subject_id(&a).await.unwrap());
+
+        let e = EntryId::new("urn:uuid:00000000-0000-4000-8000-000000000001");
+        let g1 = GrantId::mint();
+        let g2 = GrantId::mint();
+        let r1 = k.disclosure_ref(&g1, &e).await.unwrap();
+        assert_eq!(r1, k.disclosure_ref(&g1, &e).await.unwrap());
+        assert_ne!(r1, k.disclosure_ref(&g2, &e).await.unwrap());
+        assert!(!sa.contains(&r1));
+    }
+}

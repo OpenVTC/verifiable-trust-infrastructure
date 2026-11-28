@@ -156,6 +156,11 @@ impl EventOutcome {
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct HcpEvent {
+    /// The event's own id (a UUID): with `at`, the key of its index row, so
+    /// a rebuild from the chain lands every row where it was.
+    pub event_id: String,
+    /// When the act happened (the request's `now`). Set by [`record`].
+    pub at: Option<DateTime<Utc>>,
     /// The kind.
     pub kind: HcpEventKind,
     /// The outcome.
@@ -200,6 +205,8 @@ impl HcpEvent {
     #[must_use]
     pub fn new(kind: HcpEventKind, outcome: EventOutcome) -> Self {
         Self {
+            event_id: uuid::Uuid::new_v4().to_string(),
+            at: None,
             kind,
             outcome,
             grant_id: None,
@@ -285,30 +292,187 @@ impl HcpEvent {
     }
 }
 
+/// One row of `hcp_audit_index`: the chain row's facts, re-projected.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct IndexRow {
+    /// The chain row's actor (the proven issuer, else the sender).
+    pub actor: String,
+    /// The transport, as the chain row's `channel`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// The event.
+    pub event: HcpEvent,
+}
+
+/// The index key of an event: time-ordered, then by id.
+fn index_key(event: &HcpEvent) -> String {
+    let micros = event.at.map_or(0, |t| t.timestamp_micros().max(0));
+    format!("ev:{micros:020}:{}", event.event_id)
+}
+
+/// Every index row, oldest first (for A6's reads).
+pub async fn index_rows(stores: &crate::HcpStores) -> Result<Vec<IndexRow>, HcpError> {
+    let rows = stores.audit_index().prefix_iter_raw("ev:").await?;
+    rows.into_iter()
+        .map(|(_, v)| {
+            serde_json::from_slice(&v)
+                .map_err(|e| HcpError::Internal(format!("corrupt hcp audit index row: {e}")))
+        })
+        .collect()
+}
+
+/// The chain row's actor, channel and detail for `event` in `ctx`.
+fn chain_fields(ctx: &HcpCtx<'_>, event: &HcpEvent) -> Result<(String, String), HcpError> {
+    let origin = ctx.origin();
+    let actor = origin
+        .proven_issuer()
+        .unwrap_or_else(|| origin.sender())
+        .to_string();
+    let detail = serde_json::to_string(event)
+        .map_err(|e| HcpError::Internal(format!("hcp event encoding: {e}")))?;
+    Ok((actor, detail))
+}
+
+fn stamp(ctx: &HcpCtx<'_>, event: &HcpEvent) -> HcpEvent {
+    let mut ev = event.clone();
+    ev.at = Some(ctx.now());
+    if ev.security_alert {
+        tracing::warn!(
+            security_alert = true,
+            action = ev.kind.action(),
+            sender = %ctx.origin().sender(),
+            refusal = ev.refusal.as_deref().unwrap_or(""),
+            "HCP refusal an honest client never triggers"
+        );
+    }
+    ev
+}
+
+async fn write_index(ctx: &HcpCtx<'_>, actor: String, event: HcpEvent) {
+    let key = index_key(&event);
+    let row = IndexRow {
+        actor,
+        channel: Some(ctx.origin().transport().as_str().to_string()),
+        event,
+    };
+    if let Err(e) = ctx.stores().audit_index().insert(key, &row).await {
+        // The chain row landed and is the evidence; the index is rebuilt
+        // from it (`rebuild_index`).
+        tracing::error!(error = %e, "hcp audit index write failed; rebuild_index restores it");
+    }
+}
+
 /// Record `event` in the chained sink, then index it. Fails closed: a chain
 /// row that did not land is [`HcpError::AuditUnavailable`], and the caller
 /// must not perform the act (VTI-AUD-003). The actor is the request's proven
 /// issuer, else its sender; the channel its transport.
 pub async fn record(ctx: &HcpCtx<'_>, event: &HcpEvent) -> Result<(), HcpError> {
-    let _ = (ctx, event);
-    todo!("A2 phase 2: chain row via vta_audit::record_with_detail, then the index row")
+    let ev = stamp(ctx, event);
+    let (actor, detail) = chain_fields(ctx, &ev)?;
+    let resource = ev.grant_id.as_ref().map(GrantId::to_string);
+    vta_audit::record_with_detail(
+        ctx.audit(),
+        ev.kind.action(),
+        &actor,
+        resource.as_deref(),
+        ev.outcome.as_str(),
+        Some(ctx.origin().transport().as_str()),
+        None,
+        Some(&detail),
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, action = ev.kind.action(), "hcp audit row not written; refusing");
+        HcpError::AuditUnavailable
+    })?;
+    write_index(ctx, actor, ev).await;
+    Ok(())
 }
 
 /// [`record`] for revocation and its notices (HCP 6.2.1, 6.2.3): a failed
 /// write is reported (`audit.write_failure` and the failure counter, through
 /// `vta_audit::record_with_detail_best_effort`) and never refuses the act.
 pub async fn record_best_effort(ctx: &HcpCtx<'_>, event: &HcpEvent) {
-    let _ = (ctx, event);
-    todo!("A2 phase 2")
+    let ev = stamp(ctx, event);
+    let (actor, detail) = match chain_fields(ctx, &ev) {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::error!(error = %e, "hcp event not encodable; recording without detail");
+            (ctx.origin().sender().to_string(), String::new())
+        }
+    };
+    let resource = ev.grant_id.as_ref().map(GrantId::to_string);
+    vta_audit::record_with_detail_best_effort(
+        ctx.audit(),
+        ev.kind.action(),
+        &actor,
+        resource.as_deref(),
+        ev.outcome.as_str(),
+        Some(ctx.origin().transport().as_str()),
+        None,
+        (!detail.is_empty()).then_some(detail.as_str()),
+    )
+    .await;
+    write_index(ctx, actor, ev).await;
 }
 
 /// Rebuild `hcp_audit_index` from the chain: every `hcp.*` row of the `audit`
 /// keyspace, re-projected. Run after a restore (the index is not backed up)
 /// and whenever the index is found behind the chain. Returns the rows indexed.
+///
+/// Reads both row shapes the `audit` keyspace holds: the chained envelope and
+/// the flat entry of an unchained sink. A row that is neither, or an `hcp.*`
+/// row whose detail is not an [`HcpEvent`], is skipped: the index can only
+/// say what the chain says.
 pub async fn rebuild_index(
     audit: &vti_common::store::KeyspaceHandle,
     stores: &crate::HcpStores,
 ) -> Result<usize, HcpError> {
-    let _ = (audit, stores);
-    todo!("A2 phase 2")
+    use vta_audit::{VtaAuditEnvelope, VtaAuditEvent};
+    use vta_sdk::protocols::audit_management::list::AuditLogEntry;
+
+    let index = stores.audit_index();
+    for key in index.prefix_keys("ev:").await? {
+        index.remove(key).await?;
+    }
+    let mut n = 0;
+    for (_, raw) in audit.prefix_iter_raw("log:").await? {
+        let (actor, channel, action, detail) =
+            if let Ok(env) = serde_json::from_slice::<VtaAuditEnvelope>(&raw) {
+                let VtaAuditEvent::VtaOperation(op) = env.event else {
+                    continue;
+                };
+                (
+                    env.actor_did_plain.unwrap_or_default(),
+                    op.channel,
+                    op.action,
+                    op.detail,
+                )
+            } else if let Ok(flat) = serde_json::from_slice::<AuditLogEntry>(&raw) {
+                (flat.actor, flat.channel, flat.action, flat.detail)
+            } else {
+                continue;
+            };
+        if HcpEventKind::from_action(&action).is_none() {
+            continue;
+        }
+        let Some(event) = detail.and_then(|d| serde_json::from_str::<HcpEvent>(&d).ok()) else {
+            continue;
+        };
+        let key = index_key(&event);
+        index
+            .insert(
+                key,
+                &IndexRow {
+                    actor,
+                    channel,
+                    event,
+                },
+            )
+            .await?;
+        n += 1;
+    }
+    Ok(n)
 }
