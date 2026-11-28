@@ -369,6 +369,14 @@ Others:
   the agreed client contract; links the three VTI specification drafts
   (Appendix F entries, the `VTI-HCP-*` proposal, the Appendix H purpose-IRI
   change) and the editor questions the demo's evidence answers.
+- **[Admitting an applicant on witnessed relationship credentials — design](05-design-notes/witnessed-admission.md)** —
+  proposal: a join criterion that admits automatically on a VRC and its
+  `witnessed/1` VWC from a trusted witness, with the session's outcome evidence;
+  the four gaps on the join paths today, evidence carriage on submit and
+  present, binding to a VRC presented with the join (an open decision), and k of n later.
+- **[Admitting an applicant on witnessed relationship credentials — implementation plan](05-design-notes/witnessed-admission-plan.md)** —
+  the decisions, the steps across VTI, the Trust Task registry and the wallet,
+  the check at each step, the risks and the plan's history.
 - **[Application-state store](05-design-notes/appstate-store.md)** — the
   proposed third store (beside the secrets and credential vaults) for
   versioned, namespaced, per-context application JSON: why agent memory

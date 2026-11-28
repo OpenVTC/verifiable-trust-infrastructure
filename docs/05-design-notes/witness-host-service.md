@@ -322,7 +322,8 @@ They are **parties**, never witnesses:
 3. **P3 — the party side.** The VTA tasks that make it the party for its
    principal and store the VWC with its evidence (`vta/witness/*`,
    trust-tasks-tf #779 — done); the VTC's list of trusted witnesses and the
-   outcome-evidence pairing (done; the join paths carry no evidence yet).
+   outcome-evidence pairing (done; the join paths carry no evidence yet:
+   see [witnessed admission](witnessed-admission.md)).
 4. **Later.** VWC revocation through a status list.
 
 No VTI specification change is expected: this implements the host-service role
