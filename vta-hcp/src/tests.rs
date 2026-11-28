@@ -149,7 +149,7 @@ pub(crate) fn request_payload() -> grants_request::Payload {
 }
 
 /// Ask the stub for a grant on `thread`, as the agent.
-async fn issue(h: &Harness, thread: &str, now: DateTime<Utc>) -> IssuedGrant {
+pub(crate) async fn issue(h: &Harness, thread: &str, now: DateTime<Utc>) -> IssuedGrant {
     let origin = agent_origin(thread);
     let payload = request_payload();
     let out = StubHcp
@@ -230,7 +230,7 @@ pub(crate) fn assert_permission_denied(err: &HcpError) {
     assert_eq!(r.message(), PERMISSION_DENIED_MESSAGE);
 }
 
-fn read_preferences() -> Demand {
+pub(crate) fn read_preferences() -> Demand {
     Demand::read(Some(vec!["preferences".into()]), PURPOSE)
 }
 

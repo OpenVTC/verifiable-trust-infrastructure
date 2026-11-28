@@ -6,7 +6,7 @@
 //! | Methods | Module | Task |
 //! |---|---|---|
 //! | `request_grant`, `record_decision` | [`crate::request`] | A3 |
-//! | `revoke_grant`, `notice_answered` | [`StubHcp`] until A5 | A5 |
+//! | `revoke_grant`, `notice_answered` | [`crate::revoke`], [`crate::notify`] | A5 |
 //! | `query_entries`, `create_entry` | [`StubHcp`] until A4 | A4 |
 //! | `read_audit`, `disclosures_summary` | [`StubHcp`] until A6 | A6 |
 //!
@@ -73,24 +73,22 @@ impl HcpProvider for VtaHcp {
         self.stub.create_entry(ctx, author, payload).await
     }
 
-    // A5 replaces this delegation with `revoke::revoke_grant`.
     async fn revoke_grant(
         &self,
         ctx: &HcpCtx<'_>,
         by: &ManagementAuthority,
         payload: &grants_revoke::Payload,
     ) -> Result<RevokeOutcome, HcpError> {
-        self.stub.revoke_grant(ctx, by, payload).await
+        crate::revoke::revoke_grant(ctx, by, payload).await
     }
 
-    // A5 replaces this delegation with `notify::notice_answered`.
     async fn notice_answered(
         &self,
         ctx: &HcpCtx<'_>,
         notice: &NoticeId,
         answer: NoticeAnswer,
     ) -> Result<(), HcpError> {
-        self.stub.notice_answered(ctx, notice, answer).await
+        crate::notify::notice_answered(ctx, notice, answer).await
     }
 
     // A6 replaces this delegation with `audit::read`.

@@ -759,6 +759,30 @@ const BEARER_RESPONSES: &[&str] = &[
     vta_sdk::trust_tasks::TASK_VTA_PCS_ATTEST_0_1,
 ];
 
+/// The tasks no node-side bound may limit, delay or condition: the person's
+/// revocation of an HCP grant (HCP 6.2.1, 6.2.3; hcp.md §8, decision 8).
+///
+/// A code-level list, never a setting: neither the operation budget
+/// ([`operation_budget::OperationBudget::charge`], for a caller with standing)
+/// nor the policy gate (`policy_gate`, whatever an operator's rules or Rego
+/// policies say) is consulted for a task listed here. The authentication and
+/// authority checks still apply in full: an unlisted caller is refused by the
+/// task itself, and a caller without standing is still charged to the
+/// unauthenticated budget, so the list is no way past either. VTI-TRN-029
+/// requires every task to be bounded per subject; this exemption is the
+/// divergence hcp.md §12 records. `unconditioned_census` holds the list to
+/// exactly these tasks, each with its reason.
+pub(crate) const UNCONDITIONED_URIS: &[&str] = &[
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_REVOKE_0_1,
+];
+
+/// Whether `type_uri` is one of [`UNCONDITIONED_URIS`].
+pub(crate) fn is_unconditioned(type_uri: &str) -> bool {
+    let bare = type_uri.split('#').next().unwrap_or(type_uri);
+    UNCONDITIONED_URIS.contains(&bare)
+}
+
 /// Whether a successful response to `type_uri` is kept in the
 /// duplicate-execution record for a redelivery: not when its task discloses a
 /// secret (its class), carries a bearer credential ([`BEARER_RESPONSES`]) or
@@ -1283,6 +1307,12 @@ pub(crate) async fn accept_from_proven_sender(
             // collects on its next connection) is today's behaviour, so it is
             // consumed quietly and the mediator is not asked again for a while
             // (`messaging::mediator_wake`, #2663).
+            // A client refusing an HCP revocation notice: a non-retryable
+            // error ends its delivery as abandoned (hcp.md §8).
+            #[cfg(feature = "hcp")]
+            if hcp::notice_error(state, sender_vid, body).await {
+                return silent();
+            }
             if crate::messaging::mediator_wake::note_refusal(sender_vid) {
                 tracing::debug!(
                     sender = %sender_vid,

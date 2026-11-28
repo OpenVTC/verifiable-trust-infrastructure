@@ -222,6 +222,16 @@ pub trait PushReissuer: Send + Sync {
     /// `previous` still carries its own proof, so an implementation can sign
     /// `next` the way `previous` was signed.
     async fn sign_new_attempt(&self, previous: &Value, next: &mut Value) -> Result<(), AppError>;
+
+    /// Whether the node still owes the recipient `document`, a push made with
+    /// [`push_trust_task_until_answered`]. Asked before every scheduled
+    /// attempt and on every sweep: `false` — the recipient answered it, or
+    /// refused it for good — ends the push ([`WITHDRAWN`]) with no further
+    /// attempt. A plain push is never asked.
+    async fn still_owed(&self, document: &Value) -> bool {
+        let _ = document;
+        true
+    }
 }
 
 /// The node's running messaging.
@@ -291,6 +301,35 @@ const FINISHED_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// collection besides.
 pub const MAX_REISSUES: u32 = 12;
 
+/// The first wait between attempts at a push made with
+/// [`push_trust_task_until_answered`], doubled after every attempt
+/// ([`answer_backoff`]): attempts go out about 0, 1, 3, 7, 15, 31 and 63
+/// minutes after the first, so at least five within the first hour (HCP 9.9).
+pub const ANSWER_FIRST_BACKOFF: Duration = Duration::from_secs(60);
+
+/// The longest wait between attempts at a push made with
+/// [`push_trust_task_until_answered`].
+pub const ANSWER_MAX_BACKOFF: Duration = Duration::from_secs(4 * 60 * 60);
+
+/// The [`PushOutcome::evidence`] of a push made with
+/// [`push_trust_task_until_answered`] that the node stopped owing: the
+/// recipient answered it, or refused it for good.
+pub const WITHDRAWN: &str = "withdrawn";
+
+/// The [`PushOutcome::evidence`] of a push made with
+/// [`push_trust_task_until_answered`] that reached its deadline unanswered.
+pub const UNANSWERED: &str = "unanswered";
+
+/// How long to wait after attempt `sent` (counting from 1) before the next:
+/// [`ANSWER_FIRST_BACKOFF`], doubled per attempt, capped at
+/// [`ANSWER_MAX_BACKOFF`].
+pub fn answer_backoff(sent: u32) -> Duration {
+    let doublings = sent.saturating_sub(1).min(16);
+    ANSWER_FIRST_BACKOFF
+        .saturating_mul(1u32 << doublings)
+        .min(ANSWER_MAX_BACKOFF)
+}
+
 /// Transport ids the TSP and REST transports are registered under.
 /// Kept at their original values so attempts queued before the move to
 /// `vti-common` still drain after an upgrade.
@@ -331,6 +370,22 @@ struct PushRecord {
     queued_at_ms: u64,
     #[serde(default)]
     outcome: Option<PushOutcome>,
+    /// Present for a push made with [`push_trust_task_until_answered`]: it is
+    /// settled by the recipient's answer, never by delivery evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    until_answered: Option<UntilAnswered>,
+}
+
+/// The schedule of a push that repeats until its recipient answers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct UntilAnswered {
+    /// Attempts made so far, the first included.
+    sent: u32,
+    /// When the next attempt is due, epoch milliseconds; `None` while an
+    /// attempt is in flight.
+    #[serde(default)]
+    next_at_ms: Option<u64>,
 }
 
 /// How a push ended.
@@ -539,6 +594,14 @@ fn may_reissue(ctx: &PushContext<'_>, record: &PushRecord, now: DateTime<Utc>) -
 /// carries on with what it has, which is what the engine did before it could
 /// re-issue at all.
 async fn reissue(ctx: &PushContext<'_>, record: &mut PushRecord) -> bool {
+    reissue_with(ctx, record, true).await
+}
+
+/// [`reissue`]; `counted` holds it to [`MAX_REISSUES`]. A push made with
+/// [`push_trust_task_until_answered`] issues one new attempt per scheduled
+/// attempt, bounded by its schedule and deadline instead, so those are not
+/// counted.
+async fn reissue_with(ctx: &PushContext<'_>, record: &mut PushRecord, counted: bool) -> bool {
     let Some(signer) = ctx.reissuer else {
         warn!(
             push = %record.id,
@@ -548,7 +611,7 @@ async fn reissue(ctx: &PushContext<'_>, record: &mut PushRecord) -> bool {
         );
         return false;
     };
-    if record.reissues >= MAX_REISSUES {
+    if counted && record.reissues >= MAX_REISSUES {
         warn!(
             push = %record.id,
             recipient = %record.recipient,
@@ -580,7 +643,9 @@ async fn reissue(ctx: &PushContext<'_>, record: &mut PushRecord) -> bool {
         .unwrap_or_default()
         .to_string();
     record.document = next;
-    record.reissues += 1;
+    if counted {
+        record.reissues += 1;
+    }
     info!(
         push = %record.id,
         recipient = %record.recipient,
@@ -796,6 +861,41 @@ pub async fn push_trust_task(
     document: Value,
     deliver_by: Duration,
 ) -> Result<String, AppError> {
+    push(ctx, recipient, document, deliver_by, false).await
+}
+
+/// [`push_trust_task`] for a document the recipient must **answer** — an HCP
+/// revocation notice, which counts as delivered only when the client
+/// acknowledges it (hcp.md §8; `hcp/grants/revoked`, "Delivery rules carried
+/// from HCP"). The same engine, one retry owner, with one difference: delivery
+/// evidence — a mediator's hand-off, a collection, a receipt, a 2xx — does not
+/// settle the push. Each attempt that settles, delivered or not, is followed by
+/// another after [`answer_backoff`], every one a **new attempt** (a fresh `id`
+/// and `issuedAt`, signed again by the node's [`PushReissuer`], the `threadId`
+/// and payload unchanged), until:
+///
+/// - the node no longer owes it ([`PushReissuer::still_owed`]: the recipient
+///   acknowledged it, or refused it for good) — [`WITHDRAWN`]; or
+/// - `deliver_by` passes — [`UNANSWERED`]. No attempt is queued after it, and
+///   the attempt in flight is never given a window past it.
+///
+/// Escalation across transports works as for any push.
+pub async fn push_trust_task_until_answered(
+    ctx: &PushContext<'_>,
+    recipient: &str,
+    document: Value,
+    deliver_by: Duration,
+) -> Result<String, AppError> {
+    push(ctx, recipient, document, deliver_by, true).await
+}
+
+async fn push(
+    ctx: &PushContext<'_>,
+    recipient: &str,
+    document: Value,
+    deliver_by: Duration,
+    until_answered: bool,
+) -> Result<String, AppError> {
     let (plan, reach) = plan(ctx, recipient).await?;
     let id = uuid::Uuid::new_v4().to_string();
     let mut remaining = plan;
@@ -814,6 +914,10 @@ pub async fn push_trust_task(
         queued_at_ms: 0,
         outcome: None,
         reissues: 0,
+        until_answered: until_answered.then_some(UntilAnswered {
+            sent: 1,
+            next_at_ms: None,
+        }),
     };
     // An attempt that cannot even be queued moves straight on; only when no
     // transport will take it is the push refused.
@@ -988,6 +1092,9 @@ pub async fn sweep(ctx: &PushContext<'_>) -> Result<(), AppError> {
             if now.saturating_sub(outcome.at_ms) > FINISHED_RETENTION.as_millis() as u64 {
                 ctx.records.remove(record_key(&record.id)).await?;
             }
+            continue;
+        }
+        if record.until_answered.is_some() && !answer_pass(ctx, &outbox, &mut record, now).await? {
             continue;
         }
         let entry = outbox
@@ -1285,7 +1392,119 @@ pub async fn stored_message_id(
         .and_then(|e| e.hop_id))
 }
 
+/// The part of a sweep pass only a push made with
+/// [`push_trust_task_until_answered`] has. `false` when it has dealt with the
+/// record this pass (ended it, or is waiting for its next attempt); `true` when
+/// an attempt is in flight and the ordinary pass should judge it.
+async fn answer_pass(
+    ctx: &PushContext<'_>,
+    outbox: &crate::outbox_store::VtiOutboxStore,
+    record: &mut PushRecord,
+    now: u64,
+) -> Result<bool, AppError> {
+    let Some(schedule) = record.until_answered else {
+        return Ok(true);
+    };
+    // Answered (or refused for good): nothing more is sent, and the attempt in
+    // flight, if it has not been handed off, is withdrawn.
+    let owed = match ctx.reissuer {
+        Some(node) => node.still_owed(&record.document).await,
+        None => true,
+    };
+    if !owed {
+        abandon_attempt(outbox, &record.attempt_key).await;
+        settle(ctx, record, false, WITHDRAWN).await?;
+        return Ok(false);
+    }
+    let Some(next_at) = schedule.next_at_ms else {
+        return Ok(true);
+    };
+    if now >= record.deadline_ms {
+        settle(ctx, record, false, UNANSWERED).await?;
+        return Ok(false);
+    }
+    if now < next_at {
+        return Ok(false);
+    }
+    // The next attempt: always a new document (a fresh `id` and `issuedAt`),
+    // on the best transport the recipient offers now.
+    if !reissue_with(ctx, record, false).await {
+        // No signature, no attempt; try again on the next pass.
+        return Ok(false);
+    }
+    if let Ok((fresh, reach)) = plan(ctx, &record.recipient).await
+        && !fresh.is_empty()
+    {
+        let mut fresh = fresh;
+        record.current = fresh.remove(0);
+        record.remaining = fresh;
+        record.peer_tsp_mediator = reach.tsp_mediator;
+        record.rest_base = reach.rest_base;
+    }
+    record.attempt += 1;
+    record.until_answered = Some(UntilAnswered {
+        sent: schedule.sent.saturating_add(1),
+        next_at_ms: None,
+    });
+    if let Err(e) = queue_attempt(ctx, record, None).await {
+        warn!(push = %record.id, error = %e, "could not queue the next attempt; rescheduling");
+        schedule_next(ctx, record).await?;
+    }
+    Ok(false)
+}
+
+/// Schedule the next attempt at a push made with
+/// [`push_trust_task_until_answered`], after [`answer_backoff`], or end it
+/// [`UNANSWERED`] when that would fall at or after its deadline.
+async fn schedule_next(ctx: &PushContext<'_>, record: &mut PushRecord) -> Result<(), AppError> {
+    let Some(schedule) = record.until_answered else {
+        return Ok(());
+    };
+    let next_at = now_ms().saturating_add(answer_backoff(schedule.sent).as_millis() as u64);
+    if next_at >= record.deadline_ms {
+        return settle(ctx, record, false, UNANSWERED).await;
+    }
+    record.until_answered = Some(UntilAnswered {
+        sent: schedule.sent,
+        next_at_ms: Some(next_at),
+    });
+    debug!(
+        push = %record.id,
+        attempts = schedule.sent,
+        "attempt settled without an answer; the next is scheduled"
+    );
+    store_record(ctx, record).await
+}
+
+/// An attempt settled — collected, receipted, answered 2xx, unconfirmable, or
+/// out of transports. A plain push ends here; one made with
+/// [`push_trust_task_until_answered`] is settled only by its answer or its
+/// deadline, so it schedules its next attempt instead.
 async fn finish(
+    ctx: &PushContext<'_>,
+    record: &mut PushRecord,
+    delivered: bool,
+    evidence: &str,
+) -> Result<(), AppError> {
+    if record.until_answered.is_some() && now_ms() < record.deadline_ms {
+        return schedule_next(ctx, record).await;
+    }
+    let evidence = if record.until_answered.is_some() {
+        UNANSWERED
+    } else {
+        evidence
+    };
+    settle(
+        ctx,
+        record,
+        delivered && record.until_answered.is_none(),
+        evidence,
+    )
+    .await
+}
+
+/// Record how a push ended, for good.
+async fn settle(
     ctx: &PushContext<'_>,
     record: &mut PushRecord,
     delivered: bool,
@@ -1969,6 +2188,7 @@ mod tests {
             recipient: "did:example:peer".into(),
             document: serde_json::json!({ "type": "x" }),
             reissues: 0,
+            until_answered: None,
             remaining: Vec::new(),
             current: Protocol::Rest,
             attempt_key: String::new(),
@@ -2168,6 +2388,7 @@ mod receipt_tests {
                 deadline_ms: now_ms() + 3_600_000,
                 queued_at_ms: now_ms(),
                 outcome: None,
+                until_answered: None,
             };
             self.records
                 .insert(record_key(&record.id), &record)
@@ -2183,6 +2404,30 @@ mod receipt_tests {
             entry.state = OutboxState::Sent;
             entry.hop_id = Some("hop-1".into());
             self.outbox.put(entry).await.unwrap();
+        }
+
+        /// Make push `p1` one that repeats until answered: attempts `sent`,
+        /// the next due at `next_at_ms`, ending at `deadline_ms`.
+        async fn until_answered(&self, sent: u32, next_at_ms: Option<u64>, deadline_ms: u64) {
+            let mut record = load_record(&self.records, "p1").await.unwrap().unwrap();
+            record.until_answered = Some(UntilAnswered { sent, next_at_ms });
+            record.deadline_ms = deadline_ms;
+            record.document = json!({
+                "id": "urn:uuid:attempt-1",
+                "type": "https://trusttasks.org/spec/hcp/grants/revoked/0.1",
+                "threadId": "urn:uuid:notice",
+                "issuedAt": "2026-01-01T00:00:00Z",
+                "payload": { "noticeId": "urn:uuid:notice" },
+                "proof": { "proofValue": "old" },
+            });
+            self.records
+                .insert(record_key("p1"), &record)
+                .await
+                .unwrap();
+        }
+
+        async fn record(&self) -> PushRecord {
+            load_record(&self.records, "p1").await.unwrap().unwrap()
         }
 
         async fn state(&self) -> OutboxState {
@@ -2365,5 +2610,152 @@ mod receipt_tests {
             affinidi_tdk::messaging::delivery::tsp_delivery_id(&body).as_deref(),
             Some("p1:0:tsp")
         );
+    }
+
+    /// A node that signs every new attempt, and owes the push while `owed`.
+    struct Node {
+        owed: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl PushReissuer for Node {
+        async fn sign_new_attempt(
+            &self,
+            _previous: &Value,
+            next: &mut Value,
+        ) -> Result<(), AppError> {
+            next["proof"] = json!({ "proofValue": "fresh" });
+            Ok(())
+        }
+        async fn still_owed(&self, _document: &Value) -> bool {
+            self.owed
+        }
+    }
+
+    /// HCP 9.9 as the suite carries it: at least five attempts within the
+    /// first hour, with exponential backoff, and no wait past the cap.
+    #[test]
+    fn hcp_9_9_an_answered_push_makes_five_attempts_within_the_first_hour() {
+        let mut at = Duration::ZERO;
+        let mut within_hour = 1; // the first, at once
+        for sent in 1..20 {
+            at += answer_backoff(sent);
+            if at <= Duration::from_secs(3600) {
+                within_hour += 1;
+            }
+            assert!(answer_backoff(sent) <= ANSWER_MAX_BACKOFF);
+        }
+        assert!(within_hour >= 5, "{within_hour}");
+        assert!(answer_backoff(2) == 2 * answer_backoff(1), "exponential");
+    }
+
+    /// hcp.md §8: delivery evidence — here the recipient's own receipt — does
+    /// not settle a push that waits for an answer; its next attempt is
+    /// scheduled after the backoff instead.
+    #[tokio::test]
+    async fn hcp_8_delivery_evidence_alone_does_not_settle_an_answered_push() {
+        let f = fixture(HashMap::new()).await;
+        f.sent_push(DeliveryScope::Relayed, false).await;
+        f.until_answered(1, None, now_ms() + 86_400_000).await;
+        f.receipt_from(ALICE, "p1:0:didcomm");
+        settle().await;
+        assert_eq!(f.state().await, OutboxState::Delivered);
+        let ctx = PushContext {
+            reissuer: Some(&Node { owed: true }),
+            ..f.ctx()
+        };
+        sweep(&ctx).await.unwrap();
+        assert!(f.outcome().await.is_none(), "still owed, so not finished");
+        let next = f.record().await.until_answered.unwrap().next_at_ms.unwrap();
+        let wait = next.saturating_sub(now_ms());
+        assert!((55_000..=60_000).contains(&wait), "{wait}");
+
+        // So is an attempt relayed with no evidence path at all.
+        let g = fixture(HashMap::new()).await;
+        g.sent_push(DeliveryScope::Relayed, true).await;
+        g.until_answered(3, None, now_ms() + 86_400_000).await;
+        sweep(&PushContext {
+            reissuer: Some(&Node { owed: true }),
+            ..g.ctx()
+        })
+        .await
+        .unwrap();
+        assert!(g.outcome().await.is_none());
+        assert!(
+            g.record()
+                .await
+                .until_answered
+                .unwrap()
+                .next_at_ms
+                .is_some()
+        );
+    }
+
+    /// The suite's "Delivery rules carried from HCP": every attempt is a new
+    /// document — a fresh `id` and `issuedAt` and proof — in the notice's
+    /// thread, with the payload unchanged.
+    #[tokio::test]
+    async fn hcp_8_each_attempt_is_a_fresh_document_in_the_same_thread() {
+        let f = fixture(HashMap::new()).await;
+        f.sent_push(DeliveryScope::Relayed, false).await;
+        f.until_answered(2, Some(now_ms() - 1), now_ms() + 86_400_000)
+            .await;
+        sweep(&PushContext {
+            reissuer: Some(&Node { owed: true }),
+            ..f.ctx()
+        })
+        .await
+        .unwrap();
+        let record = f.record().await;
+        let doc = &record.document;
+        assert_ne!(doc["id"], "urn:uuid:attempt-1");
+        assert_ne!(doc["issuedAt"], "2026-01-01T00:00:00Z");
+        assert_eq!(doc["threadId"], "urn:uuid:notice");
+        assert_eq!(doc["payload"]["noticeId"], "urn:uuid:notice");
+        assert_eq!(doc["proof"]["proofValue"], "fresh");
+        assert_eq!(record.until_answered.unwrap().sent, 3);
+        assert_eq!(record.reissues, 0, "scheduled attempts spend no re-issue");
+        assert!(record.outcome.is_none());
+    }
+
+    /// An answer ends the push: once the node no longer owes it, nothing more
+    /// is sent and the push records `withdrawn`.
+    #[tokio::test]
+    async fn hcp_8_an_answer_ends_the_push() {
+        let f = fixture(HashMap::new()).await;
+        f.sent_push(DeliveryScope::Relayed, false).await;
+        f.until_answered(2, Some(now_ms() - 1), now_ms() + 86_400_000)
+            .await;
+        sweep(&PushContext {
+            reissuer: Some(&Node { owed: false }),
+            ..f.ctx()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            f.outcome().await.map(|(d, _, e)| (d, e)),
+            Some((false, WITHDRAWN.to_string()))
+        );
+        assert_eq!(f.record().await.document["id"], "urn:uuid:attempt-1");
+    }
+
+    /// The suite's 24-hour bound: no attempt is made at or after the push's
+    /// deadline; it ends `unanswered`.
+    #[tokio::test]
+    async fn hcp_8_nothing_is_sent_after_the_deadline() {
+        let f = fixture(HashMap::new()).await;
+        f.sent_push(DeliveryScope::Relayed, false).await;
+        f.until_answered(9, Some(now_ms() - 10), now_ms() - 1).await;
+        sweep(&PushContext {
+            reissuer: Some(&Node { owed: true }),
+            ..f.ctx()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            f.outcome().await.map(|(d, _, e)| (d, e)),
+            Some((false, UNANSWERED.to_string()))
+        );
+        assert_eq!(f.record().await.document["id"], "urn:uuid:attempt-1");
     }
 }

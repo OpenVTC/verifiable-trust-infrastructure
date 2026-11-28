@@ -130,7 +130,15 @@ impl OperationBudget {
     /// Charge one request for `type_uri` from `caller`: a client to its own
     /// share first, then to the appliance budget; a sender without standing to
     /// the unauthenticated budget only.
+    ///
+    /// A task on the code-level [`super::UNCONDITIONED_URIS`] list (the
+    /// person's HCP revocation, HCP 6.2.1) is never charged to a client: no
+    /// bound may refuse it. A sender without standing is charged as ever, so
+    /// the list is no way for a stranger past the unauthenticated budget.
     pub(crate) fn charge(&self, caller: Caller<'_>, type_uri: &str) -> Result<(), Refused> {
+        if matches!(caller, Caller::Client(_)) && super::is_unconditioned(type_uri) {
+            return Ok(());
+        }
         self.0.charge(caller, type_uri)
     }
 }

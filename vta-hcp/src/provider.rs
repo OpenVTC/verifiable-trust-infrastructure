@@ -184,7 +184,7 @@ pub enum EntryAuthor {
 }
 
 /// The notice a revocation must send (A5): the spine pushes
-/// `hcp/grants/revoked` through `push_trust_task`, a fresh document per
+/// `hcp/grants/revoked` through `push_trust_task_until_answered`, a fresh document per
 /// attempt with this stable `noticeId`.
 #[derive(Debug, Clone)]
 #[non_exhaustive]

@@ -33,6 +33,9 @@ This crate must never depend on `vta-service`, which depends on it
 | The client is registered at approval, never from the request, its `issuer` VID the notice VID (question 52) | `request::record_decision`; `request::shown_client_name`, `request::operator` |
 | The person is shown the six §5.1 effect kinds, each with a `summary` | `request::effects`, `request::EFFECT_KINDS` |
 | Within the hour, the same grant and a new token, no second `grant.issued` | `request::request_grant` (`HoldState::Approved`) |
+| A revoke takes effect at once and records one `grant.revoked`, best effort; a repeat or an expired grant succeeds quietly, an unknown one is `permissionDenied` | `revoke::revoke_grant` (tombstone first, `insert_if_absent`) |
+| A notice goes only to a client holding an entry disclosed under the grant, at its registered VID | `revoke::holds_disclosed_entries`, `notify::plan_notice` |
+| A notice ends once — acknowledged by the VID it went to, refused for good, or 24 hours unanswered — recording `revocation.notified` once | `notify::notice_answered` (sender checked), `notify::expire_due`, `notify::still_owed` (what the push engine asks before each attempt) |
 
 ## The contract other tasks build on
 
@@ -51,7 +54,7 @@ method calls its task module; a method whose task has not landed delegates to
 | Methods | Today | Replaced by |
 |---|---|---|
 | `request_grant`, `record_decision` | `request` (A3) | — |
-| `revoke_grant`, `notice_answered` | `StubHcp` | A5's `revoke`, `notify` |
+| `revoke_grant`, `notice_answered` | `revoke`, `notify` (A5) | — |
 | `query_entries`, `create_entry` | `StubHcp` | A4's `entries` |
 | `read_audit`, `disclosures_summary` | `StubHcp` | A6's `audit`, `disclosures` |
 

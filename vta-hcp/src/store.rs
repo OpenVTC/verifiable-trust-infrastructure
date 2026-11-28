@@ -264,6 +264,13 @@ impl HcpStores {
         Ok(self.notices.insert(notice_key(&rec.notice_id), rec).await?)
     }
 
+    /// Every notice, oldest first.
+    pub async fn notices(&self) -> Result<Vec<NoticeRecord>, HcpError> {
+        let mut all: Vec<NoticeRecord> = all_under(&self.notices, "notice:").await?;
+        all.sort_by_key(|a| a.first_attempt_at);
+        Ok(all)
+    }
+
     /// Every notice sent for `grant`, oldest first.
     pub async fn notices_for(&self, grant: &GrantId) -> Result<Vec<NoticeRecord>, HcpError> {
         let mut all: Vec<NoticeRecord> = all_under(&self.notices, "notice:").await?;
