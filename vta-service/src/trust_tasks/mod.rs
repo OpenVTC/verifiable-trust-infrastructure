@@ -109,6 +109,9 @@ mod discovery;
 #[cfg(test)]
 mod error_code_census;
 mod external;
+/// The `hcp/*` tasks (feature `hcp`, docs/05-design-notes/hcp.md).
+#[cfg(feature = "hcp")]
+pub(crate) mod hcp;
 mod health;
 mod helpers;
 mod idempotency;
@@ -316,6 +319,18 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_DID_MANAGEMENT_SERVER_STATS_SYNC_0_1,
     vta_sdk::trust_tasks::TASK_DID_MANAGEMENT_REGISTRY_ADMIN_REGISTER_0_2,
     vta_sdk::trust_tasks::TASK_DID_MANAGEMENT_REGISTRY_DEREGISTER_0_1,
+    // The Human Context Protocol — requires `hcp` (docs/05-design-notes/hcp.md).
+    // The six served tasks are `dispatch_table!` entries under the feature.
+    // `hcp/grants/revoked` is an outbound producer URI like the did-management
+    // ones above: the VTA sends the notice and receives only its
+    // acknowledgement (`hcp::handle_notice_answer`).
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_REQUEST_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_REVOKE_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_REVOKED_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_QUERY_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CREATE_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_AUDIT_READ_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
 ];
 
 /// URIs this dispatcher serves that the published Trust-Tasks registry does
@@ -695,7 +710,8 @@ async fn validate_payload(
             // person wrote for themselves, that value must not reach a log
             // (`rooms/keys/label/0.1` recipient item 10); the caller, who wrote it, still
             // gets the full reason.
-            if carries_personal_state(type_uri) {
+            // Nor may an HCP access token (hcp.md §3, "Retained copies").
+            if carries_personal_state(type_uri) || carries_token(type_uri) {
                 tracing::info!(type_uri, "payload failed schema validation");
             } else {
                 tracing::info!(type_uri, error = %e, "payload failed schema validation");
@@ -753,7 +769,71 @@ fn records_response(type_uri: &str) -> bool {
     let bare = type_uri.split('#').next().unwrap_or(type_uri);
     let discloses_secret = class_for(bare)
         .is_some_and(|class| class.exposure.discloses == crate::policy::Discloses::Secret);
-    !(discloses_secret || BEARER_RESPONSES.contains(&bare) || carries_personal_state(bare))
+    !(discloses_secret
+        || BEARER_RESPONSES.contains(&bare)
+        || carries_personal_state(bare)
+        || response_carries_token(bare))
+}
+
+/// Whether a response to `type_uri` carries an HCP access token
+/// ([`hcp::response_carries_token`]); never with the `hcp` feature off.
+fn response_carries_token(type_uri: &str) -> bool {
+    #[cfg(feature = "hcp")]
+    {
+        hcp::response_carries_token(type_uri)
+    }
+    #[cfg(not(feature = "hcp"))]
+    {
+        let _ = type_uri;
+        false
+    }
+}
+
+/// Whether a request or response of `type_uri` carries an HCP access token, so
+/// its payload is never quoted in a log ([`hcp::carries_token`]).
+fn carries_token(type_uri: &str) -> bool {
+    #[cfg(feature = "hcp")]
+    {
+        hcp::carries_token(type_uri)
+    }
+    #[cfg(not(feature = "hcp"))]
+    {
+        let _ = type_uri;
+        false
+    }
+}
+
+/// Whether a duplicate of an answered `type_uri`, whose response was not
+/// recorded, reaches its handler again instead of being absorbed in silence
+/// ([`hcp::reissued_on_redelivery`]: a re-delivered `hcp/grants/request` is
+/// answered with a newly minted token for the same grant).
+fn reissued_on_redelivery(type_uri: &str) -> bool {
+    #[cfg(feature = "hcp")]
+    {
+        hcp::reissued_on_redelivery(type_uri)
+    }
+    #[cfg(not(feature = "hcp"))]
+    {
+        let _ = type_uri;
+        false
+    }
+}
+
+/// Whether `body` is a client's acknowledgement of an HCP revocation notice
+/// ([`hcp::is_notice_answer`]), which the spine dispatches rather than drops.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+fn is_hcp_notice_answer(body: &[u8]) -> bool {
+    #[cfg(feature = "hcp")]
+    {
+        ceremony::peek_type_uri(body)
+            .as_deref()
+            .is_some_and(hcp::is_notice_answer)
+    }
+    #[cfg(not(feature = "hcp"))]
+    {
+        let _ = body;
+        false
+    }
 }
 
 /// Whether the spine may name a received task in its receipt log. Not a read-marker set:
@@ -1234,9 +1314,15 @@ pub(crate) async fn accept_from_proven_sender(
         // A reply by its *type* that no waiter took (it outlived its waiter)
         // is not a request either: dispatching it answers a peer that asked
         // for nothing with an `unsupportedType` error (#1949).
+        // Except a client's acknowledgement of an HCP revocation notice: the
+        // notice is retried for up to a day, long after any waiter, and the
+        // acknowledgement is what ends it (hcp.md §8). It goes through the
+        // request path below — bound to its sender, admitted only through
+        // `hcp::is_context_client_task`, freshness and replay checked.
         Inbound::Response
-            if serde_json::from_slice::<Value>(body)
-                .is_ok_and(|v| vta_sdk::inbound::names_a_reply(&v)) =>
+            if !is_hcp_notice_answer(body)
+                && serde_json::from_slice::<Value>(body)
+                    .is_ok_and(|v| vta_sdk::inbound::names_a_reply(&v)) =>
         {
             tracing::debug!(sender = %sender_vid, "inbound response had no waiter — dropped");
             silent()
@@ -2033,6 +2119,17 @@ async fn dispatch_trust_task_validated(
         .await
     {
         Ok(Acceptance::Fresh(claim)) => claim,
+        // A re-delivered `hcp/grants/request` whose first execution finished:
+        // its response carried a token and so was never recorded, and the
+        // protocol answers the copy with a newly minted token for the same
+        // grant (hcp.md §5.2), so it reaches the handler again. The claim
+        // stands as it is; nothing is recorded for the copy.
+        Ok(Acceptance::Duplicate {
+            prior_response: None,
+            in_flight: false,
+        }) if reissued_on_redelivery(&doc.type_uri.for_routing().to_string()) => {
+            return dispatch_claimed(state, auth, doc).await;
+        }
         Ok(Acceptance::Duplicate {
             prior_response,
             in_flight,
@@ -2318,6 +2415,14 @@ async fn dispatch_claimed(
                 transport: auth.did.clone(),
             }),
         );
+    }
+
+    // A client's acknowledgement of an HCP revocation notice: a `#response`,
+    // so not a dispatch-table entry (discovery would list it), and the answer
+    // to the VTA's own notice, so not gated by policy (hcp.md §8).
+    #[cfg(feature = "hcp")]
+    if hcp::is_notice_answer(&type_uri) {
+        return hcp::handle_notice_answer(state, auth, doc).await;
     }
 
     // Idempotency claim. Only bites when the document carries an
@@ -3660,6 +3765,32 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_AGENT_NAME_ENABLE_1_0 => webvh::handle_agent_name_enable
         [ Destructive None false ],
+    // ─── The Human Context Protocol (`hcp/*`, feature `hcp`) ─────
+    // docs/05-design-notes/hcp.md; the spine's half is `hcp`. The agent sends
+    // `grants/request` and `entries/query` with no ACL entry
+    // (`hcp::is_context_client_task`); Keyring sends the rest as the admin DID.
+    // `grants/revoked` is sent, never served. `grants/request` mints an access
+    // token, a bearer secret, so its response is never recorded.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_REQUEST_0_1 => hcp::handle_grants_request
+        [ Mutating Secret false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_QUERY_0_1 => hcp::handle_entries_query
+        [ None Metadata false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CREATE_0_1 => hcp::handle_entries_create
+        [ Mutating Metadata false ],
+    // Never conditioned or limited (HCP 6.2.1, 6.2.3), so not `Destructive`:
+    // the class must not invite a rule a person's revocation would wait on.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_REVOKE_0_1 => hcp::handle_grants_revoke
+        [ Mutating None false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_AUDIT_READ_0_1 => hcp::handle_audit_read
+        [ None Metadata false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_1 => hcp::handle_disclosures_summary
+        [ None Metadata false ],
 }
 
 #[cfg(test)]
@@ -7732,5 +7863,23 @@ mod vti_08_stack {
             })
             .expect("spawn worker");
         assert!(worker.join().is_ok());
+    }
+}
+
+/// Without the `hcp` feature no `hcp/*` task is served, discovered or admitted
+/// (docs/05-design-notes/hcp.md §9.4).
+#[cfg(all(test, not(feature = "hcp")))]
+mod hcp_off {
+    #[test]
+    fn hcp_9_4_without_the_feature_discovery_lists_no_hcp_task() {
+        assert!(
+            super::dispatched_uris()
+                .iter()
+                .all(|u| !u.starts_with("https://trusttasks.org/spec/hcp/"))
+        );
+        for uri in vta_sdk::trust_tasks::HCP_URIS {
+            assert!(super::class_for(uri).is_none(), "{uri}");
+            assert!(super::KNOWN_FEATURE_GATED_URIS.contains(uri), "{uri}");
+        }
     }
 }

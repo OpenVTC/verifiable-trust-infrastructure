@@ -47,7 +47,7 @@ use serde_json::{Value, json};
 use vta_sdk::agent_session::AgentSession;
 use vta_sdk::error::VtaError;
 use vta_sdk::protocols::key_management::sign::SignAlgorithm;
-use vti_mcp_common::guard::{Decision, Guard, Risk, classify};
+use vti_mcp_common::guard::{Decision, Guard, Risk, classify, never_bridged};
 use vti_mcp_common::observability::{CallRecord, Recorder, redact_call};
 use vti_mcp_common::tool_error::{CallFailure, ToolError};
 
@@ -1059,8 +1059,10 @@ impl VtaMcp {
     /// of each entry. Shared with the `vta://operations` resource.
     fn operations_catalog(&self) -> Value {
         // Exactly the set `vta_call` can invoke — ALL_URIS minus the REST-routed
-        // (pre-login auth + attestation) operations.
+        // (pre-login auth + attestation) operations, and minus the families no
+        // bridge carries (`hcp/*`, refused by the guard whatever the flags).
         let mut uris = vta_sdk::trust_tasks::dispatch_routed_uris();
+        uris.retain(|uri| never_bridged(uri).is_none());
         uris.sort_unstable();
         let operations: Vec<Value> = uris
             .into_iter()
@@ -1559,6 +1561,40 @@ mod tests {
         };
         assert!(err.message.contains("not connected in tests"), "{err:?}");
         assert!(err.message.contains("vta_status"), "{err:?}");
+    }
+
+    /// hcp.md §9.4: `vta_call` refuses every `hcp/*` task, before anything is
+    /// sent and whatever the bridge's flags, and the catalog does not offer
+    /// them.
+    #[test]
+    fn hcp_9_4_vta_call_refuses_hcp_and_the_catalog_omits_it() {
+        let open = Guard {
+            allow: vec!["*".into()],
+            confirm: ConfirmLevel::Never,
+            ..Guard::default()
+        };
+        for uri in vta_sdk::trust_tasks::HCP_URIS {
+            assert!(
+                matches!(open.decide(uri), Decision::Deny(_)),
+                "vta_call must refuse {uri}"
+            );
+            assert!(
+                matches!(bridge().guard.decide(uri), Decision::Deny(_)),
+                "{uri}"
+            );
+        }
+        let catalog = bridge().operations_catalog();
+        let listed: Vec<&str> = catalog["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["operation"].as_str())
+            .collect();
+        assert!(
+            listed.iter().all(|u| !u.contains("/spec/hcp/")),
+            "{listed:?}"
+        );
+        assert!(listed.contains(&vta_sdk::trust_tasks::TASK_KEYS_LIST_0_2));
     }
 
     #[test]

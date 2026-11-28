@@ -1235,3 +1235,40 @@ When adding a flow, add it here and a line to the root index.
   `vta-service/src/routes/calendar_feed.rs`, `vta_sdk::client` (`calendar_*`),
   `vta-cli-common/src/commands/calendar.rs`.
 - **Docs**: `docs/02-vta/calendar.md`.
+
+### HCP provider (`hcp/*/0.1`, feature `hcp`)
+- **What**: The VTA as Human Context Protocol Provider and Authorization
+  Service (docs/05-design-notes/hcp.md). The provider is `vta-hcp`
+  (`AppState.hcp`, `StubHcp` until A3–A6 land); `trust_tasks/hcp.rs` is the
+  spine's half: it authenticates, the provider decides. Six tasks are served
+  behind the feature (`grants/request`, `entries/{query,create}`,
+  `grants/revoke`, `audit/read`, `disclosures/summary`); `grants/revoked` is
+  sent, never served, and its acknowledgement (`#response`) is dispatched to
+  `notice_answered` rather than dropped as a reply nobody waits on.
+- **Invariants to preserve**: the agent client holds **no ACL entry** and is
+  admitted only through `hcp::is_context_client_task` (grants/request,
+  entries/query, the notice acknowledgement), after the ACL refused it, on a
+  zero-authority claim — never `PUBLIC_URIS`. Keyring's tasks (governance and a
+  tokenless `entries/create`) need an unrestricted admin (`is_super_admin`,
+  through `act_scope()`) and then `ManagementAuthority::from_enrolled_admin`;
+  a governance task carrying `accessToken` is `permissionDenied`. `hcp/*` over
+  REST is `permissionDenied` (`UnboundTransport`). A token-carrying request runs
+  `verify_grant` before the provider. An `HcpError` reaches the wire only
+  through `HcpError::refusal`: a declared code with its declared `retryable`
+  (`helpers::reject_declared_as_declared`), a standard code through the
+  standard path. The spine records its own refusals through `vta_hcp::events`
+  (the governance reads, which have no HCP 8.1 event, as `task.refused`); the
+  provider records its own — never both. **No token is retained**: the
+  grants/request response is never in the duplicate-execution record
+  (`hcp::response_carries_token` → `records_response`), a re-delivered copy
+  reaches the handler again and gets a new token for the same grant
+  (`reissued_on_redelivery`), `retry_safety` never keys it, and no schema-error
+  log quotes a token-carrying payload (`hcp::carries_token`) —
+  `hcp_token_census` holds all of it. `vta_call` refuses `hcp/*` whatever its
+  flags (`vti_mcp_common::guard::never_bridged`). Seams left for A3 (consent
+  status, the held next step) and A5 (the notice push, the error answer to a
+  notice, the operation-budget exemption) are marked in `hcp.rs`.
+- **Code**: `vta-service/src/trust_tasks/{hcp,hcp_tests}.rs`,
+  `vta-service/src/messaging/auth.rs`, `vta-service/src/operations/hcp.rs`,
+  `vta-hcp/`, `vta_sdk::trust_tasks::HCP_URIS`, `vta_sdk::retry_safety`.
+- **Docs**: `docs/05-design-notes/hcp.md`, `docs/05-design-notes/hcp-tasks.md`.

@@ -177,7 +177,7 @@ sidecar:
 | VTA → Keyring | A VTA-signed `task-consent/request` carrying the held request's HCP 6.1.6 items, with `parentThreadId` set to the held request's `threadId` (the suite's SHOULD, `hcp/grants/request`, "Holding while the person decides"; the VTA always sets it); Keyring accepts it only for the VID it scanned and when `parentThreadId` equals the `threadId` it scanned (§5.2) | Same |
 | VTA → agent client | A VTA-signed notice (`hcp/grants/revoked`), a fresh document per attempt with a stable `noticeId`, pushed over TSP to the VID the client registered for notices (§8) | Security Event Tokens over RFC 8935 (V3) |
 | REST `/trust-tasks` | `hcp/*` refused: REST carries no sender binding | Allowed with a required `issuer` proof (V1) |
-| Retained copies | A token is never logged; the accepted-document store and the idempotency cache keep `accessTokenDigest`, not the token; a proof is verified at receipt only | A census asserts it (V1) |
+| Retained copies | A token is never logged; the accepted-document store keeps the request's digest and never a response carrying a token, the idempotency cache never keys `hcp/grants/request`, and a schema error never quotes a token-carrying payload; a proof is verified at receipt only. `hcp_token_census` (`vta-service/src/trust_tasks/hcp_tests.rs`) asserts it (A8) | Same |
 | Model provider | The demo client answers deterministically from the entries; the token never enters a model's context or a tool result (HCP 10.5, §4.2) | Question 46 (N3), on which the suite takes no assumption yet; a dedicated `vta-mcp` HCP tool (V1, §9.4) |
 | Enclave (Nitro) | The VTA runs inside; the sidecar, when there is one, outside on the parent | §9.3 |
 

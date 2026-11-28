@@ -1100,6 +1100,25 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
         trust_tasks::TASK_PERSONA_LOCAL_BINDING_SET_1_0,
         RetrySafety::Keyed,
     ),
+    // ── The Human Context Protocol (`hcp/*`, the VTA's `hcp` feature) ───
+    // `grants/request`: a resubmission on the same (`threadId`, `issuer`) is the
+    // protocol's own retry, and after approval converges on the same grant (the
+    // same `grantId`, no second `grant.issued`) with a newly minted token. Never
+    // `Keyed`: a keyed task's response is cached for its replay, and this one
+    // carries a plaintext access token, which no retained copy may hold
+    // (docs/05-design-notes/hcp.md §3, "Retained copies").
+    (trust_tasks::TASK_HCP_GRANTS_REQUEST_0_1, RetrySafe),
+    // Revoking a revoked grant succeeds with no second event or notice.
+    (trust_tasks::TASK_HCP_GRANTS_REVOKE_0_1, RetrySafe),
+    // The VTA's notice: a fresh document per attempt under one `noticeId`, which
+    // the client de-duplicates on.
+    (trust_tasks::TASK_HCP_GRANTS_REVOKED_0_1, RetrySafe),
+    // A read; its `context.read` row is the audit trail, not state.
+    (trust_tasks::TASK_HCP_ENTRIES_QUERY_0_1, ReadOnly),
+    // A second execution stores a second entry.
+    (trust_tasks::TASK_HCP_ENTRIES_CREATE_0_1, Keyed),
+    (trust_tasks::TASK_HCP_AUDIT_READ_0_1, ReadOnly),
+    (trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_1, ReadOnly),
 ];
 
 /// The retry-safety class of `uri`, or `None` if it is not a task this VTA

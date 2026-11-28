@@ -1063,12 +1063,42 @@ pub struct Guard {
     pub node: &'static str,
 }
 
+/// Families no bridge carries, whatever its flags, each with the reason a
+/// refusal gives.
+///
+/// `hcp/*`: an HCP request carries the client's `accessToken`, and HCP 10.5
+/// keeps the token out of a model's context and out of every tool result
+/// (docs/05-design-notes/hcp.md §4.2, §9.4). A generic gateway such as
+/// `vta_call` takes its payload from the model, so it would put the token
+/// there. A dedicated HCP tool that holds the token itself is V1 work; until
+/// then the family is refused here, before `--allow` is read, so no operator
+/// flag can open it.
+const NEVER_BRIDGED: &[(&str, &str)] = &[(
+    "hcp/",
+    "the Human Context Protocol (hcp/*) is never carried by a generic bridge: its access \
+     token must stay out of the model's context (HCP 10.5). Use an HCP client that holds \
+     the token itself",
+)];
+
+/// Why `uri` is never bridged, or `None` when the risk rules decide it.
+pub fn never_bridged(uri: &str) -> Option<&'static str> {
+    let slug = slug_of(uri).or_else(|| uri.strip_prefix(SPEC_PREFIX))?;
+    NEVER_BRIDGED
+        .iter()
+        .find(|(family, _)| slug.starts_with(family))
+        .map(|(_, why)| *why)
+}
+
 impl Guard {
     /// Decide one call. `uri` is the canonical Trust Task URI — for the
     /// convenience tools, the URI they wrap.
     pub fn decide(&self, uri: &str) -> Decision {
         let risk = classify(uri);
         let slug = slug_of(uri).unwrap_or(uri);
+
+        if let Some(why) = never_bridged(uri) {
+            return Decision::Deny(why.to_string());
+        }
 
         if let Some(p) = self.deny.iter().find(|p| glob_match(p, slug)) {
             return Decision::Deny(format!(
@@ -1234,6 +1264,34 @@ mod tests {
             }
             other => panic!("expected a confirmation, got {other:?}"),
         }
+    }
+
+    /// hcp.md §9.4: no generic bridge carries `hcp/*`, and no flag opens it —
+    /// not `--allow`, not `--confirm never`. Every pinned `hcp/*` request is
+    /// refused; nothing outside the family is.
+    #[test]
+    fn hcp_9_4_no_bridge_carries_hcp_whatever_its_flags() {
+        let open = Guard {
+            allow: vec!["hcp/*".into(), "*".into()],
+            confirm: ConfirmLevel::Never,
+            ..Guard::default()
+        };
+        let hcp: Vec<&str> = vti_specs::schema_index::type_uris()
+            .filter(|u| !u.contains('#') && u.starts_with("https://trusttasks.org/spec/hcp/"))
+            .collect();
+        assert_eq!(hcp.len(), 7, "the seven pinned hcp/* tasks");
+        for uri in hcp {
+            assert!(never_bridged(uri).is_some(), "{uri}");
+            assert!(
+                matches!(open.decide(uri), Decision::Deny(ref why) if why.contains("HCP 10.5")),
+                "{uri} must be refused"
+            );
+        }
+        assert!(never_bridged("https://trusttasks.org/spec/keys/list/0.2").is_none());
+        assert_eq!(
+            open.decide("https://trusttasks.org/spec/keys/list/0.2"),
+            Decision::Allow
+        );
     }
 
     #[test]

@@ -2795,6 +2795,63 @@ pub const TASK_VTA_COLLECTION_SETTINGS_SHOW_0_1: &str =
 pub const TASK_VTA_COLLECTION_SETTINGS_SET_0_1: &str =
     <vti_specs::vta::collection::settings::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+// ── The Human Context Protocol (`hcp/*`, the VTA's `hcp` feature) ─────────
+//
+// Served by `vta-service` only with its `hcp` cargo feature
+// (docs/05-design-notes/hcp.md), and **never through the generic `vta_call`
+// bridge**: a request carries an `accessToken` that must never enter a
+// model's context (HCP 10.5, hcp.md §9.4), so `vta-mcp` refuses every one.
+
+/// `hcp/grants/request/0.1` — a Context Client asks the person for a grant;
+/// answered with the grant and an access token once the person approves
+/// (HCP 6.1). Sent by the agent client, which holds no ACL entry.
+pub const TASK_HCP_GRANTS_REQUEST_0_1: &str =
+    <vti_specs::hcp::grants::request::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/grants/revoke/0.1` — the person's Management Client revokes a grant
+/// (HCP 6.2). Never rate-limited or conditioned (HCP 6.2.1, 6.2.3).
+pub const TASK_HCP_GRANTS_REVOKE_0_1: &str =
+    <vti_specs::hcp::grants::revoke::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/grants/revoked/0.1` — the provider's revocation notice to a Context
+/// Client (HCP 6.2.3). **Sent** by the VTA, never served by it; the client's
+/// acknowledgement (`#response`) is what the VTA receives.
+pub const TASK_HCP_GRANTS_REVOKED_0_1: &str =
+    <vti_specs::hcp::grants::revoked::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/entries/query/0.1` — a Context Client reads the person's context under
+/// its grant (HCP 5.2.1).
+pub const TASK_HCP_ENTRIES_QUERY_0_1: &str =
+    <vti_specs::hcp::entries::query::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/entries/create/0.1` — an entry written into the person's context: the
+/// person's own write through the Management Client, or a client's under its
+/// grant (HCP 5.2.2).
+pub const TASK_HCP_ENTRIES_CREATE_0_1: &str =
+    <vti_specs::hcp::entries::create::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/audit/read/0.1` — the person reads the provider's HCP audit log
+/// (HCP 8.1).
+pub const TASK_HCP_AUDIT_READ_0_1: &str =
+    <vti_specs::hcp::audit::read::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/disclosures/summary/0.1` — the person reads what each client received,
+/// with the notice state of the most recent revocation (HCP 6.2.4).
+pub const TASK_HCP_DISCLOSURES_SUMMARY_0_1: &str =
+    <vti_specs::hcp::disclosures::summary::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// Every `hcp/*` URI in this module: the six a VTA with the `hcp` feature
+/// serves, and the notice it sends.
+pub const HCP_URIS: &[&str] = &[
+    TASK_HCP_GRANTS_REQUEST_0_1,
+    TASK_HCP_GRANTS_REVOKE_0_1,
+    TASK_HCP_GRANTS_REVOKED_0_1,
+    TASK_HCP_ENTRIES_QUERY_0_1,
+    TASK_HCP_ENTRIES_CREATE_0_1,
+    TASK_HCP_AUDIT_READ_0_1,
+    TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+];
+
 /// Every URI registered in this module — handy for the dispatcher's
 /// parity harness and for operator tooling that wants to enumerate
 /// the VTA's wire surface programmatically.
@@ -3208,6 +3265,15 @@ pub const ALL_URIS: &[&str] = &[
     TASK_POLICY_GET_0_1,
     TASK_POLICY_UPSERT_0_3,
     TASK_POLICY_DELETE_0_1,
+    // The Human Context Protocol (spec/hcp/*), served only with the VTA's
+    // `hcp` feature; `hcp/grants/revoked` is sent, not served.
+    TASK_HCP_GRANTS_REQUEST_0_1,
+    TASK_HCP_GRANTS_REVOKE_0_1,
+    TASK_HCP_GRANTS_REVOKED_0_1,
+    TASK_HCP_ENTRIES_QUERY_0_1,
+    TASK_HCP_ENTRIES_CREATE_0_1,
+    TASK_HCP_AUDIT_READ_0_1,
+    TASK_HCP_DISCLOSURES_SUMMARY_0_1,
 ];
 
 /// The subset of [`ALL_URIS`] **not reachable through the session-gated
@@ -3271,6 +3337,33 @@ pub fn dispatch_routed_uris() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `hcp/*` tasks are in the catalog, under their own family, and are
+    /// all pinned versions.
+    #[test]
+    fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
+        assert_eq!(HCP_URIS.len(), 7);
+        for uri in HCP_URIS {
+            assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
+            assert!(
+                uri.starts_with("https://trusttasks.org/spec/hcp/"),
+                "{uri} is not an hcp task"
+            );
+            assert!(
+                vti_specs::schema_index::is_pinned(uri),
+                "{uri} is not pinned"
+            );
+        }
+        let in_family = ALL_URIS
+            .iter()
+            .filter(|u| u.starts_with("https://trusttasks.org/spec/hcp/"))
+            .count();
+        assert_eq!(
+            in_family,
+            HCP_URIS.len(),
+            "an hcp task is missing from HCP_URIS"
+        );
+    }
 
     #[test]
     fn rest_routed_uris_partition_all_uris() {
@@ -3405,6 +3498,12 @@ mod tests {
             "https://trusttasks.org/spec/external/",
             // An originator's notification and a relayer's relay of it (VTI-NTF-001 – 046).
             "https://trusttasks.org/spec/notifications/",
+            // The Human Context Protocol (`hcp/*`), authored in the
+            // dtgwg-trust-tasks-tf suite and pinned in `vti-specs-hcp`.
+            // Top-level rather than VTA-private: HCP is a protocol between a
+            // provider and its clients that any provider could serve; the VTA
+            // serves it behind its `hcp` feature (docs/05-design-notes/hcp.md).
+            "https://trusttasks.org/spec/hcp/",
         ];
         for uri in ALL_URIS {
             assert!(

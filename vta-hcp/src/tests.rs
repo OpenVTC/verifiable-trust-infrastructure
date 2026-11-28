@@ -686,6 +686,7 @@ fn every_error() -> Vec<HcpError> {
         HcpError::NotPermitted(NotPermittedCause::UnknownGrant),
         HcpError::NotPermitted(NotPermittedCause::NotManagementClient),
         HcpError::NotPermitted(NotPermittedCause::ContextClientOnGovernance),
+        HcpError::NotPermitted(NotPermittedCause::UnboundTransport),
         HcpError::Malformed("a resubmission carries the held request's payload unchanged"),
         HcpError::CredentialInvalid("proof"),
         HcpError::AuditUnavailable,
