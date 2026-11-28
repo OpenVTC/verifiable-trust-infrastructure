@@ -357,6 +357,14 @@ async fn vti_evt_212_a_member_enrols_and_attests_through_the_vta() {
     )
     .await;
     assert_eq!(code(&out), "vta/pcs/member/attest:parametersInvalid");
+    // A persona document names its persona.
+    let out = handle_member_attest(
+        &state,
+        &auth,
+        attest("personaRegister", json!({}), None, event(&issuer)),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/pcs/member/attest:operationInvalid");
     for (operation, payload, persona_did, ev, expected) in [
         (
             "personaRegister",
