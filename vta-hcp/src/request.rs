@@ -1,0 +1,725 @@
+//! `hcp/grants/request`: the hold, the person's decision, and the grant
+//! (task A3; hcp.md §4.1, §5; the suite's `hcp/grants/request` 0.1, "Holding
+//! while the person decides", "After approval").
+//!
+//! # The life of a hold
+//!
+//! A hold is keyed by (`threadId`, proven `issuer`) ([`HoldKey`], rule 3) and
+//! stored in `hcp_holds` ([`HoldRecord`]). Every answer is decided here from
+//! the hold and from [`ConsentStatus`], which the spine reads from its
+//! task-consent record:
+//!
+//! | Hold | Consent | Answer |
+//! |---|---|---|
+//! | none | — | a new hold, and a [`ConsentAsk`] for the spine to put to the person |
+//! | `Pending`, live | `Pending` | `Held`, no new ask (the person is never asked twice) |
+//! | `Pending`, live | `NotRaised` | `Held`, asked again (the spine could not raise it before) |
+//! | `Pending` | `Approved` | the grant and a token; `grant.issued` first |
+//! | `Pending` | `Declined` | ended `Declined`: `permissionDenied` |
+//! | `Pending`, past its 300 s, or `Expired` | — | ended `TimedOut`: `permissionDenied` |
+//! | `Approved`, within the hour, grant live | — | the same grant, a newly minted token |
+//! | `Approved`, after the hour or grant ended | — | ended `Closed`: `permissionDenied` |
+//! | `Ended` | — | `permissionDenied`; never reopened |
+//!
+//! Before any of that: a document on the thread from another `issuer` is
+//! `permissionDenied` and leaves the hold as it was; a resubmission whose
+//! payload differs is `malformedRequest`. Decline, timeout and an ended thread
+//! answer the one fixed `permissionDenied` message (decision 18), so a client
+//! cannot tell them apart.
+//!
+//! # Registration at approval (question 52)
+//!
+//! The suite says a provider MUST refuse an unregistered `issuer`; V0 holds the
+//! request instead and registers the client when the person approves
+//! ([`record_decision`]), with the name the person was shown and the Client
+//! Operator from configuration, never a name the request supplies, and with the
+//! `issuer` VID as the VID it is told of a revocation at. That is the declared
+//! divergence of hcp.md §5.2 and §12.
+//!
+//! # What the person is shown (hcp.md §5.1)
+//!
+//! [`effects`] writes the HCP 6.1.6 items as task-consent `Effect`s of the six
+//! published kinds, each with a `summary` a surface that does not know the kind
+//! still shows: `hcpClient`, `hcpCategory` (one per category), `hcpPurpose`
+//! (one per purpose, or one with `choose: true` where a detail names none),
+//! `hcpUseUntil`, `hcpGrantTerm` and `hcpDirectives`. The approval binds to the
+//! payload digest, not to these.
+
+use std::collections::BTreeMap;
+use std::num::NonZeroU32;
+
+use chrono::{DateTime, Duration, Timelike, Utc};
+use serde_json::{Map, Value, json};
+
+use crate::ctx::{HcpCtx, Vid};
+use crate::error::{HcpError, NotPermittedCause};
+use crate::events::{self, EventOutcome, HcpEvent, HcpEventKind};
+use crate::model::{
+    ClientRegistration, ConsentEvidence, GrantId, GrantRecord, HoldEnd, HoldKey, HoldRecord,
+    HoldState, TokenRecord,
+};
+use crate::policy::{HcpPolicy, MAX_TEMPORARY_GRANT, NO_ENDPOINT_USE_UNTIL};
+use crate::provider::{
+    ConsentAsk, ConsentDecision, ConsentStatus, GrantRequest, GrantRequestOutcome, IssuedGrant,
+};
+use crate::token::AccessToken;
+use crate::wire::grants_request;
+
+/// The consent modality V0 records on `grant.issued` (HCP 6.1.6): Keyring's
+/// signed `task-consent/decision`.
+pub const TASK_CONSENT_MODALITY: &str = "task-consent";
+
+/// The purpose a detail naming none is granted when the policy configures no
+/// purpose: the DTG registry's draft `task-execution/1` (decision 9).
+pub const FALLBACK_PURPOSE: &str = "https://registry.trustoverip.org/dtg/purpose/task-execution/1";
+
+/// The effect kinds hcp.md §5.1 publishes, in the order they are emitted. The
+/// contract with Keyring: never emit another.
+pub const EFFECT_KINDS: [&str; 6] = [
+    "hcpClient",
+    "hcpCategory",
+    "hcpPurpose",
+    "hcpUseUntil",
+    "hcpGrantTerm",
+    "hcpDirectives",
+];
+
+/// The schema's bound on an effect's `summary`.
+const SUMMARY_MAX: usize = 500;
+
+fn std_to_chrono(d: std::time::Duration) -> Duration {
+    Duration::from_std(d).unwrap_or(Duration::MAX)
+}
+
+fn whole_seconds(t: DateTime<Utc>) -> DateTime<Utc> {
+    t.with_nanosecond(0).unwrap_or(t)
+}
+
+fn at(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn summary(text: String) -> String {
+    text.chars().take(SUMMARY_MAX).collect()
+}
+
+/// The name an unregistered client is shown, and registered, under: the tail
+/// of its VID, the identifier the person checks against the one the client
+/// showed them, never anything the request supplies (the suite's
+/// `hcp/grants/request`, "Authorization"). The full VID is shown beside it.
+#[must_use]
+pub fn shown_client_name(hold: &HoldKey) -> String {
+    let vid = hold.issuer.as_str();
+    let tail: String = vid
+        .chars()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("Agent \u{2026}{tail}")
+}
+
+/// The Client Operator recorded at registration: the configured one, else the
+/// client's own VID named as unconfigured (hcp.md §5.2: from configuration,
+/// never from the request).
+pub fn operator(policy: &HcpPolicy, client: &Vid) -> Result<grants_request::Named, HcpError> {
+    match &policy.client_operator {
+        Some(n) => Ok(n.clone()),
+        None => serde_json::from_value(json!({
+            "id": client.as_str(),
+            "name": "Client Operator not configured",
+        }))
+        .map_err(|e| HcpError::Internal(format!("operator: {e}"))),
+    }
+}
+
+/// A purpose as the person is shown it and the grant carries it: the
+/// configured description where the VTA has one for the code (HCP 6.1.5.2).
+fn described(policy: &HcpPolicy, code: &str, requested: &str) -> (String, String) {
+    let description = policy
+        .purposes
+        .iter()
+        .find(|p| p.code == code)
+        .map_or(requested, |p| p.description.as_str());
+    (code.to_owned(), description.to_owned())
+}
+
+/// The purpose a detail naming none is granted: the first configured.
+fn default_purpose(policy: &HcpPolicy) -> (String, String) {
+    policy.purposes.first().map_or_else(
+        || {
+            (
+                FALLBACK_PURPOSE.to_owned(),
+                "Carry out a task you asked the agent to do".to_owned(),
+            )
+        },
+        |p| (p.code.clone(), p.description.clone()),
+    )
+}
+
+/// A category as the person reads it: a registry slug with its underscores as
+/// spaces, a custom category as its URI.
+fn category_text(category: &str) -> String {
+    if category.contains(':') {
+        category.to_owned()
+    } else {
+        category.replace('_', " ")
+    }
+}
+
+/// The grant's lifetime: `expiresIn` where the request names one, else the
+/// policy's default, never past 24 hours (HCP 6.1.3).
+fn lifetime(policy: &HcpPolicy, payload: &grants_request::Payload) -> std::time::Duration {
+    payload
+        .expires_in
+        .and_then(|s| u64::try_from(s).ok())
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(policy.default_grant_lifetime)
+        .min(MAX_TEMPORARY_GRANT)
+}
+
+/// The latest the grant a hold produces can expire: a hold approved at the
+/// last moment, plus its lifetime. The person is shown it, and an issued grant
+/// never outlasts it.
+fn latest_expiry(policy: &HcpPolicy, hold: &HoldRecord) -> DateTime<Utc> {
+    whole_seconds(hold.expires_at + std_to_chrono(lifetime(policy, &hold.payload)))
+}
+
+/// The checks the suite makes before the person is asked (HCP 6.1.5,
+/// 6.1.5.1 rule 2): a `narrowedTo` key, which V0 supports none of; an
+/// `onwardSharing` request, which needs every category of Low default
+/// sensitivity, and V0 classes none so; and `provenance` without `read`.
+fn check_payload(payload: &grants_request::Payload) -> Result<(), HcpError> {
+    for detail in &payload.access {
+        if detail.narrowed_to.as_ref().is_some_and(|n| !n.is_empty()) {
+            return Err(HcpError::Malformed("an unsupported narrowedTo key"));
+        }
+        if detail.onward_sharing.is_some() {
+            return Err(HcpError::Malformed(
+                "an onwardSharing request HCP 6.1.5 does not allow",
+            ));
+        }
+        let has = |a: grants_request::GrantAction| detail.actions.contains(&a);
+        if has(grants_request::GrantAction::Provenance) && !has(grants_request::GrantAction::Read) {
+            return Err(HcpError::Malformed(
+                "provenance is an action only alongside read",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The HCP 6.1.6 items for `hold`, as task-consent `Effect`s of the six kinds
+/// hcp.md §5.1 publishes (as JSON, the `task-consent/_shared` `Effect` shape).
+pub fn effects(
+    policy: &HcpPolicy,
+    hold: &HoldRecord,
+    registration: Option<&ClientRegistration>,
+) -> Result<Vec<Value>, HcpError> {
+    let client = &hold.key.issuer;
+    let name = registration.map_or_else(|| shown_client_name(&hold.key), |r| r.name.clone());
+    let operator = match registration {
+        Some(r) => r.operator.clone(),
+        None => operator(policy, client)?,
+    };
+    let operator_value = serde_json::to_value(&operator)
+        .map_err(|e| HcpError::Internal(format!("operator: {e}")))?;
+    let operator_name = operator_value
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    let effect = |kind: &str, text: String, detail: Map<String, Value>| json!({ "kind": kind, "summary": summary(text), "detail": detail });
+    let detail = |v: Value| match v {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    let payload = &hold.payload;
+    let mut out = Vec::new();
+
+    let mut client_text =
+        format!("{name} ({client}), operated by {operator_name}, asks to use your context.");
+    if let Some(party) = &payload.requesting_party {
+        let party = serde_json::to_value(party).unwrap_or(Value::Null);
+        let who = party
+            .get("name")
+            .or_else(|| party.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        client_text.push_str(&format!(" It asks on behalf of {who}."));
+    }
+    out.push(effect(
+        "hcpClient",
+        client_text,
+        detail(json!({ "clientId": client.as_str(), "name": name, "operator": operator_value })),
+    ));
+
+    // One per category, with every action asked for it.
+    let mut categories: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for d in &payload.access {
+        for c in &d.categories {
+            let actions = categories.entry(c.to_string()).or_default();
+            for a in &d.actions {
+                let a = a.to_string();
+                if !actions.contains(&a) {
+                    actions.push(a);
+                }
+            }
+        }
+    }
+    for (category, actions) in &categories {
+        let text = category_text(category);
+        let mut s = format!("{}: {text}.", actions.join(", "));
+        if actions.iter().any(|a| a == "provenance") {
+            s.push_str(" Provenance lets the agent see where each entry came from.");
+        }
+        out.push(effect(
+            "hcpCategory",
+            s,
+            detail(json!({ "category": category, "description": text, "actions": actions })),
+        ));
+    }
+
+    // One per distinct purpose named; one choice where a detail names none.
+    let mut named: Vec<(String, String)> = Vec::new();
+    let mut unnamed = false;
+    for d in &payload.access {
+        match d.purposes.as_deref() {
+            Some(ps) if !ps.is_empty() => {
+                for p in ps {
+                    let (code, description) =
+                        described(policy, p.code.as_str(), p.description.as_str());
+                    if !named.iter().any(|(c, _)| *c == code) {
+                        named.push((code, description));
+                    }
+                }
+            }
+            _ => unnamed = true,
+        }
+    }
+    for (code, description) in &named {
+        out.push(effect(
+            "hcpPurpose",
+            format!("For: {description}."),
+            detail(json!({ "purpose": code, "description": description })),
+        ));
+    }
+    if unnamed {
+        let (code, description) = default_purpose(policy);
+        out.push(effect(
+            "hcpPurpose",
+            format!(
+                "The agent named no purpose for some of what it asks. Approving allows: \
+                 {description}."
+            ),
+            detail(json!({ "purpose": code, "description": description, "choose": true })),
+        ));
+    }
+
+    let max_use = NO_ENDPOINT_USE_UNTIL.as_secs();
+    out.push(effect(
+        "hcpUseUntil",
+        format!(
+            "The agent may use a copy of what it reads for at most {} minutes.",
+            max_use / 60
+        ),
+        detail(json!({ "maxUseSeconds": max_use })),
+    ));
+
+    let expires = latest_expiry(policy, hold);
+    let hours = lifetime(policy, payload).as_secs() / 3600;
+    let mins = (lifetime(policy, payload).as_secs() % 3600) / 60;
+    let span = match (hours, mins) {
+        (0, m) => format!("{m} minutes"),
+        (h, 0) => format!("{h} hours"),
+        (h, m) => format!("{h} hours {m} minutes"),
+    };
+    let mut term = format!(
+        "Temporary: lasts {span} from your approval, ending by {} at the latest.",
+        at(expires)
+    );
+    if matches!(
+        payload.grant_type,
+        Some(grants_request::PayloadGrantType::Persistent)
+    ) {
+        term.push_str(" The agent asked for persistent access; this grant is temporary.");
+    }
+    out.push(effect(
+        "hcpGrantTerm",
+        term,
+        detail(json!({ "persistence": "temporary", "expiresAt": at(expires) })),
+    ));
+
+    out.push(effect(
+        "hcpDirectives",
+        "The agent does not say it follows your directives.".to_owned(),
+        detail(json!({ "followsDirectives": false })),
+    ));
+    Ok(out)
+}
+
+/// The grant `hold` produces, as the person approved it (approve as asked,
+/// decision 22): each detail's purposes with the configured descriptions, or
+/// the default purpose where it named none.
+fn build_grant(
+    policy: &HcpPolicy,
+    grant_id: &GrantId,
+    registration: &ClientRegistration,
+    subject_id: &str,
+    hold: &HoldRecord,
+    issued_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+) -> Result<grants_request::Grant, HcpError> {
+    let mut details = Vec::with_capacity(hold.payload.access.len());
+    for a in &hold.payload.access {
+        let purposes: Vec<Value> = match a.purposes.as_deref() {
+            Some(ps) if !ps.is_empty() => ps
+                .iter()
+                .map(|p| {
+                    let (code, description) =
+                        described(policy, p.code.as_str(), p.description.as_str());
+                    json!({ "code": code, "description": description })
+                })
+                .collect(),
+            _ => {
+                let (code, description) = default_purpose(policy);
+                vec![json!({ "code": code, "description": description })]
+            }
+        };
+        details.push(json!({
+            "type": a.type_,
+            "actions": a.actions,
+            "categories": a.categories,
+            "purposes": purposes,
+        }));
+    }
+    let mut grant = json!({
+        "grantId": grant_id.as_str(),
+        "subject": { "id": subject_id },
+        "authorizingPrincipal": { "id": subject_id },
+        "client": {
+            "id": registration.client.as_str(),
+            "name": registration.name,
+            "operator": registration.operator,
+        },
+        "access": details,
+        "grantType": "temporary",
+        "issuedAt": at(issued_at),
+        "expiresAt": at(expires_at),
+        "status": "active",
+    });
+    if let Some(party) = &hold.payload.requesting_party {
+        grant["requestingParty"] = serde_json::to_value(party)
+            .map_err(|e| HcpError::Internal(format!("requesting party: {e}")))?;
+    }
+    serde_json::from_value(grant).map_err(|e| HcpError::Internal(format!("grant: {e}")))
+}
+
+/// Mint a token under `record`, store only its hash, and wrap the response.
+pub(crate) async fn mint(ctx: &HcpCtx<'_>, record: &GrantRecord) -> Result<IssuedGrant, HcpError> {
+    let token_expires_at = record
+        .expires_at()
+        .ok_or_else(|| HcpError::Internal("V0 issues temporary grants only".into()))?;
+    let token = AccessToken::mint();
+    ctx.stores()
+        .insert_token(
+            &token.hash(),
+            &TokenRecord {
+                grant_id: record.grant_id(),
+                minted_at: ctx.now(),
+            },
+        )
+        .await?;
+    Ok(IssuedGrant {
+        grant: record.grant.clone(),
+        token,
+        token_expires_at,
+    })
+}
+
+/// Refuse with `err`, recording the refusal first (best effort: a refusal is
+/// never turned into another answer by a failed audit write).
+async fn refuse<T>(ctx: &HcpCtx<'_>, client: &Vid, err: HcpError) -> Result<T, HcpError> {
+    events::record_best_effort(
+        ctx,
+        &HcpEvent::denied(HcpEventKind::GrantIssued, &err).with_client(client),
+    )
+    .await;
+    Err(err)
+}
+
+/// End `hold` with `end` and refuse with `cause`. The hold stays, so every
+/// later resubmission on the thread gets the same answer.
+async fn end(
+    ctx: &HcpCtx<'_>,
+    mut hold: HoldRecord,
+    end: HoldEnd,
+    cause: NotPermittedCause,
+) -> Result<GrantRequestOutcome, HcpError> {
+    hold.state = HoldState::Ended { end };
+    ctx.stores().put_hold(&hold).await?;
+    refuse(ctx, &hold.key.issuer, HcpError::NotPermitted(cause)).await
+}
+
+fn held(policy: &HcpPolicy, ask: Option<ConsentAsk>) -> GrantRequestOutcome {
+    let retry_after =
+        NonZeroU32::new(policy.hold_retry_after_secs.clamp(1, 3600)).unwrap_or(NonZeroU32::MIN);
+    GrantRequestOutcome::Held { retry_after, ask }
+}
+
+fn ask_for(
+    policy: &HcpPolicy,
+    hold: &HoldRecord,
+    registration: Option<&ClientRegistration>,
+) -> Result<ConsentAsk, HcpError> {
+    Ok(ConsentAsk {
+        hold: hold.key.clone(),
+        parent_thread_id: hold.key.thread_id.clone(),
+        effects: effects(policy, hold, registration)?,
+        expires_at: hold.expires_at,
+    })
+}
+
+/// [`HcpProvider::request_grant`](crate::HcpProvider::request_grant) (A3).
+pub async fn request_grant(
+    ctx: &HcpCtx<'_>,
+    request: GrantRequest<'_>,
+) -> Result<GrantRequestOutcome, HcpError> {
+    let origin = ctx.origin();
+    let Some(issuer) = origin.proven_issuer() else {
+        return refuse(ctx, origin.sender(), HcpError::ProofRequired).await;
+    };
+    let Some(thread_id) = origin.thread_id() else {
+        return refuse(
+            ctx,
+            issuer,
+            HcpError::Malformed("a grant request carries a threadId"),
+        )
+        .await;
+    };
+    let key = HoldKey {
+        thread_id: thread_id.to_owned(),
+        issuer: issuer.clone(),
+    };
+    let stores = ctx.stores();
+    let policy = ctx.policy();
+
+    // Rule 3: a document on this thread from another issuer is refused, and
+    // the hold is left as it was.
+    if stores
+        .holds_on_thread(thread_id)
+        .await?
+        .iter()
+        .any(|h| h.key.issuer != *issuer)
+    {
+        return refuse(
+            ctx,
+            issuer,
+            HcpError::NotPermitted(NotPermittedCause::ForeignIssuerOnThread),
+        )
+        .await;
+    }
+
+    let Some(hold) = stores.hold(&key).await? else {
+        // A first submission: checked, held, and put to the person.
+        if let Err(e) = check_payload(request.payload) {
+            return refuse(ctx, issuer, e).await;
+        }
+        let now = ctx.now();
+        let hold = HoldRecord {
+            key,
+            payload_digest: request.payload_digest.to_owned(),
+            payload: request.payload.clone(),
+            received_at: now,
+            expires_at: whole_seconds(now + std_to_chrono(policy.hold_lifetime)),
+            state: HoldState::Pending,
+        };
+        let registration = stores.client(issuer).await?;
+        let ask = ask_for(policy, &hold, registration.as_ref())?;
+        stores.put_hold(&hold).await?;
+        return Ok(held(policy, Some(ask)));
+    };
+
+    // Rule 4: a resubmission carries the held payload unchanged.
+    if hold.payload_digest != request.payload_digest {
+        return refuse(
+            ctx,
+            issuer,
+            HcpError::Malformed("a resubmission carries the held request's payload unchanged"),
+        )
+        .await;
+    }
+
+    match hold.state.clone() {
+        HoldState::Pending => match request.consent {
+            ConsentStatus::Approved(evidence) => issue(ctx, hold, evidence).await,
+            ConsentStatus::Declined => {
+                end(ctx, hold, HoldEnd::Declined, NotPermittedCause::Declined).await
+            }
+            ConsentStatus::Expired => {
+                end(ctx, hold, HoldEnd::TimedOut, NotPermittedCause::HoldExpired).await
+            }
+            _ if ctx.now() >= hold.expires_at => {
+                end(ctx, hold, HoldEnd::TimedOut, NotPermittedCause::HoldExpired).await
+            }
+            ConsentStatus::NotRaised => {
+                let registration = stores.client(issuer).await?;
+                let ask = ask_for(policy, &hold, registration.as_ref())?;
+                Ok(held(policy, Some(ask)))
+            }
+            _ => Ok(held(policy, None)),
+        },
+        HoldState::Approved { grant_id } => {
+            let Some(record) = stores.grant(&grant_id).await? else {
+                return end(ctx, hold, HoldEnd::Closed, NotPermittedCause::ThreadEnded).await;
+            };
+            let window_end = record.first_response_at + std_to_chrono(policy.resubmit_window);
+            let ended = stores.tombstone(&grant_id).await?.is_some()
+                || ctx.now() >= window_end
+                || record.expires_at().is_none_or(|e| ctx.now() >= e);
+            if ended {
+                return end(ctx, hold, HoldEnd::Closed, NotPermittedCause::ThreadEnded).await;
+            }
+            // The same grant, a newly minted token, no second `grant.issued`.
+            Ok(GrantRequestOutcome::Issued(Box::new(
+                mint(ctx, &record).await?,
+            )))
+        }
+        HoldState::Ended { end } => {
+            let cause = match end {
+                HoldEnd::Declined => NotPermittedCause::Declined,
+                HoldEnd::TimedOut => NotPermittedCause::HoldExpired,
+                _ => NotPermittedCause::ThreadEnded,
+            };
+            refuse(ctx, issuer, HcpError::NotPermitted(cause)).await
+        }
+        #[allow(unreachable_patterns)]
+        _ => Err(HcpError::Internal("unknown hold state".into())),
+    }
+}
+
+/// The person approved: register the client if it is not yet, audit
+/// `grant.issued` before anything is stored (VTI-AUD-003), then the grant, the
+/// hold's approval and the first token, all expiring together.
+async fn issue(
+    ctx: &HcpCtx<'_>,
+    mut hold: HoldRecord,
+    evidence: ConsentEvidence,
+) -> Result<GrantRequestOutcome, HcpError> {
+    let stores = ctx.stores();
+    let policy = ctx.policy();
+    let issuer = hold.key.issuer.clone();
+    let now = ctx.now();
+    let registration = match stores.client(&issuer).await? {
+        Some(r) => r,
+        // `record_decision` registers at approval; this covers a decision
+        // whose delivery to it failed.
+        None => {
+            register(
+                ctx,
+                &hold.key,
+                &shown_client_name(&hold.key),
+                evidence.decided_at,
+            )
+            .await?
+        }
+    };
+    let expires_at = whole_seconds(now + std_to_chrono(lifetime(policy, &hold.payload)))
+        .min(latest_expiry(policy, &hold));
+    let subject_id = ctx.keys().pairwise_subject_id(&issuer).await?;
+    let grant_id = GrantId::mint();
+    let grant = build_grant(
+        policy,
+        &grant_id,
+        &registration,
+        &subject_id,
+        &hold,
+        whole_seconds(now),
+        expires_at,
+    )?;
+    let record = GrantRecord {
+        grant,
+        client: issuer.clone(),
+        hold: hold.key.clone(),
+        consent: evidence.clone(),
+        first_response_at: now,
+    };
+    events::record(
+        ctx,
+        &HcpEvent::new(HcpEventKind::GrantIssued, EventOutcome::Success)
+            .with_grant(&grant_id)
+            .with_client(&issuer)
+            .with_consent(evidence.modality.clone(), evidence.acr.clone()),
+    )
+    .await?;
+    if !stores.insert_grant(&record).await? {
+        return Err(HcpError::Internal("grant id collision".into()));
+    }
+    hold.state = HoldState::Approved { grant_id };
+    stores.put_hold(&hold).await?;
+    Ok(GrantRequestOutcome::Issued(Box::new(
+        mint(ctx, &record).await?,
+    )))
+}
+
+/// Register the client of `hold` (the first registration stands).
+async fn register(
+    ctx: &HcpCtx<'_>,
+    hold: &HoldKey,
+    name: &str,
+    at: DateTime<Utc>,
+) -> Result<ClientRegistration, HcpError> {
+    let reg = ClientRegistration {
+        client: hold.issuer.clone(),
+        name: name.to_owned(),
+        operator: operator(ctx.policy(), &hold.issuer)?,
+        notice_vid: hold.issuer.clone(),
+        registered_at: at,
+    };
+    if ctx.stores().register_client(&reg).await? {
+        Ok(reg)
+    } else {
+        ctx.stores()
+            .client(&hold.issuer)
+            .await?
+            .ok_or_else(|| HcpError::Internal("registration vanished".into()))
+    }
+}
+
+/// [`HcpProvider::record_decision`](crate::HcpProvider::record_decision) (A3):
+/// an approval registers the client (hcp.md §5.2, decision 10); a decline ends
+/// the hold, so the next resubmission is `permissionDenied`.
+pub async fn record_decision(
+    ctx: &HcpCtx<'_>,
+    hold: &HoldKey,
+    decision: ConsentDecision,
+) -> Result<(), HcpError> {
+    let stores = ctx.stores();
+    let Some(mut record) = stores.hold(hold).await? else {
+        return Err(HcpError::Internal(
+            "a decision on a hold that is not stored".into(),
+        ));
+    };
+    match decision {
+        ConsentDecision::Approved {
+            evidence,
+            confirmed_name,
+        } => {
+            register(ctx, hold, &confirmed_name, evidence.decided_at).await?;
+        }
+        ConsentDecision::Declined => {
+            if record.state == HoldState::Pending {
+                record.state = HoldState::Ended {
+                    end: HoldEnd::Declined,
+                };
+                stores.put_hold(&record).await?;
+            }
+        }
+        #[allow(unreachable_patterns)]
+        _ => return Err(HcpError::Internal("unknown consent decision".into())),
+    }
+    Ok(())
+}

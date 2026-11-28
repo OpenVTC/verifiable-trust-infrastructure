@@ -332,6 +332,43 @@ pub(super) fn reject_declared_as_declared(
 /// (`accept_from_proven_sender`). For a fire-and-forget task that was accepted
 /// but not yet performed, where an acknowledgement would claim too much — the
 /// absence of a reply carries no information (SPEC §4.4.2 item 3).
+/// A routed `trust-task-next-step/0.1` answering `doc` with `payload` (SPEC
+/// §8.6), answered `202`: not a decision, and no authority. Addressed to the
+/// request's `issuer`, on its thread, signed by the spine like any answer.
+#[cfg_attr(not(feature = "hcp"), allow(dead_code))]
+pub(super) fn next_step_response(
+    doc: &TrustTask<Value>,
+    payload: &trust_tasks_rs::specs::trust_task_next_step::v0_1::Payload,
+) -> TrustTaskOutcome {
+    use trust_tasks_rs::Payload as _;
+    let mut next = doc.respond_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload);
+    next.type_uri =
+        match <trust_tasks_rs::specs::trust_task_next_step::v0_1::Payload>::TYPE_URI.parse() {
+            Ok(t) => t,
+            Err(e) => {
+                return reject_with(
+                    doc,
+                    RejectReason::InternalError {
+                        reason: format!("next-step type: {e}"),
+                    },
+                );
+            }
+        };
+    match serde_json::to_vec(&next) {
+        Ok(body) => TrustTaskOutcome {
+            status: StatusCode::ACCEPTED,
+            body,
+            restart: false,
+        },
+        Err(e) => reject_with(
+            doc,
+            RejectReason::InternalError {
+                reason: format!("next-step serialisation: {e}"),
+            },
+        ),
+    }
+}
+
 pub(super) fn silence() -> TrustTaskOutcome {
     TrustTaskOutcome {
         status: StatusCode::NO_CONTENT,

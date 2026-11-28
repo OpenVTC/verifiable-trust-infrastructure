@@ -41,8 +41,12 @@
 //!   dotted actions, and the one door through which every task records them
 //!   (hcp.md §7).
 //! - [`policy`]: the provider policy (lifetimes, caps, configured purposes).
+//! - [`request`]: `hcp/grants/request`, the hold and the person's decision
+//!   (A3).
+//! - [`vta_provider`]: [`VtaHcp`], the real provider: each method calls its
+//!   task module, and the tasks not yet landed are answered by the stub.
 //! - [`stub`]: [`StubHcp`], fixture answers for every served task, so the
-//!   spine wiring (A8) can land before the task modules.
+//!   spine wiring (A8) could land before the task modules.
 //!
 //! # Requirements held here
 //!
@@ -66,10 +70,14 @@ pub mod events;
 pub mod model;
 pub mod policy;
 pub mod provider;
+pub mod request;
 pub mod store;
 pub mod stub;
 pub mod token;
+pub mod vta_provider;
 
+#[cfg(test)]
+mod request_tests;
 #[cfg(test)]
 mod tests;
 
@@ -82,6 +90,7 @@ pub use provider::HcpProvider;
 pub use store::HcpStores;
 pub use stub::StubHcp;
 pub use token::{AccessToken, TokenHash};
+pub use vta_provider::VtaHcp;
 
 /// The generated `hcp/*` 0.1 wire types this crate speaks, at the paths the
 /// rest of the crate names them by.

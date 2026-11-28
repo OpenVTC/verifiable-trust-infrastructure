@@ -32,15 +32,15 @@ use crate::wire::{
     grants_revoked,
 };
 
-const AGENT: &str = "did:webvh:QmAgent:agent.example";
-const OTHER: &str = "did:key:z6MkOther";
-const ADMIN: &str = "did:key:z6MkAdmin";
-const PURPOSE: &str = "https://registry.trustoverip.org/dtg/purpose/task-execution/1";
+pub(crate) const AGENT: &str = "did:webvh:QmAgent:agent.example";
+pub(crate) const OTHER: &str = "did:key:z6MkOther";
+pub(crate) const ADMIN: &str = "did:key:z6MkAdmin";
+pub(crate) const PURPOSE: &str = "https://registry.trustoverip.org/dtg/purpose/task-execution/1";
 const OTHER_PURPOSE: &str = "https://registry.trustoverip.org/dtg/purpose/personalisation/1";
 
 /// Test keys: a keyed hash under a fixed secret. vta-service's real
 /// implementation goes through key custody.
-struct TestKeys;
+pub(crate) struct TestKeys;
 
 #[async_trait]
 impl HcpKeys for TestKeys {
@@ -56,7 +56,7 @@ impl HcpKeys for TestKeys {
 }
 
 /// An audit sink that refuses every row.
-struct DeadSink;
+pub(crate) struct DeadSink;
 
 #[async_trait]
 impl vta_audit::AuditSink for DeadSink {
@@ -68,17 +68,17 @@ impl vta_audit::AuditSink for DeadSink {
     }
 }
 
-struct Harness {
+pub(crate) struct Harness {
     _dir: tempfile::TempDir,
     _store: Store,
-    stores: HcpStores,
+    pub(crate) stores: HcpStores,
     audit_ks: KeyspaceHandle,
-    audit: SharedAuditSink,
-    policy: HcpPolicy,
+    pub(crate) audit: SharedAuditSink,
+    pub(crate) policy: HcpPolicy,
 }
 
 impl Harness {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut names: Vec<&str> = vta_keyspaces::HCP.to_vec();
         names.extend([vta_keyspaces::AUDIT, vta_keyspaces::AUDIT_KEY]);
@@ -100,7 +100,7 @@ impl Harness {
         }
     }
 
-    fn ctx<'a>(&'a self, origin: &'a RequestOrigin, now: DateTime<Utc>) -> HcpCtx<'a> {
+    pub(crate) fn ctx<'a>(&'a self, origin: &'a RequestOrigin, now: DateTime<Utc>) -> HcpCtx<'a> {
         HcpCtx::new(
             &self.stores,
             &self.audit,
@@ -111,12 +111,12 @@ impl Harness {
         )
     }
 
-    async fn index(&self) -> Vec<events::IndexRow> {
+    pub(crate) async fn index(&self) -> Vec<events::IndexRow> {
         events::index_rows(&self.stores).await.unwrap()
     }
 }
 
-fn agent_origin(thread: &str) -> RequestOrigin {
+pub(crate) fn agent_origin(thread: &str) -> RequestOrigin {
     RequestOrigin::new(
         Vid::new(AGENT),
         Some(Vid::new(AGENT)),
@@ -126,7 +126,7 @@ fn agent_origin(thread: &str) -> RequestOrigin {
     )
 }
 
-fn admin_origin() -> RequestOrigin {
+pub(crate) fn admin_origin() -> RequestOrigin {
     RequestOrigin::new(
         Vid::new(ADMIN),
         Some(Vid::new(ADMIN)),
@@ -136,7 +136,7 @@ fn admin_origin() -> RequestOrigin {
     )
 }
 
-fn request_payload() -> grants_request::Payload {
+pub(crate) fn request_payload() -> grants_request::Payload {
     serde_json::from_value(json!({
         "access": [{
             "type": "https://hcp.example/spec/authorization/context-access",
@@ -221,7 +221,7 @@ fn assert_invalid_token(err: &HcpError) {
     assert_eq!(r.message(), INVALID_TOKEN_MESSAGE);
 }
 
-fn assert_permission_denied(err: &HcpError) {
+pub(crate) fn assert_permission_denied(err: &HcpError) {
     let r = err.refusal(query_uri());
     assert_eq!(
         r.code(),

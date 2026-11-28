@@ -343,6 +343,9 @@ pub(super) async fn handle_decision(
             Some(&format!("digest={}", pending.digest)),
         )
         .await;
+        // A held `hcp/grants/request` ends at a decline (hcp.md §5.2).
+        #[cfg(feature = "hcp")]
+        super::hcp::consent_decided(state, &pending, &approver, false).await;
         return success_response(
             &doc,
             json!({ "status": "denied", "payloadDigest": payload.payload_digest }),
@@ -416,6 +419,10 @@ pub(super) async fn handle_decision(
             )),
         )
         .await;
+        // A held `hcp/grants/request`: the approval registers its client
+        // (hcp.md §5.2, decision 10).
+        #[cfg(feature = "hcp")]
+        super::hcp::consent_decided(state, &updated, &approver, true).await;
         // Nudge the requester that a grant is ready, so it re-submits at once
         // instead of polling. Best-effort — the grant is already durable; a lost
         // notice only costs the requester a poll cycle.

@@ -1,5 +1,6 @@
-//! The `hcp/*` tasks through the real spine (task A8): admission, refusals,
-//! the Management Client, re-delivery, and the token-retention census.
+//! The `hcp/*` tasks through the real spine (tasks A8 and A3): admission,
+//! refusals, the Management Client, the hold of `hcp/grants/request` and the
+//! person's decision, re-delivery, and the token-retention census.
 //!
 //! Every document goes in as the transports hand it over —
 //! `accept_from_proven_sender` inside the binding's scope (TSP for the agent
@@ -64,6 +65,15 @@ async fn vta() -> Vta {
     )
     .await;
     let vta_did = state.config.read().await.vta_did.clone().unwrap();
+    // A mediator route, so the consent request is pushed to Keyring (a
+    // `did:key` approver routes through the VTA's configured mediator).
+    state.config.write().await.messaging = Some(vti_common::config::MessagingConfig {
+        mediator_url: String::new(),
+        mediator_did: "did:example:mediator".into(),
+        mediator_host: None,
+        setup_acl: false,
+        drain_inbox_on_start: false,
+    });
     Vta {
         state,
         _dir: dir,
@@ -159,8 +169,17 @@ fn entry(token: Option<&str>) -> Value {
     v
 }
 
-/// A grant for the agent on `thread`: the response's token and grant id.
-async fn grant(vta: &Vta, thread: &str) -> (String, String) {
+fn next_step_type() -> &'static str {
+    <trust_tasks_rs::specs::trust_task_next_step::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI
+}
+
+/// Whether `reply` is the hold's `trust-task-next-step`.
+fn is_next_step(reply: &Value) -> bool {
+    reply["type"].as_str() == Some(next_step_type())
+}
+
+/// The agent's grant request on `thread` (a fresh document each call).
+async fn request_grant(vta: &Vta, thread: &str) -> Value {
     let doc = document(
         vta,
         AGENT,
@@ -168,7 +187,62 @@ async fn grant(vta: &Vta, thread: &str) -> (String, String) {
         grant_request(),
         Some(thread),
     );
-    let reply = tsp(vta, AGENT, &doc).await;
+    tsp(vta, AGENT, &doc).await
+}
+
+/// The `task-consent/request`s the VTA pushed for the held `thread`.
+fn consent_requests(vta: &Vta, thread: &str) -> Vec<(String, Value)> {
+    crate::messaging::push::take_pushes(&vta.state)
+        .into_iter()
+        .filter(|p| {
+            p.body["type"].as_str() == Some("https://trusttasks.org/spec/task-consent/request/0.1")
+                && p.body["parentThreadId"].as_str() == Some(thread)
+        })
+        .map(|p| (p.recipient_did, p.body))
+        .collect()
+}
+
+/// Keyring's signed `task-consent/decision/0.2` on `request`, as the admin DID,
+/// over DIDComm (an attestation: `assertionMethod`).
+async fn decide(vta: &Vta, request: &Value, decision: &str) -> Value {
+    let mut doc = TrustTask::new(
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        uris::TASK_TASK_CONSENT_DECISION_0_2.parse().unwrap(),
+        json!({
+            "challenge": request["payload"]["challenge"],
+            "payloadDigest": request["payload"]["payloadDigest"],
+            "decision": decision,
+        }),
+    );
+    doc.issuer = Some(did(ADMIN));
+    doc.recipient = Some(vta.vta_did.clone());
+    doc.issued_at = Some(chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0));
+    sign_as_for(ADMIN, "assertionMethod", &mut doc);
+    didcomm(vta, ADMIN, &doc).await
+}
+
+/// Hold the agent's request on `thread` and have the person decide it: the
+/// pushed consent request and the decision's reply.
+async fn hold_and_decide(vta: &Vta, thread: &str, decision: &str) -> (Value, Value) {
+    let held = request_grant(vta, thread).await;
+    assert!(is_next_step(&held), "held: {held}");
+    let mut asked = consent_requests(vta, thread);
+    assert_eq!(asked.len(), 1, "the person is asked once");
+    let (_, request) = asked.remove(0);
+    let reply = decide(vta, &request, decision).await;
+    (request, reply)
+}
+
+/// A grant for the agent on `thread`, through the hold and the person's
+/// approval: the response's token and grant id.
+async fn grant(vta: &Vta, thread: &str) -> (String, String) {
+    let (_, decided) = hold_and_decide(vta, thread, "approve").await;
+    assert_eq!(
+        decided.pointer("/payload/status").and_then(Value::as_str),
+        Some("granted"),
+        "{decided}"
+    );
+    let reply = request_grant(vta, thread).await;
     let token = reply
         .pointer("/payload/accessToken")
         .and_then(Value::as_str)
@@ -570,21 +644,300 @@ async fn hcp_4_4_a_governance_task_with_a_token_is_permission_denied() {
     );
 }
 
+// ---- the hold (A3) ------------------------------------------------------------
+
+/// The suite's "Holding while the person decides", rules 1 and 5: a held
+/// request answers a signed `trust-task-next-step` to its `issuer`, on its
+/// thread, with `continuation: resubmit` and `hint.retryAfter` in whole
+/// seconds — never an error — and nothing is granted.
+#[tokio::test]
+async fn hcp_grants_request_rule_1_a_held_request_answers_a_next_step_never_an_error() {
+    let vta = vta().await;
+    let thread = "urn:uuid:thread-held";
+    let reply = request_grant(&vta, thread).await;
+    assert!(is_next_step(&reply), "{reply}");
+    assert!(code(&reply).is_none(), "never an error: {reply}");
+    assert_eq!(reply["recipient"], did(AGENT));
+    assert_eq!(reply["threadId"], thread);
+    assert!(reply.get("proof").is_some(), "signed like every answer");
+    let payload = &reply["payload"];
+    <trust_tasks_rs::specs::trust_task_next_step::v0_1::Payload as trust_tasks_rs::validate::ValidatedPayload>::validate_value(payload)
+        .expect("a valid next step");
+    assert_eq!(payload["continuation"], "resubmit");
+    let expects = &payload["expects"][0];
+    assert_eq!(
+        expects["typeUri"].as_str(),
+        Some(format!("{}#request", uris::TASK_HCP_GRANTS_REQUEST_0_1).as_str())
+    );
+    assert_eq!(expects["hint"]["retryAfter"], json!(5));
+    assert!(vta.state.hcp.stores.grants().await.unwrap().is_empty());
+    assert!(index(&vta).await.is_empty(), "a hold records no HCP event");
+}
+
+/// hcp.md §5.1, §5.2, decision 19: the pending `task-consent/request` is
+/// pushed to the admin DID alone, signed, bound to the request's digest
+/// (`taskType`, `requester`), with `parentThreadId` equal to the held
+/// `threadId` and the HCP 6.1.6 items as effects of the six published kinds; a
+/// resubmission while the person decides is held again and never re-rings the
+/// phone.
+#[tokio::test]
+async fn hcp_5_2_the_consent_request_is_bound_to_the_admin_with_parent_thread_id_and_effects() {
+    let vta = vta().await;
+    let thread = "urn:uuid:thread-ask";
+    assert!(is_next_step(&request_grant(&vta, thread).await));
+    let asked = consent_requests(&vta, thread);
+    assert_eq!(asked.len(), 1);
+    let (recipient, request) = &asked[0];
+    assert_eq!(recipient, &did(ADMIN));
+    assert_eq!(request["recipient"], did(ADMIN));
+    assert_eq!(request["parentThreadId"], thread);
+    assert_eq!(request["issuer"], vta.vta_did);
+    assert!(request.get("proof").is_some(), "signed by the VTA");
+    let payload = &request["payload"];
+    assert_eq!(payload["taskType"], uris::TASK_HCP_GRANTS_REQUEST_0_1);
+    assert_eq!(payload["requester"], did(AGENT));
+    assert_eq!(payload["approverSet"], hcp::HCP_APPROVER_SET);
+    let kinds: Vec<&str> = payload["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, vta_hcp::request::EFFECT_KINDS.to_vec());
+    assert!(
+        payload["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["summary"].as_str().is_some_and(|s| !s.is_empty()))
+    );
+    let use_until = payload["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "hcpUseUntil")
+        .unwrap();
+    assert_eq!(use_until["detail"]["maxUseSeconds"], 3600);
+
+    let again = request_grant(&vta, thread).await;
+    assert!(is_next_step(&again), "{again}");
+    assert!(consent_requests(&vta, thread).is_empty(), "never re-rung");
+}
+
+/// hcp.md §5.2, decision 10, question 52: the approval records the client's
+/// registration, with the `issuer` VID as its notice VID, before the client
+/// resubmits; the resubmission then gets the grant and a token both expiring
+/// 4 hours later, after one `grant.issued` carrying the `task-consent`
+/// modality.
+#[tokio::test]
+async fn hcp_question_52_the_approval_registers_the_client_and_the_resubmission_gets_the_grant() {
+    let vta = vta().await;
+    let thread = "urn:uuid:thread-approve";
+    let (_, decided) = hold_and_decide(&vta, thread, "approve").await;
+    assert_eq!(decided["payload"]["status"], "granted", "{decided}");
+    let reg = vta
+        .state
+        .hcp
+        .stores
+        .client(&vta_hcp::Vid::new(did(AGENT)))
+        .await
+        .unwrap()
+        .expect("registered at approval");
+    assert_eq!(reg.notice_vid.as_str(), did(AGENT));
+    assert!(vta.state.hcp.stores.grants().await.unwrap().is_empty());
+
+    let reply = request_grant(&vta, thread).await;
+    let payload = &reply["payload"];
+    assert!(payload["accessToken"].is_string(), "{reply}");
+    assert_eq!(payload["tokenExpiresAt"], payload["grant"]["expiresAt"]);
+    assert_eq!(
+        payload["grant"]["client"]["name"].as_str(),
+        Some(reg.name.as_str())
+    );
+    let expires: chrono::DateTime<chrono::Utc> = payload["grant"]["expiresAt"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let span = (expires - chrono::Utc::now()).num_seconds();
+    assert!((4 * 3600 - 30..=4 * 3600).contains(&span), "{span}");
+    let issued: Vec<IndexRow> = index(&vta)
+        .await
+        .into_iter()
+        .filter(|r| r.event.kind == HcpEventKind::GrantIssued)
+        .collect();
+    assert_eq!(issued.len(), 1);
+    assert_eq!(issued[0].event.modality.as_deref(), Some("task-consent"));
+}
+
+/// SPEC §4.13.3 rule 2, decision 18: a decline answers the next resubmission
+/// `permissionDenied`, and every later one the same; nothing is granted or
+/// registered.
+#[tokio::test]
+async fn hcp_decision_18_a_decline_is_permission_denied_and_the_thread_never_reopens() {
+    let vta = vta().await;
+    let thread = "urn:uuid:thread-decline";
+    let (_, decided) = hold_and_decide(&vta, thread, "deny").await;
+    assert_eq!(decided["payload"]["status"], "denied", "{decided}");
+    for _ in 0..2 {
+        let reply = request_grant(&vta, thread).await;
+        assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
+        assert_eq!(
+            reply.pointer("/payload/message").and_then(Value::as_str),
+            Some(vta_hcp::error::PERMISSION_DENIED_MESSAGE)
+        );
+        let row = denied_row(&vta, HcpEventKind::GrantIssued).await;
+        assert_eq!(row.event.refusal.as_deref(), Some("NotPermitted(Declined)"));
+    }
+    assert!(vta.state.hcp.stores.grants().await.unwrap().is_empty());
+    assert!(
+        vta.state
+            .hcp
+            .stores
+            .client(&vta_hcp::Vid::new(did(AGENT)))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// The suite's rule 6, decision 18: a hold not approved within its 300 seconds
+/// is denied, and the next resubmission — and every later one — gets the same
+/// `permissionDenied` as a decline.
+#[tokio::test]
+async fn hcp_decision_18_a_timed_out_hold_is_permission_denied_like_a_decline() {
+    let vta = vta().await;
+    let thread = "urn:uuid:thread-timeout";
+    assert!(is_next_step(&request_grant(&vta, thread).await));
+    // Age the hold past its lifetime.
+    let key = vta_hcp::model::HoldKey {
+        thread_id: thread.into(),
+        issuer: vta_hcp::Vid::new(did(AGENT)),
+    };
+    let mut hold = vta.state.hcp.stores.hold(&key).await.unwrap().unwrap();
+    hold.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+    vta.state.hcp.stores.put_hold(&hold).await.unwrap();
+    for _ in 0..2 {
+        let reply = request_grant(&vta, thread).await;
+        assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
+        assert_eq!(
+            reply.pointer("/payload/message").and_then(Value::as_str),
+            Some(vta_hcp::error::PERMISSION_DENIED_MESSAGE)
+        );
+        let row = denied_row(&vta, HcpEventKind::GrantIssued).await;
+        assert_eq!(
+            row.event.refusal.as_deref(),
+            Some("NotPermitted(HoldExpired)")
+        );
+    }
+    assert!(vta.state.hcp.stores.grants().await.unwrap().is_empty());
+}
+
+/// Rule 3: a document on the held thread from another `issuer` is
+/// `permissionDenied`, gets no next step, rings nobody, and leaves the hold as
+/// it was.
+#[tokio::test]
+async fn hcp_grants_request_rule_3_another_issuer_on_the_held_thread_is_permission_denied() {
+    let vta = vta().await;
+    let thread = "urn:uuid:thread-foreign";
+    assert!(is_next_step(&request_grant(&vta, thread).await));
+    consent_requests(&vta, thread);
+    let doc = document(
+        &vta,
+        OTHER_AGENT,
+        uris::TASK_HCP_GRANTS_REQUEST_0_1,
+        grant_request(),
+        Some(thread),
+    );
+    let reply = tsp(&vta, OTHER_AGENT, &doc).await;
+    assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
+    let row = denied_row(&vta, HcpEventKind::GrantIssued).await;
+    assert_eq!(
+        row.event.refusal.as_deref(),
+        Some("NotPermitted(ForeignIssuerOnThread)")
+    );
+    assert!(consent_requests(&vta, thread).is_empty());
+    // The held request is unaffected: it is still held for its issuer.
+    assert!(is_next_step(&request_grant(&vta, thread).await));
+}
+
+/// Rule 4: a resubmission whose payload differs is `malformedRequest`.
+#[tokio::test]
+async fn hcp_grants_request_rule_4_a_changed_payload_is_malformed_request() {
+    let vta = vta().await;
+    let thread = "urn:uuid:thread-changed";
+    assert!(is_next_step(&request_grant(&vta, thread).await));
+    let mut changed = grant_request();
+    changed["expiresIn"] = json!(600);
+    let doc = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_GRANTS_REQUEST_0_1,
+        changed,
+        Some(thread),
+    );
+    let reply = tsp(&vta, AGENT, &doc).await;
+    assert_eq!(code(&reply), Some("malformedRequest"), "{reply}");
+    let row = denied_row(&vta, HcpEventKind::GrantIssued).await;
+    assert!(
+        row.event
+            .refusal
+            .as_deref()
+            .unwrap()
+            .starts_with("Malformed")
+    );
+}
+
+/// With no `[hcp] management_client` and more than one unrestricted admin, no
+/// person can be asked: the request answers `unavailable` (HCP 5.5
+/// `subject-unavailable`) with a row, and once the Management Client is
+/// configured the next resubmission is put to it.
+#[tokio::test]
+async fn hcp_5_5_a_hold_with_no_management_client_is_unavailable_until_one_is_configured() {
+    let vta = vta().await;
+    seed_acl_entry(
+        &vta.state.acl_ks,
+        &did(0xC3),
+        crate::acl::Role::Admin,
+        Vec::new(),
+    )
+    .await;
+    let thread = "urn:uuid:thread-nobody";
+    let reply = request_grant(&vta, thread).await;
+    assert_eq!(code(&reply), Some("unavailable"), "{reply}");
+    let row = denied_row(&vta, HcpEventKind::GrantIssued).await;
+    assert_eq!(row.event.refusal.as_deref(), Some("SubjectUnavailable"));
+    assert!(consent_requests(&vta, thread).is_empty());
+
+    vta.state.config.write().await.hcp.management_client = Some(did(ADMIN));
+    assert!(is_next_step(&request_grant(&vta, thread).await));
+    assert_eq!(consent_requests(&vta, thread).len(), 1);
+}
+
 // ---- re-delivery and the notice acknowledgement ----------------------------------
 
 /// hcp.md §5.2: a re-delivered `hcp/grants/request` (the same `id`) reaches the
-/// handler again and is answered with a newly minted token for the same grant;
-/// the duplicate-execution record holds no response for it.
+/// handler again: held, it is answered with a next step again; once approved,
+/// with a newly minted token for the same grant each time. The
+/// duplicate-execution record holds no response for it.
 #[tokio::test]
 async fn hcp_5_2_a_redelivered_grant_request_gets_a_new_token_for_the_same_grant() {
     let vta = vta().await;
+    let thread = "urn:uuid:thread-redelivery";
     let doc = document(
         &vta,
         AGENT,
         uris::TASK_HCP_GRANTS_REQUEST_0_1,
         grant_request(),
-        Some("urn:uuid:thread-redelivery"),
+        Some(thread),
     );
+    assert!(is_next_step(&tsp(&vta, AGENT, &doc).await));
+    assert!(
+        is_next_step(&tsp(&vta, AGENT, &doc).await),
+        "a held copy is held again"
+    );
+    let (_, request) = consent_requests(&vta, thread).remove(0);
+    decide(&vta, &request, "approve").await;
     let first = tsp(&vta, AGENT, &doc).await;
     let again = tsp(&vta, AGENT, &doc).await;
     let token = |r: &Value| r.pointer("/payload/accessToken").cloned();
@@ -734,6 +1087,9 @@ async fn hcp_token_census() {
         .extra
         .insert("idempotencyKey".into(), json!("census-request"));
     sign_as_for(AGENT, "authentication", &mut request);
+    assert!(is_next_step(&tsp(&vta, AGENT, &request).await));
+    let (_, ask) = consent_requests(&vta, thread).remove(0);
+    decide(&vta, &ask, "approve").await;
     let first = tsp(&vta, AGENT, &request).await;
     let again = tsp(&vta, AGENT, &request).await;
     let resubmitted = tsp(
