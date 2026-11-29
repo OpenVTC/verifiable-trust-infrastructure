@@ -45,6 +45,10 @@ This crate must never depend on `vta-service`, which depends on it
 | `person-declared` entries only: `model-inferred` is `malformedRequest` naming HCP 15.1; `confidence`, evidence and relationships are refused; `classification.permittedPurposes` is refused by the spine on the document as received | `entries::check_write` (`MODEL_INFERRED_REFUSED`, `PERSON_DECLARED_ONLY`); `vta-service`'s `trust_tasks::hcp::handle_entries_create` (`PERMITTED_PURPOSES_REFUSED`) |
 | A client's create needs `write` on every category (the spine's check) and the grant's subject; the Management Client gets the whole `Entry`, a Context Client a `Disclosure` | `entries::create`, `entries::entry_json` |
 | A re-delivered create (same document `id`) gets the original `ref`/`id` and `version` and no second `context.created`; other content under the same `id` is `idConflict` | `refs::entry_id_for_write` (the id derived from author and document), `entries::create` |
+| The audit log and the summary answer only the Management Client (a `ManagementAuthority`; the spine refuses a Context Client both); neither appends an HCP event (HCP 8.3, 8.6, 6.1.9) | `audit::read`, `disclosures::summary`; `vta-service`'s `trust_tasks::hcp::governance` (and `record_read`, the VTI-AUD-006 `audit.read` VTA row) |
+| `hcp/audit/read` answers each HCP event in the HCP 8.2 shape, oldest first, entries by id, references only (`purposeDescription` null, no content or query text); a `denied` row is chain evidence, not an event of the person's log | `audit::event_json`, `audit::matches` |
+| The summary is per client, computed from `context.read` events: grants with status, categories, purposes, distinct entries, retrievals, `firstAt`/`lastAt`, `usableUntil`; `notification` from the client's most recent `NoticeRecord.state` (`none` while retried, question 59) | `disclosures::tallies`, `disclosures::summary_json`, `disclosures::notification` |
+| Paging by an opaque server-side cursor, valid 15 minutes, bound to its task, filters and caller; absent on the last page; any other cursor `malformedRequest` (HCP 9.5, question 3) | `cursor::{issue, resume}` (`cur:` rows beside the index, swept when lapsed) |
 | A notice ends once — acknowledged by the VID it went to, refused for good, or 24 hours unanswered — recording `revocation.notified` once | `notify::notice_answered` (sender checked), `notify::expire_due`, `notify::still_owed` (what the push engine asks before each attempt) |
 
 ## The contract other tasks build on
@@ -55,22 +59,21 @@ This crate must never depend on `vta-service`, which depends on it
 (`revoke`, `notify`) and A6 (`audit`, `disclosures`) are leaf modules that
 implement provider methods with only those.
 
-## The real provider, and where A4–A6 drop in
+## The real provider
 
 `VtaHcp` (`src/vta_provider.rs`) is the provider `vta-service` installs. Each
-method calls its task module; a method whose task has not landed delegates to
-`StubHcp` (`src/stub.rs`), keeping the stub's fixture behaviour exactly:
+method calls its task module; none delegates to `StubHcp` (`src/stub.rs`):
 
-| Methods | Today | Replaced by |
+| Methods | Module | Task |
 |---|---|---|
-| `request_grant`, `record_decision` | `request` (A3) | — |
-| `revoke_grant`, `notice_answered` | `revoke`, `notify` (A5) | — |
-| `query_entries`, `create_entry` | `query`, `entries` (A4) | — |
-| `read_audit`, `disclosures_summary` | `StubHcp` | A6's `audit`, `disclosures` |
+| `request_grant`, `record_decision` | `request` | A3 |
+| `revoke_grant`, `notice_answered` | `revoke`, `notify` | A5 |
+| `query_entries`, `create_entry` | `query`, `entries`, `refs` | A4 |
+| `read_audit`, `disclosures_summary` | `audit`, `disclosures`, `cursor` | A6 |
 
-To land a task: add its module, replace that method's one-line delegation in
-`VtaHcp`, and leave `StubHcp` itself unchanged (its fixtures are the clients'
-fakes, validated against the pinned schemas in `src/tests.rs`).
+`StubHcp` stays, unchanged, as the clients' fakes and for tests (its fixtures
+are validated against the pinned schemas in `src/tests.rs`); nothing installs
+it in a VTA.
 
 ## The spine's half, and the demo
 
@@ -85,5 +88,6 @@ transports is `vta-service/tests/it/hcp_demo.rs` (A9), with its transcript.
 `cargo nextest run -p vta-hcp --locked` and `cargo test -p vta-hcp --doc`.
 Test names carry the requirement (`hcp_6_2_2_…`, `vti_aud_003_…`); every
 refusal test asserts the wire code, the typed error and the audit row. A3's
-are in `src/request_tests.rs`, A4's in `src/entries_tests.rs` and A5's in
-`src/revoke_tests.rs`, on the harness in `src/tests.rs`.
+are in `src/request_tests.rs`, A4's in `src/entries_tests.rs`, A5's in
+`src/revoke_tests.rs` and A6's in `src/audit_tests.rs`, on the harness in
+`src/tests.rs`.

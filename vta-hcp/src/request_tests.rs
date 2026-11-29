@@ -49,7 +49,7 @@ async fn submit_with(
     consent: ConsentStatus,
     now: DateTime<Utc>,
 ) -> Result<GrantRequestOutcome, HcpError> {
-    VtaHcp::default()
+    VtaHcp
         .request_grant(
             &h.ctx(origin, now),
             GrantRequest {
@@ -110,7 +110,7 @@ fn issued(out: GrantRequestOutcome) -> IssuedGrant {
 /// The person approves `thread` at `at`: the decision registers the client.
 async fn approve(h: &Harness, thread: &str, at: DateTime<Utc>) {
     let origin = agent_origin(thread);
-    VtaHcp::default()
+    VtaHcp
         .record_decision(
             &h.ctx(&origin, at),
             &key(thread),
@@ -660,7 +660,7 @@ async fn hcp_decision_18_a_decline_is_permission_denied_and_never_reopened() {
             .await
             .unwrap(),
     );
-    VtaHcp::default()
+    VtaHcp
         .record_decision(
             &h.ctx(&agent_origin("t-decline"), now),
             &key("t-decline"),

@@ -1,6 +1,6 @@
 # The Human Context Protocol in the VTA: V0 task checklist
 
-**Status:** 14 of 15 V0 tasks done (X0, X0b, X1, X2, X3, X4, X5's VTA half, A1, A2, A3, A4, A5, A8, A9). **A6 is outstanding, and V0's exit (CHECKPOINT V0) waits on it.**
+**Status:** all 15 V0 tasks done (X0, X0b, X1, X2, X3, X4, X5's VTA half, A1–A6, A8, A9), and everything VTI can show of CHECKPOINT V0 is green. **The one remaining exit item is the tunnelled lab run with the client team's agent client and Keyring** (CHECKPOINT V0, last item).
 **Companion to:** [hcp.md](hcp.md) (the design) and
 [hcp-plan.md](hcp-plan.md) (the plan this is generated from). The demo week
 is [tasks/hcp-demo-plan.md](../../tasks/hcp-demo-plan.md).
@@ -172,7 +172,7 @@ by raising a count or growing an allowlist.
     `vta-service/src/trust_tasks/mod.rs` (through A8).
   - Deps: A2.
 
-- [ ] **A6 — `hcp/audit/read`, `hcp/disclosures/summary`, the event vocabulary.**
+- [x] **A6 — `hcp/audit/read`, `hcp/disclosures/summary`, the event vocabulary.** *(`vta_hcp::{audit,disclosures,cursor}`; tests in `vta-hcp/src/audit_tests.rs` and the spine's `hcp_tests.rs`; the demo's §16–§18 read the summary and the log and show the agent refused both. `VtaHcp` no longer delegates to `StubHcp` for any method.)*
   - Acceptance: each demo step leaves its HCP event as a `VtaOperation`
     dotted action; every refusal leaves a row; a failed audit write refuses
     `hcp/entries/create` and still lets `hcp/grants/revoke` succeed; a
@@ -256,16 +256,21 @@ by raising a count or growing an allowlist.
   - Deps: A9.
 
 - [ ] **CHECKPOINT V0** — the checks in [hcp-plan.md](hcp-plan.md) §6, "End of
-  V0", all pass. *Gate: unblocks V1, starting with A10.*
+  V0", all pass. *Gate: unblocks V1, starting with A10.* Everything VTI can
+  show is ticked below; **the remaining exit item is the tunnelled lab run
+  with the client team's agent client and Keyring**, which VTI cannot run
+  alone.
   - [x] VTI's parts: A9 green; the full pre-push list green with known false
     failures recorded; clippy and the tests with and without `--features hcp`;
     discovery lists no `hcp/*` task without the feature; no census allowlist
     grown; the independent review's findings fixed or listed; X1's drafts and
     X2's questions written (the demo contract, §3–§5).
-  - [x] A4 (`hcp/entries/{query,create}`).
-  - [ ] **Outstanding: A6** (`hcp/audit/read`, `hcp/disclosures/summary`, the
-    event vocabulary's reads). Until it lands `VtaHcp` answers those two tasks
-    from `StubHcp`'s fixtures, so the `hcp` feature is not for a real
-    person's VTA yet.
-  - [ ] The demo script passing end to end on the tunnelled lab, twice, which
-    needs A4, A6 and the agent client and Keyring tracks.
+  - [x] A4 (`hcp/entries/{query,create}`) and A6 (`hcp/audit/read`,
+    `hcp/disclosures/summary`, the event vocabulary's reads): `VtaHcp`
+    answers every served task from its own modules, none from `StubHcp`'s
+    fixtures; A9's demo shows all of it over TSP and DIDComm, and the full
+    pre-push list is green on each PR.
+  - [ ] **Remaining exit item: the demo script passing end to end on the
+    tunnelled lab, twice, with the client team's agent client and Keyring**
+    (their B and C tracks, and the D track's environment). Nothing on the VTI
+    side is outstanding for it.

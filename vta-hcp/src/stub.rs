@@ -5,8 +5,9 @@
 //!
 //! Requirements it keeps for real: HCP 4.2 and 6.2.2 (the per-request check
 //! and tombstones), 6.1.3 (no grant past 24 hours), VTI-AUD-003 (audit before
-//! the state change). What it fakes is listed below; `VtaHcp` still delegates
-//! A6's tasks to it (`vta-hcp/CLAUDE.md`).
+//! the state change). What it fakes is listed below. `VtaHcp` delegates
+//! nothing to it: it is kept as the clients' fakes and for tests
+//! (`vta-hcp/CLAUDE.md`), and `vta-service` never installs it.
 //!
 //! The stub is honest about authority: the per-request check, the token store,
 //! the grants and the tombstones are the real ones, so a stub grant's token is

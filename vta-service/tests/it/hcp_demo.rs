@@ -1,7 +1,8 @@
 //! The V0 demo end to end (task A9 of `docs/05-design-notes/hcp-tasks.md`):
-//! the agent client asks for a grant, the person approves it on Keyring, the
-//! agent queries under it, the person revokes it, and the agent is told —
-//! then each refusal the demo must show. Design: `docs/05-design-notes/hcp.md`
+//! the agent client asks for a grant, the person approves it on Keyring and
+//! writes an entry, the agent queries under it, the person revokes it, and the
+//! agent is told — then each refusal the demo must show, and the person's view
+//! of it all (the disclosure summary and the audit log). Design: `docs/05-design-notes/hcp.md`
 //! §4, §5.2 and §8; the client contract is `hcp-demo-contract.md` §2.
 //!
 //! # The harness
@@ -10,9 +11,8 @@
 //! `did:peer:2` identity, an embedded mediator and the **production** inbound
 //! loop, every gate real (the ACL and the context-client hook, proof
 //! verification, the specification policy, the operation budget, the HCP
-//! provider and its audit index). Nothing in the VTA is stubbed except what
-//! `VtaHcp` still delegates to `StubHcp` (A6's two governance reads;
-//! `vta-hcp/CLAUDE.md`).
+//! provider and its audit index). Nothing in the VTA is stubbed: `VtaHcp`
+//! answers every task from its own modules (`vta-hcp/CLAUDE.md`).
 //!
 //! - **Keyring** is played by the admin DID (a `did:key`, the `[hcp]
 //!   management_client`) over **DIDComm**, through the embedded mediator: it
@@ -948,6 +948,65 @@ async fn hcp_demo_v0_end_to_end_over_tsp() {
         Some("NotPermitted(HoldExpired)")
     );
     assert_eq!(demo.grant_count().await, 1, "no grant from a lapsed hold");
+
+    // ---- the person's view (A6) ----------------------------------------------------
+
+    demo.transcript.section(
+        "16. The disclosure summary (hcp/disclosures/summary 0.1): the notice delivered (question 59)",
+    );
+    demo.refill();
+    let summary = demo
+        .keyring_task(
+            "authentication",
+            uris::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+            json!({}),
+        )
+        .await;
+    assert!(code(&summary).is_none(), "{summary}");
+    let clients = summary["payload"]["clients"].as_array().unwrap();
+    assert_eq!(clients.len(), 1, "{summary}");
+    assert_eq!(clients[0]["client"]["id"], demo.agent.as_str());
+    assert_eq!(clients[0]["notification"], "delivered");
+    assert_eq!(clients[0]["grants"][0]["grantId"], grant_id.as_str());
+    assert_eq!(clients[0]["grants"][0]["status"], "revoked");
+    assert_eq!(clients[0]["entries"], 1);
+
+    demo.transcript
+        .section("17. The audit log (hcp/audit/read 0.1): each HCP event, by reference");
+    demo.refill();
+    let log = demo
+        .keyring_task("authentication", uris::TASK_HCP_AUDIT_READ_0_1, json!({}))
+        .await;
+    let types: Vec<&str> = log["payload"]["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{log}"))
+        .iter()
+        .map(|e| e["eventType"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "grant.issued",
+            "context.created",
+            "context.read",
+            "grant.revoked",
+            "revocation.notified"
+        ],
+        "{log}"
+    );
+    assert!(!log.to_string().contains("Prefers a window seat"));
+
+    demo.transcript.section(
+        "18. The agent asks for the audit log and the summary: permissionDenied (question 37)",
+    );
+    demo.refill();
+    for uri in [
+        uris::TASK_HCP_AUDIT_READ_0_1,
+        uris::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+    ] {
+        let refused = demo.agent_task(AGENT_SEED, uri, json!({}), None).await;
+        assert_eq!(code(&refused), Some("permissionDenied"), "{uri}: {refused}");
+    }
 
     demo.transcript.check();
     demo.shutdown().await;

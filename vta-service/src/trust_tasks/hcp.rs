@@ -60,8 +60,11 @@
 //! - Every refusal this module makes leaves an audit row through
 //!   [`vta_hcp::events`]: the task's HCP 8.1 event with outcome `denied`. The
 //!   two governance reads have no HCP 8.1 event, so theirs is the spine's own
-//!   `task.refused` row. A refusal the provider makes is recorded by the
-//!   provider (`HcpProvider`'s contract), never twice.
+//!   `task.refused` row, for the provider's refusals of them too (a cursor it
+//!   cannot honour). Every other refusal the provider makes is recorded by the
+//!   provider (`HcpProvider`'s contract), never twice. A successful read of
+//!   the log or the summary is recorded as an `audit.read` VTA operation
+//!   (VTI-AUD-006), never as an HCP event (HCP 8.1 lists none).
 //!
 //! # No token is retained
 //!
@@ -1104,9 +1107,34 @@ pub(super) async fn handle_audit_read(
         Err(out) => return out,
     };
     match state.hcp.provider.read_audit(&ctx, &by, &payload).await {
-        Ok(response) => success_response(&doc, response),
-        Err(e) => to_wire(&doc, &e),
+        Ok(response) => {
+            record_read(state, &ctx, &doc).await;
+            success_response(&doc, response)
+        }
+        // The read has no HCP 8.1 event, so the provider records none of its
+        // refusals (a cursor it cannot honour, say): `refuse` writes the
+        // spine's `task.refused` row.
+        Err(e) => refuse(state, &ctx, &doc, e).await,
     }
+}
+
+/// Record a governance read of the HCP log as an ordinary VTA operation
+/// (VTI-AUD-006: reading the trail is itself audited), best effort. Not an
+/// `hcp.*` action: HCP 8.1 lists no event for reading the log or the summary,
+/// so it never reaches the HCP index or the person's log.
+async fn record_read(state: &AppState, ctx: &HcpCtx<'_>, doc: &TrustTask<Value>) {
+    let type_uri = doc.type_uri.for_routing().to_string();
+    vta_audit::record_with_detail_best_effort(
+        &state.audit_sink,
+        "audit.read",
+        ctx.origin().sender().as_str(),
+        Some(bare(&type_uri)),
+        "success",
+        Some(ctx.origin().transport().as_str()),
+        None,
+        None,
+    )
+    .await;
 }
 
 /// `hcp/disclosures/summary/0.1` (HCP 6.2.4): the Management Client reads what
@@ -1132,8 +1160,11 @@ pub(super) async fn handle_disclosures_summary(
         .disclosures_summary(&ctx, &by, &payload)
         .await
     {
-        Ok(response) => success_response(&doc, response),
-        Err(e) => to_wire(&doc, &e),
+        Ok(response) => {
+            record_read(state, &ctx, &doc).await;
+            success_response(&doc, response)
+        }
+        Err(e) => refuse(state, &ctx, &doc, e).await,
     }
 }
 

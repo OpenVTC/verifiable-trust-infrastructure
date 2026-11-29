@@ -1302,6 +1302,219 @@ async fn hcp_9_6_a_redelivered_create_gets_the_original_answer_and_one_event() {
     assert_eq!(created, 1);
 }
 
+// ---- the governance reads (A6) --------------------------------------------------
+
+/// HCP 8.3, 8.6, 6.1.9: a Context Client never reads the log or the summary —
+/// with no ACL entry it is refused at the ACL, before any HCP code; with one
+/// and its grant's token it is still not the Management Client, refused with
+/// the spine's `task.refused` row. Neither leaves an `hcp.*` event.
+#[tokio::test]
+async fn hcp_8_3_a_context_client_is_refused_the_audit_log_and_the_summary() {
+    let vta = vta().await;
+    let (token, _) = grant(&vta, "urn:uuid:thread-reads").await;
+    let before = index(&vta).await.len();
+    for uri in [
+        uris::TASK_HCP_AUDIT_READ_0_1,
+        uris::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+    ] {
+        let doc = document(&vta, AGENT, uri, json!({}), None);
+        let reply = tsp(&vta, AGENT, &doc).await;
+        assert_eq!(code(&reply), Some("permissionDenied"), "{uri}: {reply}");
+        // Refused by `resolve_trust_task_sender`, outside the context-client
+        // hook: no HCP code ran. A sender without standing is refused through
+        // `refuse_without_standing`, charged to the unauthenticated budget and
+        // logged, never written to the trail, so a stranger cannot fill it
+        // (as `hcp_4_3_a_task_outside_the_hook_*`).
+        assert_eq!(index(&vta).await.len(), before, "{uri}: no HCP decision");
+    }
+    // The client again, now holding an ACL entry and presenting its token.
+    seed_acl_entry(
+        &vta.state.acl_ks,
+        &did(AGENT),
+        crate::acl::Role::Reader,
+        Vec::new(),
+    )
+    .await;
+    for uri in [
+        uris::TASK_HCP_AUDIT_READ_0_1,
+        uris::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+    ] {
+        vta.audit.0.lock().unwrap().clear();
+        let doc = document(&vta, AGENT, uri, json!({ "accessToken": token }), None);
+        let reply = tsp(&vta, AGENT, &doc).await;
+        assert_eq!(code(&reply), Some("permissionDenied"), "{uri}: {reply}");
+        let rows = vta.audit.0.lock().unwrap().clone();
+        let row = rows
+            .iter()
+            .find(|r| r.action == "task.refused")
+            .unwrap_or_else(|| panic!("{uri}: a task.refused row: {rows:?}"));
+        assert_eq!(row.resource.as_deref(), Some(uri));
+        assert_eq!(
+            row.detail.as_deref(),
+            Some("NotPermitted(NotManagementClient)")
+        );
+    }
+    assert_eq!(index(&vta).await.len(), before, "no hcp.* event for a read");
+}
+
+/// HCP 8.3, 8.6, 6.2.4: the Management Client reads the log and the summary,
+/// which carries the notice state once the client acknowledges; each read is
+/// itself audited (VTI-AUD-006) and appends no HCP event.
+#[tokio::test]
+async fn hcp_8_6_the_management_client_reads_the_log_and_the_summary_with_the_notice_state() {
+    let vta = vta().await;
+    let (_, _, notice) = granted_queried_revoked(&vta, "urn:uuid:thread-summary").await;
+    let summary_doc = || {
+        document(
+            &vta,
+            ADMIN,
+            uris::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+            json!({}),
+            None,
+        )
+    };
+    let pending = didcomm(&vta, ADMIN, &summary_doc()).await;
+    assert!(code(&pending).is_none(), "{pending}");
+    assert_eq!(pending["payload"]["clients"][0]["notification"], "none");
+    assert_eq!(
+        pending["payload"]["clients"][0]["client"]["id"],
+        did(AGENT).as_str()
+    );
+    assert_eq!(
+        pending["payload"]["clients"][0]["grants"][0]["status"],
+        "revoked"
+    );
+
+    let ack = format!("{}#response", uris::TASK_HCP_GRANTS_REVOKED_0_1);
+    answer_notice(&vta, AGENT, &notice, &ack, json!({})).await;
+    let delivered = didcomm(&vta, ADMIN, &summary_doc()).await;
+    assert_eq!(
+        delivered["payload"]["clients"][0]["notification"],
+        "delivered"
+    );
+
+    let before = index(&vta).await.len();
+    vta.audit.0.lock().unwrap().clear();
+    let log = didcomm(
+        &vta,
+        ADMIN,
+        &document(&vta, ADMIN, uris::TASK_HCP_AUDIT_READ_0_1, json!({}), None),
+    )
+    .await;
+    let types: Vec<&str> = log["payload"]["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{log}"))
+        .iter()
+        .map(|e| e["eventType"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "context.created",
+            "grant.issued",
+            "context.read",
+            "grant.revoked",
+            "revocation.notified"
+        ]
+    );
+    assert!(log["payload"].get("nextCursor").is_none());
+    assert_eq!(
+        index(&vta).await.len(),
+        before,
+        "reading appends no HCP event"
+    );
+    let rows = vta.audit.0.lock().unwrap().clone();
+    assert!(
+        rows.iter().any(|r| r.action == "audit.read"
+            && r.actor == did(ADMIN)
+            && r.resource.as_deref() == Some(uris::TASK_HCP_AUDIT_READ_0_1)),
+        "the read is audited: {rows:?}"
+    );
+}
+
+/// HCP 9.5: a cursor the provider did not issue is `malformedRequest`, with
+/// the spine's `task.refused` row (the read has no HCP event).
+#[tokio::test]
+async fn hcp_9_5_a_cursor_the_provider_did_not_issue_is_malformed_request() {
+    let vta = vta().await;
+    for uri in [
+        uris::TASK_HCP_AUDIT_READ_0_1,
+        uris::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+    ] {
+        vta.audit.0.lock().unwrap().clear();
+        let doc = document(
+            &vta,
+            ADMIN,
+            uri,
+            json!({ "cursor": "0123456789abcdef0123456789abcdef" }),
+            None,
+        );
+        let reply = didcomm(&vta, ADMIN, &doc).await;
+        assert_eq!(code(&reply), Some("malformedRequest"), "{uri}: {reply}");
+        let rows = vta.audit.0.lock().unwrap().clone();
+        let row = rows
+            .iter()
+            .find(|r| r.action == "task.refused")
+            .unwrap_or_else(|| panic!("{uri}: {rows:?}"));
+        assert!(row.detail.as_deref().unwrap().contains("cursor"));
+    }
+}
+
+/// VTI-AUD-003, HCP 6.2.1: with the audit trail down, `hcp/entries/create` is
+/// refused `unavailable` and stores nothing, and `hcp/grants/revoke` still
+/// takes effect.
+#[tokio::test]
+async fn vti_aud_003_a_dead_trail_refuses_a_create_and_never_a_revoke() {
+    let sink = Arc::new(Flaky::default());
+    let (state, _dir) = build_signing_test_app_state_with_sink(Some(sink.clone())).await;
+    let vta_did = state.config.read().await.vta_did.clone().unwrap();
+    state.config.write().await.messaging = Some(vti_common::config::MessagingConfig {
+        mediator_url: String::new(),
+        mediator_did: "did:example:mediator".into(),
+        mediator_host: None,
+        setup_acl: false,
+        drain_inbox_on_start: false,
+    });
+    let vta = Vta {
+        state,
+        _dir,
+        audit: Arc::new(Recording::default()),
+        vta_did,
+    };
+    let (_, grant_id) = grant(&vta, "urn:uuid:thread-dead-trail").await;
+    sink.down.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let create = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        entry(None),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &create).await;
+    assert_eq!(code(&reply), Some("unavailable"), "{reply}");
+    assert!(vta.state.hcp.stores.entries().await.unwrap().is_empty());
+
+    let revoke = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_GRANTS_REVOKE_0_1,
+        json!({ "grantId": grant_id }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &revoke).await;
+    assert!(code(&reply).is_none(), "revoked: {reply}");
+    assert!(
+        vta.state
+            .hcp
+            .stores
+            .tombstone(&vta_hcp::model::GrantId::new(grant_id))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
 // ---- revocation and the notice (A5) ------------------------------------------------
 
 /// Keyring writes an entry the agent's grant reads (`preferences`).

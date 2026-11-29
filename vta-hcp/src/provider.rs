@@ -35,7 +35,8 @@
 //! module (A3 `request`, A4 `entries`, A5 `revoke` and `notify`, A6 `audit` and
 //! `disclosures`), which needs only this trait's types, the [`HcpCtx`], the
 //! [`HcpStores`](crate::HcpStores) and [`crate::events`]. [`StubHcp`](crate::StubHcp)
-//! answers every method from fixtures until those land.
+//! answers every method from fixtures, for the clients' fakes and for tests;
+//! the real provider ([`VtaHcp`](crate::VtaHcp)) never calls it.
 //!
 //! The trait is object-safe (`#[async_trait]`), so `vta-service` holds an
 //! `Arc<dyn HcpProvider>` in its `AppState` and swaps the stub for the real

@@ -34,6 +34,8 @@ answers (X2).
 | A5, revoke and the notice | #2871, merged at `1137c7e3d` | merged on `main` |
 | A9, the demo end to end | #2874, merged at `89197e280` | merged on `main`; every check green, the demo in *Feature combos (mediator-backed)* |
 | Holds swept, governance tied to the Management Client | #2875, merged at `d198e75cf` | merged on `main`; every check green |
+| A4, entries query and create | #2880, merged at `dfee9227c` | merged on `main`; every check green |
+| A6, the audit log and the disclosure summary | this PR | every check green before merge |
 | The Trust Tasks stack | `trust-tasks-rs` 0.43.0 and `trust-tasks-build` 0.3.0 across the workspace (#2849, merged at `eb0e77b3a`), with `affinidi-messaging-sdk` 0.52.0 and the mediator 0.57.0 | `Cargo.toml` and `Cargo.lock` at `1c05769f1` |
 | The demo's VTI baseline | `main` at `1c05769f1` (vta-service 0.89.0), which contains the `3ee07a12` pin [tasks/hcp-demo-plan.md](../../tasks/hcp-demo-plan.md) names as the floor | `git merge-base --is-ancestor` |
 
@@ -172,7 +174,9 @@ item names where the VTA side is held; an item not yet built names its task.
 8. **One `events` module.** `vta_hcp::events` is the single source of the
    vocabulary (`HcpEventKind::ALL`) and the only writer of `hcp.*` rows
    (`record`, and `record_best_effort` for revocation); no other module names
-   an `hcp.*` action as a literal. *A6 builds the reads over it.*
+   an `hcp.*` action as a literal. *A6 builds the reads over it
+   (`vta_hcp::{audit,disclosures}`); a read appends no HCP event and is
+   itself recorded as an `audit.read` VTA operation (VTI-AUD-006).*
 9. **What a create answers.** Keyring's tokenless `hcp/entries/create`
    answers the whole `Entry` (its `id`, `record.version` and provenance), as
    the suite's create "Response" gives a requester that is not a Context
@@ -218,7 +222,7 @@ Its sections are cited below as "§n". Run it with `cargo test -p vta-service
 
 | Question | This work | HCP | Suite's assumption | Evidence from the V0 demo |
 |---|---|---|---|---|
-| 37 | | 1.6, 5.4, 9.1, 10.1, 6.1.9 | Another carriage may carry governance for a Management Client | Keyring's `hcp/grants/revoke` (§10) and `hcp/audit/read` (§9) over DIDComm, signed by the admin DID with no token. The Context Client refused both reads is A6's and not yet in the transcript |
+| 37 | | 1.6, 5.4, 9.1, 10.1, 6.1.9 | Another carriage may carry governance for a Management Client | Keyring's `hcp/grants/revoke` (§10) and `hcp/audit/read` (§9) over DIDComm, signed by the admin DID with no token, and its `hcp/disclosures/summary` (§16) and `hcp/audit/read` (§17); the agent, a Context Client, refused both (§18) |
 | 46 | N3 | 3.12, 3.11 inv. 14 | None yet | None from A9: the demo agent answers deterministically and sends nothing to a model provider, so it avoids the question |
 | 56 | | 3.2.3 | `accessToken` optional on governance and create; the issuer authenticated by its proof | Governance with no token from the enrolled admin DID (§9, §10); `hcp/*` over REST refused `permissionDenied` even from it (§8). Another issuer refused is held by the spine's unit tests (`hcp_4_4_*`), not the transcript |
 | 44 | N1 | 10.5 | None yet | None: V0 has no stdio bridge, and `vta_call` refuses `hcp/*` |
@@ -236,8 +240,15 @@ answered `hcp:invalidToken`, §13), 39 (a decline and an expired hold, each
 followed by a resubmission answered `permissionDenied`, §14 and §15) and 58
 (`minimization.method` `lexical` on the query, §5, ordered by A4's lexical
 match over the entry Keyring wrote in the same section).
-Question 59 (the summary's `notification` reading `none` until the
-acknowledgement arrives) waits on A6's `hcp/disclosures/summary`.
+Question 59: the summary reads `none` while a notice is retried (the spine's
+`hcp_8_6_*` test, before the acknowledgement) and `delivered` once the
+client acknowledges (§16), from the client's most recent notice.
+
+**V0's remaining exit item** is the tunnelled lab run, twice, with the client
+team's agent client and Keyring (hcp-tasks.md, CHECKPOINT V0). Every VTA task
+the demo uses is served by its own module; none answers from `StubHcp`'s
+fixtures, whose only remaining use is as the starting point of fakes and in
+tests.
 
 ## 5. Gate log (X4)
 
@@ -302,7 +313,7 @@ sender checks, revocation's exemption and the custody path were found sound.
 | L6 | Governance accepted any unrestricted admin, not the Management Client | low | **Fixed** in #2875: only the resolved Management Client DID |
 | I1 | A wrong-VID refusal's row names the presenter, not the grant whose token leaked | info | **Accepted**: V1 (`HcpError::WrongClient` carrying the grant is a change to a published error type) |
 | I2 | `hcp_holds` and `hcp_tokens` were never pruned | info | **Holds fixed** in #2875 (`sweep_ended_holds`); token rows of ended grants **accepted** for V1 (they are hashes of dead tokens, excluded from backup) |
-| I3 | `hcp/audit/read` and `hcp/disclosures/summary` answer `StubHcp`'s fixtures | info | **Accepted, by design until A6**: the `hcp` feature is not for a real person's VTA until A4 and A6 land (hcp-tasks.md, CHECKPOINT V0) |
+| I3 | `hcp/audit/read` and `hcp/disclosures/summary` answer `StubHcp`'s fixtures | info | **Fixed** by A4 and A6: `VtaHcp` delegates nothing to `StubHcp` |
 | I4 | Client-written text (an unknown purpose's description, a custom category, `requestingParty`) reaches the consent summaries verbatim | info | **Accepted**: the client is named in `hcpClient`; marking the agent's own words is Keyring's C1 rendering and a V1 effect-shape question |
 | I5 | A keyed `hcp/entries/create` replay after revocation is answered from the idempotency cache | info | **Accepted**: nothing new is written or disclosed; the cache returns the earlier answer, as for every keyed task |
 | I6 | The plaintext token also lives in un-zeroized `String`s at the wire boundary; `token.rs` says "OS RNG" where it is `ThreadRng` | info | **Accepted** (unavoidable at the wire); the doc is corrected in this PR |

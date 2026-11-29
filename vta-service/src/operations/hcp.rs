@@ -11,7 +11,7 @@
 //! - [`HcpState`]: the HCP keyspaces (under the VTA's at-rest encryption), the
 //!   policy (from `[hcp]`), the keys, and the provider as
 //!   `Arc<dyn HcpProvider>`: [`vta_hcp::VtaHcp`], whose task modules answer
-//!   what has landed (A3–A5) and whose stub answers the rest until A6; the
+//!   every task (A3–A6), with no fixture behind any of them; the
 //!   spine (A8) calls whatever is installed here.
 //! - [`CustodyHcpKeys`]: `vta_hcp::HcpKeys` over key custody. The
 //!   `subject.id` and disclosure-`ref` keys are instance secrets derived from
@@ -122,7 +122,7 @@ impl HcpState {
         let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
         Ok(Self {
             stores,
-            provider: Arc::new(VtaHcp::default()),
+            provider: Arc::new(VtaHcp),
             policy: Arc::new(policy_from(config, vta_did)?),
             keys: Arc::new(CustodyHcpKeys::new(keys_ks, seed_store)),
         })
