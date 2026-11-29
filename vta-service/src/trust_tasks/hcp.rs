@@ -225,12 +225,33 @@ fn origin_of(auth: &AuthClaims, doc: &TrustTask<Value>) -> RequestOrigin {
     )
 }
 
-fn ctx<'a>(state: &'a AppState, origin: &'a RequestOrigin) -> HcpCtx<'a> {
+/// The provider policy for this request, naming the VTA's DID as it is now.
+///
+/// The policy is built at boot, but a VTA whose DID is set up later (deferred
+/// setup, `vta_did` patched at run time) would otherwise keep reporting the
+/// boot-time value as `recordedByProvider` and the audit provider until a
+/// restart. Borrowed when it already matches; cloned with the live DID when not.
+pub(crate) async fn live_policy(state: &AppState) -> std::borrow::Cow<'_, vta_hcp::HcpPolicy> {
+    let live = state.config.read().await.vta_did.clone();
+    if live.is_none() || state.hcp.policy.provider_id == live {
+        std::borrow::Cow::Borrowed(&*state.hcp.policy)
+    } else {
+        let mut policy = (*state.hcp.policy).clone();
+        policy.provider_id = live;
+        std::borrow::Cow::Owned(policy)
+    }
+}
+
+fn ctx<'a>(
+    state: &'a AppState,
+    policy: &'a vta_hcp::HcpPolicy,
+    origin: &'a RequestOrigin,
+) -> HcpCtx<'a> {
     HcpCtx::new(
         &state.hcp.stores,
         &state.audit_sink,
         &*state.hcp.keys,
-        &state.hcp.policy,
+        policy,
         origin,
         Utc::now(),
     )
@@ -656,7 +677,8 @@ pub(crate) async fn consent_decided(
         pending.correlator.clone(),
         Some(hold.thread_id.clone()),
     );
-    let ctx = ctx(state, &origin);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
     let decision = if approved {
         ConsentDecision::Approved {
             evidence: ConsentEvidence {
@@ -693,7 +715,8 @@ pub(super) async fn handle_grants_request(
         Err(resp) => return resp,
     };
     let origin = origin_of(auth, &doc);
-    let ctx = ctx(state, &origin);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
     if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
         return out;
     }
@@ -759,7 +782,8 @@ pub(super) async fn handle_entries_query(
         Err(resp) => return resp,
     };
     let origin = origin_of(auth, &doc);
-    let ctx = ctx(state, &origin);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
     if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
         return out;
     }
@@ -798,7 +822,8 @@ pub(super) async fn handle_entries_create(
         Err(resp) => return resp,
     };
     let origin = origin_of(auth, &doc);
-    let ctx = ctx(state, &origin);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
     if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
         return out;
     }
@@ -892,7 +917,8 @@ pub(super) async fn handle_grants_revoke(
         Err(resp) => return resp,
     };
     let origin = origin_of(auth, &doc);
-    let ctx = ctx(state, &origin);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
     let by = match governance(state, auth, &ctx, &doc, payload.access_token.is_some()).await {
         Ok(by) => by,
         Err(out) => return out,
@@ -1027,7 +1053,8 @@ pub(crate) async fn expire_notices(state: &AppState) {
         format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         None,
     );
-    let ctx = ctx(state, &origin);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
     match vta_hcp::notify::expire_due(&ctx).await {
         Ok(0) => {}
         Ok(n) => tracing::info!(
@@ -1078,7 +1105,8 @@ pub(crate) async fn notice_error(state: &AppState, sender: &str, body: &[u8]) ->
         doc.get("id").and_then(Value::as_str).unwrap_or_default(),
         Some(thread.to_owned()),
     );
-    let ctx = ctx(state, &origin);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
     if let Err(e) = state
         .hcp
         .provider
@@ -1101,7 +1129,8 @@ pub(super) async fn handle_audit_read(
         Err(resp) => return resp,
     };
     let origin = origin_of(auth, &doc);
-    let ctx = ctx(state, &origin);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
     let by = match governance(state, auth, &ctx, &doc, payload.access_token.is_some()).await {
         Ok(by) => by,
         Err(out) => return out,
@@ -1149,7 +1178,8 @@ pub(super) async fn handle_disclosures_summary(
         Err(resp) => return resp,
     };
     let origin = origin_of(auth, &doc);
-    let ctx = ctx(state, &origin);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
     let by = match governance(state, auth, &ctx, &doc, payload.access_token.is_some()).await {
         Ok(by) => by,
         Err(out) => return out,
@@ -1190,7 +1220,8 @@ pub(super) async fn handle_notice_answer(
         tracing::info!(id = %doc.id, "hcp notice acknowledgement with no threadId — dropped");
         return silence();
     };
-    let ctx = ctx(state, &origin);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
     if let Err(e) = state
         .hcp
         .provider
