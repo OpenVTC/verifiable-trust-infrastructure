@@ -15,7 +15,9 @@
 //! fires reminders itself and wakes the principal's devices with no content (VTI-CAL-040 – 043),
 //! serves iCalendar feeds as a subscription interface addressed by a bearer token kept only as a
 //! digest (VTI-CAL-050 – 055, VTI-OPS-111 – 113), and records the principal's choice to share
-//! busy times with a booking page (VTI-CAL-060).
+//! busy times with a booking page (VTI-CAL-060) — and, while it stands, supplies the page with
+//! merged quarter-hour intervals and nothing else (`vtc/booking/busy/put/0.1`, VTI-CAL-061),
+//! withdrawing them once when the choice is withdrawn ([`supply_busy`]).
 //!
 //! Everything is kept in the `calendar` keyspace, keyed by trust context; nothing held in one
 //! context is answered to a caller without authority in it (VTI-CAL-001, VTI-CAL-002).
@@ -35,6 +37,10 @@ use crate::server::AppState;
 /// The type a community's own-registrations read is (VTI-CAL-011).
 pub const MINE_LIST_TYPE: &str =
     <vti_specs::vtc::events::mine::list::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// The type a booking page receives busy time as (VTI-CAL-060, VTI-BKG-040).
+pub const BUSY_PUT_TYPE: &str =
+    <vti_specs::vtc::booking::busy::put::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// The most feeds one VTA keeps live (`feeds/create:limitReached`).
 pub const MAX_LIVE_FEEDS: usize = 32;
@@ -628,7 +634,10 @@ pub fn busy_intervals(
     let mut v: Vec<(DateTime<Utc>, DateTime<Utc>)> = periods
         .iter()
         .filter(|(s, e)| *e > now && *s < horizon)
-        .map(|(s, e)| (floor((*s).max(now)), ceil((*e).min(horizon))))
+        // The end is clipped to the last quarter hour within the horizon, never rounded past
+        // it: a page refuses an interval ending more than ninety days ahead (VTI-BKG-040).
+        .map(|(s, e)| (floor((*s).max(now)), ceil(*e).min(floor(horizon))))
+        .filter(|(s, e)| s < e)
         .collect();
     v.sort();
     let mut merged: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
@@ -1596,6 +1605,142 @@ pub async fn put_entry(ks: &KeyspaceHandle, e: &Entry) -> Result<(), AppError> {
         .await
 }
 
+// ─── supplying busy times (VTI-CAL-060, 061, VTI-BKG-040) ─────────────────
+
+/// The periods `ctx`'s calendar is busy for a page in `community`: the principal's own events
+/// they are going to, may go to or wait on, not cancelled — from every community but the
+/// page's own, which reads its member's events there itself (VTI-BKG-022). Notified events are
+/// not the principal's time.
+#[must_use]
+pub fn busy_periods(entries: &[Entry], community: &str) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    entries
+        .iter()
+        .filter(|e| e.community != community)
+        .filter(|e| matches!(e.status(), "going" | "maybe" | "pending") && !e.cancelled())
+        .filter_map(Entry::period)
+        .collect()
+}
+
+/// What one share owes its page now: the coarsened intervals while the choice stands (and the
+/// context syncs, where busy time comes from), an empty supply once after it is withdrawn, or
+/// nothing.
+#[must_use]
+pub fn owed(
+    share: &BusyShare,
+    syncing: bool,
+    entries: &[Entry],
+    community: &str,
+    now: DateTime<Utc>,
+) -> Option<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
+    if share.enabled && syncing {
+        return Some(busy_intervals(&busy_periods(entries, community), now));
+    }
+    share.last_shared_at.map(|_| Vec::new())
+}
+
+/// Send `intervals` to `page_id` at `m.community` with `vtc/booking/busy/put/0.1`, signed as
+/// the membership identifier held there (VTI-BKG-040). `Ok(true)`: the page took them.
+async fn send_busy(
+    state: &AppState,
+    auth: &AuthClaims,
+    m: &Membership,
+    page_id: &str,
+    intervals: &[(DateTime<Utc>, DateTime<Utc>)],
+) -> Result<bool, AppError> {
+    let Some(resolver) = state.did_resolver.as_ref() else {
+        return Ok(false);
+    };
+    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver);
+    let payload = json!({
+        "pageId": page_id,
+        "intervals": intervals
+            .iter()
+            .map(|(s, e)| json!({ "start": stamp(*s), "end": stamp(*e) }))
+            .collect::<Vec<_>>(),
+    });
+    let doc = crate::operations::room_host::build_room_task(
+        BUSY_PUT_TYPE,
+        &m.community,
+        &m.identifier,
+        payload,
+    );
+    let signed = crate::operations::room_act::sign_as(state, auth, &m.identifier, doc).await?;
+    let reply = match out
+        .send(
+            &m.community,
+            signed,
+            crate::operations::outbound::ReplyTrust::SignedByRecipient,
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!(community = %m.community, error = %e, "busy times could not be sent; the next pass sends them");
+            return Ok(false);
+        }
+    };
+    let ty = reply.get("type").and_then(Value::as_str).unwrap_or("");
+    if ty != format!("{BUSY_PUT_TYPE}#response") {
+        let code = reply
+            .pointer("/payload/code")
+            .and_then(Value::as_str)
+            .unwrap_or("refused");
+        tracing::info!(community = %m.community, page = page_id, code, "a booking page refused busy times");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Supply every booking page `ctx`'s principal chose to share busy time with: the merged,
+/// quarter-hour intervals while the choice stands, and once an empty supply after it is
+/// withdrawn, so the page discards what it held (VTI-CAL-060, 061). A page that does not answer
+/// is supplied again on the next pass — this is the one retry owner. Returns the pages
+/// supplied.
+///
+/// # Errors
+/// A store failure.
+pub async fn supply_busy(
+    state: &AppState,
+    ctx: &str,
+    now: DateTime<Utc>,
+) -> Result<usize, AppError> {
+    let ks = &state.calendar_ks;
+    let shares = busy_shares(ks, ctx).await?;
+    if shares.is_empty() {
+        return Ok(0);
+    }
+    let syncing = settings(ks, ctx).await?.sync;
+    let held = entries(ks, ctx).await?;
+    let members = memberships(state, ctx).await?;
+    let auth = acting_as(ctx);
+    let mut supplied = 0;
+    for mut share in shares {
+        let Some(m) = members.iter().find(|m| m.identifier == share.holder) else {
+            continue;
+        };
+        let Some(intervals) = owed(&share, syncing, &held, &m.community, now) else {
+            continue;
+        };
+        if !send_busy(state, &auth, m, &share.page_id, &intervals).await? {
+            continue;
+        }
+        supplied += 1;
+        let _g = WRITE_LOCK.lock().await;
+        // The choice may have changed while the page was being supplied: record only against
+        // the choice that was sent.
+        let Some(current) = busy_share(state, ctx, &share.holder, &share.page_id).await? else {
+            continue;
+        };
+        if current.enabled != share.enabled {
+            continue;
+        }
+        share = current;
+        share.last_shared_at = share.enabled.then_some(now);
+        set_busy_share(state, &share).await?;
+    }
+    Ok(supplied)
+}
+
 /// The calendar sweepers: reminders every minute, and a read of every syncing context every
 /// fifteen minutes. The one retry owner of each: a community that did not answer is read
 /// again next pass, and a reminder pass that failed is run again a minute later. Runs until
@@ -1615,6 +1760,9 @@ pub async fn sweep_loop(state: AppState) {
                         if let Err(e) = sync_context(&state, &c.id, Utc::now()).await {
                             tracing::warn!(context = %c.id, error = %e, "calendar sync pass failed; the next pass tries again");
                         }
+                        if let Err(e) = supply_busy(&state, &c.id, Utc::now()).await {
+                            tracing::warn!(context = %c.id, error = %e, "busy times could not be supplied; the next pass tries again");
+                        }
                     }
                 }
                 Err(e) => tracing::warn!(error = %e, "calendar sync could not list contexts"),
@@ -1627,6 +1775,58 @@ pub async fn sweep_loop(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shared(enabled: bool, last: Option<DateTime<Utc>>) -> BusyShare {
+        BusyShare {
+            context_id: "ctx".into(),
+            holder: "did:example:me".into(),
+            page_id: "bkp_AAAAAAAAAAAAAAAAAAAAAA".into(),
+            enabled,
+            last_shared_at: last,
+            updated_by: "did:example:me".into(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// VTI-CAL-060, 061, VTI-BKG-040: the principal's own time from other communities while the
+    /// choice stands; an empty supply once after it is withdrawn; nothing otherwise.
+    #[test]
+    fn vti_cal_060_what_a_page_is_owed() {
+        let now = Utc::now();
+        let soon = (now + Duration::days(2))
+            .format("%Y-%m-%dT10:00:00")
+            .to_string();
+        let mut here = entry(&soon, "going", 0);
+        here.community = "did:example:page-community".into();
+        let elsewhere = entry(&soon, "going", 0);
+        let mut declined = entry(&soon, "declined", 0);
+        declined.event_id = "evt_BBBBBBBBBBBBBBBB".into();
+        let held = vec![here, elsewhere, declined];
+        let page = "did:example:page-community";
+
+        let on = owed(&shared(true, None), true, &held, page, now).unwrap();
+        assert_eq!(on.len(), 1, "only the going event from another community");
+        assert_eq!((on[0].1 - on[0].0).num_hours(), 2);
+        assert!(owed(&shared(true, None), false, &held, page, now).is_none());
+        assert_eq!(
+            owed(&shared(false, Some(now)), true, &held, page, now),
+            Some(Vec::new())
+        );
+        assert!(owed(&shared(false, None), true, &held, page, now).is_none());
+    }
+
+    /// VTI-BKG-040: an interval past the horizon ends on the last quarter hour within it.
+    #[test]
+    fn vti_bkg_040_busy_never_reaches_past_ninety_days() {
+        let now = DateTime::parse_from_rfc3339("2026-11-28T10:07:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let far = now + Duration::days(200);
+        let v = busy_intervals(&[(now + Duration::days(89), far)], now);
+        assert_eq!(v.len(), 1);
+        assert!(v[0].1 <= now + Duration::days(BUSY_HORIZON_DAYS));
+        assert_eq!(v[0].1.timestamp() % 900, 0);
+    }
 
     fn entry(start: &str, status: &str, sequence: u64) -> Entry {
         Entry {

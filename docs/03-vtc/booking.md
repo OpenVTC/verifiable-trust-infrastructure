@@ -89,7 +89,8 @@ slot is not offered.
 
 ## Busy time
 
-The host's agent supplies the host's busy time with `vtc/booking/busy/put`: merged intervals
+The host's agent — the VTA, while its principal's choice to share busy time with the page
+stands ([`calendar.md`](../02-vta/calendar.md)) — supplies the host's busy time with `vtc/booking/busy/put`: merged intervals
 on whole quarter hours, at most ninety days ahead, and nothing else — no title, no place, no
 community. Each supply replaces the last; an empty one withdraws it. The community reads it
 only as the absence of slots, and records only that it was supplied, never what.
@@ -112,7 +113,4 @@ or its host leaving the community, cancels every booking on it that has not star
 ## Not yet
 
 - Team pages (round-robin and collective bookings).
-- The VTA supplying busy time on its own: the principal's choice to share busy time with a
-  page is recorded by the VTA (`vta/calendar/busy/share`), and the community accepts the
-  supply; the agent's sending of it follows.
 - Pages in the admin console and the member portal.

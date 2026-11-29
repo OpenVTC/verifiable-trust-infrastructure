@@ -285,7 +285,7 @@ async fn proven(
 
 /// The key the caller's registrations and bookings are kept under: their directory entry as a
 /// member, else the DID they sign as.
-async fn booker_key(state: &AppState, who: &Viewer) -> Result<String, AppError> {
+async fn booker_id_of(state: &AppState, who: &Viewer) -> Result<String, AppError> {
     if !who.active_member {
         return Ok(who.did.clone());
     }
@@ -420,7 +420,7 @@ async fn clear_for(state: &AppState, page: &Page) -> Result<Clear, AppError> {
                 booking_id: h.booking.booking_id.clone(),
                 page_id: h.booking.page_id.clone(),
                 meeting_type_id: h.booking.meeting_type_id.clone(),
-                booker_key: h.booking.booker_key.clone(),
+                booker_id: h.booking.booker_id.clone(),
                 interval: Interval { start, end },
                 before: Duration::minutes(mins("bufferBeforeMinutes")),
                 after: Duration::minutes(mins("bufferAfterMinutes")),
@@ -659,7 +659,7 @@ async fn handle_page_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
     ) {
         return declared(&doc, PG_CREATE_ERR_POLICY_REFUSED, why);
     }
-    let entry = tri!(&doc, booker_key(state, &who).await);
+    let entry = tri!(&doc, booker_id_of(state, &who).await);
     let now = Utc::now();
     let page = Page {
         page_id: bk::new_page_id(),
@@ -968,7 +968,7 @@ async fn handle_slots(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
             "Your tier may not book this meeting type.",
         );
     };
-    let key = tri!(&doc, booker_key(state, &who).await);
+    let key = tri!(&doc, booker_id_of(state, &who).await);
     let offer = match Offer::new(&placed.page, mt, rule, Some(&key), None, Utc::now()) {
         Ok(o) => o,
         Err((_, why)) => return app_error_to_reject(&doc, &AppError::Internal(why)),
@@ -1046,7 +1046,7 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     if let Some(problem) = answers_problem(&questions, p.get("answers")) {
         return declared(&doc, BOOK_ERR_ANSWERS_INVALID, problem);
     }
-    let key = tri!(&doc, booker_key(state, &who).await);
+    let key = tri!(&doc, booker_id_of(state, &who).await);
     let now = Utc::now();
     let offer = match Offer::new(page, mt, rule, Some(&key), None, now) {
         Ok(o) => o,
@@ -1174,7 +1174,7 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         meeting_type_id: mt_id.to_string(),
         event_id: ev.event_id.clone(),
         tier,
-        booker_key: key,
+        booker_id: key,
         booker_entry: member_booker.then(|| who.entry_id.clone()).flatten(),
         booker_did: (!member_booker).then(|| who.did.clone()),
         created_at: now,
@@ -1218,11 +1218,11 @@ async fn booking_for(
         Ok(None) => return Err(not_found(doc, "booking")),
         Err(e) => return Err(app_error_to_reject(doc, &e)),
     };
-    let key = booker_key(state, who)
+    let key = booker_id_of(state, who)
         .await
         .map_err(|e| app_error_to_reject(doc, &e))?;
     let host = who.active_member && who.entry_id.as_deref() == Some(h.event.created_by.as_str());
-    if key != h.booking.booker_key && !host {
+    if key != h.booking.booker_id && !host {
         return Err(not_found(doc, "booking"));
     }
     Ok((h, host))
@@ -1248,8 +1248,8 @@ async fn handle_reschedule(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tru
         Err(r) => return r,
     };
     // Item 1: the booker only.
-    let key = tri!(&doc, booker_key(state, &who).await);
-    if key != h.booking.booker_key {
+    let key = tri!(&doc, booker_id_of(state, &who).await);
+    if key != h.booking.booker_id {
         return not_found(&doc, "booking");
     }
     if h.cancelled() {
@@ -1438,7 +1438,7 @@ async fn handle_bookings(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
             }
         }
     } else {
-        let key = tri!(&doc, booker_key(state, &who).await);
+        let key = tri!(&doc, booker_id_of(state, &who).await);
         bookings = tri!(&doc, bk::bookings_by(ks, &key).await);
     }
     let mut rows: Vec<(DateTime<Utc>, Held)> = Vec::new();

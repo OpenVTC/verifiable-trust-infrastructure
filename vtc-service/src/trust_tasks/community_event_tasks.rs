@@ -322,12 +322,12 @@ pub(crate) mod anonymous;
 #[path = "community_event_attachment_tasks.rs"]
 pub(crate) mod attachments;
 
-/// A meeting's governance (VTI-EVT-255 – 268).
-#[path = "community_event_meeting_tasks.rs"]
-pub(crate) mod meetings;
 /// Booking pages (`vtc/booking/*`, VTI-BKG-001 – 053): a booking is an event of this family.
 #[path = "booking_tasks.rs"]
 pub(crate) mod booking;
+/// A meeting's governance (VTI-EVT-255 – 268).
+#[path = "community_event_meeting_tasks.rs"]
+pub(crate) mod meetings;
 
 /// Scheduling polls and public pages (VTI-EVT-270 – 273, 280 – 282).
 #[path = "community_event_poll_tasks.rs"]

@@ -153,7 +153,7 @@ pub struct Booking {
     pub tier: Tier,
     /// The key the booker's registration is kept under: their directory entry, or the DID they
     /// signed as.
-    pub booker_key: String,
+    pub booker_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub booker_entry: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,7 +289,7 @@ pub async fn get_booking(ks: &KeyspaceHandle, id: &str) -> Result<Option<Booking
 pub async fn put_booking(ks: &KeyspaceHandle, b: &Booking) -> Result<(), AppError> {
     ks.insert_raw(page_booking_key(&b.page_id, &b.booking_id), Vec::new())
         .await?;
-    ks.insert_raw(booker_booking_key(&b.booker_key, &b.booking_id), Vec::new())
+    ks.insert_raw(booker_booking_key(&b.booker_id, &b.booking_id), Vec::new())
         .await?;
     ks.insert(booking_key(&b.booking_id), b).await
 }
@@ -376,7 +376,7 @@ pub async fn held(ks: &KeyspaceHandle, b: Booking) -> Result<Option<Held>, AppEr
     let Some(event) = ce::get_event(ks, &b.event_id).await? else {
         return Ok(None);
     };
-    let registration = ce::get_registration(ks, &b.event_id, &b.booker_key).await?;
+    let registration = ce::get_registration(ks, &b.event_id, &b.booker_id).await?;
     Ok(Some(Held {
         booking: b,
         event,
@@ -864,7 +864,7 @@ pub struct Taken {
     pub booking_id: String,
     pub page_id: String,
     pub meeting_type_id: String,
-    pub booker_key: String,
+    pub booker_id: String,
     pub interval: Interval,
     /// Its own buffers, kept free around it.
     pub before: Duration,
@@ -905,7 +905,7 @@ pub struct Offer<'a> {
     pub rule_availability: Option<Availability>,
     /// The booker's key, for their limit; and the booking being moved, which is never in its
     /// own way.
-    pub booker_key: Option<&'a str>,
+    pub booker_id: Option<&'a str>,
     pub moving: Option<&'a str>,
     pub now: DateTime<Utc>,
 }
@@ -919,7 +919,7 @@ impl<'a> Offer<'a> {
         page: &'a Page,
         meeting_type: &'a Value,
         rule: &'a Value,
-        booker_key: Option<&'a str>,
+        booker_id: Option<&'a str>,
         moving: Option<&'a str>,
         now: DateTime<Utc>,
     ) -> Result<Self, Problem> {
@@ -932,7 +932,7 @@ impl<'a> Offer<'a> {
                 .get("availability")
                 .map(|a| read_availability(a, "availability."))
                 .transpose()?,
-            booker_key,
+            booker_id,
             moving,
             now,
         })
@@ -1046,13 +1046,13 @@ impl<'a> Offer<'a> {
                 return Verdict::Limit;
             }
         }
-        if let (Some(limit), Some(key)) = (self.rule.get("bookerLimit"), self.booker_key) {
+        if let (Some(limit), Some(key)) = (self.rule.get("bookerLimit"), self.booker_id) {
             let count = u64_of(limit, "count").unwrap_or(u64::MAX);
             let period = Duration::days(u64_of(limit, "periodDays").unwrap_or(1) as i64);
             // Every window of `period` days holding this start: those within a period of it.
             let near = same_type
                 .iter()
-                .filter(|b| b.booker_key == key)
+                .filter(|b| b.booker_id == key)
                 .filter(|b| (b.interval.start - start).abs() < period)
                 .count() as u64;
             if near >= count {
@@ -1359,7 +1359,7 @@ mod tests {
                 booking_id: "bkg_x".into(),
                 page_id: p.page_id.clone(),
                 meeting_type_id: "intro".into(),
-                booker_key: "dir_c".into(),
+                booker_id: "dir_c".into(),
                 interval: Interval {
                     start: at("2026-12-01T09:30:00Z"),
                     end: at("2026-12-01T10:00:00Z"),

@@ -759,6 +759,14 @@ pub(super) async fn handle_busy_share(
         &format!("enabled {enabled}"),
     )
     .await;
+    // The page is supplied now — or, once withdrawn, told to discard what it held — rather than
+    // at the next sync pass, which remains the retry owner (VTI-CAL-060).
+    let background = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = cal::supply_busy(&background, &ctx, Utc::now()).await {
+            tracing::warn!(context = %ctx, error = %e, "busy times could not be supplied; the next sync pass tries again");
+        }
+    });
     respond::<t::Response>(&doc, json!({ "share": share.to_wire() }))
 }
 
