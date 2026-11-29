@@ -492,28 +492,15 @@ pub async fn verify_vp_token_with_anchors(
     let mut presentations = Vec::with_capacity(entries.len());
     let mut holder: Option<String> = None;
     for entry in entries {
-        // A JSON **object** is a W3C Data-Integrity VP (eddsa-jcs-2022 holder
-        // proof, may carry several VCs) **or** a bbs-2023 derived-proof VC; a
-        // **string** is one SD-JWT-VC presentation.
-        let verified: Vec<VerifiedPresentation> = if entry.is_object() {
-            if is_bbs_2023_presentation(entry) {
-                verify_bbs_dispatch(entry, expected_aud, expected_nonce, did_resolver, now).await?
-            } else {
-                verify_di_vp(entry, expected_aud, expected_nonce, did_resolver, now).await?
-            }
-        } else {
-            vec![
-                verify_presentation_with_anchors(
-                    entry,
-                    expected_aud,
-                    expected_nonce,
-                    did_resolver,
-                    anchors,
-                    now,
-                )
-                .await?,
-            ]
-        };
+        let verified = verify_presentation_entry(
+            entry,
+            expected_aud,
+            expected_nonce,
+            did_resolver,
+            anchors,
+            now,
+        )
+        .await?;
         for v in verified {
             match &holder {
                 None => holder = Some(v.holder_did.clone()),
@@ -537,6 +524,44 @@ pub async fn verify_vp_token_with_anchors(
         holder,
         presentations,
     })
+}
+
+/// Verify **one** presentation — a single entry of a DCQL `vp_token`, never the
+/// map itself — against `expected_aud` + `expected_nonce`.
+///
+/// A JSON **object** is a W3C Data Integrity VP (`eddsa-jcs-2022` holder proof,
+/// may carry several VCs) **or** a `bbs-2023` derived-proof VC; a **string** is
+/// one SD-JWT-VC presentation. Use this where the DCQL map has already been
+/// parsed (an OpenID4VP `direct_post.jwt` response): handing one presentation to
+/// [`verify_vp_token_with_anchors`] would read a bare Data Integrity VP as a map
+/// of presentations and verify its fields.
+pub async fn verify_presentation_entry(
+    entry: &Value,
+    expected_aud: &str,
+    expected_nonce: &str,
+    did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+    anchors: &X509TrustAnchors,
+    now: DateTime<Utc>,
+) -> Result<Vec<VerifiedPresentation>, AppError> {
+    if entry.is_object() {
+        if is_bbs_2023_presentation(entry) {
+            verify_bbs_dispatch(entry, expected_aud, expected_nonce, did_resolver, now).await
+        } else {
+            verify_di_vp(entry, expected_aud, expected_nonce, did_resolver, now).await
+        }
+    } else {
+        Ok(vec![
+            verify_presentation_with_anchors(
+                entry,
+                expected_aud,
+                expected_nonce,
+                did_resolver,
+                anchors,
+                now,
+            )
+            .await?,
+        ])
+    }
 }
 
 /// The verifier's nonce and audience, bound into a Data Integrity VP
