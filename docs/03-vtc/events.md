@@ -460,6 +460,52 @@ other kind (`notAMeeting`), and nothing a meeting records confers authority.
   registrants going; anyone else sees only their own. `assignedToMe` answers a member's own
   items across every meeting, for their agent's calendar.
 
+## Scheduling polls
+
+A **poll** finds a time (`vtc/events/polls/{create,show,answer,close}/0.1`,
+VTI-EVT-270 – 273): two to thirty candidate times put to an audience, each answered `yes`,
+`ifNeedBe` or `no`. It confers nothing.
+
+- **Opening** (`polls/create`) — by whoever runs the calendar, never through the portal. The
+  audience is checked as an event's is (absent: as an event in that calendar would be for);
+  the candidate times as an event's `when` is (`slotsInvalid` for one malformed, in a zone the
+  community does not know, or named twice); an archived calendar takes none
+  (`calendarArchived`).
+- **Who sees who answered what** is the poll's `voters` setting, fixed when it is opened:
+  `visible` — everyone who may see the poll; `hostsOnly` — its creator and those who run its
+  calendar; `hidden` — nobody, its creator included. Every reader sees the counts, and a member
+  their own answers, whatever the setting.
+- **Seeing and answering** (`polls/show`, `polls/answer`) — a poll is seen by its creator, by
+  those who run its calendar and by the members its audience admits, and answered only by those
+  members (through the portal too). An answer replaces the member's earlier ones. A closed poll,
+  or one past `closesAt`, takes none (`pollClosed`); an answer for a time the poll does not hold
+  is `slotUnknown`.
+- **Closing** (`polls/close`) — by its creator or whoever runs its calendar. It may name the
+  time chosen, and with `createEvent` make a **draft** of the poll's kind, in its calendar, at
+  that time, with the poll's audience — exactly as `vtc/events/create` makes one, with every
+  check it makes (a refusal there fails the close, in words). The closer becomes its first host.
+- **Retention** — a closed poll's answers are deleted on the same schedule as registration
+  answers (`answers_retention_days` after it closed); its counts stay, and nobody is named any
+  more.
+
+## Public pages
+
+A calendar's runners may make the calendar public, and an event's hosts the event
+(`vtc/events/publication/set/0.1`, VTI-EVT-280 – 282). Public events are projected, read
+without a Trust Task, behind the per-address rate limit:
+
+| URL | What |
+|---|---|
+| `GET /v1/events/public.ics` | the public calendar feed (iCalendar, RFC 5545) |
+| `GET /v1/events/public.jsonld` | schema.org `Event` data, for the community's website |
+
+Only an event that is published, `listed`, and whose audience is every active member with no
+rule is projected; a cancelled one is shown as cancelled until it ends. The projection carries
+the title, the description, the time and the coarse place summary — **never the access
+details, whatever their own `public` setting**, never a registrant or a host, and no count.
+It is computed on every read, so an event made private again, or no longer meeting those
+conditions, is gone from the next read. Nothing is projected while events are turned off.
+
 ## Configuration
 
 ```toml

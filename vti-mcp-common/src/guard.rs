@@ -637,6 +637,9 @@ const MUTATING_VERBS: &[&str] = &[
     // non-binding one whose roll is the members present (VTI-EVT-262). It creates the election
     // and destroys nothing; the election's own rules decide it.
     "open",
+    // `vtc/events/polls/answer`: a member answers a scheduling poll, replacing their own earlier
+    // answers (VTI-EVT-270). It changes only the caller's own answers and destroys nothing.
+    "answer",
     // `did-management/account/expiry-notice`: a DID host warns the VTA that its
     // self-registered account is about to be disabled, has been, or is about to be
     // purged; the VTA records it and renews.

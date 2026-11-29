@@ -248,6 +248,48 @@
         }
       }
     },
+    "/v1/events/public.ics": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "`GET /v1/events/public.ics` — the public calendar feed (VTI-EVT-280).",
+        "operationId": "public_ics",
+        "responses": {
+          "200": {
+            "description": "The community's public events as an iCalendar object (RFC 5545)",
+            "content": {
+              "text/calendar": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/events/public.jsonld": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "`GET /v1/events/public.jsonld` — the public events as schema.org `Event` data, for the\ncommunity's website (VTI-EVT-280).",
+        "operationId": "public_json_ld",
+        "responses": {
+          "200": {
+            "description": "The community's public events as schema.org Event data (JSON-LD)",
+            "content": {
+              "application/ld+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/oid4vp/request/{session}": {
       "get": {
         "tags": [

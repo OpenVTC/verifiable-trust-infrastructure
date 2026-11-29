@@ -3708,6 +3708,36 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"items": [{"actionId": "act_BookTheHall0000000", "eventId": "evt_AGM2026HarbourRowing", "title": "Book the hall for March", "assignee": "dir_KwameOsei000000000", "dueAt": "2027-01-15T17:00:00Z", "status": "open", "createdAt": "2026-12-05T20:10:00Z", "updatedAt": "2026-12-05T20:10:00Z"}]}"##).unwrap()
         ),
         checked!(
+            s::events::polls::create::v0_1::Payload,
+            s::events::polls::create::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"calendarId": "cal_HarbourRowingMain", "kind": "meeting", "title": "AGM 2026", "slots": [{"slotId": "sat-5", "when": {"start": "2026-12-05T10:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}, {"slotId": "sun-6", "when": {"start": "2026-12-06T14:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}], "voters": "hidden"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"poll": {"pollId": "pol_AGM2026TimesPoll01", "calendarId": "cal_HarbourRowingMain", "kind": "meeting", "title": "AGM 2026", "slots": [{"slotId": "sat-5", "when": {"start": "2026-12-05T10:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}, {"slotId": "sun-6", "when": {"start": "2026-12-06T14:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}], "audience": {"scope": "members"}, "voters": "hidden", "state": "open", "createdAt": "2026-11-20T09:00:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::polls::show::v0_1::Payload,
+            s::events::polls::show::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"pollId": "pol_AGM2026TimesPoll01"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"poll": {"pollId": "pol_AGM2026TimesPoll01", "calendarId": "cal_HarbourRowingMain", "title": "AGM 2026", "slots": [{"slotId": "sat-5", "when": {"start": "2026-12-05T10:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}, {"slotId": "sun-6", "when": {"start": "2026-12-06T14:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}], "audience": {"scope": "members"}, "voters": "visible", "state": "open", "createdAt": "2026-11-20T09:00:00Z"}, "tallies": [{"slotId": "sat-5", "yes": 1, "ifNeedBe": 0, "no": 0, "voters": {"dir_MaryOkafor00000000": "yes"}}, {"slotId": "sun-6", "yes": 0, "ifNeedBe": 1, "no": 0, "voters": {"dir_MaryOkafor00000000": "ifNeedBe"}}], "myAnswers": {"sat-5": "yes", "sun-6": "ifNeedBe"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::polls::answer::v0_1::Payload,
+            s::events::polls::answer::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"pollId": "pol_AGM2026TimesPoll01", "answers": {"sat-5": "yes", "sun-6": "ifNeedBe"}}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"pollId": "pol_AGM2026TimesPoll01", "myAnswers": {"sat-5": "yes", "sun-6": "ifNeedBe"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::polls::close::v0_1::Payload,
+            s::events::polls::close::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"pollId": "pol_AGM2026TimesPoll01", "chosenSlotId": "sat-5", "createEvent": true}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"poll": {"pollId": "pol_AGM2026TimesPoll01", "calendarId": "cal_HarbourRowingMain", "kind": "meeting", "title": "AGM 2026", "slots": [{"slotId": "sat-5", "when": {"start": "2026-12-05T10:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}, {"slotId": "sun-6", "when": {"start": "2026-12-06T14:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}], "audience": {"scope": "members"}, "voters": "hidden", "state": "closed", "chosenSlotId": "sat-5", "eventId": "evt_AGM2026HarbourRowing", "createdAt": "2026-11-20T09:00:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::publication::set::v0_1::Payload,
+            s::events::publication::set::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "public": true}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "public": true}"##).unwrap()
+        ),
+        checked!(
             s::events::announcements::send::v0_1::Payload,
             s::events::announcements::send::v0_1::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611", "text": "Bring a laptop if you have one \u2014 we will flash the badge's firmware."}"##).unwrap(),

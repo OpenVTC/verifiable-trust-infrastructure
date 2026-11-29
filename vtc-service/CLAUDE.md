@@ -1301,6 +1301,18 @@ When adding a flow, add it here and a line to the root index.
   removed again if creation fails; the registrar is behind `voting` (`registrar` module in the
   handler file). Records `mtg:` / `mact:` / `macti:` in `events`; `meetings::on_event_deleted`
   runs with a draft's deletion.
+- **Phase 6 — polls and public pages** (VTI-EVT-270 – 273, 280 – 282;
+  `community_events::{polls,publication}`, `trust_tasks/community_event_poll_tasks.rs`,
+  `routes/events_public.rs`). A poll's `voters` is fixed at creation; answers are keyed by entry
+  (`epans:<poll>:<entry>`) and deleted by the events sweeper once the poll has been closed for
+  `answers_retention_days`, leaving `kept_counts`. Closing with `createEvent` goes through
+  `make_draft` — the same function `vtc/events/create` uses, so every create check applies;
+  never build an `EventRecord` by hand for it. Publication is a flag per calendar or event
+  (`epub:cal:` / `epub:evt:`), and the projection is computed on every read
+  (`publication::projection`), never stored; `publication::projectable` is VTI-EVT-280 and
+  `project_event` never reads `access` (VTI-EVT-281, stricter than the task's own prose, which
+  the VTI specification overrides). The two public routes are on the governed unauthenticated
+  chain and listed in `REST_EXCEPTIONS` / `GOVERNED_UNAUTH`.
 - **Phase 5 — series** (VTI-EVT-190 – 198, `community_events::series`): `recurrence` is one
   rule of the JSCalendar subset plus overrides keyed by **original start**; occurrences are
   expanded on read only (≤ 400 days, `series::within`), never stored. Never key anything by an
@@ -1336,8 +1348,7 @@ When adding a flow, add it here and a line to the root index.
   toward attendance or offered a badge (`door::check_in_counts`). `anonymity` on every event
   answer is computed when read (`event_wire_live`), never stored — only the event's PCS
   identity, minted at publish, is.
-- **Not yet**: the VTA calendar (`vta/calendar/*`), meetings, booking pages — see the design
-  note. A revoked invitation is kept, so the sweeper never re-invites from it.
+- **Not yet**: booking pages — see the design note. A revoked invitation is kept, so the sweeper never re-invites from it.
 - **Code**: `vtc-service/src/community_events/{mod,hosts,policy,invitations,identity,door,tickets,series}.rs`,
   `vtc-service/src/trust_tasks/community_event_tasks.rs` (not `event_tasks.rs`, which is the
   console's live channel), `vtc-service/policies/default/events.rego`,

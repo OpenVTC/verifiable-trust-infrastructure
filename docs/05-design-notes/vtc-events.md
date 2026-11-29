@@ -10,8 +10,10 @@ Phase 6 is in progress: attachments (an event's room bound to its roster, opt-in
 boards, elections, materials) and boards whose audience is an event (`vtc/boards` 0.2,
 VTI-EVT-240 – 251) are implemented (`community_events::attachments`), and so are meetings —
 agenda, chair and secretary, quorum from the roll call, motions, minutes and action items
-(VTI-EVT-255 – 268, `community_events::meetings`); scheduling polls and public pages are still
-to come. Phases 7 on are design. The community checks tickets at its own door with its
+(VTI-EVT-255 – 268, `community_events::meetings`), scheduling polls (VTI-EVT-270 – 273,
+`community_events::polls`) and public pages — an iCalendar feed and schema.org data, read
+without a Trust Task (VTI-EVT-280 – 282, `community_events::publication`). Phases 7 on are
+design. The community checks tickets at its own door with its
 OpenID4VP verifier (`community_events::ticket_door`, VTI-EVT-173). Guests are charged to the
 VTC's operation budget for signers
 without standing (VTI-TRN-029), on the shared Trust Task spine. Per the

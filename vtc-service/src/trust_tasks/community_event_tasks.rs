@@ -326,12 +326,17 @@ pub(crate) mod attachments;
 #[path = "community_event_meeting_tasks.rs"]
 pub(crate) mod meetings;
 
+/// Scheduling polls and public pages (VTI-EVT-270 – 273, 280 – 282).
+#[path = "community_event_poll_tasks.rs"]
+pub(crate) mod polls;
+
 /// Register every task this family serves.
 pub(super) fn register(routes: Routes) -> Routes {
     #[cfg(feature = "vetting-pcs")]
     let routes = anonymous::register(routes);
     let routes = attachments::register(routes);
     let routes = meetings::register(routes);
+    let routes = polls::register(routes);
     let routes = on!(routes, cal_create::Payload => |state, ctx, doc| handle_calendar_create(state, ctx, doc));
     let routes = on!(routes, cal_update::Payload => |state, ctx, doc| handle_calendar_update(state, ctx, doc));
     let routes =
@@ -1491,9 +1496,136 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             "This calendar is archived.",
         );
     }
+    let seen = match make_draft(state, &who, cal, p).await {
+        Ok(seen) => seen,
+        Err(refusal) => return refuse_draft(&doc, refusal),
+    };
+    event_answer(state, &doc, &seen).await
+}
+
+/// Why a draft is refused once the caller's standing in its calendar is settled: every check
+/// `vtc/events/create` makes of the event itself (VTI-EVT-005, 020, 031 – 036, 080, 130, 141,
+/// 186, 210 – 216). Closing a poll makes its draft through the same checks (VTI-EVT-272).
+enum DraftRefusal {
+    Malformed(String),
+    Invalid(Invalid),
+    Recurrence(String),
+    NotProvable(&'static str),
+    AnonymityUnavailable,
+    Partner(String),
+    Policy(String),
+    Badge,
+    NoKeyHolder(String),
+    KeyHolderUnavailable(String, Option<String>),
+    App(AppError),
+}
+
+impl From<AppError> for DraftRefusal {
+    fn from(e: AppError) -> Self {
+        Self::App(e)
+    }
+}
+
+impl DraftRefusal {
+    /// The refusal in words, for a task that declares no code of its own for it.
+    fn message(&self) -> String {
+        match self {
+            Self::Malformed(m) | Self::Recurrence(m) | Self::Policy(m) | Self::NoKeyHolder(m) => {
+                m.clone()
+            }
+            Self::Invalid(Invalid::TimeZone(z)) => {
+                format!("{z} is not a time zone this community knows")
+            }
+            Self::Invalid(Invalid::When(m)) => m.clone(),
+            Self::Invalid(Invalid::Audience(m)) => format!("the audience is not usable: {m}"),
+            Self::Invalid(Invalid::Registration(_, m)) => {
+                format!("the registration settings are not usable: {m}")
+            }
+            Self::NotProvable(why) => {
+                format!("an anonymous event's audience must be provable anonymously: {why}")
+            }
+            Self::AnonymityUnavailable => {
+                "this community does not run anonymous registration".into()
+            }
+            Self::Partner(p) => format!("{p} is not a partner this community may name"),
+            Self::Badge => "no active community badge has this identifier".into(),
+            Self::KeyHolderUnavailable(m, _) => m.clone(),
+            Self::App(e) => e.to_string(),
+        }
+    }
+}
+
+/// `vtc/events/create`'s answer to a refused draft, under its own codes.
+fn refuse_draft(doc: &Doc, refusal: DraftRefusal) -> TrustTaskOutcome {
+    match refusal {
+        DraftRefusal::Malformed(m) => malformed(doc, &m),
+        DraftRefusal::Invalid(inv) => refuse_invalid(
+            doc,
+            inv,
+            CREATE_ERR_TIME_ZONE_UNKNOWN,
+            CREATE_ERR_WHEN_INVALID,
+            CREATE_ERR_AUDIENCE_INVALID,
+            CREATE_ERR_REGISTRATION_INVALID,
+        ),
+        DraftRefusal::Recurrence(why) => declared_with(
+            doc,
+            CREATE_ERR_RECURRENCE_INVALID,
+            format!("The recurrence is not usable: {why}."),
+            json!({ "member": "recurrence", "reason": why }),
+        ),
+        DraftRefusal::NotProvable(why) => declared_with(
+            doc,
+            CREATE_ERR_AUDIENCE_NOT_PROVABLE,
+            format!("An anonymous event's audience must be provable anonymously: {why}."),
+            json!({ "reason": why }),
+        ),
+        DraftRefusal::AnonymityUnavailable => declared(
+            doc,
+            CREATE_ERR_ANONYMITY_UNAVAILABLE,
+            "This community does not run anonymous registration.",
+        ),
+        DraftRefusal::Partner(bad) => declared_with(
+            doc,
+            CREATE_ERR_PARTNER_INVALID,
+            "A partner is a community that is a member of this one, or with which it holds a \
+             relationship in force.",
+            json!({ "partner": bad }),
+        ),
+        DraftRefusal::Policy(why) => declared(doc, CREATE_ERR_POLICY_REFUSED, why),
+        DraftRefusal::Badge => declared(
+            doc,
+            CREATE_ERR_BADGE_NOT_FOUND,
+            "No active community badge has this identifier.",
+        ),
+        DraftRefusal::NoKeyHolder(why) => declared(doc, CREATE_ERR_NO_KEY_HOLDER, why),
+        DraftRefusal::KeyHolderUnavailable(why, did) => {
+            let details = match &did {
+                Some(d) => json!({ "eventDid": d }),
+                None => json!({}),
+            };
+            declared_with(
+                doc,
+                CREATE_ERR_KEY_HOLDER_UNAVAILABLE,
+                format!("The community's VTA did not complete the event's identity: {why}"),
+                details,
+            )
+        }
+        DraftRefusal::App(e) => app_error_to_reject(doc, &e),
+    }
+}
+
+/// Make the draft `p` describes in `cal`, which `who` runs and which is not archived: every
+/// check `vtc/events/create` makes of the event, then the event stored, its creator its first
+/// host, and the creation audited (VTI-EVT-070, 091). Nothing is stored if a check refuses.
+async fn make_draft(
+    state: &AppState,
+    who: &Viewer,
+    cal: Calendar,
+    p: &Value,
+) -> Result<Seen, DraftRefusal> {
     let when: When = match p.get("when").cloned().map(serde_json::from_value) {
         Some(Ok(w)) => w,
-        _ => return malformed(&doc, "`when` is required"),
+        _ => return Err(DraftRefusal::Malformed("`when` is required".into())),
     };
     let audience = p
         .get("audience")
@@ -1506,29 +1638,13 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         .get("registration")
         .cloned()
         .unwrap_or_else(|| json!({ "mode": "open" }));
-    let schema = tri!(&doc, schema(state).await);
-    let checked = check_when(&when)
+    let schema = schema(state).await?;
+    check_when(&when)
         .and(check_registration(&registration))
-        .and(tri!(&doc, check_audience(state, &audience, &schema).await));
-    if let Err(inv) = checked {
-        return refuse_invalid(
-            &doc,
-            inv,
-            CREATE_ERR_TIME_ZONE_UNKNOWN,
-            CREATE_ERR_WHEN_INVALID,
-            CREATE_ERR_AUDIENCE_INVALID,
-            CREATE_ERR_REGISTRATION_INVALID,
-        );
-    }
-    if let Err(why) = check_recurrence(p.get("recurrence"), &when) {
-        return declared_with(
-            &doc,
-            CREATE_ERR_RECURRENCE_INVALID,
-            format!("The recurrence is not usable: {why}."),
-            json!({ "member": "recurrence", "reason": why }),
-        );
-    }
-    let entry = tri!(&doc, own_entry(state, &who).await);
+        .and(check_audience(state, &audience, &schema).await?)
+        .map_err(DraftRefusal::Invalid)?;
+    check_recurrence(p.get("recurrence"), &when).map_err(DraftRefusal::Recurrence)?;
+    let entry = own_entry(state, who).await?;
     let now = Utc::now();
     let ev = EventRecord {
         event_id: ce::new_event_id(),
@@ -1592,45 +1708,23 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     // VTI-EVT-211, 216, then VTI-EVT-210: what cannot be proven anonymously is refused
     // whether or not this community could run it.
     if let Some(why) = anonymity_problem(&ev) {
-        return declared_with(
-            &doc,
-            CREATE_ERR_AUDIENCE_NOT_PROVABLE,
-            format!("An anonymous event's audience must be provable anonymously: {why}."),
-            json!({ "reason": why }),
-        );
+        return Err(DraftRefusal::NotProvable(why));
     }
     if ev.roster == Roster::Anonymous && !anonymity_available(state).await {
-        return declared(
-            &doc,
-            CREATE_ERR_ANONYMITY_UNAVAILABLE,
-            "This community does not run anonymous registration.",
-        );
+        return Err(DraftRefusal::AnonymityUnavailable);
     }
     // VTI-EVT-080, asked last.
-    if let Some(bad) = tri!(&doc, partner_problem(state, &ev.audience).await) {
-        return declared_with(
-            &doc,
-            CREATE_ERR_PARTNER_INVALID,
-            "A partner is a community that is a member of this one, or with which it holds a \
-             relationship in force.",
-            json!({ "partner": bad }),
-        );
+    if let Some(bad) = partner_problem(state, &ev.audience).await? {
+        return Err(DraftRefusal::Partner(bad));
     }
-    if let Some(why) = tri!(
-        &doc,
-        policy_refusal(state, &who, "create", &cal, &ev, "").await
-    ) {
-        return declared(&doc, CREATE_ERR_POLICY_REFUSED, why);
+    if let Some(why) = policy_refusal(state, who, "create", &cal, &ev, "").await? {
+        return Err(DraftRefusal::Policy(why));
     }
     // VTI-EVT-186: the attendance badge is an active community badge.
     if let Some(b) = &ev.attendance_badge
-        && !tri!(&doc, attendance_badge_usable(state, b).await)
+        && !attendance_badge_usable(state, b).await?
     {
-        return declared(
-            &doc,
-            CREATE_ERR_BADGE_NOT_FOUND,
-            "No active community badge has this identifier.",
-        );
+        return Err(DraftRefusal::Badge);
     }
     let mut ev = ev;
     // VTI-EVT-141: an identity of its own, minted and authorised before the event is stored —
@@ -1639,53 +1733,37 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         match ce::identity::mint(state).await {
             Ok(id) => ev.identity = Some(id),
             Err(ce::identity::MintFailure::NoKeyHolder(why)) => {
-                return declared(&doc, CREATE_ERR_NO_KEY_HOLDER, why);
+                return Err(DraftRefusal::NoKeyHolder(why));
             }
             Err(ce::identity::MintFailure::Unavailable(why, did)) => {
-                let details = match &did {
-                    Some(d) => json!({ "eventDid": d }),
-                    None => json!({}),
-                };
-                return declared_with(
-                    &doc,
-                    CREATE_ERR_KEY_HOLDER_UNAVAILABLE,
-                    format!("The community's VTA did not complete the event's identity: {why}"),
-                    details,
-                );
+                return Err(DraftRefusal::KeyHolderUnavailable(why, did));
             }
-            Err(ce::identity::MintFailure::Local(e)) => return app_error_to_reject(&doc, &e),
+            Err(ce::identity::MintFailure::Local(e)) => return Err(DraftRefusal::App(e)),
         }
     }
-    tri!(&doc, ce::put_event(&state.events_ks, &ev).await);
+    ce::put_event(&state.events_ks, &ev).await?;
     // VTI-EVT-070: the creator is the first host. A member is appointed, so they keep hosting
     // whatever happens to their calendar authority; a creator who is no member (an
     // administrator) hosts through that authority alone, since an appointment granted by
     // someone who is not an active member goes straight to review (VTI-ACL-071).
     if who.active_member {
-        tri!(
-            &doc,
-            hosts::appoint(state, &who.did, &who.did, &ev.event_id).await
-        );
+        hosts::appoint(state, &who.did, &who.did, &ev.event_id).await?;
     }
-    tri!(
-        &doc,
-        audit(
-            state,
-            &who.did,
-            EventChangedData {
-                calendar_id: Some(cal.calendar_id.clone()),
-                ..event_change(&ev.event_id, "created")
-            }
-        )
-        .await
-    );
-    let seen = Seen {
+    audit(
+        state,
+        &who.did,
+        EventChangedData {
+            calendar_id: Some(cal.calendar_id.clone()),
+            ..event_change(&ev.event_id, "created")
+        },
+    )
+    .await?;
+    Ok(Seen {
         ev,
         cal: Some(cal),
         host: true,
         own: None,
-    };
-    event_answer(state, &doc, &seen).await
+    })
 }
 
 /// Whether `badge_id` names an active community badge, as an attendance badge must

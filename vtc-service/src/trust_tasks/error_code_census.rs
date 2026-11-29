@@ -3660,6 +3660,72 @@ fn witnesses() -> Vec<Witness> {
             "community_events_meetings.rs",
             "vti_evt_266_action_items"
         ),
+        witness!(
+            s::events::polls::create::v0_1::error_codes::EVENTS_OFF,
+            crate::trust_tasks::community_event_tasks::polls::POLL_CREATE_ERR_EVENTS_OFF,
+            "community_events_polls.rs",
+            "vti_evt_270_poll_create_refusals"
+        ),
+        witness!(
+            s::events::polls::create::v0_1::error_codes::CALENDAR_ARCHIVED,
+            crate::trust_tasks::community_event_tasks::polls::POLL_CREATE_ERR_CALENDAR_ARCHIVED,
+            "community_events_polls.rs",
+            "vti_evt_270_poll_create_refusals"
+        ),
+        witness!(
+            s::events::polls::create::v0_1::error_codes::SLOTS_INVALID,
+            crate::trust_tasks::community_event_tasks::polls::POLL_CREATE_ERR_SLOTS_INVALID,
+            "community_events_polls.rs",
+            "vti_evt_270_poll_create_refusals"
+        ),
+        witness!(
+            s::events::polls::create::v0_1::error_codes::AUDIENCE_INVALID,
+            crate::trust_tasks::community_event_tasks::polls::POLL_CREATE_ERR_AUDIENCE_INVALID,
+            "community_events_polls.rs",
+            "vti_evt_270_poll_create_refusals"
+        ),
+        witness!(
+            s::events::polls::answer::v0_1::error_codes::POLL_CLOSED,
+            crate::trust_tasks::community_event_tasks::polls::POLL_ANSWER_ERR_POLL_CLOSED,
+            "community_events_polls.rs",
+            "vti_evt_270_answer_refusals"
+        ),
+        witness!(
+            s::events::polls::answer::v0_1::error_codes::SLOT_UNKNOWN,
+            crate::trust_tasks::community_event_tasks::polls::POLL_ANSWER_ERR_SLOT_UNKNOWN,
+            "community_events_polls.rs",
+            "vti_evt_270_answer_refusals"
+        ),
+        witness!(
+            s::events::polls::close::v0_1::error_codes::POLL_CLOSED,
+            crate::trust_tasks::community_event_tasks::polls::POLL_CLOSE_ERR_POLL_CLOSED,
+            "community_events_polls.rs",
+            "vti_evt_272_closing_makes_the_draft_and_its_refusals"
+        ),
+        witness!(
+            s::events::polls::close::v0_1::error_codes::SLOT_UNKNOWN,
+            crate::trust_tasks::community_event_tasks::polls::POLL_CLOSE_ERR_SLOT_UNKNOWN,
+            "community_events_polls.rs",
+            "vti_evt_272_closing_makes_the_draft_and_its_refusals"
+        ),
+        witness!(
+            s::events::polls::close::v0_1::error_codes::NO_SLOT_CHOSEN,
+            crate::trust_tasks::community_event_tasks::polls::POLL_CLOSE_ERR_NO_SLOT_CHOSEN,
+            "community_events_polls.rs",
+            "vti_evt_272_closing_makes_the_draft_and_its_refusals"
+        ),
+        witness!(
+            s::events::publication::set::v0_1::error_codes::EVENTS_OFF,
+            crate::trust_tasks::community_event_tasks::polls::PUB_SET_ERR_EVENTS_OFF,
+            "community_events_polls.rs",
+            "vti_evt_280_publication_refusals"
+        ),
+        witness!(
+            s::events::publication::set::v0_1::error_codes::TARGET_INVALID,
+            crate::trust_tasks::community_event_tasks::polls::PUB_SET_ERR_TARGET_INVALID,
+            "community_events_polls.rs",
+            "vti_evt_280_publication_refusals"
+        ),
         // Driven against a real ballot box, in the suite `--features voting` runs.
         witness!(
             s::events::meeting::motions::open::v0_1::error_codes::ELECTION_REFUSED,
