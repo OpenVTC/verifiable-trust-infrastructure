@@ -3750,6 +3750,72 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "public": true}"##).unwrap()
         ),
         checked!(
+            s::booking::pages::create::v0_1::Payload,
+            s::booking::pages::create::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"title": "Mentoring calls", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "tuesday", "startTime": "14:00", "endTime": "17:00"}]}, "meetingTypes": [{"meetingTypeId": "intro", "title": "Intro call", "lengthMinutes": 30, "place": {"virtualPlaces": [{"uri": "https://meet.example/priya"}]}, "tiers": [{"tier": "members"}, {"tier": "guests"}]}]}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"page": {"pageId": "bkp_MentoringPriya2611", "host": "dir_Rb8Nc3Kq7Wz2Lp5D", "title": "Mentoring calls", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "tuesday", "startTime": "14:00", "endTime": "17:00"}]}, "meetingTypes": [{"meetingTypeId": "intro", "title": "Intro call", "lengthMinutes": 30, "place": {"virtualPlaces": [{"uri": "https://meet.example/priya"}]}, "tiers": [{"tier": "members"}, {"tier": "guests"}]}], "link": "https://link.trustoverip.org/t#_from=did:webvh:QmCommunity:makers.example&_id=Hk2pQ9xV4mT7rW1sZ8yN3AHk2pQ9xV4mT7rW1sZ8yN3A", "createdAt": "2026-11-28T10:05:01Z", "updatedAt": "2026-11-28T10:05:01Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::booking::pages::update::v0_1::Payload,
+            s::booking::pages::update::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611", "title": "Mentoring calls"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"page": {"pageId": "bkp_MentoringPriya2611", "host": "dir_Rb8Nc3Kq7Wz2Lp5D", "title": "Mentoring calls", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "tuesday", "startTime": "14:00", "endTime": "17:00"}]}, "meetingTypes": [{"meetingTypeId": "intro", "title": "Intro call", "lengthMinutes": 30, "place": {"virtualPlaces": [{"uri": "https://meet.example/priya"}]}, "tiers": [{"tier": "members"}, {"tier": "guests"}]}], "link": "https://link.trustoverip.org/t#_from=did:webvh:QmCommunity:makers.example&_id=Hk2pQ9xV4mT7rW1sZ8yN3AHk2pQ9xV4mT7rW1sZ8yN3A", "createdAt": "2026-11-28T10:05:01Z", "updatedAt": "2026-11-28T10:05:01Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::booking::pages::delete::v0_1::Payload,
+            s::booking::pages::delete::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611", "reason": "Closing the page."}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611", "bookingsCancelled": 1}"##).unwrap()
+        ),
+        checked!(
+            s::booking::pages::show::v0_1::Payload,
+            s::booking::pages::show::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"page": {"pageId": "bkp_MentoringPriya2611", "host": "dir_Rb8Nc3Kq7Wz2Lp5D", "title": "Mentoring calls", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "tuesday", "startTime": "14:00", "endTime": "17:00"}]}, "meetingTypes": [{"meetingTypeId": "intro", "title": "Intro call", "lengthMinutes": 30, "tiers": [{"tier": "members"}]}], "createdAt": "2026-11-28T10:05:01Z", "updatedAt": "2026-11-28T10:05:01Z"}, "tier": "members"}"##).unwrap()
+        ),
+        checked!(
+            s::booking::pages::list::v0_1::Payload,
+            s::booking::pages::list::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"items": [{"pageId": "bkp_MentoringPriya2611", "host": "dir_Rb8Nc3Kq7Wz2Lp5D", "title": "Mentoring calls", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "tuesday", "startTime": "14:00", "endTime": "17:00"}]}, "meetingTypes": [{"meetingTypeId": "intro", "title": "Intro call", "lengthMinutes": 30, "tiers": [{"tier": "members"}]}], "createdAt": "2026-11-28T10:05:01Z", "updatedAt": "2026-11-28T10:05:01Z"}]}"##).unwrap()
+        ),
+        checked!(
+            s::booking::slots::list::v0_1::Payload,
+            s::booking::slots::list::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611", "meetingTypeId": "intro", "from": "2026-12-01T00:00:00Z", "to": "2026-12-02T00:00:00Z"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"meetingTypeId": "intro", "tier": "members", "timeZone": "Europe/London", "slots": [{"start": "2026-12-01T14:00:00Z", "end": "2026-12-01T14:30:00Z"}]}"##).unwrap()
+        ),
+        checked!(
+            s::booking::bookings::book::v0_1::Payload,
+            s::booking::bookings::book::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611", "meetingTypeId": "intro", "start": "2026-12-01T14:00:00Z"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"booking": {"bookingId": "bkg_IntroCallBen2612a", "pageId": "bkp_MentoringPriya2611", "meetingTypeId": "intro", "eventId": "evt_IntroCallBen26120", "start": "2026-12-01T14:00:00Z", "end": "2026-12-01T14:30:00Z", "tier": "members", "status": "going", "bookerEntryId": "dir_Kq7Wz2Lp5DRb8Nc3", "createdAt": "2026-11-28T10:10:01Z", "updatedAt": "2026-11-28T10:10:01Z"}, "event": {"eventId": "evt_IntroCallBen26120", "title": "Intro call", "when": {"start": "2026-12-01T14:00:00", "timeZone": "Europe/London", "duration": "PT30M"}, "status": "published", "sequence": 0}, "registration": {"registrationId": "reg_IntroCallBen26120", "eventId": "evt_IntroCallBen26120", "entryId": "dir_Kq7Wz2Lp5DRb8Nc3", "status": "going", "guests": 0, "roster": "hidden", "eventSequence": 0, "createdAt": "2026-11-28T10:10:01Z", "updatedAt": "2026-11-28T10:10:01Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::booking::bookings::reschedule::v0_1::Payload,
+            s::booking::bookings::reschedule::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"bookingId": "bkg_IntroCallBen2612a", "start": "2026-12-01T14:00:00Z"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"booking": {"bookingId": "bkg_IntroCallBen2612a", "pageId": "bkp_MentoringPriya2611", "meetingTypeId": "intro", "eventId": "evt_IntroCallBen26120", "start": "2026-12-01T14:00:00Z", "end": "2026-12-01T14:30:00Z", "tier": "members", "status": "going", "bookerEntryId": "dir_Kq7Wz2Lp5DRb8Nc3", "createdAt": "2026-11-28T10:10:01Z", "updatedAt": "2026-11-28T10:10:01Z"}, "event": {"eventId": "evt_IntroCallBen26120", "title": "Intro call", "when": {"start": "2026-12-01T14:00:00", "timeZone": "Europe/London", "duration": "PT30M"}, "status": "published", "sequence": 0}, "registration": {"registrationId": "reg_IntroCallBen26120", "eventId": "evt_IntroCallBen26120", "entryId": "dir_Kq7Wz2Lp5DRb8Nc3", "status": "going", "guests": 0, "roster": "hidden", "eventSequence": 0, "createdAt": "2026-11-28T10:10:01Z", "updatedAt": "2026-11-28T10:10:01Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::booking::bookings::cancel::v0_1::Payload,
+            s::booking::bookings::cancel::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"bookingId": "bkg_IntroCallBen2612a", "reason": "Travelling."}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"booking": {"bookingId": "bkg_IntroCallBen2612a", "pageId": "bkp_MentoringPriya2611", "meetingTypeId": "intro", "eventId": "evt_IntroCallBen26120", "start": "2026-12-01T14:00:00Z", "end": "2026-12-01T14:30:00Z", "tier": "members", "status": "going", "bookerEntryId": "dir_Kq7Wz2Lp5DRb8Nc3", "createdAt": "2026-11-28T10:10:01Z", "updatedAt": "2026-11-28T10:10:01Z"}, "changed": true}"##).unwrap()
+        ),
+        checked!(
+            s::booking::bookings::list::v0_1::Payload,
+            s::booking::bookings::list::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"role": "booker"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"items": [{"bookingId": "bkg_IntroCallBen2612a", "pageId": "bkp_MentoringPriya2611", "meetingTypeId": "intro", "eventId": "evt_IntroCallBen26120", "start": "2026-12-01T14:00:00Z", "end": "2026-12-01T14:30:00Z", "tier": "members", "status": "going", "bookerEntryId": "dir_Kq7Wz2Lp5DRb8Nc3", "createdAt": "2026-11-28T10:10:01Z", "updatedAt": "2026-11-28T10:10:01Z"}]}"##).unwrap()
+        ),
+        checked!(
+            s::booking::busy::put::v0_1::Payload,
+            s::booking::busy::put::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611", "intervals": [{"start": "2026-12-01T09:00:00Z", "end": "2026-12-01T10:00:00Z"}]}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611", "intervals": 1, "suppliedAt": "2026-11-28T10:00:01Z"}"##).unwrap()
+        ),
+        checked!(
             s::events::announcements::send::v0_1::Payload,
             s::events::announcements::send::v0_1::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611", "text": "Bring a laptop if you have one \u2014 we will flash the badge's firmware."}"##).unwrap(),

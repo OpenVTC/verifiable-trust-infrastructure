@@ -18,6 +18,17 @@
 #                       mode, capacity, start, end }
 #                       (eventId is empty on "create"; start and end are instants)
 #
+# A member's booking page (vtc/booking/pages/*, VTI-BKG-002) is decided by
+# this policy too, with:
+#   input.operation   "bookingPageCreate" | "bookingPageUpdate"
+#   input.actor       as above (the page's host)
+#   input.page        { pageId, tiers, meetingTypes }
+#                       tiers: the tiers any meeting type offers
+#                       ("members" | "known" | "guests"); pageId is empty on
+#                       "bookingPageCreate"
+# and no input.calendar or input.event. A community that keeps pages to one
+# role, or refuses pages open to guests, writes a rule over these.
+#
 # Refuse with:
 #   {"effect": "deny", "with": {"code": "...", "reason": "..."}}
 # which the caller is shown as the task's `policyRefused`.

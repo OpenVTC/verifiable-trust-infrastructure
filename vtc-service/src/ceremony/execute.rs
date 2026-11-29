@@ -750,6 +750,9 @@ async fn depart(
         // a purge erases their answers (VTI-EVT-039, VTI-EVT-090).
         crate::community_events::on_departure(state, &entry_id, disposition == Disposition::Purge)
             .await?;
+        // Their booking pages go, cancelling what was booked on them and has not started
+        // (VTI-BKG-003).
+        crate::booking::on_departure(state, &entry_id).await?;
         // A badge credential they may show outside is revoked in the community's status
         // set (VTI-BDG-063); an inside-only one lapses with its renewal.
         crate::badges::credential::revoke_departed(state, &entry_id).await?;

@@ -99,10 +99,21 @@ Feed creation and revocation, settings changes, sharing choices, alert changes a
 the communities are audited — by reference, never an entry's title, a receipt's content or a
 reminder (VTI-CAL-071).
 
+## Busy times for a booking page
+
+`busy/share` records the principal's choice to share busy times with one booking page
+(VTI-CAL-060), and needs `sync` on: busy time comes from the synced calendar. While the
+choice stands the VTA supplies the page with `vtc/booking/busy/put/0.1`, signed as the
+membership identifier held in that community: the principal's own events they are going to,
+may go to or wait on, from every community but the page's own (which reads its member's
+events itself), merged, widened to whole quarter hours, at most ninety days ahead, and
+nothing else — no title, no place, no community (VTI-CAL-061, VTI-BKG-040). Each supply
+replaces the last. When the choice is withdrawn the VTA sends one empty supply, so the page
+discards what it held. The page is supplied when the choice is made and after every sync pass;
+a page that does not answer is supplied again on the next pass.
+
 ## Not yet
 
-- **Sending busy times** (VTI-CAL-060 – 061): `busy/share` records the choice; sending the
-  blocks needs a booking page's `busy/put` task (design phase 7).
 - **Reminders on devices without a wake channel** are seen at the device's next read.
 
 ## Code

@@ -322,6 +322,9 @@ pub(crate) mod anonymous;
 #[path = "community_event_attachment_tasks.rs"]
 pub(crate) mod attachments;
 
+/// Booking pages (`vtc/booking/*`, VTI-BKG-001 – 053): a booking is an event of this family.
+#[path = "booking_tasks.rs"]
+pub(crate) mod booking;
 /// A meeting's governance (VTI-EVT-255 – 268).
 #[path = "community_event_meeting_tasks.rs"]
 pub(crate) mod meetings;
@@ -337,6 +340,7 @@ pub(super) fn register(routes: Routes) -> Routes {
     let routes = attachments::register(routes);
     let routes = meetings::register(routes);
     let routes = polls::register(routes);
+    let routes = booking::register(routes);
     let routes = on!(routes, cal_create::Payload => |state, ctx, doc| handle_calendar_create(state, ctx, doc));
     let routes = on!(routes, cal_update::Payload => |state, ctx, doc| handle_calendar_update(state, ctx, doc));
     let routes =
@@ -766,8 +770,7 @@ async fn visible_event(state: &AppState, who: &Viewer, id: &str) -> Result<Optio
             .is_some_and(|i| i.widens()),
         None => false,
     };
-    let sees =
-        own.is_some() || (who.active_member && invited) || who.in_audience(&ev.audience, &schema);
+    let sees = own.is_some() || (who.active_member && invited) || who.in_audience_of(&ev, &schema);
     Ok(sees.then_some(Seen { ev, cal, host, own }))
 }
 
@@ -1697,6 +1700,7 @@ async fn make_draft(
             .unwrap_or(false),
         related_to: Vec::new(),
         anonymity: None,
+        booking: None,
         sequence: 0,
         cancel_reason: None,
         published_at: None,
@@ -2478,11 +2482,10 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
                 Lifecycle::Draft => drafts && host,
                 Lifecycle::Cancelled => {
                     (cancelled || mine_reg.is_some())
-                        && (host || mine_reg.is_some() || who.in_audience(&ev.audience, &schema))
+                        && (host || mine_reg.is_some() || who.in_audience_of(&ev, &schema))
                 }
                 Lifecycle::Published => {
-                    host || mine_reg.is_some()
-                        || (ev.listed && who.in_audience(&ev.audience, &schema))
+                    host || mine_reg.is_some() || (ev.listed && who.in_audience_of(&ev, &schema))
                 }
             };
             if shown {
@@ -2799,7 +2802,7 @@ async fn may_register(state: &AppState, who: &Viewer, seen: &Seen) -> Result<boo
             || who.persona_admitted);
     }
     let schema = schema(state).await?;
-    if who.in_audience(&seen.ev.audience, &schema) {
+    if who.in_audience_of(&seen.ev, &schema) {
         return Ok(true);
     }
     Ok(match &who.entry_id {
@@ -3449,6 +3452,14 @@ async fn handle_hosts_appoint(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
             "This event was cancelled.",
         );
     }
+    // VTI-BKG-050: a booking is hosted by its page's host alone.
+    if seen.ev.is_booking() {
+        return declared(
+            &doc,
+            APPOINT_ERR_NOT_ELIGIBLE,
+            "A booking is hosted by its booking page's host alone.",
+        );
+    }
     let entry = str_of(&doc.payload, "entryId").unwrap_or_default();
     // VTI-EVT-071: an active member.
     let subject = tri!(
@@ -3660,6 +3671,13 @@ async fn handle_invite(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         return not_found(&doc, "event");
     };
     let ev = &seen.ev;
+    // VTI-BKG-050: a booking's audience is its host and its booker; nobody is invited to it.
+    if ev.is_booking() {
+        return denied(
+            &doc,
+            "a booking's audience is its host and its booker alone",
+        );
+    }
     match ev.status {
         Lifecycle::Draft => {
             return declared(
@@ -3685,7 +3703,7 @@ async fn handle_invite(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
                 "This event's hosts invite; its members do not.",
             );
         }
-        if !who.in_audience(&ev.audience, &schema) {
+        if !who.in_audience_of(ev, &schema) {
             return denied(&doc, "members of this event's audience invite others to it");
         }
         Inviter::Member
@@ -3959,6 +3977,13 @@ async fn handle_link_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
             &doc,
             LINKS_CREATE_ERR_EVENT_CANCELLED,
             "This event was cancelled.",
+        );
+    }
+    // VTI-BKG-050: a booking's audience is its host and its booker; no link widens it.
+    if seen.ev.is_booking() {
+        return denied(
+            &doc,
+            "a booking's audience is its host and its booker alone",
         );
     }
     let p = &doc.payload;

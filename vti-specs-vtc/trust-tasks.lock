@@ -417,6 +417,72 @@ type_uri = "https://trusttasks.org/spec/vtc/boards/update/0.2"
 digest = "sha256:5d0d97b2532635355f7bf0af955dc717355948f6102aec4dbdff2b6d30be1caa"
 
 [[task]]
+slug = "vtc/booking/bookings/book"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/booking/bookings/book/0.1"
+digest = "sha256:6293ce18f47c7ac6ce34096d74e1799f77b9adf7e902af26a8d022952204b946"
+
+[[task]]
+slug = "vtc/booking/bookings/cancel"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/booking/bookings/cancel/0.1"
+digest = "sha256:a29ab4833e807532fd9605e8ed9284c8b81019c5ce8fab806394a9f3e0048169"
+
+[[task]]
+slug = "vtc/booking/bookings/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/booking/bookings/list/0.1"
+digest = "sha256:55e33366a37d412a3967b2b5754e1d312763eb899afb1624ac8d2e44fc0f9197"
+
+[[task]]
+slug = "vtc/booking/bookings/reschedule"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/booking/bookings/reschedule/0.1"
+digest = "sha256:09abef0044d874a5267293c0786b1c546e1ab7f3d26c8542dd34ae92bd7001c8"
+
+[[task]]
+slug = "vtc/booking/busy/put"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/booking/busy/put/0.1"
+digest = "sha256:81e74a4495a19fb1c7462ea74c0f12af62ee654d4d1ea5882368476dc3cbfc0d"
+
+[[task]]
+slug = "vtc/booking/pages/create"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/booking/pages/create/0.1"
+digest = "sha256:b474d1a2ffb46954b76893384be5806f9e46ecaff8951180a4050448b3a1f7e5"
+
+[[task]]
+slug = "vtc/booking/pages/delete"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/booking/pages/delete/0.1"
+digest = "sha256:8f95a27aa21830f2523a1e2c127ab94fc459f92d400884f19e035163da74265d"
+
+[[task]]
+slug = "vtc/booking/pages/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/booking/pages/list/0.1"
+digest = "sha256:55aeabc738cd6781275aff7c152760667201bee4cfb7d19c22b15aab6c93d73f"
+
+[[task]]
+slug = "vtc/booking/pages/show"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/booking/pages/show/0.1"
+digest = "sha256:9fc33b2d7f36a4cda3536a77680facd4607710c18ade1940e3c86b105e72edbc"
+
+[[task]]
+slug = "vtc/booking/pages/update"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/booking/pages/update/0.1"
+digest = "sha256:85d5d59bc879a72c383805c736a912c5c2c2f96d3e1a8c21d21ad565f79b498e"
+
+[[task]]
+slug = "vtc/booking/slots/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/booking/slots/list/0.1"
+digest = "sha256:0a88f8d7782538f808ee3f588e5a350926a108e3e63a2822fa3bb778807eb3fa"
+
+[[task]]
 slug = "vtc/ceremonies/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/ceremonies/list/0.1"

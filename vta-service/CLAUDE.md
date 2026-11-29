@@ -1236,7 +1236,13 @@ When adding a flow, add it here and a line to the root index.
 - **Reminder order** (VTI-CAL-041): the principal's alert for the event, else the event's
   `suggestedReminderMinutes` (on the `EventRef` the community answered), else the context
   default. A `titlesAndPlaces` feed carries the `EventRef`'s `placeSummary` as `LOCATION`.
-- **Known divergence**: `busy/share` records the choice only (no `busy/put` task yet).
+- **Busy times** (VTI-CAL-060, 061, VTI-BKG-040): `supply_busy` sends each standing share's
+  page `vtc/booking/busy/put/0.1`, signed as the membership identifier held there — the
+  principal's `going` / `maybe` / `pending` events from every community but the page's own,
+  through `busy_intervals` (merged, quarter hours, clipped to the last quarter hour within
+  ninety days — never rounded past it, or the page refuses it). A withdrawn share is sent one
+  empty supply (`last_shared_at` then cleared). Called after each sync pass (the retry owner)
+  and, spawned, after `busy/share`.
 - **Code**: `vta-service/src/operations/calendar.rs`,
   `vta-service/src/trust_tasks/{calendar,calendar_tests}.rs`,
   `vta-service/src/routes/calendar_feed.rs`, `vta_sdk::client` (`calendar_*`),
