@@ -574,3 +574,121 @@ async fn vti_bkg_061_the_team_tasks_answer_their_declared_not_found() {
         assert_eq!(tt_error_code(&doc), want, "{task}: {doc}");
     }
 }
+
+// ─── the `bookingHost` notification (VTI-BKG-068, VTI-NTF-069) ───────────
+
+use vtc_service::booking::notices;
+
+async fn notices_of(tv: &TestVtc, page: &str, entry: &str) -> Vec<notices::HostNotice> {
+    notices::notices_for(&tv.state.events_ks, page, entry)
+        .await
+        .unwrap()
+}
+
+async fn settle(tv: &TestVtc) {
+    notices::settle(&tv.state).await.unwrap();
+}
+
+/// VTI-BKG-068, VTI-NTF-069: each invitee is told by a `bookingHost` notification when a page
+/// names them or the owner invites them; it is withdrawn when the owner removes them before they
+/// accept or the page is deleted, and lapses — nothing withdrawn — when they accept or leave.
+#[tokio::test]
+async fn vti_bkg_068_invitees_are_notified_and_withdrawn() {
+    let tv = community().await;
+    let (owner, _) = member(&tv).await;
+    let (sam, sam_entry) = member(&tv).await;
+    let (_ana, ana_entry) = member(&tv).await;
+    let (zoe, zoe_entry) = member(&tv).await;
+    let (_ben, ben_entry) = member(&tv).await;
+    let page = create(
+        &tv,
+        &owner,
+        team_page("roundRobin", &[&sam_entry, &ana_entry, &zoe_entry]),
+    )
+    .await;
+
+    // Created naming them: one notification each, revision 1. (The harness resolves no
+    // invitee's DID document, so the push is not queued here; queuing is the shared
+    // `notifications::push_signed` the election and event notifications use.)
+    for e in [&sam_entry, &ana_entry, &zoe_entry] {
+        let n = notices_of(&tv, &page, e).await;
+        assert_eq!(n.len(), 1, "one notification for {e}");
+        assert_eq!((n[0].revision, n[0].withdrawn), (1, false));
+    }
+    assert_eq!(notices_of(&tv, &page, &sam_entry).await[0].did, sam.did);
+    settle(&tv).await;
+    for e in [&sam_entry, &ana_entry, &zoe_entry] {
+        let n = notices_of(&tv, &page, e).await;
+        assert_eq!(
+            (n.len(), n[0].withdrawn),
+            (1, false),
+            "still offered to {e}"
+        );
+    }
+
+    // Accepting: the notification lapses; nothing is withdrawn.
+    let (status, doc) = accept(&tv, &sam, &page).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert!(notices_of(&tv, &page, &sam_entry).await.is_empty());
+
+    // Leaving as an invitee: lapses likewise.
+    let (status, doc) = call(
+        &tv,
+        &zoe,
+        &uri("pages/hosts/leave"),
+        json!({ "pageId": page }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert!(notices_of(&tv, &page, &zoe_entry).await.is_empty());
+
+    // The owner invites Ben and removes Ana before she accepted: Ben is told; Ana's is
+    // withdrawn at a higher revision, then queued and done.
+    let (status, doc) = call(
+        &tv,
+        &owner,
+        &uri("pages/update"),
+        json!({ "pageId": page, "invite": [ben_entry], "removeHosts": [ana_entry] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let ben = notices_of(&tv, &page, &ben_entry).await;
+    assert_eq!(
+        (ben.len(), ben[0].revision, ben[0].withdrawn),
+        (1, 1, false)
+    );
+    let ana = notices_of(&tv, &page, &ana_entry).await;
+    assert_eq!((ana[0].revision, ana[0].withdrawn), (2, true), "{ana:?}");
+    settle(&tv).await;
+    assert!(
+        notices_of(&tv, &page, &ana_entry).await.is_empty(),
+        "a withdrawal of what was never queued is dropped: nothing was told"
+    );
+    assert_eq!(notices_of(&tv, &page, &ben_entry).await.len(), 1);
+
+    // Deleting the page withdraws every invitee's who had not accepted.
+    let (status, doc) = call(&tv, &owner, &uri("pages/delete"), json!({ "pageId": page })).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let ben = notices_of(&tv, &page, &ben_entry).await;
+    assert_eq!((ben[0].revision, ben[0].withdrawn), (2, true), "{ben:?}");
+    assert!(
+        notices_of(&tv, &page, &sam_entry).await.is_empty(),
+        "Sam accepted"
+    );
+}
+
+/// VTI-BKG-068: an invitee who stops being an active member before accepting has their
+/// notification withdrawn.
+#[tokio::test]
+async fn vti_bkg_068_an_invitee_who_leaves_the_community_is_withdrawn() {
+    let tv = community().await;
+    let (owner, _) = member(&tv).await;
+    let (_sam, sam_entry) = member(&tv).await;
+    let page = create(&tv, &owner, team_page("collective", &[&sam_entry])).await;
+    settle(&tv).await;
+    vtc_service::booking::on_departure(&tv.state, &sam_entry)
+        .await
+        .unwrap();
+    let n = notices_of(&tv, &page, &sam_entry).await;
+    assert_eq!((n[0].revision, n[0].withdrawn), (2, true), "{n:?}");
+}

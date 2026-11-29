@@ -1435,12 +1435,18 @@ When adding a flow, add it here and a line to the root index.
   deletes the pages the member owns, cancelling bookings not yet started, and takes them off
   every team page that names them as `remove_host` does; `pages/delete` does the same for one
   page.
+- **Invitees' notification** (VTI-BKG-068, VTI-NTF-069): `booking::notices` — a `bookingHost`
+  row per invitation (`bknote:<page>:<entry>:<notificationId>`) written on `pages/create` /
+  `update` `invite`, withdrawn on `removeHosts` of an invitee, `pages/delete` and departure
+  before accepting, dropped (lapsed) on `hosts/accept` / `hosts/leave`; `notices::settle`, run
+  by the events sweeper (kicked on each change), is the only sender, through
+  `notifications::push_signed`. Only the reference — never the page's content (VTI-NTF-003).
 - **Policy**: the `events` policy is asked last on `pages/create` / `update` with
   `input.operation` `bookingPageCreate` / `bookingPageUpdate` and `input.page`
   (`policy::decide_page`).
 - **Storage**: the `events` keyspace, prefixes `bkp:` / `bkph:` (pages, by owner) / `bkpt:`
   (team pages, by other host), `bkg:` / `bkgp:` / `bkgb:` (bookings), `bkbusy:` (the owner's
-  busy time) / `bkbusyh:` (another host's).
+  busy time) / `bkbusyh:` (another host's) / `bknote:` (invitees' `bookingHost` notices).
 - **Code**: `vtc-service/src/booking/mod.rs`, `vtc-service/src/trust_tasks/booking_tasks.rs`
   (a child of `community_event_tasks`), `vtc-service/tests/it/booking.rs`,
   `vtc-service/tests/it/booking_team.rs`.

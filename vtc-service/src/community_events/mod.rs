@@ -1443,6 +1443,10 @@ pub fn spawn_sweeper(state: AppState, mut shutdown: tokio::sync::watch::Receiver
             if let Err(e) = invitations::settle(&state, Utc::now()).await {
                 tracing::warn!(error = %e, "event invitations could not be settled; the next pass tries again");
             }
+            // Team booking page invitations: the one sender of `bookingHost` (VTI-BKG-068).
+            if let Err(e) = crate::booking::notices::settle(&state).await {
+                tracing::warn!(error = %e, "booking host notifications could not be settled; the next pass tries again");
+            }
             // Tickets owed, and tickets no longer valid: the one issuer and revoker
             // (VTI-EVT-170, VTI-EVT-172).
             if let Err(e) = tickets::sweep(&state, Utc::now()).await {

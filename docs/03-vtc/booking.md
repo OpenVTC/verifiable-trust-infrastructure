@@ -122,8 +122,16 @@ without a team never gains one.
   A collective booking drops them from its hosts, its `sequence` raised. `pages/hosts/leave` and
   `pages/update` answer how many bookings were moved and how many cancelled.
 
-The community does not yet notify an invitee that they were invited: no notification kind
-carries it. An invitee finds the page with `pages/list` (`mine`).
+Each invitee is told by a `bookingHost` notification (VTI-BKG-068, VTI-NTF-069), and no other
+way: when a page is created naming them, or the owner invites them with `pages/update`. It
+names the community, the page's identifier and `vtc/booking/pages/show/0.2` to open it, with
+the member as its audience — never the owner, the meeting types, the mode or the other hosts;
+it states no period and is never relayed. It is withdrawn (a higher revision, `withdrawn`) when
+the owner removes the invitee before they accept, the page is deleted, or the invitee stops
+being an active member before accepting; it lapses, with nothing withdrawn, when they accept or
+leave. The notice is recorded before it is sent (`bknote:` in the `events` keyspace) and the
+events sweeper is its only sender, through the durable member push. An invitee also finds the
+page with `pages/list` (`mine`).
 
 ## Busy time
 
@@ -152,7 +160,6 @@ or its owner leaving the community, cancels every booking on it that has not sta
 ## Not yet
 
 - A guest's booking from the page's link in a browser: a guest books with their own agent.
-- Telling an invitee they were invited (see Team pages).
 - Team pages in the console and the portal: they keep and book a page as one host does.
 
 The pages are in the console (*Events → My booking pages*, kept with the operator's own console
