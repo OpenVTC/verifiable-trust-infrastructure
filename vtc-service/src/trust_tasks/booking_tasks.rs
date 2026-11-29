@@ -38,7 +38,9 @@ use vti_specs::vtc::booking::{
     slots::list::v0_1 as slots_list,
 };
 
-use super::super::helpers::{app_error_to_reject, reject_with_code};
+// A not-found answers the task's declared `notFound` where its specification
+// declares one (trustoverip/dtgwg-trust-tasks-tf#1433), on every path.
+use super::super::helpers::{reject_declaring_not_found as app_error_to_reject, reject_with_code};
 use super::super::routing::{Routes, on};
 use super::super::{JoinAuthCtx, parse_spec_payload};
 use super::{

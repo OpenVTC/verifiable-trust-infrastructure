@@ -26,6 +26,7 @@ use vti_specs::vtc::badges as b;
 
 const SHARE_ERR_BADGES_OFF: &str = b::awards::share::v0_1::error_codes::BADGES_OFF.code;
 const SHARE_ERR_NOT_FOUND: &str = b::awards::share::v0_1::error_codes::NOT_FOUND.code;
+const SHOW_ERR_NOT_FOUND: &str = b::show::v0_1::error_codes::NOT_FOUND.code;
 const SHARE_ERR_NOT_SHAREABLE: &str = b::awards::share::v0_1::error_codes::NOT_SHAREABLE.code;
 const SHARE_ERR_PUBLIC_LOCATION_UNAVAILABLE: &str =
     b::awards::share::v0_1::error_codes::PUBLIC_LOCATION_UNAVAILABLE.code;
@@ -1018,7 +1019,7 @@ async fn retiring_keeps_the_record_and_deletes_the_group() {
     let (_, doc) = fix
         .as_party(&other, "show", json!({ "badgeId": badge_id }))
         .await;
-    assert_eq!(tt_error_code(&doc), "taskFailed", "{doc}");
+    assert_eq!(tt_error_code(&doc), SHOW_ERR_NOT_FOUND, "{doc}");
     assert_eq!(doc["payload"]["details"]["reason"], "not_found", "{doc}");
     // Retiring again is refused.
     let (_, doc) = chair
@@ -3182,4 +3183,98 @@ async fn a_list_cursor_is_honoured_only_as_the_community_minted_it() {
         .as_admin("list", json!({ "limit": 1, "cursor": next }))
         .await;
     assert_eq!(tt_error_code(&doc), LIST_ERR_CURSOR_INVALID, "{doc}");
+}
+
+/// Every badges task whose specification declares `notFound`
+/// (trustoverip/dtgwg-trust-tasks-tf#1433) answers it for a badge or award nothing the
+/// signer may see carries, not a generic `taskFailed`. The error-code census names this
+/// test for each of those codes.
+#[tokio::test]
+async fn every_badges_task_answers_its_declared_not_found() {
+    let fix = fixture().await;
+    let (_, other_entry) = fix.another_member().await;
+    const BADGE: &str = "bdg_NoSuchBadgeAnywhere00001";
+    const AWARD: &str = "awd_NoSuchAwardAnywhere00001";
+
+    let cases: Vec<(&str, bool, Value, &str)> = vec![
+        (
+            "show",
+            false,
+            json!({ "badgeId": BADGE }),
+            b::show::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "update",
+            true,
+            json!({ "badgeId": BADGE, "name": "Renamed", "reason": "a clearer name" }),
+            b::update::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "promote",
+            true,
+            json!({ "badgeId": BADGE, "reason": "it earned it" }),
+            b::promote::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "retire",
+            true,
+            json!({ "badgeId": BADGE, "reason": "no longer given" }),
+            b::retire::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "awards/offer",
+            true,
+            json!({ "badgeId": BADGE, "to": [fix.member_entry] }),
+            b::awards::offer::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "mine/accept",
+            false,
+            json!({ "awardId": AWARD }),
+            b::mine::accept::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "mine/decline",
+            false,
+            json!({ "awardId": AWARD }),
+            b::mine::decline::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "mine/show",
+            false,
+            json!({ "badgeId": BADGE }),
+            b::mine::show::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "mine/hide",
+            false,
+            json!({ "badgeId": BADGE }),
+            b::mine::hide::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "kudos/list",
+            false,
+            json!({ "badgeId": BADGE }),
+            b::kudos::list::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "kudos/give",
+            false,
+            json!({ "badgeId": BADGE, "to": other_entry }),
+            b::kudos::give::v0_1::error_codes::NOT_FOUND.code,
+        ),
+    ];
+
+    let mut wrong = Vec::new();
+    for (name, by_admin, body, code) in cases {
+        let (_, doc) = if by_admin {
+            fix.as_admin(name, body).await
+        } else {
+            fix.as_member(name, body).await
+        };
+        if tt_error_code(&doc) != code {
+            wrong.push(format!("{name}: wanted {code}, got {doc}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }

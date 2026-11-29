@@ -451,18 +451,6 @@ fn denied(doc: &Doc, why: &str) -> TrustTaskOutcome {
     )
 }
 
-/// The `notFound` the task's own specification declares, where it declares one
-/// (`vtc/events/<task>:notFound`, every events task whose prose names it).
-fn declared_not_found(doc: &Doc) -> Option<&'static str> {
-    vti_specs::schema_index::error_codes_for(&doc.type_uri.to_string())?
-        .iter()
-        .map(|c| c.code)
-        .find(|code| {
-            code.rsplit_once(':')
-                .is_some_and(|(_, local)| local == "notFound")
-        })
-}
-
 /// Nothing the signer may see has this identifier, or events are turned off: the
 /// task's declared `notFound`, so an event the signer may not see and one that does
 /// not exist answer alike. A task that declares none answers the generic not-found.
@@ -476,10 +464,7 @@ fn not_found(doc: &Doc, what: &str) -> TrustTaskOutcome {
 /// [`app_error_to_reject`], except that a not-found answers the task's declared
 /// `notFound` where its specification declares one.
 pub(super) fn event_reject(doc: &Doc, e: &AppError) -> TrustTaskOutcome {
-    match (e, declared_not_found(doc)) {
-        (AppError::NotFound(why), Some(code)) => declared(doc, code, why.clone()),
-        _ => app_error_to_reject(doc, e),
-    }
+    super::helpers::reject_declaring_not_found(doc, e)
 }
 
 fn malformed(doc: &Doc, why: &str) -> TrustTaskOutcome {

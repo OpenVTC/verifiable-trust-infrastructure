@@ -848,3 +848,57 @@ async fn vti_bkg_003_deleting_a_page_cancels_its_bookings() {
     let (status, _) = call(&tv, &m, &uri("pages/show"), json!({ "pageId": page })).await;
     assert_eq!(status, NOT_FOUND);
 }
+
+/// Every booking task whose specification declares `notFound`
+/// (trustoverip/dtgwg-trust-tasks-tf#1433) answers it for a page or booking nothing the
+/// signer may see carries, not a generic `taskFailed`. The error-code census names this
+/// test for each of those codes.
+#[tokio::test]
+async fn every_booking_task_answers_its_declared_not_found() {
+    let tv = community().await;
+    let host = member(&tv).await;
+    const PAGE: &str = "bkp_NoSuchPageAnywhere000001";
+    const BOOKING: &str = "bkg_NoSuchBookingAnywhere001";
+
+    let cases: Vec<(&str, Value, &str)> = vec![
+        (
+            "bookings/cancel",
+            json!({ "bookingId": BOOKING }),
+            b::bookings::cancel::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "bookings/reschedule",
+            json!({ "bookingId": BOOKING, "start": stamp(at(7, 10, 0)) }),
+            b::bookings::reschedule::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "busy/put",
+            json!({ "pageId": PAGE, "intervals": [] }),
+            b::busy::put::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "pages/delete",
+            json!({ "pageId": PAGE }),
+            b::pages::delete::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "pages/show",
+            json!({ "pageId": PAGE }),
+            b::pages::show::v0_1::error_codes::NOT_FOUND.code,
+        ),
+        (
+            "pages/update",
+            json!({ "pageId": PAGE, "title": "Office hours" }),
+            b::pages::update::v0_1::error_codes::NOT_FOUND.code,
+        ),
+    ];
+
+    let mut wrong = Vec::new();
+    for (task, body, code) in cases {
+        let (_, doc) = call(&tv, &host, &uri(task), body).await;
+        if tt_error_code(&doc) != code {
+            wrong.push(format!("{task}: wanted {code}, got {doc}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}

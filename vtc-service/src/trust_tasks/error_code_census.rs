@@ -5488,6 +5488,7 @@ fn witnesses() -> Vec<Witness> {
     table.extend(action_witnesses());
     table.extend(event_witnesses());
     table.extend(events_not_found_witnesses());
+    table.extend(declared_not_found_witnesses());
     #[cfg(feature = "vetting-pcs")]
     table.extend(anonymous_event_witnesses());
     table.extend(role_witnesses());
@@ -5903,6 +5904,56 @@ fn events_not_found_witnesses() -> Vec<Witness> {
 /// The live console channel's declared codes
 /// (`vtc/admin/events/subscribe/0.6`), each driven over the HTTPS door in
 /// `admin_events.rs`.
+/// The `notFound` trustoverip/dtgwg-trust-tasks-tf#1433 declared in the booking and badges
+/// tasks, each driven in one table per family that compares the answered code with the
+/// task's own generated `NOT_FOUND`; `vtc/networks/show`'s is driven on its own.
+fn declared_not_found_witnesses() -> Vec<Witness> {
+    macro_rules! not_found {
+        ($family:ident, $file:literal, $test:literal; $($($seg:ident)::+),* $(,)?) => {
+            vec![$({
+                const NOT_FOUND: &str =
+                    vti_specs::vtc::$family::$($seg)::+::error_codes::NOT_FOUND.code;
+                witness!(
+                    vti_specs::vtc::$family::$($seg)::+::error_codes::NOT_FOUND,
+                    NOT_FOUND,
+                    $file,
+                    $test
+                )
+            }),*]
+        };
+    }
+    let mut out = not_found![
+        booking, "booking.rs", "every_booking_task_answers_its_declared_not_found";
+        bookings::cancel::v0_1,
+        bookings::reschedule::v0_1,
+        busy::put::v0_1,
+        pages::delete::v0_1,
+        pages::show::v0_1,
+        pages::update::v0_1,
+    ];
+    out.extend(not_found![
+        badges, "badges.rs", "every_badges_task_answers_its_declared_not_found";
+        show::v0_1,
+        update::v0_1,
+        promote::v0_1,
+        retire::v0_1,
+        awards::offer::v0_1,
+        mine::accept::v0_1,
+        mine::decline::v0_1,
+        mine::show::v0_1,
+        mine::hide::v0_1,
+        kudos::list::v0_1,
+        kudos::give::v0_1,
+    ]);
+    out.push(witness!(
+        vti_specs::vtc::networks::show::v0_2::error_codes::NOT_FOUND,
+        crate::trust_tasks::network_tasks::SHOW_ERR_NOT_FOUND,
+        "networks.rs",
+        "show_for_a_network_the_community_is_not_in_is_the_declared_not_found"
+    ));
+    out
+}
+
 fn event_witnesses() -> Vec<Witness> {
     use crate::admin_events::codes as c;
     use vti_specs::vtc::admin::events::subscribe::v0_6::error_codes as e;

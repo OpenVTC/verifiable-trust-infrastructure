@@ -49,9 +49,11 @@ use vti_specs::vtc::badges::{
 };
 
 use super::admin_tasks::member_signer;
+// A not-found answers the task's declared `notFound` where its specification
+// declares one (trustoverip/dtgwg-trust-tasks-tf#1433), on every path.
 use super::helpers::{
-    TrustTaskOutcome, app_error_to_reject, extended_code, reject_with, reject_with_code,
-    success_response, task_error_to_reject,
+    TrustTaskOutcome, extended_code, reject_declaring_not_found as app_error_to_reject,
+    reject_with, reject_with_code, success_response, task_error_to_reject,
 };
 use super::{JoinAuthCtx, parse_spec_payload};
 use crate::acl::Capability;
@@ -3968,6 +3970,13 @@ async fn handle_kudos_list(
             .collect(),
         Err(e) => return app_error_to_reject(&doc, &e),
     };
+    // A named badge that is no kudos badge is the declared `notFound` (trust-tasks-tf
+    // #1433), not an empty list that reads as "nobody gave it".
+    if let Some(b) = &badge_filter
+        && !kudos_ids.contains(b)
+    {
+        return not_found(&doc, "kudos badge");
+    }
     let source = if all {
         match &badge_filter {
             Some(b) => badges::awards_of_badge(&state.badges_ks, b).await,
