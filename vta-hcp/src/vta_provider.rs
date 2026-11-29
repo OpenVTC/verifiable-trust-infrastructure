@@ -2,8 +2,8 @@
 //!
 //! Requirements: as each task module states (HCP 6.1 in [`crate::request`],
 //! 6.2 in [`crate::revoke`] and [`crate::notify`], 5.2.1 and 5.2.3 in
-//! [`crate::query`] and [`crate::entries`]); the stub's for A6 until it
-//! lands.
+//! [`crate::query`] and [`crate::entries`], 8.3 and 8.6 in [`crate::audit`]
+//! and [`crate::disclosures`]).
 //!
 //! Each method calls the leaf module that implements its task (hcp.md §3;
 //! hcp-tasks.md):
@@ -13,11 +13,10 @@
 //! | `request_grant`, `record_decision` | [`crate::request`] | A3 |
 //! | `revoke_grant`, `notice_answered` | [`crate::revoke`], [`crate::notify`] | A5 |
 //! | `query_entries`, `create_entry` | [`crate::query`], [`crate::entries`] | A4 |
-//! | `read_audit`, `disclosures_summary` | [`StubHcp`] until A6 | A6 |
+//! | `read_audit`, `disclosures_summary` | [`crate::audit`], [`crate::disclosures`] | A6 |
 //!
-//! A task still on the stub keeps the stub's behaviour exactly, so a module
-//! drops in by replacing one delegation here and nothing else; the stub's
-//! fixtures stay the clients' fakes.
+//! No method delegates to [`StubHcp`](crate::StubHcp) any more; the stub's
+//! fixtures stay the clients' fakes and serve tests.
 
 use async_trait::async_trait;
 
@@ -29,15 +28,11 @@ use crate::provider::{
     ConsentDecision, EntryAuthor, GrantRequest, GrantRequestOutcome, HcpProvider, NoticeAnswer,
     RevokeOutcome,
 };
-use crate::stub::StubHcp;
 use crate::wire::{audit_read, disclosures_summary, entries_create, entries_query, grants_revoke};
 
-/// The VTA's HCP provider: the task modules that have landed, and [`StubHcp`]
-/// for the ones that have not.
+/// The VTA's HCP provider: one task module per method group.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct VtaHcp {
-    stub: StubHcp,
-}
+pub struct VtaHcp;
 
 #[async_trait]
 impl HcpProvider for VtaHcp {
@@ -94,23 +89,21 @@ impl HcpProvider for VtaHcp {
         crate::notify::notice_answered(ctx, notice, answer).await
     }
 
-    // A6 replaces this delegation with `audit::read`.
     async fn read_audit(
         &self,
         ctx: &HcpCtx<'_>,
         by: &ManagementAuthority,
         payload: &audit_read::Payload,
     ) -> Result<audit_read::Response, HcpError> {
-        self.stub.read_audit(ctx, by, payload).await
+        crate::audit::read(ctx, by, payload).await
     }
 
-    // A6 replaces this delegation with `disclosures::summary`.
     async fn disclosures_summary(
         &self,
         ctx: &HcpCtx<'_>,
         by: &ManagementAuthority,
         payload: &disclosures_summary::Payload,
     ) -> Result<disclosures_summary::Response, HcpError> {
-        self.stub.disclosures_summary(ctx, by, payload).await
+        crate::disclosures::summary(ctx, by, payload).await
     }
 }

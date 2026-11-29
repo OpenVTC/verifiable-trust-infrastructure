@@ -70,7 +70,7 @@ async fn person_creates(
     now: DateTime<Utc>,
 ) -> Result<entries_create::Response, HcpError> {
     let by = ManagementAuthority::from_enrolled_admin(origin, &Vid::new(ADMIN)).unwrap();
-    VtaHcp::default()
+    VtaHcp
         .create_entry(&h.ctx(origin, now), EntryAuthor::Person(by), payload(body))
         .await
 }
@@ -102,7 +102,7 @@ async fn query(
     let origin = agent_origin(thread);
     let ctx = h.ctx(&origin, now);
     let grant = verify_grant(&ctx, &issued.token, &Demand::read(None, PURPOSE)).await?;
-    let r = VtaHcp::default()
+    let r = VtaHcp
         .query_entries(&ctx, &grant, &query_body(issued, text, max))
         .await?;
     assert_valid(&r);
@@ -257,7 +257,7 @@ async fn hcp_5_2_3_a_client_writes_under_its_grant_and_gets_a_disclosure() {
     let grant = verify_grant(&ctx, &issued.token, &Demand::write("preferences"))
         .await
         .unwrap();
-    let r = VtaHcp::default()
+    let r = VtaHcp
         .create_entry(&ctx, EntryAuthor::Grant(Box::new(grant)), payload(body))
         .await
         .unwrap();
@@ -291,7 +291,7 @@ async fn hcp_5_2_3_a_client_write_about_another_subject_is_permission_denied() {
     let grant = verify_grant(&ctx, &issued.token, &Demand::write("preferences"))
         .await
         .unwrap();
-    let err = VtaHcp::default()
+    let err = VtaHcp
         .create_entry(
             &ctx,
             EntryAuthor::Grant(Box::new(grant)),

@@ -1328,3 +1328,333 @@
   "threadId": "urn:uuid:id-43",
   "type": "https://trusttasks.org/spec/trust-task-error/0.6"
 }
+
+=== 16. The disclosure summary (hcp/disclosures/summary 0.1): the notice delivered (question 59) ===
+--> Keyring -> VTA (DIDComm) https://trusttasks.org/spec/hcp/disclosures/summary/0.1
+{
+  "id": "urn:uuid:id-48",
+  "issuedAt": "<time>",
+  "issuer": "<keyring>",
+  "payload": {},
+  "proof": {
+    "created": "<time>",
+    "cryptosuite": "eddsa-jcs-2022",
+    "proofPurpose": "authentication",
+    "proofValue": "<proof>",
+    "type": "DataIntegrityProof",
+    "verificationMethod": "<keyring>#z6MknyZhxYKizGbyKw4ZhfNgock231itYRvj3xcyCT6Pqj6A"
+  },
+  "recipient": "<vta>",
+  "type": "https://trusttasks.org/spec/hcp/disclosures/summary/0.1"
+}
+--> VTA -> Keyring (DIDComm) https://trusttasks.org/spec/hcp/disclosures/summary/0.1#response
+{
+  "id": "urn:uuid:id-49",
+  "issuedAt": "<time>",
+  "issuer": "<vta>",
+  "payload": {
+    "clients": [
+      {
+        "categories": [
+          "preferences"
+        ],
+        "client": {
+          "id": "<agent>",
+          "name": "Agent ….example",
+          "operator": {
+            "id": "<agent>",
+            "name": "Client Operator not configured"
+          }
+        },
+        "entries": 1,
+        "firstAt": "<time>",
+        "grants": [
+          {
+            "grantId": "urn:uuid:id-9",
+            "status": "revoked"
+          }
+        ],
+        "lastAt": "<time>",
+        "notification": "delivered",
+        "purposes": [
+          "https://registry.trustoverip.org/dtg/purpose/task-execution/1"
+        ],
+        "retrievals": 1,
+        "usableUntil": "<time>"
+      }
+    ]
+  },
+  "proof": {
+    "created": "<time>",
+    "cryptosuite": "eddsa-jcs-2022",
+    "proofPurpose": "authentication",
+    "proofValue": "<proof>",
+    "type": "DataIntegrityProof",
+    "verificationMethod": "<vta>#key-1"
+  },
+  "recipient": "<keyring>",
+  "threadId": "urn:uuid:id-48",
+  "type": "https://trusttasks.org/spec/hcp/disclosures/summary/0.1#response"
+}
+
+=== 17. The audit log (hcp/audit/read 0.1): each HCP event, by reference ===
+--> Keyring -> VTA (DIDComm) https://trusttasks.org/spec/hcp/audit/read/0.1
+{
+  "id": "urn:uuid:id-50",
+  "issuedAt": "<time>",
+  "issuer": "<keyring>",
+  "payload": {},
+  "proof": {
+    "created": "<time>",
+    "cryptosuite": "eddsa-jcs-2022",
+    "proofPurpose": "authentication",
+    "proofValue": "<proof>",
+    "type": "DataIntegrityProof",
+    "verificationMethod": "<keyring>#z6MknyZhxYKizGbyKw4ZhfNgock231itYRvj3xcyCT6Pqj6A"
+  },
+  "recipient": "<vta>",
+  "type": "https://trusttasks.org/spec/hcp/audit/read/0.1"
+}
+--> VTA -> Keyring (DIDComm) https://trusttasks.org/spec/hcp/audit/read/0.1#response
+{
+  "id": "urn:uuid:id-51",
+  "issuedAt": "<time>",
+  "issuer": "<vta>",
+  "payload": {
+    "events": [
+      {
+        "data": {
+          "acr": null,
+          "modality": "task-consent"
+        },
+        "entryId": null,
+        "eventId": "urn:uuid:id-52",
+        "eventType": "grant.issued",
+        "grantId": "urn:uuid:id-9",
+        "participants": {
+          "clientOperator": {
+            "id": "<agent>"
+          },
+          "initiator": {
+            "id": "<agent>",
+            "role": "context-client"
+          },
+          "provider": {
+            "id": "<vta>"
+          }
+        },
+        "purpose": null,
+        "purposeDescription": null,
+        "relatedEntryId": null,
+        "timestamp": "<time>"
+      },
+      {
+        "categories": [
+          "preferences"
+        ],
+        "entryId": "urn:uuid:id-13",
+        "eventId": "urn:uuid:id-53",
+        "eventType": "context.created",
+        "grantId": null,
+        "participants": {
+          "initiator": {
+            "id": "<keyring>",
+            "role": "management-client"
+          },
+          "provider": {
+            "id": "<vta>"
+          }
+        },
+        "purpose": null,
+        "purposeDescription": null,
+        "relatedEntryId": null,
+        "timestamp": "<time>"
+      },
+      {
+        "categories": [
+          "preferences"
+        ],
+        "data": {
+          "categoriesSearched": [
+            "preferences"
+          ]
+        },
+        "disclosed": [
+          {
+            "entryId": "urn:uuid:id-13",
+            "useUntil": "<time>",
+            "version": 1
+          }
+        ],
+        "entryId": null,
+        "eventId": "urn:uuid:id-54",
+        "eventType": "context.read",
+        "grantId": "urn:uuid:id-9",
+        "participants": {
+          "clientOperator": {
+            "id": "<agent>"
+          },
+          "initiator": {
+            "id": "<agent>",
+            "role": "context-client"
+          },
+          "provider": {
+            "id": "<vta>"
+          },
+          "retrievalId": "urn:uuid:id-16"
+        },
+        "purpose": "https://registry.trustoverip.org/dtg/purpose/task-execution/1",
+        "purposeDescription": null,
+        "relatedEntryId": null,
+        "timestamp": "<time>"
+      },
+      {
+        "entryId": null,
+        "eventId": "urn:uuid:id-55",
+        "eventType": "grant.revoked",
+        "grantId": "urn:uuid:id-9",
+        "participants": {
+          "clientOperator": {
+            "id": "<agent>"
+          },
+          "initiator": {
+            "id": "<keyring>",
+            "role": "management-client"
+          },
+          "provider": {
+            "id": "<vta>"
+          }
+        },
+        "purpose": null,
+        "purposeDescription": null,
+        "relatedEntryId": null,
+        "timestamp": "<time>"
+      },
+      {
+        "data": {
+          "noticeId": "urn:uuid:id-28",
+          "outcome": "delivered"
+        },
+        "entryId": null,
+        "eventId": "urn:uuid:id-56",
+        "eventType": "revocation.notified",
+        "grantId": "urn:uuid:id-9",
+        "participants": {
+          "clientOperator": {
+            "id": "<agent>"
+          },
+          "initiator": {
+            "id": "<agent>",
+            "role": "context-client"
+          },
+          "provider": {
+            "id": "<vta>"
+          }
+        },
+        "purpose": null,
+        "purposeDescription": null,
+        "relatedEntryId": null,
+        "timestamp": "<time>"
+      }
+    ]
+  },
+  "proof": {
+    "created": "<time>",
+    "cryptosuite": "eddsa-jcs-2022",
+    "proofPurpose": "authentication",
+    "proofValue": "<proof>",
+    "type": "DataIntegrityProof",
+    "verificationMethod": "<vta>#key-1"
+  },
+  "recipient": "<keyring>",
+  "threadId": "urn:uuid:id-50",
+  "type": "https://trusttasks.org/spec/hcp/audit/read/0.1#response"
+}
+
+=== 18. The agent asks for the audit log and the summary: permissionDenied (question 37) ===
+--> Agent client -> VTA (TSP) https://trusttasks.org/spec/hcp/audit/read/0.1
+{
+  "id": "urn:uuid:id-57",
+  "issuedAt": "<time>",
+  "issuer": "<agent>",
+  "payload": {},
+  "proof": {
+    "created": "<time>",
+    "cryptosuite": "eddsa-jcs-2022",
+    "proofPurpose": "authentication",
+    "proofValue": "<proof>",
+    "type": "DataIntegrityProof",
+    "verificationMethod": "<agent>#key-0"
+  },
+  "recipient": "<vta>",
+  "type": "https://trusttasks.org/spec/hcp/audit/read/0.1"
+}
+--> VTA -> Agent client (TSP) https://trusttasks.org/spec/trust-task-error/0.6
+{
+  "id": "urn:uuid:id-58",
+  "issuedAt": "<time>",
+  "issuer": "<vta>",
+  "payload": {
+    "code": "permissionDenied",
+    "inResponseTo": {
+      "id": "urn:uuid:id-57",
+      "typeUri": "https://trusttasks.org/spec/hcp/audit/read/0.1"
+    },
+    "message": "permission denied: forbidden: DID not in ACL: <agent>",
+    "retryable": false
+  },
+  "proof": {
+    "created": "<time>",
+    "cryptosuite": "eddsa-jcs-2022",
+    "proofPurpose": "authentication",
+    "proofValue": "<proof>",
+    "type": "DataIntegrityProof",
+    "verificationMethod": "<vta>#key-1"
+  },
+  "recipient": "<agent>",
+  "threadId": "urn:uuid:id-57",
+  "type": "https://trusttasks.org/spec/trust-task-error/0.6"
+}
+--> Agent client -> VTA (TSP) https://trusttasks.org/spec/hcp/disclosures/summary/0.1
+{
+  "id": "urn:uuid:id-59",
+  "issuedAt": "<time>",
+  "issuer": "<agent>",
+  "payload": {},
+  "proof": {
+    "created": "<time>",
+    "cryptosuite": "eddsa-jcs-2022",
+    "proofPurpose": "authentication",
+    "proofValue": "<proof>",
+    "type": "DataIntegrityProof",
+    "verificationMethod": "<agent>#key-0"
+  },
+  "recipient": "<vta>",
+  "type": "https://trusttasks.org/spec/hcp/disclosures/summary/0.1"
+}
+--> VTA -> Agent client (TSP) https://trusttasks.org/spec/trust-task-error/0.6
+{
+  "id": "urn:uuid:id-60",
+  "issuedAt": "<time>",
+  "issuer": "<vta>",
+  "payload": {
+    "code": "permissionDenied",
+    "inResponseTo": {
+      "id": "urn:uuid:id-59",
+      "typeUri": "https://trusttasks.org/spec/hcp/disclosures/summary/0.1"
+    },
+    "message": "permission denied: forbidden: DID not in ACL: <agent>",
+    "retryable": false
+  },
+  "proof": {
+    "created": "<time>",
+    "cryptosuite": "eddsa-jcs-2022",
+    "proofPurpose": "authentication",
+    "proofValue": "<proof>",
+    "type": "DataIntegrityProof",
+    "verificationMethod": "<vta>#key-1"
+  },
+  "recipient": "<agent>",
+  "threadId": "urn:uuid:id-59",
+  "type": "https://trusttasks.org/spec/trust-task-error/0.6"
+}

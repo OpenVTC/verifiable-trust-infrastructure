@@ -45,12 +45,15 @@
 //!   (A3).
 //! - [`entries`], [`query`] and [`refs`]: `hcp/entries/create`, the lexical
 //!   `hcp/entries/query`, and entry ids and grant-scoped `ref`s (A4).
+//! - [`audit`], [`disclosures`] and [`cursor`]: `hcp/audit/read` and
+//!   `hcp/disclosures/summary` over the HCP index, and their paging cursors
+//!   (A6).
 //! - [`revoke`] and [`notify`]: `hcp/grants/revoke` and the revocation
 //!   notice's record and end (A5).
 //! - [`vta_provider`]: [`VtaHcp`], the real provider: each method calls its
-//!   task module, and the tasks not yet landed are answered by the stub.
-//! - [`stub`]: [`StubHcp`], fixture answers for every served task, so the
-//!   spine wiring (A8) could land before the task modules.
+//!   task module.
+//! - [`stub`]: [`StubHcp`], fixture answers for every served task, kept as the
+//!   clients' fakes and for tests; `vta-service` never installs it.
 //!
 //! # Requirements held here
 //!
@@ -67,8 +70,11 @@
 //!   revocation and its notices (HCP 6.2.1, 6.2.3).
 //! - VTI-AUD-005: personal data in an audit row is referenced, not embedded.
 
+pub mod audit;
 pub mod check;
 pub mod ctx;
+pub mod cursor;
+pub mod disclosures;
 pub mod entries;
 pub mod error;
 pub mod events;
@@ -85,6 +91,8 @@ pub mod stub;
 pub mod token;
 pub mod vta_provider;
 
+#[cfg(test)]
+mod audit_tests;
 #[cfg(test)]
 mod entries_tests;
 #[cfg(test)]

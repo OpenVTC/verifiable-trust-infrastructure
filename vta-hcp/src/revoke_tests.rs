@@ -38,7 +38,7 @@ async fn revoke(
 ) -> Result<RevokeOutcome, HcpError> {
     let admin = admin_origin();
     let p: grants_revoke::Payload = serde_json::from_value(json!({ "grantId": grant_id })).unwrap();
-    VtaHcp::default()
+    VtaHcp
         .revoke_grant(&h.ctx(&admin, now), &by(&admin), &p)
         .await
 }
@@ -218,7 +218,7 @@ async fn hcp_6_2_3_the_clients_acknowledgement_records_revocation_notified_once(
     let h = Harness::new();
     let now = Utc::now();
     let (_, notice) = revoked_with_notice(&h, "t-ack", now).await;
-    let p = VtaHcp::default();
+    let p = VtaHcp;
     let stranger = client_origin(OTHER);
     p.notice_answered(&h.ctx(&stranger, now), &notice, NoticeAnswer::Acknowledged)
         .await
@@ -261,7 +261,7 @@ async fn hcp_6_2_4_a_non_retryable_error_abandons_the_notice() {
     let h = Harness::new();
     let now = Utc::now();
     let (_, notice) = revoked_with_notice(&h, "t-refused", now).await;
-    VtaHcp::default()
+    VtaHcp
         .notice_answered(
             &h.ctx(&client_origin(AGENT), now),
             &notice,
@@ -315,7 +315,7 @@ async fn hcp_6_2_4_a_notice_unanswered_for_24_hours_is_abandoned() {
             .unwrap(),
         0
     );
-    VtaHcp::default()
+    VtaHcp
         .notice_answered(
             &h.ctx(&client_origin(AGENT), later),
             &notice,

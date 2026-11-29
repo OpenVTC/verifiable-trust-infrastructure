@@ -1,8 +1,9 @@
 # The Human Context Protocol in the VTA: design
 
-**Status:** V0's VTI half is on `main` (tasks A1–A5, A8, A9, X0–X4 of
-[hcp-tasks.md](hcp-tasks.md)); A6 is outstanding, and the provider delegates
-its two governance reads to `StubHcp` until it lands (§2.1). The gate this note set,
+**Status:** V0 is on `main` (tasks A1–A6, A8, A9, X0–X4 of
+[hcp-tasks.md](hcp-tasks.md)); the provider answers every task from its own
+modules (§2.1). V0's remaining exit item is the tunnelled lab run with the
+client team's agent client and Keyring. The gate this note set,
 no HCP code on `main` before the `hcp/*` suite's first release, is met: the
 suite was released on 2026-11-27 (see below and [hcp-plan.md](hcp-plan.md) §5).
 **Companion to:** [hcp-plan.md](hcp-plan.md) (the milestones and work
@@ -155,7 +156,7 @@ in more detail; `vta-service/CLAUDE.md` ("HCP provider") keeps the spine's.
 | A9 | The demo end to end over real transports, and each refusal | `vta-service/tests/it/hcp_demo.rs`, its transcript `hcp_demo.transcript.golden.txt` |
 | A4 | A query returns at most min(`maxEntries`, 20) of the grant's entries for its purpose, never padded, in lexical relevance order with recency breaking ties, each a `Disclosure` under a grant-scoped `ref` with `useUntil` = min(+1 h, the grant's `expiresAt`); `context.read` recorded first, failing closed (§6, question 58) | `vta_hcp::query::query`, `vta_hcp::refs::disclosure_ref`, `vta_hcp::entries::use_until` |
 | A4 | A create is `person-declared` only (`model-inferred` refused `malformedRequest`, HCP 15.1); under a token it needs `write` on every category and the grant's subject; no token is stored; a re-delivered document gets the original answer and no second `context.created` | `vta_hcp::entries::create`, `vta_hcp::refs::entry_id_for_write`; `trust_tasks::hcp::handle_entries_create` (the write check, `permittedPurposes`) |
-| A6 | The governance reads | **Outstanding**. `VtaHcp` delegates `read_audit` and `disclosures_summary` to `StubHcp` (`vta-hcp/src/vta_provider.rs`) |
+| A6 | The audit log and the disclosure summary answer only the Management Client (a Context Client is refused both), are read from the HCP index (the chain's projection) and append no HCP event; the log is HCP 8.2 events, entries by id, references only; the summary is per client with the notice state from the client's last notice (question 59); paging by an opaque server-side cursor, absent on the last page (§7) | `vta_hcp::audit::read`, `vta_hcp::disclosures::summary`, `vta_hcp::cursor`; `trust_tasks::hcp::{governance, record_read}` |
 
 ## 3. Roles and components
 

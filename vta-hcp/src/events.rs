@@ -385,13 +385,26 @@ fn index_key(event: &HcpEvent) -> String {
     format!("ev:{micros:020}:{}", event.event_id)
 }
 
-/// Every index row, oldest first (for A6's reads).
+/// Every index row, oldest first.
 pub async fn index_rows(stores: &crate::HcpStores) -> Result<Vec<IndexRow>, HcpError> {
+    Ok(index_rows_keyed(stores)
+        .await?
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect())
+}
+
+/// Every index row with its index key, oldest first: the key is the row's
+/// position, which `hcp/audit/read` pages by (never shown to a caller).
+pub async fn index_rows_keyed(
+    stores: &crate::HcpStores,
+) -> Result<Vec<(String, IndexRow)>, HcpError> {
     let rows = stores.audit_index().prefix_iter_raw("ev:").await?;
     rows.into_iter()
-        .map(|(_, v)| {
-            serde_json::from_slice(&v)
-                .map_err(|e| HcpError::Internal(format!("corrupt hcp audit index row: {e}")))
+        .map(|(k, v)| {
+            let row = serde_json::from_slice(&v)
+                .map_err(|e| HcpError::Internal(format!("corrupt hcp audit index row: {e}")))?;
+            Ok((String::from_utf8_lossy(&k).into_owned(), row))
         })
         .collect()
 }
