@@ -59,6 +59,7 @@ use vti_specs::did_management::did::register;
 use vti_specs::git_ns::view as git_ns_view;
 use vti_specs::vtc::badges;
 use vti_specs::vtc::boards;
+use vti_specs::vtc::booking;
 use vti_specs::vtc::config;
 use vti_specs::vtc::directory;
 use vti_specs::vtc::endorsement_types;
@@ -773,6 +774,138 @@ spec_types! {
     EventsAnnouncementsList01Payload(events::announcements::list::v0_1::Payload);
     /// `vtc/events/announcements/list/0.1#response`.
     EventsAnnouncementsList01Response(events::announcements::list::v0_1::Response);
+    /// `vtc/booking/bookings/book/0.1` payload — booking booked.
+    BookingBookingsBook01Payload(booking::bookings::book::v0_1::Payload);
+    /// `vtc/booking/bookings/book/0.1#response`.
+    BookingBookingsBook01Response(booking::bookings::book::v0_1::Response);
+    /// `vtc/booking/bookings/cancel/0.1` payload — booking cancelled.
+    BookingBookingsCancel01Payload(booking::bookings::cancel::v0_1::Payload);
+    /// `vtc/booking/bookings/cancel/0.1#response`.
+    BookingBookingsCancel01Response(booking::bookings::cancel::v0_1::Response);
+    /// `vtc/booking/bookings/list/0.1` payload — bookings listed.
+    BookingBookingsList01Payload(booking::bookings::list::v0_1::Payload);
+    /// `vtc/booking/bookings/list/0.1#response`.
+    BookingBookingsList01Response(booking::bookings::list::v0_1::Response);
+    /// `vtc/booking/bookings/reschedule/0.1` payload — booking rescheduled.
+    BookingBookingsReschedule01Payload(booking::bookings::reschedule::v0_1::Payload);
+    /// `vtc/booking/bookings/reschedule/0.1#response`.
+    BookingBookingsReschedule01Response(booking::bookings::reschedule::v0_1::Response);
+    /// `vtc/booking/busy/put/0.1` payload — busy time supplied.
+    BookingBusyPut01Payload(booking::busy::put::v0_1::Payload);
+    /// `vtc/booking/busy/put/0.1#response`.
+    BookingBusyPut01Response(booking::busy::put::v0_1::Response);
+    /// `vtc/booking/pages/create/0.1` payload — booking page made.
+    BookingPagesCreate01Payload(booking::pages::create::v0_1::Payload);
+    /// `vtc/booking/pages/create/0.1#response`.
+    BookingPagesCreate01Response(booking::pages::create::v0_1::Response);
+    /// `vtc/booking/pages/delete/0.1` payload — booking page deleted.
+    BookingPagesDelete01Payload(booking::pages::delete::v0_1::Payload);
+    /// `vtc/booking/pages/delete/0.1#response`.
+    BookingPagesDelete01Response(booking::pages::delete::v0_1::Response);
+    /// `vtc/booking/pages/list/0.1` payload — booking pages listed.
+    BookingPagesList01Payload(booking::pages::list::v0_1::Payload);
+    /// `vtc/booking/pages/list/0.1#response`.
+    BookingPagesList01Response(booking::pages::list::v0_1::Response);
+    /// `vtc/booking/pages/show/0.1` payload — one booking page.
+    BookingPagesShow01Payload(booking::pages::show::v0_1::Payload);
+    /// `vtc/booking/pages/show/0.1#response`.
+    BookingPagesShow01Response(booking::pages::show::v0_1::Response);
+    /// `vtc/booking/pages/update/0.1` payload — booking page changed.
+    BookingPagesUpdate01Payload(booking::pages::update::v0_1::Payload);
+    /// `vtc/booking/pages/update/0.1#response`.
+    BookingPagesUpdate01Response(booking::pages::update::v0_1::Response);
+    /// `vtc/booking/slots/list/0.1` payload — a booking page's open slots.
+    BookingSlotsList01Payload(booking::slots::list::v0_1::Payload);
+    /// `vtc/booking/slots/list/0.1#response`.
+    BookingSlotsList01Response(booking::slots::list::v0_1::Response);
+    /// `vtc/events/attachments/add/0.1` payload — something attached to an event.
+    EventsAttachmentsAdd01Payload(events::attachments::add::v0_1::Payload);
+    /// `vtc/events/attachments/add/0.1#response`.
+    EventsAttachmentsAdd01Response(events::attachments::add::v0_1::Response);
+    /// `vtc/events/attachments/enter/0.1` payload — a registrant enters an opt-in room.
+    EventsAttachmentsEnter01Payload(events::attachments::enter::v0_1::Payload);
+    /// `vtc/events/attachments/enter/0.1#response`.
+    EventsAttachmentsEnter01Response(events::attachments::enter::v0_1::Response);
+    /// `vtc/events/attachments/leave/0.1` payload — a registrant leaves an opt-in room.
+    EventsAttachmentsLeave01Payload(events::attachments::leave::v0_1::Payload);
+    /// `vtc/events/attachments/leave/0.1#response`.
+    EventsAttachmentsLeave01Response(events::attachments::leave::v0_1::Response);
+    /// `vtc/events/attachments/list/0.1` payload — an event's attachments.
+    EventsAttachmentsList01Payload(events::attachments::list::v0_1::Payload);
+    /// `vtc/events/attachments/list/0.1#response`.
+    EventsAttachmentsList01Response(events::attachments::list::v0_1::Response);
+    /// `vtc/events/attachments/remove/0.1` payload — an attachment removed.
+    EventsAttachmentsRemove01Payload(events::attachments::remove::v0_1::Payload);
+    /// `vtc/events/attachments/remove/0.1#response`.
+    EventsAttachmentsRemove01Response(events::attachments::remove::v0_1::Response);
+    /// `vtc/events/meeting/actions/add/0.1` payload — an action item added.
+    EventsMeetingActionsAdd01Payload(events::meeting::actions::add::v0_1::Payload);
+    /// `vtc/events/meeting/actions/add/0.1#response`.
+    EventsMeetingActionsAdd01Response(events::meeting::actions::add::v0_1::Response);
+    /// `vtc/events/meeting/actions/list/0.1` payload — action items.
+    EventsMeetingActionsList01Payload(events::meeting::actions::list::v0_1::Payload);
+    /// `vtc/events/meeting/actions/list/0.1#response`.
+    EventsMeetingActionsList01Response(events::meeting::actions::list::v0_1::Response);
+    /// `vtc/events/meeting/actions/update/0.1` payload — an action item changed.
+    EventsMeetingActionsUpdate01Payload(events::meeting::actions::update::v0_1::Payload);
+    /// `vtc/events/meeting/actions/update/0.1#response`.
+    EventsMeetingActionsUpdate01Response(events::meeting::actions::update::v0_1::Response);
+    /// `vtc/events/meeting/agenda/update/0.1` payload — a meeting's agenda changed.
+    EventsMeetingAgendaUpdate01Payload(events::meeting::agenda::update::v0_1::Payload);
+    /// `vtc/events/meeting/agenda/update/0.1#response`.
+    EventsMeetingAgendaUpdate01Response(events::meeting::agenda::update::v0_1::Response);
+    /// `vtc/events/meeting/minutes/approve/0.1` payload — minutes approved.
+    EventsMeetingMinutesApprove01Payload(events::meeting::minutes::approve::v0_1::Payload);
+    /// `vtc/events/meeting/minutes/approve/0.1#response`.
+    EventsMeetingMinutesApprove01Response(events::meeting::minutes::approve::v0_1::Response);
+    /// `vtc/events/meeting/minutes/record/0.1` payload — minutes recorded.
+    EventsMeetingMinutesRecord01Payload(events::meeting::minutes::record::v0_1::Payload);
+    /// `vtc/events/meeting/minutes/record/0.1#response`.
+    EventsMeetingMinutesRecord01Response(events::meeting::minutes::record::v0_1::Response);
+    /// `vtc/events/meeting/motions/open/0.1` payload — a motion opened.
+    EventsMeetingMotionsOpen01Payload(events::meeting::motions::open::v0_1::Payload);
+    /// `vtc/events/meeting/motions/open/0.1#response`.
+    EventsMeetingMotionsOpen01Response(events::meeting::motions::open::v0_1::Response);
+    /// `vtc/events/meeting/quorum/set/0.1` payload — a meeting's quorum set.
+    EventsMeetingQuorumSet01Payload(events::meeting::quorum::set::v0_1::Payload);
+    /// `vtc/events/meeting/quorum/set/0.1#response`.
+    EventsMeetingQuorumSet01Response(events::meeting::quorum::set::v0_1::Response);
+    /// `vtc/events/meeting/quorum/show/0.1` payload — a meeting's quorum.
+    EventsMeetingQuorumShow01Payload(events::meeting::quorum::show::v0_1::Payload);
+    /// `vtc/events/meeting/quorum/show/0.1#response`.
+    EventsMeetingQuorumShow01Response(events::meeting::quorum::show::v0_1::Response);
+    /// `vtc/events/meeting/roles/appoint/0.1` payload — a chair or secretary appointed.
+    EventsMeetingRolesAppoint01Payload(events::meeting::roles::appoint::v0_1::Payload);
+    /// `vtc/events/meeting/roles/appoint/0.1#response`.
+    EventsMeetingRolesAppoint01Response(events::meeting::roles::appoint::v0_1::Response);
+    /// `vtc/events/meeting/roles/remove/0.1` payload — a chair or secretary removed.
+    EventsMeetingRolesRemove01Payload(events::meeting::roles::remove::v0_1::Payload);
+    /// `vtc/events/meeting/roles/remove/0.1#response`.
+    EventsMeetingRolesRemove01Response(events::meeting::roles::remove::v0_1::Response);
+    /// `vtc/events/meeting/show/0.1` payload — one meeting.
+    EventsMeetingShow01Payload(events::meeting::show::v0_1::Payload);
+    /// `vtc/events/meeting/show/0.1#response`.
+    EventsMeetingShow01Response(events::meeting::show::v0_1::Response);
+    /// `vtc/events/polls/answer/0.1` payload — a poll answered.
+    EventsPollsAnswer01Payload(events::polls::answer::v0_1::Payload);
+    /// `vtc/events/polls/answer/0.1#response`.
+    EventsPollsAnswer01Response(events::polls::answer::v0_1::Response);
+    /// `vtc/events/polls/close/0.1` payload — a poll closed.
+    EventsPollsClose01Payload(events::polls::close::v0_1::Payload);
+    /// `vtc/events/polls/close/0.1#response`.
+    EventsPollsClose01Response(events::polls::close::v0_1::Response);
+    /// `vtc/events/polls/create/0.1` payload — a scheduling poll made.
+    EventsPollsCreate01Payload(events::polls::create::v0_1::Payload);
+    /// `vtc/events/polls/create/0.1#response`.
+    EventsPollsCreate01Response(events::polls::create::v0_1::Response);
+    /// `vtc/events/polls/show/0.1` payload — one poll.
+    EventsPollsShow01Payload(events::polls::show::v0_1::Payload);
+    /// `vtc/events/polls/show/0.1#response`.
+    EventsPollsShow01Response(events::polls::show::v0_1::Response);
+    /// `vtc/events/publication/set/0.1` payload — an event's public page set.
+    EventsPublicationSet01Payload(events::publication::set::v0_1::Payload);
+    /// `vtc/events/publication/set/0.1#response`.
+    EventsPublicationSet01Response(events::publication::set::v0_1::Response);
     /// `vtc/badges/wall/show/0.1` payload — a member's badge wall.
     BadgesWallShow01Payload(badges::wall::show::v0_1::Payload);
     /// `vtc/badges/wall/show/0.1#response`.
@@ -1458,6 +1591,72 @@ mod tests {
         check::<EventsGuestsRegister01Response>();
         check::<EventsGuestsWithdraw01Payload>();
         check::<EventsGuestsWithdraw01Response>();
+        check::<BookingBookingsBook01Payload>();
+        check::<BookingBookingsBook01Response>();
+        check::<BookingBookingsCancel01Payload>();
+        check::<BookingBookingsCancel01Response>();
+        check::<BookingBookingsList01Payload>();
+        check::<BookingBookingsList01Response>();
+        check::<BookingBookingsReschedule01Payload>();
+        check::<BookingBookingsReschedule01Response>();
+        check::<BookingBusyPut01Payload>();
+        check::<BookingBusyPut01Response>();
+        check::<BookingPagesCreate01Payload>();
+        check::<BookingPagesCreate01Response>();
+        check::<BookingPagesDelete01Payload>();
+        check::<BookingPagesDelete01Response>();
+        check::<BookingPagesList01Payload>();
+        check::<BookingPagesList01Response>();
+        check::<BookingPagesShow01Payload>();
+        check::<BookingPagesShow01Response>();
+        check::<BookingPagesUpdate01Payload>();
+        check::<BookingPagesUpdate01Response>();
+        check::<BookingSlotsList01Payload>();
+        check::<BookingSlotsList01Response>();
+        check::<EventsAttachmentsAdd01Payload>();
+        check::<EventsAttachmentsAdd01Response>();
+        check::<EventsAttachmentsEnter01Payload>();
+        check::<EventsAttachmentsEnter01Response>();
+        check::<EventsAttachmentsLeave01Payload>();
+        check::<EventsAttachmentsLeave01Response>();
+        check::<EventsAttachmentsList01Payload>();
+        check::<EventsAttachmentsList01Response>();
+        check::<EventsAttachmentsRemove01Payload>();
+        check::<EventsAttachmentsRemove01Response>();
+        check::<EventsMeetingActionsAdd01Payload>();
+        check::<EventsMeetingActionsAdd01Response>();
+        check::<EventsMeetingActionsList01Payload>();
+        check::<EventsMeetingActionsList01Response>();
+        check::<EventsMeetingActionsUpdate01Payload>();
+        check::<EventsMeetingActionsUpdate01Response>();
+        check::<EventsMeetingAgendaUpdate01Payload>();
+        check::<EventsMeetingAgendaUpdate01Response>();
+        check::<EventsMeetingMinutesApprove01Payload>();
+        check::<EventsMeetingMinutesApprove01Response>();
+        check::<EventsMeetingMinutesRecord01Payload>();
+        check::<EventsMeetingMinutesRecord01Response>();
+        check::<EventsMeetingMotionsOpen01Payload>();
+        check::<EventsMeetingMotionsOpen01Response>();
+        check::<EventsMeetingQuorumSet01Payload>();
+        check::<EventsMeetingQuorumSet01Response>();
+        check::<EventsMeetingQuorumShow01Payload>();
+        check::<EventsMeetingQuorumShow01Response>();
+        check::<EventsMeetingRolesAppoint01Payload>();
+        check::<EventsMeetingRolesAppoint01Response>();
+        check::<EventsMeetingRolesRemove01Payload>();
+        check::<EventsMeetingRolesRemove01Response>();
+        check::<EventsMeetingShow01Payload>();
+        check::<EventsMeetingShow01Response>();
+        check::<EventsPollsAnswer01Payload>();
+        check::<EventsPollsAnswer01Response>();
+        check::<EventsPollsClose01Payload>();
+        check::<EventsPollsClose01Response>();
+        check::<EventsPollsCreate01Payload>();
+        check::<EventsPollsCreate01Response>();
+        check::<EventsPollsShow01Payload>();
+        check::<EventsPollsShow01Response>();
+        check::<EventsPublicationSet01Payload>();
+        check::<EventsPublicationSet01Response>();
         check::<BadgesWallShow01Payload>();
         check::<BadgesWallShow01Response>();
         check::<BadgesMineList01Payload>();

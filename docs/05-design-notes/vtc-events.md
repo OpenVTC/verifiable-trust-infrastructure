@@ -42,8 +42,9 @@ tasks — pages with meeting types, availability and tiers proven never asserted
 book, reschedule and cancel, each a booking event only its two parties see; and the
 community's side of busy time, `busy/put`
 ([`docs/03-vtc/booking.md`](../03-vtc/booking.md)); the VTA supplies busy time while its
-principal's choice stands ([`docs/02-vta/calendar.md`](../02-vta/calendar.md)). Still to come in
-the phase: the portal and console pages, and team pages.
+principal's choice stands ([`docs/02-vta/calendar.md`](../02-vta/calendar.md)). The console
+keeps the operator's own pages and the portal books them. Still to come in the phase: team
+pages.
 
 Mockups and the infographic (what it brings, how it works, user flows, seven screens):
 <https://claude.ai/artifact/Fs3SHDdLRSXjdt5xXEzVYX>.

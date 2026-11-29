@@ -73,10 +73,12 @@ import {
   type ReportReason,
 } from "./events-api";
 import { DirectoryError } from "./directory-api";
+import { AttachmentsPanel, MeetingPanel, MyActions } from "./EventsMore";
+import { bookHref } from "./events-more-api";
 import { Crumbs } from "./member-card";
 import "./events.css";
 
-type Tab = "upcoming" | "mine" | "invited" | "month" | "attendance";
+type Tab = "upcoming" | "mine" | "invited" | "month" | "attendance" | "actions";
 
 const EVENTS_KEY = ["events"] as const;
 
@@ -214,6 +216,11 @@ export function EventsPage() {
           Events you may come to in this community. Times are shown in your zone ({viewerZone()}); your own agent reminds
           you, never the community.
         </p>
+        <p>
+          <a className="btn btn-ghost btn-sm" href={bookHref}>
+            <CalendarPlus size={14} aria-hidden="true" /> Book a meeting with a member
+          </a>
+        </p>
       </section>
       <div className="ev-tabs" role="tablist" aria-label="Events">
         {(
@@ -223,6 +230,7 @@ export function EventsPage() {
             ["invited", "Invitations"],
             ["month", "Month"],
             ["attendance", "Attendance"],
+            ["actions", "Action items"],
           ] as const
         ).map(([id, label]) => (
           <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => setTab(id)}>
@@ -298,6 +306,7 @@ export function EventsPage() {
       {tab === "invited" && <Invitations items={invited.data ?? []} pending={invited.isPending} error={invited.error} />}
       {tab === "month" && <Month items={items} />}
       {tab === "attendance" && <Attendance calendars={calendars.data ?? []} />}
+      {tab === "actions" && <MyActions />}
     </main>
   );
 }
@@ -717,6 +726,8 @@ export function EventPage({ eventId, challenge }: { eventId: string; challenge?:
               </ul>
             </section>
           )}
+          {ev.kind === "meeting" && <MeetingPanel eventId={ev.eventId} />}
+          <AttachmentsPanel ev={ev} mine={mine} />
           <Announcements eventId={ev.eventId} />
           <ReportForm eventId={ev.eventId} />
         </div>

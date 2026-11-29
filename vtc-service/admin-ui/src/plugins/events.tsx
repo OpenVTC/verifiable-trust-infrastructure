@@ -15,7 +15,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, Route, Routes, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CalendarDays, CalendarPlus, DoorOpen, Eye, EyeOff, Lock, Plus, RefreshCw, Trash2, UserMinus, UserPlus } from "lucide-react";
+import { CalendarClock, CalendarDays, CalendarPlus, Vote, DoorOpen, Eye, EyeOff, Lock, Plus, RefreshCw, Trash2, UserMinus, UserPlus } from "lucide-react";
 
 import { useConfirm } from "@/components/ConfirmDialog";
 import { DataTable } from "@/components/DataTable";
@@ -75,6 +75,15 @@ import { listRoles } from "@/lib/roles";
 import { useToast } from "@/lib/toast";
 import { holds, useCapabilities } from "@/lib/viewer";
 import { type DynamicRule, RuleEditor, emptyRule, ruleReady, wireRule } from "@/plugins/GroupRule";
+import {
+  AttachmentsTab,
+  BookingPageEditor,
+  BookingPagesPage,
+  MeetingTab,
+  PollPage,
+  PollsPage,
+  PublicPageCard,
+} from "@/plugins/eventMore";
 
 const CALENDARS_KEY = [...EVENTS_KEY, "calendars"] as const;
 
@@ -85,6 +94,10 @@ export function Events() {
         <Route index element={<EventsList />} />
         <Route path="calendars" element={<CalendarsPage />} />
         <Route path="new" element={<EventEditorPage />} />
+        <Route path="polls" element={<PollsPage />} />
+        <Route path="polls/:pollId" element={<PollPage />} />
+        <Route path="booking" element={<BookingPagesPage />} />
+        <Route path="booking/:pageId" element={<BookingPageEditor />} />
         <Route path=":id" element={<EventPage />} />
       </Routes>
     </section>
@@ -141,6 +154,12 @@ function EventsList() {
           <>
             <Link className="secondary" to="calendars">
               <CalendarDays size={14} aria-hidden="true" /> Calendars
+            </Link>
+            <Link className="secondary" to="polls">
+              <Vote size={14} aria-hidden="true" /> Polls
+            </Link>
+            <Link className="secondary" to="booking">
+              <CalendarClock size={14} aria-hidden="true" /> My booking pages
             </Link>
             {runs && (
               <Link className="primary" to="new">
@@ -1201,7 +1220,7 @@ function QuestionsField({ questions, onChange }: { questions: Question[]; onChan
 
 // ─── one event ────────────────────────────────────────────────────────────
 
-type Tab = "details" | "occurrences" | "registrations" | "invitations" | "hosts" | "door";
+type Tab = "details" | "occurrences" | "registrations" | "invitations" | "hosts" | "meeting" | "attachments" | "door";
 
 function EventPage() {
   const { id = "" } = useParams();
@@ -1315,6 +1334,8 @@ function EventPage() {
             ["registrations", "Registrations"],
             ["invitations", "Invitations"],
             ["hosts", "Hosts"],
+            ...(ev.kind === "meeting" ? ([["meeting", "Meeting"]] as const) : []),
+            ...(ev.audience.scope === "parties" ? [] : ([["attachments", "Attachments"]] as const)),
             ...(ev.status === "published" ? ([["door", "Door"]] as const) : []),
           ] as const
         ).map(([t, label]) => (
@@ -1365,7 +1386,8 @@ function EventPage() {
               onSubmit={() => save.mutate()}
             />
           )}
-          {ev.status === "published" && (
+          {ev.audience.scope !== "parties" && ev.status !== "draft" && <PublicPageCard ev={ev} />}
+          {ev.status === "published" && ev.audience.scope !== "parties" && (
             <section className="card form-stack">
               <h3>Cancel the event</h3>
               <p className="muted">Registrants see it cancelled, with your reason. A cancelled event is kept, never deleted.</p>
@@ -1395,6 +1417,8 @@ function EventPage() {
       )}
       {tab === "hosts" && <HostsTab eventId={eventId} />}
       {tab === "occurrences" && ev.recurrence && <OccurrencesTab eventId={eventId} published={ev.status === "published"} />}
+      {tab === "meeting" && ev.kind === "meeting" && <MeetingTab ev={ev} />}
+      {tab === "attachments" && <AttachmentsTab ev={ev} />}
       {tab === "door" && ev.status === "published" && <DoorTab eventId={eventId} />}
     </>
   );
