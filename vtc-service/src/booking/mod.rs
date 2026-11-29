@@ -43,6 +43,8 @@
 //! Pages, bookings and busy time live in the `events` keyspace beside the events they become,
 //! under their own prefixes, and are backed up with it.
 
+pub mod notices;
+
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveTime, TimeZone, Utc};
@@ -2045,6 +2047,8 @@ pub async fn delete_page(
     reason: Option<String>,
     now: DateTime<Utc>,
 ) -> Result<Vec<Held>, AppError> {
+    // VTI-BKG-068: each invitee who had not accepted has their notification withdrawn.
+    notices::withdraw_page(ks, page).await?;
     let mut cancelled = Vec::new();
     for mut h in held_all(ks, bookings_on(ks, &page.page_id).await?).await? {
         let not_started = h.interval().is_some_and(|(s, _)| s > now);
@@ -2076,6 +2080,10 @@ pub async fn on_departure(state: &AppState, entry_id: &str) -> Result<usize, App
             .len();
     }
     for mut page in team_pages_of(ks, entry_id).await? {
+        // VTI-BKG-068: no longer an active member before accepting — withdrawn.
+        if page.standing(entry_id) == Some(Standing::Invited) {
+            notices::withdraw(ks, &page.page_id, entry_id).await?;
+        }
         if let Some(d) = remove_host(state, &mut page, entry_id, now).await? {
             cancelled += d.cancelled.len();
         }

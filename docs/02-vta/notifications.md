@@ -136,6 +136,17 @@ in an event's audience gets one notification at its own DID, which it may relay 
 the notice is recorded before it is sent and the events sweeper is its only sender
 (`docs/03-vtc/events.md`).
 
+## The bookingHost kind
+
+A community notifies a member invited to host a team booking page (VTI-NTF-069, VTI-BKG-068):
+the notification names the community (`heldBy`), the page's identifier,
+`vtc/booking/pages/show/0.2` and the member's DID (`audience`), and nothing else of the page. It
+states no period and is never relayed (`vta_sdk::notifications::kind_may_be_relayed` refuses
+it). The community withdraws it if the invitation is removed, the page deleted or the member
+stops being an active member before accepting; it lapses when they accept or leave. The member
+opens the page only by reading it from the community, and hosts it only by their own signed
+`vtc/booking/pages/hosts/accept` (VTI-BKG-069).
+
 A VTC that receives a notification holds it by its own stated policy and relays it to its
 members only when an administrator decides to, after being shown what a relay discloses — for an
 election, that the community is a member of the one holding it (VTI-NTF-046). The

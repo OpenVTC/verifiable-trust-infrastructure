@@ -599,6 +599,22 @@ fn entries_of(v: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Each of `entries` with its current membership identifier, as a `bookingHost` notification is
+/// addressed (VTI-BKG-068). An entry with no card is skipped: [`invite_problem`] admitted only
+/// active members.
+async fn invitee_dids(
+    state: &AppState,
+    entries: &[String],
+) -> Result<Vec<(String, String)>, AppError> {
+    let mut out = Vec::new();
+    for e in entries {
+        if let Some(s) = crate::directory::read::subject_by_entry(state, e).await? {
+            out.push((e.clone(), s.card.did));
+        }
+    }
+    Ok(out)
+}
+
 /// Why `invite` cannot be stored on a page `owner` owns and `named` already names (VTI-BKG-060):
 /// it names the owner, a host already named or a party who is not an active member, or the
 /// hosts would exceed seven.
@@ -712,6 +728,20 @@ async fn handle_page_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
         updated_at: now,
     };
     tri!(&doc, bk::put_page(&state.events_ks, &page).await);
+    // Item 7 (VTI-BKG-068): each invitee is told by a `bookingHost` notification, and no other way.
+    let invited: Vec<String> = page
+        .team
+        .iter()
+        .flat_map(|t| &t.hosts)
+        .map(|h| h.entry_id.clone())
+        .collect();
+    if !invited.is_empty() {
+        let invitees = tri!(&doc, invitee_dids(state, &invited).await);
+        tri!(
+            &doc,
+            bk::notices::invite(&state.events_ks, &page.page_id, &invitees).await
+        );
+    }
     tri!(
         &doc,
         audit(state, &who.did, change(&page.page_id, "bookingPageCreated")).await
@@ -830,6 +860,14 @@ async fn handle_page_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
     tri!(&doc, bk::put_page(&state.events_ks, &page).await);
     let mut departed = bk::Departed::default();
     for e in &remove {
+        // Item 7 (VTI-BKG-068): an invitee removed before accepting has their notification
+        // withdrawn; a host who had accepted holds none.
+        if page.standing(e) == Some(bk::Standing::Invited) {
+            tri!(
+                &doc,
+                bk::notices::withdraw(&state.events_ks, &page.page_id, e).await
+            );
+        }
         if let Some(d) = tri!(&doc, bk::remove_host(state, &mut page, e, now).await) {
             departed.reassigned.extend(d.reassigned);
             departed.cancelled.extend(d.cancelled);
@@ -845,6 +883,12 @@ async fn handle_page_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
             accepted_at: None,
         }));
         tri!(&doc, bk::put_page(&state.events_ks, &page).await);
+        // Item 7 (VTI-BKG-068): each new invitee is told.
+        let invitees = tri!(&doc, invitee_dids(state, &invite).await);
+        tri!(
+            &doc,
+            bk::notices::invite(&state.events_ks, &page.page_id, &invitees).await
+        );
     }
     drop(_guard);
     tri!(
@@ -1770,6 +1814,11 @@ async fn handle_hosts_accept(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> T
     if changed {
         page.updated_at = now;
         tri!(&doc, bk::put_page(&state.events_ks, &page).await);
+        // Item 5 (VTI-NTF-069): the invitation's notification lapses; nothing is withdrawn.
+        tri!(
+            &doc,
+            bk::notices::lapse(&state.events_ks, &page.page_id, &entry).await
+        );
     }
     drop(_guard);
     if changed {
@@ -1815,6 +1864,11 @@ async fn handle_hosts_leave(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
         );
     }
     let entry = who.entry_id.clone().unwrap_or_default();
+    // Item 4 (VTI-NTF-069): an invitee's notification lapses; nothing is withdrawn.
+    tri!(
+        &doc,
+        bk::notices::lapse(&state.events_ks, &page.page_id, &entry).await
+    );
     // Item 3 (VTI-BKG-066).
     let departed = tri!(
         &doc,
