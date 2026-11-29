@@ -61,13 +61,15 @@ fn code(out: &TrustTaskOutcome) -> String {
         .to_string()
 }
 
-/// "No such event": the specifications say `notFound` without declaring it, so it is answered
-/// as every undeclared absence is here — `taskFailed`, reason `not_found` — and the same for an
-/// event held where the caller has no standing (VTI-PEV-001).
-fn assert_not_found(out: &TrustTaskOutcome) {
+/// "No such event", as each task declares it (tt-tf #1431) — and the same for an event held
+/// where the caller has no standing (VTI-PEV-001).
+fn assert_not_found(out: &TrustTaskOutcome, task: &str) {
     let b = body(out);
-    assert_eq!(b["payload"]["code"], "taskFailed", "{b:#}");
-    assert_eq!(b["payload"]["details"]["reason"], "not_found", "{b:#}");
+    assert_eq!(
+        b["payload"]["code"],
+        format!("vta/events/{task}:notFound"),
+        "{b:#}"
+    );
 }
 
 /// A local start `days` from now, in UTC.
@@ -185,31 +187,67 @@ async fn vti_pev_003_only_standing_in_the_hosts_context_acts() {
     let (state, _dir, host, _) = state().await;
     let alice = admin_claims_for_context(CTX);
     let stranger = admin_claims_for_context(OTHER);
+    // Standing elsewhere: the context answers like one holding nothing (VTI-PEV-001); no
+    // standing anywhere: refused.
     let out = create(&state, &stranger, create_payload(CTX, &host, 2)).await;
+    assert_eq!(code(&out), "vta/events/create:notFound");
+    let nobody = AuthClaims {
+        role: vti_common::acl::Role::Application,
+        allowed_contexts: Vec::new(),
+        ..crate::test_support::super_admin_claims()
+    };
+    let out = create(&state, &nobody, create_payload(CTX, &host, 2)).await;
     assert_eq!(code(&out), "permissionDenied");
 
     let id = created(&state, &alice, CTX, &host, 2).await;
     // Held where the caller has no standing: answered as if it did not exist (VTI-PEV-001).
-    for out in [
-        show(&state, &stranger, &id).await,
-        publish(&state, &stranger, &id).await,
-        delete(&state, &stranger, &id).await,
-        update(
-            &state,
-            &stranger,
-            json!({ "eventId": id, "title": "Mine now" }),
-        )
-        .await,
+    let missing = "evt_NoSuchEvent0000000";
+    for (task, out) in [
+        ("show", show(&state, &stranger, &id).await),
+        ("publish", publish(&state, &stranger, &id).await),
+        ("delete", delete(&state, &stranger, &id).await),
+        ("cancel", cancel(&state, &stranger, &id).await),
+        (
+            "update",
+            update(
+                &state,
+                &stranger,
+                json!({ "eventId": id, "title": "Mine now" }),
+            )
+            .await,
+        ),
+        // And one that does not exist anywhere is answered the same way.
+        ("show", show(&state, &alice, missing).await),
     ] {
-        assert_not_found(&out);
+        assert_not_found(&out, task);
     }
-    let list = ok(&handle_list(
+    // The declared codes, each driven (error-code census, #1600).
+    let out = show(&state, &stranger, &id).await;
+    assert_eq!(code(&out), "vta/events/show:notFound");
+    let out = publish(&state, &stranger, &id).await;
+    assert_eq!(code(&out), "vta/events/publish:notFound");
+    let out = cancel(&state, &stranger, &id).await;
+    assert_eq!(code(&out), "vta/events/cancel:notFound");
+    let out = delete(&state, &stranger, &id).await;
+    assert_eq!(code(&out), "vta/events/delete:notFound");
+    let out = update(&state, &stranger, json!({ "eventId": id, "title": "x" })).await;
+    assert_eq!(code(&out), "vta/events/update:notFound");
+    // Naming a context the caller has no standing in: `notFound`, whatever it holds.
+    let out = handle_list(
         &state,
         &stranger,
         task(
             uris::TASK_VTA_EVENTS_LIST_0_1,
             json!({ "contextIds": [CTX] }),
         ),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/events/list:notFound");
+    // Naming none: only its own contexts, with no marked omission.
+    let list = ok(&handle_list(
+        &state,
+        &stranger,
+        task(uris::TASK_VTA_EVENTS_LIST_0_1, json!({})),
     )
     .await);
     assert_eq!(
@@ -315,7 +353,7 @@ async fn vti_evt_004_an_ended_event_neither_publishes_nor_cancels() {
         ok(&delete(&state, &auth, &draft).await),
         json!({ "eventId": draft, "deleted": true })
     );
-    assert_not_found(&show(&state, &auth, &draft).await);
+    assert_not_found(&show(&state, &auth, &draft).await, "show");
 }
 
 #[tokio::test]

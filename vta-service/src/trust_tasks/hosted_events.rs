@@ -47,9 +47,22 @@ fn respond<R: serde::de::DeserializeOwned + serde::Serialize>(
 }
 
 /// An event that does not exist, or is held where the caller has no standing — one answer for
-/// both (VTI-PEV-001).
-fn not_found(doc: &Doc) -> TrustTaskOutcome {
-    app_error_to_reject(doc, AppError::NotFound("no such event".into()))
+/// both (VTI-PEV-001), as the task's declared `notFound` (tt-tf #1431).
+fn not_found(doc: &Doc, code: trust_tasks_rs::DeclaredErrorCode) -> TrustTaskOutcome {
+    reject_declared(
+        doc,
+        code,
+        "no event by this identifier is held where the caller has standing",
+    )
+}
+
+/// Whether the caller has standing in any trust context at all. `vta/events/create` and
+/// `vta/events/list` refuse a caller with none with `permissionDenied` (their processing item 2),
+/// and answer one with standing elsewhere `notFound` for a context it has none in: what is held
+/// there is not the caller's to learn of, so a context it may not see answers like one holding
+/// nothing (VTI-PEV-001).
+fn stands_anywhere(auth: &AuthClaims) -> bool {
+    !matches!(auth.act_scope(), vta_sdk::acl::ActScope::None)
 }
 
 /// VTI-PEV-043: audited by reference — event, context, host — never a title, an answer or
@@ -73,11 +86,12 @@ async fn find(
     state: &AppState,
     auth: &AuthClaims,
     doc: &Doc,
+    missing: trust_tasks_rs::DeclaredErrorCode,
 ) -> Result<HostedEvent, TrustTaskOutcome> {
     let id = str_of(&doc.payload, "eventId").unwrap_or_default();
     match ev::get(&state.calendar_ks, id).await {
         Ok(Some(e)) if auth.has_context_access(&e.context_id) => Ok(e),
-        Ok(_) => Err(not_found(doc)),
+        Ok(_) => Err(not_found(doc, missing)),
         Err(e) => Err(app_error_to_reject(doc, e)),
     }
 }
@@ -112,10 +126,13 @@ pub(super) async fn handle_create(
     let p = &doc.payload;
     let ctx = str_of(p, "contextId").unwrap_or_default();
     if !auth.has_context_access(ctx) {
+        if stands_anywhere(auth) {
+            return not_found(&doc, t::error_codes::NOT_FOUND);
+        }
         return reject_with(
             &doc,
             RejectReason::PermissionDenied {
-                reason: "no standing in this trust context".into(),
+                reason: "no standing in any trust context".into(),
             },
         );
     }
@@ -162,7 +179,7 @@ pub(super) async fn handle_update(
         return r;
     }
     let _g = ev::lock().await;
-    let mut event = match find(state, auth, &doc).await {
+    let mut event = match find(state, auth, &doc, t::error_codes::NOT_FOUND).await {
         Ok(e) => e,
         Err(r) => return r,
     };
@@ -207,7 +224,7 @@ pub(super) async fn handle_publish(
         return r;
     }
     let _g = ev::lock().await;
-    let mut event = match find(state, auth, &doc).await {
+    let mut event = match find(state, auth, &doc, t::error_codes::NOT_FOUND).await {
         Ok(e) => e,
         Err(r) => return r,
     };
@@ -245,7 +262,7 @@ pub(super) async fn handle_cancel(
         return r;
     }
     let _g = ev::lock().await;
-    let mut event = match find(state, auth, &doc).await {
+    let mut event = match find(state, auth, &doc, t::error_codes::NOT_FOUND).await {
         Ok(e) => e,
         Err(r) => return r,
     };
@@ -288,7 +305,7 @@ pub(super) async fn handle_delete(
         return r;
     }
     let _g = ev::lock().await;
-    let event = match find(state, auth, &doc).await {
+    let event = match find(state, auth, &doc, t::error_codes::NOT_FOUND).await {
         Ok(e) => e,
         Err(r) => return r,
     };
@@ -370,6 +387,21 @@ pub(super) async fn handle_list(state: &AppState, auth: &AuthClaims, doc: Doc) -
         })
     };
     let named = strings("contextIds");
+    // `vta/events/list` item 2: a named context the caller has no standing in is answered
+    // `notFound`, the same whether or not anything is held there (VTI-PEV-001).
+    if let Some(n) = named.as_deref()
+        && n.iter().any(|c| !auth.has_context_access(c))
+    {
+        if !stands_anywhere(auth) {
+            return reject_with(
+                &doc,
+                RejectReason::PermissionDenied {
+                    reason: "no standing in any trust context".into(),
+                },
+            );
+        }
+        return not_found(&doc, t::error_codes::NOT_FOUND);
+    }
     let statuses = strings("statuses").unwrap_or_default();
     // VTI-PEV-001 (`vta/events/list` item 3): only the contexts the caller has standing in.
     let contexts =
@@ -421,7 +453,7 @@ pub(super) async fn handle_show(state: &AppState, auth: &AuthClaims, doc: Doc) -
     if let Err(r) = parse_payload::<t::Payload>(&doc) {
         return r;
     }
-    let event = match find(state, auth, &doc).await {
+    let event = match find(state, auth, &doc, t::error_codes::NOT_FOUND).await {
         Ok(e) => e,
         Err(r) => return r,
     };

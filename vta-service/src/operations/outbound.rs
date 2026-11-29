@@ -62,7 +62,8 @@
 //! neither is a messaging transport whose authenticated sender is not the
 //! document's `issuer` — TSP and DIDComm authenticate this VTA's own DID, so a
 //! document signed by a member's persona can travel only on the HTTPS binding,
-//! where its proof is the authentication. See `initiable_for`.
+//! where its proof is the authentication. See `initiable_for`. Sending such a document over
+//! TSP or DIDComm *as* the persona is [`super::send_as`] (VTI-TRN-023, 024).
 //!
 //! # Fire-and-forget, and what correlation actually is
 //!
