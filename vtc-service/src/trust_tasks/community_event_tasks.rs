@@ -451,11 +451,35 @@ fn denied(doc: &Doc, why: &str) -> TrustTaskOutcome {
     )
 }
 
+/// The `notFound` the task's own specification declares, where it declares one
+/// (`vtc/events/<task>:notFound`, every events task whose prose names it).
+fn declared_not_found(doc: &Doc) -> Option<&'static str> {
+    vti_specs::schema_index::error_codes_for(&doc.type_uri.to_string())?
+        .iter()
+        .map(|c| c.code)
+        .find(|code| {
+            code.rsplit_once(':')
+                .is_some_and(|(_, local)| local == "notFound")
+        })
+}
+
+/// Nothing the signer may see has this identifier, or events are turned off: the
+/// task's declared `notFound`, so an event the signer may not see and one that does
+/// not exist answer alike. A task that declares none answers the generic not-found.
 fn not_found(doc: &Doc, what: &str) -> TrustTaskOutcome {
-    app_error_to_reject(
+    event_reject(
         doc,
         &AppError::NotFound(format!("no {what} you may see has this identifier")),
     )
+}
+
+/// [`app_error_to_reject`], except that a not-found answers the task's declared
+/// `notFound` where its specification declares one.
+pub(super) fn event_reject(doc: &Doc, e: &AppError) -> TrustTaskOutcome {
+    match (e, declared_not_found(doc)) {
+        (AppError::NotFound(why), Some(code)) => declared(doc, code, why.clone()),
+        _ => app_error_to_reject(doc, e),
+    }
 }
 
 fn malformed(doc: &Doc, why: &str) -> TrustTaskOutcome {
@@ -474,7 +498,7 @@ macro_rules! tri {
     ($doc:expr, $e:expr) => {
         match $e {
             Ok(v) => v,
-            Err(e) => return app_error_to_reject($doc, &e),
+            Err(e) => return event_reject($doc, &e),
         }
     };
 }
@@ -4188,6 +4212,23 @@ async fn handle_optout_set(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tru
     let Some(target) = str_of(p, key) else {
         return malformed(&doc, &format!("`{key}` is required for this scope"));
     };
+    // VTI-EVT-023: an event or calendar the caller may not see answers as one that does not
+    // exist, and an opt-out names only what the caller can see.
+    if scope == "event" {
+        if tri!(&doc, visible_event(state, &who, target).await).is_none() {
+            return not_found(&doc, "event");
+        }
+    } else {
+        let seen = match tri!(&doc, ce::get_calendar(&state.events_ks, target).await) {
+            Some(cal) if events_on(state).await => {
+                tri!(&doc, calendar_visible(state, &who, &cal).await)
+            }
+            _ => false,
+        };
+        if !seen {
+            return not_found(&doc, "calendar");
+        }
+    }
     let out = p.get("optedOut").and_then(Value::as_bool).unwrap_or(true);
     let entry = tri!(&doc, own_entry(state, &who).await);
     let o = tri!(

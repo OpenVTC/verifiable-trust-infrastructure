@@ -56,6 +56,7 @@ mod community_events_attachments;
 mod community_events_door;
 mod community_events_meetings;
 mod community_events_meetings_voting;
+mod community_events_not_found;
 mod community_events_polls;
 mod community_events_series;
 mod community_events_ticket_door;

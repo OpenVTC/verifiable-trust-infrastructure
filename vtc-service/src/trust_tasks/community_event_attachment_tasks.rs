@@ -21,7 +21,6 @@ use vti_specs::vtc::events::attachments::{
     list::v0_1 as att_list, remove::v0_1 as att_remove,
 };
 
-use super::super::helpers::app_error_to_reject;
 use super::super::routing::{Routes, on};
 use super::super::{JoinAuthCtx, parse_spec_payload};
 use super::{
@@ -182,11 +181,11 @@ async fn handle_add(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskO
     if let Some(room) = &room_id {
         let manages = match crate::acl::get_acl_entry(&state.acl_ks, &who.did).await {
             Ok(e) => e.is_some_and(|e| e.can(Capability::RoomsManage, None)),
-            Err(e) => return app_error_to_reject(&doc, &e),
+            Err(e) => return super::event_reject(&doc, &e),
         };
         let owned = match state.community_rooms.room(room).await {
             Ok(r) => r.is_some(),
-            Err(e) => return app_error_to_reject(&doc, &e),
+            Err(e) => return super::event_reject(&doc, &e),
         };
         if !(manages && owned) {
             return declared(
@@ -206,7 +205,7 @@ async fn handle_add(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskO
                         event_id: ev.event_id.clone(),
                     }
             }),
-            Err(e) => return app_error_to_reject(&doc, &e),
+            Err(e) => return super::event_reject(&doc, &e),
         };
         if !fits {
             return declared(
@@ -227,7 +226,7 @@ async fn handle_add(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskO
                     "No community election has this identifier.",
                 );
             }
-            Err(e) => return app_error_to_reject(&doc, &e),
+            Err(e) => return super::event_reject(&doc, &e),
         }
     }
     let ks = &state.events_ks;
@@ -247,7 +246,7 @@ async fn handle_add(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskO
     };
     let existing = match att::live_of_event(ks, &ev.event_id).await {
         Ok(x) => x,
-        Err(e) => return app_error_to_reject(&doc, &e),
+        Err(e) => return super::event_reject(&doc, &e),
     };
     // Item 6.
     if existing.iter().any(|x| x.same_target(&a)) {
@@ -264,12 +263,12 @@ async fn handle_add(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskO
         );
     }
     if let Err(e) = att::put(ks, &a).await {
-        return app_error_to_reject(&doc, &e);
+        return super::event_reject(&doc, &e);
     }
     drop(_guard);
     // Item 7.
     if let Err(e) = audit(state, &who.did, att_change(&a, "attachmentAdded")).await {
-        return app_error_to_reject(&doc, &e);
+        return super::event_reject(&doc, &e);
     }
     success_response(&doc, json!({ "attachment": a.wire() }))
 }
@@ -297,12 +296,12 @@ async fn handle_remove(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     let mut a = match att::get(ks, id).await {
         Ok(Some(a)) if !a.removing => a,
         Ok(_) => return gone(),
-        Err(e) => return app_error_to_reject(&doc, &e),
+        Err(e) => return super::event_reject(&doc, &e),
     };
     match visible_event(state, &who, &a.event_id).await {
         Ok(Some(s)) if s.host => {}
         Ok(_) => return gone(),
-        Err(e) => return app_error_to_reject(&doc, &e),
+        Err(e) => return super::event_reject(&doc, &e),
     }
     // Item 2: a room of either kind goes into removal — the reconciler drops it as a source of
     // each admission, owes the removal of each nothing else covers, and forgets it (with an
@@ -315,7 +314,7 @@ async fn handle_remove(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         att::forget(ks, &a).await
     };
     if let Err(e) = stored {
-        return app_error_to_reject(&doc, &e);
+        return super::event_reject(&doc, &e);
     }
     drop(_guard);
     // Item 3.
@@ -324,7 +323,7 @@ async fn handle_remove(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         row.fields.push(format!("reason:{r}"));
     }
     if let Err(e) = audit(state, &who.did, row).await {
-        return app_error_to_reject(&doc, &e);
+        return super::event_reject(&doc, &e);
     }
     success_response(
         &doc,
@@ -429,7 +428,7 @@ async fn handle_enter(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
     let ev = match entrant_event(state, &who, event_id).await {
         Ok(Some(ev)) => ev,
         Ok(None) => return not_found(&doc, "event"),
-        Err(e) => return app_error_to_reject(&doc, &e),
+        Err(e) => return super::event_reject(&doc, &e),
     };
     if ev.status == Lifecycle::Cancelled {
         return declared(
@@ -448,7 +447,7 @@ async fn handle_enter(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
                 "No attachment of this event has this identifier.",
             );
         }
-        Err(e) => return app_error_to_reject(&doc, &e),
+        Err(e) => return super::event_reject(&doc, &e),
     };
     if a.kind != Kind::OptInRoom {
         return declared(
@@ -460,7 +459,7 @@ async fn handle_enter(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
     // Item 3: a registration going, made by the identifier that signs.
     let regs = match ce::registrations_of(ks, &ev.event_id).await {
         Ok(r) => r,
-        Err(e) => return app_error_to_reject(&doc, &e),
+        Err(e) => return super::event_reject(&doc, &e),
     };
     let now = Utc::now();
     let member_entry = match &who.member {
@@ -501,7 +500,7 @@ async fn handle_enter(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
     // Item 5: the entry is the admission's source; the reconciler offers it.
     let existing = match att::get_entry(ks, &a.attachment_id, &who.did).await {
         Ok(e) => e,
-        Err(e) => return app_error_to_reject(&doc, &e),
+        Err(e) => return super::event_reject(&doc, &e),
     };
     let changed = existing.is_none();
     if changed {
@@ -514,13 +513,13 @@ async fn handle_enter(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
             entered_at: now,
         };
         if let Err(e) = att::put_entry(ks, &entry).await {
-            return app_error_to_reject(&doc, &e);
+            return super::event_reject(&doc, &e);
         }
     }
     drop(_guard);
     // Item 7.
     if changed && let Err(e) = audit(state, &who.did, entry_change(&a, "optInRoomEntered")).await {
-        return app_error_to_reject(&doc, &e);
+        return super::event_reject(&doc, &e);
     }
     success_response(&doc, json!({ "attachment": a.wire(), "changed": changed }))
 }
@@ -549,7 +548,7 @@ async fn handle_leave(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
     let ev = match entrant_event(state, &who, event_id).await {
         Ok(Some(ev)) => ev,
         Ok(None) => return not_found(&doc, "event"),
-        Err(e) => return app_error_to_reject(&doc, &e),
+        Err(e) => return super::event_reject(&doc, &e),
     };
     // Item 2.
     let a = match att::get(ks, str_of(p, "attachmentId").unwrap_or_default()).await {
@@ -561,7 +560,7 @@ async fn handle_leave(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
                 "No attachment of this event has this identifier.",
             );
         }
-        Err(e) => return app_error_to_reject(&doc, &e),
+        Err(e) => return super::event_reject(&doc, &e),
     };
     if a.kind != Kind::OptInRoom {
         return declared(
@@ -574,17 +573,17 @@ async fn handle_leave(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
     // else admits them. Item 4: the registration stands as it is.
     let existing = match att::get_entry(ks, &a.attachment_id, &who.did).await {
         Ok(e) => e,
-        Err(e) => return app_error_to_reject(&doc, &e),
+        Err(e) => return super::event_reject(&doc, &e),
     };
     let changed = existing.is_some();
     if let Some(e) = &existing
         && let Err(e) = att::end_entry(ks, e).await
     {
-        return app_error_to_reject(&doc, &e);
+        return super::event_reject(&doc, &e);
     }
     drop(_guard);
     if changed && let Err(e) = audit(state, &who.did, entry_change(&a, "optInRoomLeft")).await {
-        return app_error_to_reject(&doc, &e);
+        return super::event_reject(&doc, &e);
     }
     success_response(
         &doc,
@@ -606,7 +605,7 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     let seen = match visible_event(state, &who, id).await {
         Ok(Some(s)) => s,
         Ok(None) => return not_found(&doc, "event"),
-        Err(e) => return app_error_to_reject(&doc, &e),
+        Err(e) => return super::event_reject(&doc, &e),
     };
     // Item 2 (VTI-EVT-243): a material only to the hosts and to a registrant going.
     let materials = seen.host
@@ -616,7 +615,7 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
             .is_some_and(|r| r.status == RegStatus::Going);
     let all = match att::live_of_event(&state.events_ks, id).await {
         Ok(a) => a,
-        Err(e) => return app_error_to_reject(&doc, &e),
+        Err(e) => return super::event_reject(&doc, &e),
     };
     let items: Vec<Value> = all
         .iter()
