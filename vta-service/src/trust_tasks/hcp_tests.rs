@@ -2084,3 +2084,25 @@ async fn hcp_token_census() {
     // The request was recorded (the claim stands), by digest only.
     assert!(holds(&vta.state.accepted_ids_ks, request.id.as_bytes()).await);
 }
+
+/// A VTA whose DID is set up after boot (deferred setup, `vta_did` patched at
+/// run time) names the DID it has now as the HCP provider, not the value the
+/// policy was built with at boot (`recordedByProvider`, the audit provider).
+#[tokio::test]
+async fn hcp_provider_id_follows_a_vta_did_set_after_boot() {
+    let vta = vta().await;
+    let booted = vta.state.hcp.policy.provider_id.clone();
+    assert_eq!(
+        hcp::live_policy(&vta.state).await.provider_id,
+        booted,
+        "unchanged while the DID is the one the policy was built with"
+    );
+
+    let later = "did:webvh:Qmlater:vta.example".to_string();
+    vta.state.config.write().await.vta_did = Some(later.clone());
+    assert_eq!(
+        hcp::live_policy(&vta.state).await.provider_id.as_deref(),
+        Some(later.as_str()),
+        "the live DID, without a restart"
+    );
+}
