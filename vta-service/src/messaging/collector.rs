@@ -278,6 +278,67 @@ async fn open_session(state: &AppState, cand: &Candidate) -> Result<Arc<PersonaS
         .map(|s| s.secret.clone())
         .collect();
 
+    let (atm, profile) = identifier_atm(state, cand, secrets).await?;
+    let transport = match connect(&atm, &profile).await {
+        Ok(t) => t,
+        Err(e) => {
+            atm.graceful_shutdown().await;
+            return Err(e);
+        }
+    };
+    #[cfg(feature = "tsp")]
+    let tsp = crate::messaging::tsp_transport::TspTransport::new((*atm).clone(), profile.clone());
+    // A notify / relay pushed to the persona may ask for a receipt; it is
+    // answered as the persona, whose session this is (VTI-TRN-061).
+    let service = Arc::new(MessagingService::with_receipts(
+        transport.clone(),
+        Arc::new(InMemoryOutboxStore::new()),
+        Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
+            (*atm).clone(),
+            profile.clone(),
+        )),
+    ));
+
+    let cancel = CancellationToken::new();
+    let me = Arc::new(CollectedIdentity {
+        context_id: cand.context_id.clone(),
+        identifier: cand.identifier.clone(),
+        log_did: cand.log_did.clone(),
+        signing,
+    });
+    let ctx = Arc::new(SessionCtx {
+        state: state.clone(),
+        me,
+        atm: Arc::clone(&atm),
+        #[cfg(feature = "tsp")]
+        profile,
+        service,
+        #[cfg(feature = "tsp")]
+        tsp,
+    });
+    tokio::spawn(inbound_loop(Arc::clone(&ctx), cancel.clone()));
+    tokio::spawn(watch_for_conflict(
+        state.clone(),
+        cand.clone(),
+        transport.connection_state(),
+        cancel.clone(),
+    ));
+    Ok(Arc::new(PersonaSession {
+        atm,
+        cancel,
+        fingerprint: cand.fingerprint(),
+    }))
+}
+
+/// An ATM holding only `cand`'s keys, with one profile for it routed through the mediator its
+/// document names — and **no** websocket. The collector opens the websocket on it; sending as
+/// the identifier (`operations::send_as`, VTI-TRN-024) never does, so it posts through the
+/// transports' own send paths and evicts nobody.
+pub(crate) async fn identifier_atm(
+    state: &AppState,
+    cand: &Candidate,
+    secrets: Vec<engine::CollectionSecret>,
+) -> Result<(Arc<ATM>, Arc<ATMProfile>), String> {
     let resolver = state
         .did_resolver
         .as_ref()
@@ -335,55 +396,7 @@ async fn open_session(state: &AppState, cand: &Candidate) -> Result<Arc<PersonaS
             return Err(format!("register profile: {e}"));
         }
     };
-    let transport = match connect(&atm, &profile).await {
-        Ok(t) => t,
-        Err(e) => {
-            atm.graceful_shutdown().await;
-            return Err(e);
-        }
-    };
-    #[cfg(feature = "tsp")]
-    let tsp = crate::messaging::tsp_transport::TspTransport::new((*atm).clone(), profile.clone());
-    // A notify / relay pushed to the persona may ask for a receipt; it is
-    // answered as the persona, whose session this is (VTI-TRN-061).
-    let service = Arc::new(MessagingService::with_receipts(
-        transport.clone(),
-        Arc::new(InMemoryOutboxStore::new()),
-        Arc::new(affinidi_tdk::messaging::delivery::AtmReceiptPacker::new(
-            (*atm).clone(),
-            profile.clone(),
-        )),
-    ));
-
-    let cancel = CancellationToken::new();
-    let me = Arc::new(CollectedIdentity {
-        context_id: cand.context_id.clone(),
-        identifier: cand.identifier.clone(),
-        log_did: cand.log_did.clone(),
-        signing,
-    });
-    let ctx = Arc::new(SessionCtx {
-        state: state.clone(),
-        me,
-        atm: Arc::clone(&atm),
-        #[cfg(feature = "tsp")]
-        profile,
-        service,
-        #[cfg(feature = "tsp")]
-        tsp,
-    });
-    tokio::spawn(inbound_loop(Arc::clone(&ctx), cancel.clone()));
-    tokio::spawn(watch_for_conflict(
-        state.clone(),
-        cand.clone(),
-        transport.connection_state(),
-        cancel.clone(),
-    ));
-    Ok(Arc::new(PersonaSession {
-        atm,
-        cancel,
-        fingerprint: cand.fingerprint(),
-    }))
+    Ok((atm, profile))
 }
 
 async fn connect(

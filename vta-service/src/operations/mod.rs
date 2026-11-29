@@ -113,6 +113,8 @@ pub mod room_oracle;
 pub mod room_profile;
 pub mod room_revocation;
 pub mod seeds;
+/// Sending a document as one of the principal's identifiers (VTI-TRN-023, 024).
+pub mod send_as;
 #[cfg(test)]
 mod sign_characterization_tests;
 /// The byte strings `keys/sign-jws` and `keys/sign-csr` sign: a JWS signing

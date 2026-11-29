@@ -206,11 +206,31 @@ pnm collection list    --context personal [--collector none]
   context created again under the same id starts enabled; a deleted or deactivated DID
   stops being collected for on the collector's next pass, and its claims are swept.
 
+## Sending as an identifier
+
+A VTA also *sends* as one of the principal's identifiers — an event's invitations, signed as its
+host (VTI-PEV-011). `operations::send_as` carries such a document (VTI-TRN-023, 024):
+
+- **As the identifier, never as the VTA.** The transport is the highest-preference one both the
+  identifier's document and the recipient's advertise, matched on service `type`: TSP from the
+  identifier, else DIDComm authenticated encryption with the identifier's own key, else HTTPS where
+  the recipient advertises it, the document's proof being the authentication there. With nothing in
+  common the answer is the typed `NoMatchingProtocol`; the VTA does not fall back to its own DID.
+- **No connection.** The identifier's keys are loaded into an ATM of their own, routed through the
+  mediator its document names, with **no** websocket: a TSP message is posted to the mediator, a
+  DIDComm message is posted wrapped in a `forward` to the recipient. Whoever collects for the
+  identifier — this VTA or a claimant — keeps the mediator's one socket for it.
+- **The keys** come through the collection path's internal authority (purpose `collection`), so
+  only keys held in the identifier's own context are used.
+- **`Ok` is the first hop**, not delivery (R1.1): a caller whose message must arrive records it
+  first and sends it again until it has evidence.
+
 ## Code
 
 `vta-service/src/operations/collection.rs` (candidates, claims, the plan, each context's setting,
 the suspension, the upgrade backfill, the shared control),
 `vta-service/src/messaging/collector.rs` (the sessions),
+`vta-service/src/operations/send_as.rs` (sending as an identifier),
 `vta-service/src/trust_tasks/collection.rs` (the tasks, and the answer as a persona),
 `vta_sdk::client` (`collection_{claim,release,list,settings_show,settings_set}` and their `_json`
 forms),
