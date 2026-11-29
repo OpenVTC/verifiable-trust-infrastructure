@@ -11,7 +11,7 @@
 //! - [`HcpState`]: the HCP keyspaces (under the VTA's at-rest encryption), the
 //!   policy (from `[hcp]`), the keys, and the provider as
 //!   `Arc<dyn HcpProvider>`: [`vta_hcp::VtaHcp`], whose task modules answer
-//!   what has landed (A3) and whose stub answers the rest until A4–A6; the
+//!   what has landed (A3–A5) and whose stub answers the rest until A6; the
 //!   spine (A8) calls whatever is installed here.
 //! - [`CustodyHcpKeys`]: `vta_hcp::HcpKeys` over key custody. The
 //!   `subject.id` and disclosure-`ref` keys are instance secrets derived from

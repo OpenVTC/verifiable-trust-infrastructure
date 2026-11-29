@@ -1,0 +1,200 @@
+//! `hcp/entries/query` (task A4; hcp.md §6; the suite's `hcp/entries/query`
+//! 0.1; the demo contract, items 2 and 5).
+//!
+//! Requirements:
+//!
+//! - HCP 5.2.1: only entries in the categories the per-request check allowed
+//!   for this purpose ([`VerifiedGrant::categories`]); an entry whose
+//!   `permittedPurposes` (HCP 4.2.6) excludes the purpose, or whose
+//!   `validUntil` has passed, is not a candidate.
+//! - HCP 7.2: at most the lesser of `maxEntries` (default 5,
+//!   [`HcpPolicy::default_max_entries`](crate::HcpPolicy)) and 20
+//!   ([`MAX_ENTRIES_CAP`]), never padded.
+//! - HCP 7.3, 7.5, question 58: relevance order, by one method for every
+//!   query, reported as `minimization.method` `lexical` ([`METHOD`]). The
+//!   ordering is a lexical match on the query text ([`score`]), recency
+//!   breaking ties; it orders and never filters, so the cap is the only thing
+//!   that cuts the list (the demo contract, item 5).
+//! - HCP 7.4: each entry is a `Disclosure` under a grant-scoped `ref`
+//!   ([`crate::refs::disclosure_ref`]), never its `id`.
+//! - HCP 7.6: `useUntil` is the lesser of the retrieval time plus an hour and
+//!   the grant's `expiresAt` ([`crate::entries::use_until`]).
+//! - HCP 6.4, question 42: `directives` is a list for a Context Client, empty
+//!   while V0 sets none. A token's holder is always a Context Client in V0.
+//! - HCP 8.1, VTI-AUD-003: `context.read` is recorded before anything is
+//!   disclosed, failing closed, with each entry's id, version and `useUntil`
+//!   and the `ref`s given; never the query text (HCP 8.2).
+
+use std::collections::BTreeSet;
+
+use serde_json::{Value, json};
+
+use crate::check::VerifiedGrant;
+use crate::ctx::HcpCtx;
+use crate::entries::{at, disclosure_json, use_until};
+use crate::error::HcpError;
+use crate::events::{self, DisclosedEntry, EventOutcome, HcpEvent, HcpEventKind};
+use crate::model::EntryRecord;
+use crate::policy::MAX_ENTRIES_CAP;
+use crate::refs::disclosure_ref;
+use crate::wire::entries_query;
+
+/// The relevance method every query is ordered by (HCP 7.3, question 58).
+pub const METHOD: &str = "lexical";
+
+/// The words of `text`: lowercased runs of letters and digits, two or more
+/// characters long.
+fn words(text: &str) -> BTreeSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 2)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Every string in `v`, as one text (an object-valued `content.value` is
+/// searched by its string leaves).
+fn strings(v: &Value, out: &mut String) {
+    match v {
+        Value::String(s) => {
+            out.push(' ');
+            out.push_str(s);
+        }
+        Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+        Value::Object(o) => o.values().for_each(|x| strings(x, out)),
+        _ => {}
+    }
+}
+
+/// The text a query is matched against: the entry's `content.value` and its
+/// `classification.dimension`.
+fn searchable(entry: &EntryRecord) -> BTreeSet<String> {
+    let write = serde_json::to_value(&entry.write).unwrap_or(Value::Null);
+    let mut text = String::new();
+    if let Some(v) = write.pointer("/content/value") {
+        strings(v, &mut text);
+    }
+    if let Some(v) = write.pointer("/classification/dimension") {
+        strings(v, &mut text);
+    }
+    words(&text)
+}
+
+/// Whether query word `q` matches entry word `e`: equal, or, for words of four
+/// or more characters, one a prefix of the other ("seat" and "seating").
+fn matches(q: &str, e: &str) -> bool {
+    q == e || (q.len() >= 4 && e.len() >= 4 && (e.starts_with(q) || q.starts_with(e)))
+}
+
+/// The lexical relevance of an entry to a query: how many of the query's
+/// distinct words it matches.
+#[must_use]
+pub fn score(query: &BTreeSet<String>, entry: &BTreeSet<String>) -> usize {
+    query
+        .iter()
+        .filter(|q| entry.iter().any(|e| matches(q, e)))
+        .count()
+}
+
+/// The categories of `entry` within `searched`, if it is a candidate for a
+/// query under `purpose` at `now`.
+fn candidate(
+    entry: &EntryRecord,
+    searched: &[String],
+    purpose: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Vec<String>> {
+    let within: Vec<String> = entry
+        .write
+        .classification
+        .categories
+        .iter()
+        .map(|c| c.as_str().to_owned())
+        .filter(|c| searched.contains(c))
+        .collect();
+    if within.is_empty() {
+        return None;
+    }
+    let assertion = &entry.write.assertion;
+    if let Some(permitted) = &assertion.permitted_purposes
+        && !permitted.iter().any(|p| p.0 == purpose)
+    {
+        return None;
+    }
+    if let Some(Some(valid_until)) = assertion.valid_until
+        && valid_until <= now
+    {
+        return None;
+    }
+    Some(within)
+}
+
+/// [`HcpProvider::query_entries`](crate::HcpProvider::query_entries) (A4).
+pub async fn query(
+    ctx: &HcpCtx<'_>,
+    grant: &VerifiedGrant,
+    payload: &entries_query::Payload,
+) -> Result<entries_query::Response, HcpError> {
+    let now = ctx.now();
+    let purpose = payload.purpose.0.clone();
+    let searched: Vec<String> = grant.categories().to_vec();
+    let asked = payload
+        .max_entries
+        .map_or(ctx.policy().default_max_entries, std::num::NonZeroU64::get);
+    let cap = usize::try_from(asked.min(MAX_ENTRIES_CAP)).unwrap_or(0);
+    let terms = words(payload.query.as_str());
+
+    // Newest first, so a stable sort by score keeps recency as the tie-break.
+    let mut ranked: Vec<(usize, EntryRecord, Vec<String>)> = ctx
+        .stores()
+        .entries()
+        .await?
+        .into_iter()
+        .filter_map(|e| {
+            let within = candidate(&e, &searched, &purpose, now)?;
+            Some((score(&terms, &searchable(&e)), e, within))
+        })
+        .collect();
+    ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
+    ranked.truncate(cap);
+
+    let use_until = use_until(now, grant.expires_at());
+    let grant_id = grant.grant_id();
+    let mut entries = Vec::with_capacity(ranked.len());
+    let mut refs = Vec::with_capacity(ranked.len());
+    let mut disclosed = Vec::with_capacity(ranked.len());
+    for (_, entry, within) in &ranked {
+        let r#ref = disclosure_ref(ctx, &grant_id, &entry.id).await?;
+        entries.push(disclosure_json(entry, &r#ref, Some(within), use_until)?);
+        disclosed.push(DisclosedEntry::new(
+            entry.id.clone(),
+            entry.version.get(),
+            use_until,
+            within.clone(),
+        ));
+        refs.push(r#ref);
+    }
+    let retrieval_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+
+    // Audit before disclosing, failing closed (VTI-AUD-003, HCP 8.1). A
+    // retrieval that disclosed nothing is recorded too, with no `useUntil`.
+    let mut ev = HcpEvent::new(HcpEventKind::ContextRead, EventOutcome::Success)
+        .with_grant(&grant_id)
+        .with_client(grant.client())
+        .with_purpose(purpose)
+        .with_categories(searched.clone())
+        .with_refs(refs);
+    if !disclosed.is_empty() {
+        ev = ev.with_use_until(use_until);
+    }
+    events::record(ctx, &ev.with_disclosed(retrieval_id.clone(), disclosed)).await?;
+
+    serde_json::from_value(json!({
+        "entries": entries,
+        "retrievalId": retrieval_id,
+        "minimization": { "method": METHOD },
+        "categoriesSearched": searched,
+        "directives": [],
+        "respondedAt": at(now),
+    }))
+    .map_err(|e| HcpError::Internal(format!("query response: {e}")))
+}

@@ -1528,7 +1528,7 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
             |name| store.keyspace(name),
             keys_ks.clone(),
             seed_store.clone(),
-            None,
+            config.read().await.vta_did.clone(),
             &config.read().await.hcp,
         )
         .unwrap(),

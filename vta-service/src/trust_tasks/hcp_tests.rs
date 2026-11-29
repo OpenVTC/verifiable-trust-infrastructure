@@ -1172,11 +1172,156 @@ async fn hcp_5_2_a_redelivered_grant_request_gets_a_new_token_for_the_same_grant
     assert!(!records_response(uris::TASK_HCP_GRANTS_REQUEST_0_1));
 }
 
+// ---- entries (A4) -----------------------------------------------------------------
+
+/// A4: Keyring's entry appears in the agent's next query, ordered `lexical`,
+/// as a `Disclosure` under a grant-scoped `ref`, and the read is recorded.
+#[tokio::test]
+async fn hcp_5_2_1_a_created_entry_appears_in_the_agents_next_query() {
+    let vta = vta().await;
+    person_writes(&vta).await;
+    let (token, grant_id) = grant(&vta, "urn:uuid:thread-entries").await;
+    let doc = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_QUERY_0_1,
+        query(&token),
+        None,
+    );
+    let reply = tsp(&vta, AGENT, &doc).await;
+    let payload = &reply["payload"];
+    assert_eq!(payload["minimization"]["method"], "lexical", "{reply}");
+    assert_eq!(payload["directives"], json!([]));
+    let entries = payload["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["content"]["value"], "Vegetarian");
+    assert!(entries[0].get("id").is_none());
+    let read = index(&vta)
+        .await
+        .into_iter()
+        .find(|r| {
+            r.event.kind == HcpEventKind::ContextRead && r.event.outcome == EventOutcome::Success
+        })
+        .expect("context.read");
+    assert_eq!(
+        read.event.grant_id.as_ref().map(|g| g.as_str()),
+        Some(grant_id.as_str())
+    );
+    assert_eq!(
+        read.event.refs,
+        vec![entries[0]["ref"].as_str().unwrap().to_owned()]
+    );
+    assert!(read.event.use_until.is_some());
+}
+
+/// HCP 15.1, hcp.md §6: a `model-inferred` create is refused
+/// `malformedRequest`, with a row and nothing stored.
+#[tokio::test]
+async fn hcp_15_1_a_model_inferred_create_is_malformed_request() {
+    let vta = vta().await;
+    let mut body = entry(None);
+    body["assertion"] = json!({ "declarationType": "model-inferred", "confidence": "low" });
+    let doc = document(&vta, ADMIN, uris::TASK_HCP_ENTRIES_CREATE_0_1, body, None);
+    let reply = didcomm(&vta, ADMIN, &doc).await;
+    assert_eq!(code(&reply), Some("malformedRequest"), "{reply}");
+    assert!(
+        reply["payload"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("does not accept model-inferred entries")
+    );
+    let row = denied_row(&vta, HcpEventKind::ContextCreated).await;
+    assert!(row.event.refusal.unwrap().contains("model-inferred"));
+    assert!(vta.state.hcp.stores.entries().await.unwrap().is_empty());
+}
+
+/// HCP 4.2.6, question 7: `classification.permittedPurposes` is not a create
+/// member; a create carrying it is `malformedRequest`, with a row.
+#[tokio::test]
+async fn hcp_4_2_6_a_create_setting_permitted_purposes_is_malformed_request() {
+    let vta = vta().await;
+    let mut body = entry(None);
+    body["classification"]["permittedPurposes"] = json!([PURPOSE]);
+    let doc = document(&vta, ADMIN, uris::TASK_HCP_ENTRIES_CREATE_0_1, body, None);
+    let reply = didcomm(&vta, ADMIN, &doc).await;
+    assert_eq!(code(&reply), Some("malformedRequest"), "{reply}");
+    let row = denied_row(&vta, HcpEventKind::ContextCreated).await;
+    assert!(row.event.refusal.unwrap().contains("permittedPurposes"));
+    assert!(vta.state.hcp.stores.entries().await.unwrap().is_empty());
+}
+
+/// HCP 5.2.3: a client's create under its grant needs `write` on every
+/// category it names; one it cannot write is `permissionDenied`, with a row.
+#[tokio::test]
+async fn hcp_5_2_3_a_client_create_outside_its_write_access_is_permission_denied() {
+    let vta = vta().await;
+    // A client that holds an ACL entry, so it reaches `hcp/entries/create`.
+    seed_acl_entry(
+        &vta.state.acl_ks,
+        &did(AGENT),
+        crate::acl::Role::Reader,
+        Vec::new(),
+    )
+    .await;
+    let (token, _) = grant(&vta, "urn:uuid:thread-write").await;
+    let mut body = entry(Some(&token));
+    body["classification"]["categories"] = json!(["health_context"]);
+    let doc = document(&vta, AGENT, uris::TASK_HCP_ENTRIES_CREATE_0_1, body, None);
+    let reply = tsp(&vta, AGENT, &doc).await;
+    assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
+    let row = denied_row(&vta, HcpEventKind::ContextCreated).await;
+    assert_eq!(row.event.refusal.as_deref(), Some("OutsideGrant(Category)"));
+    assert!(vta.state.hcp.stores.entries().await.unwrap().is_empty());
+}
+
+/// The suite's `hcp/entries/create`, "Repeated requests" (HCP 9.6): a
+/// re-delivered document gets the original answer and no second
+/// `context.created`.
+#[tokio::test]
+async fn hcp_9_6_a_redelivered_create_gets_the_original_answer_and_one_event() {
+    let vta = vta().await;
+    let doc = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        entry(None),
+        None,
+    );
+    let first = didcomm(&vta, ADMIN, &doc).await;
+    let again = didcomm(&vta, ADMIN, &doc).await;
+    assert!(code(&first).is_none(), "{first}");
+    assert_eq!(first["payload"], again["payload"], "{again}");
+    assert_eq!(vta.state.hcp.stores.entries().await.unwrap().len(), 1);
+    let created = index(&vta)
+        .await
+        .into_iter()
+        .filter(|r| {
+            r.event.kind == HcpEventKind::ContextCreated && r.event.outcome == EventOutcome::Success
+        })
+        .count();
+    assert_eq!(created, 1);
+}
+
 // ---- revocation and the notice (A5) ------------------------------------------------
 
-/// The agent is granted and queries, so it holds an entry disclosed under the
-/// grant; Keyring revokes it. The revoke's reply and the notice pushed.
+/// Keyring writes an entry the agent's grant reads (`preferences`).
+async fn person_writes(vta: &Vta) {
+    let create = document(
+        vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        entry(None),
+        None,
+    );
+    let reply = didcomm(vta, ADMIN, &create).await;
+    assert!(code(&reply).is_none(), "created: {reply}");
+}
+
+/// Keyring writes an entry, and the agent is granted and queries, so it holds
+/// an entry disclosed under the grant; Keyring revokes it. The revoke's reply
+/// and the notice pushed.
 async fn granted_queried_revoked(vta: &Vta, thread: &str) -> (String, Value, Value) {
+    person_writes(vta).await;
     let (token, grant_id) = grant(vta, thread).await;
     let q = document(
         vta,
@@ -1185,11 +1330,14 @@ async fn granted_queried_revoked(vta: &Vta, thread: &str) -> (String, Value, Val
         query(&token),
         None,
     );
-    assert!(
-        tsp(vta, AGENT, &q)
-            .await
+    let answered = tsp(vta, AGENT, &q).await;
+    assert_eq!(
+        answered
             .pointer("/payload/entries")
-            .is_some()
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1),
+        "{answered}"
     );
     crate::messaging::push::take_pushes(&vta.state);
     let revoke = document(

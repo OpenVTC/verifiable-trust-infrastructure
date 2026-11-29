@@ -39,6 +39,12 @@ This crate must never depend on `vta-service`, which depends on it
 | Within the hour, the same grant and a new token, no second `grant.issued` | `request::request_grant` (`HoldState::Approved`) |
 | A revoke takes effect at once and records one `grant.revoked`, best effort; a repeat or an expired grant succeeds quietly, an unknown one is `permissionDenied` | `revoke::revoke_grant` (tombstone first, `insert_if_absent`) |
 | A notice goes only to a client holding an entry disclosed under the grant, at its registered VID | `revoke::holds_disclosed_entries`, `notify::plan_notice` |
+| A query returns at most min(`maxEntries` (default 5), 20) entries, never padded, only from the grant's categories and purpose, ordered by a lexical match on the query text with recency breaking ties (ordering, never filtering), `minimization.method` `lexical` (HCP 7.2, 7.3, question 58) | `query::query`, `query::score`, `policy::MAX_ENTRIES_CAP` |
+| Each disclosure carries a grant-scoped `ref` and `useUntil` = min(retrieval + 1 h, the grant's `expiresAt`); `directives` is a list for a Context Client (HCP 7.4, 7.6, 6.4) | `refs::disclosure_ref` (over `HcpKeys::disclosure_ref`), `entries::use_until`, `entries::disclosure_json` |
+| `context.read` is recorded before anything is disclosed, failing closed, with each entry's id, version and `useUntil`, the `ref`s and the `retrievalId`, never the query text (HCP 8.1, 8.2) | `query::query` through `events::record`; `events::DisclosedEntry` |
+| `person-declared` entries only: `model-inferred` is `malformedRequest` naming HCP 15.1; `confidence`, evidence and relationships are refused; `classification.permittedPurposes` is refused by the spine on the document as received | `entries::check_write` (`MODEL_INFERRED_REFUSED`, `PERSON_DECLARED_ONLY`); `vta-service`'s `trust_tasks::hcp::handle_entries_create` (`PERMITTED_PURPOSES_REFUSED`) |
+| A client's create needs `write` on every category (the spine's check) and the grant's subject; the Management Client gets the whole `Entry`, a Context Client a `Disclosure` | `entries::create`, `entries::entry_json` |
+| A re-delivered create (same document `id`) gets the original `ref`/`id` and `version` and no second `context.created`; other content under the same `id` is `idConflict` | `refs::entry_id_for_write` (the id derived from author and document), `entries::create` |
 | A notice ends once — acknowledged by the VID it went to, refused for good, or 24 hours unanswered — recording `revocation.notified` once | `notify::notice_answered` (sender checked), `notify::expire_due`, `notify::still_owed` (what the push engine asks before each attempt) |
 
 ## The contract other tasks build on
@@ -59,7 +65,7 @@ method calls its task module; a method whose task has not landed delegates to
 |---|---|---|
 | `request_grant`, `record_decision` | `request` (A3) | — |
 | `revoke_grant`, `notice_answered` | `revoke`, `notify` (A5) | — |
-| `query_entries`, `create_entry` | `StubHcp` | A4's `entries` |
+| `query_entries`, `create_entry` | `query`, `entries` (A4) | — |
 | `read_audit`, `disclosures_summary` | `StubHcp` | A6's `audit`, `disclosures` |
 
 To land a task: add its module, replace that method's one-line delegation in
@@ -79,4 +85,5 @@ transports is `vta-service/tests/it/hcp_demo.rs` (A9), with its transcript.
 `cargo nextest run -p vta-hcp --locked` and `cargo test -p vta-hcp --doc`.
 Test names carry the requirement (`hcp_6_2_2_…`, `vti_aud_003_…`); every
 refusal test asserts the wire code, the typed error and the audit row. A3's
-are in `src/request_tests.rs`, on the harness in `src/tests.rs`.
+are in `src/request_tests.rs`, A4's in `src/entries_tests.rs` and A5's in
+`src/revoke_tests.rs`, on the harness in `src/tests.rs`.

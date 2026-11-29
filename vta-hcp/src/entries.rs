@@ -1,0 +1,372 @@
+//! `hcp/entries/create` (task A4; hcp.md §6; the suite's `hcp/entries/create`
+//! 0.1), and the shapes an entry is answered in.
+//!
+//! Requirements:
+//!
+//! - HCP 5.2.3, 15.1, hcp.md §6 and §11 decision 11: `person-declared`
+//!   entries only. A `model-inferred` write is refused `malformedRequest`
+//!   ([`MODEL_INFERRED_REFUSED`]): accepting one obliges the provider to claim
+//!   the Memory Manager Profile, which the VTA does not (V3). An
+//!   `issuer-attested` write is refused the same way
+//!   ([`PERSON_DECLARED_ONLY`]): the VTA verifies no content credential in V0.
+//! - HCP 5.2.3: `confidence` is null or absent on a `person-declared` write;
+//!   `classification.permittedPurposes` is not a create member (question 7):
+//!   the generated `WriteClassification` keeps only declared members, so the
+//!   spine refuses it on the document as received
+//!   ([`PERMITTED_PURPOSES_REFUSED`]). Each is `malformedRequest`. So are `evidence` items and
+//!   `record.relationships`, which V0 neither verifies nor discloses: a write
+//!   carrying them is refused rather than stored half-understood.
+//! - HCP 5.2.3, the suite's question 56: a write with no `accessToken` is the
+//!   person's, through the Management Client (the spine builds the
+//!   [`ManagementAuthority`](crate::ManagementAuthority) only for the enrolled
+//!   admin DID); a write under a token needs `write` on every category it
+//!   names (the spine's per-request check, [`crate::check::Demand::write`])
+//!   and must be about the grant's subject.
+//! - HCP 5.2.4: an entry's versions are linear, from 1. V0 has no revise, so
+//!   every entry is version 1.
+//! - VTI-AUD-003: `context.created` is recorded before the entry is stored,
+//!   failing closed ([`events::record`]); a refusal leaves a denied row.
+//! - HCP 4.2, hcp.md §4.2: the stored record keeps no `accessToken`
+//!   ([`EntryRecord::new`]).
+//! - HCP 9.6 and the suite's "Repeated requests": a re-delivered document
+//!   (same `id`, same content) is answered with the original response, the
+//!   original `ref` (or `id`) and `version`, and records no second event; the
+//!   same `id` with other content is `idConflict`. The spine's
+//!   duplicate-execution record absorbs a re-delivery first; the entry id
+//!   derived from the document ([`crate::refs::entry_id_for_write`]) holds the
+//!   rule even where that record no longer does.
+//!
+//! The answer is a `Disclosure` carrying the entry's grant-scoped `ref` for a
+//! Context Client (HCP 7.4), and the whole `Entry`, with the provider-assigned
+//! members, for the Management Client (HCP 5.2.3).
+
+use chrono::{DateTime, Duration, Timelike, Utc};
+use serde_json::{Value, json};
+
+use crate::check::VerifiedGrant;
+use crate::ctx::HcpCtx;
+use crate::error::{HcpError, OutsideGrantCause};
+use crate::events::{self, EventOutcome, HcpEvent, HcpEventKind};
+use crate::model::{EntryAuthorRecord, EntryRecord, GrantId};
+use crate::policy::NO_ENDPOINT_USE_UNTIL;
+use crate::provider::EntryAuthor;
+use crate::refs::{disclosure_ref, entry_id_for_write};
+use crate::wire::entries_create;
+
+/// The one `schema` an HCP 2.0-draft-3 create takes (HCP 4.2, 4.3).
+pub const ENTRY_SCHEMA: &str = "https://hcp.example/spec/entry/2.0";
+
+/// The `type` every stored entry carries (HCP 4.2).
+pub const ENTRY_TYPE: &str = "ContextEntry";
+
+/// The `message` refusing a `model-inferred` create (HCP 15.1; hcp.md §6).
+pub const MODEL_INFERRED_REFUSED: &str =
+    "this provider does not accept model-inferred entries (HCP 15.1)";
+
+/// The `message` refusing any other declaration type but `person-declared`.
+pub const PERSON_DECLARED_ONLY: &str = "this provider accepts person-declared entries only";
+
+/// The `message` refusing a create that sets `classification.permittedPurposes`,
+/// which only the Authorizing Principal sets, by a governance operation
+/// (HCP 4.2.1, 4.2.6; the suite's question 7).
+pub const PERMITTED_PURPOSES_REFUSED: &str =
+    "classification.permittedPurposes is not a create member";
+
+/// The name the person's Management Client is recorded under in an entry's
+/// provenance (`submittedByClient`): it registers no name of its own.
+pub const MANAGEMENT_CLIENT_NAME: &str = "Management Client";
+
+/// The operator name recorded for the person's Management Client: the person
+/// runs it, as the Authorizing Principal.
+pub const MANAGEMENT_CLIENT_OPERATOR: &str = "Authorizing Principal";
+
+/// The provider id when the policy names none (the VTA's DID is configured in
+/// every real deployment).
+const UNCONFIGURED_PROVIDER: &str = crate::stub::fixtures::PROVIDER_ID;
+
+/// A disclosure's `useUntil` (HCP 7.6; the demo contract, item 2): the lesser
+/// of an hour after `now` (the cap for a client with no notification
+/// endpoint, HCP 6.2.3) and the grant's `expiresAt`, in whole seconds.
+#[must_use]
+pub fn use_until(now: DateTime<Utc>, grant_expires: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    let cap = now + Duration::from_std(NO_ENDPOINT_USE_UNTIL).unwrap_or(Duration::hours(1));
+    let cap = cap.with_nanosecond(0).unwrap_or(cap);
+    grant_expires.map_or(cap, |e| e.min(cap))
+}
+
+/// `t` in RFC 3339, whole seconds.
+pub(crate) fn at(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// The provider's identifier (HCP 8.2): the VTA's DID.
+pub(crate) fn provider_id(ctx: &HcpCtx<'_>) -> String {
+    ctx.policy()
+        .provider_id
+        .clone()
+        .unwrap_or_else(|| UNCONFIGURED_PROVIDER.to_owned())
+}
+
+fn read<T: serde::de::DeserializeOwned>(what: &str, v: Value) -> Result<T, HcpError> {
+    serde_json::from_value(v).map_err(|e| HcpError::Internal(format!("{what}: {e}")))
+}
+
+/// What a write may not carry, checked on its JSON (the schema leaves each
+/// open). The first rule broken is the refusal.
+fn check_write(write: &Value) -> Result<(), HcpError> {
+    if write.get("schema").and_then(Value::as_str) != Some(ENTRY_SCHEMA) {
+        return Err(HcpError::Malformed(
+            "schema is https://hcp.example/spec/entry/2.0",
+        ));
+    }
+    let assertion = write.get("assertion").cloned().unwrap_or(Value::Null);
+    match assertion.get("declarationType").and_then(Value::as_str) {
+        Some("person-declared") => {}
+        Some("model-inferred") => return Err(HcpError::Malformed(MODEL_INFERRED_REFUSED)),
+        _ => return Err(HcpError::Malformed(PERSON_DECLARED_ONLY)),
+    }
+    if assertion.get("confidence").is_some_and(|c| !c.is_null()) {
+        return Err(HcpError::Malformed(
+            "confidence is null or absent unless declarationType is model-inferred",
+        ));
+    }
+    if write.get("evidence").is_some() {
+        return Err(HcpError::Malformed(
+            "this provider accepts no evidence items",
+        ));
+    }
+    if write
+        .pointer("/record/relationships")
+        .and_then(Value::as_array)
+        .is_some_and(|r| !r.is_empty())
+    {
+        return Err(HcpError::Malformed(
+            "this provider accepts no relationships",
+        ));
+    }
+    Ok(())
+}
+
+/// A stored entry as the `Disclosure` a grant's client sees (HCP 7.4): its
+/// `ref`, version, content, assertion, the classification within `categories`
+/// (every category the client may read it under; `None` for all of its own),
+/// standing and `useUntil`. Never its `id`, `subject`, `record` or `schema`.
+pub(crate) fn disclosure_json(
+    entry: &EntryRecord,
+    r#ref: &str,
+    categories: Option<&[String]>,
+    use_until: DateTime<Utc>,
+) -> Result<Value, HcpError> {
+    let write = serde_json::to_value(&entry.write)
+        .map_err(|e| HcpError::Internal(format!("stored entry: {e}")))?;
+    let mut classification = write.get("classification").cloned().unwrap_or(Value::Null);
+    if let (Some(within), Some(obj)) = (categories, classification.as_object_mut()) {
+        obj.insert("categories".into(), json!(within));
+    }
+    Ok(json!({
+        "ref": r#ref,
+        "version": entry.version.get(),
+        "content": write.get("content").cloned().unwrap_or(Value::Null),
+        "assertion": write.get("assertion").cloned().unwrap_or(Value::Null),
+        "classification": classification,
+        // The asserter was authenticated by its proof, and no confirmation
+        // record exists in V0.
+        "standing": { "assurance": "authenticated", "confirmed": false },
+        "useUntil": at(use_until),
+    }))
+}
+
+/// A stored entry whole, with the provider-assigned members (HCP 4.2,
+/// 5.2.3): what the Management Client receives.
+async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<Value, HcpError> {
+    let write = serde_json::to_value(&entry.write)
+        .map_err(|e| HcpError::Internal(format!("stored entry: {e}")))?;
+    let subject_id = write.pointer("/subject/id").cloned().unwrap_or(Value::Null);
+    let (submitted_by, authorized_under) = match &entry.author {
+        EntryAuthorRecord::Person { admin } => (
+            json!({
+                "id": admin.as_str(),
+                "name": MANAGEMENT_CLIENT_NAME,
+                "operator": { "id": admin.as_str(), "name": MANAGEMENT_CLIENT_OPERATOR },
+            }),
+            admin.to_string(),
+        ),
+        EntryAuthorRecord::Client { client, grant_id } => {
+            let reg = ctx.stores().client(client).await?;
+            let (name, operator) = match reg {
+                Some(r) => (
+                    r.name,
+                    serde_json::to_value(&r.operator)
+                        .map_err(|e| HcpError::Internal(format!("operator: {e}")))?,
+                ),
+                None => (
+                    client.to_string(),
+                    json!({ "id": client.as_str(), "name": client.as_str() }),
+                ),
+            };
+            (
+                json!({ "id": client.as_str(), "name": name, "operator": operator }),
+                grant_id.to_string(),
+            )
+        }
+        #[allow(unreachable_patterns)]
+        _ => return Err(HcpError::Internal("unknown entry author".into())),
+    };
+    let asserted_at = write
+        .pointer("/record/provenance/assertedAt")
+        .and_then(Value::as_str)
+        .map_or_else(|| at(entry.created_at), str::to_owned);
+    let source = write
+        .pointer("/record/provenance/source")
+        .cloned()
+        .unwrap_or(Value::Null);
+    Ok(json!({
+        "schema": ENTRY_SCHEMA,
+        "id": entry.id.as_str(),
+        "type": [ENTRY_TYPE],
+        "subject": write.get("subject").cloned().unwrap_or(Value::Null),
+        "content": write.get("content").cloned().unwrap_or(Value::Null),
+        "assertion": write.get("assertion").cloned().unwrap_or(Value::Null),
+        "classification": write.get("classification").cloned().unwrap_or(Value::Null),
+        "record": {
+            "status": "active",
+            "version": entry.version.get(),
+            "provenance": {
+                // A person-declared entry is asserted by the Context Subject
+                // (HCP 5.2.3).
+                "assertedBy": { "id": subject_id, "assurance": "authenticated" },
+                "assertedAt": asserted_at,
+                "source": source,
+                "submittedByClient": submitted_by,
+                "authorizedUnder": authorized_under,
+                "recordedByProvider": provider_id(ctx),
+                "recordedAt": at(entry.created_at),
+            },
+        },
+    }))
+}
+
+/// The create response for `entry`, written by `grant`'s client (a
+/// `Disclosure`) or the person (the whole `Entry`). Computed from the stored
+/// record alone, so a re-delivery is answered exactly as the first delivery
+/// was.
+async fn respond(
+    ctx: &HcpCtx<'_>,
+    entry: &EntryRecord,
+    grant: Option<&VerifiedGrant>,
+) -> Result<entries_create::Response, HcpError> {
+    let mut entry_out = entries_create::ResponseEntry::default();
+    match grant {
+        Some(g) => {
+            let r#ref = disclosure_ref(ctx, &g.grant_id(), &entry.id).await?;
+            let value = disclosure_json(
+                entry,
+                &r#ref,
+                None,
+                use_until(entry.created_at, g.expires_at()),
+            )?;
+            entry_out.subtype_0 = Some(read("create disclosure", value)?);
+        }
+        None => entry_out.subtype_1 = Some(read("created entry", entry_json(ctx, entry).await?)?),
+    }
+    entries_create::Response::builder()
+        .entry(entry_out)
+        .try_into()
+        .map_err(|e| HcpError::Internal(format!("create response: {e}")))
+}
+
+/// [`HcpProvider::create_entry`](crate::HcpProvider::create_entry) (A4).
+pub async fn create(
+    ctx: &HcpCtx<'_>,
+    author: EntryAuthor,
+    payload: entries_create::Payload,
+) -> Result<entries_create::Response, HcpError> {
+    let (author_rec, grant) = match author {
+        EntryAuthor::Grant(g) => (
+            EntryAuthorRecord::Client {
+                client: g.client().clone(),
+                grant_id: g.grant_id(),
+            },
+            Some(*g),
+        ),
+        EntryAuthor::Person(m) => (
+            EntryAuthorRecord::Person {
+                admin: m.admin().clone(),
+            },
+            None,
+        ),
+        #[allow(unreachable_patterns)]
+        _ => return Err(HcpError::Internal("unknown entry author".into())),
+    };
+    let grant_id: Option<GrantId> = grant.as_ref().map(VerifiedGrant::grant_id);
+    let categories: Vec<String> = payload
+        .classification
+        .categories
+        .iter()
+        .map(|c| c.as_str().to_owned())
+        .collect();
+
+    // A refusal leaves a denied `context.created` row (VTI-AUD-003), best
+    // effort: the refusal stands whatever the trail does.
+    let refuse = |err: HcpError| {
+        let mut ev = HcpEvent::denied(HcpEventKind::ContextCreated, &err)
+            .with_client(ctx.origin().sender())
+            .with_categories(categories.clone());
+        if let Some(g) = &grant_id {
+            ev = ev.with_grant(g);
+        }
+        async move {
+            events::record_best_effort(ctx, &ev).await;
+            Err(err)
+        }
+    };
+
+    let mut write = payload;
+    write.access_token = None;
+    let write_json = serde_json::to_value(&write)
+        .map_err(|e| HcpError::Internal(format!("create payload: {e}")))?;
+    if let Err(e) = check_write(&write_json) {
+        return refuse(e).await;
+    }
+    if let Some(g) = &grant {
+        let grant_subject = g.record().grant.subject.id.as_str();
+        if write_json.pointer("/subject/id").and_then(Value::as_str) != Some(grant_subject) {
+            return refuse(HcpError::OutsideGrant(OutsideGrantCause::Subject)).await;
+        }
+    }
+
+    // A re-delivered document names the entry it already created (HCP 9.6).
+    let id = entry_id_for_write(&author_rec, ctx.origin().document_id());
+    if let Some(existing) = ctx.stores().entry(&id).await? {
+        let same = existing.author == author_rec
+            && serde_json::to_value(&existing.write).ok().as_ref() == Some(&write_json);
+        if !same {
+            return refuse(HcpError::IdConflict).await;
+        }
+        return respond(ctx, &existing, grant.as_ref()).await;
+    }
+
+    // Audit before the state change, failing closed (VTI-AUD-003).
+    let mut ev = HcpEvent::new(HcpEventKind::ContextCreated, EventOutcome::Success)
+        .with_entry(&id)
+        .with_categories(categories);
+    if let Some(g) = &grant {
+        let r#ref = disclosure_ref(ctx, &g.grant_id(), &id).await?;
+        ev = ev
+            .with_grant(&g.grant_id())
+            .with_client(g.client())
+            .with_refs(vec![r#ref]);
+    }
+    events::record(ctx, &ev).await?;
+    let record = EntryRecord::new(id.clone(), write, author_rec, ctx.now());
+    if !ctx.stores().insert_entry(&record).await? {
+        // A concurrent delivery of the same document stored it first.
+        let existing = ctx
+            .stores()
+            .entry(&id)
+            .await?
+            .ok_or_else(|| HcpError::Internal("entry vanished after a collision".into()))?;
+        return respond(ctx, &existing, grant.as_ref()).await;
+    }
+    respond(ctx, &record, grant.as_ref()).await
+}

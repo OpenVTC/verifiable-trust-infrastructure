@@ -1,6 +1,6 @@
 # The Human Context Protocol in the VTA: V0 task checklist
 
-**Status:** VTI's half done; 13 of 15 V0 tasks done (X0, X0b, X1, X2, X3, X4, X5's VTA half, A1, A2, A3, A5, A8, A9). **A4 and A6 (the client team's) are outstanding, and V0's exit (CHECKPOINT V0) waits on them.**
+**Status:** 14 of 15 V0 tasks done (X0, X0b, X1, X2, X3, X4, X5's VTA half, A1, A2, A3, A4, A5, A8, A9). **A6 is outstanding, and V0's exit (CHECKPOINT V0) waits on it.**
 **Companion to:** [hcp.md](hcp.md) (the design) and
 [hcp-plan.md](hcp-plan.md) (the plan this is generated from). The demo week
 is [tasks/hcp-demo-plan.md](../../tasks/hcp-demo-plan.md).
@@ -145,7 +145,7 @@ by raising a count or growing an allowlist.
     `vta-service/src/trust_tasks/hcp.rs` (through A8).
   - Deps: A2, A8.
 
-- [ ] **A4 — `hcp/entries/query` and `hcp/entries/create`.**
+- [x] **A4 — `hcp/entries/query` and `hcp/entries/create`.** *(`vta_hcp::{entries,query,refs}`; tests in `vta-hcp/src/entries_tests.rs` and the spine's `hcp_tests.rs`; the demo's §5 now writes the entry it queries.)*
   - Acceptance: a created `person-declared` entry appears in the next query;
     a `model-inferred` create is refused; a create with no `accessToken` is
     accepted only from the enrolled admin DID; a query returns at most the
@@ -262,10 +262,10 @@ by raising a count or growing an allowlist.
     discovery lists no `hcp/*` task without the feature; no census allowlist
     grown; the independent review's findings fixed or listed; X1's drafts and
     X2's questions written (the demo contract, §3–§5).
-  - [ ] **Outstanding, not VTI's: A4** (`hcp/entries/{query,create}`) **and
-    A6** (`hcp/audit/read`, `hcp/disclosures/summary`, the event vocabulary's
-    reads), the client team's. Until they land `VtaHcp` answers those four
-    tasks from `StubHcp`'s fixtures, so the `hcp` feature is not for a real
+  - [x] A4 (`hcp/entries/{query,create}`).
+  - [ ] **Outstanding: A6** (`hcp/audit/read`, `hcp/disclosures/summary`, the
+    event vocabulary's reads). Until it lands `VtaHcp` answers those two tasks
+    from `StubHcp`'s fixtures, so the `hcp` feature is not for a real
     person's VTA yet.
   - [ ] The demo script passing end to end on the tunnelled lab, twice, which
     needs A4, A6 and the agent client and Keyring tracks.

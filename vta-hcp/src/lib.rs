@@ -43,6 +43,8 @@
 //! - [`policy`]: the provider policy (lifetimes, caps, configured purposes).
 //! - [`request`]: `hcp/grants/request`, the hold and the person's decision
 //!   (A3).
+//! - [`entries`], [`query`] and [`refs`]: `hcp/entries/create`, the lexical
+//!   `hcp/entries/query`, and entry ids and grant-scoped `ref`s (A4).
 //! - [`revoke`] and [`notify`]: `hcp/grants/revoke` and the revocation
 //!   notice's record and end (A5).
 //! - [`vta_provider`]: [`VtaHcp`], the real provider: each method calls its
@@ -67,12 +69,15 @@
 
 pub mod check;
 pub mod ctx;
+pub mod entries;
 pub mod error;
 pub mod events;
 pub mod model;
 pub mod notify;
 pub mod policy;
 pub mod provider;
+pub mod query;
+pub mod refs;
 pub mod request;
 pub mod revoke;
 pub mod store;
@@ -80,6 +85,8 @@ pub mod stub;
 pub mod token;
 pub mod vta_provider;
 
+#[cfg(test)]
+mod entries_tests;
 #[cfg(test)]
 mod request_tests;
 #[cfg(test)]

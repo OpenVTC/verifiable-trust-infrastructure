@@ -30,8 +30,10 @@
 //! - **Refusals are recorded too** (VTI-AUD-003), with the outcome `denied` and
 //!   the typed cause; a wrong-VID token also logs `security_alert = true`.
 //! - **Referenced, not embedded** (VTI-AUD-005): a row names grants, entries
-//!   (by grant-scoped `ref`), purposes and categories; never content, never a
-//!   token (only a [`TokenHash`](crate::TokenHash) where one is needed).
+//!   (by id, and by the grant-scoped `ref` a client was given), purposes and
+//!   categories; never content, never query text, never a client's
+//!   `purposeDescription`, never a token (only a
+//!   [`TokenHash`](crate::TokenHash) where one is needed).
 //!
 //! # The index
 //!
@@ -47,7 +49,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ctx::{HcpCtx, Vid};
 use crate::error::HcpError;
-use crate::model::{GrantId, NoticeId};
+use crate::model::{EntryId, GrantId, NoticeId};
 
 /// The `hcp.` prefix every HCP action carries.
 pub const ACTION_PREFIX: &str = "hcp.";
@@ -183,6 +185,19 @@ pub struct HcpEvent {
     /// The latest `useUntil` of what was disclosed (`context.read`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_until: Option<DateTime<Utc>>,
+    /// The entry concerned, by its stable id (`context.created`): the
+    /// person's log names entries by `id`, never by a client's `ref`
+    /// (HCP 8.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<EntryId>,
+    /// Every entry a retrieval disclosed (`context.read`, HCP 8.2): its id,
+    /// the version and the `useUntil` it was disclosed with, and the
+    /// categories it was disclosed under. References only (VTI-AUD-005).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disclosed: Vec<DisclosedEntry>,
+    /// The retrieval's `retrievalId` (`context.read`, HCP 8.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieval_id: Option<String>,
     /// The consent modality (`grant.issued`, HCP 6.1.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modality: Option<String>,
@@ -215,6 +230,9 @@ impl HcpEvent {
             categories: Vec::new(),
             refs: Vec::new(),
             use_until: None,
+            entry_id: None,
+            disclosed: Vec::new(),
+            retrieval_id: None,
             modality: None,
             acr: None,
             notice_id: None,
@@ -276,6 +294,25 @@ impl HcpEvent {
         self
     }
 
+    /// With the entry concerned, by its stable id.
+    #[must_use]
+    pub fn with_entry(mut self, entry: &EntryId) -> Self {
+        self.entry_id = Some(entry.clone());
+        self
+    }
+
+    /// With what a retrieval disclosed, and its `retrievalId`.
+    #[must_use]
+    pub fn with_disclosed(
+        mut self,
+        retrieval_id: impl Into<String>,
+        disclosed: Vec<DisclosedEntry>,
+    ) -> Self {
+        self.retrieval_id = Some(retrieval_id.into());
+        self.disclosed = disclosed;
+        self
+    }
+
     /// With the consent modality and `acr`.
     #[must_use]
     pub fn with_consent(mut self, modality: impl Into<String>, acr: Option<String>) -> Self {
@@ -289,6 +326,42 @@ impl HcpEvent {
     pub fn with_notice(mut self, notice: &NoticeId) -> Self {
         self.notice_id = Some(notice.clone());
         self
+    }
+}
+
+/// One entry a retrieval disclosed, as its `context.read` event records it
+/// (HCP 8.2's `disclosed`): references and use limits, never content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct DisclosedEntry {
+    /// The entry's stable id.
+    pub entry_id: EntryId,
+    /// The version disclosed.
+    pub version: u64,
+    /// The `useUntil` the disclosure was given (HCP 7.6).
+    pub use_until: DateTime<Utc>,
+    /// The categories it was disclosed under: its own, within those the
+    /// retrieval searched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+}
+
+impl DisclosedEntry {
+    /// One disclosed entry.
+    #[must_use]
+    pub fn new(
+        entry_id: EntryId,
+        version: u64,
+        use_until: DateTime<Utc>,
+        categories: Vec<String>,
+    ) -> Self {
+        Self {
+            entry_id,
+            version,
+            use_until,
+            categories,
+        }
     }
 }
 

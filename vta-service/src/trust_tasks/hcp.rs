@@ -824,6 +824,23 @@ pub(super) async fn handle_entries_create(
             }
         }
     };
+    // Only the Authorizing Principal sets `permittedPurposes`, by a governance
+    // operation (HCP 4.2.1, 4.2.6; the suite's question 7). The generated
+    // payload type keeps only declared members, so the document as received is
+    // the one place it can be seen.
+    if doc
+        .payload
+        .pointer("/classification/permittedPurposes")
+        .is_some()
+    {
+        return refuse(
+            state,
+            &ctx,
+            &doc,
+            HcpError::Malformed(vta_hcp::entries::PERMITTED_PURPOSES_REFUSED),
+        )
+        .await;
+    }
     match state.hcp.provider.create_entry(&ctx, author, payload).await {
         Ok(response) => success_response(&doc, response),
         Err(e) => to_wire(&doc, &e),

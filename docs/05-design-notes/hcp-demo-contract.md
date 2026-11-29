@@ -140,8 +140,8 @@ item names where the VTA side is held; an item not yet built names its task.
    scanned. *A3.*
 2. **`useUntil`** on every V0 disclosure is the lesser of the time it is
    issued plus one hour and the grant's `expiresAt`
-   (`vta_hcp::stub::fixtures::use_until`; the cap is
-   `policy::NO_ENDPOINT_USE_UNTIL`). *A4 keeps it.*
+   (`vta_hcp::entries::use_until`; the cap is
+   `policy::NO_ENDPOINT_USE_UNTIL`). *Held by A4.*
 3. **`proofPurpose` `authentication`** on every `hcp/*` request: the agent's
    requests and Keyring's governance requests and `hcp/entries/create`. The
    spine passes a proven `issuer` only for a proof made for `authentication`
@@ -159,10 +159,11 @@ item names where the VTA side is held; an item not yet built names its task.
    breaking ties, and reports `minimization.method` `lexical`. An entry that
    does not match is ordered last, not dropped; the cap (the lesser of
    `maxEntries`, default 5, and 20) is the only thing that cuts the list.
-   *A4.*
+   *Held by A4 (`vta_hcp::query`).*
 6. **A `model-inferred` create is refused `malformedRequest`.** The VTA
    accepts `person-declared` entries only until the Memory Manager Profile
-   (H3). *A4.*
+   (H3), and says so: the refusal's `message` names HCP 15.1. *Held by A4
+   (`vta_hcp::entries::MODEL_INFERRED_REFUSED`).*
 7. **HCP audit rows are in the chain.** Every HCP event is an `hcp.*`
    `VtaOperation` dotted action in the hash-chained `audit` sink; the index
    `hcp/audit/read` and `hcp/disclosures/summary` read is the
@@ -172,6 +173,15 @@ item names where the VTA side is held; an item not yet built names its task.
    vocabulary (`HcpEventKind::ALL`) and the only writer of `hcp.*` rows
    (`record`, and `record_best_effort` for revocation); no other module names
    an `hcp.*` action as a literal. *A6 builds the reads over it.*
+9. **What a create answers.** Keyring's tokenless `hcp/entries/create`
+   answers the whole `Entry` (its `id`, `record.version` and provenance), as
+   the suite's create "Response" gives a requester that is not a Context
+   Client; a create under a token answers a `Disclosure` with the entry's
+   grant-scoped `ref`. `StubHcp`'s fixture answered a `Disclosure` either way,
+   so a fake built from it reads Keyring's answer from the transcript (§5)
+   instead. A re-delivered create (the same document `id`) gets the same
+   answer and no second `context.created`. *Held by A4
+   (`vta_hcp::entries::create`).*
 
 ## 3. The VTI specification drafts (X1)
 
@@ -224,7 +234,8 @@ Its sections are cited below as "§n". Run it with `cargo test -p vta-service
 The same transcript also evidences questions 2 (the revoked grant's token
 answered `hcp:invalidToken`, §13), 39 (a decline and an expired hold, each
 followed by a resubmission answered `permissionDenied`, §14 and §15) and 58
-(`minimization.method` `lexical` on the query, §5, from `StubHcp` until A4).
+(`minimization.method` `lexical` on the query, §5, ordered by A4's lexical
+match over the entry Keyring wrote in the same section).
 Question 59 (the summary's `notification` reading `none` until the
 acknowledgement arrives) waits on A6's `hcp/disclosures/summary`.
 

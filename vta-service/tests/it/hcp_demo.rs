@@ -11,8 +11,8 @@
 //! loop, every gate real (the ACL and the context-client hook, proof
 //! verification, the specification policy, the operation budget, the HCP
 //! provider and its audit index). Nothing in the VTA is stubbed except what
-//! `VtaHcp` still delegates to `StubHcp` (A4's query and create, A6's two
-//! governance reads; `vta-hcp/CLAUDE.md`).
+//! `VtaHcp` still delegates to `StubHcp` (A6's two governance reads;
+//! `vta-hcp/CLAUDE.md`).
 //!
 //! - **Keyring** is played by the admin DID (a `did:key`, the `[hcp]
 //!   management_client`) over **DIDComm**, through the embedded mediator: it
@@ -654,9 +654,29 @@ async fn hcp_demo_v0_end_to_end_over_tsp() {
     assert_eq!(issued.len(), 1);
     assert_eq!(issued[0].event.modality.as_deref(), Some("task-consent"));
 
-    demo.transcript
-        .section("5. Query (hcp/entries/query 0.1) under the grant");
+    demo.transcript.section(
+        "5. Keyring writes an entry (hcp/entries/create 0.1); the agent queries it (hcp/entries/query 0.1)",
+    );
     demo.refill();
+    let created = demo
+        .keyring_task(
+            "authentication",
+            uris::TASK_HCP_ENTRIES_CREATE_0_1,
+            json!({
+                "schema": "https://hcp.example/spec/entry/2.0",
+                "subject": { "id": "urn:uuid:5f0e4c1a-8b2d-4e6f-9a3c-7d1b2e4f6a80" },
+                "content": {
+                    "profile": vta_hcp::stub::fixtures::TEXT_PROFILE,
+                    "value": "Prefers a window seat",
+                },
+                "assertion": { "declarationType": "person-declared" },
+                "classification": { "categories": ["preferences"] },
+                "record": { "provenance": { "source": "person-input" } },
+            }),
+        )
+        .await;
+    assert!(code(&created).is_none(), "created: {created}");
+    assert_eq!(created["payload"]["entry"]["record"]["version"], 1);
     let queried = demo
         .agent_task(
             AGENT_SEED,
@@ -666,10 +686,11 @@ async fn hcp_demo_v0_end_to_end_over_tsp() {
         )
         .await;
     assert!(code(&queried).is_none(), "{queried}");
-    assert!(
-        !queried["payload"]["entries"].as_array().unwrap().is_empty(),
+    assert_eq!(
+        queried["payload"]["entries"][0]["content"]["value"], "Prefers a window seat",
         "{queried}"
     );
+    assert_eq!(queried["payload"]["minimization"]["method"], "lexical");
 
     // ---- refusals under the live grant ---------------------------------------------
 
