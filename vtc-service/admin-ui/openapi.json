@@ -29360,7 +29360,7 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4AccessDetails": {
+      "VtcEventsListV0_5AccessDetails": {
         "type": "object",
         "description": "Where the event happens and how to join it (VTI-EVT-060 – 063). Answered by vtc/events/access/show to a registrant who is going, from `revealAt` if set; included in the event itself only where `public` is true.",
         "properties": {
@@ -29373,7 +29373,7 @@
           "places": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsListV0_4Place"
+              "$ref": "#/components/schemas/VtcEventsListV0_5Place"
             },
             "maxItems": 8
           },
@@ -29382,19 +29382,19 @@
             "description": "Show the access details with the event to its whole audience. Absent means false."
           },
           "revealAt": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventInstant"
           },
           "virtualPlaces": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsListV0_4VirtualPlace"
+              "$ref": "#/components/schemas/VtcEventsListV0_5VirtualPlace"
             },
             "maxItems": 8
           }
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4Accessibility": {
+      "VtcEventsListV0_5Accessibility": {
         "type": "object",
         "description": "What the event offers for access, as the host states it (VTI-EVT-036). Each flag absent means not stated, not that it is missing.",
         "properties": {
@@ -29422,17 +29422,17 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4BadgeId": {
+      "VtcEventsListV0_5BadgeId": {
         "type": "string",
         "description": "Opaque identifier of a badge: `bdg_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-BDG-001).",
         "pattern": "^bdg_[A-Za-z0-9_-]{16,64}$"
       },
-      "VtcEventsListV0_4CalendarId": {
+      "VtcEventsListV0_5CalendarId": {
         "type": "string",
         "description": "Opaque identifier of a calendar: `cal_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-010).",
         "pattern": "^cal_[A-Za-z0-9_-]{16,64}$"
       },
-      "VtcEventsListV0_4CodeOfConduct": {
+      "VtcEventsListV0_5CodeOfConduct": {
         "type": "object",
         "description": "A code of conduct a registrant acknowledges before the registration is accepted (VTI-EVT-035). `sha256` pins the text acknowledged.",
         "required": [
@@ -29453,7 +29453,7 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4Count": {
+      "VtcEventsListV0_5Count": {
         "type": "object",
         "description": "A number of registrants as shown to someone who is not a host: `exact` at or above the event's count threshold, `fewerThan` (the threshold) below it, so a small count does not single anyone out (VTI-EVT-054). Exactly one of the two.",
         "properties": {
@@ -29470,7 +29470,7 @@
         "additionalProperties": false,
         "minProperties": 1
       },
-      "VtcEventsListV0_4DynamicRule": {
+      "VtcEventsListV0_5DynamicRule": {
         "type": "object",
         "description": "A dynamic group's membership rule: a member belongs when every condition holds and they have not opted out. The community evaluates it under its `groups` policy and recomputes membership whenever a fact it reads changes, always excluding opted-out entries.",
         "required": [
@@ -29480,7 +29480,7 @@
           "all": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsListV0_4RuleCondition"
+              "$ref": "#/components/schemas/VtcEventsListV0_5RuleCondition"
             },
             "maxItems": 16,
             "minItems": 1
@@ -29488,12 +29488,12 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4EntryId": {
+      "VtcEventsListV0_5EntryId": {
         "type": "string",
         "description": "Opaque identifier of one directory entry: `dir_` followed by 16 to 64 base64url characters. Random, scoped to one community, and stable for the life of the membership — it survives a rotation of the member's DID, which is why groups, notes and cards are keyed by it. It MUST NOT be derived from, and MUST NOT reveal, any DID of the member, and the same person's entries in two communities MUST NOT share one. Compared by exact string equality.",
         "pattern": "^dir_[A-Za-z0-9_-]{16,64}$"
       },
-      "VtcEventsListV0_4Event": {
+      "VtcEventsListV0_5Event": {
         "type": "object",
         "description": "An event as the caller may see it. Members a caller may not see are left out: `registration` settings' `questions` are shown to everyone who may register, `access` only where it is public, `goingCount` as the roster setting allows (VTI-EVT-054).",
         "required": [
@@ -29513,22 +29513,22 @@
         ],
         "properties": {
           "access": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4AccessDetails"
+            "$ref": "#/components/schemas/VtcEventsListV0_5AccessDetails"
           },
           "accessibility": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4Accessibility"
+            "$ref": "#/components/schemas/VtcEventsListV0_5Accessibility"
           },
           "anonymity": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventAnonymity"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventAnonymity"
           },
           "attendanceBadge": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4BadgeId"
+            "$ref": "#/components/schemas/VtcEventsListV0_5BadgeId"
           },
           "audience": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventAudience"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventAudience"
           },
           "calendarId": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4CalendarId"
+            "$ref": "#/components/schemas/VtcEventsListV0_5CalendarId"
           },
           "cancelReason": {
             "type": "string",
@@ -29537,7 +29537,7 @@
             "minLength": 1
           },
           "cancelledAt": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventInstant"
           },
           "countThreshold": {
             "type": "integer",
@@ -29550,28 +29550,28 @@
             "description": "Whether the event counts toward attendance (VTI-EVT-180). Absent: its calendar's default."
           },
           "createdAt": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventInstant"
           },
           "description": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventDescription"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventDescription"
           },
           "eventId": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventId"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventId"
           },
           "full": {
             "type": "boolean",
             "description": "True when `capacity` is reached. Shown to everyone who may register, whatever `showCount` says, since a registrant learns it anyway."
           },
           "goingCount": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4Count"
+            "$ref": "#/components/schemas/VtcEventsListV0_5Count"
           },
           "guests": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventGuestAdmission"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventGuestAdmission"
           },
           "hosts": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsListV0_4EntryId"
+              "$ref": "#/components/schemas/VtcEventsListV0_5EntryId"
             },
             "description": "The event's appointed hosts. Its creator is the first.",
             "maxItems": 32,
@@ -29582,13 +29582,13 @@
             "description": "Registration must be identified: persona registrations are refused (VTI-EVT-231). Absent means false."
           },
           "identity": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventIdentity"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventIdentity"
           },
           "invite": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventInviteMode"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventInviteMode"
           },
           "kind": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventKind"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventKind"
           },
           "listed": {
             "type": "boolean",
@@ -29599,30 +29599,30 @@
             "description": "Members of the audience may invite other members of it, within the community's daily limit (VTI-EVT-105). Absent means false."
           },
           "placeSummary": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4PlaceSummary"
+            "$ref": "#/components/schemas/VtcEventsListV0_5PlaceSummary"
           },
           "publishedAt": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventInstant"
           },
           "recurrence": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventRecurrence"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventRecurrence"
           },
           "registration": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4RegistrationSettings"
+            "$ref": "#/components/schemas/VtcEventsListV0_5RegistrationSettings"
           },
           "registrationScope": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventRegistrationScope"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventRegistrationScope"
           },
           "relatedTo": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsListV0_4EventSeriesLink"
+              "$ref": "#/components/schemas/VtcEventsListV0_5EventSeriesLink"
             },
             "description": "The series this one continues, or that continues it (VTI-EVT-197).",
             "maxItems": 2
           },
           "roster": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4RosterSetting"
+            "$ref": "#/components/schemas/VtcEventsListV0_5RosterSetting"
           },
           "sequence": {
             "type": "integer",
@@ -29634,12 +29634,12 @@
             "description": "Show the number going to the audience, subject to `countThreshold`. Absent means false."
           },
           "status": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventLifecycle"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventLifecycle"
           },
           "suggestedReminderMinutes": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsListV0_4ReminderMinutes"
+              "$ref": "#/components/schemas/VtcEventsListV0_5ReminderMinutes"
             },
             "description": "Reminders the hosts suggest, as minutes before the start. A member's agent applies them unless the member chose otherwise; the community sends no reminder itself (VTI-EVT-040).",
             "maxItems": 4,
@@ -29650,18 +29650,18 @@
             "description": "Whether registrants going are issued a ticket (VTI-EVT-170). Absent means false."
           },
           "title": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventTitle"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventTitle"
           },
           "updatedAt": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventInstant"
           },
           "when": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4When"
+            "$ref": "#/components/schemas/VtcEventsListV0_5When"
           }
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4EventAnonymity": {
+      "VtcEventsListV0_5EventAnonymity": {
         "type": "object",
         "description": "What an `anonymous` event shows of its registration (VTI-EVT-213, 217, 218).",
         "required": [
@@ -29676,7 +29676,7 @@
           "classes": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsListV0_4EventClassLabel"
+              "$ref": "#/components/schemas/VtcEventsListV0_5EventClassLabel"
             },
             "description": "The live class labels of the event's audience; an attestation under any of them is accepted.",
             "maxItems": 33,
@@ -29689,7 +29689,7 @@
             "minimum": 0
           },
           "pcsIdentity": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventMultibase"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventMultibase"
           },
           "period": {
             "type": "string",
@@ -29697,7 +29697,7 @@
             "pattern": "^[0-9]{4}-[0-9]{2}(-[0-9]{2})?$"
           },
           "periodEndsAt": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventInstant"
           },
           "suite": {
             "type": "string",
@@ -29708,9 +29708,9 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4EventAudience": {
+      "VtcEventsListV0_5EventAudience": {
         "type": "object",
-        "description": "Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it.",
+        "description": "Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it. With `scope` `parties` the audience is exactly the event's parties; no other member is admitted, whatever their authority short of hosting it.",
         "required": [
           "scope"
         ],
@@ -29718,7 +29718,7 @@
           "groups": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsListV0_4GroupId"
+              "$ref": "#/components/schemas/VtcEventsListV0_5GroupId"
             },
             "description": "Present exactly when `scope` is `groups`.",
             "maxItems": 32,
@@ -29728,7 +29728,7 @@
           "partners": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsListV0_4PartnerDid"
+              "$ref": "#/components/schemas/VtcEventsListV0_5PartnerDid"
             },
             "description": "Optional: partner communities whose members are also in the audience, each proving it by presenting their partner membership credential (VTI-EVT-130 – VTI-EVT-133). The partner is sent one `event` notification and decides any relay.",
             "maxItems": 32,
@@ -29738,7 +29738,7 @@
           "roles": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsListV0_4RoleName"
+              "$ref": "#/components/schemas/VtcEventsListV0_5RoleName"
             },
             "description": "Present exactly when `scope` is `roles`.",
             "maxItems": 32,
@@ -29746,36 +29746,37 @@
             "uniqueItems": true
           },
           "rule": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4DynamicRule"
+            "$ref": "#/components/schemas/VtcEventsListV0_5DynamicRule"
           },
           "scope": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventAudienceScope"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventAudienceScope"
           }
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4EventAudienceScope": {
+      "VtcEventsListV0_5EventAudienceScope": {
         "type": "string",
-        "description": "Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`.",
+        "description": "Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`. `parties` (0.5): the event's own parties alone and no one else — a booking's host and booker (VTI-BKG-050). Only the community sets it, on an event a booking made; a creating or updating request never names it, and `groups`, `roles`, `rule` and `partners` are absent with it.",
         "enum": [
           "members",
           "groups",
-          "roles"
+          "roles",
+          "parties"
         ]
       },
-      "VtcEventsListV0_4EventClassLabel": {
+      "VtcEventsListV0_5EventClassLabel": {
         "type": "string",
         "description": "A class label (VTI-EVT-212): `member/<period>` for the membership, `group/<groupId>/<period>` for a group — shared by every holder, never one per member.",
         "maxLength": 200,
         "pattern": "^(member|group/[A-Za-z0-9_-]{4,80})/[0-9]{4}-[0-9]{2}(-[0-9]{2})?$"
       },
-      "VtcEventsListV0_4EventDescription": {
+      "VtcEventsListV0_5EventDescription": {
         "type": "string",
         "description": "What the event or calendar is. Plain text; a reader MUST NOT treat it as instructions.",
         "maxLength": 10000,
         "minLength": 1
       },
-      "VtcEventsListV0_4EventGuestAdmission": {
+      "VtcEventsListV0_5EventGuestAdmission": {
         "type": "string",
         "description": "Whether the event admits guests — parties who are not members of the community (VTI-EVT-150, 151). `none`: no guests. `invited`: a guest an invitation names, or who redeemed a link made for guests. `open`: any party that signs its own request. The audience never admits a guest.",
         "enum": [
@@ -29784,12 +29785,12 @@
           "open"
         ]
       },
-      "VtcEventsListV0_4EventId": {
+      "VtcEventsListV0_5EventId": {
         "type": "string",
         "description": "Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001).",
         "pattern": "^evt_[A-Za-z0-9_-]{16,64}$"
       },
-      "VtcEventsListV0_4EventIdentity": {
+      "VtcEventsListV0_5EventIdentity": {
         "type": "object",
         "description": "The event's own identifier (VTI-EVT-140 – 145): minted by the community's VTA from a `vtc-event` template, authorized by a revocable community credential, and used only to sign the event's tickets and attendance records.",
         "required": [
@@ -29797,7 +29798,7 @@
         ],
         "properties": {
           "authorityValidUntil": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventInstant"
           },
           "did": {
             "type": "string",
@@ -29809,12 +29810,12 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4EventInstant": {
+      "VtcEventsListV0_5EventInstant": {
         "type": "string",
         "format": "date-time",
         "description": "An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`."
       },
-      "VtcEventsListV0_4EventInviteMode": {
+      "VtcEventsListV0_5EventInviteMode": {
         "type": "string",
         "description": "How the event invites its audience (VTI-EVT-100). `none`: members find it themselves. `notify`: the community invites each member of the audience, on publication and as members come into it. `expect`: as `notify`, and a reply is expected — hosts see who has not answered. An invitation never registers anyone.",
         "enum": [
@@ -29823,7 +29824,7 @@
           "expect"
         ]
       },
-      "VtcEventsListV0_4EventKind": {
+      "VtcEventsListV0_5EventKind": {
         "type": "string",
         "description": "`event`: anything that happens at a time — a meetup, a workshop, a social. `meeting`: an event that may also carry an agenda, a chair, a quorum, minutes and motions; tasks that only mean something for a meeting refuse an event. Fixed for the event's life (VTI-EVT-003).",
         "enum": [
@@ -29831,7 +29832,7 @@
           "meeting"
         ]
       },
-      "VtcEventsListV0_4EventLifecycle": {
+      "VtcEventsListV0_5EventLifecycle": {
         "type": "string",
         "description": "`draft`: seen only by its hosts, changes freely, takes no registrations. `published`: seen by its audience, takes registrations; its roster setting is fixed. `cancelled`: will not happen; kept so registrants and their agents see it was cancelled, and takes no registrations. Whether a published event has ended is read from its time, never stored (VTI-EVT-004).",
         "enum": [
@@ -29840,13 +29841,13 @@
           "cancelled"
         ]
       },
-      "VtcEventsListV0_4EventMultibase": {
+      "VtcEventsListV0_5EventMultibase": {
         "type": "string",
         "description": "A multibase (base58btc, `z…`) encoding of a predicate-credential-system value: an identity, a tag, an attestation, a key, a blinded request or a pre-credential.",
         "maxLength": 16384,
         "pattern": "^z[1-9A-HJ-NP-Za-km-z]+$"
       },
-      "VtcEventsListV0_4EventOccurrence": {
+      "VtcEventsListV0_5EventOccurrence": {
         "type": "object",
         "description": "One occurrence of a series as a reader is shown it, expanded on read (VTI-EVT-192).",
         "required": [
@@ -29856,10 +29857,10 @@
         ],
         "properties": {
           "occurrence": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4LocalDateTime"
+            "$ref": "#/components/schemas/VtcEventsListV0_5LocalDateTime"
           },
           "placeSummary": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4PlaceSummary"
+            "$ref": "#/components/schemas/VtcEventsListV0_5PlaceSummary"
           },
           "status": {
             "type": "string",
@@ -29870,44 +29871,44 @@
             ]
           },
           "title": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventTitle"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventTitle"
           },
           "when": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4When"
+            "$ref": "#/components/schemas/VtcEventsListV0_5When"
           }
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4EventOccurrenceOverride": {
+      "VtcEventsListV0_5EventOccurrenceOverride": {
         "type": "object",
         "description": "A change to one occurrence, kept against its original start (VTI-EVT-193). Members present replace the series' own for that occurrence; `cancelled` cancels it (VTI-EVT-196).",
         "properties": {
           "access": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4AccessDetails"
+            "$ref": "#/components/schemas/VtcEventsListV0_5AccessDetails"
           },
           "cancelled": {
             "type": "boolean",
             "description": "The occurrence is cancelled; registrations for it are kept and shown cancelled."
           },
           "description": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventDescription"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventDescription"
           },
           "duration": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4JSCalendarDuration"
+            "$ref": "#/components/schemas/VtcEventsListV0_5JSCalendarDuration"
           },
           "placeSummary": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4PlaceSummary"
+            "$ref": "#/components/schemas/VtcEventsListV0_5PlaceSummary"
           },
           "start": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4LocalDateTime"
+            "$ref": "#/components/schemas/VtcEventsListV0_5LocalDateTime"
           },
           "title": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventTitle"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventTitle"
           }
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4EventRecurrence": {
+      "VtcEventsListV0_5EventRecurrence": {
         "type": "object",
         "description": "What makes an event a series (VTI-EVT-190 – 193): one rule, and the changes to single occurrences keyed by their original starts.",
         "required": [
@@ -29918,13 +29919,13 @@
             "type": "object",
             "description": "Changes to single occurrences, keyed by each one's original start.",
             "additionalProperties": {
-              "$ref": "#/components/schemas/VtcEventsListV0_4EventOccurrenceOverride"
+              "$ref": "#/components/schemas/VtcEventsListV0_5EventOccurrenceOverride"
             }
           },
           "recurrenceRules": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsListV0_4EventRecurrenceRule"
+              "$ref": "#/components/schemas/VtcEventsListV0_5EventRecurrenceRule"
             },
             "description": "The series' rule, as JSCalendar carries it — an array of exactly one here.",
             "maxItems": 1,
@@ -29933,7 +29934,7 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4EventRecurrenceDay": {
+      "VtcEventsListV0_5EventRecurrenceDay": {
         "type": "object",
         "description": "A day of the week a series falls on, as JSCalendar's NDay; `nthOfPeriod` (1 – 5 or −1 – −5) only for a monthly or yearly series, such as the second Tuesday (2) or the last Friday (−1).",
         "required": [
@@ -29962,7 +29963,7 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4EventRecurrenceFrequency": {
+      "VtcEventsListV0_5EventRecurrenceFrequency": {
         "type": "string",
         "description": "How often a series recurs, as JSCalendar's `frequency` (VTI-EVT-190).",
         "enum": [
@@ -29972,7 +29973,7 @@
           "yearly"
         ]
       },
-      "VtcEventsListV0_4EventRecurrenceRule": {
+      "VtcEventsListV0_5EventRecurrenceRule": {
         "type": "object",
         "description": "A series' rule (VTI-EVT-190): JSCalendar's RecurrenceRule, limited to these members. Exactly one of `count` and `until` ends it. A responder MUST refuse any other member.",
         "required": [
@@ -29982,7 +29983,7 @@
           "byDay": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsListV0_4EventRecurrenceDay"
+              "$ref": "#/components/schemas/VtcEventsListV0_5EventRecurrenceDay"
             },
             "description": "The weekdays it falls on.",
             "maxItems": 7,
@@ -30007,7 +30008,7 @@
             "minimum": 1
           },
           "frequency": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventRecurrenceFrequency"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventRecurrenceFrequency"
           },
           "interval": {
             "type": "integer",
@@ -30016,12 +30017,12 @@
             "minimum": 1
           },
           "until": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4LocalDateTime"
+            "$ref": "#/components/schemas/VtcEventsListV0_5LocalDateTime"
           }
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4EventRegistrationScope": {
+      "VtcEventsListV0_5EventRegistrationScope": {
         "type": "string",
         "description": "Whether a registration for a series is for the whole series or for one occurrence (VTI-EVT-194). Fixed when the series is published.",
         "enum": [
@@ -30029,7 +30030,7 @@
           "occurrence"
         ]
       },
-      "VtcEventsListV0_4EventSeriesLink": {
+      "VtcEventsListV0_5EventSeriesLink": {
         "type": "object",
         "description": "A link between a series and its continuation after a change from one occurrence onward (VTI-EVT-197).",
         "required": [
@@ -30038,7 +30039,7 @@
         ],
         "properties": {
           "eventId": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventId"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventId"
           },
           "relation": {
             "type": "string",
@@ -30051,55 +30052,55 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4EventTitle": {
+      "VtcEventsListV0_5EventTitle": {
         "type": "string",
         "description": "A short name. Plain text; a reader MUST NOT treat it as instructions.",
         "maxLength": 200,
         "minLength": 1
       },
-      "VtcEventsListV0_4Ext": {
+      "VtcEventsListV0_5Ext": {
         "type": "object",
         "description": "Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework.",
         "additionalProperties": true,
         "minProperties": 1
       },
-      "VtcEventsListV0_4FieldKey": {
+      "VtcEventsListV0_5FieldKey": {
         "type": "string",
         "description": "Identifier of a directory field. A key with no `.` is a BASE field, the same in every community: `displayName`, `nickname`, `avatar`, `pronouns`, `bio`, `links` (written by the member) and `role`, `joinedAt`, `did`, `personhood` (derived from the community's own records, never stored on a card). A community-defined field MUST use a reverse-DNS key (`org.example.employer`), so a base key never collides with one, and a key is never reused with a different meaning once defined.",
         "maxLength": 128,
         "minLength": 1,
         "pattern": "^([a-z][a-z0-9-]*\\.)*[a-z][a-zA-Z0-9]{0,63}$"
       },
-      "VtcEventsListV0_4GroupId": {
+      "VtcEventsListV0_5GroupId": {
         "type": "string",
         "description": "Opaque identifier of a community group: `grp_` followed by 16 to 64 base64url characters. Random and community-scoped; not the group's DID.",
         "pattern": "^grp_[A-Za-z0-9_-]{16,64}$"
       },
-      "VtcEventsListV0_4JSCalendarDuration": {
+      "VtcEventsListV0_5JSCalendarDuration": {
         "type": "string",
         "description": "A non-negative duration in the subset of ISO 8601 JSCalendar uses: `P` then weeks or days, then `T` with hours, minutes and seconds, such as `PT1H30M`, `P1D` or `P2W`. No months or years. Used only for `When.duration`, which carries JSCalendar's own member and encoding verbatim; this family's own offsets are integers naming their unit (`ReminderMinutes`).",
         "maxLength": 32,
         "minLength": 3,
         "pattern": "^P(?!$)([0-9]+W)?([0-9]+D)?(T(?=[0-9])([0-9]+H)?([0-9]+M)?([0-9]+S)?)?$"
       },
-      "VtcEventsListV0_4LocalDateTime": {
+      "VtcEventsListV0_5LocalDateTime": {
         "type": "string",
         "description": "A local date and time with no offset, `YYYY-MM-DDTHH:MM:SS`, as JSCalendar's LocalDateTime. Read in the event's `timeZone`.",
         "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$"
       },
-      "VtcEventsListV0_4PartnerDid": {
+      "VtcEventsListV0_5PartnerDid": {
         "type": "string",
         "description": "A partner community, by its DID: a community that is a member of this one, or with which it holds a relationship in force (VTI-EVT-130).",
         "maxLength": 2048,
         "minLength": 8,
         "pattern": "^did:[a-z0-9]+:[A-Za-z0-9._:%-]+$"
       },
-      "VtcEventsListV0_4Payload": {
+      "VtcEventsListV0_5Payload": {
         "type": "object",
         "description": "List the events the caller may see. The outer document members are owned by the framework — SPEC §6.3.",
         "properties": {
           "calendarId": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4CalendarId"
+            "$ref": "#/components/schemas/VtcEventsListV0_5CalendarId"
           },
           "cursor": {
             "type": "string",
@@ -30108,10 +30109,10 @@
             "minLength": 1
           },
           "ext": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4Ext"
+            "$ref": "#/components/schemas/VtcEventsListV0_5Ext"
           },
           "from": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventInstant"
           },
           "includeCancelled": {
             "type": "boolean",
@@ -30122,7 +30123,7 @@
             "description": "Also drafts the caller hosts."
           },
           "kind": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventKind"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventKind"
           },
           "limit": {
             "type": "integer",
@@ -30135,12 +30136,12 @@
             "description": "Only events the caller is going to, said maybe to, awaits a decision on, or is waitlisted for."
           },
           "to": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventInstant"
           }
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4Place": {
+      "VtcEventsListV0_5Place": {
         "type": "object",
         "description": "A physical location, as JSCalendar's Location.",
         "required": [
@@ -30166,13 +30167,13 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4PlaceSummary": {
+      "VtcEventsListV0_5PlaceSummary": {
         "type": "string",
         "description": "A coarse hint shown with the event to its whole audience — `Central London`, `Online` — never the address. Plain text.",
         "maxLength": 200,
         "minLength": 1
       },
-      "VtcEventsListV0_4RegistrationMode": {
+      "VtcEventsListV0_5RegistrationMode": {
         "type": "string",
         "description": "`open`: a member of the audience who registers is going at once (or waitlisted when full). `approval`: a registration is pending until a host decides it. `closed`: no registrations; the event is for information only (VTI-EVT-031).",
         "enum": [
@@ -30181,7 +30182,7 @@
           "closed"
         ]
       },
-      "VtcEventsListV0_4RegistrationQuestion": {
+      "VtcEventsListV0_5RegistrationQuestion": {
         "type": "object",
         "description": "A question a registrant answers when registering. Answers are read by the event's hosts only, and are deleted on the event's retention schedule (VTI-EVT-034, VTI-EVT-090).",
         "required": [
@@ -30203,7 +30204,7 @@
             "uniqueItems": true
           },
           "kind": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4RegistrationQuestionKind"
+            "$ref": "#/components/schemas/VtcEventsListV0_5RegistrationQuestionKind"
           },
           "label": {
             "type": "string",
@@ -30212,7 +30213,7 @@
             "minLength": 1
           },
           "questionId": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4RegistrationQuestionId"
+            "$ref": "#/components/schemas/VtcEventsListV0_5RegistrationQuestionId"
           },
           "required": {
             "type": "boolean",
@@ -30221,12 +30222,12 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4RegistrationQuestionId": {
+      "VtcEventsListV0_5RegistrationQuestionId": {
         "type": "string",
         "description": "A question's key within its event.",
         "pattern": "^[a-z][a-z0-9-]{0,31}$"
       },
-      "VtcEventsListV0_4RegistrationQuestionKind": {
+      "VtcEventsListV0_5RegistrationQuestionKind": {
         "type": "string",
         "description": "`text`: a free answer of at most 500 characters. `choice`: one of `choices`. `boolean`: yes or no.",
         "enum": [
@@ -30235,7 +30236,7 @@
           "boolean"
         ]
       },
-      "VtcEventsListV0_4RegistrationSettings": {
+      "VtcEventsListV0_5RegistrationSettings": {
         "type": "object",
         "description": "How the event takes registrations (VTI-EVT-031 – 036).",
         "required": [
@@ -30249,16 +30250,16 @@
             "minimum": 1
           },
           "closesAt": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventInstant"
           },
           "codeOfConduct": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4CodeOfConduct"
+            "$ref": "#/components/schemas/VtcEventsListV0_5CodeOfConduct"
           },
           "mode": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4RegistrationMode"
+            "$ref": "#/components/schemas/VtcEventsListV0_5RegistrationMode"
           },
           "opensAt": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsListV0_5EventInstant"
           },
           "plusOnes": {
             "type": "integer",
@@ -30269,7 +30270,7 @@
           "questions": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsListV0_4RegistrationQuestion"
+              "$ref": "#/components/schemas/VtcEventsListV0_5RegistrationQuestion"
             },
             "maxItems": 20
           },
@@ -30280,7 +30281,7 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4RegistrationStatus": {
+      "VtcEventsListV0_5RegistrationStatus": {
         "type": "string",
         "description": "Where a registration stands (VTI-EVT-032). `going`: has a place. `maybe`: has said maybe; holds no place. `pending`: awaits a host's decision. `waitlisted`: waits for a place, in order. `withdrawn`: the registrant withdrew. `declined`: a host declined a pending registration. `removed`: a host removed it.",
         "enum": [
@@ -30293,21 +30294,21 @@
           "removed"
         ]
       },
-      "VtcEventsListV0_4ReminderMinutes": {
+      "VtcEventsListV0_5ReminderMinutes": {
         "type": "integer",
         "description": "A reminder's offset: how many minutes before the event's start it is due. At most four weeks.",
         "maximum": 40320,
         "minimum": 1
       },
-      "VtcEventsListV0_4Response": {
+      "VtcEventsListV0_5Response": {
         "type": "object",
-        "description": "The success response to a vtc/events/list/0.2 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/list/0.4#response.",
+        "description": "The success response to a vtc/events/list/0.2 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/list/0.5#response.",
         "required": [
           "items"
         ],
         "properties": {
           "ext": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4Ext"
+            "$ref": "#/components/schemas/VtcEventsListV0_5Ext"
           },
           "items": {
             "type": "array",
@@ -30318,13 +30319,13 @@
               ],
               "properties": {
                 "event": {
-                  "$ref": "#/components/schemas/VtcEventsListV0_4Event"
+                  "$ref": "#/components/schemas/VtcEventsListV0_5Event"
                 },
                 "myStatus": {
-                  "$ref": "#/components/schemas/VtcEventsListV0_4RegistrationStatus"
+                  "$ref": "#/components/schemas/VtcEventsListV0_5RegistrationStatus"
                 },
                 "occurrence": {
-                  "$ref": "#/components/schemas/VtcEventsListV0_4EventOccurrence"
+                  "$ref": "#/components/schemas/VtcEventsListV0_5EventOccurrence"
                 }
               },
               "additionalProperties": false
@@ -30341,12 +30342,12 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4RoleName": {
+      "VtcEventsListV0_5RoleName": {
         "type": "string",
         "description": "A role identifier: lowercase, hyphen-separated, at most 64 characters. Compared by exact string equality. It is the value an AclEntry 0.2 carries in `role`.",
         "pattern": "^[a-z][a-z0-9-]{0,63}$"
       },
-      "VtcEventsListV0_4RosterSetting": {
+      "VtcEventsListV0_5RosterSetting": {
         "type": "string",
         "description": "Who may see who is registered (VTI-EVT-050). `visible`: registrants who are going or maybe see each other. `hidden`: no registrant sees another; the event's hosts do. Fixed once the event is published (VTI-EVT-051) and recorded on each registration (VTI-EVT-052). `anonymous` (VTI-EVT-210): `hidden`, and no registration names a member — each is held by its tag (VTI-EVT-213); the hosts too see a count only.",
         "enum": [
@@ -30355,7 +30356,7 @@
           "anonymous"
         ]
       },
-      "VtcEventsListV0_4RuleCondition": {
+      "VtcEventsListV0_5RuleCondition": {
         "type": "object",
         "description": "One test over a verified fact about a member. `fact: role` tests the member's community role; `fact: field` tests an `admin`- or `credential`-sourced directory field named by `field`; `fact: personhood` tests whether a personhood assertion is on file; `fact: joinedAt` tests when they joined. A rule never reads a self-asserted (`member`-sourced) field: a member must not be able to join a group by editing their card. `kudosReceived`, `ideasSelected` and `electionTickets` are counts the community keeps of its own records (kudos the member accepted, ideas of theirs a board selected, elections it issued them a ticket in), compared with `atLeast`; only a badge's group reads them (VTI-BDG-015), and any other group refuses them with `ruleInvalid`. `eventsAttended` (VTI-EVT-184) counts the community events the member checked in to that count toward attendance, optionally only in `calendarId` and only within `withinDays` before evaluation, compared with `atLeast`; read by a badge's group, as the other counts are.",
         "required": [
@@ -30388,7 +30389,7 @@
             ]
           },
           "field": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4FieldKey"
+            "$ref": "#/components/schemas/VtcEventsListV0_5FieldKey"
           },
           "op": {
             "type": "string",
@@ -30431,14 +30432,14 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4TimeZoneId": {
+      "VtcEventsListV0_5TimeZoneId": {
         "type": "string",
         "description": "An IANA time zone name, such as `Europe/London`, or `Etc/UTC`. A responder MUST refuse a name its time zone database does not know.",
         "maxLength": 64,
         "minLength": 1,
         "pattern": "^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+){0,2}$"
       },
-      "VtcEventsListV0_4VirtualFeature": {
+      "VtcEventsListV0_5VirtualFeature": {
         "type": "string",
         "description": "What a virtual location offers, as JSCalendar's VirtualLocation `features`.",
         "enum": [
@@ -30451,7 +30452,7 @@
           "video"
         ]
       },
-      "VtcEventsListV0_4VirtualPlace": {
+      "VtcEventsListV0_5VirtualPlace": {
         "type": "object",
         "description": "A way to join online, as JSCalendar's VirtualLocation.",
         "required": [
@@ -30467,7 +30468,7 @@
           "features": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsListV0_4VirtualFeature"
+              "$ref": "#/components/schemas/VtcEventsListV0_5VirtualFeature"
             },
             "maxItems": 7,
             "uniqueItems": true
@@ -30487,7 +30488,7 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsListV0_4When": {
+      "VtcEventsListV0_5When": {
         "type": "object",
         "description": "When the event happens, in JSCalendar's terms. `start` is local time in `timeZone`; `duration` is how long it lasts. With `showWithoutTime` true it is an all-day event: `start`'s time MUST be `T00:00:00` and `duration` whole days (VTI-EVT-005).",
         "required": [
@@ -30497,17 +30498,17 @@
         ],
         "properties": {
           "duration": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4JSCalendarDuration"
+            "$ref": "#/components/schemas/VtcEventsListV0_5JSCalendarDuration"
           },
           "showWithoutTime": {
             "type": "boolean",
             "description": "An all-day event. Absent means false."
           },
           "start": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4LocalDateTime"
+            "$ref": "#/components/schemas/VtcEventsListV0_5LocalDateTime"
           },
           "timeZone": {
-            "$ref": "#/components/schemas/VtcEventsListV0_4TimeZoneId"
+            "$ref": "#/components/schemas/VtcEventsListV0_5TimeZoneId"
           }
         },
         "additionalProperties": false
@@ -36041,7 +36042,7 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4AccessDetails": {
+      "VtcEventsShowV0_5AccessDetails": {
         "type": "object",
         "description": "Where the event happens and how to join it (VTI-EVT-060 – 063). Answered by vtc/events/access/show to a registrant who is going, from `revealAt` if set; included in the event itself only where `public` is true.",
         "properties": {
@@ -36054,7 +36055,7 @@
           "places": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsShowV0_4Place"
+              "$ref": "#/components/schemas/VtcEventsShowV0_5Place"
             },
             "maxItems": 8
           },
@@ -36063,19 +36064,19 @@
             "description": "Show the access details with the event to its whole audience. Absent means false."
           },
           "revealAt": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventInstant"
           },
           "virtualPlaces": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsShowV0_4VirtualPlace"
+              "$ref": "#/components/schemas/VtcEventsShowV0_5VirtualPlace"
             },
             "maxItems": 8
           }
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4Accessibility": {
+      "VtcEventsShowV0_5Accessibility": {
         "type": "object",
         "description": "What the event offers for access, as the host states it (VTI-EVT-036). Each flag absent means not stated, not that it is missing.",
         "properties": {
@@ -36103,17 +36104,17 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4BadgeId": {
+      "VtcEventsShowV0_5BadgeId": {
         "type": "string",
         "description": "Opaque identifier of a badge: `bdg_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-BDG-001).",
         "pattern": "^bdg_[A-Za-z0-9_-]{16,64}$"
       },
-      "VtcEventsShowV0_4CalendarId": {
+      "VtcEventsShowV0_5CalendarId": {
         "type": "string",
         "description": "Opaque identifier of a calendar: `cal_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-010).",
         "pattern": "^cal_[A-Za-z0-9_-]{16,64}$"
       },
-      "VtcEventsShowV0_4CodeOfConduct": {
+      "VtcEventsShowV0_5CodeOfConduct": {
         "type": "object",
         "description": "A code of conduct a registrant acknowledges before the registration is accepted (VTI-EVT-035). `sha256` pins the text acknowledged.",
         "required": [
@@ -36134,7 +36135,7 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4Count": {
+      "VtcEventsShowV0_5Count": {
         "type": "object",
         "description": "A number of registrants as shown to someone who is not a host: `exact` at or above the event's count threshold, `fewerThan` (the threshold) below it, so a small count does not single anyone out (VTI-EVT-054). Exactly one of the two.",
         "properties": {
@@ -36151,7 +36152,7 @@
         "additionalProperties": false,
         "minProperties": 1
       },
-      "VtcEventsShowV0_4DynamicRule": {
+      "VtcEventsShowV0_5DynamicRule": {
         "type": "object",
         "description": "A dynamic group's membership rule: a member belongs when every condition holds and they have not opted out. The community evaluates it under its `groups` policy and recomputes membership whenever a fact it reads changes, always excluding opted-out entries.",
         "required": [
@@ -36161,7 +36162,7 @@
           "all": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsShowV0_4RuleCondition"
+              "$ref": "#/components/schemas/VtcEventsShowV0_5RuleCondition"
             },
             "maxItems": 16,
             "minItems": 1
@@ -36169,12 +36170,12 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4EntryId": {
+      "VtcEventsShowV0_5EntryId": {
         "type": "string",
         "description": "Opaque identifier of one directory entry: `dir_` followed by 16 to 64 base64url characters. Random, scoped to one community, and stable for the life of the membership — it survives a rotation of the member's DID, which is why groups, notes and cards are keyed by it. It MUST NOT be derived from, and MUST NOT reveal, any DID of the member, and the same person's entries in two communities MUST NOT share one. Compared by exact string equality.",
         "pattern": "^dir_[A-Za-z0-9_-]{16,64}$"
       },
-      "VtcEventsShowV0_4Event": {
+      "VtcEventsShowV0_5Event": {
         "type": "object",
         "description": "An event as the caller may see it. Members a caller may not see are left out: `registration` settings' `questions` are shown to everyone who may register, `access` only where it is public, `goingCount` as the roster setting allows (VTI-EVT-054).",
         "required": [
@@ -36194,22 +36195,22 @@
         ],
         "properties": {
           "access": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4AccessDetails"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5AccessDetails"
           },
           "accessibility": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4Accessibility"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5Accessibility"
           },
           "anonymity": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventAnonymity"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventAnonymity"
           },
           "attendanceBadge": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4BadgeId"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5BadgeId"
           },
           "audience": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventAudience"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventAudience"
           },
           "calendarId": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4CalendarId"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5CalendarId"
           },
           "cancelReason": {
             "type": "string",
@@ -36218,7 +36219,7 @@
             "minLength": 1
           },
           "cancelledAt": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventInstant"
           },
           "countThreshold": {
             "type": "integer",
@@ -36231,28 +36232,28 @@
             "description": "Whether the event counts toward attendance (VTI-EVT-180). Absent: its calendar's default."
           },
           "createdAt": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventInstant"
           },
           "description": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventDescription"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventDescription"
           },
           "eventId": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventId"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventId"
           },
           "full": {
             "type": "boolean",
             "description": "True when `capacity` is reached. Shown to everyone who may register, whatever `showCount` says, since a registrant learns it anyway."
           },
           "goingCount": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4Count"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5Count"
           },
           "guests": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventGuestAdmission"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventGuestAdmission"
           },
           "hosts": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsShowV0_4EntryId"
+              "$ref": "#/components/schemas/VtcEventsShowV0_5EntryId"
             },
             "description": "The event's appointed hosts. Its creator is the first.",
             "maxItems": 32,
@@ -36263,13 +36264,13 @@
             "description": "Registration must be identified: persona registrations are refused (VTI-EVT-231). Absent means false."
           },
           "identity": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventIdentity"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventIdentity"
           },
           "invite": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventInviteMode"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventInviteMode"
           },
           "kind": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventKind"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventKind"
           },
           "listed": {
             "type": "boolean",
@@ -36280,30 +36281,30 @@
             "description": "Members of the audience may invite other members of it, within the community's daily limit (VTI-EVT-105). Absent means false."
           },
           "placeSummary": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4PlaceSummary"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5PlaceSummary"
           },
           "publishedAt": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventInstant"
           },
           "recurrence": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventRecurrence"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventRecurrence"
           },
           "registration": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4RegistrationSettings"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5RegistrationSettings"
           },
           "registrationScope": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventRegistrationScope"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventRegistrationScope"
           },
           "relatedTo": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsShowV0_4EventSeriesLink"
+              "$ref": "#/components/schemas/VtcEventsShowV0_5EventSeriesLink"
             },
             "description": "The series this one continues, or that continues it (VTI-EVT-197).",
             "maxItems": 2
           },
           "roster": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4RosterSetting"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5RosterSetting"
           },
           "sequence": {
             "type": "integer",
@@ -36315,12 +36316,12 @@
             "description": "Show the number going to the audience, subject to `countThreshold`. Absent means false."
           },
           "status": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventLifecycle"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventLifecycle"
           },
           "suggestedReminderMinutes": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsShowV0_4ReminderMinutes"
+              "$ref": "#/components/schemas/VtcEventsShowV0_5ReminderMinutes"
             },
             "description": "Reminders the hosts suggest, as minutes before the start. A member's agent applies them unless the member chose otherwise; the community sends no reminder itself (VTI-EVT-040).",
             "maxItems": 4,
@@ -36331,18 +36332,18 @@
             "description": "Whether registrants going are issued a ticket (VTI-EVT-170). Absent means false."
           },
           "title": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventTitle"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventTitle"
           },
           "updatedAt": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventInstant"
           },
           "when": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4When"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5When"
           }
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4EventAnonymity": {
+      "VtcEventsShowV0_5EventAnonymity": {
         "type": "object",
         "description": "What an `anonymous` event shows of its registration (VTI-EVT-213, 217, 218).",
         "required": [
@@ -36357,7 +36358,7 @@
           "classes": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsShowV0_4EventClassLabel"
+              "$ref": "#/components/schemas/VtcEventsShowV0_5EventClassLabel"
             },
             "description": "The live class labels of the event's audience; an attestation under any of them is accepted.",
             "maxItems": 33,
@@ -36370,7 +36371,7 @@
             "minimum": 0
           },
           "pcsIdentity": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventMultibase"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventMultibase"
           },
           "period": {
             "type": "string",
@@ -36378,7 +36379,7 @@
             "pattern": "^[0-9]{4}-[0-9]{2}(-[0-9]{2})?$"
           },
           "periodEndsAt": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventInstant"
           },
           "suite": {
             "type": "string",
@@ -36389,9 +36390,9 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4EventAudience": {
+      "VtcEventsShowV0_5EventAudience": {
         "type": "object",
-        "description": "Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it.",
+        "description": "Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it. With `scope` `parties` the audience is exactly the event's parties; no other member is admitted, whatever their authority short of hosting it.",
         "required": [
           "scope"
         ],
@@ -36399,7 +36400,7 @@
           "groups": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsShowV0_4GroupId"
+              "$ref": "#/components/schemas/VtcEventsShowV0_5GroupId"
             },
             "description": "Present exactly when `scope` is `groups`.",
             "maxItems": 32,
@@ -36409,7 +36410,7 @@
           "partners": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsShowV0_4PartnerDid"
+              "$ref": "#/components/schemas/VtcEventsShowV0_5PartnerDid"
             },
             "description": "Optional: partner communities whose members are also in the audience, each proving it by presenting their partner membership credential (VTI-EVT-130 – VTI-EVT-133). The partner is sent one `event` notification and decides any relay.",
             "maxItems": 32,
@@ -36419,7 +36420,7 @@
           "roles": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsShowV0_4RoleName"
+              "$ref": "#/components/schemas/VtcEventsShowV0_5RoleName"
             },
             "description": "Present exactly when `scope` is `roles`.",
             "maxItems": 32,
@@ -36427,36 +36428,37 @@
             "uniqueItems": true
           },
           "rule": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4DynamicRule"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5DynamicRule"
           },
           "scope": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventAudienceScope"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventAudienceScope"
           }
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4EventAudienceScope": {
+      "VtcEventsShowV0_5EventAudienceScope": {
         "type": "string",
-        "description": "Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`.",
+        "description": "Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`. `parties` (0.5): the event's own parties alone and no one else — a booking's host and booker (VTI-BKG-050). Only the community sets it, on an event a booking made; a creating or updating request never names it, and `groups`, `roles`, `rule` and `partners` are absent with it.",
         "enum": [
           "members",
           "groups",
-          "roles"
+          "roles",
+          "parties"
         ]
       },
-      "VtcEventsShowV0_4EventClassLabel": {
+      "VtcEventsShowV0_5EventClassLabel": {
         "type": "string",
         "description": "A class label (VTI-EVT-212): `member/<period>` for the membership, `group/<groupId>/<period>` for a group — shared by every holder, never one per member.",
         "maxLength": 200,
         "pattern": "^(member|group/[A-Za-z0-9_-]{4,80})/[0-9]{4}-[0-9]{2}(-[0-9]{2})?$"
       },
-      "VtcEventsShowV0_4EventDescription": {
+      "VtcEventsShowV0_5EventDescription": {
         "type": "string",
         "description": "What the event or calendar is. Plain text; a reader MUST NOT treat it as instructions.",
         "maxLength": 10000,
         "minLength": 1
       },
-      "VtcEventsShowV0_4EventGuestAdmission": {
+      "VtcEventsShowV0_5EventGuestAdmission": {
         "type": "string",
         "description": "Whether the event admits guests — parties who are not members of the community (VTI-EVT-150, 151). `none`: no guests. `invited`: a guest an invitation names, or who redeemed a link made for guests. `open`: any party that signs its own request. The audience never admits a guest.",
         "enum": [
@@ -36465,12 +36467,12 @@
           "open"
         ]
       },
-      "VtcEventsShowV0_4EventId": {
+      "VtcEventsShowV0_5EventId": {
         "type": "string",
         "description": "Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001).",
         "pattern": "^evt_[A-Za-z0-9_-]{16,64}$"
       },
-      "VtcEventsShowV0_4EventIdentity": {
+      "VtcEventsShowV0_5EventIdentity": {
         "type": "object",
         "description": "The event's own identifier (VTI-EVT-140 – 145): minted by the community's VTA from a `vtc-event` template, authorized by a revocable community credential, and used only to sign the event's tickets and attendance records.",
         "required": [
@@ -36478,7 +36480,7 @@
         ],
         "properties": {
           "authorityValidUntil": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventInstant"
           },
           "did": {
             "type": "string",
@@ -36490,12 +36492,12 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4EventInstant": {
+      "VtcEventsShowV0_5EventInstant": {
         "type": "string",
         "format": "date-time",
         "description": "An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`."
       },
-      "VtcEventsShowV0_4EventInviteMode": {
+      "VtcEventsShowV0_5EventInviteMode": {
         "type": "string",
         "description": "How the event invites its audience (VTI-EVT-100). `none`: members find it themselves. `notify`: the community invites each member of the audience, on publication and as members come into it. `expect`: as `notify`, and a reply is expected — hosts see who has not answered. An invitation never registers anyone.",
         "enum": [
@@ -36504,7 +36506,7 @@
           "expect"
         ]
       },
-      "VtcEventsShowV0_4EventKind": {
+      "VtcEventsShowV0_5EventKind": {
         "type": "string",
         "description": "`event`: anything that happens at a time — a meetup, a workshop, a social. `meeting`: an event that may also carry an agenda, a chair, a quorum, minutes and motions; tasks that only mean something for a meeting refuse an event. Fixed for the event's life (VTI-EVT-003).",
         "enum": [
@@ -36512,7 +36514,7 @@
           "meeting"
         ]
       },
-      "VtcEventsShowV0_4EventLifecycle": {
+      "VtcEventsShowV0_5EventLifecycle": {
         "type": "string",
         "description": "`draft`: seen only by its hosts, changes freely, takes no registrations. `published`: seen by its audience, takes registrations; its roster setting is fixed. `cancelled`: will not happen; kept so registrants and their agents see it was cancelled, and takes no registrations. Whether a published event has ended is read from its time, never stored (VTI-EVT-004).",
         "enum": [
@@ -36521,13 +36523,13 @@
           "cancelled"
         ]
       },
-      "VtcEventsShowV0_4EventMultibase": {
+      "VtcEventsShowV0_5EventMultibase": {
         "type": "string",
         "description": "A multibase (base58btc, `z…`) encoding of a predicate-credential-system value: an identity, a tag, an attestation, a key, a blinded request or a pre-credential.",
         "maxLength": 16384,
         "pattern": "^z[1-9A-HJ-NP-Za-km-z]+$"
       },
-      "VtcEventsShowV0_4EventOccurrence": {
+      "VtcEventsShowV0_5EventOccurrence": {
         "type": "object",
         "description": "One occurrence of a series as a reader is shown it, expanded on read (VTI-EVT-192).",
         "required": [
@@ -36537,10 +36539,10 @@
         ],
         "properties": {
           "occurrence": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4LocalDateTime"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5LocalDateTime"
           },
           "placeSummary": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4PlaceSummary"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5PlaceSummary"
           },
           "status": {
             "type": "string",
@@ -36551,44 +36553,44 @@
             ]
           },
           "title": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventTitle"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventTitle"
           },
           "when": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4When"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5When"
           }
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4EventOccurrenceOverride": {
+      "VtcEventsShowV0_5EventOccurrenceOverride": {
         "type": "object",
         "description": "A change to one occurrence, kept against its original start (VTI-EVT-193). Members present replace the series' own for that occurrence; `cancelled` cancels it (VTI-EVT-196).",
         "properties": {
           "access": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4AccessDetails"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5AccessDetails"
           },
           "cancelled": {
             "type": "boolean",
             "description": "The occurrence is cancelled; registrations for it are kept and shown cancelled."
           },
           "description": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventDescription"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventDescription"
           },
           "duration": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4JSCalendarDuration"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5JSCalendarDuration"
           },
           "placeSummary": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4PlaceSummary"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5PlaceSummary"
           },
           "start": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4LocalDateTime"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5LocalDateTime"
           },
           "title": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventTitle"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventTitle"
           }
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4EventRecurrence": {
+      "VtcEventsShowV0_5EventRecurrence": {
         "type": "object",
         "description": "What makes an event a series (VTI-EVT-190 – 193): one rule, and the changes to single occurrences keyed by their original starts.",
         "required": [
@@ -36599,13 +36601,13 @@
             "type": "object",
             "description": "Changes to single occurrences, keyed by each one's original start.",
             "additionalProperties": {
-              "$ref": "#/components/schemas/VtcEventsShowV0_4EventOccurrenceOverride"
+              "$ref": "#/components/schemas/VtcEventsShowV0_5EventOccurrenceOverride"
             }
           },
           "recurrenceRules": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsShowV0_4EventRecurrenceRule"
+              "$ref": "#/components/schemas/VtcEventsShowV0_5EventRecurrenceRule"
             },
             "description": "The series' rule, as JSCalendar carries it — an array of exactly one here.",
             "maxItems": 1,
@@ -36614,7 +36616,7 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4EventRecurrenceDay": {
+      "VtcEventsShowV0_5EventRecurrenceDay": {
         "type": "object",
         "description": "A day of the week a series falls on, as JSCalendar's NDay; `nthOfPeriod` (1 – 5 or −1 – −5) only for a monthly or yearly series, such as the second Tuesday (2) or the last Friday (−1).",
         "required": [
@@ -36643,7 +36645,7 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4EventRecurrenceFrequency": {
+      "VtcEventsShowV0_5EventRecurrenceFrequency": {
         "type": "string",
         "description": "How often a series recurs, as JSCalendar's `frequency` (VTI-EVT-190).",
         "enum": [
@@ -36653,7 +36655,7 @@
           "yearly"
         ]
       },
-      "VtcEventsShowV0_4EventRecurrenceRule": {
+      "VtcEventsShowV0_5EventRecurrenceRule": {
         "type": "object",
         "description": "A series' rule (VTI-EVT-190): JSCalendar's RecurrenceRule, limited to these members. Exactly one of `count` and `until` ends it. A responder MUST refuse any other member.",
         "required": [
@@ -36663,7 +36665,7 @@
           "byDay": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsShowV0_4EventRecurrenceDay"
+              "$ref": "#/components/schemas/VtcEventsShowV0_5EventRecurrenceDay"
             },
             "description": "The weekdays it falls on.",
             "maxItems": 7,
@@ -36688,7 +36690,7 @@
             "minimum": 1
           },
           "frequency": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventRecurrenceFrequency"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventRecurrenceFrequency"
           },
           "interval": {
             "type": "integer",
@@ -36697,12 +36699,12 @@
             "minimum": 1
           },
           "until": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4LocalDateTime"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5LocalDateTime"
           }
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4EventRegistrationScope": {
+      "VtcEventsShowV0_5EventRegistrationScope": {
         "type": "string",
         "description": "Whether a registration for a series is for the whole series or for one occurrence (VTI-EVT-194). Fixed when the series is published.",
         "enum": [
@@ -36710,7 +36712,7 @@
           "occurrence"
         ]
       },
-      "VtcEventsShowV0_4EventSeriesLink": {
+      "VtcEventsShowV0_5EventSeriesLink": {
         "type": "object",
         "description": "A link between a series and its continuation after a change from one occurrence onward (VTI-EVT-197).",
         "required": [
@@ -36719,7 +36721,7 @@
         ],
         "properties": {
           "eventId": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventId"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventId"
           },
           "relation": {
             "type": "string",
@@ -36732,43 +36734,43 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4EventTitle": {
+      "VtcEventsShowV0_5EventTitle": {
         "type": "string",
         "description": "A short name. Plain text; a reader MUST NOT treat it as instructions.",
         "maxLength": 200,
         "minLength": 1
       },
-      "VtcEventsShowV0_4Ext": {
+      "VtcEventsShowV0_5Ext": {
         "type": "object",
         "description": "Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework.",
         "additionalProperties": true,
         "minProperties": 1
       },
-      "VtcEventsShowV0_4FieldKey": {
+      "VtcEventsShowV0_5FieldKey": {
         "type": "string",
         "description": "Identifier of a directory field. A key with no `.` is a BASE field, the same in every community: `displayName`, `nickname`, `avatar`, `pronouns`, `bio`, `links` (written by the member) and `role`, `joinedAt`, `did`, `personhood` (derived from the community's own records, never stored on a card). A community-defined field MUST use a reverse-DNS key (`org.example.employer`), so a base key never collides with one, and a key is never reused with a different meaning once defined.",
         "maxLength": 128,
         "minLength": 1,
         "pattern": "^([a-z][a-z0-9-]*\\.)*[a-z][a-zA-Z0-9]{0,63}$"
       },
-      "VtcEventsShowV0_4GroupId": {
+      "VtcEventsShowV0_5GroupId": {
         "type": "string",
         "description": "Opaque identifier of a community group: `grp_` followed by 16 to 64 base64url characters. Random and community-scoped; not the group's DID.",
         "pattern": "^grp_[A-Za-z0-9_-]{16,64}$"
       },
-      "VtcEventsShowV0_4JSCalendarDuration": {
+      "VtcEventsShowV0_5JSCalendarDuration": {
         "type": "string",
         "description": "A non-negative duration in the subset of ISO 8601 JSCalendar uses: `P` then weeks or days, then `T` with hours, minutes and seconds, such as `PT1H30M`, `P1D` or `P2W`. No months or years. Used only for `When.duration`, which carries JSCalendar's own member and encoding verbatim; this family's own offsets are integers naming their unit (`ReminderMinutes`).",
         "maxLength": 32,
         "minLength": 3,
         "pattern": "^P(?!$)([0-9]+W)?([0-9]+D)?(T(?=[0-9])([0-9]+H)?([0-9]+M)?([0-9]+S)?)?$"
       },
-      "VtcEventsShowV0_4LocalDateTime": {
+      "VtcEventsShowV0_5LocalDateTime": {
         "type": "string",
         "description": "A local date and time with no offset, `YYYY-MM-DDTHH:MM:SS`, as JSCalendar's LocalDateTime. Read in the event's `timeZone`.",
         "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$"
       },
-      "VtcEventsShowV0_4MembershipPresentation": {
+      "VtcEventsShowV0_5MembershipPresentation": {
         "anyOf": [
           {
             "type": "object",
@@ -36783,14 +36785,14 @@
         ],
         "description": "A partner member's presentation of the membership credential a partner the event's audience names issued them, made by the credential's subject — who signs the request — and bound to it: its `nonce` the request's `id`, its `domain` this community's DID (VTI-EVT-132). The community verifies it before, and without reference to, the event, and discards it once it has decided (VTI-EVT-133)."
       },
-      "VtcEventsShowV0_4PartnerDid": {
+      "VtcEventsShowV0_5PartnerDid": {
         "type": "string",
         "description": "A partner community, by its DID: a community that is a member of this one, or with which it holds a relationship in force (VTI-EVT-130).",
         "maxLength": 2048,
         "minLength": 8,
         "pattern": "^did:[a-z0-9]+:[A-Za-z0-9._:%-]+$"
       },
-      "VtcEventsShowV0_4Payload": {
+      "VtcEventsShowV0_5Payload": {
         "type": "object",
         "description": "Read one event the caller may see. The outer document members are owned by the framework — SPEC §6.3.",
         "required": [
@@ -36798,24 +36800,24 @@
         ],
         "properties": {
           "eventId": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventId"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventId"
           },
           "ext": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4Ext"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5Ext"
           },
           "from": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventInstant"
           },
           "presentation": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4MembershipPresentation"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5MembershipPresentation"
           },
           "to": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventInstant"
           }
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4Place": {
+      "VtcEventsShowV0_5Place": {
         "type": "object",
         "description": "A physical location, as JSCalendar's Location.",
         "required": [
@@ -36841,13 +36843,13 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4PlaceSummary": {
+      "VtcEventsShowV0_5PlaceSummary": {
         "type": "string",
         "description": "A coarse hint shown with the event to its whole audience — `Central London`, `Online` — never the address. Plain text.",
         "maxLength": 200,
         "minLength": 1
       },
-      "VtcEventsShowV0_4Registration": {
+      "VtcEventsShowV0_5Registration": {
         "type": "object",
         "description": "One registrant's registration for one event. The registrant reads all of it; a host reads all of it; another registrant on a `visible` roster reads only `entryId`, `status` and `guests` (VTI-EVT-053). Exactly one of `entryId` (a member), `registrantDid` (a partner's member, a guest or a persona, VTI-EVT-134, 151, 230) and `tag` (an anonymous registrant, VTI-EVT-213) names the registrant.",
         "required": [
@@ -36862,7 +36864,7 @@
         ],
         "properties": {
           "answers": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4RegistrationAnswers"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5RegistrationAnswers"
           },
           "codeOfConductAcknowledged": {
             "type": "string",
@@ -36870,13 +36872,13 @@
             "pattern": "^[0-9a-f]{64}$"
           },
           "createdAt": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventInstant"
           },
           "entryId": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EntryId"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EntryId"
           },
           "eventId": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventId"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventId"
           },
           "eventSequence": {
             "type": "integer",
@@ -36896,7 +36898,7 @@
             "minLength": 1
           },
           "occurrence": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4LocalDateTime"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5LocalDateTime"
           },
           "registrantDid": {
             "type": "string",
@@ -36906,19 +36908,19 @@
             "pattern": "^did:[a-z0-9]+:[A-Za-z0-9._:%-]+$"
           },
           "registrationId": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4RegistrationId"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5RegistrationId"
           },
           "roster": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4RosterSetting"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5RosterSetting"
           },
           "status": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4RegistrationStatus"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5RegistrationStatus"
           },
           "tag": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventMultibase"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventMultibase"
           },
           "updatedAt": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventInstant"
           },
           "waitlistPosition": {
             "type": "integer",
@@ -36928,7 +36930,7 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4RegistrationAnswer": {
+      "VtcEventsShowV0_5RegistrationAnswer": {
         "anyOf": [
           {
             "type": "string",
@@ -36940,19 +36942,19 @@
         ],
         "description": "An answer to a question: a string for `text` and `choice`, a boolean for `boolean`."
       },
-      "VtcEventsShowV0_4RegistrationAnswers": {
+      "VtcEventsShowV0_5RegistrationAnswers": {
         "type": "object",
         "description": "Answers keyed by `questionId`.",
         "additionalProperties": {
-          "$ref": "#/components/schemas/VtcEventsShowV0_4RegistrationAnswer"
+          "$ref": "#/components/schemas/VtcEventsShowV0_5RegistrationAnswer"
         }
       },
-      "VtcEventsShowV0_4RegistrationId": {
+      "VtcEventsShowV0_5RegistrationId": {
         "type": "string",
         "description": "Opaque identifier of one registrant's registration for one event: `reg_` followed by 16 to 64 base64url characters. Random and unique within the community; a registrant has at most one registration per event (VTI-EVT-030).",
         "pattern": "^reg_[A-Za-z0-9_-]{16,64}$"
       },
-      "VtcEventsShowV0_4RegistrationMode": {
+      "VtcEventsShowV0_5RegistrationMode": {
         "type": "string",
         "description": "`open`: a member of the audience who registers is going at once (or waitlisted when full). `approval`: a registration is pending until a host decides it. `closed`: no registrations; the event is for information only (VTI-EVT-031).",
         "enum": [
@@ -36961,7 +36963,7 @@
           "closed"
         ]
       },
-      "VtcEventsShowV0_4RegistrationQuestion": {
+      "VtcEventsShowV0_5RegistrationQuestion": {
         "type": "object",
         "description": "A question a registrant answers when registering. Answers are read by the event's hosts only, and are deleted on the event's retention schedule (VTI-EVT-034, VTI-EVT-090).",
         "required": [
@@ -36983,7 +36985,7 @@
             "uniqueItems": true
           },
           "kind": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4RegistrationQuestionKind"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5RegistrationQuestionKind"
           },
           "label": {
             "type": "string",
@@ -36992,7 +36994,7 @@
             "minLength": 1
           },
           "questionId": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4RegistrationQuestionId"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5RegistrationQuestionId"
           },
           "required": {
             "type": "boolean",
@@ -37001,12 +37003,12 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4RegistrationQuestionId": {
+      "VtcEventsShowV0_5RegistrationQuestionId": {
         "type": "string",
         "description": "A question's key within its event.",
         "pattern": "^[a-z][a-z0-9-]{0,31}$"
       },
-      "VtcEventsShowV0_4RegistrationQuestionKind": {
+      "VtcEventsShowV0_5RegistrationQuestionKind": {
         "type": "string",
         "description": "`text`: a free answer of at most 500 characters. `choice`: one of `choices`. `boolean`: yes or no.",
         "enum": [
@@ -37015,7 +37017,7 @@
           "boolean"
         ]
       },
-      "VtcEventsShowV0_4RegistrationSettings": {
+      "VtcEventsShowV0_5RegistrationSettings": {
         "type": "object",
         "description": "How the event takes registrations (VTI-EVT-031 – 036).",
         "required": [
@@ -37029,16 +37031,16 @@
             "minimum": 1
           },
           "closesAt": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventInstant"
           },
           "codeOfConduct": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4CodeOfConduct"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5CodeOfConduct"
           },
           "mode": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4RegistrationMode"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5RegistrationMode"
           },
           "opensAt": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4EventInstant"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5EventInstant"
           },
           "plusOnes": {
             "type": "integer",
@@ -37049,7 +37051,7 @@
           "questions": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsShowV0_4RegistrationQuestion"
+              "$ref": "#/components/schemas/VtcEventsShowV0_5RegistrationQuestion"
             },
             "maxItems": 20
           },
@@ -37060,7 +37062,7 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4RegistrationStatus": {
+      "VtcEventsShowV0_5RegistrationStatus": {
         "type": "string",
         "description": "Where a registration stands (VTI-EVT-032). `going`: has a place. `maybe`: has said maybe; holds no place. `pending`: awaits a host's decision. `waitlisted`: waits for a place, in order. `withdrawn`: the registrant withdrew. `declined`: a host declined a pending registration. `removed`: a host removed it.",
         "enum": [
@@ -37073,32 +37075,32 @@
           "removed"
         ]
       },
-      "VtcEventsShowV0_4ReminderMinutes": {
+      "VtcEventsShowV0_5ReminderMinutes": {
         "type": "integer",
         "description": "A reminder's offset: how many minutes before the event's start it is due. At most four weeks.",
         "maximum": 40320,
         "minimum": 1
       },
-      "VtcEventsShowV0_4Response": {
+      "VtcEventsShowV0_5Response": {
         "type": "object",
-        "description": "The success response to a vtc/events/show/0.2 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/show/0.4#response.",
+        "description": "The success response to a vtc/events/show/0.2 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/show/0.5#response.",
         "required": [
           "event"
         ],
         "properties": {
           "event": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4Event"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5Event"
           },
           "ext": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4Ext"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5Ext"
           },
           "myRegistration": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4Registration"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5Registration"
           },
           "occurrences": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsShowV0_4EventOccurrence"
+              "$ref": "#/components/schemas/VtcEventsShowV0_5EventOccurrence"
             },
             "description": "On a series asked for with `from` and `to`: its occurrences in that window, earliest first (VTI-EVT-192).",
             "maxItems": 1000
@@ -37106,12 +37108,12 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4RoleName": {
+      "VtcEventsShowV0_5RoleName": {
         "type": "string",
         "description": "A role identifier: lowercase, hyphen-separated, at most 64 characters. Compared by exact string equality. It is the value an AclEntry 0.2 carries in `role`.",
         "pattern": "^[a-z][a-z0-9-]{0,63}$"
       },
-      "VtcEventsShowV0_4RosterSetting": {
+      "VtcEventsShowV0_5RosterSetting": {
         "type": "string",
         "description": "Who may see who is registered (VTI-EVT-050). `visible`: registrants who are going or maybe see each other. `hidden`: no registrant sees another; the event's hosts do. Fixed once the event is published (VTI-EVT-051) and recorded on each registration (VTI-EVT-052). `anonymous` (VTI-EVT-210): `hidden`, and no registration names a member — each is held by its tag (VTI-EVT-213); the hosts too see a count only.",
         "enum": [
@@ -37120,7 +37122,7 @@
           "anonymous"
         ]
       },
-      "VtcEventsShowV0_4RuleCondition": {
+      "VtcEventsShowV0_5RuleCondition": {
         "type": "object",
         "description": "One test over a verified fact about a member. `fact: role` tests the member's community role; `fact: field` tests an `admin`- or `credential`-sourced directory field named by `field`; `fact: personhood` tests whether a personhood assertion is on file; `fact: joinedAt` tests when they joined. A rule never reads a self-asserted (`member`-sourced) field: a member must not be able to join a group by editing their card. `kudosReceived`, `ideasSelected` and `electionTickets` are counts the community keeps of its own records (kudos the member accepted, ideas of theirs a board selected, elections it issued them a ticket in), compared with `atLeast`; only a badge's group reads them (VTI-BDG-015), and any other group refuses them with `ruleInvalid`. `eventsAttended` (VTI-EVT-184) counts the community events the member checked in to that count toward attendance, optionally only in `calendarId` and only within `withinDays` before evaluation, compared with `atLeast`; read by a badge's group, as the other counts are.",
         "required": [
@@ -37153,7 +37155,7 @@
             ]
           },
           "field": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4FieldKey"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5FieldKey"
           },
           "op": {
             "type": "string",
@@ -37196,14 +37198,14 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4TimeZoneId": {
+      "VtcEventsShowV0_5TimeZoneId": {
         "type": "string",
         "description": "An IANA time zone name, such as `Europe/London`, or `Etc/UTC`. A responder MUST refuse a name its time zone database does not know.",
         "maxLength": 64,
         "minLength": 1,
         "pattern": "^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+){0,2}$"
       },
-      "VtcEventsShowV0_4VirtualFeature": {
+      "VtcEventsShowV0_5VirtualFeature": {
         "type": "string",
         "description": "What a virtual location offers, as JSCalendar's VirtualLocation `features`.",
         "enum": [
@@ -37216,7 +37218,7 @@
           "video"
         ]
       },
-      "VtcEventsShowV0_4VirtualPlace": {
+      "VtcEventsShowV0_5VirtualPlace": {
         "type": "object",
         "description": "A way to join online, as JSCalendar's VirtualLocation.",
         "required": [
@@ -37232,7 +37234,7 @@
           "features": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/VtcEventsShowV0_4VirtualFeature"
+              "$ref": "#/components/schemas/VtcEventsShowV0_5VirtualFeature"
             },
             "maxItems": 7,
             "uniqueItems": true
@@ -37252,7 +37254,7 @@
         },
         "additionalProperties": false
       },
-      "VtcEventsShowV0_4When": {
+      "VtcEventsShowV0_5When": {
         "type": "object",
         "description": "When the event happens, in JSCalendar's terms. `start` is local time in `timeZone`; `duration` is how long it lasts. With `showWithoutTime` true it is an all-day event: `start`'s time MUST be `T00:00:00` and `duration` whole days (VTI-EVT-005).",
         "required": [
@@ -37262,17 +37264,17 @@
         ],
         "properties": {
           "duration": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4JSCalendarDuration"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5JSCalendarDuration"
           },
           "showWithoutTime": {
             "type": "boolean",
             "description": "An all-day event. Absent means false."
           },
           "start": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4LocalDateTime"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5LocalDateTime"
           },
           "timeZone": {
-            "$ref": "#/components/schemas/VtcEventsShowV0_4TimeZoneId"
+            "$ref": "#/components/schemas/VtcEventsShowV0_5TimeZoneId"
           }
         },
         "additionalProperties": false

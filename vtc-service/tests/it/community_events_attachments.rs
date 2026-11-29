@@ -35,7 +35,8 @@ const ROOM: &str = "did:webvh:QmNoSuchRoom:rooms.example:none";
 
 fn uri(task: &str) -> String {
     let v = match task {
-        "create" | "update" | "show" | "list" | "publish" | "cancel" => "0.4",
+        "show" | "list" => "0.5",
+        "create" | "update" | "publish" | "cancel" => "0.4",
         "registrations/register" | "registrations/withdraw" => "0.3",
         _ => "0.1",
     };

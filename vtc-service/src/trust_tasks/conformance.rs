@@ -3444,8 +3444,8 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611", "hosts": ["dir_PriyaNatarajan000"]}"##).unwrap()
         ),
         checked!(
-            s::events::list::v0_4::Payload,
-            s::events::list::v0_4::Response,
+            s::events::list::v0_5::Payload,
+            s::events::list::v0_5::Response,
             serde_json::from_str::<Value>(r##"{"from": "2026-11-30T00:00:00Z", "to": "2027-01-01T00:00:00Z", "limit": 50}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"items": [{"event": {"eventId": "evt_S0lderIntroNov2026", "calendarId": "cal_ElectronicsCal00001", "kind": "event", "status": "published", "title": "Intro to Soldering", "description": "Learn to solder through-hole parts and build a blinking LED badge to take home. Suitable for complete beginners.", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "placeSummary": "Riverside, near the station", "audience": {"scope": "groups", "groups": ["grp_ElectronicsGrp00001"]}, "registration": {"mode": "approval", "capacity": 12, "waitlist": true, "plusOnes": 1, "questions": [{"questionId": "dietary", "label": "Any dietary needs?", "kind": "text"}, {"questionId": "experience", "label": "Have you soldered before?", "kind": "choice", "choices": ["Never", "A little", "Often"], "required": true}]}, "roster": "hidden", "showCount": true, "countThreshold": 5, "listed": true, "accessibility": {"stepFree": true, "quietSpace": true}, "suggestedReminderMinutes": [1440, 60], "hosts": ["dir_Pr1yaNatarajan00"], "goingCount": {"exact": 9}, "full": false, "sequence": 0, "createdAt": "2026-11-20T09:00:01Z", "updatedAt": "2026-11-20T09:30:01Z", "publishedAt": "2026-11-20T09:30:01Z"}, "myStatus": "going"}]}"##).unwrap()
         ),
@@ -3829,8 +3829,8 @@ fn table() -> Vec<Conformance> {
         ),
 
         checked!(
-            s::events::show::v0_4::Payload,
-            s::events::show::v0_4::Response,
+            s::events::show::v0_5::Payload,
+            s::events::show::v0_5::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_S0lderIntroNov2026"}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"event": {"eventId": "evt_S0lderIntroNov2026", "calendarId": "cal_ElectronicsCal00001", "kind": "event", "status": "published", "title": "Intro to Soldering", "description": "Learn to solder through-hole parts and build a blinking LED badge to take home. Suitable for complete beginners.", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "placeSummary": "Riverside, near the station", "audience": {"scope": "groups", "groups": ["grp_ElectronicsGrp00001"]}, "registration": {"mode": "approval", "capacity": 12, "waitlist": true, "plusOnes": 1, "questions": [{"questionId": "dietary", "label": "Any dietary needs?", "kind": "text"}, {"questionId": "experience", "label": "Have you soldered before?", "kind": "choice", "choices": ["Never", "A little", "Often"], "required": true}]}, "roster": "hidden", "showCount": true, "countThreshold": 5, "listed": true, "accessibility": {"stepFree": true, "quietSpace": true}, "suggestedReminderMinutes": [1440, 60], "hosts": ["dir_Pr1yaNatarajan00"], "goingCount": {"exact": 9}, "full": false, "sequence": 0, "createdAt": "2026-11-20T09:00:01Z", "updatedAt": "2026-11-20T09:30:01Z", "publishedAt": "2026-11-20T09:30:01Z"}, "myRegistration": {"registrationId": "reg_Ad4L0vel4ceNov2026", "eventId": "evt_S0lderIntroNov2026", "entryId": "dir_AdaLovelace000001", "status": "going", "guests": 1, "answers": {"dietary": "Vegetarian", "experience": "Never"}, "roster": "hidden", "eventSequence": 0, "createdAt": "2026-11-21T08:12:00Z", "updatedAt": "2026-11-22T10:00:00Z"}}"##).unwrap()
         ),

@@ -11962,17 +11962,17 @@ export interface components {
             invitations: components["schemas"]["VtcEventsInvitationsSendV0_1EventInvitation"][];
         };
         /** @description Where the event happens and how to join it (VTI-EVT-060 – 063). Answered by vtc/events/access/show to a registrant who is going, from `revealAt` if set; included in the event itself only where `public` is true. */
-        VtcEventsListV0_4AccessDetails: {
+        VtcEventsListV0_5AccessDetails: {
             /** @description Anything else attendees need. Plain text. */
             notes?: string;
-            places?: components["schemas"]["VtcEventsListV0_4Place"][];
+            places?: components["schemas"]["VtcEventsListV0_5Place"][];
             /** @description Show the access details with the event to its whole audience. Absent means false. */
             public?: boolean;
-            revealAt?: components["schemas"]["VtcEventsListV0_4EventInstant"];
-            virtualPlaces?: components["schemas"]["VtcEventsListV0_4VirtualPlace"][];
+            revealAt?: components["schemas"]["VtcEventsListV0_5EventInstant"];
+            virtualPlaces?: components["schemas"]["VtcEventsListV0_5VirtualPlace"][];
         };
         /** @description What the event offers for access, as the host states it (VTI-EVT-036). Each flag absent means not stated, not that it is missing. */
-        VtcEventsListV0_4Accessibility: {
+        VtcEventsListV0_5Accessibility: {
             captions?: boolean;
             hearingLoop?: boolean;
             /** @description Anything else. Plain text. */
@@ -11982,123 +11982,123 @@ export interface components {
             stepFree?: boolean;
         };
         /** @description Opaque identifier of a badge: `bdg_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-BDG-001). */
-        VtcEventsListV0_4BadgeId: string;
+        VtcEventsListV0_5BadgeId: string;
         /** @description Opaque identifier of a calendar: `cal_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-010). */
-        VtcEventsListV0_4CalendarId: string;
+        VtcEventsListV0_5CalendarId: string;
         /** @description A code of conduct a registrant acknowledges before the registration is accepted (VTI-EVT-035). `sha256` pins the text acknowledged. */
-        VtcEventsListV0_4CodeOfConduct: {
+        VtcEventsListV0_5CodeOfConduct: {
             sha256: string;
             /** Format: uri */
             url: string;
         };
         /** @description A number of registrants as shown to someone who is not a host: `exact` at or above the event's count threshold, `fewerThan` (the threshold) below it, so a small count does not single anyone out (VTI-EVT-054). Exactly one of the two. */
-        VtcEventsListV0_4Count: {
+        VtcEventsListV0_5Count: {
             exact?: number;
             fewerThan?: number;
         };
         /** @description A dynamic group's membership rule: a member belongs when every condition holds and they have not opted out. The community evaluates it under its `groups` policy and recomputes membership whenever a fact it reads changes, always excluding opted-out entries. */
-        VtcEventsListV0_4DynamicRule: {
-            all: components["schemas"]["VtcEventsListV0_4RuleCondition"][];
+        VtcEventsListV0_5DynamicRule: {
+            all: components["schemas"]["VtcEventsListV0_5RuleCondition"][];
         };
         /** @description Opaque identifier of one directory entry: `dir_` followed by 16 to 64 base64url characters. Random, scoped to one community, and stable for the life of the membership — it survives a rotation of the member's DID, which is why groups, notes and cards are keyed by it. It MUST NOT be derived from, and MUST NOT reveal, any DID of the member, and the same person's entries in two communities MUST NOT share one. Compared by exact string equality. */
-        VtcEventsListV0_4EntryId: string;
+        VtcEventsListV0_5EntryId: string;
         /** @description An event as the caller may see it. Members a caller may not see are left out: `registration` settings' `questions` are shown to everyone who may register, `access` only where it is public, `goingCount` as the roster setting allows (VTI-EVT-054). */
-        VtcEventsListV0_4Event: {
-            access?: components["schemas"]["VtcEventsListV0_4AccessDetails"];
-            accessibility?: components["schemas"]["VtcEventsListV0_4Accessibility"];
-            anonymity?: components["schemas"]["VtcEventsListV0_4EventAnonymity"];
-            attendanceBadge?: components["schemas"]["VtcEventsListV0_4BadgeId"];
-            audience: components["schemas"]["VtcEventsListV0_4EventAudience"];
-            calendarId: components["schemas"]["VtcEventsListV0_4CalendarId"];
+        VtcEventsListV0_5Event: {
+            access?: components["schemas"]["VtcEventsListV0_5AccessDetails"];
+            accessibility?: components["schemas"]["VtcEventsListV0_5Accessibility"];
+            anonymity?: components["schemas"]["VtcEventsListV0_5EventAnonymity"];
+            attendanceBadge?: components["schemas"]["VtcEventsListV0_5BadgeId"];
+            audience: components["schemas"]["VtcEventsListV0_5EventAudience"];
+            calendarId: components["schemas"]["VtcEventsListV0_5CalendarId"];
             /** @description Present once cancelled, where the host gave one. Plain text. */
             cancelReason?: string;
-            cancelledAt?: components["schemas"]["VtcEventsListV0_4EventInstant"];
+            cancelledAt?: components["schemas"]["VtcEventsListV0_5EventInstant"];
             /** @description Below this many going, a count is shown as `fewerThan`. Absent means 5. */
             countThreshold?: number;
             /** @description Whether the event counts toward attendance (VTI-EVT-180). Absent: its calendar's default. */
             countsAttendance?: boolean;
-            createdAt: components["schemas"]["VtcEventsListV0_4EventInstant"];
-            description?: components["schemas"]["VtcEventsListV0_4EventDescription"];
-            eventId: components["schemas"]["VtcEventsListV0_4EventId"];
+            createdAt: components["schemas"]["VtcEventsListV0_5EventInstant"];
+            description?: components["schemas"]["VtcEventsListV0_5EventDescription"];
+            eventId: components["schemas"]["VtcEventsListV0_5EventId"];
             /** @description True when `capacity` is reached. Shown to everyone who may register, whatever `showCount` says, since a registrant learns it anyway. */
             full?: boolean;
-            goingCount?: components["schemas"]["VtcEventsListV0_4Count"];
-            guests?: components["schemas"]["VtcEventsListV0_4EventGuestAdmission"];
+            goingCount?: components["schemas"]["VtcEventsListV0_5Count"];
+            guests?: components["schemas"]["VtcEventsListV0_5EventGuestAdmission"];
             /** @description The event's appointed hosts. Its creator is the first. */
-            hosts?: components["schemas"]["VtcEventsListV0_4EntryId"][];
+            hosts?: components["schemas"]["VtcEventsListV0_5EntryId"][];
             /** @description Registration must be identified: persona registrations are refused (VTI-EVT-231). Absent means false. */
             identified?: boolean;
-            identity?: components["schemas"]["VtcEventsListV0_4EventIdentity"];
-            invite?: components["schemas"]["VtcEventsListV0_4EventInviteMode"];
-            kind: components["schemas"]["VtcEventsListV0_4EventKind"];
+            identity?: components["schemas"]["VtcEventsListV0_5EventIdentity"];
+            invite?: components["schemas"]["VtcEventsListV0_5EventInviteMode"];
+            kind: components["schemas"]["VtcEventsListV0_5EventKind"];
             /** @description Listed to its whole audience. An unlisted event is answered by vtc/events/show to a member of its audience who names it, and left out of vtc/events/list (VTI-EVT-022). */
             listed: boolean;
             /** @description Members of the audience may invite other members of it, within the community's daily limit (VTI-EVT-105). Absent means false. */
             membersMayInvite?: boolean;
-            placeSummary?: components["schemas"]["VtcEventsListV0_4PlaceSummary"];
-            publishedAt?: components["schemas"]["VtcEventsListV0_4EventInstant"];
-            recurrence?: components["schemas"]["VtcEventsListV0_4EventRecurrence"];
-            registration: components["schemas"]["VtcEventsListV0_4RegistrationSettings"];
-            registrationScope?: components["schemas"]["VtcEventsListV0_4EventRegistrationScope"];
+            placeSummary?: components["schemas"]["VtcEventsListV0_5PlaceSummary"];
+            publishedAt?: components["schemas"]["VtcEventsListV0_5EventInstant"];
+            recurrence?: components["schemas"]["VtcEventsListV0_5EventRecurrence"];
+            registration: components["schemas"]["VtcEventsListV0_5RegistrationSettings"];
+            registrationScope?: components["schemas"]["VtcEventsListV0_5EventRegistrationScope"];
             /** @description The series this one continues, or that continues it (VTI-EVT-197). */
-            relatedTo?: components["schemas"]["VtcEventsListV0_4EventSeriesLink"][];
-            roster: components["schemas"]["VtcEventsListV0_4RosterSetting"];
+            relatedTo?: components["schemas"]["VtcEventsListV0_5EventSeriesLink"][];
+            roster: components["schemas"]["VtcEventsListV0_5RosterSetting"];
             /** @description Incremented on every change of `when`, `access`, `status` or `kind` after publication — the changes a registrant must notice, as iTIP's SEQUENCE (VTI-EVT-006). */
             sequence: number;
             /** @description Show the number going to the audience, subject to `countThreshold`. Absent means false. */
             showCount?: boolean;
-            status: components["schemas"]["VtcEventsListV0_4EventLifecycle"];
+            status: components["schemas"]["VtcEventsListV0_5EventLifecycle"];
             /** @description Reminders the hosts suggest, as minutes before the start. A member's agent applies them unless the member chose otherwise; the community sends no reminder itself (VTI-EVT-040). */
-            suggestedReminderMinutes?: components["schemas"]["VtcEventsListV0_4ReminderMinutes"][];
+            suggestedReminderMinutes?: components["schemas"]["VtcEventsListV0_5ReminderMinutes"][];
             /** @description Whether registrants going are issued a ticket (VTI-EVT-170). Absent means false. */
             tickets?: boolean;
-            title: components["schemas"]["VtcEventsListV0_4EventTitle"];
-            updatedAt: components["schemas"]["VtcEventsListV0_4EventInstant"];
-            when: components["schemas"]["VtcEventsListV0_4When"];
+            title: components["schemas"]["VtcEventsListV0_5EventTitle"];
+            updatedAt: components["schemas"]["VtcEventsListV0_5EventInstant"];
+            when: components["schemas"]["VtcEventsListV0_5When"];
         };
         /** @description What an `anonymous` event shows of its registration (VTI-EVT-213, 217, 218). */
-        VtcEventsListV0_4EventAnonymity: {
+        VtcEventsListV0_5EventAnonymity: {
             /** @description The live class labels of the event's audience; an attestation under any of them is accepted. */
-            classes: components["schemas"]["VtcEventsListV0_4EventClassLabel"][];
+            classes: components["schemas"]["VtcEventsListV0_5EventClassLabel"][];
             /** @description How many members hold a credential for a live class of the audience in the current period (VTI-EVT-217). */
             holderCount: number;
-            pcsIdentity: components["schemas"]["VtcEventsListV0_4EventMultibase"];
+            pcsIdentity: components["schemas"]["VtcEventsListV0_5EventMultibase"];
             /** @description The community's current period. */
             period: string;
-            periodEndsAt: components["schemas"]["VtcEventsListV0_4EventInstant"];
+            periodEndsAt: components["schemas"]["VtcEventsListV0_5EventInstant"];
             /** @description The predicate-credential-system suite, as the community publishes it. */
             suite: string;
         };
-        /** @description Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it. */
-        VtcEventsListV0_4EventAudience: {
+        /** @description Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it. With `scope` `parties` the audience is exactly the event's parties; no other member is admitted, whatever their authority short of hosting it. */
+        VtcEventsListV0_5EventAudience: {
             /** @description Present exactly when `scope` is `groups`. */
-            groups?: components["schemas"]["VtcEventsListV0_4GroupId"][];
+            groups?: components["schemas"]["VtcEventsListV0_5GroupId"][];
             /** @description Optional: partner communities whose members are also in the audience, each proving it by presenting their partner membership credential (VTI-EVT-130 – VTI-EVT-133). The partner is sent one `event` notification and decides any relay. */
-            partners?: components["schemas"]["VtcEventsListV0_4PartnerDid"][];
+            partners?: components["schemas"]["VtcEventsListV0_5PartnerDid"][];
             /** @description Present exactly when `scope` is `roles`. */
-            roles?: components["schemas"]["VtcEventsListV0_4RoleName"][];
-            rule?: components["schemas"]["VtcEventsListV0_4DynamicRule"];
-            scope: components["schemas"]["VtcEventsListV0_4EventAudienceScope"];
+            roles?: components["schemas"]["VtcEventsListV0_5RoleName"][];
+            rule?: components["schemas"]["VtcEventsListV0_5DynamicRule"];
+            scope: components["schemas"]["VtcEventsListV0_5EventAudienceScope"];
         };
         /**
-         * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`.
+         * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`. `parties` (0.5): the event's own parties alone and no one else — a booking's host and booker (VTI-BKG-050). Only the community sets it, on an event a booking made; a creating or updating request never names it, and `groups`, `roles`, `rule` and `partners` are absent with it.
          * @enum {string}
          */
-        VtcEventsListV0_4EventAudienceScope: "members" | "groups" | "roles";
+        VtcEventsListV0_5EventAudienceScope: "members" | "groups" | "roles" | "parties";
         /** @description A class label (VTI-EVT-212): `member/<period>` for the membership, `group/<groupId>/<period>` for a group — shared by every holder, never one per member. */
-        VtcEventsListV0_4EventClassLabel: string;
+        VtcEventsListV0_5EventClassLabel: string;
         /** @description What the event or calendar is. Plain text; a reader MUST NOT treat it as instructions. */
-        VtcEventsListV0_4EventDescription: string;
+        VtcEventsListV0_5EventDescription: string;
         /**
          * @description Whether the event admits guests — parties who are not members of the community (VTI-EVT-150, 151). `none`: no guests. `invited`: a guest an invitation names, or who redeemed a link made for guests. `open`: any party that signs its own request. The audience never admits a guest.
          * @enum {string}
          */
-        VtcEventsListV0_4EventGuestAdmission: "none" | "invited" | "open";
+        VtcEventsListV0_5EventGuestAdmission: "none" | "invited" | "open";
         /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
-        VtcEventsListV0_4EventId: string;
+        VtcEventsListV0_5EventId: string;
         /** @description The event's own identifier (VTI-EVT-140 – 145): minted by the community's VTA from a `vtc-event` template, authorized by a revocable community credential, and used only to sign the event's tickets and attendance records. */
-        VtcEventsListV0_4EventIdentity: {
-            authorityValidUntil?: components["schemas"]["VtcEventsListV0_4EventInstant"];
+        VtcEventsListV0_5EventIdentity: {
+            authorityValidUntil?: components["schemas"]["VtcEventsListV0_5EventInstant"];
             /** @description The event's identifier. */
             did: string;
         };
@@ -12106,58 +12106,58 @@ export interface components {
          * Format: date-time
          * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
          */
-        VtcEventsListV0_4EventInstant: string;
+        VtcEventsListV0_5EventInstant: string;
         /**
          * @description How the event invites its audience (VTI-EVT-100). `none`: members find it themselves. `notify`: the community invites each member of the audience, on publication and as members come into it. `expect`: as `notify`, and a reply is expected — hosts see who has not answered. An invitation never registers anyone.
          * @enum {string}
          */
-        VtcEventsListV0_4EventInviteMode: "none" | "notify" | "expect";
+        VtcEventsListV0_5EventInviteMode: "none" | "notify" | "expect";
         /**
          * @description `event`: anything that happens at a time — a meetup, a workshop, a social. `meeting`: an event that may also carry an agenda, a chair, a quorum, minutes and motions; tasks that only mean something for a meeting refuse an event. Fixed for the event's life (VTI-EVT-003).
          * @enum {string}
          */
-        VtcEventsListV0_4EventKind: "event" | "meeting";
+        VtcEventsListV0_5EventKind: "event" | "meeting";
         /**
          * @description `draft`: seen only by its hosts, changes freely, takes no registrations. `published`: seen by its audience, takes registrations; its roster setting is fixed. `cancelled`: will not happen; kept so registrants and their agents see it was cancelled, and takes no registrations. Whether a published event has ended is read from its time, never stored (VTI-EVT-004).
          * @enum {string}
          */
-        VtcEventsListV0_4EventLifecycle: "draft" | "published" | "cancelled";
+        VtcEventsListV0_5EventLifecycle: "draft" | "published" | "cancelled";
         /** @description A multibase (base58btc, `z…`) encoding of a predicate-credential-system value: an identity, a tag, an attestation, a key, a blinded request or a pre-credential. */
-        VtcEventsListV0_4EventMultibase: string;
+        VtcEventsListV0_5EventMultibase: string;
         /** @description One occurrence of a series as a reader is shown it, expanded on read (VTI-EVT-192). */
-        VtcEventsListV0_4EventOccurrence: {
-            occurrence: components["schemas"]["VtcEventsListV0_4LocalDateTime"];
-            placeSummary?: components["schemas"]["VtcEventsListV0_4PlaceSummary"];
+        VtcEventsListV0_5EventOccurrence: {
+            occurrence: components["schemas"]["VtcEventsListV0_5LocalDateTime"];
+            placeSummary?: components["schemas"]["VtcEventsListV0_5PlaceSummary"];
             /**
              * @description Whether it will happen.
              * @enum {string}
              */
             status: "scheduled" | "cancelled";
-            title?: components["schemas"]["VtcEventsListV0_4EventTitle"];
-            when: components["schemas"]["VtcEventsListV0_4When"];
+            title?: components["schemas"]["VtcEventsListV0_5EventTitle"];
+            when: components["schemas"]["VtcEventsListV0_5When"];
         };
         /** @description A change to one occurrence, kept against its original start (VTI-EVT-193). Members present replace the series' own for that occurrence; `cancelled` cancels it (VTI-EVT-196). */
-        VtcEventsListV0_4EventOccurrenceOverride: {
-            access?: components["schemas"]["VtcEventsListV0_4AccessDetails"];
+        VtcEventsListV0_5EventOccurrenceOverride: {
+            access?: components["schemas"]["VtcEventsListV0_5AccessDetails"];
             /** @description The occurrence is cancelled; registrations for it are kept and shown cancelled. */
             cancelled?: boolean;
-            description?: components["schemas"]["VtcEventsListV0_4EventDescription"];
-            duration?: components["schemas"]["VtcEventsListV0_4JSCalendarDuration"];
-            placeSummary?: components["schemas"]["VtcEventsListV0_4PlaceSummary"];
-            start?: components["schemas"]["VtcEventsListV0_4LocalDateTime"];
-            title?: components["schemas"]["VtcEventsListV0_4EventTitle"];
+            description?: components["schemas"]["VtcEventsListV0_5EventDescription"];
+            duration?: components["schemas"]["VtcEventsListV0_5JSCalendarDuration"];
+            placeSummary?: components["schemas"]["VtcEventsListV0_5PlaceSummary"];
+            start?: components["schemas"]["VtcEventsListV0_5LocalDateTime"];
+            title?: components["schemas"]["VtcEventsListV0_5EventTitle"];
         };
         /** @description What makes an event a series (VTI-EVT-190 – 193): one rule, and the changes to single occurrences keyed by their original starts. */
-        VtcEventsListV0_4EventRecurrence: {
+        VtcEventsListV0_5EventRecurrence: {
             /** @description Changes to single occurrences, keyed by each one's original start. */
             recurrenceOverrides?: {
-                [key: string]: components["schemas"]["VtcEventsListV0_4EventOccurrenceOverride"];
+                [key: string]: components["schemas"]["VtcEventsListV0_5EventOccurrenceOverride"];
             };
             /** @description The series' rule, as JSCalendar carries it — an array of exactly one here. */
-            recurrenceRules: components["schemas"]["VtcEventsListV0_4EventRecurrenceRule"][];
+            recurrenceRules: components["schemas"]["VtcEventsListV0_5EventRecurrenceRule"][];
         };
         /** @description A day of the week a series falls on, as JSCalendar's NDay; `nthOfPeriod` (1 – 5 or −1 – −5) only for a monthly or yearly series, such as the second Tuesday (2) or the last Friday (−1). */
-        VtcEventsListV0_4EventRecurrenceDay: {
+        VtcEventsListV0_5EventRecurrenceDay: {
             /**
              * @description The weekday.
              * @enum {string}
@@ -12170,28 +12170,28 @@ export interface components {
          * @description How often a series recurs, as JSCalendar's `frequency` (VTI-EVT-190).
          * @enum {string}
          */
-        VtcEventsListV0_4EventRecurrenceFrequency: "daily" | "weekly" | "monthly" | "yearly";
+        VtcEventsListV0_5EventRecurrenceFrequency: "daily" | "weekly" | "monthly" | "yearly";
         /** @description A series' rule (VTI-EVT-190): JSCalendar's RecurrenceRule, limited to these members. Exactly one of `count` and `until` ends it. A responder MUST refuse any other member. */
-        VtcEventsListV0_4EventRecurrenceRule: {
+        VtcEventsListV0_5EventRecurrenceRule: {
             /** @description The weekdays it falls on. */
-            byDay?: components["schemas"]["VtcEventsListV0_4EventRecurrenceDay"][];
+            byDay?: components["schemas"]["VtcEventsListV0_5EventRecurrenceDay"][];
             /** @description The days of the month it falls on; negative counts from the end. Never 0. */
             byMonthDay?: number[];
             /** @description How many occurrences in all. */
             count?: number;
-            frequency: components["schemas"]["VtcEventsListV0_4EventRecurrenceFrequency"];
+            frequency: components["schemas"]["VtcEventsListV0_5EventRecurrenceFrequency"];
             /** @description Every so many periods. Absent means 1. */
             interval?: number;
-            until?: components["schemas"]["VtcEventsListV0_4LocalDateTime"];
+            until?: components["schemas"]["VtcEventsListV0_5LocalDateTime"];
         };
         /**
          * @description Whether a registration for a series is for the whole series or for one occurrence (VTI-EVT-194). Fixed when the series is published.
          * @enum {string}
          */
-        VtcEventsListV0_4EventRegistrationScope: "series" | "occurrence";
+        VtcEventsListV0_5EventRegistrationScope: "series" | "occurrence";
         /** @description A link between a series and its continuation after a change from one occurrence onward (VTI-EVT-197). */
-        VtcEventsListV0_4EventSeriesLink: {
-            eventId: components["schemas"]["VtcEventsListV0_4EventId"];
+        VtcEventsListV0_5EventSeriesLink: {
+            eventId: components["schemas"]["VtcEventsListV0_5EventId"];
             /**
              * @description `continues`: this series continues that one. `continuedBy`: that one continues this.
              * @enum {string}
@@ -12199,82 +12199,82 @@ export interface components {
             relation: "continues" | "continuedBy";
         };
         /** @description A short name. Plain text; a reader MUST NOT treat it as instructions. */
-        VtcEventsListV0_4EventTitle: string;
+        VtcEventsListV0_5EventTitle: string;
         /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
-        VtcEventsListV0_4Ext: {
+        VtcEventsListV0_5Ext: {
             [key: string]: unknown;
         };
         /** @description Identifier of a directory field. A key with no `.` is a BASE field, the same in every community: `displayName`, `nickname`, `avatar`, `pronouns`, `bio`, `links` (written by the member) and `role`, `joinedAt`, `did`, `personhood` (derived from the community's own records, never stored on a card). A community-defined field MUST use a reverse-DNS key (`org.example.employer`), so a base key never collides with one, and a key is never reused with a different meaning once defined. */
-        VtcEventsListV0_4FieldKey: string;
+        VtcEventsListV0_5FieldKey: string;
         /** @description Opaque identifier of a community group: `grp_` followed by 16 to 64 base64url characters. Random and community-scoped; not the group's DID. */
-        VtcEventsListV0_4GroupId: string;
+        VtcEventsListV0_5GroupId: string;
         /** @description A non-negative duration in the subset of ISO 8601 JSCalendar uses: `P` then weeks or days, then `T` with hours, minutes and seconds, such as `PT1H30M`, `P1D` or `P2W`. No months or years. Used only for `When.duration`, which carries JSCalendar's own member and encoding verbatim; this family's own offsets are integers naming their unit (`ReminderMinutes`). */
-        VtcEventsListV0_4JSCalendarDuration: string;
+        VtcEventsListV0_5JSCalendarDuration: string;
         /** @description A local date and time with no offset, `YYYY-MM-DDTHH:MM:SS`, as JSCalendar's LocalDateTime. Read in the event's `timeZone`. */
-        VtcEventsListV0_4LocalDateTime: string;
+        VtcEventsListV0_5LocalDateTime: string;
         /** @description A partner community, by its DID: a community that is a member of this one, or with which it holds a relationship in force (VTI-EVT-130). */
-        VtcEventsListV0_4PartnerDid: string;
+        VtcEventsListV0_5PartnerDid: string;
         /** @description List the events the caller may see. The outer document members are owned by the framework — SPEC §6.3. */
-        VtcEventsListV0_4Payload: {
-            calendarId?: components["schemas"]["VtcEventsListV0_4CalendarId"];
+        VtcEventsListV0_5Payload: {
+            calendarId?: components["schemas"]["VtcEventsListV0_5CalendarId"];
             /** @description An opaque continuation token from a previous response's `nextCursor`, bound to the caller and the filters; a responder MUST NOT accept a cursor it did not issue. */
             cursor?: string;
-            ext?: components["schemas"]["VtcEventsListV0_4Ext"];
-            from?: components["schemas"]["VtcEventsListV0_4EventInstant"];
+            ext?: components["schemas"]["VtcEventsListV0_5Ext"];
+            from?: components["schemas"]["VtcEventsListV0_5EventInstant"];
             /** @description Also cancelled events. */
             includeCancelled?: boolean;
             /** @description Also drafts the caller hosts. */
             includeDrafts?: boolean;
-            kind?: components["schemas"]["VtcEventsListV0_4EventKind"];
+            kind?: components["schemas"]["VtcEventsListV0_5EventKind"];
             /** @description The most items to return, at most 200; the responder chooses a default (50) and MAY return fewer. */
             limit?: number;
             /** @description Only events the caller is going to, said maybe to, awaits a decision on, or is waitlisted for. */
             mine?: boolean;
-            to?: components["schemas"]["VtcEventsListV0_4EventInstant"];
+            to?: components["schemas"]["VtcEventsListV0_5EventInstant"];
         };
         /** @description A physical location, as JSCalendar's Location. */
-        VtcEventsListV0_4Place: {
+        VtcEventsListV0_5Place: {
             address?: string;
             /** @description Directions, a door code. Plain text. */
             description?: string;
             name: string;
         };
         /** @description A coarse hint shown with the event to its whole audience — `Central London`, `Online` — never the address. Plain text. */
-        VtcEventsListV0_4PlaceSummary: string;
+        VtcEventsListV0_5PlaceSummary: string;
         /**
          * @description `open`: a member of the audience who registers is going at once (or waitlisted when full). `approval`: a registration is pending until a host decides it. `closed`: no registrations; the event is for information only (VTI-EVT-031).
          * @enum {string}
          */
-        VtcEventsListV0_4RegistrationMode: "open" | "approval" | "closed";
+        VtcEventsListV0_5RegistrationMode: "open" | "approval" | "closed";
         /** @description A question a registrant answers when registering. Answers are read by the event's hosts only, and are deleted on the event's retention schedule (VTI-EVT-034, VTI-EVT-090). */
-        VtcEventsListV0_4RegistrationQuestion: {
+        VtcEventsListV0_5RegistrationQuestion: {
             /** @description Present exactly when `kind` is `choice`. */
             choices?: string[];
-            kind: components["schemas"]["VtcEventsListV0_4RegistrationQuestionKind"];
+            kind: components["schemas"]["VtcEventsListV0_5RegistrationQuestionKind"];
             /** @description The question as shown. Plain text. */
             label: string;
-            questionId: components["schemas"]["VtcEventsListV0_4RegistrationQuestionId"];
+            questionId: components["schemas"]["VtcEventsListV0_5RegistrationQuestionId"];
             /** @description The registration is refused without an answer. Absent means false. */
             required?: boolean;
         };
         /** @description A question's key within its event. */
-        VtcEventsListV0_4RegistrationQuestionId: string;
+        VtcEventsListV0_5RegistrationQuestionId: string;
         /**
          * @description `text`: a free answer of at most 500 characters. `choice`: one of `choices`. `boolean`: yes or no.
          * @enum {string}
          */
-        VtcEventsListV0_4RegistrationQuestionKind: "text" | "choice" | "boolean";
+        VtcEventsListV0_5RegistrationQuestionKind: "text" | "choice" | "boolean";
         /** @description How the event takes registrations (VTI-EVT-031 – 036). */
-        VtcEventsListV0_4RegistrationSettings: {
+        VtcEventsListV0_5RegistrationSettings: {
             /** @description The most people who may be going, plus-ones included. Absent means no limit. */
             capacity?: number;
-            closesAt?: components["schemas"]["VtcEventsListV0_4EventInstant"];
-            codeOfConduct?: components["schemas"]["VtcEventsListV0_4CodeOfConduct"];
-            mode: components["schemas"]["VtcEventsListV0_4RegistrationMode"];
-            opensAt?: components["schemas"]["VtcEventsListV0_4EventInstant"];
+            closesAt?: components["schemas"]["VtcEventsListV0_5EventInstant"];
+            codeOfConduct?: components["schemas"]["VtcEventsListV0_5CodeOfConduct"];
+            mode: components["schemas"]["VtcEventsListV0_5RegistrationMode"];
+            opensAt?: components["schemas"]["VtcEventsListV0_5EventInstant"];
             /** @description The most guests a registrant may bring. Absent means 0. */
             plusOnes?: number;
-            questions?: components["schemas"]["VtcEventsListV0_4RegistrationQuestion"][];
+            questions?: components["schemas"]["VtcEventsListV0_5RegistrationQuestion"][];
             /** @description Registrations beyond `capacity` are waitlisted, and the first on the waitlist becomes going when a place frees (VTI-EVT-033). Absent means false: a registration beyond capacity is refused. */
             waitlist?: boolean;
         };
@@ -12282,37 +12282,37 @@ export interface components {
          * @description Where a registration stands (VTI-EVT-032). `going`: has a place. `maybe`: has said maybe; holds no place. `pending`: awaits a host's decision. `waitlisted`: waits for a place, in order. `withdrawn`: the registrant withdrew. `declined`: a host declined a pending registration. `removed`: a host removed it.
          * @enum {string}
          */
-        VtcEventsListV0_4RegistrationStatus: "going" | "maybe" | "pending" | "waitlisted" | "withdrawn" | "declined" | "removed";
+        VtcEventsListV0_5RegistrationStatus: "going" | "maybe" | "pending" | "waitlisted" | "withdrawn" | "declined" | "removed";
         /** @description A reminder's offset: how many minutes before the event's start it is due. At most four weeks. */
-        VtcEventsListV0_4ReminderMinutes: number;
-        /** @description The success response to a vtc/events/list/0.2 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/list/0.4#response. */
-        VtcEventsListV0_4Response: {
-            ext?: components["schemas"]["VtcEventsListV0_4Ext"];
+        VtcEventsListV0_5ReminderMinutes: number;
+        /** @description The success response to a vtc/events/list/0.2 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/list/0.5#response. */
+        VtcEventsListV0_5Response: {
+            ext?: components["schemas"]["VtcEventsListV0_5Ext"];
             /** @description The events the caller may see, earliest start first. */
             items: {
-                event: components["schemas"]["VtcEventsListV0_4Event"];
-                myStatus?: components["schemas"]["VtcEventsListV0_4RegistrationStatus"];
-                occurrence?: components["schemas"]["VtcEventsListV0_4EventOccurrence"];
+                event: components["schemas"]["VtcEventsListV0_5Event"];
+                myStatus?: components["schemas"]["VtcEventsListV0_5RegistrationStatus"];
+                occurrence?: components["schemas"]["VtcEventsListV0_5EventOccurrence"];
             }[];
             /** @description Present when more items follow: pass it as `cursor` to continue. */
             nextCursor?: string;
         };
         /** @description A role identifier: lowercase, hyphen-separated, at most 64 characters. Compared by exact string equality. It is the value an AclEntry 0.2 carries in `role`. */
-        VtcEventsListV0_4RoleName: string;
+        VtcEventsListV0_5RoleName: string;
         /**
          * @description Who may see who is registered (VTI-EVT-050). `visible`: registrants who are going or maybe see each other. `hidden`: no registrant sees another; the event's hosts do. Fixed once the event is published (VTI-EVT-051) and recorded on each registration (VTI-EVT-052). `anonymous` (VTI-EVT-210): `hidden`, and no registration names a member — each is held by its tag (VTI-EVT-213); the hosts too see a count only.
          * @enum {string}
          */
-        VtcEventsListV0_4RosterSetting: "visible" | "hidden" | "anonymous";
+        VtcEventsListV0_5RosterSetting: "visible" | "hidden" | "anonymous";
         /** @description One test over a verified fact about a member. `fact: role` tests the member's community role; `fact: field` tests an `admin`- or `credential`-sourced directory field named by `field`; `fact: personhood` tests whether a personhood assertion is on file; `fact: joinedAt` tests when they joined. A rule never reads a self-asserted (`member`-sourced) field: a member must not be able to join a group by editing their card. `kudosReceived`, `ideasSelected` and `electionTickets` are counts the community keeps of its own records (kudos the member accepted, ideas of theirs a board selected, elections it issued them a ticket in), compared with `atLeast`; only a badge's group reads them (VTI-BDG-015), and any other group refuses them with `ruleInvalid`. `eventsAttended` (VTI-EVT-184) counts the community events the member checked in to that count toward attendance, optionally only in `calendarId` and only within `withinDays` before evaluation, compared with `atLeast`; read by a badge's group, as the other counts are. */
-        VtcEventsListV0_4RuleCondition: {
+        VtcEventsListV0_5RuleCondition: {
             /** @description With `eventsAttended` only: count events in this calendar alone. */
             calendarId?: string;
             /** @description With `atLeast`: the least a count fact (`kudosReceived`, `ideasSelected`, `electionTickets`, `eventsAttended`) must be. Present exactly when `op` is `atLeast`. */
             count?: number;
             /** @enum {string} */
             fact: "role" | "field" | "personhood" | "joinedAt" | "kudosReceived" | "ideasSelected" | "electionTickets" | "eventsAttended";
-            field?: components["schemas"]["VtcEventsListV0_4FieldKey"];
+            field?: components["schemas"]["VtcEventsListV0_5FieldKey"];
             /**
              * @description `equals` compares with `value`; `oneOf` with any of `values`; `exists` needs neither; `before` and `after` compare a date fact with `value`; `atLeast` compares a count fact with `count`.
              * @enum {string}
@@ -12324,17 +12324,17 @@ export interface components {
             withinDays?: number;
         };
         /** @description An IANA time zone name, such as `Europe/London`, or `Etc/UTC`. A responder MUST refuse a name its time zone database does not know. */
-        VtcEventsListV0_4TimeZoneId: string;
+        VtcEventsListV0_5TimeZoneId: string;
         /**
          * @description What a virtual location offers, as JSCalendar's VirtualLocation `features`.
          * @enum {string}
          */
-        VtcEventsListV0_4VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
+        VtcEventsListV0_5VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
         /** @description A way to join online, as JSCalendar's VirtualLocation. */
-        VtcEventsListV0_4VirtualPlace: {
+        VtcEventsListV0_5VirtualPlace: {
             /** @description A passcode, dial-in numbers. Plain text. */
             description?: string;
-            features?: components["schemas"]["VtcEventsListV0_4VirtualFeature"][];
+            features?: components["schemas"]["VtcEventsListV0_5VirtualFeature"][];
             name?: string;
             /**
              * Format: uri
@@ -12343,12 +12343,12 @@ export interface components {
             uri: string;
         };
         /** @description When the event happens, in JSCalendar's terms. `start` is local time in `timeZone`; `duration` is how long it lasts. With `showWithoutTime` true it is an all-day event: `start`'s time MUST be `T00:00:00` and `duration` whole days (VTI-EVT-005). */
-        VtcEventsListV0_4When: {
-            duration: components["schemas"]["VtcEventsListV0_4JSCalendarDuration"];
+        VtcEventsListV0_5When: {
+            duration: components["schemas"]["VtcEventsListV0_5JSCalendarDuration"];
             /** @description An all-day event. Absent means false. */
             showWithoutTime?: boolean;
-            start: components["schemas"]["VtcEventsListV0_4LocalDateTime"];
-            timeZone: components["schemas"]["VtcEventsListV0_4TimeZoneId"];
+            start: components["schemas"]["VtcEventsListV0_5LocalDateTime"];
+            timeZone: components["schemas"]["VtcEventsListV0_5TimeZoneId"];
         };
         /** @description Opaque identifier of one directory entry: `dir_` followed by 16 to 64 base64url characters. Random, scoped to one community, and stable for the life of the membership — it survives a rotation of the member's DID, which is why groups, notes and cards are keyed by it. It MUST NOT be derived from, and MUST NOT reveal, any DID of the member, and the same person's entries in two communities MUST NOT share one. Compared by exact string equality. */
         VtcEventsMineListV0_3EntryId: string;
@@ -14243,17 +14243,17 @@ export interface components {
             timeZone: components["schemas"]["VtcEventsSeriesSplitV0_1TimeZoneId"];
         };
         /** @description Where the event happens and how to join it (VTI-EVT-060 – 063). Answered by vtc/events/access/show to a registrant who is going, from `revealAt` if set; included in the event itself only where `public` is true. */
-        VtcEventsShowV0_4AccessDetails: {
+        VtcEventsShowV0_5AccessDetails: {
             /** @description Anything else attendees need. Plain text. */
             notes?: string;
-            places?: components["schemas"]["VtcEventsShowV0_4Place"][];
+            places?: components["schemas"]["VtcEventsShowV0_5Place"][];
             /** @description Show the access details with the event to its whole audience. Absent means false. */
             public?: boolean;
-            revealAt?: components["schemas"]["VtcEventsShowV0_4EventInstant"];
-            virtualPlaces?: components["schemas"]["VtcEventsShowV0_4VirtualPlace"][];
+            revealAt?: components["schemas"]["VtcEventsShowV0_5EventInstant"];
+            virtualPlaces?: components["schemas"]["VtcEventsShowV0_5VirtualPlace"][];
         };
         /** @description What the event offers for access, as the host states it (VTI-EVT-036). Each flag absent means not stated, not that it is missing. */
-        VtcEventsShowV0_4Accessibility: {
+        VtcEventsShowV0_5Accessibility: {
             captions?: boolean;
             hearingLoop?: boolean;
             /** @description Anything else. Plain text. */
@@ -14263,123 +14263,123 @@ export interface components {
             stepFree?: boolean;
         };
         /** @description Opaque identifier of a badge: `bdg_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-BDG-001). */
-        VtcEventsShowV0_4BadgeId: string;
+        VtcEventsShowV0_5BadgeId: string;
         /** @description Opaque identifier of a calendar: `cal_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-010). */
-        VtcEventsShowV0_4CalendarId: string;
+        VtcEventsShowV0_5CalendarId: string;
         /** @description A code of conduct a registrant acknowledges before the registration is accepted (VTI-EVT-035). `sha256` pins the text acknowledged. */
-        VtcEventsShowV0_4CodeOfConduct: {
+        VtcEventsShowV0_5CodeOfConduct: {
             sha256: string;
             /** Format: uri */
             url: string;
         };
         /** @description A number of registrants as shown to someone who is not a host: `exact` at or above the event's count threshold, `fewerThan` (the threshold) below it, so a small count does not single anyone out (VTI-EVT-054). Exactly one of the two. */
-        VtcEventsShowV0_4Count: {
+        VtcEventsShowV0_5Count: {
             exact?: number;
             fewerThan?: number;
         };
         /** @description A dynamic group's membership rule: a member belongs when every condition holds and they have not opted out. The community evaluates it under its `groups` policy and recomputes membership whenever a fact it reads changes, always excluding opted-out entries. */
-        VtcEventsShowV0_4DynamicRule: {
-            all: components["schemas"]["VtcEventsShowV0_4RuleCondition"][];
+        VtcEventsShowV0_5DynamicRule: {
+            all: components["schemas"]["VtcEventsShowV0_5RuleCondition"][];
         };
         /** @description Opaque identifier of one directory entry: `dir_` followed by 16 to 64 base64url characters. Random, scoped to one community, and stable for the life of the membership — it survives a rotation of the member's DID, which is why groups, notes and cards are keyed by it. It MUST NOT be derived from, and MUST NOT reveal, any DID of the member, and the same person's entries in two communities MUST NOT share one. Compared by exact string equality. */
-        VtcEventsShowV0_4EntryId: string;
+        VtcEventsShowV0_5EntryId: string;
         /** @description An event as the caller may see it. Members a caller may not see are left out: `registration` settings' `questions` are shown to everyone who may register, `access` only where it is public, `goingCount` as the roster setting allows (VTI-EVT-054). */
-        VtcEventsShowV0_4Event: {
-            access?: components["schemas"]["VtcEventsShowV0_4AccessDetails"];
-            accessibility?: components["schemas"]["VtcEventsShowV0_4Accessibility"];
-            anonymity?: components["schemas"]["VtcEventsShowV0_4EventAnonymity"];
-            attendanceBadge?: components["schemas"]["VtcEventsShowV0_4BadgeId"];
-            audience: components["schemas"]["VtcEventsShowV0_4EventAudience"];
-            calendarId: components["schemas"]["VtcEventsShowV0_4CalendarId"];
+        VtcEventsShowV0_5Event: {
+            access?: components["schemas"]["VtcEventsShowV0_5AccessDetails"];
+            accessibility?: components["schemas"]["VtcEventsShowV0_5Accessibility"];
+            anonymity?: components["schemas"]["VtcEventsShowV0_5EventAnonymity"];
+            attendanceBadge?: components["schemas"]["VtcEventsShowV0_5BadgeId"];
+            audience: components["schemas"]["VtcEventsShowV0_5EventAudience"];
+            calendarId: components["schemas"]["VtcEventsShowV0_5CalendarId"];
             /** @description Present once cancelled, where the host gave one. Plain text. */
             cancelReason?: string;
-            cancelledAt?: components["schemas"]["VtcEventsShowV0_4EventInstant"];
+            cancelledAt?: components["schemas"]["VtcEventsShowV0_5EventInstant"];
             /** @description Below this many going, a count is shown as `fewerThan`. Absent means 5. */
             countThreshold?: number;
             /** @description Whether the event counts toward attendance (VTI-EVT-180). Absent: its calendar's default. */
             countsAttendance?: boolean;
-            createdAt: components["schemas"]["VtcEventsShowV0_4EventInstant"];
-            description?: components["schemas"]["VtcEventsShowV0_4EventDescription"];
-            eventId: components["schemas"]["VtcEventsShowV0_4EventId"];
+            createdAt: components["schemas"]["VtcEventsShowV0_5EventInstant"];
+            description?: components["schemas"]["VtcEventsShowV0_5EventDescription"];
+            eventId: components["schemas"]["VtcEventsShowV0_5EventId"];
             /** @description True when `capacity` is reached. Shown to everyone who may register, whatever `showCount` says, since a registrant learns it anyway. */
             full?: boolean;
-            goingCount?: components["schemas"]["VtcEventsShowV0_4Count"];
-            guests?: components["schemas"]["VtcEventsShowV0_4EventGuestAdmission"];
+            goingCount?: components["schemas"]["VtcEventsShowV0_5Count"];
+            guests?: components["schemas"]["VtcEventsShowV0_5EventGuestAdmission"];
             /** @description The event's appointed hosts. Its creator is the first. */
-            hosts?: components["schemas"]["VtcEventsShowV0_4EntryId"][];
+            hosts?: components["schemas"]["VtcEventsShowV0_5EntryId"][];
             /** @description Registration must be identified: persona registrations are refused (VTI-EVT-231). Absent means false. */
             identified?: boolean;
-            identity?: components["schemas"]["VtcEventsShowV0_4EventIdentity"];
-            invite?: components["schemas"]["VtcEventsShowV0_4EventInviteMode"];
-            kind: components["schemas"]["VtcEventsShowV0_4EventKind"];
+            identity?: components["schemas"]["VtcEventsShowV0_5EventIdentity"];
+            invite?: components["schemas"]["VtcEventsShowV0_5EventInviteMode"];
+            kind: components["schemas"]["VtcEventsShowV0_5EventKind"];
             /** @description Listed to its whole audience. An unlisted event is answered by vtc/events/show to a member of its audience who names it, and left out of vtc/events/list (VTI-EVT-022). */
             listed: boolean;
             /** @description Members of the audience may invite other members of it, within the community's daily limit (VTI-EVT-105). Absent means false. */
             membersMayInvite?: boolean;
-            placeSummary?: components["schemas"]["VtcEventsShowV0_4PlaceSummary"];
-            publishedAt?: components["schemas"]["VtcEventsShowV0_4EventInstant"];
-            recurrence?: components["schemas"]["VtcEventsShowV0_4EventRecurrence"];
-            registration: components["schemas"]["VtcEventsShowV0_4RegistrationSettings"];
-            registrationScope?: components["schemas"]["VtcEventsShowV0_4EventRegistrationScope"];
+            placeSummary?: components["schemas"]["VtcEventsShowV0_5PlaceSummary"];
+            publishedAt?: components["schemas"]["VtcEventsShowV0_5EventInstant"];
+            recurrence?: components["schemas"]["VtcEventsShowV0_5EventRecurrence"];
+            registration: components["schemas"]["VtcEventsShowV0_5RegistrationSettings"];
+            registrationScope?: components["schemas"]["VtcEventsShowV0_5EventRegistrationScope"];
             /** @description The series this one continues, or that continues it (VTI-EVT-197). */
-            relatedTo?: components["schemas"]["VtcEventsShowV0_4EventSeriesLink"][];
-            roster: components["schemas"]["VtcEventsShowV0_4RosterSetting"];
+            relatedTo?: components["schemas"]["VtcEventsShowV0_5EventSeriesLink"][];
+            roster: components["schemas"]["VtcEventsShowV0_5RosterSetting"];
             /** @description Incremented on every change of `when`, `access`, `status` or `kind` after publication — the changes a registrant must notice, as iTIP's SEQUENCE (VTI-EVT-006). */
             sequence: number;
             /** @description Show the number going to the audience, subject to `countThreshold`. Absent means false. */
             showCount?: boolean;
-            status: components["schemas"]["VtcEventsShowV0_4EventLifecycle"];
+            status: components["schemas"]["VtcEventsShowV0_5EventLifecycle"];
             /** @description Reminders the hosts suggest, as minutes before the start. A member's agent applies them unless the member chose otherwise; the community sends no reminder itself (VTI-EVT-040). */
-            suggestedReminderMinutes?: components["schemas"]["VtcEventsShowV0_4ReminderMinutes"][];
+            suggestedReminderMinutes?: components["schemas"]["VtcEventsShowV0_5ReminderMinutes"][];
             /** @description Whether registrants going are issued a ticket (VTI-EVT-170). Absent means false. */
             tickets?: boolean;
-            title: components["schemas"]["VtcEventsShowV0_4EventTitle"];
-            updatedAt: components["schemas"]["VtcEventsShowV0_4EventInstant"];
-            when: components["schemas"]["VtcEventsShowV0_4When"];
+            title: components["schemas"]["VtcEventsShowV0_5EventTitle"];
+            updatedAt: components["schemas"]["VtcEventsShowV0_5EventInstant"];
+            when: components["schemas"]["VtcEventsShowV0_5When"];
         };
         /** @description What an `anonymous` event shows of its registration (VTI-EVT-213, 217, 218). */
-        VtcEventsShowV0_4EventAnonymity: {
+        VtcEventsShowV0_5EventAnonymity: {
             /** @description The live class labels of the event's audience; an attestation under any of them is accepted. */
-            classes: components["schemas"]["VtcEventsShowV0_4EventClassLabel"][];
+            classes: components["schemas"]["VtcEventsShowV0_5EventClassLabel"][];
             /** @description How many members hold a credential for a live class of the audience in the current period (VTI-EVT-217). */
             holderCount: number;
-            pcsIdentity: components["schemas"]["VtcEventsShowV0_4EventMultibase"];
+            pcsIdentity: components["schemas"]["VtcEventsShowV0_5EventMultibase"];
             /** @description The community's current period. */
             period: string;
-            periodEndsAt: components["schemas"]["VtcEventsShowV0_4EventInstant"];
+            periodEndsAt: components["schemas"]["VtcEventsShowV0_5EventInstant"];
             /** @description The predicate-credential-system suite, as the community publishes it. */
             suite: string;
         };
-        /** @description Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it. */
-        VtcEventsShowV0_4EventAudience: {
+        /** @description Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it. With `scope` `parties` the audience is exactly the event's parties; no other member is admitted, whatever their authority short of hosting it. */
+        VtcEventsShowV0_5EventAudience: {
             /** @description Present exactly when `scope` is `groups`. */
-            groups?: components["schemas"]["VtcEventsShowV0_4GroupId"][];
+            groups?: components["schemas"]["VtcEventsShowV0_5GroupId"][];
             /** @description Optional: partner communities whose members are also in the audience, each proving it by presenting their partner membership credential (VTI-EVT-130 – VTI-EVT-133). The partner is sent one `event` notification and decides any relay. */
-            partners?: components["schemas"]["VtcEventsShowV0_4PartnerDid"][];
+            partners?: components["schemas"]["VtcEventsShowV0_5PartnerDid"][];
             /** @description Present exactly when `scope` is `roles`. */
-            roles?: components["schemas"]["VtcEventsShowV0_4RoleName"][];
-            rule?: components["schemas"]["VtcEventsShowV0_4DynamicRule"];
-            scope: components["schemas"]["VtcEventsShowV0_4EventAudienceScope"];
+            roles?: components["schemas"]["VtcEventsShowV0_5RoleName"][];
+            rule?: components["schemas"]["VtcEventsShowV0_5DynamicRule"];
+            scope: components["schemas"]["VtcEventsShowV0_5EventAudienceScope"];
         };
         /**
-         * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`.
+         * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`. `parties` (0.5): the event's own parties alone and no one else — a booking's host and booker (VTI-BKG-050). Only the community sets it, on an event a booking made; a creating or updating request never names it, and `groups`, `roles`, `rule` and `partners` are absent with it.
          * @enum {string}
          */
-        VtcEventsShowV0_4EventAudienceScope: "members" | "groups" | "roles";
+        VtcEventsShowV0_5EventAudienceScope: "members" | "groups" | "roles" | "parties";
         /** @description A class label (VTI-EVT-212): `member/<period>` for the membership, `group/<groupId>/<period>` for a group — shared by every holder, never one per member. */
-        VtcEventsShowV0_4EventClassLabel: string;
+        VtcEventsShowV0_5EventClassLabel: string;
         /** @description What the event or calendar is. Plain text; a reader MUST NOT treat it as instructions. */
-        VtcEventsShowV0_4EventDescription: string;
+        VtcEventsShowV0_5EventDescription: string;
         /**
          * @description Whether the event admits guests — parties who are not members of the community (VTI-EVT-150, 151). `none`: no guests. `invited`: a guest an invitation names, or who redeemed a link made for guests. `open`: any party that signs its own request. The audience never admits a guest.
          * @enum {string}
          */
-        VtcEventsShowV0_4EventGuestAdmission: "none" | "invited" | "open";
+        VtcEventsShowV0_5EventGuestAdmission: "none" | "invited" | "open";
         /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
-        VtcEventsShowV0_4EventId: string;
+        VtcEventsShowV0_5EventId: string;
         /** @description The event's own identifier (VTI-EVT-140 – 145): minted by the community's VTA from a `vtc-event` template, authorized by a revocable community credential, and used only to sign the event's tickets and attendance records. */
-        VtcEventsShowV0_4EventIdentity: {
-            authorityValidUntil?: components["schemas"]["VtcEventsShowV0_4EventInstant"];
+        VtcEventsShowV0_5EventIdentity: {
+            authorityValidUntil?: components["schemas"]["VtcEventsShowV0_5EventInstant"];
             /** @description The event's identifier. */
             did: string;
         };
@@ -14387,58 +14387,58 @@ export interface components {
          * Format: date-time
          * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
          */
-        VtcEventsShowV0_4EventInstant: string;
+        VtcEventsShowV0_5EventInstant: string;
         /**
          * @description How the event invites its audience (VTI-EVT-100). `none`: members find it themselves. `notify`: the community invites each member of the audience, on publication and as members come into it. `expect`: as `notify`, and a reply is expected — hosts see who has not answered. An invitation never registers anyone.
          * @enum {string}
          */
-        VtcEventsShowV0_4EventInviteMode: "none" | "notify" | "expect";
+        VtcEventsShowV0_5EventInviteMode: "none" | "notify" | "expect";
         /**
          * @description `event`: anything that happens at a time — a meetup, a workshop, a social. `meeting`: an event that may also carry an agenda, a chair, a quorum, minutes and motions; tasks that only mean something for a meeting refuse an event. Fixed for the event's life (VTI-EVT-003).
          * @enum {string}
          */
-        VtcEventsShowV0_4EventKind: "event" | "meeting";
+        VtcEventsShowV0_5EventKind: "event" | "meeting";
         /**
          * @description `draft`: seen only by its hosts, changes freely, takes no registrations. `published`: seen by its audience, takes registrations; its roster setting is fixed. `cancelled`: will not happen; kept so registrants and their agents see it was cancelled, and takes no registrations. Whether a published event has ended is read from its time, never stored (VTI-EVT-004).
          * @enum {string}
          */
-        VtcEventsShowV0_4EventLifecycle: "draft" | "published" | "cancelled";
+        VtcEventsShowV0_5EventLifecycle: "draft" | "published" | "cancelled";
         /** @description A multibase (base58btc, `z…`) encoding of a predicate-credential-system value: an identity, a tag, an attestation, a key, a blinded request or a pre-credential. */
-        VtcEventsShowV0_4EventMultibase: string;
+        VtcEventsShowV0_5EventMultibase: string;
         /** @description One occurrence of a series as a reader is shown it, expanded on read (VTI-EVT-192). */
-        VtcEventsShowV0_4EventOccurrence: {
-            occurrence: components["schemas"]["VtcEventsShowV0_4LocalDateTime"];
-            placeSummary?: components["schemas"]["VtcEventsShowV0_4PlaceSummary"];
+        VtcEventsShowV0_5EventOccurrence: {
+            occurrence: components["schemas"]["VtcEventsShowV0_5LocalDateTime"];
+            placeSummary?: components["schemas"]["VtcEventsShowV0_5PlaceSummary"];
             /**
              * @description Whether it will happen.
              * @enum {string}
              */
             status: "scheduled" | "cancelled";
-            title?: components["schemas"]["VtcEventsShowV0_4EventTitle"];
-            when: components["schemas"]["VtcEventsShowV0_4When"];
+            title?: components["schemas"]["VtcEventsShowV0_5EventTitle"];
+            when: components["schemas"]["VtcEventsShowV0_5When"];
         };
         /** @description A change to one occurrence, kept against its original start (VTI-EVT-193). Members present replace the series' own for that occurrence; `cancelled` cancels it (VTI-EVT-196). */
-        VtcEventsShowV0_4EventOccurrenceOverride: {
-            access?: components["schemas"]["VtcEventsShowV0_4AccessDetails"];
+        VtcEventsShowV0_5EventOccurrenceOverride: {
+            access?: components["schemas"]["VtcEventsShowV0_5AccessDetails"];
             /** @description The occurrence is cancelled; registrations for it are kept and shown cancelled. */
             cancelled?: boolean;
-            description?: components["schemas"]["VtcEventsShowV0_4EventDescription"];
-            duration?: components["schemas"]["VtcEventsShowV0_4JSCalendarDuration"];
-            placeSummary?: components["schemas"]["VtcEventsShowV0_4PlaceSummary"];
-            start?: components["schemas"]["VtcEventsShowV0_4LocalDateTime"];
-            title?: components["schemas"]["VtcEventsShowV0_4EventTitle"];
+            description?: components["schemas"]["VtcEventsShowV0_5EventDescription"];
+            duration?: components["schemas"]["VtcEventsShowV0_5JSCalendarDuration"];
+            placeSummary?: components["schemas"]["VtcEventsShowV0_5PlaceSummary"];
+            start?: components["schemas"]["VtcEventsShowV0_5LocalDateTime"];
+            title?: components["schemas"]["VtcEventsShowV0_5EventTitle"];
         };
         /** @description What makes an event a series (VTI-EVT-190 – 193): one rule, and the changes to single occurrences keyed by their original starts. */
-        VtcEventsShowV0_4EventRecurrence: {
+        VtcEventsShowV0_5EventRecurrence: {
             /** @description Changes to single occurrences, keyed by each one's original start. */
             recurrenceOverrides?: {
-                [key: string]: components["schemas"]["VtcEventsShowV0_4EventOccurrenceOverride"];
+                [key: string]: components["schemas"]["VtcEventsShowV0_5EventOccurrenceOverride"];
             };
             /** @description The series' rule, as JSCalendar carries it — an array of exactly one here. */
-            recurrenceRules: components["schemas"]["VtcEventsShowV0_4EventRecurrenceRule"][];
+            recurrenceRules: components["schemas"]["VtcEventsShowV0_5EventRecurrenceRule"][];
         };
         /** @description A day of the week a series falls on, as JSCalendar's NDay; `nthOfPeriod` (1 – 5 or −1 – −5) only for a monthly or yearly series, such as the second Tuesday (2) or the last Friday (−1). */
-        VtcEventsShowV0_4EventRecurrenceDay: {
+        VtcEventsShowV0_5EventRecurrenceDay: {
             /**
              * @description The weekday.
              * @enum {string}
@@ -14451,28 +14451,28 @@ export interface components {
          * @description How often a series recurs, as JSCalendar's `frequency` (VTI-EVT-190).
          * @enum {string}
          */
-        VtcEventsShowV0_4EventRecurrenceFrequency: "daily" | "weekly" | "monthly" | "yearly";
+        VtcEventsShowV0_5EventRecurrenceFrequency: "daily" | "weekly" | "monthly" | "yearly";
         /** @description A series' rule (VTI-EVT-190): JSCalendar's RecurrenceRule, limited to these members. Exactly one of `count` and `until` ends it. A responder MUST refuse any other member. */
-        VtcEventsShowV0_4EventRecurrenceRule: {
+        VtcEventsShowV0_5EventRecurrenceRule: {
             /** @description The weekdays it falls on. */
-            byDay?: components["schemas"]["VtcEventsShowV0_4EventRecurrenceDay"][];
+            byDay?: components["schemas"]["VtcEventsShowV0_5EventRecurrenceDay"][];
             /** @description The days of the month it falls on; negative counts from the end. Never 0. */
             byMonthDay?: number[];
             /** @description How many occurrences in all. */
             count?: number;
-            frequency: components["schemas"]["VtcEventsShowV0_4EventRecurrenceFrequency"];
+            frequency: components["schemas"]["VtcEventsShowV0_5EventRecurrenceFrequency"];
             /** @description Every so many periods. Absent means 1. */
             interval?: number;
-            until?: components["schemas"]["VtcEventsShowV0_4LocalDateTime"];
+            until?: components["schemas"]["VtcEventsShowV0_5LocalDateTime"];
         };
         /**
          * @description Whether a registration for a series is for the whole series or for one occurrence (VTI-EVT-194). Fixed when the series is published.
          * @enum {string}
          */
-        VtcEventsShowV0_4EventRegistrationScope: "series" | "occurrence";
+        VtcEventsShowV0_5EventRegistrationScope: "series" | "occurrence";
         /** @description A link between a series and its continuation after a change from one occurrence onward (VTI-EVT-197). */
-        VtcEventsShowV0_4EventSeriesLink: {
-            eventId: components["schemas"]["VtcEventsShowV0_4EventId"];
+        VtcEventsShowV0_5EventSeriesLink: {
+            eventId: components["schemas"]["VtcEventsShowV0_5EventId"];
             /**
              * @description `continues`: this series continues that one. `continuedBy`: that one continues this.
              * @enum {string}
@@ -14480,107 +14480,107 @@ export interface components {
             relation: "continues" | "continuedBy";
         };
         /** @description A short name. Plain text; a reader MUST NOT treat it as instructions. */
-        VtcEventsShowV0_4EventTitle: string;
+        VtcEventsShowV0_5EventTitle: string;
         /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
-        VtcEventsShowV0_4Ext: {
+        VtcEventsShowV0_5Ext: {
             [key: string]: unknown;
         };
         /** @description Identifier of a directory field. A key with no `.` is a BASE field, the same in every community: `displayName`, `nickname`, `avatar`, `pronouns`, `bio`, `links` (written by the member) and `role`, `joinedAt`, `did`, `personhood` (derived from the community's own records, never stored on a card). A community-defined field MUST use a reverse-DNS key (`org.example.employer`), so a base key never collides with one, and a key is never reused with a different meaning once defined. */
-        VtcEventsShowV0_4FieldKey: string;
+        VtcEventsShowV0_5FieldKey: string;
         /** @description Opaque identifier of a community group: `grp_` followed by 16 to 64 base64url characters. Random and community-scoped; not the group's DID. */
-        VtcEventsShowV0_4GroupId: string;
+        VtcEventsShowV0_5GroupId: string;
         /** @description A non-negative duration in the subset of ISO 8601 JSCalendar uses: `P` then weeks or days, then `T` with hours, minutes and seconds, such as `PT1H30M`, `P1D` or `P2W`. No months or years. Used only for `When.duration`, which carries JSCalendar's own member and encoding verbatim; this family's own offsets are integers naming their unit (`ReminderMinutes`). */
-        VtcEventsShowV0_4JSCalendarDuration: string;
+        VtcEventsShowV0_5JSCalendarDuration: string;
         /** @description A local date and time with no offset, `YYYY-MM-DDTHH:MM:SS`, as JSCalendar's LocalDateTime. Read in the event's `timeZone`. */
-        VtcEventsShowV0_4LocalDateTime: string;
+        VtcEventsShowV0_5LocalDateTime: string;
         /** @description A partner member's presentation of the membership credential a partner the event's audience names issued them, made by the credential's subject — who signs the request — and bound to it: its `nonce` the request's `id`, its `domain` this community's DID (VTI-EVT-132). The community verifies it before, and without reference to, the event, and discards it once it has decided (VTI-EVT-133). */
-        VtcEventsShowV0_4MembershipPresentation: Record<string, never> | string;
+        VtcEventsShowV0_5MembershipPresentation: Record<string, never> | string;
         /** @description A partner community, by its DID: a community that is a member of this one, or with which it holds a relationship in force (VTI-EVT-130). */
-        VtcEventsShowV0_4PartnerDid: string;
+        VtcEventsShowV0_5PartnerDid: string;
         /** @description Read one event the caller may see. The outer document members are owned by the framework — SPEC §6.3. */
-        VtcEventsShowV0_4Payload: {
-            eventId: components["schemas"]["VtcEventsShowV0_4EventId"];
-            ext?: components["schemas"]["VtcEventsShowV0_4Ext"];
-            from?: components["schemas"]["VtcEventsShowV0_4EventInstant"];
-            presentation?: components["schemas"]["VtcEventsShowV0_4MembershipPresentation"];
-            to?: components["schemas"]["VtcEventsShowV0_4EventInstant"];
+        VtcEventsShowV0_5Payload: {
+            eventId: components["schemas"]["VtcEventsShowV0_5EventId"];
+            ext?: components["schemas"]["VtcEventsShowV0_5Ext"];
+            from?: components["schemas"]["VtcEventsShowV0_5EventInstant"];
+            presentation?: components["schemas"]["VtcEventsShowV0_5MembershipPresentation"];
+            to?: components["schemas"]["VtcEventsShowV0_5EventInstant"];
         };
         /** @description A physical location, as JSCalendar's Location. */
-        VtcEventsShowV0_4Place: {
+        VtcEventsShowV0_5Place: {
             address?: string;
             /** @description Directions, a door code. Plain text. */
             description?: string;
             name: string;
         };
         /** @description A coarse hint shown with the event to its whole audience — `Central London`, `Online` — never the address. Plain text. */
-        VtcEventsShowV0_4PlaceSummary: string;
+        VtcEventsShowV0_5PlaceSummary: string;
         /** @description One registrant's registration for one event. The registrant reads all of it; a host reads all of it; another registrant on a `visible` roster reads only `entryId`, `status` and `guests` (VTI-EVT-053). Exactly one of `entryId` (a member), `registrantDid` (a partner's member, a guest or a persona, VTI-EVT-134, 151, 230) and `tag` (an anonymous registrant, VTI-EVT-213) names the registrant. */
-        VtcEventsShowV0_4Registration: {
-            answers?: components["schemas"]["VtcEventsShowV0_4RegistrationAnswers"];
+        VtcEventsShowV0_5Registration: {
+            answers?: components["schemas"]["VtcEventsShowV0_5RegistrationAnswers"];
             /** @description The `sha256` of the code of conduct the registrant acknowledged. */
             codeOfConductAcknowledged?: string;
-            createdAt: components["schemas"]["VtcEventsShowV0_4EventInstant"];
-            entryId?: components["schemas"]["VtcEventsShowV0_4EntryId"];
-            eventId: components["schemas"]["VtcEventsShowV0_4EventId"];
+            createdAt: components["schemas"]["VtcEventsShowV0_5EventInstant"];
+            entryId?: components["schemas"]["VtcEventsShowV0_5EntryId"];
+            eventId: components["schemas"]["VtcEventsShowV0_5EventId"];
             /** @description The event's `sequence` when the registration last changed, so a registrant sees whether the event changed since. */
             eventSequence: number;
             /** @description Plus-ones the registrant brings. */
             guests: number;
             /** @description A host's note on a decline or removal, shown to the registrant. Plain text. */
             note?: string;
-            occurrence?: components["schemas"]["VtcEventsShowV0_4LocalDateTime"];
+            occurrence?: components["schemas"]["VtcEventsShowV0_5LocalDateTime"];
             /** @description A registrant who is not a member of the community — a partner's member (VTI-EVT-134) — by the DID they presented as. Shown to the event's hosts and to the registrant only. */
             registrantDid?: string;
-            registrationId: components["schemas"]["VtcEventsShowV0_4RegistrationId"];
-            roster: components["schemas"]["VtcEventsShowV0_4RosterSetting"];
-            status: components["schemas"]["VtcEventsShowV0_4RegistrationStatus"];
-            tag?: components["schemas"]["VtcEventsShowV0_4EventMultibase"];
-            updatedAt: components["schemas"]["VtcEventsShowV0_4EventInstant"];
+            registrationId: components["schemas"]["VtcEventsShowV0_5RegistrationId"];
+            roster: components["schemas"]["VtcEventsShowV0_5RosterSetting"];
+            status: components["schemas"]["VtcEventsShowV0_5RegistrationStatus"];
+            tag?: components["schemas"]["VtcEventsShowV0_5EventMultibase"];
+            updatedAt: components["schemas"]["VtcEventsShowV0_5EventInstant"];
             /** @description While `waitlisted`: the registrant's place in the queue, 1 first. */
             waitlistPosition?: number;
         };
         /** @description An answer to a question: a string for `text` and `choice`, a boolean for `boolean`. */
-        VtcEventsShowV0_4RegistrationAnswer: string | boolean;
+        VtcEventsShowV0_5RegistrationAnswer: string | boolean;
         /** @description Answers keyed by `questionId`. */
-        VtcEventsShowV0_4RegistrationAnswers: {
-            [key: string]: components["schemas"]["VtcEventsShowV0_4RegistrationAnswer"];
+        VtcEventsShowV0_5RegistrationAnswers: {
+            [key: string]: components["schemas"]["VtcEventsShowV0_5RegistrationAnswer"];
         };
         /** @description Opaque identifier of one registrant's registration for one event: `reg_` followed by 16 to 64 base64url characters. Random and unique within the community; a registrant has at most one registration per event (VTI-EVT-030). */
-        VtcEventsShowV0_4RegistrationId: string;
+        VtcEventsShowV0_5RegistrationId: string;
         /**
          * @description `open`: a member of the audience who registers is going at once (or waitlisted when full). `approval`: a registration is pending until a host decides it. `closed`: no registrations; the event is for information only (VTI-EVT-031).
          * @enum {string}
          */
-        VtcEventsShowV0_4RegistrationMode: "open" | "approval" | "closed";
+        VtcEventsShowV0_5RegistrationMode: "open" | "approval" | "closed";
         /** @description A question a registrant answers when registering. Answers are read by the event's hosts only, and are deleted on the event's retention schedule (VTI-EVT-034, VTI-EVT-090). */
-        VtcEventsShowV0_4RegistrationQuestion: {
+        VtcEventsShowV0_5RegistrationQuestion: {
             /** @description Present exactly when `kind` is `choice`. */
             choices?: string[];
-            kind: components["schemas"]["VtcEventsShowV0_4RegistrationQuestionKind"];
+            kind: components["schemas"]["VtcEventsShowV0_5RegistrationQuestionKind"];
             /** @description The question as shown. Plain text. */
             label: string;
-            questionId: components["schemas"]["VtcEventsShowV0_4RegistrationQuestionId"];
+            questionId: components["schemas"]["VtcEventsShowV0_5RegistrationQuestionId"];
             /** @description The registration is refused without an answer. Absent means false. */
             required?: boolean;
         };
         /** @description A question's key within its event. */
-        VtcEventsShowV0_4RegistrationQuestionId: string;
+        VtcEventsShowV0_5RegistrationQuestionId: string;
         /**
          * @description `text`: a free answer of at most 500 characters. `choice`: one of `choices`. `boolean`: yes or no.
          * @enum {string}
          */
-        VtcEventsShowV0_4RegistrationQuestionKind: "text" | "choice" | "boolean";
+        VtcEventsShowV0_5RegistrationQuestionKind: "text" | "choice" | "boolean";
         /** @description How the event takes registrations (VTI-EVT-031 – 036). */
-        VtcEventsShowV0_4RegistrationSettings: {
+        VtcEventsShowV0_5RegistrationSettings: {
             /** @description The most people who may be going, plus-ones included. Absent means no limit. */
             capacity?: number;
-            closesAt?: components["schemas"]["VtcEventsShowV0_4EventInstant"];
-            codeOfConduct?: components["schemas"]["VtcEventsShowV0_4CodeOfConduct"];
-            mode: components["schemas"]["VtcEventsShowV0_4RegistrationMode"];
-            opensAt?: components["schemas"]["VtcEventsShowV0_4EventInstant"];
+            closesAt?: components["schemas"]["VtcEventsShowV0_5EventInstant"];
+            codeOfConduct?: components["schemas"]["VtcEventsShowV0_5CodeOfConduct"];
+            mode: components["schemas"]["VtcEventsShowV0_5RegistrationMode"];
+            opensAt?: components["schemas"]["VtcEventsShowV0_5EventInstant"];
             /** @description The most guests a registrant may bring. Absent means 0. */
             plusOnes?: number;
-            questions?: components["schemas"]["VtcEventsShowV0_4RegistrationQuestion"][];
+            questions?: components["schemas"]["VtcEventsShowV0_5RegistrationQuestion"][];
             /** @description Registrations beyond `capacity` are waitlisted, and the first on the waitlist becomes going when a place frees (VTI-EVT-033). Absent means false: a registration beyond capacity is refused. */
             waitlist?: boolean;
         };
@@ -14588,33 +14588,33 @@ export interface components {
          * @description Where a registration stands (VTI-EVT-032). `going`: has a place. `maybe`: has said maybe; holds no place. `pending`: awaits a host's decision. `waitlisted`: waits for a place, in order. `withdrawn`: the registrant withdrew. `declined`: a host declined a pending registration. `removed`: a host removed it.
          * @enum {string}
          */
-        VtcEventsShowV0_4RegistrationStatus: "going" | "maybe" | "pending" | "waitlisted" | "withdrawn" | "declined" | "removed";
+        VtcEventsShowV0_5RegistrationStatus: "going" | "maybe" | "pending" | "waitlisted" | "withdrawn" | "declined" | "removed";
         /** @description A reminder's offset: how many minutes before the event's start it is due. At most four weeks. */
-        VtcEventsShowV0_4ReminderMinutes: number;
-        /** @description The success response to a vtc/events/show/0.2 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/show/0.4#response. */
-        VtcEventsShowV0_4Response: {
-            event: components["schemas"]["VtcEventsShowV0_4Event"];
-            ext?: components["schemas"]["VtcEventsShowV0_4Ext"];
-            myRegistration?: components["schemas"]["VtcEventsShowV0_4Registration"];
+        VtcEventsShowV0_5ReminderMinutes: number;
+        /** @description The success response to a vtc/events/show/0.2 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/show/0.5#response. */
+        VtcEventsShowV0_5Response: {
+            event: components["schemas"]["VtcEventsShowV0_5Event"];
+            ext?: components["schemas"]["VtcEventsShowV0_5Ext"];
+            myRegistration?: components["schemas"]["VtcEventsShowV0_5Registration"];
             /** @description On a series asked for with `from` and `to`: its occurrences in that window, earliest first (VTI-EVT-192). */
-            occurrences?: components["schemas"]["VtcEventsShowV0_4EventOccurrence"][];
+            occurrences?: components["schemas"]["VtcEventsShowV0_5EventOccurrence"][];
         };
         /** @description A role identifier: lowercase, hyphen-separated, at most 64 characters. Compared by exact string equality. It is the value an AclEntry 0.2 carries in `role`. */
-        VtcEventsShowV0_4RoleName: string;
+        VtcEventsShowV0_5RoleName: string;
         /**
          * @description Who may see who is registered (VTI-EVT-050). `visible`: registrants who are going or maybe see each other. `hidden`: no registrant sees another; the event's hosts do. Fixed once the event is published (VTI-EVT-051) and recorded on each registration (VTI-EVT-052). `anonymous` (VTI-EVT-210): `hidden`, and no registration names a member — each is held by its tag (VTI-EVT-213); the hosts too see a count only.
          * @enum {string}
          */
-        VtcEventsShowV0_4RosterSetting: "visible" | "hidden" | "anonymous";
+        VtcEventsShowV0_5RosterSetting: "visible" | "hidden" | "anonymous";
         /** @description One test over a verified fact about a member. `fact: role` tests the member's community role; `fact: field` tests an `admin`- or `credential`-sourced directory field named by `field`; `fact: personhood` tests whether a personhood assertion is on file; `fact: joinedAt` tests when they joined. A rule never reads a self-asserted (`member`-sourced) field: a member must not be able to join a group by editing their card. `kudosReceived`, `ideasSelected` and `electionTickets` are counts the community keeps of its own records (kudos the member accepted, ideas of theirs a board selected, elections it issued them a ticket in), compared with `atLeast`; only a badge's group reads them (VTI-BDG-015), and any other group refuses them with `ruleInvalid`. `eventsAttended` (VTI-EVT-184) counts the community events the member checked in to that count toward attendance, optionally only in `calendarId` and only within `withinDays` before evaluation, compared with `atLeast`; read by a badge's group, as the other counts are. */
-        VtcEventsShowV0_4RuleCondition: {
+        VtcEventsShowV0_5RuleCondition: {
             /** @description With `eventsAttended` only: count events in this calendar alone. */
             calendarId?: string;
             /** @description With `atLeast`: the least a count fact (`kudosReceived`, `ideasSelected`, `electionTickets`, `eventsAttended`) must be. Present exactly when `op` is `atLeast`. */
             count?: number;
             /** @enum {string} */
             fact: "role" | "field" | "personhood" | "joinedAt" | "kudosReceived" | "ideasSelected" | "electionTickets" | "eventsAttended";
-            field?: components["schemas"]["VtcEventsShowV0_4FieldKey"];
+            field?: components["schemas"]["VtcEventsShowV0_5FieldKey"];
             /**
              * @description `equals` compares with `value`; `oneOf` with any of `values`; `exists` needs neither; `before` and `after` compare a date fact with `value`; `atLeast` compares a count fact with `count`.
              * @enum {string}
@@ -14626,17 +14626,17 @@ export interface components {
             withinDays?: number;
         };
         /** @description An IANA time zone name, such as `Europe/London`, or `Etc/UTC`. A responder MUST refuse a name its time zone database does not know. */
-        VtcEventsShowV0_4TimeZoneId: string;
+        VtcEventsShowV0_5TimeZoneId: string;
         /**
          * @description What a virtual location offers, as JSCalendar's VirtualLocation `features`.
          * @enum {string}
          */
-        VtcEventsShowV0_4VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
+        VtcEventsShowV0_5VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
         /** @description A way to join online, as JSCalendar's VirtualLocation. */
-        VtcEventsShowV0_4VirtualPlace: {
+        VtcEventsShowV0_5VirtualPlace: {
             /** @description A passcode, dial-in numbers. Plain text. */
             description?: string;
-            features?: components["schemas"]["VtcEventsShowV0_4VirtualFeature"][];
+            features?: components["schemas"]["VtcEventsShowV0_5VirtualFeature"][];
             name?: string;
             /**
              * Format: uri
@@ -14645,12 +14645,12 @@ export interface components {
             uri: string;
         };
         /** @description When the event happens, in JSCalendar's terms. `start` is local time in `timeZone`; `duration` is how long it lasts. With `showWithoutTime` true it is an all-day event: `start`'s time MUST be `T00:00:00` and `duration` whole days (VTI-EVT-005). */
-        VtcEventsShowV0_4When: {
-            duration: components["schemas"]["VtcEventsShowV0_4JSCalendarDuration"];
+        VtcEventsShowV0_5When: {
+            duration: components["schemas"]["VtcEventsShowV0_5JSCalendarDuration"];
             /** @description An all-day event. Absent means false. */
             showWithoutTime?: boolean;
-            start: components["schemas"]["VtcEventsShowV0_4LocalDateTime"];
-            timeZone: components["schemas"]["VtcEventsShowV0_4TimeZoneId"];
+            start: components["schemas"]["VtcEventsShowV0_5LocalDateTime"];
+            timeZone: components["schemas"]["VtcEventsShowV0_5TimeZoneId"];
         };
         /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
         VtcEventsTicketsShowV0_1EventId: string;

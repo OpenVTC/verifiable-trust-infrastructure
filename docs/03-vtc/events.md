@@ -137,7 +137,7 @@ Every invitation is delivered as an `event` **notification** to the member's DID
 The community originates the `event` kind (VTI-NTF-064 – 067), as it does `election`: the
 notice row is written first, and the events sweeper is its only sender, through the durable
 member push (`notifications::push_signed`). A notification names the community, the event id,
-`vtc/events/show/0.4`, the audience (one member's DID, or a partner community's DID) and the
+`vtc/events/show/0.5`, the audience (one member's DID, or a partner community's DID) and the
 event's period — never its title, place, text or an announcement. A change of time or place
 (the event's `sequence`) sends a new revision; cancelling, an invitation revoked, or the member
 leaving the audience sends a withdrawal. Before each offering revision the sweeper re-checks

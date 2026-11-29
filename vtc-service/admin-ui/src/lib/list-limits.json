@@ -25,7 +25,7 @@
   "https://trusttasks.org/spec/vtc/endorsement-types/list/0.2": 200,
   "https://trusttasks.org/spec/vtc/endorsements/list/0.2": 200,
   "https://trusttasks.org/spec/vtc/events/calendars/list/0.2": 200,
-  "https://trusttasks.org/spec/vtc/events/list/0.4": 200,
+  "https://trusttasks.org/spec/vtc/events/list/0.5": 200,
   "https://trusttasks.org/spec/vtc/events/mine/list/0.3": 100,
   "https://trusttasks.org/spec/vtc/events/registrations/list/0.4": 100,
   "https://trusttasks.org/spec/vtc/events/invitations/list/0.1": 100,

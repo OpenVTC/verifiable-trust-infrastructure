@@ -60,7 +60,7 @@ const CANCEL_ERR_NOT_PUBLISHED: &str = e::cancel::v0_4::error_codes::NOT_PUBLISH
 const CANCEL_ERR_EVENT_ENDED: &str = e::cancel::v0_4::error_codes::EVENT_ENDED.code;
 const DELETE_ERR_EVENTS_OFF: &str = e::delete::v0_1::error_codes::EVENTS_OFF.code;
 const DELETE_ERR_NOT_DRAFT: &str = e::delete::v0_1::error_codes::NOT_DRAFT.code;
-const LIST_ERR_RANGE_INVALID: &str = e::list::v0_4::error_codes::RANGE_INVALID.code;
+const LIST_ERR_RANGE_INVALID: &str = e::list::v0_5::error_codes::RANGE_INVALID.code;
 const ACCESS_ERR_NOT_GOING: &str = e::access::show::v0_2::error_codes::NOT_GOING.code;
 const ACCESS_ERR_NOT_YET: &str = e::access::show::v0_2::error_codes::NOT_YET.code;
 const ACCESS_ERR_EVENT_CANCELLED: &str = e::access::show::v0_2::error_codes::EVENT_CANCELLED.code;
@@ -111,11 +111,10 @@ const COC_SHA: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b
 /// The served version of each task: 0.4 / 0.3 / 0.2 where phase 5 moved it (series), 0.2
 /// where phase 4 moved calendars and links, 0.1 otherwise.
 fn uri(task: &str) -> String {
+    const AT_0_5: &[&str] = &["show", "list"];
     const AT_0_4: &[&str] = &[
         "create",
         "update",
-        "show",
-        "list",
         "publish",
         "cancel",
         "registrations/list",
@@ -137,7 +136,9 @@ fn uri(task: &str) -> String {
         "checkin/list",
         "access/show",
     ];
-    let v = if AT_0_4.contains(&task) {
+    let v = if AT_0_5.contains(&task) {
+        "0.5"
+    } else if AT_0_4.contains(&task) {
         "0.4"
     } else if AT_0_3.contains(&task) {
         "0.3"
@@ -158,6 +159,10 @@ fn tt_error_code(doc: &Value) -> &str {
 /// A thing the caller may not see is answered as one that does not exist (VTI-EVT-023):
 /// `taskFailed` with the reason `not_found`, as every VTC family answers it.
 fn assert_not_found(doc: &Value) {
+    // A task declaring `notFound` (`vtc/events/show/0.5`) answers it by that code.
+    if tt_error_code(doc).ends_with(":notFound") {
+        return;
+    }
     assert_eq!(tt_error_code(doc), "taskFailed", "{doc}");
     assert_eq!(doc["payload"]["details"]["reason"], "not_found", "{doc}");
 }

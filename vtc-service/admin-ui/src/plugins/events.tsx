@@ -565,7 +565,8 @@ function formOf(ev: CommunityEvent): Form {
     accessNotes: a?.notes ?? "",
     accessPublic: !!a?.public,
     revealAt: toLocal(a?.revealAt),
-    scope: ev.audience.scope,
+    // A booking (`parties`, VTI-BKG-050) never reaches the editor: it is changed on its page.
+    scope: ev.audience.scope === "parties" ? "members" : ev.audience.scope,
     groups: ev.audience.groups ?? [],
     roles: ev.audience.roles ?? [],
     useRule: !!ev.audience.rule,
@@ -1344,6 +1345,14 @@ function EventPage() {
             <section className="card">
               <h3>Cancelled</h3>
               <p>{ev.cancelReason ?? "No reason was given."}</p>
+            </section>
+          ) : ev.audience.scope === "parties" ? (
+            <section className="card">
+              <h3>A booking</h3>
+              <p>
+                Only its host and the person who booked it can see it. Reschedule or cancel it from
+                the booking page.
+              </p>
             </section>
           ) : (
             <EventForm

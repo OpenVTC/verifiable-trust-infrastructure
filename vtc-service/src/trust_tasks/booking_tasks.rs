@@ -1101,7 +1101,8 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         when: when_for(start, offer.page_availability.tz, minutes),
         place_summary: None,
         access: mt.get("place").cloned(),
-        audience: json!({ "scope": "members" }),
+        // VTI-BKG-050: answered as its parties alone, never as every member.
+        audience: json!({ "scope": "parties" }),
         registration,
         roster: Roster::Hidden,
         show_count: false,

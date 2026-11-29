@@ -54,7 +54,8 @@ const NOWHERE: &str = "2001-01-01T00:00:00";
 
 fn uri(task: &str) -> String {
     let v = match task {
-        "create" | "update" | "show" | "list" | "publish" | "cancel" => "0.4",
+        "show" | "list" => "0.5",
+        "create" | "update" | "publish" | "cancel" => "0.4",
         "registrations/register" | "registrations/withdraw" => "0.3",
         "checkin/list" | "checkin/record" => "0.2",
         _ => "0.1",

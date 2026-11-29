@@ -1891,7 +1891,14 @@ pub fn event_wire(ev: &EventRecord, host: bool, regs: &[Registration], hosts: &[
             o.insert("access".into(), a.clone());
         }
     }
-    o.insert("audience".into(), ev.audience.clone());
+    // VTI-BKG-050: a booking's audience is its parties alone (`vtc/events/show` and `list`
+    // 0.5), whatever an older record stored; it is never answered as every member.
+    let audience = if ev.is_booking() {
+        json!({ "scope": "parties" })
+    } else {
+        ev.audience.clone()
+    };
+    o.insert("audience".into(), audience);
     o.insert("registration".into(), ev.registration.clone());
     o.insert("roster".into(), json!(ev.roster.as_str()));
     if ev.show_count {

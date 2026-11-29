@@ -2875,10 +2875,16 @@ fn witnesses() -> Vec<Witness> {
             "vti_evt_217_anonymous_events_need_a_provable_audience_and_the_floor"
         ),
         witness!(
-            s::events::show::v0_4::error_codes::RANGE_INVALID,
+            s::events::show::v0_5::error_codes::RANGE_INVALID,
             crate::trust_tasks::community_event_tasks::SHOW_ERR_RANGE_INVALID,
             "community_events_series.rs",
             "vti_evt_190_a_series_expands_on_read_within_a_bounded_window"
+        ),
+        witness!(
+            s::events::show::v0_5::error_codes::NOT_FOUND,
+            crate::trust_tasks::community_event_tasks::SHOW_ERR_NOT_FOUND,
+            "booking.rs",
+            "vti_bkg_050_a_bookings_audience_is_its_parties"
         ),
         witness!(
             s::events::registrations::register::v0_3::error_codes::ANONYMOUS_EVENT,
@@ -3265,7 +3271,7 @@ fn witnesses() -> Vec<Witness> {
             "vti_evt_004_the_lifecycle"
         ),
         witness!(
-            s::events::list::v0_4::error_codes::RANGE_INVALID,
+            s::events::list::v0_5::error_codes::RANGE_INVALID,
             crate::trust_tasks::community_event_tasks::LIST_ERR_RANGE_INVALID,
             "community_events.rs",
             "vti_evt_022_list_ranges_filters_and_order"

@@ -641,14 +641,14 @@ spec_types! {
     EventsDelete01Payload(events::delete::v0_1::Payload);
     /// `vtc/events/delete/0.1#response`.
     EventsDelete01Response(events::delete::v0_1::Response);
-    /// `vtc/events/show/0.4` payload — one event as the signer may see it.
-    EventsShow03Payload(events::show::v0_4::Payload);
-    /// `vtc/events/show/0.4#response`.
-    EventsShow03Response(events::show::v0_4::Response);
-    /// `vtc/events/list/0.4` payload — the events the signer may see.
-    EventsList03Payload(events::list::v0_4::Payload);
-    /// `vtc/events/list/0.4#response`.
-    EventsList03Response(events::list::v0_4::Response);
+    /// `vtc/events/show/0.5` payload — one event as the signer may see it.
+    EventsShow03Payload(events::show::v0_5::Payload);
+    /// `vtc/events/show/0.5#response`.
+    EventsShow03Response(events::show::v0_5::Response);
+    /// `vtc/events/list/0.5` payload — the events the signer may see.
+    EventsList03Payload(events::list::v0_5::Payload);
+    /// `vtc/events/list/0.5#response`.
+    EventsList03Response(events::list::v0_5::Response);
     /// `vtc/events/mine/list/0.3` payload — the signer's own registrations.
     EventsMineList02Payload(events::mine::list::v0_3::Payload);
     /// `vtc/events/mine/list/0.3#response`.

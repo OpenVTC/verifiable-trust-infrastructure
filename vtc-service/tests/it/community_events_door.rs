@@ -82,9 +82,8 @@ const SIGN_DOCUMENT: &str = "https://trusttasks.org/spec/keys/sign-document/0.1"
 /// The served version of each task this file sends.
 fn uri(task: &str) -> String {
     let v = match task {
-        "create" | "update" | "show" | "list" | "publish" | "cancel" | "registrations/list" => {
-            "0.4"
-        }
+        "show" | "list" => "0.5",
+        "create" | "update" | "publish" | "cancel" | "registrations/list" => "0.4",
         "registrations/register"
         | "registrations/withdraw"
         | "registrations/decide"

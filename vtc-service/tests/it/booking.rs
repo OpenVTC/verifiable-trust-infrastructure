@@ -53,6 +53,8 @@ const CANCEL_ERR_NOTICE_PASSED: &str = b::bookings::cancel::v0_1::error_codes::N
 const BK_LIST_ERR_RANGE_INVALID: &str = b::bookings::list::v0_1::error_codes::RANGE_INVALID.code;
 const BUSY_ERR_INTERVALS_INVALID: &str = b::busy::put::v0_1::error_codes::INTERVALS_INVALID.code;
 
+const SHOW_ERR_NOT_FOUND: &str = vti_specs::vtc::events::show::v0_5::error_codes::NOT_FOUND.code;
+
 const SPEC: &str = "https://trusttasks.org/spec/";
 
 /// `notFound`, as the spine answers it: a refused task whose reason is `not_found`.
@@ -64,7 +66,8 @@ fn uri(task: &str) -> String {
 
 fn events_uri(task: &str) -> String {
     let v = match task {
-        "show" => "0.4",
+        "show" | "list" => "0.5",
+        "update" | "cancel" => "0.4",
         "mine/list" => "0.3",
         "registrations/decide" => "0.3",
         _ => "0.1",
@@ -597,7 +600,7 @@ async fn vti_bkg_051_booking_a_slot() {
         payload(&doc)["event"]["access"].is_object(),
         "the host sees the place"
     );
-    let (status, _) = call(
+    let (status, doc) = call(
         &tv,
         &bystander,
         &events_uri("show"),
@@ -605,6 +608,7 @@ async fn vti_bkg_051_booking_a_slot() {
     )
     .await;
     assert_eq!(status, NOT_FOUND);
+    assert_eq!(tt_error_code(&doc), SHOW_ERR_NOT_FOUND, "{doc}");
     // Both parties' agents read it from their own registrations.
     for who in [&m, &host] {
         let (_, doc) = call(&tv, who, &events_uri("mine/list"), json!({})).await;
@@ -642,6 +646,79 @@ async fn vti_bkg_051_booking_a_slot() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{doc}");
+}
+
+/// VTI-BKG-050: a booking's audience is answered as its parties — never as every member —
+/// it is listed to them alone, and it is changed and cancelled through its page, since an
+/// `Event` older than 0.5 cannot carry `parties`.
+#[tokio::test]
+async fn vti_bkg_050_a_bookings_audience_is_its_parties() {
+    let tv = community().await;
+    let host = member(&tv).await;
+    let m = member(&tv).await;
+    let bystander = member(&tv).await;
+    let (page, _) = create_page(&tv, &host).await;
+    let doc = book(&tv, &m, &page, "intro", at(3, 10, 0)).await;
+    assert!(error_code(&doc).is_none(), "{doc}");
+    let event_id = payload(&doc)["event"]["eventId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let window = json!({ "from": stamp(day(1)), "to": stamp(day(10)) });
+
+    for who in [&m, &host] {
+        let (status, doc) = call(
+            &tv,
+            who,
+            &events_uri("show"),
+            json!({ "eventId": event_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{doc}");
+        let audience = &payload(&doc)["event"]["audience"];
+        assert_eq!(audience, &json!({ "scope": "parties" }), "{doc}");
+
+        let (status, doc) = call(&tv, who, &events_uri("list"), window.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{doc}");
+        let item = payload(&doc)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["event"]["eventId"] == event_id)
+            .cloned()
+            .unwrap_or_else(|| panic!("a party lists its booking: {doc}"));
+        assert_eq!(item["event"]["audience"]["scope"], "parties", "{doc}");
+    }
+
+    // Nobody else lists or sees it.
+    let (status, doc) = call(&tv, &bystander, &events_uri("list"), window).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert!(
+        !payload(&doc)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["event"]["eventId"] == event_id),
+        "{doc}"
+    );
+    let (_, doc) = call(
+        &tv,
+        &bystander,
+        &events_uri("show"),
+        json!({ "eventId": event_id }),
+    )
+    .await;
+    assert_eq!(tt_error_code(&doc), SHOW_ERR_NOT_FOUND, "{doc}");
+
+    // Its host changes and cancels it through the page, not through the events tasks.
+    for (task, body) in [
+        ("update", json!({ "eventId": event_id, "title": "Renamed" })),
+        ("cancel", json!({ "eventId": event_id })),
+    ] {
+        let (status, doc) = call(&tv, &host, &events_uri(task), body).await;
+        assert_ne!(status, StatusCode::OK, "{task}: {doc}");
+        assert!(error_code(&doc).is_some(), "{task}: {doc}");
+    }
 }
 
 /// VTI-BKG-052: the booker reschedules and cancels within the notice; the host cancels at any

@@ -145,9 +145,8 @@ fn uri(task: &str) -> String {
         return format!("{SPEC}vtc/boards/{board}/{v}");
     }
     let v = match task {
-        "create" | "update" | "show" | "list" | "publish" | "cancel" | "registrations/list" => {
-            "0.4"
-        }
+        "show" | "list" => "0.5",
+        "create" | "update" | "publish" | "cancel" | "registrations/list" => "0.4",
         "registrations/register" | "registrations/decide" => "0.3",
         "checkin/challenge" => "0.2",
         _ => "0.1",

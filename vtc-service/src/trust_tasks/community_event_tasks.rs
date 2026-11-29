@@ -55,7 +55,7 @@ use vti_specs::vtc::events::{
         revoke::v0_1 as inv_revoke,
         send::v0_1 as inv_send,
     },
-    list::v0_4 as ev_list,
+    list::v0_5 as ev_list,
     mine::list::v0_3 as mine_list,
     occurrences::update::v0_1 as occ_update,
     optouts::{list::v0_1 as opt_list, set::v0_1 as opt_set},
@@ -66,7 +66,7 @@ use vti_specs::vtc::events::{
     },
     report::v0_1 as ev_report,
     series::split::v0_1 as series_split,
-    show::v0_4 as ev_show,
+    show::v0_5 as ev_show,
     tickets::show::v0_1 as tkt_show,
     update::v0_4 as ev_update,
 };
@@ -142,6 +142,7 @@ codes! {
     DELETE_ERR_NOT_DRAFT = ev_delete::NOT_DRAFT;
     LIST_ERR_RANGE_INVALID = ev_list::RANGE_INVALID;
     SHOW_ERR_RANGE_INVALID = ev_show::RANGE_INVALID;
+    SHOW_ERR_NOT_FOUND = ev_show::NOT_FOUND;
     ACCESS_ERR_NOT_GOING = access_show::NOT_GOING;
     ACCESS_ERR_NOT_YET = access_show::NOT_YET;
     ACCESS_ERR_EVENT_CANCELLED = access_show::EVENT_CANCELLED;
@@ -1799,6 +1800,26 @@ async fn hosted(state: &AppState, who: &Viewer, doc: &Doc) -> Result<Seen, Trust
     }
 }
 
+/// [`hosted`], for a task that answers the event under an `Event` older than
+/// `vtc/events/_shared/0.5`. A booking's audience is answered as `parties` (VTI-BKG-050), which
+/// those versions cannot carry, and answering it as every member would be untrue: so a booking
+/// is changed and cancelled through its page (`vtc/booking/bookings/reschedule`, `cancel`).
+async fn hosted_not_booking(
+    state: &AppState,
+    who: &Viewer,
+    doc: &Doc,
+) -> Result<Seen, TrustTaskOutcome> {
+    let seen = hosted(state, who, doc).await?;
+    if seen.ev.is_booking() {
+        return Err(denied(
+            doc,
+            "a booking is changed and cancelled through its booking page \
+             (vtc/booking/bookings/reschedule, vtc/booking/bookings/cancel)",
+        ));
+    }
+    Ok(seen)
+}
+
 async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
     let who = match host_signer(state, ctx, &doc).await {
         Ok(w) => w,
@@ -1815,7 +1836,7 @@ async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         );
     }
     let _guard = ce::WRITE_LOCK.lock().await;
-    let seen = match hosted(state, &who, &doc).await {
+    let seen = match hosted_not_booking(state, &who, &doc).await {
         Ok(s) => s,
         Err(r) => return r,
     };
@@ -2114,7 +2135,7 @@ async fn handle_publish(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
         );
     }
     let _guard = ce::WRITE_LOCK.lock().await;
-    let Seen { mut ev, cal, .. } = match hosted(state, &who, &doc).await {
+    let Seen { mut ev, cal, .. } = match hosted_not_booking(state, &who, &doc).await {
         Ok(s) => s,
         Err(r) => return r,
     };
@@ -2225,7 +2246,7 @@ async fn handle_cancel(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         );
     }
     let _guard = ce::WRITE_LOCK.lock().await;
-    let Seen { mut ev, cal, .. } = match hosted(state, &who, &doc).await {
+    let Seen { mut ev, cal, .. } = match hosted_not_booking(state, &who, &doc).await {
         Ok(s) => s,
         Err(r) => return r,
     };
@@ -2337,8 +2358,14 @@ async fn handle_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         }
     };
     let id = str_of(&doc.payload, "eventId").unwrap_or_default();
+    // Declared from 0.5 on: an event the signer may not see is answered as one that does not
+    // exist — a booking to anyone but its parties among them (VTI-BKG-050).
     let Some(seen) = tri!(&doc, visible_event(state, &who, id).await) else {
-        return not_found(&doc, "event");
+        return declared(
+            &doc,
+            SHOW_ERR_NOT_FOUND,
+            "No event you may see has this identifier.",
+        );
     };
     let regs = tri!(&doc, ce::registrations_of(&state.events_ks, id).await);
     let hosts = tri!(&doc, hosts::entries(state, id).await);
