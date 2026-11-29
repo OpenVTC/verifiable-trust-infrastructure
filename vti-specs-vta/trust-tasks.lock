@@ -399,6 +399,48 @@ type_uri = "https://trusttasks.org/spec/vta/events/delete/0.1"
 digest = "sha256:c37a5d38730f1c86893d5d4412368df0e1d8ce7f100866951da6203d8b29595e"
 
 [[task]]
+slug = "vta/events/invitations/revoke"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/events/invitations/revoke/0.1"
+digest = "sha256:72735ad4236a4a30628100b2e8165f2eaabb8c28892baf8882ef8e05d2676e0c"
+
+[[task]]
+slug = "vta/events/invitations/send"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/events/invitations/send/0.1"
+digest = "sha256:7661ebe437377278c512be86ac3291bb31b351f47e6c2f7313e8dc6000a6f5b4"
+
+[[task]]
+slug = "vta/events/invitee/access/show"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/events/invitee/access/show/0.1"
+digest = "sha256:3fe3be08c87b162cd23b61733208a5533cfb21450112eaaca8116fae3cf1b1d1"
+
+[[task]]
+slug = "vta/events/invitee/mine/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/events/invitee/mine/list/0.1"
+digest = "sha256:cc1757dc8cadf4fc3e3d8244dfa85e27c7f26e5d3032828eda3e475f5db1aabd"
+
+[[task]]
+slug = "vta/events/invitee/register"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/events/invitee/register/0.1"
+digest = "sha256:3b79b095ce4d8aa2fb4c4f2eb362bbed6dc79a9b79df8acc45fa37e17faefefc"
+
+[[task]]
+slug = "vta/events/invitee/show"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/events/invitee/show/0.1"
+digest = "sha256:c28493bd0dfa567047e8c3307345ff46b3aa42e4310cd8bb00b7f3eabddb7278"
+
+[[task]]
+slug = "vta/events/invitee/withdraw"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/events/invitee/withdraw/0.1"
+digest = "sha256:7855921d4906a310058778314698134fc3e6bbb1f4ef58bec2cae58a893bb4d6"
+
+[[task]]
 slug = "vta/events/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/events/list/0.1"
@@ -409,6 +451,18 @@ slug = "vta/events/publish"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/events/publish/0.1"
 digest = "sha256:7cc0a57a80ca69df68819b873f1352d8f26211912cfbcc2677b9326809eacfc8"
+
+[[task]]
+slug = "vta/events/registrations/decide"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/events/registrations/decide/0.1"
+digest = "sha256:5e66e11900e64085882915fed195e98cf4760d6736cce0c1b39cd5b08a65ee05"
+
+[[task]]
+slug = "vta/events/registrations/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/events/registrations/list/0.1"
+digest = "sha256:71fc78df45a5a0c641b7295e6063bdb8542dca1b6a1976e9589709bf43cfb30f"
 
 [[task]]
 slug = "vta/events/show"

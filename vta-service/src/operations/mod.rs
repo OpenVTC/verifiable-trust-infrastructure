@@ -63,6 +63,8 @@ pub mod holder_keys;
 /// Events hosted by a person (`vta/events/*`, VTI-PEV-001 – 043): events this VTA holds for
 /// its principal outside any community.
 pub mod hosted_events;
+/// Invitations to, and registrations for, events hosted by a person (VTI-PEV-010 – 031).
+pub mod hosted_invitations;
 pub mod internal_authority;
 pub mod key_custody;
 pub mod keys;

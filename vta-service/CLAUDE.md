@@ -1252,19 +1252,30 @@ When adding a flow, add it here and a line to the root index.
 ### Events hosted by a person (`vta/events/*/0.1`)
 - **What**: events the VTA holds for its principal outside any community, under one of the
   principal's persona identifiers (the host), VTI-PEV-001 – 043: `create`, `update`,
-  `publish`, `cancel`, `delete`, `list`, `show`, sent by the principal's client. Invitations,
-  registrations and the invitees' own operations are not served yet (the docs say why).
+  `publish`, `cancel`, `delete`, `list`, `show`, `invitations/{send,revoke}` and
+  `registrations/{list,decide}`, sent by the principal's client; and the invitees' own
+  `invitee/{show,register,withdraw,access/show,mine/list}`, which reach the VTA only through its
+  collection for the host (`collection::answer_invitee`, VTI-NTF-087's exception).
 - **Invariants to preserve**: an event is held in its host's trust context and the host must
   be an identifier this VTA holds there (`notifications::held_context_of`, `hostUnknown`); every
-  task needs standing in that context, and an event held where the caller has none is answered
-  as one that does not exist — never `permissionDenied`, which would confirm it (VTI-PEV-001);
-  a listing drops contexts without standing silently and never carries `access`. Roster is
-  `visible` | `hidden` only (VTI-PEV-002) and fixed at publication; `sequence` rises on a
-  published event's time, access or kind changing and on cancellation. Writes take
-  `hosted_events::lock`. Audit by reference only (VTI-PEV-043). Records live in the `calendar`
-  keyspace (`pev:` / `pevid:`), purged with the context by `calendar::purge_context`.
-- **Code**: `vta-service/src/operations/hosted_events.rs`,
-  `vta-service/src/trust_tasks/{hosted_events,hosted_events_tests}.rs`.
+  client task needs standing in that context, and an event held where the caller has none is
+  answered as the task's declared `notFound` — never `permissionDenied`, which would confirm it
+  (VTI-PEV-001); a listing never carries `access`. Roster is `visible` | `hidden` only
+  (VTI-PEV-002) and fixed at publication; `sequence` rises on a published event's time, access
+  or kind changing and on cancellation. Writes take `hosted_events::lock` — never hold it across
+  `hosted_invitations::settle`, which takes it. **Invitations**: only to contacts of the host
+  (VTI-PEV-010), recorded before sending (VTI-PEV-011); `settle` is the only sender (each change,
+  and the calendar sweeper each minute), marks a revision sent only when the first hop accepted
+  it, signs as the host's `authentication` key and sends as the host
+  (`operations::send_as`, VTI-TRN-023/024). **Invitees**: accepted only from the identifier an
+  active invitation names (withdraw: the registrant), everything else `notFound`
+  (VTI-PEV-020/040); charged to the budget for senders without standing (VTI-PEV-021); answered
+  signed as the host; never shown another registrant's identifier or answers (VTI-PEV-024/041).
+  Audit by reference only (VTI-PEV-043). Records live in the `calendar` keyspace (`pev:` /
+  `pevid:` / `pevinv:` / `pevreg:`), purged with the context by `calendar::purge_context`.
+- **Code**: `vta-service/src/operations/{hosted_events,hosted_invitations,send_as}.rs`,
+  `vta-service/src/trust_tasks/{hosted_events,hosted_invitations}{,_tests}.rs`,
+  `vta-service/src/trust_tasks/collection.rs` (`answer_invitee`).
 - **Docs**: `docs/02-vta/hosted-events.md`.
 
 ### HCP provider (`hcp/*/0.1`, feature `hcp`)

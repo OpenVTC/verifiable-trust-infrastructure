@@ -648,6 +648,21 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_EVENTS_PUBLISH_0_1, RetrySafe),
     (trust_tasks::TASK_VTA_EVENTS_CANCEL_0_1, RetrySafe),
     (trust_tasks::TASK_VTA_EVENTS_DELETE_0_1, RetrySafe),
+    // A repeat finds each invitee already invited and sends nothing new; revoking a revoked
+    // invitation answers it as it stands; a repeated decision is refused `notPending`.
+    (trust_tasks::TASK_VTA_EVENTS_INVITATIONS_SEND_0_1, RetrySafe),
+    (
+        trust_tasks::TASK_VTA_EVENTS_INVITATIONS_REVOKE_0_1,
+        RetrySafe,
+    ),
+    (
+        trust_tasks::TASK_VTA_EVENTS_REGISTRATIONS_LIST_0_1,
+        ReadOnly,
+    ),
+    (
+        trust_tasks::TASK_VTA_EVENTS_REGISTRATIONS_DECIDE_0_1,
+        RetrySafe,
+    ),
     // ── Collection (`vta/collection/*`, VTI-NTF-082 – 091) ───────────────
     // Retry class 2 by specification: a claim by the client already holding it
     // is a renewal that sets the end again, and releasing a claim that is

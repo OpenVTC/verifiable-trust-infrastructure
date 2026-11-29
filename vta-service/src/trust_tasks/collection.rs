@@ -463,7 +463,10 @@ pub(crate) async fn answer_collected(
         .ok()
         .flatten()
         .is_some_and(|e| !e.is_expired(now_unix));
-    let caller = if has_standing {
+    // VTI-PEV-021: an invitee's operation is charged to the budget for senders without
+    // standing, whatever the invitee's relationship with the principal.
+    let invitee = is_invitee_task(&type_uri);
+    let caller = if has_standing && !invitee {
         super::operation_budget::Caller::Client(sender)
     } else {
         super::operation_budget::Caller::Unauthenticated
@@ -493,7 +496,15 @@ pub(crate) async fn answer_collected(
     };
     let relay = type_uri == vta_sdk::trust_tasks::TASK_NOTIFICATIONS_RELAY_0_1;
     let notify = type_uri == vta_sdk::trust_tasks::TASK_NOTIFICATIONS_NOTIFY_0_1;
-    let outcome = if !(notify || relay) {
+    let outcome = if invitee && me.addressed_here(recipient.as_deref()) {
+        // VTI-NTF-087's exception: an operation of the person-hosted events chapter addressed
+        // to a host this VTA holds is served, as the host (VTI-PEV-020 – 031).
+        if let Err(reason) = super::bind_document_to_sender(state, sender, body).await {
+            reject_with(&doc, reason)
+        } else {
+            answer_invitee(state, me, sender, doc).await
+        }
+    } else if !(notify || relay) {
         // VTI-NTF-087: not performed, not held, not relayed — refused as an
         // operation this identifier does not serve (VTI-OPS-081).
         tracing::info!(identifier = %me.identifier, %type_uri,
@@ -515,6 +526,49 @@ pub(crate) async fn answer_collected(
         take_delivery(state, me, sender, &doc, (&received, body), relay).await
     };
     as_persona(me, recipient.as_deref(), outcome).await
+}
+
+/// Whether `type_uri` is an invitee operation of the person-hosted events chapter
+/// (`vta/events/invitee/*`), which VTI-NTF-087 lets a collected host serve.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+fn is_invitee_task(type_uri: &str) -> bool {
+    [
+        vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_SHOW_0_1,
+        vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_REGISTER_0_1,
+        vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_WITHDRAW_0_1,
+        vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_ACCESS_SHOW_0_1,
+        vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_MINE_LIST_0_1,
+    ]
+    .contains(&type_uri)
+}
+
+/// An invitee operation addressed to `me`, the host, from the proven `sender`.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+async fn answer_invitee(
+    state: &AppState,
+    me: &CollectedIdentity,
+    sender: &str,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use super::hosted_invitations as hi;
+    let call = hi::InviteeCall {
+        context_id: &me.context_id,
+        host: &me.identifier,
+        sender,
+    };
+    let uri = doc.type_uri.to_string();
+    let uri = uri.as_str();
+    if uri == vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_SHOW_0_1 {
+        hi::handle_invitee_show(state, &call, doc).await
+    } else if uri == vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_REGISTER_0_1 {
+        hi::handle_invitee_register(state, &call, doc).await
+    } else if uri == vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_WITHDRAW_0_1 {
+        hi::handle_invitee_withdraw(state, &call, doc).await
+    } else if uri == vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_ACCESS_SHOW_0_1 {
+        hi::handle_invitee_access_show(state, &call, doc).await
+    } else {
+        hi::handle_invitee_mine_list(state, &call, doc).await
+    }
 }
 
 #[cfg(any(feature = "didcomm", feature = "tsp"))]

@@ -4,8 +4,8 @@
 //!
 //! This module holds the event records and their lifecycle (VTI-PEV-001 – 003): create,
 //! change, publish, cancel, delete, list and show, by a party with standing in the host's
-//! trust context. Invitations (VTI-PEV-010 – 013) and the invitees' own operations
-//! (VTI-PEV-020 – 031) are not served yet; see `docs/02-vta/hosted-events.md`.
+//! trust context. Invitations, registrations and the invitees' own operations
+//! (VTI-PEV-010 – 031) are [`super::hosted_invitations`].
 //!
 //! # Store layout ([`crate::keyspaces::CALENDAR`])
 //!
@@ -369,7 +369,8 @@ pub async fn purge_context(ks: &KeyspaceHandle, ctx: &str) -> Result<usize, AppE
     }
     // A row that no longer parses still belongs to the context.
     let leftover = ks.prefix_keys(event_prefix(ctx)).await?;
-    let n = events.len() + leftover.len();
+    let n =
+        events.len() + leftover.len() + super::hosted_invitations::purge_context(ks, ctx).await?;
     for k in leftover {
         ks.remove(k).await?;
     }

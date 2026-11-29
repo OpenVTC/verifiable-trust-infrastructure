@@ -211,6 +211,8 @@ pub(super) async fn handle_update(
     if let Err(e) = ev::put(&state.calendar_ks, &event).await {
         return app_error_to_reject(&doc, e);
     }
+    drop(_g);
+    settle_after(state, &event.event_id).await;
     respond::<t::Response>(&doc, json!({ "event": event.to_wire(true) }))
 }
 
@@ -249,6 +251,7 @@ pub(super) async fn handle_publish(
     }
     drop(_g);
     audit(state, "events.publish", &auth.did, &event).await;
+    settle_after(state, &event.event_id).await;
     respond::<t::Response>(&doc, json!({ "event": event.to_wire(true) }))
 }
 
@@ -292,6 +295,7 @@ pub(super) async fn handle_cancel(
     }
     drop(_g);
     audit(state, "events.cancel", &auth.did, &event).await;
+    settle_after(state, &event.event_id).await;
     respond::<t::Response>(&doc, json!({ "event": event.to_wire(true) }))
 }
 
@@ -317,6 +321,11 @@ pub(super) async fn handle_delete(
              vta/events/cancel",
         );
     }
+    if let Err(e) =
+        crate::operations::hosted_invitations::remove_for_event(&state.calendar_ks, &event).await
+    {
+        return app_error_to_reject(&doc, e);
+    }
     if let Err(e) = ev::remove(&state.calendar_ks, &event).await {
         return app_error_to_reject(&doc, e);
     }
@@ -339,13 +348,16 @@ fn digest(s: &str) -> String {
 }
 
 /// An opaque offset cursor bound to the caller and the filters (`vta/events/list` item 5).
-fn cursor_for(auth: &AuthClaims, binding: &str, offset: usize) -> String {
+/// An opaque paging cursor bound to `who` and the filters (`binding`).
+pub(super) fn cursor_token(who: &str, binding: &str, offset: usize) -> String {
     use base64::Engine as _;
-    let tag = digest(&format!("{}\0{binding}", auth.did));
+    let tag = digest(&format!("{who}\0{binding}"));
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("{tag}:{offset}"))
 }
 
-fn offset_of(auth: &AuthClaims, binding: &str, cursor: Option<&str>) -> Option<usize> {
+/// The offset a cursor from [`cursor_token`] names — `None` for one not issued to `who` for
+/// these filters.
+pub(super) fn cursor_offset(who: &str, binding: &str, cursor: Option<&str>) -> Option<usize> {
     let Some(c) = cursor else {
         return Some(0);
     };
@@ -355,7 +367,7 @@ fn offset_of(auth: &AuthClaims, binding: &str, cursor: Option<&str>) -> Option<u
         .ok()?;
     let s = String::from_utf8(raw).ok()?;
     let (tag, off) = s.split_once(':')?;
-    if tag != digest(&format!("{}\0{binding}", auth.did)) {
+    if tag != digest(&format!("{who}\0{binding}")) {
         return None;
     }
     off.parse().ok()
@@ -425,7 +437,7 @@ pub(super) async fn handle_list(state: &AppState, auth: &AuthClaims, doc: Doc) -
         (a.period().map(|p| p.0), &a.event_id).cmp(&(b.period().map(|p| p.0), &b.event_id))
     });
     let binding = format!("list|{contexts:?}|{from:?}|{to:?}|{statuses:?}");
-    let Some(offset) = offset_of(auth, &binding, str_of(p, "cursor")) else {
+    let Some(offset) = cursor_offset(&auth.did, &binding, str_of(p, "cursor")) else {
         return app_error_to_reject(
             &doc,
             AppError::Validation("this cursor is not this caller's for these filters".into()),
@@ -443,7 +455,7 @@ pub(super) async fn handle_list(state: &AppState, auth: &AuthClaims, doc: Doc) -
         "items": all[start..end].iter().map(|e| e.to_wire(false)).collect::<Vec<_>>(),
     });
     if end < all.len() {
-        body["nextCursor"] = json!(cursor_for(auth, &binding, end));
+        body["nextCursor"] = json!(cursor_token(&auth.did, &binding, end));
     }
     respond::<t::Response>(&doc, body)
 }
@@ -457,11 +469,32 @@ pub(super) async fn handle_show(state: &AppState, auth: &AuthClaims, doc: Doc) -
         Ok(e) => e,
         Err(r) => return r,
     };
-    // Invitations are not served yet (`vta/events/invitations/*`), so an event holds none.
-    respond::<t::Response>(
-        &doc,
-        json!({ "event": event.to_wire(true), "invitations": [] }),
-    )
+    use crate::operations::hosted_invitations as hi;
+    let (invs, regs) = match (
+        hi::invitations(&state.calendar_ks, &event).await,
+        hi::registrations(&state.calendar_ks, &event).await,
+    ) {
+        (Ok(i), Ok(r)) => (i, r),
+        (Err(e), _) | (_, Err(e)) => return app_error_to_reject(&doc, e),
+    };
+    let mut wire = event.to_wire(true);
+    wire["goingCount"] = json!(hi::going_count(&regs));
+    wire["invitationCount"] = json!(invs.iter().filter(|i| i.active()).count());
+    wire["full"] = json!(hi::full(&event, &regs));
+    let body = json!({
+        "event": wire,
+        "invitations": invs.iter().map(hi::Invitation::to_wire).collect::<Vec<_>>(),
+    });
+    respond::<t::Response>(&doc, body)
+}
+
+/// Settle the event's invitations after a change that may move them — a new revision on a
+/// `sequence` change, a withdrawal on cancellation (VTI-PEV-012). A failure is left for the
+/// sweeper's next pass.
+async fn settle_after(state: &AppState, event_id: &str) {
+    if let Err(e) = crate::operations::hosted_invitations::settle(state, event_id).await {
+        tracing::warn!(event = %event_id, error = %e, "invitations not settled; the sweeper retries");
+    }
 }
 
 #[cfg(test)]
