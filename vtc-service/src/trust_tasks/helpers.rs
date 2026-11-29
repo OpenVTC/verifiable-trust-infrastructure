@@ -52,6 +52,40 @@ pub(crate) fn app_error_to_reject<P>(doc: &TrustTask<P>, err: &AppError) -> Trus
     vti_trust_task_server::reject::app_error_to_reject(doc, err)
 }
 
+/// The `notFound` the task's own pinned specification declares, where it declares
+/// one (`<family>/<task>:notFound`).
+fn declared_not_found<P>(doc: &TrustTask<P>) -> Option<&'static str> {
+    vti_specs::schema_index::error_codes_for(&doc.type_uri.to_string())?
+        .iter()
+        .map(|c| c.code)
+        .find(|code| {
+            code.rsplit_once(':')
+                .is_some_and(|(_, local)| local == "notFound")
+        })
+}
+
+/// [`app_error_to_reject`], except that a not-found answers the task's declared
+/// `notFound` where its specification declares one, so a thing the caller may not
+/// see and one that does not exist answer alike under the task's own code. A task
+/// whose specification declares no `notFound` keeps the generic answer. The
+/// `not_found` reason stays beside the code, as [`task_error_to_reject`] keeps it,
+/// so a client that does not know the code still recovers the typed variant.
+pub(crate) fn reject_declaring_not_found<P>(
+    doc: &TrustTask<P>,
+    err: &AppError,
+) -> TrustTaskOutcome {
+    match (err, declared_not_found(doc)) {
+        (AppError::NotFound(why), Some(code)) => reject_with_code_because(
+            doc,
+            extended_code(code),
+            why.clone(),
+            None,
+            reasons::NOT_FOUND,
+        ),
+        _ => app_error_to_reject(doc, err),
+    }
+}
+
 /// Map a [`TaskError`](crate::error::TaskError) into a routed rejection.
 ///
 /// An undeclared error goes through [`app_error_to_reject`] unchanged. A

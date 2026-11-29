@@ -906,7 +906,25 @@ pub(super) async fn handle_servers_reconcile(
     .await
     {
         Ok(body) => success_response(&doc, body),
-        Err(e) => app_error_to_reject(&doc, e),
+        Err(e) => servers_reject(
+            &doc,
+            e,
+            vti_specs::vta::webvh::servers::reconcile::v0_1::error_codes::NOT_FOUND,
+        ),
+    }
+}
+
+/// [`app_error_to_reject`] for a `vta/webvh/servers/*` task whose specification
+/// declares `notFound` (trustoverip/dtgwg-trust-tasks-tf#1433): a server this VTA
+/// has no registration for answers that code, not a generic `taskFailed`.
+fn servers_reject(
+    doc: &TrustTask<Value>,
+    e: AppError,
+    not_found: trust_tasks_rs::DeclaredErrorCode,
+) -> TrustTaskOutcome {
+    match e {
+        AppError::NotFound(why) => reject_declared(doc, not_found, why),
+        other => app_error_to_reject(doc, other),
     }
 }
 
@@ -962,7 +980,11 @@ pub(super) async fn handle_servers_retire_orphan(
                 },
             )
         }
-        Err(e) => app_error_to_reject(&doc, e),
+        Err(e) => servers_reject(
+            &doc,
+            e,
+            vti_specs::vta::webvh::servers::retire_orphan::v0_1::error_codes::NOT_FOUND,
+        ),
     }
 }
 
@@ -995,7 +1017,11 @@ pub(super) async fn handle_servers_domains(
     .await
     {
         Ok(body) => success_response(&doc, body),
-        Err(e) => app_error_to_reject(&doc, e),
+        Err(e) => servers_reject(
+            &doc,
+            e,
+            vti_specs::vta::webvh::servers::domains::v0_1::error_codes::NOT_FOUND,
+        ),
     }
 }
 
@@ -1054,6 +1080,70 @@ mod tests {
                 "`{bad}` must be refused"
             );
         }
+    }
+
+    /// Each `vta/webvh/servers/*` task whose specification declares `notFound`
+    /// (trustoverip/dtgwg-trust-tasks-tf#1433) answers that code for a server this
+    /// VTA has no registration for, not a generic `taskFailed`.
+    #[tokio::test]
+    async fn an_unknown_server_is_each_tasks_declared_not_found() {
+        let (mut state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        state.did_resolver = Some(
+            affinidi_did_resolver_cache_sdk::DIDCacheClient::new(
+                affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder::default().build(),
+            )
+            .await
+            .unwrap(),
+        );
+        let auth = crate::test_support::super_admin_claims();
+        let task = |uri: &str, payload: Value| -> TrustTask<Value> {
+            TrustTask::new(
+                format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                uri.parse().unwrap(),
+                payload,
+            )
+        };
+        let code = |out: &TrustTaskOutcome| -> String {
+            let body: Value = serde_json::from_slice(&out.body).expect("JSON");
+            body["payload"]["code"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        const SPEC: &str = "https://trusttasks.org/spec/vta/webvh/servers/";
+
+        let out = handle_servers_domains(
+            &state,
+            &auth,
+            task(
+                &format!("{SPEC}domains/0.1"),
+                serde_json::json!({ "serverId": "no-such-server" }),
+            ),
+        )
+        .await;
+        assert_eq!(code(&out), "vta/webvh/servers/domains:notFound");
+
+        let out = handle_servers_reconcile(
+            &state,
+            &auth,
+            task(
+                &format!("{SPEC}reconcile/0.1"),
+                serde_json::json!({ "serverId": "no-such-server" }),
+            ),
+        )
+        .await;
+        assert_eq!(code(&out), "vta/webvh/servers/reconcile:notFound");
+
+        let out = handle_servers_retire_orphan(
+            &state,
+            &auth,
+            task(
+                &format!("{SPEC}retire-orphan/0.1"),
+                serde_json::json!({ "serverId": "no-such-server", "slotId": "slot-1" }),
+            ),
+        )
+        .await;
+        assert_eq!(code(&out), "vta/webvh/servers/retire-orphan:notFound");
     }
 
     /// A real DID passes through untouched — the guard must not become a

@@ -52,6 +52,7 @@ const DELIVER_ERR_ROLE_UNREGISTERED: &str = "vtc/networks/deliver:roleUnregister
 const DELIVER_ERR_ENVELOPE_INVALID: &str = "vtc/networks/deliver:envelopeInvalid";
 const PREVIEW_ERR_NETWORK_UNREACHABLE: &str = "vtc/networks/preview:networkUnreachable";
 const PREVIEW_ERR_NETWORK_MISMATCH: &str = "vtc/networks/preview:networkMismatch";
+const SHOW_ERR_NOT_FOUND: &str = "vtc/networks/show:notFound";
 
 fn tt_error_code(body: &Value) -> &str {
     body["payload"]["code"].as_str().unwrap_or_default()
@@ -352,6 +353,17 @@ impl Fixture {
 
 fn admins() -> Value {
     json!([{ "role": "admins", "groupId": "admins" }])
+}
+
+/// A network the community holds no membership of is `show`'s declared `notFound`
+/// (trustoverip/dtgwg-trust-tasks-tf#1433), not a generic `taskFailed`.
+#[tokio::test]
+async fn show_for_a_network_the_community_is_not_in_is_the_declared_not_found() {
+    let f = fixture().await;
+    let (_, r) = f
+        .call(SHOW, json!({ "network": Identity::generate().did() }))
+        .await;
+    assert_eq!(tt_error_code(&r), SHOW_ERR_NOT_FOUND, "{r}");
 }
 
 #[tokio::test]

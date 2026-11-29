@@ -1032,7 +1032,7 @@ digest = "sha256:92f28b5b324f02541f128ce2cb9cff9f4e213bf8f142ddc32592cea927ecb80
 slug = "vta/webvh/servers/domains"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/webvh/servers/domains/0.1"
-digest = "sha256:894e47ee02f156211138afb78e637f8d9089b242bcdb023a2743d3c49e0f0090"
+digest = "sha256:ca9c90e5277ea8b8f0093ddd05d59c70b4da1b3080a7d3cbb6e0c438e56d2932"
 
 [[task]]
 slug = "vta/webvh/servers/list"
@@ -1044,7 +1044,7 @@ digest = "sha256:f6e7f03bc7deb15d0c9cb5f14b9ec7b0e77e64bfc9e14d4d6cf2f0751f051db
 slug = "vta/webvh/servers/reconcile"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/webvh/servers/reconcile/0.1"
-digest = "sha256:412e912b5d4ba9eb7e81ad169dc69c421f49cf913b76a413d8c983980eef3ce7"
+digest = "sha256:8c0cb6e07ffc543b5c1eafc900a9d709eac3bb2d61628be4a8a8339421fc9883"
 
 [[task]]
 slug = "vta/webvh/servers/register"
@@ -1062,7 +1062,7 @@ digest = "sha256:63f1ed66c25e2bdc103ac1b98de6aa8e5245e555f6042c4fb69a076d56f7a37
 slug = "vta/webvh/servers/retire-orphan"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/webvh/servers/retire-orphan/0.1"
-digest = "sha256:b825e778448fa5ac57673590251e5145bf4ef5a7b5611646a3d5744236d477bc"
+digest = "sha256:77d57644fc169e0d3021925436cdb82961d2b9f544e09346ddf50d77f813a2a3"
 
 [[task]]
 slug = "vta/witness/accept"
