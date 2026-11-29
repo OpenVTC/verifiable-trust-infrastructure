@@ -635,6 +635,19 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // Creates a feed whose address is returned once: a repeat must not mint a second,
     // and the answer carries a bearer credential.
     (trust_tasks::TASK_VTA_CALENDAR_FEEDS_CREATE_0_1, KeyedSecret),
+    // ── Events hosted by a person (`vta/events/*`, VTI-PEV-001 – 043) ─────
+    // Reads of what the VTA holds.
+    (trust_tasks::TASK_VTA_EVENTS_LIST_0_1, ReadOnly),
+    (trust_tasks::TASK_VTA_EVENTS_SHOW_0_1, ReadOnly),
+    // A second create holds a second event.
+    (trust_tasks::TASK_VTA_EVENTS_CREATE_0_1, Keyed),
+    // Set-a-state writes: applying a change again leaves the event as it is; publishing,
+    // cancelling or deleting again is refused (`notDraft`, `notPublished`, `notFound`),
+    // which a retry reads as done.
+    (trust_tasks::TASK_VTA_EVENTS_UPDATE_0_1, RetrySafe),
+    (trust_tasks::TASK_VTA_EVENTS_PUBLISH_0_1, RetrySafe),
+    (trust_tasks::TASK_VTA_EVENTS_CANCEL_0_1, RetrySafe),
+    (trust_tasks::TASK_VTA_EVENTS_DELETE_0_1, RetrySafe),
     // ── Collection (`vta/collection/*`, VTI-NTF-082 – 091) ───────────────
     // Retry class 2 by specification: a claim by the client already holding it
     // is a renewal that sets the end again, and releasing a claim that is

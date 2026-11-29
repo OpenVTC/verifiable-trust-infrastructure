@@ -1249,6 +1249,24 @@ When adding a flow, add it here and a line to the root index.
   `vta-cli-common/src/commands/calendar.rs`.
 - **Docs**: `docs/02-vta/calendar.md`.
 
+### Events hosted by a person (`vta/events/*/0.1`)
+- **What**: events the VTA holds for its principal outside any community, under one of the
+  principal's persona identifiers (the host), VTI-PEV-001 – 043: `create`, `update`,
+  `publish`, `cancel`, `delete`, `list`, `show`, sent by the principal's client. Invitations,
+  registrations and the invitees' own operations are not served yet (the docs say why).
+- **Invariants to preserve**: an event is held in its host's trust context and the host must
+  be an identifier this VTA holds there (`notifications::held_context_of`, `hostUnknown`); every
+  task needs standing in that context, and an event held where the caller has none is answered
+  as one that does not exist — never `permissionDenied`, which would confirm it (VTI-PEV-001);
+  a listing drops contexts without standing silently and never carries `access`. Roster is
+  `visible` | `hidden` only (VTI-PEV-002) and fixed at publication; `sequence` rises on a
+  published event's time, access or kind changing and on cancellation. Writes take
+  `hosted_events::lock`. Audit by reference only (VTI-PEV-043). Records live in the `calendar`
+  keyspace (`pev:` / `pevid:`), purged with the context by `calendar::purge_context`.
+- **Code**: `vta-service/src/operations/hosted_events.rs`,
+  `vta-service/src/trust_tasks/{hosted_events,hosted_events_tests}.rs`.
+- **Docs**: `docs/02-vta/hosted-events.md`.
+
 ### HCP provider (`hcp/*/0.1`, feature `hcp`)
 - **What**: The VTA as Human Context Protocol Provider and Authorization
   Service (docs/05-design-notes/hcp.md). The provider is `vta-hcp`

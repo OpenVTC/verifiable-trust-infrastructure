@@ -2767,6 +2767,34 @@ pub const TASK_VTA_CALENDAR_RECEIPTS_DEPOSIT_0_1: &str =
 pub const TASK_VTA_CALENDAR_BUSY_SHARE_0_1: &str =
     <vti_specs::vta::calendar::busy::share::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `vta/events/create/0.1` — a client creates a draft event the VTA holds for its principal under one of the principal's persona identifiers, outside any community.
+pub const TASK_VTA_EVENTS_CREATE_0_1: &str =
+    <vti_specs::vta::events::create::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/events/update/0.1` — a client changes an event its VTA holds for the principal.
+pub const TASK_VTA_EVENTS_UPDATE_0_1: &str =
+    <vti_specs::vta::events::update::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/events/publish/0.1` — a client publishes a draft event its VTA holds, fixing its roster setting.
+pub const TASK_VTA_EVENTS_PUBLISH_0_1: &str =
+    <vti_specs::vta::events::publish::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/events/cancel/0.1` — a client cancels a published event its VTA holds, keeping it and its registrations.
+pub const TASK_VTA_EVENTS_CANCEL_0_1: &str =
+    <vti_specs::vta::events::cancel::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/events/delete/0.1` — a client deletes a draft event its VTA holds.
+pub const TASK_VTA_EVENTS_DELETE_0_1: &str =
+    <vti_specs::vta::events::delete::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/events/list/0.1` — the events a VTA holds for its principal in the contexts the caller has standing in, without access details.
+pub const TASK_VTA_EVENTS_LIST_0_1: &str =
+    <vti_specs::vta::events::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/events/show/0.1` — one event a VTA holds, with its access details and invitations.
+pub const TASK_VTA_EVENTS_SHOW_0_1: &str =
+    <vti_specs::vta::events::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `vta/notifications/list/0.1` — the notifications the VTA holds for the principal in one trust context, filtered by kind or holder; paged by `limit` and `nextCursor`.
 pub const TASK_VTA_NOTIFICATIONS_LIST_0_1: &str =
     <vti_specs::vta::notifications::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
@@ -3223,6 +3251,14 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_CALENDAR_RECEIPTS_LIST_0_1,
     TASK_VTA_CALENDAR_RECEIPTS_DEPOSIT_0_1,
     TASK_VTA_CALENDAR_BUSY_SHARE_0_1,
+    // Events hosted by a person (vta/events/*)
+    TASK_VTA_EVENTS_CREATE_0_1,
+    TASK_VTA_EVENTS_UPDATE_0_1,
+    TASK_VTA_EVENTS_PUBLISH_0_1,
+    TASK_VTA_EVENTS_CANCEL_0_1,
+    TASK_VTA_EVENTS_DELETE_0_1,
+    TASK_VTA_EVENTS_LIST_0_1,
+    TASK_VTA_EVENTS_SHOW_0_1,
     // Collection slice
     TASK_VTA_COLLECTION_CLAIM_0_1,
     TASK_VTA_COLLECTION_RELEASE_0_1,

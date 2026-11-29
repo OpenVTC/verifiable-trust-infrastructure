@@ -60,6 +60,9 @@ pub mod hcp;
 /// VTA-managed subject key (kb-jwt signer + consent secret), refusing keys
 /// outside the caller's authorised context.
 pub mod holder_keys;
+/// Events hosted by a person (`vta/events/*`, VTI-PEV-001 – 043): events this VTA holds for
+/// its principal outside any community.
+pub mod hosted_events;
 pub mod internal_authority;
 pub mod key_custody;
 pub mod keys;
