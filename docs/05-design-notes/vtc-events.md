@@ -8,8 +8,10 @@ the experimental `[events] anonymous` setting and the `vetting-pcs` build featur
 unaudited.
 Phase 6 is in progress: attachments (an event's room bound to its roster, opt-in rooms,
 boards, elections, materials) and boards whose audience is an event (`vtc/boards` 0.2,
-VTI-EVT-240 – 251) are implemented (`community_events::attachments`); meetings, scheduling
-polls and public pages are still to come. Phases 7 on are design. The community checks tickets at its own door with its
+VTI-EVT-240 – 251) are implemented (`community_events::attachments`), and so are meetings —
+agenda, chair and secretary, quorum from the roll call, motions, minutes and action items
+(VTI-EVT-255 – 268, `community_events::meetings`); scheduling polls and public pages are still
+to come. Phases 7 on are design. The community checks tickets at its own door with its
 OpenID4VP verifier (`community_events::ticket_door`, VTI-EVT-173). Guests are charged to the
 VTC's operation budget for signers
 without standing (VTI-TRN-029), on the shared Trust Task spine. Per the
@@ -539,6 +541,8 @@ A new keyspace `events` (`vtc-service/src/store/keyspaces.rs`, beside `BADGES`),
 | `evp:<poll>` / `evpv:<poll>:<member>` | scheduling polls and answers |
 | `eva:<id>:<n>` | agenda items, action items (meetings) |
 | `eatt:<event>:<attachment>` / `eatti:<attachment>` | an attachment (as built: phase 6), and its index |
+| `mtg:<event>` | a meeting's agenda, quorum rule, motions and minutes (as built: phase 6) |
+| `mact:<event>:<action>` / `macti:<action>` | an action item, and its index (as built: phase 6) |
 
 ## The task families (draft)
 

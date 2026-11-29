@@ -416,6 +416,50 @@ without their authors to everyone but the event's hosts and the author; on an `a
 nobody, and the board takes no post — a post there needs proof of a registration by its tag,
 which no pinned task carries yet (VTI-EVT-251).
 
+## Meetings
+
+A **meeting** is an event of kind `meeting` with governance attached
+(`vtc/events/meeting/*/0.1`, VTI-EVT-255 – 268). Every meeting task refuses an event of any
+other kind (`notAMeeting`), and nothing a meeting records confers authority.
+
+- **Agenda** (`meeting/agenda/update`) — the ordered list of items, each with an optional
+  owner (an active member), a time box and links (a board idea, an election, a record in the
+  meeting's room, an `https` page). The update replaces the whole agenda: an item naming its
+  `itemId` keeps its identity, one without gets a new one (`agendaInvalid` for an identifier the
+  agenda does not hold, one named twice, or an owner who is not an active member). Changed by
+  the chair, the secretary or the hosts, never once the meeting is cancelled.
+- **Chair and secretary** (`meeting/roles/{appoint,remove}`) — each appointed by a host from the
+  active members as a grant on the holder's own access-control entry: `vtc.events.chair` or
+  `vtc.events.secretary` qualified `event:<id>`, naming the host, reviewed when that host departs
+  or stops hosting, as a host's appointment is. One holder each (`roleHeld`); a holder may end
+  their own. The roles are read from the appointment alone — an administrator chairs no meeting
+  they were not appointed to — and the chair and secretary see the meeting they run even where
+  its audience does not admit them.
+- **Quorum** (`meeting/quorum/{set,show}`) — a count, or a percentage rounded up, of the
+  registrants going or of the active members holding a role; set by a host before the meeting
+  starts (`meetingStarted`). Where it stands is read from the **roll call, which is the
+  meeting's check-ins** — nothing else is kept — and shown, as counts only, to its hosts and its
+  registrants going. A rule over a role counts only members registered by their membership:
+  never a persona, a guest, a partner's member or an anonymous registration.
+- **Motions** (`meeting/motions/open`) — the chair or a host, holding `vtc.elections.manage`
+  (the registrar's own authority over a stated template), opens a motion while the meeting runs
+  and quorum is met. The motion's election goes through the community's registrar with every
+  check it makes: roll rule `listed` naming the members present at opening, voting open now
+  and closing by the meeting's end, `binding: false`. The motion is recorded naming its
+  election before the election is created, and carries none of its state; a later check-in is
+  not added to its roll. Without the `voting` feature no motion can be opened
+  (`templateInvalid`).
+- **Minutes** (`meeting/minutes/{record,approve}`) — recorded by the secretary or the chair: a
+  record in the meeting's room where it has one (the community holds no room key and writes
+  nothing there), the text otherwise; approved only by the chair, after which they never change.
+  The audit names the minutes by reference, never their text.
+- **Action items** (`meeting/actions/{add,update,list}`) — a title, an assignee (an active
+  member), an optional due date and links, recorded by the chair, the secretary or a host. The
+  assignee changes only the status (and may do so through the portal); the others change
+  anything. A meeting's items are shown to those who run it and, on a `visible` roster, to its
+  registrants going; anyone else sees only their own. `assignedToMe` answers a member's own
+  items across every meeting, for their agent's calendar.
+
 ## Configuration
 
 ```toml

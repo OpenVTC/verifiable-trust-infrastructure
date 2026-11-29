@@ -8,6 +8,12 @@
 //! | [`Kind::GroupManager`] | `vtc.groups.manage` qualified `group:<groupId>` | `vtc/groups/managers/*` |
 //! | [`Kind::BoardFacilitator`] | `vtc.boards.manage` qualified `board:<boardId>` | `vtc/boards/facilitators/*` (VTI-BRD-090 – 093) |
 //! | [`Kind::EventHost`] | `vtc.events.manage` qualified `event:<eventId>` | `vtc/events/hosts/*` (VTI-EVT-070 – 074) |
+//! | [`Kind::MeetingChair`] | `vtc.events.chair` qualified `event:<eventId>` | `vtc/events/meeting/roles/*` (VTI-EVT-257) |
+//! | [`Kind::MeetingSecretary`] | `vtc.events.secretary` qualified `event:<eventId>` | `vtc/events/meeting/roles/*` (VTI-EVT-257) |
+//!
+//! A meeting's chair and secretary are appointed by its hosts, so their granter stands
+//! behind them while the granter still hosts the meeting ([`Kind::covered_by`]), not while
+//! the granter holds the role itself.
 //!
 //! An appointment is a delegation (VTI-ACL-071): it is bounded at write time by the
 //! signer's own holding, and when its granter departs the community, or no longer covers
@@ -39,6 +45,10 @@ pub enum Kind {
     BoardFacilitator,
     /// A host of one community event (VTI-EVT-070).
     EventHost,
+    /// The chair of one community meeting (VTI-EVT-257).
+    MeetingChair,
+    /// The secretary of one community meeting (VTI-EVT-257).
+    MeetingSecretary,
 }
 
 impl Kind {
@@ -49,6 +59,19 @@ impl Kind {
             Kind::GroupManager => Capability::GroupsManage,
             Kind::BoardFacilitator => Capability::BoardsManage,
             Kind::EventHost => Capability::EventsManage,
+            Kind::MeetingChair => Capability::EventsChair,
+            Kind::MeetingSecretary => Capability::EventsSecretary,
+        }
+    }
+
+    /// The capability a granter must hold at the resource to stand behind an appointment of
+    /// this kind: the grant's own, except a meeting's roles, which its hosts appoint
+    /// (VTI-EVT-257).
+    #[must_use]
+    pub fn covered_by(self) -> Capability {
+        match self {
+            Kind::MeetingChair | Kind::MeetingSecretary => Capability::EventsManage,
+            other => other.capability(),
         }
     }
 
@@ -58,7 +81,9 @@ impl Kind {
         match self {
             Kind::GroupManager => ResourceQualifier::Group(id.to_string()),
             Kind::BoardFacilitator => ResourceQualifier::Board(id.to_string()),
-            Kind::EventHost => ResourceQualifier::Event(id.to_string()),
+            Kind::EventHost | Kind::MeetingChair | Kind::MeetingSecretary => {
+                ResourceQualifier::Event(id.to_string())
+            }
         }
     }
 
@@ -71,7 +96,9 @@ impl Kind {
         match (self, &g.resource) {
             (Kind::GroupManager, ResourceQualifier::Group(id))
             | (Kind::BoardFacilitator, ResourceQualifier::Board(id))
-            | (Kind::EventHost, ResourceQualifier::Event(id)) => Some(id.as_str()),
+            | (Kind::EventHost, ResourceQualifier::Event(id))
+            | (Kind::MeetingChair, ResourceQualifier::Event(id))
+            | (Kind::MeetingSecretary, ResourceQualifier::Event(id)) => Some(id.as_str()),
             _ => None,
         }
     }
@@ -85,6 +112,8 @@ impl Kind {
             Kind::GroupManager => "group manager",
             Kind::BoardFacilitator => "board facilitator",
             Kind::EventHost => "event host",
+            Kind::MeetingChair => "meeting chair",
+            Kind::MeetingSecretary => "meeting secretary",
         }
     }
 }
@@ -256,12 +285,12 @@ async fn stands_behind(
         // while their entry covers it.
         let entry = get_acl_entry(&state.acl_ks, granter).await?;
         return Ok(
-            entry.is_some_and(|e| e.is_administrator() && e.can(kind.capability(), Some(&q)))
+            entry.is_some_and(|e| e.is_administrator() && e.can(kind.covered_by(), Some(&q)))
         );
     }
     Ok(get_acl_entry(&state.acl_ks, granter)
         .await?
-        .is_some_and(|e| e.can(kind.capability(), Some(&q))))
+        .is_some_and(|e| e.can(kind.covered_by(), Some(&q))))
 }
 
 /// What one [`sweep`] pass found: the appointments withdrawn, and those newly put to
@@ -372,7 +401,7 @@ pub async fn reaffirm(
             continue;
         };
         let decider = deciders.iter().find(|d| {
-            d.did != item.subject && d.can(kind.capability(), Some(&kind.qualifier(&item.id)))
+            d.did != item.subject && d.can(kind.covered_by(), Some(&kind.qualifier(&item.id)))
         });
         let Some(g) = entry.resource_grants.iter_mut().find(|g| {
             kind.is(g, &item.id) && g.review.as_ref().is_some_and(|r| r.granter == granter)

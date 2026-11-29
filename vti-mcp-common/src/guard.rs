@@ -633,6 +633,10 @@ const MUTATING_VERBS: &[&str] = &[
     // series carrying its registrations (VTI-EVT-197). Nothing is deleted: the first series
     // keeps its earlier occurrences and the registrations are copied or moved, not dropped.
     "split",
+    // `vtc/events/meeting/motions/open`: the chair puts a question to a community election, a
+    // non-binding one whose roll is the members present (VTI-EVT-262). It creates the election
+    // and destroys nothing; the election's own rules decide it.
+    "open",
     // `did-management/account/expiry-notice`: a DID host warns the VTA that its
     // self-registered account is about to be disabled, has been, or is about to be
     // purged; the VTA records it and renews.
