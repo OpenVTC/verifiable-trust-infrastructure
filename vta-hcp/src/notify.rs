@@ -83,30 +83,51 @@ pub async fn still_owed(
     }))
 }
 
+/// How many times a compare-and-set write of a notice is retried against
+/// concurrent writers before giving up (each retry re-reads and re-decides).
+const CAS_ATTEMPTS: usize = 8;
+
+fn contended(notice: &NoticeId) -> HcpError {
+    HcpError::Internal(format!("hcp notice {notice} kept changing under a write"))
+}
+
 /// Count one more attempt at a pending notice (for `hcp/disclosures/summary`
-/// and the log); called as each attempt is signed.
+/// and the log); called as each attempt is signed. A compare-and-set, so a
+/// count never writes back a notice an acknowledgement has just ended.
 pub async fn attempted(stores: &crate::HcpStores, notice: &NoticeId) -> Result<(), HcpError> {
-    let Some(mut record) = stores.notice(notice).await? else {
-        return Ok(());
-    };
-    if let NoticeState::Pending { attempts } = record.state {
+    for _ in 0..CAS_ATTEMPTS {
+        let Some(read) = stores.notice_for_update(notice).await? else {
+            return Ok(());
+        };
+        let NoticeState::Pending { attempts } = read.record.state else {
+            return Ok(());
+        };
+        let mut record = read.record.clone();
         record.state = NoticeState::Pending {
             attempts: attempts.saturating_add(1),
         };
-        stores.put_notice(&record).await?;
+        if stores.replace_notice(&read, &record).await? {
+            return Ok(());
+        }
     }
-    Ok(())
+    Err(contended(notice))
 }
 
-/// End `record` as `state`, recording `revocation.notified` once.
+/// End the notice `read` as `state` if it is unchanged since it was read,
+/// recording `revocation.notified` only when this write ended it: so the event
+/// is recorded once, whichever of an acknowledgement, a refusal and the
+/// 24-hour sweep gets there first. `false` when another writer changed it.
 async fn end(
     ctx: &HcpCtx<'_>,
-    mut record: NoticeRecord,
+    read: &crate::store::Read<NoticeRecord>,
     state: NoticeState,
     outcome: EventOutcome,
-) -> Result<(), HcpError> {
+) -> Result<bool, HcpError> {
+    let mut record = read.record.clone();
     record.state = state;
-    ctx.stores().put_notice(&record).await?;
+    if !ctx.stores().replace_notice(read, &record).await? {
+        return Ok(false);
+    }
     events::record_best_effort(
         ctx,
         &HcpEvent::new(HcpEventKind::RevocationNotified, outcome)
@@ -115,7 +136,7 @@ async fn end(
             .with_client(&record.client),
     )
     .await;
-    Ok(())
+    Ok(true)
 }
 
 /// [`HcpProvider::notice_answered`](crate::HcpProvider::notice_answered) (A5):
@@ -127,73 +148,81 @@ pub async fn notice_answered(
     notice: &NoticeId,
     answer: NoticeAnswer,
 ) -> Result<(), HcpError> {
-    let Some(record) = ctx.stores().notice(notice).await? else {
-        tracing::info!(notice = %notice, "answer to an unknown hcp notice — ignored");
-        return Ok(());
-    };
-    if ctx.origin().sender() != &record.notice_vid {
-        tracing::warn!(
-            notice = %notice,
-            sender = %ctx.origin().sender(),
-            "answer to an hcp notice from a VID it was not sent to — ignored"
-        );
-        return Ok(());
-    }
-    if !matches!(record.state, NoticeState::Pending { .. }) {
-        return Ok(());
-    }
-    if ctx.now() >= gives_up_at(record.first_attempt_at) {
-        // Too late to count: it is abandoned, as `expire_due` records.
-        return expire(ctx, record).await;
-    }
-    let at = ctx.now();
-    match answer {
-        NoticeAnswer::Acknowledged => {
-            end(
-                ctx,
-                record,
-                NoticeState::Delivered { at },
-                EventOutcome::Delivered,
-            )
-            .await
+    for _ in 0..CAS_ATTEMPTS {
+        let Some(read) = ctx.stores().notice_for_update(notice).await? else {
+            tracing::info!(notice = %notice, "answer to an unknown hcp notice — ignored");
+            return Ok(());
+        };
+        let record = &read.record;
+        if ctx.origin().sender() != &record.notice_vid {
+            tracing::warn!(
+                notice = %notice,
+                sender = %ctx.origin().sender(),
+                "answer to an hcp notice from a VID it was not sent to — ignored"
+            );
+            return Ok(());
         }
-        NoticeAnswer::Refused => {
-            end(
-                ctx,
-                record,
-                NoticeState::Abandoned { at },
+        if !matches!(record.state, NoticeState::Pending { .. }) {
+            return Ok(());
+        }
+        let (state, outcome) = if ctx.now() >= gives_up_at(record.first_attempt_at) {
+            // Too late to count: it is abandoned, as `expire_due` records.
+            (
+                NoticeState::Abandoned {
+                    at: gives_up_at(record.first_attempt_at),
+                },
                 EventOutcome::Abandoned,
             )
-            .await
+        } else {
+            let at = ctx.now();
+            match answer {
+                NoticeAnswer::Acknowledged => {
+                    (NoticeState::Delivered { at }, EventOutcome::Delivered)
+                }
+                NoticeAnswer::Refused => (NoticeState::Abandoned { at }, EventOutcome::Abandoned),
+                #[allow(unreachable_patterns)]
+                _ => return Ok(()),
+            }
+        };
+        if end(ctx, &read, state, outcome).await? {
+            return Ok(());
         }
-        #[allow(unreachable_patterns)]
-        _ => Ok(()),
     }
-}
-
-async fn expire(ctx: &HcpCtx<'_>, record: NoticeRecord) -> Result<(), HcpError> {
-    let at = gives_up_at(record.first_attempt_at);
-    end(
-        ctx,
-        record,
-        NoticeState::Abandoned { at },
-        EventOutcome::Abandoned,
-    )
-    .await
+    Err(contended(notice))
 }
 
 /// Abandon every notice still pending 24 hours after its first attempt,
 /// recording `revocation.notified` (`abandoned`) for each (HCP 6.2.4). Run by
 /// the spine on the push engine's sweep: the engine has stopped sending by
-/// then; this records the end. Returns how many were abandoned.
+/// then; this records the end. Returns how many this pass abandoned: a notice
+/// answered meanwhile is left as its answer ended it.
 pub async fn expire_due(ctx: &HcpCtx<'_>) -> Result<usize, HcpError> {
     let mut n = 0;
-    for record in ctx.stores().notices().await? {
-        if matches!(record.state, NoticeState::Pending { .. })
-            && ctx.now() >= gives_up_at(record.first_attempt_at)
+    for listed in ctx.stores().notices().await? {
+        if !(matches!(listed.state, NoticeState::Pending { .. })
+            && ctx.now() >= gives_up_at(listed.first_attempt_at))
         {
-            expire(ctx, record).await?;
-            n += 1;
+            continue;
+        }
+        for _ in 0..CAS_ATTEMPTS {
+            let Some(read) = ctx.stores().notice_for_update(&listed.notice_id).await? else {
+                break;
+            };
+            if !matches!(read.record.state, NoticeState::Pending { .. }) {
+                break;
+            }
+            let at = gives_up_at(read.record.first_attempt_at);
+            if end(
+                ctx,
+                &read,
+                NoticeState::Abandoned { at },
+                EventOutcome::Abandoned,
+            )
+            .await?
+            {
+                n += 1;
+                break;
+            }
         }
     }
     Ok(n)

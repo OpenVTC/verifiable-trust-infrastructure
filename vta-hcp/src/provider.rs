@@ -1,6 +1,10 @@
 //! [`HcpProvider`]: the operations the spine calls, one per served `hcp/*`
 //! task (task A2; hcp.md §3).
 //!
+//! Requirements: HCP 6.1 (grants), 6.2 (revocation), 5.2.1–5.2.2 (entries),
+//! 8.1 (audit), 6.2.4 (the disclosure summary); VTI-AUD-003 (every method
+//! audits its own outcome, refusals included).
+//!
 //! # Who does what
 //!
 //! The spine (`vta-service/src/trust_tasks/hcp.rs`, A8) receives the

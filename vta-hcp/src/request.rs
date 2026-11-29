@@ -64,7 +64,7 @@ use crate::policy::{
 use crate::provider::{
     ConsentAsk, ConsentDecision, ConsentStatus, GrantRequest, GrantRequestOutcome, IssuedGrant,
 };
-use crate::store::HcpStores;
+use crate::store::{HcpStores, Read};
 use crate::token::AccessToken;
 use crate::wire::grants_request;
 
@@ -454,17 +454,34 @@ async fn refuse<T>(ctx: &HcpCtx<'_>, client: &Vid, err: HcpError) -> Result<T, H
     Err(err)
 }
 
-/// End `hold` with `end` and refuse with `cause`. The hold stays, so every
-/// later resubmission on the thread gets the same answer.
+/// How many times a request re-reads its hold after another request on the
+/// same thread changed it under a compare-and-set, before giving up.
+const CAS_ATTEMPTS: usize = 8;
+
+/// What one decision over a read hold came to: an answer, or a conflict (the
+/// hold changed since it was read; read it again and decide again).
+enum Step {
+    Answer(Result<GrantRequestOutcome, HcpError>),
+    Conflict,
+}
+
+/// End the hold `read` with `end` and refuse with `cause`, if it is unchanged
+/// since it was read. The hold stays, so every later resubmission on the
+/// thread gets the same answer.
 async fn end(
     ctx: &HcpCtx<'_>,
-    mut hold: HoldRecord,
+    read: &Read<HoldRecord>,
     end: HoldEnd,
     cause: NotPermittedCause,
-) -> Result<GrantRequestOutcome, HcpError> {
+) -> Result<Step, HcpError> {
+    let mut hold = read.record.clone();
     hold.state = HoldState::Ended { end };
-    ctx.stores().put_hold(&hold).await?;
-    refuse(ctx, &hold.key.issuer, HcpError::NotPermitted(cause)).await
+    if !ctx.stores().replace_hold(read, &hold).await? {
+        return Ok(Step::Conflict);
+    }
+    Ok(Step::Answer(
+        refuse(ctx, &hold.key.issuer, HcpError::NotPermitted(cause)).await,
+    ))
 }
 
 fn held(policy: &HcpPolicy, ask: Option<ConsentAsk>) -> GrantRequestOutcome {
@@ -508,7 +525,6 @@ pub async fn request_grant(
         issuer: issuer.clone(),
     };
     let stores = ctx.stores();
-    let policy = ctx.policy();
 
     // Rule 3: a document on this thread from another issuer is refused, and
     // the hold is left as it was.
@@ -526,70 +542,134 @@ pub async fn request_grant(
         .await;
     }
 
-    let Some(hold) = stores.hold(&key).await? else {
-        // A first submission: checked, held, and put to the person.
-        if let Err(e) = check_payload(request.payload) {
-            return refuse(ctx, issuer, e).await;
-        }
-        let now = ctx.now();
-        let hold = HoldRecord {
-            key,
-            payload_digest: request.payload_digest.to_owned(),
-            payload: request.payload.clone(),
-            received_at: now,
-            expires_at: whole_seconds(now + std_to_chrono(policy.hold_lifetime)),
-            state: HoldState::Pending,
+    for _ in 0..CAS_ATTEMPTS {
+        let step = match stores.hold_for_update(&key).await? {
+            None => first_submission(ctx, &key, &request).await?,
+            Some(read) => resubmission(ctx, &read, &request).await?,
         };
-        let registration = stores.client(issuer).await?;
-        let ask = ask_for(policy, &hold, registration.as_ref())?;
-        stores.put_hold(&hold).await?;
-        return Ok(held(policy, Some(ask)));
+        if let Step::Answer(answer) = step {
+            return answer;
+        }
+    }
+    Err(HcpError::Internal(
+        "the hold kept changing under concurrent requests on its thread".into(),
+    ))
+}
+
+/// A first submission: checked, held, and put to the person. The hold is
+/// stored only if none exists (two first submissions racing on one thread:
+/// the second reads the first's hold and is answered as a resubmission), and
+/// is withdrawn again if another issuer took the thread meanwhile (rule 3), so
+/// the person is never asked twice for one thread.
+async fn first_submission(
+    ctx: &HcpCtx<'_>,
+    key: &HoldKey,
+    request: &GrantRequest<'_>,
+) -> Result<Step, HcpError> {
+    let stores = ctx.stores();
+    let policy = ctx.policy();
+    let issuer = &key.issuer;
+    if let Err(e) = check_payload(request.payload) {
+        return Ok(Step::Answer(refuse(ctx, issuer, e).await));
+    }
+    let now = ctx.now();
+    let hold = HoldRecord {
+        key: key.clone(),
+        payload_digest: request.payload_digest.to_owned(),
+        payload: request.payload.clone(),
+        received_at: now,
+        expires_at: whole_seconds(now + std_to_chrono(policy.hold_lifetime)),
+        state: HoldState::Pending,
     };
+    let registration = stores.client(issuer).await?;
+    let ask = ask_for(policy, &hold, registration.as_ref())?;
+    if !stores.insert_hold(&hold).await? {
+        return Ok(Step::Conflict);
+    }
+    if stores
+        .holds_on_thread(&key.thread_id)
+        .await?
+        .iter()
+        .any(|h| h.key.issuer != *issuer)
+    {
+        stores.remove_hold(key).await?;
+        return Ok(Step::Answer(
+            refuse(
+                ctx,
+                issuer,
+                HcpError::NotPermitted(NotPermittedCause::ForeignIssuerOnThread),
+            )
+            .await,
+        ));
+    }
+    Ok(Step::Answer(Ok(held(policy, Some(ask)))))
+}
+
+/// A resubmission on a held thread, decided from the hold `read` and the
+/// person's decision; every change to the hold is a compare-and-set.
+async fn resubmission(
+    ctx: &HcpCtx<'_>,
+    read: &Read<HoldRecord>,
+    request: &GrantRequest<'_>,
+) -> Result<Step, HcpError> {
+    let stores = ctx.stores();
+    let policy = ctx.policy();
+    let hold = &read.record;
+    let issuer = &hold.key.issuer;
 
     // Rule 4: a resubmission carries the held payload unchanged.
     if hold.payload_digest != request.payload_digest {
-        return refuse(
-            ctx,
-            issuer,
-            HcpError::Malformed("a resubmission carries the held request's payload unchanged"),
-        )
-        .await;
+        return Ok(Step::Answer(
+            refuse(
+                ctx,
+                issuer,
+                HcpError::Malformed("a resubmission carries the held request's payload unchanged"),
+            )
+            .await,
+        ));
     }
 
     match hold.state.clone() {
-        HoldState::Pending => match request.consent {
-            ConsentStatus::Approved(evidence) => issue(ctx, hold, evidence).await,
+        HoldState::Pending => match &request.consent {
+            ConsentStatus::Approved(evidence) => issue(ctx, read, evidence.clone()).await,
             ConsentStatus::Declined => {
-                end(ctx, hold, HoldEnd::Declined, NotPermittedCause::Declined).await
+                end(ctx, read, HoldEnd::Declined, NotPermittedCause::Declined).await
+            }
+            // A consent record no longer pending while the hold is still live
+            // is not a lapse: another resubmission took the approval and is
+            // issuing the grant now. Hold, and the next resubmission reads
+            // the grant (the review's L1).
+            ConsentStatus::Expired if ctx.now() < hold.expires_at => {
+                Ok(Step::Answer(Ok(held(policy, None))))
             }
             ConsentStatus::Expired => {
-                end(ctx, hold, HoldEnd::TimedOut, NotPermittedCause::HoldExpired).await
+                end(ctx, read, HoldEnd::TimedOut, NotPermittedCause::HoldExpired).await
             }
             _ if ctx.now() >= hold.expires_at => {
-                end(ctx, hold, HoldEnd::TimedOut, NotPermittedCause::HoldExpired).await
+                end(ctx, read, HoldEnd::TimedOut, NotPermittedCause::HoldExpired).await
             }
             ConsentStatus::NotRaised => {
                 let registration = stores.client(issuer).await?;
-                let ask = ask_for(policy, &hold, registration.as_ref())?;
-                Ok(held(policy, Some(ask)))
+                let ask = ask_for(policy, hold, registration.as_ref())?;
+                Ok(Step::Answer(Ok(held(policy, Some(ask)))))
             }
-            _ => Ok(held(policy, None)),
+            _ => Ok(Step::Answer(Ok(held(policy, None)))),
         },
         HoldState::Approved { grant_id } => {
             let Some(record) = stores.grant(&grant_id).await? else {
-                return end(ctx, hold, HoldEnd::Closed, NotPermittedCause::ThreadEnded).await;
+                return end(ctx, read, HoldEnd::Closed, NotPermittedCause::ThreadEnded).await;
             };
             let window_end = record.first_response_at + std_to_chrono(policy.resubmit_window);
             let ended = stores.tombstone(&grant_id).await?.is_some()
                 || ctx.now() >= window_end
                 || record.expires_at().is_none_or(|e| ctx.now() >= e);
             if ended {
-                return end(ctx, hold, HoldEnd::Closed, NotPermittedCause::ThreadEnded).await;
+                return end(ctx, read, HoldEnd::Closed, NotPermittedCause::ThreadEnded).await;
             }
             // The same grant, a newly minted token, no second `grant.issued`.
-            Ok(GrantRequestOutcome::Issued(Box::new(
+            Ok(Step::Answer(Ok(GrantRequestOutcome::Issued(Box::new(
                 mint(ctx, &record).await?,
-            )))
+            )))))
         }
         HoldState::Ended { end } => {
             let cause = match end {
@@ -597,7 +677,9 @@ pub async fn request_grant(
                 HoldEnd::TimedOut => NotPermittedCause::HoldExpired,
                 _ => NotPermittedCause::ThreadEnded,
             };
-            refuse(ctx, issuer, HcpError::NotPermitted(cause)).await
+            Ok(Step::Answer(
+                refuse(ctx, issuer, HcpError::NotPermitted(cause)).await,
+            ))
         }
         #[allow(unreachable_patterns)]
         _ => Err(HcpError::Internal("unknown hold state".into())),
@@ -658,16 +740,26 @@ pub async fn sweep_ended_holds(
     Ok(swept)
 }
 
-/// The person approved: register the client if it is not yet, audit
-/// `grant.issued` before anything is stored (VTI-AUD-003), then the grant, the
-/// hold's approval and the first token, all expiring together.
+/// The person approved: register the client if it is not yet, then — with
+/// everything fallible that changes nothing done first — claim the hold for
+/// the grant (a compare-and-set, so two resubmissions racing on one approval
+/// issue one grant), audit `grant.issued` before the grant is stored
+/// (VTI-AUD-003), store the grant and mint the first token, all expiring
+/// together.
+///
+/// A failure after the claim puts the hold back to pending, so the spine's
+/// restored approval (`trust_tasks::hcp::handle_grants_request`) is collected
+/// by the next resubmission rather than lost (the review's M1). A failure
+/// after the grant is stored leaves it approved: the next resubmission is
+/// answered from the grant, within the hour.
 async fn issue(
     ctx: &HcpCtx<'_>,
-    mut hold: HoldRecord,
+    read: &Read<HoldRecord>,
     evidence: ConsentEvidence,
-) -> Result<GrantRequestOutcome, HcpError> {
+) -> Result<Step, HcpError> {
     let stores = ctx.stores();
     let policy = ctx.policy();
+    let hold = &read.record;
     let issuer = hold.key.issuer.clone();
     let now = ctx.now();
     let registration = match stores.client(&issuer).await? {
@@ -685,7 +777,7 @@ async fn issue(
         }
     };
     let expires_at = whole_seconds(now + std_to_chrono(lifetime(policy, &hold.payload)))
-        .min(latest_expiry(policy, &hold));
+        .min(latest_expiry(policy, hold));
     let subject_id = ctx.keys().pairwise_subject_id(&issuer).await?;
     let grant_id = GrantId::mint();
     let grant = build_grant(
@@ -693,7 +785,7 @@ async fn issue(
         &grant_id,
         &registration,
         &subject_id,
-        &hold,
+        hold,
         whole_seconds(now),
         expires_at,
     )?;
@@ -704,22 +796,41 @@ async fn issue(
         consent: evidence.clone(),
         first_response_at: now,
     };
-    events::record(
-        ctx,
-        &HcpEvent::new(HcpEventKind::GrantIssued, EventOutcome::Success)
-            .with_grant(&grant_id)
-            .with_client(&issuer)
-            .with_consent(evidence.modality.clone(), evidence.acr.clone()),
-    )
-    .await?;
-    if !stores.insert_grant(&record).await? {
-        return Err(HcpError::Internal("grant id collision".into()));
+    let mut approved = hold.clone();
+    approved.state = HoldState::Approved {
+        grant_id: grant_id.clone(),
+    };
+    if !stores.replace_hold(read, &approved).await? {
+        return Ok(Step::Conflict);
     }
-    hold.state = HoldState::Approved { grant_id };
-    stores.put_hold(&hold).await?;
-    Ok(GrantRequestOutcome::Issued(Box::new(
+    let stored = async {
+        events::record(
+            ctx,
+            &HcpEvent::new(HcpEventKind::GrantIssued, EventOutcome::Success)
+                .with_grant(&grant_id)
+                .with_client(&issuer)
+                .with_consent(evidence.modality.clone(), evidence.acr.clone()),
+        )
+        .await?;
+        if !stores.insert_grant(&record).await? {
+            return Err(HcpError::Internal("grant id collision".into()));
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = stored {
+        // Nothing was issued: give the thread back to the approval.
+        if let Some(now_read) = stores.hold_for_update(&hold.key).await?
+            && now_read.record.state == approved.state
+            && !stores.replace_hold(&now_read, hold).await?
+        {
+            tracing::warn!("an hcp hold changed while a failed issue was undone");
+        }
+        return Err(e);
+    }
+    Ok(Step::Answer(Ok(GrantRequestOutcome::Issued(Box::new(
         mint(ctx, &record).await?,
-    )))
+    )))))
 }
 
 /// Register the client of `hold` (the first registration stands).
@@ -755,11 +866,11 @@ pub async fn record_decision(
     decision: ConsentDecision,
 ) -> Result<(), HcpError> {
     let stores = ctx.stores();
-    let Some(mut record) = stores.hold(hold).await? else {
+    if stores.hold(hold).await?.is_none() {
         return Err(HcpError::Internal(
             "a decision on a hold that is not stored".into(),
         ));
-    };
+    }
     match decision {
         ConsentDecision::Approved {
             evidence,
@@ -768,11 +879,20 @@ pub async fn record_decision(
             register(ctx, hold, &confirmed_name, evidence.decided_at).await?;
         }
         ConsentDecision::Declined => {
-            if record.state == HoldState::Pending {
-                record.state = HoldState::Ended {
+            for _ in 0..CAS_ATTEMPTS {
+                let Some(read) = stores.hold_for_update(hold).await? else {
+                    break;
+                };
+                if read.record.state != HoldState::Pending {
+                    break;
+                }
+                let mut ended = read.record.clone();
+                ended.state = HoldState::Ended {
                     end: HoldEnd::Declined,
                 };
-                stores.put_hold(&record).await?;
+                if stores.replace_hold(&read, &ended).await? {
+                    break;
+                }
             }
         }
         #[allow(unreachable_patterns)]

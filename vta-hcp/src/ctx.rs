@@ -1,6 +1,10 @@
 //! What an HCP operation runs with: [`HcpCtx`], and the facts the spine
 //! proved about the request ([`RequestOrigin`], [`ManagementAuthority`]).
 //!
+//! Requirements: HCP 3.2.3 (the Management Client), 5.4; VTI-ACL-001 (a party
+//! with no ACL entry acts here with zero authority, the divergence of hcp.md
+//! §12); the suite's questions 22, 53 and 56.
+//!
 //! The spine (`vta-service/src/trust_tasks/hcp.rs`, task A8) authenticates;
 //! this crate decides. The spine verifies the transport sender (TSP or DIDComm
 //! authcrypt) and the document proof, then builds a [`RequestOrigin`] carrying

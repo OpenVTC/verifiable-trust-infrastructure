@@ -9,6 +9,13 @@
 //! is the spine's half: it authenticates and the provider decides (hcp.md §3,
 //! §4).
 //!
+//! Requirements: VTI-ACL-001 (the context-client hook, a declared divergence),
+//! VTI-TRN-002 and VTI-OPS-092 (`hcp/*` refused over REST, declared),
+//! VTI-TRN-029 (revocation exempt from the operation budget, declared),
+//! VTI-APV-004 (the consent bound to the payload digest, single-use),
+//! VTI-AUD-003 (every refusal leaves a row); HCP 6.1.6, 6.2.1–6.2.4; the
+//! suite's questions 39, 52, 53 and 56.
+//!
 //! # The hold (task A3)
 //!
 //! A first `hcp/grants/request` is held: the provider stores the hold and
@@ -390,7 +397,8 @@ fn now_secs() -> u64 {
 ///
 /// - an approval's single-use consent grant is **consumed here**, so of two
 ///   resubmissions racing on one approval exactly one is answered with the
-///   grant (VTI-APV-004);
+///   grant (VTI-APV-004); it is returned too, so the caller can put it back
+///   if the provider then fails to issue ([`handle_grants_request`]);
 /// - a bound request marked denied is `Declined`;
 /// - a live pending is `Pending`;
 /// - a request raised and no longer pending (lapsed, or approved and spent) is
@@ -400,10 +408,16 @@ async fn consent_status(
     state: &AppState,
     origin: &RequestOrigin,
     payload_digest: &str,
-) -> Result<ConsentStatus, HcpError> {
+) -> Result<
+    (
+        ConsentStatus,
+        Option<crate::policy::consent::TaskConsentGrant>,
+    ),
+    HcpError,
+> {
     use crate::policy::consent;
     let Some(key) = consent_key(origin, payload_digest) else {
-        return Ok(ConsentStatus::NotRaised);
+        return Ok((ConsentStatus::NotRaised, None));
     };
     let ks = &state.task_consent_ks;
     let now = now_secs();
@@ -422,29 +436,30 @@ async fn consent_status(
             .ok()
             .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
             .unwrap_or_else(Utc::now);
-        return Ok(ConsentStatus::Approved(ConsentEvidence {
+        let evidence = ConsentEvidence {
             modality: vta_hcp::request::TASK_CONSENT_MODALITY.to_owned(),
             acr: None,
             decided_at,
-        }));
+        };
+        return Ok((ConsentStatus::Approved(evidence), Some(grant)));
     }
     let Some(mark) = consent::get_bound_mark(ks, &key.requester, &key.internal)
         .await
         .map_err(internal)?
     else {
-        return Ok(ConsentStatus::NotRaised);
+        return Ok((ConsentStatus::NotRaised, None));
     };
     if mark.denied {
-        return Ok(ConsentStatus::Declined);
+        return Ok((ConsentStatus::Declined, None));
     }
     if consent::get_pending(ks, &key.internal, now)
         .await
         .map_err(internal)?
         .is_some()
     {
-        return Ok(ConsentStatus::Pending);
+        return Ok((ConsentStatus::Pending, None));
     }
-    Ok(ConsentStatus::Expired)
+    Ok((ConsentStatus::Expired, None))
 }
 
 /// The person's Management Client, whom a held request is put to and the only
@@ -683,7 +698,7 @@ pub(super) async fn handle_grants_request(
         Ok(d) => d,
         Err(e) => return to_wire(&doc, &e),
     };
-    let consent = match consent_status(state, &origin, &digest).await {
+    let (consent, taken) = match consent_status(state, &origin, &digest).await {
         Ok(c) => c,
         Err(e) => return to_wire(&doc, &e),
     };
@@ -692,7 +707,18 @@ pub(super) async fn handle_grants_request(
         payload_digest: &digest,
         consent,
     };
-    match state.hcp.provider.request_grant(&ctx, request).await {
+    let outcome = state.hcp.provider.request_grant(&ctx, request).await;
+    // The approval was spent to issue the grant. If issuing failed, put it
+    // back, so the person's decision is collected by the next resubmission
+    // rather than read as lapsed and the thread ended for good (the review's
+    // M1); the provider has put the hold back to pending.
+    if outcome.is_err()
+        && let Some(grant) = taken
+        && let Err(e) = crate::policy::consent::store_grant(&state.task_consent_ks, &grant).await
+    {
+        tracing::warn!(error = %e, "an hcp approval could not be put back after a failed issue");
+    }
+    match outcome {
         // The one place the plaintext token is copied out (`IssuedGrant::
         // into_response`); the response goes to the sender and nowhere else.
         Ok(GrantRequestOutcome::Issued(issued)) => match issued.into_response() {

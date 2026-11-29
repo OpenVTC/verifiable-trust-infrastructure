@@ -32,6 +32,8 @@ This crate must never depend on `vta-service`, which depends on it
 | Decline, timeout and an ended thread answer one `permissionDenied`; a thread never reopens | `request::request_grant` (`HoldState::Ended`, kept in `hcp_holds`) |
 | An ended thread is remembered while a resubmission on it could be answered, then forgotten with its `consent:` row (hcp.md §5.2, §10) | `request::remembered_until` (hold expiry + `policy::APPROVAL_COLLECT_WINDOW` + the resubmission window), `request::sweep_ended_holds`; run by `vta-service`'s `operations::hcp::sweep_loop` |
 | Governance answers only the enrolled admin DID, the same one a held request is put to | `ManagementAuthority::from_enrolled_admin`, given the resolved Management Client by `vta-service`'s `trust_tasks::hcp::management_authority` |
+| Every change to a hold or a notice is a compare-and-set against the row read; a new hold is stored only if none exists, and withdrawn if another issuer took the thread meanwhile | `store::HcpStores::{insert_hold, replace_hold, replace_notice}`; `request::{first_submission, resubmission, issue, end}`; `notify::{attempted, end, notice_answered, expire_due}` |
+| The person's approval is spent only by a grant that is issued: a failed issue puts the hold back to pending (and the spine puts the approval back); a consent read as spent while the hold is live is held, not ended | `request::issue` (claim the hold, then audit and store, undo the claim on failure); `request::resubmission` (`ConsentStatus::Expired` before `expires_at`); `vta-service`'s `trust_tasks::hcp::handle_grants_request` |
 | The client is registered at approval, never from the request, its `issuer` VID the notice VID (question 52) | `request::record_decision`; `request::shown_client_name`, `request::operator` |
 | The person is shown the six §5.1 effect kinds, each with a `summary` | `request::effects`, `request::EFFECT_KINDS` |
 | Within the hour, the same grant and a new token, no second `grant.issued` | `request::request_grant` (`HoldState::Approved`) |
@@ -63,6 +65,14 @@ method calls its task module; a method whose task has not landed delegates to
 To land a task: add its module, replace that method's one-line delegation in
 `VtaHcp`, and leave `StubHcp` itself unchanged (its fixtures are the clients'
 fakes, validated against the pinned schemas in `src/tests.rs`).
+
+## The spine's half, and the demo
+
+What `vta-service` holds (admission, the Management Client, REST refusal, the
+no-token-retained census, the consent request and the notice's delivery) is
+listed in `vta-service/CLAUDE.md` ("HCP provider") and, task by task, in
+`docs/05-design-notes/hcp.md` §2.1. The V0 demo end to end over real
+transports is `vta-service/tests/it/hcp_demo.rs` (A9), with its transcript.
 
 ## Tests
 

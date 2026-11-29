@@ -1306,6 +1306,17 @@ When adding a flow, add it here and a line to the root index.
   forgotten only by `operations::hcp::sweep_loop` (every minute,
   `vta_hcp::request::sweep_ended_holds`), with their `consent:` rows, once
   `remembered_until` has passed — never by the request path.
+  **The approval is spent only by an issued grant**: `consent_status` takes
+  the single-use consent grant and hands it back to `handle_grants_request`,
+  which stores it again if the provider fails to issue; never consume it
+  anywhere else.
+- **Tests**: the spine's in `trust_tasks/hcp_tests.rs`; the V0 demo end to end
+  (A9) in `tests/it/hcp_demo.rs` — Keyring (the admin DID) over DIDComm through
+  `MockVta`'s embedded mediator, the agent (a `did:webvh`) over TSP — with its
+  normalised transcript `tests/it/hcp_demo.transcript.golden.txt`
+  (`HCP_DEMO_BLESS=1` rewrites it). Run both with `cargo test -p vta-service
+  --features hcp,vta-test-support/transport-harness --lib --test it -- hcp`
+  (the CI step in *Feature combos (mediator-backed)*).
 - **Code**: `vta-service/src/trust_tasks/{hcp,hcp_tests}.rs`,
   `vta-service/src/messaging/auth.rs`, `vta-service/src/operations/hcp.rs`,
   `vta-hcp/`, `vta_sdk::trust_tasks::HCP_URIS`, `vta_sdk::retry_safety`.
