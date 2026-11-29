@@ -1505,7 +1505,7 @@ fn issuer_if_signer(doc: &TrustTask<Value>, signer: &str) -> Option<String> {
 
 /// Hand a reply to its waiter, if the peer the request went to signed it.
 #[cfg(any(feature = "didcomm", feature = "tsp"))]
-async fn deliver_reply(state: &AppState, body: &[u8]) -> bool {
+pub(crate) async fn deliver_reply(state: &AppState, body: &[u8]) -> bool {
     let Ok(received) = serde_json::from_slice::<Value>(body) else {
         return false;
     };
@@ -3240,6 +3240,8 @@ dispatch_table! {
     // Classes as each specification declares them; a feed's address is a bearer
     // credential, so `feeds/create` discloses a secret.
     vta_sdk::trust_tasks::TASK_VTA_CALENDAR_LIST_0_1 => calendar::handle_list
+        [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_CALENDAR_LIST_0_3 => calendar::handle_list_0_3
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_CALENDAR_SYNC_0_1 => calendar::handle_sync
         [ Mutating Metadata false ],

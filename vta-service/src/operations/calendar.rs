@@ -177,6 +177,11 @@ pub struct Entry {
     /// `Registration` as received.
     pub registration: Value,
     pub read_at: DateTime<Utc>,
+    /// The event is held by a person — `community` is then its host — and was read from that
+    /// host as the invited identifier (VTI-PEV-030). Named by `host` in `vta/calendar/list` 0.3
+    /// and left out of a 0.1 answer, which can name only a community.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_held: bool,
     /// The reminder offsets already fired, for the sequence they were computed from.
     #[serde(default)]
     pub fired_sequence: u64,
@@ -414,6 +419,18 @@ fn ent_prefix(ctx: &str) -> String {
 }
 fn ent_key(ctx: &str, community: &str, event: &str) -> String {
     format!("ent:{ctx}\0{community}\0{event}")
+}
+/// The reminders already fired for an event the principal hosts (VTI-CAL-025, 040).
+fn hosted_fired_key(ctx: &str, event: &str) -> String {
+    format!("hfired:{ctx}\0{event}")
+}
+
+/// An action item read from a community (VTI-CAL-024).
+fn act_prefix(ctx: &str) -> String {
+    format!("act:{ctx}\0")
+}
+fn act_community_prefix(ctx: &str, community: &str) -> String {
+    format!("act:{ctx}\0{community}\0")
 }
 fn mark_key(ctx: &str, community: &str) -> String {
     format!("mark:{ctx}\0{community}")
@@ -656,7 +673,10 @@ pub fn busy_intervals(
 #[derive(Debug, Clone)]
 pub struct Listed {
     pub context_id: String,
+    /// The community or, where `held_by_person`, the host holding the event.
     pub community: String,
+    /// Held by a person (VTI-PEV-*), or an action item: something only a 0.3 answer can carry.
+    pub only_in_0_3: bool,
     pub event_id: String,
     pub tier: &'static str,
     pub start: DateTime<Utc>,
@@ -696,9 +716,12 @@ async fn notified(state: &AppState, ctx: &str) -> Result<Vec<Listed>, AppError> 
         ) else {
             continue;
         };
+        // An invitation to an event a person hosts opens with the invitee task: named by
+        // `host`, never as a community (VTI-CAL-025).
+        let by_host = n.pointer("/subject/openWith").and_then(Value::as_str)
+            == Some(crate::operations::hosted_invitations::INVITEE_OPEN_WITH);
         let mut wire = json!({
             "contextId": ctx,
-            "community": community,
             "eventId": event_id,
             "tier": "notified",
             "period": { "startsAt": stamp(start), "endsAt": stamp(end) },
@@ -706,12 +729,14 @@ async fn notified(state: &AppState, ctx: &str) -> Result<Vec<Listed>, AppError> 
             "notificationRecordId": rec.record_id,
             "reminderSource": "none",
         });
+        wire[if by_host { "host" } else { "community" }] = json!(community);
         if rec.withdrawn {
             wire["withdrawn"] = json!(true);
         }
         out.push(Listed {
             context_id: ctx.to_string(),
             community: community.to_string(),
+            only_in_0_3: by_host,
             event_id: event_id.to_string(),
             tier: "notified",
             start,
@@ -735,7 +760,6 @@ async fn mine(state: &AppState, ctx: &str) -> Result<Vec<Listed>, AppError> {
         let (source, reminders) = reminders_for(&e, a.as_ref(), &settings);
         let mut wire = json!({
             "contextId": ctx,
-            "community": e.community,
             "eventId": e.event_id,
             "tier": "mine",
             "period": { "startsAt": stamp(start), "endsAt": stamp(end) },
@@ -745,16 +769,157 @@ async fn mine(state: &AppState, ctx: &str) -> Result<Vec<Listed>, AppError> {
             "reminderSource": source,
             "readAt": stamp(e.read_at),
         });
+        wire[if e.host_held { "host" } else { "community" }] = json!(e.community);
         if let Some(s) = e.registration.get("status") {
             wire["registrationStatus"] = s.clone();
         }
         out.push(Listed {
             context_id: ctx.to_string(),
             community: e.community.clone(),
+            only_in_0_3: e.host_held,
             event_id: e.event_id.clone(),
             tier: "mine",
             start,
             end,
+            wire,
+        });
+    }
+    Ok(out)
+}
+
+/// The events the principal hosts in `ctx`, from publication until deletion, as the VTA holds
+/// them (VTI-CAL-025): `mine`, named by the host, marked hosted, never with access details, with
+/// reminders computed from their suggested reminders (VTI-CAL-040 – 041).
+async fn hosting(state: &AppState, ctx: &str) -> Result<Vec<Listed>, AppError> {
+    let ks = &state.calendar_ks;
+    let settings = settings(ks, ctx).await?;
+    let mut out = Vec::new();
+    for ev in crate::operations::hosted_events::in_context(ks, ctx).await? {
+        if ev.status == "draft" {
+            continue;
+        }
+        let Some((start, end)) = ev.period() else {
+            continue;
+        };
+        let as_entry = hosted_entry(ctx, &ev);
+        let event = as_entry.event.clone();
+        let a = alert(ks, ctx, &ev.host, &ev.event_id).await?;
+        let (source, reminders) = reminders_for(&as_entry, a.as_ref(), &settings);
+        let mut wire = json!({
+            "contextId": ctx,
+            "host": ev.host,
+            "hosting": true,
+            "eventId": ev.event_id,
+            "tier": "mine",
+            "period": { "startsAt": stamp(start), "endsAt": stamp(end) },
+            "identifier": ev.host,
+            "event": event,
+            "reminders": reminders,
+            "reminderSource": source,
+        });
+        if let Some(p) = &ev.place_summary {
+            wire["placeSummary"] = json!(p);
+        }
+        out.push(Listed {
+            context_id: ctx.to_string(),
+            community: ev.host.clone(),
+            only_in_0_3: true,
+            event_id: ev.event_id.clone(),
+            tier: "mine",
+            start,
+            end,
+            wire,
+        });
+    }
+    Ok(out)
+}
+
+/// An event the principal hosts, as the reminder rule reads an entry: the principal's own and
+/// always attended, so reminded of as `going` is, at its suggested reminders (VTI-CAL-025).
+fn hosted_entry(ctx: &str, ev: &crate::operations::hosted_events::HostedEvent) -> Entry {
+    Entry {
+        context_id: ctx.to_string(),
+        community: ev.host.clone(),
+        identifier: ev.host.clone(),
+        event_id: ev.event_id.clone(),
+        event: crate::operations::hosted_invitations::event_ref(ev),
+        registration: json!({ "status": "going" }),
+        read_at: ev.updated_at,
+        host_held: true,
+        fired_sequence: 0,
+        fired: Vec::new(),
+    }
+}
+
+/// What has fired for a hosted event's reminders, for the sequence it was computed from.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostedFired {
+    sequence: u64,
+    fired: Vec<u32>,
+}
+
+/// One action item a meeting gave the principal, as their community last answered it
+/// (VTI-CAL-024).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionRecord {
+    pub context_id: String,
+    pub community: String,
+    pub identifier: String,
+    /// `MeetingActionItem` as received.
+    pub item: Value,
+    pub read_at: DateTime<Utc>,
+}
+
+/// The principal's action items in `ctx`, each at its due date: `mine`, held by its
+/// community, naming the meeting it came from; never reminded (VTI-CAL-024).
+async fn action_items(state: &AppState, ctx: &str) -> Result<Vec<Listed>, AppError> {
+    let mut out = Vec::new();
+    for (_, raw) in state
+        .calendar_ks
+        .prefix_iter_raw(act_prefix(ctx).into_bytes())
+        .await?
+    {
+        let Ok(rec) = serde_json::from_slice::<ActionRecord>(&raw) else {
+            continue;
+        };
+        let it = &rec.item;
+        let Some(due) = it
+            .get("dueAt")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.with_timezone(&Utc))
+        else {
+            continue;
+        };
+        let (Some(action_id), Some(meeting), Some(title), Some(status)) = (
+            it.get("actionId"),
+            it.get("eventId").and_then(Value::as_str),
+            it.get("title"),
+            it.get("status"),
+        ) else {
+            continue;
+        };
+        let wire = json!({
+            "contextId": ctx,
+            "community": rec.community,
+            "eventId": meeting,
+            "tier": "mine",
+            "period": { "startsAt": stamp(due), "endsAt": stamp(due) },
+            "identifier": rec.identifier,
+            "actionItem": { "actionId": action_id, "title": title, "dueAt": stamp(due), "status": status },
+            "reminderSource": "none",
+            "readAt": stamp(rec.read_at),
+        });
+        out.push(Listed {
+            context_id: ctx.to_string(),
+            community: rec.community.clone(),
+            only_in_0_3: true,
+            event_id: meeting.to_string(),
+            tier: "mine",
+            start: due,
+            end: due,
             wire,
         });
     }
@@ -772,16 +937,26 @@ pub async fn list(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
     tiers: &[String],
+    with_0_3: bool,
 ) -> Result<Vec<Listed>, AppError> {
     let want = |t: &str| tiers.is_empty() || tiers.iter().any(|x| x == t);
     let mut all = Vec::new();
     for ctx in contexts {
         if want("mine") {
             all.extend(mine(state, ctx).await?);
+            if with_0_3 {
+                all.extend(hosting(state, ctx).await?);
+                all.extend(action_items(state, ctx).await?);
+            }
         }
         if want("notified") {
             all.extend(notified(state, ctx).await?);
         }
+    }
+    // A 0.1 answer can name only a community and carries no action item: it leaves out what it
+    // cannot state (`vta/calendar/list` 0.3, "Changes from 0.1 to 0.2").
+    if !with_0_3 {
+        all.retain(|l| !l.only_in_0_3);
     }
     all.retain(|l| l.end > from && l.start < to);
     all.sort_by(|a, b| {
@@ -1001,8 +1176,212 @@ async fn read_community(
     Ok(ReadOutcome::Items(items))
 }
 
+/// The action items type a member reads for their calendar (VTI-CAL-024).
+pub const ACTIONS_LIST_TYPE: &str =
+    <vti_specs::vtc::events::meeting::actions::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// The type an invitee's VTA reads a host's events with (VTI-PEV-030).
+pub const INVITEE_MINE_LIST_TYPE: &str =
+    <vti_specs::vta::events::invitee::mine::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// Read the principal's own action items from `m.community`, as `m.identifier`, and hold those
+/// with a due date in place of what was held for that community (VTI-CAL-024, VTI-CAL-013).
+/// Called only where the context's reading is on (VTI-CAL-010).
+async fn read_actions(
+    state: &AppState,
+    auth: &AuthClaims,
+    ctx: &str,
+    m: &Membership,
+    now: DateTime<Utc>,
+) -> Result<(), AppError> {
+    let Some(resolver) = state.did_resolver.as_ref() else {
+        return Ok(());
+    };
+    let out = crate::operations::outbound::Outbound::from_app_state(state, resolver);
+    let mut items = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..20 {
+        let mut payload = json!({ "assignedToMe": true, "limit": 100 });
+        if let Some(c) = &cursor {
+            payload["cursor"] = json!(c);
+        }
+        let doc = crate::operations::room_host::build_room_task(
+            ACTIONS_LIST_TYPE,
+            &m.community,
+            &m.identifier,
+            payload,
+        );
+        let signed = crate::operations::room_act::sign_as(state, auth, &m.identifier, doc).await?;
+        let reply = out
+            .send(
+                &m.community,
+                signed,
+                crate::operations::outbound::ReplyTrust::SignedByRecipient,
+            )
+            .await?;
+        if reply.get("type").and_then(Value::as_str)
+            != Some(&format!("{ACTIONS_LIST_TYPE}#response"))
+        {
+            // Refused (a community that does not serve meetings, say): nothing held changes.
+            return Ok(());
+        }
+        let p = reply.get("payload").cloned().unwrap_or(Value::Null);
+        if serde_json::from_value::<vti_specs::vtc::events::meeting::actions::list::v0_1::Response>(
+            p.clone(),
+        )
+        .is_err()
+        {
+            return Ok(());
+        }
+        items.extend(p["items"].as_array().cloned().unwrap_or_default());
+        match p.get("nextCursor").and_then(Value::as_str) {
+            Some(c) => cursor = Some(c.to_string()),
+            None => break,
+        }
+    }
+    let ks = &state.calendar_ks;
+    let _g = WRITE_LOCK.lock().await;
+    for key in ks
+        .prefix_keys(act_community_prefix(ctx, &m.community))
+        .await?
+    {
+        ks.remove(key).await?;
+    }
+    for item in items.into_iter().filter(|i| i.get("dueAt").is_some()) {
+        let Some(id) = item
+            .get("actionId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        ks.insert(
+            format!("{}{id}", act_community_prefix(ctx, &m.community)),
+            &ActionRecord {
+                context_id: ctx.to_string(),
+                community: m.community.clone(),
+                identifier: m.identifier.clone(),
+                item,
+                read_at: now,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Read each person's events the principal was invited to, from that host, as the identifier
+/// the invitation names, with `vta/events/invitee/mine/list` (VTI-PEV-030) — only from a host
+/// whose invitation the VTA holds, in a context whose reading is on. The answers are held as
+/// entries named by the host (`host_held`), replacing earlier ones (VTI-CAL-013).
+async fn read_hosts(state: &AppState, ctx: &str, now: DateTime<Utc>) -> Result<(), AppError> {
+    use std::collections::BTreeSet;
+    let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    for (_, raw) in state
+        .notifications_ks
+        .prefix_iter_raw(format!("held:{ctx}\0"))
+        .await?
+    {
+        let Ok(rec) = serde_json::from_slice::<crate::operations::notifications::HeldRecord>(&raw)
+        else {
+            continue;
+        };
+        let n = &rec.notification;
+        if rec.context_id != ctx
+            || rec.kind != vta_sdk::notifications::KIND_EVENT
+            || n.pointer("/subject/openWith").and_then(Value::as_str)
+                != Some(crate::operations::hosted_invitations::INVITEE_OPEN_WITH)
+        {
+            continue;
+        }
+        if let Some(host) = n.pointer("/subject/heldBy").and_then(Value::as_str) {
+            pairs.insert((host.to_string(), rec.addressee.clone()));
+        }
+    }
+    let auth = acting_as(ctx);
+    let ks = &state.calendar_ks;
+    for (host, identifier) in pairs {
+        let doc = crate::operations::room_host::build_room_task(
+            INVITEE_MINE_LIST_TYPE,
+            &host,
+            &identifier,
+            json!({ "limit": 200 }),
+        );
+        let signed =
+            match crate::operations::room_act::sign_as(state, &auth, &identifier, doc).await {
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::debug!(%host, error = %e, "cannot sign as the invited identifier");
+                    continue;
+                }
+            };
+        let reply = match crate::operations::send_as::send_as_and_wait(
+            state,
+            ctx,
+            &identifier,
+            &host,
+            &signed,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!(%host, error = %e, "a host's events could not be read");
+                continue;
+            }
+        };
+        if reply.get("type").and_then(Value::as_str)
+            != Some(&format!("{INVITEE_MINE_LIST_TYPE}#response"))
+        {
+            continue;
+        }
+        let p = reply.get("payload").cloned().unwrap_or(Value::Null);
+        if serde_json::from_value::<vti_specs::vta::events::invitee::mine::list::v0_1::Response>(
+            p.clone(),
+        )
+        .is_err()
+        {
+            continue;
+        }
+        let _g = WRITE_LOCK.lock().await;
+        for it in p["items"].as_array().cloned().unwrap_or_default() {
+            let (Some(registration), Some(event)) = (it.get("registration"), it.get("event"))
+            else {
+                continue;
+            };
+            let Some(event_id) = event.get("eventId").and_then(Value::as_str) else {
+                continue;
+            };
+            let key = ent_key(ctx, &host, event_id);
+            let prior = ks.get::<Entry>(key.clone()).await?;
+            let mut entry = Entry {
+                context_id: ctx.to_string(),
+                community: host.clone(),
+                identifier: identifier.clone(),
+                event_id: event_id.to_string(),
+                event: event.clone(),
+                registration: registration.clone(),
+                read_at: now,
+                host_held: true,
+                fired_sequence: 0,
+                fired: Vec::new(),
+            };
+            if let Some(prev) = prior
+                && prev.sequence() == entry.sequence()
+            {
+                entry.fired_sequence = prev.fired_sequence;
+                entry.fired = prev.fired;
+            }
+            ks.insert(key, &entry).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Read every community of `ctx` once (VTI-CAL-010 – 013). `auth` decides the identifiers the
-/// VTA may sign as; a context whose `sync` is off is answered `notSyncing` and read not at all.
+/// VTA may sign as; a context whose `sync` is off is answered `notSyncing` and read not at all. The
+/// same pass reads the principal's action items (VTI-CAL-024) and the events of each person who
+/// invited them (VTI-PEV-030).
 ///
 /// # Errors
 /// A store failure.
@@ -1056,6 +1435,7 @@ pub async fn sync_context(
                         event,
                         registration,
                         read_at: now,
+                        host_held: false,
                         fired_sequence: 0,
                         fired: Vec::new(),
                     };
@@ -1106,6 +1486,16 @@ pub async fn sync_context(
             last_read_at: last,
             code,
         });
+    }
+    // VTI-CAL-024: the principal's action items, from each community it reads, as the member.
+    for m in memberships(state, ctx).await? {
+        if let Err(e) = read_actions(state, &auth, ctx, &m, now).await {
+            tracing::debug!(community = %m.community, error = %e, "action items not read");
+        }
+    }
+    // VTI-PEV-030: the events of each person who invited the principal, from that host.
+    if let Err(e) = read_hosts(state, ctx, now).await {
+        tracing::debug!(context = %ctx, error = %e, "hosts' events not read");
     }
     Ok(results)
 }
@@ -1543,6 +1933,44 @@ pub async fn remind_once(state: &AppState, now: DateTime<Utc>) -> Result<usize, 
             contexts_fired.insert(ctx.clone());
         }
     }
+    // The events the principal hosts are reminded of too (VTI-CAL-025, 040).
+    for c in vta_support::contexts::list_contexts(&state.contexts_ks).await? {
+        let ctx = c.id;
+        let s = settings(ks, &ctx).await?;
+        for ev in crate::operations::hosted_events::in_context(ks, &ctx).await? {
+            if ev.status != "published" {
+                continue;
+            }
+            let mut e = hosted_entry(&ctx, &ev);
+            let key = hosted_fired_key(&ctx, &ev.event_id);
+            if let Some(f) = ks.get::<HostedFired>(key.clone()).await? {
+                e.fired_sequence = f.sequence;
+                e.fired = f.fired;
+            }
+            let a = alert(ks, &ctx, &e.community, &e.event_id).await?;
+            let (_, offsets) = reminders_for(&e, a.as_ref(), &s);
+            let due = due_reminders(&e, &offsets, s.quiet_hours.as_ref(), now);
+            if due.is_empty() {
+                continue;
+            }
+            let _g = WRITE_LOCK.lock().await;
+            if e.fired_sequence != e.sequence() {
+                e.fired.clear();
+                e.fired_sequence = e.sequence();
+            }
+            e.fired.extend(due.iter().copied());
+            ks.insert(
+                key,
+                &HostedFired {
+                    sequence: e.fired_sequence,
+                    fired: e.fired.clone(),
+                },
+            )
+            .await?;
+            fired_total += due.len();
+            contexts_fired.insert(ctx.clone());
+        }
+    }
     for ctx in contexts_fired {
         crate::trust_tasks::wake_devices_in_context(state, &ctx).await;
     }
@@ -1562,6 +1990,8 @@ pub async fn purge_context(ks: &KeyspaceHandle, context: &str) -> Result<usize, 
     let mut keys: Vec<Vec<u8>> = vec![set_key(context).into_bytes()];
     for prefix in [
         ent_prefix(context),
+        act_prefix(context),
+        format!("hfired:{context}\0"),
         format!("mark:{context}\0"),
         format!("alert:{context}\0"),
         rcpt_prefix(context),
@@ -1850,6 +2280,7 @@ mod tests {
             }),
             registration: json!({ "status": status }),
             read_at: Utc::now(),
+            host_held: false,
             fired_sequence: 0,
             fired: Vec::new(),
         }
@@ -1972,6 +2403,7 @@ mod tests {
         let l = Listed {
             context_id: "ctx".into(),
             community: e.community.clone(),
+            only_in_0_3: false,
             event_id: e.event_id.clone(),
             tier: "mine",
             start,
@@ -2004,6 +2436,7 @@ mod tests {
         let l = Listed {
             context_id: "ctx".into(),
             community: e.community.clone(),
+            only_in_0_3: false,
             event_id: e.event_id.clone(),
             tier: "mine",
             start,

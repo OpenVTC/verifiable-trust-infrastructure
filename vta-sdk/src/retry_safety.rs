@@ -612,6 +612,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // ── The member's calendar (`vta/calendar/*`, VTI-CAL-001 – 071) ──────────
     // Reads of what the VTA holds.
     (trust_tasks::TASK_VTA_CALENDAR_LIST_0_1, ReadOnly),
+    (trust_tasks::TASK_VTA_CALENDAR_LIST_0_3, ReadOnly),
     (trust_tasks::TASK_VTA_CALENDAR_SETTINGS_SHOW_0_1, ReadOnly),
     (trust_tasks::TASK_VTA_CALENDAR_FEEDS_LIST_0_1, ReadOnly),
     (trust_tasks::TASK_VTA_CALENDAR_EXPORT_0_1, ReadOnly),

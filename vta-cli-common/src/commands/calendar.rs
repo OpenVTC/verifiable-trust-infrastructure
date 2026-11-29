@@ -117,7 +117,7 @@ pub struct ListOptions {
     pub cursor: Option<String>,
 }
 
-/// `list` → `vta/calendar/list/0.1`.
+/// `list` → `vta/calendar/list/0.3`.
 pub async fn cmd_calendar_list(client: &VtaClient, opts: &ListOptions) -> CmdResult {
     let mut req = json!({});
     if !opts.contexts.is_empty() {
@@ -139,7 +139,7 @@ pub async fn cmd_calendar_list(client: &VtaClient, opts: &ListOptions) -> CmdRes
         req["cursor"] = json!(c);
     }
     let ctx = opts.contexts.first().map(String::as_str);
-    let resp = call(client, tt::TASK_VTA_CALENDAR_LIST_0_1, req, ctx).await?;
+    let resp = call(client, tt::TASK_VTA_CALENDAR_LIST_0_3, req, ctx).await?;
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
@@ -173,9 +173,16 @@ fn entry_line(item: &Value) -> String {
         .unwrap_or("?");
     let title = item
         .pointer("/event/title")
+        .or_else(|| item.pointer("/actionItem/title"))
         .and_then(Value::as_str)
         .unwrap_or("(notified)");
     let mut flags = Vec::new();
+    if item["hosting"].as_bool() == Some(true) {
+        flags.push("hosting".into());
+    }
+    if let Some(s) = item.pointer("/actionItem/status").and_then(Value::as_str) {
+        flags.push(format!("action item, {s}"));
+    }
     if item["overlaps"].as_bool() == Some(true) {
         flags.push(format!("{YELLOW}overlaps{RESET}"));
     }
@@ -188,7 +195,10 @@ fn entry_line(item: &Value) -> String {
     format!(
         "{CYAN}{start}{RESET}  {BOLD}{title}{RESET}  {DIM}[{tier}] {} · {} · {}{}{RESET}",
         item["contextId"].as_str().unwrap_or("?"),
-        item["community"].as_str().unwrap_or("?"),
+        item["community"]
+            .as_str()
+            .or_else(|| item["host"].as_str())
+            .unwrap_or("?"),
         item["eventId"].as_str().unwrap_or("?"),
         if flags.is_empty() {
             String::new()

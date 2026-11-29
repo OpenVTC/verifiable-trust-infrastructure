@@ -174,7 +174,13 @@ digest = "sha256:bf334946cdfa795072d3693b1b09b947494a18a1c4e779e76d31c9cfb5110d4
 slug = "vta/calendar/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/calendar/list/0.1"
-digest = "sha256:3eca7b58d811a6fb405b16d44aace2c06c4c2b2b1045a9a737b79fc0a1989438"
+digest = "sha256:9d8df6726da99eeb6cc99b778bcfc9a2dfacd8dc876934b2fadcb294e09d35ca"
+
+[[task]]
+slug = "vta/calendar/list"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/vta/calendar/list/0.3"
+digest = "sha256:da0137db0a375d561edeb4c8350a5688ddc67d2a49c011100c5dbfb522d4e03e"
 
 [[task]]
 slug = "vta/calendar/receipts/deposit"

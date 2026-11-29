@@ -3306,6 +3306,28 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_VTA_CALENDAR_LIST_0_3,
+            checked!(
+                specs::vta::calendar::list::v0_3::Payload,
+                specs::vta::calendar::list::v0_3::Response,
+                json!({ "contextIds": ["personal"], "from": TS, "tiers": ["mine"], "limit": 50 }),
+                json!({ "items": [
+                    cal_entry(),
+                    { "contextId": "personal", "host": PEV_HOST, "hosting": true,
+                      "eventId": PEV_EVENT, "tier": "mine",
+                      "period": { "startsAt": TS, "endsAt": TS }, "identifier": PEV_HOST,
+                      "event": pev_ref(), "reminders": [1440], "reminderSource": "event" },
+                    { "contextId": "personal", "community": CAL_COMMUNITY, "eventId": CAL_EVENT,
+                      "tier": "mine", "period": { "startsAt": TS, "endsAt": TS },
+                      "identifier": "did:webvh:QmMember:member.example",
+                      "actionItem": { "actionId": "act_TheMinutes0000000",
+                                      "title": "Circulate the minutes", "dueAt": TS,
+                                      "status": "open" },
+                      "reminderSource": "none", "readAt": TS }
+                ], "nextCursor": "c1" })
+            ),
+        ),
+        (
             uris::TASK_VTA_CALENDAR_SYNC_0_1,
             checked!(
                 specs::vta::calendar::sync::v0_1::Payload,

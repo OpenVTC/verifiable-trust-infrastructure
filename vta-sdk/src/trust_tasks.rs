@@ -2715,9 +2715,14 @@ pub const TASK_NOTIFICATIONS_RELAY_0_1: &str =
 
 // ─── The member's calendar (`vta/calendar/*`, VTI-CAL-001 – 071) ───
 
+#[allow(deprecated)] // still served beside 0.3
 /// `vta/calendar/list/0.1` — the principal's calendar across every trust context the caller has standing in: events they registered for (`mine`) and events they hold only a notification of (`notified`).
 pub const TASK_VTA_CALENDAR_LIST_0_1: &str =
     <vti_specs::vta::calendar::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/list/0.3` — the principal's calendar across the trust contexts the caller has standing in, with the events the principal hosts, events a person invited them to, and their action items.
+pub const TASK_VTA_CALENDAR_LIST_0_3: &str =
+    <vti_specs::vta::calendar::list::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/calendar/sync/0.1` — read the principal's communities now, as the membership identifier held at each, where the context's setting allows.
 pub const TASK_VTA_CALENDAR_SYNC_0_1: &str =
@@ -3275,6 +3280,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_NOTIFICATIONS_DEPOSIT_0_1,
     // Calendar slice
     TASK_VTA_CALENDAR_LIST_0_1,
+    TASK_VTA_CALENDAR_LIST_0_3,
     TASK_VTA_CALENDAR_SYNC_0_1,
     TASK_VTA_CALENDAR_SETTINGS_SHOW_0_1,
     TASK_VTA_CALENDAR_SETTINGS_UPDATE_0_1,

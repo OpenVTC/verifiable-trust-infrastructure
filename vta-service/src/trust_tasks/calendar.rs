@@ -157,42 +157,72 @@ fn one_context<'a>(doc: &'a Doc, auth: &AuthClaims) -> Result<&'a str, TrustTask
 
 // ─── list, sync, settings ────────────────────────────────────────────────
 
+#[allow(deprecated)] // 0.1 is still served beside 0.3, for clients that send it
 pub(super) async fn handle_list(state: &AppState, auth: &AuthClaims, doc: Doc) -> TrustTaskOutcome {
     use spec::list::v0_1 as t;
     if let Err(r) = parse_payload::<t::Payload>(&doc) {
         return r;
     }
+    match list_body(state, auth, &doc, false, t::error_codes::RANGE_INVALID).await {
+        Ok(body) => respond::<t::Response>(&doc, body),
+        Err(r) => r,
+    }
+}
+
+/// `vta/calendar/list/0.3`: 0.1's entries, and the ones 0.1 cannot state — events the principal
+/// hosts (VTI-CAL-025), events a person invited them to, named by `host` (VTI-PEV-030), and
+/// action items (VTI-CAL-024).
+pub(super) async fn handle_list_0_3(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: Doc,
+) -> TrustTaskOutcome {
+    use spec::list::v0_3 as t;
+    if let Err(r) = parse_payload::<t::Payload>(&doc) {
+        return r;
+    }
+    match list_body(state, auth, &doc, true, t::error_codes::RANGE_INVALID).await {
+        Ok(body) => respond::<t::Response>(&doc, body),
+        Err(r) => r,
+    }
+}
+
+async fn list_body(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &Doc,
+    with_0_3: bool,
+    range_invalid: trust_tasks_rs::DeclaredErrorCode,
+) -> Result<Value, TrustTaskOutcome> {
     let p = doc.payload.clone();
     let now = Utc::now();
     let from = instant(&p, "from").unwrap_or(now);
     let to = instant(&p, "to").unwrap_or(from + Duration::days(60));
     if to <= from || to - from > Duration::days(400) {
-        return reject_declared(
-            &doc,
-            t::error_codes::RANGE_INVALID,
+        return Err(reject_declared(
+            doc,
+            range_invalid,
             "`to` comes after `from`, at most 400 days later",
-        );
+        ));
     }
     let named = strings(&p, "contextIds");
-    let contexts = match cal::contexts_for(state, auth, named.as_deref()).await {
-        Ok(c) => c,
-        Err(e) => return app_error_to_reject(&doc, e),
-    };
+    let contexts = cal::contexts_for(state, auth, named.as_deref())
+        .await
+        .map_err(|e| app_error_to_reject(doc, e))?;
     let tiers = strings(&p, "tiers").unwrap_or_default();
-    let all = match cal::list(state, &contexts, from, to, &tiers).await {
-        Ok(a) => a,
-        Err(e) => return app_error_to_reject(&doc, e),
-    };
-    let binding = format!("list|{contexts:?}|{from}|{to}|{tiers:?}");
+    let all = cal::list(state, &contexts, from, to, &tiers, with_0_3)
+        .await
+        .map_err(|e| app_error_to_reject(doc, e))?;
+    let binding = format!("list|{with_0_3}|{contexts:?}|{from}|{to}|{tiers:?}");
     let Ok(offset) = offset_of(auth, &binding, str_of(&p, "cursor")) else {
-        return foreign_cursor(&doc);
+        return Err(foreign_cursor(doc));
     };
     let (items, next) = page(&all, offset, limit_of(&p, 200));
     let mut body = json!({ "items": items.iter().map(|l| l.wire.clone()).collect::<Vec<_>>() });
     if let Some(n) = next {
         body["nextCursor"] = json!(cursor_for(auth, &binding, n));
     }
-    respond::<t::Response>(&doc, body)
+    Ok(body)
 }
 
 pub(super) async fn handle_sync(state: &AppState, auth: &AuthClaims, doc: Doc) -> TrustTaskOutcome {
@@ -583,7 +613,7 @@ pub(super) async fn handle_export(
     };
     let lo = from.unwrap_or(DateTime::<Utc>::MIN_UTC);
     let hi = to.unwrap_or(DateTime::<Utc>::MAX_UTC);
-    let listed = match cal::list(state, &contexts, lo, hi, &["mine".into()]).await {
+    let listed = match cal::list(state, &contexts, lo, hi, &["mine".into()], false).await {
         Ok(l) => l,
         Err(e) => return app_error_to_reject(&doc, e),
     };

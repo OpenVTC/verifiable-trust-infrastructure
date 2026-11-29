@@ -68,6 +68,7 @@ async fn put_entry(state: &AppState, ctx: &str, event_id: &str, title: &str, day
         }),
         registration: json!({ "status": "going" }),
         read_at: Utc::now(),
+        host_held: false,
         fired_sequence: 0,
         fired: Vec::new(),
     };
@@ -620,4 +621,142 @@ async fn vti_cal_001_a_context_deletion_purges_its_calendar() {
             .is_empty()
     );
     assert!(cal::feeds(&state.calendar_ks).await.unwrap().is_empty());
+}
+
+// ─── vta/calendar/list/0.3: hosted events, hosts' events, action items ───
+
+async fn list_0_3(state: &AppState, payload: Value) -> Value {
+    ok(&handle_list_0_3(
+        state,
+        &admin_claims_for_context(CTX),
+        task(uris::TASK_VTA_CALENDAR_LIST_0_3, payload),
+    )
+    .await)
+}
+
+#[allow(deprecated)]
+async fn list_0_1(state: &AppState, payload: Value) -> Value {
+    ok(&handle_list(
+        state,
+        &admin_claims_for_context(CTX),
+        task(uris::TASK_VTA_CALENDAR_LIST_0_1, payload),
+    )
+    .await)
+}
+
+/// A published event the principal hosts, under `host`, starting `days` from now.
+async fn hosted(state: &AppState, host: &str, days: i64) -> String {
+    let start = (Utc::now() + Duration::days(days))
+        .format("%Y-%m-%dT19:00:00")
+        .to_string();
+    let mut e = crate::operations::hosted_events::draft_from(
+        &json!({ "contextId": CTX, "host": host, "title": "Friday dinner",
+                 "when": { "start": start, "timeZone": "Etc/UTC", "duration": "PT3H" },
+                 "placeSummary": "Leeds", "registration": { "mode": "open" }, "roster": "hidden",
+                 "access": { "notes": "Ring the top bell." }, "suggestedReminderMinutes": [60] }),
+        Utc::now(),
+    );
+    e.status = "published".into();
+    e.published_at = Some(Utc::now());
+    crate::operations::hosted_events::put(&state.calendar_ks, &e)
+        .await
+        .unwrap();
+    e.event_id
+}
+
+/// VTI-CAL-025: an event the principal hosts is a `mine` entry named by its host, marked
+/// hosted, with no access details, reminded at its suggested reminders — and absent from 0.1.
+#[tokio::test]
+async fn vti_cal_025_a_hosted_event_is_in_the_calendar_named_by_its_host() {
+    let (state, _dir, persona) = state().await;
+    let id = hosted(&state, &persona, 3).await;
+    let items = list_0_3(&state, json!({})).await;
+    let e = items["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["eventId"] == id.as_str())
+        .expect("the hosted event")
+        .clone();
+    assert_eq!(e["hosting"], true);
+    assert_eq!(e["host"], persona.as_str());
+    assert!(e.get("community").is_none());
+    assert_eq!(e["tier"], "mine");
+    assert_eq!(e["reminders"], json!([60]));
+    assert_eq!(e["placeSummary"], "Leeds");
+    assert!(!e.to_string().contains("top bell"), "no access details");
+    let old = list_0_1(&state, json!({})).await;
+    assert!(
+        !old["items"].to_string().contains(&id),
+        "0.1 cannot name a host, so it leaves the event out"
+    );
+}
+
+/// VTI-PEV-030: an event read from the host that invited the principal is named by `host`,
+/// never as a community.
+#[tokio::test]
+async fn vti_pev_030_an_event_read_from_its_host_is_named_by_the_host() {
+    let (state, _dir, persona) = state().await;
+    put_entry(&state, CTX, EVENT, "Book club", 2).await;
+    let host = did_for_seed(77).0;
+    let mut e = state
+        .calendar_ks
+        .get::<Entry>(format!("ent:{CTX}\0{}\0{EVENT}", community()))
+        .await
+        .unwrap()
+        .unwrap();
+    state
+        .calendar_ks
+        .remove(format!("ent:{CTX}\0{}\0{EVENT}", community()))
+        .await
+        .unwrap();
+    e.community = host.clone();
+    e.identifier = persona;
+    e.host_held = true;
+    state
+        .calendar_ks
+        .insert(format!("ent:{CTX}\0{host}\0{EVENT}"), &e)
+        .await
+        .unwrap();
+    let items = list_0_3(&state, json!({})).await;
+    assert_eq!(items["items"][0]["host"], host.as_str());
+    assert!(items["items"][0].get("community").is_none());
+    assert!(items["items"][0].get("hosting").is_none());
+    let old = list_0_1(&state, json!({})).await;
+    assert_eq!(old["items"], json!([]));
+}
+
+/// VTI-CAL-024: an action item with a due date is a `mine` entry at that instant, held by its
+/// community and naming its meeting, never reminded; 0.1 leaves it out.
+#[tokio::test]
+async fn vti_cal_024_an_action_item_is_shown_at_its_due_date() {
+    let (state, _dir, persona) = state().await;
+    let due = (Utc::now() + Duration::days(4)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    state
+        .calendar_ks
+        .insert(
+            format!("act:{CTX}\0{}\0act_TheMinutes0000000", community()),
+            &cal::ActionRecord {
+                context_id: CTX.into(),
+                community: community(),
+                identifier: persona,
+                item: json!({ "actionId": "act_TheMinutes0000000", "eventId": EVENT,
+                              "title": "Circulate the minutes", "assignee": "ent_Alice",
+                              "status": "open", "dueAt": due,
+                              "createdAt": now_secs(), "updatedAt": now_secs() }),
+                read_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    let items = list_0_3(&state, json!({})).await;
+    let e = &items["items"][0];
+    assert_eq!(e["actionItem"]["title"], "Circulate the minutes");
+    assert_eq!(e["community"], community().as_str());
+    assert_eq!(e["eventId"], EVENT);
+    assert_eq!(e["period"]["startsAt"], e["period"]["endsAt"]);
+    assert_eq!(e["reminderSource"], "none");
+    assert!(e.get("event").is_none());
+    let old = list_0_1(&state, json!({})).await;
+    assert_eq!(old["items"], json!([]), "0.1 carries no action item");
 }
