@@ -7,7 +7,7 @@ step 0. One decision is open (§5.2).
 The wallet side is keyring-wallet PR #852
 (`docs/plans/witnessed-admission-plan.md`).
 **Owner:** Brendan Miller
-**Last updated:** 2026-11-28
+**Last updated:** 2026-11-29
 
 ## 1. Goal
 
@@ -46,6 +46,7 @@ criteria say.
 | The VWC verdict: trusted witness, outcome evidence pairing, digest binding | `credentials::witness::assess` ([personhood-and-graph.md](../03-vtc/personhood-and-graph.md#witness-credentials)) | Built. Fed evidence only by `vtc/members/personhood/assert/0.2` |
 | The witnessed VRC exchange in a wallet | Keyring (keyring-wallet) | Built on the wallet side; presenting it at a join is not (§4.3) |
 | The VWC verdict on the "ceremony facts" of a join presentation | `vtc-service/src/join/ops/present.rs` | Built, but can only reach `noOutcomeEvidence` (§4.1) |
+| A wallet answering a join criterion over OpenID4VP | `vtc/join-requests/wallet-session/start/0.1`; `vtc-service/src/oid4vp/wallet.rs` | Built. Accepts a Data Integrity presentation since PR #2873; runs no witness check (§4.1) |
 
 The last row is the VTC-initiated present path: `present_and_decide_join`
 (`present.rs:78`) runs `presentation_from_verified_set` (`:350`), which computes a
@@ -88,11 +89,13 @@ community's graph, which an applicant cannot have put there (§4.2).
 
 ## 4. Why a witnessed VRC cannot admit today
 
-References are to `vtc-service/` at `main` 9938ff0e unless noted.
+References are to `vtc-service/` at `main` 2d355aaf5 unless noted; every one
+first taken at 9938ff0e is at the same line there.
 
 ### 4.1 The join paths carry no outcome evidence
 
-Both join paths build the witness context with an empty evidence list:
+The two join paths that check a witness credential build the witness context
+with an empty evidence list:
 
 - **Submit and supplement:** `src/join/criteria.rs:739`, in
   `verify_embedded_credentials` (`:714`), with the comment at `:730` saying the
@@ -100,6 +103,21 @@ Both join paths build the witness context with an empty evidence list:
   yet". The VWC is then skipped (`:748-758`) and never reaches `credentials_meet`
   (`:469`).
 - **VTC-initiated present:** `src/join/ops/present.rs:379` (comment at `:371`).
+
+The third join path, the OpenID4VP wallet session
+(`vtc/join-requests/wallet-session/start/0.1`), runs no witness check at all.
+`verify_answer` (`src/oid4vp/wallet.rs:568`) verifies each presentation, its
+status, its issuer against the criterion's `credentialIssuers` (`:637`) and the
+DCQL query (`:687`), and records the result on the session. The join then
+counts it through `presented_from_wallet` (`src/join/criteria.rs:926`, called
+from `src/join/orchestrate.rs:403` on submit and through
+`StoredWalletEvidence::presented` at `:1378` on supplement), which carries no
+witness verdict. Until PR #2873 this did not matter for a VWC: every Data
+Integrity (`ldp_vc`) answer was refused there as `presentationInvalid`, and a
+VWC is an `eddsa-jcs-2022` Data Integrity credential. Since #2873 such an
+answer verifies, so a VWC presented through a wallet session meets a query on
+its type and claims alone, whoever issued it, whenever the criterion admits
+its issuer.
 
 The only reader of outcome evidence is `outcome_evidence_from_payload`
 (`src/credentials/witness.rs:461`), called only from
@@ -126,7 +144,10 @@ either: a credential whose subject is not the applicant meets nothing
 Keyring sends only invitations as join credentials and marks any criterion that
 asks for a credential as not yet usable. Keyring's side, including how its
 relationship DIDs line up with the applicant DID (§5.3), is planned in
-keyring-wallet PR #852 and is not repeated here.
+keyring-wallet PR #852 and is not repeated here. On the VTC side, a wallet
+session now accepts a Data Integrity answer (PR #2873), so a wallet can answer a
+credential criterion with a VWC that way; §4.1 and §5.1 cover what the VTC
+must then check.
 
 ### 4.4 A criterion cannot count distinct witnessed VRCs
 
@@ -182,12 +203,22 @@ reads, 1 to 16 entries, in the shape `vta/witness/accept/0.2` returns, parsed by
   change, and `extensions.hiddenVetting` is the precedent. The holder signature
   on a submission already covers `extensions`, so the evidence travels with,
   and is bound to, the presentation, as VTI-CMP-023 requires.
-- **The VTC-initiated present** (`credential-exchange/present/0.1`): its payload
-  has only `vp_token` and refuses other members. Carrying evidence beside
-  `vp_token` needs an optional `outcomeEvidence` member in a
-  `credential-exchange/present/0.2`, an additive change in the Trust Task
-  registry. The vendor-extension stop-gap the personhood path once used is
-  retired and is not reused.
+- **The VTC-initiated present** (`credential-exchange/present/0.1`, and 0.2,
+  served beside it since PR #2816): each payload has only `vp_token` and `ext`
+  and refuses other members. Carrying evidence beside `vp_token` needs an
+  optional `outcomeEvidence` member in a `credential-exchange/present/0.3`, an
+  additive change in the Trust Task registry. The vendor-extension stop-gap
+  the personhood path once used is retired and is not reused.
+- **The wallet session** (`vtc/join-requests/wallet-session/start/0.1`): an
+  OpenID4VP response has no place for the evidence, so phase 1 does not carry
+  it there. Instead the wallet session holds a VWC to the same verdict as the
+  other paths: `verify_answer` runs `assess_or_unresolved` on each `witnessed/1`
+  credential with an empty evidence list and records the verdict, and
+  `presented_from_wallet` drops a VWC whose verdict is not `bound` or
+  `presented`. A VWC answered through a wallet session is therefore
+  `noOutcomeEvidence` and meets nothing, until a later version gives the
+  session a carrier. This is a fail-safe fix that stands on its own and can
+  land before the rest of phase 1.
 - **Not stored.** The VTC never stores outcome evidence
   ([trusted-witnesses.md](../03-vtc/trusted-witnesses.md#outcome-evidence)).
   A join request persists its `extensions`, so `extensions.outcomeEvidence` is
@@ -268,6 +299,9 @@ A claim on `["issuer"]` can narrow it to one listed witness. Neither form has
 been run against the evaluator yet; the plan's first VTC step adds a test that
 does. Because a VWC reaches the query only when its verdict is `bound` or
 `presented`, a query this loose cannot be met by an untrusted or unevidenced VWC.
+That holds on the wallet-session path only once it checks witness credentials
+too (§5.1); until then, a VWC answered through a wallet session meets this
+query from any issuer.
 
 ### 5.5 What the policy sees
 
@@ -307,11 +341,11 @@ device attestation.
 | ID | What it asks | How this design meets it |
 |---|---|---|
 | VTI-CMP-022 | A credential citing an exchange is not evidence the exchange completed without outcome evidence | Unchanged: no evidence, no `bound`/`presented` |
-| VTI-CMP-023 | The outcome evidence travels with the presentation; without it, the credential does not evidence completion | Evidence in the signed submission (§5.1), in `present/0.2` on the present path; never fetched or stored |
+| VTI-CMP-023 | The outcome evidence travels with the presentation; without it, the credential does not evidence completion | Evidence in the signed submission (§5.1), in `present/0.3` on the present path; never fetched or stored |
 | VTI-CMP-030 | Verification establishes provenance and integrity, not authority | A VWC that verifies counts only from a witness the community listed, with consent ([trusted-witnesses.md](../03-vtc/trusted-witnesses.md#who-may-change-it-and-how-it-is-recorded)) |
 
 No VTI specification change is expected for phase 1. The registry changes are
-`credential-exchange/present/0.2` and, later, submit 0.4 and supplement 0.2.
+`credential-exchange/present/0.3` and, later, submit 0.4 and supplement 0.2.
 If review finds a requirement this conflicts with, it goes in Appendix F before
 any code.
 
