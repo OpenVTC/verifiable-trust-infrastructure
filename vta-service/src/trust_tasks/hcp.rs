@@ -26,9 +26,9 @@
 //! | `hcp/grants/request` | the agent client, no ACL entry | none: zero-authority admission ([`is_context_client_task`], hcp.md §4.3) |
 //! | `hcp/entries/query` | the agent client, no ACL entry | the per-request check ([`vta_hcp::check::verify_grant`]) on its token |
 //! | the `hcp/grants/revoked` acknowledgement | the agent client, no ACL entry | none ([`is_context_client_task`]) |
-//! | `hcp/entries/create` with no `accessToken` | Keyring, the admin DID | the admin role through `act_scope()`, then [`ManagementAuthority::from_enrolled_admin`] (hcp.md §4.4) |
+//! | `hcp/entries/create` with no `accessToken` | Keyring, the admin DID | the admin role through `act_scope()`, then [`ManagementAuthority::from_enrolled_admin`] against the resolved Management Client ([`management_client`], hcp.md §4.4) |
 //! | `hcp/entries/create` with an `accessToken` | a client under a grant | the per-request check |
-//! | `hcp/grants/revoke`, `hcp/audit/read`, `hcp/disclosures/summary` | Keyring, the admin DID | the admin role, no `accessToken`, [`ManagementAuthority`] |
+//! | `hcp/grants/revoke`, `hcp/audit/read`, `hcp/disclosures/summary` | Keyring, the admin DID | the admin role, no `accessToken`, [`ManagementAuthority`] against the resolved Management Client — the DID a held request is put to, and no other admin |
 //!
 //! The agent client holds no ACL entry: an entry confers authority under
 //! VTI-ACL-001, and its authority is meant to be the grant and nothing else.
@@ -314,18 +314,28 @@ async fn refuse_unbound(
 
 /// The person's Management Client (hcp.md §4.4, §11 decision 7): the ACL admin
 /// role through `act_scope()` (an admin whose act scope is unrestricted), and
-/// then the sender, the proven issuer and that admin DID are one identifier.
-/// Any other caller is `permissionDenied`.
-fn management_authority(
+/// then the sender, the proven issuer and **the enrolled admin DID** — the one
+/// [`management_client`] resolves, the same DID a held request is put to — are
+/// one identifier. Any other caller, another unrestricted admin included, is
+/// `permissionDenied`; so is every caller while no Management Client can be
+/// resolved (none configured and not exactly one unrestricted admin).
+async fn management_authority(
+    state: &AppState,
     auth: &AuthClaims,
     origin: &RequestOrigin,
 ) -> Result<ManagementAuthority, HcpError> {
+    let not_permitted = || HcpError::NotPermitted(NotPermittedCause::NotManagementClient);
     if !auth.is_super_admin() {
-        return Err(HcpError::NotPermitted(
-            NotPermittedCause::NotManagementClient,
-        ));
+        return Err(not_permitted());
     }
-    ManagementAuthority::from_enrolled_admin(origin, &Vid::new(auth.did.clone()))
+    let enrolled = match management_client(state).await {
+        Ok(did) => did,
+        // No person is enrolled, so nobody manages: the same refusal as any
+        // other caller gets. `management_client` has logged what to set.
+        Err(HcpError::SubjectUnavailable) => return Err(not_permitted()),
+        Err(e) => return Err(e),
+    };
+    ManagementAuthority::from_enrolled_admin(origin, &Vid::new(enrolled))
 }
 
 /// Hex SHA-256 of the payload's canonical JSON (RFC 8785): the hold's identity
@@ -437,7 +447,8 @@ async fn consent_status(
     Ok(ConsentStatus::Expired)
 }
 
-/// The person's Management Client, whom a held request is put to: `[hcp]
+/// The person's Management Client, whom a held request is put to and the only
+/// DID governance is accepted from ([`management_authority`]): `[hcp]
 /// management_client`, else the VTA's one unrestricted admin ACL entry
 /// (through `act_scope()`, never an empty context list). With none, or more
 /// than one and nothing configured, no person can be asked, and the request is
@@ -763,7 +774,7 @@ pub(super) async fn handle_entries_create(
         return out;
     }
     let author = match payload.access_token.as_ref() {
-        None => match management_authority(auth, &origin) {
+        None => match management_authority(state, auth, &origin).await {
             Ok(by) => EntryAuthor::Person(by),
             Err(e) => return refuse(state, &ctx, &doc, e).await,
         },
@@ -806,7 +817,7 @@ async fn governance(
     if let Some(out) = refuse_unbound(state, ctx, doc).await {
         return Err(out);
     }
-    let by = match management_authority(auth, ctx.origin()) {
+    let by = match management_authority(state, auth, ctx.origin()).await {
         Ok(by) => by,
         Err(e) => return Err(refuse(state, ctx, doc, e).await),
     };

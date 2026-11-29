@@ -86,9 +86,11 @@ pub struct HcpConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_operator: Option<HcpNamedConfig>,
     /// The person's Management Client (Keyring): the admin DID a held
-    /// `hcp/grants/request` is put to for consent. Unset, the VTA's one
-    /// unrestricted admin ACL entry; with none, or more than one, a request
-    /// cannot be held and is answered `unavailable` until this is set.
+    /// `hcp/grants/request` is put to for consent, and the only DID the HCP
+    /// governance tasks and a tokenless `hcp/entries/create` are accepted from
+    /// (hcp.md §4.4). Unset, the VTA's one unrestricted admin ACL entry; with
+    /// none, or more than one, a request cannot be held (`unavailable`) and
+    /// nobody governs (`permissionDenied`) until this is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub management_client: Option<String>,
 }

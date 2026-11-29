@@ -1586,6 +1586,21 @@ pub async fn run_with(
             });
         }
 
+        // The HCP holds no resubmission can reach any more, forgotten with
+        // their consent rows (hcp.md §5.2, §10). Off the startup path, ended at
+        // shutdown.
+        #[cfg(feature = "hcp")]
+        {
+            let state = app_state.clone();
+            let mut stop = shutdown_rx.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = stop.changed() => {}
+                    _ = crate::operations::hcp::sweep_loop(state) => {}
+                }
+            });
+        }
+
         // The member's calendar: reminders each minute, community reads each fifteen
         // (VTI-CAL-010 – 013, 040 – 043) — one sweeper, each pass the one retry owner of
         // its work. Off the startup path, ended at shutdown.

@@ -306,8 +306,12 @@ the person's own write under no grant), **omit `accessToken`**, and the VTA
 checks that the
 request's proven `issuer` is the **admin DID** the person enrolled as the
 Management Client: authcrypt sender, a required document proof by that DID,
-and the ACL admin role through `act_scope()` and `require_capability`. Any
-other issuer is refused `permissionDenied`. This is what every Keyring task
+and the ACL admin role through `act_scope()` and `require_capability`. The
+enrolled admin DID is the one a held request is put to (§4.5): `[hcp]
+management_client`, else the VTA's one unrestricted admin ACL entry. Any other
+issuer, another unrestricted admin included, is refused `permissionDenied`
+with an audit row, and while no Management Client can be resolved (none
+configured and not exactly one unrestricted admin) every issuer is. This is what every Keyring task
 already does, it needs no token store, and the ACL can revoke it.
 
 The suite states this rule in each of those specifications' "Authorization"
@@ -346,9 +350,10 @@ purposes = [
   { code = "https://registry.trustoverip.org/dtg/purpose/personalisation/1",
     description = "Tailor the agent's answers to your preferences" },
 ]
-# The admin DID a held hcp/grants/request is put to (Keyring). Unset: the one
-# unrestricted admin ACL entry; with none or several, a request answers
-# `unavailable` until this is set.
+# The admin DID a held hcp/grants/request is put to (Keyring), and the only
+# one governance and a tokenless hcp/entries/create are accepted from (§4.4).
+# Unset: the one unrestricted admin ACL entry; with none or several, a request
+# answers `unavailable` and governance `permissionDenied` until this is set.
 management_client = "did:key:z6Mk..."
 
 # The Client Operator recorded at registration (§5.2). Unset: the client's own
@@ -804,7 +809,7 @@ purge declared. No bare keyspace literals.
 | `hcp_clients` | Client registrations made at the person's first approval (§5.2): the confirmed name, the Client Operator, the notice VID | Backed up |
 | `hcp_tokens` | SHA-256 of each token → grant | Excluded: never restored |
 | `hcp_tombstones` | Revoked grant ids; never removed within one store | Backed up. A restore of an older backup can lose tombstones written after it; that is harmless, since token hashes and holds are never restored, so a restored grant has no way in until it expires |
-| `hcp_holds` | Held `grants/request` by (`threadId`, `issuer`), and ended threads for as long as a resubmission on them would be accepted (§5.2) | Excluded |
+| `hcp_holds` | Held `grants/request` by (`threadId`, `issuer`), and ended threads for as long as a resubmission on them would be accepted (§5.2): until the hold's 300 seconds, the approval's 600-second collection window and the one-hour resubmission window have passed (`vta_hcp::request::remembered_until`), when the VTA's sweep forgets the hold and its `consent:` row (`operations::hcp::sweep_loop`); a request on the thread after that is a new request | Excluded |
 | `hcp_entries` | Entries, with linear versions | Backed up |
 | `hcp_directives` | Directives (V1) | Backed up |
 | `hcp_notices` | The notice schedule per `noticeId` | Backed up |

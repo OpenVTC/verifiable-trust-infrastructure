@@ -24,6 +24,13 @@ pub const NO_ENDPOINT_USE_UNTIL: Duration = Duration::from_secs(60 * 60);
 /// (hcp.md §8; the suite's question 16).
 pub const NOTICE_GIVE_UP_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How long after the person approves a hold the client may still collect the
+/// grant: the life of the single-use consent grant an approval writes
+/// (`vta-service`'s `task_consent::GRANT_TTL_SECS`, 600 seconds; hcp.md §5.2,
+/// "Four timers"). An approval comes at the latest when the hold's 300 seconds
+/// end, so the grant's first response is at the latest this long after that.
+pub const APPROVAL_COLLECT_WINDOW: Duration = Duration::from_secs(600);
+
 /// A purpose the VTA knows, by its DTG registry IRI, with the description the
 /// VTA shows in place of a request's (hcp.md §4.1, §11 decision 9).
 #[derive(Debug, Clone, PartialEq, Eq)]

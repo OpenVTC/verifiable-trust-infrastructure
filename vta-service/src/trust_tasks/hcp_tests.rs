@@ -613,6 +613,166 @@ async fn hcp_4_4_a_caller_without_the_admin_role_is_permission_denied() {
     assert_eq!(refused.actor, did(READER));
 }
 
+/// hcp.md §4.4, decision 7: governance answers only the enrolled admin DID —
+/// the Management Client a held request is put to — and never another
+/// unrestricted admin, which is `permissionDenied` with a row on every
+/// governance task and a tokenless create.
+#[tokio::test]
+async fn hcp_4_4_another_unrestricted_admin_is_not_the_management_client() {
+    let vta = vta().await;
+    const OTHER_ADMIN: u8 = 0xC3;
+    seed_acl_entry(
+        &vta.state.acl_ks,
+        &did(OTHER_ADMIN),
+        crate::acl::Role::Admin,
+        Vec::new(),
+    )
+    .await;
+    vta.state.config.write().await.hcp.management_client = Some(did(ADMIN));
+    let (_, grant_id) = grant(&vta, "urn:uuid:thread-other-admin").await;
+
+    let revoke = document(
+        &vta,
+        OTHER_ADMIN,
+        uris::TASK_HCP_GRANTS_REVOKE_0_1,
+        json!({ "grantId": grant_id }),
+        None,
+    );
+    let reply = didcomm(&vta, OTHER_ADMIN, &revoke).await;
+    assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
+    let row = denied_row(&vta, HcpEventKind::GrantRevoked).await;
+    assert_eq!(
+        row.event.refusal.as_deref(),
+        Some("NotPermitted(NotManagementClient)")
+    );
+    assert_eq!(row.actor, did(OTHER_ADMIN));
+    assert!(
+        vta.state
+            .hcp
+            .stores
+            .tombstone(&vta_hcp::model::GrantId::new(grant_id.clone()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let create = document(
+        &vta,
+        OTHER_ADMIN,
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        entry(None),
+        None,
+    );
+    assert_eq!(
+        code(&didcomm(&vta, OTHER_ADMIN, &create).await),
+        Some("permissionDenied")
+    );
+    let row = denied_row(&vta, HcpEventKind::ContextCreated).await;
+    assert_eq!(
+        row.event.refusal.as_deref(),
+        Some("NotPermitted(NotManagementClient)")
+    );
+
+    for uri in [
+        uris::TASK_HCP_AUDIT_READ_0_1,
+        uris::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+    ] {
+        let read = document(&vta, OTHER_ADMIN, uri, json!({}), None);
+        assert_eq!(
+            code(&didcomm(&vta, OTHER_ADMIN, &read).await),
+            Some("permissionDenied"),
+            "{uri}"
+        );
+        let rows = vta.audit.0.lock().unwrap().clone();
+        let refused = rows
+            .iter()
+            .rev()
+            .find(|r| r.action == "task.refused")
+            .expect("a task.refused row");
+        assert_eq!(refused.resource.as_deref(), Some(uri));
+        assert_eq!(
+            refused.detail.as_deref(),
+            Some("NotPermitted(NotManagementClient)")
+        );
+        assert_eq!(refused.actor, did(OTHER_ADMIN));
+    }
+
+    // The enrolled admin DID still governs.
+    let revoke = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_GRANTS_REVOKE_0_1,
+        json!({ "grantId": grant_id }),
+        None,
+    );
+    assert!(code(&didcomm(&vta, ADMIN, &revoke).await).is_none());
+}
+
+/// hcp.md §4.4, §4.5: with no `[hcp] management_client` and more than one
+/// unrestricted admin, no Management Client is enrolled, so nobody governs —
+/// each admin is `permissionDenied`, as a held request is `unavailable` — until
+/// one is configured.
+#[tokio::test]
+async fn hcp_4_4_with_no_resolvable_management_client_nobody_governs() {
+    let vta = vta().await;
+    seed_acl_entry(
+        &vta.state.acl_ks,
+        &did(0xC3),
+        crate::acl::Role::Admin,
+        Vec::new(),
+    )
+    .await;
+    let read = document(&vta, ADMIN, uris::TASK_HCP_AUDIT_READ_0_1, json!({}), None);
+    assert_eq!(
+        code(&didcomm(&vta, ADMIN, &read).await),
+        Some("permissionDenied")
+    );
+    let rows = vta.audit.0.lock().unwrap().clone();
+    let refused = rows
+        .iter()
+        .rev()
+        .find(|r| r.action == "task.refused")
+        .expect("a task.refused row");
+    assert_eq!(
+        refused.detail.as_deref(),
+        Some("NotPermitted(NotManagementClient)")
+    );
+
+    vta.state.config.write().await.hcp.management_client = Some(did(ADMIN));
+    let read = document(&vta, ADMIN, uris::TASK_HCP_AUDIT_READ_0_1, json!({}), None);
+    assert!(code(&didcomm(&vta, ADMIN, &read).await).is_none());
+}
+
+/// hcp.md §5.2, §10: the VTA's sweep forgets a hold, and the `consent:` row
+/// naming it, once no resubmission on its thread can be answered — and keeps a
+/// live one.
+#[tokio::test]
+async fn hcp_10_the_sweep_forgets_an_unreachable_hold_with_its_consent_row() {
+    let vta = vta().await;
+    let old = "urn:uuid:thread-swept";
+    let live = "urn:uuid:thread-kept";
+    for thread in [old, live] {
+        assert!(is_next_step(&request_grant(&vta, thread).await));
+    }
+    let stores = &vta.state.hcp.stores;
+    assert_eq!(stores.consent_holds().await.unwrap().len(), 2);
+    let key = vta_hcp::model::HoldKey {
+        thread_id: old.into(),
+        issuer: vta_hcp::Vid::new(did(AGENT)),
+    };
+    // Age the first hold past everything a resubmission could reach.
+    let mut hold = stores.hold(&key).await.unwrap().unwrap();
+    hold.expires_at = chrono::Utc::now() - chrono::Duration::hours(2);
+    stores.put_hold(&hold).await.unwrap();
+
+    crate::operations::hcp::sweep_holds(&vta.state).await;
+
+    assert!(stores.hold(&key).await.unwrap().is_none());
+    let consents = stores.consent_holds().await.unwrap();
+    assert_eq!(consents.len(), 1);
+    assert_eq!(consents[0].1.thread_id, live);
+}
+
 /// `hcp/grants/revoke` "Authorization": a governance task carrying a token is
 /// refused `permissionDenied`, even from the admin DID.
 #[tokio::test]

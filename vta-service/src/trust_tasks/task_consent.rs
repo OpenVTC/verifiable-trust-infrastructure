@@ -469,6 +469,18 @@ pub(super) async fn handle_decision(
     )
 }
 
+/// `vta_hcp::policy::APPROVAL_COLLECT_WINDOW` is this grant's life: the HCP
+/// provider forgets a hold on the assumption that an approval is collected
+/// within it (`vta_hcp::request::remembered_until`).
+#[cfg(all(test, feature = "hcp"))]
+#[test]
+fn hcp_approval_collect_window_is_the_consent_grants_life() {
+    assert_eq!(
+        vta_hcp::policy::APPROVAL_COLLECT_WINDOW,
+        std::time::Duration::from_secs(GRANT_TTL_SECS)
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

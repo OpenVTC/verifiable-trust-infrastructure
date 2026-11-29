@@ -1258,7 +1258,10 @@ When adding a flow, add it here and a line to the root index.
   entries/query, the notice acknowledgement), after the ACL refused it, on a
   zero-authority claim — never `PUBLIC_URIS`. Keyring's tasks (governance and a
   tokenless `entries/create`) need an unrestricted admin (`is_super_admin`,
-  through `act_scope()`) and then `ManagementAuthority::from_enrolled_admin`;
+  through `act_scope()`) and then `ManagementAuthority::from_enrolled_admin`
+  against the resolved Management Client (`hcp::management_client`, the DID a
+  held request is put to) — never any other unrestricted admin, and nobody
+  while none resolves;
   a governance task carrying `accessToken` is `permissionDenied`. `hcp/*` over
   REST is `permissionDenied` (`UnboundTransport`). A token-carrying request runs
   `verify_grant` before the provider. An `HcpError` reaches the wire only
@@ -1299,7 +1302,10 @@ When adding a flow, add it here and a line to the root index.
   a non-retryable `trust-task-error` on the notice thread abandons it
   (`hcp::notice_error`, ahead of the spine's "terminal, not answered" drop); a
   mediator hand-off or a receipt settles nothing. `push::sweep` runs
-  `hcp::expire_notices` to record the 24-hour abandonment.
+  `hcp::expire_notices` to record the 24-hour abandonment. **Holds** are
+  forgotten only by `operations::hcp::sweep_loop` (every minute,
+  `vta_hcp::request::sweep_ended_holds`), with their `consent:` rows, once
+  `remembered_until` has passed — never by the request path.
 - **Code**: `vta-service/src/trust_tasks/{hcp,hcp_tests}.rs`,
   `vta-service/src/messaging/auth.rs`, `vta-service/src/operations/hcp.rs`,
   `vta-hcp/`, `vta_sdk::trust_tasks::HCP_URIS`, `vta_sdk::retry_safety`.
