@@ -39,6 +39,7 @@ const ANON_REGISTER_ERR_NOT_ANONYMOUS: &str =
     e::anonymous::register::v0_1::error_codes::NOT_ANONYMOUS.code;
 const ANON_REGISTER_ERR_ATTESTATION_INVALID: &str =
     e::anonymous::register::v0_1::error_codes::ATTESTATION_INVALID.code;
+const ANON_REGISTER_ERR_NOT_FOUND: &str = e::anonymous::register::v0_1::error_codes::NOT_FOUND.code;
 const ANON_REGISTER_ERR_CLASS_NOT_IN_AUDIENCE: &str =
     e::anonymous::register::v0_1::error_codes::CLASS_NOT_IN_AUDIENCE.code;
 const ANON_REGISTER_ERR_ATTESTATION_REPLAYED: &str =
@@ -697,6 +698,18 @@ async fn vti_evt_213_anonymous_register_reprove_withdraw_and_replay() {
         ANON_REGISTER_ERR_CLASS_NOT_IN_AUDIENCE,
         "{doc}"
     );
+
+    // An event nobody may see answers as one that does not exist (VTI-EVT-023).
+    let (_, doc) = anon(
+        &tv,
+        &hs[1],
+        "anonymous/register",
+        &ev,
+        json!({ "eventId": "evt_NoSuchEventAnywhere0001", "status": "going" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(tt_error_code(&doc), ANON_REGISTER_ERR_NOT_FOUND, "{doc}");
 
     // Capacity counts tags (VTI-EVT-031).
     for h in &hs[1..4] {

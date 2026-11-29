@@ -152,7 +152,7 @@ macro_rules! tri {
     ($doc:expr, $e:expr) => {
         match $e {
             Ok(v) => v,
-            Err(e) => return super::super::helpers::app_error_to_reject($doc, &e),
+            Err(e) => return super::event_reject($doc, &e),
         }
     };
 }

@@ -87,14 +87,19 @@ fn tt_error_code(doc: &Value) -> &str {
 }
 
 /// A thing the caller may not see is answered as one that does not exist (VTI-EVT-023):
-/// `taskFailed` with the reason `not_found`, as every VTC family answers it.
+/// the task's declared `notFound`.
 fn assert_not_found(doc: &Value) {
-    // A task declaring `notFound` (`vtc/events/show/0.5`) answers it by that code.
-    if tt_error_code(doc).ends_with(":notFound") {
-        return;
-    }
-    assert_eq!(tt_error_code(doc), "taskFailed", "{doc}");
-    assert_eq!(doc["payload"]["details"]["reason"], "not_found", "{doc}");
+    // The task's own declared code, `<slug>:notFound`, read off the answered type URI.
+    let uri = doc
+        .pointer("/payload/inResponseTo/typeUri")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let slug = uri
+        .trim_start_matches("https://trusttasks.org/spec/")
+        .rsplit_once('/')
+        .map(|(slug, _version)| slug)
+        .unwrap_or_default();
+    assert_eq!(tt_error_code(doc), format!("{slug}:notFound"), "{doc}");
 }
 
 fn when_in(days: i64) -> Value {

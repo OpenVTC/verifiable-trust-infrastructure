@@ -858,19 +858,19 @@ digest = "sha256:20ddb14572f04abd5afce0e3ca42ba5adffea55a8a3388629b757dc2e7064ff
 slug = "vtc/events/access/show"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/vtc/events/access/show/0.2"
-digest = "sha256:4760c6723a327c5889341b3f24866245d19ef948efd72433b4984351735c6f5e"
+digest = "sha256:75c8115bc7b16baff1c7d328253055c94028c1061923cb1313f11ea6f2ac8aa8"
 
 [[task]]
 slug = "vtc/events/announcements/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/announcements/list/0.1"
-digest = "sha256:fd64d43ed8682671510f1aa1d77a3d48aaa70a3b089008d81d00460609d76835"
+digest = "sha256:232dd1ad5d5495cb8e6cdc1375b7318e18f44a2e88be6d7a49ec6916decc3891"
 
 [[task]]
 slug = "vtc/events/announcements/send"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/announcements/send/0.1"
-digest = "sha256:018226c8b19d895810abfee7eafbc1c0289854079344d110cadd6457e83a3527"
+digest = "sha256:1b8454abdee1c3956b28fde06f9c082385502de3649825a5dc45ffc2a7ba075f"
 
 [[task]]
 slug = "vtc/events/anonymous/checkin"
@@ -882,7 +882,7 @@ digest = "sha256:26dcebcfd1104e59324c0c4bba0cf90c0bf2f8d3410362ee3da2808093e2660
 slug = "vtc/events/anonymous/register"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/anonymous/register/0.1"
-digest = "sha256:3724303833a86c93c3c59a4448b8ff848801e84e976904e1ead0da9ea686f1df"
+digest = "sha256:46146d75fc499337625dba90d5311bef120231cef21a62144936c98246328301"
 
 [[task]]
 slug = "vtc/events/anonymous/withdraw"
@@ -894,25 +894,25 @@ digest = "sha256:58cc14ab163748a1c9de66670cc75a9664c3f2b34f05a413cadb8ad7f38b04c
 slug = "vtc/events/attachments/add"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/attachments/add/0.1"
-digest = "sha256:bb6a2af0e177b6a9148ce1bce4df24c9a2cc8001f518d2cb0e7979aba7812fd0"
+digest = "sha256:6dfdfab4f6930bbc10b251af709b8bb598a17175305c03eecdd51a655ea41bbb"
 
 [[task]]
 slug = "vtc/events/attachments/enter"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/attachments/enter/0.1"
-digest = "sha256:943202dede774beda949d89031d9ccee71a0da2a90878110a68cb33ba317bfd9"
+digest = "sha256:29534260bbfa18e613e88e31455a33afe8bc843e8af71ff510aebd85497cba7c"
 
 [[task]]
 slug = "vtc/events/attachments/leave"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/attachments/leave/0.1"
-digest = "sha256:6dc5c008dce2d24cda9f02fea8819ab984bb91586bbff3dfae92f70663d3dedc"
+digest = "sha256:4e5aac89c13bbcd3da6dfa89e72b152f45e30e2b01d0923bf27208c57224087c"
 
 [[task]]
 slug = "vtc/events/attachments/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/attachments/list/0.1"
-digest = "sha256:eed0d9b23b4fc04f2e32469fccf71de2147d41da9eaca18e59f1e0a70a562c13"
+digest = "sha256:2b6bb9d4519e68f66f79d53f874c04b7e23e2ea119f7bc7c49db6709c2a9aa55"
 
 [[task]]
 slug = "vtc/events/attachments/remove"
@@ -942,7 +942,7 @@ digest = "sha256:562797675132006932f9b3a769eb8c750d90fe6a7b55b4672245f3b1eb1a236
 slug = "vtc/events/calendars/update"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/vtc/events/calendars/update/0.2"
-digest = "sha256:3560a2195fca04129639317d020185233bd0f69ff9d7d4c1e088a195f7620d99"
+digest = "sha256:6380f475d57b301bcce5bbee83cf9e2adc7ff300c70b08f04c8c7af27da712a5"
 
 [[task]]
 slug = "vtc/events/cancel"
@@ -996,7 +996,7 @@ digest = "sha256:fbb0110ecb0663a86b087ebefa66cb892c33e8f176df18453e178eb8bce9dda
 slug = "vtc/events/create"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/vtc/events/create/0.4"
-digest = "sha256:19f625433139027ae571bbebc677699e5ca8448282a12e225827435154b8cebf"
+digest = "sha256:633f04b295830db954af54bbf402f02312700aa823ba220165cd73fa587885a3"
 
 [[task]]
 slug = "vtc/events/delete"
@@ -1020,25 +1020,25 @@ digest = "sha256:9db6c8f2c01b29929e3f03dbcc6b5d03dcaecfa9ff9a0085ebaada0422dd3c6
 slug = "vtc/events/hosts/appoint"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/hosts/appoint/0.1"
-digest = "sha256:c79175801d90fc75a5a2fe132c5ae76dcce75f5163c6429792b4f9ed243f4da7"
+digest = "sha256:128d2bc7e9818acdae937b2b3ab554ad1b9f269a493836a60379962c442032c1"
 
 [[task]]
 slug = "vtc/events/hosts/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/hosts/list/0.1"
-digest = "sha256:a1a7fc5ca6f0cb536d2c427383fe0b95bee30dcc80aedbd9b63cf827393dda60"
+digest = "sha256:a47d64d732c7fa4145c18386b0c13519800ac23a5f5c9123c011953d2c49406e"
 
 [[task]]
 slug = "vtc/events/hosts/remove"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/hosts/remove/0.1"
-digest = "sha256:d35a0df6fe96191b4695655614486ae4e6cba915d8f5ea4ea42c4b8b6e532e37"
+digest = "sha256:89dd4c43c7e58d06f125a3b6de99d8306fe5d9b56b1b3dd22997f329bab25d49"
 
 [[task]]
 slug = "vtc/events/invitations/links/create"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/vtc/events/invitations/links/create/0.2"
-digest = "sha256:c532e4f02210a27d44fc3653e29479441b17688b93f2433ddb1cf559641cf493"
+digest = "sha256:7c6a0354cf240e8e7ef57d56dfceb5538aaed0f3b7111763f29e376fb3aede26"
 
 [[task]]
 slug = "vtc/events/invitations/links/redeem"
@@ -1050,31 +1050,31 @@ digest = "sha256:b8b78d73301261a9f38c60573e9d973ca49f2f9f7c7ea8447ad3dc6680bce5e
 slug = "vtc/events/invitations/links/revoke"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/invitations/links/revoke/0.1"
-digest = "sha256:97915fcb714f4feecca567b70ce1d99729f554982900eb8bfac22eb09eb85210"
+digest = "sha256:dee760fbbbc71fe3e78a4b8083f609a7c6a8ae003910ec528fedd66d86b53f2e"
 
 [[task]]
 slug = "vtc/events/invitations/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/invitations/list/0.1"
-digest = "sha256:296a583654f6924d9ccf655e2847475ca764c502579b04b89fc1c278233ec294"
+digest = "sha256:7a0c3eddc2633314fc4c62e51a6fbcf42cf2b9d650b53363595c8e69b081fd0c"
 
 [[task]]
 slug = "vtc/events/invitations/respond"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/invitations/respond/0.1"
-digest = "sha256:8c00f61ac404efea3b43cd43164a6fce13bd748fbdd8c2fa8186367cc42de33c"
+digest = "sha256:ebb46c74c28fe7bd3185552c26e9b7431c139715bf4f78a6fa3c86473278cdf6"
 
 [[task]]
 slug = "vtc/events/invitations/revoke"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/invitations/revoke/0.1"
-digest = "sha256:76546b618fd96e1761f7c8597cca01b9ef066675a98fb6514afc9b7a59a082fa"
+digest = "sha256:279ab12bddb0d3b12aa212bccdf9e4b15e752d6db233e311e6b4e1d864967b05"
 
 [[task]]
 slug = "vtc/events/invitations/send"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/invitations/send/0.1"
-digest = "sha256:2a81c60339381fdbb6ef4df3da3a0e1930dfb7f0796ed2c0e7d7016cff9f80fd"
+digest = "sha256:7660564f6c304659585862ccaf91fa352a86b286edb912cfc163c30ceb02e5b2"
 
 [[task]]
 slug = "vtc/events/list"
@@ -1086,13 +1086,13 @@ digest = "sha256:88b8b9160357457c85da2d68c6471f3a080d3449be98d173cb1fa331d692855
 slug = "vtc/events/meeting/actions/add"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/meeting/actions/add/0.1"
-digest = "sha256:3d2fd8b898f79218115f7b11047e542c6e4255b94da4403d36e4a60bf93b0726"
+digest = "sha256:fe41421e03b8122a5ac3039349b527b73d5639663bbb94ef4d449cb5a3378538"
 
 [[task]]
 slug = "vtc/events/meeting/actions/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/meeting/actions/list/0.1"
-digest = "sha256:afd46faeac598e34711c98f52600c80523ed27e55d6f59becf1a30a1019131e7"
+digest = "sha256:759dff6d96fd1fec20857893945ba2d637b082a485342a5ad390b9140575f8e5"
 
 [[task]]
 slug = "vtc/events/meeting/actions/update"
@@ -1104,55 +1104,55 @@ digest = "sha256:6c9dfee8b90513a7215ee8c9d4e52b02f1ec4a7f41513319ea80025770c8e11
 slug = "vtc/events/meeting/agenda/update"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/meeting/agenda/update/0.1"
-digest = "sha256:b8e45e9d38bc6d22eb6c5ba07e69ed3783f7ff00ddb6b16d4288df6bacfc4c43"
+digest = "sha256:4449368d72804e18fb9a0183617eee6df19d5f4d7a07a6b99141cc3f9d9b0071"
 
 [[task]]
 slug = "vtc/events/meeting/minutes/approve"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/meeting/minutes/approve/0.1"
-digest = "sha256:a204516c0cadde0c27c6b09669900efbd7a183c7156539b3e2fee4f634ca814d"
+digest = "sha256:fe53ff9432331409fc5a34719d400349d2e1cd8780505712eac900743419c085"
 
 [[task]]
 slug = "vtc/events/meeting/minutes/record"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/meeting/minutes/record/0.1"
-digest = "sha256:0f18a2959931933728ec42d94302bcae41f4da588fa018c1e0e8198989530ef3"
+digest = "sha256:6d094405ab22d239275abbf8203664c208277d58c22940c5829f0797f5aaa410"
 
 [[task]]
 slug = "vtc/events/meeting/motions/open"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/meeting/motions/open/0.1"
-digest = "sha256:cba7e8aaca7e7c2123af02dae85d91e42650e0100a704e04c88cbf56288bd2c0"
+digest = "sha256:8829cc69be6df9ffe72014de9217751b55a30433a618343c6fc828949bcd5438"
 
 [[task]]
 slug = "vtc/events/meeting/quorum/set"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/meeting/quorum/set/0.1"
-digest = "sha256:2a3ede7c3c5539deb69c74c8fe6fb2a4e281f07237e4adab5c60a30c411a1afd"
+digest = "sha256:343ef5cfe16151d41cc32ae33991ecaa994473e884ffc616a00141d18751cb05"
 
 [[task]]
 slug = "vtc/events/meeting/quorum/show"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/meeting/quorum/show/0.1"
-digest = "sha256:8db8fff5d7ee8f0ea33f419587f1f47af3dd84de73fcd034b415d6b996305a63"
+digest = "sha256:9a834ed46bb9deaa750bc0b497ce48c6ae61dd3bf549d5d18dbcfb53f4c6391f"
 
 [[task]]
 slug = "vtc/events/meeting/roles/appoint"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/meeting/roles/appoint/0.1"
-digest = "sha256:ee667f412cd4d3b1fa27fdaa6a554f7a626e990e235b17d3711fde2d9675c6c6"
+digest = "sha256:0da11669f52b97fcd09782a7af8a53eff30f0e4ce31d9663449a214b65925686"
 
 [[task]]
 slug = "vtc/events/meeting/roles/remove"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/meeting/roles/remove/0.1"
-digest = "sha256:771a75faef0e916910696515961f2b088816e258a940e072c075727d36e36cc3"
+digest = "sha256:ab179a98fbde6927532fecc84718fcf43dca89fc729ed335c762b79ec4b2c30b"
 
 [[task]]
 slug = "vtc/events/meeting/show"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/meeting/show/0.1"
-digest = "sha256:e15dd62a563724d9241200f8c1004a9f6143f82f5a11b7721376f56179cdd90c"
+digest = "sha256:66d2ec1602df2799f0035fd7548554bbe491383d3cc4df617fc044e0a59cc14b"
 
 [[task]]
 slug = "vtc/events/mine/list"
@@ -1164,7 +1164,7 @@ digest = "sha256:727203580301682a8305aba663b5e8b333f966b6956c5093104c20dc5905b68
 slug = "vtc/events/occurrences/update"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/occurrences/update/0.1"
-digest = "sha256:e0784e7f0f2e8088cb9e377bdd1aafe35126759ccf1c8fdd297bfc40c6d0a315"
+digest = "sha256:e573328f169fc3d1f4bc7c554d0d3a6ad7e2a7e7734e2782104ffd6adcfb3d0e"
 
 [[task]]
 slug = "vtc/events/optouts/list"
@@ -1176,7 +1176,7 @@ digest = "sha256:4fffd2039dcf8bbfb0fa4c5c01fda7a00af71474a84582d5fb466440ed3e468
 slug = "vtc/events/optouts/set"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/optouts/set/0.1"
-digest = "sha256:27d01e909aa86e8b32b8008571cd0feb693996270c7aceba9561f01a6ecb782b"
+digest = "sha256:9ef72ae64484b18d594255488456f9971e185ee15ec17875d248c6fbf196cb1e"
 
 [[task]]
 slug = "vtc/events/personas/register"
@@ -1194,31 +1194,31 @@ digest = "sha256:2aef218df2a6cbde00ae777bfa27fed7b997ff93a1069737905f5d68505adac
 slug = "vtc/events/polls/answer"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/polls/answer/0.1"
-digest = "sha256:63005e1b7882cdbf849a1ec71621fafacdfd9cc0465d70acc65dd192d6d75b7d"
+digest = "sha256:83eee796709625295c3d0706143ad1b7d38ec3f23cb0c3222ebff3e6f2428c96"
 
 [[task]]
 slug = "vtc/events/polls/close"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/polls/close/0.1"
-digest = "sha256:f3ff251fc6f727df487397db9b1ead8667898588cdb085bd87a893263ced32dc"
+digest = "sha256:63b777ee6e1b1b647bd489f9f3fe3558c8d397929fb72b1cef401095a7a6dd34"
 
 [[task]]
 slug = "vtc/events/polls/create"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/polls/create/0.1"
-digest = "sha256:4fa74738c565754cc92d4c456895c2a8c5d7e38a4f05bf5a1f24823cfbd6ee56"
+digest = "sha256:3c912426dd1e70016d5cd178a3f0367fefb1483ef15d866f37ba471d0ee36684"
 
 [[task]]
 slug = "vtc/events/polls/show"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/polls/show/0.1"
-digest = "sha256:88f7b95f11214a85e0af3d59d1991c853eedae9ac982aa97ee6ef4ff32d711bb"
+digest = "sha256:370b6951066296936d9ef6b9af29cb54f0595b5a7cf1a48514ffbaf63c05ea4f"
 
 [[task]]
 slug = "vtc/events/publication/set"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/publication/set/0.1"
-digest = "sha256:26cf9e15f9ab4b518a443b97d8c8c30dc1f0e937dff9c4f20763f712b1f0f64e"
+digest = "sha256:8d3692877afeec5ec64ec7d179e741fcfb0fa8672a17c50239903bbd3b632999"
 
 [[task]]
 slug = "vtc/events/publish"
@@ -1230,43 +1230,43 @@ digest = "sha256:5787f48a27ce6278f6b2ffaf411511370fdafee9a72bb8463983b304def2fd7
 slug = "vtc/events/registrations/decide"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vtc/events/registrations/decide/0.3"
-digest = "sha256:c82f334e407401a5d24ebaa30b6af3063d9f1a018d46bdf2304acee380e47749"
+digest = "sha256:d1a7ea68789bc3c65d999c718b0940edc09dd96f832cddc437f0d8db2c99e073"
 
 [[task]]
 slug = "vtc/events/registrations/list"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/vtc/events/registrations/list/0.4"
-digest = "sha256:253265f9faed9824d65811dd38d9a76f13d3cf32a34d6dde32763f4b450dc243"
+digest = "sha256:513cc1f837516f6af85fc25c7b319a342ed0beff39637510a7219bf3986ef7bd"
 
 [[task]]
 slug = "vtc/events/registrations/register"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vtc/events/registrations/register/0.3"
-digest = "sha256:e25933f453d747db98ace0ae647a697dbbb9d09171de20340cac47b343863049"
+digest = "sha256:16f45504a1e274ff55f02f038d1afcc239826404e2fb806643822b2c1c419161"
 
 [[task]]
 slug = "vtc/events/registrations/remove"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vtc/events/registrations/remove/0.3"
-digest = "sha256:be12b57fa9e2ba5e60e4665e1a77a086a53fa21018cd1de8fde007ffd849cfb1"
+digest = "sha256:3d070ab2dac3ecfdefca958138ecb6e92a7274a8265164fce3978e2d2642f546"
 
 [[task]]
 slug = "vtc/events/registrations/withdraw"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vtc/events/registrations/withdraw/0.3"
-digest = "sha256:2a41550d7ce9eb00ae4f267465431e3dad124f4a67564132e2a35d44b5ed0e59"
+digest = "sha256:9d6c94b3cd8bf702f167855f2d0ed4e2ca98f76bbc9d39a61fad4c6bd48022a5"
 
 [[task]]
 slug = "vtc/events/report"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/report/0.1"
-digest = "sha256:9ad4e2179dad400c6fb1709cee5adac73682ea36bbbc75ab461ba73e9e477c2b"
+digest = "sha256:86a1253332cb913b985b97480603ef1499bc1f0d6db91d1c0be5b376db2b717f"
 
 [[task]]
 slug = "vtc/events/series/split"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/series/split/0.1"
-digest = "sha256:c47456b95fe3adfb1bcee79a44a8836b26c2eed1bde26510f144cc0093098f20"
+digest = "sha256:c859e2c330e761f4bba1bf746c2e8310e86bd91695c4ff2432b40e9eaec36c93"
 
 [[task]]
 slug = "vtc/events/show"
@@ -1284,7 +1284,7 @@ digest = "sha256:cbcc2f91a202e3b7198008cec2cac3cebd6e3adf558a77b57b9aea1a6ca79e3
 slug = "vtc/events/update"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/vtc/events/update/0.4"
-digest = "sha256:dec96453a628e6388b9fc0e04f5192b98c189876688483ebf0c88b3edd69c3b5"
+digest = "sha256:2212fc1c0a6b94efb2876d09d8e074afff9bd1eb33dad3cf327ac6e44a67d89a"
 
 [[task]]
 slug = "vtc/groups/bindings/add"

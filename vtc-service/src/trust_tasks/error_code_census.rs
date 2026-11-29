@@ -307,6 +307,18 @@ fn anonymous_event_witnesses() -> Vec<Witness> {
             "community_events_anonymous.rs",
             "vti_evt_213_anonymous_register_reprove_withdraw_and_replay"
         ),
+        {
+            // Answered by the shared not-found path (VTI-EVT-023), which reads the declared
+            // code off the task's own specification rather than naming it.
+            const ANON_REGISTER_ERR_NOT_FOUND: &str =
+                s::events::anonymous::register::v0_1::error_codes::NOT_FOUND.code;
+            witness!(
+                s::events::anonymous::register::v0_1::error_codes::NOT_FOUND,
+                ANON_REGISTER_ERR_NOT_FOUND,
+                "community_events_anonymous.rs",
+                "vti_evt_213_anonymous_register_reprove_withdraw_and_replay"
+            )
+        },
         witness!(
             s::events::anonymous::register::v0_1::error_codes::ATTESTATION_INVALID,
             crate::trust_tasks::community_event_tasks::anonymous::ANON_REGISTER_ERR_ATTESTATION_INVALID,
@@ -5475,6 +5487,7 @@ fn witnesses() -> Vec<Witness> {
     ];
     table.extend(action_witnesses());
     table.extend(event_witnesses());
+    table.extend(events_not_found_witnesses());
     #[cfg(feature = "vetting-pcs")]
     table.extend(anonymous_event_witnesses());
     table.extend(role_witnesses());
@@ -5818,6 +5831,72 @@ fn admission_witnesses() -> Vec<Witness> {
             "direct_admission.rs",
             "a_refusing_policy_refuses_with_its_code"
         ),
+    ]
+}
+
+/// Every events task's declared `notFound` (`vtc/events/<task>:notFound`, VTI-EVT-023) but
+/// `show`'s (witnessed with its other codes above), each driven in one table in `community_events_not_found.rs`, which compares the answered code
+/// with the task's own generated `NOT_FOUND`.
+fn events_not_found_witnesses() -> Vec<Witness> {
+    macro_rules! not_found {
+        ($($($seg:ident)::+),* $(,)?) => {
+            vec![$({
+                const NOT_FOUND: &str =
+                    vti_specs::vtc::events::$($seg)::+::error_codes::NOT_FOUND.code;
+                witness!(
+                    vti_specs::vtc::events::$($seg)::+::error_codes::NOT_FOUND,
+                    NOT_FOUND,
+                    "community_events_not_found.rs",
+                    "vti_evt_023_every_events_task_answers_its_declared_not_found"
+                )
+            }),*]
+        };
+    }
+    not_found![
+        access::show::v0_2,
+        announcements::list::v0_1,
+        announcements::send::v0_1,
+        attachments::add::v0_1,
+        attachments::enter::v0_1,
+        attachments::leave::v0_1,
+        attachments::list::v0_1,
+        calendars::update::v0_2,
+        create::v0_4,
+        hosts::appoint::v0_1,
+        hosts::list::v0_1,
+        hosts::remove::v0_1,
+        invitations::links::create::v0_2,
+        invitations::links::revoke::v0_1,
+        invitations::list::v0_1,
+        invitations::respond::v0_1,
+        invitations::revoke::v0_1,
+        invitations::send::v0_1,
+        meeting::actions::add::v0_1,
+        meeting::actions::list::v0_1,
+        meeting::agenda::update::v0_1,
+        meeting::minutes::approve::v0_1,
+        meeting::minutes::record::v0_1,
+        meeting::motions::open::v0_1,
+        meeting::quorum::set::v0_1,
+        meeting::quorum::show::v0_1,
+        meeting::roles::appoint::v0_1,
+        meeting::roles::remove::v0_1,
+        meeting::show::v0_1,
+        occurrences::update::v0_1,
+        optouts::set::v0_1,
+        polls::answer::v0_1,
+        polls::close::v0_1,
+        polls::create::v0_1,
+        polls::show::v0_1,
+        publication::set::v0_1,
+        registrations::decide::v0_3,
+        registrations::list::v0_4,
+        registrations::register::v0_3,
+        registrations::remove::v0_3,
+        registrations::withdraw::v0_3,
+        report::v0_1,
+        series::split::v0_1,
+        update::v0_4,
     ]
 }
 

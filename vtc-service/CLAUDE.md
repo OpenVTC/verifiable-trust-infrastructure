@@ -1193,7 +1193,10 @@ When adding a flow, add it here and a line to the root index.
   `revealAt` (VTI-EVT-060/061). Capacity counts going + guests; the waitlist moves in order,
   each that fits, under `community_events::WRITE_LOCK` (every read-modify-write of
   registrations takes it). The audience is checked live; a held registration still lets its
-  holder see and change it; anything not visible is the same `notFound` (VTI-EVT-021/023).
+  holder see and change it; anything not visible is the same `notFound` (VTI-EVT-021/023),
+  answered as the task's own declared `vtc/events/<task>:notFound` — `community_event_tasks::
+  not_found` / `event_reject` read it off the pinned specification, falling back to the
+  generic not-found only for a task that declares none.
   Withdrawal is always allowed and never parked (VTI-EVT-037). Time is local + IANA zone +
   duration, resolved on read (`When::interval`), never stored as an instant. The community
   sends **no reminder** (VTI-EVT-040). Hosts are `acl::appointment` grants
