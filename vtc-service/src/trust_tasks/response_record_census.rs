@@ -27,6 +27,11 @@ fn looks_secret(member: &str) -> bool {
 /// fails the census.
 const NOT_SECRET: &[(&str, &str, &str)] = &[
     (
+        "https://trusttasks.org/spec/vtc/events/meeting/",
+        "secretary",
+        "the directory entry of the member who takes a meeting's minutes (VTI-EVT-257)",
+    ),
+    (
         "https://trusttasks.org/spec/vtc/boards/",
         "code",
         "an idea opening's refusal code",

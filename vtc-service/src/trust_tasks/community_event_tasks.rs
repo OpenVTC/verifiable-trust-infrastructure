@@ -322,11 +322,16 @@ pub(crate) mod anonymous;
 #[path = "community_event_attachment_tasks.rs"]
 pub(crate) mod attachments;
 
+/// A meeting's governance (VTI-EVT-255 – 268).
+#[path = "community_event_meeting_tasks.rs"]
+pub(crate) mod meetings;
+
 /// Register every task this family serves.
 pub(super) fn register(routes: Routes) -> Routes {
     #[cfg(feature = "vetting-pcs")]
     let routes = anonymous::register(routes);
     let routes = attachments::register(routes);
+    let routes = meetings::register(routes);
     let routes = on!(routes, cal_create::Payload => |state, ctx, doc| handle_calendar_create(state, ctx, doc));
     let routes = on!(routes, cal_update::Payload => |state, ctx, doc| handle_calendar_update(state, ctx, doc));
     let routes =
@@ -2219,6 +2224,10 @@ async fn handle_delete(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     tri!(&doc, ce::delete_event(&state.events_ks, &ev.event_id).await);
     drop(_guard);
     tri!(&doc, hosts::withdraw_all(state, &ev.event_id).await);
+    tri!(
+        &doc,
+        ce::meetings::on_event_deleted(state, &ev.event_id).await
+    );
     tri!(
         &doc,
         audit(state, &who.did, event_change(&ev.event_id, "deleted")).await

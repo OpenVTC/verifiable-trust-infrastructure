@@ -3636,6 +3636,78 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"attachmentId": "att_KitListSoldering01", "eventId": "evt_IntroSoldering2611"}"##).unwrap()
         ),
         checked!(
+            s::events::meeting::show::v0_1::Payload,
+            s::events::meeting::show::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "agenda": [{"itemId": "agi_Budget2027Item0001", "title": "2027 budget", "owner": "dir_KwameOsei000000000", "timeboxMinutes": 20}], "chair": "dir_MaryOkafor00000000", "secretary": "dir_LenaBrandt00000000", "quorumRule": {"of": "role", "role": "member", "fractionPercent": 50}, "quorum": {"present": 23, "eligible": 40, "required": 20, "met": true}, "motions": [{"motionId": "mot_AdoptBudget2027000", "title": "Adopt the 2027 budget", "agendaItemId": "agi_Budget2027Item0001", "electionId": "meeting.evt_AGM2026HarbourRowing.mot_AdoptBudget2027000", "openedAt": "2026-12-05T19:40:00Z", "presentAtOpening": 23}], "minutes": {"state": "draft", "text": "Opened at seven. The budget was adopted.", "recordedAt": "2026-12-05T21:00:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::agenda::update::v0_1::Payload,
+            s::events::meeting::agenda::update::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "agenda": [{"title": "Apologies", "timeboxMinutes": 5}, {"itemId": "agi_Budget2027Item0001", "title": "2027 budget", "owner": "dir_KwameOsei000000000"}]}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "agenda": [{"itemId": "agi_Apologies000000001", "title": "Apologies", "timeboxMinutes": 5}, {"itemId": "agi_Budget2027Item0001", "title": "2027 budget", "owner": "dir_KwameOsei000000000", "timeboxMinutes": 20}]}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::roles::appoint::v0_1::Payload,
+            s::events::meeting::roles::appoint::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "role": "chair", "entryId": "dir_MaryOkafor00000000"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "chair": "dir_MaryOkafor00000000"}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::roles::remove::v0_1::Payload,
+            s::events::meeting::roles::remove::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "role": "secretary"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "chair": "dir_MaryOkafor00000000"}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::quorum::set::v0_1::Payload,
+            s::events::meeting::quorum::set::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "quorumRule": {"of": "role", "role": "member", "fractionPercent": 50}}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "quorumRule": {"of": "role", "role": "member", "fractionPercent": 50}, "quorum": {"present": 23, "eligible": 40, "required": 20, "met": true}}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::quorum::show::v0_1::Payload,
+            s::events::meeting::quorum::show::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "quorumRule": {"of": "role", "role": "member", "fractionPercent": 50}, "quorum": {"present": 23, "eligible": 40, "required": 20, "met": true}}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::motions::open::v0_1::Payload,
+            s::events::meeting::motions::open::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "title": "Adopt the 2027 budget", "agendaItemId": "agi_Budget2027Item0001", "template": {"questions": [{"key": "carried", "type": "choice", "text": "Carry the motion?", "options": [{"key": "yes", "label": "Yes"}, {"key": "no", "label": "No"}], "minSelections": 1, "maxSelections": 1, "optional": false}], "secrecy": "open", "revote": "replace", "board": {"visibility": "public", "auditors": []}, "ballotBox": "did:example:ballot-box", "allowEarlyClose": true, "resultsBeforeClose": false, "textReleaseThreshold": 10}}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"motion": {"motionId": "mot_AdoptBudget2027000", "title": "Adopt the 2027 budget", "agendaItemId": "agi_Budget2027Item0001", "electionId": "meeting.evt_AGM2026HarbourRowing.mot_AdoptBudget2027000", "openedAt": "2026-12-05T19:40:00Z", "presentAtOpening": 23}}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::minutes::record::v0_1::Payload,
+            s::events::meeting::minutes::record::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "text": "Opened at seven. The budget was adopted."}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "minutes": {"state": "draft", "text": "Opened at seven. The budget was adopted.", "recordedAt": "2026-12-05T21:00:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::minutes::approve::v0_1::Payload,
+            s::events::meeting::minutes::approve::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "minutes": {"state": "approved", "text": "Opened at seven. The budget was adopted.", "recordedAt": "2026-12-05T21:00:00Z", "approvedAt": "2026-12-06T09:00:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::actions::add::v0_1::Payload,
+            s::events::meeting::actions::add::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "title": "Book the hall for March", "assignee": "dir_KwameOsei000000000", "dueAt": "2027-01-15T17:00:00Z"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"action": {"actionId": "act_BookTheHall0000000", "eventId": "evt_AGM2026HarbourRowing", "title": "Book the hall for March", "assignee": "dir_KwameOsei000000000", "dueAt": "2027-01-15T17:00:00Z", "status": "open", "createdAt": "2026-12-05T20:10:00Z", "updatedAt": "2026-12-05T20:10:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::actions::update::v0_1::Payload,
+            s::events::meeting::actions::update::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"actionId": "act_BookTheHall0000000", "status": "done"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"action": {"actionId": "act_BookTheHall0000000", "eventId": "evt_AGM2026HarbourRowing", "title": "Book the hall for March", "assignee": "dir_KwameOsei000000000", "dueAt": "2027-01-15T17:00:00Z", "status": "done", "createdAt": "2026-12-05T20:10:00Z", "updatedAt": "2026-12-05T20:10:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::meeting::actions::list::v0_1::Payload,
+            s::events::meeting::actions::list::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"assignedToMe": true}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"items": [{"actionId": "act_BookTheHall0000000", "eventId": "evt_AGM2026HarbourRowing", "title": "Book the hall for March", "assignee": "dir_KwameOsei000000000", "dueAt": "2027-01-15T17:00:00Z", "status": "open", "createdAt": "2026-12-05T20:10:00Z", "updatedAt": "2026-12-05T20:10:00Z"}]}"##).unwrap()
+        ),
+        checked!(
             s::events::announcements::send::v0_1::Payload,
             s::events::announcements::send::v0_1::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_IntroSoldering2611", "text": "Bring a laptop if you have one \u2014 we will flash the badge's firmware."}"##).unwrap(),

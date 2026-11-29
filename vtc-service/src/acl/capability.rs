@@ -153,11 +153,18 @@ pub enum Capability {
     /// recording check-ins for that event and seeing the names its hosts see, and nothing
     /// else. Not conferring: a check-in grants nothing (VTI-EVT-002).
     EventsCheckIn,
+    /// A meeting's chair (VTI-EVT-257): qualified `event:<eventId>`, held by appointment
+    /// from the meeting's hosts — the agenda, the motions, the minutes' approval. Not
+    /// conferring: nothing a meeting records confers authority (VTI-EVT-002).
+    EventsChair,
+    /// A meeting's secretary (VTI-EVT-257): qualified `event:<eventId>`, held by appointment
+    /// from the meeting's hosts — the agenda, the minutes and the action items. Not conferring.
+    EventsSecretary,
 }
 
 impl Capability {
     /// Every capability, in registry order.
-    pub const ALL: [Capability; 32] = [
+    pub const ALL: [Capability; 34] = [
         Capability::RolesAssign,
         Capability::ApprovalsAdmin,
         Capability::PolicyAdmin,
@@ -190,6 +197,8 @@ impl Capability {
         Capability::GitRepoManage,
         Capability::GitCommitSign,
         Capability::EventsCheckIn,
+        Capability::EventsChair,
+        Capability::EventsSecretary,
     ];
 
     /// The registry identifier (`acl/_shared/0.2` `Capability` grammar).
@@ -227,6 +236,8 @@ impl Capability {
             Capability::GitRepoManage => "git.repo.manage",
             Capability::GitCommitSign => "git.commit.sign",
             Capability::EventsCheckIn => "vtc.events.checkin",
+            Capability::EventsChair => "vtc.events.chair",
+            Capability::EventsSecretary => "vtc.events.secretary",
         }
     }
 
@@ -283,7 +294,9 @@ impl Capability {
             }
             Capability::BoardsManage => matches!(resource, Q::Board(_)),
             Capability::EventsManage => matches!(resource, Q::Group(_) | Q::Event(_)),
-            Capability::EventsCheckIn => matches!(resource, Q::Event(_)),
+            Capability::EventsCheckIn | Capability::EventsChair | Capability::EventsSecretary => {
+                matches!(resource, Q::Event(_))
+            }
             Capability::GitRepoManage | Capability::GitCommitSign => {
                 matches!(resource, Q::GitNs(_) | Q::GitRepo(_))
             }

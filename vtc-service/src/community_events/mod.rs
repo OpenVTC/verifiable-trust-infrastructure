@@ -33,6 +33,7 @@ pub mod door;
 pub mod hosts;
 pub mod identity;
 pub mod invitations;
+pub mod meetings;
 pub mod policy;
 pub mod series;
 pub mod ticket_door;
@@ -1710,6 +1711,15 @@ impl Viewer {
                 Capability::EventsCheckIn,
                 Some(&ResourceQualifier::Event(ev.event_id.clone())),
             )
+    }
+
+    /// Holds `role` at the meeting `ev` by appointment (VTI-EVT-257) — never by a role's
+    /// ceiling: an administrator chairs no meeting they were not appointed to.
+    #[must_use]
+    pub fn holds_meeting_role(&self, ev: &EventRecord, role: meetings::Role) -> bool {
+        self.entry
+            .as_ref()
+            .is_some_and(|e| crate::acl::appointment::appointed(e, role.kind(), &ev.event_id))
     }
 
     /// The audience admits them (VTI-EVT-020): an active member whom the scope and the rule

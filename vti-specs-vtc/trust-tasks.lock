@@ -987,6 +987,78 @@ type_uri = "https://trusttasks.org/spec/vtc/events/list/0.4"
 digest = "sha256:a364354cbf293170afdbf8828a3e47f392a79f7a0f551ecb2462e50e47678405"
 
 [[task]]
+slug = "vtc/events/meeting/actions/add"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/meeting/actions/add/0.1"
+digest = "sha256:3d2fd8b898f79218115f7b11047e542c6e4255b94da4403d36e4a60bf93b0726"
+
+[[task]]
+slug = "vtc/events/meeting/actions/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/meeting/actions/list/0.1"
+digest = "sha256:afd46faeac598e34711c98f52600c80523ed27e55d6f59becf1a30a1019131e7"
+
+[[task]]
+slug = "vtc/events/meeting/actions/update"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/meeting/actions/update/0.1"
+digest = "sha256:6c9dfee8b90513a7215ee8c9d4e52b02f1ec4a7f41513319ea80025770c8e11d"
+
+[[task]]
+slug = "vtc/events/meeting/agenda/update"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/meeting/agenda/update/0.1"
+digest = "sha256:b8e45e9d38bc6d22eb6c5ba07e69ed3783f7ff00ddb6b16d4288df6bacfc4c43"
+
+[[task]]
+slug = "vtc/events/meeting/minutes/approve"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/meeting/minutes/approve/0.1"
+digest = "sha256:a204516c0cadde0c27c6b09669900efbd7a183c7156539b3e2fee4f634ca814d"
+
+[[task]]
+slug = "vtc/events/meeting/minutes/record"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/meeting/minutes/record/0.1"
+digest = "sha256:0f18a2959931933728ec42d94302bcae41f4da588fa018c1e0e8198989530ef3"
+
+[[task]]
+slug = "vtc/events/meeting/motions/open"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/meeting/motions/open/0.1"
+digest = "sha256:cba7e8aaca7e7c2123af02dae85d91e42650e0100a704e04c88cbf56288bd2c0"
+
+[[task]]
+slug = "vtc/events/meeting/quorum/set"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/meeting/quorum/set/0.1"
+digest = "sha256:2a3ede7c3c5539deb69c74c8fe6fb2a4e281f07237e4adab5c60a30c411a1afd"
+
+[[task]]
+slug = "vtc/events/meeting/quorum/show"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/meeting/quorum/show/0.1"
+digest = "sha256:8db8fff5d7ee8f0ea33f419587f1f47af3dd84de73fcd034b415d6b996305a63"
+
+[[task]]
+slug = "vtc/events/meeting/roles/appoint"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/meeting/roles/appoint/0.1"
+digest = "sha256:ee667f412cd4d3b1fa27fdaa6a554f7a626e990e235b17d3711fde2d9675c6c6"
+
+[[task]]
+slug = "vtc/events/meeting/roles/remove"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/meeting/roles/remove/0.1"
+digest = "sha256:771a75faef0e916910696515961f2b088816e258a940e072c075727d36e36cc3"
+
+[[task]]
+slug = "vtc/events/meeting/show"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/meeting/show/0.1"
+digest = "sha256:e15dd62a563724d9241200f8c1004a9f6143f82f5a11b7721376f56179cdd90c"
+
+[[task]]
 slug = "vtc/events/mine/list"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vtc/events/mine/list/0.3"

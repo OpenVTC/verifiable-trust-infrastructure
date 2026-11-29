@@ -1289,6 +1289,18 @@ When adding a flow, add it here and a line to the root index.
   `create`/`update`/`show`/`list` never sees an event-audience board (`version_reads`); the
   idea and note tasks are 0.1 only and serve it. An idea's roll on such a board is `listed`
   (`attachments::going_dids`). `vtc-client` and the admin UI stay on boards 0.1 deliberately.
+- **Phase 6 — meetings** (VTI-EVT-255 – 268; `community_events::meetings`,
+  `trust_tasks/community_event_meeting_tasks.rs`). The chair and secretary are appointments
+  (`appointment::Kind::MeetingChair` / `MeetingSecretary`, capabilities `vtc.events.chair` /
+  `vtc.events.secretary` at `event:<id>`), covered by the granter's `vtc.events.manage` at the
+  event (`Kind::covered_by`), and reviewed in the same `eventGrants` list as hosts (each
+  `hosts::ReviewItem` names its `role`). Check them with `Viewer::holds_meeting_role` — never
+  `can()`, which a `community-admin` ceiling would satisfy. Quorum is computed from check-ins on
+  every read (`meetings::quorum`); never store who is present. A motion's election is
+  `meeting.<eventId>.<motionId>`, recorded on the meeting before `elections::ops::create`, and
+  removed again if creation fails; the registrar is behind `voting` (`registrar` module in the
+  handler file). Records `mtg:` / `mact:` / `macti:` in `events`; `meetings::on_event_deleted`
+  runs with a draft's deletion.
 - **Phase 5 — series** (VTI-EVT-190 – 198, `community_events::series`): `recurrence` is one
   rule of the JSCalendar subset plus overrides keyed by **original start**; occurrences are
   expanded on read only (≤ 400 days, `series::within`), never stored. Never key anything by an
