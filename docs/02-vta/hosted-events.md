@@ -19,9 +19,24 @@ of the [VTC events design note](../05-design-notes/vtc-events.md).
 | `vta/events/cancel/0.1` | Cancels a published event that has not ended, keeping it (`notPublished`, `eventEnded`) |
 | `vta/events/delete/0.1` | Deletes a draft, with nothing left of it (`notDraft`) |
 | `vta/events/list/0.1` | The events in the contexts the caller has standing in, without access details |
-| `vta/events/show/0.1` | One event, with its access details and invitations |
+| `vta/events/show/0.1` | One event, with its access details, invitations and counts |
+| `vta/events/invitations/send/0.1` | Invites contacts of the host (`notContact` names any that are not, and nobody is invited); a repeat answers the invitation held |
+| `vta/events/invitations/revoke/0.1` | Revokes an invitation and withdraws its notification; the registration stays |
+| `vta/events/registrations/list/0.1` | The event's registrations with their answers, oldest first, the waitlist in order |
+| `vta/events/registrations/decide/0.1` | Accepts (`going` where it fits, else waitlisted, else `full`), declines or removes a registration; freed places move the waitlist |
 
-Every task is sent by the principal's own client and acts only in a trust context the caller
+An invitee's own operations reach the host through [collection](collection.md) — never the
+ordinary dispatch spine:
+
+| Task | What it does |
+|---|---|
+| `vta/events/invitee/show/0.1` | The event as the invitee sees it: no access details, counts or other invitee; the roster only under `visible`, to a registrant `going` or `maybe`, by display name |
+| `vta/events/invitee/register/0.1` | Registers or changes a registration; the answer, signed as the host, is the invitee's receipt (VTI-PEV-022) |
+| `vta/events/invitee/withdraw/0.1` | Withdraws, whatever became of the invitation or the event (VTI-PEV-023) |
+| `vta/events/invitee/access/show/0.1` | The access details, to a registrant who is `going`, from `revealAt` |
+| `vta/events/invitee/mine/list/0.1` | The signer's registrations at this host (VTI-PEV-031) |
+
+The principal's client's tasks act only in a trust context the caller
 has standing in (VTI-PEV-003). An event held in a context the caller has no standing in is
 answered exactly as one that does not exist (VTI-PEV-001), and a listing never indicates
 that another context holds events.
@@ -35,30 +50,64 @@ VTI-EVT-063), and when it is cancelled; the roster is `visible` or `hidden`, nev
 Creation, publication, cancellation and deletion are audited by reference — event, context,
 host — never a title or access details (VTI-PEV-043).
 
+## Invitations and their notifications
+
+An invitation goes only to a **contact** of the host in its context — a party filed as a
+contact known by the host, or one with which the principal holds a relationship credential in
+that context (VTI-PEV-010) — and only on a request of a party with standing (VTI-PEV-013).
+
+Each invitation is **recorded before anything is sent** (VTI-PEV-011), with the `event`
+notification it carries: its identifier, the revision the invitee should hold, whether it is
+withdrawn, and the revision the first hop last accepted. One sender settles them: every change
+that may move one (inviting, revoking, updating, publishing, cancelling) settles the event at
+once, and the calendar sweeper settles every event each minute. A new revision is issued on
+every change of the event's `sequence`; the notification is withdrawn when the event is
+cancelled or the invitation revoked (VTI-PEV-012). A revision the first hop did not accept stays
+unsent and is sent again on the next pass (R1.1); nothing is sent once the event has ended.
+
+The notification is `notifications/notify/0.1`, kind `event`, naming the host as the thing's
+holder, the invitee as the audience, `vta/events/invitee/show/0.1` as the task that opens it and
+the event's period — never its title, place or anyone else invited (VTI-NTF-003). It is signed
+**as the host** with a key the host's document lists for `authentication` (VTI-NTF-006,
+VTI-NTF-021), under an authority confined to the event's context, and sent as the host
+([sending as an identifier](collection.md#sending-as-an-identifier), VTI-TRN-023, 024).
+
+## Invitees
+
+An invitee operation arrives at the host's collected identifier. The collector proves the
+sender, binds the document's proof to it, and charges the request to the budget for senders
+**without** standing whatever the invitee's relationship with the principal (VTI-PEV-021).
+It is accepted only from the identifier an `active` invitation of the event names, for an event
+held under that host and published or cancelled; every other request is answered `notFound`,
+exactly as for an event that does not exist (VTI-PEV-020, VTI-PEV-040). A withdrawal is accepted
+from the registrant even after the invitation is revoked. The answer is signed as the host.
+
+Registrations follow the community events chapter: `open` makes a registration `going` where it
+fits, `waitlisted` where the event keeps a waitlist, else `full`; `approval` makes it `pending`
+for the principal to decide (and refuses `maybe`); guests, answers and the code of conduct are
+checked before anything changes; a declined or removed registration is not re-opened by its
+registrant. An invitee's operations are audited by registration, never by the invitee's
+identifier, which is often pairwise with the host.
+
 ## Storage
 
 The events live in the `calendar` keyspace beside the principal's other events
-(`pev:<contextId>\0<eventId>`, indexed by `pevid:<eventId>`). The keyspace is backed up, and
-deleting a trust context deletes the events held in it.
+(`pev:<contextId>\0<eventId>`, indexed by `pevid:<eventId>`), with their invitations
+(`pevinv:<contextId>\0<eventId>\0<invitationId>`) and registrations
+(`pevreg:<contextId>\0<eventId>\0<registrationId>`). The keyspace is backed up, and deleting a
+trust context deletes everything held in it.
 
 ## Not served yet
 
-- **Invitations** (`vta/events/invitations/*`, VTI-PEV-010 – 013). An invitation is an `event`
-  notification signed as the host. This VTA sends nothing as a persona over DIDComm or TSP yet,
-  and a persona-signed document travels only over HTTPS, which an invitee's persona identifier
-  rarely advertises.
-- **Invitee operations** (`vta/events/invitee/*`, VTI-PEV-020 – 031). They are addressed to
-  the host, a persona identifier, and so arrive through
-  [collection](collection.md). VTI-NTF-087 requires a VTA to refuse every operation it collects
-  for an identifier other than a notification, so the two requirements cannot both be met until
-  the specification says how an invitee's operation reaches the host.
-- **Registrations** (`vta/events/registrations/*`): they come only from invitees.
+- **A host the VTA does not collect for.** Invitee operations reach the VTA only through its
+  collection for the host; where a client claims the host's identifier, that client receives
+  them.
 - **The host's own calendar**: a hosted event is not listed by `vta/calendar/list`, whose
   entries the calendar chapter defines as a community's events.
-
-`vta/events/show` answers `invitations: []` until invitations are served.
 
 ## Code
 
 `vta-service/src/operations/hosted_events.rs` (the records and their rules),
-`vta-service/src/trust_tasks/hosted_events.rs` (+ `_tests.rs`).
+`vta-service/src/operations/hosted_invitations.rs` (invitations, registrations, the sender),
+`vta-service/src/trust_tasks/hosted_events.rs` and `hosted_invitations.rs` (+ `_tests.rs`),
+`vta-service/src/trust_tasks/collection.rs` (`answer_invitee`, the route in).

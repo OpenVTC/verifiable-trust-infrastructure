@@ -279,6 +279,49 @@ pub async fn standing_of(
     Ok(None)
 }
 
+/// Whether the principal holds a usable relationship credential with `party` in `context`
+/// alone: one `party` issued, or one naming `party` as its subject (VTI-PEV-010). Unlike
+/// [`standing_of`], a credential in no context does not count: a contact of a host is one in
+/// the host's own trust context.
+pub async fn relationship_in(
+    state: &AppState,
+    party: &str,
+    context: &str,
+) -> Result<bool, AppError> {
+    use crate::vault::model::{CredentialStatus, IndexField};
+    let party = identity(party);
+    let usable = |c: &crate::vault::model::StoredCredential| {
+        c.is_active()
+            && !matches!(
+                c.status,
+                CredentialStatus::Revoked | CredentialStatus::Expired
+            )
+            && c.context_id.as_deref() == Some(context)
+            && c.types
+                .iter()
+                .any(|t| t.ends_with("RelationshipCredential"))
+    };
+    for c in
+        crate::vault::storage::find_by_index(&state.vault_ks, IndexField::IssuerDid, &party).await?
+    {
+        if usable(&c) {
+            return Ok(true);
+        }
+    }
+    for c in crate::vault::storage::find_by_index(
+        &state.vault_ks,
+        IndexField::Type,
+        "RelationshipCredential",
+    )
+    .await?
+    {
+        if usable(&c) && c.subject_did.as_deref().map(identity).as_deref() == Some(party.as_str()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// What [`receive`] did — for logs and tests only. The handler answers the same receipt
 /// whatever this says (VTI-NTF-023), and must never branch on it.
 #[derive(Debug, Clone, PartialEq, Eq)]

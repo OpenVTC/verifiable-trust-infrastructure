@@ -1755,6 +1755,11 @@ pub async fn sweep_loop(state: AppState) {
         if let Err(e) = remind_once(&state, Utc::now()).await {
             tracing::warn!(error = %e, "calendar reminder pass failed; the next pass tries again");
         }
+        // Hosted events' invitations: every revision not yet sent, each minute — the one
+        // retry owner of their notifications (VTI-PEV-011, VTI-PEV-012).
+        if let Err(e) = super::hosted_invitations::settle_all(&state).await {
+            tracing::warn!(error = %e, "invitation pass failed; the next pass tries again");
+        }
         if passes.is_multiple_of(15) {
             match vta_support::contexts::list_contexts(&state.contexts_ks).await {
                 Ok(cs) => {
