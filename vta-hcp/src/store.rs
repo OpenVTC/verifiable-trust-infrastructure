@@ -1,6 +1,10 @@
 //! [`HcpStores`]: the HCP keyspaces, and the reads and writes over them
 //! (hcp.md §10).
 //!
+//! Requirements: HCP 6.2.2 (a revocation stands: tombstones are never
+//! removed), 4.2 (tokens kept only as hashes), 4.8 via VTI's key custody
+//! (`storage_encryption` `server`, hcp.md §10).
+//!
 //! Every keyspace is opened by its `vta_keyspaces::HCP_*` const, never a
 //! literal. Key formats are this module's, in one place:
 //!
@@ -21,7 +25,7 @@
 //! "Repeated requests").
 
 use vti_common::error::AppError;
-use vti_common::store::{KeyspaceHandle, Store};
+use vti_common::store::{Batch, KeyspaceHandle, Store};
 
 use crate::ctx::Vid;
 use crate::error::HcpError;
@@ -72,6 +76,43 @@ async fn all_under<V: serde::de::DeserializeOwned>(
                 .map_err(|e| HcpError::Internal(format!("corrupt {prefix} row: {e}")))
         })
         .collect()
+}
+
+/// The row at `key` as stored (the plaintext a compare-and-set compares) and
+/// decoded.
+async fn read_raw<V: serde::de::DeserializeOwned>(
+    ks: &KeyspaceHandle,
+    key: String,
+) -> Result<Option<(Vec<u8>, V)>, HcpError> {
+    let Some(raw) = ks.get_raw(key.clone()).await? else {
+        return Ok(None);
+    };
+    let v = serde_json::from_slice(&raw)
+        .map_err(|e| HcpError::Internal(format!("corrupt {key} row: {e}")))?;
+    Ok(Some((raw, v)))
+}
+
+/// Write `new` at `key` only if the row is still exactly `read` (compare and
+/// set); `false` when someone wrote it since.
+async fn replace_if_unchanged<V: serde::Serialize>(
+    ks: &KeyspaceHandle,
+    key: String,
+    read: Vec<u8>,
+    new: &V,
+) -> Result<bool, HcpError> {
+    let mut batch = Batch::new();
+    batch
+        .require_unchanged(key.clone(), read)
+        .insert(key, new)?;
+    Ok(ks.apply_batch(batch).await?.is_applied())
+}
+
+/// A row read for a compare-and-set: the bytes as stored, and the record.
+#[derive(Debug, Clone)]
+pub struct Read<V> {
+    raw: Vec<u8>,
+    /// The record as read.
+    pub record: V,
 }
 
 /// The HCP keyspace handles.
@@ -212,10 +253,46 @@ impl HcpStores {
         Ok(self.holds.insert(hold_key(&rec.key), rec).await?)
     }
 
+    /// A hold, read for [`replace_hold`](Self::replace_hold).
+    pub async fn hold_for_update(
+        &self,
+        key: &HoldKey,
+    ) -> Result<Option<Read<HoldRecord>>, HcpError> {
+        Ok(read_raw(&self.holds, hold_key(key))
+            .await?
+            .map(|(raw, record)| Read { raw, record }))
+    }
+
+    /// Store a new hold only if the thread has none from this issuer; `false`
+    /// when a concurrent first submission stored one first.
+    pub async fn insert_hold(&self, rec: &HoldRecord) -> Result<bool, HcpError> {
+        Ok(self.holds.insert_if_absent(hold_key(&rec.key), rec).await?)
+    }
+
+    /// Replace the hold `read` with `new` only if it is unchanged since it was
+    /// read (compare and set); `false` when another request changed it.
+    pub async fn replace_hold(
+        &self,
+        read: &Read<HoldRecord>,
+        new: &HoldRecord,
+    ) -> Result<bool, HcpError> {
+        replace_if_unchanged(
+            &self.holds,
+            hold_key(&read.record.key),
+            read.raw.clone(),
+            new,
+        )
+        .await
+    }
+
     /// Every hold on `thread_id`, whatever its issuer (a document on a held
     /// thread from another issuer is refused, rule 3).
     pub async fn holds_on_thread(&self, thread_id: &str) -> Result<Vec<HoldRecord>, HcpError> {
-        all_under(&self.holds, &hold_prefix(thread_id)).await
+        // The prefix is `hold:<threadId>\0`; a thread id that itself holds a
+        // NUL would share it, so the thread is compared, not trusted.
+        let mut holds: Vec<HoldRecord> = all_under(&self.holds, &hold_prefix(thread_id)).await?;
+        holds.retain(|h| h.key.thread_id == thread_id);
+        Ok(holds)
     }
 
     /// Record which hold the pending task-consent request keyed by `digest`
@@ -293,6 +370,32 @@ impl HcpStores {
     /// Store or replace a notice.
     pub async fn put_notice(&self, rec: &NoticeRecord) -> Result<(), HcpError> {
         Ok(self.notices.insert(notice_key(&rec.notice_id), rec).await?)
+    }
+
+    /// A notice, read for [`replace_notice`](Self::replace_notice).
+    pub async fn notice_for_update(
+        &self,
+        id: &NoticeId,
+    ) -> Result<Option<Read<NoticeRecord>>, HcpError> {
+        Ok(read_raw(&self.notices, notice_key(id))
+            .await?
+            .map(|(raw, record)| Read { raw, record }))
+    }
+
+    /// Replace the notice `read` with `new` only if it is unchanged since it
+    /// was read (compare and set); `false` when another writer changed it.
+    pub async fn replace_notice(
+        &self,
+        read: &Read<NoticeRecord>,
+        new: &NoticeRecord,
+    ) -> Result<bool, HcpError> {
+        replace_if_unchanged(
+            &self.notices,
+            notice_key(&read.record.notice_id),
+            read.raw.clone(),
+            new,
+        )
+        .await
     }
 
     /// Every notice, oldest first.

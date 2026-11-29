@@ -2,7 +2,7 @@
 
 **Status:** frozen at X0 on 2026-11-28. The VTI and suite rows are recorded;
 the client team records Keyring's, the agent client's and openvti-starter's
-heads at their own freeze. The gate log (X4) is added at A9.
+heads at their own freeze. The gate log and the independent review (X4) are §5.
 **Companion to:** [hcp.md](hcp.md) (the design),
 [hcp-plan.md](hcp-plan.md) (the plan, §3.1 X0–X2) and
 [hcp-tasks.md](hcp-tasks.md) (the V0 checklist). The demo week is
@@ -30,6 +30,10 @@ answers (X2).
 | A1, the `hcp/*` 0.1 pin in `vti-specs-hcp` | #2859, merged at `99135490b` | merged on `main` |
 | A2, `vta-hcp` core, the per-request check and `StubHcp` | #2862, merged at `f21f26ca7` | merged on `main` |
 | A8, the spine wiring behind `hcp` | #2864, merged at `1c05769f1` | merged on `main`; every required check green on the PR |
+| A3, the hold | #2867, merged at `25f4729fe` | merged on `main` |
+| A5, revoke and the notice | #2871, merged at `1137c7e3d` | merged on `main` |
+| A9, the demo end to end | #2874, merged at `89197e280` | merged on `main`; every check green, the demo in *Feature combos (mediator-backed)* |
+| Holds swept, governance tied to the Management Client | #2875, merged at `d198e75cf` | merged on `main`; every check green |
 | The Trust Tasks stack | `trust-tasks-rs` 0.43.0 and `trust-tasks-build` 0.3.0 across the workspace (#2849, merged at `eb0e77b3a`), with `affinidi-messaging-sdk` 0.52.0 and the mediator 0.57.0 | `Cargo.toml` and `Cargo.lock` at `1c05769f1` |
 | The demo's VTI baseline | `main` at `1c05769f1` (vta-service 0.89.0), which contains the `3ee07a12` pin [tasks/hcp-demo-plan.md](../../tasks/hcp-demo-plan.md) names as the floor | `git merge-base --is-ancestor` |
 
@@ -226,5 +230,69 @@ acknowledgement arrives) waits on A6's `hcp/disclosures/summary`.
 
 ## 5. Gate log (X4)
 
-Added at A9: the cheap required checks at every merge, the full pre-push list,
-known false failures recorded as such, and the independent review's findings.
+### 5.1 The full pre-push list
+
+Run on 2026-11-28 on macOS (arm64), `rustc` 1.100.0, over `main` at
+`e4d4676f1` with #2874 (A9), #2875 (sweep and governance) and this PR's docs
+merged locally; every cargo command `--locked`. The review fixes of §5.2 came
+after it: for them `cargo nextest run -p vta-hcp`, the `hcp` tests below, fmt,
+clippy with and without `hcp` and `check-docs.py` were run again, and CI ran
+everything on the PR.
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | pass |
+| `python3 scripts/check-docs.py` | pass |
+| `cargo clippy --workspace --all-targets -- -D warnings` | pass |
+| `cargo clippy -p vta-service --features hcp --all-targets -- -D warnings` | pass |
+| `cargo clippy -p vta-service -p vta-test-support --features hcp,vta-test-support/transport-harness --all-targets -- -D warnings` | pass |
+| `cargo deny check` | pass (advisories, bans, licenses, sources ok; one "unmatched skip configuration" warning, not a failure) |
+| `scripts/check-authz-context-types.sh` | pass |
+| `cargo metadata --locked` (lockfile resolves) | pass |
+| `scripts/check-lockfile-self-pins.sh`, `check-workspace-version-reqs.py`, `check-nitro-copies-every-member.py` | pass |
+| `python3.14 scripts/check-release-bump-sizes.py` | pass (42 published members; no version moved, so rules 2 and 3 are no-ops on a feature PR) |
+| `cargo nextest run --workspace --exclude vtc-service --exclude vtc-client` | pass: 7812 passed, 23 skipped |
+| `cargo test --workspace --exclude vtc-service --exclude vtc-client --doc` | pass |
+| `cargo nextest run -p vtc-service -p vtc-client` | pass: 3909 passed, 1 skipped (`VTC_SKIP_ADMIN_UI_BUILD=1`: the admin UI's npm build is its own CI job) |
+| `cargo test -p vtc-service -p vtc-client --doc` | pass |
+| `cargo test -p vta-service --features hcp,vta-test-support/transport-harness --lib --test it -- hcp` | pass: the spine's 35 `hcp` tests (36 after §5.2) and `hcp_demo` |
+| `cargo nextest run -p vta-hcp`; `cargo test -p vta-hcp --doc` | pass: 41 (43 after §5.2) |
+
+**Known false failures:** none in this run. Two things are worth knowing
+when reading a red run: `hcp_demo` compares a transcript, so an intended
+change to any `hcp/*` reply shows as a diff at a line (rerun with
+`HCP_DEMO_BLESS=1` and review the golden file's diff); and the
+transport-harness tests share one embedded mediator per test, so a failure
+seen only under a loaded machine is re-run alone before it is called a
+regression (hcp-tasks.md A9).
+
+**Census allowlists:** none grown by A9, X3 or X4. Every commit is signed
+and signed off (DCO green on each PR).
+
+### 5.2 The independent review
+
+A review with no context from the implementation read
+`git diff 8a913f422^..origin/main -- vta-hcp vta-service/src/trust_tasks/hcp.rs
+vta-service/src/operations/hcp.rs vta-keys/src/custody.rs vta-config` at
+`e4d4676f1` for correctness and security (token handling, the per-request
+check, admission, consent binding, notices, key custody, `[hcp]`). It found no
+high-severity issue. Token handling, the per-request check and its typestate,
+admission, the consent's binding to its approver and digest, the notice's
+sender checks, revocation's exemption and the custody path were found sound.
+
+| # | Finding | Severity | Disposition |
+|---|---|---|---|
+| M1 | The single-use approval was consumed before the provider decided, so a failed issue (audit or seed store down) read the next resubmission as "lapsed" and ended the thread for good | medium | **Fixed** (this PR): `request::issue` claims the hold by compare-and-set and puts it back to pending on failure; `handle_grants_request` puts the approval back. Tests: `vti_aud_003_*` in `request_tests.rs`, `hcp_5_2_a_failed_issue_keeps_the_persons_approval` |
+| L1 | Two resubmissions racing on one approval: the loser could end, as timed out, a hold the winner was approving | low | **Fixed**: every hold change is a compare-and-set (`HcpStores::replace_hold`); a consent read as spent while the hold is live is held, not ended. Test: `hcp_question_39_a_racing_resubmission_never_ends_a_hold_being_approved` |
+| L2 | Two first submissions on one thread both stored a hold, so the person could be asked twice | low | **Fixed**: a new hold is stored only if absent (`insert_hold`), and withdrawn if another issuer took the thread meanwhile |
+| L3 | A thread id holding a NUL shared another thread's key prefix and could block it as "another issuer" | low | **Fixed**: `holds_on_thread` compares the thread id. Test: `hcp_grants_request_rule_3_a_nul_in_a_thread_id_does_not_block_another_thread` |
+| L4 | Notice state was read-modify-write: a counted attempt could undo an acknowledgement, and `revocation.notified` be recorded twice | low | **Fixed**: `notify::{attempted, end, notice_answered, expire_due}` write by compare-and-set and record the event only when their write ended the notice |
+| L5 | A first notice attempt that cannot be queued (no VTA DID, signing fails, no transport) is never retried; the notice reads pending, then abandoned at 24 hours | low | **Accepted for V0**: logged at `warn`, and the person sees "abandoned", which is HCP 6.2.4's honest answer; V1 re-queues a pending notice with no push record from the sweep |
+| L6 | Governance accepted any unrestricted admin, not the Management Client | low | **Fixed** in #2875: only the resolved Management Client DID |
+| I1 | A wrong-VID refusal's row names the presenter, not the grant whose token leaked | info | **Accepted**: V1 (`HcpError::WrongClient` carrying the grant is a change to a published error type) |
+| I2 | `hcp_holds` and `hcp_tokens` were never pruned | info | **Holds fixed** in #2875 (`sweep_ended_holds`); token rows of ended grants **accepted** for V1 (they are hashes of dead tokens, excluded from backup) |
+| I3 | `hcp/audit/read` and `hcp/disclosures/summary` answer `StubHcp`'s fixtures | info | **Accepted, by design until A6**: the `hcp` feature is not for a real person's VTA until A4 and A6 land (hcp-tasks.md, CHECKPOINT V0) |
+| I4 | Client-written text (an unknown purpose's description, a custom category, `requestingParty`) reaches the consent summaries verbatim | info | **Accepted**: the client is named in `hcpClient`; marking the agent's own words is Keyring's C1 rendering and a V1 effect-shape question |
+| I5 | A keyed `hcp/entries/create` replay after revocation is answered from the idempotency cache | info | **Accepted**: nothing new is written or disclosed; the cache returns the earlier answer, as for every keyed task |
+| I6 | The plaintext token also lives in un-zeroized `String`s at the wire boundary; `token.rs` says "OS RNG" where it is `ThreadRng` | info | **Accepted** (unavoidable at the wire); the doc is corrected in this PR |
+| I7 | `VerifiedGrant` is unforgeable only given an honest `RequestOrigin` from the spine | info | **Accepted**: by design (hcp.md §4.2); `origin_of` reads only a verified proof |

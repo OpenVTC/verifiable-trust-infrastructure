@@ -1,6 +1,6 @@
 # The Human Context Protocol in the VTA: V0 task checklist
 
-**Status:** in progress; 10 of 15 V0 tasks done (X0, X0b, X1, X2, X5's VTA half, A1, A2, A3, A5, A8).
+**Status:** VTI's half done; 13 of 15 V0 tasks done (X0, X0b, X1, X2, X3, X4, X5's VTA half, A1, A2, A3, A5, A8, A9). **A4 and A6 (the client team's) are outstanding, and V0's exit (CHECKPOINT V0) waits on them.**
 **Companion to:** [hcp.md](hcp.md) (the design) and
 [hcp-plan.md](hcp-plan.md) (the plan this is generated from). The demo week
 is [tasks/hcp-demo-plan.md](../../tasks/hcp-demo-plan.md).
@@ -88,9 +88,8 @@ by raising a count or growing an allowlist.
     all `0.1`) are byte-identical to the published registry's and their
     digests equal the contract's; the lock's `registry` line reads
     `https://trusttasks.org`; framework specs are not pinned here;
-    `trust-tasks-build` generates every pinned task (checked first on
-    VTI's 0.2.2 pin; if it cannot, the 0.3.0 adoption of
-    [hcp-plan.md](hcp-plan.md) §5 comes first); the generated tables of
+    `trust-tasks-build` generates every pinned task (checked on
+    VTI's `trust-tasks-build` 0.3.0 pin, adopted with the 0.43 stack in #2849); the generated tables of
     the `vti-specs-*` crates stay disjoint.
   - Verify: `trust-tasks -C vti-specs-hcp check`;
     `cargo nextest run -p vti-specs --locked`.
@@ -219,7 +218,7 @@ by raising a count or growing an allowlist.
     `vta-service/tests/it/main.rs`.
   - Deps: A2 (on `StubHcp` first).
 
-- [ ] **A9 — Integration tests.**
+- [x] **A9 — Integration tests.** *(#2874: Keyring over DIDComm through the embedded mediator; the agent's `tsp/0.3` envelopes enter at `messaging::tsp_inbound::dispatch_one`, since the embedded mediator cannot authenticate a test `did:webvh`'s own socket; the transcript is `vta-service/tests/it/hcp_demo.transcript.golden.txt`.)*
   - Acceptance: one `hcp_demo` module in the single `it` binary, file-level
     `#![cfg(feature = "hcp")]`, through `MockVta` with the `transport-harness` feature
     over TSP with real gates; the happy path and each refusal (another VID's
@@ -228,14 +227,16 @@ by raising a count or growing an allowlist.
     that gets `permissionDenied` and no grant) pass; the agent VID is a `did:webvh`; a transcript is recorded for
     the agent client's and Keyring's fakes. A failure seen only under load is
     re-run alone before it is called a regression.
-  - Verify: `cargo test -p vta-service --features hcp --test it --locked --
-    hcp_demo::`.
+  - Verify: `cargo test -p vta-service --features
+    hcp,vta-test-support/transport-harness --test it --locked -- hcp_demo::`
+    (`MockVta`'s transports are `vta-test-support`'s feature; a feature cannot
+    reach a path-only dev-dependency). CI: *Feature combos (mediator-backed)*.
   - Files: `vta-service/tests/it/hcp_demo.rs`.
   - Deps: A3–A6, A8.
 
 ## Docs and the gate
 
-- [ ] **X3 — Docs with the code.**
+- [x] **X3 — Docs with the code.**
   - Acceptance: [hcp.md](hcp.md) names where each invariant of A2–A8 is
     held; `vta-hcp/CLAUDE.md` lists them; `vta-service/CLAUDE.md` has the
     integration-flow entry; `//!` module docs cite requirement ids; no local
@@ -243,7 +244,7 @@ by raising a count or growing an allowlist.
   - Verify: `python3 scripts/check-docs.py`.
   - Deps: X0b; final text after A9.
 
-- [ ] **X4 — Merge gate and independent review.**
+- [x] **X4 — Merge gate and independent review.** *(The gate log and the review's findings: [hcp-demo-contract.md](hcp-demo-contract.md) §5.)*
   - Acceptance: the cheap required checks at every merge (`cargo fmt --all --
     --check`, `check-docs.py`, clippy `-D warnings` with and without `hcp`,
     `cargo deny check`, `scripts/check-authz-context-types.sh`,
@@ -256,3 +257,15 @@ by raising a count or growing an allowlist.
 
 - [ ] **CHECKPOINT V0** — the checks in [hcp-plan.md](hcp-plan.md) §6, "End of
   V0", all pass. *Gate: unblocks V1, starting with A10.*
+  - [x] VTI's parts: A9 green; the full pre-push list green with known false
+    failures recorded; clippy and the tests with and without `--features hcp`;
+    discovery lists no `hcp/*` task without the feature; no census allowlist
+    grown; the independent review's findings fixed or listed; X1's drafts and
+    X2's questions written (the demo contract, §3–§5).
+  - [ ] **Outstanding, not VTI's: A4** (`hcp/entries/{query,create}`) **and
+    A6** (`hcp/audit/read`, `hcp/disclosures/summary`, the event vocabulary's
+    reads), the client team's. Until they land `VtaHcp` answers those four
+    tasks from `StubHcp`'s fixtures, so the `hcp` feature is not for a real
+    person's VTA yet.
+  - [ ] The demo script passing end to end on the tunnelled lab, twice, which
+    needs A4, A6 and the agent client and Keyring tracks.

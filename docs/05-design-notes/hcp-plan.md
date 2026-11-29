@@ -137,9 +137,12 @@ so V0's discovery serves six `hcp/*` tasks and V1's seven.
   the `hcp/*` tasks in `trust-task-discovery` and still no HCP discovery
   document, which needs an HCP binding in `conformsTo` (V2,
   [hcp.md](hcp.md) §9.4); management tokens replacing DID-proven
-  management; the suite's first release and the Rust presence fix, both in
-  `trust-tasks-rs` 0.42.0 and `trust-tasks-build` 0.3.0, adopted in one bump,
-  with `trust-tasks-tsp` 0.42 refusing a TSP draft (`tsp/0.3`); SDK client methods and `pnm` commands with `--json`; held replies
+  management; the suite's first release and the Rust presence fix (both
+  first in `trust-tasks-rs` 0.42.0 and `trust-tasks-build` 0.3.0) are already
+  adopted: VTI pins the 0.43 stack and `trust-tasks-build` 0.3.0 (#2849), with
+  `trust-tasks-tsp` 0.43 refusing a TSP draft (`tsp/0.3`); the 0.44 adoption,
+  which brings the library's replay exclusion (dtgwg-trust-tasks-tf #1423), is
+  V1's; SDK client methods and `pnm` commands with `--json`; held replies
   in `vta-sdk` (a `threadId` on every request, a `trust-task-next-step` never
   returned as the result, resubmission per its continuation) and a dedicated
   HCP tool in `vta-mcp` that keeps the token out of the model's context (HCP
@@ -217,9 +220,9 @@ P2 items are separable and ship on their own exits.
 | Dependency | Where | What VTI needs | When |
 |---|---|---|---|
 | The `hcp/*` suite | dtgwg-trust-tasks-tf `main`: merged as #1380 (28 `hcp/*` tasks at `0.1`, `draft`, framework `0.6.0`), #1381 (declared unchecked rules) and #1382 (demos in four languages) | The suite frozen at X0 for V0: the published bundles pinned by digest, since a draft can change in place | X0 |
-| The suite's first release | **Done 2026-11-27**: published at trusttasks.org; `trust-tasks-rs` 0.42.0, `trust-tasks-build` 0.3.0, `@openvtc/trust-tasks` 0.31.10 | Digests from the published registry. The gate "nothing HCP merges to VTI `main` before it" is met. VTI pins `trust-tasks-*` 0.41 and `trust-tasks-build` 0.2.2 today, so adopting it is a 0.41 → 0.42 bump across every `trust-tasks-*` dependency, a workspace event | V1 (H0) |
-| The Rust presence fix | Released in the same release (#1385, `trust-tasks-rs` 0.42.0 and `trust-tasks-build` 0.3.0) | Optional and nullable members keep "empty", "absent" and "null" apart; field types change in every `vti-specs-*` crate, so the 0.42 adoption is its own `!` PR | V1 (H0), with the suite's release |
-| TSP 1.0 and binding `tsp/0.3` | Released: `trust-tasks-tsp` 0.42.0 (refuses a TSP draft as `UnsupportedTspVersion`), `@openvtc/trust-tasks-tsp` 0.2.0 | The VTA already speaks TSP 1.0 (`affinidi-tsp` 0.5); the agent client needs the TypeScript 0.2.0 package to reach it at all | X0 for the agent client; the 0.42 adoption for the VTA |
+| The suite's first release | **Done 2026-11-27**: published at trusttasks.org; `trust-tasks-rs` 0.42.0, `trust-tasks-build` 0.3.0, `@openvtc/trust-tasks` 0.31.10 | Digests from the published registry. The gate "nothing HCP merges to VTI `main` before it" is met. Adopted: VTI pins `trust-tasks-*` 0.43 and `trust-tasks-build` 0.3.0 across the workspace (#2849, merged at `eb0e77b3a`). `trust-tasks` 0.44.x is published upstream; the library's replay exclusion (a handler keeping its response out of the replay record, dtgwg-trust-tasks-tf #1423) ships in the next release, 0.44.1, and its adoption is a 0.43 → 0.44 bump, a workspace event. V0 keeps the token-bearing response out of the duplicate-execution record by A8's own wiring | Done for 0.43; 0.44 in V1 (H0) |
+| The Rust presence fix | Released in the same release (#1385, `trust-tasks-rs` 0.42.0 and `trust-tasks-build` 0.3.0) | Optional and nullable members keep "empty", "absent" and "null" apart; field types change in every `vti-specs-*` crate. Adopted with the 0.43 stack (#2849, its own `!` PR) | Done |
+| TSP 1.0 and binding `tsp/0.3` | Released: `trust-tasks-tsp` 0.42.0 (refuses a TSP draft as `UnsupportedTspVersion`), `@openvtc/trust-tasks-tsp` 0.2.0 | The VTA already speaks TSP 1.0 (`affinidi-tsp` 0.5); the agent client needs the TypeScript 0.2.0 package to reach it at all | X0 for the agent client; done for the VTA (`trust-tasks-tsp` 0.43, #2849) |
 | Go 1.24 for the Go library | dtgwg-trust-tasks-tf; released in the Go core `v0.14.0` | Required-nullable members no longer omitted; `trusttasks.Nullable` (absent, null and a value kept apart, #1376) is merged but not yet in a release; affects the Go interop client, not VTI | Before H1's Go interop test |
 | The TypeScript library | dtgwg-trust-tasks-tf (`@openvtc/trust-tasks` 0.31.10 or later) | Keyring and the agent client use the suite as frozen at X0, like A1 | X0 |
 | Keyring's agent-connect plan | keyring-wallet (PR 958 and its HCP companion) | The C track, the screens and the copy; the same milestone names and ids | every milestone |

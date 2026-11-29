@@ -1,5 +1,8 @@
 //! The records the HCP provider stores (hcp.md §4.1, §5.2, §8, §10).
 //!
+//! Requirements: HCP 6.1.5 (the grant), 3.2.8 and 6.1.6 (the registration and
+//! the consent evidence), 6.2.3 (the notice), 4.2 (entries).
+//!
 //! A stored grant keeps the wire [`Grant`](grants_request::Grant) exactly as it
 //! was issued, beside the VTA's own bookkeeping, rather than a hand-written
 //! mirror of it (the root `CLAUDE.md`, "Trust Task wire types come from the

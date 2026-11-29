@@ -616,6 +616,7 @@ async fn vti_aud_003_an_approved_hold_issues_nothing_when_its_audit_row_cannot_b
             .unwrap(),
     );
     approve(&h, "t-dead", now).await;
+    let live = h.audit.clone();
     h.audit = Arc::new(DeadSink);
     let err = submit(&h, "t-dead", ConsentStatus::Approved(evidence(now)), now)
         .await
@@ -629,6 +630,20 @@ async fn vti_aud_003_an_approved_hold_issues_nothing_when_its_audit_row_cannot_b
     assert_eq!(
         h.stores.hold(&key("t-dead")).await.unwrap().unwrap().state,
         HoldState::Pending
+    );
+    // The review's M1: the spine puts the approval back, and once the audit
+    // trail is back the next resubmission collects it.
+    h.audit = live;
+    let grant = issued(
+        submit(&h, "t-dead", ConsentStatus::Approved(evidence(now)), now)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        h.stores.hold(&key("t-dead")).await.unwrap().unwrap().state,
+        HoldState::Approved {
+            grant_id: GrantId::new(grant.grant.grant_id.to_string())
+        }
     );
 }
 
@@ -707,21 +722,115 @@ async fn hcp_decision_18_a_hold_not_approved_in_300_seconds_is_denied_and_never_
     assert_denied(&h, &err, NotPermittedCause::HoldExpired).await;
     assert!(h.stores.grants().await.unwrap().is_empty());
 
-    // The spine's own reading of an expired consent ends the hold the same way.
+    // The spine's reading of a consent no longer pending, while the hold is
+    // still live, is another resubmission collecting the approval: held, not
+    // ended. Past the hold's 300 seconds it ends the hold the same way.
     held(
         submit(&h, "t-expired", ConsentStatus::NotRaised, now)
             .await
             .unwrap(),
     );
+    let (_, ask) = held(
+        submit(
+            &h,
+            "t-expired",
+            ConsentStatus::Expired,
+            now + Duration::seconds(30),
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(ask.is_none(), "the person is not asked again");
     let err = submit(
         &h,
         "t-expired",
         ConsentStatus::Expired,
-        now + Duration::seconds(30),
+        now + Duration::seconds(301),
     )
     .await
     .unwrap_err();
     assert_denied(&h, &err, NotPermittedCause::HoldExpired).await;
+}
+
+/// The review's L1: of two resubmissions racing on one approval, the one that
+/// took it issues the grant; the other, reading the consent as spent while the
+/// hold is live, is held — and its next resubmission gets the same grant. The
+/// hold is never ended under a grant.
+#[tokio::test]
+async fn hcp_question_39_a_racing_resubmission_never_ends_a_hold_being_approved() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let thread = "t-race";
+    held(
+        submit(&h, thread, ConsentStatus::NotRaised, now)
+            .await
+            .unwrap(),
+    );
+    approve(&h, thread, now + Duration::seconds(10)).await;
+    // The loser reads the consent as spent before the winner's grant lands.
+    held(
+        submit(
+            &h,
+            thread,
+            ConsentStatus::Expired,
+            now + Duration::seconds(11),
+        )
+        .await
+        .unwrap(),
+    );
+    let won = issued(
+        submit(
+            &h,
+            thread,
+            ConsentStatus::Approved(evidence(now + Duration::seconds(10))),
+            now + Duration::seconds(12),
+        )
+        .await
+        .unwrap(),
+    );
+    let again = issued(
+        submit(
+            &h,
+            thread,
+            ConsentStatus::Expired,
+            now + Duration::seconds(13),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        again.grant.grant_id.to_string(),
+        won.grant.grant_id.to_string()
+    );
+    assert_eq!(issued_rows(&h).await, 1);
+}
+
+/// The review's L3: a thread id that extends another's past a NUL shares its
+/// key prefix in `hcp_holds`, and must not block that thread as "another
+/// issuer on the thread" (rule 3).
+#[tokio::test]
+async fn hcp_grants_request_rule_3_a_nul_in_a_thread_id_does_not_block_another_thread() {
+    let h = Harness::new();
+    let now = Utc::now();
+    // An attacker holds "t-qr\0x" first.
+    held(
+        submit_with(
+            &h,
+            &origin_as(OTHER, "t-qr\0x"),
+            &request_payload(),
+            DIGEST,
+            ConsentStatus::NotRaised,
+            now,
+        )
+        .await
+        .unwrap(),
+    );
+    // The victim's thread "t-qr" is still its own.
+    held(
+        submit(&h, "t-qr", ConsentStatus::NotRaised, now)
+            .await
+            .unwrap(),
+    );
 }
 
 // ---- forgetting ended threads (hcp.md §5.2, §10) -------------------------------

@@ -1,6 +1,10 @@
 //! The Human Context Protocol provider's place in the VTA (feature `hcp`;
 //! docs/05-design-notes/hcp.md, task A2 of hcp-tasks.md).
 //!
+//! Requirements: key custody rule 8 (`vta_keys::custody`, instance secrets);
+//! VTI-AUD-004 (the read index is a projection of the hash chain, rebuilt
+//! after a restore); HCP 4.8 is answered by VTI's custody, not asked of HCP.
+//!
 //! The provider itself is the `vta-hcp` subsystem crate. This module holds the
 //! three things only the service can supply it:
 //!

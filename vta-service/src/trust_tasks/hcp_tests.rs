@@ -993,6 +993,60 @@ async fn hcp_decision_18_a_timed_out_hold_is_permission_denied_like_a_decline() 
     assert!(vta.state.hcp.stores.grants().await.unwrap().is_empty());
 }
 
+/// An audit sink that refuses while `down` is set.
+#[derive(Default)]
+struct Flaky {
+    down: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl vta_audit::AuditSink for Flaky {
+    async fn record(&self, _entry: &AuditLogEntry) -> Result<(), crate::error::AppError> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::error::AppError::Internal("audit down".into()));
+        }
+        Ok(())
+    }
+}
+
+/// The review's M1: the person's approval is spent only by a grant that is
+/// issued. A resubmission that cannot issue (the audit trail is down, so
+/// `grant.issued` cannot be written: `unavailable`) puts the approval back, and
+/// the next resubmission collects it — the thread is not ended as lapsed.
+#[tokio::test]
+async fn hcp_5_2_a_failed_issue_keeps_the_persons_approval() {
+    let sink = Arc::new(Flaky::default());
+    let (state, _dir) = build_signing_test_app_state_with_sink(Some(sink.clone())).await;
+    let vta_did = state.config.read().await.vta_did.clone().unwrap();
+    state.config.write().await.messaging = Some(vti_common::config::MessagingConfig {
+        mediator_url: String::new(),
+        mediator_did: "did:example:mediator".into(),
+        mediator_host: None,
+        setup_acl: false,
+        drain_inbox_on_start: false,
+    });
+    let vta = Vta {
+        state,
+        _dir,
+        audit: Arc::new(Recording::default()),
+        vta_did,
+    };
+    let thread = "urn:uuid:thread-flaky";
+    let (_, decided) = hold_and_decide(&vta, thread, "approve").await;
+    assert_eq!(decided["payload"]["status"], "granted", "{decided}");
+    sink.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let reply = request_grant(&vta, thread).await;
+    assert_eq!(code(&reply), Some("unavailable"), "{reply}");
+    assert!(vta.state.hcp.stores.grants().await.unwrap().is_empty());
+    sink.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    let reply = request_grant(&vta, thread).await;
+    assert!(
+        reply.pointer("/payload/accessToken").is_some(),
+        "the approval survived: {reply}"
+    );
+    assert_eq!(vta.state.hcp.stores.grants().await.unwrap().len(), 1);
+}
+
 /// Rule 3: a document on the held thread from another `issuer` is
 /// `permissionDenied`, gets no next step, rings nobody, and leaves the hold as
 /// it was.

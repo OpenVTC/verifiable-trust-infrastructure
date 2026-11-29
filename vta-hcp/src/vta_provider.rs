@@ -1,5 +1,9 @@
 //! [`VtaHcp`]: the real [`HcpProvider`], one task module per method group.
 //!
+//! Requirements: as each task module states (HCP 6.1 in [`crate::request`],
+//! 6.2 in [`crate::revoke`] and [`crate::notify`]); the stub's for A4 and A6
+//! until they land.
+//!
 //! Each method calls the leaf module that implements its task (hcp.md §3;
 //! hcp-tasks.md):
 //!

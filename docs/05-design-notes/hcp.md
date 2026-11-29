@@ -1,14 +1,15 @@
 # The Human Context Protocol in the VTA: design
 
-**Status:** proposed; V0 in progress (tasks A1 and A2 of
-[hcp-tasks.md](hcp-tasks.md) have landed). The gate this note set,
+**Status:** V0's VTI half is on `main` (tasks A1–A3, A5, A8, A9, X0–X4 of
+[hcp-tasks.md](hcp-tasks.md)); A4 and A6 (the client team's) are outstanding,
+and the provider delegates their tasks to `StubHcp` until they land (§2.1). The gate this note set,
 no HCP code on `main` before the `hcp/*` suite's first release, is met: the
 suite was released on 2026-11-27 (see below and [hcp-plan.md](hcp-plan.md) §5).
 **Companion to:** [hcp-plan.md](hcp-plan.md) (the milestones and work
 packages), [hcp-tasks.md](hcp-tasks.md) (the demo-milestone checklist) and
 [tasks/hcp-demo-plan.md](../../tasks/hcp-demo-plan.md) (the demo week).
 **Owner:** Brendan Miller, Alberto Leon
-**Last updated:** 2026-11-26
+**Last updated:** 2026-11-28
 
 **Normative sources:**
 - **HCP 2.0-draft-3**, the Human Context Protocol
@@ -24,7 +25,9 @@ packages), [hcp-tasks.md](hcp-tasks.md) (the demo-milestone checklist) and
   (#1380, with the declared unchecked rules in #1381 and the demos in
   `examples/hcp-demo{,-ts,-go,-dart}` in #1382), published at trusttasks.org,
   and released in `trust-tasks-rs` 0.42.0, `trust-tasks-build` 0.3.0 and
-  `@openvtc/trust-tasks` 0.31.10. A `draft` may change without a version bump,
+  `@openvtc/trust-tasks` 0.31.10. VTI pins the 0.43 stack (#2849);
+  `trust-tasks` 0.44.x is published upstream, and the library's replay
+  exclusion (dtgwg-trust-tasks-tf #1423) ships in its next release. A `draft` may change without a version bump,
   so V0 still pins the bundles by digest at X0 ([hcp-plan.md](hcp-plan.md)
   §3.1). Two shared documents state what every task relies on:
   [`specs/hcp/_shared/0.1/CONVENTIONS.md`](https://github.com/trustoverip/dtgwg-trust-tasks-tf/blob/main/specs/hcp/_shared/0.1/CONVENTIONS.md)
@@ -38,9 +41,9 @@ packages), [hcp-tasks.md](hcp-tasks.md) (the demo-milestone checklist) and
   `trust-task-discovery/0.4`.
 - **Transport:** the Trust Tasks TSP binding `tsp/0.3`
   (`bindings/tsp/0.3/spec.md`), which requires TSP 1.0 (version code
-  `YTSP-BAA`) and refuses a TSP draft. The VTA already speaks TSP 1.0
-  (`affinidi-tsp` 0.5); refusing a draft as `tsp/0.3` §2.2 requires comes with
-  the `trust-tasks-tsp` 0.42 adoption ([hcp-plan.md](hcp-plan.md) §5). An
+  `YTSP-BAA`) and refuses a TSP draft. The VTA speaks TSP 1.0
+  (`affinidi-tsp` 0.5) and pins `trust-tasks-tsp` 0.43 (#2849), whose binding
+  refuses a draft as `tsp/0.3` §2.2 requires ([hcp-plan.md](hcp-plan.md) §5). An
   agent client on `@openvtc/trust-tasks-tsp` older than 0.2.0 speaks only the
   Rev 2 draft and cannot exchange a message with the VTA.
 - **The VTI specification**: *Access control* (VTI-ACL-*), *Approvals*
@@ -120,6 +123,37 @@ Read against `main` as of 2026-11-25; there is no HCP code in the workspace.
 What is kept: the spine, the policy gate, task consent, the push engine, the
 audit chain, key custody and the keyspace discipline. HCP adds a subsystem; it
 changes none of them.
+
+### 2.1 Where V0's invariants are held
+
+The table above is the code this design read. What V0 built on it, by task,
+and where each invariant lives. `vta-hcp/CLAUDE.md` keeps the provider's rows
+in more detail; `vta-service/CLAUDE.md` ("HCP provider") keeps the spine's.
+
+| Task | Invariant | Held in |
+|---|---|---|
+| A1 | The seven `hcp/*` 0.1 bundles are pinned byte for byte, by digest | `vti-specs-hcp/trust-tasks.lock`; `trust-tasks -C vti-specs-hcp check`; the build checks every bundle against the lock |
+| A2 | Only the per-request check builds a `VerifiedGrant`; its order is proof, token, grant, tombstone, expiry, binding (client = sender = proven issuer), scope (§4.2) | `vta-hcp/src/check.rs` (`verify_grant`, private fields, a `compile_fail` doctest) |
+| A2 | Revoked, expired and unknown tokens answer `hcp:invalidToken`; outside the grant, `permissionDenied` with one fixed message; a wrong-VID token, `permissionDenied` and a security alert; never `scope-denied` or `invalid-token` (decision 20) | `vta-hcp/src/error.rs` (`HcpError::refusal`, `PERMISSION_DENIED_MESSAGE`); `tests::hcp_decision_20_*` |
+| A2 | Tokens are 256-bit, stored only as SHA-256, `Zeroizing`, with a redacting `Debug`; `tokenExpiresAt` = the grant's `expiresAt` (decisions 5, 21) | `vta-hcp/src/token.rs`; `store::HcpStores::insert_token`; `provider::IssuedGrant` |
+| A2 | The `subject.id` and `ref` secrets are reached only through key custody (§10) | `vta_hcp::ctx::HcpKeys`; `vta-service/src/operations/hcp.rs` (`CustodyHcpKeys`) over `vta_keys::custody::derive_instance_secret` (custody rule 8) |
+| A2 | Audit before the state change, fail closed; revocation best-effort (§7, VTI-AUD-003) | `vta_hcp::events::{record, record_best_effort}`, the only writers of `hcp.*` rows |
+| A2 | Backup keeps grants, clients, tombstones, entries and notices; drops token hashes, holds and the index (§10) | `vta-keyspaces` (`BACKED_UP`, `EXCLUDED_FROM_BACKUP`); `vta-backup`'s round-trip census; `events::rebuild_index` after a restore |
+| A3 | A held request answers `trust-task-next-step` (`continuation: resubmit`, `hint.retryAfter`), never an error; the person is asked once per hold (§5.2, decision 4) | `vta_hcp::request::request_grant`; `trust_tasks::hcp::{raise_consent, held_next_step}` |
+| A3 | The consent request is bound to the payload digest and the Management Client, single-use, with the six §5.1 effects and `parentThreadId` = the held `threadId` (decision 19, VTI-APV-004) | `trust_tasks::hcp::{consent_key, raise_consent, consent_status}` (`store_bound_pending`, `consume_grant`); `request::effects` |
+| A3 | Another `issuer` on a thread is `permissionDenied`; a changed payload `malformedRequest`; decline, timeout and an ended thread one `permissionDenied`; a thread never reopens while it is remembered (decision 18) | `vta_hcp::request::request_grant` (`HoldState::Ended`) |
+| A3 | An ended thread is remembered while a resubmission on it could be answered, then forgotten with its `consent:` row (§5.2, §10) | `vta_hcp::request::{remembered_until, sweep_ended_holds}`; `vta-service/src/operations/hcp.rs` (`sweep_loop`) |
+| A3 | The person's approval is spent only by an issued grant, and every change to a hold or a notice is a compare-and-set, so racing requests issue one grant, ask the person once and record `revocation.notified` once (X4's review, M1 and L1–L4) | `vta_hcp::request::{first_submission, resubmission, issue}`; `vta_hcp::store::HcpStores::{insert_hold, replace_hold, replace_notice}`; `vta_hcp::notify`; `trust_tasks::hcp::handle_grants_request` (the approval put back after a failed issue) |
+| A3 | The client is registered at approval, never from the request, its `issuer` VID the notice VID (decision 10, question 52) | `vta_hcp::request::record_decision`; `trust_tasks::hcp::consent_decided` |
+| A5 | A revoke takes effect at once and is never charged, rate-limited or gated (decision 8, HCP 6.2.1); a repeat succeeds quietly, an unknown grant is `permissionDenied` | `vta_hcp::revoke::revoke_grant`; `trust_tasks::UNCONDITIONED_URIS` (`hcp_decision_8_unconditioned_census`) |
+| A5 | A notice goes only to a client holding a disclosed entry, at its registered VID; a fresh document per attempt, one `noticeId`, one retry owner; delivered means acknowledged by that VID; nothing after 24 hours (§8) | `vta_hcp::revoke::holds_disclosed_entries`, `vta_hcp::notify`; `trust_tasks::hcp::{send_notice, notice_still_owed, handle_notice_answer, notice_error, expire_notices}`; `messaging::push::push_trust_task_until_answered` |
+| A8 | The agent client has no ACL entry and is admitted only to `grants/request`, `entries/query` and the notice acknowledgement, after the ACL refused it, on a zero-authority claim (§4.3, decision 6) | `trust_tasks::hcp::is_context_client_task`; `messaging/auth.rs` |
+| A8 | Governance and a tokenless `entries/create` answer only the enrolled admin DID, the Management Client a held request is put to (§4.4, decision 7) | `trust_tasks::hcp::{management_authority, management_client}`; `ManagementAuthority::from_enrolled_admin` |
+| A8 | `hcp/*` over REST is `permissionDenied`; a missing proof is refused before any HCP code (decision 5, question 53) | `trust_tasks::hcp::refuse_unbound`; the spine's specification-policy check |
+| A8 | No token in the duplicate-execution record, the idempotency cache or a log | `trust_tasks::hcp::{response_carries_token, reissued_on_redelivery, carries_token}`; `vta_sdk::retry_safety`; `hcp_token_census` |
+| A8 | Discovery lists the six served tasks with the feature and none without; `vta_call` refuses `hcp/*` (§9.4) | `trust_tasks::hcp_tests::hcp_9_4_*`; `vti_mcp_common::guard::never_bridged` |
+| A9 | The demo end to end over real transports, and each refusal | `vta-service/tests/it/hcp_demo.rs`, its transcript `hcp_demo.transcript.golden.txt` |
+| A4, A6 | Entries (create, lexical query, grant-scoped `ref`, `useUntil`) and the governance reads | **Outstanding** (the client team's). `VtaHcp` delegates `query_entries`, `create_entry`, `read_audit` and `disclosures_summary` to `StubHcp` (`vta-hcp/src/vta_provider.rs`) |
 
 ## 3. Roles and components
 
