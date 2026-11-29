@@ -1267,7 +1267,7 @@ impl Outbound<'_> {
 /// A free function rather than a method: verifying a reply needs the resolver
 /// and nothing else, and a method would have made every test of this property
 /// stand up a DIDComm bridge to ask a question that has no transport in it.
-async fn verify_reply(
+pub(crate) async fn verify_reply(
     resolver: &affinidi_did_resolver_cache_sdk::DIDCacheClient,
     reply: &Value,
     recipient: &str,

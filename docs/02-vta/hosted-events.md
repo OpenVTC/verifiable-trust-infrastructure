@@ -102,8 +102,12 @@ trust context deletes everything held in it.
 - **A host the VTA does not collect for.** Invitee operations reach the VTA only through its
   collection for the host; where a client claims the host's identifier, that client receives
   them.
-- **The host's own calendar**: a hosted event is not listed by `vta/calendar/list`, whose
-  entries the calendar chapter defines as a community's events.
+- **Reading a host that is not collected for.** An invitee VTA reads a host's events
+  (`vta/events/invitee/mine/list`, VTI-PEV-030) over TSP or DIDComm only where it collects for
+  the invited identifier, since the reply comes back to that identifier.
+
+The principal's calendar shows the events it hosts and the events a person invited it to
+(`vta/calendar/list/0.3`, VTI-CAL-025, VTI-PEV-030) — see [the calendar](calendar.md).
 
 ## Code
 

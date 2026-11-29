@@ -76,6 +76,62 @@ pub async fn send_as(
     recipient: &str,
     document: &Value,
 ) -> Result<SentAs, AppError> {
+    send_inner(state, context_id, identifier, recipient, document, None)
+        .await
+        .map(|(sent, _)| sent)
+}
+
+/// How long [`send_as_and_wait`] waits for a reply over a messaging transport — the window the
+/// VTA's own outbound requests get.
+pub const REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// [`send_as`], and wait for the recipient's reply, verified as signed by it.
+///
+/// Over HTTPS the reply comes back on the request. Over TSP or DIDComm it comes back to the
+/// identifier, so this VTA can receive it only where it collects for the identifier
+/// (VTI-NTF-080): there the collected reply is handed to the waiter registered here
+/// ([`crate::trust_tasks::pending_replies`]) before it could be dispatched as a request. Where
+/// a client claims the identifier, the reply would reach that client — so nothing is sent and
+/// the caller is told why.
+pub async fn send_as_and_wait(
+    state: &AppState,
+    context_id: &str,
+    identifier: &str,
+    recipient: &str,
+    document: &Value,
+) -> Result<Value, AppError> {
+    let (_, reply) = send_inner(
+        state,
+        context_id,
+        identifier,
+        recipient,
+        document,
+        Some(REPLY_WAIT),
+    )
+    .await?;
+    let reply = reply.ok_or_else(|| bad_gateway_error(format!("`{recipient}` gave no reply")))?;
+    let resolver = state
+        .did_resolver
+        .as_ref()
+        .ok_or_else(|| AppError::Internal("no DID resolver is configured".into()))?;
+    super::outbound::verify_reply(
+        resolver,
+        &reply,
+        recipient,
+        super::outbound::ReplyTrust::SignedByRecipient,
+    )
+    .await?;
+    Ok(reply)
+}
+
+async fn send_inner(
+    state: &AppState,
+    context_id: &str,
+    identifier: &str,
+    recipient: &str,
+    document: &Value,
+    wait: Option<std::time::Duration>,
+) -> Result<(SentAs, Option<Value>), AppError> {
     let issuer = document.get("issuer").and_then(Value::as_str);
     if issuer.map(vta_sdk::notifications::identity)
         != Some(vta_sdk::notifications::identity(identifier))
@@ -115,17 +171,52 @@ pub async fn send_as(
             other => other,
         })?;
 
-    match protocol {
-        Protocol::Rest => {
+    let reply = match protocol {
+        Protocol::Rest => Some(
             super::outbound::send_rest_to(recipient, &endpoint, document, state.endpoint_policy)
-                .await?;
-        }
+                .await?,
+        ),
         #[cfg(any(feature = "didcomm", feature = "tsp"))]
         Protocol::Didcomm | Protocol::Tsp => {
             let cand = candidate.ok_or_else(|| {
                 AppError::Internal("a messaging transport was chosen with no identifier".into())
             })?;
-            send_messaging(state, &cand, protocol, recipient, &endpoint, document).await?;
+            match wait {
+                None => {
+                    send_messaging(state, &cand, protocol, recipient, &endpoint, document).await?;
+                    None
+                }
+                Some(wait) => {
+                    if !state.collection.is_collecting(&cand.log_did) {
+                        return Err(bad_gateway_error(format!(
+                            "a reply to `{identifier}` over {protocol:?} would reach whoever \
+                             collects for it, and this VTA does not; nothing was sent"
+                        )));
+                    }
+                    let thread = crate::trust_tasks::pending_replies::reply_thread_of(document)
+                        .ok_or_else(|| {
+                            AppError::Internal("a request with no `id` cannot be answered".into())
+                        })?
+                        .to_string();
+                    // Registered before the send, so a fast reply finds its waiter.
+                    let rx = state.pending_replies.register(&thread, recipient);
+                    if let Err(e) =
+                        send_messaging(state, &cand, protocol, recipient, &endpoint, document).await
+                    {
+                        state.pending_replies.abandon(&thread);
+                        return Err(e);
+                    }
+                    match tokio::time::timeout(wait, rx).await {
+                        Ok(Ok(v)) => Some(v),
+                        _ => {
+                            state.pending_replies.abandon(&thread);
+                            return Err(bad_gateway_error(format!(
+                                "`{recipient}` did not answer `{identifier}` in time"
+                            )));
+                        }
+                    }
+                }
+            }
         }
         #[cfg(not(any(feature = "didcomm", feature = "tsp")))]
         other => {
@@ -133,8 +224,8 @@ pub async fn send_as(
                 "{other:?} was selected in a build that cannot carry it"
             )));
         }
-    }
-    Ok(SentAs { via: protocol })
+    };
+    Ok((SentAs { via: protocol }, reply))
 }
 
 #[cfg(any(feature = "didcomm", feature = "tsp"))]

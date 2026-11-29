@@ -42,7 +42,24 @@ impl VtaClient {
         })
     }
 
+    /// `vta/calendar/list/0.3` — the principal's calendar across the trust contexts the caller
+    /// has standing in, with the events the principal hosts (`hosting`), events a person invited
+    /// them to (named by `host`) and their action items. A page with `nextCursor` is not the
+    /// whole listing.
+    pub async fn calendar_list_v0_3(
+        &self,
+        req: &calendar::list::v0_3::Payload,
+    ) -> Result<calendar::list::v0_3::Response, VtaError> {
+        self.calendar_call(
+            trust_tasks::TASK_VTA_CALENDAR_LIST_0_3,
+            req,
+            CALENDAR_TT_TIMEOUT,
+        )
+        .await
+    }
+
     /// `vta/calendar/list/0.1` — the principal's calendar across the trust contexts the caller has standing in — `mine` entries (registered) and `notified` entries (a notification held). A page with `nextCursor` is not the whole listing.
+    #[allow(deprecated)] // 0.1 is still served; prefer `calendar_list_v0_3`
     pub async fn calendar_list(
         &self,
         req: &calendar::list::v0_1::Payload,

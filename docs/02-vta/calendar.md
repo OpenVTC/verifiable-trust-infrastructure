@@ -11,7 +11,8 @@ VTI-OPS-111 – 113); the design is [`docs/05-design-notes/vtc-events.md`](../05
 
 | Task | What it does |
 |---|---|
-| `vta/calendar/list/0.1` | The calendar, earliest first, across the contexts the caller has standing in |
+| `vta/calendar/list/0.3` | The calendar, earliest first, across the contexts the caller has standing in — with the events the principal hosts, events a person invited them to, and their action items |
+| `vta/calendar/list/0.1` | Still served; leaves out every entry it cannot state (a host's event, an action item) |
 | `vta/calendar/sync/0.1` | Read the communities now, where each context's setting allows |
 | `vta/calendar/settings/show/0.1`, `settings/update/0.1` | One context's settings: reading on or off, default reminders, quiet hours |
 | `vta/calendar/alerts/set/0.1`, `alerts/clear/0.1` | One event's own reminders |
@@ -36,6 +37,26 @@ A **`notified`** entry is an `event` notification held in the context
 ([Notifications](notifications.md)): the community, the event, and the period the notification
 states — nothing read from the event itself (VTI-CAL-020 – 022). A withdrawn notification is
 listed as withdrawn.
+
+### What only 0.3 carries
+
+- **Events the principal hosts** (VTI-CAL-025, [Events hosted by a person](hosted-events.md)):
+  each published one is a `mine` entry of the host's context, as the VTA holds it, named by
+  `host` and marked `hosting`, never with access details, reminded at its suggested reminders
+  (VTI-CAL-040 – 041; what has fired is kept per event under `hfired:`).
+- **Events a person invited the principal to** (VTI-PEV-030): for each held `event`
+  notification that opens with `vta/events/invitee/show`, the sync pass reads that host with
+  `vta/events/invitee/mine/list`, signed as the invited identifier and sent **as** it
+  (`operations::send_as::send_as_and_wait`). The reply comes back to the identifier, so it is
+  received only where this VTA collects for it; the collected reply goes to the waiter before it
+  could be dispatched as a request. The answers are held as entries named by `host`.
+- **Action items** (VTI-CAL-024): the same pass reads each community with
+  `vtc/events/meeting/actions/list` (`assignedToMe`), as the membership identifier, and holds
+  the items with a due date (`act:`), replacing what was held for that community. Each is a
+  `mine` entry at its due date, held by its community and naming its meeting; never reminded.
+
+A 0.1 answer can name only a community and carries no action item, so it leaves all of these
+out. Hosts and action items are read only where the context's reading is on (VTI-CAL-010).
 
 Everything is kept per trust context (VTI-CAL-001). A listing answers only for the contexts
 the caller has standing in, and naming another context is not an error — it is simply not

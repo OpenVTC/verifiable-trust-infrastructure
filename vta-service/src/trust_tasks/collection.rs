@@ -447,8 +447,11 @@ pub(crate) async fn answer_collected(
         }
     };
     if !matches!(classify(&received), Inbound::Request) {
-        // The VTA sends nothing as a persona, so no reply is awaited, and an
-        // error is terminal.
+        // A reply to a request this VTA sent as the identifier
+        // (`operations::send_as::send_as_and_wait`) goes to its waiter, if the
+        // party it went to signed it; anything else that is not a request is
+        // terminal and is not answered.
+        super::deliver_reply(state, body).await;
         return None;
     }
     let recipient = received["recipient"].as_str().map(str::to_string);
