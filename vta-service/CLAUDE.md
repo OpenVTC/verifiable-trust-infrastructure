@@ -1246,8 +1246,9 @@ When adding a flow, add it here and a line to the root index.
 ### HCP provider (`hcp/*/0.1`, feature `hcp`)
 - **What**: The VTA as Human Context Protocol Provider and Authorization
   Service (docs/05-design-notes/hcp.md). The provider is `vta-hcp`
-  (`AppState.hcp`, `VtaHcp`: A3's `request` module, the stub for A4–A6's
-  tasks until they land, configured by `[hcp]`); `trust_tasks/hcp.rs` is the
+  (`AppState.hcp`, `VtaHcp`: A3's `request`, A4's `entries`/`query`
+  and A5's `revoke`/`notify` modules, the stub for A6's two reads until it
+  lands, configured by `[hcp]`); `trust_tasks/hcp.rs` is the
   spine's half: it authenticates, the provider decides. Six tasks are served
   behind the feature (`grants/request`, `entries/{query,create}`,
   `grants/revoke`, `audit/read`, `disclosures/summary`); `grants/revoked` is

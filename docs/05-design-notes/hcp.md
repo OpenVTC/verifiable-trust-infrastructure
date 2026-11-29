@@ -1,8 +1,8 @@
 # The Human Context Protocol in the VTA: design
 
-**Status:** V0's VTI half is on `main` (tasks A1–A3, A5, A8, A9, X0–X4 of
-[hcp-tasks.md](hcp-tasks.md)); A4 and A6 (the client team's) are outstanding,
-and the provider delegates their tasks to `StubHcp` until they land (§2.1). The gate this note set,
+**Status:** V0's VTI half is on `main` (tasks A1–A5, A8, A9, X0–X4 of
+[hcp-tasks.md](hcp-tasks.md)); A6 is outstanding, and the provider delegates
+its two governance reads to `StubHcp` until it lands (§2.1). The gate this note set,
 no HCP code on `main` before the `hcp/*` suite's first release, is met: the
 suite was released on 2026-11-27 (see below and [hcp-plan.md](hcp-plan.md) §5).
 **Companion to:** [hcp-plan.md](hcp-plan.md) (the milestones and work
@@ -153,7 +153,9 @@ in more detail; `vta-service/CLAUDE.md` ("HCP provider") keeps the spine's.
 | A8 | No token in the duplicate-execution record, the idempotency cache or a log | `trust_tasks::hcp::{response_carries_token, reissued_on_redelivery, carries_token}`; `vta_sdk::retry_safety`; `hcp_token_census` |
 | A8 | Discovery lists the six served tasks with the feature and none without; `vta_call` refuses `hcp/*` (§9.4) | `trust_tasks::hcp_tests::hcp_9_4_*`; `vti_mcp_common::guard::never_bridged` |
 | A9 | The demo end to end over real transports, and each refusal | `vta-service/tests/it/hcp_demo.rs`, its transcript `hcp_demo.transcript.golden.txt` |
-| A4, A6 | Entries (create, lexical query, grant-scoped `ref`, `useUntil`) and the governance reads | **Outstanding** (the client team's). `VtaHcp` delegates `query_entries`, `create_entry`, `read_audit` and `disclosures_summary` to `StubHcp` (`vta-hcp/src/vta_provider.rs`) |
+| A4 | A query returns at most min(`maxEntries`, 20) of the grant's entries for its purpose, never padded, in lexical relevance order with recency breaking ties, each a `Disclosure` under a grant-scoped `ref` with `useUntil` = min(+1 h, the grant's `expiresAt`); `context.read` recorded first, failing closed (§6, question 58) | `vta_hcp::query::query`, `vta_hcp::refs::disclosure_ref`, `vta_hcp::entries::use_until` |
+| A4 | A create is `person-declared` only (`model-inferred` refused `malformedRequest`, HCP 15.1); under a token it needs `write` on every category and the grant's subject; no token is stored; a re-delivered document gets the original answer and no second `context.created` | `vta_hcp::entries::create`, `vta_hcp::refs::entry_id_for_write`; `trust_tasks::hcp::handle_entries_create` (the write check, `permittedPurposes`) |
+| A6 | The governance reads | **Outstanding**. `VtaHcp` delegates `read_audit` and `disclosures_summary` to `StubHcp` (`vta-hcp/src/vta_provider.rs`) |
 
 ## 3. Roles and components
 

@@ -1,8 +1,9 @@
 //! [`VtaHcp`]: the real [`HcpProvider`], one task module per method group.
 //!
 //! Requirements: as each task module states (HCP 6.1 in [`crate::request`],
-//! 6.2 in [`crate::revoke`] and [`crate::notify`]); the stub's for A4 and A6
-//! until they land.
+//! 6.2 in [`crate::revoke`] and [`crate::notify`], 5.2.1 and 5.2.3 in
+//! [`crate::query`] and [`crate::entries`]); the stub's for A6 until it
+//! lands.
 //!
 //! Each method calls the leaf module that implements its task (hcp.md §3;
 //! hcp-tasks.md):
@@ -11,7 +12,7 @@
 //! |---|---|---|
 //! | `request_grant`, `record_decision` | [`crate::request`] | A3 |
 //! | `revoke_grant`, `notice_answered` | [`crate::revoke`], [`crate::notify`] | A5 |
-//! | `query_entries`, `create_entry` | [`StubHcp`] until A4 | A4 |
+//! | `query_entries`, `create_entry` | [`crate::query`], [`crate::entries`] | A4 |
 //! | `read_audit`, `disclosures_summary` | [`StubHcp`] until A6 | A6 |
 //!
 //! A task still on the stub keeps the stub's behaviour exactly, so a module
@@ -57,24 +58,22 @@ impl HcpProvider for VtaHcp {
         crate::request::record_decision(ctx, hold, decision).await
     }
 
-    // A4 replaces this delegation with `entries::query`.
     async fn query_entries(
         &self,
         ctx: &HcpCtx<'_>,
         grant: &VerifiedGrant,
         payload: &entries_query::Payload,
     ) -> Result<entries_query::Response, HcpError> {
-        self.stub.query_entries(ctx, grant, payload).await
+        crate::query::query(ctx, grant, payload).await
     }
 
-    // A4 replaces this delegation with `entries::create`.
     async fn create_entry(
         &self,
         ctx: &HcpCtx<'_>,
         author: EntryAuthor,
         payload: entries_create::Payload,
     ) -> Result<entries_create::Response, HcpError> {
-        self.stub.create_entry(ctx, author, payload).await
+        crate::entries::create(ctx, author, payload).await
     }
 
     async fn revoke_grant(

@@ -9,6 +9,7 @@
 //! | [`OutsideGrant`](HcpError::OutsideGrant), [`WrongClient`](HcpError::WrongClient), [`NotPermitted`](HcpError::NotPermitted) | `permissionDenied` | [`PERMISSION_DENIED_MESSAGE`], whatever the reason (HCP 5.5, SPEC §8.2.1) |
 //! | [`ProofRequired`](HcpError::ProofRequired) | `proofRequired` | fixed |
 //! | [`Malformed`](HcpError::Malformed) | `malformedRequest` (HCP "invalid request"; there is no `invalidRequest`) | the cause's public wording |
+//! | [`IdConflict`](HcpError::IdConflict) | `idConflict` (HCP "conflict", 9.6) | fixed |
 //! | [`CredentialInvalid`](HcpError::CredentialInvalid) | `hcp:credentialInvalid`, `retryable: false`, where declared | which check failed |
 //! | [`AuditUnavailable`](HcpError::AuditUnavailable), [`SubjectUnavailable`](HcpError::SubjectUnavailable) | `unavailable` | fixed |
 //! | [`Internal`](HcpError::Internal) | `internalError` | fixed; the cause goes to the log only |
@@ -62,6 +63,8 @@ pub enum OutsideGrantCause {
     Action,
     /// An entry that does not exist, or is not visible under the grant.
     UnknownEntry,
+    /// A write about a subject other than the grant's (HCP 5.2.3).
+    Subject,
 }
 
 /// Why a request is not permitted, other than a grant's scope or a token's
@@ -131,6 +134,11 @@ pub enum HcpError {
     /// vocabulary, chosen at the call site from the specification's own words.
     #[error("malformed request: {0}")]
     Malformed(&'static str),
+
+    /// A document `id` the provider has acted on, sent again with different
+    /// content → `idConflict` (HCP 9.6 "conflict"; SPEC §7.2 item 11).
+    #[error("document id reused with different content")]
+    IdConflict,
 
     /// An entry's content credential failed verification →
     /// `hcp:credentialInvalid`, where the task declares it. The text names
@@ -252,6 +260,11 @@ impl HcpError {
                 false,
             ),
             Self::Malformed(why) => standard(StandardCode::MalformedRequest, why, false),
+            Self::IdConflict => standard(
+                StandardCode::IdConflict,
+                "this document id was used before with different content",
+                false,
+            ),
             Self::CredentialInvalid(why) => match declared(type_uri, family::CREDENTIAL_INVALID) {
                 Some(code) => HcpRefusal {
                     code: RefusalCode::Declared(code),
