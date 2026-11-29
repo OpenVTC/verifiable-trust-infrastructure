@@ -173,6 +173,8 @@ pub(crate) mod transport;
 mod calendar;
 /// `vta/collection/*` and what the VTA answers as a persona it collects for.
 pub(crate) mod collection;
+/// Events hosted by a person (`vta/events/*`, VTI-PEV-001 – 043).
+mod hosted_events;
 #[cfg(feature = "webvh")]
 pub(crate) mod hosting_account;
 pub(crate) mod notifications;
@@ -3262,6 +3264,23 @@ dispatch_table! {
         [ Mutating Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_CALENDAR_BUSY_SHARE_0_1 => calendar::handle_busy_share
         [ Mutating None false ],
+    // ─── Events hosted by a person (`vta/events/*`, VTI-PEV-001 – 043) ────
+    // The principal's client manages the events this VTA holds under a persona; classes as
+    // each specification declares them. An event discloses its own metadata.
+    vta_sdk::trust_tasks::TASK_VTA_EVENTS_CREATE_0_1 => hosted_events::handle_create
+        [ Mutating Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_EVENTS_UPDATE_0_1 => hosted_events::handle_update
+        [ Mutating Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_EVENTS_PUBLISH_0_1 => hosted_events::handle_publish
+        [ Mutating Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_EVENTS_CANCEL_0_1 => hosted_events::handle_cancel
+        [ Mutating Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_EVENTS_DELETE_0_1 => hosted_events::handle_delete
+        [ Mutating Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_EVENTS_LIST_0_1 => hosted_events::handle_list
+        [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_EVENTS_SHOW_0_1 => hosted_events::handle_show
+        [ None Metadata false ],
     // ─── Collection (`vta/collection/*`, VTI-NTF-080 – 098) ────────
     // Who holds each persona DID's one mediator connection. Served whether or
     // not collection by default is on (VTI-NTF-097); the listing discloses

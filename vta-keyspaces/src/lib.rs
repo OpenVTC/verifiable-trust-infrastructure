@@ -425,11 +425,14 @@ pub const COLLECTION: &str = "collection";
 /// (`ent:<ctx>\0<community>\0<eventId>`, with the reminders already fired), where each
 /// community's last read stands (`mark:<ctx>\0<community>`), the principal's own reminders
 /// (`alert:…`), kept receipts exactly as received (`rcpt:<ctx>\0<id>`, by digest
-/// `rcptdig:…`), the choices to share busy times (`busy:…`); and the feeds (`feed:<id>`,
-/// whose address is kept only as a digest, `feeddig:<digest>`).
+/// `rcptdig:…`), the choices to share busy times (`busy:…`), the events the principal hosts
+/// outside any community (`vta/events/*`, VTI-PEV-001: `pev:<ctx>\0<eventId>`, indexed by
+/// `pevid:<eventId>`); and the feeds (`feed:<id>`, whose address is kept only as a digest,
+/// `feeddig:<digest>`).
 ///
 /// In [`BACKED_UP`]: receipts are evidence the community will not hand out again
-/// (VTI-CAL-032), and settings, alerts and feeds are the principal's own choices.
+/// (VTI-CAL-032), settings, alerts and feeds are the principal's own choices, and a hosted
+/// event exists nowhere else.
 pub const CALENDAR: &str = "calendar";
 
 /// The watches this VTA holds for its principal's clients (`rooms/keys/watch/0.1`): one

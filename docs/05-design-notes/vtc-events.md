@@ -630,7 +630,7 @@ conformance witness, as every family does.
 | **5 Anonymous registration, recurrence** | registration by PCS proof and tag, and persona registration (decision 17); recurring series (overrides, this-and-following). |
 | **6 Attachments and meetings** | event room via binding; board audience; agenda, chair, roll call, quorum, motions as elections, minutes, action items in the assignee's calendar; scheduling polls; public pages and public ICS on the community website. |
 | **7 Booking pages** | "book a meeting with me" (decision 28): pages, meeting types, availability with exceptions, tiers for members, known parties and guests, free slots, book / reschedule / cancel, approval per tier, busy blocks from the host's VTA. Team pages (round-robin, everyone) after. |
-| **8 Events hosted by a person** | `vta/events/*`: a member's VTA holds an event for their contacts (decision 24). |
+| **8 Events hosted by a person** | `vta/events/*`: a member's VTA holds an event for their contacts (decision 24). **Built:** the event lifecycle (`create`, `update`, `publish`, `cancel`, `delete`, `list`, `show`). **Open:** invitations, which need the VTA to send as a persona, and the invitees' operations, which VTI-NTF-087 refuses at a collected identifier as the specification stands (`docs/02-vta/hosted-events.md`). |
 | **9 Later** | multi-session events (sessions, tracks, speakers, personal agenda); find-a-time across several members' VTAs; bookable resources; feedback forms. |
 
 ## Settled (2026-11-27)

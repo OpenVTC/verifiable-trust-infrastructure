@@ -1576,6 +1576,8 @@ pub async fn purge_context(ks: &KeyspaceHandle, context: &str) -> Result<usize, 
             removed += 1;
         }
     }
+    // The events the principal hosts in the context go with it (VTI-PEV-001).
+    removed += crate::operations::hosted_events::purge_context(ks, context).await?;
     for (k, raw) in ks.prefix_iter_raw("feed:").await? {
         let Ok(mut feed) = serde_json::from_slice::<Feed>(&raw) else {
             continue;

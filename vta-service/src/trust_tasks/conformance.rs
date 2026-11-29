@@ -3429,6 +3429,72 @@ fn table() -> Vec<(&'static str, Conformance)> {
                                    "enabled": true } })
             ),
         ),
+        // ─── vta/events/* (events hosted by a person) ────────────
+        (
+            uris::TASK_VTA_EVENTS_CREATE_0_1,
+            checked!(
+                specs::vta::events::create::v0_1::Payload,
+                specs::vta::events::create::v0_1::Response,
+                json!({ "contextId": "friends", "host": PEV_HOST, "title": "Friday dinner",
+                        "when": pev_when(), "registration": { "mode": "open", "capacity": 6 },
+                        "roster": "visible", "access": { "notes": "Ring the top bell." } }),
+                json!({ "event": pev_event("draft") })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_UPDATE_0_1,
+            checked!(
+                specs::vta::events::update::v0_1::Payload,
+                specs::vta::events::update::v0_1::Response,
+                json!({ "eventId": PEV_EVENT, "title": "Dinner, moved", "when": pev_when() }),
+                json!({ "event": pev_event("published") })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_PUBLISH_0_1,
+            checked!(
+                specs::vta::events::publish::v0_1::Payload,
+                specs::vta::events::publish::v0_1::Response,
+                json!({ "eventId": PEV_EVENT }),
+                json!({ "event": pev_event("published") })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_CANCEL_0_1,
+            checked!(
+                specs::vta::events::cancel::v0_1::Payload,
+                specs::vta::events::cancel::v0_1::Response,
+                json!({ "eventId": PEV_EVENT, "reason": "Snowed in." }),
+                json!({ "event": pev_event("cancelled") })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_DELETE_0_1,
+            checked!(
+                specs::vta::events::delete::v0_1::Payload,
+                specs::vta::events::delete::v0_1::Response,
+                json!({ "eventId": PEV_EVENT }),
+                json!({ "eventId": PEV_EVENT, "deleted": true })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_LIST_0_1,
+            checked!(
+                specs::vta::events::list::v0_1::Payload,
+                specs::vta::events::list::v0_1::Response,
+                json!({ "contextIds": ["friends"], "statuses": ["published"], "limit": 20 }),
+                json!({ "items": [pev_event("published")] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_SHOW_0_1,
+            checked!(
+                specs::vta::events::show::v0_1::Payload,
+                specs::vta::events::show::v0_1::Response,
+                json!({ "eventId": PEV_EVENT }),
+                json!({ "event": pev_event("published"), "invitations": [] })
+            ),
+        ),
         // ─── vta/collection/* ────────────────────────────────────
         (
             uris::TASK_VTA_COLLECTION_CLAIM_0_1,
@@ -7650,6 +7716,37 @@ pub(super) fn request_payload_for(uri: &str) -> Option<Value> {
 }
 
 // ─── The sweep ───────────────────────────────────────────────────────────
+
+// ─── vta/events/* fixtures ──────────────────────────────────────────────
+
+const PEV_HOST: &str = "did:webvh:QmAda:ada.example:dinner";
+const PEV_EVENT: &str = "evt_FridayDinner2611000";
+
+fn pev_when() -> Value {
+    json!({ "start": "2026-12-04T19:00:00", "timeZone": "Europe/London", "duration": "PT3H" })
+}
+
+/// A `VtaEvent` as this VTA answers it.
+fn pev_event(status: &str) -> Value {
+    let mut e = crate::operations::hosted_events::draft_from(
+        &json!({ "contextId": "friends", "host": PEV_HOST, "title": "Friday dinner",
+                 "when": pev_when(), "placeSummary": "Leeds",
+                 "registration": { "mode": "open", "capacity": 6 }, "roster": "visible",
+                 "access": { "notes": "Ring the top bell." }, "suggestedReminderMinutes": [1440] }),
+        chrono::Utc::now(),
+    );
+    e.event_id = PEV_EVENT.into();
+    e.status = status.into();
+    if status != "draft" {
+        e.published_at = Some(chrono::Utc::now());
+    }
+    if status == "cancelled" {
+        e.sequence = 1;
+        e.cancelled_at = Some(chrono::Utc::now());
+        e.cancel_reason = Some("Snowed in.".into());
+    }
+    e.to_wire(true)
+}
 
 // ─── vta/calendar/* fixtures ────────────────────────────────────────────
 
