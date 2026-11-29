@@ -4,6 +4,7 @@ pub mod auth;
 pub(crate) mod community;
 pub(crate) mod credential_exchange;
 pub(crate) mod did_log;
+pub(crate) mod events_public;
 pub(crate) mod health;
 pub(crate) mod member_portal;
 pub(crate) mod oid4vp;
@@ -1213,6 +1214,12 @@ fn build_unauth_routes(trust_xff_cidrs: &[IpNetwork]) -> OpenApiRouter<AppState>
         // `[oid4vp] max_response_bytes`, not this chain's cap.
         .routes(routes!(oid4vp::request_object))
         .routes(routes!(oid4vp::response))
+        // The community's public event pages (VTI-EVT-280 – 282): the events made public, as
+        // an iCalendar feed and as schema.org data for its website. Read without a Trust Task
+        // by calendar applications and search engines, so unauthenticated, and behind the
+        // governor: each read projects every public event.
+        .routes(routes!(events_public::public_ics))
+        .routes(routes!(events_public::public_json_ld))
         // The bearer → cookie bridge (`vtc/auth/admin-session/0.2`) has no
         // route: its specification declares `proof` REQUIRED, so it is served
         // only as a signed document on `POST /v1/trust-tasks`
@@ -1646,6 +1653,16 @@ mod openapi_tests {
             "/v1/oid4vp/response/{session}",
             "OpenID4VP response_uri: the wallet posts its encrypted direct_post.jwt answer              (VTI-OPS-095). Its twin is vtc/join-requests/wallet-session/status/0.1",
         ),
+        (
+            "GET",
+            "/v1/events/public.ics",
+            "the public calendar feed (iCalendar, RFC 5545): read by calendar applications,              which sign nothing (VTI-EVT-282). Its twin is vtc/events/publication/set/0.1",
+        ),
+        (
+            "GET",
+            "/v1/events/public.jsonld",
+            "the public events as schema.org data for the community's website, read by              browsers and search engines without a Trust Task (VTI-EVT-282)",
+        ),
     ];
 
     /// A WebAuthn ceremony step: the browser's `navigator.credentials` API
@@ -1781,6 +1798,10 @@ mod openapi_tests {
         // and single-use, and the response decrypts only under its key.
         ("GET", "/v1/oid4vp/request/{session}"),
         ("POST", "/v1/oid4vp/response/{session}"),
+        // The public event pages (VTI-EVT-282): unauthenticated by design, and each read
+        // projects every public event, so behind the governor.
+        ("GET", "/v1/events/public.ics"),
+        ("GET", "/v1/events/public.jsonld"),
     ];
 
     /// Unauthenticated operations intentionally left OFF the governed chain

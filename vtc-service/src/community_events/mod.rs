@@ -35,6 +35,8 @@ pub mod identity;
 pub mod invitations;
 pub mod meetings;
 pub mod policy;
+pub mod polls;
+pub mod publication;
 pub mod series;
 pub mod ticket_door;
 pub mod tickets;
@@ -1427,6 +1429,10 @@ pub fn spawn_sweeper(state: AppState, mut shutdown: tokio::sync::watch::Receiver
             let days = state.config.read().await.events.answers_retention_days;
             if let Err(e) = sweep_answers(&state, days).await {
                 tracing::warn!(error = %e, "events retention sweep failed; it runs again within the hour");
+            }
+            // A closed poll's answers, on the same schedule (VTI-EVT-273).
+            if let Err(e) = polls::sweep_answers(&state, days).await {
+                tracing::warn!(error = %e, "poll retention sweep failed; it runs again within the hour");
             }
             if let Err(e) = reconcile_reports(&state).await {
                 tracing::warn!(error = %e, "event reports could not be raised on the action list; the next pass tries again");

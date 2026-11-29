@@ -1095,6 +1095,36 @@ type_uri = "https://trusttasks.org/spec/vtc/events/personas/withdraw/0.1"
 digest = "sha256:2aef218df2a6cbde00ae777bfa27fed7b997ff93a1069737905f5d68505adac0"
 
 [[task]]
+slug = "vtc/events/polls/answer"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/polls/answer/0.1"
+digest = "sha256:63005e1b7882cdbf849a1ec71621fafacdfd9cc0465d70acc65dd192d6d75b7d"
+
+[[task]]
+slug = "vtc/events/polls/close"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/polls/close/0.1"
+digest = "sha256:f3ff251fc6f727df487397db9b1ead8667898588cdb085bd87a893263ced32dc"
+
+[[task]]
+slug = "vtc/events/polls/create"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/polls/create/0.1"
+digest = "sha256:4fa74738c565754cc92d4c456895c2a8c5d7e38a4f05bf5a1f24823cfbd6ee56"
+
+[[task]]
+slug = "vtc/events/polls/show"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/polls/show/0.1"
+digest = "sha256:88f7b95f11214a85e0af3d59d1991c853eedae9ac982aa97ee6ef4ff32d711bb"
+
+[[task]]
+slug = "vtc/events/publication/set"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/publication/set/0.1"
+digest = "sha256:26cf9e15f9ab4b518a443b97d8c8c30dc1f0e937dff9c4f20763f712b1f0f64e"
+
+[[task]]
 slug = "vtc/events/publish"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/vtc/events/publish/0.4"
