@@ -35,6 +35,14 @@ tasks, sync, reminders, feeds, receipts and `export`, with `pnm calendar`
 plugin's and OpenVTC's views and the vta-mcp / vtc-mcp tools. One requirement is not met and
 is recorded as a divergence: sending busy times (no `busy/put` task until phase 7).
 
+**Phase 7 (booking pages) is implemented at the community**: all eleven `vtc/booking/*/0.1`
+tasks — pages with meeting types, availability and tiers proven never asserted; free slots;
+book, reschedule and cancel, each a booking event only its two parties see; and the
+community's side of busy time, `busy/put`
+([`docs/03-vtc/booking.md`](../03-vtc/booking.md)). Still to come in the phase: the VTA
+sending busy time while its principal's choice stands, the portal and console pages, and team
+pages.
+
 Mockups and the infographic (what it brings, how it works, user flows, seven screens):
 <https://claude.ai/artifact/Fs3SHDdLRSXjdt5xXEzVYX>.
 

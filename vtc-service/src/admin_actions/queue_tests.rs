@@ -654,6 +654,7 @@ async fn reported_event(state: &AppState) -> (String, String) {
         identified: false,
         related_to: Vec::new(),
         anonymity: None,
+        booking: None,
         created_by: "dir_creator0000000000".into(),
     };
     ce::put_event(&state.events_ks, &ev).await.unwrap();

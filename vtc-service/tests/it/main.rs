@@ -45,6 +45,7 @@ mod backup;
 mod backup_didcomm;
 mod badges;
 mod board_tasks;
+mod booking;
 mod ceremonies_list;
 mod ceremony_execute;
 mod cnm_vtc_admin_live;

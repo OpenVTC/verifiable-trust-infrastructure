@@ -1348,12 +1348,54 @@ When adding a flow, add it here and a line to the root index.
   toward attendance or offered a badge (`door::check_in_counts`). `anonymity` on every event
   answer is computed when read (`event_wire_live`), never stored — only the event's PCS
   identity, minted at publish, is.
-- **Not yet**: booking pages — see the design note. A revoked invitation is kept, so the sweeper never re-invites from it.
+- **Not yet**: nothing of the plan's phases 1 – 7 at the community beyond the portal and console
+  pages for booking — see the design note. A revoked invitation is kept, so the sweeper never
+  re-invites from it.
 - **Code**: `vtc-service/src/community_events/{mod,hosts,policy,invitations,identity,door,tickets,series}.rs`,
   `vtc-service/src/trust_tasks/community_event_tasks.rs` (not `event_tasks.rs`, which is the
   console's live channel), `vtc-service/policies/default/events.rego`,
   `vtc-service/tests/it/{community_events,community_events_door,community_events_series}.rs`.
 - **Docs**: `docs/03-vtc/events.md`, `docs/05-design-notes/vtc-events.md`.
+
+### VTC booking pages (`vtc/booking/*`, VTI-BKG-001 – 053)
+- **What**: a member's page where others book time with them — meeting types, weekly
+  availability in the host's zone with dated exceptions, and per meeting type a rule for each
+  of three tiers (`members`, `known`, `guests`). `[events] booking_pages` (default on, wherever
+  events are) turns it off: every task then answers `bookingOff` or as if nothing existed.
+- **A booking is an event** (VTI-BKG-050): `bookings/book` makes an unlisted `meeting` in the
+  community calendar, roster `hidden`, `EventRecord::booking` set. A booking event is **run by
+  its page's host alone** (`Viewer::hosts` checks `created_by`, never the calendar runners or
+  an appointment; `hosts::entries` answers `[created_by]`), admitted by **nobody's audience**
+  (`Viewer::in_audience_of` — never test `in_audience(&ev.audience)` on an event that may be a
+  booking), and takes no invitation, link or appointed host. The booker is registered `going`
+  (or `pending` where the tier needs approval, decided with `vtc/events/registrations/decide`);
+  the **host is registered `going` too**, so `vtc/events/mine/list` carries it to the host's
+  agent. A booking's time is its event's and its status its booker's registration's, read when
+  answered — a host's `vtc/events/update` is what the booking says. Cancel = cancel the event.
+- **Tiers are proven, never asserted** (VTI-BKG-031, `booking::placement`): membership, else a
+  partner's credential presented with the request (verified first; one that fails, or names no
+  partner a known rule admits, is `presentationInvalid`) or a relationship in force, else the
+  page's link code (`linkCode`, the trigger link's `_id`). The link code is kept on the page and
+  shown to the host only.
+- **Slots** (`booking::Offer`): the tier's availability within the page's, stepping by the
+  meeting's length; notice, horizon (60 days), daily cap and booker limit; clear of buffers
+  around every live booking on the host's pages, the host's events (registered or appointed;
+  series expanded) and the busy time their agent supplied. `judge` maps one start to
+  `slotNotOffered` / `slotTaken` / `limitReached`; booking holds `community_events::WRITE_LOCK`
+  across judge and write.
+- **Busy time** (`busy/put`, VTI-BKG-040, 041): only from the host's membership identifier;
+  merged, quarter hours, ≤ 90 days (`booking::check_busy`); replaces the last, empty withdraws;
+  read only as an absence of slots — never answered, never audited by content.
+- **Departure** (VTI-BKG-003): `booking::on_departure` (called from `ceremony::execute`) deletes
+  the host's pages, cancelling bookings not yet started; `pages/delete` does the same.
+- **Policy**: the `events` policy is asked last on `pages/create` / `update` with
+  `input.operation` `bookingPageCreate` / `bookingPageUpdate` and `input.page`
+  (`policy::decide_page`).
+- **Storage**: the `events` keyspace, prefixes `bkp:` / `bkph:` (pages), `bkg:` / `bkgp:` /
+  `bkgb:` (bookings), `bkbusy:` (busy time).
+- **Code**: `vtc-service/src/booking/mod.rs`, `vtc-service/src/trust_tasks/booking_tasks.rs`
+  (a child of `community_event_tasks`), `vtc-service/tests/it/booking.rs`.
+- **Docs**: `docs/03-vtc/booking.md`, `docs/05-design-notes/vtc-events.md` (decision 28).
 
 ### VTC notifications (`notifications/*`, VTI-NTF-040 – 063)
 - **What**: The community as **originator** of the `election` kind — an election under a

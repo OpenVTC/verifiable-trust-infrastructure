@@ -100,6 +100,10 @@ pub struct EventsConfig {
     /// admission nothing else covers is withdrawn. Default 90.
     #[serde(default = "ninety")]
     pub room_retention_days: u32,
+    /// Booking pages (`vtc/booking/*`, VTI-BKG-001 – 053, [`crate::booking`]): whether members
+    /// may offer pages where others book time with them. Default on, wherever events are.
+    #[serde(default = "yes")]
+    pub booking_pages: bool,
 }
 
 fn twenty() -> u32 {
@@ -130,6 +134,7 @@ impl Default for EventsConfig {
             anonymous: false,
             anonymity_floor: 10,
             room_retention_days: 90,
+            booking_pages: true,
         }
     }
 }
@@ -548,6 +553,11 @@ pub struct EventRecord {
     /// On a published `anonymous` event: `EventAnonymity` (VTI-EVT-213).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anonymity: Option<Value>,
+    /// On a booking: the booking it is (VTI-BKG-050, [`crate::booking`]). Its audience is the
+    /// page's host and the booker only: nobody is admitted by its `audience`, its calendar's
+    /// runners do not run it, and its only host is `created_by`, the page's host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub booking: Option<String>,
     pub sequence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_reason: Option<String>,
@@ -711,6 +721,13 @@ impl EventRecord {
     #[must_use]
     pub fn threshold(&self) -> u32 {
         self.count_threshold.unwrap_or(DEFAULT_COUNT_THRESHOLD)
+    }
+
+    /// Whether this event is a booking (VTI-BKG-050): seen only by its page's host and its
+    /// booker, never through its audience.
+    #[must_use]
+    pub fn is_booking(&self) -> bool {
+        self.booking.is_some()
     }
 }
 
@@ -1698,9 +1715,14 @@ impl Viewer {
             || self.can(Capability::GroupsManage, Some(&at))
     }
 
-    /// Runs `ev`: its calendar's runners, or a host by appointment (VTI-EVT-070).
+    /// Runs `ev`: its calendar's runners, or a host by appointment (VTI-EVT-070). A booking is
+    /// run by its page's host alone (VTI-BKG-050): its audience is the host and the booker, so
+    /// neither a calendar runner nor an appointment reaches it.
     #[must_use]
     pub fn hosts(&self, ev: &EventRecord, cal: Option<&Calendar>) -> bool {
+        if ev.is_booking() {
+            return self.active_member && self.entry_id.as_deref() == Some(ev.created_by.as_str());
+        }
         cal.is_some_and(|c| self.runs_calendar(c))
             || self.can(
                 Capability::EventsManage,
@@ -1726,6 +1748,13 @@ impl Viewer {
         self.entry
             .as_ref()
             .is_some_and(|e| crate::acl::appointment::appointed(e, role.kind(), &ev.event_id))
+    }
+
+    /// `ev`'s audience admits them (VTI-EVT-020). A booking's audience is its two parties, whom
+    /// a host's standing and a registration admit; nobody else (VTI-BKG-050).
+    #[must_use]
+    pub fn in_audience_of(&self, ev: &EventRecord, schema: &[FieldDef]) -> bool {
+        !ev.is_booking() && self.in_audience(&ev.audience, schema)
     }
 
     /// The audience admits them (VTI-EVT-020): an active member whom the scope and the rule
@@ -2299,6 +2328,7 @@ mod tests {
             identified: false,
             related_to: Vec::new(),
             anonymity: None,
+            booking: None,
             created_by: "dir_creator".into(),
         }
     }

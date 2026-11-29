@@ -222,6 +222,8 @@ How to operate and integrate against a VTC.
   per accepted idea.
 - **[Community events](03-vtc/events.md)** — calendars, events, registration
   and the waitlist, the roster setting, hosts, reports.
+- **[Booking pages](03-vtc/booking.md)** — "book a meeting with me": a
+  member's page, tiers proven not asserted, slots clear of busy time.
 - **[Rooms the community owns](03-vtc/community-rooms.md)** — turning on
   community-owned data rooms and running one.
 - **[Room storage](03-vtc/room-storage.md)** — storage configs (local, S3,

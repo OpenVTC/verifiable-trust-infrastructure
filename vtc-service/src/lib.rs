@@ -31,6 +31,7 @@ pub mod auth;
 pub mod backup;
 pub mod badges;
 pub mod boards;
+pub mod booking;
 pub mod capability_modules;
 pub mod ceremony;
 pub mod community;

@@ -621,6 +621,11 @@ const DESTRUCTIVE_VERBS: &[&str] = &[
 const MUTATING_VERBS: &[&str] = &[
     // `vta/calendar/sync`: reads the principal's communities now and rewrites the calendar.
     "sync",
+    // `vtc/booking/bookings/book` / `reschedule`: book a slot on a member's booking page, or
+    // move a booking to another (VTI-BKG-050 – 052). Each makes or moves an event; nothing is
+    // destroyed (a booking is ended by `cancel`).
+    "book",
+    "reschedule",
     // `vta/pcs/member/enrol-request` / `enrol-accept`: the member's agent asks a community for,
     // and accepts, a class credential for the period (VTI-EVT-212). It holds a blind credential
     // and discloses nothing beyond membership of the class; destroys nothing.
