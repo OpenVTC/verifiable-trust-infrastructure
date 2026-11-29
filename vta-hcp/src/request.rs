@@ -58,10 +58,13 @@ use crate::model::{
     ClientRegistration, ConsentEvidence, GrantId, GrantRecord, HoldEnd, HoldKey, HoldRecord,
     HoldState, TokenRecord,
 };
-use crate::policy::{HcpPolicy, MAX_TEMPORARY_GRANT, NO_ENDPOINT_USE_UNTIL};
+use crate::policy::{
+    APPROVAL_COLLECT_WINDOW, HcpPolicy, MAX_TEMPORARY_GRANT, NO_ENDPOINT_USE_UNTIL,
+};
 use crate::provider::{
     ConsentAsk, ConsentDecision, ConsentStatus, GrantRequest, GrantRequestOutcome, IssuedGrant,
 };
+use crate::store::HcpStores;
 use crate::token::AccessToken;
 use crate::wire::grants_request;
 
@@ -599,6 +602,60 @@ pub async fn request_grant(
         #[allow(unreachable_patterns)]
         _ => Err(HcpError::Internal("unknown hold state".into())),
     }
+}
+
+/// Until when the VTA remembers `hold`'s thread (hcp.md §5.2, §10; the suite's
+/// rule 6 and "After approval"): the last instant a resubmission on it could be
+/// answered with anything but a refusal, and the resubmission window after it.
+///
+/// A resubmission is answered with a grant or a token only while the hold is
+/// pending (until `expires_at`), while an approval written before then is
+/// collected (at most [`APPROVAL_COLLECT_WINDOW`] later, so the grant's first
+/// response is no later than that), and for `resubmit_window` after the first
+/// response. Past this instant every resubmission on the thread is refused,
+/// whatever the hold's state, so its record may go: a request on the thread
+/// after that is a new request, and is put to the person again.
+#[must_use]
+pub fn remembered_until(policy: &HcpPolicy, hold: &HoldRecord) -> DateTime<Utc> {
+    hold.expires_at + std_to_chrono(APPROVAL_COLLECT_WINDOW) + std_to_chrono(policy.resubmit_window)
+}
+
+/// What one [`sweep_ended_holds`] pass removed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SweptHolds {
+    /// Holds forgotten.
+    pub holds: usize,
+    /// `consent:` rows forgotten with their hold.
+    pub consents: usize,
+}
+
+/// Forget every hold the VTA no longer needs to remember
+/// ([`remembered_until`] has passed), and every `consent:` row whose hold is
+/// gone. Run on the VTA's own sweep; never a refusal or an audit event, since
+/// nothing about a grant changes (a grant, its tokens and its tombstone have
+/// their own lives).
+pub async fn sweep_ended_holds(
+    stores: &HcpStores,
+    policy: &HcpPolicy,
+    now: DateTime<Utc>,
+) -> Result<SweptHolds, HcpError> {
+    let mut swept = SweptHolds::default();
+    for hold in stores.holds().await? {
+        if now >= remembered_until(policy, &hold) {
+            stores.remove_hold(&hold.key).await?;
+            swept.holds += 1;
+        }
+    }
+    // Read each hold again rather than trusting the pass above: a hold put
+    // since then has its `consent:` row written after it (the spine raises the
+    // consent once the provider has stored the hold), and must keep it.
+    for (digest, key) in stores.consent_holds().await? {
+        if stores.hold(&key).await?.is_none() {
+            stores.remove_consent_hold(&digest).await?;
+            swept.consents += 1;
+        }
+    }
+    Ok(swept)
 }
 
 /// The person approved: register the client if it is not yet, audit

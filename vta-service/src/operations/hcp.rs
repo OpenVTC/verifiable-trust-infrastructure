@@ -17,6 +17,10 @@
 //! - [`rebuild_index_after_restore`]: the HCP read index is excluded from
 //!   backup (hcp.md §7, §10), so a restore rebuilds it from the audit chain it
 //!   carried.
+//! - [`sweep_loop`]: forgets the holds the VTA no longer needs to remember,
+//!   with their `consent:` rows (`vta_hcp::request::sweep_ended_holds`; hcp.md
+//!   §5.2, §10). The one owner of that removal; the request path never
+//!   deletes a hold.
 
 use std::sync::Arc;
 
@@ -148,6 +152,43 @@ pub fn policy_from(
         })
         .transpose()?;
     Ok(policy)
+}
+
+/// How often [`sweep_loop`] looks for holds to forget. A hold is remembered
+/// for over an hour after its last answerable resubmission, so a minute's lag
+/// is nothing.
+const HOLD_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// One pass: forget every hold past `vta_hcp::request::remembered_until`, and
+/// every `consent:` row whose hold is gone. A failed pass is logged and tried
+/// again next time; nothing depends on it but the keyspace's size.
+pub async fn sweep_holds(state: &crate::server::AppState) {
+    match vta_hcp::request::sweep_ended_holds(
+        &state.hcp.stores,
+        &state.hcp.policy,
+        chrono::Utc::now(),
+    )
+    .await
+    {
+        Ok(s) if s.holds == 0 && s.consents == 0 => {}
+        Ok(s) => tracing::debug!(
+            holds = s.holds,
+            consents = s.consents,
+            "forgot hcp holds no resubmission can reach"
+        ),
+        Err(e) => tracing::warn!(error = %e, "hcp hold sweep failed; retrying next pass"),
+    }
+}
+
+/// Run [`sweep_holds`] every [`HOLD_SWEEP_INTERVAL`] for the life of the
+/// process. Spawned once at startup, off the startup path, and ended at
+/// shutdown (`server::run`).
+pub async fn sweep_loop(state: crate::server::AppState) {
+    let mut tick = tokio::time::interval(HOLD_SWEEP_INTERVAL);
+    loop {
+        tick.tick().await;
+        sweep_holds(&state).await;
+    }
 }
 
 fn hcp_to_app(e: HcpError) -> AppError {

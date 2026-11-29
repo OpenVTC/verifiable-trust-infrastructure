@@ -230,6 +230,37 @@ impl HcpStores {
         Ok(self.holds.get(consent_key(digest)).await?)
     }
 
+    /// Every hold, whatever its thread or state.
+    pub async fn holds(&self) -> Result<Vec<HoldRecord>, HcpError> {
+        all_under(&self.holds, "hold:").await
+    }
+
+    /// Forget a hold ([`crate::request::sweep_ended_holds`] only).
+    pub async fn remove_hold(&self, key: &HoldKey) -> Result<(), HcpError> {
+        Ok(self.holds.remove(hold_key(key)).await?)
+    }
+
+    /// Every `consent:` row: the task-consent digest and the hold it decides.
+    pub async fn consent_holds(&self) -> Result<Vec<(String, HoldKey)>, HcpError> {
+        let rows = self.holds.prefix_iter_raw("consent:".to_owned()).await?;
+        rows.into_iter()
+            .map(|(k, v)| {
+                let digest = String::from_utf8_lossy(&k)
+                    .strip_prefix("consent:")
+                    .unwrap_or_default()
+                    .to_owned();
+                serde_json::from_slice(&v)
+                    .map(|key| (digest, key))
+                    .map_err(|e| HcpError::Internal(format!("corrupt consent: row: {e}")))
+            })
+            .collect()
+    }
+
+    /// Forget a `consent:` row ([`crate::request::sweep_ended_holds`] only).
+    pub async fn remove_consent_hold(&self, digest: &str) -> Result<(), HcpError> {
+        Ok(self.holds.remove(consent_key(digest)).await?)
+    }
+
     // ---- entries (`hcp_entries`) ------------------------------------------
 
     /// An entry.

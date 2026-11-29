@@ -723,3 +723,143 @@ async fn hcp_decision_18_a_hold_not_approved_in_300_seconds_is_denied_and_never_
     .unwrap_err();
     assert_denied(&h, &err, NotPermittedCause::HoldExpired).await;
 }
+
+// ---- forgetting ended threads (hcp.md §5.2, §10) -------------------------------
+
+/// hcp.md §10, the suite's rule 6 and "After approval": a hold, and the
+/// `consent:` row naming it, are kept for as long as a resubmission on its
+/// thread could be answered with anything but a refusal — the hold's 300
+/// seconds, the approval's collection window, then the hour — and forgotten
+/// after. Until then an ended thread still answers `permissionDenied`.
+#[tokio::test]
+async fn hcp_10_an_ended_hold_is_kept_while_a_resubmission_is_answerable_then_swept() {
+    let h = Harness::new();
+    let now = Utc::now();
+    // A declined thread, a granted one, and one still pending.
+    held(
+        submit(&h, "t-declined", ConsentStatus::NotRaised, now)
+            .await
+            .unwrap(),
+    );
+    let err = submit(
+        &h,
+        "t-declined",
+        ConsentStatus::Declined,
+        now + Duration::seconds(10),
+    )
+    .await
+    .unwrap_err();
+    assert_denied(&h, &err, NotPermittedCause::Declined).await;
+    granted(&h, "t-granted", now).await;
+    held(
+        submit(
+            &h,
+            "t-pending",
+            ConsentStatus::NotRaised,
+            now + Duration::seconds(60),
+        )
+        .await
+        .unwrap(),
+    );
+    for (digest, thread) in [("c-declined", "t-declined"), ("c-granted", "t-granted")] {
+        h.stores
+            .put_consent_hold(digest, &key(thread))
+            .await
+            .unwrap();
+    }
+    // A `consent:` row whose hold is already gone.
+    h.stores
+        .put_consent_hold("c-orphan", &key("t-never-held"))
+        .await
+        .unwrap();
+
+    let declined = h.stores.hold(&key("t-declined")).await.unwrap().unwrap();
+    let until = crate::request::remembered_until(&h.policy, &declined);
+    assert_eq!(
+        until - declined.expires_at,
+        Duration::seconds(600 + 3600),
+        "the collection window and the hour"
+    );
+
+    // Just before: only the orphan goes, and the ended thread still refuses.
+    let swept =
+        crate::request::sweep_ended_holds(&h.stores, &h.policy, until - Duration::seconds(1))
+            .await
+            .unwrap();
+    assert_eq!(
+        swept,
+        crate::request::SweptHolds {
+            holds: 0,
+            consents: 1
+        }
+    );
+    let err = submit(
+        &h,
+        "t-declined",
+        ConsentStatus::NotRaised,
+        until - Duration::seconds(1),
+    )
+    .await
+    .unwrap_err();
+    assert_denied(&h, &err, NotPermittedCause::Declined).await;
+
+    // At it: the declined and granted holds (both opened at `now`) go with
+    // their consent rows; the later pending one stays.
+    let swept = crate::request::sweep_ended_holds(&h.stores, &h.policy, until)
+        .await
+        .unwrap();
+    assert_eq!(
+        swept,
+        crate::request::SweptHolds {
+            holds: 2,
+            consents: 2
+        }
+    );
+    assert!(h.stores.hold(&key("t-declined")).await.unwrap().is_none());
+    assert!(h.stores.hold(&key("t-granted")).await.unwrap().is_none());
+    assert!(h.stores.hold(&key("t-pending")).await.unwrap().is_some());
+    assert!(h.stores.consent_holds().await.unwrap().is_empty());
+    // The grant itself is untouched: a hold's record is not the grant's.
+    assert_eq!(h.stores.grants().await.unwrap().len(), 1);
+}
+
+/// The longest a granted thread is answered with a token falls inside
+/// [`crate::request::remembered_until`]: an approval at the last second of the
+/// hold, collected at the last second of its collection window, keeps
+/// answering for the hour after — and the record outlives all of it.
+#[tokio::test]
+async fn hcp_10_the_latest_collected_grant_is_answered_until_its_hour_ends_inside_the_record() {
+    let h = Harness::new();
+    let now = Utc::now();
+    held(
+        submit(&h, "t-late", ConsentStatus::NotRaised, now)
+            .await
+            .unwrap(),
+    );
+    let hold = h.stores.hold(&key("t-late")).await.unwrap().unwrap();
+    let approved_at = hold.expires_at - Duration::seconds(1);
+    approve(&h, "t-late", approved_at).await;
+    let collected_at = approved_at + Duration::seconds(599);
+    issued(
+        submit(
+            &h,
+            "t-late",
+            ConsentStatus::Approved(evidence(approved_at)),
+            collected_at,
+        )
+        .await
+        .unwrap(),
+    );
+    let last = collected_at + Duration::seconds(3599);
+    issued(
+        submit(&h, "t-late", ConsentStatus::NotRaised, last)
+            .await
+            .unwrap(),
+    );
+    let until = crate::request::remembered_until(&h.policy, &hold);
+    assert!(last < until, "{last} < {until}");
+    let swept = crate::request::sweep_ended_holds(&h.stores, &h.policy, last)
+        .await
+        .unwrap();
+    assert_eq!(swept.holds, 0);
+}

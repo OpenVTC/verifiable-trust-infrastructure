@@ -30,6 +30,8 @@ This crate must never depend on `vta-service`, which depends on it
 | A held request answers a next step, never an error; the person is asked once per hold | `request::request_grant` (`GrantRequestOutcome::Held`, `ask` only when newly held or never raised); the spine's `trust_tasks::hcp::raise_consent` (`store_bound_pending`, raised once) |
 | Another `issuer` on a held thread is `permissionDenied` and leaves the hold; a changed payload is `malformedRequest` | `request::request_grant`, before any state is read for the decision |
 | Decline, timeout and an ended thread answer one `permissionDenied`; a thread never reopens | `request::request_grant` (`HoldState::Ended`, kept in `hcp_holds`) |
+| An ended thread is remembered while a resubmission on it could be answered, then forgotten with its `consent:` row (hcp.md §5.2, §10) | `request::remembered_until` (hold expiry + `policy::APPROVAL_COLLECT_WINDOW` + the resubmission window), `request::sweep_ended_holds`; run by `vta-service`'s `operations::hcp::sweep_loop` |
+| Governance answers only the enrolled admin DID, the same one a held request is put to | `ManagementAuthority::from_enrolled_admin`, given the resolved Management Client by `vta-service`'s `trust_tasks::hcp::management_authority` |
 | The client is registered at approval, never from the request, its `issuer` VID the notice VID (question 52) | `request::record_decision`; `request::shown_client_name`, `request::operator` |
 | The person is shown the six §5.1 effect kinds, each with a `summary` | `request::effects`, `request::EFFECT_KINDS` |
 | Within the hour, the same grant and a new token, no second `grant.issued` | `request::request_grant` (`HoldState::Approved`) |
