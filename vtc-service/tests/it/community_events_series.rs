@@ -34,7 +34,7 @@ const PUBLISH_ERR_ANONYMITY_UNAVAILABLE: &str =
     e::publish::v0_4::error_codes::ANONYMITY_UNAVAILABLE.code;
 const PUBLISH_ERR_ANONYMITY_SET_TOO_SMALL: &str =
     e::publish::v0_4::error_codes::ANONYMITY_SET_TOO_SMALL.code;
-const SHOW_ERR_RANGE_INVALID: &str = e::show::v0_4::error_codes::RANGE_INVALID.code;
+const SHOW_ERR_RANGE_INVALID: &str = e::show::v0_5::error_codes::RANGE_INVALID.code;
 const REGISTER_ERR_ANONYMOUS_EVENT: &str =
     e::registrations::register::v0_3::error_codes::ANONYMOUS_EVENT.code;
 const REGISTER_ERR_OCCURRENCE_REQUIRED: &str =
@@ -95,9 +95,8 @@ const NOWHERE: &str = "1999-01-01T00:00:00";
 
 fn uri(task: &str) -> String {
     let v = match task {
-        "create" | "update" | "show" | "list" | "publish" | "cancel" | "registrations/list" => {
-            "0.4"
-        }
+        "show" | "list" => "0.5",
+        "create" | "update" | "publish" | "cancel" | "registrations/list" => "0.4",
         "registrations/register"
         | "registrations/withdraw"
         | "registrations/decide"

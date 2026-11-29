@@ -1078,9 +1078,9 @@ digest = "sha256:2a81c60339381fdbb6ef4df3da3a0e1930dfb7f0796ed2c0e7d7016cff9f80f
 
 [[task]]
 slug = "vtc/events/list"
-version = "0.4"
-type_uri = "https://trusttasks.org/spec/vtc/events/list/0.4"
-digest = "sha256:a364354cbf293170afdbf8828a3e47f392a79f7a0f551ecb2462e50e47678405"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/vtc/events/list/0.5"
+digest = "sha256:88b8b9160357457c85da2d68c6471f3a080d3449be98d173cb1fa331d692855a"
 
 [[task]]
 slug = "vtc/events/meeting/actions/add"
@@ -1270,9 +1270,9 @@ digest = "sha256:c47456b95fe3adfb1bcee79a44a8836b26c2eed1bde26510f144cc0093098f2
 
 [[task]]
 slug = "vtc/events/show"
-version = "0.4"
-type_uri = "https://trusttasks.org/spec/vtc/events/show/0.4"
-digest = "sha256:8d02a0ce5c2f2c6968383c4f8366b91adff3a52324d4610ef590fcf095af3437"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/vtc/events/show/0.5"
+digest = "sha256:0b3b12574ae018fdc770b6c5c05ae28b7075c722da0d248eb5c99cf262d464d9"
 
 [[task]]
 slug = "vtc/events/tickets/show"

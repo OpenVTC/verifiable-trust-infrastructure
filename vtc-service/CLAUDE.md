@@ -1392,7 +1392,10 @@ When adding a flow, add it here and a line to the root index.
   (or `pending` where the tier needs approval, decided with `vtc/events/registrations/decide`);
   the **host is registered `going` too**, so `vtc/events/mine/list` carries it to the host's
   agent. A booking's time is its event's and its status its booker's registration's, read when
-  answered — a host's `vtc/events/update` is what the booking says. Cancel = cancel the event.
+  answered. Its audience is answered as **`parties`** (`vtc/events/show` / `list` 0.5,
+  `event_wire`), never `members`; and because an `Event` older than `_shared/0.5` cannot carry
+  `parties`, `vtc/events/update` / `publish` / `cancel` refuse a booking
+  (`hosted_not_booking`) — it is rescheduled and cancelled with `vtc/booking/bookings/*`.
 - **Tiers are proven, never asserted** (VTI-BKG-031, `booking::placement`): membership, else a
   partner's credential presented with the request (verified first; one that fails, or names no
   partner a known rule admits, is `presentationInvalid`) or a relationship in force, else the

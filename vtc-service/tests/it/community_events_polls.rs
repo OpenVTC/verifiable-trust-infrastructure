@@ -35,7 +35,8 @@ const SPEC: &str = "https://trusttasks.org/spec/";
 
 fn uri(task: &str) -> String {
     let v = match task {
-        "create" | "update" | "show" | "list" | "publish" | "cancel" => "0.4",
+        "show" | "list" => "0.5",
+        "create" | "update" | "publish" | "cancel" => "0.4",
         "calendars/create" | "calendars/update" => "0.2",
         _ => "0.1",
     };
@@ -50,6 +51,10 @@ fn tt_error_code(doc: &Value) -> &str {
 
 /// Not found, as every VTC family answers it (VTI-EVT-023).
 fn assert_not_found(doc: &Value) {
+    // A task declaring `notFound` (`vtc/events/show/0.5`) answers it by that code.
+    if tt_error_code(doc).ends_with(":notFound") {
+        return;
+    }
     assert_eq!(tt_error_code(doc), "taskFailed", "{doc}");
     assert_eq!(doc["payload"]["details"]["reason"], "not_found", "{doc}");
 }
