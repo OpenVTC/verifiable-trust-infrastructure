@@ -635,8 +635,15 @@ conformance witness, as every family does.
 | **5 Anonymous registration, recurrence** | registration by PCS proof and tag, and persona registration (decision 17); recurring series (overrides, this-and-following). |
 | **6 Attachments and meetings** | event room via binding; board audience; agenda, chair, roll call, quorum, motions as elections, minutes, action items in the assignee's calendar; scheduling polls; public pages and public ICS on the community website. |
 | **7 Booking pages** | "book a meeting with me" (decision 28): pages, meeting types, availability with exceptions, tiers for members, known parties and guests, free slots, book / reschedule / cancel, approval per tier, busy blocks from the host's VTA. Team pages (round-robin, everyone) after. |
-| **8 Events hosted by a person** | `vta/events/*`: a member's VTA holds an event for their contacts (decision 24). **Built:** the event lifecycle (`create`, `update`, `publish`, `cancel`, `delete`, `list`, `show`). **Open:** invitations, which need the VTA to send as a persona, and the invitees' operations, which VTI-NTF-087 refuses at a collected identifier as the specification stands (`docs/02-vta/hosted-events.md`). |
+| **8 Events hosted by a person** | `vta/events/*`: a member's VTA holds an event for their contacts (decision 24): the event lifecycle; sending as the host persona (VTI-TRN-023, 024); invitations and the invitees' operations (VTI-PEV-010 – 031, with VTI-NTF-087's exception for them); hosted events, a host's events and action items in the principal's calendar (`vta/calendar/list` 0.3, VTI-CAL-024, 025) (`docs/02-vta/hosted-events.md`). |
 | **9 Later** | multi-session events (sessions, tracks, speakers, personal agenda); find-a-time across several members' VTAs; bookable resources; feedback forms. |
+
+**Status (2026-11-29).** Phases 0 – 8 are built, including team booking pages and the
+`bookingHost` notification that tells an invitee to host one (VTI-BKG-060 – 069, VTI-NTF-069),
+and every divergence they recorded in the specification's Appendix F is closed. Phase 9 is
+not started. Not built, and not required by the specification: team-page screens in the
+console and portal, and the portal showing a held `bookingHost` notification (VTI-BKG-069 is
+met by the member's agent opening the page from the community).
 
 ## Settled (2026-11-27)
 
@@ -668,8 +675,16 @@ conformance witness, as every family does.
 
 - What a cancelled occurrence of a series does to registrations for the series.
 - The count threshold's default (5 is the usual k).
-- Whether an action item is its own record or a room record the calendar reads.
 - Booking pages (decision 28): which parties count as `known` beyond partner members and
   relationships; whether a guest's booking may ever skip approval; whether a host's page may
-  live in a community they do not belong to (as written, it may not); how an invitee to host a
-  team page is told — no notification kind carries it yet, so they find it with `pages/list`.
+  live in a community they do not belong to (as written, it may not).
+
+These are built as the specification states them; each remains open only for confirmation.
+
+Resolved since:
+
+- **An action item is its own record** of the meeting (`vtc/events/meeting/actions/*`), which
+  the member's VTA reads into the calendar as an `actionItem` entry (`vta/calendar/list` 0.3,
+  VTI-CAL-024).
+- **An invitee to host a team page is told** by a `bookingHost` notification (VTI-NTF-069,
+  VTI-BKG-068).
