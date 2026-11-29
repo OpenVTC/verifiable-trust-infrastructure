@@ -3636,6 +3636,18 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"attachmentId": "att_KitListSoldering01", "eventId": "evt_IntroSoldering2611"}"##).unwrap()
         ),
         checked!(
+            s::events::attachments::enter::v0_1::Payload,
+            s::events::attachments::enter::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_SupportCircleNov26", "attachmentId": "att_CircleOptInRoom001", "disclosureDigest": "n4bQgYhMfWWaL-qgxVrQFaO_TxsrC4Is0V1sFbDwCgg"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"attachment": {"attachmentId": "att_CircleOptInRoom001", "eventId": "evt_SupportCircleNov26", "kind": "optInRoom", "roomId": "did:webvh:QmRoom:rooms.example:circle", "disclosure": "Those in this room see each other.", "attachedAt": "2026-11-18T10:00:01Z"}, "changed": true}"##).unwrap()
+        ),
+        checked!(
+            s::events::attachments::leave::v0_1::Payload,
+            s::events::attachments::leave::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_SupportCircleNov26", "attachmentId": "att_CircleOptInRoom001"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"attachmentId": "att_CircleOptInRoom001", "changed": true}"##).unwrap()
+        ),
+        checked!(
             s::events::meeting::show::v0_1::Payload,
             s::events::meeting::show::v0_1::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing"}"##).unwrap(),
@@ -4774,6 +4786,37 @@ fn anonymous_event_witnesses() -> Vec<Conformance> {
                 r#"{{"registration": {}, "event": {EVENT_REF}, "changed": true}}"#,
                 registration.replace("\"going\"", "\"withdrawn\"")
             ))
+        ),
+        // Posting to an anonymous event's board (VTI-EVT-251, 252): shown with no author.
+        checked!(
+            vti_specs::vtc::boards::anonymous::propose::v0_1::Payload,
+            vti_specs::vtc::boards::anonymous::propose::v0_1::Response,
+            v(&format!(
+                r#"{{"boardId": "brd_CircleTopics2026x", "title": "Coping with the holidays", "description": "Sharing what helps when the season is hard.", "attestation": {ATT}}}"#
+            )),
+            v(
+                r#"{"idea": {"ideaId": "ida_CardsWithoutNames01", "boardId": "brd_CircleTopics2026x", "state": "proposed", "title": "Coping with the holidays", "description": "Sharing what helps when the season is hard.", "proposer": {}, "proposedAt": "2026-12-01T19:00:01Z", "noteCount": 0}}"#
+            )
+        ),
+        checked!(
+            vti_specs::vtc::boards::anonymous::note::v0_1::Payload,
+            vti_specs::vtc::boards::anonymous::note::v0_1::Response,
+            v(&format!(
+                r#"{{"boardId": "brd_CircleTopics2026x", "ideaId": "ida_CardsWithoutNames01", "text": "Walks help.", "attestation": {ATT}}}"#
+            )),
+            v(
+                r#"{"note": {"noteId": "bnt_WalksHelpNote0001", "boardId": "brd_CircleTopics2026x", "ideaId": "ida_CardsWithoutNames01", "author": {}, "text": "Walks help.", "createdAt": "2026-12-01T19:05:00Z", "state": "visible"}}"#
+            )
+        ),
+        checked!(
+            vti_specs::vtc::boards::anonymous::withdraw::v0_1::Payload,
+            vti_specs::vtc::boards::anonymous::withdraw::v0_1::Response,
+            v(&format!(
+                r#"{{"boardId": "brd_CircleTopics2026x", "noteId": "bnt_WalksHelpNote0001", "attestation": {ATT}}}"#
+            )),
+            v(
+                r#"{"note": {"noteId": "bnt_WalksHelpNote0001", "boardId": "brd_CircleTopics2026x", "ideaId": "ida_CardsWithoutNames01", "author": {}, "createdAt": "2026-12-01T19:05:00Z", "state": "withdrawn"}}"#
+            )
         ),
     ]
 }

@@ -3124,7 +3124,9 @@ pub struct EventChangedData {
     /// `calendarCreated`, `calendarUpdated`, `created`, `updated`, `published`,
     /// `cancelled`, `deleted`, `registered`, `registrationChanged`, `withdrawn`,
     /// `approved`, `declined`, `removed`, `promoted`, `hostAppointed`, `hostRemoved`,
-    /// `hostWithdrawn`, `reported`, `invited`, `linkCreated`, `linkRevoked` or `announced`.
+    /// `hostWithdrawn`, `reported`, `invited`, `linkCreated`, `linkRevoked`, `announced`,
+    /// `attachmentAdded`, `attachmentRemoved`, `optInRoomEntered` or `optInRoomLeft` (the last
+    /// two by attachment only, never naming who entered).
     pub change: String,
     /// The settings an update named, by name; a registration's new status.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3145,7 +3147,10 @@ pub struct BoardChangedData {
     /// `created`, `updated`, `closed`, `archived`, `ideaAccepted`, `ideaDeclined`,
     /// `ideaMerged`, `ideaReopened`, `ideaSelected`, `ideaNotSelected`, `noteHidden`,
     /// `noteShown`, `facilitatorAppointed`, `facilitatorRemoved` or `facilitatorWithdrawn` (each
-    /// with the facilitator's `entry:<entryId>` in `fields`, never a DID).
+    /// with the facilitator's `entry:<entryId>` in `fields`, never a DID); or, for a post on an
+    /// anonymous event's board, `anonymousIdeaProposed`, `anonymousNoteAdded`,
+    /// `anonymousIdeaWithdrawn` or `anonymousNoteWithdrawn` — by post alone, never a tag or a
+    /// member (VTI-EVT-252).
     pub change: String,
     /// The election an accepted idea was put to.
     #[serde(default, skip_serializing_if = "Option::is_none")]

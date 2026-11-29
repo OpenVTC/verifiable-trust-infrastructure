@@ -135,6 +135,15 @@ const SPEC: &str = "https://trusttasks.org/spec/";
 const NOWHERE: &str = "1999-01-01T00:00:00";
 
 fn uri(task: &str) -> String {
+    // A board task (`boards/anonymous/*`, `boards/show`), at the version the tests speak.
+    if let Some(board) = task.strip_prefix("boards/") {
+        let v = if board.starts_with("anonymous/") {
+            "0.1"
+        } else {
+            "0.2"
+        };
+        return format!("{SPEC}vtc/boards/{board}/{v}");
+    }
     let v = match task {
         "create" | "update" | "show" | "list" | "publish" | "cancel" | "registrations/list" => {
             "0.4"
@@ -1690,4 +1699,623 @@ async fn vti_evt_232_persona_registration_keeps_the_event_rules() {
         .await;
         assert_eq!(tt_error_code(&doc), code, "{doc}");
     }
+}
+
+// ─── an anonymous event's board (VTI-EVT-251, 252) ──────────────────────
+
+use vti_specs::vtc::boards::anonymous as ba;
+
+const BOARD_ANON_PROPOSE_ERR_NOT_FOUND: &str = ba::propose::v0_1::error_codes::NOT_FOUND.code;
+const BOARD_ANON_PROPOSE_ERR_NOT_ANONYMOUS: &str =
+    ba::propose::v0_1::error_codes::NOT_ANONYMOUS.code;
+const BOARD_ANON_PROPOSE_ERR_ATTESTATION_INVALID: &str =
+    ba::propose::v0_1::error_codes::ATTESTATION_INVALID.code;
+const BOARD_ANON_PROPOSE_ERR_ATTESTATION_REPLAYED: &str =
+    ba::propose::v0_1::error_codes::ATTESTATION_REPLAYED.code;
+const BOARD_ANON_PROPOSE_ERR_NOT_GOING: &str = ba::propose::v0_1::error_codes::NOT_GOING.code;
+const BOARD_ANON_PROPOSE_ERR_PROPOSALS_CLOSED: &str =
+    ba::propose::v0_1::error_codes::PROPOSALS_CLOSED.code;
+const BOARD_ANON_PROPOSE_ERR_LIMIT_REACHED: &str =
+    ba::propose::v0_1::error_codes::LIMIT_REACHED.code;
+const BOARD_ANON_PROPOSE_ERR_TOPIC_UNKNOWN: &str =
+    ba::propose::v0_1::error_codes::TOPIC_UNKNOWN.code;
+const BOARD_ANON_PROPOSE_ERR_FORMAT_UNKNOWN: &str =
+    ba::propose::v0_1::error_codes::FORMAT_UNKNOWN.code;
+const BOARD_ANON_NOTE_ERR_NOT_FOUND: &str = ba::note::v0_1::error_codes::NOT_FOUND.code;
+const BOARD_ANON_NOTE_ERR_NOT_ANONYMOUS: &str = ba::note::v0_1::error_codes::NOT_ANONYMOUS.code;
+const BOARD_ANON_NOTE_ERR_ATTESTATION_INVALID: &str =
+    ba::note::v0_1::error_codes::ATTESTATION_INVALID.code;
+const BOARD_ANON_NOTE_ERR_ATTESTATION_REPLAYED: &str =
+    ba::note::v0_1::error_codes::ATTESTATION_REPLAYED.code;
+const BOARD_ANON_NOTE_ERR_NOT_GOING: &str = ba::note::v0_1::error_codes::NOT_GOING.code;
+const BOARD_ANON_NOTE_ERR_IDEA_NOT_FOUND: &str = ba::note::v0_1::error_codes::IDEA_NOT_FOUND.code;
+const BOARD_ANON_NOTE_ERR_BOARD_CLOSED: &str = ba::note::v0_1::error_codes::BOARD_CLOSED.code;
+const BOARD_ANON_NOTE_ERR_IDEA_WITHDRAWN: &str = ba::note::v0_1::error_codes::IDEA_WITHDRAWN.code;
+const BOARD_ANON_NOTE_ERR_RATE_LIMITED: &str = ba::note::v0_1::error_codes::RATE_LIMITED.code;
+const BOARD_ANON_WITHDRAW_ERR_NOT_FOUND: &str = ba::withdraw::v0_1::error_codes::NOT_FOUND.code;
+const BOARD_ANON_WITHDRAW_ERR_NOT_ANONYMOUS: &str =
+    ba::withdraw::v0_1::error_codes::NOT_ANONYMOUS.code;
+const BOARD_ANON_WITHDRAW_ERR_ATTESTATION_INVALID: &str =
+    ba::withdraw::v0_1::error_codes::ATTESTATION_INVALID.code;
+const BOARD_ANON_WITHDRAW_ERR_ATTESTATION_REPLAYED: &str =
+    ba::withdraw::v0_1::error_codes::ATTESTATION_REPLAYED.code;
+const BOARD_ANON_WITHDRAW_ERR_IDEA_NOT_FOUND: &str =
+    ba::withdraw::v0_1::error_codes::IDEA_NOT_FOUND.code;
+const BOARD_ANON_WITHDRAW_ERR_NOTE_NOT_FOUND: &str =
+    ba::withdraw::v0_1::error_codes::NOTE_NOT_FOUND.code;
+const BOARD_ANON_WITHDRAW_ERR_NOT_AUTHOR: &str = ba::withdraw::v0_1::error_codes::NOT_AUTHOR.code;
+const BOARD_ANON_WITHDRAW_ERR_NOT_PROPOSED: &str =
+    ba::withdraw::v0_1::error_codes::NOT_PROPOSED.code;
+const BOARD_ANON_WITHDRAW_ERR_ALREADY_WITHDRAWN: &str =
+    ba::withdraw::v0_1::error_codes::ALREADY_WITHDRAWN.code;
+
+/// A board stored directly, whose audience is `event_id`, open for proposals now unless `open`
+/// is false.
+async fn board_of(
+    tv: &TestVtc,
+    event_id: &str,
+    status: vtc_service::boards::BoardStatus,
+    open: bool,
+    topics: Vec<String>,
+    max: Option<u32>,
+) -> String {
+    use vtc_service::boards::{Board, BoardAudience, Window};
+    let now = Utc::now();
+    let proposals = if open {
+        Window {
+            opens_at: now - Duration::hours(1),
+            closes_at: now + Duration::days(3),
+        }
+    } else {
+        Window {
+            opens_at: now - Duration::days(3),
+            closes_at: now - Duration::days(2),
+        }
+    };
+    let board = Board {
+        board_id: vtc_service::boards::new_board_id(),
+        title: "Topics for the circle".into(),
+        description: None,
+        status,
+        audience: BoardAudience::Event {
+            event_id: event_id.into(),
+        },
+        proposals,
+        voting: Window {
+            opens_at: now + Duration::days(4),
+            closes_at: now + Duration::days(5),
+        },
+        formats: topics.clone(),
+        topics,
+        max_ideas_per_member: max,
+        selection_rule: None,
+        timetable: Vec::new(),
+        template: json!({
+            "questions": [{ "key": "ask", "type": "choice", "text": "Take this topic?",
+                "options": [{ "key": "yes", "label": "Yes" }, { "key": "no", "label": "No" }],
+                "minSelections": 1, "maxSelections": 1, "optional": false }],
+            "secrecy": "open", "revote": "replace",
+            "board": { "visibility": "public", "auditors": [] },
+            "ballotBox": "did:example:ballot-box", "allowEarlyClose": true,
+            "resultsBeforeClose": false, "textReleaseThreshold": 10
+        }),
+        created_at: now,
+        created_by: "did:key:z6MkBoardCreator".into(),
+    };
+    vtc_service::boards::put_board(&tv.state.boards_ks, &board)
+        .await
+        .unwrap();
+    board.board_id
+}
+
+/// `h` registers for `ev` anonymously, going; the tag.
+async fn anon_going(tv: &TestVtc, h: &Holder, ev: &Value) -> String {
+    let (status, doc) = anon(
+        tv,
+        h,
+        "anonymous/register",
+        ev,
+        json!({ "eventId": ev["eventId"], "status": "going" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    payload(&doc)["tag"].as_str().unwrap().to_string()
+}
+
+/// VTI-EVT-251, 252: on an anonymous event's board a registrant going proposes, notes and
+/// withdraws by a fresh attestation, held to the board's limits by their tag, shown without an
+/// author to everyone, the hosts included — and never from a key the community knows.
+#[tokio::test]
+async fn vti_evt_252_an_anonymous_events_board_takes_posts_by_tag() {
+    let tv = community(true).await;
+    let chair = admin(&tv).await;
+    let hs = holders(&tv, 10).await;
+    let id = published(
+        &tv,
+        &chair,
+        json!({ "title": "Quiet circle", "when": when_in(3), "roster": "anonymous" }),
+    )
+    .await;
+    let ev = shown(&tv, &chair, &id).await;
+    let board = board_of(
+        &tv,
+        &id,
+        vtc_service::boards::BoardStatus::Open,
+        true,
+        Vec::new(),
+        Some(1),
+    )
+    .await;
+    let tag = anon_going(&tv, &hs[0], &ev).await;
+
+    // Proposed by the tag, shown with no author.
+    let (status, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/propose",
+        &ev,
+        json!({ "boardId": board, "title": "Coping with the holidays", "description": "What helps when the season is hard." }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let idea = payload(&doc)["idea"]["ideaId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(payload(&doc)["idea"]["proposer"], json!({}), "{doc}");
+    let stored = vtc_service::boards::get_idea(&tv.state.boards_ks, &idea)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.proposer,
+        format!("tag:{tag}"),
+        "kept by its tag alone"
+    );
+
+    // The board's limit is counted per tag.
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/propose",
+        &ev,
+        json!({ "boardId": board, "title": "Another", "description": "A second idea." }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_PROPOSE_ERR_LIMIT_REACHED,
+        "{doc}"
+    );
+    // A tag no registration going holds.
+    let (_, doc) = anon(
+        &tv,
+        &hs[1],
+        "boards/anonymous/propose",
+        &ev,
+        json!({ "boardId": board, "title": "Not going", "description": "x" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_PROPOSE_ERR_NOT_GOING,
+        "{doc}"
+    );
+    let (_, doc) = anon(
+        &tv,
+        &hs[1],
+        "boards/anonymous/note",
+        &ev,
+        json!({ "boardId": board, "text": "Not going" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(tt_error_code(&doc), BOARD_ANON_NOTE_ERR_NOT_GOING, "{doc}");
+    // Never from a key the community knows (VTI-EVT-252).
+    let doc = attested(
+        &tv,
+        &hs[0],
+        &hs[0].party,
+        "boards/anonymous/propose",
+        &ev,
+        json!({ "boardId": board, "title": "Mine", "description": "x" }),
+        Tamper::None,
+    )
+    .await;
+    let (status, doc) = send(&tv, &hs[0].party, doc).await;
+    assert_ne!(status, StatusCode::OK, "{doc}");
+    assert!(payload(&doc).get("idea").is_none(), "{doc}");
+
+    // A note on it, by the tag.
+    let (status, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/note",
+        &ev,
+        json!({ "boardId": board, "ideaId": idea, "text": "Walks help." }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(payload(&doc)["note"]["author"], json!({}), "{doc}");
+    let note = payload(&doc)["note"]["noteId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // The hosts see neither an author nor the tag (VTI-EVT-251, 252).
+    let (status, doc) = call(
+        &tv,
+        &chair,
+        &uri("boards/show"),
+        json!({ "boardId": board }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(payload(&doc)["ideas"][0]["proposer"], json!({}), "{doc}");
+    assert!(
+        !doc.to_string().contains(&tag),
+        "the tag is never shown: {doc}"
+    );
+
+    // Another tag is not the author.
+    let tag2 = anon_going(&tv, &hs[2], &ev).await;
+    assert_ne!(tag, tag2);
+    let (_, doc) = anon(
+        &tv,
+        &hs[2],
+        "boards/anonymous/withdraw",
+        &ev,
+        json!({ "boardId": board, "ideaId": idea }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_WITHDRAW_ERR_NOT_AUTHOR,
+        "{doc}"
+    );
+    // The author withdraws the note, then the idea.
+    let (status, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/withdraw",
+        &ev,
+        json!({ "boardId": board, "noteId": note }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(payload(&doc)["note"]["state"], "withdrawn", "{doc}");
+    assert_eq!(payload(&doc)["note"]["author"], json!({}), "{doc}");
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/withdraw",
+        &ev,
+        json!({ "boardId": board, "noteId": note }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_WITHDRAW_ERR_ALREADY_WITHDRAWN,
+        "{doc}"
+    );
+    let (status, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/withdraw",
+        &ev,
+        json!({ "boardId": board, "ideaId": idea }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(payload(&doc)["idea"]["state"], "withdrawn", "{doc}");
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/withdraw",
+        &ev,
+        json!({ "boardId": board, "ideaId": idea }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_WITHDRAW_ERR_NOT_PROPOSED,
+        "{doc}"
+    );
+    // A note on the withdrawn idea: its proposer is told; anyone else finds no idea.
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/note",
+        &ev,
+        json!({ "boardId": board, "ideaId": idea, "text": "Still here?" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_NOTE_ERR_IDEA_WITHDRAWN,
+        "{doc}"
+    );
+    let (_, doc) = anon(
+        &tv,
+        &hs[2],
+        "boards/anonymous/note",
+        &ev,
+        json!({ "boardId": board, "ideaId": idea, "text": "Still here?" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_NOTE_ERR_IDEA_NOT_FOUND,
+        "{doc}"
+    );
+    // Withdraw names a post made by a tag on this board.
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/withdraw",
+        &ev,
+        json!({ "boardId": board, "ideaId": "ida_NoSuchIdeaAAAAAAAAAA" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_WITHDRAW_ERR_IDEA_NOT_FOUND,
+        "{doc}"
+    );
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/withdraw",
+        &ev,
+        json!({ "boardId": board, "noteId": "bnt_NoSuchNoteAAAAAAAAAA" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_WITHDRAW_ERR_NOTE_NOT_FOUND,
+        "{doc}"
+    );
+
+    // Notes are bounded per tag (VTI-BRD-020).
+    let mut limited = None;
+    for i in 0..12 {
+        let (status, doc) = anon(
+            &tv,
+            &hs[2],
+            "boards/anonymous/note",
+            &ev,
+            json!({ "boardId": board, "text": format!("Note {i}") }),
+            Tamper::None,
+        )
+        .await;
+        if status != StatusCode::OK {
+            limited = Some(doc);
+            break;
+        }
+    }
+    let doc = limited.expect("a tag adding notes quickly is bounded");
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_NOTE_ERR_RATE_LIMITED,
+        "{doc}"
+    );
+}
+
+/// VTI-EVT-252: the anonymous board tasks' refusals before and around the attestation — an
+/// unknown board, an event that is not anonymous, an attestation that does not verify or was
+/// carried before, a board closed to proposals or notes, and a topic or format it does not state.
+#[tokio::test]
+async fn vti_evt_252_anonymous_board_refusals() {
+    use vtc_service::boards::BoardStatus;
+    let tv = community(true).await;
+    let chair = admin(&tv).await;
+    let hs = holders(&tv, 10).await;
+    let id = published(
+        &tv,
+        &chair,
+        json!({ "title": "Quiet circle", "when": when_in(3), "roster": "anonymous" }),
+    )
+    .await;
+    let ev = shown(&tv, &chair, &id).await;
+    let board = board_of(&tv, &id, BoardStatus::Open, true, Vec::new(), None).await;
+    anon_going(&tv, &hs[0], &ev).await;
+
+    // No such board.
+    let nowhere = "brd_NoSuchBoardAAAAAAAAAA";
+    for (task, body, code) in [
+        (
+            "boards/anonymous/propose",
+            json!({ "boardId": nowhere, "title": "t", "description": "d" }),
+            BOARD_ANON_PROPOSE_ERR_NOT_FOUND,
+        ),
+        (
+            "boards/anonymous/note",
+            json!({ "boardId": nowhere, "text": "t" }),
+            BOARD_ANON_NOTE_ERR_NOT_FOUND,
+        ),
+        (
+            "boards/anonymous/withdraw",
+            json!({ "boardId": nowhere, "noteId": "bnt_NoSuchNoteAAAAAAAAAA" }),
+            BOARD_ANON_WITHDRAW_ERR_NOT_FOUND,
+        ),
+    ] {
+        let (_, doc) = anon(&tv, &hs[0], task, &ev, body, Tamper::None).await;
+        assert_eq!(tt_error_code(&doc), code, "{doc}");
+    }
+
+    // An event that is not anonymous: post with the board's ordinary tasks.
+    let visible = published(
+        &tv,
+        &chair,
+        json!({ "title": "Open evening", "when": when_in(3) }),
+    )
+    .await;
+    let visible_ev = shown(&tv, &chair, &visible).await;
+    let open_board = board_of(&tv, &visible, BoardStatus::Open, true, Vec::new(), None).await;
+    for (task, body, code) in [
+        (
+            "boards/anonymous/propose",
+            json!({ "boardId": open_board, "title": "t", "description": "d" }),
+            BOARD_ANON_PROPOSE_ERR_NOT_ANONYMOUS,
+        ),
+        (
+            "boards/anonymous/note",
+            json!({ "boardId": open_board, "text": "t" }),
+            BOARD_ANON_NOTE_ERR_NOT_ANONYMOUS,
+        ),
+        (
+            "boards/anonymous/withdraw",
+            json!({ "boardId": open_board, "noteId": "bnt_NoSuchNoteAAAAAAAAAA" }),
+            BOARD_ANON_WITHDRAW_ERR_NOT_ANONYMOUS,
+        ),
+    ] {
+        let (_, doc) = anon(&tv, &hs[0], task, &visible_ev, body, Tamper::None).await;
+        assert_eq!(tt_error_code(&doc), code, "{doc}");
+    }
+
+    // Attestations that do not verify: bound to another document, or under a class the
+    // audience does not name.
+    for tamper in [Tamper::OtherDocument, Tamper::OtherClass] {
+        for (task, body, code) in [
+            (
+                "boards/anonymous/propose",
+                json!({ "boardId": board, "title": "t", "description": "d" }),
+                BOARD_ANON_PROPOSE_ERR_ATTESTATION_INVALID,
+            ),
+            (
+                "boards/anonymous/note",
+                json!({ "boardId": board, "text": "t" }),
+                BOARD_ANON_NOTE_ERR_ATTESTATION_INVALID,
+            ),
+            (
+                "boards/anonymous/withdraw",
+                json!({ "boardId": board, "noteId": "bnt_NoSuchNoteAAAAAAAAAA" }),
+                BOARD_ANON_WITHDRAW_ERR_ATTESTATION_INVALID,
+            ),
+        ] {
+            let (_, doc) = anon(&tv, &hs[0], task, &ev, body, tamper).await;
+            assert_eq!(tt_error_code(&doc), code, "{doc}");
+        }
+    }
+
+    // Carried before: refused once for a later reason, the same attestation resent with a
+    // corrected payload is refused as replayed.
+    let topical = board_of(
+        &tv,
+        &id,
+        BoardStatus::Open,
+        true,
+        vec!["grief".into()],
+        None,
+    )
+    .await;
+    for (task, first_body, field, value, first_code, code) in [
+        (
+            "boards/anonymous/propose",
+            json!({ "boardId": topical, "title": "t", "description": "d", "topic": "nothing", "format": "grief" }),
+            "title",
+            "corrected",
+            BOARD_ANON_PROPOSE_ERR_TOPIC_UNKNOWN,
+            BOARD_ANON_PROPOSE_ERR_ATTESTATION_REPLAYED,
+        ),
+        (
+            "boards/anonymous/note",
+            json!({ "boardId": board, "text": "t", "ideaId": "ida_NoSuchIdeaAAAAAAAAAA" }),
+            "text",
+            "corrected",
+            BOARD_ANON_NOTE_ERR_IDEA_NOT_FOUND,
+            BOARD_ANON_NOTE_ERR_ATTESTATION_REPLAYED,
+        ),
+        (
+            "boards/anonymous/withdraw",
+            json!({ "boardId": board, "noteId": "bnt_NoSuchNoteAAAAAAAAAA" }),
+            "noteId",
+            "bnt_AnotherMissingNoteAAA",
+            BOARD_ANON_WITHDRAW_ERR_NOTE_NOT_FOUND,
+            BOARD_ANON_WITHDRAW_ERR_ATTESTATION_REPLAYED,
+        ),
+    ] {
+        let signer = Party::new();
+        let first = attested(&tv, &hs[0], &signer, task, &ev, first_body, Tamper::None).await;
+        let mut corrected = first.clone();
+        corrected.payload[field] = json!(value);
+        let (_, doc) = send(&tv, &signer, first).await;
+        assert_eq!(tt_error_code(&doc), first_code, "{doc}");
+        let (_, doc) = send(&tv, &signer, corrected).await;
+        assert_eq!(tt_error_code(&doc), code, "{doc}");
+    }
+
+    // Closed to proposals; closed to notes; a topic or a format the board does not state.
+    let closed = board_of(&tv, &id, BoardStatus::Open, false, Vec::new(), None).await;
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/propose",
+        &ev,
+        json!({ "boardId": closed, "title": "t", "description": "d" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_PROPOSE_ERR_PROPOSALS_CLOSED,
+        "{doc}"
+    );
+    let shut = board_of(&tv, &id, BoardStatus::Closed, true, Vec::new(), None).await;
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/note",
+        &ev,
+        json!({ "boardId": shut, "text": "t" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_NOTE_ERR_BOARD_CLOSED,
+        "{doc}"
+    );
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/propose",
+        &ev,
+        json!({ "boardId": topical, "title": "t", "description": "d", "topic": "other", "format": "grief" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_PROPOSE_ERR_TOPIC_UNKNOWN,
+        "{doc}"
+    );
+    let (_, doc) = anon(
+        &tv,
+        &hs[0],
+        "boards/anonymous/propose",
+        &ev,
+        json!({ "boardId": topical, "title": "t", "description": "d", "topic": "grief", "format": "other" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        BOARD_ANON_PROPOSE_ERR_FORMAT_UNKNOWN,
+        "{doc}"
+    );
 }

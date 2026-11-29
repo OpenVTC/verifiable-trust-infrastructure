@@ -6,9 +6,11 @@ and persona registration and the member's agent side (`vta/pcs/member/*`) are se
 the experimental `[events] anonymous` setting and the `vetting-pcs` build feature, on
 `vti_vetting_pcs::events` — new protocol code over the audited PCS primitives, itself
 unaudited.
-Phase 6 is in progress: attachments (an event's room bound to its roster, opt-in rooms,
-boards, elections, materials) and boards whose audience is an event (`vtc/boards` 0.2,
-VTI-EVT-240 – 251) are implemented (`community_events::attachments`), and so are meetings —
+Phase 6 is in progress: attachments (an event's room bound to its roster, opt-in rooms entered
+and left by a registrant's own request — persona identifiers included, boards, elections,
+materials) and boards whose audience is an event (`vtc/boards` 0.2, with posting by tag on an
+anonymous event's board, VTI-EVT-240 – 252) are implemented (`community_events::attachments`,
+`trust_tasks::board_tasks::anonymous`), and so are meetings —
 agenda, chair and secretary, quorum from the roll call, motions, minutes and action items
 (VTI-EVT-255 – 268, `community_events::meetings`), scheduling polls (VTI-EVT-270 – 273,
 `community_events::polls`) and public pages — an iCalendar feed and schema.org data, read

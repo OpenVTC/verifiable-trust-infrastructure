@@ -2209,7 +2209,9 @@ async fn handle_members_list(
 // ─── vtc/rooms/offers/* — the member's half ──────────────────────────────
 
 /// The proven signer, when they are an active member now — the only party an offer's
-/// tasks answer.
+/// tasks answer. A member acting by a persona is one too: a persona whose entry to an event's
+/// opt-in room still stands is offered admission as itself (VTI-EVT-244, 246), and the
+/// community knows it only as a member of the event's audience — never which member.
 async fn active_signer(
     state: &AppState,
     ctx: &JoinAuthCtx,
@@ -2221,6 +2223,13 @@ async fn active_signer(
     };
     match crate::member_portal::active_member(state, &signer).await {
         Ok(Some(_)) => Ok(signer),
+        Ok(None)
+            if crate::community_events::attachments::persona_entered(state, &signer)
+                .await
+                .map_err(|e| app_error_to_reject(doc, &e))? =>
+        {
+            Ok(signer)
+        }
         Ok(None) => Err(refuse(
             doc,
             not_a_member,

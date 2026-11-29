@@ -1271,7 +1271,7 @@ When adding a flow, add it here and a line to the root index.
   `community_events::WRITE_LOCK` with the check-in (method `ticket`, counts like `challenge`).
   Pass `verify_vp_token_with_anchors` the DCQL **map** (`{ "ticket": [vp] }`): a bare VP
   object is read as a map of presentations.
-- **Phase 6 — attachments and event boards** (VTI-EVT-240 – 251;
+- **Phase 6 — attachments and event boards** (VTI-EVT-240 – 252;
   `community_events::attachments`, `trust_tasks/community_event_attachment_tasks.rs`). A `room`
   attachment is read by the **group-binding reconciler** as a binding of group
   `event:<eventId>` (`Attachment::as_binding`, `EVENT_SOURCE_PREFIX`) whose members are the
@@ -1289,6 +1289,27 @@ When adding a flow, add it here and a line to the root index.
   `create`/`update`/`show`/`list` never sees an event-audience board (`version_reads`); the
   idea and note tasks are 0.1 only and serve it. An idea's roll on such a board is `listed`
   (`attachments::going_dids`). `vtc-client` and the admin UI stay on boards 0.1 deliberately.
+  **Opt-in rooms** (VTI-EVT-244, 246; `attachments/{enter,leave}`): an `optInRoom` is read
+  by the same reconciler as a binding of `event:<eventId>` whose members are its **entries**
+  that still stand (`attachments::Entry`, records `eopt:<attachmentId>:<identifier>`), never the
+  registrants — the community admits nobody of its own accord. An entry names the identifier
+  that signed `enter` (the member's DID, or a persona's), and stands while a registration
+  `going` by that identifier holds on a `hidden` roster (`attachments::going_by`); one that stops
+  is **ended for good** inside `room_members` (re-registering must not readmit without a new
+  request). `remove` of an opt-in room goes through `removing` like a bound room
+  (`settles_admissions`), and `forget` drops its entries. Not subject to
+  `room_retention_days`. `vtc/rooms/offers/*`'s `active_signer` also answers a **persona whose
+  entry stands** (`attachments::persona_entered`) — the one non-member who may list and accept
+  an offer. Nothing about an entry is answered to anyone; it is audited by attachment only.
+  **Anonymous board posts** (VTI-EVT-252; `trust_tasks/board_anonymous_tasks.rs`, module
+  `board_tasks::anonymous`, `vetting-pcs` only, served under `[events] anonymous`): `propose`,
+  `note`, `withdraw` reuse `community_event_tasks::anonymous::{door_signer,
+  checked_attestation}` (a one-time key; the attestation checked and recorded as carried before
+  any registration is read) and require a registration `going` keyed `tag:<tag>`. The post's
+  `proposer`/`author` is that `tag:` key (`boards::ANONYMOUS_AUTHOR`), so limits and the note
+  rate are per tag and withdraw is by the same tag; `Authors::author` answers `{}` for any
+  `tag:` author to every reader — never show the tag. The ordinary idea/note tasks still refuse
+  every post there (`Who::may_post`).
 - **Phase 6 — meetings** (VTI-EVT-255 – 268; `community_events::meetings`,
   `trust_tasks/community_event_meeting_tasks.rs`). The chair and secretary are appointments
   (`appointment::Kind::MeetingChair` / `MeetingSecretary`, capabilities `vtc.events.chair` /

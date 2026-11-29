@@ -395,8 +395,21 @@ An event's hosts attach things to it with `vtc/events/attachments/{add,remove,li
   after the event ends, then goes as a detached one does.
 - **An opt-in room** (`optInRoom`) — on a `hidden` roster only (`optInNotAllowed`), with a
   disclosure that those in it see each other. The community admits nobody to it of its own
-  accord; no task for a registrant's own request to enter is pinned yet, so it is listed and
-  nobody is admitted.
+  accord (VTI-EVT-244): a registrant who is `going` enters by their own signed request,
+  `vtc/events/attachments/enter/0.1`, signing as the identifier they registered by — the one
+  they are a member by (their own key, or the portal's for their live session) or a persona's
+  (VTI-EVT-230) — and naming the SHA-256 digest of the disclosure they were shown
+  (`disclosureChanged` when it is not the room's current one; `notGoing` without a registration
+  going by that identifier; `notOptIn` for any other attachment). The entry is recorded as the
+  source of an admission the room bindings' reconciler offers to that identifier, accepted with
+  `vtc/rooms/offers/accept` as any offer is — a persona whose entry stands lists and accepts its
+  own offer as the member it is a persona of (VTI-EVT-246). A registrant leaves with
+  `attachments/leave/0.1`, which leaves their registration as it is. The entry ends — and the
+  removal of its admission is owed where nothing else admits them — on leaving, on the
+  registration being withdrawn or removed or ceasing to be `going`, and on the room being
+  detached; once ended it is gone for good, so registering again does not readmit anyone who
+  did not ask again. Nobody is told who entered — not the hosts, not `attachments/list` — beyond
+  what the room shows its members; the entry is audited by attachment only.
 - **A board** (`board`) whose audience is the event (`boardAudienceMismatch` otherwise).
 - **An election** (`election`) — a link; its roll, secrecy and result are its own.
 - **A material** (`material`) — a name and an `https` address, answered by `attachments/list`
@@ -413,8 +426,23 @@ sees it. Under 0.1 such a board does not exist (0.1 cannot state its audience); 
 note tasks serve it at 0.1. An idea's election is enfranchised by roll rule `listed`, naming the
 registrants going when the idea is accepted. On a `hidden` roster ideas and notes are shown
 without their authors to everyone but the event's hosts and the author; on an `anonymous` one to
-nobody, and the board takes no post — a post there needs proof of a registration by its tag,
-which no pinned task carries yet (VTI-EVT-251).
+nobody, the hosts included (VTI-EVT-251).
+
+**Posting to an anonymous event's board** (`vtc/boards/anonymous/{propose,note,withdraw}/0.1`,
+VTI-EVT-252; built with `vetting-pcs`, served under `[events] anonymous`) takes the board's
+ordinary tasks' place there, which refuse every post on such a board. Each document is signed by
+a key made for it alone — never one the community knows, never the portal's — and carries a
+fresh attestation to the event's identity, bound to the document as anonymous registration's is
+(`attestationInvalid`, `attestationReplayed`), whose tag a registration `going` must hold
+(`notGoing`). The post is kept with its tag in place of a directory entry: the tag holds one
+registration to the board's `maxIdeasPerMember` (`limitReached`) and its note rate
+(`rateLimited`), and only a fresh attestation carrying the same tag withdraws the post
+(`notAuthor`) — even after the registration is withdrawn. The tag is never shown, nor which posts
+share one: every reader, the hosts and facilitators included, sees the author as `{}`. A proposer
+changes such an idea by withdrawing it and proposing another. Each post is audited by post
+(`anonymousIdeaProposed`, `anonymousNoteAdded`, `anonymousIdeaWithdrawn`,
+`anonymousNoteWithdrawn`), never by tag or member. A board whose event is not anonymous answers
+`notAnonymous`; one whose audience is no event, `notFound`.
 
 ## Meetings
 

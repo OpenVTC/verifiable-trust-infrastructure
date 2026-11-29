@@ -3488,6 +3488,324 @@ async fn vti_evt_241_an_event_rooms_binding_ends_with_its_retention() {
     assert!(report.deleted.contains(&att), "{report:?}");
 }
 
+// ─── an event's opt-in room (VTI-EVT-244, 246) ──────────────────────────
+
+const EVENT_CANCEL: &str = "https://trusttasks.org/spec/vtc/events/cancel/0.4";
+const ENTER: &str = "https://trusttasks.org/spec/vtc/events/attachments/enter/0.1";
+const LEAVE: &str = "https://trusttasks.org/spec/vtc/events/attachments/leave/0.1";
+const DISCLOSURE: &str = "Those in this room see each other.";
+
+use vti_specs::vtc::events::attachments as ea;
+const ATT_ENTER_ERR_EVENTS_OFF: &str = ea::enter::v0_1::error_codes::EVENTS_OFF.code;
+const ATT_ENTER_ERR_EVENT_CANCELLED: &str = ea::enter::v0_1::error_codes::EVENT_CANCELLED.code;
+const ATT_ENTER_ERR_ATTACHMENT_NOT_FOUND: &str =
+    ea::enter::v0_1::error_codes::ATTACHMENT_NOT_FOUND.code;
+const ATT_ENTER_ERR_NOT_OPT_IN: &str = ea::enter::v0_1::error_codes::NOT_OPT_IN.code;
+const ATT_ENTER_ERR_NOT_GOING: &str = ea::enter::v0_1::error_codes::NOT_GOING.code;
+const ATT_ENTER_ERR_DISCLOSURE_CHANGED: &str =
+    ea::enter::v0_1::error_codes::DISCLOSURE_CHANGED.code;
+const ATT_LEAVE_ERR_EVENTS_OFF: &str = ea::leave::v0_1::error_codes::EVENTS_OFF.code;
+const ATT_LEAVE_ERR_ATTACHMENT_NOT_FOUND: &str =
+    ea::leave::v0_1::error_codes::ATTACHMENT_NOT_FOUND.code;
+const ATT_LEAVE_ERR_NOT_OPT_IN: &str = ea::leave::v0_1::error_codes::NOT_OPT_IN.code;
+
+/// A published event with a hidden roster, run by the community's administrator.
+async fn hidden_event(fix: &Fixture) -> String {
+    let start = (Utc::now() + chrono::Duration::days(7)).format("%Y-%m-%dT%H:%M:%S");
+    let created = call_as(
+        fix,
+        &fix.admin,
+        EVENT_CREATE,
+        json!({
+            "title": "Support circle",
+            "when": { "start": start.to_string(), "timeZone": "Etc/UTC", "duration": "PT2H" },
+            "roster": "hidden",
+        }),
+    )
+    .await;
+    let id = created["payload"]["event"]["eventId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_string();
+    let published = call_as(fix, &fix.admin, EVENT_PUBLISH, json!({ "eventId": id })).await;
+    assert_eq!(
+        published["payload"]["event"]["status"], "published",
+        "{published}"
+    );
+    id
+}
+
+async fn going(fix: &Fixture, who: &Party, event: &str) {
+    let reg = call_as(
+        fix,
+        who,
+        EVENT_REGISTER,
+        json!({ "eventId": event, "status": "going" }),
+    )
+    .await;
+    assert_eq!(reg["payload"]["registration"]["status"], "going", "{reg}");
+}
+
+async fn opt_in_room(fix: &Fixture, event: &str, room: &str) -> String {
+    let attached = call_as(
+        fix,
+        &fix.admin,
+        ATTACH,
+        json!({ "eventId": event, "kind": "optInRoom", "roomId": room, "disclosure": DISCLOSURE }),
+    )
+    .await;
+    attached["payload"]["attachment"]["attachmentId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{attached}"))
+        .to_string()
+}
+
+fn entering(event: &str, att: &str) -> Value {
+    json!({
+        "eventId": event,
+        "attachmentId": att,
+        "disclosureDigest": vtc_service::community_events::attachments::disclosure_digest(DISCLOSURE),
+    })
+}
+
+/// VTI-EVT-244, 246: an opt-in room admits nobody of the community's own accord; a registrant
+/// going enters by their own request, is offered admission with the entry as its source, and
+/// accepts as from any offer; leaving, withdrawing the registration and detaching the room each
+/// owe the removal — and a registrant who withdrew is not readmitted by registering again.
+#[tokio::test]
+async fn vti_evt_246_an_opt_in_room_admits_only_on_a_registrants_own_entry() {
+    let mut fix = fixture().await;
+    let room = create_room(&mut fix, "open").await;
+    let alice = member(&fix).await;
+    let bob = member(&fix).await;
+    let id = hidden_event(&fix).await;
+    going(&fix, &alice, &id).await;
+    going(&fix, &bob, &id).await;
+    let att = opt_in_room(&fix, &id, &room).await;
+
+    // VTI-EVT-244: nobody is admitted of the community's own accord.
+    assert!(reconcile(&fix).await.offered.is_empty());
+
+    let entered = call_as(&fix, &alice, ENTER, entering(&id, &att)).await;
+    assert_eq!(entered["payload"]["changed"], true, "{entered}");
+    assert_eq!(entered["payload"]["attachment"]["kind"], "optInRoom");
+    let again = call_as(&fix, &alice, ENTER, entering(&id, &att)).await;
+    assert_eq!(again["payload"]["changed"], false, "{again}");
+
+    let report = reconcile(&fix).await;
+    assert_eq!(report.offered, vec![(room.clone(), alice.did.clone())]);
+    let rooms = &fix.vtc.state.community_rooms;
+    let record = rooms.member(&room, &alice.did).await.unwrap().unwrap();
+    assert_eq!(record.sources, vec![att.clone()], "the entry is the source");
+    let accepted = call_as(&fix, &alice, ACCEPT, json!({ "roomId": room })).await;
+    assert_eq!(accepted["payload"]["state"], "admitted", "{accepted}");
+
+    // Nothing about the entry reaches the hosts.
+    let listed = call_as(
+        &fix,
+        &fix.admin,
+        "https://trusttasks.org/spec/vtc/events/attachments/list/0.1",
+        json!({ "eventId": id }),
+    )
+    .await;
+    assert!(
+        !listed.to_string().contains(&alice.did),
+        "the listing names nobody who entered: {listed}"
+    );
+
+    // Leaving owes the removal; the registration stands.
+    let left = call_as(
+        &fix,
+        &alice,
+        LEAVE,
+        json!({ "eventId": id, "attachmentId": att }),
+    )
+    .await;
+    assert_eq!(left["payload"]["changed"], true, "{left}");
+    let report = reconcile(&fix).await;
+    assert_eq!(report.withdrawn, vec![(room.clone(), alice.did.clone())]);
+    let left = call_as(
+        &fix,
+        &alice,
+        LEAVE,
+        json!({ "eventId": id, "attachmentId": att }),
+    )
+    .await;
+    assert_eq!(left["payload"]["changed"], false, "{left}");
+
+    // Withdrawing the registration ends the entry, for good.
+    let entered = call_as(&fix, &bob, ENTER, entering(&id, &att)).await;
+    assert_eq!(entered["payload"]["changed"], true, "{entered}");
+    assert_eq!(
+        reconcile(&fix).await.offered,
+        vec![(room.clone(), bob.did.clone())]
+    );
+    let withdrawn = call_as(&fix, &bob, EVENT_WITHDRAW, json!({ "eventId": id })).await;
+    assert_eq!(
+        withdrawn["payload"]["registration"]["status"], "withdrawn",
+        "{withdrawn}"
+    );
+    assert_eq!(
+        reconcile(&fix).await.withdrawn,
+        vec![(room.clone(), bob.did.clone())]
+    );
+    going(&fix, &bob, &id).await;
+    let report = reconcile(&fix).await;
+    assert!(
+        report.offered.is_empty(),
+        "registering again does not readmit: {report:?}"
+    );
+
+    // A persona enters as itself (VTI-EVT-230), and accepts its offer as the member it is.
+    let persona = Party::new();
+    let ks = &fix.vtc.state.events_ks;
+    let mut reg = vtc_service::community_events::registrations_of(ks, &id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.status == vtc_service::community_events::RegStatus::Going)
+        .unwrap();
+    reg.registration_id = vtc_service::community_events::new_id_with("reg");
+    reg.entry_id = persona.did.clone();
+    reg.registrant_did = Some(persona.did.clone());
+    reg.persona = true;
+    vtc_service::community_events::put_registration(ks, &reg)
+        .await
+        .unwrap();
+    let offers = call_as(&fix, &persona, OFFERS, json!({})).await;
+    assert_eq!(
+        error_code(&offers),
+        Some(OFFERS_LIST_NOT_A_MEMBER),
+        "a persona that has not entered is offered nothing: {offers}"
+    );
+    let entered = call_as(&fix, &persona, ENTER, entering(&id, &att)).await;
+    assert_eq!(entered["payload"]["changed"], true, "{entered}");
+    assert_eq!(
+        reconcile(&fix).await.offered,
+        vec![(room.clone(), persona.did.clone())]
+    );
+    let offers = call_as(&fix, &persona, OFFERS, json!({})).await;
+    assert_eq!(
+        offers["payload"]["items"][0]["roomId"],
+        room.as_str(),
+        "{offers}"
+    );
+    let accepted = call_as(&fix, &persona, ACCEPT, json!({ "roomId": room })).await;
+    assert_eq!(accepted["payload"]["state"], "admitted", "{accepted}");
+
+    // Detaching the room owes the removal of every admission it was the source of, and forgets
+    // its entries.
+    let detached = call_as(&fix, &fix.admin, DETACH, json!({ "attachmentId": att })).await;
+    assert_eq!(
+        detached["payload"]["attachmentId"],
+        att.as_str(),
+        "{detached}"
+    );
+    let report = reconcile(&fix).await;
+    assert_eq!(report.withdrawn, vec![(room.clone(), persona.did.clone())]);
+    assert!(report.deleted.contains(&att), "{report:?}");
+    assert!(
+        vtc_service::community_events::attachments::entries_of(ks, &att)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// VTI-EVT-246: each declared refusal of `attachments/enter` and `attachments/leave`.
+#[tokio::test]
+async fn vti_evt_246_entering_and_leaving_refusals() {
+    let mut fix = fixture().await;
+    let room = create_room(&mut fix, "open").await;
+    let alice = member(&fix).await;
+    let carol = member(&fix).await;
+    let id = hidden_event(&fix).await;
+    going(&fix, &alice, &id).await;
+    let att = opt_in_room(&fix, &id, &room).await;
+    let leaving = json!({ "eventId": id, "attachmentId": att });
+
+    // Not going.
+    let r = call_as(&fix, &carol, ENTER, entering(&id, &att)).await;
+    assert_eq!(tt_error_code(&r), Some(ATT_ENTER_ERR_NOT_GOING), "{r}");
+    // A disclosure other than the room's.
+    let mut stale = entering(&id, &att);
+    stale["disclosureDigest"] =
+        json!(vtc_service::community_events::attachments::disclosure_digest("Something else."));
+    let r = call_as(&fix, &alice, ENTER, stale).await;
+    assert_eq!(
+        tt_error_code(&r),
+        Some(ATT_ENTER_ERR_DISCLOSURE_CHANGED),
+        "{r}"
+    );
+    // No such attachment.
+    let missing = "att_AAAAAAAAAAAAAAAAAAAAAA";
+    let r = call_as(&fix, &alice, ENTER, entering(&id, missing)).await;
+    assert_eq!(
+        tt_error_code(&r),
+        Some(ATT_ENTER_ERR_ATTACHMENT_NOT_FOUND),
+        "{r}"
+    );
+    let r = call_as(
+        &fix,
+        &alice,
+        LEAVE,
+        json!({ "eventId": id, "attachmentId": missing }),
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&r),
+        Some(ATT_LEAVE_ERR_ATTACHMENT_NOT_FOUND),
+        "{r}"
+    );
+    // Not an opt-in room.
+    let material = call_as(
+        &fix,
+        &fix.admin,
+        ATTACH,
+        json!({ "eventId": id, "kind": "material", "material": { "name": "Kit list", "url": "https://example.org/kit.pdf" } }),
+    )
+    .await;
+    let mat = material["payload"]["attachment"]["attachmentId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{material}"))
+        .to_string();
+    let r = call_as(&fix, &alice, ENTER, entering(&id, &mat)).await;
+    assert_eq!(tt_error_code(&r), Some(ATT_ENTER_ERR_NOT_OPT_IN), "{r}");
+    let r = call_as(
+        &fix,
+        &alice,
+        LEAVE,
+        json!({ "eventId": id, "attachmentId": mat }),
+    )
+    .await;
+    assert_eq!(tt_error_code(&r), Some(ATT_LEAVE_ERR_NOT_OPT_IN), "{r}");
+    // Events turned off.
+    fix.vtc.state.config.write().await.events.enabled = false;
+    let r = call_as(&fix, &alice, ENTER, entering(&id, &att)).await;
+    assert_eq!(tt_error_code(&r), Some(ATT_ENTER_ERR_EVENTS_OFF), "{r}");
+    let r = call_as(&fix, &alice, LEAVE, leaving).await;
+    assert_eq!(tt_error_code(&r), Some(ATT_LEAVE_ERR_EVENTS_OFF), "{r}");
+    fix.vtc.state.config.write().await.events.enabled = true;
+    // A cancelled event.
+    let cancelled = call_as(
+        &fix,
+        &fix.admin,
+        EVENT_CANCEL,
+        json!({ "eventId": id, "reason": "venue closed" }),
+    )
+    .await;
+    assert_eq!(
+        cancelled["payload"]["event"]["status"], "cancelled",
+        "{cancelled}"
+    );
+    let r = call_as(&fix, &alice, ENTER, entering(&id, &att)).await;
+    assert_eq!(
+        tt_error_code(&r),
+        Some(ATT_ENTER_ERR_EVENT_CANCELLED),
+        "{r}"
+    );
+}
+
 /// An administrator's direct admission is a source of its own: a binding that also
 /// covers the member never removes them when they leave the group.
 #[tokio::test]

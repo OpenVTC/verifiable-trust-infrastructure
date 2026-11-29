@@ -21,8 +21,16 @@
 //! # An opt-in room
 //!
 //! Kept and listed with its disclosure (VTI-EVT-244). The community admits nobody to it of its
-//! own accord: a registrant's own request to enter is the only path in, and no Trust Task for
-//! that request is pinned yet, so nobody is admitted.
+//! own accord: a registrant's own signed request (`attachments/enter`), naming the digest of the
+//! disclosure they were shown, is the only path in (VTI-EVT-246). Each request is kept as an
+//! [`Entry`] — the identifier they registered by, the one they are a member by or a persona's —
+//! and the reconciler reads a live opt-in room as a binding exactly as it reads a bound room,
+//! whose members are the entries that still stand ([`room_members`]): the entry is the
+//! admission's source (VTI-DIR-092). An entry stops standing when its registrant leaves
+//! (`attachments/leave`), when the registration it rests on is withdrawn or removed or stops
+//! being `going`, or when the room is detached — and once it stops it is ended for good, so a
+//! registrant who registers again is not readmitted without asking again. Nothing about an
+//! entry is answered to anyone: the room shows its members to each other, and that is all.
 
 use std::collections::BTreeSet;
 
@@ -32,7 +40,7 @@ use serde_json::{Value, json};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
-use super::{EventRecord, RegStatus, Roster};
+use super::{EventRecord, RegStatus, Registration, Roster};
 use crate::groups::bindings::Binding;
 use crate::server::AppState;
 
@@ -170,7 +178,7 @@ impl Attachment {
     /// its own identifier, active unless it is being removed.
     #[must_use]
     pub fn as_binding(&self) -> Option<Binding> {
-        if self.kind != Kind::Room {
+        if !settles_admissions(self.kind) {
             return None;
         }
         Some(Binding {
@@ -190,7 +198,11 @@ impl Attachment {
             .into(),
             created_at: self.attached_at,
             created_by: self.attached_by.clone(),
-            reason: format!("Event room binding for {}.", self.event_id),
+            reason: if self.kind == Kind::OptInRoom {
+                format!("Opt-in room of {}.", self.event_id)
+            } else {
+                format!("Event room binding for {}.", self.event_id)
+            },
             delegated_by: None,
         })
     }
@@ -229,13 +241,186 @@ pub async fn get(ks: &KeyspaceHandle, id: &str) -> Result<Option<Attachment>, Ap
     ks.get(att_key(&event, id)).await
 }
 
-/// Forget an attachment and its index.
+/// Forget an attachment, its index and every entry to it.
 ///
 /// # Errors
 /// A store failure.
 pub async fn forget(ks: &KeyspaceHandle, a: &Attachment) -> Result<(), AppError> {
+    for e in entries_of(ks, &a.attachment_id).await? {
+        end_entry(ks, &e).await?;
+    }
     ks.remove(att_key(&a.event_id, &a.attachment_id)).await?;
     ks.remove(atti_key(&a.attachment_id)).await
+}
+
+/// Whether an attachment goes into removal rather than being forgotten at once: a room of
+/// either kind, whose admissions the reconciler settles first (VTI-DIR-092, 093).
+#[must_use]
+pub fn settles_admissions(kind: Kind) -> bool {
+    matches!(kind, Kind::Room | Kind::OptInRoom)
+}
+
+// ─── entries to an opt-in room ───────────────────────────────────────────
+
+/// One registrant's entry to an opt-in room (VTI-EVT-246): kept only as the source of their
+/// admission, and never answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    pub attachment_id: String,
+    pub event_id: String,
+    /// The identifier that entered and is offered admission: the one they are a member by, or
+    /// a persona's (VTI-EVT-230).
+    pub identifier: String,
+    /// The registration it rests on is a persona's, kept by that identifier.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persona: bool,
+    /// The digest of the disclosure they were shown.
+    pub disclosure_digest: String,
+    pub entered_at: DateTime<Utc>,
+}
+
+fn entry_key(attachment: &str, identifier: &str) -> String {
+    format!("eopt:{attachment}:{identifier}")
+}
+
+/// The SHA-256 digest of a disclosure's UTF-8 text, base64url without padding (VTI-EVT-246).
+#[must_use]
+pub fn disclosure_digest(disclosure: &str) -> String {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(disclosure.as_bytes()))
+}
+
+/// # Errors
+/// A store failure.
+pub async fn get_entry(
+    ks: &KeyspaceHandle,
+    attachment: &str,
+    identifier: &str,
+) -> Result<Option<Entry>, AppError> {
+    ks.get(entry_key(attachment, identifier)).await
+}
+
+/// # Errors
+/// A store failure.
+pub async fn put_entry(ks: &KeyspaceHandle, e: &Entry) -> Result<(), AppError> {
+    ks.insert(entry_key(&e.attachment_id, &e.identifier), e)
+        .await?;
+    crate::groups::bindings::kick();
+    Ok(())
+}
+
+/// End an entry: it no longer stands, and the reconciler owes the removal of the admission it
+/// was the source of, where nothing else admits them.
+///
+/// # Errors
+/// A store failure.
+pub async fn end_entry(ks: &KeyspaceHandle, e: &Entry) -> Result<(), AppError> {
+    ks.remove(entry_key(&e.attachment_id, &e.identifier))
+        .await?;
+    crate::groups::bindings::kick();
+    Ok(())
+}
+
+/// Every entry to `attachment`.
+///
+/// # Errors
+/// A store failure.
+pub async fn entries_of(ks: &KeyspaceHandle, attachment: &str) -> Result<Vec<Entry>, AppError> {
+    super::values(ks, &format!("eopt:{attachment}:")).await
+}
+
+/// Whether `reg` is one `identifier` registered by and `going` — as the member whose directory
+/// entry is `member_entry`, or with no entry as a persona — and, on a series registered by
+/// occurrence, for an occurrence that has not ended at `now` (VTI-EVT-246).
+#[must_use]
+pub fn going_by(
+    ev: &EventRecord,
+    reg: &Registration,
+    identifier: &str,
+    member_entry: Option<&str>,
+    now: DateTime<Utc>,
+) -> bool {
+    if reg.status != RegStatus::Going || reg.guest {
+        return false;
+    }
+    let by = match member_entry {
+        Some(entry) => !reg.persona && reg.registrant_did.is_none() && reg.entry_id == entry,
+        None => reg.persona && reg.registrant_did.as_deref() == Some(identifier),
+    };
+    if !by {
+        return false;
+    }
+    match &reg.occurrence {
+        Some(o) => super::series::all(ev)
+            .unwrap_or_default()
+            .iter()
+            .any(|occ| &occ.original == o && occ.end > now),
+        None => true,
+    }
+}
+
+/// Whether `e` still stands at `now`: its event's roster is `hidden`, and a registration
+/// `going` that its identifier made holds — by an active member of the community, for a
+/// member's (VTI-EVT-246).
+async fn entry_stands(
+    state: &AppState,
+    ev: &EventRecord,
+    regs: &[Registration],
+    e: &Entry,
+    now: DateTime<Utc>,
+) -> Result<bool, AppError> {
+    if ev.roster != Roster::Hidden {
+        return Ok(false);
+    }
+    let member_entry = if e.persona {
+        None
+    } else {
+        if crate::member_portal::active::active_member(state, &e.identifier)
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        match crate::directory::cards::entry_of(state.directory.ks(), &e.identifier).await? {
+            Some(entry) => Some(entry),
+            None => return Ok(false),
+        }
+    };
+    Ok(regs
+        .iter()
+        .any(|r| going_by(ev, r, &e.identifier, member_entry.as_deref(), now)))
+}
+
+/// Whether `did` holds an entry, as a persona, to an opt-in room that still stands. Such a
+/// persona lists and accepts the admission offered to it as the member it is a persona of
+/// (VTI-EVT-244, 246; `vtc/rooms/offers/*`).
+///
+/// # Errors
+/// A store failure.
+pub async fn persona_entered(state: &AppState, did: &str) -> Result<bool, AppError> {
+    let ks = &state.events_ks;
+    let now = Utc::now();
+    for a in all(ks).await? {
+        if a.kind != Kind::OptInRoom || a.removing {
+            continue;
+        }
+        let Some(e) = get_entry(ks, &a.attachment_id, did).await? else {
+            continue;
+        };
+        if !e.persona {
+            continue;
+        }
+        let Some(ev) = super::get_event(ks, &a.event_id).await? else {
+            continue;
+        };
+        let regs = super::registrations_of(ks, &ev.event_id).await?;
+        if entry_stands(state, &ev, &regs, &e, now).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Every attachment of `event`, removed ones included, oldest first.
@@ -302,12 +487,14 @@ pub async fn room_bindings(state: &AppState, now: DateTime<Utc>) -> Result<Vec<B
     let retention = state.config.read().await.events.room_retention_days;
     let mut out = Vec::new();
     for mut a in all(ks).await? {
-        if a.kind != Kind::Room {
+        if !settles_admissions(a.kind) {
             continue;
         }
         if !a.removing {
+            // An opt-in room's entries end on their own (VTI-EVT-246); only a bound room ends
+            // with the retention period (VTI-EVT-241).
             let stands = match super::get_event(ks, &a.event_id).await? {
-                Some(ev) => within_retention(&ev, now, retention),
+                Some(ev) => a.kind == Kind::OptInRoom || within_retention(&ev, now, retention),
                 None => false,
             };
             if !stands {
@@ -344,6 +531,9 @@ pub async fn room_members(
     let Some(ev) = super::get_event(ks, &a.event_id).await? else {
         return Ok(out);
     };
+    if a.kind == Kind::OptInRoom {
+        return entered(state, &ev, &a).await;
+    }
     if ev.roster != Roster::Visible {
         return Ok(out);
     }
@@ -363,6 +553,28 @@ pub async fn room_members(
             .is_some()
         {
             out.insert(card.did);
+        }
+    }
+    Ok(out)
+}
+
+/// The identifiers an opt-in room admits now: its entries that still stand. One that no longer
+/// stands is ended here, for good (VTI-EVT-246): a registrant who withdrew and registered again
+/// is not readmitted without asking again.
+async fn entered(
+    state: &AppState,
+    ev: &EventRecord,
+    a: &Attachment,
+) -> Result<BTreeSet<String>, AppError> {
+    let ks = &state.events_ks;
+    let now = Utc::now();
+    let regs = super::registrations_of(ks, &ev.event_id).await?;
+    let mut out = BTreeSet::new();
+    for e in entries_of(ks, &a.attachment_id).await? {
+        if entry_stands(state, ev, &regs, &e, now).await? {
+            out.insert(e.identifier);
+        } else {
+            end_entry(ks, &e).await?;
         }
     }
     Ok(out)
@@ -464,7 +676,12 @@ mod tests {
         assert_eq!(b.state, Binding::ACTIVE);
         let rb = b.room().unwrap();
         assert_eq!(rb.room_id, "did:webvh:Qm:rooms.example:x");
-        assert!(att(Kind::OptInRoom).as_binding().is_none());
+        // VTI-EVT-246: an opt-in room is read as a binding too, whose members are its entries.
+        assert_eq!(
+            att(Kind::OptInRoom).as_binding().unwrap().group_id,
+            "event:evt_x"
+        );
+        assert!(att(Kind::Board).as_binding().is_none());
         let mut removing = a;
         removing.removing = true;
         assert_eq!(removing.as_binding().unwrap().state, Binding::REMOVING);
