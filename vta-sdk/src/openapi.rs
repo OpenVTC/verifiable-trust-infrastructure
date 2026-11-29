@@ -794,26 +794,34 @@ spec_types! {
     BookingBusyPut01Payload(booking::busy::put::v0_1::Payload);
     /// `vtc/booking/busy/put/0.1#response`.
     BookingBusyPut01Response(booking::busy::put::v0_1::Response);
-    /// `vtc/booking/pages/create/0.1` payload — booking page made.
-    BookingPagesCreate01Payload(booking::pages::create::v0_1::Payload);
-    /// `vtc/booking/pages/create/0.1#response`.
-    BookingPagesCreate01Response(booking::pages::create::v0_1::Response);
+    /// `vtc/booking/pages/create/0.2` payload — booking page made.
+    BookingPagesCreate02Payload(booking::pages::create::v0_2::Payload);
+    /// `vtc/booking/pages/create/0.2#response`.
+    BookingPagesCreate02Response(booking::pages::create::v0_2::Response);
     /// `vtc/booking/pages/delete/0.1` payload — booking page deleted.
     BookingPagesDelete01Payload(booking::pages::delete::v0_1::Payload);
     /// `vtc/booking/pages/delete/0.1#response`.
     BookingPagesDelete01Response(booking::pages::delete::v0_1::Response);
-    /// `vtc/booking/pages/list/0.1` payload — booking pages listed.
-    BookingPagesList01Payload(booking::pages::list::v0_1::Payload);
-    /// `vtc/booking/pages/list/0.1#response`.
-    BookingPagesList01Response(booking::pages::list::v0_1::Response);
-    /// `vtc/booking/pages/show/0.1` payload — one booking page.
-    BookingPagesShow01Payload(booking::pages::show::v0_1::Payload);
-    /// `vtc/booking/pages/show/0.1#response`.
-    BookingPagesShow01Response(booking::pages::show::v0_1::Response);
-    /// `vtc/booking/pages/update/0.1` payload — booking page changed.
-    BookingPagesUpdate01Payload(booking::pages::update::v0_1::Payload);
-    /// `vtc/booking/pages/update/0.1#response`.
-    BookingPagesUpdate01Response(booking::pages::update::v0_1::Response);
+    /// `vtc/booking/pages/hosts/accept/0.1` payload — an invitee hosts a team page.
+    BookingPagesHostsAccept01Payload(booking::pages::hosts::accept::v0_1::Payload);
+    /// `vtc/booking/pages/hosts/accept/0.1#response`.
+    BookingPagesHostsAccept01Response(booking::pages::hosts::accept::v0_1::Response);
+    /// `vtc/booking/pages/hosts/leave/0.1` payload — a host leaves a team page.
+    BookingPagesHostsLeave01Payload(booking::pages::hosts::leave::v0_1::Payload);
+    /// `vtc/booking/pages/hosts/leave/0.1#response`.
+    BookingPagesHostsLeave01Response(booking::pages::hosts::leave::v0_1::Response);
+    /// `vtc/booking/pages/list/0.2` payload — booking pages listed.
+    BookingPagesList02Payload(booking::pages::list::v0_2::Payload);
+    /// `vtc/booking/pages/list/0.2#response`.
+    BookingPagesList02Response(booking::pages::list::v0_2::Response);
+    /// `vtc/booking/pages/show/0.2` payload — one booking page.
+    BookingPagesShow02Payload(booking::pages::show::v0_2::Payload);
+    /// `vtc/booking/pages/show/0.2#response`.
+    BookingPagesShow02Response(booking::pages::show::v0_2::Response);
+    /// `vtc/booking/pages/update/0.2` payload — booking page changed.
+    BookingPagesUpdate02Payload(booking::pages::update::v0_2::Payload);
+    /// `vtc/booking/pages/update/0.2#response`.
+    BookingPagesUpdate02Response(booking::pages::update::v0_2::Response);
     /// `vtc/booking/slots/list/0.1` payload — a booking page's open slots.
     BookingSlotsList01Payload(booking::slots::list::v0_1::Payload);
     /// `vtc/booking/slots/list/0.1#response`.
@@ -1601,16 +1609,20 @@ mod tests {
         check::<BookingBookingsReschedule01Response>();
         check::<BookingBusyPut01Payload>();
         check::<BookingBusyPut01Response>();
-        check::<BookingPagesCreate01Payload>();
-        check::<BookingPagesCreate01Response>();
+        check::<BookingPagesCreate02Payload>();
+        check::<BookingPagesCreate02Response>();
         check::<BookingPagesDelete01Payload>();
         check::<BookingPagesDelete01Response>();
-        check::<BookingPagesList01Payload>();
-        check::<BookingPagesList01Response>();
-        check::<BookingPagesShow01Payload>();
-        check::<BookingPagesShow01Response>();
-        check::<BookingPagesUpdate01Payload>();
-        check::<BookingPagesUpdate01Response>();
+        check::<BookingPagesHostsAccept01Payload>();
+        check::<BookingPagesHostsAccept01Response>();
+        check::<BookingPagesHostsLeave01Payload>();
+        check::<BookingPagesHostsLeave01Response>();
+        check::<BookingPagesList02Payload>();
+        check::<BookingPagesList02Response>();
+        check::<BookingPagesShow02Payload>();
+        check::<BookingPagesShow02Response>();
+        check::<BookingPagesUpdate02Payload>();
+        check::<BookingPagesUpdate02Response>();
         check::<BookingSlotsList01Payload>();
         check::<BookingSlotsList01Response>();
         check::<EventsAttachmentsAdd01Payload>();

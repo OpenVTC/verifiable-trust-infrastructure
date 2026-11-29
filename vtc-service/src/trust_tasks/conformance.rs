@@ -3750,14 +3750,14 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing", "public": true}"##).unwrap()
         ),
         checked!(
-            s::booking::pages::create::v0_1::Payload,
-            s::booking::pages::create::v0_1::Response,
+            s::booking::pages::create::v0_2::Payload,
+            s::booking::pages::create::v0_2::Response,
             serde_json::from_str::<Value>(r##"{"title": "Mentoring calls", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "tuesday", "startTime": "14:00", "endTime": "17:00"}]}, "meetingTypes": [{"meetingTypeId": "intro", "title": "Intro call", "lengthMinutes": 30, "place": {"virtualPlaces": [{"uri": "https://meet.example/priya"}]}, "tiers": [{"tier": "members"}, {"tier": "guests"}]}]}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"page": {"pageId": "bkp_MentoringPriya2611", "host": "dir_Rb8Nc3Kq7Wz2Lp5D", "title": "Mentoring calls", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "tuesday", "startTime": "14:00", "endTime": "17:00"}]}, "meetingTypes": [{"meetingTypeId": "intro", "title": "Intro call", "lengthMinutes": 30, "place": {"virtualPlaces": [{"uri": "https://meet.example/priya"}]}, "tiers": [{"tier": "members"}, {"tier": "guests"}]}], "link": "https://link.trustoverip.org/t#_from=did:webvh:QmCommunity:makers.example&_id=Hk2pQ9xV4mT7rW1sZ8yN3AHk2pQ9xV4mT7rW1sZ8yN3A", "createdAt": "2026-11-28T10:05:01Z", "updatedAt": "2026-11-28T10:05:01Z"}}"##).unwrap()
         ),
         checked!(
-            s::booking::pages::update::v0_1::Payload,
-            s::booking::pages::update::v0_1::Response,
+            s::booking::pages::update::v0_2::Payload,
+            s::booking::pages::update::v0_2::Response,
             serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611", "title": "Mentoring calls"}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"page": {"pageId": "bkp_MentoringPriya2611", "host": "dir_Rb8Nc3Kq7Wz2Lp5D", "title": "Mentoring calls", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "tuesday", "startTime": "14:00", "endTime": "17:00"}]}, "meetingTypes": [{"meetingTypeId": "intro", "title": "Intro call", "lengthMinutes": 30, "place": {"virtualPlaces": [{"uri": "https://meet.example/priya"}]}, "tiers": [{"tier": "members"}, {"tier": "guests"}]}], "link": "https://link.trustoverip.org/t#_from=did:webvh:QmCommunity:makers.example&_id=Hk2pQ9xV4mT7rW1sZ8yN3AHk2pQ9xV4mT7rW1sZ8yN3A", "createdAt": "2026-11-28T10:05:01Z", "updatedAt": "2026-11-28T10:05:01Z"}}"##).unwrap()
         ),
@@ -3768,14 +3768,26 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611", "bookingsCancelled": 1}"##).unwrap()
         ),
         checked!(
-            s::booking::pages::show::v0_1::Payload,
-            s::booking::pages::show::v0_1::Response,
+            s::booking::pages::hosts::accept::v0_1::Payload,
+            s::booking::pages::hosts::accept::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"page": {"pageId": "bkp_MentoringPriya2611", "host": "dir_Rb8Nc3Kq7Wz2Lp5D", "team": {"mode": "roundRobin", "hosts": [{"entryId": "dir_SamOkafor0000000", "state": "accepted", "acceptedAt": "2026-11-29T10:05:01Z"}]}, "title": "Mentoring calls", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "tuesday", "startTime": "14:00", "endTime": "17:00"}]}, "meetingTypes": [{"meetingTypeId": "intro", "title": "Intro call", "lengthMinutes": 30, "tiers": [{"tier": "members"}]}], "link": "https://link.trustoverip.org/t#_from=did:webvh:QmCommunity:makers.example&_id=Hk2pQ9xV4mT7rW1sZ8yN3AHk2pQ9xV4mT7rW1sZ8yN3A", "createdAt": "2026-11-28T10:05:01Z", "updatedAt": "2026-11-29T10:05:01Z"}, "changed": true}"##).unwrap()
+        ),
+        checked!(
+            s::booking::pages::hosts::leave::v0_1::Payload,
+            s::booking::pages::hosts::leave::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611", "changed": true, "bookingsReassigned": 1, "bookingsCancelled": 0}"##).unwrap()
+        ),
+        checked!(
+            s::booking::pages::show::v0_2::Payload,
+            s::booking::pages::show::v0_2::Response,
             serde_json::from_str::<Value>(r##"{"pageId": "bkp_MentoringPriya2611"}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"page": {"pageId": "bkp_MentoringPriya2611", "host": "dir_Rb8Nc3Kq7Wz2Lp5D", "title": "Mentoring calls", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "tuesday", "startTime": "14:00", "endTime": "17:00"}]}, "meetingTypes": [{"meetingTypeId": "intro", "title": "Intro call", "lengthMinutes": 30, "tiers": [{"tier": "members"}]}], "createdAt": "2026-11-28T10:05:01Z", "updatedAt": "2026-11-28T10:05:01Z"}, "tier": "members"}"##).unwrap()
         ),
         checked!(
-            s::booking::pages::list::v0_1::Payload,
-            s::booking::pages::list::v0_1::Response,
+            s::booking::pages::list::v0_2::Payload,
+            s::booking::pages::list::v0_2::Response,
             serde_json::from_str::<Value>(r##"{}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"items": [{"pageId": "bkp_MentoringPriya2611", "host": "dir_Rb8Nc3Kq7Wz2Lp5D", "title": "Mentoring calls", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "tuesday", "startTime": "14:00", "endTime": "17:00"}]}, "meetingTypes": [{"meetingTypeId": "intro", "title": "Intro call", "lengthMinutes": 30, "tiers": [{"tier": "members"}]}], "createdAt": "2026-11-28T10:05:01Z", "updatedAt": "2026-11-28T10:05:01Z"}]}"##).unwrap()
         ),

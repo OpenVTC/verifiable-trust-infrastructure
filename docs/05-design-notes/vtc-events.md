@@ -43,8 +43,11 @@ book, reschedule and cancel, each a booking event only its two parties see; and 
 community's side of busy time, `busy/put`
 ([`docs/03-vtc/booking.md`](../03-vtc/booking.md)); the VTA supplies busy time while its
 principal's choice stands ([`docs/02-vta/calendar.md`](../02-vta/calendar.md)). The console
-keeps the operator's own pages and the portal books them. Still to come in the phase: team
-pages.
+keeps the operator's own pages and the portal books them. **Team pages** followed
+(VTI-BKG-060 – 067, `pages/*` at 0.2 and `pages/hosts/accept|leave`): an owner names up to seven
+other members, each a host only by their own acceptance; `roundRobin` books the free host with
+the fewest upcoming bookings on the page, `collective` books every host; a host who leaves hands
+their round-robin bookings to another free host or cancels them.
 
 Mockups and the infographic (what it brings, how it works, user flows, seven screens):
 <https://claude.ai/artifact/Fs3SHDdLRSXjdt5xXEzVYX>.
@@ -497,7 +500,8 @@ none is proposed).
       own questions, and **availability**: weekly windows in the host's IANA zone with date
       exceptions (RFC 7953 VAVAILABILITY's shape), buffers before and after, minimum notice,
       how far ahead, a daily cap, and a per-booker limit. A page may be personal or a
-      **team** page over several hosts (round-robin or everyone), later.
+      **team** page over several hosts (round-robin or everyone) — built after the first
+      phase-7 change (VTI-BKG-060 – 067).
     - **Tiers.** Each meeting type says, per tier, whether the tier may book at all, which
       windows it sees, its notice and horizon, whether a booking needs the host's approval,
       and its limit:
@@ -666,6 +670,6 @@ conformance witness, as every family does.
 - The count threshold's default (5 is the usual k).
 - Whether an action item is its own record or a room record the calendar reads.
 - Booking pages (decision 28): which parties count as `known` beyond partner members and
-  relationships; whether a guest's booking may ever skip approval; whether team pages come in
-  phase 7 or after; whether a host's page may live in a community they do not belong to (as
-  written, it may not).
+  relationships; whether a guest's booking may ever skip approval; whether a host's page may
+  live in a community they do not belong to (as written, it may not); how an invitee to host a
+  team page is told — no notification kind carries it yet, so they find it with `pages/list`.

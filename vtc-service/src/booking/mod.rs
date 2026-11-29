@@ -1,15 +1,16 @@
-//! Booking pages (`vtc/booking/*`, VTI-BKG-001 – 053): pages where others book time with a
-//! member — "book a meeting with me".
+//! Booking pages (`vtc/booking/*`, VTI-BKG-001 – 067): pages where others book time with a
+//! member — "book a meeting with me" — or with a team of them.
 //!
 //! # A booking is an event
 //!
 //! Booking a slot makes an unlisted `meeting` in the community's calendar
-//! ([`crate::community_events`]), with a hidden roster, whose audience is the page's host and
-//! the booker only: its only host is the page's host (`EventRecord::created_by`), nobody is
-//! admitted by its `audience`, and its calendar's runners do not run it
-//! (`EventRecord::booking`, VTI-BKG-050). The booker is registered `going`, or `pending` where
-//! their tier needs the host's approval; the host is registered `going` too, so the booking
-//! reaches the host's own agent through `vtc/events/mine/list` as it reaches the booker's. Its
+//! ([`crate::community_events`]), with a hidden roster, whose audience is its hosts and the
+//! booker only: its hosts are the page's owner (`EventRecord::created_by`) and the hosts it books
+//! (`EventRecord::booking_hosts`), nobody is admitted by its `audience`, and its calendar's
+//! runners do not run it (`EventRecord::booking`, VTI-BKG-050, 067). The booker is registered
+//! `going`, or `pending` where their tier needs approval; each host is registered `going` too, so
+//! the booking reaches every host's own agent through `vtc/events/mine/list` as it reaches the
+//! booker's. Its
 //! access details are the meeting type's place, released as any event's are (VTI-EVT-060); its
 //! answers are the booker's registration's, read by the host and deleted on the events'
 //! retention schedule (VTI-EVT-090). A change of time raises the event's `sequence`; a
@@ -22,6 +23,14 @@
 //! page is read, or by a relationship in force the community's records hold, `guests` by the
 //! page's link code — never on their word (VTI-BKG-031). [`placement`] decides it; a meeting
 //! type offers each tier what its rule for that tier says.
+//!
+//! # Team pages
+//!
+//! A team page ([`Team`], VTI-BKG-060 – 067) names up to seven hosts besides its owner, each a
+//! host only from their own acceptance. A `roundRobin` page offers a slot where one accepted
+//! host is free — each judged by their own time ([`clear_for`]) — and books the one
+//! [`round_robin_choice`] names; a `collective` page needs and books every one. A host who
+//! leaves hands on their round-robin bookings or has them cancelled ([`remove_host`]).
 //!
 //! # Busy time is never disclosed
 //!
@@ -91,13 +100,78 @@ impl Tier {
     }
 }
 
+/// The most hosts a team page names besides its owner (VTI-BKG-060).
+pub const MAX_TEAM_HOSTS: usize = 7;
+
+/// `BookingTeamMode` (VTI-BKG-060), fixed when the page is created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TeamMode {
+    /// One accepted host free for the slot, chosen by the community (VTI-BKG-063).
+    RoundRobin,
+    /// Every accepted host at once (VTI-BKG-064).
+    Collective,
+}
+
+impl TeamMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RoundRobin => "roundRobin",
+            Self::Collective => "collective",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "roundRobin" => Some(Self::RoundRobin),
+            "collective" => Some(Self::Collective),
+            _ => None,
+        }
+    }
+}
+
+/// One host of a team page other than its owner (`BookingTeamHost`). Named by the owner, a host
+/// only from their own acceptance (VTI-BKG-061).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamHost {
+    /// Their directory entry; their identifier is read from it when it is needed, so a rotation
+    /// moves with them.
+    pub entry_id: String,
+    pub named_at: DateTime<Utc>,
+    /// When they accepted. `None`: invited — offered nothing, read for nothing and booked for
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<DateTime<Utc>>,
+}
+
+/// A team page's mode and its hosts besides the owner, in the order they were named
+/// (`BookingTeam`, VTI-BKG-060).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Team {
+    pub mode: TeamMode,
+    pub hosts: Vec<TeamHost>,
+}
+
+/// What a member is to a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    Owner,
+    Accepted,
+    Invited,
+}
+
 /// One booking page (VTI-BKG-001). Its availability and meeting types are kept as received
 /// and checked ([`availability_problem`], [`meeting_types_problem`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Page {
     pub page_id: String,
-    /// The host's directory entry.
+    /// The owner's directory entry: the member who created the page, who alone changes and
+    /// deletes it, and who hosts every booking on it (VTI-BKG-060, 067).
     pub host_entry: String,
     /// The host's membership identifier: the only signer of their busy time (VTI-BKG-040).
     pub host_did: String,
@@ -109,6 +183,10 @@ pub struct Page {
     /// The handle of the page's link (VTI-BKG-004, VTI-LNK-033): what a guest presents as
     /// `linkCode`. The host is shown it in the link; nobody else.
     pub link_code: String,
+    /// A team page's mode and other hosts (VTI-BKG-060). A page created without one never gains
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<Team>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -121,6 +199,47 @@ impl Page {
             .iter()
             .find(|m| str_of(m, "meetingTypeId") == Some(id))
     }
+
+    /// What `entry` is to the page: its owner, an accepted host, an invitee, or nothing.
+    #[must_use]
+    pub fn standing(&self, entry: &str) -> Option<Standing> {
+        if entry == self.host_entry {
+            return Some(Standing::Owner);
+        }
+        let h = self
+            .team
+            .as_ref()?
+            .hosts
+            .iter()
+            .find(|h| h.entry_id == entry)?;
+        Some(if h.accepted_at.is_some() {
+            Standing::Accepted
+        } else {
+            Standing::Invited
+        })
+    }
+
+    /// The page's hosts who may be booked, with when each accepted — the owner first, at the
+    /// page's creation, then the accepted hosts in the order they accepted (VTI-BKG-061, 063).
+    #[must_use]
+    pub fn bookable_hosts(&self) -> Vec<(String, DateTime<Utc>)> {
+        let mut out = vec![(self.host_entry.clone(), self.created_at)];
+        let mut accepted: Vec<(String, DateTime<Utc>)> = self
+            .team
+            .iter()
+            .flat_map(|t| &t.hosts)
+            .filter_map(|h| h.accepted_at.map(|at| (h.entry_id.clone(), at)))
+            .collect();
+        accepted.sort_by_key(|(_, at)| *at);
+        out.extend(accepted);
+        out
+    }
+
+    /// The mode, on a team page.
+    #[must_use]
+    pub fn mode(&self) -> Option<TeamMode> {
+        self.team.as_ref().map(|t| t.mode)
+    }
 }
 
 /// One busy interval the host's agent supplied (VTI-BKG-040).
@@ -131,11 +250,16 @@ pub struct Interval {
     pub end: DateTime<Utc>,
 }
 
-/// The busy time the host's agent last supplied for a page: the whole set, replacing the last.
+/// The busy time one host's agent last supplied for a page: the whole set, replacing that
+/// host's last, and applied to that host alone (VTI-BKG-065).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Busy {
     pub page_id: String,
+    /// The host whose time it is: absent for the owner (and on a record that predates team
+    /// pages).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_entry: Option<String>,
     pub intervals: Vec<Interval>,
     pub supplied_at: DateTime<Utc>,
 }
@@ -158,8 +282,25 @@ pub struct Booking {
     pub booker_entry: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub booker_did: Option<String>,
+    /// The hosts whose time it takes: on a round-robin page the one the community chose, on a
+    /// collective page every accepted host (VTI-BKG-063, 064). Empty on a record that predates
+    /// team pages: the owner.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub booked: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl Booking {
+    /// The hosts whose time it takes, given its page's owner.
+    #[must_use]
+    pub fn booked_hosts(&self, owner: &str) -> Vec<String> {
+        if self.booked.is_empty() {
+            vec![owner.to_string()]
+        } else {
+            self.booked.clone()
+        }
+    }
 }
 
 // ─── identifiers ─────────────────────────────────────────────────────────
@@ -207,8 +348,17 @@ fn page_booking_key(page: &str, id: &str) -> String {
 fn booker_booking_key(booker: &str, id: &str) -> String {
     format!("bkgb:{booker}:{id}")
 }
-fn busy_key(page: &str) -> String {
-    format!("bkbusy:{page}")
+/// A team page's other hosts, invited or accepted: `bkpt:<entry>:<page>`.
+fn team_page_key(entry: &str, id: &str) -> String {
+    format!("bkpt:{entry}:{id}")
+}
+/// The owner's busy time keeps the key it had before team pages; each other host's has its own.
+fn busy_key(page: &Page, host: &str) -> String {
+    if host == page.host_entry {
+        format!("bkbusy:{}", page.page_id)
+    } else {
+        format!("bkbusyh:{}:{host}", page.page_id)
+    }
 }
 
 async fn ids_under(ks: &KeyspaceHandle, prefix: &str) -> Result<Vec<String>, AppError> {
@@ -234,16 +384,33 @@ pub async fn get_page(ks: &KeyspaceHandle, id: &str) -> Result<Option<Page>, App
 pub async fn put_page(ks: &KeyspaceHandle, page: &Page) -> Result<(), AppError> {
     ks.insert_raw(host_page_key(&page.host_entry, &page.page_id), Vec::new())
         .await?;
+    for h in page.team.iter().flat_map(|t| &t.hosts) {
+        ks.insert_raw(team_page_key(&h.entry_id, &page.page_id), Vec::new())
+            .await?;
+    }
     ks.insert(page_key(&page.page_id), page).await
 }
 
-/// Remove a page, its index and its busy time; its bookings stay as the record of what was
-/// booked.
+/// Take `entry` off a team page's index, and discard the busy time their agent supplied for it
+/// (VTI-BKG-066). The page itself is stored by the caller.
+///
+/// # Errors
+/// A store failure.
+pub async fn unindex_host(ks: &KeyspaceHandle, page: &Page, entry: &str) -> Result<(), AppError> {
+    ks.remove(busy_key(page, entry)).await?;
+    ks.remove(team_page_key(entry, &page.page_id)).await
+}
+
+/// Remove a page, its indexes and every host's busy time; its bookings stay as the record of
+/// what was booked.
 ///
 /// # Errors
 /// A store failure.
 pub async fn remove_page(ks: &KeyspaceHandle, page: &Page) -> Result<(), AppError> {
-    ks.remove(busy_key(&page.page_id)).await?;
+    ks.remove(busy_key(page, &page.host_entry)).await?;
+    for h in page.team.iter().flat_map(|t| &t.hosts) {
+        unindex_host(ks, page, &h.entry_id).await?;
+    }
     ks.remove(host_page_key(&page.host_entry, &page.page_id))
         .await?;
     ks.remove(page_key(&page.page_id)).await
@@ -264,7 +431,7 @@ pub async fn pages(ks: &KeyspaceHandle) -> Result<Vec<Page>, AppError> {
     Ok(out)
 }
 
-/// The pages `entry` hosts.
+/// The pages `entry` owns.
 ///
 /// # Errors
 /// A store failure.
@@ -275,6 +442,37 @@ pub async fn pages_of(ks: &KeyspaceHandle, entry: &str) -> Result<Vec<Page>, App
             out.push(p);
         }
     }
+    Ok(out)
+}
+
+/// The team pages that name `entry` besides their owner, invited or accepted.
+///
+/// # Errors
+/// A store failure.
+pub async fn team_pages_of(ks: &KeyspaceHandle, entry: &str) -> Result<Vec<Page>, AppError> {
+    let mut out = Vec::new();
+    for id in ids_under(ks, &format!("bkpt:{entry}:")).await? {
+        if let Some(p) = get_page(ks, &id).await?
+            && p.standing(entry).is_some()
+        {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
+/// The pages `entry` hosts: those they own and those they accepted to host (VTI-BKG-062).
+///
+/// # Errors
+/// A store failure.
+pub async fn pages_hosted_by(ks: &KeyspaceHandle, entry: &str) -> Result<Vec<Page>, AppError> {
+    let mut out = pages_of(ks, entry).await?;
+    out.extend(
+        team_pages_of(ks, entry)
+            .await?
+            .into_iter()
+            .filter(|p| p.standing(entry) == Some(Standing::Accepted)),
+    );
     Ok(out)
 }
 
@@ -320,18 +518,26 @@ pub async fn bookings_by(ks: &KeyspaceHandle, booker: &str) -> Result<Vec<Bookin
     bookings_under(ks, &format!("bkgb:{booker}:")).await
 }
 
-/// # Errors
-/// A store failure.
-pub async fn get_busy(ks: &KeyspaceHandle, page: &str) -> Result<Option<Busy>, AppError> {
-    ks.get(busy_key(page)).await
-}
-
-/// Replace a page's busy time; an empty set withdraws it (VTI-CAL-060, VTI-BKG-040).
+/// The busy time `host`'s agent last supplied for `page`.
 ///
 /// # Errors
 /// A store failure.
-pub async fn put_busy(ks: &KeyspaceHandle, busy: &Busy) -> Result<(), AppError> {
-    ks.insert(busy_key(&busy.page_id), busy).await
+pub async fn get_busy(
+    ks: &KeyspaceHandle,
+    page: &Page,
+    host: &str,
+) -> Result<Option<Busy>, AppError> {
+    ks.get(busy_key(page, host)).await
+}
+
+/// Replace one host's busy time for `page`, leaving every other host's as it was; an empty set
+/// withdraws it (VTI-CAL-060, VTI-BKG-040, 065).
+///
+/// # Errors
+/// A store failure.
+pub async fn put_busy(ks: &KeyspaceHandle, page: &Page, busy: &Busy) -> Result<(), AppError> {
+    let host = busy.host_entry.as_deref().unwrap_or(&page.host_entry);
+    ks.insert(busy_key(page, host), busy).await
 }
 
 // ─── a booking's state ───────────────────────────────────────────────────
@@ -871,11 +1077,14 @@ pub struct Taken {
     pub after: Duration,
 }
 
-/// Everything a slot must be clear of, gathered by the caller (VTI-BKG-022).
+/// Everything a slot must be clear of for one host, gathered by the caller (VTI-BKG-022, 062).
 #[derive(Debug, Clone, Default)]
 pub struct Clear {
-    /// Live bookings on every page the host keeps in the community.
+    /// Live bookings that take this host's time, on every page they host in the community.
     pub bookings: Vec<Taken>,
+    /// Live bookings on this page, whoever hosts them: what its daily cap and a booker's limit
+    /// count.
+    pub on_page: Vec<Taken>,
     /// The host's events in the community: those they host and those they are going to.
     pub events: Vec<Interval>,
     /// The busy time the host's agent supplied for this page.
@@ -1018,11 +1227,8 @@ impl<'a> Offer<'a> {
         {
             return Verdict::NotOffered;
         }
-        let others = clear
-            .bookings
-            .iter()
-            .filter(|b| Some(b.booking_id.as_str()) != self.moving);
-        for b in others.clone() {
+        let not_moving = |b: &&Taken| Some(b.booking_id.as_str()) != self.moving;
+        for b in clear.bookings.iter().filter(not_moving) {
             let theirs = Interval {
                 start: b.interval.start - b.before,
                 end: b.interval.end + b.after,
@@ -1032,7 +1238,10 @@ impl<'a> Offer<'a> {
             }
         }
         let mt_id = str_of(self.meeting_type, "meetingTypeId").unwrap_or_default();
-        let same_type: Vec<&Taken> = others
+        let same_type: Vec<&Taken> = clear
+            .on_page
+            .iter()
+            .filter(not_moving)
             .filter(|b| b.page_id == self.page.page_id && b.meeting_type_id == mt_id)
             .collect();
         if let Some(cap) = u64_of(self.meeting_type, "dailyCap") {
@@ -1066,10 +1275,80 @@ impl<'a> Offer<'a> {
     /// (VTI-BKG-022).
     #[must_use]
     pub fn slots(&self, from: DateTime<Utc>, to: DateTime<Utc>, clear: &Clear) -> Vec<Interval> {
+        let team = [Clearing {
+            entry: String::new(),
+            clear: clear.clone(),
+        }];
+        self.team_slots(from, to, &team, TeamMode::Collective)
+    }
+
+    /// Judge one start for a page's bookable hosts, each with what their own time must be clear
+    /// of (VTI-BKG-062): a round-robin slot is offered where at least one host is free, a
+    /// collective one only where every host is. Answers the verdict and the hosts free for it.
+    #[must_use]
+    pub fn team_judge(
+        &self,
+        start: DateTime<Utc>,
+        hosts: &[Clearing],
+        mode: TeamMode,
+    ) -> (Verdict, Vec<String>) {
+        if !self
+            .candidates(start, start + Duration::seconds(1))
+            .contains(&start)
+        {
+            return (Verdict::NotOffered, Vec::new());
+        }
+        self.team_judge_candidate(start, hosts, mode)
+    }
+
+    fn team_judge_candidate(
+        &self,
+        start: DateTime<Utc>,
+        hosts: &[Clearing],
+        mode: TeamMode,
+    ) -> (Verdict, Vec<String>) {
+        let verdicts: Vec<(Verdict, &str)> = hosts
+            .iter()
+            .map(|h| (self.judge_candidate(start, &h.clear), h.entry.as_str()))
+            .collect();
+        let free: Vec<String> = verdicts
+            .iter()
+            .filter(|(v, _)| *v == Verdict::Offered)
+            .map(|(_, e)| (*e).to_string())
+            .collect();
+        let all_free = !hosts.is_empty() && free.len() == hosts.len();
+        let enough = match mode {
+            TeamMode::RoundRobin => !free.is_empty(),
+            TeamMode::Collective => all_free,
+        };
+        if enough {
+            return (Verdict::Offered, free);
+        }
+        // The page's own limits bind every host alike; then a booking in the way; else nothing.
+        let any = |want: Verdict| verdicts.iter().any(|(v, _)| *v == want);
+        let verdict = if any(Verdict::Limit) {
+            Verdict::Limit
+        } else if any(Verdict::Taken) {
+            Verdict::Taken
+        } else {
+            Verdict::NotOffered
+        };
+        (verdict, Vec::new())
+    }
+
+    /// [`Offer::slots`] for a page's bookable hosts (VTI-BKG-062).
+    #[must_use]
+    pub fn team_slots(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        hosts: &[Clearing],
+        mode: TeamMode,
+    ) -> Vec<Interval> {
         let len = self.length();
         self.candidates(from, to)
             .into_iter()
-            .filter(|t| self.judge_candidate(*t, clear) == Verdict::Offered)
+            .filter(|t| self.team_judge_candidate(*t, hosts, mode).0 == Verdict::Offered)
             .take(MAX_SLOTS)
             .map(|t| Interval {
                 start: t,
@@ -1077,6 +1356,40 @@ impl<'a> Offer<'a> {
             })
             .collect()
     }
+}
+
+/// One bookable host of a page, with what their time must be clear of.
+#[derive(Debug, Clone)]
+pub struct Clearing {
+    pub entry: String,
+    pub clear: Clear,
+}
+
+/// The round-robin host for a booking (VTI-BKG-063): of the hosts free for the slot, the one with
+/// the fewest bookings on the page that have not started, and of those the one who accepted
+/// first, the owner before every other host. `free` names the free hosts; `hosts` gives each
+/// one's acceptance, owner first (`Page::bookable_hosts`); `upcoming` counts each host's
+/// bookings on the page not yet started.
+#[must_use]
+pub fn round_robin_choice(
+    free: &[String],
+    hosts: &[(String, DateTime<Utc>)],
+    upcoming: &BTreeMap<String, usize>,
+) -> Option<String> {
+    hosts
+        .iter()
+        .enumerate()
+        .filter(|(_, (e, _))| free.contains(e))
+        .min_by_key(|(i, (e, at))| {
+            (
+                upcoming.get(e).copied().unwrap_or(0),
+                // The owner (index 0) before every other host, whatever the clock says.
+                *i != 0,
+                *at,
+                *i,
+            )
+        })
+        .map(|(_, (e, _))| e.clone())
 }
 
 // ─── what is answered ────────────────────────────────────────────────────
@@ -1093,10 +1406,13 @@ pub fn interval_wire(i: &Interval) -> Value {
 
 /// How a page is shown.
 pub enum View<'a> {
-    /// Its host: all of it, with its link and when busy time was last supplied.
+    /// Its hosts — owner, accepted and invited (VTI-BKG-060): all of it, with its link, when the
+    /// owner's agent last supplied busy time, and every other host with their state and when
+    /// their agent last supplied theirs.
     Host {
         link: Option<String>,
         busy_supplied_at: Option<DateTime<Utc>>,
+        team_busy: BTreeMap<String, DateTime<Utc>>,
     },
     /// A booker in `tier`: the meeting types they may book (by id), each without its place
     /// and with only their own tier's rule (VTI-BKG-030, show item 4).
@@ -1143,9 +1459,13 @@ pub fn page_wire(page: &Page, view: &View<'_>) -> Value {
             .collect(),
     };
     o.insert("meetingTypes".into(), Value::Array(types));
+    if let Some(team) = &page.team {
+        o.insert("team".into(), team_wire(team, view));
+    }
     if let View::Host {
         link,
         busy_supplied_at,
+        ..
     } = view
     {
         if let Some(l) = link {
@@ -1158,6 +1478,45 @@ pub fn page_wire(page: &Page, view: &View<'_>) -> Value {
     o.insert("createdAt".into(), json!(stamp(page.created_at)));
     o.insert("updatedAt".into(), json!(stamp(page.updated_at)));
     Value::Object(o)
+}
+
+/// `BookingTeam` as `view` may see it (VTI-BKG-060, 064): the hosts every host and their state;
+/// a booker the mode and, on a collective page, the accepted hosts — never an invitee, and never
+/// which host a round-robin page will book (VTI-BKG-063).
+fn team_wire(team: &Team, view: &View<'_>) -> Value {
+    let hosts: Vec<Value> = match view {
+        View::Host { team_busy, .. } => team
+            .hosts
+            .iter()
+            .map(|h| {
+                let mut o = Map::new();
+                o.insert("entryId".into(), json!(h.entry_id));
+                o.insert(
+                    "state".into(),
+                    json!(if h.accepted_at.is_some() {
+                        "accepted"
+                    } else {
+                        "invited"
+                    }),
+                );
+                if let Some(at) = h.accepted_at {
+                    o.insert("acceptedAt".into(), json!(stamp(at)));
+                }
+                if let Some(at) = team_busy.get(&h.entry_id) {
+                    o.insert("busySuppliedAt".into(), json!(stamp(*at)));
+                }
+                Value::Object(o)
+            })
+            .collect(),
+        View::Booker { .. } if team.mode == TeamMode::Collective => team
+            .hosts
+            .iter()
+            .filter(|h| h.accepted_at.is_some())
+            .map(|h| json!({ "entryId": h.entry_id, "state": "accepted" }))
+            .collect(),
+        View::Booker { .. } => Vec::new(),
+    };
+    json!({ "mode": team.mode.as_str(), "hosts": hosts })
 }
 
 /// `Booking` as its booker (`host == false`) or its host sees it; `answers` the host only
@@ -1191,6 +1550,440 @@ pub fn booking_wire(h: &Held, host: bool) -> Value {
     o.insert("createdAt".into(), json!(stamp(b.created_at)));
     o.insert("updatedAt".into(), json!(stamp(b.updated_at)));
     Value::Object(o)
+}
+
+// ─── what a host's time must be clear of ─────────────────────────────────
+
+fn taken_of(page: &Page, h: &Held) -> Option<Taken> {
+    let (start, end) = h.interval()?;
+    let mins = |k: &str| {
+        page.meeting_type(&h.booking.meeting_type_id)
+            .and_then(|m| m.get(k))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as i64
+    };
+    Some(Taken {
+        booking_id: h.booking.booking_id.clone(),
+        page_id: h.booking.page_id.clone(),
+        meeting_type_id: h.booking.meeting_type_id.clone(),
+        booker_id: h.booking.booker_id.clone(),
+        interval: Interval { start, end },
+        before: Duration::minutes(mins("bufferBeforeMinutes")),
+        after: Duration::minutes(mins("bufferAfterMinutes")),
+    })
+}
+
+/// The identifier `entry` is a member by now, read from their directory entry.
+async fn did_of(state: &AppState, entry: &str) -> Result<Option<String>, AppError> {
+    Ok(crate::directory::read::subject_by_entry(state, entry)
+        .await?
+        .map(|s| s.card.did))
+}
+
+/// Everything a slot of `page` must be clear of for `host` (VTI-BKG-022, 062): the live bookings
+/// that take their time on every page they host here, with their buffers; their events here —
+/// those they host and those they are going to; and the busy time their own agent supplied for
+/// `page`. The page's live bookings, whoever hosts them, are what its limits count.
+///
+/// # Errors
+/// A store failure.
+pub async fn clear_for(state: &AppState, page: &Page, host: &str) -> Result<Clear, AppError> {
+    let ks = &state.events_ks;
+    let mut clear = Clear::default();
+    for p in pages_hosted_by(ks, host).await? {
+        for h in held_all(ks, bookings_on(ks, &p.page_id).await?).await? {
+            if !h.live() {
+                continue;
+            }
+            let Some(t) = taken_of(&p, &h) else {
+                continue;
+            };
+            if p.page_id == page.page_id {
+                clear.on_page.push(t.clone());
+            }
+            if h.booking
+                .booked_hosts(&p.host_entry)
+                .iter()
+                .any(|e| e == host)
+            {
+                clear.bookings.push(t);
+            }
+        }
+    }
+    if !pages_hosted_by(ks, host)
+        .await?
+        .iter()
+        .any(|p| p.page_id == page.page_id)
+    {
+        // A host not yet on the page still counts toward its limits.
+        for h in held_all(ks, bookings_on(ks, &page.page_id).await?).await? {
+            if h.live()
+                && let Some(t) = taken_of(page, &h)
+            {
+                clear.on_page.push(t);
+            }
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let add = |ev: &EventRecord, occurrence: Option<&str>, clear: &mut Clear| {
+        if ev.is_booking() || ev.status != Lifecycle::Published {
+            return;
+        }
+        if ev.recurrence.is_some() {
+            for o in ce::series::all(ev).unwrap_or_default() {
+                if !o.cancelled && occurrence.is_none_or(|x| x == o.original) {
+                    clear.events.push(Interval {
+                        start: o.start,
+                        end: o.end,
+                    });
+                }
+            }
+        } else if let Ok((start, end)) = ev.interval() {
+            clear.events.push(Interval { start, end });
+        }
+    };
+    for reg in ce::registrations_by(ks, host).await? {
+        if !matches!(
+            reg.status,
+            RegStatus::Going | RegStatus::Maybe | RegStatus::Pending
+        ) {
+            continue;
+        }
+        if let Some(ev) = ce::get_event(ks, &reg.event_id).await? {
+            seen.insert(ev.event_id.clone());
+            add(&ev, reg.occurrence.as_deref(), &mut clear);
+        }
+    }
+    let did = if host == page.host_entry {
+        Some(page.host_did.clone())
+    } else {
+        did_of(state, host).await?
+    };
+    if let Some(did) = did
+        && let Some(entry) = crate::acl::get_acl_entry(&state.acl_ks, &did).await?
+    {
+        for g in &entry.resource_grants {
+            if let Some(id) = crate::acl::appointment::Kind::EventHost.of(g)
+                && seen.insert(id.to_string())
+                && let Some(ev) = ce::get_event(ks, id).await?
+            {
+                add(&ev, None, &mut clear);
+            }
+        }
+    }
+    if let Some(b) = get_busy(ks, page, host).await? {
+        clear.busy = b.intervals;
+    }
+    Ok(clear)
+}
+
+/// Each bookable host of `page` — the owner and the accepted hosts, owner first — with what
+/// their time must be clear of (VTI-BKG-062). Never an invitee (VTI-BKG-061).
+///
+/// # Errors
+/// A store failure.
+pub async fn clearings(state: &AppState, page: &Page) -> Result<Vec<Clearing>, AppError> {
+    let mut out = Vec::new();
+    for (entry, _) in page.bookable_hosts() {
+        let clear = clear_for(state, page, &entry).await?;
+        out.push(Clearing { entry, clear });
+    }
+    Ok(out)
+}
+
+/// How a page books: its mode, or — on a page that is not a team page — its one host.
+#[must_use]
+pub fn mode_of(page: &Page) -> TeamMode {
+    page.mode().unwrap_or(TeamMode::Collective)
+}
+
+/// Each host's live bookings on `page` that have not started (VTI-BKG-063).
+///
+/// # Errors
+/// A store failure.
+pub async fn upcoming_by_host(
+    ks: &KeyspaceHandle,
+    page: &Page,
+    now: DateTime<Utc>,
+) -> Result<BTreeMap<String, usize>, AppError> {
+    let mut out = BTreeMap::new();
+    for h in held_all(ks, bookings_on(ks, &page.page_id).await?).await? {
+        if h.live() && h.interval().is_some_and(|(s, _)| s > now) {
+            for e in h.booking.booked_hosts(&page.host_entry) {
+                *out.entry(e).or_insert(0) += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The hosts a booking at `start` books (VTI-BKG-063, 064): on a round-robin page the host
+/// [`round_robin_choice`] names among `free`, keeping `keep` where they are free; on a collective
+/// page, or one that is not a team page, every bookable host.
+#[must_use]
+pub fn hosts_to_book(
+    page: &Page,
+    free: &[String],
+    upcoming: &BTreeMap<String, usize>,
+    keep: Option<&str>,
+) -> Vec<String> {
+    match page.mode() {
+        Some(TeamMode::RoundRobin) => {
+            if let Some(k) = keep
+                && free.iter().any(|f| f == k)
+            {
+                return vec![k.to_string()];
+            }
+            round_robin_choice(free, &page.bookable_hosts(), upcoming)
+                .into_iter()
+                .collect()
+        }
+        _ => free.to_vec(),
+    }
+}
+
+/// A host's own registration on a booking, `going`, so the booking reaches their agent as it
+/// reaches the booker's (VTI-BKG-050). `None` where they hold one already.
+///
+/// # Errors
+/// A store failure.
+pub async fn add_host_registration(
+    ks: &KeyspaceHandle,
+    ev: &EventRecord,
+    entry: &str,
+    now: DateTime<Utc>,
+) -> Result<(), AppError> {
+    if let Some(mut r) = ce::get_registration(ks, &ev.event_id, entry).await? {
+        if r.status != RegStatus::Going {
+            r.status = RegStatus::Going;
+            r.note = None;
+            r.event_sequence = ev.sequence;
+            r.updated_at = now;
+            ce::put_registration(ks, &r).await?;
+        }
+        return Ok(());
+    }
+    ce::put_registration(ks, &host_registration(ev, entry, now)).await
+}
+
+/// A host's registration on a booking: `going`, hidden, answering nothing.
+#[must_use]
+pub fn host_registration(ev: &EventRecord, entry: &str, now: DateTime<Utc>) -> Registration {
+    Registration {
+        registration_id: ce::new_registration_id(),
+        event_id: ev.event_id.clone(),
+        entry_id: entry.to_string(),
+        guest: false,
+        registrant_did: None,
+        persona: false,
+        checked_in: None,
+        ticket: None,
+        occurrence: None,
+        occurrence_check_ins: Default::default(),
+        status: RegStatus::Going,
+        guests: 0,
+        answers: None,
+        code_of_conduct_acknowledged: None,
+        waitlisted_at: None,
+        roster: ce::Roster::Hidden,
+        event_sequence: ev.sequence,
+        note: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// Mark a host who no longer hosts a booking removed from it, so it leaves their calendar.
+async fn drop_host_registration(
+    ks: &KeyspaceHandle,
+    ev: &EventRecord,
+    entry: &str,
+    now: DateTime<Utc>,
+) -> Result<(), AppError> {
+    if let Some(mut r) = ce::get_registration(ks, &ev.event_id, entry).await?
+        && r.status.is_live()
+    {
+        r.status = RegStatus::Removed;
+        r.note = Some("You no longer host this booking.".into());
+        r.event_sequence = ev.sequence;
+        r.updated_at = now;
+        ce::put_registration(ks, &r).await?;
+    }
+    Ok(())
+}
+
+/// Book `hosts` on `h`: its event names them (the owner as `created_by`, the rest as
+/// `booking_hosts`), each holds a `going` registration, and each host it no longer books has
+/// theirs marked removed (VTI-BKG-067). The caller raises the `sequence` and stores the event
+/// first; this stores the booking.
+///
+/// # Errors
+/// A store failure.
+pub async fn set_booked(
+    ks: &KeyspaceHandle,
+    page: &Page,
+    h: &mut Held,
+    hosts: Vec<String>,
+    now: DateTime<Utc>,
+) -> Result<(), AppError> {
+    let before = h.booking.booked_hosts(&page.host_entry);
+    for e in &before {
+        if *e != page.host_entry && !hosts.contains(e) {
+            drop_host_registration(ks, &h.event, e, now).await?;
+        }
+    }
+    for e in &hosts {
+        add_host_registration(ks, &h.event, e, now).await?;
+    }
+    // The owner hosts every booking on the page, booked or not (VTI-BKG-067).
+    add_host_registration(ks, &h.event, &page.host_entry, now).await?;
+    h.booking.booked = hosts;
+    h.booking.updated_at = now;
+    put_booking(ks, &h.booking).await
+}
+
+/// What taking a host off a team page did to its bookings (VTI-BKG-066).
+#[derive(Debug, Clone, Default)]
+pub struct Departed {
+    pub reassigned: Vec<Held>,
+    pub cancelled: Vec<Held>,
+    pub changed: Vec<Held>,
+}
+
+/// Take `entry` off `page` (VTI-BKG-066): discard the busy time their agent supplied for it and,
+/// for each live booking with them that has not started, move a round-robin booking to another
+/// accepted host free for its slot — keeping its event and raising its `sequence` — or cancel it
+/// where none is free, and take them off a collective booking's hosts, raising its `sequence`.
+/// The page is stored without them. The caller holds `community_events::WRITE_LOCK`; `page` is
+/// the page as stored, still naming them. `None`: they were not on it.
+///
+/// # Errors
+/// A store failure.
+pub async fn remove_host(
+    state: &AppState,
+    page: &mut Page,
+    entry: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<Departed>, AppError> {
+    let ks = &state.events_ks;
+    let Some(team) = page.team.as_mut() else {
+        return Ok(None);
+    };
+    let Some(at) = team.hosts.iter().position(|h| h.entry_id == entry) else {
+        return Ok(None);
+    };
+    team.hosts.remove(at);
+    page.updated_at = now;
+    put_page(ks, page).await?;
+    unindex_host(ks, page, entry).await?;
+    let mut out = Departed::default();
+    let bookings = held_all(ks, bookings_on(ks, &page.page_id).await?).await?;
+    for mut h in bookings {
+        let not_started = h.interval().is_some_and(|(s, _)| s > now);
+        let booked = h.booking.booked_hosts(&page.host_entry);
+        if !not_started || !h.live() || !booked.iter().any(|e| e == entry) {
+            continue;
+        }
+        let rest: Vec<String> = booked.into_iter().filter(|e| e != entry).collect();
+        match page.mode() {
+            Some(TeamMode::RoundRobin) => {
+                let Some((start, _)) = h.interval() else {
+                    continue;
+                };
+                let next = match reassignment(state, page, &h, start, now).await? {
+                    Some(n) => n,
+                    None => {
+                        if cancel(
+                            ks,
+                            &mut h,
+                            Some("No other host of the page is free for this booking.".into()),
+                            true,
+                            now,
+                        )
+                        .await?
+                        {
+                            drop_host_registration(ks, &h.event, entry, now).await?;
+                            out.cancelled.push(h);
+                        }
+                        continue;
+                    }
+                };
+                h.event.booking_hosts = event_hosts(page, std::slice::from_ref(&next));
+                h.event.sequence += 1;
+                h.event.updated_at = now;
+                ce::put_event(ks, &h.event).await?;
+                set_booked(ks, page, &mut h, vec![next], now).await?;
+                sync_booker(ks, &mut h, now).await?;
+                out.reassigned.push(h);
+            }
+            _ => {
+                h.event.booking_hosts = event_hosts(page, &rest);
+                h.event.sequence += 1;
+                h.event.updated_at = now;
+                ce::put_event(ks, &h.event).await?;
+                set_booked(ks, page, &mut h, rest, now).await?;
+                sync_booker(ks, &mut h, now).await?;
+                out.changed.push(h);
+            }
+        }
+    }
+    ce::kick();
+    Ok(Some(out))
+}
+
+/// The booker's registration follows its event's `sequence`.
+async fn sync_booker(
+    ks: &KeyspaceHandle,
+    h: &mut Held,
+    now: DateTime<Utc>,
+) -> Result<(), AppError> {
+    if let Some(r) = h.registration.as_mut() {
+        r.event_sequence = h.event.sequence;
+        r.updated_at = now;
+        ce::put_registration(ks, r).await?;
+    }
+    Ok(())
+}
+
+/// A booking's event's hosts besides the page's owner.
+#[must_use]
+pub fn event_hosts(page: &Page, booked: &[String]) -> Vec<String> {
+    booked
+        .iter()
+        .filter(|e| **e != page.host_entry)
+        .cloned()
+        .collect()
+}
+
+/// Another accepted host of a round-robin `page` free for `h`'s slot, chosen as
+/// [`round_robin_choice`] chooses (VTI-BKG-066, 063).
+async fn reassignment(
+    state: &AppState,
+    page: &Page,
+    h: &Held,
+    start: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<Option<String>, AppError> {
+    let Some(mt) = page.meeting_type(&h.booking.meeting_type_id) else {
+        return Ok(None);
+    };
+    let Some(rule) = rule_for(mt, h.booking.tier) else {
+        return Ok(None);
+    };
+    // A host's own notice and horizon no longer bind a booking already made: judge it as of
+    // the moment it was made, so only being free decides.
+    let then = h.booking.created_at.min(now);
+    let Ok(offer) = Offer::new(page, mt, rule, None, Some(&h.booking.booking_id), then) else {
+        return Ok(None);
+    };
+    let mut free = Vec::new();
+    for c in clearings(state, page).await? {
+        if offer.judge_candidate(start, &c.clear) == Verdict::Offered {
+            free.push(c.entry);
+        }
+    }
+    let upcoming = upcoming_by_host(&state.events_ks, page, now).await?;
+    Ok(round_robin_choice(&free, &page.bookable_hosts(), &upcoming))
 }
 
 // ─── the host leaves ─────────────────────────────────────────────────────
@@ -1266,8 +2059,9 @@ pub async fn delete_page(
     Ok(cancelled)
 }
 
-/// A member leaves the community: every page they host goes, cancelling what was booked on it
-/// and has not started (VTI-BKG-003). Returns the bookings cancelled.
+/// A member leaves the community: every page they own goes, cancelling what was booked on it
+/// and has not started (VTI-BKG-003); and they leave every team page that names them, as a host
+/// who leaves does (VTI-BKG-061, 066). Returns the bookings cancelled.
 ///
 /// # Errors
 /// A store failure.
@@ -1280,6 +2074,11 @@ pub async fn on_departure(state: &AppState, entry_id: &str) -> Result<usize, App
         cancelled += delete_page(ks, &page, Some("The host left the community.".into()), now)
             .await?
             .len();
+    }
+    for mut page in team_pages_of(ks, entry_id).await? {
+        if let Some(d) = remove_host(state, &mut page, entry_id, now).await? {
+            cancelled += d.cancelled.len();
+        }
     }
     Ok(cancelled)
 }
@@ -1302,6 +2101,7 @@ mod tests {
             availability,
             meeting_types: vec![mt],
             link_code: new_link_code(),
+            team: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -1354,19 +2154,21 @@ mod tests {
         let (from, to) = (at("2026-12-01T00:00:00Z"), at("2026-12-02T00:00:00Z"));
         let all = offer.slots(from, to, &Clear::default());
         assert_eq!(all.len(), 6, "09:00 – 12:00 in half hours");
+        let taken = Taken {
+            booking_id: "bkg_x".into(),
+            page_id: p.page_id.clone(),
+            meeting_type_id: "intro".into(),
+            booker_id: "dir_c".into(),
+            interval: Interval {
+                start: at("2026-12-01T09:30:00Z"),
+                end: at("2026-12-01T10:00:00Z"),
+            },
+            before: Duration::zero(),
+            after: Duration::minutes(15),
+        };
         let clear = Clear {
-            bookings: vec![Taken {
-                booking_id: "bkg_x".into(),
-                page_id: p.page_id.clone(),
-                meeting_type_id: "intro".into(),
-                booker_id: "dir_c".into(),
-                interval: Interval {
-                    start: at("2026-12-01T09:30:00Z"),
-                    end: at("2026-12-01T10:00:00Z"),
-                },
-                before: Duration::zero(),
-                after: Duration::minutes(15),
-            }],
+            bookings: vec![taken.clone()],
+            on_page: vec![taken],
             events: Vec::new(),
             busy: vec![Interval {
                 start: at("2026-12-01T11:30:00Z"),
@@ -1393,6 +2195,98 @@ mod tests {
             offer.judge(at("2026-12-01T09:10:00Z"), &clear),
             Verdict::NotOffered
         );
+    }
+
+    /// VTI-BKG-062: a round-robin slot is offered where one host is free, a collective slot
+    /// only where every host is; each host is judged by their own time alone.
+    #[test]
+    fn vti_bkg_062_each_host_free_by_their_own_time() {
+        let p = page(
+            json!({ "timeZone": "UTC", "weekly": [
+                { "day": "tuesday", "startTime": "09:00", "endTime": "10:00" }] }),
+            json!({ "meetingTypeId": "intro", "title": "Intro", "lengthMinutes": 30,
+                    "tiers": [{ "tier": "members" }] }),
+        );
+        let mt = &p.meeting_types[0];
+        let rule = rule_for(mt, Tier::Members).unwrap();
+        let offer = Offer::new(&p, mt, rule, None, None, at("2026-11-30T00:00:00Z")).unwrap();
+        let busy_nine = Clear {
+            busy: vec![Interval {
+                start: at("2026-12-01T09:00:00Z"),
+                end: at("2026-12-01T09:30:00Z"),
+            }],
+            ..Clear::default()
+        };
+        let hosts = [
+            Clearing {
+                entry: "dir_owner".into(),
+                clear: busy_nine,
+            },
+            Clearing {
+                entry: "dir_sam".into(),
+                clear: Clear::default(),
+            },
+        ];
+        let nine = at("2026-12-01T09:00:00Z");
+        assert_eq!(
+            offer.team_judge(nine, &hosts, TeamMode::RoundRobin),
+            (Verdict::Offered, vec!["dir_sam".to_string()]),
+            "the owner's busy time leaves Sam free"
+        );
+        assert_eq!(
+            offer.team_judge(nine, &hosts, TeamMode::Collective).0,
+            Verdict::NotOffered,
+            "a collective slot needs every host"
+        );
+        let (from, to) = (at("2026-12-01T00:00:00Z"), at("2026-12-02T00:00:00Z"));
+        assert_eq!(
+            offer
+                .team_slots(from, to, &hosts, TeamMode::RoundRobin)
+                .len(),
+            2
+        );
+        assert_eq!(
+            offer
+                .team_slots(from, to, &hosts, TeamMode::Collective)
+                .len(),
+            1
+        );
+    }
+
+    /// VTI-BKG-063: fewest bookings on the page not yet started, then the earliest acceptance,
+    /// the owner before every other host.
+    #[test]
+    fn vti_bkg_063_round_robin_chooses_fewest_then_earliest() {
+        let hosts = vec![
+            ("dir_owner".to_string(), at("2026-11-01T00:00:00Z")),
+            ("dir_sam".to_string(), at("2026-11-02T00:00:00Z")),
+            ("dir_ana".to_string(), at("2026-11-03T00:00:00Z")),
+        ];
+        let all: Vec<String> = hosts.iter().map(|(e, _)| e.clone()).collect();
+        let none = BTreeMap::new();
+        assert_eq!(
+            round_robin_choice(&all, &hosts, &none).as_deref(),
+            Some("dir_owner"),
+            "a tie goes to the owner"
+        );
+        let busy_owner = BTreeMap::from([("dir_owner".to_string(), 2), ("dir_sam".to_string(), 1)]);
+        assert_eq!(
+            round_robin_choice(&all, &hosts, &busy_owner).as_deref(),
+            Some("dir_ana"),
+            "the fewest upcoming bookings first"
+        );
+        let even = BTreeMap::from([("dir_owner".to_string(), 1)]);
+        assert_eq!(
+            round_robin_choice(&all, &hosts, &even).as_deref(),
+            Some("dir_sam"),
+            "then whoever accepted first"
+        );
+        assert_eq!(
+            round_robin_choice(&["dir_ana".to_string()], &hosts, &none).as_deref(),
+            Some("dir_ana"),
+            "only a free host is chosen"
+        );
+        assert_eq!(round_robin_choice(&[], &hosts, &none), None);
     }
 
     /// VTI-CAL-061, VTI-BKG-040: merged, quarter hours, ninety days.

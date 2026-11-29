@@ -3,16 +3,21 @@
 //!
 //! | task | authority (read now) |
 //! |---|---|
-//! | `pages/create/0.1` | an active member, for themselves — the signer's own key (VTI-BKG-001, 002) |
-//! | `pages/update`, `pages/delete/0.1` | the page's host — the signer's own key; anyone else `notFound` |
-//! | `pages/show/0.1` | the host, or a booker in a tier the page admits (VTI-BKG-031); anyone else `notFound` (VTI-BKG-004) |
-//! | `pages/list/0.1` | an active member: the pages a tier admits them to, and their own |
+//! | `pages/create/0.2` | an active member, for themselves — the signer's own key (VTI-BKG-001, 002); a team page names up to seven other active members, each `invited` (VTI-BKG-060, 061) |
+//! | `pages/update/0.2`, `pages/delete/0.1` | the page's owner — the signer's own key; anyone else, another host of a team page included, `notFound` (VTI-BKG-060) |
+//! | `pages/hosts/accept`, `leave/0.1` | the member themselves, signed as their membership identifier — never the portal's key (VTI-BKG-061, 066) |
+//! | `pages/show/0.2` | a host — owner, accepted or invited — in the hosts' view, or a booker in a tier the page admits (VTI-BKG-031); anyone else `notFound` (VTI-BKG-004) |
+//! | `pages/list/0.2` | an active member: the pages a tier admits them to, and those they own, host or are invited to |
 //! | `slots/list/0.1` | a booker in a tier the meeting type offers (VTI-BKG-022, 041) |
 //! | `bookings/book/0.1` | a booker in a tier the meeting type offers, never the host (VTI-BKG-050 – 053) |
 //! | `bookings/reschedule/0.1` | the booker (VTI-BKG-052) |
-//! | `bookings/cancel/0.1` | the booker, within the tier's notice, or the host at any time (VTI-BKG-052) |
-//! | `bookings/list/0.1` | a booker their own; a host the bookings on their pages, with answers |
-//! | `busy/put/0.1` | the page's host, signed as their membership identifier — the host's agent (VTI-BKG-040) |
+//! | `bookings/cancel/0.1` | the booker, within the tier's notice, or any of the booking's hosts at any time (VTI-BKG-052, 067) |
+//! | `bookings/list/0.1` | a booker their own; a host the bookings they host, with answers (VTI-BKG-067) |
+//! | `busy/put/0.1` | a host of the page — its owner or an accepted host — signed as their membership identifier, for themselves alone (VTI-BKG-040, 065) |
+//!
+//! A team page (VTI-BKG-060 – 067) offers a slot where one accepted host is free on a
+//! `roundRobin` page, or every one on a `collective` page; the community picks the round-robin
+//! host ([`bk::round_robin_choice`]) and the booker never learns which in advance.
 //!
 //! A booker who is not a member signs as themselves: a partner's member presenting their
 //! membership credential, verified before the page is read (VTI-BKG-031, VTI-EVT-133), a party
@@ -32,8 +37,12 @@ use vti_specs::vtc::booking::{
     },
     busy::put::v0_1 as busy_put,
     pages::{
-        create::v0_1 as pg_create, delete::v0_1 as pg_delete, list::v0_1 as pg_list,
-        show::v0_1 as pg_show, update::v0_1 as pg_update,
+        create::v0_2 as pg_create,
+        delete::v0_1 as pg_delete,
+        hosts::{accept::v0_1 as hosts_accept, leave::v0_1 as hosts_leave},
+        list::v0_2 as pg_list,
+        show::v0_2 as pg_show,
+        update::v0_2 as pg_update,
     },
     slots::list::v0_1 as slots_list,
 };
@@ -48,9 +57,9 @@ use super::{
     declared_with, denied, malformed, member, member_signer, not_found, page, partner_problem,
     schema, str_of, success_response,
 };
-use crate::acl::appointment::Kind;
+
 use crate::booking::{
-    self as bk, Booking, Clear, Held, Interval, Offer, Page, Proven, Taken, Tier, Verdict, View,
+    self as bk, Booking, Held, Interval, Offer, Page, Proven, Tier, Verdict, View,
 };
 use crate::community_events::{
     self as ce, EventRecord, Lifecycle, RegStatus, Registration, Roster, Viewer, When,
@@ -68,10 +77,15 @@ codes! {
     PG_CREATE_ERR_AVAILABILITY_INVALID = pg_create::AVAILABILITY_INVALID;
     PG_CREATE_ERR_MEETING_TYPE_INVALID = pg_create::MEETING_TYPE_INVALID;
     PG_CREATE_ERR_POLICY_REFUSED = pg_create::POLICY_REFUSED;
+    PG_CREATE_ERR_TEAM_INVALID = pg_create::TEAM_INVALID;
     PG_UPDATE_ERR_BOOKING_OFF = pg_update::BOOKING_OFF;
     PG_UPDATE_ERR_AVAILABILITY_INVALID = pg_update::AVAILABILITY_INVALID;
     PG_UPDATE_ERR_MEETING_TYPE_INVALID = pg_update::MEETING_TYPE_INVALID;
     PG_UPDATE_ERR_POLICY_REFUSED = pg_update::POLICY_REFUSED;
+    PG_UPDATE_ERR_NOT_TEAM = pg_update::NOT_TEAM;
+    PG_UPDATE_ERR_TEAM_INVALID = pg_update::TEAM_INVALID;
+    HOSTS_ACCEPT_ERR_BOOKING_OFF = hosts_accept::BOOKING_OFF;
+    HOSTS_LEAVE_ERR_OWNER_CANNOT_LEAVE = hosts_leave::OWNER_CANNOT_LEAVE;
     PG_DELETE_ERR_BOOKING_OFF = pg_delete::BOOKING_OFF;
     PG_SHOW_ERR_PRESENTATION_INVALID = pg_show::PRESENTATION_INVALID;
     SLOTS_ERR_RANGE_INVALID = slots_list::RANGE_INVALID;
@@ -114,7 +128,10 @@ pub(super) fn register(routes: Routes) -> Routes {
         on!(routes, bk_cancel::Payload => |state, ctx, doc| handle_cancel(state, ctx, doc));
     let routes =
         on!(routes, bk_list::Payload => |state, ctx, doc| handle_bookings(state, ctx, doc));
-    on!(routes, busy_put::Payload => |state, ctx, doc| handle_busy_put(state, ctx, doc))
+    let routes =
+        on!(routes, busy_put::Payload => |state, ctx, doc| handle_busy_put(state, ctx, doc));
+    let routes = on!(routes, hosts_accept::Payload => |state, ctx, doc| handle_hosts_accept(state, ctx, doc));
+    on!(routes, hosts_leave::Payload => |state, ctx, doc| handle_hosts_leave(state, ctx, doc))
 }
 
 macro_rules! tri {
@@ -166,9 +183,18 @@ fn booking_change(h: &Held, what: &str) -> EventChangedData {
     }
 }
 
-/// Whether `who` hosts `page`: an active member signing as the page's host.
+/// Whether `who` owns `page`: an active member signing as the member who created it — the only
+/// one who changes or deletes it (VTI-BKG-060).
 fn hosts_page(who: &Viewer, page: &Page) -> bool {
     who.active_member && who.entry_id.as_deref() == Some(page.host_entry.as_str())
+}
+
+/// What `who` is to `page` — owner, accepted host or invitee — as an active member.
+fn standing_of(who: &Viewer, page: &Page) -> Option<bk::Standing> {
+    if !who.active_member {
+        return None;
+    }
+    page.standing(who.entry_id.as_deref()?)
 }
 
 /// A host's act on their page: the signer's own key, an active member (VTI-BKG-001).
@@ -320,7 +346,9 @@ async fn place(
         Ok(_) => return Err(not_found(doc, "booking page")),
         Err(e) => return Err(app_error_to_reject(doc, &e)),
     };
-    if hosts_page(who, &page) {
+    // The page's hosts, invitees among them, see it in the hosts' view and book nothing on it
+    // (VTI-BKG-053, 060).
+    if standing_of(who, &page).is_some() {
         return Ok(Placed {
             page,
             proven: Proven::default(),
@@ -369,10 +397,18 @@ async fn host_view<'a>(state: &AppState, page: &Page) -> Result<View<'a>, AppErr
     let link = crate::notifications::own_did(state)
         .await
         .map(|did| bk::link(&link_host, &did, page));
-    let busy = bk::get_busy(&state.events_ks, &page.page_id).await?;
+    let ks = &state.events_ks;
+    let busy = bk::get_busy(ks, page, &page.host_entry).await?;
+    let mut team_busy = std::collections::BTreeMap::new();
+    for h in page.team.iter().flat_map(|t| &t.hosts) {
+        if let Some(b) = bk::get_busy(ks, page, &h.entry_id).await? {
+            team_busy.insert(h.entry_id.clone(), b.supplied_at);
+        }
+    }
     Ok(View::Host {
         link,
         busy_supplied_at: busy.map(|b| b.supplied_at),
+        team_busy,
     })
 }
 
@@ -395,84 +431,6 @@ async fn booker_wire(
             may_book: &may,
         },
     ))
-}
-
-/// Everything a slot of `page` must be clear of (VTI-BKG-022): the live bookings on every page
-/// its host keeps here, the host's events here — those they host and those they are going to —
-/// and the busy time the host's agent supplied for `page`. A booking's own event is read
-/// through its booking, with its buffers.
-async fn clear_for(state: &AppState, page: &Page) -> Result<Clear, AppError> {
-    let ks = &state.events_ks;
-    let mut clear = Clear::default();
-    for p in bk::pages_of(ks, &page.host_entry).await? {
-        for h in bk::held_all(ks, bk::bookings_on(ks, &p.page_id).await?).await? {
-            if !h.live() {
-                continue;
-            }
-            let Some((start, end)) = h.interval() else {
-                continue;
-            };
-            let mins = |k: &str| {
-                p.meeting_type(&h.booking.meeting_type_id)
-                    .and_then(|m| m.get(k))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as i64
-            };
-            clear.bookings.push(Taken {
-                booking_id: h.booking.booking_id.clone(),
-                page_id: h.booking.page_id.clone(),
-                meeting_type_id: h.booking.meeting_type_id.clone(),
-                booker_id: h.booking.booker_id.clone(),
-                interval: Interval { start, end },
-                before: Duration::minutes(mins("bufferBeforeMinutes")),
-                after: Duration::minutes(mins("bufferAfterMinutes")),
-            });
-        }
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    let add = |ev: &EventRecord, occurrence: Option<&str>, clear: &mut Clear| {
-        if ev.is_booking() || ev.status != Lifecycle::Published {
-            return;
-        }
-        if ev.recurrence.is_some() {
-            for o in ce::series::all(ev).unwrap_or_default() {
-                if !o.cancelled && occurrence.is_none_or(|x| x == o.original) {
-                    clear.events.push(Interval {
-                        start: o.start,
-                        end: o.end,
-                    });
-                }
-            }
-        } else if let Ok((start, end)) = ev.interval() {
-            clear.events.push(Interval { start, end });
-        }
-    };
-    for reg in ce::registrations_by(ks, &page.host_entry).await? {
-        if !matches!(
-            reg.status,
-            RegStatus::Going | RegStatus::Maybe | RegStatus::Pending
-        ) {
-            continue;
-        }
-        if let Some(ev) = ce::get_event(ks, &reg.event_id).await? {
-            seen.insert(ev.event_id.clone());
-            add(&ev, reg.occurrence.as_deref(), &mut clear);
-        }
-    }
-    if let Some(entry) = crate::acl::get_acl_entry(&state.acl_ks, &page.host_did).await? {
-        for g in &entry.resource_grants {
-            if let Some(id) = Kind::EventHost.of(g)
-                && seen.insert(id.to_string())
-                && let Some(ev) = ce::get_event(ks, id).await?
-            {
-                add(&ev, None, &mut clear);
-            }
-        }
-    }
-    if let Some(b) = bk::get_busy(ks, &page.page_id).await? {
-        clear.busy = b.intervals;
-    }
-    Ok(clear)
 }
 
 /// A booking's `when`: the slot's start as local time in the page's zone, or — where that local
@@ -501,9 +459,14 @@ fn when_for(start: DateTime<Utc>, tz: chrono_tz::Tz, minutes: u64) -> When {
 }
 
 /// `details.nextSlots` for `slotTaken`: the next free slots after `start`, at most five.
-fn next_slots(offer: &Offer<'_>, start: DateTime<Utc>, clear: &Clear) -> Value {
+fn next_slots(
+    offer: &Offer<'_>,
+    start: DateTime<Utc>,
+    hosts: &[bk::Clearing],
+    mode: bk::TeamMode,
+) -> Value {
     let next: Vec<Value> = offer
-        .slots(start, start + Duration::days(14), clear)
+        .team_slots(start, start + Duration::days(14), hosts, mode)
         .iter()
         .take(5)
         .map(bk::interval_wire)
@@ -624,7 +587,53 @@ fn meeting_types_of(p: &Value) -> Option<Vec<Value>> {
     p.get("meetingTypes").and_then(Value::as_array).cloned()
 }
 
-/// `pages/create/0.1` (items 1 – 5).
+/// A list of directory entries, as `team.invite`, `invite` and `removeHosts` carry them.
+fn entries_of(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Why `invite` cannot be stored on a page `owner` owns and `named` already names (VTI-BKG-060):
+/// it names the owner, a host already named or a party who is not an active member, or the
+/// hosts would exceed seven.
+async fn invite_problem(
+    state: &AppState,
+    owner: &str,
+    named: &[String],
+    invite: &[String],
+) -> Result<Option<String>, AppError> {
+    if named.len() + invite.len() > bk::MAX_TEAM_HOSTS {
+        return Ok(Some(format!(
+            "a team page names at most {} hosts besides its owner",
+            bk::MAX_TEAM_HOSTS
+        )));
+    }
+    for e in invite {
+        if e == owner {
+            return Ok(Some("the page's owner hosts it already".into()));
+        }
+        if named.contains(e) {
+            return Ok(Some(format!("{e} is named already")));
+        }
+        let active = crate::directory::read::subject_by_entry(state, e)
+            .await?
+            .is_some_and(|s| s.active);
+        if !active {
+            return Ok(Some(format!(
+                "{e} is not an active member of this community"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// `pages/create/0.2` (items 1 – 5).
 async fn handle_page_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
     let who = match host(state, ctx, &doc).await {
         Ok(w) => w,
@@ -655,14 +664,40 @@ async fn handle_page_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
     {
         return r;
     }
+    let entry = tri!(&doc, booker_id_of(state, &who).await);
+    let now = Utc::now();
+    // Item 6 (VTI-BKG-060, 061): a team names other active members, each `invited`; checked
+    // before the policy, which is asked last (item 4).
+    let team = match p.get("team") {
+        None => None,
+        Some(t) => {
+            let mode = str_of(t, "mode").and_then(bk::TeamMode::parse);
+            let invite = entries_of(t.get("invite"));
+            let Some(mode) = mode else {
+                return malformed(&doc, "`team.mode` is roundRobin or collective");
+            };
+            if let Some(why) = tri!(&doc, invite_problem(state, &entry, &[], &invite).await) {
+                return declared(&doc, PG_CREATE_ERR_TEAM_INVALID, why);
+            }
+            Some(bk::Team {
+                mode,
+                hosts: invite
+                    .into_iter()
+                    .map(|e| bk::TeamHost {
+                        entry_id: e,
+                        named_at: now,
+                        accepted_at: None,
+                    })
+                    .collect(),
+            })
+        }
+    };
     if let Some(why) = tri!(
         &doc,
         page_policy(state, &who, "bookingPageCreate", "", &meeting_types).await
     ) {
         return declared(&doc, PG_CREATE_ERR_POLICY_REFUSED, why);
     }
-    let entry = tri!(&doc, booker_id_of(state, &who).await);
-    let now = Utc::now();
     let page = Page {
         page_id: bk::new_page_id(),
         host_entry: entry,
@@ -672,6 +707,7 @@ async fn handle_page_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
         availability,
         meeting_types,
         link_code: bk::new_link_code(),
+        team,
         created_at: now,
         updated_at: now,
     };
@@ -695,7 +731,7 @@ async fn hosted_page(state: &AppState, doc: &Doc, who: &Viewer) -> Result<Page, 
     }
 }
 
-/// `pages/update/0.1` (items 1 – 3): each member present is replaced; no booking moves.
+/// `pages/update/0.2` (items 1 – 3): each member present is replaced; no booking moves.
 async fn handle_page_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
     let who = match host(state, ctx, &doc).await {
         Ok(w) => w,
@@ -754,15 +790,91 @@ async fn handle_page_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
     ) {
         return declared(&doc, PG_UPDATE_ERR_POLICY_REFUSED, why);
     }
-    page.updated_at = Utc::now();
+    // Items 5, 6 (VTI-BKG-060, 061, 066): only a team page names hosts; each invitee is
+    // `invited`, and a removed host is treated as one who left.
+    let invite = entries_of(p.get("invite"));
+    let remove = entries_of(p.get("removeHosts"));
+    if (!invite.is_empty() || !remove.is_empty()) && page.team.is_none() {
+        return declared(
+            &doc,
+            PG_UPDATE_ERR_NOT_TEAM,
+            "This page is not a team page; a page's team is fixed when it is created.",
+        );
+    }
+    let named: Vec<String> = page
+        .team
+        .iter()
+        .flat_map(|t| &t.hosts)
+        .map(|h| h.entry_id.clone())
+        .collect();
+    if let Some(e) = remove.iter().find(|e| !named.contains(e)) {
+        return declared(
+            &doc,
+            PG_UPDATE_ERR_TEAM_INVALID,
+            format!("{e} is not a host of this page."),
+        );
+    }
+    let staying: Vec<String> = named
+        .iter()
+        .filter(|e| !remove.contains(e))
+        .cloned()
+        .collect();
+    if let Some(why) = tri!(
+        &doc,
+        invite_problem(state, &page.host_entry, &staying, &invite).await
+    ) {
+        return declared(&doc, PG_UPDATE_ERR_TEAM_INVALID, why);
+    }
+    let now = Utc::now();
+    page.updated_at = now;
     tri!(&doc, bk::put_page(&state.events_ks, &page).await);
+    let mut departed = bk::Departed::default();
+    for e in &remove {
+        if let Some(d) = tri!(&doc, bk::remove_host(state, &mut page, e, now).await) {
+            departed.reassigned.extend(d.reassigned);
+            departed.cancelled.extend(d.cancelled);
+            departed.changed.extend(d.changed);
+        }
+    }
+    if let Some(team) = page.team.as_mut()
+        && !invite.is_empty()
+    {
+        team.hosts.extend(invite.iter().map(|e| bk::TeamHost {
+            entry_id: e.clone(),
+            named_at: now,
+            accepted_at: None,
+        }));
+        tri!(&doc, bk::put_page(&state.events_ks, &page).await);
+    }
     drop(_guard);
     tri!(
         &doc,
         audit(state, &who.did, change(&page.page_id, "bookingPageUpdated")).await
     );
+    tri!(&doc, audit_departed(state, &who.did, &departed).await);
     let view = tri!(&doc, host_view(state, &page).await);
-    success_response(&doc, json!({ "page": bk::page_wire(&page, &view) }))
+    let mut body = json!({ "page": bk::page_wire(&page, &view) });
+    if !departed.reassigned.is_empty() {
+        body["bookingsReassigned"] = json!(departed.reassigned.len());
+    }
+    if !departed.cancelled.is_empty() {
+        body["bookingsCancelled"] = json!(departed.cancelled.len());
+    }
+    success_response(&doc, body)
+}
+
+/// Audit what a host's leaving did to the bookings they hosted (VTI-BKG-066).
+async fn audit_departed(state: &AppState, actor: &str, d: &bk::Departed) -> Result<(), AppError> {
+    for h in &d.reassigned {
+        audit(state, actor, booking_change(h, "bookingReassigned")).await?;
+    }
+    for h in &d.changed {
+        audit(state, actor, booking_change(h, "bookingHostsChanged")).await?;
+    }
+    for h in &d.cancelled {
+        audit(state, actor, booking_change(h, "bookingCancelled")).await?;
+    }
+    Ok(())
 }
 
 /// `pages/delete/0.1` (items 1 – 3).
@@ -808,7 +920,7 @@ async fn handle_page_delete(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
     )
 }
 
-/// `pages/show/0.1` (items 1 – 4).
+/// `pages/show/0.2` (items 1 – 4).
 async fn handle_page_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
     let (who, partner) = match booker(state, ctx, &doc, PG_SHOW_ERR_PRESENTATION_INVALID).await {
         Ok(x) => x,
@@ -846,7 +958,7 @@ async fn handle_page_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trus
     }
 }
 
-/// `pages/list/0.1` (items 1, 2).
+/// `pages/list/0.2` (items 1, 2).
 async fn handle_page_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
     let who = match member(state, ctx, &doc).await {
         Ok(w) => w,
@@ -873,13 +985,14 @@ async fn handle_page_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trus
     };
     let schema = tri!(&doc, schema(state).await);
     let mut all = tri!(&doc, bk::pages(&state.events_ks).await);
+    // Item 3 (VTI-BKG-061): `mine` lists the pages the caller owns, hosts or is invited to host.
     all.retain(|pg| {
-        only_host.is_none_or(|h| h == pg.host_entry) && (!mine || hosts_page(&who, pg))
+        only_host.is_none_or(|h| h == pg.host_entry) && (!mine || standing_of(&who, pg).is_some())
     });
     all.sort_by(|a, b| (&a.title, &a.page_id).cmp(&(&b.title, &b.page_id)));
     let mut shown = Vec::new();
     for pg in all {
-        if hosts_page(&who, &pg) {
+        if standing_of(&who, &pg).is_some() {
             let view = tri!(&doc, host_view(state, &pg).await);
             shown.push(bk::page_wire(&pg, &view));
             continue;
@@ -975,9 +1088,10 @@ async fn handle_slots(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
         Ok(o) => o,
         Err((_, why)) => return app_error_to_reject(&doc, &AppError::Internal(why)),
     };
-    let clear = tri!(&doc, clear_for(state, &placed.page).await);
+    // VTI-BKG-062: each bookable host free by their own time; never an invitee.
+    let hosts = tri!(&doc, bk::clearings(state, &placed.page).await);
     let slots: Vec<Value> = offer
-        .slots(from, to, &clear)
+        .team_slots(from, to, &hosts, bk::mode_of(&placed.page))
         .iter()
         .map(bk::interval_wire)
         .collect();
@@ -1054,8 +1168,10 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         Ok(o) => o,
         Err((_, why)) => return app_error_to_reject(&doc, &AppError::Internal(why)),
     };
-    let clear = tri!(&doc, clear_for(state, page).await);
-    match offer.judge(start, &clear) {
+    let hosts = tri!(&doc, bk::clearings(state, page).await);
+    let mode = bk::mode_of(page);
+    let (verdict, free) = offer.team_judge(start, &hosts, mode);
+    match verdict {
         Verdict::Offered => {}
         Verdict::NotOffered => {
             return declared(
@@ -1069,7 +1185,7 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
                 &doc,
                 BOOK_ERR_SLOT_TAKEN,
                 "Someone booked that slot first; nothing was stored.",
-                next_slots(&offer, start, &clear),
+                next_slots(&offer, start, &hosts, mode),
             );
         }
         Verdict::Limit => {
@@ -1080,8 +1196,12 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
             );
         }
     }
-    // Item 3: the booking is an event in the community's calendar (VTI-BKG-050).
+    // VTI-BKG-063, 064: the community books the hosts — one free host it chooses on a
+    // round-robin page, every one on a collective page; the booker never chooses.
     let ks = &state.events_ks;
+    let upcoming = tri!(&doc, bk::upcoming_by_host(ks, page, now).await);
+    let booked = bk::hosts_to_book(page, &free, &upcoming, None);
+    // Item 3: the booking is an event in the community's calendar (VTI-BKG-050).
     let cal = tri!(&doc, ce::community_calendar(ks).await);
     let pending = bk::needs_approval(rule, tier);
     let minutes = mt
@@ -1125,12 +1245,14 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         related_to: Vec::new(),
         anonymity: None,
         booking: Some(booking_id.clone()),
+        booking_hosts: bk::event_hosts(page, &booked),
         sequence: 0,
         cancel_reason: None,
         published_at: Some(now),
         cancelled_at: None,
         created_at: now,
         updated_at: now,
+        // The owner hosts every booking on the page (VTI-BKG-067).
         created_by: page.host_entry.clone(),
     };
     let member_booker = who.active_member;
@@ -1168,9 +1290,6 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         p.get("answers").cloned(),
         (!member_booker).then(|| who.did.clone()),
     );
-    // The host holds a registration too, so the booking reaches their own agent as it reaches
-    // the booker's (VTI-BKG-050: both agents remind them).
-    let host_reg = reg(page.host_entry.clone(), RegStatus::Going, None, None);
     let booking = Booking {
         booking_id,
         page_id: page.page_id.clone(),
@@ -1180,11 +1299,22 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         booker_id: key,
         booker_entry: member_booker.then(|| who.entry_id.clone()).flatten(),
         booker_did: (!member_booker).then(|| who.did.clone()),
+        booked: booked.clone(),
         created_at: now,
         updated_at: now,
     };
     tri!(&doc, ce::put_event(ks, &ev).await);
-    tri!(&doc, ce::put_registration(ks, &host_reg).await);
+    // Each of the booking's hosts — the owner, and every host it books — holds a registration
+    // too, so the booking reaches their own agent as it reaches the booker's (VTI-BKG-050, 067).
+    let mut host_entries = vec![page.host_entry.clone()];
+    host_entries.extend(booked.iter().cloned());
+    host_entries.dedup();
+    for e in &host_entries {
+        tri!(
+            &doc,
+            ce::put_registration(ks, &bk::host_registration(&ev, e, now)).await
+        );
+    }
     tri!(&doc, ce::put_registration(ks, &booker_reg).await);
     tri!(&doc, bk::put_booking(ks, &booking).await);
     let regs = tri!(&doc, ce::registrations_of(ks, &ev.event_id).await);
@@ -1224,7 +1354,13 @@ async fn booking_for(
     let key = booker_id_of(state, who)
         .await
         .map_err(|e| app_error_to_reject(doc, &e))?;
-    let host = who.active_member && who.entry_id.as_deref() == Some(h.event.created_by.as_str());
+    // VTI-BKG-067: every host of the booking — the page's owner and each host it books — and
+    // nobody else among a team page's hosts.
+    let host = who.active_member
+        && who
+            .entry_id
+            .as_deref()
+            .is_some_and(|e| h.event.booking_hosted_by(e));
     if key != h.booking.booker_id && !host {
         return Err(not_found(doc, "booking"));
     }
@@ -1308,15 +1444,17 @@ async fn handle_reschedule(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tru
         Ok(o) => o,
         Err((_, why)) => return app_error_to_reject(&doc, &AppError::Internal(why)),
     };
-    let clear = tri!(&doc, clear_for(state, &page).await);
-    match offer.judge(start, &clear) {
+    let hosts = tri!(&doc, bk::clearings(state, &page).await);
+    let mode = bk::mode_of(&page);
+    let (verdict, free) = offer.team_judge(start, &hosts, mode);
+    match verdict {
         Verdict::Offered => {}
         Verdict::Taken => {
             return declared_with(
                 &doc,
                 RESCHED_ERR_SLOT_TAKEN,
                 "Someone booked that slot first; the booking is unchanged.",
-                next_slots(&offer, start, &clear),
+                next_slots(&offer, start, &hosts, mode),
             );
         }
         Verdict::NotOffered | Verdict::Limit => {
@@ -1332,7 +1470,13 @@ async fn handle_reschedule(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tru
         .get("lengthMinutes")
         .and_then(Value::as_u64)
         .unwrap_or(30);
+    // VTI-BKG-063: a round-robin booking keeps its host where they are free for the new slot,
+    // and is otherwise given another; a collective one books every host.
+    let upcoming = tri!(&doc, bk::upcoming_by_host(ks, &page, now).await);
+    let keep = h.booking.booked_hosts(&page.host_entry).first().cloned();
+    let booked = bk::hosts_to_book(&page, &free, &upcoming, keep.as_deref());
     h.event.when = when_for(start, offer.page_availability.tz, minutes);
+    h.event.booking_hosts = bk::event_hosts(&page, &booked);
     h.event.sequence += 1;
     h.event.updated_at = now;
     tri!(&doc, ce::put_event(ks, &h.event).await);
@@ -1341,8 +1485,7 @@ async fn handle_reschedule(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tru
         r.updated_at = now;
         tri!(&doc, ce::put_registration(ks, r).await);
     }
-    h.booking.updated_at = now;
-    tri!(&doc, bk::put_booking(ks, &h.booking).await);
+    tri!(&doc, bk::set_booked(ks, &page, &mut h, booked, now).await);
     let regs = tri!(&doc, ce::registrations_of(ks, &h.event.event_id).await);
     drop(_guard);
     ce::kick();
@@ -1431,12 +1574,23 @@ async fn handle_bookings(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
     let only_page = str_of(p, "pageId");
     let mut bookings = Vec::new();
     if as_host {
+        // VTI-BKG-067: the bookings the caller hosts — every one on a page they own, and on a
+        // team page those it books them for, whether or not they host the page still.
         if who.active_member
             && let Some(entry) = &who.entry_id
         {
-            for pg in tri!(&doc, bk::pages_of(ks, entry).await) {
-                if only_page.is_none_or(|x| x == pg.page_id) {
-                    bookings.extend(tri!(&doc, bk::bookings_on(ks, &pg.page_id).await));
+            let mut pages = tri!(&doc, bk::pages_of(ks, entry).await);
+            pages.extend(tri!(&doc, bk::team_pages_of(ks, entry).await));
+            for pg in pages {
+                if only_page.is_some_and(|x| x != pg.page_id) {
+                    continue;
+                }
+                for b in tri!(&doc, bk::bookings_on(ks, &pg.page_id).await) {
+                    if pg.host_entry == *entry
+                        || b.booked_hosts(&pg.host_entry).iter().any(|e| e == entry)
+                    {
+                        bookings.push(b);
+                    }
                 }
             }
         }
@@ -1486,11 +1640,24 @@ async fn handle_busy_put(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
     }
     let ks = &state.events_ks;
     let id = str_of(&doc.payload, "pageId").unwrap_or_default();
-    // Item 1: the page's host, as the identifier they are a member by; anyone else notFound.
+    // Item 1 (VTI-BKG-040, 061): a host of the page — its owner, or an accepted host of a team
+    // page — as the identifier they are a member by; an invitee or anyone else notFound.
+    let who = match Viewer::read(state, &signer).await {
+        Ok(w) => w,
+        Err(e) => return app_error_to_reject(&doc, &e),
+    };
     let page = match bk::get_page(ks, id).await {
-        Ok(Some(p)) if p.host_did == signer && booking_on(state).await => p,
+        Ok(Some(p)) if booking_on(state).await => p,
         Ok(_) => return not_found(&doc, "booking page"),
         Err(e) => return app_error_to_reject(&doc, &e),
+    };
+    let host_entry = match standing_of(&who, &page) {
+        Some(bk::Standing::Owner) if page.host_did == signer => page.host_entry.clone(),
+        Some(bk::Standing::Owner | bk::Standing::Accepted) => match &who.entry_id {
+            Some(e) => e.clone(),
+            None => return not_found(&doc, "booking page"),
+        },
+        _ => return not_found(&doc, "booking page"),
     };
     let mut intervals = Vec::new();
     for i in doc
@@ -1517,14 +1684,16 @@ async fn handle_busy_put(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
             );
         }
     };
-    // Item 3: the supply replaces the last; an empty one withdraws it.
+    // Item 3: the supply replaces this host's last, leaving every other host's as it was
+    // (VTI-BKG-065); an empty one withdraws it.
     let held = intervals.len();
     let busy = bk::Busy {
         page_id: page.page_id.clone(),
+        host_entry: (host_entry != page.host_entry).then_some(host_entry),
         intervals,
         supplied_at: now,
     };
-    tri!(&doc, bk::put_busy(ks, &busy).await);
+    tri!(&doc, bk::put_busy(ks, &page, &busy).await);
     // Item 4: the intervals themselves are disclosed to no one, the audit trail included.
     tri!(
         &doc,
@@ -1536,6 +1705,138 @@ async fn handle_busy_put(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
             "pageId": page.page_id,
             "intervals": held,
             "suppliedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        }),
+    )
+}
+
+// ─── team pages ──────────────────────────────────────────────────────────
+
+/// A member acting for themselves on a team page: the signer's own key, as their membership
+/// identifier — never a member portal's delegated key (VTI-BKG-061).
+async fn team_member(
+    state: &AppState,
+    ctx: &JoinAuthCtx,
+    doc: &Doc,
+) -> Result<Viewer, TrustTaskOutcome> {
+    let did = member_signer(state, ctx, doc).await?.did;
+    Viewer::read(state, &did)
+        .await
+        .map_err(|e| app_error_to_reject(doc, &e))
+}
+
+/// `pages/hosts/accept/0.1` (items 1 – 4): an invitee becomes a host (VTI-BKG-061).
+async fn handle_hosts_accept(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
+    let Ok(who) = team_member(state, ctx, &doc).await else {
+        return not_found(&doc, "booking page");
+    };
+    if let Err(r) = parse_spec_payload::<hosts_accept::Payload>(&doc) {
+        return r;
+    }
+    if !booking_on(state).await {
+        return declared(
+            &doc,
+            HOSTS_ACCEPT_ERR_BOOKING_OFF,
+            "This community offers no booking pages.",
+        );
+    }
+    let _guard = ce::WRITE_LOCK.lock().await;
+    let id = str_of(&doc.payload, "pageId").unwrap_or_default();
+    // Item 1: a page that has not invited the signer answers as one that does not exist.
+    let mut page = match bk::get_page(&state.events_ks, id).await {
+        Ok(Some(p))
+            if matches!(
+                standing_of(&who, &p),
+                Some(bk::Standing::Invited | bk::Standing::Accepted)
+            ) =>
+        {
+            p
+        }
+        Ok(_) => return not_found(&doc, "booking page"),
+        Err(e) => return app_error_to_reject(&doc, &e),
+    };
+    let entry = who.entry_id.clone().unwrap_or_default();
+    let now = Utc::now();
+    // Item 3: accepted with the time; a repeat changes nothing.
+    let mut changed = false;
+    if let Some(h) = page
+        .team
+        .as_mut()
+        .and_then(|t| t.hosts.iter_mut().find(|h| h.entry_id == entry))
+        && h.accepted_at.is_none()
+    {
+        h.accepted_at = Some(now);
+        changed = true;
+    }
+    if changed {
+        page.updated_at = now;
+        tri!(&doc, bk::put_page(&state.events_ks, &page).await);
+    }
+    drop(_guard);
+    if changed {
+        tri!(
+            &doc,
+            audit(
+                state,
+                &who.did,
+                change(&page.page_id, "bookingHostAccepted")
+            )
+            .await
+        );
+    }
+    // Item 4: the page in the hosts' view.
+    let view = tri!(&doc, host_view(state, &page).await);
+    success_response(
+        &doc,
+        json!({ "page": bk::page_wire(&page, &view), "changed": changed }),
+    )
+}
+
+/// `pages/hosts/leave/0.1` (items 1 – 3): a host or an invitee leaves (VTI-BKG-061, 066).
+async fn handle_hosts_leave(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
+    let Ok(who) = team_member(state, ctx, &doc).await else {
+        return not_found(&doc, "booking page");
+    };
+    if let Err(r) = parse_spec_payload::<hosts_leave::Payload>(&doc) {
+        return r;
+    }
+    let _guard = ce::WRITE_LOCK.lock().await;
+    let id = str_of(&doc.payload, "pageId").unwrap_or_default();
+    let mut page = match bk::get_page(&state.events_ks, id).await {
+        Ok(Some(p)) if booking_on(state).await && standing_of(&who, &p).is_some() => p,
+        Ok(_) => return not_found(&doc, "booking page"),
+        Err(e) => return app_error_to_reject(&doc, &e),
+    };
+    // Item 2: an owner deletes the page instead.
+    if standing_of(&who, &page) == Some(bk::Standing::Owner) {
+        return declared(
+            &doc,
+            HOSTS_LEAVE_ERR_OWNER_CANNOT_LEAVE,
+            "You own this page; delete it with vtc/booking/pages/delete instead.",
+        );
+    }
+    let entry = who.entry_id.clone().unwrap_or_default();
+    // Item 3 (VTI-BKG-066).
+    let departed = tri!(
+        &doc,
+        bk::remove_host(state, &mut page, &entry, Utc::now()).await
+    );
+    drop(_guard);
+    let changed = departed.is_some();
+    let departed = departed.unwrap_or_default();
+    if changed {
+        tri!(
+            &doc,
+            audit(state, &who.did, change(&page.page_id, "bookingHostLeft")).await
+        );
+        tri!(&doc, audit_departed(state, &who.did, &departed).await);
+    }
+    success_response(
+        &doc,
+        json!({
+            "pageId": page.page_id,
+            "changed": changed,
+            "bookingsReassigned": departed.reassigned.len(),
+            "bookingsCancelled": departed.cancelled.len(),
         }),
     )
 }

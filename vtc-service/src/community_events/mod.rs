@@ -553,11 +553,16 @@ pub struct EventRecord {
     /// On a published `anonymous` event: `EventAnonymity` (VTI-EVT-213).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anonymity: Option<Value>,
-    /// On a booking: the booking it is (VTI-BKG-050, [`crate::booking`]). Its audience is the
-    /// page's host and the booker only: nobody is admitted by its `audience`, its calendar's
-    /// runners do not run it, and its only host is `created_by`, the page's host.
+    /// On a booking: the booking it is (VTI-BKG-050, [`crate::booking`]). Its audience is its
+    /// hosts and the booker only: nobody is admitted by its `audience`, its calendar's runners
+    /// do not run it, and its hosts are `created_by` — the page's owner, who hosts every booking
+    /// on it — and [`EventRecord::booking_hosts`] (VTI-BKG-067).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub booking: Option<String>,
+    /// On a booking of a team page: the hosts it books besides the page's owner (VTI-BKG-063,
+    /// 064, 067).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub booking_hosts: Vec<String>,
     pub sequence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_reason: Option<String>,
@@ -728,6 +733,13 @@ impl EventRecord {
     #[must_use]
     pub fn is_booking(&self) -> bool {
         self.booking.is_some()
+    }
+
+    /// Whether `entry` hosts this booking: its page's owner, or a host it books (VTI-BKG-067).
+    #[must_use]
+    pub fn booking_hosted_by(&self, entry: &str) -> bool {
+        self.is_booking()
+            && (self.created_by == entry || self.booking_hosts.iter().any(|h| h == entry))
     }
 }
 
@@ -1716,12 +1728,17 @@ impl Viewer {
     }
 
     /// Runs `ev`: its calendar's runners, or a host by appointment (VTI-EVT-070). A booking is
-    /// run by its page's host alone (VTI-BKG-050): its audience is the host and the booker, so
-    /// neither a calendar runner nor an appointment reaches it.
+    /// run by its hosts alone — its page's owner and the hosts it books (VTI-BKG-050, 067): its
+    /// audience is its hosts and the booker, so neither a calendar runner nor an appointment
+    /// reaches it, and no other host of a team page does.
     #[must_use]
     pub fn hosts(&self, ev: &EventRecord, cal: Option<&Calendar>) -> bool {
         if ev.is_booking() {
-            return self.active_member && self.entry_id.as_deref() == Some(ev.created_by.as_str());
+            return self.active_member
+                && self
+                    .entry_id
+                    .as_deref()
+                    .is_some_and(|e| ev.booking_hosted_by(e));
         }
         cal.is_some_and(|c| self.runs_calendar(c))
             || self.can(
@@ -2336,6 +2353,7 @@ mod tests {
             related_to: Vec::new(),
             anonymity: None,
             booking: None,
+            booking_hosts: Vec::new(),
             created_by: "dir_creator".into(),
         }
     }

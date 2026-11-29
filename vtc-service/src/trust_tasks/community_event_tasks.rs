@@ -1711,6 +1711,7 @@ async fn make_draft(
         related_to: Vec::new(),
         anonymity: None,
         booking: None,
+        booking_hosts: Vec::new(),
         sequence: 0,
         cancel_reason: None,
         published_at: None,

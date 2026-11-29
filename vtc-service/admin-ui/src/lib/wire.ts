@@ -8728,213 +8728,243 @@ export interface components {
             suppliedAt: components["schemas"]["VtcBookingBusyPutV0_1EventInstant"];
         };
         /** @description Where the event happens and how to join it (VTI-EVT-060 – 063). Answered by vtc/events/access/show to a registrant who is going, from `revealAt` if set; included in the event itself only where `public` is true. */
-        VtcBookingPagesCreateV0_1AccessDetails: {
+        VtcBookingPagesCreateV0_2AccessDetails: {
             /** @description Anything else attendees need. Plain text. */
             notes?: string;
-            places?: components["schemas"]["VtcBookingPagesCreateV0_1Place"][];
+            places?: components["schemas"]["VtcBookingPagesCreateV0_2Place"][];
             /** @description Show the access details with the event to its whole audience. Absent means false. */
             public?: boolean;
-            revealAt?: components["schemas"]["VtcBookingPagesCreateV0_1EventInstant"];
-            virtualPlaces?: components["schemas"]["VtcBookingPagesCreateV0_1VirtualPlace"][];
+            revealAt?: components["schemas"]["VtcBookingPagesCreateV0_2EventInstant"];
+            virtualPlaces?: components["schemas"]["VtcBookingPagesCreateV0_2VirtualPlace"][];
         };
         /** @description When a page offers time (VTI-BKG-020): weekly windows of local time in `timeZone`, with dated exceptions. */
-        VtcBookingPagesCreateV0_1BookingAvailability: {
+        VtcBookingPagesCreateV0_2BookingAvailability: {
             /** @description Dated exceptions; at most one per date. */
-            exceptions?: components["schemas"]["VtcBookingPagesCreateV0_1BookingException"][];
-            timeZone: components["schemas"]["VtcBookingPagesCreateV0_1TimeZoneId"];
+            exceptions?: components["schemas"]["VtcBookingPagesCreateV0_2BookingException"][];
+            timeZone: components["schemas"]["VtcBookingPagesCreateV0_2TimeZoneId"];
             /** @description The weekly windows. */
-            weekly: components["schemas"]["VtcBookingPagesCreateV0_1BookingWeeklyWindow"][];
+            weekly: components["schemas"]["VtcBookingPagesCreateV0_2BookingWeeklyWindow"][];
         };
         /** @description A dated exception that overrides the weekly windows on its date (VTI-BKG-020): `ranges` replaces that day's time; an empty `ranges` takes the whole day off. */
-        VtcBookingPagesCreateV0_1BookingException: {
+        VtcBookingPagesCreateV0_2BookingException: {
             /** @description The local date, `YYYY-MM-DD`. */
             date: string;
             /** @description The time offered on that date; empty means none. */
-            ranges: components["schemas"]["VtcBookingPagesCreateV0_1BookingTimeRange"][];
+            ranges: components["schemas"]["VtcBookingPagesCreateV0_2BookingTimeRange"][];
         };
         /** @description At most `count` bookings by one booker in any `periodDays` days (VTI-BKG-021). */
-        VtcBookingPagesCreateV0_1BookingLimit: {
+        VtcBookingPagesCreateV0_2BookingLimit: {
             /** @description Bookings allowed. */
             count: number;
             /** @description The rolling period, in days. */
             periodDays: number;
         };
         /** @description A local time of day, `HH:MM`, read in the page's time zone. */
-        VtcBookingPagesCreateV0_1BookingLocalTime: string;
+        VtcBookingPagesCreateV0_2BookingLocalTime: string;
         /** @description One kind of meeting a page offers (VTI-BKG-010). */
-        VtcBookingPagesCreateV0_1BookingMeetingType: {
+        VtcBookingPagesCreateV0_2BookingMeetingType: {
             /** @description Kept free after each booking. */
             bufferAfterMinutes?: number;
             /** @description Kept free before each booking. */
             bufferBeforeMinutes?: number;
             /** @description The most bookings of this type on one local day. */
             dailyCap?: number;
-            description?: components["schemas"]["VtcBookingPagesCreateV0_1EventDescription"];
+            description?: components["schemas"]["VtcBookingPagesCreateV0_2EventDescription"];
             /** @description Nothing is offered further ahead. Absent: 60. */
             horizonDays?: number;
             /** @description The meeting's length. */
             lengthMinutes: number;
-            meetingTypeId: components["schemas"]["VtcBookingPagesCreateV0_1BookingMeetingTypeId"];
+            meetingTypeId: components["schemas"]["VtcBookingPagesCreateV0_2BookingMeetingTypeId"];
             /** @description The least notice for a booking. Absent: 0. */
             minimumNoticeMinutes?: number;
             /** @description Where it happens; released only to the parties of an accepted booking (VTI-EVT-060). Shown to the host only on the page. */
-            place?: components["schemas"]["VtcBookingPagesCreateV0_1AccessDetails"];
+            place?: components["schemas"]["VtcBookingPagesCreateV0_2AccessDetails"];
             /** @description Questions a booker answers; read by the host only (VTI-BKG-011). */
-            questions?: components["schemas"]["VtcBookingPagesCreateV0_1RegistrationQuestion"][];
+            questions?: components["schemas"]["VtcBookingPagesCreateV0_2RegistrationQuestion"][];
             /** @description One rule per tier that may book it. */
-            tiers: components["schemas"]["VtcBookingPagesCreateV0_1BookingTierRule"][];
-            title: components["schemas"]["VtcBookingPagesCreateV0_1EventTitle"];
+            tiers: components["schemas"]["VtcBookingPagesCreateV0_2BookingTierRule"][];
+            title: components["schemas"]["VtcBookingPagesCreateV0_2EventTitle"];
         };
         /** @description A meeting type's key within its page. */
-        VtcBookingPagesCreateV0_1BookingMeetingTypeId: string;
-        /** @description A booking page as the caller may see it (VTI-BKG-001). A booker sees the meeting types their tier may book, without places, buffers' reasons or other tiers' rules; the host sees all of it. */
-        VtcBookingPagesCreateV0_1BookingPage: {
-            availability: components["schemas"]["VtcBookingPagesCreateV0_1BookingAvailability"];
-            busySuppliedAt?: components["schemas"]["VtcBookingPagesCreateV0_1EventInstant"];
-            createdAt: components["schemas"]["VtcBookingPagesCreateV0_1EventInstant"];
-            description?: components["schemas"]["VtcBookingPagesCreateV0_1EventDescription"];
-            host: components["schemas"]["VtcBookingPagesCreateV0_1EntryId"];
+        VtcBookingPagesCreateV0_2BookingMeetingTypeId: string;
+        /** @description A booking page as the caller may see it (VTI-BKG-001). A booker sees the meeting types their tier may book, without places, buffers' reasons or other tiers' rules; the page's hosts see all of it. A team page (`team`) has hosts besides its owner (VTI-BKG-060). */
+        VtcBookingPagesCreateV0_2BookingPage: {
+            availability: components["schemas"]["VtcBookingPagesCreateV0_2BookingAvailability"];
+            busySuppliedAt?: components["schemas"]["VtcBookingPagesCreateV0_2EventInstant"];
+            createdAt: components["schemas"]["VtcBookingPagesCreateV0_2EventInstant"];
+            description?: components["schemas"]["VtcBookingPagesCreateV0_2EventDescription"];
+            host: components["schemas"]["VtcBookingPagesCreateV0_2EntryId"];
             /**
              * Format: uri
              * @description The page's link (VTI-BKG-004), an `https` trigger link.
              */
             link?: string;
             /** @description The meeting types offered. */
-            meetingTypes: components["schemas"]["VtcBookingPagesCreateV0_1BookingMeetingType"][];
-            pageId: components["schemas"]["VtcBookingPagesCreateV0_1BookingPageId"];
-            title: components["schemas"]["VtcBookingPagesCreateV0_1EventTitle"];
-            updatedAt: components["schemas"]["VtcBookingPagesCreateV0_1EventInstant"];
+            meetingTypes: components["schemas"]["VtcBookingPagesCreateV0_2BookingMeetingType"][];
+            pageId: components["schemas"]["VtcBookingPagesCreateV0_2BookingPageId"];
+            team?: components["schemas"]["VtcBookingPagesCreateV0_2BookingTeam"];
+            title: components["schemas"]["VtcBookingPagesCreateV0_2EventTitle"];
+            updatedAt: components["schemas"]["VtcBookingPagesCreateV0_2EventInstant"];
         };
         /** @description Opaque identifier of a booking page: `bkp_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-BKG-001). */
-        VtcBookingPagesCreateV0_1BookingPageId: string;
+        VtcBookingPagesCreateV0_2BookingPageId: string;
+        /** @description A team page's mode and its hosts other than its owner (VTI-BKG-060). The page's hosts see every host and their state; a booker sees the mode and, on a `collective` page, the accepted hosts — never an invited one, and never which host a round-robin page will book. */
+        VtcBookingPagesCreateV0_2BookingTeam: {
+            /** @description The hosts other than the owner, in the order they were named. */
+            hosts: components["schemas"]["VtcBookingPagesCreateV0_2BookingTeamHost"][];
+            mode: components["schemas"]["VtcBookingPagesCreateV0_2BookingTeamMode"];
+        };
+        /** @description One host of a team page other than its owner. */
+        VtcBookingPagesCreateV0_2BookingTeamHost: {
+            acceptedAt?: components["schemas"]["VtcBookingPagesCreateV0_2EventInstant"];
+            busySuppliedAt?: components["schemas"]["VtcBookingPagesCreateV0_2EventInstant"];
+            entryId: components["schemas"]["VtcBookingPagesCreateV0_2EntryId"];
+            state: components["schemas"]["VtcBookingPagesCreateV0_2BookingTeamHostState"];
+        };
+        /**
+         * @description `invited`: named by the owner and not yet accepted; offered nothing, read for nothing and booked for nothing (VTI-BKG-061). `accepted`: a host of the page.
+         * @enum {string}
+         */
+        VtcBookingPagesCreateV0_2BookingTeamHostState: "invited" | "accepted";
+        /**
+         * @description How a team page books its hosts (VTI-BKG-060), fixed when the page is created. `roundRobin`: one host who is free for the slot, chosen by the community, never by the booker (VTI-BKG-063). `collective`: every host at once (VTI-BKG-064).
+         * @enum {string}
+         */
+        VtcBookingPagesCreateV0_2BookingTeamMode: "roundRobin" | "collective";
         /**
          * @description Who a rule is for (VTI-BKG-030). `members`: active members of the community. `known`: parties the community knows without their being members — a partner community's member proving it by credential, or a party with a relationship in force. `guests`: any party identified by its own identifier.
          * @enum {string}
          */
-        VtcBookingPagesCreateV0_1BookingTier: "members" | "known" | "guests";
+        VtcBookingPagesCreateV0_2BookingTier: "members" | "known" | "guests";
         /** @description What one tier may book of a meeting type (VTI-BKG-030). A tier with no rule on a meeting type may not book it. */
-        VtcBookingPagesCreateV0_1BookingTierRule: {
+        VtcBookingPagesCreateV0_2BookingTierRule: {
             /** @description Bookings by this tier wait for the host (`pending`). Absent: false, except for `guests`, where absent means true (VTI-BKG-032). */
             approvalRequired?: boolean;
             /** @description `members` only: narrows the tier by the language of an event's audience (VTI-EVT-020). */
-            audience?: components["schemas"]["VtcBookingPagesCreateV0_1EventAudience"];
-            availability?: components["schemas"]["VtcBookingPagesCreateV0_1BookingAvailability"];
-            bookerLimit?: components["schemas"]["VtcBookingPagesCreateV0_1BookingLimit"];
+            audience?: components["schemas"]["VtcBookingPagesCreateV0_2EventAudience"];
+            availability?: components["schemas"]["VtcBookingPagesCreateV0_2BookingAvailability"];
+            bookerLimit?: components["schemas"]["VtcBookingPagesCreateV0_2BookingLimit"];
             /** @description How long before a slot this tier may still book, reschedule or cancel. Absent: the meeting type's. */
             minimumNoticeMinutes?: number;
             /** @description `known` only: the partner communities whose members, proving it by credential, are in the tier. */
-            partners?: components["schemas"]["VtcBookingPagesCreateV0_1PartnerDid"][];
+            partners?: components["schemas"]["VtcBookingPagesCreateV0_2PartnerDid"][];
             /** @description `known` only: parties with a relationship in force with the community are in the tier. Absent: false. */
             relationships?: boolean;
-            tier: components["schemas"]["VtcBookingPagesCreateV0_1BookingTier"];
+            tier: components["schemas"]["VtcBookingPagesCreateV0_2BookingTier"];
         };
         /** @description A span of local time within one day; `endTime` after `startTime`. */
-        VtcBookingPagesCreateV0_1BookingTimeRange: {
-            endTime: components["schemas"]["VtcBookingPagesCreateV0_1BookingLocalTime"];
-            startTime: components["schemas"]["VtcBookingPagesCreateV0_1BookingLocalTime"];
+        VtcBookingPagesCreateV0_2BookingTimeRange: {
+            endTime: components["schemas"]["VtcBookingPagesCreateV0_2BookingLocalTime"];
+            startTime: components["schemas"]["VtcBookingPagesCreateV0_2BookingLocalTime"];
         };
         /**
          * @description A day of the week (iCalendar's MO … SU, spelled out).
          * @enum {string}
          */
-        VtcBookingPagesCreateV0_1BookingWeekday: "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday";
+        VtcBookingPagesCreateV0_2BookingWeekday: "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday";
         /** @description Time offered every week on one day (RFC 7953's AVAILABLE with a weekly rule). */
-        VtcBookingPagesCreateV0_1BookingWeeklyWindow: {
-            day: components["schemas"]["VtcBookingPagesCreateV0_1BookingWeekday"];
-            endTime: components["schemas"]["VtcBookingPagesCreateV0_1BookingLocalTime"];
-            startTime: components["schemas"]["VtcBookingPagesCreateV0_1BookingLocalTime"];
+        VtcBookingPagesCreateV0_2BookingWeeklyWindow: {
+            day: components["schemas"]["VtcBookingPagesCreateV0_2BookingWeekday"];
+            endTime: components["schemas"]["VtcBookingPagesCreateV0_2BookingLocalTime"];
+            startTime: components["schemas"]["VtcBookingPagesCreateV0_2BookingLocalTime"];
         };
         /** @description A dynamic group's membership rule: a member belongs when every condition holds and they have not opted out. The community evaluates it under its `groups` policy and recomputes membership whenever a fact it reads changes, always excluding opted-out entries. */
-        VtcBookingPagesCreateV0_1DynamicRule: {
-            all: components["schemas"]["VtcBookingPagesCreateV0_1RuleCondition"][];
+        VtcBookingPagesCreateV0_2DynamicRule: {
+            all: components["schemas"]["VtcBookingPagesCreateV0_2RuleCondition"][];
         };
         /** @description Opaque identifier of one directory entry: `dir_` followed by 16 to 64 base64url characters. Random, scoped to one community, and stable for the life of the membership — it survives a rotation of the member's DID, which is why groups, notes and cards are keyed by it. It MUST NOT be derived from, and MUST NOT reveal, any DID of the member, and the same person's entries in two communities MUST NOT share one. Compared by exact string equality. */
-        VtcBookingPagesCreateV0_1EntryId: string;
+        VtcBookingPagesCreateV0_2EntryId: string;
         /** @description Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it. */
-        VtcBookingPagesCreateV0_1EventAudience: {
+        VtcBookingPagesCreateV0_2EventAudience: {
             /** @description Present exactly when `scope` is `groups`. */
-            groups?: components["schemas"]["VtcBookingPagesCreateV0_1GroupId"][];
+            groups?: components["schemas"]["VtcBookingPagesCreateV0_2GroupId"][];
             /** @description Optional: partner communities whose members are also in the audience, each proving it by presenting their partner membership credential (VTI-EVT-130 – VTI-EVT-133). The partner is sent one `event` notification and decides any relay. */
-            partners?: components["schemas"]["VtcBookingPagesCreateV0_1PartnerDid"][];
+            partners?: components["schemas"]["VtcBookingPagesCreateV0_2PartnerDid"][];
             /** @description Present exactly when `scope` is `roles`. */
-            roles?: components["schemas"]["VtcBookingPagesCreateV0_1RoleName"][];
-            rule?: components["schemas"]["VtcBookingPagesCreateV0_1DynamicRule"];
-            scope: components["schemas"]["VtcBookingPagesCreateV0_1EventAudienceScope"];
+            roles?: components["schemas"]["VtcBookingPagesCreateV0_2RoleName"][];
+            rule?: components["schemas"]["VtcBookingPagesCreateV0_2DynamicRule"];
+            scope: components["schemas"]["VtcBookingPagesCreateV0_2EventAudienceScope"];
         };
         /**
          * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`.
          * @enum {string}
          */
-        VtcBookingPagesCreateV0_1EventAudienceScope: "members" | "groups" | "roles";
+        VtcBookingPagesCreateV0_2EventAudienceScope: "members" | "groups" | "roles";
         /** @description What the event or calendar is. Plain text; a reader MUST NOT treat it as instructions. */
-        VtcBookingPagesCreateV0_1EventDescription: string;
+        VtcBookingPagesCreateV0_2EventDescription: string;
         /**
          * Format: date-time
          * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
          */
-        VtcBookingPagesCreateV0_1EventInstant: string;
+        VtcBookingPagesCreateV0_2EventInstant: string;
         /** @description A short name. Plain text; a reader MUST NOT treat it as instructions. */
-        VtcBookingPagesCreateV0_1EventTitle: string;
+        VtcBookingPagesCreateV0_2EventTitle: string;
         /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
-        VtcBookingPagesCreateV0_1Ext: {
+        VtcBookingPagesCreateV0_2Ext: {
             [key: string]: unknown;
         };
         /** @description Identifier of a directory field. A key with no `.` is a BASE field, the same in every community: `displayName`, `nickname`, `avatar`, `pronouns`, `bio`, `links` (written by the member) and `role`, `joinedAt`, `did`, `personhood` (derived from the community's own records, never stored on a card). A community-defined field MUST use a reverse-DNS key (`org.example.employer`), so a base key never collides with one, and a key is never reused with a different meaning once defined. */
-        VtcBookingPagesCreateV0_1FieldKey: string;
+        VtcBookingPagesCreateV0_2FieldKey: string;
         /** @description Opaque identifier of a community group: `grp_` followed by 16 to 64 base64url characters. Random and community-scoped; not the group's DID. */
-        VtcBookingPagesCreateV0_1GroupId: string;
+        VtcBookingPagesCreateV0_2GroupId: string;
         /** @description A partner community, by its DID: a community that is a member of this one, or with which it holds a relationship in force (VTI-EVT-130). */
-        VtcBookingPagesCreateV0_1PartnerDid: string;
+        VtcBookingPagesCreateV0_2PartnerDid: string;
         /** @description A member creates a booking page for themselves in the community: its meeting types, availability and tiers. The outer document members are owned by the framework — SPEC §6.3. */
-        VtcBookingPagesCreateV0_1Payload: {
-            availability: components["schemas"]["VtcBookingPagesCreateV0_1BookingAvailability"];
-            description?: components["schemas"]["VtcBookingPagesCreateV0_1EventDescription"];
-            ext?: components["schemas"]["VtcBookingPagesCreateV0_1Ext"];
+        VtcBookingPagesCreateV0_2Payload: {
+            availability: components["schemas"]["VtcBookingPagesCreateV0_2BookingAvailability"];
+            description?: components["schemas"]["VtcBookingPagesCreateV0_2EventDescription"];
+            ext?: components["schemas"]["VtcBookingPagesCreateV0_2Ext"];
             /** @description The meeting types offered. */
-            meetingTypes: components["schemas"]["VtcBookingPagesCreateV0_1BookingMeetingType"][];
-            title: components["schemas"]["VtcBookingPagesCreateV0_1EventTitle"];
+            meetingTypes: components["schemas"]["VtcBookingPagesCreateV0_2BookingMeetingType"][];
+            /** @description Makes the page a team page (VTI-BKG-060): its mode, fixed from now on, and the members invited to host it with the signer. */
+            team?: {
+                /** @description The other active members invited to host, by directory entry; each becomes a host only by accepting (VTI-BKG-061). */
+                invite: components["schemas"]["VtcBookingPagesCreateV0_2EntryId"][];
+                mode: components["schemas"]["VtcBookingPagesCreateV0_2BookingTeamMode"];
+            };
+            title: components["schemas"]["VtcBookingPagesCreateV0_2EventTitle"];
         };
         /** @description A physical location, as JSCalendar's Location. */
-        VtcBookingPagesCreateV0_1Place: {
+        VtcBookingPagesCreateV0_2Place: {
             address?: string;
             /** @description Directions, a door code. Plain text. */
             description?: string;
             name: string;
         };
         /** @description A question a registrant answers when registering. Answers are read by the event's hosts only, and are deleted on the event's retention schedule (VTI-EVT-034, VTI-EVT-090). */
-        VtcBookingPagesCreateV0_1RegistrationQuestion: {
+        VtcBookingPagesCreateV0_2RegistrationQuestion: {
             /** @description Present exactly when `kind` is `choice`. */
             choices?: string[];
-            kind: components["schemas"]["VtcBookingPagesCreateV0_1RegistrationQuestionKind"];
+            kind: components["schemas"]["VtcBookingPagesCreateV0_2RegistrationQuestionKind"];
             /** @description The question as shown. Plain text. */
             label: string;
-            questionId: components["schemas"]["VtcBookingPagesCreateV0_1RegistrationQuestionId"];
+            questionId: components["schemas"]["VtcBookingPagesCreateV0_2RegistrationQuestionId"];
             /** @description The registration is refused without an answer. Absent means false. */
             required?: boolean;
         };
         /** @description A question's key within its event. */
-        VtcBookingPagesCreateV0_1RegistrationQuestionId: string;
+        VtcBookingPagesCreateV0_2RegistrationQuestionId: string;
         /**
          * @description `text`: a free answer of at most 500 characters. `choice`: one of `choices`. `boolean`: yes or no.
          * @enum {string}
          */
-        VtcBookingPagesCreateV0_1RegistrationQuestionKind: "text" | "choice" | "boolean";
-        /** @description The success response to a vtc/booking/pages/create/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/booking/pages/create/0.1#response. */
-        VtcBookingPagesCreateV0_1Response: {
-            ext?: components["schemas"]["VtcBookingPagesCreateV0_1Ext"];
-            page: components["schemas"]["VtcBookingPagesCreateV0_1BookingPage"];
+        VtcBookingPagesCreateV0_2RegistrationQuestionKind: "text" | "choice" | "boolean";
+        /** @description The success response to a vtc/booking/pages/create/0.2 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/booking/pages/create/0.2#response. */
+        VtcBookingPagesCreateV0_2Response: {
+            ext?: components["schemas"]["VtcBookingPagesCreateV0_2Ext"];
+            page: components["schemas"]["VtcBookingPagesCreateV0_2BookingPage"];
         };
         /** @description A role identifier: lowercase, hyphen-separated, at most 64 characters. Compared by exact string equality. It is the value an AclEntry 0.2 carries in `role`. */
-        VtcBookingPagesCreateV0_1RoleName: string;
+        VtcBookingPagesCreateV0_2RoleName: string;
         /** @description One test over a verified fact about a member. `fact: role` tests the member's community role; `fact: field` tests an `admin`- or `credential`-sourced directory field named by `field`; `fact: personhood` tests whether a personhood assertion is on file; `fact: joinedAt` tests when they joined. A rule never reads a self-asserted (`member`-sourced) field: a member must not be able to join a group by editing their card. `kudosReceived`, `ideasSelected` and `electionTickets` are counts the community keeps of its own records (kudos the member accepted, ideas of theirs a board selected, elections it issued them a ticket in), compared with `atLeast`; only a badge's group reads them (VTI-BDG-015), and any other group refuses them with `ruleInvalid`. `eventsAttended` (VTI-EVT-184) counts the community events the member checked in to that count toward attendance, optionally only in `calendarId` and only within `withinDays` before evaluation, compared with `atLeast`; read by a badge's group, as the other counts are. */
-        VtcBookingPagesCreateV0_1RuleCondition: {
+        VtcBookingPagesCreateV0_2RuleCondition: {
             /** @description With `eventsAttended` only: count events in this calendar alone. */
             calendarId?: string;
             /** @description With `atLeast`: the least a count fact (`kudosReceived`, `ideasSelected`, `electionTickets`, `eventsAttended`) must be. Present exactly when `op` is `atLeast`. */
             count?: number;
             /** @enum {string} */
             fact: "role" | "field" | "personhood" | "joinedAt" | "kudosReceived" | "ideasSelected" | "electionTickets" | "eventsAttended";
-            field?: components["schemas"]["VtcBookingPagesCreateV0_1FieldKey"];
+            field?: components["schemas"]["VtcBookingPagesCreateV0_2FieldKey"];
             /**
              * @description `equals` compares with `value`; `oneOf` with any of `values`; `exists` needs neither; `before` and `after` compare a date fact with `value`; `atLeast` compares a count fact with `count`.
              * @enum {string}
@@ -8946,17 +8976,17 @@ export interface components {
             withinDays?: number;
         };
         /** @description An IANA time zone name, such as `Europe/London`, or `Etc/UTC`. A responder MUST refuse a name its time zone database does not know. */
-        VtcBookingPagesCreateV0_1TimeZoneId: string;
+        VtcBookingPagesCreateV0_2TimeZoneId: string;
         /**
          * @description What a virtual location offers, as JSCalendar's VirtualLocation `features`.
          * @enum {string}
          */
-        VtcBookingPagesCreateV0_1VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
+        VtcBookingPagesCreateV0_2VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
         /** @description A way to join online, as JSCalendar's VirtualLocation. */
-        VtcBookingPagesCreateV0_1VirtualPlace: {
+        VtcBookingPagesCreateV0_2VirtualPlace: {
             /** @description A passcode, dial-in numbers. Plain text. */
             description?: string;
-            features?: components["schemas"]["VtcBookingPagesCreateV0_1VirtualFeature"][];
+            features?: components["schemas"]["VtcBookingPagesCreateV0_2VirtualFeature"][];
             name?: string;
             /**
              * Format: uri
@@ -8985,218 +9015,523 @@ export interface components {
             pageId: components["schemas"]["VtcBookingPagesDeleteV0_1BookingPageId"];
         };
         /** @description Where the event happens and how to join it (VTI-EVT-060 – 063). Answered by vtc/events/access/show to a registrant who is going, from `revealAt` if set; included in the event itself only where `public` is true. */
-        VtcBookingPagesListV0_1AccessDetails: {
+        VtcBookingPagesHostsAcceptV0_1AccessDetails: {
             /** @description Anything else attendees need. Plain text. */
             notes?: string;
-            places?: components["schemas"]["VtcBookingPagesListV0_1Place"][];
+            places?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1Place"][];
             /** @description Show the access details with the event to its whole audience. Absent means false. */
             public?: boolean;
-            revealAt?: components["schemas"]["VtcBookingPagesListV0_1EventInstant"];
-            virtualPlaces?: components["schemas"]["VtcBookingPagesListV0_1VirtualPlace"][];
+            revealAt?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1EventInstant"];
+            virtualPlaces?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1VirtualPlace"][];
         };
         /** @description When a page offers time (VTI-BKG-020): weekly windows of local time in `timeZone`, with dated exceptions. */
-        VtcBookingPagesListV0_1BookingAvailability: {
+        VtcBookingPagesHostsAcceptV0_1BookingAvailability: {
             /** @description Dated exceptions; at most one per date. */
-            exceptions?: components["schemas"]["VtcBookingPagesListV0_1BookingException"][];
-            timeZone: components["schemas"]["VtcBookingPagesListV0_1TimeZoneId"];
+            exceptions?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingException"][];
+            timeZone: components["schemas"]["VtcBookingPagesHostsAcceptV0_1TimeZoneId"];
             /** @description The weekly windows. */
-            weekly: components["schemas"]["VtcBookingPagesListV0_1BookingWeeklyWindow"][];
+            weekly: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingWeeklyWindow"][];
         };
         /** @description A dated exception that overrides the weekly windows on its date (VTI-BKG-020): `ranges` replaces that day's time; an empty `ranges` takes the whole day off. */
-        VtcBookingPagesListV0_1BookingException: {
+        VtcBookingPagesHostsAcceptV0_1BookingException: {
             /** @description The local date, `YYYY-MM-DD`. */
             date: string;
             /** @description The time offered on that date; empty means none. */
-            ranges: components["schemas"]["VtcBookingPagesListV0_1BookingTimeRange"][];
+            ranges: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingTimeRange"][];
         };
         /** @description At most `count` bookings by one booker in any `periodDays` days (VTI-BKG-021). */
-        VtcBookingPagesListV0_1BookingLimit: {
+        VtcBookingPagesHostsAcceptV0_1BookingLimit: {
             /** @description Bookings allowed. */
             count: number;
             /** @description The rolling period, in days. */
             periodDays: number;
         };
         /** @description A local time of day, `HH:MM`, read in the page's time zone. */
-        VtcBookingPagesListV0_1BookingLocalTime: string;
+        VtcBookingPagesHostsAcceptV0_1BookingLocalTime: string;
         /** @description One kind of meeting a page offers (VTI-BKG-010). */
-        VtcBookingPagesListV0_1BookingMeetingType: {
+        VtcBookingPagesHostsAcceptV0_1BookingMeetingType: {
             /** @description Kept free after each booking. */
             bufferAfterMinutes?: number;
             /** @description Kept free before each booking. */
             bufferBeforeMinutes?: number;
             /** @description The most bookings of this type on one local day. */
             dailyCap?: number;
-            description?: components["schemas"]["VtcBookingPagesListV0_1EventDescription"];
+            description?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1EventDescription"];
             /** @description Nothing is offered further ahead. Absent: 60. */
             horizonDays?: number;
             /** @description The meeting's length. */
             lengthMinutes: number;
-            meetingTypeId: components["schemas"]["VtcBookingPagesListV0_1BookingMeetingTypeId"];
+            meetingTypeId: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingMeetingTypeId"];
             /** @description The least notice for a booking. Absent: 0. */
             minimumNoticeMinutes?: number;
             /** @description Where it happens; released only to the parties of an accepted booking (VTI-EVT-060). Shown to the host only on the page. */
-            place?: components["schemas"]["VtcBookingPagesListV0_1AccessDetails"];
+            place?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1AccessDetails"];
             /** @description Questions a booker answers; read by the host only (VTI-BKG-011). */
-            questions?: components["schemas"]["VtcBookingPagesListV0_1RegistrationQuestion"][];
+            questions?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1RegistrationQuestion"][];
             /** @description One rule per tier that may book it. */
-            tiers: components["schemas"]["VtcBookingPagesListV0_1BookingTierRule"][];
-            title: components["schemas"]["VtcBookingPagesListV0_1EventTitle"];
+            tiers: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingTierRule"][];
+            title: components["schemas"]["VtcBookingPagesHostsAcceptV0_1EventTitle"];
         };
         /** @description A meeting type's key within its page. */
-        VtcBookingPagesListV0_1BookingMeetingTypeId: string;
-        /** @description A booking page as the caller may see it (VTI-BKG-001). A booker sees the meeting types their tier may book, without places, buffers' reasons or other tiers' rules; the host sees all of it. */
-        VtcBookingPagesListV0_1BookingPage: {
-            availability: components["schemas"]["VtcBookingPagesListV0_1BookingAvailability"];
-            busySuppliedAt?: components["schemas"]["VtcBookingPagesListV0_1EventInstant"];
-            createdAt: components["schemas"]["VtcBookingPagesListV0_1EventInstant"];
-            description?: components["schemas"]["VtcBookingPagesListV0_1EventDescription"];
-            host: components["schemas"]["VtcBookingPagesListV0_1EntryId"];
+        VtcBookingPagesHostsAcceptV0_1BookingMeetingTypeId: string;
+        /** @description A booking page as the caller may see it (VTI-BKG-001). A booker sees the meeting types their tier may book, without places, buffers' reasons or other tiers' rules; the page's hosts see all of it. A team page (`team`) has hosts besides its owner (VTI-BKG-060). */
+        VtcBookingPagesHostsAcceptV0_1BookingPage: {
+            availability: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingAvailability"];
+            busySuppliedAt?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1EventInstant"];
+            createdAt: components["schemas"]["VtcBookingPagesHostsAcceptV0_1EventInstant"];
+            description?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1EventDescription"];
+            host: components["schemas"]["VtcBookingPagesHostsAcceptV0_1EntryId"];
             /**
              * Format: uri
              * @description The page's link (VTI-BKG-004), an `https` trigger link.
              */
             link?: string;
             /** @description The meeting types offered. */
-            meetingTypes: components["schemas"]["VtcBookingPagesListV0_1BookingMeetingType"][];
-            pageId: components["schemas"]["VtcBookingPagesListV0_1BookingPageId"];
-            title: components["schemas"]["VtcBookingPagesListV0_1EventTitle"];
-            updatedAt: components["schemas"]["VtcBookingPagesListV0_1EventInstant"];
+            meetingTypes: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingMeetingType"][];
+            pageId: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingPageId"];
+            team?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingTeam"];
+            title: components["schemas"]["VtcBookingPagesHostsAcceptV0_1EventTitle"];
+            updatedAt: components["schemas"]["VtcBookingPagesHostsAcceptV0_1EventInstant"];
         };
         /** @description Opaque identifier of a booking page: `bkp_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-BKG-001). */
-        VtcBookingPagesListV0_1BookingPageId: string;
+        VtcBookingPagesHostsAcceptV0_1BookingPageId: string;
+        /** @description A team page's mode and its hosts other than its owner (VTI-BKG-060). The page's hosts see every host and their state; a booker sees the mode and, on a `collective` page, the accepted hosts — never an invited one, and never which host a round-robin page will book. */
+        VtcBookingPagesHostsAcceptV0_1BookingTeam: {
+            /** @description The hosts other than the owner, in the order they were named. */
+            hosts: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingTeamHost"][];
+            mode: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingTeamMode"];
+        };
+        /** @description One host of a team page other than its owner. */
+        VtcBookingPagesHostsAcceptV0_1BookingTeamHost: {
+            acceptedAt?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1EventInstant"];
+            busySuppliedAt?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1EventInstant"];
+            entryId: components["schemas"]["VtcBookingPagesHostsAcceptV0_1EntryId"];
+            state: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingTeamHostState"];
+        };
+        /**
+         * @description `invited`: named by the owner and not yet accepted; offered nothing, read for nothing and booked for nothing (VTI-BKG-061). `accepted`: a host of the page.
+         * @enum {string}
+         */
+        VtcBookingPagesHostsAcceptV0_1BookingTeamHostState: "invited" | "accepted";
+        /**
+         * @description How a team page books its hosts (VTI-BKG-060), fixed when the page is created. `roundRobin`: one host who is free for the slot, chosen by the community, never by the booker (VTI-BKG-063). `collective`: every host at once (VTI-BKG-064).
+         * @enum {string}
+         */
+        VtcBookingPagesHostsAcceptV0_1BookingTeamMode: "roundRobin" | "collective";
         /**
          * @description Who a rule is for (VTI-BKG-030). `members`: active members of the community. `known`: parties the community knows without their being members — a partner community's member proving it by credential, or a party with a relationship in force. `guests`: any party identified by its own identifier.
          * @enum {string}
          */
-        VtcBookingPagesListV0_1BookingTier: "members" | "known" | "guests";
+        VtcBookingPagesHostsAcceptV0_1BookingTier: "members" | "known" | "guests";
         /** @description What one tier may book of a meeting type (VTI-BKG-030). A tier with no rule on a meeting type may not book it. */
-        VtcBookingPagesListV0_1BookingTierRule: {
+        VtcBookingPagesHostsAcceptV0_1BookingTierRule: {
             /** @description Bookings by this tier wait for the host (`pending`). Absent: false, except for `guests`, where absent means true (VTI-BKG-032). */
             approvalRequired?: boolean;
             /** @description `members` only: narrows the tier by the language of an event's audience (VTI-EVT-020). */
-            audience?: components["schemas"]["VtcBookingPagesListV0_1EventAudience"];
-            availability?: components["schemas"]["VtcBookingPagesListV0_1BookingAvailability"];
-            bookerLimit?: components["schemas"]["VtcBookingPagesListV0_1BookingLimit"];
+            audience?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1EventAudience"];
+            availability?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingAvailability"];
+            bookerLimit?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingLimit"];
             /** @description How long before a slot this tier may still book, reschedule or cancel. Absent: the meeting type's. */
             minimumNoticeMinutes?: number;
             /** @description `known` only: the partner communities whose members, proving it by credential, are in the tier. */
-            partners?: components["schemas"]["VtcBookingPagesListV0_1PartnerDid"][];
+            partners?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1PartnerDid"][];
             /** @description `known` only: parties with a relationship in force with the community are in the tier. Absent: false. */
             relationships?: boolean;
-            tier: components["schemas"]["VtcBookingPagesListV0_1BookingTier"];
+            tier: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingTier"];
         };
         /** @description A span of local time within one day; `endTime` after `startTime`. */
-        VtcBookingPagesListV0_1BookingTimeRange: {
-            endTime: components["schemas"]["VtcBookingPagesListV0_1BookingLocalTime"];
-            startTime: components["schemas"]["VtcBookingPagesListV0_1BookingLocalTime"];
+        VtcBookingPagesHostsAcceptV0_1BookingTimeRange: {
+            endTime: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingLocalTime"];
+            startTime: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingLocalTime"];
         };
         /**
          * @description A day of the week (iCalendar's MO … SU, spelled out).
          * @enum {string}
          */
-        VtcBookingPagesListV0_1BookingWeekday: "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday";
+        VtcBookingPagesHostsAcceptV0_1BookingWeekday: "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday";
         /** @description Time offered every week on one day (RFC 7953's AVAILABLE with a weekly rule). */
-        VtcBookingPagesListV0_1BookingWeeklyWindow: {
-            day: components["schemas"]["VtcBookingPagesListV0_1BookingWeekday"];
-            endTime: components["schemas"]["VtcBookingPagesListV0_1BookingLocalTime"];
-            startTime: components["schemas"]["VtcBookingPagesListV0_1BookingLocalTime"];
+        VtcBookingPagesHostsAcceptV0_1BookingWeeklyWindow: {
+            day: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingWeekday"];
+            endTime: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingLocalTime"];
+            startTime: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingLocalTime"];
         };
         /** @description A dynamic group's membership rule: a member belongs when every condition holds and they have not opted out. The community evaluates it under its `groups` policy and recomputes membership whenever a fact it reads changes, always excluding opted-out entries. */
-        VtcBookingPagesListV0_1DynamicRule: {
-            all: components["schemas"]["VtcBookingPagesListV0_1RuleCondition"][];
+        VtcBookingPagesHostsAcceptV0_1DynamicRule: {
+            all: components["schemas"]["VtcBookingPagesHostsAcceptV0_1RuleCondition"][];
         };
         /** @description Opaque identifier of one directory entry: `dir_` followed by 16 to 64 base64url characters. Random, scoped to one community, and stable for the life of the membership — it survives a rotation of the member's DID, which is why groups, notes and cards are keyed by it. It MUST NOT be derived from, and MUST NOT reveal, any DID of the member, and the same person's entries in two communities MUST NOT share one. Compared by exact string equality. */
-        VtcBookingPagesListV0_1EntryId: string;
+        VtcBookingPagesHostsAcceptV0_1EntryId: string;
         /** @description Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it. */
-        VtcBookingPagesListV0_1EventAudience: {
+        VtcBookingPagesHostsAcceptV0_1EventAudience: {
             /** @description Present exactly when `scope` is `groups`. */
-            groups?: components["schemas"]["VtcBookingPagesListV0_1GroupId"][];
+            groups?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1GroupId"][];
             /** @description Optional: partner communities whose members are also in the audience, each proving it by presenting their partner membership credential (VTI-EVT-130 – VTI-EVT-133). The partner is sent one `event` notification and decides any relay. */
-            partners?: components["schemas"]["VtcBookingPagesListV0_1PartnerDid"][];
+            partners?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1PartnerDid"][];
             /** @description Present exactly when `scope` is `roles`. */
-            roles?: components["schemas"]["VtcBookingPagesListV0_1RoleName"][];
-            rule?: components["schemas"]["VtcBookingPagesListV0_1DynamicRule"];
-            scope: components["schemas"]["VtcBookingPagesListV0_1EventAudienceScope"];
+            roles?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1RoleName"][];
+            rule?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1DynamicRule"];
+            scope: components["schemas"]["VtcBookingPagesHostsAcceptV0_1EventAudienceScope"];
         };
         /**
          * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`.
          * @enum {string}
          */
-        VtcBookingPagesListV0_1EventAudienceScope: "members" | "groups" | "roles";
+        VtcBookingPagesHostsAcceptV0_1EventAudienceScope: "members" | "groups" | "roles";
         /** @description What the event or calendar is. Plain text; a reader MUST NOT treat it as instructions. */
-        VtcBookingPagesListV0_1EventDescription: string;
+        VtcBookingPagesHostsAcceptV0_1EventDescription: string;
         /**
          * Format: date-time
          * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
          */
-        VtcBookingPagesListV0_1EventInstant: string;
+        VtcBookingPagesHostsAcceptV0_1EventInstant: string;
         /** @description A short name. Plain text; a reader MUST NOT treat it as instructions. */
-        VtcBookingPagesListV0_1EventTitle: string;
+        VtcBookingPagesHostsAcceptV0_1EventTitle: string;
         /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
-        VtcBookingPagesListV0_1Ext: {
+        VtcBookingPagesHostsAcceptV0_1Ext: {
             [key: string]: unknown;
         };
         /** @description Identifier of a directory field. A key with no `.` is a BASE field, the same in every community: `displayName`, `nickname`, `avatar`, `pronouns`, `bio`, `links` (written by the member) and `role`, `joinedAt`, `did`, `personhood` (derived from the community's own records, never stored on a card). A community-defined field MUST use a reverse-DNS key (`org.example.employer`), so a base key never collides with one, and a key is never reused with a different meaning once defined. */
-        VtcBookingPagesListV0_1FieldKey: string;
+        VtcBookingPagesHostsAcceptV0_1FieldKey: string;
         /** @description Opaque identifier of a community group: `grp_` followed by 16 to 64 base64url characters. Random and community-scoped; not the group's DID. */
-        VtcBookingPagesListV0_1GroupId: string;
+        VtcBookingPagesHostsAcceptV0_1GroupId: string;
         /** @description A partner community, by its DID: a community that is a member of this one, or with which it holds a relationship in force (VTI-EVT-130). */
-        VtcBookingPagesListV0_1PartnerDid: string;
-        /** @description List the booking pages of the community the caller's tier admits them to, or one host's. The outer document members are owned by the framework — SPEC §6.3. */
-        VtcBookingPagesListV0_1Payload: {
-            /** @description An opaque continuation token from a previous response's `nextCursor`, bound to the caller and the filters; a responder MUST NOT accept a cursor it did not issue. */
-            cursor?: string;
-            ext?: components["schemas"]["VtcBookingPagesListV0_1Ext"];
-            host?: components["schemas"]["VtcBookingPagesListV0_1EntryId"];
-            /** @description The most items to return, at most 100; the responder chooses a default (50) and MAY return fewer. */
-            limit?: number;
-            /** @description Only the caller's own pages. */
-            mine?: boolean;
+        VtcBookingPagesHostsAcceptV0_1PartnerDid: string;
+        /** @description A member invited to host a team page accepts, becoming one of its hosts. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcBookingPagesHostsAcceptV0_1Payload: {
+            ext?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1Ext"];
+            pageId: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingPageId"];
         };
         /** @description A physical location, as JSCalendar's Location. */
-        VtcBookingPagesListV0_1Place: {
+        VtcBookingPagesHostsAcceptV0_1Place: {
             address?: string;
             /** @description Directions, a door code. Plain text. */
             description?: string;
             name: string;
         };
         /** @description A question a registrant answers when registering. Answers are read by the event's hosts only, and are deleted on the event's retention schedule (VTI-EVT-034, VTI-EVT-090). */
-        VtcBookingPagesListV0_1RegistrationQuestion: {
+        VtcBookingPagesHostsAcceptV0_1RegistrationQuestion: {
             /** @description Present exactly when `kind` is `choice`. */
             choices?: string[];
-            kind: components["schemas"]["VtcBookingPagesListV0_1RegistrationQuestionKind"];
+            kind: components["schemas"]["VtcBookingPagesHostsAcceptV0_1RegistrationQuestionKind"];
             /** @description The question as shown. Plain text. */
             label: string;
-            questionId: components["schemas"]["VtcBookingPagesListV0_1RegistrationQuestionId"];
+            questionId: components["schemas"]["VtcBookingPagesHostsAcceptV0_1RegistrationQuestionId"];
             /** @description The registration is refused without an answer. Absent means false. */
             required?: boolean;
         };
         /** @description A question's key within its event. */
-        VtcBookingPagesListV0_1RegistrationQuestionId: string;
+        VtcBookingPagesHostsAcceptV0_1RegistrationQuestionId: string;
         /**
          * @description `text`: a free answer of at most 500 characters. `choice`: one of `choices`. `boolean`: yes or no.
          * @enum {string}
          */
-        VtcBookingPagesListV0_1RegistrationQuestionKind: "text" | "choice" | "boolean";
-        /** @description The success response to a vtc/booking/pages/list/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/booking/pages/list/0.1#response. */
-        VtcBookingPagesListV0_1Response: {
-            ext?: components["schemas"]["VtcBookingPagesListV0_1Ext"];
+        VtcBookingPagesHostsAcceptV0_1RegistrationQuestionKind: "text" | "choice" | "boolean";
+        /** @description The success response to a vtc/booking/pages/hosts/accept/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/booking/pages/hosts/accept/0.1#response. */
+        VtcBookingPagesHostsAcceptV0_1Response: {
+            /** @description `false` where the signer had already accepted. */
+            changed: boolean;
+            ext?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1Ext"];
+            page: components["schemas"]["VtcBookingPagesHostsAcceptV0_1BookingPage"];
+        };
+        /** @description A role identifier: lowercase, hyphen-separated, at most 64 characters. Compared by exact string equality. It is the value an AclEntry 0.2 carries in `role`. */
+        VtcBookingPagesHostsAcceptV0_1RoleName: string;
+        /** @description One test over a verified fact about a member. `fact: role` tests the member's community role; `fact: field` tests an `admin`- or `credential`-sourced directory field named by `field`; `fact: personhood` tests whether a personhood assertion is on file; `fact: joinedAt` tests when they joined. A rule never reads a self-asserted (`member`-sourced) field: a member must not be able to join a group by editing their card. `kudosReceived`, `ideasSelected` and `electionTickets` are counts the community keeps of its own records (kudos the member accepted, ideas of theirs a board selected, elections it issued them a ticket in), compared with `atLeast`; only a badge's group reads them (VTI-BDG-015), and any other group refuses them with `ruleInvalid`. `eventsAttended` (VTI-EVT-184) counts the community events the member checked in to that count toward attendance, optionally only in `calendarId` and only within `withinDays` before evaluation, compared with `atLeast`; read by a badge's group, as the other counts are. */
+        VtcBookingPagesHostsAcceptV0_1RuleCondition: {
+            /** @description With `eventsAttended` only: count events in this calendar alone. */
+            calendarId?: string;
+            /** @description With `atLeast`: the least a count fact (`kudosReceived`, `ideasSelected`, `electionTickets`, `eventsAttended`) must be. Present exactly when `op` is `atLeast`. */
+            count?: number;
+            /** @enum {string} */
+            fact: "role" | "field" | "personhood" | "joinedAt" | "kudosReceived" | "ideasSelected" | "electionTickets" | "eventsAttended";
+            field?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1FieldKey"];
+            /**
+             * @description `equals` compares with `value`; `oneOf` with any of `values`; `exists` needs neither; `before` and `after` compare a date fact with `value`; `atLeast` compares a count fact with `count`.
+             * @enum {string}
+             */
+            op: "equals" | "oneOf" | "exists" | "before" | "after" | "atLeast";
+            value?: string | boolean;
+            values?: string[];
+            /** @description With `eventsAttended` only: count events attended within this many days before the rule is evaluated. */
+            withinDays?: number;
+        };
+        /** @description An IANA time zone name, such as `Europe/London`, or `Etc/UTC`. A responder MUST refuse a name its time zone database does not know. */
+        VtcBookingPagesHostsAcceptV0_1TimeZoneId: string;
+        /**
+         * @description What a virtual location offers, as JSCalendar's VirtualLocation `features`.
+         * @enum {string}
+         */
+        VtcBookingPagesHostsAcceptV0_1VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
+        /** @description A way to join online, as JSCalendar's VirtualLocation. */
+        VtcBookingPagesHostsAcceptV0_1VirtualPlace: {
+            /** @description A passcode, dial-in numbers. Plain text. */
+            description?: string;
+            features?: components["schemas"]["VtcBookingPagesHostsAcceptV0_1VirtualFeature"][];
+            name?: string;
+            /**
+             * Format: uri
+             * @description How to join: an `https` link, or a `tel`, `sip` or `sips` URI for a dial-in. No other scheme.
+             */
+            uri: string;
+        };
+        /** @description Opaque identifier of a booking page: `bkp_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-BKG-001). */
+        VtcBookingPagesHostsLeaveV0_1BookingPageId: string;
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcBookingPagesHostsLeaveV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description A host of a team page other than its owner stops hosting it, or an invited member declines. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcBookingPagesHostsLeaveV0_1Payload: {
+            ext?: components["schemas"]["VtcBookingPagesHostsLeaveV0_1Ext"];
+            pageId: components["schemas"]["VtcBookingPagesHostsLeaveV0_1BookingPageId"];
+        };
+        /** @description The success response to a vtc/booking/pages/hosts/leave/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/booking/pages/hosts/leave/0.1#response. */
+        VtcBookingPagesHostsLeaveV0_1Response: {
+            /** @description Bookings no other host could take, now cancelled (VTI-BKG-066). */
+            bookingsCancelled: number;
+            /** @description Round-robin bookings moved to another host (VTI-BKG-066). */
+            bookingsReassigned: number;
+            /** @description `false` where the signer was no longer a host or invitee. */
+            changed: boolean;
+            ext?: components["schemas"]["VtcBookingPagesHostsLeaveV0_1Ext"];
+            pageId: components["schemas"]["VtcBookingPagesHostsLeaveV0_1BookingPageId"];
+        };
+        /** @description Where the event happens and how to join it (VTI-EVT-060 – 063). Answered by vtc/events/access/show to a registrant who is going, from `revealAt` if set; included in the event itself only where `public` is true. */
+        VtcBookingPagesListV0_2AccessDetails: {
+            /** @description Anything else attendees need. Plain text. */
+            notes?: string;
+            places?: components["schemas"]["VtcBookingPagesListV0_2Place"][];
+            /** @description Show the access details with the event to its whole audience. Absent means false. */
+            public?: boolean;
+            revealAt?: components["schemas"]["VtcBookingPagesListV0_2EventInstant"];
+            virtualPlaces?: components["schemas"]["VtcBookingPagesListV0_2VirtualPlace"][];
+        };
+        /** @description When a page offers time (VTI-BKG-020): weekly windows of local time in `timeZone`, with dated exceptions. */
+        VtcBookingPagesListV0_2BookingAvailability: {
+            /** @description Dated exceptions; at most one per date. */
+            exceptions?: components["schemas"]["VtcBookingPagesListV0_2BookingException"][];
+            timeZone: components["schemas"]["VtcBookingPagesListV0_2TimeZoneId"];
+            /** @description The weekly windows. */
+            weekly: components["schemas"]["VtcBookingPagesListV0_2BookingWeeklyWindow"][];
+        };
+        /** @description A dated exception that overrides the weekly windows on its date (VTI-BKG-020): `ranges` replaces that day's time; an empty `ranges` takes the whole day off. */
+        VtcBookingPagesListV0_2BookingException: {
+            /** @description The local date, `YYYY-MM-DD`. */
+            date: string;
+            /** @description The time offered on that date; empty means none. */
+            ranges: components["schemas"]["VtcBookingPagesListV0_2BookingTimeRange"][];
+        };
+        /** @description At most `count` bookings by one booker in any `periodDays` days (VTI-BKG-021). */
+        VtcBookingPagesListV0_2BookingLimit: {
+            /** @description Bookings allowed. */
+            count: number;
+            /** @description The rolling period, in days. */
+            periodDays: number;
+        };
+        /** @description A local time of day, `HH:MM`, read in the page's time zone. */
+        VtcBookingPagesListV0_2BookingLocalTime: string;
+        /** @description One kind of meeting a page offers (VTI-BKG-010). */
+        VtcBookingPagesListV0_2BookingMeetingType: {
+            /** @description Kept free after each booking. */
+            bufferAfterMinutes?: number;
+            /** @description Kept free before each booking. */
+            bufferBeforeMinutes?: number;
+            /** @description The most bookings of this type on one local day. */
+            dailyCap?: number;
+            description?: components["schemas"]["VtcBookingPagesListV0_2EventDescription"];
+            /** @description Nothing is offered further ahead. Absent: 60. */
+            horizonDays?: number;
+            /** @description The meeting's length. */
+            lengthMinutes: number;
+            meetingTypeId: components["schemas"]["VtcBookingPagesListV0_2BookingMeetingTypeId"];
+            /** @description The least notice for a booking. Absent: 0. */
+            minimumNoticeMinutes?: number;
+            /** @description Where it happens; released only to the parties of an accepted booking (VTI-EVT-060). Shown to the host only on the page. */
+            place?: components["schemas"]["VtcBookingPagesListV0_2AccessDetails"];
+            /** @description Questions a booker answers; read by the host only (VTI-BKG-011). */
+            questions?: components["schemas"]["VtcBookingPagesListV0_2RegistrationQuestion"][];
+            /** @description One rule per tier that may book it. */
+            tiers: components["schemas"]["VtcBookingPagesListV0_2BookingTierRule"][];
+            title: components["schemas"]["VtcBookingPagesListV0_2EventTitle"];
+        };
+        /** @description A meeting type's key within its page. */
+        VtcBookingPagesListV0_2BookingMeetingTypeId: string;
+        /** @description A booking page as the caller may see it (VTI-BKG-001). A booker sees the meeting types their tier may book, without places, buffers' reasons or other tiers' rules; the page's hosts see all of it. A team page (`team`) has hosts besides its owner (VTI-BKG-060). */
+        VtcBookingPagesListV0_2BookingPage: {
+            availability: components["schemas"]["VtcBookingPagesListV0_2BookingAvailability"];
+            busySuppliedAt?: components["schemas"]["VtcBookingPagesListV0_2EventInstant"];
+            createdAt: components["schemas"]["VtcBookingPagesListV0_2EventInstant"];
+            description?: components["schemas"]["VtcBookingPagesListV0_2EventDescription"];
+            host: components["schemas"]["VtcBookingPagesListV0_2EntryId"];
+            /**
+             * Format: uri
+             * @description The page's link (VTI-BKG-004), an `https` trigger link.
+             */
+            link?: string;
+            /** @description The meeting types offered. */
+            meetingTypes: components["schemas"]["VtcBookingPagesListV0_2BookingMeetingType"][];
+            pageId: components["schemas"]["VtcBookingPagesListV0_2BookingPageId"];
+            team?: components["schemas"]["VtcBookingPagesListV0_2BookingTeam"];
+            title: components["schemas"]["VtcBookingPagesListV0_2EventTitle"];
+            updatedAt: components["schemas"]["VtcBookingPagesListV0_2EventInstant"];
+        };
+        /** @description Opaque identifier of a booking page: `bkp_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-BKG-001). */
+        VtcBookingPagesListV0_2BookingPageId: string;
+        /** @description A team page's mode and its hosts other than its owner (VTI-BKG-060). The page's hosts see every host and their state; a booker sees the mode and, on a `collective` page, the accepted hosts — never an invited one, and never which host a round-robin page will book. */
+        VtcBookingPagesListV0_2BookingTeam: {
+            /** @description The hosts other than the owner, in the order they were named. */
+            hosts: components["schemas"]["VtcBookingPagesListV0_2BookingTeamHost"][];
+            mode: components["schemas"]["VtcBookingPagesListV0_2BookingTeamMode"];
+        };
+        /** @description One host of a team page other than its owner. */
+        VtcBookingPagesListV0_2BookingTeamHost: {
+            acceptedAt?: components["schemas"]["VtcBookingPagesListV0_2EventInstant"];
+            busySuppliedAt?: components["schemas"]["VtcBookingPagesListV0_2EventInstant"];
+            entryId: components["schemas"]["VtcBookingPagesListV0_2EntryId"];
+            state: components["schemas"]["VtcBookingPagesListV0_2BookingTeamHostState"];
+        };
+        /**
+         * @description `invited`: named by the owner and not yet accepted; offered nothing, read for nothing and booked for nothing (VTI-BKG-061). `accepted`: a host of the page.
+         * @enum {string}
+         */
+        VtcBookingPagesListV0_2BookingTeamHostState: "invited" | "accepted";
+        /**
+         * @description How a team page books its hosts (VTI-BKG-060), fixed when the page is created. `roundRobin`: one host who is free for the slot, chosen by the community, never by the booker (VTI-BKG-063). `collective`: every host at once (VTI-BKG-064).
+         * @enum {string}
+         */
+        VtcBookingPagesListV0_2BookingTeamMode: "roundRobin" | "collective";
+        /**
+         * @description Who a rule is for (VTI-BKG-030). `members`: active members of the community. `known`: parties the community knows without their being members — a partner community's member proving it by credential, or a party with a relationship in force. `guests`: any party identified by its own identifier.
+         * @enum {string}
+         */
+        VtcBookingPagesListV0_2BookingTier: "members" | "known" | "guests";
+        /** @description What one tier may book of a meeting type (VTI-BKG-030). A tier with no rule on a meeting type may not book it. */
+        VtcBookingPagesListV0_2BookingTierRule: {
+            /** @description Bookings by this tier wait for the host (`pending`). Absent: false, except for `guests`, where absent means true (VTI-BKG-032). */
+            approvalRequired?: boolean;
+            /** @description `members` only: narrows the tier by the language of an event's audience (VTI-EVT-020). */
+            audience?: components["schemas"]["VtcBookingPagesListV0_2EventAudience"];
+            availability?: components["schemas"]["VtcBookingPagesListV0_2BookingAvailability"];
+            bookerLimit?: components["schemas"]["VtcBookingPagesListV0_2BookingLimit"];
+            /** @description How long before a slot this tier may still book, reschedule or cancel. Absent: the meeting type's. */
+            minimumNoticeMinutes?: number;
+            /** @description `known` only: the partner communities whose members, proving it by credential, are in the tier. */
+            partners?: components["schemas"]["VtcBookingPagesListV0_2PartnerDid"][];
+            /** @description `known` only: parties with a relationship in force with the community are in the tier. Absent: false. */
+            relationships?: boolean;
+            tier: components["schemas"]["VtcBookingPagesListV0_2BookingTier"];
+        };
+        /** @description A span of local time within one day; `endTime` after `startTime`. */
+        VtcBookingPagesListV0_2BookingTimeRange: {
+            endTime: components["schemas"]["VtcBookingPagesListV0_2BookingLocalTime"];
+            startTime: components["schemas"]["VtcBookingPagesListV0_2BookingLocalTime"];
+        };
+        /**
+         * @description A day of the week (iCalendar's MO … SU, spelled out).
+         * @enum {string}
+         */
+        VtcBookingPagesListV0_2BookingWeekday: "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday";
+        /** @description Time offered every week on one day (RFC 7953's AVAILABLE with a weekly rule). */
+        VtcBookingPagesListV0_2BookingWeeklyWindow: {
+            day: components["schemas"]["VtcBookingPagesListV0_2BookingWeekday"];
+            endTime: components["schemas"]["VtcBookingPagesListV0_2BookingLocalTime"];
+            startTime: components["schemas"]["VtcBookingPagesListV0_2BookingLocalTime"];
+        };
+        /** @description A dynamic group's membership rule: a member belongs when every condition holds and they have not opted out. The community evaluates it under its `groups` policy and recomputes membership whenever a fact it reads changes, always excluding opted-out entries. */
+        VtcBookingPagesListV0_2DynamicRule: {
+            all: components["schemas"]["VtcBookingPagesListV0_2RuleCondition"][];
+        };
+        /** @description Opaque identifier of one directory entry: `dir_` followed by 16 to 64 base64url characters. Random, scoped to one community, and stable for the life of the membership — it survives a rotation of the member's DID, which is why groups, notes and cards are keyed by it. It MUST NOT be derived from, and MUST NOT reveal, any DID of the member, and the same person's entries in two communities MUST NOT share one. Compared by exact string equality. */
+        VtcBookingPagesListV0_2EntryId: string;
+        /** @description Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it. */
+        VtcBookingPagesListV0_2EventAudience: {
+            /** @description Present exactly when `scope` is `groups`. */
+            groups?: components["schemas"]["VtcBookingPagesListV0_2GroupId"][];
+            /** @description Optional: partner communities whose members are also in the audience, each proving it by presenting their partner membership credential (VTI-EVT-130 – VTI-EVT-133). The partner is sent one `event` notification and decides any relay. */
+            partners?: components["schemas"]["VtcBookingPagesListV0_2PartnerDid"][];
+            /** @description Present exactly when `scope` is `roles`. */
+            roles?: components["schemas"]["VtcBookingPagesListV0_2RoleName"][];
+            rule?: components["schemas"]["VtcBookingPagesListV0_2DynamicRule"];
+            scope: components["schemas"]["VtcBookingPagesListV0_2EventAudienceScope"];
+        };
+        /**
+         * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`.
+         * @enum {string}
+         */
+        VtcBookingPagesListV0_2EventAudienceScope: "members" | "groups" | "roles";
+        /** @description What the event or calendar is. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcBookingPagesListV0_2EventDescription: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcBookingPagesListV0_2EventInstant: string;
+        /** @description A short name. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcBookingPagesListV0_2EventTitle: string;
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcBookingPagesListV0_2Ext: {
+            [key: string]: unknown;
+        };
+        /** @description Identifier of a directory field. A key with no `.` is a BASE field, the same in every community: `displayName`, `nickname`, `avatar`, `pronouns`, `bio`, `links` (written by the member) and `role`, `joinedAt`, `did`, `personhood` (derived from the community's own records, never stored on a card). A community-defined field MUST use a reverse-DNS key (`org.example.employer`), so a base key never collides with one, and a key is never reused with a different meaning once defined. */
+        VtcBookingPagesListV0_2FieldKey: string;
+        /** @description Opaque identifier of a community group: `grp_` followed by 16 to 64 base64url characters. Random and community-scoped; not the group's DID. */
+        VtcBookingPagesListV0_2GroupId: string;
+        /** @description A partner community, by its DID: a community that is a member of this one, or with which it holds a relationship in force (VTI-EVT-130). */
+        VtcBookingPagesListV0_2PartnerDid: string;
+        /** @description List the booking pages of the community the caller's tier admits them to, or one host's. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcBookingPagesListV0_2Payload: {
+            /** @description An opaque continuation token from a previous response's `nextCursor`, bound to the caller and the filters; a responder MUST NOT accept a cursor it did not issue. */
+            cursor?: string;
+            ext?: components["schemas"]["VtcBookingPagesListV0_2Ext"];
+            host?: components["schemas"]["VtcBookingPagesListV0_2EntryId"];
+            /** @description The most items to return, at most 100; the responder chooses a default (50) and MAY return fewer. */
+            limit?: number;
+            /** @description Only pages the caller owns, hosts or is invited to host. */
+            mine?: boolean;
+        };
+        /** @description A physical location, as JSCalendar's Location. */
+        VtcBookingPagesListV0_2Place: {
+            address?: string;
+            /** @description Directions, a door code. Plain text. */
+            description?: string;
+            name: string;
+        };
+        /** @description A question a registrant answers when registering. Answers are read by the event's hosts only, and are deleted on the event's retention schedule (VTI-EVT-034, VTI-EVT-090). */
+        VtcBookingPagesListV0_2RegistrationQuestion: {
+            /** @description Present exactly when `kind` is `choice`. */
+            choices?: string[];
+            kind: components["schemas"]["VtcBookingPagesListV0_2RegistrationQuestionKind"];
+            /** @description The question as shown. Plain text. */
+            label: string;
+            questionId: components["schemas"]["VtcBookingPagesListV0_2RegistrationQuestionId"];
+            /** @description The registration is refused without an answer. Absent means false. */
+            required?: boolean;
+        };
+        /** @description A question's key within its event. */
+        VtcBookingPagesListV0_2RegistrationQuestionId: string;
+        /**
+         * @description `text`: a free answer of at most 500 characters. `choice`: one of `choices`. `boolean`: yes or no.
+         * @enum {string}
+         */
+        VtcBookingPagesListV0_2RegistrationQuestionKind: "text" | "choice" | "boolean";
+        /** @description The success response to a vtc/booking/pages/list/0.2 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/booking/pages/list/0.2#response. */
+        VtcBookingPagesListV0_2Response: {
+            ext?: components["schemas"]["VtcBookingPagesListV0_2Ext"];
             /** @description The pages, by title, then `pageId`. */
-            items: components["schemas"]["VtcBookingPagesListV0_1BookingPage"][];
+            items: components["schemas"]["VtcBookingPagesListV0_2BookingPage"][];
             /** @description Present when more items follow: pass it as `cursor` to continue. */
             nextCursor?: string;
         };
         /** @description A role identifier: lowercase, hyphen-separated, at most 64 characters. Compared by exact string equality. It is the value an AclEntry 0.2 carries in `role`. */
-        VtcBookingPagesListV0_1RoleName: string;
+        VtcBookingPagesListV0_2RoleName: string;
         /** @description One test over a verified fact about a member. `fact: role` tests the member's community role; `fact: field` tests an `admin`- or `credential`-sourced directory field named by `field`; `fact: personhood` tests whether a personhood assertion is on file; `fact: joinedAt` tests when they joined. A rule never reads a self-asserted (`member`-sourced) field: a member must not be able to join a group by editing their card. `kudosReceived`, `ideasSelected` and `electionTickets` are counts the community keeps of its own records (kudos the member accepted, ideas of theirs a board selected, elections it issued them a ticket in), compared with `atLeast`; only a badge's group reads them (VTI-BDG-015), and any other group refuses them with `ruleInvalid`. `eventsAttended` (VTI-EVT-184) counts the community events the member checked in to that count toward attendance, optionally only in `calendarId` and only within `withinDays` before evaluation, compared with `atLeast`; read by a badge's group, as the other counts are. */
-        VtcBookingPagesListV0_1RuleCondition: {
+        VtcBookingPagesListV0_2RuleCondition: {
             /** @description With `eventsAttended` only: count events in this calendar alone. */
             calendarId?: string;
             /** @description With `atLeast`: the least a count fact (`kudosReceived`, `ideasSelected`, `electionTickets`, `eventsAttended`) must be. Present exactly when `op` is `atLeast`. */
             count?: number;
             /** @enum {string} */
             fact: "role" | "field" | "personhood" | "joinedAt" | "kudosReceived" | "ideasSelected" | "electionTickets" | "eventsAttended";
-            field?: components["schemas"]["VtcBookingPagesListV0_1FieldKey"];
+            field?: components["schemas"]["VtcBookingPagesListV0_2FieldKey"];
             /**
              * @description `equals` compares with `value`; `oneOf` with any of `values`; `exists` needs neither; `before` and `after` compare a date fact with `value`; `atLeast` compares a count fact with `count`.
              * @enum {string}
@@ -9208,17 +9543,17 @@ export interface components {
             withinDays?: number;
         };
         /** @description An IANA time zone name, such as `Europe/London`, or `Etc/UTC`. A responder MUST refuse a name its time zone database does not know. */
-        VtcBookingPagesListV0_1TimeZoneId: string;
+        VtcBookingPagesListV0_2TimeZoneId: string;
         /**
          * @description What a virtual location offers, as JSCalendar's VirtualLocation `features`.
          * @enum {string}
          */
-        VtcBookingPagesListV0_1VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
+        VtcBookingPagesListV0_2VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
         /** @description A way to join online, as JSCalendar's VirtualLocation. */
-        VtcBookingPagesListV0_1VirtualPlace: {
+        VtcBookingPagesListV0_2VirtualPlace: {
             /** @description A passcode, dial-in numbers. Plain text. */
             description?: string;
-            features?: components["schemas"]["VtcBookingPagesListV0_1VirtualFeature"][];
+            features?: components["schemas"]["VtcBookingPagesListV0_2VirtualFeature"][];
             name?: string;
             /**
              * Format: uri
@@ -9227,215 +9562,239 @@ export interface components {
             uri: string;
         };
         /** @description Where the event happens and how to join it (VTI-EVT-060 – 063). Answered by vtc/events/access/show to a registrant who is going, from `revealAt` if set; included in the event itself only where `public` is true. */
-        VtcBookingPagesShowV0_1AccessDetails: {
+        VtcBookingPagesShowV0_2AccessDetails: {
             /** @description Anything else attendees need. Plain text. */
             notes?: string;
-            places?: components["schemas"]["VtcBookingPagesShowV0_1Place"][];
+            places?: components["schemas"]["VtcBookingPagesShowV0_2Place"][];
             /** @description Show the access details with the event to its whole audience. Absent means false. */
             public?: boolean;
-            revealAt?: components["schemas"]["VtcBookingPagesShowV0_1EventInstant"];
-            virtualPlaces?: components["schemas"]["VtcBookingPagesShowV0_1VirtualPlace"][];
+            revealAt?: components["schemas"]["VtcBookingPagesShowV0_2EventInstant"];
+            virtualPlaces?: components["schemas"]["VtcBookingPagesShowV0_2VirtualPlace"][];
         };
         /** @description When a page offers time (VTI-BKG-020): weekly windows of local time in `timeZone`, with dated exceptions. */
-        VtcBookingPagesShowV0_1BookingAvailability: {
+        VtcBookingPagesShowV0_2BookingAvailability: {
             /** @description Dated exceptions; at most one per date. */
-            exceptions?: components["schemas"]["VtcBookingPagesShowV0_1BookingException"][];
-            timeZone: components["schemas"]["VtcBookingPagesShowV0_1TimeZoneId"];
+            exceptions?: components["schemas"]["VtcBookingPagesShowV0_2BookingException"][];
+            timeZone: components["schemas"]["VtcBookingPagesShowV0_2TimeZoneId"];
             /** @description The weekly windows. */
-            weekly: components["schemas"]["VtcBookingPagesShowV0_1BookingWeeklyWindow"][];
+            weekly: components["schemas"]["VtcBookingPagesShowV0_2BookingWeeklyWindow"][];
         };
         /** @description A dated exception that overrides the weekly windows on its date (VTI-BKG-020): `ranges` replaces that day's time; an empty `ranges` takes the whole day off. */
-        VtcBookingPagesShowV0_1BookingException: {
+        VtcBookingPagesShowV0_2BookingException: {
             /** @description The local date, `YYYY-MM-DD`. */
             date: string;
             /** @description The time offered on that date; empty means none. */
-            ranges: components["schemas"]["VtcBookingPagesShowV0_1BookingTimeRange"][];
+            ranges: components["schemas"]["VtcBookingPagesShowV0_2BookingTimeRange"][];
         };
         /** @description At most `count` bookings by one booker in any `periodDays` days (VTI-BKG-021). */
-        VtcBookingPagesShowV0_1BookingLimit: {
+        VtcBookingPagesShowV0_2BookingLimit: {
             /** @description Bookings allowed. */
             count: number;
             /** @description The rolling period, in days. */
             periodDays: number;
         };
         /** @description A local time of day, `HH:MM`, read in the page's time zone. */
-        VtcBookingPagesShowV0_1BookingLocalTime: string;
+        VtcBookingPagesShowV0_2BookingLocalTime: string;
         /** @description One kind of meeting a page offers (VTI-BKG-010). */
-        VtcBookingPagesShowV0_1BookingMeetingType: {
+        VtcBookingPagesShowV0_2BookingMeetingType: {
             /** @description Kept free after each booking. */
             bufferAfterMinutes?: number;
             /** @description Kept free before each booking. */
             bufferBeforeMinutes?: number;
             /** @description The most bookings of this type on one local day. */
             dailyCap?: number;
-            description?: components["schemas"]["VtcBookingPagesShowV0_1EventDescription"];
+            description?: components["schemas"]["VtcBookingPagesShowV0_2EventDescription"];
             /** @description Nothing is offered further ahead. Absent: 60. */
             horizonDays?: number;
             /** @description The meeting's length. */
             lengthMinutes: number;
-            meetingTypeId: components["schemas"]["VtcBookingPagesShowV0_1BookingMeetingTypeId"];
+            meetingTypeId: components["schemas"]["VtcBookingPagesShowV0_2BookingMeetingTypeId"];
             /** @description The least notice for a booking. Absent: 0. */
             minimumNoticeMinutes?: number;
             /** @description Where it happens; released only to the parties of an accepted booking (VTI-EVT-060). Shown to the host only on the page. */
-            place?: components["schemas"]["VtcBookingPagesShowV0_1AccessDetails"];
+            place?: components["schemas"]["VtcBookingPagesShowV0_2AccessDetails"];
             /** @description Questions a booker answers; read by the host only (VTI-BKG-011). */
-            questions?: components["schemas"]["VtcBookingPagesShowV0_1RegistrationQuestion"][];
+            questions?: components["schemas"]["VtcBookingPagesShowV0_2RegistrationQuestion"][];
             /** @description One rule per tier that may book it. */
-            tiers: components["schemas"]["VtcBookingPagesShowV0_1BookingTierRule"][];
-            title: components["schemas"]["VtcBookingPagesShowV0_1EventTitle"];
+            tiers: components["schemas"]["VtcBookingPagesShowV0_2BookingTierRule"][];
+            title: components["schemas"]["VtcBookingPagesShowV0_2EventTitle"];
         };
         /** @description A meeting type's key within its page. */
-        VtcBookingPagesShowV0_1BookingMeetingTypeId: string;
-        /** @description A booking page as the caller may see it (VTI-BKG-001). A booker sees the meeting types their tier may book, without places, buffers' reasons or other tiers' rules; the host sees all of it. */
-        VtcBookingPagesShowV0_1BookingPage: {
-            availability: components["schemas"]["VtcBookingPagesShowV0_1BookingAvailability"];
-            busySuppliedAt?: components["schemas"]["VtcBookingPagesShowV0_1EventInstant"];
-            createdAt: components["schemas"]["VtcBookingPagesShowV0_1EventInstant"];
-            description?: components["schemas"]["VtcBookingPagesShowV0_1EventDescription"];
-            host: components["schemas"]["VtcBookingPagesShowV0_1EntryId"];
+        VtcBookingPagesShowV0_2BookingMeetingTypeId: string;
+        /** @description A booking page as the caller may see it (VTI-BKG-001). A booker sees the meeting types their tier may book, without places, buffers' reasons or other tiers' rules; the page's hosts see all of it. A team page (`team`) has hosts besides its owner (VTI-BKG-060). */
+        VtcBookingPagesShowV0_2BookingPage: {
+            availability: components["schemas"]["VtcBookingPagesShowV0_2BookingAvailability"];
+            busySuppliedAt?: components["schemas"]["VtcBookingPagesShowV0_2EventInstant"];
+            createdAt: components["schemas"]["VtcBookingPagesShowV0_2EventInstant"];
+            description?: components["schemas"]["VtcBookingPagesShowV0_2EventDescription"];
+            host: components["schemas"]["VtcBookingPagesShowV0_2EntryId"];
             /**
              * Format: uri
              * @description The page's link (VTI-BKG-004), an `https` trigger link.
              */
             link?: string;
             /** @description The meeting types offered. */
-            meetingTypes: components["schemas"]["VtcBookingPagesShowV0_1BookingMeetingType"][];
-            pageId: components["schemas"]["VtcBookingPagesShowV0_1BookingPageId"];
-            title: components["schemas"]["VtcBookingPagesShowV0_1EventTitle"];
-            updatedAt: components["schemas"]["VtcBookingPagesShowV0_1EventInstant"];
+            meetingTypes: components["schemas"]["VtcBookingPagesShowV0_2BookingMeetingType"][];
+            pageId: components["schemas"]["VtcBookingPagesShowV0_2BookingPageId"];
+            team?: components["schemas"]["VtcBookingPagesShowV0_2BookingTeam"];
+            title: components["schemas"]["VtcBookingPagesShowV0_2EventTitle"];
+            updatedAt: components["schemas"]["VtcBookingPagesShowV0_2EventInstant"];
         };
         /** @description Opaque identifier of a booking page: `bkp_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-BKG-001). */
-        VtcBookingPagesShowV0_1BookingPageId: string;
+        VtcBookingPagesShowV0_2BookingPageId: string;
+        /** @description A team page's mode and its hosts other than its owner (VTI-BKG-060). The page's hosts see every host and their state; a booker sees the mode and, on a `collective` page, the accepted hosts — never an invited one, and never which host a round-robin page will book. */
+        VtcBookingPagesShowV0_2BookingTeam: {
+            /** @description The hosts other than the owner, in the order they were named. */
+            hosts: components["schemas"]["VtcBookingPagesShowV0_2BookingTeamHost"][];
+            mode: components["schemas"]["VtcBookingPagesShowV0_2BookingTeamMode"];
+        };
+        /** @description One host of a team page other than its owner. */
+        VtcBookingPagesShowV0_2BookingTeamHost: {
+            acceptedAt?: components["schemas"]["VtcBookingPagesShowV0_2EventInstant"];
+            busySuppliedAt?: components["schemas"]["VtcBookingPagesShowV0_2EventInstant"];
+            entryId: components["schemas"]["VtcBookingPagesShowV0_2EntryId"];
+            state: components["schemas"]["VtcBookingPagesShowV0_2BookingTeamHostState"];
+        };
+        /**
+         * @description `invited`: named by the owner and not yet accepted; offered nothing, read for nothing and booked for nothing (VTI-BKG-061). `accepted`: a host of the page.
+         * @enum {string}
+         */
+        VtcBookingPagesShowV0_2BookingTeamHostState: "invited" | "accepted";
+        /**
+         * @description How a team page books its hosts (VTI-BKG-060), fixed when the page is created. `roundRobin`: one host who is free for the slot, chosen by the community, never by the booker (VTI-BKG-063). `collective`: every host at once (VTI-BKG-064).
+         * @enum {string}
+         */
+        VtcBookingPagesShowV0_2BookingTeamMode: "roundRobin" | "collective";
         /**
          * @description Who a rule is for (VTI-BKG-030). `members`: active members of the community. `known`: parties the community knows without their being members — a partner community's member proving it by credential, or a party with a relationship in force. `guests`: any party identified by its own identifier.
          * @enum {string}
          */
-        VtcBookingPagesShowV0_1BookingTier: "members" | "known" | "guests";
+        VtcBookingPagesShowV0_2BookingTier: "members" | "known" | "guests";
         /** @description What one tier may book of a meeting type (VTI-BKG-030). A tier with no rule on a meeting type may not book it. */
-        VtcBookingPagesShowV0_1BookingTierRule: {
+        VtcBookingPagesShowV0_2BookingTierRule: {
             /** @description Bookings by this tier wait for the host (`pending`). Absent: false, except for `guests`, where absent means true (VTI-BKG-032). */
             approvalRequired?: boolean;
             /** @description `members` only: narrows the tier by the language of an event's audience (VTI-EVT-020). */
-            audience?: components["schemas"]["VtcBookingPagesShowV0_1EventAudience"];
-            availability?: components["schemas"]["VtcBookingPagesShowV0_1BookingAvailability"];
-            bookerLimit?: components["schemas"]["VtcBookingPagesShowV0_1BookingLimit"];
+            audience?: components["schemas"]["VtcBookingPagesShowV0_2EventAudience"];
+            availability?: components["schemas"]["VtcBookingPagesShowV0_2BookingAvailability"];
+            bookerLimit?: components["schemas"]["VtcBookingPagesShowV0_2BookingLimit"];
             /** @description How long before a slot this tier may still book, reschedule or cancel. Absent: the meeting type's. */
             minimumNoticeMinutes?: number;
             /** @description `known` only: the partner communities whose members, proving it by credential, are in the tier. */
-            partners?: components["schemas"]["VtcBookingPagesShowV0_1PartnerDid"][];
+            partners?: components["schemas"]["VtcBookingPagesShowV0_2PartnerDid"][];
             /** @description `known` only: parties with a relationship in force with the community are in the tier. Absent: false. */
             relationships?: boolean;
-            tier: components["schemas"]["VtcBookingPagesShowV0_1BookingTier"];
+            tier: components["schemas"]["VtcBookingPagesShowV0_2BookingTier"];
         };
         /** @description A span of local time within one day; `endTime` after `startTime`. */
-        VtcBookingPagesShowV0_1BookingTimeRange: {
-            endTime: components["schemas"]["VtcBookingPagesShowV0_1BookingLocalTime"];
-            startTime: components["schemas"]["VtcBookingPagesShowV0_1BookingLocalTime"];
+        VtcBookingPagesShowV0_2BookingTimeRange: {
+            endTime: components["schemas"]["VtcBookingPagesShowV0_2BookingLocalTime"];
+            startTime: components["schemas"]["VtcBookingPagesShowV0_2BookingLocalTime"];
         };
         /**
          * @description A day of the week (iCalendar's MO … SU, spelled out).
          * @enum {string}
          */
-        VtcBookingPagesShowV0_1BookingWeekday: "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday";
+        VtcBookingPagesShowV0_2BookingWeekday: "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday";
         /** @description Time offered every week on one day (RFC 7953's AVAILABLE with a weekly rule). */
-        VtcBookingPagesShowV0_1BookingWeeklyWindow: {
-            day: components["schemas"]["VtcBookingPagesShowV0_1BookingWeekday"];
-            endTime: components["schemas"]["VtcBookingPagesShowV0_1BookingLocalTime"];
-            startTime: components["schemas"]["VtcBookingPagesShowV0_1BookingLocalTime"];
+        VtcBookingPagesShowV0_2BookingWeeklyWindow: {
+            day: components["schemas"]["VtcBookingPagesShowV0_2BookingWeekday"];
+            endTime: components["schemas"]["VtcBookingPagesShowV0_2BookingLocalTime"];
+            startTime: components["schemas"]["VtcBookingPagesShowV0_2BookingLocalTime"];
         };
         /** @description A dynamic group's membership rule: a member belongs when every condition holds and they have not opted out. The community evaluates it under its `groups` policy and recomputes membership whenever a fact it reads changes, always excluding opted-out entries. */
-        VtcBookingPagesShowV0_1DynamicRule: {
-            all: components["schemas"]["VtcBookingPagesShowV0_1RuleCondition"][];
+        VtcBookingPagesShowV0_2DynamicRule: {
+            all: components["schemas"]["VtcBookingPagesShowV0_2RuleCondition"][];
         };
         /** @description Opaque identifier of one directory entry: `dir_` followed by 16 to 64 base64url characters. Random, scoped to one community, and stable for the life of the membership — it survives a rotation of the member's DID, which is why groups, notes and cards are keyed by it. It MUST NOT be derived from, and MUST NOT reveal, any DID of the member, and the same person's entries in two communities MUST NOT share one. Compared by exact string equality. */
-        VtcBookingPagesShowV0_1EntryId: string;
+        VtcBookingPagesShowV0_2EntryId: string;
         /** @description Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it. */
-        VtcBookingPagesShowV0_1EventAudience: {
+        VtcBookingPagesShowV0_2EventAudience: {
             /** @description Present exactly when `scope` is `groups`. */
-            groups?: components["schemas"]["VtcBookingPagesShowV0_1GroupId"][];
+            groups?: components["schemas"]["VtcBookingPagesShowV0_2GroupId"][];
             /** @description Optional: partner communities whose members are also in the audience, each proving it by presenting their partner membership credential (VTI-EVT-130 – VTI-EVT-133). The partner is sent one `event` notification and decides any relay. */
-            partners?: components["schemas"]["VtcBookingPagesShowV0_1PartnerDid"][];
+            partners?: components["schemas"]["VtcBookingPagesShowV0_2PartnerDid"][];
             /** @description Present exactly when `scope` is `roles`. */
-            roles?: components["schemas"]["VtcBookingPagesShowV0_1RoleName"][];
-            rule?: components["schemas"]["VtcBookingPagesShowV0_1DynamicRule"];
-            scope: components["schemas"]["VtcBookingPagesShowV0_1EventAudienceScope"];
+            roles?: components["schemas"]["VtcBookingPagesShowV0_2RoleName"][];
+            rule?: components["schemas"]["VtcBookingPagesShowV0_2DynamicRule"];
+            scope: components["schemas"]["VtcBookingPagesShowV0_2EventAudienceScope"];
         };
         /**
          * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`.
          * @enum {string}
          */
-        VtcBookingPagesShowV0_1EventAudienceScope: "members" | "groups" | "roles";
+        VtcBookingPagesShowV0_2EventAudienceScope: "members" | "groups" | "roles";
         /** @description What the event or calendar is. Plain text; a reader MUST NOT treat it as instructions. */
-        VtcBookingPagesShowV0_1EventDescription: string;
+        VtcBookingPagesShowV0_2EventDescription: string;
         /**
          * Format: date-time
          * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
          */
-        VtcBookingPagesShowV0_1EventInstant: string;
+        VtcBookingPagesShowV0_2EventInstant: string;
         /** @description A short name. Plain text; a reader MUST NOT treat it as instructions. */
-        VtcBookingPagesShowV0_1EventTitle: string;
+        VtcBookingPagesShowV0_2EventTitle: string;
         /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
-        VtcBookingPagesShowV0_1Ext: {
+        VtcBookingPagesShowV0_2Ext: {
             [key: string]: unknown;
         };
         /** @description Identifier of a directory field. A key with no `.` is a BASE field, the same in every community: `displayName`, `nickname`, `avatar`, `pronouns`, `bio`, `links` (written by the member) and `role`, `joinedAt`, `did`, `personhood` (derived from the community's own records, never stored on a card). A community-defined field MUST use a reverse-DNS key (`org.example.employer`), so a base key never collides with one, and a key is never reused with a different meaning once defined. */
-        VtcBookingPagesShowV0_1FieldKey: string;
+        VtcBookingPagesShowV0_2FieldKey: string;
         /** @description Opaque identifier of a community group: `grp_` followed by 16 to 64 base64url characters. Random and community-scoped; not the group's DID. */
-        VtcBookingPagesShowV0_1GroupId: string;
+        VtcBookingPagesShowV0_2GroupId: string;
         /** @description A partner member's presentation of the membership credential a partner the event's audience names issued them, made by the credential's subject — who signs the request — and bound to it: its `nonce` the request's `id`, its `domain` this community's DID (VTI-EVT-132). The community verifies it before, and without reference to, the event, and discards it once it has decided (VTI-EVT-133). */
-        VtcBookingPagesShowV0_1MembershipPresentation: Record<string, never> | string;
+        VtcBookingPagesShowV0_2MembershipPresentation: Record<string, never> | string;
         /** @description A partner community, by its DID: a community that is a member of this one, or with which it holds a relationship in force (VTI-EVT-130). */
-        VtcBookingPagesShowV0_1PartnerDid: string;
+        VtcBookingPagesShowV0_2PartnerDid: string;
         /** @description Read one booking page as the caller's proven tier may see it, with the tier the caller is placed in. The outer document members are owned by the framework — SPEC §6.3. */
-        VtcBookingPagesShowV0_1Payload: {
-            ext?: components["schemas"]["VtcBookingPagesShowV0_1Ext"];
+        VtcBookingPagesShowV0_2Payload: {
+            ext?: components["schemas"]["VtcBookingPagesShowV0_2Ext"];
             /** @description The code from the page's link, for a guest. */
             linkCode?: string;
-            pageId: components["schemas"]["VtcBookingPagesShowV0_1BookingPageId"];
-            presentation?: components["schemas"]["VtcBookingPagesShowV0_1MembershipPresentation"];
+            pageId: components["schemas"]["VtcBookingPagesShowV0_2BookingPageId"];
+            presentation?: components["schemas"]["VtcBookingPagesShowV0_2MembershipPresentation"];
         };
         /** @description A physical location, as JSCalendar's Location. */
-        VtcBookingPagesShowV0_1Place: {
+        VtcBookingPagesShowV0_2Place: {
             address?: string;
             /** @description Directions, a door code. Plain text. */
             description?: string;
             name: string;
         };
         /** @description A question a registrant answers when registering. Answers are read by the event's hosts only, and are deleted on the event's retention schedule (VTI-EVT-034, VTI-EVT-090). */
-        VtcBookingPagesShowV0_1RegistrationQuestion: {
+        VtcBookingPagesShowV0_2RegistrationQuestion: {
             /** @description Present exactly when `kind` is `choice`. */
             choices?: string[];
-            kind: components["schemas"]["VtcBookingPagesShowV0_1RegistrationQuestionKind"];
+            kind: components["schemas"]["VtcBookingPagesShowV0_2RegistrationQuestionKind"];
             /** @description The question as shown. Plain text. */
             label: string;
-            questionId: components["schemas"]["VtcBookingPagesShowV0_1RegistrationQuestionId"];
+            questionId: components["schemas"]["VtcBookingPagesShowV0_2RegistrationQuestionId"];
             /** @description The registration is refused without an answer. Absent means false. */
             required?: boolean;
         };
         /** @description A question's key within its event. */
-        VtcBookingPagesShowV0_1RegistrationQuestionId: string;
+        VtcBookingPagesShowV0_2RegistrationQuestionId: string;
         /**
          * @description `text`: a free answer of at most 500 characters. `choice`: one of `choices`. `boolean`: yes or no.
          * @enum {string}
          */
-        VtcBookingPagesShowV0_1RegistrationQuestionKind: "text" | "choice" | "boolean";
-        /** @description The success response to a vtc/booking/pages/show/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/booking/pages/show/0.1#response. */
-        VtcBookingPagesShowV0_1Response: {
-            ext?: components["schemas"]["VtcBookingPagesShowV0_1Ext"];
-            page: components["schemas"]["VtcBookingPagesShowV0_1BookingPage"];
-            tier?: components["schemas"]["VtcBookingPagesShowV0_1BookingTier"];
+        VtcBookingPagesShowV0_2RegistrationQuestionKind: "text" | "choice" | "boolean";
+        /** @description The success response to a vtc/booking/pages/show/0.2 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/booking/pages/show/0.2#response. */
+        VtcBookingPagesShowV0_2Response: {
+            ext?: components["schemas"]["VtcBookingPagesShowV0_2Ext"];
+            page: components["schemas"]["VtcBookingPagesShowV0_2BookingPage"];
+            tier?: components["schemas"]["VtcBookingPagesShowV0_2BookingTier"];
         };
         /** @description A role identifier: lowercase, hyphen-separated, at most 64 characters. Compared by exact string equality. It is the value an AclEntry 0.2 carries in `role`. */
-        VtcBookingPagesShowV0_1RoleName: string;
+        VtcBookingPagesShowV0_2RoleName: string;
         /** @description One test over a verified fact about a member. `fact: role` tests the member's community role; `fact: field` tests an `admin`- or `credential`-sourced directory field named by `field`; `fact: personhood` tests whether a personhood assertion is on file; `fact: joinedAt` tests when they joined. A rule never reads a self-asserted (`member`-sourced) field: a member must not be able to join a group by editing their card. `kudosReceived`, `ideasSelected` and `electionTickets` are counts the community keeps of its own records (kudos the member accepted, ideas of theirs a board selected, elections it issued them a ticket in), compared with `atLeast`; only a badge's group reads them (VTI-BDG-015), and any other group refuses them with `ruleInvalid`. `eventsAttended` (VTI-EVT-184) counts the community events the member checked in to that count toward attendance, optionally only in `calendarId` and only within `withinDays` before evaluation, compared with `atLeast`; read by a badge's group, as the other counts are. */
-        VtcBookingPagesShowV0_1RuleCondition: {
+        VtcBookingPagesShowV0_2RuleCondition: {
             /** @description With `eventsAttended` only: count events in this calendar alone. */
             calendarId?: string;
             /** @description With `atLeast`: the least a count fact (`kudosReceived`, `ideasSelected`, `electionTickets`, `eventsAttended`) must be. Present exactly when `op` is `atLeast`. */
             count?: number;
             /** @enum {string} */
             fact: "role" | "field" | "personhood" | "joinedAt" | "kudosReceived" | "ideasSelected" | "electionTickets" | "eventsAttended";
-            field?: components["schemas"]["VtcBookingPagesShowV0_1FieldKey"];
+            field?: components["schemas"]["VtcBookingPagesShowV0_2FieldKey"];
             /**
              * @description `equals` compares with `value`; `oneOf` with any of `values`; `exists` needs neither; `before` and `after` compare a date fact with `value`; `atLeast` compares a count fact with `count`.
              * @enum {string}
@@ -9447,17 +9806,17 @@ export interface components {
             withinDays?: number;
         };
         /** @description An IANA time zone name, such as `Europe/London`, or `Etc/UTC`. A responder MUST refuse a name its time zone database does not know. */
-        VtcBookingPagesShowV0_1TimeZoneId: string;
+        VtcBookingPagesShowV0_2TimeZoneId: string;
         /**
          * @description What a virtual location offers, as JSCalendar's VirtualLocation `features`.
          * @enum {string}
          */
-        VtcBookingPagesShowV0_1VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
+        VtcBookingPagesShowV0_2VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
         /** @description A way to join online, as JSCalendar's VirtualLocation. */
-        VtcBookingPagesShowV0_1VirtualPlace: {
+        VtcBookingPagesShowV0_2VirtualPlace: {
             /** @description A passcode, dial-in numbers. Plain text. */
             description?: string;
-            features?: components["schemas"]["VtcBookingPagesShowV0_1VirtualFeature"][];
+            features?: components["schemas"]["VtcBookingPagesShowV0_2VirtualFeature"][];
             name?: string;
             /**
              * Format: uri
@@ -9466,214 +9825,246 @@ export interface components {
             uri: string;
         };
         /** @description Where the event happens and how to join it (VTI-EVT-060 – 063). Answered by vtc/events/access/show to a registrant who is going, from `revealAt` if set; included in the event itself only where `public` is true. */
-        VtcBookingPagesUpdateV0_1AccessDetails: {
+        VtcBookingPagesUpdateV0_2AccessDetails: {
             /** @description Anything else attendees need. Plain text. */
             notes?: string;
-            places?: components["schemas"]["VtcBookingPagesUpdateV0_1Place"][];
+            places?: components["schemas"]["VtcBookingPagesUpdateV0_2Place"][];
             /** @description Show the access details with the event to its whole audience. Absent means false. */
             public?: boolean;
-            revealAt?: components["schemas"]["VtcBookingPagesUpdateV0_1EventInstant"];
-            virtualPlaces?: components["schemas"]["VtcBookingPagesUpdateV0_1VirtualPlace"][];
+            revealAt?: components["schemas"]["VtcBookingPagesUpdateV0_2EventInstant"];
+            virtualPlaces?: components["schemas"]["VtcBookingPagesUpdateV0_2VirtualPlace"][];
         };
         /** @description When a page offers time (VTI-BKG-020): weekly windows of local time in `timeZone`, with dated exceptions. */
-        VtcBookingPagesUpdateV0_1BookingAvailability: {
+        VtcBookingPagesUpdateV0_2BookingAvailability: {
             /** @description Dated exceptions; at most one per date. */
-            exceptions?: components["schemas"]["VtcBookingPagesUpdateV0_1BookingException"][];
-            timeZone: components["schemas"]["VtcBookingPagesUpdateV0_1TimeZoneId"];
+            exceptions?: components["schemas"]["VtcBookingPagesUpdateV0_2BookingException"][];
+            timeZone: components["schemas"]["VtcBookingPagesUpdateV0_2TimeZoneId"];
             /** @description The weekly windows. */
-            weekly: components["schemas"]["VtcBookingPagesUpdateV0_1BookingWeeklyWindow"][];
+            weekly: components["schemas"]["VtcBookingPagesUpdateV0_2BookingWeeklyWindow"][];
         };
         /** @description A dated exception that overrides the weekly windows on its date (VTI-BKG-020): `ranges` replaces that day's time; an empty `ranges` takes the whole day off. */
-        VtcBookingPagesUpdateV0_1BookingException: {
+        VtcBookingPagesUpdateV0_2BookingException: {
             /** @description The local date, `YYYY-MM-DD`. */
             date: string;
             /** @description The time offered on that date; empty means none. */
-            ranges: components["schemas"]["VtcBookingPagesUpdateV0_1BookingTimeRange"][];
+            ranges: components["schemas"]["VtcBookingPagesUpdateV0_2BookingTimeRange"][];
         };
         /** @description At most `count` bookings by one booker in any `periodDays` days (VTI-BKG-021). */
-        VtcBookingPagesUpdateV0_1BookingLimit: {
+        VtcBookingPagesUpdateV0_2BookingLimit: {
             /** @description Bookings allowed. */
             count: number;
             /** @description The rolling period, in days. */
             periodDays: number;
         };
         /** @description A local time of day, `HH:MM`, read in the page's time zone. */
-        VtcBookingPagesUpdateV0_1BookingLocalTime: string;
+        VtcBookingPagesUpdateV0_2BookingLocalTime: string;
         /** @description One kind of meeting a page offers (VTI-BKG-010). */
-        VtcBookingPagesUpdateV0_1BookingMeetingType: {
+        VtcBookingPagesUpdateV0_2BookingMeetingType: {
             /** @description Kept free after each booking. */
             bufferAfterMinutes?: number;
             /** @description Kept free before each booking. */
             bufferBeforeMinutes?: number;
             /** @description The most bookings of this type on one local day. */
             dailyCap?: number;
-            description?: components["schemas"]["VtcBookingPagesUpdateV0_1EventDescription"];
+            description?: components["schemas"]["VtcBookingPagesUpdateV0_2EventDescription"];
             /** @description Nothing is offered further ahead. Absent: 60. */
             horizonDays?: number;
             /** @description The meeting's length. */
             lengthMinutes: number;
-            meetingTypeId: components["schemas"]["VtcBookingPagesUpdateV0_1BookingMeetingTypeId"];
+            meetingTypeId: components["schemas"]["VtcBookingPagesUpdateV0_2BookingMeetingTypeId"];
             /** @description The least notice for a booking. Absent: 0. */
             minimumNoticeMinutes?: number;
             /** @description Where it happens; released only to the parties of an accepted booking (VTI-EVT-060). Shown to the host only on the page. */
-            place?: components["schemas"]["VtcBookingPagesUpdateV0_1AccessDetails"];
+            place?: components["schemas"]["VtcBookingPagesUpdateV0_2AccessDetails"];
             /** @description Questions a booker answers; read by the host only (VTI-BKG-011). */
-            questions?: components["schemas"]["VtcBookingPagesUpdateV0_1RegistrationQuestion"][];
+            questions?: components["schemas"]["VtcBookingPagesUpdateV0_2RegistrationQuestion"][];
             /** @description One rule per tier that may book it. */
-            tiers: components["schemas"]["VtcBookingPagesUpdateV0_1BookingTierRule"][];
-            title: components["schemas"]["VtcBookingPagesUpdateV0_1EventTitle"];
+            tiers: components["schemas"]["VtcBookingPagesUpdateV0_2BookingTierRule"][];
+            title: components["schemas"]["VtcBookingPagesUpdateV0_2EventTitle"];
         };
         /** @description A meeting type's key within its page. */
-        VtcBookingPagesUpdateV0_1BookingMeetingTypeId: string;
-        /** @description A booking page as the caller may see it (VTI-BKG-001). A booker sees the meeting types their tier may book, without places, buffers' reasons or other tiers' rules; the host sees all of it. */
-        VtcBookingPagesUpdateV0_1BookingPage: {
-            availability: components["schemas"]["VtcBookingPagesUpdateV0_1BookingAvailability"];
-            busySuppliedAt?: components["schemas"]["VtcBookingPagesUpdateV0_1EventInstant"];
-            createdAt: components["schemas"]["VtcBookingPagesUpdateV0_1EventInstant"];
-            description?: components["schemas"]["VtcBookingPagesUpdateV0_1EventDescription"];
-            host: components["schemas"]["VtcBookingPagesUpdateV0_1EntryId"];
+        VtcBookingPagesUpdateV0_2BookingMeetingTypeId: string;
+        /** @description A booking page as the caller may see it (VTI-BKG-001). A booker sees the meeting types their tier may book, without places, buffers' reasons or other tiers' rules; the page's hosts see all of it. A team page (`team`) has hosts besides its owner (VTI-BKG-060). */
+        VtcBookingPagesUpdateV0_2BookingPage: {
+            availability: components["schemas"]["VtcBookingPagesUpdateV0_2BookingAvailability"];
+            busySuppliedAt?: components["schemas"]["VtcBookingPagesUpdateV0_2EventInstant"];
+            createdAt: components["schemas"]["VtcBookingPagesUpdateV0_2EventInstant"];
+            description?: components["schemas"]["VtcBookingPagesUpdateV0_2EventDescription"];
+            host: components["schemas"]["VtcBookingPagesUpdateV0_2EntryId"];
             /**
              * Format: uri
              * @description The page's link (VTI-BKG-004), an `https` trigger link.
              */
             link?: string;
             /** @description The meeting types offered. */
-            meetingTypes: components["schemas"]["VtcBookingPagesUpdateV0_1BookingMeetingType"][];
-            pageId: components["schemas"]["VtcBookingPagesUpdateV0_1BookingPageId"];
-            title: components["schemas"]["VtcBookingPagesUpdateV0_1EventTitle"];
-            updatedAt: components["schemas"]["VtcBookingPagesUpdateV0_1EventInstant"];
+            meetingTypes: components["schemas"]["VtcBookingPagesUpdateV0_2BookingMeetingType"][];
+            pageId: components["schemas"]["VtcBookingPagesUpdateV0_2BookingPageId"];
+            team?: components["schemas"]["VtcBookingPagesUpdateV0_2BookingTeam"];
+            title: components["schemas"]["VtcBookingPagesUpdateV0_2EventTitle"];
+            updatedAt: components["schemas"]["VtcBookingPagesUpdateV0_2EventInstant"];
         };
         /** @description Opaque identifier of a booking page: `bkp_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-BKG-001). */
-        VtcBookingPagesUpdateV0_1BookingPageId: string;
+        VtcBookingPagesUpdateV0_2BookingPageId: string;
+        /** @description A team page's mode and its hosts other than its owner (VTI-BKG-060). The page's hosts see every host and their state; a booker sees the mode and, on a `collective` page, the accepted hosts — never an invited one, and never which host a round-robin page will book. */
+        VtcBookingPagesUpdateV0_2BookingTeam: {
+            /** @description The hosts other than the owner, in the order they were named. */
+            hosts: components["schemas"]["VtcBookingPagesUpdateV0_2BookingTeamHost"][];
+            mode: components["schemas"]["VtcBookingPagesUpdateV0_2BookingTeamMode"];
+        };
+        /** @description One host of a team page other than its owner. */
+        VtcBookingPagesUpdateV0_2BookingTeamHost: {
+            acceptedAt?: components["schemas"]["VtcBookingPagesUpdateV0_2EventInstant"];
+            busySuppliedAt?: components["schemas"]["VtcBookingPagesUpdateV0_2EventInstant"];
+            entryId: components["schemas"]["VtcBookingPagesUpdateV0_2EntryId"];
+            state: components["schemas"]["VtcBookingPagesUpdateV0_2BookingTeamHostState"];
+        };
+        /**
+         * @description `invited`: named by the owner and not yet accepted; offered nothing, read for nothing and booked for nothing (VTI-BKG-061). `accepted`: a host of the page.
+         * @enum {string}
+         */
+        VtcBookingPagesUpdateV0_2BookingTeamHostState: "invited" | "accepted";
+        /**
+         * @description How a team page books its hosts (VTI-BKG-060), fixed when the page is created. `roundRobin`: one host who is free for the slot, chosen by the community, never by the booker (VTI-BKG-063). `collective`: every host at once (VTI-BKG-064).
+         * @enum {string}
+         */
+        VtcBookingPagesUpdateV0_2BookingTeamMode: "roundRobin" | "collective";
         /**
          * @description Who a rule is for (VTI-BKG-030). `members`: active members of the community. `known`: parties the community knows without their being members — a partner community's member proving it by credential, or a party with a relationship in force. `guests`: any party identified by its own identifier.
          * @enum {string}
          */
-        VtcBookingPagesUpdateV0_1BookingTier: "members" | "known" | "guests";
+        VtcBookingPagesUpdateV0_2BookingTier: "members" | "known" | "guests";
         /** @description What one tier may book of a meeting type (VTI-BKG-030). A tier with no rule on a meeting type may not book it. */
-        VtcBookingPagesUpdateV0_1BookingTierRule: {
+        VtcBookingPagesUpdateV0_2BookingTierRule: {
             /** @description Bookings by this tier wait for the host (`pending`). Absent: false, except for `guests`, where absent means true (VTI-BKG-032). */
             approvalRequired?: boolean;
             /** @description `members` only: narrows the tier by the language of an event's audience (VTI-EVT-020). */
-            audience?: components["schemas"]["VtcBookingPagesUpdateV0_1EventAudience"];
-            availability?: components["schemas"]["VtcBookingPagesUpdateV0_1BookingAvailability"];
-            bookerLimit?: components["schemas"]["VtcBookingPagesUpdateV0_1BookingLimit"];
+            audience?: components["schemas"]["VtcBookingPagesUpdateV0_2EventAudience"];
+            availability?: components["schemas"]["VtcBookingPagesUpdateV0_2BookingAvailability"];
+            bookerLimit?: components["schemas"]["VtcBookingPagesUpdateV0_2BookingLimit"];
             /** @description How long before a slot this tier may still book, reschedule or cancel. Absent: the meeting type's. */
             minimumNoticeMinutes?: number;
             /** @description `known` only: the partner communities whose members, proving it by credential, are in the tier. */
-            partners?: components["schemas"]["VtcBookingPagesUpdateV0_1PartnerDid"][];
+            partners?: components["schemas"]["VtcBookingPagesUpdateV0_2PartnerDid"][];
             /** @description `known` only: parties with a relationship in force with the community are in the tier. Absent: false. */
             relationships?: boolean;
-            tier: components["schemas"]["VtcBookingPagesUpdateV0_1BookingTier"];
+            tier: components["schemas"]["VtcBookingPagesUpdateV0_2BookingTier"];
         };
         /** @description A span of local time within one day; `endTime` after `startTime`. */
-        VtcBookingPagesUpdateV0_1BookingTimeRange: {
-            endTime: components["schemas"]["VtcBookingPagesUpdateV0_1BookingLocalTime"];
-            startTime: components["schemas"]["VtcBookingPagesUpdateV0_1BookingLocalTime"];
+        VtcBookingPagesUpdateV0_2BookingTimeRange: {
+            endTime: components["schemas"]["VtcBookingPagesUpdateV0_2BookingLocalTime"];
+            startTime: components["schemas"]["VtcBookingPagesUpdateV0_2BookingLocalTime"];
         };
         /**
          * @description A day of the week (iCalendar's MO … SU, spelled out).
          * @enum {string}
          */
-        VtcBookingPagesUpdateV0_1BookingWeekday: "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday";
+        VtcBookingPagesUpdateV0_2BookingWeekday: "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday";
         /** @description Time offered every week on one day (RFC 7953's AVAILABLE with a weekly rule). */
-        VtcBookingPagesUpdateV0_1BookingWeeklyWindow: {
-            day: components["schemas"]["VtcBookingPagesUpdateV0_1BookingWeekday"];
-            endTime: components["schemas"]["VtcBookingPagesUpdateV0_1BookingLocalTime"];
-            startTime: components["schemas"]["VtcBookingPagesUpdateV0_1BookingLocalTime"];
+        VtcBookingPagesUpdateV0_2BookingWeeklyWindow: {
+            day: components["schemas"]["VtcBookingPagesUpdateV0_2BookingWeekday"];
+            endTime: components["schemas"]["VtcBookingPagesUpdateV0_2BookingLocalTime"];
+            startTime: components["schemas"]["VtcBookingPagesUpdateV0_2BookingLocalTime"];
         };
         /** @description A dynamic group's membership rule: a member belongs when every condition holds and they have not opted out. The community evaluates it under its `groups` policy and recomputes membership whenever a fact it reads changes, always excluding opted-out entries. */
-        VtcBookingPagesUpdateV0_1DynamicRule: {
-            all: components["schemas"]["VtcBookingPagesUpdateV0_1RuleCondition"][];
+        VtcBookingPagesUpdateV0_2DynamicRule: {
+            all: components["schemas"]["VtcBookingPagesUpdateV0_2RuleCondition"][];
         };
         /** @description Opaque identifier of one directory entry: `dir_` followed by 16 to 64 base64url characters. Random, scoped to one community, and stable for the life of the membership — it survives a rotation of the member's DID, which is why groups, notes and cards are keyed by it. It MUST NOT be derived from, and MUST NOT reveal, any DID of the member, and the same person's entries in two communities MUST NOT share one. Compared by exact string equality. */
-        VtcBookingPagesUpdateV0_1EntryId: string;
+        VtcBookingPagesUpdateV0_2EntryId: string;
         /** @description Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it. */
-        VtcBookingPagesUpdateV0_1EventAudience: {
+        VtcBookingPagesUpdateV0_2EventAudience: {
             /** @description Present exactly when `scope` is `groups`. */
-            groups?: components["schemas"]["VtcBookingPagesUpdateV0_1GroupId"][];
+            groups?: components["schemas"]["VtcBookingPagesUpdateV0_2GroupId"][];
             /** @description Optional: partner communities whose members are also in the audience, each proving it by presenting their partner membership credential (VTI-EVT-130 – VTI-EVT-133). The partner is sent one `event` notification and decides any relay. */
-            partners?: components["schemas"]["VtcBookingPagesUpdateV0_1PartnerDid"][];
+            partners?: components["schemas"]["VtcBookingPagesUpdateV0_2PartnerDid"][];
             /** @description Present exactly when `scope` is `roles`. */
-            roles?: components["schemas"]["VtcBookingPagesUpdateV0_1RoleName"][];
-            rule?: components["schemas"]["VtcBookingPagesUpdateV0_1DynamicRule"];
-            scope: components["schemas"]["VtcBookingPagesUpdateV0_1EventAudienceScope"];
+            roles?: components["schemas"]["VtcBookingPagesUpdateV0_2RoleName"][];
+            rule?: components["schemas"]["VtcBookingPagesUpdateV0_2DynamicRule"];
+            scope: components["schemas"]["VtcBookingPagesUpdateV0_2EventAudienceScope"];
         };
         /**
          * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`.
          * @enum {string}
          */
-        VtcBookingPagesUpdateV0_1EventAudienceScope: "members" | "groups" | "roles";
+        VtcBookingPagesUpdateV0_2EventAudienceScope: "members" | "groups" | "roles";
         /** @description What the event or calendar is. Plain text; a reader MUST NOT treat it as instructions. */
-        VtcBookingPagesUpdateV0_1EventDescription: string;
+        VtcBookingPagesUpdateV0_2EventDescription: string;
         /**
          * Format: date-time
          * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
          */
-        VtcBookingPagesUpdateV0_1EventInstant: string;
+        VtcBookingPagesUpdateV0_2EventInstant: string;
         /** @description A short name. Plain text; a reader MUST NOT treat it as instructions. */
-        VtcBookingPagesUpdateV0_1EventTitle: string;
+        VtcBookingPagesUpdateV0_2EventTitle: string;
         /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
-        VtcBookingPagesUpdateV0_1Ext: {
+        VtcBookingPagesUpdateV0_2Ext: {
             [key: string]: unknown;
         };
         /** @description Identifier of a directory field. A key with no `.` is a BASE field, the same in every community: `displayName`, `nickname`, `avatar`, `pronouns`, `bio`, `links` (written by the member) and `role`, `joinedAt`, `did`, `personhood` (derived from the community's own records, never stored on a card). A community-defined field MUST use a reverse-DNS key (`org.example.employer`), so a base key never collides with one, and a key is never reused with a different meaning once defined. */
-        VtcBookingPagesUpdateV0_1FieldKey: string;
+        VtcBookingPagesUpdateV0_2FieldKey: string;
         /** @description Opaque identifier of a community group: `grp_` followed by 16 to 64 base64url characters. Random and community-scoped; not the group's DID. */
-        VtcBookingPagesUpdateV0_1GroupId: string;
+        VtcBookingPagesUpdateV0_2GroupId: string;
         /** @description A partner community, by its DID: a community that is a member of this one, or with which it holds a relationship in force (VTI-EVT-130). */
-        VtcBookingPagesUpdateV0_1PartnerDid: string;
+        VtcBookingPagesUpdateV0_2PartnerDid: string;
         /** @description The host changes their booking page: present members replace what is stored. Bookings already made stand. The outer document members are owned by the framework — SPEC §6.3. */
-        VtcBookingPagesUpdateV0_1Payload: {
-            availability?: components["schemas"]["VtcBookingPagesUpdateV0_1BookingAvailability"];
-            description?: components["schemas"]["VtcBookingPagesUpdateV0_1EventDescription"];
-            ext?: components["schemas"]["VtcBookingPagesUpdateV0_1Ext"];
+        VtcBookingPagesUpdateV0_2Payload: {
+            availability?: components["schemas"]["VtcBookingPagesUpdateV0_2BookingAvailability"];
+            description?: components["schemas"]["VtcBookingPagesUpdateV0_2EventDescription"];
+            ext?: components["schemas"]["VtcBookingPagesUpdateV0_2Ext"];
+            /** @description Team pages only: more members invited to host (VTI-BKG-061). */
+            invite?: components["schemas"]["VtcBookingPagesUpdateV0_2EntryId"][];
             /** @description The meeting types offered. */
-            meetingTypes?: components["schemas"]["VtcBookingPagesUpdateV0_1BookingMeetingType"][];
-            pageId: components["schemas"]["VtcBookingPagesUpdateV0_1BookingPageId"];
-            title?: components["schemas"]["VtcBookingPagesUpdateV0_1EventTitle"];
+            meetingTypes?: components["schemas"]["VtcBookingPagesUpdateV0_2BookingMeetingType"][];
+            pageId: components["schemas"]["VtcBookingPagesUpdateV0_2BookingPageId"];
+            /** @description Team pages only: hosts or invitations to remove; a removed host is treated as one who left (VTI-BKG-066). */
+            removeHosts?: components["schemas"]["VtcBookingPagesUpdateV0_2EntryId"][];
+            title?: components["schemas"]["VtcBookingPagesUpdateV0_2EventTitle"];
         };
         /** @description A physical location, as JSCalendar's Location. */
-        VtcBookingPagesUpdateV0_1Place: {
+        VtcBookingPagesUpdateV0_2Place: {
             address?: string;
             /** @description Directions, a door code. Plain text. */
             description?: string;
             name: string;
         };
         /** @description A question a registrant answers when registering. Answers are read by the event's hosts only, and are deleted on the event's retention schedule (VTI-EVT-034, VTI-EVT-090). */
-        VtcBookingPagesUpdateV0_1RegistrationQuestion: {
+        VtcBookingPagesUpdateV0_2RegistrationQuestion: {
             /** @description Present exactly when `kind` is `choice`. */
             choices?: string[];
-            kind: components["schemas"]["VtcBookingPagesUpdateV0_1RegistrationQuestionKind"];
+            kind: components["schemas"]["VtcBookingPagesUpdateV0_2RegistrationQuestionKind"];
             /** @description The question as shown. Plain text. */
             label: string;
-            questionId: components["schemas"]["VtcBookingPagesUpdateV0_1RegistrationQuestionId"];
+            questionId: components["schemas"]["VtcBookingPagesUpdateV0_2RegistrationQuestionId"];
             /** @description The registration is refused without an answer. Absent means false. */
             required?: boolean;
         };
         /** @description A question's key within its event. */
-        VtcBookingPagesUpdateV0_1RegistrationQuestionId: string;
+        VtcBookingPagesUpdateV0_2RegistrationQuestionId: string;
         /**
          * @description `text`: a free answer of at most 500 characters. `choice`: one of `choices`. `boolean`: yes or no.
          * @enum {string}
          */
-        VtcBookingPagesUpdateV0_1RegistrationQuestionKind: "text" | "choice" | "boolean";
-        /** @description The success response to a vtc/booking/pages/update/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/booking/pages/update/0.1#response. */
-        VtcBookingPagesUpdateV0_1Response: {
-            ext?: components["schemas"]["VtcBookingPagesUpdateV0_1Ext"];
-            page: components["schemas"]["VtcBookingPagesUpdateV0_1BookingPage"];
+        VtcBookingPagesUpdateV0_2RegistrationQuestionKind: "text" | "choice" | "boolean";
+        /** @description The success response to a vtc/booking/pages/update/0.2 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/booking/pages/update/0.2#response. */
+        VtcBookingPagesUpdateV0_2Response: {
+            /** @description Bookings of removed hosts no other host could take, now cancelled (VTI-BKG-066). Absent means 0. */
+            bookingsCancelled?: number;
+            /** @description Round-robin bookings of removed hosts moved to another host (VTI-BKG-066). Absent means 0. */
+            bookingsReassigned?: number;
+            ext?: components["schemas"]["VtcBookingPagesUpdateV0_2Ext"];
+            page: components["schemas"]["VtcBookingPagesUpdateV0_2BookingPage"];
         };
         /** @description A role identifier: lowercase, hyphen-separated, at most 64 characters. Compared by exact string equality. It is the value an AclEntry 0.2 carries in `role`. */
-        VtcBookingPagesUpdateV0_1RoleName: string;
+        VtcBookingPagesUpdateV0_2RoleName: string;
         /** @description One test over a verified fact about a member. `fact: role` tests the member's community role; `fact: field` tests an `admin`- or `credential`-sourced directory field named by `field`; `fact: personhood` tests whether a personhood assertion is on file; `fact: joinedAt` tests when they joined. A rule never reads a self-asserted (`member`-sourced) field: a member must not be able to join a group by editing their card. `kudosReceived`, `ideasSelected` and `electionTickets` are counts the community keeps of its own records (kudos the member accepted, ideas of theirs a board selected, elections it issued them a ticket in), compared with `atLeast`; only a badge's group reads them (VTI-BDG-015), and any other group refuses them with `ruleInvalid`. `eventsAttended` (VTI-EVT-184) counts the community events the member checked in to that count toward attendance, optionally only in `calendarId` and only within `withinDays` before evaluation, compared with `atLeast`; read by a badge's group, as the other counts are. */
-        VtcBookingPagesUpdateV0_1RuleCondition: {
+        VtcBookingPagesUpdateV0_2RuleCondition: {
             /** @description With `eventsAttended` only: count events in this calendar alone. */
             calendarId?: string;
             /** @description With `atLeast`: the least a count fact (`kudosReceived`, `ideasSelected`, `electionTickets`, `eventsAttended`) must be. Present exactly when `op` is `atLeast`. */
             count?: number;
             /** @enum {string} */
             fact: "role" | "field" | "personhood" | "joinedAt" | "kudosReceived" | "ideasSelected" | "electionTickets" | "eventsAttended";
-            field?: components["schemas"]["VtcBookingPagesUpdateV0_1FieldKey"];
+            field?: components["schemas"]["VtcBookingPagesUpdateV0_2FieldKey"];
             /**
              * @description `equals` compares with `value`; `oneOf` with any of `values`; `exists` needs neither; `before` and `after` compare a date fact with `value`; `atLeast` compares a count fact with `count`.
              * @enum {string}
@@ -9685,17 +10076,17 @@ export interface components {
             withinDays?: number;
         };
         /** @description An IANA time zone name, such as `Europe/London`, or `Etc/UTC`. A responder MUST refuse a name its time zone database does not know. */
-        VtcBookingPagesUpdateV0_1TimeZoneId: string;
+        VtcBookingPagesUpdateV0_2TimeZoneId: string;
         /**
          * @description What a virtual location offers, as JSCalendar's VirtualLocation `features`.
          * @enum {string}
          */
-        VtcBookingPagesUpdateV0_1VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
+        VtcBookingPagesUpdateV0_2VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
         /** @description A way to join online, as JSCalendar's VirtualLocation. */
-        VtcBookingPagesUpdateV0_1VirtualPlace: {
+        VtcBookingPagesUpdateV0_2VirtualPlace: {
             /** @description A passcode, dial-in numbers. Plain text. */
             description?: string;
-            features?: components["schemas"]["VtcBookingPagesUpdateV0_1VirtualFeature"][];
+            features?: components["schemas"]["VtcBookingPagesUpdateV0_2VirtualFeature"][];
             name?: string;
             /**
              * Format: uri
@@ -13818,7 +14209,7 @@ export interface components {
             scope: components["schemas"]["VtcEventsListV0_5EventAudienceScope"];
         };
         /**
-         * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`. `parties` (0.5): the event's own parties alone and no one else — a booking's host and booker (VTI-BKG-050). Only the community sets it, on an event a booking made; a creating or updating request never names it, and `groups`, `roles`, `rule` and `partners` are absent with it.
+         * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`. `parties` (0.5): the event's own parties alone and no one else — a booking's hosts and booker (VTI-BKG-050, 064). Only the community sets it, on an event a booking made; a creating or updating request never names it, and `groups`, `roles`, `rule` and `partners` are absent with it.
          * @enum {string}
          */
         VtcEventsListV0_5EventAudienceScope: "members" | "groups" | "roles" | "parties";
@@ -17372,7 +17763,7 @@ export interface components {
             scope: components["schemas"]["VtcEventsShowV0_5EventAudienceScope"];
         };
         /**
-         * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`. `parties` (0.5): the event's own parties alone and no one else — a booking's host and booker (VTI-BKG-050). Only the community sets it, on an event a booking made; a creating or updating request never names it, and `groups`, `roles`, `rule` and `partners` are absent with it.
+         * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`. `parties` (0.5): the event's own parties alone and no one else — a booking's hosts and booker (VTI-BKG-050, 064). Only the community sets it, on an event a booking made; a creating or updating request never names it, and `groups`, `roles`, `rule` and `partners` are absent with it.
          * @enum {string}
          */
         VtcEventsShowV0_5EventAudienceScope: "members" | "groups" | "roles" | "parties";
