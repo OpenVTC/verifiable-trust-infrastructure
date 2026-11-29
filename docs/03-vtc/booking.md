@@ -6,8 +6,9 @@ more than three a day. Members of the community book straight in; members of a p
 community book once they show they belong to it, and their calls wait for the host to
 accept; anyone else asks through the page's link, and their requests always wait.
 
-Specification: the VTI Community Booking Pages chapter (VTI-BKG-001 – 053), which builds on
-Community Events. Wire: the `vtc/booking/*` Trust Tasks at 0.1. Design:
+Specification: the VTI Community Booking Pages chapter (VTI-BKG-001 – 067), which builds on
+Community Events. Wire: the `vtc/booking/*` Trust Tasks — `pages/create`, `update`, `show` and
+`list` at 0.2, `pages/hosts/accept` and `leave` and the rest at 0.1. Design:
 [`vtc-events.md`](../05-design-notes/vtc-events.md), decision 28.
 
 ## Turning it on and off
@@ -41,13 +42,15 @@ decision := {"effect": "deny", "with": {"reason": "no pages for guests here"}} i
 
 | | |
 |---|---|
-| Keep a page | any active member, for themselves only (`pages/create`, `update`, `delete`) |
-| See a page | its host; a booker in a tier one of its meeting types offers them. Anyone else is told it does not exist |
-| List pages | active members: the pages a tier admits them to, and their own |
-| Book, reschedule, cancel | the booker; the host cancels any booking on their page at any time |
-| Supply busy time | the page's host, signed as their membership identifier — in practice their own agent |
+| Keep a page | any active member, for themselves only (`pages/create`, `update`, `delete`). On a team page only its owner changes or deletes it |
+| Host a team page | an active member the owner invited, from their own acceptance (`pages/hosts/accept`) until they leave (`pages/hosts/leave`) |
+| See a page | its hosts — owner, accepted and invited — in the hosts' view; a booker in a tier one of its meeting types offers them. Anyone else is told it does not exist |
+| List pages | active members: the pages a tier admits them to, and with `mine` those they own, host or are invited to |
+| Book, reschedule, cancel | the booker; each host of a booking cancels it at any time |
+| Supply busy time | a host of the page — its owner or an accepted host — signed as their membership identifier, for themselves alone; in practice their own agent |
 
-A host's acts take the host's own key, never the member portal's delegated sign-in key.
+A host's acts, accepting and leaving included, take the host's own key, never the member
+portal's delegated sign-in key.
 
 ## Tiers
 
@@ -78,42 +81,79 @@ shown the link.
 
 A slot is offered only where it fits wholly inside the availability, after the notice and
 before the horizon (60 days unless the meeting type says otherwise), under the day's cap and
-the booker's limit, and clear of:
+the booker's limit, and clear — for a host — of:
 
-- the buffers around every booking on the host's pages in the community;
-- the host's events in the community — those they host and those they are going to;
-- the busy time the host's agent supplied.
+- the buffers around every booking that takes their time, on every page they host in the
+  community;
+- their events in the community — those they host and those they are going to;
+- the busy time their own agent supplied for the page.
 
 Slots start at each window's start and step by the meeting's length. Nobody is told why a
 slot is not offered.
+
+## Team pages
+
+A page can be a **team page** (VTI-BKG-060 – 067): its owner names up to seven other active
+members to host it with them, and a mode fixed when the page is created. A page created
+without a team never gains one.
+
+```json
+"team": { "mode": "roundRobin", "invite": ["dir_SamOkafor0000000"] }
+```
+
+- **Hosting is the member's own choice.** An invitee is offered nothing, booked for nothing and
+  shown to no booker until they accept with `pages/hosts/accept`, signed as their membership
+  identifier. A host or an invitee leaves with `pages/hosts/leave`; the owner deletes the page
+  instead. The owner invites more hosts, or removes them, with `pages/update` (`invite`,
+  `removeHosts`).
+- **`roundRobin`** books one host. A slot is offered where at least one accepted host is free,
+  each by their own time. The community picks the host — the one with the fewest bookings on the
+  page that have not started, then whoever accepted first, the owner before every other host —
+  and the booker never chooses or learns in advance whom they will meet. A reschedule keeps the
+  host where they are free, and otherwise picks again.
+- **`collective`** books every accepted host at once, so a slot is offered only where all of them
+  are free. A booker may see a collective page's accepted hosts; nobody sees an invitee.
+- **A booking's hosts** are the hosts it books and the owner, who hosts every booking on the
+  page. Each of them sees it, holds a `going` registration so it reaches their own agent, and may
+  cancel it; another host of the page does not.
+- **A host who leaves**, is removed, or leaves the community has their busy time for the page
+  discarded. Each round-robin booking of theirs that has not started moves to another accepted
+  host free for its slot — the same event, its `sequence` raised — or is cancelled where none is.
+  A collective booking drops them from its hosts, its `sequence` raised. `pages/hosts/leave` and
+  `pages/update` answer how many bookings were moved and how many cancelled.
+
+The community does not yet notify an invitee that they were invited: no notification kind
+carries it. An invitee finds the page with `pages/list` (`mine`).
 
 ## Busy time
 
 The host's agent — the VTA, while its principal's choice to share busy time with the page
 stands ([`calendar.md`](../02-vta/calendar.md)) — supplies the host's busy time with `vtc/booking/busy/put`: merged intervals
 on whole quarter hours, at most ninety days ahead, and nothing else — no title, no place, no
-community. Each supply replaces the last; an empty one withdraws it. The community reads it
+community. Each supply replaces that host's last, leaving every other host's as it was; an empty one
+withdraws it. The community reads it
 only as the absence of slots, and records only that it was supplied, never what.
 
 ## A booking is an event
 
 Booking a slot makes an unlisted `meeting` in the community calendar, with a hidden roster.
-Only its two parties see it: the host runs it — no calendar runner, appointed host or
-invitation reaches it — and the booker holds a registration (`going`, or `pending` until the
-host decides it with `vtc/events/registrations/decide`). The host holds a registration too,
-so the booking reaches both parties' agents through `vtc/events/mine/list`, and both are
-reminded by their own agents. The meeting type's place is the event's access details,
+Only its parties see it: its hosts run it — no calendar runner, appointed host or invitation
+reaches it — and the booker holds a registration (`going`, or `pending` until a host decides it
+with `vtc/events/registrations/decide`). Each host holds a registration too, so the booking
+reaches every party's agent through `vtc/events/mine/list`, and each is reminded by their own
+agent. The meeting type's place is the event's access details,
 released only to the parties of an accepted booking; the booker's answers are read by the host
 only and deleted on the events' retention schedule.
 
 A reschedule moves the event and raises its `sequence`; the booker may reschedule or cancel
 only while the tier's notice allows. Cancelling a booking cancels its event. Deleting a page,
-or its host leaving the community, cancels every booking on it that has not started.
+or its owner leaving the community, cancels every booking on it that has not started.
 
 ## Not yet
 
-- Team pages (round-robin and collective bookings).
 - A guest's booking from the page's link in a browser: a guest books with their own agent.
+- Telling an invitee they were invited (see Team pages).
+- Team pages in the console and the portal: they keep and book a page as one host does.
 
 The pages are in the console (*Events → My booking pages*, kept with the operator's own console
 key) and the member portal (`#/book`, booking as a member); see

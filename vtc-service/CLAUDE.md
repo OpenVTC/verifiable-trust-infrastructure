@@ -1382,20 +1382,22 @@ When adding a flow, add it here and a line to the root index.
   `vtc-service/tests/it/{community_events,community_events_door,community_events_series}.rs`.
 - **Docs**: `docs/03-vtc/events.md`, `docs/05-design-notes/vtc-events.md`.
 
-### VTC booking pages (`vtc/booking/*`, VTI-BKG-001 – 053)
+### VTC booking pages (`vtc/booking/*`, VTI-BKG-001 – 067)
 - **What**: a member's page where others book time with them — meeting types, weekly
   availability in the host's zone with dated exceptions, and per meeting type a rule for each
   of three tiers (`members`, `known`, `guests`). `[events] booking_pages` (default on, wherever
   events are) turns it off: every task then answers `bookingOff` or as if nothing existed.
 - **A booking is an event** (VTI-BKG-050): `bookings/book` makes an unlisted `meeting` in the
   community calendar, roster `hidden`, `EventRecord::booking` set. A booking event is **run by
-  its page's host alone** (`Viewer::hosts` checks `created_by`, never the calendar runners or
-  an appointment; `hosts::entries` answers `[created_by]`), admitted by **nobody's audience**
+  its hosts alone** — the page's owner (`created_by`) and the hosts it books
+  (`EventRecord::booking_hosts`), via `EventRecord::booking_hosted_by`; never the calendar
+  runners, an appointment, or a team page's other hosts (VTI-BKG-067) — admitted by **nobody's
+  audience**
   (`Viewer::in_audience_of` — never test `in_audience(&ev.audience)` on an event that may be a
   booking), and takes no invitation, link or appointed host. The booker is registered `going`
   (or `pending` where the tier needs approval, decided with `vtc/events/registrations/decide`);
-  the **host is registered `going` too**, so `vtc/events/mine/list` carries it to the host's
-  agent. A booking's time is its event's and its status its booker's registration's, read when
+  **each of its hosts is registered `going` too** (`booking::host_registration`), so
+  `vtc/events/mine/list` carries it to every host's agent. A booking's time is its event's and its status its booker's registration's, read when
   answered. Its audience is answered as **`parties`** (`vtc/events/show` / `list` 0.5,
   `event_wire`), never `members`; and because an `Event` older than `_shared/0.5` cannot carry
   `parties`, `vtc/events/update` / `publish` / `cancel` refuse a booking
@@ -1406,23 +1408,42 @@ When adding a flow, add it here and a line to the root index.
   page's link code (`linkCode`, the trigger link's `_id`). The link code is kept on the page and
   shown to the host only.
 - **Slots** (`booking::Offer`): the tier's availability within the page's, stepping by the
-  meeting's length; notice, horizon (60 days), daily cap and booker limit; clear of buffers
-  around every live booking on the host's pages, the host's events (registered or appointed;
-  series expanded) and the busy time their agent supplied. `judge` maps one start to
-  `slotNotOffered` / `slotTaken` / `limitReached`; booking holds `community_events::WRITE_LOCK`
-  across judge and write.
-- **Busy time** (`busy/put`, VTI-BKG-040, 041): only from the host's membership identifier;
-  merged, quarter hours, ≤ 90 days (`booking::check_busy`); replaces the last, empty withdraws;
-  read only as an absence of slots — never answered, never audited by content.
-- **Departure** (VTI-BKG-003): `booking::on_departure` (called from `ceremony::execute`) deletes
-  the host's pages, cancelling bookings not yet started; `pages/delete` does the same.
+  meeting's length; notice, horizon (60 days), daily cap and booker limit (counted over the
+  page's bookings, `Clear::on_page`); each bookable host clear of buffers around every live
+  booking that takes **their** time on every page they host, their events (registered or
+  appointed; series expanded) and the busy time **their** agent supplied
+  (`booking::clear_for(state, page, host)`, `booking::clearings`). `team_judge` maps one start
+  to `slotNotOffered` / `slotTaken` / `limitReached` and the hosts free for it; booking holds
+  `community_events::WRITE_LOCK` across judge and write.
+- **Team pages** (VTI-BKG-060 – 067, `pages/*` 0.2, `pages/hosts/accept|leave` 0.1):
+  `Page::team` — a mode fixed at creation and up to seven other hosts, each `invited` until
+  their own signed acceptance (never the portal's key). Only accepted hosts are bookable
+  (`Page::bookable_hosts`, owner first). `roundRobin` offers a slot where one host is free and
+  books the one `booking::round_robin_choice` names (fewest not-started bookings on the page,
+  then earliest acceptance, owner first); `collective` needs and books every one.
+  `Booking::booked` is whom it takes (empty on an older record: the owner). Only the owner
+  changes or deletes a page; `booking::remove_host` (leave, `removeHosts`, departure) discards
+  their busy time and reassigns or cancels their round-robin bookings / drops them from
+  collective ones, raising each event's `sequence`. Inviting a member sends no notification —
+  no notification kind carries it; the invitee finds it with `pages/list` `mine`.
+- **Busy time** (`busy/put`, VTI-BKG-040, 041, 065): only from a host of the page — the owner
+  or an accepted host — as their membership identifier, stored per host (`Busy::host_entry`)
+  and applied to that host alone; merged, quarter hours, ≤ 90 days (`booking::check_busy`);
+  replaces that host's last, empty withdraws; read only as an absence of slots — never
+  answered, never audited by content.
+- **Departure** (VTI-BKG-003, 061): `booking::on_departure` (called from `ceremony::execute`)
+  deletes the pages the member owns, cancelling bookings not yet started, and takes them off
+  every team page that names them as `remove_host` does; `pages/delete` does the same for one
+  page.
 - **Policy**: the `events` policy is asked last on `pages/create` / `update` with
   `input.operation` `bookingPageCreate` / `bookingPageUpdate` and `input.page`
   (`policy::decide_page`).
-- **Storage**: the `events` keyspace, prefixes `bkp:` / `bkph:` (pages), `bkg:` / `bkgp:` /
-  `bkgb:` (bookings), `bkbusy:` (busy time).
+- **Storage**: the `events` keyspace, prefixes `bkp:` / `bkph:` (pages, by owner) / `bkpt:`
+  (team pages, by other host), `bkg:` / `bkgp:` / `bkgb:` (bookings), `bkbusy:` (the owner's
+  busy time) / `bkbusyh:` (another host's).
 - **Code**: `vtc-service/src/booking/mod.rs`, `vtc-service/src/trust_tasks/booking_tasks.rs`
-  (a child of `community_event_tasks`), `vtc-service/tests/it/booking.rs`.
+  (a child of `community_event_tasks`), `vtc-service/tests/it/booking.rs`,
+  `vtc-service/tests/it/booking_team.rs`.
 - **Docs**: `docs/03-vtc/booking.md`, `docs/05-design-notes/vtc-events.md` (decision 28).
 
 ### VTC notifications (`notifications/*`, VTI-NTF-040 – 063)

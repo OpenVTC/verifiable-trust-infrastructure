@@ -3968,49 +3968,49 @@ fn witnesses() -> Vec<Witness> {
             "vti_evt_262_a_motion_is_a_non_binding_election_of_those_present"
         ),
         witness!(
-            s::booking::pages::create::v0_1::error_codes::BOOKING_OFF,
+            s::booking::pages::create::v0_2::error_codes::BOOKING_OFF,
             crate::trust_tasks::community_event_tasks::booking::PG_CREATE_ERR_BOOKING_OFF,
             "booking.rs",
             "vti_bkg_002_page_refusals"
         ),
         witness!(
-            s::booking::pages::create::v0_1::error_codes::AVAILABILITY_INVALID,
+            s::booking::pages::create::v0_2::error_codes::AVAILABILITY_INVALID,
             crate::trust_tasks::community_event_tasks::booking::PG_CREATE_ERR_AVAILABILITY_INVALID,
             "booking.rs",
             "vti_bkg_002_page_refusals"
         ),
         witness!(
-            s::booking::pages::create::v0_1::error_codes::MEETING_TYPE_INVALID,
+            s::booking::pages::create::v0_2::error_codes::MEETING_TYPE_INVALID,
             crate::trust_tasks::community_event_tasks::booking::PG_CREATE_ERR_MEETING_TYPE_INVALID,
             "booking.rs",
             "vti_bkg_002_page_refusals"
         ),
         witness!(
-            s::booking::pages::create::v0_1::error_codes::POLICY_REFUSED,
+            s::booking::pages::create::v0_2::error_codes::POLICY_REFUSED,
             crate::trust_tasks::community_event_tasks::booking::PG_CREATE_ERR_POLICY_REFUSED,
             "booking.rs",
             "vti_bkg_002_page_refusals"
         ),
         witness!(
-            s::booking::pages::update::v0_1::error_codes::BOOKING_OFF,
+            s::booking::pages::update::v0_2::error_codes::BOOKING_OFF,
             crate::trust_tasks::community_event_tasks::booking::PG_UPDATE_ERR_BOOKING_OFF,
             "booking.rs",
             "vti_bkg_002_page_refusals"
         ),
         witness!(
-            s::booking::pages::update::v0_1::error_codes::AVAILABILITY_INVALID,
+            s::booking::pages::update::v0_2::error_codes::AVAILABILITY_INVALID,
             crate::trust_tasks::community_event_tasks::booking::PG_UPDATE_ERR_AVAILABILITY_INVALID,
             "booking.rs",
             "vti_bkg_002_page_refusals"
         ),
         witness!(
-            s::booking::pages::update::v0_1::error_codes::MEETING_TYPE_INVALID,
+            s::booking::pages::update::v0_2::error_codes::MEETING_TYPE_INVALID,
             crate::trust_tasks::community_event_tasks::booking::PG_UPDATE_ERR_MEETING_TYPE_INVALID,
             "booking.rs",
             "vti_bkg_002_page_refusals"
         ),
         witness!(
-            s::booking::pages::update::v0_1::error_codes::POLICY_REFUSED,
+            s::booking::pages::update::v0_2::error_codes::POLICY_REFUSED,
             crate::trust_tasks::community_event_tasks::booking::PG_UPDATE_ERR_POLICY_REFUSED,
             "booking.rs",
             "vti_bkg_002_page_refusals"
@@ -4022,7 +4022,7 @@ fn witnesses() -> Vec<Witness> {
             "vti_bkg_002_page_refusals"
         ),
         witness!(
-            s::booking::pages::show::v0_1::error_codes::PRESENTATION_INVALID,
+            s::booking::pages::show::v0_2::error_codes::PRESENTATION_INVALID,
             crate::trust_tasks::community_event_tasks::booking::PG_SHOW_ERR_PRESENTATION_INVALID,
             "booking.rs",
             "vti_bkg_031_tiers_are_proven"
@@ -4050,6 +4050,36 @@ fn witnesses() -> Vec<Witness> {
             crate::trust_tasks::community_event_tasks::booking::BUSY_ERR_INTERVALS_INVALID,
             "booking.rs",
             "vti_bkg_040_slots_and_busy_time"
+        ),
+        witness!(
+            s::booking::pages::create::v0_2::error_codes::TEAM_INVALID,
+            crate::trust_tasks::community_event_tasks::booking::PG_CREATE_ERR_TEAM_INVALID,
+            "booking_team.rs",
+            "vti_bkg_061_a_host_only_by_their_own_acceptance"
+        ),
+        witness!(
+            s::booking::pages::update::v0_2::error_codes::NOT_TEAM,
+            crate::trust_tasks::community_event_tasks::booking::PG_UPDATE_ERR_NOT_TEAM,
+            "booking_team.rs",
+            "vti_bkg_061_a_host_only_by_their_own_acceptance"
+        ),
+        witness!(
+            s::booking::pages::update::v0_2::error_codes::TEAM_INVALID,
+            crate::trust_tasks::community_event_tasks::booking::PG_UPDATE_ERR_TEAM_INVALID,
+            "booking_team.rs",
+            "vti_bkg_061_a_host_only_by_their_own_acceptance"
+        ),
+        witness!(
+            s::booking::pages::hosts::accept::v0_1::error_codes::BOOKING_OFF,
+            crate::trust_tasks::community_event_tasks::booking::HOSTS_ACCEPT_ERR_BOOKING_OFF,
+            "booking_team.rs",
+            "vti_bkg_061_a_host_only_by_their_own_acceptance"
+        ),
+        witness!(
+            s::booking::pages::hosts::leave::v0_1::error_codes::OWNER_CANNOT_LEAVE,
+            crate::trust_tasks::community_event_tasks::booking::HOSTS_LEAVE_ERR_OWNER_CANNOT_LEAVE,
+            "booking_team.rs",
+            "vti_bkg_066_a_leaving_host_hands_on_their_bookings"
         ),
         witness!(
             s::booking::bookings::book::v0_1::error_codes::SLOT_TAKEN,
@@ -5489,6 +5519,7 @@ fn witnesses() -> Vec<Witness> {
     table.extend(event_witnesses());
     table.extend(events_not_found_witnesses());
     table.extend(declared_not_found_witnesses());
+    table.extend(booking_not_found_witnesses());
     #[cfg(feature = "vetting-pcs")]
     table.extend(anonymous_event_witnesses());
     table.extend(role_witnesses());
@@ -5835,6 +5866,28 @@ fn admission_witnesses() -> Vec<Witness> {
     ]
 }
 
+/// The team-page tasks' declared `notFound` (`vtc/booking/pages/hosts/*:notFound`,
+/// VTI-BKG-061), driven in one table in `booking_team.rs` that compares the answered code with
+/// the task's own generated `NOT_FOUND`; the other booking tasks' are in
+/// [`declared_not_found_witnesses`].
+fn booking_not_found_witnesses() -> Vec<Witness> {
+    macro_rules! not_found {
+        ($($($seg:ident)::+),* $(,)?) => {
+            vec![$({
+                const NOT_FOUND: &str =
+                    vti_specs::vtc::booking::$($seg)::+::error_codes::NOT_FOUND.code;
+                witness!(
+                    vti_specs::vtc::booking::$($seg)::+::error_codes::NOT_FOUND,
+                    NOT_FOUND,
+                    "booking_team.rs",
+                    "vti_bkg_061_the_team_tasks_answer_their_declared_not_found"
+                )
+            }),*]
+        };
+    }
+    not_found![pages::hosts::accept::v0_1, pages::hosts::leave::v0_1]
+}
+
 /// Every events task's declared `notFound` (`vtc/events/<task>:notFound`, VTI-EVT-023) but
 /// `show`'s (witnessed with its other codes above), each driven in one table in `community_events_not_found.rs`, which compares the answered code
 /// with the task's own generated `NOT_FOUND`.
@@ -5928,8 +5981,8 @@ fn declared_not_found_witnesses() -> Vec<Witness> {
         bookings::reschedule::v0_1,
         busy::put::v0_1,
         pages::delete::v0_1,
-        pages::show::v0_1,
-        pages::update::v0_1,
+        pages::show::v0_2,
+        pages::update::v0_2,
     ];
     out.extend(not_found![
         badges, "badges.rs", "every_badges_task_answers_its_declared_not_found";

@@ -62,11 +62,11 @@ export const POLLS_CREATE = "https://trusttasks.org/spec/vtc/events/polls/create
 export const POLLS_SHOW = "https://trusttasks.org/spec/vtc/events/polls/show/0.1";
 export const POLLS_CLOSE = "https://trusttasks.org/spec/vtc/events/polls/close/0.1";
 export const PUBLICATION_SET = "https://trusttasks.org/spec/vtc/events/publication/set/0.1";
-export const BOOKING_PAGES_CREATE = "https://trusttasks.org/spec/vtc/booking/pages/create/0.1";
-export const BOOKING_PAGES_UPDATE = "https://trusttasks.org/spec/vtc/booking/pages/update/0.1";
+export const BOOKING_PAGES_CREATE = "https://trusttasks.org/spec/vtc/booking/pages/create/0.2";
+export const BOOKING_PAGES_UPDATE = "https://trusttasks.org/spec/vtc/booking/pages/update/0.2";
 export const BOOKING_PAGES_DELETE = "https://trusttasks.org/spec/vtc/booking/pages/delete/0.1";
-export const BOOKING_PAGES_LIST = "https://trusttasks.org/spec/vtc/booking/pages/list/0.1";
-export const BOOKING_PAGES_SHOW = "https://trusttasks.org/spec/vtc/booking/pages/show/0.1";
+export const BOOKING_PAGES_LIST = "https://trusttasks.org/spec/vtc/booking/pages/list/0.2";
+export const BOOKING_PAGES_SHOW = "https://trusttasks.org/spec/vtc/booking/pages/show/0.2";
 export const BOOKINGS_LIST = "https://trusttasks.org/spec/vtc/booking/bookings/list/0.1";
 export const BOOKINGS_CANCEL = "https://trusttasks.org/spec/vtc/booking/bookings/cancel/0.1";
 

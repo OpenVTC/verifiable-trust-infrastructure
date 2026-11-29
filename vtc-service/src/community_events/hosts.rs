@@ -111,7 +111,7 @@ pub async fn withdraw_all(state: &AppState, event_id: &str) -> Result<usize, App
 
 /// The entries appointed to host `event_id`, sorted. Holders of `vtc.events.manage` for the
 /// whole community or the calendar's group run the event without being listed. A booking's
-/// one host is its page's host, by no appointment (VTI-BKG-050).
+/// hosts are its page's owner and the hosts it books, by no appointment (VTI-BKG-050, 067).
 ///
 /// # Errors
 /// A store failure.
@@ -119,7 +119,11 @@ pub async fn entries(state: &AppState, event_id: &str) -> Result<Vec<String>, Ap
     if let Some(ev) = super::get_event(&state.events_ks, event_id).await?
         && ev.is_booking()
     {
-        return Ok(vec![ev.created_by]);
+        let mut out = vec![ev.created_by];
+        out.extend(ev.booking_hosts);
+        out.sort();
+        out.dedup();
+        return Ok(out);
     }
     appointment::holder_entries(state, KIND, event_id).await
 }

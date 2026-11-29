@@ -15,21 +15,21 @@ use crate::common::signed::{call, error_code, party_with_role, payload};
 
 use vti_specs::vtc::booking as b;
 
-const PG_CREATE_ERR_BOOKING_OFF: &str = b::pages::create::v0_1::error_codes::BOOKING_OFF.code;
+const PG_CREATE_ERR_BOOKING_OFF: &str = b::pages::create::v0_2::error_codes::BOOKING_OFF.code;
 const PG_CREATE_ERR_AVAILABILITY_INVALID: &str =
-    b::pages::create::v0_1::error_codes::AVAILABILITY_INVALID.code;
+    b::pages::create::v0_2::error_codes::AVAILABILITY_INVALID.code;
 const PG_CREATE_ERR_MEETING_TYPE_INVALID: &str =
-    b::pages::create::v0_1::error_codes::MEETING_TYPE_INVALID.code;
-const PG_CREATE_ERR_POLICY_REFUSED: &str = b::pages::create::v0_1::error_codes::POLICY_REFUSED.code;
-const PG_UPDATE_ERR_BOOKING_OFF: &str = b::pages::update::v0_1::error_codes::BOOKING_OFF.code;
+    b::pages::create::v0_2::error_codes::MEETING_TYPE_INVALID.code;
+const PG_CREATE_ERR_POLICY_REFUSED: &str = b::pages::create::v0_2::error_codes::POLICY_REFUSED.code;
+const PG_UPDATE_ERR_BOOKING_OFF: &str = b::pages::update::v0_2::error_codes::BOOKING_OFF.code;
 const PG_UPDATE_ERR_AVAILABILITY_INVALID: &str =
-    b::pages::update::v0_1::error_codes::AVAILABILITY_INVALID.code;
+    b::pages::update::v0_2::error_codes::AVAILABILITY_INVALID.code;
 const PG_UPDATE_ERR_MEETING_TYPE_INVALID: &str =
-    b::pages::update::v0_1::error_codes::MEETING_TYPE_INVALID.code;
-const PG_UPDATE_ERR_POLICY_REFUSED: &str = b::pages::update::v0_1::error_codes::POLICY_REFUSED.code;
+    b::pages::update::v0_2::error_codes::MEETING_TYPE_INVALID.code;
+const PG_UPDATE_ERR_POLICY_REFUSED: &str = b::pages::update::v0_2::error_codes::POLICY_REFUSED.code;
 const PG_DELETE_ERR_BOOKING_OFF: &str = b::pages::delete::v0_1::error_codes::BOOKING_OFF.code;
 const PG_SHOW_ERR_PRESENTATION_INVALID: &str =
-    b::pages::show::v0_1::error_codes::PRESENTATION_INVALID.code;
+    b::pages::show::v0_2::error_codes::PRESENTATION_INVALID.code;
 const SLOTS_ERR_RANGE_INVALID: &str = b::slots::list::v0_1::error_codes::RANGE_INVALID.code;
 const SLOTS_ERR_TIER_NOT_OFFERED: &str = b::slots::list::v0_1::error_codes::TIER_NOT_OFFERED.code;
 const SLOTS_ERR_PRESENTATION_INVALID: &str =
@@ -61,7 +61,11 @@ const SPEC: &str = "https://trusttasks.org/spec/";
 const NOT_FOUND: StatusCode = StatusCode::UNPROCESSABLE_ENTITY;
 
 fn uri(task: &str) -> String {
-    format!("{SPEC}vtc/booking/{task}/0.1")
+    let v = match task {
+        "pages/create" | "pages/update" | "pages/show" | "pages/list" => "0.2",
+        _ => "0.1",
+    };
+    format!("{SPEC}vtc/booking/{task}/{v}")
 }
 
 fn events_uri(task: &str) -> String {
@@ -884,12 +888,12 @@ async fn every_booking_task_answers_its_declared_not_found() {
         (
             "pages/show",
             json!({ "pageId": PAGE }),
-            b::pages::show::v0_1::error_codes::NOT_FOUND.code,
+            b::pages::show::v0_2::error_codes::NOT_FOUND.code,
         ),
         (
             "pages/update",
             json!({ "pageId": PAGE, "title": "Office hours" }),
-            b::pages::update::v0_1::error_codes::NOT_FOUND.code,
+            b::pages::update::v0_2::error_codes::NOT_FOUND.code,
         ),
     ];
 

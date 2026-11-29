@@ -448,9 +448,9 @@ digest = "sha256:b8bb0488b23a45236ec665ceecb469ec704ac7d3e0c9312cef5f402413e3c72
 
 [[task]]
 slug = "vtc/booking/pages/create"
-version = "0.1"
-type_uri = "https://trusttasks.org/spec/vtc/booking/pages/create/0.1"
-digest = "sha256:b474d1a2ffb46954b76893384be5806f9e46ecaff8951180a4050448b3a1f7e5"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vtc/booking/pages/create/0.2"
+digest = "sha256:816e6741eccf417073dfcda52e485b9b50fe759f89f8add284f8304e34a15a0b"
 
 [[task]]
 slug = "vtc/booking/pages/delete"
@@ -459,22 +459,34 @@ type_uri = "https://trusttasks.org/spec/vtc/booking/pages/delete/0.1"
 digest = "sha256:7f79db3ac685e23b0ce3adfb5c6942125a12e5fd57ee7d8b0e5685af7463b23e"
 
 [[task]]
-slug = "vtc/booking/pages/list"
+slug = "vtc/booking/pages/hosts/accept"
 version = "0.1"
-type_uri = "https://trusttasks.org/spec/vtc/booking/pages/list/0.1"
-digest = "sha256:55aeabc738cd6781275aff7c152760667201bee4cfb7d19c22b15aab6c93d73f"
+type_uri = "https://trusttasks.org/spec/vtc/booking/pages/hosts/accept/0.1"
+digest = "sha256:00ec7dee4b1a4349cdd529c9ea82d49f43a573d92f0ba2e2381b39206de9d774"
+
+[[task]]
+slug = "vtc/booking/pages/hosts/leave"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/booking/pages/hosts/leave/0.1"
+digest = "sha256:20d9a495249286cd4c33ef4b991cb9afb6a7cc9091a251372e2962716df2d0d6"
+
+[[task]]
+slug = "vtc/booking/pages/list"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vtc/booking/pages/list/0.2"
+digest = "sha256:13d80c86755f6dd3f5be8d6dade40f04dc98c0edff8295aef1e4140e2225e75c"
 
 [[task]]
 slug = "vtc/booking/pages/show"
-version = "0.1"
-type_uri = "https://trusttasks.org/spec/vtc/booking/pages/show/0.1"
-digest = "sha256:4107d11d7824beebdeeddfd43ea7c23e4e18b09530d7db2efc14f53b593b9d5f"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vtc/booking/pages/show/0.2"
+digest = "sha256:366a4cccf06c530a073bb53b716e564116dceba9c5cb863db9cc0a184fd4d7be"
 
 [[task]]
 slug = "vtc/booking/pages/update"
-version = "0.1"
-type_uri = "https://trusttasks.org/spec/vtc/booking/pages/update/0.1"
-digest = "sha256:5b5d7d5b8db3a4dc09f7e6164028c245a53b5ff36a31b748444e3ee8c5d29e57"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vtc/booking/pages/update/0.2"
+digest = "sha256:1de65a0a039391f11034ad44d99b94c002324d5487e69c931ef9ac08e821872c"
 
 [[task]]
 slug = "vtc/booking/slots/list"
@@ -1080,7 +1092,7 @@ digest = "sha256:7660564f6c304659585862ccaf91fa352a86b286edb912cfc163c30ceb02e5b
 slug = "vtc/events/list"
 version = "0.5"
 type_uri = "https://trusttasks.org/spec/vtc/events/list/0.5"
-digest = "sha256:88b8b9160357457c85da2d68c6471f3a080d3449be98d173cb1fa331d692855a"
+digest = "sha256:5525ea968ea4bb9e751890edfe82f496363f0ea82a16522a9f14cd0ba7d3d8cd"
 
 [[task]]
 slug = "vtc/events/meeting/actions/add"
@@ -1272,7 +1284,7 @@ digest = "sha256:c859e2c330e761f4bba1bf746c2e8310e86bd91695c4ff2432b40e9eaec36c9
 slug = "vtc/events/show"
 version = "0.5"
 type_uri = "https://trusttasks.org/spec/vtc/events/show/0.5"
-digest = "sha256:0b3b12574ae018fdc770b6c5c05ae28b7075c722da0d248eb5c99cf262d464d9"
+digest = "sha256:aaecd0844dc3cf3bd1e2af9de8d62bc48350d4e58a0b4ce830b80a01813ae66c"
 
 [[task]]
 slug = "vtc/events/tickets/show"
