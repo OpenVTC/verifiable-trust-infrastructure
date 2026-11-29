@@ -2795,6 +2795,42 @@ pub const TASK_VTA_EVENTS_LIST_0_1: &str =
 pub const TASK_VTA_EVENTS_SHOW_0_1: &str =
     <vti_specs::vta::events::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `vta/events/invitations/send/0.1` — a client invites contacts of an event's host; the VTA records each invitation and sends an event notification as the host.
+pub const TASK_VTA_EVENTS_INVITATIONS_SEND_0_1: &str =
+    <vti_specs::vta::events::invitations::send::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/events/invitations/revoke/0.1` — a client revokes an invitation, withdrawing its notification.
+pub const TASK_VTA_EVENTS_INVITATIONS_REVOKE_0_1: &str =
+    <vti_specs::vta::events::invitations::revoke::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/events/registrations/list/0.1` — the registrations of an event the VTA holds, with their answers.
+pub const TASK_VTA_EVENTS_REGISTRATIONS_LIST_0_1: &str =
+    <vti_specs::vta::events::registrations::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/events/registrations/decide/0.1` — a client accepts, declines or removes a registration.
+pub const TASK_VTA_EVENTS_REGISTRATIONS_DECIDE_0_1: &str =
+    <vti_specs::vta::events::registrations::decide::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/events/invitee/show/0.1` — an invitee reads the event it was invited to, from its host.
+pub const TASK_VTA_EVENTS_INVITEE_SHOW_0_1: &str =
+    <vti_specs::vta::events::invitee::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/events/invitee/register/0.1` — an invitee registers for, or changes its registration for, the event it was invited to.
+pub const TASK_VTA_EVENTS_INVITEE_REGISTER_0_1: &str =
+    <vti_specs::vta::events::invitee::register::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/events/invitee/withdraw/0.1` — a registrant withdraws its registration.
+pub const TASK_VTA_EVENTS_INVITEE_WITHDRAW_0_1: &str =
+    <vti_specs::vta::events::invitee::withdraw::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/events/invitee/access/show/0.1` — a registrant who is going reads the event's access details.
+pub const TASK_VTA_EVENTS_INVITEE_ACCESS_SHOW_0_1: &str =
+    <vti_specs::vta::events::invitee::access::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/events/invitee/mine/list/0.1` — an invitee's VTA reads the invited identifier's registrations at a host.
+pub const TASK_VTA_EVENTS_INVITEE_MINE_LIST_0_1: &str =
+    <vti_specs::vta::events::invitee::mine::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `vta/notifications/list/0.1` — the notifications the VTA holds for the principal in one trust context, filtered by kind or holder; paged by `limit` and `nextCursor`.
 pub const TASK_VTA_NOTIFICATIONS_LIST_0_1: &str =
     <vti_specs::vta::notifications::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
@@ -3259,6 +3295,10 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_EVENTS_DELETE_0_1,
     TASK_VTA_EVENTS_LIST_0_1,
     TASK_VTA_EVENTS_SHOW_0_1,
+    TASK_VTA_EVENTS_INVITATIONS_SEND_0_1,
+    TASK_VTA_EVENTS_INVITATIONS_REVOKE_0_1,
+    TASK_VTA_EVENTS_REGISTRATIONS_LIST_0_1,
+    TASK_VTA_EVENTS_REGISTRATIONS_DECIDE_0_1,
     // Collection slice
     TASK_VTA_COLLECTION_CLAIM_0_1,
     TASK_VTA_COLLECTION_RELEASE_0_1,

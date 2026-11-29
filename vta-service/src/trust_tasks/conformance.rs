@@ -3492,7 +3492,44 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::vta::events::show::v0_1::Payload,
                 specs::vta::events::show::v0_1::Response,
                 json!({ "eventId": PEV_EVENT }),
-                json!({ "event": pev_event("published"), "invitations": [] })
+                json!({ "event": pev_event("published"), "invitations": [pev_invitation()] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_INVITATIONS_SEND_0_1,
+            checked!(
+                specs::vta::events::invitations::send::v0_1::Payload,
+                specs::vta::events::invitations::send::v0_1::Response,
+                json!({ "eventId": PEV_EVENT, "invitees": [PEV_INVITEE] }),
+                json!({ "invitations": [pev_invitation()] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_INVITATIONS_REVOKE_0_1,
+            checked!(
+                specs::vta::events::invitations::revoke::v0_1::Payload,
+                specs::vta::events::invitations::revoke::v0_1::Response,
+                json!({ "eventId": PEV_EVENT, "invitationId": "inv_Gr4ceDinner000001" }),
+                json!({ "invitation": pev_invitation() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_REGISTRATIONS_LIST_0_1,
+            checked!(
+                specs::vta::events::registrations::list::v0_1::Payload,
+                specs::vta::events::registrations::list::v0_1::Response,
+                json!({ "eventId": PEV_EVENT, "statuses": ["going"], "limit": 20 }),
+                json!({ "items": [pev_registration()] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_REGISTRATIONS_DECIDE_0_1,
+            checked!(
+                specs::vta::events::registrations::decide::v0_1::Payload,
+                specs::vta::events::registrations::decide::v0_1::Response,
+                json!({ "eventId": PEV_EVENT, "registrationId": "reg_Gr4ceDinner000001",
+                        "decision": "accept" }),
+                json!({ "registration": pev_registration(), "event": pev_ref() })
             ),
         ),
         // ─── vta/collection/* ────────────────────────────────────
@@ -7746,6 +7783,61 @@ fn pev_event(status: &str) -> Value {
         e.cancel_reason = Some("Snowed in.".into());
     }
     e.to_wire(true)
+}
+
+const PEV_INVITEE: &str = "did:key:z6MkGraceHopperPairwise";
+
+/// A `VtaEventInvitation` as this VTA answers it.
+fn pev_invitation() -> Value {
+    let mut i = crate::operations::hosted_invitations::new_invitation(
+        &serde_json::from_value(pev_record()).expect("a hosted event"),
+        PEV_INVITEE,
+        chrono::Utc::now(),
+    );
+    i.invitation_id = "inv_Gr4ceDinner000001".into();
+    i.to_wire()
+}
+
+fn pev_record() -> Value {
+    let mut e = crate::operations::hosted_events::draft_from(
+        &json!({ "contextId": "friends", "host": PEV_HOST, "title": "Friday dinner",
+                 "when": pev_when(), "registration": { "mode": "open", "capacity": 6 },
+                 "roster": "visible" }),
+        chrono::Utc::now(),
+    );
+    e.event_id = PEV_EVENT.into();
+    e.status = "published".into();
+    serde_json::to_value(e).expect("serialise")
+}
+
+/// A `VtaEventRegistration` as this VTA answers it.
+fn pev_registration() -> Value {
+    let now = chrono::Utc::now();
+    crate::operations::hosted_invitations::Registration {
+        registration_id: "reg_Gr4ceDinner000001".into(),
+        event_id: PEV_EVENT.into(),
+        context_id: "friends".into(),
+        registrant_did: PEV_INVITEE.into(),
+        display_name: Some("Grace".into()),
+        status: "going".into(),
+        guests: 1,
+        answers: Some(json!({ "dietary": "No shellfish" })),
+        code_of_conduct_acknowledged: None,
+        waitlisted_at: None,
+        roster: "visible".into(),
+        event_sequence: 1,
+        note: None,
+        created_at: now,
+        updated_at: now,
+    }
+    .to_wire(None)
+}
+
+/// The `EventRef` a registration's answer carries.
+fn pev_ref() -> Value {
+    crate::operations::hosted_invitations::event_ref(
+        &serde_json::from_value(pev_record()).expect("a hosted event"),
+    )
 }
 
 // ─── vta/calendar/* fixtures ────────────────────────────────────────────

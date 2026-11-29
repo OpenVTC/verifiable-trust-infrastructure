@@ -175,6 +175,7 @@ mod calendar;
 pub(crate) mod collection;
 /// Events hosted by a person (`vta/events/*`, VTI-PEV-001 – 043).
 mod hosted_events;
+mod hosted_invitations;
 #[cfg(feature = "webvh")]
 pub(crate) mod hosting_account;
 pub(crate) mod notifications;
@@ -3281,6 +3282,17 @@ dispatch_table! {
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_EVENTS_SHOW_0_1 => hosted_events::handle_show
         [ None Metadata false ],
+    // Invitations and decisions on registrations (VTI-PEV-010 – 013, 024). The invitees' own
+    // operations (`invitee/*`) are not here: they reach the VTA only through the host's
+    // collected identifier (`collection::answer_collected`, VTI-NTF-087's exception).
+    vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITATIONS_SEND_0_1 => hosted_invitations::handle_invitations_send
+        [ Mutating Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITATIONS_REVOKE_0_1 => hosted_invitations::handle_invitations_revoke
+        [ Mutating Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_EVENTS_REGISTRATIONS_LIST_0_1 => hosted_invitations::handle_registrations_list
+        [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_EVENTS_REGISTRATIONS_DECIDE_0_1 => hosted_invitations::handle_registrations_decide
+        [ Mutating Metadata false ],
     // ─── Collection (`vta/collection/*`, VTI-NTF-080 – 098) ────────
     // Who holds each persona DID's one mediator connection. Served whether or
     // not collection by default is on (VTI-NTF-097); the listing discloses
