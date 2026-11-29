@@ -20,6 +20,7 @@ import { ReposPage } from "./Repos";
 import { ElectionPage, ElectionsPage } from "./Elections";
 import { BadgePage, BadgesPage, MakeBadgePage } from "./Badges";
 import { EventPage, EventsPage, JoinEventPage } from "./Events";
+import { BookPage, BookingPageView, PollPage } from "./EventsMore";
 import { BoardPage, BoardsPage } from "./Boards";
 import { RoomPage, RoomsPage } from "./Rooms";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
@@ -47,7 +48,7 @@ async function fetchMe(): Promise<MemberMe | null> {
  *  `#/groups/<groupId>`, `#/repos`, `#/elections`, `#/elections/<electionId>`,
  *  `#/boards`, `#/boards/<boardId>`, `#/badges`, `#/badges/new`,
  *  `#/badges/<badgeId>`, `#/events`, `#/events/<eventId>`, `#/events/<eventId>/checkin/<challenge>`,
- *  `#/events/join/<code>`, else home. */
+ *  `#/events/join/<code>`, `#/events/polls/<pollId>`, `#/book`, `#/book/<pageId>`, else home. */
 export type Route =
   | { page: "home" }
   | { page: "badges" }
@@ -56,6 +57,9 @@ export type Route =
   | { page: "events" }
   | { page: "event"; eventId: string; challenge?: string }
   | { page: "join-event"; code: string }
+  | { page: "poll"; pollId: string }
+  | { page: "book" }
+  | { page: "booking-page"; pageId: string }
   | { page: "rooms" }
   | { page: "room"; roomId: string }
   | { page: "directory" }
@@ -79,6 +83,11 @@ export function routeOf(hash: string): Route {
   if (board) return { page: "board", boardId: board[1]! };
   if (path === "/badges") return { page: "badges" };
   if (path === "/events") return { page: "events" };
+  const poll = /^\/events\/polls\/(pol_[A-Za-z0-9_-]{16,64})$/.exec(path);
+  if (poll) return { page: "poll", pollId: poll[1]! };
+  if (path === "/book") return { page: "book" };
+  const bookingPage = /^\/book\/(bkp_[A-Za-z0-9_-]{16,64})$/.exec(path);
+  if (bookingPage) return { page: "booking-page", pageId: bookingPage[1]! };
   const event = /^\/events\/(evt_[A-Za-z0-9_-]{16,64})$/.exec(path);
   if (event) return { page: "event", eventId: event[1]! };
   const door = /^\/events\/(evt_[A-Za-z0-9_-]{16,64})\/checkin\/([A-Za-z0-9_-]{22,128})$/.exec(path);
@@ -239,6 +248,9 @@ function SignedIn({ me, route }: { me: MemberMe; route: Route }) {
   if (route.page === "events") return <EventsPage />;
   if (route.page === "event") return <EventPage eventId={route.eventId} challenge={route.challenge} />;
   if (route.page === "join-event") return <JoinEventPage code={route.code} />;
+  if (route.page === "poll") return <PollPage pollId={route.pollId} />;
+  if (route.page === "book") return <BookPage />;
+  if (route.page === "booking-page") return <BookingPageView pageId={route.pageId} />;
   // A board reads without the wallet; only its vote buttons need the community's DID.
   if (route.page === "board") return <BoardPage boardId={route.boardId} hostDid={host.data} member={me.did} />;
   if (!host.data) {

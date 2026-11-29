@@ -113,4 +113,8 @@ or its host leaving the community, cancels every booking on it that has not star
 ## Not yet
 
 - Team pages (round-robin and collective bookings).
-- Pages in the admin console and the member portal.
+- A guest's booking from the page's link in a browser: a guest books with their own agent.
+
+The pages are in the console (*Events → My booking pages*, kept with the operator's own console
+key) and the member portal (`#/book`, booking as a member); see
+[`events.md`](events.md#pages).

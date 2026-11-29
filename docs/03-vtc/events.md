@@ -89,7 +89,21 @@ guests and answers); *Invitations* (who is invited and how they answered, revoke
 invitation, invite a member,
 make and revoke links — the link is shown once, when made — and post announcements); *Hosts*
 (appoint, remove). The editor also sets the invite mode, whether members may invite, and partner
-communities. Signed with the console key only.
+communities. A meeting has a *Meeting* tab (chair and secretary appointed by member search,
+the agenda with timeboxes and done marks, the quorum rule before the meeting starts and the
+quorum as counted, motions opened as a yes / no / abstain election in a trusted ballot box and
+linked to the election, minutes recorded and approved, action items added and their status
+changed); every event but a booking has *Attachments* (a room — or, on a hidden roster, an
+opt-in room with the text entering discloses — a board, an election, a material) and a
+*Public page* card (on or off; it says when an event cannot be public). *Polls* makes a
+scheduling poll in a calendar, reads its counts (and who answered, where the poll lets its
+runners see), copies the portal link, and closes it into a draft at the chosen time — there is
+no listing task, so the console remembers the polls this browser made. *My booking pages* keeps
+the operator's own pages: weekly windows in their zone, meeting types with length, notice, a
+day's cap and, per tier, approval, partner communities, relationships and a limit per booker;
+the guest link and when the operator's agent last supplied busy time; the bookings on a page,
+cancelled from there and decided from the booking event's *Registrations*. Signed with the
+console key only.
 
 **The member portal** (`#/events`, a home tile and attention lines for registrations waiting on
 the hosts or a place, and the next event within a week): *Upcoming*, *Mine* and *Month*, with
@@ -99,7 +113,16 @@ answers, the code of conduct), change or withdraw, where it happens once going (
 be released), who else is going on a visible roster only, *Add to calendar* (an `.ics` file
 built in the browser from what the community answered — no route), the hosts' announcements,
 *Don't invite me to this*, and *Report this event*. `#/events/join/<code>` redeems an invitation
-link and offers the event.
+link and offers the event. A meeting shows its chair and secretary, agenda, quorum, motions
+(each linking to its election) and minutes, read only; what the hosts attached is listed, and
+a registrant going by membership on a hidden roster enters or leaves an opt-in room after
+reading what it discloses (a persona's registration enters from the wallet — the portal signs
+only as the membership). *Action items* lists the member's own items across meetings and
+changes their status. `#/events/polls/<pollId>` answers a poll, a new answer replacing the
+last. `#/book` lists the pages the member may book and their own bookings (reschedule to an
+open slot, cancel); `#/book/<pageId>` shows a page's meeting types and open slots over the next
+two weeks and books one, with the type's questions, read by the host only. A guest without a
+membership books from the link with their own agent, not the portal.
 Signed with the portal key the member delegated `vtc/events` to.
 
 ## Invitations

@@ -69,6 +69,9 @@ const EVENTS_INVITATIONS = `${T}/vtc/events/invitations/list/0.1`;
 const EVENTS_OPTOUTS = `${T}/vtc/events/optouts/list/0.1`;
 const EVENTS_ANNOUNCEMENTS = `${T}/vtc/events/announcements/list/0.1`;
 const EVENTS_CHECKINS = `${T}/vtc/events/checkin/list/0.2`;
+const MEETING_ACTIONS = `${T}/vtc/events/meeting/actions/list/0.1`;
+const BOOKING_PAGES = `${T}/vtc/booking/pages/list/0.1`;
+const BOOKINGS = `${T}/vtc/booking/bookings/list/0.1`;
 const NETWORKS_LIST = `${T}/vtc/networks/list/0.2`;
 const BOARDS_SHOW = `${T}/vtc/boards/show/0.1`;
 const BOARDS_NOTES = `${T}/vtc/boards/notes/list/0.1`;
@@ -152,6 +155,14 @@ const SITES: Site[] = [
   { file: "members/events-api.ts", site: "(EVENTS_INVITATIONS_TASK, { limit: 100 }", uri: EVENTS_INVITATIONS, from: ["100"] },
   { file: "members/events-api.ts", site: "(EVENTS_OPTOUT_LIST_TASK, { limit: 100 }", uri: EVENTS_OPTOUTS, from: ["100"] },
   { file: "members/events-api.ts", site: "(EVENTS_ANNOUNCEMENTS_TASK, { eventId, limit: 100 }", uri: EVENTS_ANNOUNCEMENTS, from: ["100"] },
+  // A meeting's action items, the operator's booking pages and a page's bookings, followed to the end.
+  { file: "lib/events-more.ts", site: "eventId,\n      limit: PAGE", uri: MEETING_ACTIONS, from: ["PAGE"] },
+  { file: "lib/events-more.ts", site: "mine: true,\n      limit: PAGE", uri: BOOKING_PAGES, from: ["PAGE"] },
+  { file: "lib/events-more.ts", site: "pageId,\n      limit: PAGE", uri: BOOKINGS, from: ["PAGE"] },
+  // The member's own action items, the pages they may book and their bookings: one page each.
+  { file: "members/events-more-api.ts", site: "{ assignedToMe: true, limit: 100 }", uri: MEETING_ACTIONS, from: ["100"] },
+  { file: "members/events-more-api.ts", site: "(PAGES_LIST_TASK, { limit: 100 }", uri: BOOKING_PAGES, from: ["100"] },
+  { file: "members/events-more-api.ts", site: "{ role: \"booker\", limit: 100 }", uri: BOOKINGS, from: ["100"] },
   // The badge pages name members through one page of directory entries.
   { file: "members/Badges.tsx", site: "listEntries({ limit: 100 })", uri: DIRECTORY_ENTRIES, uriFile: "members/directory-api.ts", from: ["100"] },
   { file: "members/Badges.tsx", site: "listEntries({ limit: 100, ...(query", uri: DIRECTORY_ENTRIES, uriFile: "members/directory-api.ts", from: ["100"] },
