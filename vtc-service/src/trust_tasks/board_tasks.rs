@@ -21,8 +21,10 @@
 //! registrants who are going, and its hosts (VTI-EVT-250). Under 0.1 such a board does not
 //! exist — 0.1 cannot state its audience — while the idea and note tasks, which never carry an
 //! audience, serve it at 0.1. On an event whose roster is `hidden` its authors are shown only to
-//! the event's hosts and to themselves; on an `anonymous` one to nobody, and it takes no post
-//! (VTI-EVT-251, [`boards::Who::may_post`]).
+//! the event's hosts and to themselves; on an `anonymous` one to nobody, and it takes a post only
+//! by `vtc/boards/anonymous/*` — on a fresh attestation whose tag a registration going holds,
+//! never from a member's key (VTI-EVT-251, 252; [`anonymous`], built with `vetting-pcs`;
+//! [`boards::Who::may_post`]).
 
 use super::routing::{Routes, on};
 use chrono::{DateTime, Utc};
@@ -169,9 +171,17 @@ codes! {
     FACILITATORS_LIST_ERR_NOT_FOUND = facilitators_list::NOT_FOUND;
 }
 
+/// Posting to an anonymous event's board by a tag (`vtc/boards/anonymous/*`, VTI-EVT-251, 252),
+/// on the predicate credential system: built only with `vetting-pcs`.
+#[cfg(feature = "vetting-pcs")]
+#[path = "board_anonymous_tasks.rs"]
+pub(crate) mod anonymous;
+
 /// Register every task this family serves (#2579).
 #[allow(deprecated)] // 0.1 is superseded by 0.2, and still answered
 pub(super) fn register(routes: Routes) -> Routes {
+    #[cfg(feature = "vetting-pcs")]
+    let routes = anonymous::register(routes);
     let routes =
         on!(routes, board_create::Payload => |state, ctx, doc| handle_create(state, ctx, doc));
     let routes =

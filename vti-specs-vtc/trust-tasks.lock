@@ -273,6 +273,24 @@ type_uri = "https://trusttasks.org/spec/vtc/badges/wall/show/0.1"
 digest = "sha256:1429244cff3b105b849f47ff45cf8ab137d20bd97eae146951e94618d0c03f29"
 
 [[task]]
+slug = "vtc/boards/anonymous/note"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/boards/anonymous/note/0.1"
+digest = "sha256:1fcb7c0347ad49e6834f81e51b9a22b7eedeb00b4ffd627c8325eeaa396ac70d"
+
+[[task]]
+slug = "vtc/boards/anonymous/propose"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/boards/anonymous/propose/0.1"
+digest = "sha256:5cf28248b4b77b85cba1901d52ebaeb96c54997517c45ce55565958c6ae9e856"
+
+[[task]]
+slug = "vtc/boards/anonymous/withdraw"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/boards/anonymous/withdraw/0.1"
+digest = "sha256:92433d5368694bec9f18eaabfb44418311489518b31aa285902f5af81e30fc3f"
+
+[[task]]
 slug = "vtc/boards/create"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/boards/create/0.1"
@@ -811,6 +829,18 @@ slug = "vtc/events/attachments/add"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/attachments/add/0.1"
 digest = "sha256:bb6a2af0e177b6a9148ce1bce4df24c9a2cc8001f518d2cb0e7979aba7812fd0"
+
+[[task]]
+slug = "vtc/events/attachments/enter"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/attachments/enter/0.1"
+digest = "sha256:943202dede774beda949d89031d9ccee71a0da2a90878110a68cb33ba317bfd9"
+
+[[task]]
+slug = "vtc/events/attachments/leave"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/attachments/leave/0.1"
+digest = "sha256:6dc5c008dce2d24cda9f02fea8819ab984bb91586bbff3dfae92f70663d3dedc"
 
 [[task]]
 slug = "vtc/events/attachments/list"

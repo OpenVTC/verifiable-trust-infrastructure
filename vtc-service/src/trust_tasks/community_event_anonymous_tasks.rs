@@ -121,10 +121,10 @@ const PERSONA_CODES: RegCodes = RegCodes {
 };
 
 /// The attestation codes of one task.
-struct AttCodes {
-    invalid: &'static str,
-    class_not_in_audience: &'static str,
-    replayed: &'static str,
+pub(crate) struct AttCodes {
+    pub(crate) invalid: &'static str,
+    pub(crate) class_not_in_audience: &'static str,
+    pub(crate) replayed: &'static str,
 }
 
 const REGISTER_ATT: AttCodes = AttCodes {
@@ -365,7 +365,7 @@ async fn handle_classes_enrol(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
 /// The signer of a document on the sessionless door (VTI-EVT-214): a key made for this document
 /// alone. A key the community knows — an access-control entry — or the portal's delegated key
 /// would name the member, so both are refused.
-async fn door_signer(
+pub(crate) async fn door_signer(
     state: &AppState,
     ctx: &JoinAuthCtx,
     doc: &Doc,
@@ -422,7 +422,7 @@ async fn door_event(state: &AppState, doc: &Doc) -> Result<Seen, TrustTaskOutcom
 
 /// Check the attestation `doc` carries against `ev` (VTI-EVT-213 – 215) and record it as
 /// carried. `challenge` is the door's, for a check-in.
-async fn checked_attestation(
+pub(crate) async fn checked_attestation(
     state: &AppState,
     doc: &Doc,
     signer: &str,

@@ -599,9 +599,10 @@ impl Who {
         self.events.get(board.audience.event_id()?)
     }
 
-    /// Whether they may post to `board`: in its audience, and — on an event whose roster is
-    /// `anonymous` — never, since such a board takes a post only on proof of a registration by
-    /// its tag (VTI-EVT-251), which no pinned task carries yet.
+    /// Whether they may post to `board` with its ordinary tasks: in its audience, and — on an
+    /// event whose roster is `anonymous` — never, since such a board takes a post only on proof
+    /// of a registration by its tag, never from a member's key (VTI-EVT-251, 252:
+    /// `vtc/boards/anonymous/*`).
     #[must_use]
     pub fn may_post(&self, board: &Board) -> bool {
         self.in_audience(board)
@@ -812,6 +813,11 @@ pub async fn is_opening(state: &AppState, idea: &Idea) -> Result<bool, AppError>
 
 // ─── authors ─────────────────────────────────────────────────────────────
 
+/// What an idea's `proposer` or a note's `author` starts with when it was posted by a tag on an
+/// anonymous event's board (VTI-EVT-252) — the same key an anonymous registration is kept under
+/// (`community_events::anonymity::ANON_PREFIX`). Such a post names nobody.
+pub const ANONYMOUS_AUTHOR: &str = "tag:";
+
 /// Projects authors as the directory shows them to one viewer (`Author`).
 pub struct Authors {
     viewer: Option<crate::directory::project::Viewer>,
@@ -860,6 +866,10 @@ impl Authors {
     /// nothing else (VTI-BRD-060). On an event's board whose roster is not `visible`, nobody
     /// is named but to whom VTI-EVT-251 allows: `{}`, or `{ "you": true }` to the author.
     pub async fn author(&self, state: &AppState, entry_id: &str) -> Value {
+        // A post made by a tag (VTI-EVT-252) names nobody, to anyone — and never shows the tag.
+        if entry_id.starts_with(ANONYMOUS_AUTHOR) {
+            return json!({});
+        }
         let own = self.viewer_entry.as_deref() == Some(entry_id);
         match self.hiding {
             Hiding::All => {

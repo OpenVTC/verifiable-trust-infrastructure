@@ -6,25 +6,32 @@
 //! | `attachments/add/0.1` | the event's hosts — never a portal key (VTI-EVT-095); for a room also `vtc.rooms.manage` (VTI-EVT-240) |
 //! | `attachments/remove/0.1` | the event's hosts — never a portal key |
 //! | `attachments/list/0.1` | anyone who may see the event; a `material` only its hosts and its registrants going (VTI-EVT-243) |
+//! | `attachments/enter/0.1` | a registrant `going` on a hidden roster, signing as the identifier they registered by — the one they are a member by (their own key or the portal's), or a persona's (VTI-EVT-246) |
+//! | `attachments/leave/0.1` | the identifier that entered (VTI-EVT-246) |
+//!
+//! An entry is answered to nobody but the registrant who made it, and audited by reference: the
+//! attachment, never who entered (VTI-EVT-246, VTI-EVT-091). Its admission is offered by the
+//! room bindings' reconciler ([`crate::groups::bindings`]), which the entry wakes.
 
 use chrono::Utc;
 use serde_json::{Value, json};
 use vtc_audit::EventChangedData;
 use vti_specs::vtc::events::attachments::{
-    add::v0_1 as att_add, list::v0_1 as att_list, remove::v0_1 as att_remove,
+    add::v0_1 as att_add, enter::v0_1 as att_enter, leave::v0_1 as att_leave,
+    list::v0_1 as att_list, remove::v0_1 as att_remove,
 };
 
 use super::super::helpers::app_error_to_reject;
 use super::super::routing::{Routes, on};
 use super::super::{JoinAuthCtx, parse_spec_payload};
 use super::{
-    Doc, Seen, TrustTaskOutcome, audit, declared, events_on, host_signer, hosted, malformed,
-    member_partner_or_guest, not_found, str_of, success_response, visible_event,
+    Doc, Seen, TrustTaskOutcome, audit, declared, denied, events_on, host_signer, hosted,
+    malformed, member, member_partner_or_guest, not_found, str_of, success_response, visible_event,
 };
 use crate::acl::Capability;
 use crate::boards::BoardAudience;
-use crate::community_events::attachments::{self as att, Admits, Attachment, Kind};
-use crate::community_events::{self as ce, Lifecycle, RegStatus, Roster};
+use crate::community_events::attachments::{self as att, Admits, Attachment, Entry, Kind};
+use crate::community_events::{self as ce, EventRecord, Lifecycle, RegStatus, Roster};
 use crate::server::AppState;
 
 macro_rules! codes {
@@ -44,6 +51,15 @@ codes! {
     ATT_ADD_ERR_ELECTION_NOT_FOUND = att_add::ELECTION_NOT_FOUND;
     ATT_ADD_ERR_ALREADY_ATTACHED = att_add::ALREADY_ATTACHED;
     ATT_REMOVE_ERR_ATTACHMENT_NOT_FOUND = att_remove::ATTACHMENT_NOT_FOUND;
+    ATT_ENTER_ERR_EVENTS_OFF = att_enter::EVENTS_OFF;
+    ATT_ENTER_ERR_EVENT_CANCELLED = att_enter::EVENT_CANCELLED;
+    ATT_ENTER_ERR_ATTACHMENT_NOT_FOUND = att_enter::ATTACHMENT_NOT_FOUND;
+    ATT_ENTER_ERR_NOT_OPT_IN = att_enter::NOT_OPT_IN;
+    ATT_ENTER_ERR_NOT_GOING = att_enter::NOT_GOING;
+    ATT_ENTER_ERR_DISCLOSURE_CHANGED = att_enter::DISCLOSURE_CHANGED;
+    ATT_LEAVE_ERR_EVENTS_OFF = att_leave::EVENTS_OFF;
+    ATT_LEAVE_ERR_ATTACHMENT_NOT_FOUND = att_leave::ATTACHMENT_NOT_FOUND;
+    ATT_LEAVE_ERR_NOT_OPT_IN = att_leave::NOT_OPT_IN;
 }
 
 /// Register the attachment tasks.
@@ -51,6 +67,8 @@ pub(super) fn register(routes: Routes) -> Routes {
     let routes = on!(routes, att_add::Payload => |state, ctx, doc| handle_add(state, ctx, doc));
     let routes =
         on!(routes, att_remove::Payload => |state, ctx, doc| handle_remove(state, ctx, doc));
+    let routes = on!(routes, att_enter::Payload => |state, ctx, doc| handle_enter(state, ctx, doc));
+    let routes = on!(routes, att_leave::Payload => |state, ctx, doc| handle_leave(state, ctx, doc));
     on!(routes, att_list::Payload => |state, ctx, doc| handle_list(state, ctx, doc))
 }
 
@@ -286,10 +304,11 @@ async fn handle_remove(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         Ok(_) => return gone(),
         Err(e) => return app_error_to_reject(&doc, &e),
     }
-    // Item 2: a bound room goes into removal — the reconciler drops it as a source of each
-    // admission, owes the removal of each nothing else covers, and forgets it once nothing names
-    // it (VTI-DIR-092, 093). Anything else is gone at once.
-    let stored = if a.kind == Kind::Room {
+    // Item 2: a room of either kind goes into removal — the reconciler drops it as a source of
+    // each admission, owes the removal of each nothing else covers, and forgets it (with an
+    // opt-in room's entries) once nothing names it (VTI-DIR-092, 093, VTI-EVT-246). Anything
+    // else is gone at once.
+    let stored = if att::settles_admissions(a.kind) {
         a.removing = true;
         att::put(ks, &a).await
     } else {
@@ -310,6 +329,266 @@ async fn handle_remove(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     success_response(
         &doc,
         json!({ "attachmentId": a.attachment_id, "eventId": a.event_id }),
+    )
+}
+
+// ─── an opt-in room: entering and leaving ───────────────────────────────
+
+/// Who enters or leaves an opt-in room: the identifier they sign as, and — for a member — the
+/// directory entry their registrations are kept under. `entry` is `None` for a persona, whose
+/// registration is kept under its own identifier (VTI-EVT-230).
+struct Entrant {
+    did: String,
+    member: Option<super::Viewer>,
+}
+
+impl Entrant {
+    fn entry(&self) -> Option<&str> {
+        self.member.as_ref().and_then(|w| w.entry_id.as_deref())
+    }
+}
+
+/// The signer of `enter` or `leave`: an active member — by their own key, or the portal's key
+/// for their live session — or, for anyone else, a persona signing as itself (VTI-EVT-246).
+async fn entrant(
+    state: &AppState,
+    ctx: &JoinAuthCtx,
+    doc: &Doc,
+) -> Result<Entrant, TrustTaskOutcome> {
+    if let Ok(who) = member(state, ctx, doc).await
+        && who.active_member
+    {
+        return Ok(Entrant {
+            did: who.did.clone(),
+            member: Some(who),
+        });
+    }
+    let Some(did) = ctx.verified_signer.clone() else {
+        return Err(denied(doc, "sign as the identifier you registered by"));
+    };
+    Ok(Entrant { did, member: None })
+}
+
+/// The event `id`, where `who` may see it: as a member sees an event, or — for a persona — one
+/// it holds a registration for (VTI-EVT-230). `None` alike for one that does not exist.
+async fn entrant_event(
+    state: &AppState,
+    who: &Entrant,
+    id: &str,
+) -> Result<Option<EventRecord>, vti_common::error::AppError> {
+    if let Some(w) = &who.member {
+        return Ok(visible_event(state, w, id).await?.map(|s| s.ev));
+    }
+    let ks = &state.events_ks;
+    let Some(ev) = ce::get_event(ks, id).await? else {
+        return Ok(None);
+    };
+    if ev.status == Lifecycle::Draft {
+        return Ok(None);
+    }
+    let holds = ce::registrations_of(ks, id)
+        .await?
+        .iter()
+        .any(|r| r.persona && r.registrant_did.as_deref() == Some(who.did.as_str()));
+    Ok(holds.then_some(ev))
+}
+
+fn entry_change(a: &Attachment, what: &str) -> EventChangedData {
+    // The attachment only: never who entered (VTI-EVT-246).
+    EventChangedData {
+        event_id: Some(a.event_id.clone()),
+        calendar_id: None,
+        registration_id: None,
+        entry_id: None,
+        change: what.to_string(),
+        fields: vec![format!("attachment:{}", a.attachment_id)],
+    }
+}
+
+/// `attachments/enter/0.1` (items 1 – 7, VTI-EVT-244, 246).
+async fn handle_enter(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
+    let who = match entrant(state, ctx, &doc).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    if let Err(r) = parse_spec_payload::<att_enter::Payload>(&doc) {
+        return r;
+    }
+    // Item 1.
+    if !events_on(state).await {
+        return declared(
+            &doc,
+            ATT_ENTER_ERR_EVENTS_OFF,
+            "Events are turned off in this community.",
+        );
+    }
+    let p = &doc.payload;
+    let event_id = str_of(p, "eventId").unwrap_or_default();
+    let ks = &state.events_ks;
+    let _guard = ce::WRITE_LOCK.lock().await;
+    let ev = match entrant_event(state, &who, event_id).await {
+        Ok(Some(ev)) => ev,
+        Ok(None) => return not_found(&doc, "event"),
+        Err(e) => return app_error_to_reject(&doc, &e),
+    };
+    if ev.status == Lifecycle::Cancelled {
+        return declared(
+            &doc,
+            ATT_ENTER_ERR_EVENT_CANCELLED,
+            "This event is cancelled.",
+        );
+    }
+    // Item 2.
+    let a = match att::get(ks, str_of(p, "attachmentId").unwrap_or_default()).await {
+        Ok(Some(a)) if !a.removing && a.event_id == ev.event_id => a,
+        Ok(_) => {
+            return declared(
+                &doc,
+                ATT_ENTER_ERR_ATTACHMENT_NOT_FOUND,
+                "No attachment of this event has this identifier.",
+            );
+        }
+        Err(e) => return app_error_to_reject(&doc, &e),
+    };
+    if a.kind != Kind::OptInRoom {
+        return declared(
+            &doc,
+            ATT_ENTER_ERR_NOT_OPT_IN,
+            "Only an opt-in room is entered by request.",
+        );
+    }
+    // Item 3: a registration going, made by the identifier that signs.
+    let regs = match ce::registrations_of(ks, &ev.event_id).await {
+        Ok(r) => r,
+        Err(e) => return app_error_to_reject(&doc, &e),
+    };
+    let now = Utc::now();
+    let member_entry = match &who.member {
+        Some(_) => match who.entry() {
+            Some(e) => Some(e),
+            None => {
+                return declared(
+                    &doc,
+                    ATT_ENTER_ERR_NOT_GOING,
+                    "You hold no registration that is going on this event.",
+                );
+            }
+        },
+        None => None,
+    };
+    if ev.roster != Roster::Hidden
+        || !regs
+            .iter()
+            .any(|r| att::going_by(&ev, r, &who.did, member_entry, now))
+    {
+        return declared(
+            &doc,
+            ATT_ENTER_ERR_NOT_GOING,
+            "You hold no registration that is going on this event, by the identifier you sign \
+             as.",
+        );
+    }
+    // Item 4.
+    let current = a.disclosure.as_deref().map(att::disclosure_digest);
+    if current.as_deref() != str_of(p, "disclosureDigest") {
+        return declared(
+            &doc,
+            ATT_ENTER_ERR_DISCLOSURE_CHANGED,
+            "The room's disclosure is not the one you were shown: read it again with \
+             attachments/list and show it before entering.",
+        );
+    }
+    // Item 5: the entry is the admission's source; the reconciler offers it.
+    let existing = match att::get_entry(ks, &a.attachment_id, &who.did).await {
+        Ok(e) => e,
+        Err(e) => return app_error_to_reject(&doc, &e),
+    };
+    let changed = existing.is_none();
+    if changed {
+        let entry = Entry {
+            attachment_id: a.attachment_id.clone(),
+            event_id: ev.event_id.clone(),
+            identifier: who.did.clone(),
+            persona: who.member.is_none(),
+            disclosure_digest: current.unwrap_or_default(),
+            entered_at: now,
+        };
+        if let Err(e) = att::put_entry(ks, &entry).await {
+            return app_error_to_reject(&doc, &e);
+        }
+    }
+    drop(_guard);
+    // Item 7.
+    if changed && let Err(e) = audit(state, &who.did, entry_change(&a, "optInRoomEntered")).await {
+        return app_error_to_reject(&doc, &e);
+    }
+    success_response(&doc, json!({ "attachment": a.wire(), "changed": changed }))
+}
+
+/// `attachments/leave/0.1` (items 1 – 4, VTI-EVT-246).
+async fn handle_leave(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
+    let who = match entrant(state, ctx, &doc).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    if let Err(r) = parse_spec_payload::<att_leave::Payload>(&doc) {
+        return r;
+    }
+    // Item 1.
+    if !events_on(state).await {
+        return declared(
+            &doc,
+            ATT_LEAVE_ERR_EVENTS_OFF,
+            "Events are turned off in this community.",
+        );
+    }
+    let p = &doc.payload;
+    let event_id = str_of(p, "eventId").unwrap_or_default();
+    let ks = &state.events_ks;
+    let _guard = ce::WRITE_LOCK.lock().await;
+    let ev = match entrant_event(state, &who, event_id).await {
+        Ok(Some(ev)) => ev,
+        Ok(None) => return not_found(&doc, "event"),
+        Err(e) => return app_error_to_reject(&doc, &e),
+    };
+    // Item 2.
+    let a = match att::get(ks, str_of(p, "attachmentId").unwrap_or_default()).await {
+        Ok(Some(a)) if !a.removing && a.event_id == ev.event_id => a,
+        Ok(_) => {
+            return declared(
+                &doc,
+                ATT_LEAVE_ERR_ATTACHMENT_NOT_FOUND,
+                "No attachment of this event has this identifier.",
+            );
+        }
+        Err(e) => return app_error_to_reject(&doc, &e),
+    };
+    if a.kind != Kind::OptInRoom {
+        return declared(
+            &doc,
+            ATT_LEAVE_ERR_NOT_OPT_IN,
+            "Only an opt-in room is left by request.",
+        );
+    }
+    // Item 3: the entry ends; the reconciler owes the removal of its admission where nothing
+    // else admits them. Item 4: the registration stands as it is.
+    let existing = match att::get_entry(ks, &a.attachment_id, &who.did).await {
+        Ok(e) => e,
+        Err(e) => return app_error_to_reject(&doc, &e),
+    };
+    let changed = existing.is_some();
+    if let Some(e) = &existing
+        && let Err(e) = att::end_entry(ks, e).await
+    {
+        return app_error_to_reject(&doc, &e);
+    }
+    drop(_guard);
+    if changed && let Err(e) = audit(state, &who.did, entry_change(&a, "optInRoomLeft")).await {
+        return app_error_to_reject(&doc, &e);
+    }
+    success_response(
+        &doc,
+        json!({ "attachmentId": a.attachment_id, "changed": changed }),
     )
 }
 
