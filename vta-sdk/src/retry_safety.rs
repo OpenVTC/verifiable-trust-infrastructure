@@ -544,6 +544,9 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // answered with the same document rather than a second one the community would take as
     // another document.
     (trust_tasks::TASK_VTA_PCS_MEMBER_ATTEST_0_1, Keyed),
+    // 0.2 adds the anonymous board posts (VTI-EVT-253): each a new document under a new
+    // one-time key, so keyed for the same reason.
+    (trust_tasks::TASK_VTA_PCS_MEMBER_ATTEST_0_2, Keyed),
     // A repeat finds no request in flight; keyed so it gets the original answer.
     (trust_tasks::TASK_VTA_PCS_VOTER_ACCEPT_0_1, Keyed),
     // Each execution is a new cast, signed by a new one-time key: keyed so a
@@ -673,6 +676,14 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
         trust_tasks::TASK_VTA_EVENTS_REGISTRATIONS_DECIDE_0_1,
         RetrySafe,
     ),
+    // Answering a person's invitation (VTI-PEV-032 – 036). `list` reads what the VTA holds.
+    // `show` reads the event from its host; opening it again tells the host nothing new.
+    // `respond` sends one document per request `id`: a retry under the same key resends that
+    // document, or answers from the reply already kept (VTI-PEV-034) — keyed, so the client
+    // holds the key stable across attempts.
+    (trust_tasks::TASK_VTA_EVENTS_INVITED_LIST_0_1, ReadOnly),
+    (trust_tasks::TASK_VTA_EVENTS_INVITED_SHOW_0_1, RetrySafe),
+    (trust_tasks::TASK_VTA_EVENTS_INVITED_RESPOND_0_1, Keyed),
     // ── Collection (`vta/collection/*`, VTI-NTF-082 – 091) ───────────────
     // Retry class 2 by specification: a claim by the client already holding it
     // is a renewal that sets the end again, and releasing a claim that is

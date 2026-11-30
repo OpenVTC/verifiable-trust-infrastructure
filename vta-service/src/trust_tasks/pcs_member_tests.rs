@@ -558,3 +558,235 @@ async fn the_member_tasks_need_the_voter_capability() {
     .await;
     assert_eq!(code(&out), "permissionDenied");
 }
+
+/// Enrol `member` for this period's membership class through the handlers, as the first test
+/// does, so an attestation can be made.
+async fn enrolled(state: &AppState, auth: &AuthClaims, member: &str, issuer: &ClassIssuer) {
+    let label = format!("member/{}", period());
+    let request = ok(&handle_member_enrol_request(
+        state,
+        auth,
+        doc(
+            uris::TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1,
+            json!({ "contextId": "member", "community": COMMUNITY, "memberDid": member,
+                    "parameters": params(issuer), "classes": [label] }),
+        ),
+    )
+    .await)["document"]
+        .clone();
+    let identity = request["payload"]["pcsIdentity"].as_str().unwrap();
+    let req = request["payload"]["requests"][0]["request"]
+        .as_str()
+        .unwrap();
+    let mut rng = vti_vetting_pcs::rand::thread_rng();
+    let pre = issuer.issue(&label, identity, req, &mut rng).unwrap();
+    ok(&handle_member_enrol_accept(
+        state,
+        auth,
+        doc(
+            uris::TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_1,
+            json!({ "contextId": "member", "community": COMMUNITY,
+                    "response": { "period": period(),
+                                  "preCredentials": [{ "classLabel": label, "preCredential": pre }] } }),
+        ),
+    )
+    .await);
+}
+
+fn attest_v0_2(operation: &str, payload: Value, event: Value) -> TrustTask<Value> {
+    doc(
+        uris::TASK_VTA_PCS_MEMBER_ATTEST_0_2,
+        json!({ "contextId": "member", "community": COMMUNITY, "event": event,
+                "operation": operation, "payload": payload }),
+    )
+}
+
+/// VTI-EVT-253: the member's agent makes the attestation for a post to an anonymous event's
+/// board — bound to the board operation, the document's `id` and a key made for that document
+/// alone, under the same tag the member's registration holds — and the community's own
+/// verifier accepts it. The payload names the board and never the event.
+#[tokio::test]
+async fn vti_evt_253_an_anonymous_board_post_is_attested_and_verifies() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    crate::contexts::create_context(&state.contexts_ks, "member", "member")
+        .await
+        .unwrap();
+    let auth = claims("did:key:z6MkMember", Role::Admin, "member");
+    let member = persona(&state, "membership-key").await;
+    let issuer = ClassIssuer::derive(COMMUNITY, &[7; 32]).unwrap();
+    enrolled(&state, &auth, &member, &issuer).await;
+
+    let registered = ok(&handle_member_attest_v0_2(
+        &state,
+        &auth,
+        attest_v0_2(
+            "anonymousRegister",
+            json!({ "status": "going" }),
+            event(&issuer),
+        ),
+    )
+    .await);
+    let reg_tag = community_accepts(&issuer, &registered["document"]);
+
+    for (operation, ty, payload) in [
+        (
+            "boardPropose",
+            "https://trusttasks.org/spec/vtc/boards/anonymous/propose/0.1",
+            json!({ "boardId": "brd_QuietBoard01", "title": "Start at seven" }),
+        ),
+        (
+            "boardNote",
+            "https://trusttasks.org/spec/vtc/boards/anonymous/note/0.1",
+            json!({ "boardId": "brd_QuietBoard01", "ideaId": "idea_StartAtSeven01", "text": "+1" }),
+        ),
+        (
+            "boardWithdraw",
+            "https://trusttasks.org/spec/vtc/boards/anonymous/withdraw/0.1",
+            json!({ "boardId": "brd_QuietBoard01", "ideaId": "idea_StartAtSeven01" }),
+        ),
+    ] {
+        let made = ok(&handle_member_attest_v0_2(
+            &state,
+            &auth,
+            attest_v0_2(operation, payload.clone(), event(&issuer)),
+        )
+        .await);
+        let d = &made["document"];
+        assert_eq!(d["type"], ty, "{operation}");
+        assert!(
+            d["payload"].get("eventId").is_none(),
+            "{operation}: no eventId"
+        );
+        assert_eq!(d["payload"]["boardId"], payload["boardId"]);
+        let signer = d["issuer"].as_str().unwrap();
+        assert!(
+            signer.starts_with("did:key:") && signer != member,
+            "{operation}"
+        );
+        let proven = vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+            d,
+            &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
+        )
+        .await
+        .expect("the one-time key's proof verifies");
+        assert_eq!(proven, signer);
+        // The same tag as the registration: the community finds the registration `going`.
+        assert_eq!(community_accepts(&issuer, d), reg_tag, "{operation}");
+        assert_eq!(made["tag"], reg_tag.as_str());
+    }
+}
+
+/// VTI-EVT-253 and every code `vta/pcs/member/attest/0.2` adds or keeps for a board post.
+#[tokio::test]
+async fn vti_evt_253_a_board_post_is_refused_where_it_does_not_fit() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    crate::contexts::create_context(&state.contexts_ks, "member", "member")
+        .await
+        .unwrap();
+    let auth = claims("did:key:z6MkMember", Role::Admin, "member");
+    let member = persona(&state, "membership-key").await;
+    let alias = persona(&state, "persona-key").await;
+    let issuer = ClassIssuer::derive(COMMUNITY, &[7; 32]).unwrap();
+    enrolled(&state, &auth, &member, &issuer).await;
+    let post = json!({ "boardId": "brd_QuietBoard01", "title": "Start at seven" });
+
+    // A board whose event is not anonymous.
+    let mut visible = event(&issuer);
+    visible["roster"] = json!("visible");
+    let out = handle_member_attest_v0_2(
+        &state,
+        &auth,
+        attest_v0_2("boardPropose", post.clone(), visible),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/pcs/member/attest:notAnonymous");
+
+    // A post naming the event, or no board.
+    let mut with_event = post.clone();
+    with_event["eventId"] = json!(EVENT);
+    let out = handle_member_attest_v0_2(
+        &state,
+        &auth,
+        attest_v0_2("boardPropose", with_event, event(&issuer)),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/pcs/member/attest:operationInvalid");
+    let out = handle_member_attest_v0_2(
+        &state,
+        &auth,
+        attest_v0_2("boardPropose", json!({ "title": "x" }), event(&issuer)),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/pcs/member/attest:operationInvalid");
+
+    // A board post signed as a persona: never — a key made for it alone.
+    let mut as_persona = attest_v0_2("boardNote", post.clone(), event(&issuer));
+    as_persona.payload["personaDid"] = json!(alias);
+    let out = handle_member_attest_v0_2(&state, &auth, as_persona).await;
+    assert_eq!(code(&out), "vta/pcs/member/attest:operationInvalid");
+
+    // 0.1 declares no board operation.
+    let out = handle_member_attest(
+        &state,
+        &auth,
+        doc(
+            uris::TASK_VTA_PCS_MEMBER_ATTEST_0_1,
+            json!({ "contextId": "member", "community": COMMUNITY, "event": event(&issuer),
+                    "operation": "boardPropose", "payload": post }),
+        ),
+    )
+    .await;
+    assert!(!out.status.is_success(), "0.1 refuses a board operation");
+}
+
+/// `vta/pcs/member/attest/0.2` declares operations this engine does not make yet. A
+/// `feedbackAnswer` for a form that is not anonymous is answered `notAnonymousForm`, which
+/// names the form's own task (VTI-EVT-295); one for an anonymous form is refused as an
+/// operation the engine cannot make — never as a request it cannot read.
+#[tokio::test]
+async fn vti_evt_295_a_feedback_answer_is_refused_cleanly_until_built() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    crate::contexts::create_context(&state.contexts_ks, "member", "member")
+        .await
+        .unwrap();
+    let auth = claims("did:key:z6MkMember", Role::Admin, "member");
+    let form = |mode: &str| {
+        json!({
+            "formId": "fbk_QuietMeetingForm01",
+            "eventId": EVENT,
+            "questions": [{ "questionId": "overall", "label": "How was it?", "kind": "rating",
+                            "scale": 5 }],
+            "mode": mode,
+            "state": "open",
+            "closesAt": "2026-12-30T18:30:00Z",
+        })
+    };
+    let answer = |mode: &str| {
+        doc(
+            uris::TASK_VTA_PCS_MEMBER_ATTEST_0_2,
+            json!({ "contextId": "member", "community": COMMUNITY,
+                    "operation": "feedbackAnswer", "form": form(mode),
+                    "payload": { "answers": { "overall": 4 } } }),
+        )
+    };
+    let out = handle_member_attest_v0_2(&state, &auth, answer("hostsOnly")).await;
+    assert_eq!(code(&out), "vta/pcs/member/attest:notAnonymousForm");
+    let out = handle_member_attest_v0_2(&state, &auth, answer("anonymous")).await;
+    assert_eq!(code(&out), "vta/pcs/member/attest:operationInvalid");
+
+    // A seat in a session, which 0.2 also declares: refused the same way.
+    for op in ["seatReserve", "seatRelease"] {
+        let out = handle_member_attest_v0_2(
+            &state,
+            &auth,
+            doc(
+                uris::TASK_VTA_PCS_MEMBER_ATTEST_0_2,
+                json!({ "contextId": "member", "community": COMMUNITY, "operation": op,
+                        "event": event(&ClassIssuer::derive(COMMUNITY, &[7; 32]).unwrap()),
+                        "payload": {} }),
+            ),
+        )
+        .await;
+        assert_eq!(code(&out), "vta/pcs/member/attest:operationInvalid", "{op}");
+    }
+}

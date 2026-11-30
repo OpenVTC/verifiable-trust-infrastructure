@@ -116,7 +116,7 @@ path in `next`; the catalog shows the same as `signer` / `signWith`:
 | `vtc/events/classes/enrol` | the member, carrying the PCS engine's blinded requests (VTI-EVT-212) | `vta_call vta/pcs/member/enrol-request`, `vtc_send_signed`, then `vta/pcs/member/enrol-accept` with the answer |
 | `vtc/events/personas/withdraw` | the persona | `vtc_prepare_document` (issuer: the persona), `vta_call keys/sign-document` (proofPurpose `authentication`), `vtc_send_signed` |
 | `vtc/booking/pages/hosts/{accept,leave}` | the member's own key — never the portal's (VTI-BKG-061, 066); refused locally only after a member sign-in | `vtc_prepare_document` (issuer: the member), `vta_call keys/sign-document`, `vtc_send_signed` |
-| `vtc/boards/anonymous/*` | a key the VTA makes, with an attestation (VTI-EVT-252) | none yet: `vta/pcs/member/attest/0.1` has no board operation |
+| `vtc/boards/anonymous/*` | a key the VTA makes, with an attestation (VTI-EVT-252, 253) | `vta_call vta/pcs/member/attest/0.2` (`boardPropose`, `boardNote` or `boardWithdraw`, `event` the board's anonymous event), then `vtc_send_signed` |
 
 `vtc_send_signed` posts the document unchanged to the community's HTTPS
 Trust Task door, never over this bridge's session, so nothing attributes it to

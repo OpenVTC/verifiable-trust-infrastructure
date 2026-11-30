@@ -283,6 +283,14 @@ persona registration for community events, gated on `pcs-voter` in the context.
    and dropped before the answer; a persona document as `personaDid` through the oracle (never
    the member's own DID). The client sends it unchanged, from a connection that does not name
    the member, after a pause.
+4. `attest/0.2` adds a post to an anonymous event's board (VTI-EVT-253): `boardPropose`,
+   `boardNote` and `boardWithdraw` build `vtc/boards/anonymous/propose`, `note` and `withdraw`.
+   `event` is the board's audience; the payload names `boardId` and never the event, and the
+   attestation is bound to the board operation's task name, the document's `id` and a key made
+   for that document alone — the same tag the registration holds, which is how the community
+   finds the registration `going`. A board whose event's roster is not `anonymous` is refused
+   `notAnonymous`. `feedbackAnswer`, which 0.2 also declares, is refused `operationInvalid`
+   until it is built. 0.1 is still served and declares no board operation.
 
 The cryptography is `vti_vetting_pcs::events`: new, **unaudited** protocol code over the audited
 PCS primitives.

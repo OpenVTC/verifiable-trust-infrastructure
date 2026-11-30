@@ -721,8 +721,14 @@ impl VtaMcp {
         peer: &Peer<RoleServer>,
     ) -> Result<CallGuard, Box<Result<CallToolResult, McpError>>> {
         let seq = self.recorder.next_seq();
-        let risk = operation.map_or(Risk::ReadOnly, classify);
-        let decision = operation.map_or(Decision::Allow, |uri| self.guard.decide(uri));
+        // A call's risk is read from its payload too, where the operation's depends on it
+        // (`vta/events/invited/respond` with `answer: withdraw`).
+        let payload = args.get("payload").cloned().unwrap_or(Value::Null);
+        let risk = operation.map_or(Risk::ReadOnly, |uri| {
+            vti_mcp_common::guard::classify_call(uri, &payload)
+        });
+        let decision =
+            operation.map_or(Decision::Allow, |uri| self.guard.decide_call(uri, &payload));
 
         let guard = CallGuard {
             seq,

@@ -1822,6 +1822,51 @@ pub async fn deposit_receipt(
             "`{ty}` is not a community's reply about a registration"
         )));
     }
+    keep_receipt(state, ctx, document, now).await
+}
+
+/// The reply types a host of a person's event answers an invitee's registration with
+/// (VTI-PEV-022, VTI-PEV-035).
+fn host_receipt_type(ty: &str) -> bool {
+    let bare = ty.strip_suffix("#response").unwrap_or("");
+    [
+        "/vta/events/invitee/register/",
+        "/vta/events/invitee/withdraw/",
+    ]
+    .iter()
+    .any(|p| bare.contains(p))
+}
+
+/// Keep a host's signed reply to an invitee's registration or withdrawal as a receipt in
+/// `ctx` (VTI-PEV-035), beside the communities' receipts and under the same checks: addressed
+/// to an identifier this VTA holds there, proof verified as the issuer's. Only the VTA keeps
+/// these — the reply it received to a request it sent — so `vta/calendar` deposit, which takes
+/// a client's word for a document, does not accept them.
+///
+/// # Errors
+/// See [`ReceiptError`].
+pub async fn deposit_host_receipt(
+    state: &AppState,
+    ctx: &str,
+    document: &Value,
+    now: DateTime<Utc>,
+) -> Result<(Receipt, bool), ReceiptError> {
+    let ty = document.get("type").and_then(Value::as_str).unwrap_or("");
+    if !host_receipt_type(ty) {
+        return Err(ReceiptError::NotAReply(format!(
+            "`{ty}` is not a host's reply about a registration"
+        )));
+    }
+    keep_receipt(state, ctx, document, now).await
+}
+
+async fn keep_receipt(
+    state: &AppState,
+    ctx: &str,
+    document: &Value,
+    now: DateTime<Utc>,
+) -> Result<(Receipt, bool), ReceiptError> {
+    let ty = document.get("type").and_then(Value::as_str).unwrap_or("");
     let issuer = document
         .get("issuer")
         .and_then(Value::as_str)
@@ -1997,6 +2042,10 @@ pub async fn purge_context(ks: &KeyspaceHandle, context: &str) -> Result<usize, 
         rcpt_prefix(context),
         format!("rcptdig:{context}\0"),
         busy_prefix(context),
+        // Answering a person's invitation (`operations::invited_events`): opened marks and the
+        // documents kept for a retry.
+        format!("invited:open:{context}\0"),
+        format!("invited:out:{context}\0"),
     ]
     .into_iter()
     .chain(super::poll_answering::context_prefixes(context))

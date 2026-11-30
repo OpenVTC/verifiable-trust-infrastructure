@@ -1734,7 +1734,9 @@ pub(super) async fn handle_member_enrol_accept(
 
 /// `vta/pcs/member/attest/0.1`: the anonymous or persona document, with its attestation to the
 /// event's identity. Audited without the event, the tag or the persona: the row says only that
-/// the member's engine attested for this community.
+/// the member's engine attested for this community. Superseded by 0.2, still served for the
+/// clients that send it; it declares no board operation.
+#[allow(deprecated)] // 0.1 is still served beside 0.2
 pub(super) async fn handle_member_attest(
     state: &AppState,
     auth: &AuthClaims,
@@ -1761,24 +1763,140 @@ pub(super) async fn handle_member_attest(
             codes,
         );
     };
+    member_attest(
+        state,
+        auth,
+        &doc,
+        context,
+        community,
+        operation,
+        |o| respond::<t::Response>(&doc, o),
+        codes,
+    )
+    .await
+}
+
+/// Operations `vta/pcs/member/attest/0.2` declares that this engine does not make yet, with
+/// what each would have made.
+const NOT_YET_MADE: &[(&str, &str)] = &[
+    (
+        "feedbackAnswer",
+        "attestations for anonymous feedback forms",
+    ),
+    ("seatReserve", "attestations for session seats"),
+    ("seatRelease", "attestations for session seats"),
+];
+
+/// `vta/pcs/member/attest/0.2`: as 0.1, and the attestation for a post to an anonymous event's
+/// board — `vtc/boards/anonymous/{propose,note,withdraw}` (VTI-EVT-253) — bound to the board
+/// operation, the document's `id` and a key made for that document alone. Refused
+/// `notAnonymous` for a board whose event's roster is not `anonymous`. The engine never sends
+/// the document: the client carries it, as it does an anonymous registration (VTI-EVT-214).
+pub(super) async fn handle_member_attest_v0_2(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use crate::operations::pcs_member::Operation;
+    use spec::member::attest::v0_2 as t;
+    let (context, community) = match member_preamble::<t::Payload>(state, auth, &doc).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let codes = |e: &PcsError| match e {
+        PcsError::UnsupportedSuite(_) => Some(t::error_codes::UNSUPPORTED_SUITE),
+        PcsError::ParametersInvalid(_) => Some(t::error_codes::PARAMETERS_INVALID),
+        PcsError::NoCredential => Some(t::error_codes::NO_CREDENTIAL),
+        PcsError::PersonaUnknown(_) => Some(t::error_codes::PERSONA_UNKNOWN),
+        PcsError::OperationInvalid(_) => Some(t::error_codes::OPERATION_INVALID),
+        PcsError::NotAnonymous => Some(t::error_codes::NOT_ANONYMOUS),
+        PcsError::NotAnonymousForm => Some(t::error_codes::NOT_ANONYMOUS_FORM),
+        _ => None,
+    };
+    let named = str_of(&doc, "operation");
+    // Processing item 2: a `feedbackAnswer` for a form that is not `anonymous` is answered by
+    // the form's own task, whatever this engine makes — said before anything else.
+    if named == "feedbackAnswer"
+        && doc
+            .payload
+            .pointer("/form/mode")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m != "anonymous")
+    {
+        return refuse(&doc, PcsError::NotAnonymousForm, codes);
+    }
+    // Operations 0.2 declares that this engine does not make yet — an anonymous feedback
+    // answer, a seat in a session — are refused as operations it cannot make, never as a
+    // request it cannot read.
+    if let Some(what) = NOT_YET_MADE
+        .iter()
+        .find(|(op, _)| *op == named)
+        .map(|(_, what)| *what)
+    {
+        return refuse(
+            &doc,
+            PcsError::OperationInvalid(format!("this agent does not yet make {what}")),
+            codes,
+        );
+    }
+    let Some(operation) = Operation::parse_v0_2(named) else {
+        return refuse(
+            &doc,
+            PcsError::OperationInvalid("unknown operation".into()),
+            codes,
+        );
+    };
+    // Processing item 1: every operation but `feedbackAnswer` names the event.
+    if doc.payload.get("event").is_none_or(Value::is_null) {
+        return refuse(
+            &doc,
+            PcsError::OperationInvalid(format!("`{named}` names the event")),
+            codes,
+        );
+    }
+    member_attest(
+        state,
+        auth,
+        &doc,
+        context,
+        community,
+        operation,
+        |o| respond::<t::Response>(&doc, o),
+        codes,
+    )
+    .await
+}
+
+/// The body both attest versions share: build, attest, sign, audit by community alone.
+#[allow(clippy::too_many_arguments)]
+async fn member_attest(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    context: String,
+    community: String,
+    operation: crate::operations::pcs_member::Operation,
+    answer: impl FnOnce(Value) -> TrustTaskOutcome,
+    codes: impl Fn(&PcsError) -> Option<DeclaredErrorCode>,
+) -> TrustTaskOutcome {
     match crate::operations::pcs_member::attest(
         state,
         &caller(auth),
         auth,
         &context,
         &community,
-        &value_of(&doc, "event"),
+        &value_of(doc, "event"),
         operation,
-        &value_of(&doc, "payload"),
+        &value_of(doc, "payload"),
         doc.payload.get("personaDid").and_then(Value::as_str),
     )
     .await
     {
         Ok((document, tag)) => {
             audit(state, "pcs.member.attest", auth, &community, &context, None).await;
-            respond::<t::Response>(&doc, json!({ "document": document, "tag": tag }))
+            answer(json!({ "document": document, "tag": tag }))
         }
-        Err(e) => refuse(&doc, e, codes),
+        Err(e) => refuse(doc, e, codes),
     }
 }
 

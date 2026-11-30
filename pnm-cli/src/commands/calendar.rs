@@ -1,12 +1,14 @@
 //! `pnm calendar …` dispatch — thin shim over the shared calendar commands
 //! (`vta_cli_common::commands::calendar`).
 
-use vta_cli_common::commands::calendar::{self as cal, FeedCreate, ListOptions, SettingsUpdate};
+use vta_cli_common::commands::calendar::{
+    self as cal, FeedCreate, ListOptions, RespondOptions, SettingsUpdate,
+};
 use vta_sdk::client::VtaClient;
 
 use crate::cli::{
-    CalendarAlertsCommands, CalendarCommands, CalendarFeedsCommands, CalendarPollsCommands,
-    CalendarSettingsCommands,
+    CalendarAlertsCommands, CalendarCommands, CalendarFeedsCommands, CalendarInvitedCommands,
+    CalendarPollsCommands, CalendarSettingsCommands,
 };
 
 pub(crate) async fn run(
@@ -70,6 +72,37 @@ pub(crate) async fn run(
                 community,
                 context,
             } => cal::cmd_calendar_alerts_clear(client, &context, &community, &event_id).await,
+        },
+        CalendarCommands::Invited { command } => match command {
+            CalendarInvitedCommands::List { context, states } => {
+                cal::cmd_calendar_invited_list(client, &context, &states).await
+            }
+            CalendarInvitedCommands::Show {
+                event_id,
+                host,
+                context,
+            } => cal::cmd_calendar_invited_show(client, &context, &host, &event_id).await,
+            CalendarInvitedCommands::Respond {
+                event_id,
+                answer,
+                host,
+                context,
+                guests,
+                display_name,
+            } => {
+                cal::cmd_calendar_invited_respond(
+                    client,
+                    &RespondOptions {
+                        context,
+                        host,
+                        event_id,
+                        answer,
+                        guests,
+                        display_name,
+                    },
+                )
+                .await
+            }
         },
         CalendarCommands::Feeds { command } => match command {
             CalendarFeedsCommands::Create {

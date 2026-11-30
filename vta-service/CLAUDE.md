@@ -771,7 +771,10 @@ When adding a flow, add it here and a line to the root index.
   rule beside the vetting key's) — never the hidden-vetting key. Blinding state and class
   credentials wrapped in `pcs_engine`; an anonymous document signed by a one-time `did:key`
   dropped before the answer, a persona document through the oracle, never as the member's own
-  DID. Audit names the community only — never the event, tag or persona.
+  DID. Audit names the community only — never the event, tag or persona. `attest/0.2` adds the
+  anonymous board posts (VTI-EVT-253: `board{Propose,Note,Withdraw}`, the payload naming the
+  board and never the event, `notAnonymous` off an anonymous roster); its `feedbackAnswer` is
+  refused `operationInvalid` until built. 0.1 stays served, without board operations.
 - **Code**: `vti-vetting-pcs/src/{vetter,applicant,snapshot,events}.rs`,
   `vta-service/src/operations/{pcs,pcs_member}.rs`, `vta-service/src/trust_tasks/pcs.rs`
   (+ `pcs_tests.rs`, the end-to-end run against `vtc::Vtc`),
@@ -1284,8 +1287,17 @@ When adding a flow, add it here and a line to the root index.
   signed as the host; never shown another registrant's identifier or answers (VTI-PEV-024/041).
   Audit by reference only (VTI-PEV-043). Records live in the `calendar` keyspace (`pev:` /
   `pevid:` / `pevinv:` / `pevreg:`), purged with the context by `calendar::purge_context`.
-- **Code**: `vta-service/src/operations/{hosted_events,hosted_invitations,send_as}.rs`,
-  `vta-service/src/trust_tasks/{hosted_events,hosted_invitations}{,_tests}.rs`,
+  **The invitee's side** (`vta/events/invited/{list,show,respond}`, VTI-PEV-032 – 036,
+  `operations::invited_events`): invitations are the held `event` notifications that open with
+  `vta/events/invitee/show`; `list` sends nothing; `show`/`respond` sign and send as the invited
+  identifier through `send_as::send_as_and_wait`, with the caller's own authority (standing in
+  the context, VTI-PEV-033). `respond` keeps the signed document under the request's
+  `idempotencyKey` (else its `id`) before sending and the reply beside it, so a retry resends the
+  same document or answers from the reply — never a second document (VTI-PEV-034). The host's
+  reply is kept by `calendar::deposit_host_receipt`, which `vta/calendar` deposit does not
+  reach; a host refusal is `hostRefused` with the host's code in `details`.
+- **Code**: `vta-service/src/operations/{hosted_events,hosted_invitations,invited_events,send_as}.rs`,
+  `vta-service/src/trust_tasks/{hosted_events,hosted_invitations,invited_events}{,_tests}.rs`,
   `vta-service/src/trust_tasks/collection.rs` (`answer_invitee`).
 - **Docs**: `docs/02-vta/hosted-events.md`.
 

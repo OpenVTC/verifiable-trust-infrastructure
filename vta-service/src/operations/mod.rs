@@ -66,6 +66,9 @@ pub mod hosted_events;
 /// Invitations to, and registrations for, events hosted by a person (VTI-PEV-010 – 031).
 pub mod hosted_invitations;
 pub mod internal_authority;
+/// Answering a person's invitation: the invitee's side (`vta/events/invited/*`,
+/// VTI-PEV-032 – 036).
+pub mod invited_events;
 pub mod key_custody;
 pub mod keys;
 pub mod memory;

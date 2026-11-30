@@ -2328,6 +2328,11 @@ pub(crate) enum CalendarCommands {
         #[command(subcommand)]
         command: CalendarAlertsCommands,
     },
+    /// Invitations from people hosting events: list them, open one, answer it.
+    Invited {
+        #[command(subcommand)]
+        command: CalendarInvitedCommands,
+    },
     /// Private iCalendar feeds for a calendar application.
     Feeds {
         #[command(subcommand)]
@@ -2414,6 +2419,50 @@ fn parse_on_off(s: &str) -> Result<bool, String> {
         "off" | "false" | "no" => Ok(false),
         _ => Err(format!("`{s}`: expected on or off")),
     }
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum CalendarInvitedCommands {
+    /// The invitations held in a context (sends nothing to any host).
+    List {
+        /// TARGET SCOPE: the context of the invited identifier.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        /// Only these states (`inForce`, `withdrawn`, `lapsed`; repeatable). Default `inForce`.
+        #[arg(long = "state", value_name = "STATE")]
+        states: Vec<String>,
+    },
+    /// Open an invitation: read the event from its host, as the invited identifier.
+    Show {
+        /// The event identifier `pnm calendar invited list` printed.
+        event_id: String,
+        /// The host the invitation names (its DID).
+        #[arg(long, value_name = "DID")]
+        host: String,
+        /// TARGET SCOPE: the context of the invited identifier.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+    },
+    /// Answer an invitation, as the invited identifier: `going`, `maybe` or `withdraw`.
+    Respond {
+        /// The event identifier.
+        event_id: String,
+        /// `going`, `maybe` or `withdraw`.
+        #[arg(value_parser = ["going", "maybe", "withdraw"])]
+        answer: String,
+        /// The host the invitation names (its DID).
+        #[arg(long, value_name = "DID")]
+        host: String,
+        /// TARGET SCOPE: the context of the invited identifier.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        /// Plus-ones (going or maybe).
+        #[arg(long)]
+        guests: Option<u32>,
+        /// The name to be shown by on a visible roster.
+        #[arg(long)]
+        display_name: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]

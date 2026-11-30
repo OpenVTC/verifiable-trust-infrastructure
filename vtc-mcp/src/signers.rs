@@ -103,26 +103,28 @@ pub(crate) const SIGNER_RULES: &[(&str, Signer, &str)] = &[
          the member, with the engine's blinded requests), vtc_send_signed with that document, \
          then vta_call vta/pcs/member/enrol-accept with the community's answer",
     ),
+    // VTI-EVT-253: attest 0.2 makes the board posts, bound to the board's event (the
+    // board's audience) and signed by a key made for that one document.
     (
         "vtc/boards/anonymous/propose",
         Signer::VtaMade,
-        "the member's VTA has to attest the post (vta/pcs/member/attest), and \
-         vta/pcs/member/attest/0.1 has no operation for a board post yet: no agent can make \
-         this document until a version that does is pinned",
+        "vta_call vta/pcs/member/attest/0.2 (operation boardPropose, with event set to the \
+         board's anonymous event and the post naming boardId) on the member's VTA, then \
+         vtc_send_signed with the document it returns",
     ),
     (
         "vtc/boards/anonymous/note",
         Signer::VtaMade,
-        "the member's VTA has to attest the note (vta/pcs/member/attest), and \
-         vta/pcs/member/attest/0.1 has no operation for a board post yet: no agent can make \
-         this document until a version that does is pinned",
+        "vta_call vta/pcs/member/attest/0.2 (operation boardNote, with event set to the \
+         board's anonymous event and the note naming boardId) on the member's VTA, then \
+         vtc_send_signed with the document it returns",
     ),
     (
         "vtc/boards/anonymous/withdraw",
         Signer::VtaMade,
-        "the member's VTA has to attest the withdrawal (vta/pcs/member/attest), and \
-         vta/pcs/member/attest/0.1 has no operation for a board post yet: no agent can make \
-         this document until a version that does is pinned",
+        "vta_call vta/pcs/member/attest/0.2 (operation boardWithdraw, with event set to the \
+         board's anonymous event and the withdrawal naming boardId) on the member's VTA, then \
+         vtc_send_signed with the document it returns",
     ),
     (
         "vtc/events/personas/withdraw",
