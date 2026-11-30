@@ -452,7 +452,7 @@ none is proposed).
     always subject to the community's operation budgets (VTI-TRN-029) for senders without
     standing.
 
-26. **What counts as attendance** *(recommended)*. `eventsAttended` is a count of **check-ins**,
+26. **What counts as attendance** *(confirmed 2026-11-29)*. `eventsAttended` is a count of **check-ins**,
     never of registrations, and the party that decides what counts is the one writing the rule,
     not the host of each event:
     - The fact takes a scope and a window:
@@ -471,7 +471,7 @@ none is proposed).
       its own small record: per member and calendar, a count per month. That is the least
       that answers a windowed rule, and the member can read their own.
 
-27. **Rooms and boards follow the roster, and "maybe" stays outside** *(recommended)*.
+27. **Rooms and boards follow the roster, and "maybe" stays outside** *(confirmed 2026-11-29)*.
     - **A shared room shows its members to each other.** A data room is an MLS group, so
       admitting attendees to one room tells each who the others are. On a `visible` event that
       is the setting working. On a `hidden` or `anonymous` event it would break the promise, so
@@ -492,7 +492,7 @@ none is proposed).
       until it is archived on the retention schedule; no-shows are not removed, since removing
       them would announce who did not come.
 
-28. **Booking pages: "book a meeting with me"** *(proposed, 2026-11-27)*. A Calendly-like
+28. **Booking pages: "book a meeting with me"** *(confirmed 2026-11-29)*. A Calendly-like
     service inside the community, built from what events already are.
     - **The page.** A member (the *host*) creates a booking page in a community they belong
       to: a name, a description, and one or more **meeting types**, each with a length, a
@@ -664,27 +664,33 @@ met by the member's agent opening the page from the community).
    conduct and accessibility, events hosted by a person (now phase 7), abuse limits.
 9. **Paid tickets are out of scope.**
 
-## Open
+## Confirmed (2026-11-29)
 
-- Decisions 26 (what counts as attendance) and 27 (rooms follow the roster, `maybe` stays
-  outside) are recommendations awaiting confirmation.
-- The PCS spike's five questions (decision 17): classes, revocation, transport, the
-  small-audience floor, review.
-- Whether persona registration is allowed by default, with `identified: true` the exception
-  (as written), or the other way round.
+The owner confirmed each of these as the specification states it and as built; none is open.
 
-- What a cancelled occurrence of a series does to registrations for the series.
-- The count threshold's default (5 is the usual k).
-- Booking pages (decision 28): which parties count as `known` beyond partner members and
-  relationships; whether a guest's booking may ever skip approval; whether a host's page may
-  live in a community they do not belong to (as written, it may not).
-
-These are built as the specification states them; each remains open only for confirmation.
-
-Resolved since:
-
-- **An action item is its own record** of the meeting (`vtc/events/meeting/actions/*`), which
-  the member's VTA reads into the calendar as an `actionItem` entry (`vta/calendar/list` 0.3,
-  VTI-CAL-024).
-- **An invitee to host a team page is told** by a `bookingHost` notification (VTI-NTF-069,
-  VTI-BKG-068).
+10. **Attendance** (decision 26): only check-ins count, never registrations; a host may mark
+    an event as not counting and a calendar sets the default; one event counts once; self
+    check-in counts only where the calendar allows it; guests, personas and anonymous
+    registrations never count (VTI-EVT-180 – 183).
+11. **Rooms follow the roster** (decision 27): `going` is admitted and removed on withdrawal;
+    `maybe` only where the host chose it, on a `visible` roster; no shared room on a `hidden`
+    or `anonymous` event, only an opt-in room and boards without names; no-shows are not
+    removed (VTI-EVT-240 – 252).
+12. **Persona registration is allowed by default**; an event may require identified
+    registration, fixed at publish (VTI-EVT-230, 231).
+13. **The count threshold defaults to 5**, unless the event states another.
+14. **A cancelled occurrence keeps its registrations**, shown as cancelled, with its places
+    released (VTI-EVT-196).
+15. **Booking pages** (decision 28): `known` is a partner's member proven by credential or a
+    party with a relationship in force; a guest tier needs approval unless the host turns it
+    off (VTI-BKG-032); a page belongs to an active member of its own community (VTI-BKG-001).
+16. **The PCS spike's questions are settled by the specification**: classes per membership
+    and group, one label per class and period, re-obtained each period (VTI-EVT-212); the
+    period bounds revocation and is shown with the event (VTI-EVT-218); a per-document key
+    and a connection that does not identify the member, after a pause (VTI-EVT-214); a floor
+    of at least 10 (VTI-EVT-217). The engine's new use is unaudited protocol code over the
+    audited primitives, and anonymous events stay off by default (`[events] anonymous`).
+17. **An action item is its own record** of the meeting (`vtc/events/meeting/actions/*`),
+    read into the calendar as an `actionItem` entry (`vta/calendar/list` 0.3, VTI-CAL-024).
+18. **An invitee to host a team page is told** by a `bookingHost` notification
+    (VTI-NTF-069, VTI-BKG-068).
