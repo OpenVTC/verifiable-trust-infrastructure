@@ -2333,6 +2333,11 @@ pub(crate) enum CalendarCommands {
         #[command(subcommand)]
         command: CalendarFeedsCommands,
     },
+    /// Find-a-time: let your VTA answer a community's scheduling polls from your calendar.
+    Polls {
+        #[command(subcommand)]
+        command: CalendarPollsCommands,
+    },
     /// Write the calendar as an iCalendar file, and optionally the receipts kept.
     Export {
         /// TARGET SCOPE: only these contexts (repeatable).
@@ -2372,6 +2377,34 @@ pub(crate) enum CalendarSettingsCommands {
         /// The IANA zone quiet hours are in (e.g. `Europe/Berlin`).
         #[arg(long = "time-zone", value_name = "ZONE")]
         time_zone: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum CalendarPollsCommands {
+    /// The communities whose scheduling polls your VTA answers for you in one context.
+    Show {
+        /// TARGET SCOPE: the context.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+    },
+    /// Let your VTA answer one community's scheduling polls from your calendar, or stop it.
+    /// Only `yes` / `if need be` / `no` per time leaves the VTA; your own answer always wins.
+    Set {
+        /// TARGET SCOPE: the context you hold your membership of the community in.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        /// The community's DID.
+        #[arg(long)]
+        community: String,
+        /// Answer (`--on`) or stop (`--off`).
+        #[arg(long, conflicts_with = "off", required_unless_present = "off")]
+        on: bool,
+        #[arg(long)]
+        off: bool,
+        /// Other contexts whose events count as busy too (repeatable).
+        #[arg(long = "also-count", value_name = "ID")]
+        also_count: Vec<String>,
     },
 }
 

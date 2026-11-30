@@ -2772,6 +2772,14 @@ pub const TASK_VTA_CALENDAR_RECEIPTS_DEPOSIT_0_1: &str =
 pub const TASK_VTA_CALENDAR_BUSY_SHARE_0_1: &str =
     <vti_specs::vta::calendar::busy::share::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `vta/calendar/polls/settings/set/0.1` — the principal's choice to let the VTA answer one community's scheduling polls from their calendar (VTI-CAL-062).
+pub const TASK_VTA_CALENDAR_POLLS_SETTINGS_SET_0_1: &str =
+    <vti_specs::vta::calendar::polls::settings::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/polls/settings/show/0.1` — the communities whose scheduling polls the VTA answers for the principal, in one context.
+pub const TASK_VTA_CALENDAR_POLLS_SETTINGS_SHOW_0_1: &str =
+    <vti_specs::vta::calendar::polls::settings::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `vta/events/create/0.1` — a client creates a draft event the VTA holds for its principal under one of the principal's persona identifiers, outside any community.
 pub const TASK_VTA_EVENTS_CREATE_0_1: &str =
     <vti_specs::vta::events::create::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
@@ -3293,6 +3301,8 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_CALENDAR_RECEIPTS_LIST_0_1,
     TASK_VTA_CALENDAR_RECEIPTS_DEPOSIT_0_1,
     TASK_VTA_CALENDAR_BUSY_SHARE_0_1,
+    TASK_VTA_CALENDAR_POLLS_SETTINGS_SET_0_1,
+    TASK_VTA_CALENDAR_POLLS_SETTINGS_SHOW_0_1,
     // Events hosted by a person (vta/events/*)
     TASK_VTA_EVENTS_CREATE_0_1,
     TASK_VTA_EVENTS_UPDATE_0_1,

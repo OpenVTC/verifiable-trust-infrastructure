@@ -1204,9 +1204,9 @@ digest = "sha256:2aef218df2a6cbde00ae777bfa27fed7b997ff93a1069737905f5d68505adac
 
 [[task]]
 slug = "vtc/events/polls/answer"
-version = "0.1"
-type_uri = "https://trusttasks.org/spec/vtc/events/polls/answer/0.1"
-digest = "sha256:83eee796709625295c3d0706143ad1b7d38ec3f23cb0c3222ebff3e6f2428c96"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vtc/events/polls/answer/0.2"
+digest = "sha256:0ba1521fe7120196de4d5c6046de8691ecf5811179cf886523d4cf5f9f34c509"
 
 [[task]]
 slug = "vtc/events/polls/close"
@@ -1222,9 +1222,9 @@ digest = "sha256:3c912426dd1e70016d5cd178a3f0367fefb1483ef15d866f37ba471d0ee3668
 
 [[task]]
 slug = "vtc/events/polls/show"
-version = "0.1"
-type_uri = "https://trusttasks.org/spec/vtc/events/polls/show/0.1"
-digest = "sha256:370b6951066296936d9ef6b9af29cb54f0595b5a7cf1a48514ffbaf63c05ea4f"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vtc/events/polls/show/0.2"
+digest = "sha256:94662df6b30a67c17023de1c02997e76fee4a35b164f6becd140d157d5808a5a"
 
 [[task]]
 slug = "vtc/events/publication/set"

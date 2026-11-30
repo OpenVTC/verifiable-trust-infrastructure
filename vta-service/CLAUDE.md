@@ -1243,7 +1243,18 @@ When adding a flow, add it here and a line to the root index.
   ninety days — never rounded past it, or the page refuses it). A withdrawn share is sent one
   empty supply (`last_shared_at` then cleared). Called after each sync pass (the retry owner)
   and, spawned, after `busy/share`.
-- **Code**: `vta-service/src/operations/calendar.rs`,
+- **Find-a-time** (VTI-CAL-062 – 066, `operations::poll_answering`): `polls/settings/set`
+  records the per-community choice (`pollans:<ctx>\0<community>`; off until chosen, `syncOff`
+  without sync, `contextUnknown` for an `alsoCount` context without standing). `settle`, after
+  each sync pass (the retry owner) and spawned after the choice is turned on, learns of a poll
+  **only** from a held `schedulingPoll` notification addressed to the membership identifier —
+  never by listing — reads it with `vtc/events/polls/show/0.2` and answers with
+  `polls/answer/0.2`, `answeredBy: agent`, both signed as that identifier. `answers_for` is the
+  VTI-CAL-064 rule (going / hosted → `no`; maybe / pending / waitlisted → `ifNeedBe`); only the
+  answer per time ever leaves the VTA (VTI-CAL-066). A poll is given up for good
+  (`pollrun:…` `stopped`) on `myAnswersBy: member`, `memberAnswered`, a closed poll or
+  `notFound` — never answer over the member.
+- **Code**: `vta-service/src/operations/calendar.rs`, `vta-service/src/operations/poll_answering.rs`,
   `vta-service/src/trust_tasks/{calendar,calendar_tests}.rs`,
   `vta-service/src/routes/calendar_feed.rs`, `vta_sdk::client` (`calendar_*`),
   `vta-cli-common/src/commands/calendar.rs`.

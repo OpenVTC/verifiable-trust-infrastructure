@@ -20,8 +20,9 @@ VTI-OPS-111 – 113); the design is [`docs/05-design-notes/vtc-events.md`](../05
 | `vta/calendar/export/0.1` | The calendar as iCalendar, and the receipts kept |
 | `vta/calendar/receipts/list/0.1`, `receipts/deposit/0.1` | The communities' signed replies, kept as received |
 | `vta/calendar/busy/share/0.1` | The choice to share busy times with one booking page |
+| `vta/calendar/polls/settings/set/0.1`, `polls/settings/show/0.1` | Find-a-time: the choice to let the VTA answer one community's scheduling polls |
 
-`pnm calendar list|sync|settings|alerts|feeds|export` drives them; the SDK methods are
+`pnm calendar list|sync|settings|alerts|feeds|polls|export` drives them; the SDK methods are
 `VtaClient::calendar_*`.
 
 ## Two tiers, kept per context
@@ -133,6 +134,31 @@ replaces the last. When the choice is withdrawn the VTA sends one empty supply, 
 discards what it held. The page is supplied when the choice is made and after every sync pass;
 a page that does not answer is supplied again on the next pass.
 
+## Find-a-time: answering a community's scheduling polls
+
+`polls/settings/set` records the principal's choice, per community and in the context the
+membership is held in, to let the VTA answer that community's scheduling polls
+(`vtc/events/polls/*`) from the calendar (VTI-CAL-062). It is off until made, needs `sync` on,
+and may name other contexts whose events count too (`alsoCount`, each one the caller has
+standing in). Withdrawing it stops the VTA at once; answers already given stand.
+`pnm calendar polls set --context <ctx> --community <did> --on` makes it.
+
+- **Learning of a poll.** Only from a held `schedulingPoll` notification addressed to the
+  membership identifier (VTI-CAL-063, VTI-NTF-075) — the VTA never asks a community to list its
+  polls. The poll is read with `vtc/events/polls/show/0.2`, signed as that identifier.
+- **The answer** per candidate time (VTI-CAL-064): `no` where it overlaps an event the
+  principal is `going` to, hosts or booked; otherwise `ifNeedBe` where it overlaps one they are
+  `maybe`, `pending` or waitlisted for; otherwise `yes`. Notified-only entries, cancelled ones
+  and action items never count.
+- **Sending** it with `vtc/events/polls/answer/0.2`, `answeredBy: agent` — one answer per time
+  and nothing else (VTI-CAL-065, 066) — and again after a sync pass changes it, while the poll
+  is open and the choice stands. The VTA stops for good once the principal answers the poll
+  themselves (the community then refuses the agent with `memberAnswered`, VTI-EVT-276), the
+  poll closes, or the community no longer shows it.
+
+Answering runs after every sync pass (the one retry owner) and when the choice is turned on.
+The choice's changes are audited (VTI-CAL-071).
+
 ## Not yet
 
 - **Reminders on devices without a wake channel** are seen at the device's next read.
@@ -140,6 +166,7 @@ a page that does not answer is supplied again on the next pass.
 ## Code
 
 `vta-service/src/operations/calendar.rs` (storage, sync, reminders, feeds, receipts, sweeper),
+`vta-service/src/operations/poll_answering.rs` (find-a-time),
 `vta-service/src/trust_tasks/calendar.rs` (+ `calendar_tests.rs`),
 `vta-service/src/routes/calendar_feed.rs`, `vta-sdk/src/client/calendar.rs`,
 `vta-cli-common/src/commands/calendar.rs`.

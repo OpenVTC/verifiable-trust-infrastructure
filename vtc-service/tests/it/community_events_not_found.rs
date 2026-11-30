@@ -260,10 +260,10 @@ async fn vti_evt_023_every_events_task_answers_its_declared_not_found() {
             e::optouts::set::v0_1::error_codes::NOT_FOUND.code,
         ),
         (
-            "polls/answer/0.1",
+            "polls/answer/0.2",
             By::Member,
             json!({ "pollId": POLL, "answers": { "sat-5": "yes" } }),
-            e::polls::answer::v0_1::error_codes::NOT_FOUND.code,
+            e::polls::answer::v0_2::error_codes::NOT_FOUND.code,
         ),
         (
             "polls/close/0.1",
@@ -280,10 +280,10 @@ async fn vti_evt_023_every_events_task_answers_its_declared_not_found() {
             e::polls::create::v0_1::error_codes::NOT_FOUND.code,
         ),
         (
-            "polls/show/0.1",
+            "polls/show/0.2",
             By::Admin,
             json!({ "pollId": POLL }),
-            e::polls::show::v0_1::error_codes::NOT_FOUND.code,
+            e::polls::show::v0_2::error_codes::NOT_FOUND.code,
         ),
         (
             "publication/set/0.1",

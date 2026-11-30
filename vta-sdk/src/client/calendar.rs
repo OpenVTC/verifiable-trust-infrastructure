@@ -215,6 +215,34 @@ impl VtaClient {
         .await
     }
 
+    /// `vta/calendar/polls/settings/set/0.1` — let the VTA answer one community's scheduling
+    /// polls from the principal's calendar, or stop it (VTI-CAL-062).
+    pub async fn calendar_polls_settings_set(
+        &self,
+        req: &calendar::polls::settings::set::v0_1::Payload,
+    ) -> Result<calendar::polls::settings::set::v0_1::Response, VtaError> {
+        self.calendar_call(
+            trust_tasks::TASK_VTA_CALENDAR_POLLS_SETTINGS_SET_0_1,
+            req,
+            CALENDAR_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `vta/calendar/polls/settings/show/0.1` — the communities whose scheduling polls the VTA
+    /// answers for the principal, in one context.
+    pub async fn calendar_polls_settings_show(
+        &self,
+        req: &calendar::polls::settings::show::v0_1::Payload,
+    ) -> Result<calendar::polls::settings::show::v0_1::Response, VtaError> {
+        self.calendar_call(
+            trust_tasks::TASK_VTA_CALENDAR_POLLS_SETTINGS_SHOW_0_1,
+            req,
+            CALENDAR_TT_TIMEOUT,
+        )
+        .await
+    }
+
     /// `vta/calendar/receipts/deposit/0.1` — hand the VTA a community's signed reply about a
     /// registration. `document` must be the reply **exactly as received** (VTI-CAL-030); the
     /// answer is the VTA's JSON unchanged. A repeat answers `alreadyKept: true`.

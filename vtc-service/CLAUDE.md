@@ -1337,6 +1337,16 @@ When adding a flow, add it here and a line to the root index.
   `project_event` never reads `access` (VTI-EVT-281, stricter than the task's own prose, which
   the VTI specification overrides). The two public routes are on the governed unauthenticated
   chain and listed in `REST_EXCEPTIONS` / `GOVERNED_UNAUTH`.
+- **Phase 9 — find-a-time** (VTI-EVT-274 – 276, `community_events::poll_notices`,
+  `polls/{show,answer}/0.2`): an answer carries `answeredBy` (`member` when absent), held on
+  `PollAnswers::answered_by` and told only to that member (`answeredBy` / `myAnswersBy`) —
+  never in tallies or `voters`. `polls::may_replace` is VTI-EVT-276: an agent's answer after the
+  member's is `memberAnswered`, for good. `poll_notices::settle` (events sweeper, kicked on
+  poll create / close) is the one sender of `schedulingPoll`: a row per member the audience
+  admits while the poll takes answers (`pnote:<poll>:<entry>:<nid>`), recorded before it is
+  pushed, withdrawn on close or leaving the audience, a never-queued withdrawal dropped. The
+  notification carries only community, poll id and `polls/show/0.2`, no period, never relayed
+  (VTI-NTF-075).
 - **Phase 5 — series** (VTI-EVT-190 – 198, `community_events::series`): `recurrence` is one
   rule of the JSCalendar subset plus overrides keyed by **original start**; occurrences are
   expanded on read only (≤ 400 days, `series::within`), never stored. Never key anything by an

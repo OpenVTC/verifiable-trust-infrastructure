@@ -3919,16 +3919,22 @@ fn witnesses() -> Vec<Witness> {
             "vti_evt_270_poll_create_refusals"
         ),
         witness!(
-            s::events::polls::answer::v0_1::error_codes::POLL_CLOSED,
+            s::events::polls::answer::v0_2::error_codes::POLL_CLOSED,
             crate::trust_tasks::community_event_tasks::polls::POLL_ANSWER_ERR_POLL_CLOSED,
             "community_events_polls.rs",
             "vti_evt_270_answer_refusals"
         ),
         witness!(
-            s::events::polls::answer::v0_1::error_codes::SLOT_UNKNOWN,
+            s::events::polls::answer::v0_2::error_codes::SLOT_UNKNOWN,
             crate::trust_tasks::community_event_tasks::polls::POLL_ANSWER_ERR_SLOT_UNKNOWN,
             "community_events_polls.rs",
             "vti_evt_270_answer_refusals"
+        ),
+        witness!(
+            s::events::polls::answer::v0_2::error_codes::MEMBER_ANSWERED,
+            crate::trust_tasks::community_event_tasks::polls::POLL_ANSWER_ERR_MEMBER_ANSWERED,
+            "community_events_polls.rs",
+            "vti_evt_276_the_agent_never_replaces_the_member"
         ),
         witness!(
             s::events::polls::close::v0_1::error_codes::POLL_CLOSED,
@@ -5938,10 +5944,10 @@ fn events_not_found_witnesses() -> Vec<Witness> {
         meeting::show::v0_1,
         occurrences::update::v0_1,
         optouts::set::v0_1,
-        polls::answer::v0_1,
+        polls::answer::v0_2,
         polls::close::v0_1,
         polls::create::v0_1,
-        polls::show::v0_1,
+        polls::show::v0_2,
         publication::set::v0_1,
         registrations::decide::v0_3,
         registrations::list::v0_4,

@@ -6,7 +6,8 @@
 //! every trust context you have standing in. `sync` reads the communities now; `settings`
 //! turns reading on or off per context and sets default reminders and quiet hours; `alerts`
 //! sets one event's own reminders; `feeds` manages private iCalendar subscriptions; `export`
-//! writes an `.ics` file and the receipts kept.
+//! writes an `.ics` file and the receipts kept; `polls` lets the VTA answer a community's
+//! scheduling polls from your calendar — find-a-time (VTI-CAL-062 – 066).
 //!
 //! A refusal whose fix is another command prints that command (workspace rule: operator
 //! errors suggest the fix).
@@ -31,7 +32,7 @@ fn fix_for(code: &str, context: Option<&str>) -> Option<String> {
     let ctx = context.unwrap_or("<context>");
     Some(match code {
         "syncOff" => format!(
-            "Busy times come from the synced calendar. Turn reading on first:\n    \
+            "Busy times and poll answers come from the synced calendar. Turn reading on first:\n    \
              pnm calendar settings update --context {ctx} --sync on"
         ),
         "eventNotHeld" => format!(
@@ -54,6 +55,9 @@ fn fix_for(code: &str, context: Option<&str>) -> Option<String> {
              --quiet 22:00-07:00 --time-zone Europe/Berlin"
             .to_string(),
         "rangeInvalid" => "`--to` must come after `--from` (at most 400 days later).".to_string(),
+        "contextUnknown" => "`--also-count` names only contexts this VTA holds that you have \
+             standing in:\n    pnm contexts list"
+            .to_string(),
         _ => return None,
     })
 }
@@ -335,6 +339,87 @@ pub async fn cmd_calendar_settings_update(
     }
     println!("{GREEN}\u{2713}{RESET} Settings saved.");
     print_settings(&resp["settings"]);
+    Ok(())
+}
+
+/// `polls show` → `vta/calendar/polls/settings/show/0.1`: the communities whose scheduling
+/// polls the VTA answers for you in `context`.
+pub async fn cmd_calendar_polls_show(client: &VtaClient, context: &str) -> CmdResult {
+    let resp = call(
+        client,
+        tt::TASK_VTA_CALENDAR_POLLS_SETTINGS_SHOW_0_1,
+        json!({ "contextId": context }),
+        Some(context),
+    )
+    .await?;
+    if is_json_output() {
+        return Ok(print_json(&resp)?);
+    }
+    let choices = resp["choices"].as_array().cloned().unwrap_or_default();
+    println!();
+    if choices.is_empty() {
+        println!(
+            "  {DIM}Your VTA answers no community's polls in {context}. Turn it on with\n    \
+             pnm calendar polls set --context {context} --community <did> --on{RESET}"
+        );
+    }
+    for c in &choices {
+        print_poll_choice(c);
+    }
+    println!();
+    Ok(())
+}
+
+fn print_poll_choice(c: &Value) {
+    let on = c["enabled"].as_bool() == Some(true);
+    println!(
+        "  {}{}{RESET}  {}",
+        if on { GREEN } else { DIM },
+        if on { "answers" } else { "off" },
+        c["community"].as_str().unwrap_or("?")
+    );
+    if let Some(also) = c["alsoCount"].as_array().filter(|a| !a.is_empty()) {
+        let names: Vec<&str> = also.iter().filter_map(Value::as_str).collect();
+        println!("        {DIM}also counting {}{RESET}", names.join(", "));
+    }
+}
+
+/// `polls set` → `vta/calendar/polls/settings/set/0.1`: let the VTA answer `community`'s
+/// scheduling polls from your calendar, or stop it (VTI-CAL-062). Only one answer per time
+/// leaves the VTA, and your own answer always wins.
+pub async fn cmd_calendar_polls_set(
+    client: &VtaClient,
+    context: &str,
+    community: &str,
+    enabled: bool,
+    also_count: &[String],
+) -> CmdResult {
+    let mut req = json!({ "contextId": context, "community": community, "enabled": enabled });
+    if !also_count.is_empty() {
+        req["alsoCount"] = json!(also_count);
+    }
+    let resp = call(
+        client,
+        tt::TASK_VTA_CALENDAR_POLLS_SETTINGS_SET_0_1,
+        req,
+        Some(context),
+    )
+    .await?;
+    if is_json_output() {
+        return Ok(print_json(&resp)?);
+    }
+    if enabled {
+        println!(
+            "{GREEN}\u{2713}{RESET} Your VTA will answer this community's scheduling polls from \
+             your calendar. Answering one yourself always wins."
+        );
+    } else {
+        println!(
+            "{GREEN}\u{2713}{RESET} Your VTA no longer answers this community's polls; answers \
+             already given stand."
+        );
+    }
+    print_poll_choice(&resp["choice"]);
     Ok(())
 }
 

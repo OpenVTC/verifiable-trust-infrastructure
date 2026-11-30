@@ -894,10 +894,10 @@ spec_types! {
     EventsMeetingShow01Payload(events::meeting::show::v0_1::Payload);
     /// `vtc/events/meeting/show/0.1#response`.
     EventsMeetingShow01Response(events::meeting::show::v0_1::Response);
-    /// `vtc/events/polls/answer/0.1` payload — a poll answered.
-    EventsPollsAnswer01Payload(events::polls::answer::v0_1::Payload);
-    /// `vtc/events/polls/answer/0.1#response`.
-    EventsPollsAnswer01Response(events::polls::answer::v0_1::Response);
+    /// `vtc/events/polls/answer/0.2` payload — a poll answered, by the member or their agent.
+    EventsPollsAnswer02Payload(events::polls::answer::v0_2::Payload);
+    /// `vtc/events/polls/answer/0.2#response`.
+    EventsPollsAnswer02Response(events::polls::answer::v0_2::Response);
     /// `vtc/events/polls/close/0.1` payload — a poll closed.
     EventsPollsClose01Payload(events::polls::close::v0_1::Payload);
     /// `vtc/events/polls/close/0.1#response`.
@@ -906,10 +906,10 @@ spec_types! {
     EventsPollsCreate01Payload(events::polls::create::v0_1::Payload);
     /// `vtc/events/polls/create/0.1#response`.
     EventsPollsCreate01Response(events::polls::create::v0_1::Response);
-    /// `vtc/events/polls/show/0.1` payload — one poll.
-    EventsPollsShow01Payload(events::polls::show::v0_1::Payload);
-    /// `vtc/events/polls/show/0.1#response`.
-    EventsPollsShow01Response(events::polls::show::v0_1::Response);
+    /// `vtc/events/polls/show/0.2` payload — one poll.
+    EventsPollsShow02Payload(events::polls::show::v0_2::Payload);
+    /// `vtc/events/polls/show/0.2#response`.
+    EventsPollsShow02Response(events::polls::show::v0_2::Response);
     /// `vtc/events/publication/set/0.1` payload — an event's public page set.
     EventsPublicationSet01Payload(events::publication::set::v0_1::Payload);
     /// `vtc/events/publication/set/0.1#response`.
@@ -1659,14 +1659,14 @@ mod tests {
         check::<EventsMeetingRolesRemove01Response>();
         check::<EventsMeetingShow01Payload>();
         check::<EventsMeetingShow01Response>();
-        check::<EventsPollsAnswer01Payload>();
-        check::<EventsPollsAnswer01Response>();
+        check::<EventsPollsAnswer02Payload>();
+        check::<EventsPollsAnswer02Response>();
         check::<EventsPollsClose01Payload>();
         check::<EventsPollsClose01Response>();
         check::<EventsPollsCreate01Payload>();
         check::<EventsPollsCreate01Response>();
-        check::<EventsPollsShow01Payload>();
-        check::<EventsPollsShow01Response>();
+        check::<EventsPollsShow02Payload>();
+        check::<EventsPollsShow02Response>();
         check::<EventsPublicationSet01Payload>();
         check::<EventsPublicationSet01Response>();
         check::<BadgesWallShow01Payload>();

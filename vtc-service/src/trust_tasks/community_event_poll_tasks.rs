@@ -5,12 +5,17 @@
 //! | task | authority (read now) |
 //! |---|---|
 //! | `polls/create/0.1` | authority over the calendar (VTI-EVT-013) — never a portal key |
-//! | `polls/show/0.1` | its creator, authority over its calendar, or a member its audience admits; a portal key may sign it |
-//! | `polls/answer/0.1` | a member its audience admits; a portal key may sign it |
+//! | `polls/show/0.2` | its creator, authority over its calendar, or a member its audience admits; a portal key may sign it |
+//! | `polls/answer/0.2` | a member its audience admits — or their VTA, as their agent, signing as their membership identifier; a portal key may sign it |
 //! | `polls/close/0.1` | its creator, or authority over its calendar — never a portal key |
 //! | `publication/set/0.1` | authority over the calendar, or hosting the event (VTI-EVT-013, 070) — never a portal key |
 //!
 //! A poll or calendar the caller may not see is `notFound`, as one that does not exist.
+//!
+//! An answer may be the member's or their agent's (VTI-EVT-275 – 276): which is held beside the
+//! answers and told to that member alone, and once the member answers themselves the agent's
+//! answers are refused with `memberAnswered`. Opening and closing a poll wakes the sender of the
+//! `schedulingPoll` notification (VTI-EVT-274, [`crate::community_events::poll_notices`]).
 
 use std::collections::BTreeMap;
 
@@ -19,8 +24,8 @@ use serde_json::{Value, json};
 use vtc_audit::EventChangedData;
 use vti_specs::vtc::events::{
     polls::{
-        answer::v0_1 as poll_answer, close::v0_1 as poll_close, create::v0_1 as poll_create,
-        show::v0_1 as poll_show,
+        answer::v0_2 as poll_answer, close::v0_1 as poll_close, create::v0_1 as poll_create,
+        show::v0_2 as poll_show,
     },
     publication::set::v0_1 as pub_set,
 };
@@ -33,7 +38,7 @@ use super::{
     declared_with, denied, event_change, events_on, host_signer, make_draft, member, not_found,
     own_entry, partner_problem, schema, str_of, success_response, visible_event,
 };
-use crate::community_events::polls::{self, Poll, PollAnswers, Voters};
+use crate::community_events::polls::{self, AnsweredBy, Poll, PollAnswers, Replace, Voters};
 use crate::community_events::{self as ce, Calendar, CalendarState, Viewer, When};
 use crate::server::AppState;
 
@@ -50,6 +55,7 @@ codes! {
     POLL_CREATE_ERR_AUDIENCE_INVALID = poll_create::AUDIENCE_INVALID;
     POLL_ANSWER_ERR_POLL_CLOSED = poll_answer::POLL_CLOSED;
     POLL_ANSWER_ERR_SLOT_UNKNOWN = poll_answer::SLOT_UNKNOWN;
+    POLL_ANSWER_ERR_MEMBER_ANSWERED = poll_answer::MEMBER_ANSWERED;
     POLL_CLOSE_ERR_POLL_CLOSED = poll_close::POLL_CLOSED;
     POLL_CLOSE_ERR_SLOT_UNKNOWN = poll_close::SLOT_UNKNOWN;
     POLL_CLOSE_ERR_NO_SLOT_CHOSEN = poll_close::NO_SLOT_CHOSEN;
@@ -261,6 +267,8 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         kept_counts: None,
     };
     tri!(&doc, polls::put(ks, &poll).await);
+    // Its audience is told, by the one sender (VTI-EVT-274).
+    ce::kick();
     // Item 4.
     tri!(
         &doc,
@@ -271,7 +279,7 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
 
 // ─── show ────────────────────────────────────────────────────────────────
 
-/// `polls/show/0.1` (items 1 – 3).
+/// `polls/show/0.2` (items 1 – 4).
 async fn handle_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
     let who = match member(state, ctx, &doc).await {
         Ok(w) => w,
@@ -289,18 +297,20 @@ async fn handle_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     // Item 2: the counts to every reader; who answered what only as `voters` admits.
     let tallies = polls::tallies(&st.poll, &answers, st.sees_voters());
     let mut out = json!({ "poll": st.poll.wire(Utc::now()), "tallies": tallies });
-    // Item 3: the caller's own answers, whatever the setting.
+    // Items 3 – 4: the caller's own answers, whatever the setting, and who gave them — told to
+    // the caller alone (VTI-EVT-275).
     if let Some(entry) = &who.entry_id
         && let Some(mine) = answers.iter().find(|a| &a.entry_id == entry)
     {
         out["myAnswers"] = answers_wire(&mine.answers);
+        out["myAnswersBy"] = json!(mine.answered_by.as_str());
     }
     success_response(&doc, out)
 }
 
 // ─── answer ──────────────────────────────────────────────────────────────
 
-/// `polls/answer/0.1` (items 1 – 3).
+/// `polls/answer/0.2` (items 1 – 5).
 async fn handle_answer(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
     let who = match member(state, ctx, &doc).await {
         Ok(w) => w,
@@ -346,18 +356,39 @@ async fn handle_answer(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             );
         }
     }
+    let Some(by) =
+        str_of(&doc.payload, "answeredBy").map_or(Some(AnsweredBy::Member), AnsweredBy::parse)
+    else {
+        return super::malformed(&doc, "`answeredBy` does not read");
+    };
     let entry = tri!(&doc, own_entry(state, &who).await);
-    // Item 3: these replace the caller's earlier answers.
+    let ks = &state.events_ks;
+    // Items 3 – 4: a member's answer replaces every earlier one; an agent's only the agent's,
+    // and never once the member has answered themselves (VTI-EVT-276).
+    let prior = tri!(&doc, polls::answers_by(ks, &st.poll.poll_id, &entry).await);
+    if polls::may_replace(prior.as_ref(), by) == Replace::MemberAnswered {
+        return declared(
+            &doc,
+            POLL_ANSWER_ERR_MEMBER_ANSWERED,
+            "The member has answered this poll themselves; their agent's answers are not taken.",
+        );
+    }
+    // Item 5: who gave them is held beside them and told only to the member.
     let held = PollAnswers {
         poll_id: st.poll.poll_id.clone(),
         entry_id: entry,
         answers,
         updated_at: Utc::now(),
+        answered_by: by,
     };
-    tri!(&doc, polls::put_answers(&state.events_ks, &held).await);
+    tri!(&doc, polls::put_answers(ks, &held).await);
     success_response(
         &doc,
-        json!({ "pollId": held.poll_id, "myAnswers": answers_wire(&held.answers) }),
+        json!({
+            "pollId": held.poll_id,
+            "myAnswers": answers_wire(&held.answers),
+            "answeredBy": held.answered_by.as_str(),
+        }),
     )
 }
 
@@ -472,6 +503,8 @@ async fn handle_close(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
     poll.chosen_slot_id = chosen.map(str::to_string);
     tri!(&doc, polls::put(&state.events_ks, &poll).await);
     drop(_guard);
+    // Its `schedulingPoll` notifications are withdrawn, by the one sender (VTI-EVT-274).
+    ce::kick();
     // Item 5.
     tri!(
         &doc,

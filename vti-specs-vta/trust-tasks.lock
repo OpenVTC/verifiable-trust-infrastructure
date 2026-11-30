@@ -183,6 +183,18 @@ type_uri = "https://trusttasks.org/spec/vta/calendar/list/0.3"
 digest = "sha256:da0137db0a375d561edeb4c8350a5688ddc67d2a49c011100c5dbfb522d4e03e"
 
 [[task]]
+slug = "vta/calendar/polls/settings/set"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/calendar/polls/settings/set/0.1"
+digest = "sha256:459ff00a465a7cf7d1fb19aaf474831bd149430fa319ea564a7a391f5f4bdf14"
+
+[[task]]
+slug = "vta/calendar/polls/settings/show"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/calendar/polls/settings/show/0.1"
+digest = "sha256:16f7ef59b406fe75f838e66945168362a6219080f36e15174552ac28d65fbf5e"
+
+[[task]]
 slug = "vta/calendar/receipts/deposit"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/calendar/receipts/deposit/0.1"

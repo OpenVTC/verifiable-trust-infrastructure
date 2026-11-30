@@ -3451,6 +3451,28 @@ fn table() -> Vec<(&'static str, Conformance)> {
                                    "enabled": true } })
             ),
         ),
+        (
+            uris::TASK_VTA_CALENDAR_POLLS_SETTINGS_SET_0_1,
+            checked!(
+                specs::vta::calendar::polls::settings::set::v0_1::Payload,
+                specs::vta::calendar::polls::settings::set::v0_1::Response,
+                json!({ "contextId": "personal", "community": CAL_COMMUNITY,
+                        "enabled": true, "alsoCount": ["work"] }),
+                json!({ "choice": { "contextId": "personal", "community": CAL_COMMUNITY,
+                                    "enabled": true, "alsoCount": ["work"],
+                                    "updatedAt": "2026-11-29T09:00:01Z" } })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_POLLS_SETTINGS_SHOW_0_1,
+            checked!(
+                specs::vta::calendar::polls::settings::show::v0_1::Payload,
+                specs::vta::calendar::polls::settings::show::v0_1::Response,
+                json!({ "contextId": "personal" }),
+                json!({ "choices": [{ "contextId": "personal", "community": CAL_COMMUNITY,
+                                      "enabled": false, "updatedAt": "2026-11-29T09:00:01Z" }] })
+            ),
+        ),
         // ─── vta/events/* (events hosted by a person) ────────────
         (
             uris::TASK_VTA_EVENTS_CREATE_0_1,
