@@ -21,6 +21,7 @@ import { ElectionPage, ElectionsPage } from "./Elections";
 import { BadgePage, BadgesPage, MakeBadgePage } from "./Badges";
 import { EventPage, EventsPage, JoinEventPage } from "./Events";
 import { BookPage, BookingPageView, PollPage } from "./EventsMore";
+import { FeedbackFormPage } from "./EventsProgramme";
 import { ResourceView, ResourcesHome } from "./Resources";
 import { BoardPage, BoardsPage } from "./Boards";
 import { RoomPage, RoomsPage } from "./Rooms";
@@ -49,8 +50,8 @@ async function fetchMe(): Promise<MemberMe | null> {
  *  `#/groups/<groupId>`, `#/repos`, `#/elections`, `#/elections/<electionId>`,
  *  `#/boards`, `#/boards/<boardId>`, `#/badges`, `#/badges/new`,
  *  `#/badges/<badgeId>`, `#/events`, `#/events/<eventId>`, `#/events/<eventId>/checkin/<challenge>`,
- *  `#/events/join/<code>`, `#/events/polls/<pollId>`, `#/book`, `#/book/<pageId>`, `#/resources`,
- *  `#/resources/<resourceId>`, else home. */
+ *  `#/events/join/<code>`, `#/events/polls/<pollId>`, `#/events/feedback/<formId>`, `#/book`,
+ *  `#/book/<pageId>`, `#/resources`, `#/resources/<resourceId>`, else home. */
 export type Route =
   | { page: "home" }
   | { page: "badges" }
@@ -60,6 +61,7 @@ export type Route =
   | { page: "event"; eventId: string; challenge?: string }
   | { page: "join-event"; code: string }
   | { page: "poll"; pollId: string }
+  | { page: "feedback-form"; formId: string }
   | { page: "book" }
   | { page: "booking-page"; pageId: string }
   | { page: "resources" }
@@ -89,6 +91,8 @@ export function routeOf(hash: string): Route {
   if (path === "/events") return { page: "events" };
   const poll = /^\/events\/polls\/(pol_[A-Za-z0-9_-]{16,64})$/.exec(path);
   if (poll) return { page: "poll", pollId: poll[1]! };
+  const form = /^\/events\/feedback\/(fbk_[A-Za-z0-9_-]{1,64})$/.exec(path);
+  if (form) return { page: "feedback-form", formId: form[1]! };
   if (path === "/book") return { page: "book" };
   const bookingPage = /^\/book\/(bkp_[A-Za-z0-9_-]{16,64})$/.exec(path);
   if (bookingPage) return { page: "booking-page", pageId: bookingPage[1]! };
@@ -256,6 +260,7 @@ function SignedIn({ me, route }: { me: MemberMe; route: Route }) {
   if (route.page === "event") return <EventPage eventId={route.eventId} challenge={route.challenge} />;
   if (route.page === "join-event") return <JoinEventPage code={route.code} />;
   if (route.page === "poll") return <PollPage pollId={route.pollId} />;
+  if (route.page === "feedback-form") return <FeedbackFormPage formId={route.formId} />;
   if (route.page === "book") return <BookPage />;
   if (route.page === "booking-page") return <BookingPageView pageId={route.pageId} />;
   if (route.page === "resources") return <ResourcesHome />;

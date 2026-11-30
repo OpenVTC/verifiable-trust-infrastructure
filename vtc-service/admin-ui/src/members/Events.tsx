@@ -76,10 +76,16 @@ import {
 import { DirectoryError } from "./directory-api";
 import { AttachmentsPanel, MeetingPanel, MyActions } from "./EventsMore";
 import { FeedbackPanel, ProgrammePanel } from "./EventsProgramme";
+import { HeldNotices } from "./HeldNotices";
+import type { ProgrammeKind } from "./wallet-notifications";
 import { bookHref } from "./events-more-api";
 import { resourcesHref } from "./resources-api";
 import { Crumbs } from "./member-card";
 import "./events.css";
+
+/** The held notifications the events page shows: invitations the community's own list does not
+ *  already carry, polls, feedback forms and requests to speak. */
+const HELD_ON_EVENTS: readonly ProgrammeKind[] = ["event", "schedulingPoll", "eventFeedback", "eventSpeaker"];
 
 type Tab = "upcoming" | "mine" | "invited" | "month" | "attendance" | "actions";
 
@@ -309,7 +315,16 @@ export function EventsPage() {
           </div>
         </section>
       )}
-      {tab === "invited" && <Invitations items={invited.data ?? []} pending={invited.isPending} error={invited.error} />}
+      {tab === "invited" && (
+        <>
+          <HeldNotices
+            kinds={HELD_ON_EVENTS}
+            exclude={new Set((invited.data ?? []).map((i) => i.invitation.eventId))}
+            title="Your agent was told"
+          />
+          <Invitations items={invited.data ?? []} pending={invited.isPending} error={invited.error} />
+        </>
+      )}
       {tab === "month" && <Month items={items} />}
       {tab === "attendance" && <Attendance calendars={calendars.data ?? []} />}
       {tab === "actions" && <MyActions />}

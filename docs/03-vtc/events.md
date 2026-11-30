@@ -181,6 +181,16 @@ leaving the audience sends a withdrawal. Before each offering revision the sweep
 that the invitee is still an active member who may see the event. Membership, directory and
 group changes kick the sweeper.
 
+**In the member portal.** The notifications the member's agent holds of the events programme's
+kinds — `event`, `bookingHost`, `schedulingPoll`, `eventFeedback`, `eventSpeaker` — reach the
+portal only through the member's wallet (`window.vtaWallet.notifications`), and only as their
+reference: a kind and an identifier. The home page lists the standing ones under *Needs your
+attention*; the Events page's *Invitations* tab shows those the community's own invitation list
+does not already carry, with polls, feedback forms (`#/events/feedback/<formId>`, read by
+`feedback/show` once opened) and requests to speak. A request to speak is accepted or declined
+in the wallet's own window, which signs as the member, or in the console — never with the
+portal's key (VTI-EVT-305). Without a wallet that passes them on, nothing of this is shown.
+
 ## Announcements
 
 A host posts an announcement to an event's registrants (`vtc/events/announcements/send`,

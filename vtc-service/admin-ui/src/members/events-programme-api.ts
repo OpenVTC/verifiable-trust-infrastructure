@@ -34,6 +34,11 @@ export type Session = SessionsListResponse["items"][number];
 export const listForms = (eventId: string) =>
   send<FeedbackShowResponse>(FEEDBACK_SHOW_TASK, { eventId }).then((r) => r.forms);
 
+/** One form by its identifier — what an `eventFeedback` notification names (VTI-NTF-076) — read
+ *  from the community when the member opens it. `null` when the community shows them none. */
+export const showForm = (formId: string) =>
+  send<FeedbackShowResponse>(FEEDBACK_SHOW_TASK, { formId }).then((r) => r.forms[0] ?? null);
+
 /** The member's answer, replacing any earlier one (VTI-EVT-294). */
 export const answerForm = (formId: string, answers: FeedbackAnswers) =>
   send<FeedbackAnswerResponse>(FEEDBACK_ANSWER_TASK, { formId, answers });
