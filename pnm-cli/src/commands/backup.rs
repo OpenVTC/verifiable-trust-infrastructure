@@ -45,14 +45,23 @@ pub(crate) async fn run(
             file,
             preview,
             replace_identity,
+            move_identity,
             password_file,
             yes,
         } => {
+            use vta_sdk::protocols::backup_management::descriptors::IdentityChange;
+            let change = if move_identity {
+                IdentityChange::Move
+            } else if replace_identity {
+                IdentityChange::Replace
+            } else {
+                IdentityChange::Keep
+            };
             cmd_backup_import_descriptor(
                 client,
                 file,
                 preview,
-                replace_identity,
+                change,
                 password_file.as_deref(),
                 yes,
             )
@@ -169,7 +178,7 @@ async fn cmd_backup_import_descriptor(
     client: &VtaClient,
     file: std::path::PathBuf,
     preview_only: bool,
-    replace_identity: bool,
+    change: vta_sdk::protocols::backup_management::descriptors::IdentityChange,
     password_file: Option<&std::path::Path>,
     yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -202,13 +211,7 @@ async fn cmd_backup_import_descriptor(
     let surface = client.trust_task_transport();
     println!("Validating backup ({})...", flow_label(surface));
     let preview = client
-        .backup_import_with_options(
-            &bytes,
-            &password,
-            false,
-            replace_identity,
-            &mut progress_line("sent"),
-        )
+        .backup_import_with_identity(&bytes, &password, false, change, &mut progress_line("sent"))
         .await;
     finish_progress_line(surface);
     let preview = preview?;
@@ -258,18 +261,18 @@ async fn cmd_backup_import_descriptor(
     // operator is told to re-run instead.
     println!("Importing...");
     let result = match client
-        .backup_finalize_import_with(&preview.bundle_id, &password, true, replace_identity)
+        .backup_finalize_import_with_identity(&preview.bundle_id, &password, true, change)
         .await
     {
         Ok(result) => result,
         Err(vta_sdk::error::VtaError::NotFound(_)) => {
             println!("{DIM}  Upload slot expired during confirmation; uploading again...{RESET}");
             let result = client
-                .backup_import_with_options(
+                .backup_import_with_identity(
                     &bytes,
                     &password,
                     true,
-                    replace_identity,
+                    change,
                     &mut progress_line("sent"),
                 )
                 .await;

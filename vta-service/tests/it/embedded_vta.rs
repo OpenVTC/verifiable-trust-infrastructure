@@ -100,3 +100,32 @@ async fn an_embedded_vta_serves_its_owner_and_restarts_in_process() {
         vta.shutdown().await.expect("clean shutdown");
     }
 }
+
+/// An embedded VTA exports a backup of itself in-process — the first step of a
+/// move to a hosted VTA — and the backup decrypts to the same identity.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_embedded_vta_exports_a_backup_of_itself() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (admin, _key, _) = vta_sdk::did_key::generate_did_key().expect("admin did:key");
+    let config = set_up(root.path(), &admin).await;
+    let vta_did = config.vta_did.clone().expect("a VTA DID");
+
+    let vta = EmbeddedVta::start(config, None).await.expect("start");
+    let password = "correct horse battery staple";
+    let bytes = vta.export_backup(password, false).await.expect("export");
+    vta.shutdown().await.expect("shutdown");
+
+    let envelope: vta_sdk::protocols::backup_management::types::BackupEnvelope =
+        serde_json::from_slice(&bytes).expect("a backup envelope");
+    assert_eq!(envelope.source_did.as_deref(), Some(vta_did.as_str()));
+    let (payload, preview) = vta_backup::ops::preview_import(&envelope, password)
+        .await
+        .expect("the password opens it");
+    assert_eq!(payload.config.vta_did.as_deref(), Some(vta_did.as_str()));
+    assert!(preview.key_count > 0, "the backup carries the VTA's keys");
+    assert!(
+        vta_backup::ops::preview_import(&envelope, "the wrong password, also long")
+            .await
+            .is_err()
+    );
+}

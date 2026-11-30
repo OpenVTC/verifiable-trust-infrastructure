@@ -81,6 +81,10 @@ pub struct RestoreProvenance {
     /// different identity; each needs `did-mgmt dids register` again.
     #[serde(default)]
     pub hosted_dids_detached: Vec<String>,
+    /// The restore was a move: the source was retired, and its hosted-DID
+    /// registrations stayed attached.
+    #[serde(default)]
+    pub moved: bool,
     /// Whether the restore has been written to the audit trail yet. The
     /// trail is part of the state the restore replaced, so the row is written
     /// by the first boot that has an audit sink, not by the restore itself.
@@ -228,7 +232,10 @@ impl ReadyRestore {
         wipe(target).await?;
         write_state(target, payload, &seed).await?;
         let internal_keys_lost = reconcile_internal_keys(target).await?;
-        let hosted_dids_detached = if meta.cross_identity {
+        // A copy of another identity must not republish over the source's
+        // slots, so its registrations are detached. A move retired the source,
+        // and this VTA is the same owner (it holds the same keys): they stay.
+        let hosted_dids_detached = if meta.cross_identity && !meta.moved {
             detach_hosted_dids(target).await?
         } else {
             Vec::new()
@@ -245,6 +252,7 @@ impl ReadyRestore {
             target_environment: target.environment,
             internal_keys_lost,
             hosted_dids_detached,
+            moved: meta.moved,
             audited: false,
         };
         target

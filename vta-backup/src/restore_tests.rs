@@ -134,6 +134,30 @@ async fn restore_into<'a>(
     vta_config::AppConfig,
     restore::AppliedRestore,
 ) {
+    restore_into_as(
+        target,
+        target_env,
+        payload,
+        running_did,
+        replace_identity,
+        false,
+    )
+    .await
+}
+
+/// [`restore_into`], optionally as a move (`move_identity`).
+async fn restore_into_as<'a>(
+    target: &'a TestStore,
+    target_env: BackupEnvironment,
+    payload: BackupPayload,
+    running_did: Option<&str>,
+    replace_identity: bool,
+    move_identity: bool,
+) -> (
+    BackupTarget<'a>,
+    vta_config::AppConfig,
+    restore::AppliedRestore,
+) {
     let seed_store = MemSeedStore::new(&TARGET_SEED);
     let mut config = test_app_config(target.data_dir.clone());
     config.vta_did = running_did.map(str::to_owned);
@@ -163,6 +187,7 @@ async fn restore_into<'a>(
             committer,
             auth: &super_admin_claims(),
             replace_identity,
+            move_identity,
         },
     )
     .await
@@ -533,6 +558,7 @@ async fn an_uncommitted_restore_is_discarded_and_changes_nothing() {
             committer: &FailingCommitter,
             auth: &super_admin_claims(),
             replace_identity: false,
+            move_identity: false,
         },
     )
     .await
@@ -583,6 +609,7 @@ async fn applying_a_restore_twice_is_the_same_as_once() {
             },
             auth: &super_admin_claims(),
             replace_identity: false,
+            move_identity: false,
         },
     )
     .await
@@ -634,6 +661,7 @@ async fn a_restore_is_applied_only_by_the_deployment_it_was_staged_for() {
             },
             auth: &super_admin_claims(),
             replace_identity: false,
+            move_identity: false,
         },
     )
     .await
@@ -720,6 +748,7 @@ async fn internal_keys_survive_only_a_restore_onto_their_own_vta() {
             },
             auth: &super_admin_claims(),
             replace_identity: false,
+            move_identity: false,
         },
     )
     .await
@@ -854,6 +883,7 @@ async fn replacing_an_identity_detaches_hosted_dids() {
             },
             auth: &super_admin_claims(),
             replace_identity: false,
+            move_identity: false,
         },
     )
     .await
@@ -883,6 +913,60 @@ async fn replacing_an_identity_detaches_hosted_dids() {
         .unwrap();
     assert_eq!(restored.server_id, "serverless");
     assert!(restored.mnemonic.is_empty());
+}
+
+/// A **move** keeps hosted-DID registrations: the source is retired and this
+/// VTA holds the same keys, so it is the same owner of the same slots. The
+/// provenance says it was a move.
+#[tokio::test]
+async fn a_move_keeps_hosted_dids_attached() {
+    let source = open_test_store().await;
+    let now = chrono::Utc::now();
+    let record = vta_sdk::webvh::WebvhDidRecord {
+        did: "did:webvh:scid:host.example".into(),
+        server_id: "prod".into(),
+        mnemonic: "agents/my-vta".into(),
+        scid: "scid".into(),
+        context_id: "ctx".into(),
+        portable: true,
+        log_entry_count: 1,
+        pre_rotation_count: 0,
+        next_fragment_id: 1,
+        created_at: now,
+        updated_at: now,
+    };
+    target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED)
+        .keyspace(vta_keyspaces::WEBVH)
+        .unwrap()
+        .insert(format!("did:{}", record.did), &record)
+        .await
+        .unwrap();
+    let mut config = test_app_config(source.data_dir.clone());
+    config.vta_did = Some("did:example:embedded".into());
+    let payload = export_from(&source, BackupEnvironment::Plain, &config).await;
+
+    let target = open_test_store().await;
+    let (after, config, applied) = restore_into_as(
+        &target,
+        BackupEnvironment::Plain,
+        payload,
+        Some("did:example:fresh"),
+        false,
+        true,
+    )
+    .await;
+    assert_eq!(config.vta_did.as_deref(), Some("did:example:embedded"));
+    assert!(applied.provenance.moved);
+    assert!(applied.provenance.hosted_dids_detached.is_empty());
+    let restored: vta_sdk::webvh::WebvhDidRecord = after
+        .keyspace(vta_keyspaces::WEBVH)
+        .unwrap()
+        .get("did:did:webvh:scid:host.example")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.server_id, "prod");
+    assert_eq!(restored.mnemonic, "agents/my-vta");
 }
 
 /// A did:webs slot is detached too when a restore replaces a different

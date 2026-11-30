@@ -46,8 +46,8 @@ use super::{SurfaceTransport, Transport};
 use crate::error::VtaError;
 use crate::protocols::backup_management::descriptors::{
     AbortBundleBody, AbortBundleResultBody, CompleteExportBody, CompleteExportResultBody,
-    FinalizeImportBody, FinalizeImportResultBody, InitiateExportBody, InitiateExportResultBody,
-    InitiateImportBody, InitiateImportResultBody,
+    FinalizeImportBody, FinalizeImportResultBody, IdentityChange, InitiateExportBody,
+    InitiateExportResultBody, InitiateImportBody, InitiateImportResultBody,
 };
 
 /// HTTP header carrying the bundle's bearer token. Mirrors the
@@ -190,10 +190,30 @@ impl VtaClient {
         replace_identity: bool,
         progress: &mut (dyn FnMut(TransferProgress) + Send),
     ) -> Result<FinalizeImportResultBody, VtaError> {
+        let change = if replace_identity {
+            IdentityChange::Replace
+        } else {
+            IdentityChange::Keep
+        };
+        self.backup_import_with_identity(bytes, password, confirm, change, progress)
+            .await
+    }
+
+    /// [`Self::backup_import_with_progress`] with what the import may do to the
+    /// VTA's identity — including [`IdentityChange::Move`], which keeps the
+    /// source's hosted-DID registrations because the source is retired.
+    pub async fn backup_import_with_identity(
+        &self,
+        bytes: &[u8],
+        password: &str,
+        confirm: bool,
+        change: IdentityChange,
+        progress: &mut (dyn FnMut(TransferProgress) + Send),
+    ) -> Result<FinalizeImportResultBody, VtaError> {
         if self.trust_task_transport() != SurfaceTransport::Rest {
             let bundle_id = self.backup_import_chunked(bytes, progress).await?;
             return self
-                .backup_finalize_import_with(&bundle_id, password, confirm, replace_identity)
+                .backup_finalize_import_with_identity(&bundle_id, password, confirm, change)
                 .await;
         }
         descriptor_transport_gate(self.trust_task_transport())?;
@@ -221,7 +241,7 @@ impl VtaClient {
             bundle_id: result.descriptor.bundle_id.clone(),
             password: password.to_string(),
             confirm,
-            ext: FinalizeImportBody::replace_identity_ext(replace_identity),
+            ext: FinalizeImportBody::identity_change_ext(change),
         };
         self.post_trust_task(
             crate::trust_tasks::TASK_BACKUP_FINALIZE_IMPORT_1_1,
@@ -270,11 +290,28 @@ impl VtaClient {
         confirm: bool,
         replace_identity: bool,
     ) -> Result<FinalizeImportResultBody, VtaError> {
+        let change = if replace_identity {
+            IdentityChange::Replace
+        } else {
+            IdentityChange::Keep
+        };
+        self.backup_finalize_import_with_identity(bundle_id, password, confirm, change)
+            .await
+    }
+
+    /// [`Self::backup_finalize_import`] with an [`IdentityChange`].
+    pub async fn backup_finalize_import_with_identity(
+        &self,
+        bundle_id: &str,
+        password: &str,
+        confirm: bool,
+        change: IdentityChange,
+    ) -> Result<FinalizeImportResultBody, VtaError> {
         let req = FinalizeImportBody {
             bundle_id: bundle_id.to_string(),
             password: password.to_string(),
             confirm,
-            ext: FinalizeImportBody::replace_identity_ext(replace_identity),
+            ext: FinalizeImportBody::identity_change_ext(change),
         };
         self.post_trust_task(crate::trust_tasks::TASK_BACKUP_FINALIZE_IMPORT_1_1, req)
             .await

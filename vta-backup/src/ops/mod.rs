@@ -459,6 +459,10 @@ pub struct StageRequest<'a> {
     /// Disaster recovery onto a freshly set-up VTA (which has minted a DID of
     /// its own) is the case that needs it.
     pub replace_identity: bool,
+    /// The import is a move: the source is retired, so its hosted-DID
+    /// registrations stay attached. Implies `replace_identity`. The caller
+    /// guarantees the source no longer runs; this agent cannot see it.
+    pub move_identity: bool,
 }
 
 /// Commit an import: stage the restore, have the target adopt the restored
@@ -480,7 +484,7 @@ pub async fn stage_import(
     check_vta_did_compatibility(
         running_did.as_deref(),
         payload.config.vta_did.as_deref(),
-        req.replace_identity,
+        req.replace_identity || req.move_identity,
     )?;
     let cross_identity = matches!(
         (running_did.as_deref(), payload.config.vta_did.as_deref()),
@@ -511,6 +515,7 @@ pub async fn stage_import(
         staged_by: req.auth.did.clone(),
         target_environment: req.target.environment,
         cross_identity,
+        moved: req.move_identity,
         tee_secrets_sha256: prepared
             .tee_secrets_row
             .as_deref()
@@ -540,6 +545,7 @@ pub async fn stage_import(
         source_did = result.source_did.as_deref().unwrap_or("unknown"),
         target_environment = %req.target.environment,
         cross_identity,
+        moved = req.move_identity,
         "backup import committed — the VTA reboots to apply it"
     );
     Ok(result)

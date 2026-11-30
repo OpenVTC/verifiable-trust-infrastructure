@@ -39,6 +39,12 @@ pub struct EmbeddedVta {
     rest_addr: SocketAddr,
     shutdown: CancellationToken,
     thread: Option<JoinHandle<Result<(), AppError>>>,
+    /// The running service's store, seed store, config and at-rest key, kept
+    /// so the host can take a backup in-process ([`EmbeddedVta::export_backup`]).
+    store: Store,
+    seed_store: Arc<dyn SeedStore>,
+    config: AppConfig,
+    storage_encryption_key: Option<[u8; 32]>,
 }
 
 impl EmbeddedVta {
@@ -81,6 +87,7 @@ impl EmbeddedVta {
         };
 
         let storage_encryption_key = prepare_boot(&mut config, &store, &*seed_store).await?;
+        let kept = (store.clone(), seed_store.clone(), config.clone());
 
         let shutdown = CancellationToken::new();
         let options = RunOptions {
@@ -112,7 +119,49 @@ impl EmbeddedVta {
             rest_addr,
             shutdown,
             thread: Some(thread),
+            store: kept.0,
+            seed_store: kept.1,
+            config: kept.2,
+            storage_encryption_key,
         })
+    }
+
+    /// Take an encrypted backup of the running VTA — the whole agent — for a
+    /// move to a hosted VTA.
+    ///
+    /// Over Trust Tasks a backup export is refused on a hop-by-hop transport,
+    /// because the password would exist in plaintext wherever TLS terminates.
+    /// Here there is no transport: the host application runs this VTA in its
+    /// own process, holds its store and seed, and is its operator — the same
+    /// trust model as the `vta` binary's offline commands — so it exports
+    /// directly. Returns the `.vtabak` bytes.
+    #[cfg(feature = "setup")]
+    pub async fn export_backup(
+        &self,
+        password: &str,
+        include_audit: bool,
+    ) -> Result<Vec<u8>, AppError> {
+        use vta_sdk::protocols::backup_management::types::BackupEnvironment;
+        let target = vta_backup::BackupTarget {
+            store: &self.store,
+            storage_key: self.storage_encryption_key,
+            environment: if self.storage_encryption_key.is_some() {
+                BackupEnvironment::Hardened
+            } else {
+                BackupEnvironment::Plain
+            },
+        };
+        let auth = vti_common::auth::AuthClaims::unsafe_local_cli_super_admin("embedded-export");
+        let envelope = vta_backup::ops::export_backup(
+            &target,
+            &*self.seed_store,
+            &self.config,
+            &auth,
+            password,
+            include_audit,
+        )
+        .await?;
+        serde_json::to_vec_pretty(&envelope).map_err(AppError::from)
     }
 
     /// The loopback port REST listens on.

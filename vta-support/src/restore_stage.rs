@@ -107,6 +107,11 @@ pub struct StageMeta {
     /// The restore replaces an identity the VTA already ran as with a different
     /// one. Hosted-DID registrations then belong to the source, not to this VTA.
     pub cross_identity: bool,
+    /// The restore is a **move**: the source is retired, so its hosted-DID
+    /// registrations stay attached instead of being detached as a copy's
+    /// would. Only meaningful with [`Self::cross_identity`].
+    #[serde(default)]
+    pub moved: bool,
     /// SHA-256 (hex) of the [`TEE_RESTORED_SECRETS_KEY`] row this restore
     /// committed, in an enclave. Boot honours that row only when it matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -380,6 +385,7 @@ mod tests {
             staged_by: "did:example:admin".into(),
             target_environment: BackupEnvironment::Tee,
             cross_identity: false,
+            moved: false,
             tee_secrets_sha256: Some("ab".into()),
             anchor: Some(AnchorBinding {
                 did: "did:example:vta".into(),
