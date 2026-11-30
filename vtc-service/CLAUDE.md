@@ -1379,9 +1379,12 @@ When adding a flow, add it here and a line to the root index.
   feedback_class`); `enrol` issues blind once per respondent (`fbiss:`), on an `anonymous` event
   through the anonymous door's `checked_attestation`; `anonymous/answer` verifies against the
   form's identity with `Binding { event_identity: form identity, event_id: formId, .. }` and
-  records the attestation carried before the answer changes. The member's VTA half
-  (`attest` 0.2 `feedbackAnswer`, `enrol-request`/`enrol-accept` 0.2) is served by
-  `vta-service`'s events engine (`docs/02-vta/pcs-engine.md`).
+  records the attestation carried before the answer changes. `show/0.2` (VTI-EVT-313) adds the
+  community's class verification key and deployment to an anonymous form's `anonymity`, read
+  from the same issuer `classes/show` answers from (`class_key` in the handler), via
+  `Reader::class_key`; 0.1 is still answered without them, and `eventFeedback` opens with 0.2.
+  The member's VTA half (`attest` 0.2 `feedbackAnswer`, `enrol-request`/`enrol-accept` 0.2) is
+  served by `vta-service`'s events engine (`docs/02-vta/pcs-engine.md`).
 - **Phase 5 — series** (VTI-EVT-190 – 198, `community_events::series`): `recurrence` is one
   rule of the JSCalendar subset plus overrides keyed by **original start**; occurrences are
   expanded on read only (≤ 400 days, `series::within`), never stored. Never key anything by an

@@ -4828,7 +4828,8 @@ fn feedback_form(mode: &str, state: &str, extra: &str) -> String {
     )
 }
 
-/// Feedback forms (`vtc/events/feedback/*`, VTI-EVT-290 – 299).
+/// Feedback forms (`vtc/events/feedback/*`, VTI-EVT-290 – 299, 313).
+#[allow(deprecated)] // show/0.1: superseded by 0.2, still served, and witnessed
 fn feedback_witnesses() -> Vec<Conformance> {
     use vti_specs::vtc::events::feedback as s;
     let v = |text: &str| serde_json::from_str::<Value>(text).expect("fixture JSON");
@@ -4854,6 +4855,20 @@ fn feedback_witnesses() -> Vec<Conformance> {
                     "identified",
                     "open",
                     r#", "answered": true, "myAnswers": {"overall": 4}"#
+                )
+            ))
+        ),
+        // 0.2 (VTI-EVT-313): an anonymous form shows the community's key and deployment.
+        checked!(
+            s::show::v0_2::Payload,
+            s::show::v0_2::Response,
+            v(r#"{"formId": "fbk_BuildNightDec10Form01"}"#),
+            v(&format!(
+                r#"{{"forms": [{}]}}"#,
+                feedback_form(
+                    "anonymous",
+                    "open",
+                    r#", "anonymity": {"suite": "ps-ddh-bls12381", "pcsIdentity": "zQ3shZc2UkAfJCdc1TR8E66J85h48P19mxcSvquTzPSnSqgxT", "classLabel": "feedback/fbk_BuildNightDec10Form01", "floor": 10, "verificationKey": "z3u2en7t5LR2WJQ2YcVPYa1XxYz8XoJ7v1q5pFh3pE6Kp6uJmKq9ZcN3", "deployment": "vtc-events:did:webvh:vtc.example.com:abc"}"#
                 )
             ))
         ),

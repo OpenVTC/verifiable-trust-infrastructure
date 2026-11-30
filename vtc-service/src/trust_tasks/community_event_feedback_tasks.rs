@@ -19,8 +19,12 @@ use serde_json::{Map, Value, json};
 use vtc_audit::EventChangedData;
 use vti_specs::vtc::events::feedback::{
     answer::v0_1 as fb_answer, close::v0_1 as fb_close, create::v0_1 as fb_create,
-    results::v0_1 as fb_results, show::v0_1 as fb_show,
+    results::v0_1 as fb_results, show::v0_2 as fb_show_02,
 };
+// 0.1 is superseded by 0.2 (VTI-EVT-313: an anonymous form's verification key) and still
+// answered, at its own version, for the console and portal that send it.
+#[allow(deprecated)]
+use vti_specs::vtc::events::feedback::show::v0_1 as fb_show;
 
 use super::super::routing::{Routes, on};
 use super::super::{JoinAuthCtx, parse_spec_payload};
@@ -62,12 +66,16 @@ codes! {
 }
 
 /// Register the feedback tasks.
+#[allow(deprecated)] // show 0.1 is superseded by 0.2 and still answered
 pub(super) fn register(routes: Routes) -> Routes {
     #[cfg(feature = "vetting-pcs")]
     let routes = anonymous::register(routes);
     let routes =
         on!(routes, fb_create::Payload => |state, ctx, doc| handle_create(state, ctx, doc));
-    let routes = on!(routes, fb_show::Payload => |state, ctx, doc| handle_show(state, ctx, doc));
+    let routes =
+        on!(routes, fb_show::Payload => |state, ctx, doc| handle_show(state, ctx, doc, false));
+    let routes =
+        on!(routes, fb_show_02::Payload => |state, ctx, doc| handle_show(state, ctx, doc, true));
     let routes =
         on!(routes, fb_answer::Payload => |state, ctx, doc| handle_answer(state, ctx, doc));
     let routes = on!(routes, fb_close::Payload => |state, ctx, doc| handle_close(state, ctx, doc));
@@ -207,11 +215,13 @@ async fn wire_for(
     form: &Form,
     host: bool,
     respondent: Option<&Respondent>,
+    class_key: Option<&(String, String)>,
 ) -> Result<Value, TrustTaskOutcome> {
     let fail = |e: vti_common::error::AppError| super::event_reject(doc, &e);
     let ks = &state.events_ks;
     let mut reader = Reader {
         host,
+        class_key: class_key.cloned(),
         ..Reader::default()
     };
     if host {
@@ -360,7 +370,7 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         &doc,
         audit(state, &who.did, form_change(&form, "feedbackCreated")).await
     );
-    let wire = match wire_for(state, &doc, &form, true, None).await {
+    let wire = match wire_for(state, &doc, &form, true, None, None).await {
         Ok(w) => w,
         Err(r) => return r,
     };
@@ -390,15 +400,61 @@ async fn form_identity(
 
 // ─── show ────────────────────────────────────────────────────────────────
 
-/// `feedback/show/0.1` (items 1 – 4).
-async fn handle_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
-    // Item 4: a portal key may sign it.
+/// The community's verification key for class credentials and its deployment label
+/// (VTI-EVT-313), as `vtc/events/classes/show` answers them.
+async fn class_key(state: &AppState) -> Result<(String, String), vti_common::error::AppError> {
+    #[cfg(feature = "vetting-pcs")]
+    {
+        let issuer = ce::anonymity::issuer(state).await?;
+        let key = issuer.verification_key().map_err(|e| {
+            vti_common::error::AppError::Internal(format!("encode the class key: {e}"))
+        })?;
+        Ok((key, ce::anonymity::deployment(issuer.community())))
+    }
+    #[cfg(not(feature = "vetting-pcs"))]
+    {
+        let _ = state;
+        Err(vti_common::error::AppError::Internal(
+            "anonymous forms need the predicate credential system".into(),
+        ))
+    }
+}
+
+/// `feedback/show/0.1` and `0.2` (items 1 – 4), each answered at its own version; 0.2 also
+/// shows an `anonymous` form's verification key and deployment (item 4, VTI-EVT-313).
+#[allow(deprecated)] // show 0.1 is superseded by 0.2 and still answered
+async fn handle_show(
+    state: &AppState,
+    ctx: &JoinAuthCtx,
+    doc: Doc,
+    v0_2: bool,
+) -> TrustTaskOutcome {
+    // A portal key may sign it.
     let who = match member_partner_or_guest(state, ctx, &doc).await {
         Ok(w) => w,
         Err(r) => return r,
     };
-    if let Err(r) = parse_spec_payload::<fb_show::Payload>(&doc) {
+    let parsed = if v0_2 {
+        parse_spec_payload::<fb_show_02::Payload>(&doc).map(|_| ())
+    } else {
+        parse_spec_payload::<fb_show::Payload>(&doc).map(|_| ())
+    };
+    if let Err(r) = parsed {
         return r;
+    }
+    // Read once, and only for 0.2 and an anonymous form.
+    let mut key: Option<(String, String)> = None;
+    macro_rules! key_for {
+        ($form:expr) => {
+            if v0_2 && $form.mode == Mode::Anonymous {
+                if key.is_none() {
+                    key = Some(tri!(&doc, class_key(state).await));
+                }
+                key.clone()
+            } else {
+                None
+            }
+        };
     }
     if !events_on(state).await {
         return declared(
@@ -420,7 +476,17 @@ async fn handle_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         {
             return not_found(&doc, "feedback form");
         }
-        match wire_for(state, &doc, &st.form, st.host, st.respondent.as_ref()).await {
+        let k = key_for!(st.form);
+        match wire_for(
+            state,
+            &doc,
+            &st.form,
+            st.host,
+            st.respondent.as_ref(),
+            k.as_ref(),
+        )
+        .await
+        {
             Ok(w) => forms.push(w),
             Err(r) => return r,
         }
@@ -433,7 +499,8 @@ async fn handle_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
             let Ok((host, respondent)) = standing(state, &who, &doc, &mut form).await else {
                 continue;
             };
-            match wire_for(state, &doc, &form, host, respondent.as_ref()).await {
+            let k = key_for!(form);
+            match wire_for(state, &doc, &form, host, respondent.as_ref(), k.as_ref()).await {
                 Ok(w) => forms.push(w),
                 Err(r) => return r,
             }
@@ -617,7 +684,7 @@ async fn handle_close(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
         &doc,
         audit(state, &who.did, form_change(&form, "feedbackClosed")).await
     );
-    let wire = match wire_for(state, &doc, &form, true, None).await {
+    let wire = match wire_for(state, &doc, &form, true, None, None).await {
         Ok(w) => w,
         Err(r) => return r,
     };

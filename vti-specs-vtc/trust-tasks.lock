@@ -1056,7 +1056,13 @@ digest = "sha256:16d542d162643e4cf0bff827e59aece70dd6eaa05be436a319cf78624aa71da
 slug = "vtc/events/feedback/show"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/feedback/show/0.1"
-digest = "sha256:e361f1631e06656f1df5392d2ed16cbeb3a9cf80f9272c4aa0716fe46d40daf3"
+digest = "sha256:163ae3775fbca28baed49fe65bdb847f3a45774b0e0f166cfca0863b546ae7a3"
+
+[[task]]
+slug = "vtc/events/feedback/show"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vtc/events/feedback/show/0.2"
+digest = "sha256:3979c73e03f47e873c39162a96d3e3474b8c8370c02be9176db7b4137627858f"
 
 [[task]]
 slug = "vtc/events/guests/register"

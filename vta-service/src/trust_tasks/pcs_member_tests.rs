@@ -969,6 +969,46 @@ async fn vti_evt_295_an_anonymous_feedback_answer_is_made_through_the_vta() {
     assert_eq!(code(&out), "vta/pcs/member/enrol-request:parametersInvalid");
 }
 
+/// VTI-EVT-313: the form's `anonymity` as `feedback/show/0.2` shows it — the community's
+/// verification key and deployment beside its identity and class — passed as the parameters is
+/// enough to enrol for the form's class, with no credential of the period, as a guest's or a
+/// persona's agent would have none. A form read at 0.1 shows no key, and then nothing names one.
+#[tokio::test]
+async fn vti_evt_313_the_forms_own_key_is_enough_to_enrol() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    crate::contexts::create_context(&state.contexts_ks, "member", "member")
+        .await
+        .unwrap();
+    let auth = claims("did:key:z6MkMember", Role::Admin, "member");
+    let member = persona(&state, "membership-key").await;
+    let issuer = ClassIssuer::derive(COMMUNITY, &[7; 32]).unwrap();
+    let label = vti_vetting_pcs::events::feedback_class(FORM);
+
+    // At 0.1 the form names no key, and nothing else does here.
+    let mut at_0_1 = form_enrol(&issuer, &member, json!({}));
+    at_0_1.payload["parameters"] = json!({});
+    let out = handle_member_enrol_request_v0_2(&state, &auth, at_0_1).await;
+    assert_eq!(code(&out), "vta/pcs/member/enrol-request:parametersInvalid");
+
+    // At 0.2 the form's own anonymity is enough.
+    let mut shown = form(&issuer, "anonymous")["anonymity"].clone();
+    shown["verificationKey"] = json!(issuer.verification_key().unwrap());
+    shown["deployment"] = json!(format!("vtc-events:{COMMUNITY}"));
+    let mut at_0_2 = form_enrol(&issuer, &member, json!({}));
+    at_0_2.payload["parameters"] = shown;
+    let request =
+        ok(&handle_member_enrol_request_v0_2(&state, &auth, at_0_2).await)["document"].clone();
+    let mut rng = vti_vetting_pcs::rand::thread_rng();
+    issuer
+        .issue(
+            &label,
+            request["payload"]["pcsIdentity"].as_str().unwrap(),
+            request["payload"]["request"].as_str().unwrap(),
+            &mut rng,
+        )
+        .expect("the community issues against the form's key");
+}
+
 /// VTI-EVT-295: on an anonymous event, enrolling for its form needs a credential for a live
 /// class of the event's audience.
 #[tokio::test]
