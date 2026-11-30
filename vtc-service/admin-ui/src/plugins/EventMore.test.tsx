@@ -3,17 +3,20 @@
 // roster (VTI-EVT-244), a poll closed into a draft (VTI-EVT-273), and a booking page made with
 // the tiers it offers (VTI-BKG-001, 010).
 
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { CALENDARS_LIST, HOSTS_LIST, SHOW } from "@/lib/events";
 import {
   ATTACHMENTS_ADD,
   ATTACHMENTS_LIST,
+  BOOKING_HOSTS_ACCEPT,
+  BOOKING_HOSTS_LEAVE,
   BOOKING_PAGES_CREATE,
   BOOKING_PAGES_LIST,
   BOOKING_PAGES_SHOW,
   BOOKINGS_LIST,
+  DIRECTORY_CARD_SHOW,
   MEETING_ACTIONS_LIST,
   MEETING_AGENDA,
   MEETING_ROLES_APPOINT,
@@ -226,5 +229,78 @@ describe("booking pages in the console", () => {
     const sent = sentPayloads(requests, BOOKING_PAGES_CREATE)[0] as { title: string; meetingTypes: { tiers: { tier: string; approvalRequired?: boolean }[] }[] };
     expect(sent.title).toBe("Office hours");
     expect(sent.meetingTypes[0]!.tiers).toEqual([{ tier: "members" }, { tier: "guests", approvalRequired: true }]);
+  });
+});
+
+describe("team booking pages in the console", () => {
+  const OTHER = "dir_R8n3L0yWc5Ua9MqSAAAAAA";
+  const card = (entryId: string) => ({ card: { entryId, fields: {} }, missingRequired: [] });
+  const teamPage = (extra: object = {}) => ({
+    pageId: PAGE,
+    title: "Office hours with the team",
+    host: OTHER,
+    availability: { timeZone: "Europe/London", weekly: [] },
+    meetingTypes: [{ meetingTypeId: "call", title: "A call", lengthMinutes: 30, tiers: [{ tier: "members" }] }],
+    team: { mode: "roundRobin", hosts: [{ entryId: ENTRY, state: "invited" }] },
+    createdAt: "2099-11-01T09:00:00Z",
+    updatedAt: "2099-11-01T09:00:00Z",
+    ...extra,
+  });
+
+  it("shows an invitation to host and accepts it with this console's key (VTI-BKG-061)", async () => {
+    const requests = mockFetch([
+      ...ROUTES,
+      taskRoute(DIRECTORY_CARD_SHOW, card(ENTRY)),
+      taskRoute(BOOKING_PAGES_LIST, { items: [teamPage()] }),
+      taskRoute(BOOKING_HOSTS_ACCEPT, { changed: true, page: teamPage({ team: { mode: "roundRobin", hosts: [{ entryId: ENTRY, state: "accepted" }] } }) }),
+    ]);
+    renderWithProviders(<Events />, { route: "/events/booking", path: "/events/*", whoami: whoamiWith(["vtc.events.manage"]) });
+    expect(await screen.findByRole("heading", { name: "Invitations to host" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    await waitFor(() => expect(sentPayloads(requests, BOOKING_HOSTS_ACCEPT)).toEqual([{ pageId: PAGE }]));
+  });
+
+  it("makes a collective team page inviting a member (VTI-BKG-060)", async () => {
+    const requests = mockFetch([
+      taskRoute(ENTRIES, {
+        items: [
+          { entryId: ENTRY, fields: { displayName: "Ada Lovelace", did: "did:key:z6MkAda" } },
+          { entryId: OTHER, fields: { displayName: "Grace Hopper", did: "did:key:z6MkGrace" } },
+        ],
+      }),
+      ...ROUTES,
+      taskRoute(DIRECTORY_CARD_SHOW, card(ENTRY)),
+      taskRoute(BOOKING_PAGES_CREATE, { page: teamPage({ host: ENTRY, team: { mode: "collective", hosts: [{ entryId: OTHER, state: "invited" }] } }) }),
+      taskRoute(BOOKING_PAGES_SHOW, { page: teamPage({ host: ENTRY, team: { mode: "collective", hosts: [{ entryId: OTHER, state: "invited" }] } }) }),
+      taskRoute(BOOKINGS_LIST, { items: [] }),
+    ]);
+    renderWithProviders(<Events />, { route: "/events/booking/new", path: "/events/*", whoami: whoamiWith(["vtc.events.manage"]) });
+    fireEvent.change(await screen.findByPlaceholderText("Book a call with me"), { target: { value: "Office hours" } });
+    fireEvent.click(screen.getByLabelText("Host this page with other members"));
+    fireEvent.click(screen.getByLabelText(/^Everyone together/));
+    const create = screen.getByRole("button", { name: "Create page" }) as HTMLButtonElement;
+    expect(create.disabled).toBe(true); // a team page names at least one invitee
+    fireEvent.change(screen.getByPlaceholderText("Find a member by name or DID…"), { target: { value: "Grace" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Choose" }));
+    fireEvent.click(screen.getByRole("button", { name: "Create page" }));
+    await waitFor(() => expect(sentPayloads(requests, BOOKING_PAGES_CREATE)).toHaveLength(1));
+    expect(sentPayloads(requests, BOOKING_PAGES_CREATE)[0]).toMatchObject({ team: { mode: "collective", invite: [OTHER] } });
+  });
+
+  it("lets a host stop hosting a page they do not own, without its editor (VTI-BKG-062, 066)", async () => {
+    const page = teamPage({ team: { mode: "roundRobin", hosts: [{ entryId: ENTRY, state: "accepted" }] } });
+    const requests = mockFetch([
+      ...ROUTES,
+      taskRoute(DIRECTORY_CARD_SHOW, card(ENTRY)),
+      taskRoute(BOOKING_PAGES_SHOW, { page }),
+      taskRoute(BOOKINGS_LIST, { items: [] }),
+      taskRoute(BOOKING_HOSTS_LEAVE, { changed: true, bookingsReassigned: 2, bookingsCancelled: 0 }),
+    ]);
+    renderWithProviders(<Events />, { route: `/events/booking/${PAGE}`, path: "/events/*", whoami: whoamiWith(["vtc.events.manage"]) });
+    fireEvent.click(await screen.findByRole("button", { name: /Stop hosting/ }));
+    expect(screen.queryByRole("button", { name: "Save page" })).toBeNull();
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Stop hosting" }));
+    await waitFor(() => expect(sentPayloads(requests, BOOKING_HOSTS_LEAVE)).toEqual([{ pageId: PAGE }]));
   });
 });

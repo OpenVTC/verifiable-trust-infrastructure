@@ -1374,7 +1374,7 @@ When adding a flow, add it here and a line to the root index.
   identity, minted at publish, is.
 - **Not yet**: nothing of the plan's phases 1 – 7 at the community beyond team booking pages —
   see the design note. The console and portal screens for meetings, attachments, polls and
-  booking pages are `admin-ui/src/plugins/eventMore.tsx` and `admin-ui/src/members/EventsMore.tsx`. A revoked invitation is kept, so the sweeper never
+  booking pages, team pages and invitations to host included, are `admin-ui/src/plugins/eventMore.tsx` and `admin-ui/src/members/EventsMore.tsx`. A revoked invitation is kept, so the sweeper never
   re-invites from it.
 - **Code**: `vtc-service/src/community_events/{mod,hosts,policy,invitations,identity,door,tickets,series}.rs`,
   `vtc-service/src/trust_tasks/community_event_tasks.rs` (not `event_tasks.rs`, which is the

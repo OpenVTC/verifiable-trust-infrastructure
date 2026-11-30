@@ -4,8 +4,10 @@
 //                            and what the hosts attached, with an opt-in room's enter and leave
 //   #/events (Actions tab)   the member's own action items, across meetings
 //   #/events/polls/<id>      a scheduling poll: the member's answers, replacing their last
-//   #/book                   booking pages the member may book, and their own bookings
-//   #/book/<pageId>          one page: its meeting types, open slots, booking
+//   #/book                   booking pages the member may book, their own bookings, and their
+//                            invitations to host a team page (answered from the console)
+//   #/book/<pageId>          one page: its meeting types, its team as a booker sees it, open
+//                            slots, booking
 //
 // Signed by this browser's portal key for the member — only the member's own acts and reads
 // (see `events-more-api.ts`). Nothing is shown the community did not answer: who entered an
@@ -19,19 +21,22 @@ import { CalendarClock, Clock, DoorOpen, FileText, Gavel, ListChecks, Paperclip,
 import { useConfirm } from "@/components/ConfirmDialog";
 import { formatWhen, viewerZone } from "@/lib/event-time";
 
-import { DirectoryError } from "./directory-api";
+import { DirectoryError, showCard, showEntry } from "./directory-api";
 import { eventHref, eventsHref, type CommunityEvent, type MyRegistration } from "./events-api";
 import {
   CHOICE_WORDS,
+  TEAM_MODE_WORDS,
   TIER_WORDS,
   answerPoll,
   book,
   bookHref,
   bookingPageHref,
   cancelBooking,
+  consoleBookingPageHref,
   enterRoom,
   leaveRoom,
   listAttachments,
+  listHostingInvitations,
   listMyActions,
   listMyBookings,
   listPages,
@@ -44,10 +49,11 @@ import {
   type ActionStatus,
   type Attachment,
   type Booking,
+  type BookingPage,
   type PollChoice,
   type Slot,
 } from "./events-more-api";
-import { Crumbs } from "./member-card";
+import { Crumbs, nameOf } from "./member-card";
 
 const KEY = ["events", "more"] as const;
 
@@ -393,6 +399,7 @@ export function BookPage() {
           only if you chose to.
         </p>
       </section>
+      <HostingInvitations />
       <section className="bw-section" aria-label="Your bookings">
         <h2>Your bookings</h2>
         {mine.isPending && <p className="muted">Loading…</p>}
@@ -426,6 +433,82 @@ export function BookPage() {
         </div>
       </section>
     </main>
+  );
+}
+
+/** The member's own directory entry: who they are on a team page. */
+function useMyEntryId() {
+  const q = useQuery({ queryKey: ["directory", "card"], queryFn: showCard, retry: false });
+  return q.data?.card.entryId ?? null;
+}
+
+/** Invitations to host a team page (VTI-BKG-068, 069): an invitation shows only that it is one,
+ *  in this community, and the page's identifier, until the member opens the page. It is answered
+ *  in the console, signed with the member's own key — never this portal's (VTI-BKG-061). */
+function HostingInvitations() {
+  const me = useMyEntryId();
+  const q = useQuery({
+    queryKey: [...KEY, "hosting-invitations", me],
+    queryFn: () => listHostingInvitations(me!),
+    enabled: !!me,
+    retry: false,
+  });
+  if (!q.data || q.data.length === 0) return null;
+  return (
+    <section className="bw-section" aria-label="Invitations to host">
+      <h2>Invited to host a booking page</h2>
+      <p className="muted">
+        A member invited you to host a booking page with them. Nobody is offered time with you, and nobody books you, unless you
+        accept. You accept or decline in the console, which signs as you.
+      </p>
+      <ul className="ev-bookings">
+        {q.data.map((pageId) => (
+          <li key={pageId}>
+            <code>{pageId}</code>{" "}
+            <span className="ev-rsvp-actions">
+              <a className="btn btn-ghost btn-sm" href={bookingPageHref(pageId)}>
+                Open the page
+              </a>
+              <a className="btn btn-primary btn-sm" href={consoleBookingPageHref(pageId)}>
+                Answer in the console
+              </a>
+            </span>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+/** A team page's host, by directory entry, as the member may see them. */
+function HostName({ entryId }: { entryId: string }) {
+  const q = useQuery({ queryKey: ["directory", "entry", entryId], queryFn: () => showEntry(entryId), retry: false });
+  const name = q.data ? nameOf((q.data.entry.fields ?? {}) as Record<string, unknown>) : null;
+  return <>{name ?? "A member"}</>;
+}
+
+/** A team page as a booker sees it (VTI-BKG-060, 063, 064): its mode, and on a collective page
+ *  the hosts who accepted. Never an invitee, and never which host a round-robin page books —
+ *  shown exactly as the community answers it. */
+function TeamLine({ team }: { team: NonNullable<BookingPage["team"]> }) {
+  const accepted = team.hosts.filter((h) => h.state === "accepted");
+  return (
+    <p className="muted">
+      Hosted by a team. You meet: {TEAM_MODE_WORDS[team.mode].toLowerCase()}
+      {team.mode === "collective" && accepted.length > 0 && (
+        <>
+          {" "}
+          — the page's owner with{" "}
+          {accepted.map((h, i) => (
+            <span key={h.entryId}>
+              {i > 0 ? ", " : ""}
+              <HostName entryId={h.entryId} />
+            </span>
+          ))}
+        </>
+      )}
+      .
+    </p>
   );
 }
 
@@ -504,6 +587,7 @@ function Slots({
 /** `#/book/<pageId>`: one page, its meeting types, and booking a slot (VTI-BKG-030 – 040). */
 export function BookingPageView({ pageId }: { pageId: string }) {
   const qc = useQueryClient();
+  const me = useMyEntryId();
   const q = useQuery({ queryKey: [...KEY, "page", pageId], queryFn: () => showPage(pageId), retry: false });
   const [typeId, setTypeId] = useState<string | null>(null);
   const [slot, setSlot] = useState<Slot | null>(null);
@@ -544,8 +628,18 @@ export function BookingPageView({ pageId }: { pageId: string }) {
         <p className="eyebrow">Booking page{tier ? ` · ${TIER_WORDS[tier].toLowerCase()}` : ""}</p>
         <h1>{page.title}</h1>
         {page.description && <p className="lead">{page.description}</p>}
+        {page.team && <TeamLine team={page.team} />}
         <p className="muted">Times in your zone ({viewerZone()}).</p>
       </section>
+      {me && page.team?.hosts.some((h) => h.entryId === me && h.state === "invited") && (
+        <section className="bw-section" role="note" aria-label="Your invitation">
+          <h2>You are invited to host this page</h2>
+          <p className="muted">You accept or decline in the console, which signs as you. Until then nobody books you.</p>
+          <a className="btn btn-primary btn-sm" href={consoleBookingPageHref(pageId)}>
+            Answer in the console
+          </a>
+        </section>
+      )}
       {done ? (
         <section className="bw-section" role="status">
           <h2>{done.booking.status === "pending" ? "Requested" : "Booked"}</h2>

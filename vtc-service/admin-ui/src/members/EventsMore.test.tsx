@@ -12,6 +12,9 @@ const send = vi.fn();
 vi.mock("./directory-api", async (orig) => ({
   ...(await orig<typeof import("./directory-api")>()),
   send: (...a: unknown[]) => send(...a),
+  // The module's own readers call its unmocked `send`; route them through the mock as well.
+  showCard: () => send("https://trusttasks.org/spec/vtc/directory/card/show/0.1", {}),
+  showEntry: (entryId: string) => send("https://trusttasks.org/spec/vtc/directory/entries/show/0.1", { entryId }),
 }));
 
 import { AttachmentsPanel, BookPage, BookingPageView, MeetingPanel, MyActions, PollPage } from "./EventsMore";
@@ -32,6 +35,7 @@ import {
   disclosureDigest,
 } from "./events-more-api";
 import type { CommunityEvent, MyRegistration } from "./events-api";
+import { CARD_SHOW_TASK, ENTRIES_SHOW_TASK } from "./directory-api";
 import { routeOf } from "./Portal";
 
 const EVENT_ID = "evt_W5k2N8xRb3Qz7TpLAAAAAA";
@@ -246,5 +250,61 @@ describe("booking", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Cancel booking" }));
     await waitFor(() => expect(sent(CANCEL_TASK)).toEqual([{ bookingId: "bkg_1" }]));
     expect(sent(BOOKINGS_TASK)[0]).toMatchObject({ role: "booker" });
+  });
+});
+
+describe("team booking pages in the portal", () => {
+  const OWNER = "dir_R8n3L0yWc5Ua9MqSAAAAAA";
+  const HOST = "dir_S9o4M1zXd6Vb0NrTAAAAAA";
+  const INVITEE = "dir_T0p5N2aYe7Wc1OsUAAAAAA";
+  const teamPage = (team: object) => ({
+    pageId: PAGE,
+    title: "Board office hours",
+    host: OWNER,
+    availability: { timeZone: "Europe/London", weekly: [] },
+    meetingTypes: [{ meetingTypeId: "call", title: "A call", lengthMinutes: 30, tiers: [{ tier: "members" }] }],
+    team,
+    createdAt: "2099-11-01T09:00:00Z",
+    updatedAt: "2099-11-01T09:00:00Z",
+  });
+
+  it("shows an invitation to host by the page's identifier alone, answered in the console (VTI-BKG-061, 069)", async () => {
+    answer({
+      [CARD_SHOW_TASK]: { card: { entryId: ENTRY, fields: {} }, missingRequired: [] },
+      [PAGES_LIST_TASK]: (p: unknown) =>
+        (p as { mine?: boolean }).mine
+          ? { items: [teamPage({ mode: "roundRobin", hosts: [{ entryId: ENTRY, state: "invited" }] })] }
+          : { items: [] },
+      [BOOKINGS_TASK]: { items: [] },
+    });
+    renderPage(<BookPage />);
+    expect(await screen.findByRole("heading", { name: "Invited to host a booking page" })).toBeTruthy();
+    expect(screen.getByText(PAGE)).toBeTruthy();
+    expect(screen.queryByText("Board office hours")).toBeNull();
+    expect(screen.getByRole("link", { name: "Answer in the console" }).getAttribute("href")).toBe(`/admin/events/booking/${PAGE}`);
+    expect(screen.getByRole("link", { name: "Open the page" }).getAttribute("href")).toBe(`#/book/${PAGE}`);
+    expect(sent(PAGES_LIST_TASK)).toContainEqual({ mine: true, limit: 100 });
+  });
+
+  it("shows a booker a collective page's accepted hosts, never one invited (VTI-BKG-060, 064)", async () => {
+    answer({
+      [CARD_SHOW_TASK]: { card: { entryId: ENTRY, fields: {} }, missingRequired: [] },
+      [PAGES_SHOW_TASK]: {
+        page: teamPage({
+          mode: "collective",
+          hosts: [
+            { entryId: HOST, state: "accepted" },
+            { entryId: INVITEE, state: "invited" },
+          ],
+        }),
+        tier: "members",
+      },
+      [ENTRIES_SHOW_TASK]: (p: unknown) => ({ entry: { entryId: (p as { entryId: string }).entryId, fields: { displayName: "Grace Hopper" } } }),
+      [SLOTS_TASK]: { meetingTypeId: "call", tier: "members", timeZone: "Europe/London", slots: [] },
+    });
+    renderPage(<BookingPageView pageId={PAGE} />);
+    expect(await screen.findByText(/all of its hosts together/)).toBeTruthy();
+    expect(await screen.findByText("Grace Hopper")).toBeTruthy();
+    expect(sent(ENTRIES_SHOW_TASK)).toEqual([{ entryId: HOST }]);
   });
 });

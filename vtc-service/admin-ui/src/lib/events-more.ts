@@ -13,10 +13,13 @@ import type {
   BookingPagesCreatePayload,
   BookingPagesCreateResponse,
   BookingPagesDeleteResponse,
+  BookingPagesHostsAcceptResponse,
+  BookingPagesHostsLeaveResponse,
   BookingPagesListResponse,
   BookingPagesShowResponse,
   BookingPagesUpdatePayload,
   BookingPagesUpdateResponse,
+  DirectoryCardShowResponse,
   EventAttachmentsAddPayload,
   EventAttachmentsAddResponse,
   EventAttachmentsListResponse,
@@ -67,6 +70,9 @@ export const BOOKING_PAGES_UPDATE = "https://trusttasks.org/spec/vtc/booking/pag
 export const BOOKING_PAGES_DELETE = "https://trusttasks.org/spec/vtc/booking/pages/delete/0.1";
 export const BOOKING_PAGES_LIST = "https://trusttasks.org/spec/vtc/booking/pages/list/0.2";
 export const BOOKING_PAGES_SHOW = "https://trusttasks.org/spec/vtc/booking/pages/show/0.2";
+export const BOOKING_HOSTS_ACCEPT = "https://trusttasks.org/spec/vtc/booking/pages/hosts/accept/0.1";
+export const BOOKING_HOSTS_LEAVE = "https://trusttasks.org/spec/vtc/booking/pages/hosts/leave/0.1";
+export const DIRECTORY_CARD_SHOW = "https://trusttasks.org/spec/vtc/directory/card/show/0.1";
 export const BOOKINGS_LIST = "https://trusttasks.org/spec/vtc/booking/bookings/list/0.1";
 export const BOOKINGS_CANCEL = "https://trusttasks.org/spec/vtc/booking/bookings/cancel/0.1";
 
@@ -93,6 +99,11 @@ export type Tier = TierRule["tier"];
 export type WeeklyWindow = BookingPageDraft["availability"]["weekly"][number];
 export type Weekday = WeeklyWindow["day"];
 export type Booking = BookingListResponse["items"][number];
+export type BookingTeam = NonNullable<BookingPage["team"]>;
+export type TeamMode = BookingTeam["mode"];
+export type TeamHost = BookingTeam["hosts"][number];
+/** The signer's place on a page: its owner, an accepted host, or invited to host (VTI-BKG-061). */
+export type PageStanding = "owner" | "host" | "invited";
 
 export const MEETING_KEY = ["events", "meeting"] as const;
 export const BOOKING_KEY = ["booking"] as const;
@@ -280,9 +291,45 @@ export async function listHostBookings(pageId: string): Promise<Booking[]> {
   return out;
 }
 
+/** The signer's own directory entry: who they are on a page's team. `null` where the community
+ *  answers no card for them. */
+export const myEntryId = () =>
+  postSignedRead<DirectoryCardShowResponse>(DIRECTORY_CARD_SHOW, {})
+    .then((r) => r.card.entryId)
+    .catch(() => null);
+
+/** The signer's standing on a page, from the page as the community answers it: the owner is its
+ *  `host`; the others are its team's hosts, each `invited` or `accepted` (VTI-BKG-060, 061). */
+export function standingOn(page: BookingPage, me: string | null | undefined): PageStanding | null {
+  if (!me) return null;
+  if (page.host === me) return "owner";
+  const h = page.team?.hosts.find((x) => x.entryId === me);
+  if (!h) return null;
+  return h.state === "accepted" ? "host" : "invited";
+}
+
+/** Accept an invitation to host a team page, signed with this console's key — the member's own,
+ *  never a portal's (VTI-BKG-061). */
+export const acceptHosting = (pageId: string) =>
+  postSignedTrustTask<BookingPagesHostsAcceptResponse>(BOOKING_HOSTS_ACCEPT, { pageId });
+
+/** Stop hosting a team page, or decline an invitation to; the owner cannot (VTI-BKG-066). */
+export const leaveHosting = (pageId: string) =>
+  postSignedTrustTask<BookingPagesHostsLeaveResponse>(BOOKING_HOSTS_LEAVE, { pageId });
+
 /** The host cancels a booking on their page, at any time (VTI-BKG-052). */
 export const cancelBooking = (bookingId: string, reason?: string) =>
   postSignedTrustTask<BookingCancelResponse>(BOOKINGS_CANCEL, { bookingId, ...(reason ? { reason } : {}) });
+
+export const MODE_LABEL: Record<TeamMode, string> = {
+  roundRobin: "Round robin",
+  collective: "Everyone together",
+};
+
+export const MODE_DETAIL: Record<TeamMode, string> = {
+  roundRobin: "Each booking goes to one host who is free, chosen by the community — the booker never chooses.",
+  collective: "A slot is offered only when every host is free, and the booking includes them all.",
+};
 
 export const TIER_LABEL: Record<Tier, string> = {
   members: "Members",

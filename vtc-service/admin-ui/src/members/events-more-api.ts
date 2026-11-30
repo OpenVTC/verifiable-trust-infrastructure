@@ -6,7 +6,9 @@
 // to them (VTI-EVT-266), entering and leaving an opt-in room as the identifier they registered by
 // (VTI-EVT-246), answering a poll (VTI-EVT-271), and booking, rescheduling and cancelling as a
 // booker (VTI-BKG-030 – 052). Running a meeting, attaching things and keeping a booking page take
-// the member's own key (VTI-EVT-095, VTI-BKG-001) — the console, not this portal.
+// the member's own key (VTI-EVT-095, VTI-BKG-001) — the console, not this portal — and so does
+// accepting or leaving a team page's hosting (VTI-BKG-061, 066): this portal shows an invitation
+// and sends the member to the console to answer it.
 
 import type {
   BookingBookPayload,
@@ -115,6 +117,25 @@ export const CHOICE_WORDS: Record<PollChoice, string> = { yes: "Yes", ifNeedBe: 
 export const listPages = () => send<BookingPagesListResponse>(PAGES_LIST_TASK, { limit: 100 }).then((r) => r.items);
 
 export const showPage = (pageId: string) => send<BookingPagesShowResponse>(PAGES_SHOW_TASK, { pageId });
+
+/** The team pages the member is invited to host and has not accepted (VTI-BKG-061): from the
+ *  community's own record (`pages/list` `mine`), by the member's own directory entry. Only the
+ *  community and each page's identifier are shown until the member opens one (VTI-BKG-069). */
+export async function listHostingInvitations(myEntryId: string): Promise<string[]> {
+  const r = await send<BookingPagesListResponse>(PAGES_LIST_TASK, { mine: true, limit: 100 });
+  return r.items
+    .filter((p) => p.host !== myEntryId && p.team?.hosts.some((h) => h.entryId === myEntryId && h.state === "invited"))
+    .map((p) => p.pageId);
+}
+
+/** Where the member accepts or declines an invitation to host: the console, which signs with the
+ *  member's own key. Accepting is never signed with this portal's key (VTI-BKG-061). */
+export const consoleBookingPageHref = (pageId: string) => `/admin/events/booking/${encodeURIComponent(pageId)}`;
+
+export const TEAM_MODE_WORDS: Record<NonNullable<BookingPage["team"]>["mode"], string> = {
+  roundRobin: "One of its hosts, chosen by the community",
+  collective: "All of its hosts together",
+};
 
 /** The open slots of one meeting type over the next `days` days. Nobody is told why a slot is
  *  missing (VTI-BKG-041). */

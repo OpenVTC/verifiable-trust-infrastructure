@@ -160,8 +160,27 @@ or its owner leaving the community, cancels every booking on it that has not sta
 ## Not yet
 
 - A guest's booking from the page's link in a browser: a guest books with their own agent.
-- Team pages in the console and the portal: they keep and book a page as one host does.
+- The portal reading a `bookingHost` notification the member's agent holds: the agent passes the
+  portal only election notifications today, so the portal reads an invitation to host from the
+  community's own record instead (below).
 
 The pages are in the console (*Events → My booking pages*, kept with the operator's own console
 key) and the member portal (`#/book`, booking as a member); see
 [`events.md`](events.md#pages).
+
+### Team pages on screen
+
+- **Console.** A new page may be made a team page: its mode (*Round robin* or *Everyone
+  together*), fixed from then on, and up to seven members invited to host (VTI-BKG-060). On a
+  saved team page its owner sees every host and their state and busy-time supply, invites more
+  and removes hosts; both are sent with *Save page* (`invite`, `removeHosts`). A page the
+  operator hosts or is invited to host but does not own opens read only, with *Accept*,
+  *Decline* or *Stop hosting* (`pages/hosts/accept`, `pages/hosts/leave`), signed with the
+  console key — the member's own (VTI-BKG-061, 066). *My booking pages* lists invitations to
+  host first. Which pages are the operator's is read from their own directory card
+  (`vtc/directory/card/show`).
+- **Portal.** `#/book` lists the member's invitations to host by the page's identifier alone,
+  until they open the page (VTI-BKG-069), read from `pages/list` with `mine`; *Answer in the
+  console* sends them to the console's page, because accepting is never signed with the portal's
+  key (VTI-BKG-061). A page's booker sees its mode and, on a collective page, the hosts who
+  accepted — exactly as the community answers it, never an invitee (VTI-BKG-064).
