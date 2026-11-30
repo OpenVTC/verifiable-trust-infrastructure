@@ -100,7 +100,7 @@ aws-config = { workspace = true, optional = true }
 # same feature as the SDK deps above so it is present exactly when they are.
 aws-smithy-types = { workspace = true, optional = true }
 # GCP Secret Manager backend (gcp-secrets feature).
-google-cloud-secretmanager-v1 = { version = "1", optional = true }
+google-cloud-secretmanager-v1 = { version = "2", optional = true }
 bytes = { version = "1", optional = true }
 # Azure Key Vault backend (azure-secrets feature).
 azure_security_keyvault_secrets = { workspace = true, optional = true }
