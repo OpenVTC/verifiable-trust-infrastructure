@@ -9,11 +9,12 @@ use affinidi_tdk::common::TDKSharedState;
 use affinidi_tdk::common::config::TDKConfig;
 use affinidi_tdk::messaging::config::ATMConfig;
 use affinidi_tdk::messaging::profiles::ATMProfile;
+use affinidi_tdk::messaging::protocols::message_pickup::UnprocessableMessage;
 use affinidi_tdk::messaging::{ATM, DidCommTransport};
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use affinidi_tdk::secrets_resolver::{SecretsResolver, ThreadedSecretsResolver};
 use futures_util::StreamExt;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tracing::{debug, error, info, warn};
 
 use serde_json::json;
@@ -180,7 +181,15 @@ async fn build_messaging(
     tsp_relationships_ks: KeyspaceHandle,
     did_resolver: Option<DIDCacheClient>,
     did_cache: &vti_common::config::DidCacheConfig,
-) -> Result<(Arc<MessagingService>, Arc<ATM>, Arc<ATMProfile>), String> {
+) -> Result<
+    (
+        Arc<MessagingService>,
+        Arc<ATM>,
+        Arc<ATMProfile>,
+        Option<broadcast::Receiver<UnprocessableMessage>>,
+    ),
+    String,
+> {
     // One DID-document cache for the whole node. This TDK used to build its
     // own on the SDK defaults, so every DIDComm and TSP message on the mediator
     // socket was checked against a second cache — one the REST and Trust Task
@@ -235,6 +244,11 @@ async fn build_messaging(
     )
     .await
     .map_err(|e| format!("create ATM: {e}"))?;
+    // Subscribed before the websocket can deliver anything: the SDK reports a
+    // frame it could not unpack on a broadcast channel, which reaches only the
+    // receivers that exist when it is sent. Subscribed after the connect, every
+    // frame reported in between went uncounted (`unprocessable_seen`).
+    let unprocessable = atm.get_unprocessable_message_channel();
 
     let profile = ATMProfile::new(
         &atm,
@@ -316,7 +330,7 @@ async fn build_messaging(
         std::time::Duration::from_secs(60 * 60),
         affinidi_messaging_delivery::reap::TERMINAL_RETENTION,
     ));
-    Ok((service, atm, profile))
+    Ok((service, atm, profile, unprocessable))
 }
 
 /// Enable the mediator websocket (bounded) and bind the [`DidCommTransport`]
@@ -507,7 +521,7 @@ pub async fn run_didcomm_service(
     // delivery), and `build_messaging` tears its socket down on every failure,
     // so a retry never leaves a second one duelling for the mediator's slot.
     let mut attempt: u32 = 0;
-    let (service, atm, profile) = loop {
+    let (service, atm, profile, unprocessable) = loop {
         match build_messaging(
             secrets.clone(),
             vtc_did,
@@ -650,7 +664,7 @@ pub async fn run_didcomm_service(
             vti_common::inbox::Escalation::Never,
         )),
     ));
-    let unprocessable = atm.get_unprocessable_message_channel().map(|rx| {
+    let unprocessable = unprocessable.map(|rx| {
         tokio::spawn(vti_common::inbox::run_unprocessable_report(
             rx,
             inbox.clone(),

@@ -937,6 +937,18 @@ mod tests {
         f.signals.0.lock().unwrap().clone()
     }
 
+    /// The signals sent once `expected` have arrived (waiting up to 10 s, since a signal is
+    /// sent from a spawned task that a loaded test runner may not schedule within a fixed
+    /// sleep), then [`signals_after_delay`]'s settling time, so a signal too many still shows.
+    async fn signals_once(f: &Fixture, expected: usize) -> Vec<(String, Value)> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while f.signals.0.lock().unwrap().len() < expected && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        signals_after_delay(f).await
+    }
+
     fn code_of(r: &Refusal) -> &str {
         match r {
             Refusal::Declared { code, .. } => code.code,
@@ -961,17 +973,13 @@ mod tests {
 
         put(&f).await;
         put(&f).await;
-        let sent = signals_after_delay(&f).await;
+        let sent = signals_once(&f, 1).await;
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].0, ADDRESS);
         assert_eq!(sent[0].1, json!({ "roomId": ROOM, "latestVersion": 6 }));
 
         put(&f).await;
-        assert_eq!(
-            signals_after_delay(&f).await.len(),
-            1,
-            "disarmed after firing"
-        );
+        assert_eq!(signals_once(&f, 1).await.len(), 1, "disarmed after firing");
     }
 
     /// A room already past the watermark fires at once on arming.
@@ -981,7 +989,7 @@ mod tests {
         arm(&f, request(json!({ "sinceVersion": 3 })), None)
             .await
             .unwrap();
-        let sent = signals_after_delay(&f).await;
+        let sent = signals_once(&f, 1).await;
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].1["latestVersion"], 9);
     }
@@ -993,7 +1001,7 @@ mod tests {
         arm(&f, request(json!({})), None).await.unwrap();
         assert!(signals_after_delay(&f).await.is_empty());
         put(&f).await;
-        assert_eq!(signals_after_delay(&f).await.len(), 1);
+        assert_eq!(signals_once(&f, 1).await.len(), 1);
     }
 
     /// A cancel ends the watch, and cancelling one the host does not hold succeeds.
@@ -1133,7 +1141,7 @@ mod tests {
             .await
             .unwrap();
         put(&f).await;
-        let sent = signals_after_delay(&f).await;
+        let sent = signals_once(&f, 1).await;
         assert_eq!(sent.len(), 1, "sent without the minute's wait: {sent:?}");
         assert_eq!(sent[0].1["latestVersion"], 2);
     }
@@ -1227,7 +1235,7 @@ mod tests {
         f.watches.set_signal_delay_ms(10, 20);
         put(&f).await;
         put(&f).await;
-        let sent = signals_after_delay(&f).await;
+        let sent = signals_once(&f, 1).await;
         assert_eq!(
             sent.len(),
             1,
@@ -1365,7 +1373,7 @@ mod tests {
         assert_eq!(f.watches.end_live_watches(ROOM).await, 1);
         f.watches.set_signal_delay_ms(10, 20);
         put(&f).await;
-        let all = signals_after_delay(&f).await;
+        let all = signals_once(&f, 1).await;
         assert_eq!(all.len(), 1, "{all:?}");
         assert_eq!(
             all[0].0, "did:peer:2.oneshot",
@@ -1401,7 +1409,7 @@ mod tests {
         assert!(one_shot.get("live").is_none());
         put(&f).await;
         put(&f).await;
-        let all = signals_after_delay(&f).await;
+        let all = signals_once(&f, 1).await;
         assert_eq!(all.len(), 1, "one signal, then disarmed: {all:?}");
     }
 
