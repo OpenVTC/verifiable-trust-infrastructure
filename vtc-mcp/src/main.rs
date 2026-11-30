@@ -50,6 +50,7 @@ mod health;
 mod key_reuse;
 mod listen;
 mod server;
+mod signers;
 mod signin;
 mod workflows;
 

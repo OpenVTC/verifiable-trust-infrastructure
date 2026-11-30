@@ -27,3 +27,16 @@ is a `vti_mcp_common::tool_error::ToolError` returned as a tool result with
 remembered, never past a local policy that denies discovery) and answers
 `notServed` instead of waiting out the reply timeout; when discovery cannot be
 asked, the VTA answers. Never map a `VtaError` to `ErrorData`.
+
+## Events and scheduling via MCP
+
+The calendar (`vta/calendar/*`), hosted events (`vta/events/*`) and the PCS
+engine's event registration (`vta/pcs/member/*`) are reached through
+`vta_call`; `every_scheduling_task_the_vta_pins_is_reachable_through_vta_call`
+(`src/census.rs`) fails on a version pinned and not in
+`vta_sdk::trust_tasks::ALL_URIS`, except `vta/events/invitee/*`, which a host's
+VTA receives through collection and must never be dispatchable. The catalog
+entry carries the specification's own description and `latest` — never a
+hand-written description. What `vta_call` produces for a community
+(`vta/pcs/member/*`, `keys/sign-document`) is sent by `vtc-mcp`'s
+`vtc_send_signed`, unchanged. Docs: `docs/02-vta/vta-mcp.md` §1.1.

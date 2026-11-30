@@ -26,7 +26,7 @@ conveniences with typed schemas:
 
 | Tool | What it does | Risk class |
 |---|---|---|
-| `vta_list_operations` | The catalog of every Trust Task URI `vta_call` can reach, each with its risk class **and this bridge's policy decision** | read-only |
+| `vta_list_operations` | The catalog of every Trust Task URI `vta_call` can reach, each with its description from the pinned specification, `latest` (the newest version the VTA dispatches — the one to send), its risk class **and this bridge's policy decision**; narrowed by slug globs (`patterns: ["vta/calendar/*"]`) | read-only |
 | `vta_call` | Invoke any operation by URI with a JSON payload | *per operation* |
 | `vta_status` | What this bridge is: identity, transports, policy, counters, recent calls | read-only |
 | `vta_supported_tasks` | Which Trust Tasks the connected VTA actually serves (glob-filterable) | read-only |
@@ -51,6 +51,36 @@ Every tool carries MCP **tool annotations** (`readOnlyHint`, `destructiveHint`,
 `idempotentHint`, `openWorldHint`). Hosts render these, and some gate on them. A
 test asserts each annotation agrees with the risk class of the operation the
 tool actually calls, so they cannot quietly drift apart.
+
+### 1.1 The calendar, hosted events and event registration
+
+Every pinned version of the principal's calendar (`vta/calendar/*`), the
+events the principal hosts as a persona (`vta/events/*`) and the PCS engine's
+event registration (`vta/pcs/member/*`) is reachable through `vta_call` — a
+census test fails on one pinned and not routed. What an assistant is asked,
+and where to start:
+
+| Asked | Start with |
+|---|---|
+| "What's on my calendar?" | `vta/calendar/list` (0.3: community events, the events the principal hosts, events a person invited them to, action items) |
+| "Refresh it" / "Remind me" | `vta/calendar/sync`, `vta/calendar/alerts/set` |
+| "Give my calendar app a feed" | `vta/calendar/feeds/create` — **sensitive**: the address it returns once is a bearer capability |
+| "Let Alice's booking page see when I'm busy" | `vta/calendar/busy/share` — **sensitive**: a standing disclosure to a third party |
+| "Host a dinner for my contacts" | `vta/events/create`, `publish`, `invitations/send`, `registrations/list` |
+| Register anonymously or as a persona at a community | `vta/pcs/member/enrol-request` / `enrol-accept` once per period, then `vta/pcs/member/attest` per document — **sensitive**: it signs as the persona or an anonymous registrant. Send what it returns with `vtc-mcp`'s `vtc_send_signed` |
+| An operation `vtc-mcp` refused as the member's own act | `keys/sign-document` over the document `vtc_prepare_document` built (a key of the member's DID, `proofPurpose: "authentication"`), then `vtc_send_signed` |
+
+Cancelling or deleting a hosted event, revoking an invitation or a feed, and
+clearing reminders classify as **destructive**. `vta/events/invitee/*` is not
+in the catalog: an invitee's operations reach the *host's* VTA through its
+collection for the host persona (VTI-NTF-087), never a VTA from its own client.
+
+**Not reachable yet.** Registering for an event *another person* hosts: the
+principal's calendar shows the invitation (`vta/calendar/list` 0.3), but no
+task lets a client ask its own VTA to send `vta/events/invitee/register` (or
+`withdraw`) to the host as the invited identifier, so neither this bridge nor
+any other client can answer an invitation yet. That needs a client-facing task
+specified upstream first.
 
 ---
 

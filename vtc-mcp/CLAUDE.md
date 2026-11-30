@@ -109,3 +109,14 @@ MCP server bridging a Verifiable Trust Community to MCP tools over stdio (or, wi
   the operator through the host whatever `--confirm` says; no host, no
   decision. The decision is this identity vouching for someone else's
   authority (`task-consent/decision` is `Sensitive` in the shared table).
+- **What this bridge must not sign is refused before sending, with the path
+  that signs it** (`src/signers.rs`). Anonymous and persona event
+  registration, class enrolment and anonymous board posts are made by the
+  member's VTA; a persona's withdrawal is signed as the persona; a team-page
+  host's own act never takes the portal's delegated key. `vtc_call` answers
+  these with `needsAnotherSigner` and the path; `vtc_send_signed` sends what
+  the VTA signed **unchanged over the HTTPS door, never the bridge's
+  session** — over the session an anonymous registration would arrive
+  beside the bridge's DID. List an operation here only when the community's
+  own refusal would be opaque or would disclose something; every slug is held
+  to the pinned index. Docs: `docs/03-vtc/vtc-mcp.md` §1.1.
