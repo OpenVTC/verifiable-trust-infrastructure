@@ -447,6 +447,25 @@ fn decode_jwt_key(b64: &str) -> Result<[u8; 32], AppError> {
         })
 }
 
+/// Who committed a restore, as the restore record names them: a DID
+/// (`vta/restore/status` requires one).
+///
+/// An administrator's claim already is one. The offline operator's is not —
+/// `unsafe_local_cli_super_admin` stands for the process that holds this
+/// VTA's keystore and seed, which is trusted to act as the VTA itself — so a
+/// restore it commits is recorded as committed by the VTA: the identity it ran
+/// as, or the backup's when it had none yet.
+fn staged_by(auth_did: &str, running_did: Option<&str>, payload: &BackupPayload) -> String {
+    if auth_did.starts_with("did:") {
+        return auth_did.to_string();
+    }
+    running_did
+        .filter(|d| d.starts_with("did:"))
+        .or(payload.config.vta_did.as_deref())
+        .unwrap_or(auth_did)
+        .to_string()
+}
+
 /// What a caller needs to stage a restore.
 pub struct StageRequest<'a> {
     pub target: &'a BackupTarget<'a>,
@@ -512,7 +531,7 @@ pub async fn stage_import(
     let meta = StageMeta {
         restore_id: restore_id.clone(),
         staged_at: Utc::now(),
-        staged_by: req.auth.did.clone(),
+        staged_by: staged_by(&req.auth.did, running_did.as_deref(), &payload),
         target_environment: req.target.environment,
         cross_identity,
         moved: req.move_identity,
@@ -988,6 +1007,25 @@ pub fn decrypt_backup(
 
 #[cfg(test)]
 pub(crate) mod tests {
+
+    /// A restore is recorded as committed by a DID: the administrator's own,
+    /// or — for the offline operator, which acts as the VTA — the VTA's, or
+    /// the backup's when the VTA had none yet.
+    #[test]
+    fn the_restore_record_names_a_did_for_whoever_staged_it() {
+        let mut payload = v2_payload();
+        payload.config.vta_did = Some("did:example:backup".into());
+        assert_eq!(
+            staged_by("did:key:z6MkAdmin", Some("did:example:running"), &payload),
+            "did:key:z6MkAdmin"
+        );
+        assert_eq!(
+            staged_by("cli:setup", Some("did:example:running"), &payload),
+            "did:example:running"
+        );
+        assert_eq!(staged_by("cli:setup", None, &payload), "did:example:backup");
+    }
+
     use super::*;
     use crate::test_support::{
         TestSeedStore, open_test_store, super_admin_claims, test_app_config,
