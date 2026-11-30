@@ -145,6 +145,20 @@ pub(crate) const SIGNER_RULES: &[(&str, Signer, &str)] = &[
          keys/sign-document on the member's VTA with a key of that DID (proofPurpose \
          authentication), then vtc_send_signed",
     ),
+    (
+        "vtc/events/speakers/accept",
+        Signer::OwnKey,
+        "vtc_prepare_document with issuer set to the identifier the request names (a \
+         persona's DID where the hosts named one), vta_call keys/sign-document on the member's \
+         VTA with a key of that DID (proofPurpose authentication), then vtc_send_signed",
+    ),
+    (
+        "vtc/events/speakers/decline",
+        Signer::OwnKey,
+        "vtc_prepare_document with issuer set to the identifier the request names (a \
+         persona's DID where the hosts named one), vta_call keys/sign-document on the member's \
+         VTA with a key of that DID (proofPurpose authentication), then vtc_send_signed",
+    ),
 ];
 
 /// The rule for `uri`, if this bridge's key may not sign it.

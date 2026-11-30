@@ -796,6 +796,9 @@ const MUTATING_VERBS: &[&str] = &[
     "derive-and-sign",
     "derive-and-sign-document",
     "release",
+    // `vtc/events/sessions/seats/reserve`: holds a seat in a session for the caller's
+    // registration (VTI-EVT-308).
+    "reserve",
     "proxy-login",
     "grant",
     "change-role",

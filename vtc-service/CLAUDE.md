@@ -1230,6 +1230,19 @@ When adding a flow, add it here and a line to the root index.
   announcement. Link codes are 256 random bits, kept only as their SHA-256 digest, answered
   once (`SECRET_RESPONSES`: the response is not recorded for redelivery), and every failure is
   the one `linkInvalid`.
+- **The programme** (`community_events::sessions`, `trust_tasks/community_event_session_tasks.rs`,
+  VTI-EVT-300 – 312): sessions are child records of one event held as minute **offsets from its
+  start** (never instants), so they move with it; `vtc/events/update` refuses a `when` leaving
+  a scheduled session past the end (`sessionOutsideEvent`) and making an event with sessions a
+  series. Registration, tickets, check-in and attendance stay the event's — never add a
+  per-session registration or check-in. A speaker is named only after accepting **signed as
+  the named identifier** (persona or guest included; `own_identifier` refuses the portal key);
+  the `eventSpeaker` notice row is written before sending and `sessions::notices::settle` is
+  its only sender (withdrawn when the hosts end it, lapsing on the party's answer). Seats
+  exist only on a session with `capacity`, are reserved under `WRITE_LOCK`, and are released by
+  `put_registration` the moment a registration stops being `going` — keep that the one place.
+  Who holds a seat follows the roster setting (hosts on `visible` only). Audit by the session's
+  reference only. The anonymous seat tasks are not served yet.
 - **Announcements** (VTI-EVT-120): no `sequence` change, but `updated_at` moves; text never in
   a notification; read by hosts and live registrants only (`notRegistered` otherwise); within
   `[events] announcements_per_day` per event (invitations: `invitations_per_day` per inviter).

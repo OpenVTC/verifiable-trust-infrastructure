@@ -39,6 +39,7 @@ pub mod poll_notices;
 pub mod polls;
 pub mod publication;
 pub mod series;
+pub mod sessions;
 pub mod ticket_door;
 pub mod tickets;
 
@@ -1077,6 +1078,8 @@ pub async fn delete_event(ks: &KeyspaceHandle, id: &str) -> Result<(), AppError>
     }
     ticket_door::forget_used(ks, id).await?;
     attachments::on_event_deleted(ks, id).await?;
+    // Its programme, its requests to speak and its seats (VTI-EVT-311).
+    sessions::on_event_deleted(ks, id).await?;
     ks.remove(evt_key(id)).await
 }
 
@@ -1121,6 +1124,10 @@ pub async fn put_registration(ks: &KeyspaceHandle, reg: &Registration) -> Result
     ks.insert_raw(mreg_key(&reg.entry_id, &held), Vec::new())
         .await?;
     ks.insert(reg_key(&reg.event_id, &slot), reg).await?;
+    // A seat is held only while its registration is `going` (VTI-EVT-308).
+    if reg.status != RegStatus::Going {
+        sessions::release_seats_of(ks, &reg.registration_id).await?;
+    }
     // A room bound to the event follows its roster (VTI-EVT-241).
     crate::groups::bindings::kick();
     Ok(())
@@ -1136,6 +1143,7 @@ pub async fn remove_registration(ks: &KeyspaceHandle, reg: &Registration) -> Res
         Some(o) => format!("{}@{o}", reg.event_id),
         None => reg.event_id.clone(),
     };
+    sessions::release_seats_of(ks, &reg.registration_id).await?;
     ks.remove(rid_key(&reg.registration_id)).await?;
     ks.remove(mreg_key(&reg.entry_id, &held)).await?;
     ks.remove(reg_key(&reg.event_id, &reg.slot())).await
@@ -1457,6 +1465,10 @@ pub fn spawn_sweeper(state: AppState, mut shutdown: tokio::sync::watch::Receiver
             // Team booking page invitations: the one sender of `bookingHost` (VTI-BKG-068).
             if let Err(e) = crate::booking::notices::settle(&state).await {
                 tracing::warn!(error = %e, "booking host notifications could not be settled; the next pass tries again");
+            }
+            // Requests to speak at a session: the one sender of `eventSpeaker` (VTI-EVT-306).
+            if let Err(e) = sessions::notices::settle(&state).await {
+                tracing::warn!(error = %e, "speaker notifications could not be settled; the next pass tries again");
             }
             // Tickets owed, and tickets no longer valid: the one issuer and revoker
             // (VTI-EVT-170, VTI-EVT-172).

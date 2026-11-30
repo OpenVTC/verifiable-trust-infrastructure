@@ -14,6 +14,7 @@
 //! | `registrations/{decide,remove}/0.1`, `hosts/{appoint,remove}/0.1` | the event's hosts — never a portal key |
 //! | `report/0.1` | a member of the event's audience |
 //! | `attachments/{add,remove,list}/0.1` | hosts (a room also `vtc.rooms.manage`); `list` the event's audience, a material only hosts and registrants going ([`attachments`]) |
+//! | `sessions/*`, `speakers/*`, `sessions/seats/*/0.1` | the programme's tasks ([`sessions`]) |
 //! | `checkin/ticket-session/{start,status}/0.1` | the event's door staff and hosts — never a portal key (VTI-EVT-173, [`ce::ticket_door`]) |
 //!
 //! Member acts accept a document signed by the portal's sign-in key for the member's live
@@ -126,6 +127,7 @@ codes! {
     UPDATE_ERR_BADGE_NOT_FOUND = ev_update::BADGE_NOT_FOUND;
     UPDATE_ERR_RECURRENCE_INVALID = ev_update::RECURRENCE_INVALID;
     UPDATE_ERR_RECURRENCE_LOCKED = ev_update::RECURRENCE_LOCKED;
+    UPDATE_ERR_SESSION_OUTSIDE_EVENT = ev_update::SESSION_OUTSIDE_EVENT;
     UPDATE_ERR_REGISTRATION_SCOPE_LOCKED = ev_update::REGISTRATION_SCOPE_LOCKED;
     UPDATE_ERR_IDENTIFIED_LOCKED = ev_update::IDENTIFIED_LOCKED;
     UPDATE_ERR_ANONYMITY_UNAVAILABLE = ev_update::ANONYMITY_UNAVAILABLE;
@@ -339,6 +341,10 @@ pub(crate) mod meetings;
 #[path = "community_event_poll_tasks.rs"]
 pub(crate) mod polls;
 
+/// An event's programme: sessions, speakers and seats (VTI-EVT-300 – 312).
+#[path = "community_event_session_tasks.rs"]
+pub(crate) mod sessions;
+
 /// Bookable resources (`vtc/resources/*`, VTI-RES-001 – 063): a booking for an event follows it.
 #[path = "resource_tasks.rs"]
 pub(crate) mod resources;
@@ -350,6 +356,7 @@ pub(super) fn register(routes: Routes) -> Routes {
     let routes = attachments::register(routes);
     let routes = meetings::register(routes);
     let routes = polls::register(routes);
+    let routes = sessions::register(routes);
     let routes = booking::register(routes);
     let routes = resources::register(routes);
     let routes = on!(routes, cal_create::Payload => |state, ctx, doc| handle_calendar_create(state, ctx, doc));
@@ -2071,6 +2078,30 @@ async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             format!("The recurrence is not usable: {why}."),
             json!({ "member": "recurrence", "reason": why }),
         );
+    }
+    // VTI-EVT-300, 301: an event with sessions is no series, and its time holds every scheduled
+    // session; the sessions move with it, kept as offsets from its start.
+    let scheduled = tri!(
+        &doc,
+        ce::sessions::scheduled_of(&state.events_ks, &ev.event_id).await
+    );
+    if !scheduled.is_empty() {
+        if ev.recurrence.is_some() {
+            return declared_with(
+                &doc,
+                UPDATE_ERR_RECURRENCE_INVALID,
+                "An event with sessions is not made a series: remove its sessions first.",
+                json!({ "member": "recurrence", "reason": "the event has sessions" }),
+            );
+        }
+        if ce::sessions::when_leaves_session_outside(&ev.when, &scheduled) {
+            return declared(
+                &doc,
+                UPDATE_ERR_SESSION_OUTSIDE_EVENT,
+                "A session of this event would run past its end; move or shorten the session \
+                 first. Nothing was changed.",
+            );
+        }
     }
     if let Some(why) = anonymity_problem(&ev) {
         return declared_with(
