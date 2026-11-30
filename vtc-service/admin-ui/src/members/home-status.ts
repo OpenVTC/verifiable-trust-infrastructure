@@ -16,6 +16,7 @@ import { DirectoryError } from "./directory-api";
 import { holdingsOf, type MemberGitView } from "./git-api";
 import { notifiedOnly, stageOf, type ElectionList, type PageNotifiedElection } from "./wallet-elections";
 import { actionableOffers, type PageOffer, type PageRoom } from "./wallet-rooms";
+import { hrefFor, KIND_WORDS, standing, type PageHeldNotification } from "./wallet-notifications";
 
 /** A tile's status line. `attention`: something the member can act on now. */
 export interface Status {
@@ -273,4 +274,17 @@ export function reposStatus(q: Read<MemberGitView>, did: string): Status | "load
   if (namespaces) parts.push(plural(namespaces, "namespace"));
   if (accounts) parts.push(`${plural(accounts, "forge account")} linked`);
   return { text: parts.join(" · "), tone: "ok" };
+}
+
+/** The member's held notifications of the events programme they can still act on (VTI-NTF-064 –
+ *  077), each linked to where it is opened — or, for a request to speak, which has no portal
+ *  page, the events page that answers it. Only the kind and the identifier: a notification
+ *  carries nothing else (VTI-NTF-003). */
+export function notificationsAttention(q: Read<PageHeldNotification[]> | null, now = Date.now()): Attention[] {
+  if (!q?.data) return [];
+  return standing(q.data, undefined, now).map((n) => ({
+    key: `notification-${n.recordId}`,
+    text: KIND_WORDS[n.kind],
+    href: hrefFor(n) ?? "#/events",
+  }));
 }

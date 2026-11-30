@@ -54,6 +54,8 @@ import {
   type Slot,
 } from "./events-more-api";
 import { Crumbs, nameOf } from "./member-card";
+import { useAnswer, useHeld } from "./HeldNotices";
+import { standing } from "./wallet-notifications";
 
 const KEY = ["events", "more"] as const;
 
@@ -443,8 +445,10 @@ function useMyEntryId() {
 }
 
 /** Invitations to host a team page (VTI-BKG-068, 069): an invitation shows only that it is one,
- *  in this community, and the page's identifier, until the member opens the page. It is answered
- *  in the console, signed with the member's own key — never this portal's (VTI-BKG-061). */
+ *  in this community, and the page's identifier, until the member opens the page. Read from the
+ *  community (`pages/list` `mine`) and from the `bookingHost` notifications the member's agent
+ *  holds. It is answered only with the member's own key — never this portal's (VTI-BKG-061): in
+ *  the wallet's own window where the wallet offers it, else in the console. */
 function HostingInvitations() {
   const me = useMyEntryId();
   const q = useQuery({
@@ -453,28 +457,63 @@ function HostingInvitations() {
     enabled: !!me,
     retry: false,
   });
-  if (!q.data || q.data.length === 0) return null;
+  const qc = useQueryClient();
+  const held = useHeld();
+  const { answer, problem, ready } = useAnswer(() => void qc.invalidateQueries({ queryKey: KEY }));
+  const notified = standing(held.q.data ?? [], ["bookingHost"]);
+  const byPage = new Map(notified.map((n) => [n.subjectId, n]));
+  const pageIds = [...new Set([...(q.data ?? []), ...notified.map((n) => n.subjectId)])];
+  if (pageIds.length === 0) return null;
   return (
     <section className="bw-section" aria-label="Invitations to host">
       <h2>Invited to host a booking page</h2>
       <p className="muted">
         A member invited you to host a booking page with them. Nobody is offered time with you, and nobody books you, unless you
-        accept. You accept or decline in the console, which signs as you.
+        accept. Your answer is signed as you — by your wallet, or in the console.
       </p>
+      {problem && (
+        <p className="alert alert-error" role="alert">
+          {problem}
+        </p>
+      )}
       <ul className="ev-bookings">
-        {q.data.map((pageId) => (
-          <li key={pageId}>
-            <code>{pageId}</code>{" "}
-            <span className="ev-rsvp-actions">
-              <a className="btn btn-ghost btn-sm" href={bookingPageHref(pageId)}>
-                Open the page
-              </a>
-              <a className="btn btn-primary btn-sm" href={consoleBookingPageHref(pageId)}>
-                Answer in the console
-              </a>
-            </span>
-          </li>
-        ))}
+        {pageIds.map((pageId) => {
+          const n = byPage.get(pageId);
+          return (
+            <li key={pageId}>
+              <code>{pageId}</code>{" "}
+              <span className="ev-rsvp-actions">
+                <a className="btn btn-ghost btn-sm" href={bookingPageHref(pageId)}>
+                  Open the page
+                </a>
+                {n?.answerable && ready ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={answer.isPending}
+                      onClick={() => answer.mutate({ n, accept: true })}
+                    >
+                      Accept
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      disabled={answer.isPending}
+                      onClick={() => answer.mutate({ n, accept: false })}
+                    >
+                      Decline
+                    </button>
+                  </>
+                ) : (
+                  <a className="btn btn-primary btn-sm" href={consoleBookingPageHref(pageId)}>
+                    Answer in the console
+                  </a>
+                )}
+              </span>
+            </li>
+          );
+        })}
       </ul>
     </section>
   );

@@ -14,7 +14,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ListOrdered, MessageSquareText, Mic } from "lucide-react";
 
 import { DirectoryError } from "./directory-api";
-import type { CommunityEvent, MyRegistration } from "./events-api";
+import { eventHref, eventsHref, type CommunityEvent, type MyRegistration } from "./events-api";
+import { Crumbs } from "./member-card";
 import {
   answerForm,
   consoleSpeakingHref,
@@ -22,6 +23,7 @@ import {
   listSessions,
   releaseSeat,
   reserveSeat,
+  showForm,
   withdrawAnswer,
   type FeedbackAnswerValue,
   type FeedbackAnswers,
@@ -271,5 +273,37 @@ function FormView({ ev, form }: { ev: CommunityEvent; form: FeedbackForm }) {
         </p>
       )}
     </div>
+  );
+}
+
+/** `#/events/feedback/<formId>`: a form an `eventFeedback` notification named (VTI-NTF-076),
+ *  read from the community only now that the member opened it, and answered on its event's page. */
+export function FeedbackFormPage({ formId }: { formId: string }) {
+  const q = useQuery({ queryKey: [...KEY, "form", formId], queryFn: () => showForm(formId), retry: false });
+  return (
+    <main className="home" id="main">
+      <Crumbs trail={[{ label: "Events", href: eventsHref }, { label: "Feedback" }]} />
+      <h1>
+        <MessageSquareText size={18} aria-hidden="true" /> Feedback
+      </h1>
+      {q.isPending && <p className="muted">Loading…</p>}
+      {q.isError && (
+        <p className="alert alert-error" role="alert">
+          {refusal(q.error)}
+        </p>
+      )}
+      {q.isSuccess && q.data === null && <p className="muted">The community shows you no such form.</p>}
+      {q.isSuccess && q.data && (
+        <section className="card ev-feedback">
+          <h2>{q.data.title ?? "A feedback form"}</h2>
+          <p className="muted">{MODE_NOTE[q.data.mode]}</p>
+          <p>
+            <a className="btn btn-primary btn-sm" href={eventHref(q.data.eventId)}>
+              Answer it on the event&rsquo;s page
+            </a>
+          </p>
+        </section>
+      )}
+    </main>
   );
 }

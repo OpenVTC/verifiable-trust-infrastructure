@@ -436,6 +436,10 @@ describe("portal routes", () => {
     expect(routeOf("#/directory")).toEqual({ page: "directory" });
     expect(routeOf("#/card")).toEqual({ page: "card" });
     expect(routeOf("#/groups")).toEqual({ page: "groups" });
+    expect(routeOf("#/events/feedback/fbk_BuildNightDec10Form01")).toEqual({
+      page: "feedback-form",
+      formId: "fbk_BuildNightDec10Form01",
+    });
     expect(routeOf("#/badges")).toEqual({ page: "badges" });
     expect(routeOf("#/badges/new")).toEqual({ page: "make-badge" });
     expect(routeOf("#/badges/bdg_W5k2N8xRb3Qz7TpLAAAAAA")).toEqual({

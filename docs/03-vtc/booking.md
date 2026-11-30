@@ -160,9 +160,6 @@ or its owner leaving the community, cancels every booking on it that has not sta
 ## Not yet
 
 - A guest's booking from the page's link in a browser: a guest books with their own agent.
-- The portal reading a `bookingHost` notification the member's agent holds: the agent passes the
-  portal only election notifications today, so the portal reads an invitation to host from the
-  community's own record instead (below).
 
 The pages are in the console (*Events → My booking pages*, kept with the operator's own console
 key) and the member portal (`#/book`, booking as a member); see
@@ -180,7 +177,11 @@ key) and the member portal (`#/book`, booking as a member); see
   host first. Which pages are the operator's is read from their own directory card
   (`vtc/directory/card/show`).
 - **Portal.** `#/book` lists the member's invitations to host by the page's identifier alone,
-  until they open the page (VTI-BKG-069), read from `pages/list` with `mine`; *Answer in the
-  console* sends them to the console's page, because accepting is never signed with the portal's
-  key (VTI-BKG-061). A page's booker sees its mode and, on a collective page, the hosts who
+  until they open the page (VTI-BKG-069), read from `pages/list` with `mine` and from the
+  `bookingHost` notifications the member's agent holds, which the wallet passes on
+  (`window.vtaWallet.notifications`). Where the wallet can answer one, *Accept* and *Decline*
+  ask it: the member decides in the wallet's own window and the wallet signs as them and sends
+  `pages/hosts/accept` or `leave`. Otherwise *Answer in the console* sends them to the console's
+  page. Accepting is never signed with the portal's key (VTI-BKG-061). A page's booker sees its
+  mode and, on a collective page, the hosts who
   accepted — exactly as the community answers it, never an invitee (VTI-BKG-064).

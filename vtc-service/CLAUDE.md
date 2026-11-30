@@ -701,6 +701,20 @@ When adding a flow, add it here and a line to the root index.
   `declinedInWallet` read the wallet error's `code` first (`REFUSAL_BY_CODE` for Trust Task
   codes, `WALLET_OUTCOME_BY_CODE` for the wallet's own), its words only for an older wallet
   or an unknown code.
+- **Held notifications in the portal** (`src/members/wallet-notifications.ts`,
+  `HeldNotices.tsx`; VTI-NTF-064 – 077): the `event`, `bookingHost`, `schedulingPoll`,
+  `eventFeedback` and `eventSpeaker` notifications the member's agent holds come only from the
+  wallet (`window.vtaWallet.notifications`, vta-browser-plugin #465), feature-detected — a wallet
+  without it leaves every page as it was. The page keeps only the reference (`heldListOf` drops
+  anything else, a sender included), shows a kind and an identifier, and opens the thing from the
+  community only when the member follows the link (`hrefFor`; `#/events/feedback/<formId>` reads
+  `feedback/show` by `formId`). Never render content a notification does not carry
+  (VTI-NTF-003). An invitation to host a team page or to speak is answered **only** through
+  `notifications.answer` — the wallet decides in its own window, signs as the member and sends —
+  or in the console; never with the portal's key (VTI-BKG-061, VTI-EVT-305). A choice made in the
+  wallet's window (`declined`) is no error; a notification gone since the page read it
+  (`notFound`) re-reads the list. The home page's attention list and the Events (*Invitations*)
+  and Book pages share one `member-notifications` query (`useHeld`).
 - **Join page** (`/members/?join`, the landing page's *Join this community*):
   the sign-in page's wallet code, worded for a newcomer, with no
   membership-only option. It changes words only — the wallet decides from

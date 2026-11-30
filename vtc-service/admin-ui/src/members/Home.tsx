@@ -43,6 +43,7 @@ import {
   eventsAttention,
   eventsStatus,
   groupsStatus,
+  notificationsAttention,
   reposStatus,
   roomsAttention,
   roomsStatus,
@@ -51,6 +52,7 @@ import {
 } from "./home-status";
 import { MemberAvatar, nameOf, text } from "./member-card";
 import { Passkeys } from "./Passkeys";
+import { useHeld } from "./HeldNotices";
 import { walletElections } from "./wallet-elections";
 import { walletRooms } from "./wallet-rooms";
 import { formatDate, shortenDid } from "@/lib/format";
@@ -95,6 +97,7 @@ export function Home({ me }: { me: MemberMe }) {
   const badges = useQuery({ queryKey: ["badges", "mine"], queryFn: listMine, retry: false, staleTime: STALE });
   const events = useQuery({ queryKey: ["events", "mine"], queryFn: listMyEvents, retry: false, staleTime: STALE });
   const git = useQuery({ queryKey: ["git", "view"], queryFn: viewRepos, retry: false, staleTime: STALE });
+  const held = useHeld();
 
   const c = card.data?.card;
   const values = (c?.values ?? {}) as Record<string, unknown>;
@@ -109,6 +112,7 @@ export function Home({ me }: { me: MemberMe }) {
     ...boardsAttention(boards, boardHref),
     ...badgesAttention(badges, badgesHref),
     ...eventsAttention(events, eventHref),
+    ...notificationsAttention(held.wallet ? held.q : null),
   ];
 
   return (
