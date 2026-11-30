@@ -162,6 +162,7 @@ const SITES: Site[] = [
   // The member's own action items, the pages they may book and their bookings: one page each.
   { file: "members/events-more-api.ts", site: "{ assignedToMe: true, limit: 100 }", uri: MEETING_ACTIONS, from: ["100"] },
   { file: "members/events-more-api.ts", site: "(PAGES_LIST_TASK, { limit: 100 }", uri: BOOKING_PAGES, from: ["100"] },
+  { file: "members/events-more-api.ts", site: "{ mine: true, limit: 100 }", uri: BOOKING_PAGES, from: ["100"] },
   { file: "members/events-more-api.ts", site: "{ role: \"booker\", limit: 100 }", uri: BOOKINGS, from: ["100"] },
   // The badge pages name members through one page of directory entries.
   { file: "members/Badges.tsx", site: "listEntries({ limit: 100 })", uri: DIRECTORY_ENTRIES, uriFile: "members/directory-api.ts", from: ["100"] },

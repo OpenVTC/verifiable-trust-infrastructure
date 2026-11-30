@@ -5,7 +5,8 @@
 //   /events/:id (Meeting tab)     agenda, chair and secretary, quorum, motions, minutes, action items
 //   /events/:id (Attachments tab) rooms, opt-in rooms, boards, elections and materials
 //   /events/polls                 scheduling polls: make one, read its answers, close it
-//   /events/booking               the operator's own booking pages and the bookings on them
+//   /events/booking               the operator's own booking pages and the bookings on them, the
+//                                 team pages they host and their invitations to host one
 //
 // Every act is signed by this browser's console key (VTI-EVT-095, VTI-BKG-001). Nothing here
 // shows what the community withholds: who entered an opt-in room is never answered, a poll's
@@ -31,9 +32,12 @@ import {
   ATTACHMENT_KIND_LABEL,
   BOOKING_KEY,
   MEETING_KEY,
+  MODE_DETAIL,
+  MODE_LABEL,
   TIER_DETAIL,
   TIER_LABEL,
   WEEKDAYS,
+  acceptHosting,
   addAction,
   addAttachment,
   appointRole,
@@ -43,11 +47,13 @@ import {
   createPage,
   createPoll,
   deletePage,
+  leaveHosting,
   listMeetingActions,
   listAttachments,
   listHostBookings,
   listMyPages,
   motionTemplate,
+  myEntryId,
   openMotion,
   recordMinutes,
   rememberPoll,
@@ -59,6 +65,7 @@ import {
   showMeeting,
   showPage,
   showPoll,
+  standingOn,
   updateAction,
   updateAgenda,
   updatePage,
@@ -69,6 +76,8 @@ import {
   type BookingPageDraft,
   type MeetingRole,
   type MeetingType,
+  type PageStanding,
+  type TeamMode,
   type Tier,
   type WeeklyWindow,
 } from "@/lib/events-more";
@@ -1070,9 +1079,33 @@ function draftOfPage(p: BookingPage): BookingPageDraft {
   };
 }
 
+/** The signer's own directory entry, for telling the pages they keep from those they host. */
+function useMyEntry() {
+  return useQuery({ queryKey: [...BOOKING_KEY, "me"], queryFn: myEntryId, retry: false, staleTime: 300_000 });
+}
+
+const STANDING_LABEL: Record<PageStanding, string> = {
+  owner: "Yours",
+  host: "You host it",
+  invited: "Invited to host",
+};
+
+/** A team page's mode and how many hosts have accepted, or "Just you". */
+function teamSummary(p: BookingPage): string {
+  if (!p.team) return "Just you";
+  const accepted = p.team.hosts.filter((h) => h.state === "accepted").length;
+  return `${MODE_LABEL[p.team.mode]}, ${accepted + 1} host${accepted === 0 ? "" : "s"}`;
+}
+
 export function BookingPagesPage() {
   const pages = useQuery({ queryKey: [...BOOKING_KEY, "mine"], queryFn: listMyPages, retry: false });
+  const me = useMyEntry();
   const items = pages.data ?? [];
+  // Where the community answers no card, every page reads as the operator's own, as before team
+  // pages: the community still refuses whatever the signer may not do.
+  const standing = (p: BookingPage): PageStanding => standingOn(p, me.data) ?? "owner";
+  const invitations = items.filter((p) => standing(p) === "invited");
+  const listed = items.filter((p) => standing(p) !== "invited");
   return (
     <>
       <PageHeader
@@ -1085,26 +1118,240 @@ export function BookingPagesPage() {
           </Link>
         }
       />
+      {invitations.length > 0 && <HostingInvitations pages={invitations} />}
       <section className="card table-card">
-        <DataTable caption="Booking pages" columns={[{ key: "title", label: "Page" }, { key: "types", label: "Meetings" }, { key: "busy", label: "Busy time" }]}>
-          {pages.isSuccess && items.length === 0 && (
+        <DataTable
+          caption="Booking pages"
+          columns={[
+            { key: "title", label: "Page" },
+            { key: "standing", label: "Yours" },
+            { key: "team", label: "Hosts" },
+            { key: "types", label: "Meetings" },
+            { key: "busy", label: "Busy time" },
+          ]}
+        >
+          {pages.isSuccess && listed.length === 0 && (
             <tr>
-              <td colSpan={3}>
-                <EmptyState compact title="You keep no booking pages" />
+              <td colSpan={5}>
+                <EmptyState compact title="You keep or host no booking pages" />
               </td>
             </tr>
           )}
-          {items.map((p) => (
+          {listed.map((p) => (
             <tr key={p.pageId}>
               <td>
                 <Link to={encodeURIComponent(p.pageId)}>{p.title}</Link>
               </td>
+              <td>{STANDING_LABEL[standing(p)]}</td>
+              <td>{teamSummary(p)}</td>
               <td>{p.meetingTypes.map((t) => `${t.title} (${t.lengthMinutes} min)`).join(", ")}</td>
               <td className="muted">{p.busySuppliedAt ? `Supplied ${new Date(p.busySuppliedAt).toLocaleString()}` : "Not supplied"}</td>
             </tr>
           ))}
         </DataTable>
       </section>
+    </>
+  );
+}
+
+/** Team pages the operator is invited to host (VTI-BKG-061): accepted only by their own signed
+ *  request, which this console's key is; declining is leaving (VTI-BKG-066). */
+function HostingInvitations({ pages }: { pages: BookingPage[] }) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const faces = useEntryFaces();
+  const accept = useMutation({
+    mutationFn: acceptHosting,
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: BOOKING_KEY });
+      toast.push("success", "You host this page now. Bookings can be made with you from here on.");
+    },
+    onError: (err) => toast.pushFromError(err, "The invitation was not accepted"),
+  });
+  const decline = useMutation({
+    mutationFn: leaveHosting,
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: BOOKING_KEY });
+      toast.push("success", "Declined.");
+    },
+    onError: (err) => toast.pushFromError(err, "The invitation was not declined"),
+  });
+  return (
+    <section className="card" aria-labelledby="hosting-invitations">
+      <h3 id="hosting-invitations">Invitations to host</h3>
+      <p className="muted">
+        Until you accept, nobody is offered a slot with you, nobody books you, and the page does not ask your agent for your busy
+        time.
+      </p>
+      <ul className="ev-hosts">
+        {pages.map((p) => (
+          <li key={p.pageId}>
+            <span>
+              <Link to={encodeURIComponent(p.pageId)}>{p.title}</Link> — <EntryName entryId={p.host} faces={faces} />
+              {p.team ? `, ${MODE_LABEL[p.team.mode].toLowerCase()}` : ""}
+            </span>
+            <span className="form-actions">
+              <button type="button" className="primary" disabled={accept.isPending} onClick={() => accept.mutate(p.pageId)}>
+                <Check size={14} aria-hidden="true" /> Accept
+              </button>
+              <button type="button" className="secondary" disabled={decline.isPending} onClick={() => decline.mutate(p.pageId)}>
+                Decline
+              </button>
+            </span>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+/** A team page's hosts as its hosts see them: each host, accepted or invited (VTI-BKG-060). */
+function TeamHosts({
+  page,
+  me,
+  pendingRemove = [],
+  onRemove,
+}: {
+  page: BookingPage;
+  me: string | null | undefined;
+  pendingRemove?: string[];
+  onRemove?: (entryId: string) => void;
+}) {
+  const faces = useEntryFaces();
+  if (!page.team) return null;
+  return (
+    <DataTable
+      caption="Hosts"
+      columns={[
+        { key: "host", label: "Host" },
+        { key: "state", label: "State" },
+        { key: "busy", label: "Busy time" },
+        { key: "act", label: "" },
+      ]}
+    >
+      <tr>
+        <td>
+          <EntryName entryId={page.host} faces={faces} /> {page.host === me && <span className="muted">(you)</span>}
+        </td>
+        <td>Owner</td>
+        <td className="muted">{page.busySuppliedAt ? `Supplied ${new Date(page.busySuppliedAt).toLocaleString()}` : "Not supplied"}</td>
+        <td />
+      </tr>
+      {page.team.hosts.map((h) => (
+        <tr key={h.entryId}>
+          <td>
+            <EntryName entryId={h.entryId} faces={faces} /> {h.entryId === me && <span className="muted">(you)</span>}
+          </td>
+          <td>{h.state === "accepted" ? `Accepted${h.acceptedAt ? ` ${new Date(h.acceptedAt).toLocaleDateString()}` : ""}` : "Invited"}</td>
+          <td className="muted">{h.busySuppliedAt ? `Supplied ${new Date(h.busySuppliedAt).toLocaleString()}` : "Not supplied"}</td>
+          <td>
+            {onRemove &&
+              (pendingRemove.includes(h.entryId) ? (
+                <span className="muted">Removed when you save</span>
+              ) : (
+                <button
+                  type="button"
+                  className="ghost"
+                  aria-label={`Remove host ${faceLabel(faces.get(h.entryId))}`}
+                  onClick={() => onRemove(h.entryId)}
+                >
+                  <UserMinus size={14} aria-hidden="true" />
+                </button>
+              ))}
+          </td>
+        </tr>
+      ))}
+    </DataTable>
+  );
+}
+
+/** A team page the operator hosts or is invited to host but does not own: read only, with
+ *  accepting and leaving (VTI-BKG-061, 066). Only the owner changes the page (VTI-BKG-062). */
+function HostedPage({ page, standing, me }: { page: BookingPage; standing: "host" | "invited"; me: string | null | undefined }) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const confirm = useConfirm();
+  const navigate = useNavigate();
+  const faces = useEntryFaces();
+  const accept = useMutation({
+    mutationFn: () => acceptHosting(page.pageId),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: BOOKING_KEY });
+      toast.push("success", "You host this page now.");
+    },
+    onError: (err) => toast.pushFromError(err, "The invitation was not accepted"),
+  });
+  const leave = useMutation({
+    mutationFn: () => leaveHosting(page.pageId),
+    onSuccess: (r) => {
+      void qc.invalidateQueries({ queryKey: BOOKING_KEY });
+      const moved = [
+        r.bookingsReassigned ? `${r.bookingsReassigned} booking(s) moved to another host` : "",
+        r.bookingsCancelled ? `${r.bookingsCancelled} cancelled` : "",
+      ].filter(Boolean);
+      toast.push("success", moved.length ? `You no longer host this page: ${moved.join(", ")}.` : "You no longer host this page.");
+      navigate("..");
+    },
+    onError: (err) => toast.pushFromError(err, "You still host this page"),
+  });
+  return (
+    <>
+      <PageHeader
+        title={page.title}
+        trail={[{ label: "Events", to: "../.." }, { label: "Booking pages", to: ".." }, { label: page.title }]}
+        lead={
+          standing === "invited"
+            ? "You are invited to host this page. Until you accept, nobody is offered a slot with you."
+            : "You host this page with its owner. Only the owner changes it."
+        }
+        actions={
+          standing === "invited" ? (
+            <>
+              <button type="button" className="primary" disabled={accept.isPending} onClick={() => accept.mutate()}>
+                <Check size={14} aria-hidden="true" /> Accept
+              </button>
+              <button type="button" className="secondary" disabled={leave.isPending} onClick={() => leave.mutate()}>
+                Decline
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="secondary"
+              disabled={leave.isPending}
+              onClick={async () => {
+                const ok = await confirm({
+                  title: "Stop hosting this page?",
+                  message:
+                    page.team?.mode === "collective"
+                      ? "You are taken off its bookings that have not started."
+                      : "Its bookings with you that have not started move to another host who is free, or are cancelled.",
+                  confirmLabel: "Stop hosting",
+                  destructive: true,
+                });
+                if (ok) leave.mutate();
+              }}
+            >
+              <UserMinus size={14} aria-hidden="true" /> Stop hosting
+            </button>
+          )
+        }
+      />
+      <section className="card ev-summary">
+        <span>
+          Owner: <EntryName entryId={page.host} faces={faces} />
+        </span>
+        {page.team && (
+          <span>
+            {MODE_LABEL[page.team.mode]}: {MODE_DETAIL[page.team.mode]}
+          </span>
+        )}
+        <span>{page.meetingTypes.map((t) => `${t.title} (${t.lengthMinutes} min)`).join(", ")}</span>
+      </section>
+      <section className="card table-card">
+        <TeamHosts page={page} me={me} />
+      </section>
+      {standing === "host" && <HostBookings pageId={page.pageId} />}
     </>
   );
 }
@@ -1118,14 +1365,32 @@ export function BookingPageEditor() {
   const confirm = useConfirm();
   const zones = useMemo(() => timeZones(), []);
   const shown = useQuery({ queryKey: [...BOOKING_KEY, "page", pageId], queryFn: () => showPage(pageId!), enabled: !!pageId, retry: false });
+  const me = useMyEntry();
   const [draft, setDraft] = useState<BookingPageDraft | null>(null);
+  // A team page (VTI-BKG-060): its mode, chosen once at creation, and the members invited to host
+  // with the owner; on a saved page, the invitations and removals waiting for "Save page".
+  const [teamOn, setTeamOn] = useState(false);
+  const [mode, setMode] = useState<TeamMode>("roundRobin");
+  const [invite, setInvite] = useState<string[]>([]);
+  const [removeHosts, setRemoveHosts] = useState<string[]>([]);
   const page = shown.data;
   const d = draft ?? (page ? draftOfPage(page) : blankPage(zones[0]!));
   const set = (patch: Partial<BookingPageDraft>) => setDraft({ ...d, ...patch });
+  const teamChanged = invite.length > 0 || removeHosts.length > 0;
   const save = useMutation({
-    mutationFn: () => (pageId ? updatePage({ pageId, ...d }) : createPage(d)),
+    mutationFn: () =>
+      pageId
+        ? updatePage({
+            pageId,
+            ...(draft ? d : {}),
+            ...(invite.length ? { invite } : {}),
+            ...(removeHosts.length ? { removeHosts } : {}),
+          })
+        : createPage({ ...d, ...(teamOn ? { team: { mode, invite } } : {}) }),
     onSuccess: (p) => {
       setDraft(null);
+      setInvite([]);
+      setRemoveHosts([]);
       void qc.invalidateQueries({ queryKey: BOOKING_KEY });
       toast.push("success", "The page is saved.");
       if (!pageId) navigate(`../${encodeURIComponent(p.pageId)}`);
@@ -1150,6 +1415,8 @@ export function BookingPageEditor() {
       </>
     );
   }
+  const standing = page ? standingOn(page, me.data) : null;
+  if (page && (standing === "host" || standing === "invited")) return <HostedPage page={page} standing={standing} me={me.data} />;
   const setWindow = (i: number, patch: Partial<WeeklyWindow>) =>
     set({ availability: { ...d.availability, weekly: d.availability.weekly.map((w, j) => (j === i ? { ...w, ...patch } : w)) } });
   const setType = (i: number, patch: Partial<MeetingType>) => set({ meetingTypes: d.meetingTypes.map((t, j) => (j === i ? { ...t, ...patch } : t)) });
@@ -1243,6 +1510,18 @@ export function BookingPageEditor() {
           </button>
         </div>
       </section>
+      <TeamSection
+        page={page}
+        me={me.data}
+        teamOn={teamOn}
+        setTeamOn={setTeamOn}
+        mode={mode}
+        setMode={setMode}
+        invite={invite}
+        setInvite={setInvite}
+        removeHosts={removeHosts}
+        setRemoveHosts={setRemoveHosts}
+      />
       {d.meetingTypes.map((t, i) => (
         <MeetingTypeCard
           key={i}
@@ -1260,12 +1539,105 @@ export function BookingPageEditor() {
         >
           <Plus size={14} aria-hidden="true" /> Add a meeting type
         </button>
-        <button type="button" className="primary" disabled={!ready || (!draft && !!pageId) || save.isPending} onClick={() => save.mutate()}>
+        <button type="button" className="primary" disabled={!ready || (!draft && !teamChanged && !!pageId) || (!pageId && teamOn && invite.length === 0) || save.isPending} onClick={() => save.mutate()}>
           {pageId ? "Save page" : "Create page"}
         </button>
       </section>
       {pageId && <HostBookings pageId={pageId} />}
     </>
+  );
+}
+
+/** At most this many hosts besides the owner (VTI-BKG-060). */
+const MAX_TEAM_HOSTS = 7;
+
+/** The team half of the page editor (VTI-BKG-060 – 062). A new page chooses whether it is a team
+ *  page and its mode, fixed from then on, and invites hosts; a saved team page's owner invites more
+ *  and removes hosts. A page made for one host stays one: a mode cannot be added later. */
+function TeamSection({
+  page,
+  me,
+  teamOn,
+  setTeamOn,
+  mode,
+  setMode,
+  invite,
+  setInvite,
+  removeHosts,
+  setRemoveHosts,
+}: {
+  page: BookingPage | undefined;
+  me: string | null | undefined;
+  teamOn: boolean;
+  setTeamOn: (on: boolean) => void;
+  mode: TeamMode;
+  setMode: (m: TeamMode) => void;
+  invite: string[];
+  setInvite: (ids: string[]) => void;
+  removeHosts: string[];
+  setRemoveHosts: (ids: string[]) => void;
+}) {
+  const faces = useEntryFaces();
+  if (page && !page.team) return null;
+  const current = page?.team?.hosts.map((h) => h.entryId) ?? [];
+  const staying = current.filter((id) => !removeHosts.includes(id)).length;
+  const room = MAX_TEAM_HOSTS - staying - invite.length;
+  const exclude = [...current, ...invite, ...(page ? [page.host] : []), ...(me ? [me] : [])];
+  const invitees = (
+    <>
+      {invite.length > 0 && (
+        <ul className="ev-hosts" aria-label="To invite">
+          {invite.map((id) => (
+            <li key={id}>
+              <EntryName entryId={id} faces={faces} /> <span className="muted">invited when you save</span>
+              <button type="button" className="ghost" aria-label={`Do not invite ${faceLabel(faces.get(id))}`} onClick={() => setInvite(invite.filter((x) => x !== id))}>
+                <Trash2 size={14} aria-hidden="true" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {room > 0 ? (
+        <MemberPicker label="Invite a host" exclude={exclude} onPick={(id) => setInvite([...invite, id])} />
+      ) : (
+        <p className="muted">A team page has at most {MAX_TEAM_HOSTS} hosts besides you.</p>
+      )}
+      <p className="muted">Each member you invite is told, and hosts only once they accept. Until then nobody books them.</p>
+    </>
+  );
+  if (page?.team) {
+    return (
+      <section className="card form-stack" aria-labelledby="team-heading">
+        <h4 id="team-heading">Hosts</h4>
+        <p>
+          <strong>{MODE_LABEL[page.team.mode]}.</strong> {MODE_DETAIL[page.team.mode]}
+        </p>
+        <TeamHosts page={page} me={me} pendingRemove={removeHosts} onRemove={(id) => setRemoveHosts([...removeHosts, id])} />
+        {invitees}
+      </section>
+    );
+  }
+  return (
+    <section className="card form-stack" aria-labelledby="team-heading">
+      <h4 id="team-heading">Hosts</h4>
+      <label>
+        <input type="checkbox" checked={teamOn} onChange={(e) => setTeamOn(e.target.checked)} /> Host this page with other members
+      </label>
+      {teamOn && (
+        <>
+          <fieldset>
+            <legend>How bookings are shared — fixed once the page is created</legend>
+            {(["roundRobin", "collective"] as const).map((m) => (
+              <label key={m}>
+                <input type="radio" name="team-mode" checked={mode === m} onChange={() => setMode(m)} /> {MODE_LABEL[m]}
+                <span className="muted"> — {MODE_DETAIL[m]}</span>
+              </label>
+            ))}
+          </fieldset>
+          {invitees}
+        </>
+      )}
+    </section>
   );
 }
 
