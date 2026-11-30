@@ -40,7 +40,15 @@ pub struct EmbeddedVta {
     shutdown: CancellationToken,
     thread: Option<JoinHandle<Result<(), AppError>>>,
     /// The running service's store, seed store, config and at-rest key, kept
-    /// so the host can take a backup in-process ([`EmbeddedVta::export_backup`]).
+    /// so the host can take a backup in-process ([`EmbeddedVta::export_backup`],
+    /// which needs `setup` for its local-operator claim).
+    #[cfg(feature = "setup")]
+    backup: BackupHandles,
+}
+
+/// What [`EmbeddedVta::export_backup`] reads.
+#[cfg(feature = "setup")]
+struct BackupHandles {
     store: Store,
     seed_store: Arc<dyn SeedStore>,
     config: AppConfig,
@@ -87,7 +95,13 @@ impl EmbeddedVta {
         };
 
         let storage_encryption_key = prepare_boot(&mut config, &store, &*seed_store).await?;
-        let kept = (store.clone(), seed_store.clone(), config.clone());
+        #[cfg(feature = "setup")]
+        let backup = BackupHandles {
+            store: store.clone(),
+            seed_store: seed_store.clone(),
+            config: config.clone(),
+            storage_encryption_key,
+        };
 
         let shutdown = CancellationToken::new();
         let options = RunOptions {
@@ -119,10 +133,8 @@ impl EmbeddedVta {
             rest_addr,
             shutdown,
             thread: Some(thread),
-            store: kept.0,
-            seed_store: kept.1,
-            config: kept.2,
-            storage_encryption_key,
+            #[cfg(feature = "setup")]
+            backup,
         })
     }
 
@@ -142,10 +154,11 @@ impl EmbeddedVta {
         include_audit: bool,
     ) -> Result<Vec<u8>, AppError> {
         use vta_sdk::protocols::backup_management::types::BackupEnvironment;
+        let handles = &self.backup;
         let target = vta_backup::BackupTarget {
-            store: &self.store,
-            storage_key: self.storage_encryption_key,
-            environment: if self.storage_encryption_key.is_some() {
+            store: &handles.store,
+            storage_key: handles.storage_encryption_key,
+            environment: if handles.storage_encryption_key.is_some() {
                 BackupEnvironment::Hardened
             } else {
                 BackupEnvironment::Plain
@@ -154,8 +167,8 @@ impl EmbeddedVta {
         let auth = vti_common::auth::AuthClaims::unsafe_local_cli_super_admin("embedded-export");
         let envelope = vta_backup::ops::export_backup(
             &target,
-            &*self.seed_store,
-            &self.config,
+            &*handles.seed_store,
+            &handles.config,
             &auth,
             password,
             include_audit,
