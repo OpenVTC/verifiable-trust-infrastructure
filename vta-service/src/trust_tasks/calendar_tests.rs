@@ -826,3 +826,309 @@ async fn vti_cal_024_an_action_item_is_shown_at_its_due_date() {
     let old = list_0_1(&state, json!({})).await;
     assert_eq!(old["items"], json!([]), "0.1 carries no action item");
 }
+
+// ─── the personal agenda (VTI-CAL-080 – 084) ─────────────────────────────
+
+/// A session the stood-in community answers: `seats` with a capacity, or none.
+fn answered_session(session: &str, event: &str, seats: Option<u32>, mine: bool) -> Value {
+    let start = (Utc::now() + Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let end = (Utc::now() + Duration::days(2) + Duration::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut s = json!({
+        "sessionId": session, "eventId": event, "title": "Hands-on workshop", "track": "Workshops",
+        "startsAfterMinutes": 0, "durationMinutes": 60, "startsAt": start, "endsAt": end,
+        "status": "scheduled", "speakers": [],
+        "createdAt": start, "updatedAt": start,
+    });
+    if let Some(cap) = seats {
+        s["seats"] = json!({ "capacity": cap, "taken": { "exact": 0 }, "mine": mine });
+    }
+    json!({ "session": s })
+}
+
+async fn sync_on(state: &AppState, on: bool) {
+    ok(&handle_settings_update(
+        state,
+        &admin_claims_for_context(CTX),
+        task(
+            uris::TASK_VTA_CALENDAR_SETTINGS_UPDATE_0_1,
+            json!({ "contextId": CTX, "sync": on }),
+        ),
+    )
+    .await);
+}
+
+async fn agenda_add(state: &AppState, payload: Value) -> TrustTaskOutcome {
+    handle_agenda_add(
+        state,
+        &admin_claims_for_context(CTX),
+        task(uris::TASK_VTA_CALENDAR_AGENDA_ADD_0_1, payload),
+    )
+    .await
+}
+
+async fn agenda_remove(state: &AppState, payload: Value) -> TrustTaskOutcome {
+    handle_agenda_remove(
+        state,
+        &admin_claims_for_context(CTX),
+        task(uris::TASK_VTA_CALENDAR_AGENDA_REMOVE_0_1, payload),
+    )
+    .await
+}
+
+/// An event the principal is going to at `community`, as a sync would have left it.
+async fn going_to(state: &AppState, community: &str, identifier: &str, event: &str) {
+    let start = (Utc::now() + Duration::days(2))
+        .naive_utc()
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string();
+    cal::put_entry(
+        &state.calendar_ks,
+        &Entry {
+            context_id: CTX.into(),
+            community: community.into(),
+            identifier: identifier.into(),
+            event_id: event.into(),
+            event: json!({ "eventId": event, "title": "Summit", "status": "published",
+                           "sequence": 1,
+                           "when": { "start": start, "timeZone": "Etc/UTC", "duration": "PT8H" } }),
+            registration: json!({ "status": "going" }),
+            read_at: Utc::now(),
+            host_held: false,
+            fired_sequence: 0,
+            fired: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// VTI-CAL-080, 081: the context must be held and synced; the session must be one the community
+/// answers, of an event the principal is going to; the agenda is listed from the VTA alone.
+#[tokio::test]
+async fn vti_cal_081_a_session_goes_on_the_agenda_only_for_an_event_going_to() {
+    use crate::operations::agenda::{Asked, test_seam};
+    let (state, _dir, _) = state().await;
+    let community = did_for_seed(61).0;
+    let session = "ses_AgendaWorkshop000001";
+    let p = json!({ "contextId": CTX, "community": community, "eventId": EVENT,
+                    "sessionId": session });
+    let elsewhere = |task_uri: &str, payload: Value| {
+        let mut payload = payload;
+        payload["contextId"] = json!("nowhere");
+        task(task_uri, payload)
+    };
+    let nowhere = admin_claims_for_context("nowhere");
+
+    // A context this VTA does not hold.
+    let out = handle_agenda_add(
+        &state,
+        &nowhere,
+        elsewhere(uris::TASK_VTA_CALENDAR_AGENDA_ADD_0_1, p.clone()),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/calendar/agenda/add:contextUnknown");
+    let out = handle_agenda_list(
+        &state,
+        &nowhere,
+        elsewhere(uris::TASK_VTA_CALENDAR_AGENDA_LIST_0_1, json!({})),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/calendar/agenda/list:contextUnknown");
+    let out = handle_agenda_remove(
+        &state,
+        &nowhere,
+        elsewhere(uris::TASK_VTA_CALENDAR_AGENDA_REMOVE_0_1, p.clone()),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/calendar/agenda/remove:contextUnknown");
+    // No standing in the context.
+    let out = handle_agenda_add(
+        &state,
+        &admin_claims_for_context(OTHER),
+        task(uris::TASK_VTA_CALENDAR_AGENDA_ADD_0_1, p.clone()),
+    )
+    .await;
+    assert_eq!(code(&out), "permissionDenied");
+
+    // Sync off.
+    let out = agenda_add(&state, p.clone()).await;
+    assert_eq!(code(&out), "vta/calendar/agenda/add:syncOff");
+    sync_on(&state, true).await;
+
+    // No membership there: answered as no such session.
+    let out = agenda_add(&state, p.clone()).await;
+    assert_eq!(code(&out), "vta/calendar/agenda/add:notFound");
+
+    // The community does not answer.
+    test_seam::stand_in(&community, "did:key:z6MkAgendaMember", |_, _| {
+        Asked::Unreachable("no route".into())
+    });
+    let out = agenda_add(&state, p.clone()).await;
+    assert_eq!(code(&out), "vta/calendar/agenda/add:communityUnreachable");
+
+    // It answers the session, but the principal is not going.
+    test_seam::stand_in(&community, "did:key:z6MkAgendaMember", move |ty, _| {
+        assert_eq!(
+            ty,
+            crate::operations::agenda::SESSION_SHOW_TYPE,
+            "nothing but the session is asked for"
+        );
+        Asked::Answered(answered_session(session, EVENT, None, false))
+    });
+    let out = agenda_add(&state, p.clone()).await;
+    assert_eq!(code(&out), "vta/calendar/agenda/add:notGoing");
+
+    // Going: on the agenda, held here, listed from here.
+    going_to(&state, &community, "did:key:z6MkAgendaMember", EVENT).await;
+    let added = ok(&agenda_add(&state, p.clone()).await);
+    assert_eq!(added["item"]["session"]["sessionId"], session);
+    assert_eq!(added["item"]["session"]["seat"], "none");
+    // A repeat answers the item unchanged.
+    assert_eq!(ok(&agenda_add(&state, p.clone()).await), added);
+    let listed = ok(&handle_agenda_list(
+        &state,
+        &admin_claims_for_context(CTX),
+        task(
+            uris::TASK_VTA_CALENDAR_AGENDA_LIST_0_1,
+            json!({ "contextId": CTX }),
+        ),
+    )
+    .await);
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+
+    // VTI-CAL-082: a `mine` session entry of list 0.4, never of 0.3; never overlapping its own
+    // event.
+    let l4 = ok(&handle_list_0_4(
+        &state,
+        &admin_claims_for_context(CTX),
+        task(
+            uris::TASK_VTA_CALENDAR_LIST_0_4,
+            json!({ "contextIds": [CTX] }),
+        ),
+    )
+    .await);
+    let items = l4["items"].as_array().unwrap();
+    let s = items
+        .iter()
+        .find(|i| i.get("session").is_some())
+        .expect("a session entry");
+    assert_eq!(s["tier"], "mine");
+    assert_eq!(s["community"], json!(community));
+    assert!(s.get("overlaps").is_none(), "{s}");
+    let l3 = list_0_3(&state, json!({ "contextIds": [CTX] })).await;
+    assert!(
+        l3["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i.get("session").is_none())
+    );
+
+    // Removing: not on the agenda is `notFound`; on it, gone.
+    let gone = json!({ "contextId": CTX, "community": community, "eventId": EVENT,
+                       "sessionId": "ses_NotOnTheAgenda000001" });
+    let out = agenda_remove(&state, gone).await;
+    assert_eq!(code(&out), "vta/calendar/agenda/remove:notFound");
+    let removed = ok(&agenda_remove(&state, p).await);
+    assert_eq!(removed["removed"], true);
+    assert!(removed.get("seatReleased").is_none());
+}
+
+/// VTI-CAL-083: a seat only where asked and only where the session has seats; a community's
+/// refusal is carried unchanged and keeps nothing; a held seat is released on removal unless
+/// kept.
+#[tokio::test]
+async fn vti_cal_083_a_seat_only_where_asked() {
+    use crate::operations::agenda::{Asked, SEAT_RELEASE_TYPE, SEAT_RESERVE_TYPE, test_seam};
+    let (state, _dir, _) = state().await;
+    sync_on(&state, true).await;
+    let community = did_for_seed(62).0;
+    let event = "evt_AgendaSeatsSummit001";
+    let member = "did:key:z6MkSeatMember";
+    going_to(&state, &community, member, event).await;
+    let ask = |session: &str| {
+        json!({ "contextId": CTX, "community": community, "eventId": event,
+                "sessionId": session, "reserveSeat": true })
+    };
+    let leave = |session: &str, keep: bool| {
+        let mut p = json!({ "contextId": CTX, "community": community, "eventId": event,
+                            "sessionId": session });
+        if keep {
+            p["keepSeat"] = json!(true);
+        }
+        p
+    };
+
+    // No seats to reserve.
+    test_seam::stand_in(&community, member, move |_, p| {
+        let s = p["sessionId"].as_str().unwrap().to_string();
+        Asked::Answered(answered_session(&s, event, None, false))
+    });
+    let out = agenda_add(&state, ask("ses_NoSeatsAnywhere000001")).await;
+    assert_eq!(code(&out), "vta/calendar/agenda/add:noSeats");
+
+    // The community refuses the seat: carried unchanged, nothing kept.
+    test_seam::stand_in(&community, member, move |ty, p| {
+        let s = p["sessionId"].as_str().unwrap().to_string();
+        if ty == SEAT_RESERVE_TYPE {
+            Asked::Refused("vtc/events/sessions/seats/reserve:sessionFull".into())
+        } else {
+            Asked::Answered(answered_session(&s, event, Some(1), false))
+        }
+    });
+    let out = agenda_add(&state, ask("ses_FullWorkshop00000001")).await;
+    assert_eq!(code(&out), "vta/calendar/agenda/add:communityRefused");
+    assert_eq!(
+        body(&out)["payload"]["details"]["code"],
+        "vtc/events/sessions/seats/reserve:sessionFull"
+    );
+    assert!(
+        crate::operations::agenda::items(&state.calendar_ks, CTX)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Taken: held, and released with the item unless kept.
+    test_seam::stand_in(&community, member, move |ty, p| {
+        let s = p["sessionId"].as_str().unwrap().to_string();
+        let mut a = answered_session(&s, event, Some(5), ty == SEAT_RESERVE_TYPE);
+        if ty == SEAT_RELEASE_TYPE {
+            a["changed"] = json!(true);
+        }
+        Asked::Answered(a)
+    });
+    let held = ok(&agenda_add(&state, ask("ses_OpenWorkshop00000001")).await);
+    assert_eq!(held["item"]["session"]["seat"], "held");
+    let out = ok(&agenda_remove(&state, leave("ses_OpenWorkshop00000001", false)).await);
+    assert_eq!(out["seatReleased"], true);
+    ok(&agenda_add(&state, ask("ses_KeptWorkshop00000001")).await);
+    let out = ok(&agenda_remove(&state, leave("ses_KeptWorkshop00000001", true)).await);
+    assert!(out.get("seatReleased").is_none());
+
+    // A release the community refuses, or never hears, keeps the item.
+    ok(&agenda_add(&state, ask("ses_StuckWorkshop0000001")).await);
+    test_seam::stand_in(&community, member, move |ty, p| {
+        let s = p["sessionId"].as_str().unwrap().to_string();
+        if ty == SEAT_RELEASE_TYPE {
+            Asked::Refused("vtc/events/sessions/seats/release:anonymousEvent".into())
+        } else {
+            Asked::Answered(answered_session(&s, event, Some(5), true))
+        }
+    });
+    let out = agenda_remove(&state, leave("ses_StuckWorkshop0000001", false)).await;
+    assert_eq!(code(&out), "vta/calendar/agenda/remove:communityRefused");
+    test_seam::stand_in(&community, member, |_, _| {
+        Asked::Unreachable("no route".into())
+    });
+    let out = agenda_remove(&state, leave("ses_StuckWorkshop0000001", false)).await;
+    assert_eq!(
+        code(&out),
+        "vta/calendar/agenda/remove:communityUnreachable"
+    );
+    // Sync off: a held seat is released with the calendar's reads.
+    sync_on(&state, false).await;
+    let out = agenda_remove(&state, leave("ses_StuckWorkshop0000001", false)).await;
+    assert_eq!(code(&out), "vta/calendar/agenda/remove:syncOff");
+}

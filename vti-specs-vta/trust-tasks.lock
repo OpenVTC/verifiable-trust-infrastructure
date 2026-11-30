@@ -129,6 +129,24 @@ type_uri = "https://trusttasks.org/spec/vta/backup/put-chunk/1.0"
 digest = "sha256:c5030179ff573e3d429b8fa5edb1e68e039ef3493c62e42014e354ab47222e67"
 
 [[task]]
+slug = "vta/calendar/agenda/add"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/calendar/agenda/add/0.1"
+digest = "sha256:70b25abc9fb14e41176203ec28ea62b41a38b59e63df77df394f296052bbdc99"
+
+[[task]]
+slug = "vta/calendar/agenda/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/calendar/agenda/list/0.1"
+digest = "sha256:618dcea10db83888446cca1ea3ea6fdbbddc09646ad9e83feeda3ac57bc931cd"
+
+[[task]]
+slug = "vta/calendar/agenda/remove"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/calendar/agenda/remove/0.1"
+digest = "sha256:83d0cd12b73578430bb22fb28122966bb9edb6140f2e03c342457653f9dfd029"
+
+[[task]]
 slug = "vta/calendar/alerts/clear"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/calendar/alerts/clear/0.1"
@@ -174,13 +192,19 @@ digest = "sha256:bf334946cdfa795072d3693b1b09b947494a18a1c4e779e76d31c9cfb5110d4
 slug = "vta/calendar/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/calendar/list/0.1"
-digest = "sha256:9d8df6726da99eeb6cc99b778bcfc9a2dfacd8dc876934b2fadcb294e09d35ca"
+digest = "sha256:40234833bdcf8e3129632f22ce937b145d1dd198b101e73985cbc8c27cef7696"
 
 [[task]]
 slug = "vta/calendar/list"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vta/calendar/list/0.3"
-digest = "sha256:da0137db0a375d561edeb4c8350a5688ddc67d2a49c011100c5dbfb522d4e03e"
+digest = "sha256:98b60d22411b72d84046b3ece77089c8a6f28abfcbb8c56035d820631a3c6cee"
+
+[[task]]
+slug = "vta/calendar/list"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/vta/calendar/list/0.4"
+digest = "sha256:84fd5b88d1dea48560147264855dd9e5ae8bba1da989046cdbe9e569985c4b58"
 
 [[task]]
 slug = "vta/calendar/polls/settings/set"
