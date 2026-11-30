@@ -23,8 +23,15 @@ A resource is a booking page whose host is the community rather than a member
   midnight.
 - **Capacity**, for a room: the most people it holds.
 
-The `guests` tier exists in the wire, but no task yet answers a resource's link code, so it
-admits nobody today.
+**The guest link** (VTI-RES-013, 014). A resource that offers the `guests` tier has a trigger
+link (`https://<link host>/t#_from=<community DID>&_id=<code>`, a 256-bit code), issued when it
+first offers `guests` and answered to its managers only, as `link` in `create`, `update`, `show`
+and `list` 0.2. A guest presents the code as `linkCode`, and only the current link's code places
+them in `guests`; any other code is answered as a resource they may not book (`notFound`), and
+`list` shows a guest the linked resource alone. `update` with `rotateLink: true` issues a new link
+and revokes the old in the same change (refused `tiersInvalid` without `guests`). Withdrawing
+`guests` or retiring the resource revokes it. Bookings made with a revoked code stand. A rotation
+is audited as `linkRotated`, never with the link.
 
 ## Who manages them
 
@@ -91,9 +98,9 @@ release is audited by reference, with the signer.
 
 | Task | Who |
 |---|---|
-| `vtc/resources/create/0.1` | a manager (unqualified) |
-| `vtc/resources/update/0.1`, `retire/0.1` | a manager of the resource |
-| `vtc/resources/show/0.1`, `list/0.1`, `slots/list/0.1` | a booker the tiers admit, or a manager |
+| `vtc/resources/create/0.2` | a manager (unqualified) |
+| `vtc/resources/update/0.2`, `retire/0.1` | a manager of the resource |
+| `vtc/resources/show/0.2`, `list/0.1`, `slots/list/0.1` | a booker the tiers admit, or a manager |
 | `vtc/resources/bookings/book/0.1` | a host of the event; standalone, a booker the tiers admit |
 | `vtc/resources/bookings/decide/0.1` | a manager of the resource |
 | `vtc/resources/bookings/cancel/0.1` | the booker (within notice), the event's host, or a manager |
@@ -106,7 +113,6 @@ and `publish` 0.4 (`resourceTaken`, `resourceCapacityExceeded`), `occurrences/up
 ## Not yet
 
 - Screens for resource managers in the console, and booking a resource from the member portal.
-- A link a manager can share with guests.
 
 Code: `vtc-service/src/resources/mod.rs`, `vtc-service/src/trust_tasks/resource_tasks.rs`.
 Design: `docs/05-design-notes/vtc-events.md`, decision 20.

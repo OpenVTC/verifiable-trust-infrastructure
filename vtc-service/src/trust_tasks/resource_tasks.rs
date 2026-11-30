@@ -3,9 +3,9 @@
 //!
 //! | task | authority (read now) |
 //! |---|---|
-//! | `create/0.1` | `vtc.resources.manage` unqualified — the signer's own key, never a portal's (VTI-RES-002, 063) |
-//! | `update/0.1`, `retire/0.1` | `vtc.resources.manage` unqualified or `resource:<id>` — the signer's own key; one who may book it but not manage it `permissionDenied`, anyone else `notFound` |
-//! | `show/0.1`, `list/0.1`, `slots/list/0.1` | a booker in a tier the resource admits, or its manager (VTI-RES-011, 051) |
+//! | `create/0.2` | `vtc.resources.manage` unqualified — the signer's own key, never a portal's (VTI-RES-002, 063) |
+//! | `update/0.2`, `retire/0.1` | `vtc.resources.manage` unqualified or `resource:<id>` — the signer's own key; one who may book it but not manage it `permissionDenied`, anyone else `notFound` |
+//! | `show/0.2`, `list/0.2`, `slots/list/0.1` | a booker in a tier the resource admits, or its manager (VTI-RES-011, 051) |
 //! | `bookings/book/0.1` | for an event, a host of the event — the signer's own key (VTI-RES-020, 063); standalone, a booker in a tier the resource admits |
 //! | `bookings/decide/0.1` | a manager of the booking's resource — the signer's own key (VTI-RES-022, 063) |
 //! | `bookings/cancel/0.1` | the booker within their tier's notice, a host of the event it is for, or a manager (VTI-RES-024) |
@@ -28,12 +28,12 @@ use vti_specs::vtc::resources::{
         book::v0_1 as rb_book, cancel::v0_1 as rb_cancel, decide::v0_1 as rb_decide,
         list::v0_1 as rb_list,
     },
-    create::v0_1 as r_create,
-    list::v0_1 as r_list,
+    create::v0_2 as r_create,
+    list::v0_2 as r_list,
     retire::v0_1 as r_retire,
-    show::v0_1 as r_show,
+    show::v0_2 as r_show,
     slots::list::v0_1 as r_slots,
-    update::v0_1 as r_update,
+    update::v0_2 as r_update,
 };
 
 use super::super::routing::{Routes, on};
@@ -211,7 +211,7 @@ async fn proven_for(
         member,
         partner,
         relationship,
-        link: link_code.is_some_and(|c| c == r.link_code),
+        link: link_code.is_some_and(|c| r.link_matches(c)),
     })
 }
 
@@ -249,6 +249,27 @@ async fn resource(state: &AppState, id: &str) -> Result<Option<Resource>, AppErr
         return Ok(None);
     }
     rs::get_resource(&state.events_ks, id).await
+}
+
+/// `r` as its managers see it: all of it, with its guest link while it offers the `guests` tier
+/// (VTI-RES-013) — never answered to a booker.
+async fn manager_wire(state: &AppState, r: &Resource) -> Value {
+    let mut wire = rs::resource_wire(r, None);
+    if let Some(code) = r.link_code.as_deref().filter(|_| r.offers_guests()) {
+        let link_host = state
+            .config
+            .read()
+            .await
+            .admin_ui
+            .sign_in_link_host()
+            .to_string();
+        if let Some(did) = crate::notifications::own_did(state).await
+            && let Some(o) = wire.as_object_mut()
+        {
+            o.insert("link".into(), json!(rs::link(&link_host, &did, code)));
+        }
+    }
+    wire
 }
 
 /// A manager's act: the signer's own key, never a portal's (VTI-RES-063).
@@ -402,7 +423,7 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         minimum_notice_minutes: None,
         horizon_days: None,
         tiers: Vec::new(),
-        link_code: bk::new_link_code(),
+        link_code: None,
         created_by: who.did.clone(),
         created_at: now,
         updated_at: now,
@@ -419,6 +440,8 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             CREATE_ERR_LENGTH_INVALID,
         );
     }
+    // VTI-RES-013: the guest link is issued along with the `guests` tier.
+    r.settle_link();
     {
         let _guard = ce::WRITE_LOCK.lock().await;
         tri!(&doc, rs::put_resource(&state.events_ks, &r).await);
@@ -437,7 +460,7 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         )
         .await
     );
-    success_response(&doc, json!({ "resource": rs::resource_wire(&r, None) }))
+    success_response(&doc, json!({ "resource": manager_wire(state, &r).await }))
 }
 
 async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
@@ -469,7 +492,7 @@ async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         );
     }
     let p = doc.payload.clone();
-    let changed = apply(&mut r, &p);
+    let mut changed = apply(&mut r, &p);
     if let Some(problem) = rs::settings_problem(&r) {
         return refuse_problem(
             &doc,
@@ -500,6 +523,28 @@ async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             }
         }
     }
+    // VTI-RES-013, 014: issued when `guests` is first offered, revoked when it is withdrawn; a
+    // rotation issues a new link and revokes the old in this same change. The audit records that
+    // the link changed, never the link.
+    let rotate = p.get("rotateLink").and_then(Value::as_bool) == Some(true);
+    if rotate {
+        if !r.rotate_link() {
+            return declared_with(
+                &doc,
+                UPDATE_ERR_TIERS_INVALID,
+                "A guest link is rotated only while the resource offers the guests tier.",
+                json!({ "field": "rotateLink", "reason": "the guests tier is not offered" }),
+            );
+        }
+        changed.push("linkRotated".into());
+    } else {
+        let had = r.link_code.is_some();
+        if r.settle_link() {
+            changed.push("linkIssued".into());
+        } else if had && r.link_code.is_none() {
+            changed.push("linkRevoked".into());
+        }
+    }
     r.updated_at = Utc::now();
     tri!(&doc, rs::put_resource(&state.events_ks, &r).await);
     drop(_guard);
@@ -513,7 +558,7 @@ async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         )
         .await
     );
-    success_response(&doc, json!({ "resource": rs::resource_wire(&r, None) }))
+    success_response(&doc, json!({ "resource": manager_wire(state, &r).await }))
 }
 
 async fn handle_retire(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
@@ -549,6 +594,8 @@ async fn handle_retire(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     r.status = rs::Status::Retired;
     r.retired_at = Some(now);
     r.updated_at = now;
+    // VTI-RES-014: retiring revokes the guest link.
+    r.settle_link();
     let ks = &state.events_ks;
     tri!(&doc, rs::put_resource(ks, &r).await);
     // Item 4: every booking that has not started is released; one that has stands.
@@ -576,7 +623,7 @@ async fn handle_retire(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     success_response(
         &doc,
         json!({
-            "resource": rs::resource_wire(&r, None),
+            "resource": manager_wire(state, &r).await,
             "released": released.len(),
         }),
     )
@@ -596,7 +643,7 @@ async fn handle_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     };
     // Item 3: a manager sees all of it.
     if who.manages_resource(Some(&r.resource_id)) {
-        return success_response(&doc, json!({ "resource": rs::resource_wire(&r, None) }));
+        return success_response(&doc, json!({ "resource": manager_wire(state, &r).await }));
     }
     // Item 2.
     if !r.active() {
@@ -658,7 +705,7 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         }
         if who.manages_resource(Some(&r.resource_id)) {
             if r.active() || include_retired {
-                out.push((r.name.clone(), rs::resource_wire(r, None)));
+                out.push((r.name.clone(), manager_wire(state, r).await));
             }
             continue;
         }

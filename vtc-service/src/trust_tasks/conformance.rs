@@ -3894,14 +3894,14 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"items": [{"bookingId": "bkg_IntroCallBen2612a", "pageId": "bkp_MentoringPriya2611", "meetingTypeId": "intro", "eventId": "evt_IntroCallBen26120", "start": "2026-12-01T14:00:00Z", "end": "2026-12-01T14:30:00Z", "tier": "members", "status": "going", "bookerEntryId": "dir_Kq7Wz2Lp5DRb8Nc3", "createdAt": "2026-11-28T10:10:01Z", "updatedAt": "2026-11-28T10:10:01Z"}]}"##).unwrap()
         ),
         checked!(
-            s::resources::create::v0_1::Payload,
-            s::resources::create::v0_1::Response,
+            s::resources::create::v0_2::Payload,
+            s::resources::create::v0_2::Response,
             serde_json::from_str::<Value>(r##"{"name": "Workshop", "kind": "room", "capacity": 20, "placeSummary": "Workshop, ground floor", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "monday", "startTime": "09:00", "endTime": "21:00"}, {"day": "thursday", "startTime": "09:00", "endTime": "21:00"}]}, "bufferAfterMinutes": 30, "tiers": [{"tier": "members"}]}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"resource": {"resourceId": "res_WorkshopGround0001", "name": "Workshop", "kind": "room", "status": "active", "use": "both", "capacity": 20, "placeSummary": "Workshop, ground floor", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "monday", "startTime": "09:00", "endTime": "21:00"}, {"day": "thursday", "startTime": "09:00", "endTime": "21:00"}]}, "bufferAfterMinutes": 30, "tiers": [{"tier": "members"}], "createdAt": "2026-11-29T10:00:01Z", "updatedAt": "2026-11-29T10:00:01Z"}}"##).unwrap()
         ),
         checked!(
-            s::resources::update::v0_1::Payload,
-            s::resources::update::v0_1::Response,
+            s::resources::update::v0_2::Payload,
+            s::resources::update::v0_2::Response,
             serde_json::from_str::<Value>(r##"{"resourceId": "res_WorkshopGround0001", "capacity": 20}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"resource": {"resourceId": "res_WorkshopGround0001", "name": "Workshop", "kind": "room", "status": "active", "use": "both", "capacity": 20, "placeSummary": "Workshop, ground floor", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "monday", "startTime": "09:00", "endTime": "21:00"}, {"day": "thursday", "startTime": "09:00", "endTime": "21:00"}]}, "bufferAfterMinutes": 30, "tiers": [{"tier": "members"}], "createdAt": "2026-11-29T10:00:01Z", "updatedAt": "2026-11-29T10:00:01Z"}}"##).unwrap()
         ),
@@ -3912,14 +3912,14 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"resource": {"resourceId": "res_WorkshopGround0001", "name": "Workshop", "kind": "room", "status": "retired", "use": "both", "capacity": 20, "placeSummary": "Workshop, ground floor", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "monday", "startTime": "09:00", "endTime": "21:00"}, {"day": "thursday", "startTime": "09:00", "endTime": "21:00"}]}, "bufferAfterMinutes": 30, "tiers": [{"tier": "members"}], "createdAt": "2026-11-29T10:00:01Z", "updatedAt": "2026-12-10T09:00:01Z", "retiredAt": "2026-12-10T09:00:01Z"}, "released": 1}"##).unwrap()
         ),
         checked!(
-            s::resources::show::v0_1::Payload,
-            s::resources::show::v0_1::Response,
+            s::resources::show::v0_2::Payload,
+            s::resources::show::v0_2::Response,
             serde_json::from_str::<Value>(r##"{"resourceId": "res_WorkshopGround0001"}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"resource": {"resourceId": "res_WorkshopGround0001", "name": "Workshop", "kind": "room", "status": "active", "use": "both", "capacity": 20, "placeSummary": "Workshop, ground floor", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "monday", "startTime": "09:00", "endTime": "21:00"}, {"day": "thursday", "startTime": "09:00", "endTime": "21:00"}]}, "bufferAfterMinutes": 30, "tiers": [{"tier": "members"}], "createdAt": "2026-11-29T10:00:01Z", "updatedAt": "2026-11-29T10:00:01Z"}}"##).unwrap()
         ),
         checked!(
-            s::resources::list::v0_1::Payload,
-            s::resources::list::v0_1::Response,
+            s::resources::list::v0_2::Payload,
+            s::resources::list::v0_2::Response,
             serde_json::from_str::<Value>(r##"{"kind": "room"}"##).unwrap(),
             serde_json::from_str::<Value>(r##"{"resources": [{"resourceId": "res_WorkshopGround0001", "name": "Workshop", "kind": "room", "status": "active", "use": "both", "capacity": 20, "placeSummary": "Workshop, ground floor", "availability": {"timeZone": "Europe/London", "weekly": [{"day": "monday", "startTime": "09:00", "endTime": "21:00"}, {"day": "thursday", "startTime": "09:00", "endTime": "21:00"}]}, "bufferAfterMinutes": 30, "tiers": [{"tier": "members"}], "createdAt": "2026-11-29T10:00:01Z", "updatedAt": "2026-11-29T10:00:01Z"}]}"##).unwrap()
         ),

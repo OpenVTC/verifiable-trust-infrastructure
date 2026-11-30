@@ -119,9 +119,11 @@ pub struct Resource {
     /// `BookingTierRule`s, as received. Empty: the `members` tier alone (VTI-RES-011).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tiers: Vec<Value>,
-    /// The handle a guest presents as `linkCode` (VTI-RES-011, VTI-BKG-031). No task answers it
-    /// yet, so the `guests` tier admits nobody until one does.
-    pub link_code: String,
+    /// The handle of the resource's guest link, which a guest presents as `linkCode`
+    /// (VTI-RES-013). Held only while the resource offers the `guests` tier: issued when it first
+    /// does, replaced on rotation, cleared when it stops or the resource is retired (VTI-RES-014).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_code: Option<String>,
     /// The manager who created it, by their identifier.
     pub created_by: String,
     pub created_at: DateTime<Utc>,
@@ -165,6 +167,46 @@ impl Resource {
     #[must_use]
     pub fn active(&self) -> bool {
         self.status == Status::Active
+    }
+
+    /// Whether it offers the `guests` tier (VTI-RES-013).
+    #[must_use]
+    pub fn offers_guests(&self) -> bool {
+        self.tiers
+            .iter()
+            .any(|rule| rule.get("tier").and_then(Value::as_str) == Some(Tier::Guests.as_str()))
+    }
+
+    /// Bring the guest link in line with the tiers and status (VTI-RES-013, 014): issued when an
+    /// active resource first offers `guests`, cleared when it stops or the resource is retired.
+    /// Returns whether a new link was issued.
+    pub fn settle_link(&mut self) -> bool {
+        if self.active() && self.offers_guests() {
+            if self.link_code.is_none() {
+                self.link_code = Some(bk::new_link_code());
+                return true;
+            }
+        } else {
+            self.link_code = None;
+        }
+        false
+    }
+
+    /// Issue a new guest link and revoke the old in the same change (VTI-RES-014). `false`, and
+    /// nothing changed, where the resource does not offer `guests`.
+    pub fn rotate_link(&mut self) -> bool {
+        if !(self.active() && self.offers_guests()) {
+            return false;
+        }
+        self.link_code = Some(bk::new_link_code());
+        true
+    }
+
+    /// Whether `code` is the current guest link's code (VTI-RES-014): a revoked or stale code,
+    /// or one presented while `guests` is not offered, proves nothing.
+    #[must_use]
+    pub fn link_matches(&self, code: &str) -> bool {
+        self.offers_guests() && self.link_code.as_deref() == Some(code)
     }
 
     #[must_use]
@@ -1023,8 +1065,15 @@ fn stamp(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+/// A resource's guest link (VTI-RES-013): an `https` trigger link from the community whose
+/// handle is the link code (VTI-LNK-010, 033), as a booking page's is (VTI-BKG-004).
+#[must_use]
+pub fn link(link_host: &str, community_did: &str, code: &str) -> String {
+    format!("https://{link_host}/t#_from={community_did}&_id={code}")
+}
+
 /// `Resource` as its managers see it (`tier == None`), or a booker in `tier` — with their own
-/// tier's rule only (VTI-RES-051).
+/// tier's rule only (VTI-RES-051). The guest link is added by the caller, for managers only.
 #[must_use]
 pub fn resource_wire(r: &Resource, tier: Option<Tier>) -> Value {
     let mut o = Map::new();
@@ -1189,7 +1238,7 @@ mod tests {
             minimum_notice_minutes: None,
             horizon_days: None,
             tiers: Vec::new(),
-            link_code: "code".into(),
+            link_code: None,
             created_by: "did:example:m".into(),
             created_at: now,
             updated_at: now,

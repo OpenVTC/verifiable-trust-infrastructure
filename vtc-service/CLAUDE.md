@@ -1517,8 +1517,10 @@ When adding a flow, add it here and a line to the root index.
   resource's managers, its booker and — for an event — that event's hosts; an event only by its
   identifier. Everyone else gets `slots/list`'s merged, buffered `booked` intervals and free
   slots. A booker sees their own tier's rule only (`resource_wire(r, Some(tier))`).
-- **Guests**: the `guests` tier is proven by a link code (`Resource::link_code`), but no task
-  answers it yet — the `Resource` wire has no link — so it admits nobody today.
+- **Guests** (VTI-RES-013, 014): `Resource::link_code` is held only while the resource offers
+  `guests` (`settle_link` on create, update and retire; `rotate_link` on `rotateLink`), answered as
+  `link` to managers only (`manager_wire`), and matched by `link_matches` — a stale or revoked code
+  places nobody. Bookings made with it stand.
 - **Retention**: `resources::sweep`, run hourly by the events sweeper on
   `answers_retention_days`, deletes bookings over and past it, then a retired resource with
   none left (VTI-RES-003, 061).
