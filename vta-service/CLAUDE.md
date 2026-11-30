@@ -1236,6 +1236,17 @@ When adding a flow, add it here and a line to the root index.
   context, and proven by its issuer; kept once per document digest. Audit by reference only,
   never a title or receipt content (VTI-CAL-071). Context deletion purges the keyspace's rows
   and takes the context out of every feed.
+- **The personal agenda** (`operations::agenda`, `trust_tasks/calendar_agenda.rs`,
+  VTI-CAL-080 – 084): sessions of events the principal is `going` to, held **only** here — never
+  send the agenda, or a session nobody asked a seat for, to a community. The VTA asks a
+  community only `vtc/events/sessions/show` (to add and to refresh after each sync pass) and,
+  where the principal asked, `sessions/seats/{reserve,release}`, signed as the membership
+  identifier (`agenda::ask`, the same send as `poll_answering::ask`). A community's refusal is
+  `communityRefused` with its code in `details.code`, and nothing is kept. Seats are audited by
+  the session's reference, the agenda never. An item is a `vta/calendar/list` 0.4 `session`
+  entry (`Listed::only_in_0_4`), reminded of as its event is before the session's start, never
+  counted as busy beyond its event nor overlapping it. Tests stand a community in with
+  `agenda::test_seam` (cfg(test) only).
 - **Reminder order** (VTI-CAL-041): the principal's alert for the event, else the event's
   `suggestedReminderMinutes` (on the `EventRef` the community answered), else the context
   default. A `titlesAndPlaces` feed carries the `EventRef`'s `placeSummary` as `LOCATION`.

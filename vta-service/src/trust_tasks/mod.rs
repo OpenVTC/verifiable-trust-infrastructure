@@ -3246,6 +3246,14 @@ dispatch_table! {
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_CALENDAR_LIST_0_3 => calendar::handle_list_0_3
         [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_CALENDAR_LIST_0_4 => calendar::handle_list_0_4
+        [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_CALENDAR_AGENDA_ADD_0_1 => calendar::handle_agenda_add
+        [ Mutating Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_CALENDAR_AGENDA_REMOVE_0_1 => calendar::handle_agenda_remove
+        [ Mutating Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_CALENDAR_AGENDA_LIST_0_1 => calendar::handle_agenda_list
+        [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_CALENDAR_SYNC_0_1 => calendar::handle_sync
         [ Mutating Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_CALENDAR_SETTINGS_SHOW_0_1 => calendar::handle_settings_show

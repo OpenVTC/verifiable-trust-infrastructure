@@ -596,6 +596,67 @@ event once however many sessions a registrant went to.
 - **Audit** — every change, request, answer and seat by the session's reference alone: never a
   registration, never a tag.
 
+## Feedback forms
+
+A **feedback form** asks those who came how it went (`vtc/events/feedback/*/0.1`,
+VTI-EVT-290 – 299). It confers nothing.
+
+- **Making** (`feedback/create`) — by the event's hosts, never through the portal: up to twenty
+  questions of the registration question kinds or a `rating` on a scale of 2 to 10, for the
+  event or one occurrence of a series (`occurrenceUnknown`), never for a cancelled event
+  (`eventCancelled`). It **opens when its event (or occurrence) ends** and closes when its hosts
+  close it or at `closesAt` — after the end and at most 30 days later (`closesAtInvalid`);
+  absent, 7 days.
+- **Respondents** are the parties with a **recorded check-in** for what the form is for: a member
+  by their directory entry, a persona, a guest or a partner's member by the identifier they
+  registered as. Nobody else answers (`notRespondent`).
+- **Mode**, fixed when the form is made: `identified` — the hosts see each answer with its
+  respondent; `hostsOnly` — the hosts see the answers without respondents, and the community holds
+  who answered only to keep one answer each and let them change or withdraw it; `anonymous` —
+  nobody, the community included, can link an answer to anyone (below). Absent, `anonymous` where
+  `[events] anonymous` is on (in a `vetting-pcs` build), else `hostsOnly`; `anonymous` without it
+  is `anonymityUnavailable`.
+- **Answering** (`feedback/answer`, through the portal too) — one answer per respondent: a later
+  one replaces it, `withdraw` deletes it (`notAnswered` when there is none). Each is checked
+  against the questions (`answerInvalid`); a form not open takes none (`formNotOpen`). A
+  respondent is shown whether they answered and, while it is open, their own answer — never
+  anyone else's.
+- **Results** (`feedback/results`) — to the hosts alone, never through the portal: each
+  question's counts and its text answers, with respondents only on an `identified` form. A
+  `hostsOnly` or `anonymous` form shows them only once closed (`resultsWithheld`), its text
+  answers in an order that follows neither arrival nor respondent.
+- **Notifications** — when a form opens, each respondent the community can address is sent an
+  `eventFeedback` notification (VTI-NTF-076): the community, the form's identifier and the task
+  that opens it, nothing else. It lapses when they answer or the form reaches `closesAt`, and is
+  withdrawn when the hosts close the form or the respondent's check-in is removed first. None is
+  sent on an `anonymous` event, whose registrations have no identifier.
+- **Retention** — `answers_retention_days` after a form closes its answers, the records of who
+  enrolled and its notifications are deleted; its counts stay (`answersDeleted`).
+- **Audit** — the form's making, closing and each answer, by the form's reference alone: never an
+  answer's content, and under `hostsOnly` or `anonymous` never its respondent or tag (the
+  community is the actor).
+
+### Anonymous forms (experimental, `vetting-pcs`)
+
+An `anonymous` form has its own identity in the predicate credential system and its own class,
+`feedback/<formId>` (VTI-EVT-295). It opens only when at least the community's floor of parties
+checked in (VTI-EVT-296); below it the form stays `belowFloor` and its hosts may close it and make
+another in another mode.
+
+1. **Enrol** (`feedback/enrol`) — the respondent's agent asks for the form's credential, blind:
+   signed as the identifier the check-in was recorded under (never the portal's key), or on an
+   `anonymous` event with an attestation to the event's identity whose tag a checked-in
+   registration holds. Once per respondent (`alreadyIssued`); recorded before the answer.
+2. **Answer** (`feedback/anonymous/answer`) — signed by a key made for that document alone, with
+   an attestation to the form's identity under its class, bound as an anonymous registration's is
+   (the form's identifier stands for the event's: `Binding { eventIdentity: <the form's
+   pcsIdentity>, eventId: <formId>, operation: <this task>, documentId, signer }`). The tag is the
+   answer's only identifier; a carried attestation is refused (`attestationReplayed`), and a key
+   the community knows is refused outright.
+
+The member's VTA makes both documents (`vta/pcs/member/enrol-request` 0.2 with the form, and
+`vta/pcs/member/attest` 0.2 operation `feedbackAnswer`); that half is not served by the VTA yet.
+
 ## Public pages
 
 A calendar's runners may make the calendar public, and an event's hosts the event

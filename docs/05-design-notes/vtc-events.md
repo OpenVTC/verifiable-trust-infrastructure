@@ -643,7 +643,9 @@ conformance witness, as every family does.
 and every divergence they recorded in the specification's Appendix F is closed. The console
 and portal have team-page screens, and the portal shows an invitation to host by the page's
 identifier alone until it is opened, answered in the console (`docs/03-vtc/booking.md`).
-Phase 9 is not started. Not built, and not required by the specification: the portal reading
+Of phase 9, multi-session events are built — sessions, speakers and seats at the community
+(VTI-EVT-300 – 312) and the personal agenda in the member's VTA (VTI-CAL-080 – 084) — except an
+`anonymous` event's seats, which follow `vta/pcs/member/attest` 0.2. Not built, and not required by the specification: the portal reading
 a `bookingHost` notification the member's agent holds — the agent passes the portal only
 election notifications, so the portal reads the invitation from the community's record
 (VTI-BKG-069 is met by the member's agent).
@@ -729,7 +731,11 @@ find-a-time hosted by a person across communities.
     community runs PCS (refused below the small-audience floor, as VTI-EVT-217), otherwise
     `hostsOnly`. Hosts see aggregates and free text, never who wrote it under `anonymous`;
     answers are deleted on the retention schedule, keeping aggregates; personas and guests
-    may answer and are shown as such.
+    may answer and are shown as such. **Built at the community** (VTI-EVT-290 – 299,
+    VTI-NTF-076; `docs/03-vtc/events.md` § Feedback forms): every mode, the anonymous form's own
+    identity, class and blind enrolment; the member's VTA half of an anonymous answer
+    (`vta/pcs/member/attest` 0.2 `feedbackAnswer`, `enrol-request`/`enrol-accept` 0.2) and the
+    console and portal screens are not yet.
 22. **Multi-session events are one event with sessions.** Sessions (tracks, rooms, times
     within the event's span, their own access details and optional capacity) are child
     records of one event, as occurrences are of a series: registration, tickets, check-in and

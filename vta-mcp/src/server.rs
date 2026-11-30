@@ -1748,7 +1748,7 @@ mod tests {
     /// "What's on my calendar?" is answerable from the catalog: the calendar
     /// family narrows by glob, each entry carries the specification's own
     /// description, and exactly one version of each task is `latest` — the
-    /// one to send (`vta/calendar/list/0.3`, not the migration-window 0.1).
+    /// one to send (`vta/calendar/list/0.4`, not 0.3 or the migration-window 0.1).
     #[test]
     fn the_catalog_narrows_to_the_calendar_and_marks_the_version_to_send() {
         let catalog = bridge().operations_catalog_for(&["vta/calendar/*"]);
@@ -1779,7 +1779,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("vta/calendar/list/{v} missing"))
                 .clone()
         };
-        assert_eq!(list("0.3")["latest"], json!(true));
+        assert_eq!(list("0.4")["latest"], json!(true));
+        assert_eq!(list("0.3")["latest"], json!(false));
         assert_eq!(list("0.1")["latest"], json!(false));
         // Glob narrowing is by slug: a `vta/events/*` pattern brings nothing of
         // the calendar back.

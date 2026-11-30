@@ -84,6 +84,31 @@ pub fn group_class(group_id: &str, period: &str) -> String {
     format!("group/{group_id}/{period}")
 }
 
+/// An `anonymous` feedback form's class label (VTI-EVT-295): `feedback/<formId>`, shared by
+/// every respondent who obtained a credential for that form, never one per respondent.
+#[must_use]
+pub fn feedback_class(form_id: &str) -> String {
+    format!("feedback/{form_id}")
+}
+
+/// Whether `label` is a feedback form's class label of the shape the specification gives
+/// (`FeedbackClassLabel`: `feedback/fbk_` and 16 – 64 base64url characters).
+#[must_use]
+pub fn is_feedback_class(label: &str) -> bool {
+    label.strip_prefix("feedback/fbk_").is_some_and(|rest| {
+        (16..=64).contains(&rest.len())
+            && rest
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    })
+}
+
+/// A label the scheme issues and attests under: a class (VTI-EVT-212) or a feedback form's
+/// (VTI-EVT-295).
+fn label_issuable(label: &str) -> bool {
+    ClassLabel::parse(label).is_some() || is_feedback_class(label)
+}
+
 /// What a class label names: the membership or a group, and its period.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClassLabel<'a> {
@@ -262,6 +287,16 @@ impl ClassIssuer {
         point_text(&id)
     }
 
+    /// The identity of an `anonymous` feedback form `form_id` (VTI-EVT-295): made for that form
+    /// alone, as [`Self::event_identity`] is for an event. A form's identifier (`fbk_…`) never
+    /// equals an event's (`evt_…`), so the two never share an identity.
+    ///
+    /// # Errors
+    /// As [`Self::event_identity`].
+    pub fn form_identity(&self, form_id: &str) -> Result<String, ProtoError> {
+        self.event_identity(form_id)
+    }
+
     /// Blind-sign one class credential for the member whose PCS identifier is `member_id`.
     ///
     /// **It checks nothing about the member** — that they are an active member of the class
@@ -280,7 +315,7 @@ impl ClassIssuer {
         request: &str,
         rng: &mut R,
     ) -> Result<String, ProtoError> {
-        if ClassLabel::parse(label).is_none() {
+        if !label_issuable(label) {
             return Err(ProtoError::LabelNotLive(label.to_string()));
         }
         let id: G1 = point_from_text(member_id)?;
@@ -445,7 +480,7 @@ impl MemberEngine {
         label: &str,
         rng: &mut R,
     ) -> Result<(String, ClassBlinding), ProtoError> {
-        if ClassLabel::parse(label).is_none() {
+        if !label_issuable(label) {
             return Err(ProtoError::LabelNotLive(label.to_string()));
         }
         let hvk: Hvk = dec(verification_key)?;
@@ -741,6 +776,53 @@ mod tests {
         let ev = MemberEngine::from_seed(COMMUNITY, &seed).unwrap();
         let (vet_id, _) = crate::scheme::member_key_from_seed(COMMUNITY, &seed).unwrap();
         assert_ne!(ev.identity().unwrap(), point_text(&vet_id).unwrap());
+    }
+
+    /// VTI-EVT-295: an `anonymous` form has its own class and identity; an answer's attestation
+    /// to it verifies only under the form's class, and its tag is unrelated to the respondent's
+    /// tag at the event the form follows.
+    #[test]
+    fn vti_evt_295_a_form_has_its_own_class_and_identity() {
+        let mut rng = StdRng::seed_from_u64(11);
+        let issuer = ClassIssuer::derive(COMMUNITY, &[9; 32]).unwrap();
+        let vk = issuer.verification_key().unwrap();
+        let form = "fbk_BuildNightDec10Form01";
+        let label = feedback_class(form);
+        assert!(is_feedback_class(&label));
+        assert!(!is_feedback_class("feedback/fbk_short"));
+        assert!(!is_feedback_class("feedback/evt_BuildNightDec10Form01"));
+        assert_eq!(ClassLabel::parse(&label), None, "no period: not a class");
+        let (alice, cred) = enrolled(&issuer, 1, &label, &mut rng);
+        let form_id = issuer.form_identity(form).unwrap();
+        assert_ne!(
+            form_id,
+            issuer.event_identity("evt_BuildNightDec10").unwrap()
+        );
+        let b = Binding {
+            community: COMMUNITY.into(),
+            event_identity: form_id,
+            event_id: form.into(),
+            operation: "https://trusttasks.org/spec/vtc/events/feedback/anonymous/answer/0.1"
+                .into(),
+            document_id: "d1".into(),
+            signer: "did:key:z6MkOneTime".into(),
+            challenge: None,
+        };
+        let att = alice.attest(&vk, &label, &cred, &b, &mut rng).unwrap();
+        issuer
+            .verify(&b, &att, std::slice::from_ref(&label))
+            .unwrap();
+        // A member class is not this form's.
+        assert!(matches!(
+            issuer.verify(&b, &att, &[member_class("2026-12")]),
+            Err(AttestationError::ClassNotLive(_))
+        ));
+        // Another form's class does not issue under this one's label.
+        assert!(
+            issuer
+                .issue("feedback/evt_x", "z1", "z1", &mut rng)
+                .is_err()
+        );
     }
 
     /// The pre-credential unblinds only for the member who asked.

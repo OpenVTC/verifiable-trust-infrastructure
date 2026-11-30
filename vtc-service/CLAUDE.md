@@ -1360,6 +1360,24 @@ When adding a flow, add it here and a line to the root index.
   pushed, withdrawn on close or leaving the audience, a never-queued withdrawal dropped. The
   notification carries only community, poll id and `polls/show/0.2`, no period, never relayed
   (VTI-NTF-075).
+- **Phase 9 — feedback forms** (VTI-EVT-290 – 299, VTI-NTF-076; `community_events::feedback`,
+  `trust_tasks/community_event_feedback_tasks.rs`). Respondents are **check-ins**, never
+  registrations (`feedback::checked_in`, `respondent_of`: `e:<entry>` / `d:<did>` / `t:<tag>`).
+  A form opens only through `feedback::ensure_opened` — called under `WRITE_LOCK` by every
+  handler and by the events sweeper (`feedback::settle`), which also records the `eventFeedback`
+  notices (`fbnote:`) and is their one sender; never set `opened_at` anywhere else. `mode` is
+  fixed at create; `hostsOnly` holds the respondent only as the answer's key (`fbans:<form>:<r>`)
+  and audits with the community as actor — never hand an answer's respondent to an audit row,
+  a reply or a result unless the form is `identified`. Results under `hostsOnly`/`anonymous` are
+  withheld until closed and their texts ordered by digest (`feedback::results`). The retention
+  pass (`feedback::sweep`) deletes `fbans:` / `fbiss:` / `fbnote:` and keeps `Form::kept`.
+  **Anonymous** forms (`vetting-pcs`, `[events] anonymous`): own PCS identity
+  (`ClassIssuer::form_identity`) and class `feedback/<formId>` (`vti_vetting_pcs::events::
+  feedback_class`); `enrol` issues blind once per respondent (`fbiss:`), on an `anonymous` event
+  through the anonymous door's `checked_attestation`; `anonymous/answer` verifies against the
+  form's identity with `Binding { event_identity: form identity, event_id: formId, .. }` and
+  records the attestation carried before the answer changes. The member's VTA half
+  (`attest` 0.2 `feedbackAnswer`, `enrol-request`/`enrol-accept` 0.2) is not served yet.
 - **Phase 5 — series** (VTI-EVT-190 – 198, `community_events::series`): `recurrence` is one
   rule of the JSCalendar subset plus overrides keyed by **original start**; occurrences are
   expanded on read only (≤ 400 days, `series::within`), never stored. Never key anything by an

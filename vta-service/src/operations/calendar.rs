@@ -677,6 +677,8 @@ pub struct Listed {
     pub community: String,
     /// Held by a person (VTI-PEV-*), or an action item: something only a 0.3 answer can carry.
     pub only_in_0_3: bool,
+    /// An agenda session (VTI-CAL-082): something only a 0.4 answer can carry.
+    pub only_in_0_4: bool,
     pub event_id: String,
     pub tier: &'static str,
     pub start: DateTime<Utc>,
@@ -737,6 +739,7 @@ async fn notified(state: &AppState, ctx: &str) -> Result<Vec<Listed>, AppError> 
             context_id: ctx.to_string(),
             community: community.to_string(),
             only_in_0_3: by_host,
+            only_in_0_4: false,
             event_id: event_id.to_string(),
             tier: "notified",
             start,
@@ -777,6 +780,7 @@ async fn mine(state: &AppState, ctx: &str) -> Result<Vec<Listed>, AppError> {
             context_id: ctx.to_string(),
             community: e.community.clone(),
             only_in_0_3: e.host_held,
+            only_in_0_4: false,
             event_id: e.event_id.clone(),
             tier: "mine",
             start,
@@ -824,6 +828,7 @@ async fn hosting(state: &AppState, ctx: &str) -> Result<Vec<Listed>, AppError> {
             context_id: ctx.to_string(),
             community: ev.host.clone(),
             only_in_0_3: true,
+            only_in_0_4: false,
             event_id: ev.event_id.clone(),
             tier: "mine",
             start,
@@ -916,10 +921,72 @@ async fn action_items(state: &AppState, ctx: &str) -> Result<Vec<Listed>, AppErr
             context_id: ctx.to_string(),
             community: rec.community.clone(),
             only_in_0_3: true,
+            only_in_0_4: false,
             event_id: meeting.to_string(),
             tier: "mine",
             start: due,
             end: due,
+            wire,
+        });
+    }
+    Ok(out)
+}
+
+/// The agenda sessions of `ctx` (VTI-CAL-082): `mine`, held by their community, for the
+/// session's own time, carrying the event as last read, reminded of as the event is.
+async fn sessions(state: &AppState, ctx: &str) -> Result<Vec<Listed>, AppError> {
+    let ks = &state.calendar_ks;
+    let settings = settings(ks, ctx).await?;
+    let mut out = Vec::new();
+    for item in crate::operations::agenda::items(ks, ctx).await? {
+        let Some((start, end)) = item.period() else {
+            continue;
+        };
+        let event =
+            crate::operations::agenda::entry_of(state, ctx, &item.community, &item.event_id)
+                .await?;
+        let (source, reminders) = match event
+            .as_ref()
+            .and_then(|e| crate::operations::agenda::as_entry(&item, e))
+        {
+            Some(e) => {
+                let a = alert(ks, ctx, &item.community, &item.event_id).await?;
+                if item.cancelled(event.as_ref()) {
+                    ("none", Vec::new())
+                } else {
+                    reminders_for(&e, a.as_ref(), &settings)
+                }
+            }
+            None => ("none", Vec::new()),
+        };
+        let agenda = item.to_wire(event.as_ref());
+        let mut wire = json!({
+            "contextId": ctx,
+            "community": item.community,
+            "eventId": item.event_id,
+            "tier": "mine",
+            "period": { "startsAt": stamp(start), "endsAt": stamp(end) },
+            "identifier": item.identifier,
+            "session": agenda["session"],
+            "reminders": reminders,
+            "reminderSource": source,
+            "readAt": stamp(item.read_at),
+        });
+        if let Some(e) = &event {
+            wire["event"] = e.event.clone();
+            if let Some(s) = e.registration.get("status") {
+                wire["registrationStatus"] = s.clone();
+            }
+        }
+        out.push(Listed {
+            context_id: ctx.to_string(),
+            community: item.community.clone(),
+            only_in_0_3: false,
+            only_in_0_4: true,
+            event_id: item.event_id.clone(),
+            tier: "mine",
+            start,
+            end,
             wire,
         });
     }
@@ -938,6 +1005,7 @@ pub async fn list(
     to: DateTime<Utc>,
     tiers: &[String],
     with_0_3: bool,
+    with_0_4: bool,
 ) -> Result<Vec<Listed>, AppError> {
     let want = |t: &str| tiers.is_empty() || tiers.iter().any(|x| x == t);
     let mut all = Vec::new();
@@ -947,6 +1015,9 @@ pub async fn list(
             if with_0_3 {
                 all.extend(hosting(state, ctx).await?);
                 all.extend(action_items(state, ctx).await?);
+            }
+            if with_0_4 {
+                all.extend(sessions(state, ctx).await?);
             }
         }
         if want("notified") {
@@ -958,6 +1029,10 @@ pub async fn list(
     if !with_0_3 {
         all.retain(|l| !l.only_in_0_3);
     }
+    // A session entry is a 0.4 answer's alone (`vta/calendar/list` 0.4).
+    if !with_0_4 {
+        all.retain(|l| !l.only_in_0_4);
+    }
     all.retain(|l| l.end > from && l.start < to);
     all.sort_by(|a, b| {
         (a.start, &a.community, &a.event_id).cmp(&(b.start, &b.community, &b.event_id))
@@ -965,7 +1040,11 @@ pub async fn list(
     // Overlaps among live entries only: a withdrawn notification or a cancelled event is no
     // commitment (VTI-CAL-022).
     let live = |l: &Listed| {
-        l.wire.get("withdrawn").and_then(Value::as_bool) != Some(true)
+        l.wire
+            .pointer("/session/cancelled")
+            .and_then(Value::as_bool)
+            != Some(true)
+            && l.wire.get("withdrawn").and_then(Value::as_bool) != Some(true)
             && l.wire.pointer("/event/status").and_then(Value::as_str) != Some("cancelled")
     };
     let n = all.len();
@@ -975,7 +1054,11 @@ pub async fn list(
             if all[j].start >= all[i].end {
                 break;
             }
-            if live(&all[i]) && live(&all[j]) {
+            // A session lies within its own event: the two are one commitment (VTI-CAL-082).
+            let own_event = all[i].community == all[j].community
+                && all[i].event_id == all[j].event_id
+                && (all[i].only_in_0_4 || all[j].only_in_0_4);
+            if live(&all[i]) && live(&all[j]) && !own_event {
                 overlaps[i] = true;
                 overlaps[j] = true;
             }
@@ -1497,6 +1580,10 @@ pub async fn sync_context(
     if let Err(e) = read_hosts(state, ctx, now).await {
         tracing::debug!(context = %ctx, error = %e, "hosts' events not read");
     }
+    // VTI-CAL-084: each agenda session as its community now answers it.
+    if let Err(e) = crate::operations::agenda::refresh(state, ctx, now).await {
+        tracing::debug!(context = %ctx, error = %e, "agenda sessions not read");
+    }
     Ok(results)
 }
 
@@ -2016,6 +2103,18 @@ pub async fn remind_once(state: &AppState, now: DateTime<Utc>) -> Result<usize, 
             contexts_fired.insert(ctx.clone());
         }
     }
+    // An agenda session is reminded of as its event is, before the session's start
+    // (VTI-CAL-082).
+    for c in vta_support::contexts::list_contexts(&state.contexts_ks).await? {
+        let ctx = c.id;
+        let s = settings(ks, &ctx).await?;
+        let _g = WRITE_LOCK.lock().await;
+        let n = crate::operations::agenda::remind(state, &ctx, &s, now).await?;
+        if n > 0 {
+            fired_total += n;
+            contexts_fired.insert(ctx.clone());
+        }
+    }
     for ctx in contexts_fired {
         crate::trust_tasks::wake_devices_in_context(state, &ctx).await;
     }
@@ -2046,6 +2145,7 @@ pub async fn purge_context(ks: &KeyspaceHandle, context: &str) -> Result<usize, 
         // documents kept for a retry.
         format!("invited:open:{context}\0"),
         format!("invited:out:{context}\0"),
+        crate::operations::agenda::context_prefix(context),
     ]
     .into_iter()
     .chain(super::poll_answering::context_prefixes(context))
@@ -2463,6 +2563,7 @@ mod tests {
             context_id: "ctx".into(),
             community: e.community.clone(),
             only_in_0_3: false,
+            only_in_0_4: false,
             event_id: e.event_id.clone(),
             tier: "mine",
             start,
@@ -2496,6 +2597,7 @@ mod tests {
             context_id: "ctx".into(),
             community: e.community.clone(),
             only_in_0_3: false,
+            only_in_0_4: false,
             event_id: e.event_id.clone(),
             tier: "mine",
             start,

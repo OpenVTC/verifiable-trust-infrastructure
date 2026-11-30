@@ -3476,6 +3476,42 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_VTA_CALENDAR_AGENDA_ADD_0_1,
+            checked!(
+                specs::vta::calendar::agenda::add::v0_1::Payload,
+                specs::vta::calendar::agenda::add::v0_1::Response,
+                serde_json::from_str::<Value>(r##"{"contextId": "ctx-riverside", "community": "did:example:community", "eventId": "evt_SummitDecember2026Day1", "sessionId": "ses_RustWorkshopRoomB001", "reserveSeat": true}"##).unwrap(),
+                serde_json::from_str::<Value>(r##"{"item": {"contextId": "ctx-riverside", "community": "did:example:community", "eventId": "evt_SummitDecember2026Day1", "session": {"sessionId": "ses_RustWorkshopRoomB001", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "seat": "held"}, "period": {"startsAt": "2026-12-12T13:00:00Z", "endsAt": "2026-12-12T14:30:00Z"}, "addedAt": "2026-12-05T18:05:00Z", "readAt": "2026-12-05T18:05:00Z"}}"##).unwrap()
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_AGENDA_REMOVE_0_1,
+            checked!(
+                specs::vta::calendar::agenda::remove::v0_1::Payload,
+                specs::vta::calendar::agenda::remove::v0_1::Response,
+                serde_json::from_str::<Value>(r##"{"contextId": "ctx-riverside", "community": "did:example:community", "eventId": "evt_SummitDecember2026Day1", "sessionId": "ses_RustWorkshopRoomB001"}"##).unwrap(),
+                serde_json::from_str::<Value>(r##"{"removed": true, "seatReleased": true}"##).unwrap()
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_AGENDA_LIST_0_1,
+            checked!(
+                specs::vta::calendar::agenda::list::v0_1::Payload,
+                specs::vta::calendar::agenda::list::v0_1::Response,
+                serde_json::from_str::<Value>(r##"{"contextId": "ctx-riverside"}"##).unwrap(),
+                serde_json::from_str::<Value>(r##"{"items": [{"contextId": "ctx-riverside", "community": "did:example:community", "eventId": "evt_SummitDecember2026Day1", "session": {"sessionId": "ses_RustWorkshopRoomB001", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "seat": "held"}, "period": {"startsAt": "2026-12-12T13:00:00Z", "endsAt": "2026-12-12T14:30:00Z"}, "addedAt": "2026-12-05T18:05:00Z", "readAt": "2026-12-05T18:05:00Z"}]}"##).unwrap()
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_LIST_0_4,
+            checked!(
+                specs::vta::calendar::list::v0_4::Payload,
+                specs::vta::calendar::list::v0_4::Response,
+                serde_json::from_str::<Value>(r##"{"from": "2026-11-30T00:00:00Z", "to": "2026-12-07T00:00:00Z"}"##).unwrap(),
+                serde_json::from_str::<Value>(r##"{"items": [{"contextId": "personal", "community": "did:webvh:QmRiverside:riverside-makers.example", "eventId": "evt_Kq7N2qLm4Rt8Vx1ZsP0a", "tier": "mine", "period": {"startsAt": "2026-11-30T18:30:00Z", "endsAt": "2026-11-30T20:00:00Z"}, "identifier": "did:webvh:QmMember:riverside-makers.example:members:ada", "event": {"eventId": "evt_Kq7N2qLm4Rt8Vx1ZsP0a", "title": "Intro to Soldering", "when": {"start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H30M"}, "status": "published", "sequence": 2}, "placeSummary": "The Makerspace", "registrationStatus": "going", "reminders": [1440, 60], "reminderSource": "event", "readAt": "2026-11-27T09:00:00Z"}, {"contextId": "personal", "community": "did:web:openledger.example", "eventId": "evt_Op3nL3dg3rGu1ld0001", "tier": "notified", "period": {"startsAt": "2026-12-02T19:00:00Z", "endsAt": "2026-12-02T21:00:00Z"}, "identifier": "did:key:z6MkLedgerMember", "notificationRecordId": "hn-4Tq8Zr2Lw9Ks6Pm1", "reminders": [], "reminderSource": "none"}, {"contextId": "personal", "host": "did:webvh:QmAda:ada.example", "hosting": true, "eventId": "evt_D1nn3rFr1day000001", "tier": "mine", "period": {"startsAt": "2026-12-04T19:00:00Z", "endsAt": "2026-12-04T22:00:00Z"}, "identifier": "did:webvh:QmAda:ada.example", "event": {"eventId": "evt_D1nn3rFr1day000001", "title": "Friday dinner", "when": {"start": "2026-12-04T19:00:00", "timeZone": "Europe/London", "duration": "PT3H"}, "status": "published", "sequence": 1}, "reminders": [120], "reminderSource": "alert"}, {"contextId": "personal", "community": "did:webvh:QmRiverside:riverside-makers.example", "eventId": "evt_B0ardM33t1ngN0v0001", "tier": "mine", "period": {"startsAt": "2026-12-05T17:00:00Z", "endsAt": "2026-12-05T17:00:00Z"}, "identifier": "did:webvh:QmMember:riverside-makers.example:members:ada", "actionItem": {"actionId": "act_Dr4ftTh3Budg3tN0t3s", "title": "Draft the workshop budget", "dueAt": "2026-12-05T17:00:00Z", "status": "open"}, "reminders": [], "reminderSource": "none", "readAt": "2026-11-27T09:00:00Z"}]}"##).unwrap()
+            ),
+        ),
+        (
             uris::TASK_VTA_CALENDAR_POLLS_SETTINGS_SET_0_1,
             checked!(
                 specs::vta::calendar::polls::settings::set::v0_1::Payload,

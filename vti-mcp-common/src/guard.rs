@@ -421,6 +421,12 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     ("vtc/events/cancel", Risk::Destructive),
     ("vtc/booking/bookings/cancel", Risk::Destructive),
     ("vta/events/cancel", Risk::Destructive),
+    // `vtc/events/feedback/close`: ends a form its respondents were told of; no task
+    // reopens it (VTI-EVT-293).
+    ("vtc/events/feedback/close", Risk::Destructive),
+    // `vtc/events/feedback/enrol`: obtains, blind, the credential an anonymous form's
+    // answers are made with (VTI-EVT-295) — key material, approved per call.
+    ("vtc/events/feedback/enrol", Risk::Sensitive),
     // `vtc/events/report`: a member files a report on an event with the
     // community's administrators (VTI-EVT-081). The verb `report` reads
     // elsewhere (`vta/attestation/config-report`); this one writes a record
@@ -449,6 +455,9 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
 
 /// Final-segment verbs that only ever read.
 const READ_VERBS: &[&str] = &[
+    // `vtc/events/feedback/results`: a closed form's counts and text answers, to its event's
+    // hosts (VTI-EVT-297); changes nothing.
+    "results",
     // `vta/calendar/export`: the calendar as iCalendar and the receipts kept; changes nothing.
     "export",
     // `rooms/changed`: a host's one-way signal; `rooms/keys/changed`: the VTA passing one
@@ -1329,6 +1338,7 @@ mod tests {
             "vta/events/delete",
             "vtc/events/registrations/withdraw",
             "vta/calendar/feeds/revoke",
+            "vtc/events/feedback/close",
         ] {
             assert_eq!(at(slug), Risk::Destructive, "{slug}");
         }
@@ -1336,6 +1346,7 @@ mod tests {
             "vta/pcs/member/attest",
             "vta/calendar/feeds/create",
             "vta/calendar/busy/share",
+            "vtc/events/feedback/enrol",
         ] {
             assert_eq!(at(slug), Risk::Sensitive, "{slug}");
         }
