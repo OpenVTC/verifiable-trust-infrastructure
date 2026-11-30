@@ -178,6 +178,7 @@ mod hosted_events;
 mod hosted_invitations;
 #[cfg(feature = "webvh")]
 pub(crate) mod hosting_account;
+mod invited_events;
 pub(crate) mod notifications;
 pub(crate) mod step_up;
 pub(crate) use step_up::wake_devices_in_context;
@@ -3118,6 +3119,8 @@ dispatch_table! {
         [ Mutating Metadata true ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_MEMBER_ATTEST_0_1 => pcs::handle_member_attest
         [ Mutating Metadata true ],
+    vta_sdk::trust_tasks::TASK_VTA_PCS_MEMBER_ATTEST_0_2 => pcs::handle_member_attest_v0_2
+        [ Mutating Metadata true ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_VOTER_READ_0_6 => pcs::handle_voter_read
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_PCS_VOTER_READ_0_3 => pcs::handle_voter_read
@@ -3298,6 +3301,15 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_VTA_EVENTS_REGISTRATIONS_LIST_0_1 => hosted_invitations::handle_registrations_list
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_EVENTS_REGISTRATIONS_DECIDE_0_1 => hosted_invitations::handle_registrations_decide
+        [ Mutating Metadata false ],
+    // Answering a person's invitation (VTI-PEV-032 – 036): the invitee's side. `list` reads
+    // what the VTA holds and sends nothing; `show` and `respond` send to the host as the
+    // invited identifier, so both are mutating — opening an invitation tells its host.
+    vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITED_LIST_0_1 => invited_events::handle_list
+        [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITED_SHOW_0_1 => invited_events::handle_show
+        [ Mutating Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITED_RESPOND_0_1 => invited_events::handle_respond
         [ Mutating Metadata false ],
     // ─── Collection (`vta/collection/*`, VTI-NTF-080 – 098) ────────
     // Who holds each persona DID's one mediator connection. Served whether or

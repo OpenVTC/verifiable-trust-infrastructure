@@ -439,6 +439,12 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     // principal's busy times to a booking page (VTI-CAL-060) — disclosure to a
     // third party on the principal's behalf, approved per call.
     ("vta/calendar/busy/share", Risk::Sensitive),
+    // `vta/events/invited/show`: opens a person's invitation by reading the event from
+    // its host as the invited identifier — the host learns it was opened (VTI-PEV-033),
+    // so it is not the read its verb suggests. `vta/events/invited/list` reads only what
+    // the VTA holds, and stays `ReadOnly`; `respond` is `Mutating`, raised to
+    // `Destructive` for `answer: withdraw` by [`classify_call`].
+    ("vta/events/invited/show", Risk::Mutating),
 ];
 
 /// Final-segment verbs that only ever read.
@@ -1022,6 +1028,37 @@ pub fn classify(uri: &str) -> Risk {
     }
 }
 
+/// Operations whose risk depends on what the payload asks: `(slug, member, value, risk)` —
+/// a call to `slug` whose payload's `member` is `value` is `risk`, never less than
+/// [`classify`] gives the URI.
+const PAYLOAD_ESCALATIONS: &[(&str, &str, &str, Risk)] = &[
+    // `vta/events/invited/respond` with `answer: withdraw` gives up a place at a person's
+    // event (VTI-PEV-034) — as `vtc/events/registrations/withdraw` does at a community's,
+    // which is `Destructive`. Registering (`going`, `maybe`) stays `Mutating`.
+    (
+        "vta/events/invited/respond",
+        "answer",
+        "withdraw",
+        Risk::Destructive,
+    ),
+];
+
+/// Classify one call: [`classify`] for its URI, raised where [`PAYLOAD_ESCALATIONS`] says
+/// the payload makes it riskier. Never lower than the URI's own risk.
+pub fn classify_call(uri: &str, payload: &serde_json::Value) -> Risk {
+    let risk = classify(uri);
+    let Some(slug) = slug_of(uri) else {
+        return risk;
+    };
+    PAYLOAD_ESCALATIONS
+        .iter()
+        .filter(|(s, member, value, _)| {
+            *s == slug && payload.get(*member).and_then(serde_json::Value::as_str) == Some(*value)
+        })
+        .map(|(_, _, _, r)| *r)
+        .fold(risk, |a, b| if b > a { b } else { a })
+}
+
 /// How much of the risky tail is put back in front of a human.
 ///
 /// Cumulative: each level confirms everything the level below it confirms.
@@ -1146,7 +1183,16 @@ impl Guard {
     /// Decide one call. `uri` is the canonical Trust Task URI — for the
     /// convenience tools, the URI they wrap.
     pub fn decide(&self, uri: &str) -> Decision {
-        let risk = classify(uri);
+        self.decide_at(uri, classify(uri))
+    }
+
+    /// [`decide`](Self::decide) for one call, its risk read from the payload too
+    /// ([`classify_call`]): what a host is asked to approve is what this call does.
+    pub fn decide_call(&self, uri: &str, payload: &serde_json::Value) -> Decision {
+        self.decide_at(uri, classify_call(uri, payload))
+    }
+
+    fn decide_at(&self, uri: &str, risk: Risk) -> Decision {
         let slug = slug_of(uri).unwrap_or(uri);
 
         if let Some(why) = never_bridged(uri) {
@@ -1296,6 +1342,8 @@ mod tests {
             "vtc/booking/bookings/book",
             "vtc/events/polls/answer",
             "vtc/booking/pages/hosts/accept",
+            "vta/events/invited/show",
+            "vta/events/invited/respond",
         ] {
             assert_eq!(at(slug), Risk::Mutating, "{slug}");
         }
@@ -1308,9 +1356,49 @@ mod tests {
             "vta/calendar/list",
             "vta/calendar/export",
             "vta/events/list",
+            "vta/events/invited/list",
         ] {
             assert_eq!(at(slug), Risk::ReadOnly, "{slug}");
         }
+    }
+
+    /// VTI-PEV-034: answering a person's invitation `withdraw` gives up a place, so a call
+    /// carrying it is gated as `Destructive`; registering stays `Mutating`, and a payload
+    /// never lowers what the URI is.
+    #[test]
+    fn a_payload_raises_a_call_never_lowers_it() {
+        let respond = vti_specs::schema_index::type_uris()
+            .filter(|u| !u.contains('#'))
+            .find(|u| slug_of(u) == Some("vta/events/invited/respond"))
+            .expect("vta/events/invited/respond is pinned");
+        assert_eq!(
+            classify_call(respond, &serde_json::json!({ "answer": "withdraw" })),
+            Risk::Destructive
+        );
+        assert_eq!(
+            classify_call(respond, &serde_json::json!({ "answer": "going" })),
+            Risk::Mutating
+        );
+        let cancel = vti_specs::schema_index::type_uris()
+            .filter(|u| !u.contains('#'))
+            .find(|u| slug_of(u) == Some("vta/events/cancel"))
+            .expect("vta/events/cancel is pinned");
+        assert_eq!(
+            classify_call(cancel, &serde_json::json!({ "answer": "going" })),
+            Risk::Destructive
+        );
+        let g = Guard {
+            confirm: ConfirmLevel::Destructive,
+            ..Guard::default()
+        };
+        assert!(matches!(
+            g.decide_call(respond, &serde_json::json!({ "answer": "withdraw" })),
+            Decision::Confirm(_)
+        ));
+        assert_eq!(
+            g.decide_call(respond, &serde_json::json!({ "answer": "maybe" })),
+            Decision::Allow
+        );
     }
 
     #[test]

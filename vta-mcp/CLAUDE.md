@@ -35,7 +35,10 @@ engine's event registration (`vta/pcs/member/*`) are reached through
 `vta_call`; `every_scheduling_task_the_vta_pins_is_reachable_through_vta_call`
 (`src/census.rs`) fails on a version pinned and not in
 `vta_sdk::trust_tasks::ALL_URIS`, except `vta/events/invitee/*`, which a host's
-VTA receives through collection and must never be dispatchable. The catalog
+VTA receives through collection and must never be dispatchable; the invitee's
+own side is `vta/events/invited/*`, which is. A call's risk is read from its
+payload where the operation's depends on it (`vti_mcp_common::guard::classify_call`:
+`vta/events/invited/respond` with `answer: withdraw` is gated as destructive). The catalog
 entry carries the specification's own description and `latest` — never a
 hand-written description. What `vta_call` produces for a community
 (`vta/pcs/member/*`, `keys/sign-document`) is sent by `vtc-mcp`'s

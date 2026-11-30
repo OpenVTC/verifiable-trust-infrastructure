@@ -617,3 +617,167 @@ pub async fn cmd_calendar_export(
     }
     Ok(())
 }
+
+// ─── invitations from people hosting events (`vta/events/invited/*`, VTI-PEV-032 – 036) ──
+
+/// The command that fixes a refusal of an invited task, when there is one.
+fn invited_fix(code: &str, context: &str) -> Option<String> {
+    Some(match code {
+        "notFound" => format!(
+            "No invitation from that host for that event is held here. List what is held:\n    \
+             pnm calendar invited list --context {context}"
+        ),
+        "invitationWithdrawn" => {
+            "The host withdrew this invitation; there is nothing to open or answer.".to_string()
+        }
+        "noMatchingProtocol" => "The invited identifier and the host share no transport, so \
+             nothing was sent. The identifier's DID document has to advertise a transport \
+             the host also does."
+            .to_string(),
+        "hostUnreachable" => "The host did not answer. Run the same command again: an answer \
+             resends the same document, so the host sees it once."
+            .to_string(),
+        _ => return None,
+    })
+}
+
+async fn invited_call(
+    client: &VtaClient,
+    uri: &str,
+    payload: Value,
+    context: &str,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    match client.dispatch_trust_task(uri, payload, 60).await {
+        Ok(v) => Ok(v),
+        Err(e) => match local_code(&e).and_then(|c| invited_fix(c, context)) {
+            Some(fix) => Err(format!("{e}\n  {fix}").into()),
+            None => Err(Box::new(e)),
+        },
+    }
+}
+
+/// `invited list` → `vta/events/invited/list/0.1`: the invitations held in `context`. Sends
+/// nothing to any host.
+pub async fn cmd_calendar_invited_list(
+    client: &VtaClient,
+    context: &str,
+    states: &[String],
+) -> CmdResult {
+    let mut req = json!({ "contextId": context });
+    if !states.is_empty() {
+        req["states"] = json!(states);
+    }
+    let resp = invited_call(client, tt::TASK_VTA_EVENTS_INVITED_LIST_0_1, req, context).await?;
+    if is_json_output() {
+        return Ok(print_json(&resp)?);
+    }
+    let items = resp["items"].as_array().cloned().unwrap_or_default();
+    if items.is_empty() {
+        println!("{DIM}No invitations held in {context}.{RESET}");
+        return Ok(());
+    }
+    for i in items {
+        let opened = if i["opened"] == true {
+            ""
+        } else {
+            " (unopened)"
+        };
+        let reg = i["registration"]
+            .as_str()
+            .map(|r| format!(" {GREEN}{r}{RESET}"))
+            .unwrap_or_default();
+        println!(
+            "{BOLD}{}{RESET} from {CYAN}{}{RESET} — {}{opened}{reg}",
+            i["eventId"].as_str().unwrap_or_default(),
+            i["host"].as_str().unwrap_or_default(),
+            i["state"].as_str().unwrap_or_default(),
+        );
+        println!(
+            "  {DIM}to {}{RESET}",
+            i["invitee"].as_str().unwrap_or_default()
+        );
+    }
+    if let Some(c) = resp["nextCursor"].as_str() {
+        println!("{DIM}More remain (cursor {c}).{RESET}");
+    }
+    Ok(())
+}
+
+/// `invited show` → `vta/events/invited/show/0.1`: open an invitation. The VTA reads the event
+/// from its host as the invited identifier, so the host learns it was opened.
+pub async fn cmd_calendar_invited_show(
+    client: &VtaClient,
+    context: &str,
+    host: &str,
+    event_id: &str,
+) -> CmdResult {
+    let req = json!({ "contextId": context, "host": host, "eventId": event_id });
+    let resp = invited_call(client, tt::TASK_VTA_EVENTS_INVITED_SHOW_0_1, req, context).await?;
+    if is_json_output() {
+        return Ok(print_json(&resp)?);
+    }
+    let e = &resp["event"];
+    println!("{BOLD}{}{RESET}", e["title"].as_str().unwrap_or_default());
+    println!(
+        "  {} {}",
+        e["when"]["start"].as_str().unwrap_or_default(),
+        e["when"]["timeZone"].as_str().unwrap_or_default()
+    );
+    if let Some(s) = resp["registration"]["status"].as_str() {
+        println!("  {GREEN}You are {s}.{RESET}");
+    } else {
+        println!(
+            "  {YELLOW}Not answered.{RESET} Answer with:\n    pnm calendar invited respond \
+             --context {context} --host {host} {event_id} going"
+        );
+    }
+    Ok(())
+}
+
+/// Options for `invited respond`.
+#[derive(Debug, Clone, Default)]
+pub struct RespondOptions {
+    pub context: String,
+    pub host: String,
+    pub event_id: String,
+    /// `going`, `maybe` or `withdraw`.
+    pub answer: String,
+    pub guests: Option<u32>,
+    pub display_name: Option<String>,
+}
+
+/// `invited respond` → `vta/events/invited/respond/0.1`: answer as the invited identifier. Run
+/// under one idempotency key, so a retry after a lost reply sends the same document.
+pub async fn cmd_calendar_invited_respond(client: &VtaClient, o: &RespondOptions) -> CmdResult {
+    let mut req = json!({ "contextId": o.context, "host": o.host, "eventId": o.event_id,
+                          "answer": o.answer });
+    if let Some(g) = o.guests {
+        req["guests"] = json!(g);
+    }
+    if let Some(n) = &o.display_name {
+        req["displayName"] = json!(n);
+    }
+    let resp = client
+        .idempotent(|| {
+            client.dispatch_trust_task(tt::TASK_VTA_EVENTS_INVITED_RESPOND_0_1, req.clone(), 60)
+        })
+        .await;
+    let resp = match resp {
+        Ok(v) => v,
+        Err(e) => {
+            return match local_code(&e).and_then(|c| invited_fix(c, &o.context)) {
+                Some(fix) => Err(format!("{e}\n  {fix}").into()),
+                None => Err(Box::new(e)),
+            };
+        }
+    };
+    if is_json_output() {
+        return Ok(print_json(&resp)?);
+    }
+    println!(
+        "{GREEN}\u{2713}{RESET} {} — you are {}. The host's reply is kept as a receipt.",
+        resp["event"]["title"].as_str().unwrap_or_default(),
+        resp["registration"]["status"].as_str().unwrap_or_default()
+    );
+    Ok(())
+}

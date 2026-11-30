@@ -2541,9 +2541,15 @@ pub const TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_1: &str =
     <vti_specs::vta::pcs::member::enrol_accept::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/pcs/member/attest/0.1` — an anonymous or persona events document, with its attestation
-/// to the event's identity (VTI-EVT-213 – 215, 230).
+/// to the event's identity (VTI-EVT-213 – 215, 230). Superseded by 0.2, still served.
+#[allow(deprecated)]
 pub const TASK_VTA_PCS_MEMBER_ATTEST_0_1: &str =
     <vti_specs::vta::pcs::member::attest::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/pcs/member/attest/0.2` — as 0.1, and the attestation for a post to an anonymous
+/// event's board (VTI-EVT-253).
+pub const TASK_VTA_PCS_MEMBER_ATTEST_0_2: &str =
+    <vti_specs::vta::pcs::member::attest::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/pcs/voter/accept/0.1` — unblind the community's answer into the ticket.
 pub const TASK_VTA_PCS_VOTER_ACCEPT_0_1: &str =
@@ -2843,6 +2849,18 @@ pub const TASK_VTA_EVENTS_INVITEE_ACCESS_SHOW_0_1: &str =
 /// `vta/events/invitee/mine/list/0.1` — an invitee's VTA reads the invited identifier's registrations at a host.
 pub const TASK_VTA_EVENTS_INVITEE_MINE_LIST_0_1: &str =
     <vti_specs::vta::events::invitee::mine::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/events/invited/list/0.1` — the invitations the VTA holds for its principal from people hosting events (VTI-PEV-032); sends nothing to any host.
+pub const TASK_VTA_EVENTS_INVITED_LIST_0_1: &str =
+    <vti_specs::vta::events::invited::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/events/invited/show/0.1` — open an invitation: read the event from its host as the invited identifier (VTI-PEV-033, 034).
+pub const TASK_VTA_EVENTS_INVITED_SHOW_0_1: &str =
+    <vti_specs::vta::events::invited::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/events/invited/respond/0.1` — answer an invitation (`going`, `maybe` or `withdraw`) as the invited identifier, keeping the host's reply (VTI-PEV-034, 035).
+pub const TASK_VTA_EVENTS_INVITED_RESPOND_0_1: &str =
+    <vti_specs::vta::events::invited::respond::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/notifications/list/0.1` — the notifications the VTA holds for the principal in one trust context, filtered by kind or holder; paged by `limit` and `nextCursor`.
 pub const TASK_VTA_NOTIFICATIONS_LIST_0_1: &str =
@@ -3250,6 +3268,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1,
     TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_1,
     TASK_VTA_PCS_MEMBER_ATTEST_0_1,
+    TASK_VTA_PCS_MEMBER_ATTEST_0_2,
     TASK_VTA_PCS_VOTER_ACCEPT_0_1,
     TASK_VTA_PCS_VOTE_0_2,
     TASK_VTA_PCS_VOTE_0_3,
@@ -3315,6 +3334,10 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_EVENTS_INVITATIONS_REVOKE_0_1,
     TASK_VTA_EVENTS_REGISTRATIONS_LIST_0_1,
     TASK_VTA_EVENTS_REGISTRATIONS_DECIDE_0_1,
+    // Answering a person's invitation (vta/events/invited/*)
+    TASK_VTA_EVENTS_INVITED_LIST_0_1,
+    TASK_VTA_EVENTS_INVITED_SHOW_0_1,
+    TASK_VTA_EVENTS_INVITED_RESPOND_0_1,
     // Collection slice
     TASK_VTA_COLLECTION_CLAIM_0_1,
     TASK_VTA_COLLECTION_RELEASE_0_1,

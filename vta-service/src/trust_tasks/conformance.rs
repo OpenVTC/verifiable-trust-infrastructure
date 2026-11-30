@@ -2669,6 +2669,30 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            // VTI-EVT-253: a post to an anonymous event's board.
+            uris::TASK_VTA_PCS_MEMBER_ATTEST_0_2,
+            checked!(
+                specs::vta::pcs::member::attest::v0_2::Payload,
+                specs::vta::pcs::member::attest::v0_2::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY, "operation": "boardPropose",
+                    "event": { "eventId": "evt_QuietMeetingNov2026", "calendarId": "cal_CommunityCalendar01", "kind": "event",
+                        "status": "published", "title": "Quiet meeting",
+                        "when": { "start": "2026-11-30T18:30:00", "timeZone": "Europe/London", "duration": "PT1H" },
+                        "audience": { "scope": "members" }, "registration": { "mode": "open" }, "roster": "anonymous",
+                        "listed": true, "goingCount": { "exact": 0 }, "full": false, "sequence": 0,
+                        "createdAt": "2026-11-20T09:00:01Z", "updatedAt": "2026-11-20T09:00:01Z",
+                        "anonymity": { "suite": "ps-ddh-bls12381", "pcsIdentity": PCS_B58, "classes": ["member/2026-11"],
+                            "period": "2026-11", "periodEndsAt": "2026-12-01T00:00:00Z", "holderCount": 12 } },
+                    "payload": { "boardId": "brd_QuietBoard01", "title": "Start at seven" } }),
+                json!({ "tag": PCS_B58, "document": {
+                    "id": "urn:uuid:7c2e4a91-3d5b-4f8e-a6c0-1b9d8e2f4a57",
+                    "type": "https://trusttasks.org/spec/vtc/boards/anonymous/propose/0.1",
+                    "issuer": "did:key:z6MkpVoteCastKey2222222222222222222222222222222", "recipient": PCS_COMMUNITY, "issuedAt": TS,
+                    "payload": { "boardId": "brd_QuietBoard01", "title": "Start at seven",
+                        "attestation": { "suite": "ps-ddh-bls12381", "attestation": PCS_B58, "tag": PCS_B58, "classLabel": "member/2026-11" } } } })
+            ),
+        ),
+        (
             uris::TASK_VTA_PCS_VOTER_READ_0_2,
             checked!(
                 specs::vta::pcs::voter::read::v0_2::Payload,
@@ -3574,6 +3598,49 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 json!({ "eventId": PEV_EVENT, "registrationId": "reg_Gr4ceDinner000001",
                         "decision": "accept" }),
                 json!({ "registration": pev_registration(), "event": pev_ref() })
+            ),
+        ),
+        // ─── vta/events/invited/* (VTI-PEV-032 – 036) ────────────
+        (
+            uris::TASK_VTA_EVENTS_INVITED_LIST_0_1,
+            checked!(
+                specs::vta::events::invited::list::v0_1::Payload,
+                specs::vta::events::invited::list::v0_1::Response,
+                json!({ "contextId": "friends", "states": ["inForce", "withdrawn"], "limit": 20 }),
+                json!({ "items": [crate::operations::invited_events::Invited {
+                    context_id: "friends".into(),
+                    host: PEV_HOST.into(),
+                    event_id: PEV_EVENT.into(),
+                    invitee: PEV_INVITEE.into(),
+                    revision: 2,
+                    state: crate::operations::invited_events::InvitedState::InForce,
+                    received_at: chrono::Utc::now(),
+                    opened: true,
+                    registration: Some("going".into()),
+                }.to_wire()] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_INVITED_SHOW_0_1,
+            checked!(
+                specs::vta::events::invited::show::v0_1::Payload,
+                specs::vta::events::invited::show::v0_1::Response,
+                json!({ "contextId": "friends", "host": PEV_HOST, "eventId": PEV_EVENT }),
+                json!({ "event": pev_invitee_view(), "registration": pev_registration() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_EVENTS_INVITED_RESPOND_0_1,
+            checked!(
+                specs::vta::events::invited::respond::v0_1::Payload,
+                specs::vta::events::invited::respond::v0_1::Response,
+                json!({ "contextId": "friends", "host": PEV_HOST, "eventId": PEV_EVENT,
+                        "answer": "going", "guests": 1, "displayName": "Grace" }),
+                json!({ "registration": pev_registration(), "event": pev_invitee_view(),
+                        "receipt": { "id": "urn:uuid:7c2e4a91-3d5b-4f8e-a6c0-1b9d8e2f4a57",
+                                     "type": "https://trusttasks.org/spec/vta/events/invitee/register/0.1#response",
+                                     "issuer": PEV_HOST, "recipient": PEV_INVITEE, "issuedAt": TS,
+                                     "payload": { "registration": pev_registration(), "event": pev_ref() } } })
             ),
         ),
         // ─── vta/collection/* ────────────────────────────────────
@@ -7875,6 +7942,26 @@ fn pev_registration() -> Value {
         updated_at: now,
     }
     .to_wire(None)
+}
+
+/// A `VtaEventInviteeView`: the event as its host shows it to an invitee.
+fn pev_invitee_view() -> Value {
+    let e = pev_event("published");
+    let mut v = json!({ "full": false });
+    for k in [
+        "eventId",
+        "host",
+        "kind",
+        "status",
+        "title",
+        "when",
+        "registration",
+        "roster",
+        "sequence",
+    ] {
+        v[k] = e[k].clone();
+    }
+    v
 }
 
 /// The `EventRef` a registration's answer carries.

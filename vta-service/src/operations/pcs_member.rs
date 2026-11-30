@@ -61,6 +61,15 @@ pub const ANON_CHECKIN_TYPE: &str =
 /// `vtc/events/personas/register/0.1`.
 pub const PERSONA_REGISTER_TYPE: &str =
     <vti_specs::vtc::events::personas::register::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+/// `vtc/boards/anonymous/propose/0.1` (VTI-EVT-252, 253).
+pub const BOARD_PROPOSE_TYPE: &str =
+    <vti_specs::vtc::boards::anonymous::propose::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+/// `vtc/boards/anonymous/note/0.1`.
+pub const BOARD_NOTE_TYPE: &str =
+    <vti_specs::vtc::boards::anonymous::note::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+/// `vtc/boards/anonymous/withdraw/0.1`.
+pub const BOARD_WITHDRAW_TYPE: &str =
+    <vti_specs::vtc::boards::anonymous::withdraw::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// A member events engine's public record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,19 +401,42 @@ pub enum Operation {
     AnonymousWithdraw,
     AnonymousCheckin,
     PersonaRegister,
+    /// `vta/pcs/member/attest/0.2` only: a post to an anonymous event's board (VTI-EVT-253).
+    BoardPropose,
+    BoardNote,
+    BoardWithdraw,
 }
 
 impl Operation {
-    /// From the wire's `operation`.
+    /// From the wire's `operation`, as `vta/pcs/member/attest/0.1` names them — no board
+    /// operation, which 0.1 does not declare.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
+        Self::parse_v0_2(s).filter(|op| !op.is_board())
+    }
+
+    /// From the wire's `operation`, as `vta/pcs/member/attest/0.2` names them.
+    #[must_use]
+    pub fn parse_v0_2(s: &str) -> Option<Self> {
         Some(match s {
             "anonymousRegister" => Self::AnonymousRegister,
             "anonymousWithdraw" => Self::AnonymousWithdraw,
             "anonymousCheckin" => Self::AnonymousCheckin,
             "personaRegister" => Self::PersonaRegister,
+            "boardPropose" => Self::BoardPropose,
+            "boardNote" => Self::BoardNote,
+            "boardWithdraw" => Self::BoardWithdraw,
             _ => return None,
         })
+    }
+
+    /// A post to an anonymous event's board, which names the board rather than the event.
+    #[must_use]
+    pub fn is_board(self) -> bool {
+        matches!(
+            self,
+            Self::BoardPropose | Self::BoardNote | Self::BoardWithdraw
+        )
     }
 
     fn type_uri(self) -> &'static str {
@@ -413,6 +445,9 @@ impl Operation {
             Self::AnonymousWithdraw => ANON_WITHDRAW_TYPE,
             Self::AnonymousCheckin => ANON_CHECKIN_TYPE,
             Self::PersonaRegister => PERSONA_REGISTER_TYPE,
+            Self::BoardPropose => BOARD_PROPOSE_TYPE,
+            Self::BoardNote => BOARD_NOTE_TYPE,
+            Self::BoardWithdraw => BOARD_WITHDRAW_TYPE,
         }
     }
 }
@@ -432,6 +467,12 @@ pub async fn attest(
     payload: &Value,
     persona: Option<&str>,
 ) -> Result<(Value, String)> {
+    // A board post is anonymous only where the board's event is (VTI-EVT-253): on any other
+    // roster the community answers it with the board's ordinary tasks, and an attestation here
+    // would only put a tag where none belongs.
+    if operation.is_board() && event["roster"].as_str() != Some("anonymous") {
+        return Err(PcsError::NotAnonymous);
+    }
     let a = &event["anonymity"];
     let suite = a["suite"].as_str().unwrap_or_default();
     if a.is_null() {
@@ -461,15 +502,34 @@ pub async fn attest(
             "payload carries an attestation; this engine makes it".into(),
         ));
     }
-    match body.get("eventId").and_then(Value::as_str) {
-        Some(e) if e != event_id => {
+    if operation.is_board() {
+        // A board post names its board; the event is the board's audience, bound into the
+        // attestation, and never written into a payload whose schema has no place for it.
+        if body.contains_key("eventId") {
             return Err(PcsError::OperationInvalid(
-                "payload names another event".into(),
+                "a board post names its board, not the event".into(),
             ));
         }
-        Some(_) => {}
-        None => {
-            body.insert("eventId".into(), json!(event_id));
+        if body
+            .get("boardId")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            return Err(PcsError::OperationInvalid(
+                "a board post names the board it is for".into(),
+            ));
+        }
+    } else {
+        match body.get("eventId").and_then(Value::as_str) {
+            Some(e) if e != event_id => {
+                return Err(PcsError::OperationInvalid(
+                    "payload names another event".into(),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                body.insert("eventId".into(), json!(event_id));
+            }
         }
     }
     let challenge = body

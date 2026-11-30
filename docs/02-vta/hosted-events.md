@@ -97,6 +97,34 @@ The events live in the `calendar` keyspace beside the principal's other events
 (`pevreg:<contextId>\0<eventId>\0<registrationId>`). The keyspace is backed up, and deleting a
 trust context deletes everything held in it.
 
+## Answering an invitation: the invitee's side
+
+`vta/events/invited/*/0.1` (VTI-PEV-032 – 036) is how the principal's own client answers an
+invitation **its** VTA holds. Every task acts in a trust context the caller has standing in; an
+invitation held anywhere else is answered `notFound`.
+
+| Task | What it does |
+|---|---|
+| `vta/events/invited/list/0.1` | The invitations held: one per host and event, at the notification's latest revision, `inForce` unless `states` asks otherwise, each with whether it was `opened` and the status the latest receipt states. **Sends nothing to any host.** |
+| `vta/events/invited/show/0.1` | Opens one: sends `vta/events/invitee/show` to the host **as the invited identifier** (sending as an identifier, VTI-TRN-023) and marks it opened — the host learns it was opened |
+| `vta/events/invited/respond/0.1` | `going` or `maybe` sends `vta/events/invitee/register`, `withdraw` sends `invitee/withdraw`, as the invited identifier; the host's signed reply is kept as a receipt beside the communities' (VTI-PEV-035) and answered with the registration and the event |
+
+- **A retry sends the same document** (VTI-PEV-034). The signed document is kept under the
+  request's `idempotencyKey` (or, with none, its `id`) before it is sent, and the host's reply
+  beside it once it comes: a retry resends that document, or is answered from the reply kept
+  and sends nothing.
+- **A refusal is the host's own.** `hostRefused` carries the host's code and message
+  unchanged in `details`; `noMatchingProtocol` means the identifier's document and the host's
+  share no transport, and nothing was sent; `hostUnreachable` (retryable) means no reply came.
+- **The event `respond` answers** is the invitee's view: the host's reply to
+  `invitee/register` and `withdraw` states the event only as a receipt does, so `respond`
+  reads the event first, as `show` does, and lays the reply's status, title, time and sequence
+  over it.
+- **Audit** by reference: the host and the event's identifier, never what was answered.
+- **Records** (`calendar` keyspace): `invited:open:<ctx>\0<host>\0<eventId>` and
+  `invited:out:<ctx>\0<request>`, cleared with the context.
+- **CLI**: `pnm calendar invited {list,show,respond}`.
+
 ## Not served yet
 
 - **A host the VTA does not collect for.** Invitee operations reach the VTA only through its
@@ -114,4 +142,6 @@ The principal's calendar shows the events it hosts and the events a person invit
 `vta-service/src/operations/hosted_events.rs` (the records and their rules),
 `vta-service/src/operations/hosted_invitations.rs` (invitations, registrations, the sender),
 `vta-service/src/trust_tasks/hosted_events.rs` and `hosted_invitations.rs` (+ `_tests.rs`),
-`vta-service/src/trust_tasks/collection.rs` (`answer_invitee`, the route in).
+`vta-service/src/trust_tasks/collection.rs` (`answer_invitee`, the route in);
+`vta-service/src/operations/invited_events.rs` and
+`vta-service/src/trust_tasks/invited_events.rs` (+ `_tests.rs`) for the invitee's side.

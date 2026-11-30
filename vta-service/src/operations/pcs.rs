@@ -149,6 +149,10 @@ pub enum PcsError {
     PersonaUnknown(String),
     /// The operation, its payload or its signer do not fit together.
     OperationInvalid(String),
+    /// A board operation for a board whose event's roster is not `anonymous` (VTI-EVT-253).
+    NotAnonymous,
+    /// A `feedbackAnswer` naming a form whose mode is not `anonymous` (VTI-EVT-295).
+    NotAnonymousForm,
     App(AppError),
 }
 
@@ -282,6 +286,12 @@ impl std::fmt::Display for PcsError {
                 "this agent holds no authentication key of {did} that you may act as"
             ),
             Self::OperationInvalid(e) => write!(f, "the operation cannot be built: {e}"),
+            Self::NotAnonymous => f.write_str(
+                "the board's event is not anonymous: post with the board's ordinary tasks",
+            ),
+            Self::NotAnonymousForm => f.write_str(
+                "the form is not anonymous: answer it with vtc/events/feedback/answer",
+            ),
             Self::App(e) => write!(f, "{e}"),
         }
     }
