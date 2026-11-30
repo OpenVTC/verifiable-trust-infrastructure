@@ -127,6 +127,20 @@ pub(crate) const SIGNER_RULES: &[(&str, Signer, &str)] = &[
          vtc_send_signed with the document it returns",
     ),
     (
+        "vtc/events/feedback/enrol",
+        Signer::VtaMade,
+        "vta_call vta/pcs/member/enrol-request (0.2, with the form) on the member's VTA — it \
+         signs the request as the identifier the check-in was recorded under, or on an \
+         anonymous event attests — vtc_send_signed with that document, then vta_call \
+         vta/pcs/member/enrol-accept with the community's answer",
+    ),
+    (
+        "vtc/events/feedback/anonymous/answer",
+        Signer::VtaMade,
+        "vta_call vta/pcs/member/attest (0.2, operation feedbackAnswer, with the form) on the \
+         member's VTA, then vtc_send_signed with the document it returns",
+    ),
+    (
         "vtc/events/personas/withdraw",
         Signer::PersonaSigned,
         "vtc_prepare_document with issuer set to the persona's DID, vta_call \

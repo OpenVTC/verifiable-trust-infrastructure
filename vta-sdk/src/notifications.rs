@@ -74,6 +74,14 @@ pub const KIND_EVENT_SPEAKER: &str = "eventSpeaker";
 pub const EVENT_SPEAKER_OPEN_WITH: &str =
     "https://trusttasks.org/spec/vtc/events/speakers/list/0.1";
 
+/// The registered notification kind for a feedback form waiting for a respondent after an
+/// event (Appendix G, VTI-NTF-076). Never relayed: its audience is one respondent.
+pub const KIND_EVENT_FEEDBACK: &str = "eventFeedback";
+
+/// The task that opens a notified feedback form (VTI-NTF-076).
+pub const EVENT_FEEDBACK_OPEN_WITH: &str =
+    "https://trusttasks.org/spec/vtc/events/feedback/show/0.1";
+
 /// Whether this build recognises `kind` (VTI-NTF-012): a recipient does nothing with an
 /// unrecognised kind beyond holding, listing and discarding it.
 #[must_use]
@@ -83,6 +91,7 @@ pub fn is_recognised_kind(kind: &str) -> bool {
         || kind == KIND_BOOKING_HOST
         || kind == KIND_SCHEDULING_POLL
         || kind == KIND_EVENT_SPEAKER
+        || kind == KIND_EVENT_FEEDBACK
 }
 
 /// Whether a registered kind's definition lets it be relayed (Appendix G). An unregistered
@@ -90,10 +99,13 @@ pub fn is_recognised_kind(kind: &str) -> bool {
 /// `relayable` decides.
 #[must_use]
 pub fn kind_may_be_relayed(kind: &str) -> bool {
-    // `bookingHost`, `schedulingPoll` and `eventSpeaker` are registered as never relayed
-    // (VTI-NTF-069, VTI-NTF-075, VTI-NTF-077); every other kind registered in Appendix G
-    // today may be.
-    kind != KIND_BOOKING_HOST && kind != KIND_SCHEDULING_POLL && kind != KIND_EVENT_SPEAKER
+    // `bookingHost`, `schedulingPoll`, `eventFeedback` and `eventSpeaker` are registered as
+    // never relayed (VTI-NTF-069, VTI-NTF-075, VTI-NTF-076, VTI-NTF-077); every other kind
+    // registered in Appendix G today may be.
+    kind != KIND_BOOKING_HOST
+        && kind != KIND_SCHEDULING_POLL
+        && kind != KIND_EVENT_FEEDBACK
+        && kind != KIND_EVENT_SPEAKER
 }
 
 /// What relaying a notification of `kind` discloses about the relayer, for whoever decides

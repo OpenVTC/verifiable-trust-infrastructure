@@ -5528,8 +5528,11 @@ fn witnesses() -> Vec<Witness> {
     table.extend(resource_witnesses());
     table.extend(session_witnesses());
     table.extend(booking_not_found_witnesses());
+    table.extend(feedback_witnesses());
     #[cfg(feature = "vetting-pcs")]
     table.extend(anonymous_event_witnesses());
+    #[cfg(feature = "vetting-pcs")]
+    table.extend(anonymous_feedback_witnesses());
     table.extend(role_witnesses());
     table.extend(admission_witnesses());
     table.extend(role_set_witnesses());
@@ -6547,6 +6550,227 @@ fn session_witnesses() -> Vec<Witness> {
     out
 }
 
+/// Feedback forms (`vtc/events/feedback/*`, VTI-EVT-290 – 299), each driven in
+/// `community_events_feedback.rs`.
+fn feedback_witnesses() -> Vec<Witness> {
+    use vti_specs::vtc as s;
+    vec![
+        witness!(
+            s::events::feedback::create::v0_1::error_codes::EVENTS_OFF,
+            crate::trust_tasks::community_event_tasks::feedback::FB_CREATE_ERR_EVENTS_OFF,
+            "community_events_feedback.rs",
+            "vti_evt_290_create_refusals"
+        ),
+        witness!(
+            s::events::feedback::create::v0_1::error_codes::EVENT_CANCELLED,
+            crate::trust_tasks::community_event_tasks::feedback::FB_CREATE_ERR_EVENT_CANCELLED,
+            "community_events_feedback.rs",
+            "vti_evt_290_create_refusals"
+        ),
+        witness!(
+            s::events::feedback::create::v0_1::error_codes::OCCURRENCE_UNKNOWN,
+            crate::trust_tasks::community_event_tasks::feedback::FB_CREATE_ERR_OCCURRENCE_UNKNOWN,
+            "community_events_feedback.rs",
+            "vti_evt_290_create_refusals"
+        ),
+        witness!(
+            s::events::feedback::create::v0_1::error_codes::QUESTIONS_INVALID,
+            crate::trust_tasks::community_event_tasks::feedback::FB_CREATE_ERR_QUESTIONS_INVALID,
+            "community_events_feedback.rs",
+            "vti_evt_290_create_refusals"
+        ),
+        witness!(
+            s::events::feedback::create::v0_1::error_codes::ANONYMITY_UNAVAILABLE,
+            crate::trust_tasks::community_event_tasks::feedback::FB_CREATE_ERR_ANONYMITY_UNAVAILABLE,
+            "community_events_feedback.rs",
+            "vti_evt_290_create_refusals"
+        ),
+        witness!(
+            s::events::feedback::create::v0_1::error_codes::CLOSES_AT_INVALID,
+            crate::trust_tasks::community_event_tasks::feedback::FB_CREATE_ERR_CLOSES_AT_INVALID,
+            "community_events_feedback.rs",
+            "vti_evt_290_create_refusals"
+        ),
+        witness!(
+            s::events::feedback::show::v0_1::error_codes::EVENTS_OFF,
+            crate::trust_tasks::community_event_tasks::feedback::FB_SHOW_ERR_EVENTS_OFF,
+            "community_events_feedback.rs",
+            "vti_evt_291_answer_refusals_and_one_answer_each"
+        ),
+        witness!(
+            s::events::feedback::answer::v0_1::error_codes::EVENTS_OFF,
+            crate::trust_tasks::community_event_tasks::feedback::FB_ANSWER_ERR_EVENTS_OFF,
+            "community_events_feedback.rs",
+            "vti_evt_291_answer_refusals_and_one_answer_each"
+        ),
+        witness!(
+            s::events::feedback::answer::v0_1::error_codes::ANONYMOUS_FORM,
+            crate::trust_tasks::community_event_tasks::feedback::FB_ANSWER_ERR_ANONYMOUS_FORM,
+            "community_events_feedback.rs",
+            "vti_evt_291_answer_refusals_and_one_answer_each"
+        ),
+        witness!(
+            s::events::feedback::answer::v0_1::error_codes::NOT_RESPONDENT,
+            crate::trust_tasks::community_event_tasks::feedback::FB_ANSWER_ERR_NOT_RESPONDENT,
+            "community_events_feedback.rs",
+            "vti_evt_291_answer_refusals_and_one_answer_each"
+        ),
+        witness!(
+            s::events::feedback::answer::v0_1::error_codes::FORM_NOT_OPEN,
+            crate::trust_tasks::community_event_tasks::feedback::FB_ANSWER_ERR_FORM_NOT_OPEN,
+            "community_events_feedback.rs",
+            "vti_evt_291_answer_refusals_and_one_answer_each"
+        ),
+        witness!(
+            s::events::feedback::answer::v0_1::error_codes::ANSWER_INVALID,
+            crate::trust_tasks::community_event_tasks::feedback::FB_ANSWER_ERR_ANSWER_INVALID,
+            "community_events_feedback.rs",
+            "vti_evt_291_answer_refusals_and_one_answer_each"
+        ),
+        witness!(
+            s::events::feedback::answer::v0_1::error_codes::NOT_ANSWERED,
+            crate::trust_tasks::community_event_tasks::feedback::FB_ANSWER_ERR_NOT_ANSWERED,
+            "community_events_feedback.rs",
+            "vti_evt_291_answer_refusals_and_one_answer_each"
+        ),
+        witness!(
+            s::events::feedback::close::v0_1::error_codes::EVENTS_OFF,
+            crate::trust_tasks::community_event_tasks::feedback::FB_CLOSE_ERR_EVENTS_OFF,
+            "community_events_feedback.rs",
+            "vti_evt_297_results_close_and_retention"
+        ),
+        witness!(
+            s::events::feedback::close::v0_1::error_codes::ALREADY_CLOSED,
+            crate::trust_tasks::community_event_tasks::feedback::FB_CLOSE_ERR_ALREADY_CLOSED,
+            "community_events_feedback.rs",
+            "vti_evt_297_results_close_and_retention"
+        ),
+        witness!(
+            s::events::feedback::results::v0_1::error_codes::EVENTS_OFF,
+            crate::trust_tasks::community_event_tasks::feedback::FB_RESULTS_ERR_EVENTS_OFF,
+            "community_events_feedback.rs",
+            "vti_evt_297_results_close_and_retention"
+        ),
+        witness!(
+            s::events::feedback::results::v0_1::error_codes::RESULTS_WITHHELD,
+            crate::trust_tasks::community_event_tasks::feedback::FB_RESULTS_ERR_RESULTS_WITHHELD,
+            "community_events_feedback.rs",
+            "vti_evt_297_results_close_and_retention"
+        ),
+    ]
+}
+
+/// An `anonymous` form's enrolment and answers (VTI-EVT-295, 296): bound only with
+/// `vetting-pcs`, and witnessed only there.
+#[cfg(feature = "vetting-pcs")]
+fn anonymous_feedback_witnesses() -> Vec<Witness> {
+    use vti_specs::vtc as s;
+    vec![
+        witness!(
+            s::events::feedback::enrol::v0_1::error_codes::EVENTS_OFF,
+            crate::trust_tasks::community_event_tasks::feedback::anonymous::FB_ENROL_ERR_EVENTS_OFF,
+            "community_events_feedback_anonymous.rs",
+            "vti_evt_295_anonymous_feedback_end_to_end"
+        ),
+        witness!(
+            s::events::feedback::enrol::v0_1::error_codes::NOT_FOUND,
+            crate::trust_tasks::community_event_tasks::feedback::anonymous::FB_ENROL_ERR_NOT_FOUND,
+            "community_events_feedback_anonymous.rs",
+            "vti_evt_295_anonymous_feedback_end_to_end"
+        ),
+        witness!(
+            s::events::feedback::enrol::v0_1::error_codes::NOT_ANONYMOUS_FORM,
+            crate::trust_tasks::community_event_tasks::feedback::anonymous::FB_ENROL_ERR_NOT_ANONYMOUS_FORM,
+            "community_events_feedback_anonymous.rs",
+            "vti_evt_295_anonymous_feedback_end_to_end"
+        ),
+        witness!(
+            s::events::feedback::enrol::v0_1::error_codes::FORM_NOT_OPEN,
+            crate::trust_tasks::community_event_tasks::feedback::anonymous::FB_ENROL_ERR_FORM_NOT_OPEN,
+            "community_events_feedback_anonymous.rs",
+            "vti_evt_295_anonymous_feedback_end_to_end"
+        ),
+        witness!(
+            s::events::feedback::enrol::v0_1::error_codes::NOT_RESPONDENT,
+            crate::trust_tasks::community_event_tasks::feedback::anonymous::FB_ENROL_ERR_NOT_RESPONDENT,
+            "community_events_feedback_anonymous.rs",
+            "vti_evt_295_anonymous_feedback_end_to_end"
+        ),
+        witness!(
+            s::events::feedback::enrol::v0_1::error_codes::ALREADY_ISSUED,
+            crate::trust_tasks::community_event_tasks::feedback::anonymous::FB_ENROL_ERR_ALREADY_ISSUED,
+            "community_events_feedback_anonymous.rs",
+            "vti_evt_295_anonymous_feedback_end_to_end"
+        ),
+        witness!(
+            s::events::feedback::enrol::v0_1::error_codes::REQUEST_INVALID,
+            crate::trust_tasks::community_event_tasks::feedback::anonymous::FB_ENROL_ERR_REQUEST_INVALID,
+            "community_events_feedback_anonymous.rs",
+            "vti_evt_295_anonymous_feedback_end_to_end"
+        ),
+        witness!(
+            s::events::feedback::enrol::v0_1::error_codes::ATTESTATION_INVALID,
+            crate::trust_tasks::community_event_tasks::feedback::anonymous::FB_ENROL_ERR_ATTESTATION_INVALID,
+            "community_events_feedback_anonymous.rs",
+            "anonymous_event_enrolment"
+        ),
+        witness!(
+            s::events::feedback::enrol::v0_1::error_codes::ATTESTATION_REPLAYED,
+            crate::trust_tasks::community_event_tasks::feedback::anonymous::FB_ENROL_ERR_ATTESTATION_REPLAYED,
+            "community_events_feedback_anonymous.rs",
+            "anonymous_event_enrolment"
+        ),
+        witness!(
+            s::events::feedback::anonymous::answer::v0_1::error_codes::EVENTS_OFF,
+            crate::trust_tasks::community_event_tasks::feedback::anonymous::FB_ANON_ERR_EVENTS_OFF,
+            "community_events_feedback_anonymous.rs",
+            "vti_evt_295_anonymous_feedback_end_to_end"
+        ),
+        witness!(
+            s::events::feedback::anonymous::answer::v0_1::error_codes::NOT_FOUND,
+            crate::trust_tasks::community_event_tasks::feedback::anonymous::FB_ANON_ERR_NOT_FOUND,
+            "community_events_feedback_anonymous.rs",
+            "vti_evt_295_anonymous_feedback_end_to_end"
+        ),
+        witness!(
+            s::events::feedback::anonymous::answer::v0_1::error_codes::NOT_ANONYMOUS_FORM,
+            crate::trust_tasks::community_event_tasks::feedback::anonymous::FB_ANON_ERR_NOT_ANONYMOUS_FORM,
+            "community_events_feedback_anonymous.rs",
+            "vti_evt_295_anonymous_feedback_end_to_end"
+        ),
+        witness!(
+            s::events::feedback::anonymous::answer::v0_1::error_codes::FORM_NOT_OPEN,
+            crate::trust_tasks::community_event_tasks::feedback::anonymous::FB_ANON_ERR_FORM_NOT_OPEN,
+            "community_events_feedback_anonymous.rs",
+            "vti_evt_295_anonymous_feedback_end_to_end"
+        ),
+        witness!(
+            s::events::feedback::anonymous::answer::v0_1::error_codes::ATTESTATION_INVALID,
+            crate::trust_tasks::community_event_tasks::feedback::anonymous::FB_ANON_ERR_ATTESTATION_INVALID,
+            "community_events_feedback_anonymous.rs",
+            "vti_evt_295_anonymous_feedback_end_to_end"
+        ),
+        witness!(
+            s::events::feedback::anonymous::answer::v0_1::error_codes::ATTESTATION_REPLAYED,
+            crate::trust_tasks::community_event_tasks::feedback::anonymous::FB_ANON_ERR_ATTESTATION_REPLAYED,
+            "community_events_feedback_anonymous.rs",
+            "vti_evt_295_anonymous_feedback_end_to_end"
+        ),
+        witness!(
+            s::events::feedback::anonymous::answer::v0_1::error_codes::ANSWER_INVALID,
+            crate::trust_tasks::community_event_tasks::feedback::anonymous::FB_ANON_ERR_ANSWER_INVALID,
+            "community_events_feedback_anonymous.rs",
+            "vti_evt_295_anonymous_feedback_end_to_end"
+        ),
+        witness!(
+            s::events::feedback::anonymous::answer::v0_1::error_codes::NOT_ANSWERED,
+            crate::trust_tasks::community_event_tasks::feedback::anonymous::FB_ANON_ERR_NOT_ANSWERED,
+            "community_events_feedback_anonymous.rs",
+            "vti_evt_295_anonymous_feedback_end_to_end"
+        ),
+    ]
+}
+
 fn declared_not_found_witnesses() -> Vec<Witness> {
     macro_rules! not_found {
         ($family:ident, $file:literal, $test:literal; $($($seg:ident)::+),* $(,)?) => {
@@ -6584,6 +6808,14 @@ fn declared_not_found_witnesses() -> Vec<Witness> {
         mine::hide::v0_1,
         kudos::list::v0_1,
         kudos::give::v0_1,
+    ]);
+    out.extend(not_found![
+        events, "community_events_feedback.rs", "every_feedback_task_answers_its_declared_not_found";
+        feedback::create::v0_1,
+        feedback::show::v0_1,
+        feedback::answer::v0_1,
+        feedback::close::v0_1,
+        feedback::results::v0_1,
     ]);
     out.push(witness!(
         vti_specs::vtc::networks::show::v0_2::error_codes::NOT_FOUND,

@@ -147,6 +147,17 @@ stops being an active member before accepting; it lapses when they accept or lea
 opens the page only by reading it from the community, and hosts it only by their own signed
 `vtc/booking/pages/hosts/accept` (VTI-BKG-069).
 
+## The eventFeedback kind
+
+When a feedback form opens after an event, the community notifies each respondent it can
+address (VTI-NTF-076, VTI-EVT-293): the notification names the community (`heldBy`), the form's
+identifier, `vtc/events/feedback/show/0.1` and the identifier the respondent's check-in was
+recorded under (`audience`), and nothing else — not the event, the questions or the mode. It
+states no period and is never relayed (`vta_sdk::notifications::kind_may_be_relayed` refuses it).
+It lapses when the respondent answers or the form reaches its closing time, and is withdrawn when
+the hosts close the form or the check-in is removed before an answer. None is sent on an
+`anonymous` event, whose registrations have no identifier.
+
 A VTC that receives a notification holds it by its own stated policy and relays it to its
 members only when an administrator decides to, after being shown what a relay discloses — for an
 election, that the community is a member of the one holding it (VTI-NTF-046). The

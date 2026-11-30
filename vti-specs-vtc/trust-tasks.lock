@@ -1017,6 +1017,48 @@ type_uri = "https://trusttasks.org/spec/vtc/events/delete/0.1"
 digest = "sha256:89ccb5d1ad10d2fe8fb9611736fa82d4e001f22c51465492fe75bcb1bfadab2b"
 
 [[task]]
+slug = "vtc/events/feedback/anonymous/answer"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/feedback/anonymous/answer/0.1"
+digest = "sha256:0ec2fd5fc45946d2ffbc2c59a1cb4c5fbc3f4ba4802a9bb5721f86af4dad498c"
+
+[[task]]
+slug = "vtc/events/feedback/answer"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/feedback/answer/0.1"
+digest = "sha256:5b12182cb2380faa60f040e61eda532b51871641848c58049822397e54a8f3c5"
+
+[[task]]
+slug = "vtc/events/feedback/close"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/feedback/close/0.1"
+digest = "sha256:f798904ae46a3e5dae0d084f6f98617c246f67ef71a823c1fee9d32aa327c2e8"
+
+[[task]]
+slug = "vtc/events/feedback/create"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/feedback/create/0.1"
+digest = "sha256:8bf1860d9bd8b961ac24c52137c3a99cf6e2e62f1fa5b8a390902a7d7abb173e"
+
+[[task]]
+slug = "vtc/events/feedback/enrol"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/feedback/enrol/0.1"
+digest = "sha256:622f6efdd40ebbaf5ff5a03fa028a2be7440fbc74c125c2036f936e0b71fc82e"
+
+[[task]]
+slug = "vtc/events/feedback/results"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/feedback/results/0.1"
+digest = "sha256:16d542d162643e4cf0bff827e59aece70dd6eaa05be436a319cf78624aa71da6"
+
+[[task]]
+slug = "vtc/events/feedback/show"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/feedback/show/0.1"
+digest = "sha256:e361f1631e06656f1df5392d2ed16cbeb3a9cf80f9272c4aa0716fe46d40daf3"
+
+[[task]]
 slug = "vtc/events/guests/register"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/guests/register/0.1"

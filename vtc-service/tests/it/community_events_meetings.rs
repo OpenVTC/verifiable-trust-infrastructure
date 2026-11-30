@@ -69,7 +69,7 @@ const ACTION_LIST_ERR_FILTER_INVALID: &str =
 
 const SPEC: &str = "https://trusttasks.org/spec/";
 
-fn uri(task: &str) -> String {
+pub(crate) fn uri(task: &str) -> String {
     let v = match task {
         "show" | "list" => "0.5",
         "create" | "update" | "publish" | "cancel" => "0.4",

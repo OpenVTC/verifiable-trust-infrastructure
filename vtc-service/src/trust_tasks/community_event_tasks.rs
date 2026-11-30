@@ -333,6 +333,9 @@ pub(crate) mod attachments;
 /// Booking pages (`vtc/booking/*`, VTI-BKG-001 – 053): a booking is an event of this family.
 #[path = "booking_tasks.rs"]
 pub(crate) mod booking;
+/// Feedback forms after an event (VTI-EVT-290 – 299).
+#[path = "community_event_feedback_tasks.rs"]
+pub(crate) mod feedback;
 /// A meeting's governance (VTI-EVT-255 – 268).
 #[path = "community_event_meeting_tasks.rs"]
 pub(crate) mod meetings;
@@ -355,6 +358,7 @@ pub(super) fn register(routes: Routes) -> Routes {
     let routes = anonymous::register(routes);
     let routes = attachments::register(routes);
     let routes = meetings::register(routes);
+    let routes = feedback::register(routes);
     let routes = polls::register(routes);
     let routes = sessions::register(routes);
     let routes = booking::register(routes);

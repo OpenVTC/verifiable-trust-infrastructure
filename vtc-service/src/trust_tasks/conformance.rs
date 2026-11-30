@@ -4812,9 +4812,112 @@ fn table() -> Vec<Conformance> {
     table.extend(pcs_witnesses());
     #[cfg(feature = "vetting-pcs")]
     table.extend(anonymous_event_witnesses());
+    table.extend(feedback_witnesses());
+    #[cfg(feature = "vetting-pcs")]
+    table.extend(anonymous_feedback_witnesses());
     #[cfg(feature = "voting")]
     table.extend(election_witnesses());
     table
+}
+
+const FEEDBACK_QUESTIONS: &str = r#"[{"questionId": "overall", "label": "How was it?", "kind": "rating", "scale": 5, "required": true}, {"questionId": "best", "label": "What was best?", "kind": "text"}]"#;
+
+fn feedback_form(mode: &str, state: &str, extra: &str) -> String {
+    format!(
+        r#"{{"formId": "fbk_BuildNightDec10Form01", "eventId": "evt_BuildNightDec10x", "questions": {FEEDBACK_QUESTIONS}, "mode": "{mode}", "state": "{state}", "opensAt": "2026-12-10T21:00:00Z", "closesAt": "2026-12-17T21:00:00Z"{extra}}}"#
+    )
+}
+
+/// Feedback forms (`vtc/events/feedback/*`, VTI-EVT-290 – 299).
+fn feedback_witnesses() -> Vec<Conformance> {
+    use vti_specs::vtc::events::feedback as s;
+    let v = |text: &str| serde_json::from_str::<Value>(text).expect("fixture JSON");
+    vec![
+        checked!(
+            s::create::v0_1::Payload,
+            s::create::v0_1::Response,
+            v(&format!(
+                r#"{{"eventId": "evt_BuildNightDec10x", "mode": "hostsOnly", "questions": {FEEDBACK_QUESTIONS}}}"#
+            )),
+            v(&format!(
+                r#"{{"form": {}}}"#,
+                feedback_form("hostsOnly", "open", r#", "respondents": 12, "answers": 0"#)
+            ))
+        ),
+        checked!(
+            s::show::v0_1::Payload,
+            s::show::v0_1::Response,
+            v(r#"{"formId": "fbk_BuildNightDec10Form01"}"#),
+            v(&format!(
+                r#"{{"forms": [{}]}}"#,
+                feedback_form(
+                    "identified",
+                    "open",
+                    r#", "answered": true, "myAnswers": {"overall": 4}"#
+                )
+            ))
+        ),
+        checked!(
+            s::answer::v0_1::Payload,
+            s::answer::v0_1::Response,
+            v(
+                r#"{"formId": "fbk_BuildNightDec10Form01", "answers": {"overall": 4, "best": "the talks"}}"#
+            ),
+            v(
+                r#"{"formId": "fbk_BuildNightDec10Form01", "answered": true, "answeredAt": "2026-12-11T09:00:00Z"}"#
+            )
+        ),
+        checked!(
+            s::close::v0_1::Payload,
+            s::close::v0_1::Response,
+            v(r#"{"formId": "fbk_BuildNightDec10Form01"}"#),
+            v(&format!(
+                r#"{{"form": {}}}"#,
+                feedback_form(
+                    "hostsOnly",
+                    "closed",
+                    r#", "respondents": 12, "answers": 7"#
+                )
+            ))
+        ),
+        checked!(
+            s::results::v0_1::Payload,
+            s::results::v0_1::Response,
+            v(r#"{"formId": "fbk_BuildNightDec10Form01"}"#),
+            v(
+                r#"{"results": {"formId": "fbk_BuildNightDec10Form01", "state": "closed", "answers": 2, "respondents": 12, "questions": [{"questionId": "overall", "answered": 2, "counts": {"4": 1, "5": 1}}, {"questionId": "best", "answered": 1, "texts": [{"text": "the talks"}]}]}}"#
+            )
+        ),
+    ]
+}
+
+/// An `anonymous` form's enrolment and answers (VTI-EVT-295), witnessed only where they are
+/// bound (`vetting-pcs`).
+#[cfg(feature = "vetting-pcs")]
+fn anonymous_feedback_witnesses() -> Vec<Conformance> {
+    use vti_specs::vtc::events::feedback as s;
+    let v = |text: &str| serde_json::from_str::<Value>(text).expect("fixture JSON");
+    const ATT: &str = r#"{"suite": "ps-ddh-bls12381", "attestation": "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK", "tag": "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK", "classLabel": "feedback/fbk_BuildNightDec10Form01"}"#;
+    vec![
+        checked!(
+            s::enrol::v0_1::Payload,
+            s::enrol::v0_1::Response,
+            v(
+                r#"{"formId": "fbk_BuildNightDec10Form01", "pcsIdentity": "zQ3shZc2UkAfJCdc1TR8E66J85h48P19mxcSvquTzPSnSqgxT", "request": "z3u2en7t5LR2WJQ2YcVPYa1XxYz8XoJ7v1q5pFh3pE6Kp6uJmKq9ZcN3"}"#
+            ),
+            v(
+                r#"{"formId": "fbk_BuildNightDec10Form01", "classLabel": "feedback/fbk_BuildNightDec10Form01", "preCredential": "z4h7Xr2pQ9vB3nK8mW5tY1sL6cF8dJ2gH4aZ7eR3uN9xV5"}"#
+            )
+        ),
+        checked!(
+            s::anonymous::answer::v0_1::Payload,
+            s::anonymous::answer::v0_1::Response,
+            v(&format!(
+                r#"{{"formId": "fbk_BuildNightDec10Form01", "answers": {{"overall": 5}}, "attestation": {ATT}}}"#
+            )),
+            v(r#"{"formId": "fbk_BuildNightDec10Form01", "answered": true}"#)
+        ),
+    ]
 }
 
 /// Community elections (`vtc/elections/*`), witnessed only where they are bound: each the
