@@ -18,19 +18,17 @@
 //!   management_client`) over **DIDComm**, through the embedded mediator: it
 //!   collects the pushed `task-consent/request` from its own inbox and sends
 //!   its decision and governance tasks on its own socket.
-//! - **The agent client** is a **`did:webvh`** with no ACL entry, over **TSP**.
-//!   Its documents are carried in the `tsp/0.3` binding envelope and handed to
-//!   `messaging::tsp_inbound::dispatch_one` with the agent's VID as the proven
-//!   sender — the function the inbound loop calls on every unpacked TSP frame.
-//!   The one step skipped is the agent's own mediator socket: the embedded
-//!   mediator resolves a client's VID to authenticate it, and its resolver
-//!   reaches only public `did:webvh` hosts (no seeding seam), so a test
-//!   `did:webvh` cannot open a socket there. The VTA resolves the agent's
-//!   document from its own cache ([`MockVta::seed_did_document`]), for its
-//!   proofs and for the notice's route.
+//! - **The agent client** is a **`did:webvh`** with no ACL entry, over **TSP**,
+//!   on **its own mediator socket**: a `TspSession` that authenticates to the
+//!   embedded mediator as the agent, forms its TSP §7.2.2 relationship with
+//!   the VTA (`relate`) before any application message, and sends each
+//!   document in the `tsp/0.3` binding envelope, reading the VTA's reply off
+//!   its socket. The agent's documents are seeded where each party resolves
+//!   it: the VTA's cache and the embedded mediator's resolver
+//!   ([`MockVta::seed_did_document`]), and the agent's own client resolver.
 //! - **The notice** is pushed by the push engine to the agent's registered
-//!   VID; the document the engine queued is read from its durable record, and
-//!   its arrival in the agent's mediator inbox is checked.
+//!   VID and read off the agent's socket; it is the document the engine
+//!   queued, read from its durable record.
 //!
 //! # The transcript
 //!
@@ -47,12 +45,19 @@
 #![cfg(all(feature = "hcp", feature = "transport-harness"))]
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::Duration;
 
+use affinidi_did_resolver_cache_sdk::DIDCacheClient;
+use affinidi_tdk::common::config::TDKConfig;
+use affinidi_tdk::messaging::config::ATMConfig;
+use affinidi_tdk::secrets_resolver::secrets::Secret;
 use serde_json::{Value, json};
 use trust_tasks_rs::TrustTask;
 use vta_hcp::events::{self, EventOutcome, HcpEventKind, IndexRow};
 use vta_sdk::didcomm_session::DIDCommSession;
+use vta_sdk::session::TspSession;
+use vta_sdk::session_hub::SessionHub;
 use vta_sdk::trust_tasks as uris;
 use vta_service::trust_tasks::operation_budget::BudgetClock;
 use vta_test_support::MockVta;
@@ -64,6 +69,7 @@ const PURPOSE: &str = "https://registry.trustoverip.org/dtg/purpose/task-executi
 const OTHER_PURPOSE: &str = "https://registry.trustoverip.org/dtg/purpose/personalisation/1";
 const DIDCOMM_ENVELOPE: &str = "https://trusttasks.org/binding/didcomm/0.1/envelope";
 const CONSENT_REQUEST: &str = "https://trusttasks.org/spec/task-consent/request/0.1";
+const CONSENT_GRANTED: &str = "https://trusttasks.org/spec/task-consent/granted/0.1";
 const GOLDEN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/it/hcp_demo.transcript.golden.txt"
@@ -93,7 +99,7 @@ fn webvh(seed: u8) -> String {
 }
 
 /// The `did:webvh`'s document: one Ed25519 key for its proofs, an X25519 key
-/// for the notice's encryption, and a DIDComm service at the mediator.
+/// for the notice's encryption, and TSP and DIDComm services at the mediator.
 fn webvh_document(seed: u8, mediator_did: &str) -> Value {
     let did = webvh(seed);
     let x = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([seed ^ 0x5A; 32]));
@@ -119,12 +125,29 @@ fn webvh_document(seed: u8, mediator_did: &str) -> Value {
         "authentication": [format!("{did}#key-0")],
         "assertionMethod": [format!("{did}#key-0")],
         "keyAgreement": [format!("{did}#key-1")],
-        "service": [{
-            "id": format!("{did}#didcomm"),
-            "type": "DIDCommMessaging",
-            "serviceEndpoint": [{ "uri": mediator_did, "accept": ["didcomm/v2"] }],
-        }],
+        "service": [
+            {
+                "id": format!("{did}#tsp"),
+                "type": "TSPTransport",
+                "serviceEndpoint": mediator_did,
+            },
+            {
+                "id": format!("{did}#didcomm"),
+                "type": "DIDCommMessaging",
+                "serviceEndpoint": [{ "uri": mediator_did, "accept": ["didcomm/v2"] }],
+            },
+        ],
     })
+}
+
+/// The agent's secrets, matching the keys [`webvh_document`] publishes.
+fn webvh_secrets(seed: u8) -> Vec<Secret> {
+    let did = webvh(seed);
+    vec![
+        Secret::generate_ed25519(Some(&format!("{did}#key-0")), Some(&[seed; 32])),
+        Secret::generate_x25519(Some(&format!("{did}#key-1")), Some(&[seed ^ 0x5A; 32]))
+            .expect("an X25519 secret"),
+    ]
 }
 
 // ---- documents --------------------------------------------------------------------
@@ -356,6 +379,11 @@ struct Demo {
     other_agent: String,
     keyring: String,
     session: DIDCommSession,
+    /// The two agents' sockets, on one hub whose resolver knows their
+    /// documents.
+    hub: Arc<SessionHub>,
+    agent_session: TspSession,
+    other_agent_session: TspSession,
     /// The operation budget's clock: it moves only when the demo moves it.
     clock: BudgetClock,
     transcript: Transcript,
@@ -384,15 +412,52 @@ impl Demo {
 
         let agent = webvh(AGENT_SEED);
         let other_agent = webvh(OTHER_AGENT_SEED);
+        // The agents' own resolver: no host serves a test `did:webvh`.
+        let mut resolver = DIDCacheClient::new(vta_sdk::resolver::build_did_cache_config(None))
+            .await
+            .expect("a DID resolver");
         for seed in [AGENT_SEED, OTHER_AGENT_SEED] {
-            mock.seed_did_document(&webvh(seed), webvh_document(seed, &mediator))
+            let document = webvh_document(seed, &mediator);
+            // The VTA's cache and the embedded mediator's resolver.
+            mock.seed_did_document(&webvh(seed), document.clone()).await;
+            resolver
+                .add_did_document(&webvh(seed), serde_json::from_value(document).unwrap())
                 .await;
+            mock.register_mediator_account(&webvh(seed)).await;
         }
-        mock.register_mediator_account(&agent).await;
 
         let session = DIDCommSession::connect(&keyring, &keyring_key, &vta_did, &mediator)
             .await
             .expect("Keyring connects its DIDComm socket");
+
+        let hub = SessionHub::with_configs(
+            TDKConfig::builder()
+                .with_did_resolver(resolver)
+                .build()
+                .expect("a TDK config"),
+            ATMConfig::builder().build().expect("an ATM config"),
+        )
+        .await
+        .expect("the agents' session hub");
+        let mut sockets = Vec::new();
+        for seed in [AGENT_SEED, OTHER_AGENT_SEED] {
+            let socket = TspSession::connect_with_secrets_on(
+                &hub,
+                &webvh(seed),
+                webvh_secrets(seed),
+                &mediator,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("the agent {seed:#x} opens its TSP socket: {e}"));
+            // TSP §7.2.2: no application message before the relationship.
+            socket
+                .relate(&vta_did)
+                .await
+                .unwrap_or_else(|e| panic!("the agent {seed:#x} relates to the VTA: {e}"));
+            sockets.push(socket);
+        }
+        let other_agent_session = sockets.pop().unwrap();
+        let agent_session = sockets.pop().unwrap();
 
         let mut transcript = Transcript::default();
         transcript.party(&vta_did, "<vta>");
@@ -407,6 +472,9 @@ impl Demo {
             other_agent,
             keyring,
             session,
+            hub,
+            agent_session,
+            other_agent_session,
             clock,
             transcript,
         }
@@ -422,8 +490,8 @@ impl Demo {
     }
 
     /// A document from the agent (`seed`), signed for `authentication`, over
-    /// TSP: the binding envelope through the inbound loop's TSP dispatch, the
-    /// agent's VID the proven sender. The reply, or `Null` for silence.
+    /// TSP on the agent's own socket. The reply, or `Null` for an
+    /// acknowledgement, which is not answered.
     async fn agent_task(
         &mut self,
         seed: u8,
@@ -443,29 +511,49 @@ impl Demo {
     }
 
     async fn agent_sends(&mut self, seed: u8, doc: &TrustTask<Value>) -> Value {
-        let did = webvh(seed);
-        let name = if seed == AGENT_SEED {
-            "Agent client"
+        let (name, socket) = if seed == AGENT_SEED {
+            ("Agent client", &self.agent_session)
         } else {
-            "Another agent"
+            ("Another agent", &self.other_agent_session)
         };
         let body = serde_json::to_vec(doc).unwrap();
-        self.transcript
-            .exchange(name, "VTA", "TSP", &serde_json::to_value(doc).unwrap());
-        let reply = vta_service::messaging::tsp_inbound::dispatch_one(
-            self.state(),
-            &vta_sdk::tsp_binding::wrap_envelope(&body),
-            &did,
-        )
-        .await;
-        if reply.is_empty() {
+        let sent = serde_json::to_value(doc).unwrap();
+        self.transcript.exchange(name, "VTA", "TSP", &sent);
+        if sent["type"]
+            .as_str()
+            .is_some_and(|t| t.ends_with("#response"))
+        {
+            // An answer is not answered: send it, then hold the socket for a
+            // while and see that nothing comes back but, at most, another
+            // attempt of the notice it acknowledges.
+            socket
+                .send_document(&self.vta_did, self.mock.mediator_did(), &body)
+                .await
+                .unwrap_or_else(|e| panic!("{name} sends: {e}"));
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                let Some(raw) = socket.receive_next(1).await.expect("the agent's socket") else {
+                    continue;
+                };
+                let got: Value = serde_json::from_str(&raw).unwrap();
+                assert!(
+                    got["type"] == uris::TASK_HCP_GRANTS_REVOKED_0_1,
+                    "the acknowledgement was answered: {got}"
+                );
+            }
             self.transcript.note("no reply (an answer is not answered)");
             return Value::Null;
         }
-        let reply: Value = serde_json::from_slice(
-            &vta_sdk::tsp_binding::open_envelope(&reply).expect("a tsp/0.3 envelope"),
-        )
-        .unwrap();
+        let reply = socket
+            .request(
+                &self.vta_did,
+                self.mock.mediator_did(),
+                &body,
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("the VTA answers {name}: {e}"));
+        let reply: Value = serde_json::from_str(&reply).unwrap();
         self.transcript.exchange("VTA", name, "TSP", &reply);
         reply
     }
@@ -504,6 +592,20 @@ impl Demo {
             }
         }
         panic!("no task-consent/request reached Keyring for {thread}");
+    }
+
+    /// The next document the VTA pushed to the agent's socket, which must be of
+    /// `type_uri`.
+    async fn agent_receives(&self, type_uri: &str) -> Value {
+        let raw = self
+            .agent_session
+            .receive_next(30)
+            .await
+            .expect("the agent's socket")
+            .unwrap_or_else(|| panic!("no {type_uri} reached the agent's socket"));
+        let doc: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(doc["type"], type_uri, "the agent's next push: {doc}");
+        doc
     }
 
     /// Keyring's decision on a consent request: `task-consent/decision/0.2`,
@@ -568,6 +670,9 @@ impl Demo {
     }
 
     async fn shutdown(self) {
+        self.agent_session.shutdown().await;
+        self.other_agent_session.shutdown().await;
+        self.hub.shutdown().await;
         self.session.shutdown().await;
         self.mock.shutdown().await;
     }
@@ -617,6 +722,16 @@ async fn hcp_demo_v0_end_to_end_over_tsp() {
         .section("3. The person approves (task-consent/decision 0.2)");
     let decided = demo.decide(&request, "approve").await;
     assert_eq!(decided["payload"]["status"], "granted", "{decided}");
+    // The ceremony's nudge to the requester to resubmit at once
+    // (`task-consent/granted`, best effort and unsigned). Checked, not
+    // transcribed: it carries only what the agent already holds.
+    let nudge = demo.agent_receives(CONSENT_GRANTED).await;
+    assert_eq!(nudge["recipient"], demo.agent);
+    assert_eq!(nudge["payload"]["status"], "granted");
+    assert_eq!(
+        nudge["payload"]["taskType"],
+        uris::TASK_HCP_GRANTS_REQUEST_0_1
+    );
 
     demo.transcript
         .section("4. Resubmission: the grant and its token");
@@ -832,14 +947,11 @@ async fn hcp_demo_v0_end_to_end_over_tsp() {
     assert_eq!(notice["threadId"], notice["payload"]["noticeId"]);
     assert_eq!(notice["payload"]["grantId"], grant_id);
     assert!(notice.get("proof").is_some(), "signed");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while demo.mock.mediator_inbox_count(&demo.agent).await == 0 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the notice never reached the agent's mediator inbox"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    let received = demo.agent_receives(uris::TASK_HCP_GRANTS_REVOKED_0_1).await;
+    assert_eq!(
+        received, notice,
+        "the agent receives the notice the engine queued"
+    );
     let notice_id = vta_hcp::model::NoticeId::new(notice["payload"]["noticeId"].as_str().unwrap());
     assert!(matches!(
         demo.state()

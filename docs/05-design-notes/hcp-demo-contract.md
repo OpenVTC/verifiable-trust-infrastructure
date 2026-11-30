@@ -230,6 +230,10 @@ The evidence for each comes from A9's transcript,
 [`vta-service/tests/it/hcp_demo.transcript.golden.txt`](../../vta-service/tests/it/hcp_demo.transcript.golden.txt),
 recorded by `vta-service/tests/it/hcp_demo.rs` from the agent client's and
 Keyring's fakes in the suite's transcript form, unless the row says otherwise.
+Keyring sends over DIDComm and the agent over TSP, each through the embedded
+mediator: the agent uses its own mediator socket; the TSP relationship gate is
+exercised (#2906; before it, the agent's envelopes entered at
+`messaging::tsp_inbound::dispatch_one`).
 Its sections are cited below as "§n". Run it with `cargo test -p vta-service
 --features hcp,vta-test-support/transport-harness --test it -- hcp_demo::`.
 

@@ -780,11 +780,10 @@ impl MockVta {
         //     challenge response `403 Forbidden` and logs `authcrypt requires
         //     sender public key for decryption`.
         //
-        // Raising the limit locally is not a fix: the mediator's resolver is
-        // built inside `affinidi-messaging-test-mediator`, which exposes no
-        // knob for it, and a *consumer* in another process gets a stock
-        // resolver — the offline-resolvability this whole harness exists to
-        // provide. So the DID has to fit the stock limit. Assert it up front,
+        // Raising the limit locally is not a fix: the mediator builds its own
+        // stock resolver inside `affinidi-messaging-test-mediator`, and a
+        // *consumer* in another process gets a stock resolver too — the
+        // offline-resolvability this whole harness exists to provide. So the DID has to fit the stock limit. Assert it up front,
         // where the number is legible, rather than 30 seconds later as a
         // timeout.
         const MAX_DID_BYTES: usize = 1_000;
@@ -1199,11 +1198,21 @@ impl MockVta {
     /// so a DID with no reachable host (a `did:webvh` on a test domain)
     /// resolves in-process: for the proofs the VTA verifies and the pushes it
     /// routes. The cache is shared by every clone of the resolver, the
-    /// messaging stack's included. Panics on a document the resolver cannot
-    /// read, or a mock with no resolver.
+    /// messaging stack's included.
+    ///
+    /// On a [`start_with_transports`](Self::start_with_transports) mock the
+    /// embedded mediator's resolver is seeded too, so `did` can also open its
+    /// own socket there (the mediator authenticates a client by resolving it)
+    /// and be routed to. A test's own client resolver still needs the document
+    /// separately. Panics on a document the resolver cannot read, or a mock
+    /// with no resolver.
     pub async fn seed_did_document(&self, did: &str, document: serde_json::Value) {
         let doc: affinidi_tdk::did_common::Document =
             serde_json::from_value(document).expect("a DID document the resolver can read");
+        #[cfg(feature = "transport-harness")]
+        if let Some(t) = self.transports.as_ref() {
+            t.mediator.seed_did_document(did, doc.clone()).await;
+        }
         let mut resolver = self
             .ctx
             .state
