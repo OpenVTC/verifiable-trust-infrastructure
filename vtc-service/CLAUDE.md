@@ -1242,7 +1242,10 @@ When adding a flow, add it here and a line to the root index.
   exist only on a session with `capacity`, are reserved under `WRITE_LOCK`, and are released by
   `put_registration` the moment a registration stops being `going` — keep that the one place.
   Who holds a seat follows the roster setting (hosts on `visible` only). Audit by the session's
-  reference only. The anonymous seat tasks are not served yet.
+  reference only. On an `anonymous` event seats take `sessions/seats/anonymous/*`
+  (`vetting-pcs`, `[events] anonymous`): checked by `checked_attestation` before any
+  registration is read, the registration found by its tag, then the same `hold_seat` rules the
+  identified task uses — keep one copy of those rules.
 - **Announcements** (VTI-EVT-120): no `sequence` change, but `updated_at` moves; text never in
   a notification; read by hosts and live registrants only (`notRegistered` otherwise); within
   `[events] announcements_per_day` per event (invitations: `invitations_per_day` per inviter).

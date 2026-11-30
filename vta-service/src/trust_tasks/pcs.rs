@@ -1778,14 +1778,10 @@ pub(super) async fn handle_member_attest(
 
 /// Operations `vta/pcs/member/attest/0.2` declares that this engine does not make yet, with
 /// what each would have made.
-const NOT_YET_MADE: &[(&str, &str)] = &[
-    (
-        "feedbackAnswer",
-        "attestations for anonymous feedback forms",
-    ),
-    ("seatReserve", "attestations for session seats"),
-    ("seatRelease", "attestations for session seats"),
-];
+const NOT_YET_MADE: &[(&str, &str)] = &[(
+    "feedbackAnswer",
+    "attestations for anonymous feedback forms",
+)];
 
 /// `vta/pcs/member/attest/0.2`: as 0.1, and the attestation for a post to an anonymous event's
 /// board — `vtc/boards/anonymous/{propose,note,withdraw}` (VTI-EVT-253) — bound to the board

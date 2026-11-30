@@ -773,20 +773,84 @@ async fn vti_evt_295_a_feedback_answer_is_refused_cleanly_until_built() {
     assert_eq!(code(&out), "vta/pcs/member/attest:notAnonymousForm");
     let out = handle_member_attest_v0_2(&state, &auth, answer("anonymous")).await;
     assert_eq!(code(&out), "vta/pcs/member/attest:operationInvalid");
+}
 
-    // A seat in a session, which 0.2 also declares: refused the same way.
-    for op in ["seatReserve", "seatRelease"] {
-        let out = handle_member_attest_v0_2(
+/// VTI-EVT-309: the member's agent makes the attestation for a seat in a session of an
+/// anonymous event — bound to the seat operation, the document's `id` and a key made for that
+/// document alone, under the tag the member's registration holds — and the community's own
+/// verifier accepts it. The payload names the session and never the event.
+#[tokio::test]
+async fn vti_evt_309_an_anonymous_seat_is_attested_and_verifies() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    crate::contexts::create_context(&state.contexts_ks, "member", "member")
+        .await
+        .unwrap();
+    let auth = claims("did:key:z6MkMember", Role::Admin, "member");
+    let member = persona(&state, "membership-key").await;
+    let issuer = ClassIssuer::derive(COMMUNITY, &[7; 32]).unwrap();
+    enrolled(&state, &auth, &member, &issuer).await;
+    let registered = ok(&handle_member_attest_v0_2(
+        &state,
+        &auth,
+        attest_v0_2(
+            "anonymousRegister",
+            json!({ "status": "going" }),
+            event(&issuer),
+        ),
+    )
+    .await);
+    let reg_tag = community_accepts(&issuer, &registered["document"]);
+    let seat = json!({ "sessionId": "ses_RustWorkshopRoomB001" });
+    for (operation, ty) in [
+        (
+            "seatReserve",
+            "https://trusttasks.org/spec/vtc/events/sessions/seats/anonymous/reserve/0.1",
+        ),
+        (
+            "seatRelease",
+            "https://trusttasks.org/spec/vtc/events/sessions/seats/anonymous/release/0.1",
+        ),
+    ] {
+        let made = ok(&handle_member_attest_v0_2(
             &state,
             &auth,
-            doc(
-                uris::TASK_VTA_PCS_MEMBER_ATTEST_0_2,
-                json!({ "contextId": "member", "community": COMMUNITY, "operation": op,
-                        "event": event(&ClassIssuer::derive(COMMUNITY, &[7; 32]).unwrap()),
-                        "payload": {} }),
-            ),
+            attest_v0_2(operation, seat.clone(), event(&issuer)),
         )
-        .await;
-        assert_eq!(code(&out), "vta/pcs/member/attest:operationInvalid", "{op}");
+        .await);
+        let d = &made["document"];
+        assert_eq!(d["type"], ty, "{operation}");
+        assert!(d["payload"].get("eventId").is_none(), "{operation}");
+        assert_eq!(d["payload"]["sessionId"], seat["sessionId"]);
+        let signer = d["issuer"].as_str().unwrap();
+        assert!(
+            signer.starts_with("did:key:") && signer != member,
+            "{operation}"
+        );
+        vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+            d,
+            &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
+        )
+        .await
+        .expect("the one-time key's proof verifies");
+        assert_eq!(community_accepts(&issuer, d), reg_tag, "{operation}");
     }
+
+    // A seat on an event that is not anonymous is reserved with the identified task.
+    let mut visible = event(&issuer);
+    visible["roster"] = json!("visible");
+    let out = handle_member_attest_v0_2(
+        &state,
+        &auth,
+        attest_v0_2("seatReserve", seat.clone(), visible),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/pcs/member/attest:notAnonymous");
+    // A seat names its session, never the event.
+    let out = handle_member_attest_v0_2(
+        &state,
+        &auth,
+        attest_v0_2("seatReserve", json!({ "eventId": EVENT }), event(&issuer)),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/pcs/member/attest:operationInvalid");
 }

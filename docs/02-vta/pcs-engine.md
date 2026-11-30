@@ -289,8 +289,11 @@ persona registration for community events, gated on `pcs-voter` in the context.
    attestation is bound to the board operation's task name, the document's `id` and a key made
    for that document alone — the same tag the registration holds, which is how the community
    finds the registration `going`. A board whose event's roster is not `anonymous` is refused
-   `notAnonymous`. `feedbackAnswer`, which 0.2 also declares, is refused `operationInvalid`
-   until it is built. 0.1 is still served and declares no board operation.
+   `notAnonymous`. The seat operations `seatReserve` and `seatRelease` (VTI-EVT-309) work the
+   same way for a session of an anonymous event: the payload names `sessionId`, never the
+   event, and the documents are `vtc/events/sessions/seats/anonymous/reserve` and `release`.
+   `feedbackAnswer`, which 0.2 also declares, is refused `operationInvalid` until it is built.
+   0.1 is still served and declares no board or seat operation.
 
 The cryptography is `vti_vetting_pcs::events`: new, **unaudited** protocol code over the audited
 PCS primitives.

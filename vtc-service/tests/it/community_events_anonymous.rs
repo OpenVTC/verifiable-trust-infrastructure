@@ -2331,3 +2331,352 @@ async fn vti_evt_252_anonymous_board_refusals() {
         "{doc}"
     );
 }
+
+// ─── seats in an anonymous event's sessions (VTI-EVT-309, 310) ──────────
+
+use vti_specs::vtc::events::sessions::seats::anonymous as sa;
+
+const SEAT_ANON_RESERVE_ERR_EVENTS_OFF: &str = sa::reserve::v0_1::error_codes::EVENTS_OFF.code;
+const SEAT_ANON_RESERVE_ERR_NOT_FOUND: &str = sa::reserve::v0_1::error_codes::NOT_FOUND.code;
+const SEAT_ANON_RESERVE_ERR_NOT_ANONYMOUS: &str =
+    sa::reserve::v0_1::error_codes::NOT_ANONYMOUS.code;
+const SEAT_ANON_RESERVE_ERR_ATTESTATION_INVALID: &str =
+    sa::reserve::v0_1::error_codes::ATTESTATION_INVALID.code;
+const SEAT_ANON_RESERVE_ERR_CLASS_NOT_IN_AUDIENCE: &str =
+    sa::reserve::v0_1::error_codes::CLASS_NOT_IN_AUDIENCE.code;
+const SEAT_ANON_RESERVE_ERR_ATTESTATION_REPLAYED: &str =
+    sa::reserve::v0_1::error_codes::ATTESTATION_REPLAYED.code;
+const SEAT_ANON_RESERVE_ERR_SIGNER_KNOWN: &str = sa::reserve::v0_1::error_codes::SIGNER_KNOWN.code;
+const SEAT_ANON_RESERVE_ERR_NOT_GOING: &str = sa::reserve::v0_1::error_codes::NOT_GOING.code;
+const SEAT_ANON_RESERVE_ERR_SESSION_CANCELLED: &str =
+    sa::reserve::v0_1::error_codes::SESSION_CANCELLED.code;
+const SEAT_ANON_RESERVE_ERR_NO_SEATS: &str = sa::reserve::v0_1::error_codes::NO_SEATS.code;
+const SEAT_ANON_RESERVE_ERR_SESSION_FULL: &str = sa::reserve::v0_1::error_codes::SESSION_FULL.code;
+const SEAT_ANON_RESERVE_ERR_SEAT_OVERLAP: &str = sa::reserve::v0_1::error_codes::SEAT_OVERLAP.code;
+const SEAT_ANON_RESERVE_ERR_SESSION_ENDED: &str =
+    sa::reserve::v0_1::error_codes::SESSION_ENDED.code;
+const SEAT_ANON_RELEASE_ERR_EVENTS_OFF: &str = sa::release::v0_1::error_codes::EVENTS_OFF.code;
+const SEAT_ANON_RELEASE_ERR_NOT_FOUND: &str = sa::release::v0_1::error_codes::NOT_FOUND.code;
+const SEAT_ANON_RELEASE_ERR_NOT_ANONYMOUS: &str =
+    sa::release::v0_1::error_codes::NOT_ANONYMOUS.code;
+const SEAT_ANON_RELEASE_ERR_ATTESTATION_INVALID: &str =
+    sa::release::v0_1::error_codes::ATTESTATION_INVALID.code;
+const SEAT_ANON_RELEASE_ERR_CLASS_NOT_IN_AUDIENCE: &str =
+    sa::release::v0_1::error_codes::CLASS_NOT_IN_AUDIENCE.code;
+const SEAT_ANON_RELEASE_ERR_ATTESTATION_REPLAYED: &str =
+    sa::release::v0_1::error_codes::ATTESTATION_REPLAYED.code;
+const SEAT_ANON_RELEASE_ERR_SIGNER_KNOWN: &str = sa::release::v0_1::error_codes::SIGNER_KNOWN.code;
+
+/// A session of `event`, made by its host: `body` overrides the defaults (the first hour, no
+/// seats).
+async fn programme_session(tv: &TestVtc, host: &Party, event: &str, body: Value) -> String {
+    let mut b = json!({ "eventId": event, "title": "Talk", "startsAfterMinutes": 0,
+                        "durationMinutes": 60 });
+    for (k, v) in body.as_object().into_iter().flatten() {
+        b[k] = v.clone();
+    }
+    let (status, doc) = call(tv, host, &uri("sessions/create"), b).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    payload(&doc)["session"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// `h` asks for `task` on `session` anonymously.
+async fn seat(tv: &TestVtc, h: &Holder, task: &str, ev: &Value, session: &str) -> Value {
+    anon(
+        tv,
+        h,
+        task,
+        ev,
+        json!({ "sessionId": session }),
+        Tamper::None,
+    )
+    .await
+    .1
+}
+
+/// VTI-EVT-309, 310: on an anonymous event a registrant going reserves and releases a seat by a
+/// fresh attestation carrying their registration's tag, under the same seat rules as an
+/// identified registrant; the hosts see a count and never which registration holds a seat.
+#[tokio::test]
+async fn vti_evt_309_an_anonymous_registrant_holds_a_seat_by_tag() {
+    let tv = community(true).await;
+    let chair = admin(&tv).await;
+    let hs = holders(&tv, 10).await;
+    let id = published(
+        &tv,
+        &chair,
+        json!({ "title": "Quiet summit", "when": when_in(3), "roster": "anonymous" }),
+    )
+    .await;
+    let ev = shown(&tv, &chair, &id).await;
+    let one = programme_session(&tv, &chair, &id, json!({ "capacity": 1 })).await;
+    let overlapping = programme_session(
+        &tv,
+        &chair,
+        &id,
+        json!({ "title": "Workshop", "durationMinutes": 30, "capacity": 5 }),
+    )
+    .await;
+    let open = programme_session(&tv, &chair, &id, json!({ "title": "Plenary" })).await;
+    let tag = anon_going(&tv, &hs[0], &ev).await;
+    anon_going(&tv, &hs[1], &ev).await;
+
+    // Reserved by the tag; a repeat changes nothing.
+    let doc = seat(&tv, &hs[0], "sessions/seats/anonymous/reserve", &ev, &one).await;
+    assert_eq!(payload(&doc)["changed"], json!(true), "{doc}");
+    assert_eq!(
+        payload(&doc)["session"]["seats"]["mine"],
+        json!(true),
+        "{doc}"
+    );
+    let doc = seat(&tv, &hs[0], "sessions/seats/anonymous/reserve", &ev, &one).await;
+    assert_eq!(payload(&doc)["changed"], json!(false), "{doc}");
+
+    // The hosts see a count, and nothing that says which registration holds the seat.
+    let (status, shown_to_host) = call(
+        &tv,
+        &chair,
+        &uri("sessions/show"),
+        json!({ "sessionId": one }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shown_to_host}");
+    let seats = &payload(&shown_to_host)["session"]["seats"];
+    assert_eq!(seats["taken"], json!({ "exact": 1 }), "{shown_to_host}");
+    assert!(seats.get("holders").is_none(), "{shown_to_host}");
+    assert!(
+        !shown_to_host.to_string().contains(&tag),
+        "the tag is never shown"
+    );
+
+    // The seat rules, as for an identified registrant (VTI-EVT-308).
+    let doc = seat(&tv, &hs[1], "sessions/seats/anonymous/reserve", &ev, &one).await;
+    assert_eq!(
+        tt_error_code(&doc),
+        SEAT_ANON_RESERVE_ERR_SESSION_FULL,
+        "{doc}"
+    );
+    let doc = seat(
+        &tv,
+        &hs[0],
+        "sessions/seats/anonymous/reserve",
+        &ev,
+        &overlapping,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        SEAT_ANON_RESERVE_ERR_SEAT_OVERLAP,
+        "{doc}"
+    );
+    let doc = seat(&tv, &hs[1], "sessions/seats/anonymous/reserve", &ev, &open).await;
+    assert_eq!(tt_error_code(&doc), SEAT_ANON_RESERVE_ERR_NO_SEATS, "{doc}");
+    // A tag no registration going holds.
+    let doc = seat(
+        &tv,
+        &hs[2],
+        "sessions/seats/anonymous/reserve",
+        &ev,
+        &overlapping,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        SEAT_ANON_RESERVE_ERR_NOT_GOING,
+        "{doc}"
+    );
+
+    // Released by the same tag; releasing again changes nothing.
+    let doc = seat(&tv, &hs[0], "sessions/seats/anonymous/release", &ev, &one).await;
+    assert_eq!(payload(&doc)["changed"], json!(true), "{doc}");
+    let doc = seat(&tv, &hs[0], "sessions/seats/anonymous/release", &ev, &one).await;
+    assert_eq!(payload(&doc)["changed"], json!(false), "{doc}");
+    let doc = seat(&tv, &hs[1], "sessions/seats/anonymous/reserve", &ev, &one).await;
+    assert_eq!(
+        payload(&doc)["changed"],
+        json!(true),
+        "the seat is free again: {doc}"
+    );
+
+    // A cancelled session takes no seat.
+    let (status, doc) = call(
+        &tv,
+        &chair,
+        &uri("sessions/remove"),
+        json!({ "sessionId": overlapping }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let doc = seat(
+        &tv,
+        &hs[1],
+        "sessions/seats/anonymous/reserve",
+        &ev,
+        &overlapping,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        SEAT_ANON_RESERVE_ERR_SESSION_CANCELLED,
+        "{doc}"
+    );
+
+    // An ended session takes no seat.
+    let ended = programme_session(
+        &tv,
+        &chair,
+        &id,
+        json!({ "title": "Breakfast", "capacity": 4 }),
+    )
+    .await;
+    let mut stored = vtc_service::community_events::get_event(&tv.state.events_ks, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    stored.when = serde_json::from_value(json!({
+        "start": local(Utc::now() - Duration::hours(4)), "timeZone": "Etc/UTC", "duration": "PT8H"
+    }))
+    .unwrap();
+    vtc_service::community_events::put_event(&tv.state.events_ks, &stored)
+        .await
+        .unwrap();
+    let doc = seat(&tv, &hs[1], "sessions/seats/anonymous/reserve", &ev, &ended).await;
+    assert_eq!(
+        tt_error_code(&doc),
+        SEAT_ANON_RESERVE_ERR_SESSION_ENDED,
+        "{doc}"
+    );
+}
+
+/// VTI-EVT-309: each refusal the anonymous seat tasks declare before the seat rules — the
+/// session, the roster, the attestation and its signer, events off.
+#[tokio::test]
+async fn vti_evt_309_anonymous_seats_are_refused_where_they_do_not_fit() {
+    let tv = community(true).await;
+    let chair = admin(&tv).await;
+    let hs = holders(&tv, 10).await;
+    let id = published(
+        &tv,
+        &chair,
+        json!({ "title": "Quiet summit", "when": when_in(3), "roster": "anonymous" }),
+    )
+    .await;
+    let ev = shown(&tv, &chair, &id).await;
+    let s = programme_session(&tv, &chair, &id, json!({ "capacity": 5 })).await;
+    anon_going(&tv, &hs[0], &ev).await;
+    let visible = published(
+        &tv,
+        &chair,
+        json!({ "title": "Open summit", "when": when_in(3), "roster": "visible" }),
+    )
+    .await;
+    let visible_session = programme_session(&tv, &chair, &visible, json!({ "capacity": 5 })).await;
+
+    for (task, codes) in [
+        (
+            "sessions/seats/anonymous/reserve",
+            [
+                SEAT_ANON_RESERVE_ERR_NOT_FOUND,
+                SEAT_ANON_RESERVE_ERR_NOT_ANONYMOUS,
+                SEAT_ANON_RESERVE_ERR_ATTESTATION_INVALID,
+                SEAT_ANON_RESERVE_ERR_CLASS_NOT_IN_AUDIENCE,
+                SEAT_ANON_RESERVE_ERR_ATTESTATION_REPLAYED,
+                SEAT_ANON_RESERVE_ERR_SIGNER_KNOWN,
+                SEAT_ANON_RESERVE_ERR_EVENTS_OFF,
+            ],
+        ),
+        (
+            "sessions/seats/anonymous/release",
+            [
+                SEAT_ANON_RELEASE_ERR_NOT_FOUND,
+                SEAT_ANON_RELEASE_ERR_NOT_ANONYMOUS,
+                SEAT_ANON_RELEASE_ERR_ATTESTATION_INVALID,
+                SEAT_ANON_RELEASE_ERR_CLASS_NOT_IN_AUDIENCE,
+                SEAT_ANON_RELEASE_ERR_ATTESTATION_REPLAYED,
+                SEAT_ANON_RELEASE_ERR_SIGNER_KNOWN,
+                SEAT_ANON_RELEASE_ERR_EVENTS_OFF,
+            ],
+        ),
+    ] {
+        let [
+            not_found,
+            not_anonymous,
+            invalid,
+            class,
+            replayed,
+            known,
+            events_off,
+        ] = codes;
+        let doc = seat(&tv, &hs[0], task, &ev, "ses_NoSuchSessionHere01").await;
+        assert_eq!(tt_error_code(&doc), not_found, "{task}: {doc}");
+        let doc = seat(&tv, &hs[0], task, &ev, &visible_session).await;
+        assert_eq!(tt_error_code(&doc), not_anonymous, "{task}: {doc}");
+        let (_, doc) = anon(
+            &tv,
+            &hs[0],
+            task,
+            &ev,
+            json!({ "sessionId": s }),
+            Tamper::OtherDocument,
+        )
+        .await;
+        assert_eq!(tt_error_code(&doc), invalid, "{task}: {doc}");
+        let (_, doc) = anon(
+            &tv,
+            &hs[0],
+            task,
+            &ev,
+            json!({ "sessionId": s }),
+            Tamper::OtherClass,
+        )
+        .await;
+        assert_eq!(tt_error_code(&doc), class, "{task}: {doc}");
+        // The same attestation, carried twice.
+        let signer = Party::new();
+        let once = attested(
+            &tv,
+            &hs[0],
+            &signer,
+            task,
+            &ev,
+            json!({ "sessionId": s }),
+            Tamper::None,
+        )
+        .await;
+        let (status, doc) = send(&tv, &signer, once.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{task}: {doc}");
+        // Past the duplicate-execution record (VTI-OPS-025), as a redelivery after it lapsed
+        // would be: the attestation's own record still refuses it (VTI-EVT-214).
+        for key in tv
+            .state
+            .accepted_ids_ks
+            .prefix_keys(Vec::new())
+            .await
+            .unwrap()
+        {
+            tv.state.accepted_ids_ks.remove(key).await.unwrap();
+        }
+        let (_, doc) = send(&tv, &signer, once).await;
+        assert_eq!(tt_error_code(&doc), replayed, "{task}: {doc}");
+        // Signed by a key the community knows: a member's own.
+        let (_, doc) = as_persona(
+            &tv,
+            &hs[0],
+            &hs[3].party,
+            task,
+            &ev,
+            json!({ "sessionId": s }),
+            Tamper::None,
+        )
+        .await;
+        assert_eq!(tt_error_code(&doc), known, "{task}: {doc}");
+        // Events off.
+        tv.state.config.write().await.events.enabled = false;
+        let doc = seat(&tv, &hs[0], task, &ev, &s).await;
+        assert_eq!(tt_error_code(&doc), events_off, "{task}: {doc}");
+        tv.state.config.write().await.events.enabled = true;
+    }
+}

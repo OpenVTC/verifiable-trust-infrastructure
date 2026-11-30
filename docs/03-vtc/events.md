@@ -592,7 +592,14 @@ event once however many sessions a registrant went to.
   (`community_events::put_registration` releases it). On a `visible` roster the hosts see which
   registrations hold seats; on a `hidden` one only how many; anyone else a count under the
   event's threshold, and a registrant whether they hold one. An anonymous event's seats take the
-  anonymous tasks (`anonymousEvent`), which this node does not yet serve.
+  anonymous tasks (`anonymousEvent` points at them).
+- **Anonymous seats** (`sessions/seats/anonymous/{reserve,release}`, VTI-EVT-309; built with
+  `vetting-pcs`, served under `[events] anonymous`) — on an `anonymous` event, a fresh
+  attestation to the event whose tag the registration holds, in a document signed by a key made
+  for it alone (a key the community knows is refused `signerKnown`); the same seat rules as
+  above. The member's VTA makes the document (`vta/pcs/member/attest/0.2`, `seatReserve` /
+  `seatRelease`) and the client sends it. The hosts see a count, never which registration holds
+  a seat, and the tag is never shown or audited.
 - **Audit** — every change, request, answer and seat by the session's reference alone: never a
   registration, never a tag.
 

@@ -70,6 +70,10 @@ pub const BOARD_NOTE_TYPE: &str =
 /// `vtc/boards/anonymous/withdraw/0.1`.
 pub const BOARD_WITHDRAW_TYPE: &str =
     <vti_specs::vtc::boards::anonymous::withdraw::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+/// `vtc/events/sessions/seats/anonymous/reserve/0.1` (VTI-EVT-309).
+pub const SEAT_RESERVE_TYPE: &str = <vti_specs::vtc::events::sessions::seats::anonymous::reserve::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+/// `vtc/events/sessions/seats/anonymous/release/0.1` (VTI-EVT-309).
+pub const SEAT_RELEASE_TYPE: &str = <vti_specs::vtc::events::sessions::seats::anonymous::release::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// A member events engine's public record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -405,14 +409,18 @@ pub enum Operation {
     BoardPropose,
     BoardNote,
     BoardWithdraw,
+    /// `vta/pcs/member/attest/0.2` only: a seat in a session of an anonymous event
+    /// (VTI-EVT-309).
+    SeatReserve,
+    SeatRelease,
 }
 
 impl Operation {
-    /// From the wire's `operation`, as `vta/pcs/member/attest/0.1` names them — no board
-    /// operation, which 0.1 does not declare.
+    /// From the wire's `operation`, as `vta/pcs/member/attest/0.1` names them — no board or
+    /// seat operation, which 0.1 does not declare.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
-        Self::parse_v0_2(s).filter(|op| !op.is_board())
+        Self::parse_v0_2(s).filter(|op| !op.names_its_own_subject())
     }
 
     /// From the wire's `operation`, as `vta/pcs/member/attest/0.2` names them.
@@ -426,6 +434,8 @@ impl Operation {
             "boardPropose" => Self::BoardPropose,
             "boardNote" => Self::BoardNote,
             "boardWithdraw" => Self::BoardWithdraw,
+            "seatReserve" => Self::SeatReserve,
+            "seatRelease" => Self::SeatRelease,
             _ => return None,
         })
     }
@@ -439,6 +449,32 @@ impl Operation {
         )
     }
 
+    /// A seat in a session of an anonymous event, which names the session rather than the
+    /// event (VTI-EVT-309).
+    #[must_use]
+    pub fn is_seat(self) -> bool {
+        matches!(self, Self::SeatReserve | Self::SeatRelease)
+    }
+
+    /// An operation whose payload names its own subject — a board or a session — and never the
+    /// event, which is bound into the attestation instead; it is taken only on an `anonymous`
+    /// roster (VTI-EVT-253, 309).
+    #[must_use]
+    pub fn names_its_own_subject(self) -> bool {
+        self.is_board() || self.is_seat()
+    }
+
+    /// The payload field naming that subject.
+    fn subject_field(self) -> Option<&'static str> {
+        if self.is_board() {
+            Some("boardId")
+        } else if self.is_seat() {
+            Some("sessionId")
+        } else {
+            None
+        }
+    }
+
     fn type_uri(self) -> &'static str {
         match self {
             Self::AnonymousRegister => ANON_REGISTER_TYPE,
@@ -448,6 +484,8 @@ impl Operation {
             Self::BoardPropose => BOARD_PROPOSE_TYPE,
             Self::BoardNote => BOARD_NOTE_TYPE,
             Self::BoardWithdraw => BOARD_WITHDRAW_TYPE,
+            Self::SeatReserve => SEAT_RESERVE_TYPE,
+            Self::SeatRelease => SEAT_RELEASE_TYPE,
         }
     }
 }
@@ -467,10 +505,10 @@ pub async fn attest(
     payload: &Value,
     persona: Option<&str>,
 ) -> Result<(Value, String)> {
-    // A board post is anonymous only where the board's event is (VTI-EVT-253): on any other
-    // roster the community answers it with the board's ordinary tasks, and an attestation here
+    // A board post or a seat is anonymous only where the event is (VTI-EVT-253, 309): on any
+    // other roster the community answers it with the ordinary tasks, and an attestation here
     // would only put a tag where none belongs.
-    if operation.is_board() && event["roster"].as_str() != Some("anonymous") {
+    if operation.names_its_own_subject() && event["roster"].as_str() != Some("anonymous") {
         return Err(PcsError::NotAnonymous);
     }
     let a = &event["anonymity"];
@@ -502,22 +540,22 @@ pub async fn attest(
             "payload carries an attestation; this engine makes it".into(),
         ));
     }
-    if operation.is_board() {
-        // A board post names its board; the event is the board's audience, bound into the
+    if let Some(field) = operation.subject_field() {
+        // A board post names its board, a seat its session; the event is bound into the
         // attestation, and never written into a payload whose schema has no place for it.
         if body.contains_key("eventId") {
-            return Err(PcsError::OperationInvalid(
-                "a board post names its board, not the event".into(),
-            ));
+            return Err(PcsError::OperationInvalid(format!(
+                "this operation names its `{field}`, not the event"
+            )));
         }
         if body
-            .get("boardId")
+            .get(field)
             .and_then(Value::as_str)
             .is_none_or(str::is_empty)
         {
-            return Err(PcsError::OperationInvalid(
-                "a board post names the board it is for".into(),
-            ));
+            return Err(PcsError::OperationInvalid(format!(
+                "this operation names the `{field}` it is for"
+            )));
         }
     } else {
         match body.get("eventId").and_then(Value::as_str) {
