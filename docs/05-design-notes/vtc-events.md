@@ -694,3 +694,41 @@ The owner confirmed each of these as the specification states it and as built; n
     read into the calendar as an `actionItem` entry (`vta/calendar/list` 0.3, VTI-CAL-024).
 18. **An invitee to host a team page is told** by a `bookingHost` notification
     (VTI-NTF-069, VTI-BKG-068).
+
+## Phase 9 decisions (confirmed 2026-11-29)
+
+The owner chose these before any specification was written. Build order: find-a-time
+(community polls), then bookable resources, feedback forms, multi-session events, and last a
+find-a-time hosted by a person across communities.
+
+19. **Find-a-time answers a scheduling poll from the member's calendar.** Where the member
+    opted in for that community, their VTA answers each candidate of a scheduling poll
+    (VTI-EVT-270 – 273) `yes` where free and `no` where busy, and the member may always
+    override. Only the per-candidate answer leaves the VTA — never busy intervals — and the
+    poll's `voters` setting still governs who sees per-person answers. Community polls come
+    first; a person-hosted find-a-time across communities (`vta/findtime/*`, sent as the host
+    persona) comes after.
+20. **A bookable resource is a community-owned booking page.** A room, projector or van is a
+    variant of a booking page (decision 28) whose host is the community, reusing the slot
+    engine: a conflicting booking is refused (`slotTaken`), with buffers. Members book by
+    default, tiers and approval are set per resource, a booking may attach to an event, and a
+    room's capacity caps the events placed in it at publish. Who booked and for what is shown
+    only to the resource's managers and the booker; a hidden event shows a resource only as
+    booked. Managed under a `vtc.resources.manage` capability.
+21. **Feedback forms are anonymous by default.** A form is sent after an event to those who
+    checked in (decision 26), opened by a notification that carries no content
+    (VTI-NTF-003). Its mode is fixed when created: `anonymous` through the PCS tag where the
+    community runs PCS (refused below the small-audience floor, as VTI-EVT-217), otherwise
+    `hostsOnly`. Hosts see aggregates and free text, never who wrote it under `anonymous`;
+    answers are deleted on the retention schedule, keeping aggregates; personas and guests
+    may answer and are shown as such.
+22. **Multi-session events are one event with sessions.** Sessions (tracks, rooms, times
+    within the event's span, their own access details and optional capacity) are child
+    records of one event, as occurrences are of a series: registration, tickets, check-in and
+    attendance stay the event's, and attendance counts once (decision 26). A check-in for a
+    session with limited seats is optional and never counts.
+23. **A personal agenda stays in the member's VTA.** The community learns nothing of which
+    sessions a member picked, except a seat in a session with limited capacity, held under
+    the event's roster setting (counts only on `hidden`, the PCS tag on `anonymous`).
+24. **A speaker is named only after accepting**, by their own signed act (as team-page hosts,
+    VTI-BKG-061), and may speak as a persona.
