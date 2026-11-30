@@ -33,7 +33,7 @@ set when the previous release goes GA.
 | Cypress | — | — | 2026-08-02 | 2026-08-18 (`Cypress`) | — | end of life |
 | Dogwood | — | — | 2026-08-29 | 2026-08-30 | `VTI-Dogwood-R1` 2026-09-01 | end of life — no branch (below) |
 | Eucalyptus | `release/eucalyptus` | standard | 2026-09-17 | 2026-10-07 | — | supported (N-1) |
-| Fig | `release/fig` | standard | 2026-11-25 (`VTI-Fig-RC-0`) | 2026-11-27 (`VTI-Fig`) | — | **supported (N)** |
+| Fig | `release/fig` | standard | 2026-11-25 (`VTI-Fig-RC-0`) | 2026-11-27 (`VTI-Fig`) | `VTI-Fig-R1` 2026-11-30 (member portal room chat) | **supported (N)** |
 | Ginkgo | — | — | TBD | 2026-12-25 – 2027-01-08 (Fig GA + 4–6 weeks) | — | in development on `main` |
 
 Aspen to Eucalyptus went out as tags on `main`, before release branches
