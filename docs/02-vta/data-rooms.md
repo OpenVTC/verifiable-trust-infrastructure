@@ -237,8 +237,8 @@ pnm rooms keys label <room-did> --member <persona-did> \
   safe to retry as it is.
 - **Who may.** The `roomOpen` capability, and acting as the member. A room you do
   not hold as that member and a member you do not act as are the same
-  `rooms/keys/label:notHeld`. A delegate (an AI agent or mediator entry — the kind
-  `rooms/keys/present` equips) is `permissionDenied`, and lists no rooms at 0.2.
+  `rooms/keys/label:notHeld`. A delegate (any non-`admin` entry, or one registered
+  as an AI agent or mediator — the kind `rooms/keys/present` equips; §7) is `permissionDenied`, and lists no rooms at 0.2.
 - **Private.** The VTA sends a label to no room, host, owner or community and puts
   it in nothing it completes, signs or seals (`act`, `seal`, `present`). Its text
   is never logged or audited — the audit row (`rooms.keys.label`) names the room,
@@ -946,9 +946,11 @@ your persona through `rooms/keys/act/0.8` (§9): the host records the persona.
 An **agent** you equip is a different party, rightly recorded as itself: it
 asks for a presentation with `rooms/keys/present/0.2`, signs its own requests
 and its own record bodies, and is refused `act` and `seal`'s `signAsPrincipal`
-with `permissionDenied`. Your VTA tells the two apart by the consumer kind on
-the caller's ACL entry: one registered as an AI agent (or a mediator) is a
-delegate.
+with `permissionDenied`. Your VTA tells the two apart by what you set when you
+granted the caller access: only an `admin` entry is your own client. An entry with
+any narrower role (`initiator`, `application`, `reader`) is a delegate, and so is
+one that registered itself as an AI agent or a mediator. What a caller declares at
+`device/register` can make it a delegate but never makes it you.
 
 The case rooms were designed for: a member holds `read`/`write`, and their agent
 runs on a chain one link longer whose leaf confers only `read`, expires in
