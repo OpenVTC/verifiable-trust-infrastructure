@@ -157,16 +157,11 @@ def main():
 
     # Check every candidate before touching anything, so a refusal leaves the
     # tree as it was.
-<<<<<<< HEAD
     refused = []
-    for name, old, new, *_ in bumps:
-=======
-    refused, minor = [], []
     for name, old, new, *_, has_api in bumps:
         if not has_api:
             print(f"{name}: {old} -> {new} (patch; binary only, no API to semver-check)")
             continue
->>>>>>> e5d28f1 (fix(release): the named-release prep finishes — 300 minutes, unbuffered progress, binary-only crates skipped (#2938))
         print(f"semver-checks {name}: {old} -> {new} (patch)")
         check = run(
             "cargo", "semver-checks", "-p", name,
