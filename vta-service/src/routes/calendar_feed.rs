@@ -76,6 +76,7 @@ async fn render(
         now + Duration::days(FEED_AHEAD_DAYS),
         &feed.tiers,
         false,
+        false,
     )
     .await?;
     Ok(cal::to_ics(&listed, &feed.detail, &feed.uid_salt, now))

@@ -2727,6 +2727,7 @@ pub const TASK_VTA_CALENDAR_LIST_0_1: &str =
     <vti_specs::vta::calendar::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/calendar/list/0.3` — the principal's calendar across the trust contexts the caller has standing in, with the events the principal hosts, events a person invited them to, and their action items.
+#[allow(deprecated)] // 0.3 is still served beside 0.4
 pub const TASK_VTA_CALENDAR_LIST_0_3: &str =
     <vti_specs::vta::calendar::list::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
@@ -2777,6 +2778,22 @@ pub const TASK_VTA_CALENDAR_RECEIPTS_DEPOSIT_0_1: &str =
 /// `vta/calendar/busy/share/0.1` — the principal's choice to share busy times with one booking page.
 pub const TASK_VTA_CALENDAR_BUSY_SHARE_0_1: &str =
     <vti_specs::vta::calendar::busy::share::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/list/0.4` — the principal's calendar, with the sessions on their personal agenda (VTI-CAL-082).
+pub const TASK_VTA_CALENDAR_LIST_0_4: &str =
+    <vti_specs::vta::calendar::list::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/agenda/add/0.1` — put a session of an event the principal is going to on their personal agenda, held by the VTA alone (VTI-CAL-080, 081, 083).
+pub const TASK_VTA_CALENDAR_AGENDA_ADD_0_1: &str =
+    <vti_specs::vta::calendar::agenda::add::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/agenda/remove/0.1` — take a session off the principal's personal agenda, releasing a held seat unless asked to keep it (VTI-CAL-083).
+pub const TASK_VTA_CALENDAR_AGENDA_REMOVE_0_1: &str =
+    <vti_specs::vta::calendar::agenda::remove::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/agenda/list/0.1` — the sessions on the principal's personal agenda in one context; sends nothing to any community.
+pub const TASK_VTA_CALENDAR_AGENDA_LIST_0_1: &str =
+    <vti_specs::vta::calendar::agenda::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/calendar/polls/settings/set/0.1` — the principal's choice to let the VTA answer one community's scheduling polls from their calendar (VTI-CAL-062).
 pub const TASK_VTA_CALENDAR_POLLS_SETTINGS_SET_0_1: &str =
@@ -3322,6 +3339,10 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_CALENDAR_BUSY_SHARE_0_1,
     TASK_VTA_CALENDAR_POLLS_SETTINGS_SET_0_1,
     TASK_VTA_CALENDAR_POLLS_SETTINGS_SHOW_0_1,
+    TASK_VTA_CALENDAR_LIST_0_4,
+    TASK_VTA_CALENDAR_AGENDA_ADD_0_1,
+    TASK_VTA_CALENDAR_AGENDA_REMOVE_0_1,
+    TASK_VTA_CALENDAR_AGENDA_LIST_0_1,
     // Events hosted by a person (vta/events/*)
     TASK_VTA_EVENTS_CREATE_0_1,
     TASK_VTA_EVENTS_UPDATE_0_1,

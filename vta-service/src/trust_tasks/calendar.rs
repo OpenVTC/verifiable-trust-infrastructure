@@ -163,7 +163,16 @@ pub(super) async fn handle_list(state: &AppState, auth: &AuthClaims, doc: Doc) -
     if let Err(r) = parse_payload::<t::Payload>(&doc) {
         return r;
     }
-    match list_body(state, auth, &doc, false, t::error_codes::RANGE_INVALID).await {
+    match list_body(
+        state,
+        auth,
+        &doc,
+        false,
+        false,
+        t::error_codes::RANGE_INVALID,
+    )
+    .await
+    {
         Ok(body) => respond::<t::Response>(&doc, body),
         Err(r) => r,
     }
@@ -172,6 +181,7 @@ pub(super) async fn handle_list(state: &AppState, auth: &AuthClaims, doc: Doc) -
 /// `vta/calendar/list/0.3`: 0.1's entries, and the ones 0.1 cannot state — events the principal
 /// hosts (VTI-CAL-025), events a person invited them to, named by `host` (VTI-PEV-030), and
 /// action items (VTI-CAL-024).
+#[allow(deprecated)] // 0.3 is still served beside 0.4, for clients that send it
 pub(super) async fn handle_list_0_3(
     state: &AppState,
     auth: &AuthClaims,
@@ -181,7 +191,33 @@ pub(super) async fn handle_list_0_3(
     if let Err(r) = parse_payload::<t::Payload>(&doc) {
         return r;
     }
-    match list_body(state, auth, &doc, true, t::error_codes::RANGE_INVALID).await {
+    match list_body(
+        state,
+        auth,
+        &doc,
+        true,
+        false,
+        t::error_codes::RANGE_INVALID,
+    )
+    .await
+    {
+        Ok(body) => respond::<t::Response>(&doc, body),
+        Err(r) => r,
+    }
+}
+
+/// `vta/calendar/list/0.4`: 0.3's entries, and the sessions on the principal's personal agenda
+/// (VTI-CAL-082).
+pub(super) async fn handle_list_0_4(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: Doc,
+) -> TrustTaskOutcome {
+    use spec::list::v0_4 as t;
+    if let Err(r) = parse_payload::<t::Payload>(&doc) {
+        return r;
+    }
+    match list_body(state, auth, &doc, true, true, t::error_codes::RANGE_INVALID).await {
         Ok(body) => respond::<t::Response>(&doc, body),
         Err(r) => r,
     }
@@ -192,6 +228,7 @@ async fn list_body(
     auth: &AuthClaims,
     doc: &Doc,
     with_0_3: bool,
+    with_0_4: bool,
     range_invalid: trust_tasks_rs::DeclaredErrorCode,
 ) -> Result<Value, TrustTaskOutcome> {
     let p = doc.payload.clone();
@@ -210,10 +247,10 @@ async fn list_body(
         .await
         .map_err(|e| app_error_to_reject(doc, e))?;
     let tiers = strings(&p, "tiers").unwrap_or_default();
-    let all = cal::list(state, &contexts, from, to, &tiers, with_0_3)
+    let all = cal::list(state, &contexts, from, to, &tiers, with_0_3, with_0_4)
         .await
         .map_err(|e| app_error_to_reject(doc, e))?;
-    let binding = format!("list|{with_0_3}|{contexts:?}|{from}|{to}|{tiers:?}");
+    let binding = format!("list|{with_0_3}|{with_0_4}|{contexts:?}|{from}|{to}|{tiers:?}");
     let Ok(offset) = offset_of(auth, &binding, str_of(&p, "cursor")) else {
         return Err(foreign_cursor(doc));
     };
@@ -613,7 +650,7 @@ pub(super) async fn handle_export(
     };
     let lo = from.unwrap_or(DateTime::<Utc>::MIN_UTC);
     let hi = to.unwrap_or(DateTime::<Utc>::MAX_UTC);
-    let listed = match cal::list(state, &contexts, lo, hi, &["mine".into()], false).await {
+    let listed = match cal::list(state, &contexts, lo, hi, &["mine".into()], false, false).await {
         Ok(l) => l,
         Err(e) => return app_error_to_reject(&doc, e),
     };
@@ -914,6 +951,11 @@ pub(super) async fn handle_polls_settings_show(
         Err(e) => app_error_to_reject(&doc, e),
     }
 }
+
+/// The principal's personal agenda (`vta/calendar/agenda/*`, VTI-CAL-080 – 084).
+#[path = "calendar_agenda.rs"]
+mod agenda;
+pub(super) use agenda::{handle_agenda_add, handle_agenda_list, handle_agenda_remove};
 
 #[cfg(test)]
 #[path = "calendar_tests.rs"]

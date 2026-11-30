@@ -616,6 +616,13 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // Reads of what the VTA holds.
     (trust_tasks::TASK_VTA_CALENDAR_LIST_0_1, ReadOnly),
     (trust_tasks::TASK_VTA_CALENDAR_LIST_0_3, ReadOnly),
+    (trust_tasks::TASK_VTA_CALENDAR_LIST_0_4, ReadOnly),
+    (trust_tasks::TASK_VTA_CALENDAR_AGENDA_LIST_0_1, ReadOnly),
+    // An item is kept once per session: a repeat answers the item unchanged, and a seat the
+    // community already holds for the registration answers `changed: false` there.
+    (trust_tasks::TASK_VTA_CALENDAR_AGENDA_ADD_0_1, RetrySafe),
+    // Removing what is gone answers `notFound`; a released seat released again changes nothing.
+    (trust_tasks::TASK_VTA_CALENDAR_AGENDA_REMOVE_0_1, RetrySafe),
     (trust_tasks::TASK_VTA_CALENDAR_SETTINGS_SHOW_0_1, ReadOnly),
     (trust_tasks::TASK_VTA_CALENDAR_FEEDS_LIST_0_1, ReadOnly),
     (

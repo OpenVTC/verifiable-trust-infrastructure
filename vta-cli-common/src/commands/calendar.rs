@@ -121,7 +121,7 @@ pub struct ListOptions {
     pub cursor: Option<String>,
 }
 
-/// `list` → `vta/calendar/list/0.3`.
+/// `list` → `vta/calendar/list/0.4`.
 pub async fn cmd_calendar_list(client: &VtaClient, opts: &ListOptions) -> CmdResult {
     let mut req = json!({});
     if !opts.contexts.is_empty() {
@@ -143,7 +143,7 @@ pub async fn cmd_calendar_list(client: &VtaClient, opts: &ListOptions) -> CmdRes
         req["cursor"] = json!(c);
     }
     let ctx = opts.contexts.first().map(String::as_str);
-    let resp = call(client, tt::TASK_VTA_CALENDAR_LIST_0_3, req, ctx).await?;
+    let resp = call(client, tt::TASK_VTA_CALENDAR_LIST_0_4, req, ctx).await?;
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }

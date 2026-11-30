@@ -159,6 +159,40 @@ standing in). Withdrawing it stops the VTA at once; answers already given stand.
 Answering runs after every sync pass (the one retry owner) and when the choice is turned on.
 The choice's changes are audited (VTI-CAL-071).
 
+## The personal agenda
+
+A principal going to an event with a programme (VTI-EVT-300) may put its sessions on a
+**personal agenda** (`vta/calendar/agenda/{add,remove,list}/0.1`, VTI-CAL-080 – 084;
+`operations::agenda`). The agenda is **held by this VTA alone** and never sent anywhere: which
+talks someone means to go to stays with them.
+
+- **Adding** (`agenda/add`) — the context must be held (`contextUnknown`) and read
+  (`syncOff`). The VTA reads the session from its community with
+  `vtc/events/sessions/show/0.1`, as the membership identifier the calendar reads that
+  community as (`notFound` where the community answers so, or where no membership is held), and
+  adds it only for an event the principal is `going` to (`notGoing`). A repeat answers the item
+  unchanged. Nothing else reaches the community: reading a programme records nothing there
+  (VTI-EVT-312).
+- **Seats** — only where the principal asks (`reserveSeat`) and only where the session has
+  seats (`noSeats`): the VTA reserves with `vtc/events/sessions/seats/reserve/0.1`, signed as
+  the same identifier. A community's refusal is answered `communityRefused`, its own code
+  carried in `details.code`, and nothing is kept; no answer is `communityUnreachable`. Removing
+  an item (`agenda/remove`) releases a held seat unless `keepSeat`. A seat reserved or released
+  is audited by the session's reference; the agenda itself never is (VTI-CAL-084).
+- **In the calendar** — each item is a `mine` entry of `vta/calendar/list/0.4` carrying
+  `session` (title, track, seat, whether cancelled), for the session's own time, held by its
+  community and carrying its event as last read; reminded of as the event is, before the
+  session's start (what has fired is kept on the item). It lies within its event, which the
+  calendar already counts, so it adds no busy time and is never marked as overlapping its own
+  event. 0.1 and 0.3 answers leave it out. Each sync pass reads the agenda's sessions again
+  (VTI-CAL-084): a session cancelled, its event cancelled or the registration no longer
+  `going` shows as cancelled, and a seat the community no longer holds is shown as none.
+- **Not yet** — an `anonymous` event's seats (VTI-CAL-083, VTI-EVT-309): an anonymous
+  registration is never named by the community, so the calendar holds none for it and `add`
+  answers `notGoing`. The attested `seatReserve` / `seatRelease` path follows
+  `vta/pcs/member/attest` 0.2. A persona's registration is not read by the calendar, so its
+  sessions are not yet offered either.
+
 ## Not yet
 
 - **Reminders on devices without a wake channel** are seen at the device's next read.
@@ -167,6 +201,8 @@ The choice's changes are audited (VTI-CAL-071).
 
 `vta-service/src/operations/calendar.rs` (storage, sync, reminders, feeds, receipts, sweeper),
 `vta-service/src/operations/poll_answering.rs` (find-a-time),
+`vta-service/src/operations/agenda.rs` (the personal agenda;
+`trust_tasks/calendar_agenda.rs`),
 `vta-service/src/trust_tasks/calendar.rs` (+ `calendar_tests.rs`),
 `vta-service/src/routes/calendar_feed.rs`, `vta-sdk/src/client/calendar.rs`,
 `vta-cli-common/src/commands/calendar.rs`.
