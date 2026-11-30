@@ -334,6 +334,21 @@ async fn vti_evt_212_a_member_enrols_and_attests_through_the_vta() {
     .await);
     assert_eq!(as_alias["document"]["issuer"], alias.as_str());
     assert_eq!(community_accepts(&issuer, &as_alias["document"]), tag);
+    // VTI-CAL-011, 015: the calendar now reads that persona's registrations as the persona.
+    let noted = crate::operations::calendar::persona_reads(&state.calendar_ks, "member")
+        .await
+        .unwrap();
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert_eq!(noted[0].persona, alias);
+    assert_eq!(noted[0].community, COMMUNITY);
+    // An anonymous document is no persona's: nothing more is noted.
+    assert!(
+        crate::operations::calendar::persona_reads(&state.calendar_ks, "member")
+            .await
+            .unwrap()
+            .iter()
+            .all(|p| p.persona == alias)
+    );
 
     // Attest's refusals.
     let out = handle_member_attest(

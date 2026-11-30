@@ -1413,7 +1413,10 @@ When adding a flow, add it here and a line to the root index.
   (`registrations/list/0.4`) it is named by `registrantDid` — never the member's entry — after
   those named by `entryId`; `othersGoing` counts only partners' members and guests, and an
   anonymous registration is neither named nor counted (`community_events::roster_names` /
-  `roster_counts_only`). Refused on `identified` events and unprovable audiences; never counted
+  `roster_counts_only`). `mine/list` signed as a persona identifier (no ACL entry, never the
+  portal's key) answers that persona's persona registrations alone (`MineCaller::Persona`,
+  VTI-EVT-233); a signer with none is refused as a stranger is. Refused on `identified` events
+  and unprovable audiences; never counted
   toward attendance or offered a badge (`door::check_in_counts`). `anonymity` on every event
   answer is computed when read (`event_wire_live`), never stored — only the event's PCS
   identity, minted at publish, is.

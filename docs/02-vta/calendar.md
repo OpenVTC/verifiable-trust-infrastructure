@@ -34,6 +34,16 @@ persona-signed document travels only there. It reads only what changed since the
 (the read mark is kept per community and identifier; a changed identifier starts afresh), and
 a reminder already fired stays fired until the event's `sequence` changes (VTI-CAL-013).
 
+**A persona's registrations** (VTI-CAL-011, 015, VTI-EVT-233) are read as that persona alone.
+When `vta/pcs/member/attest` builds a `personaRegister` document, the VTA notes the persona for
+that community (`pread:` in the `calendar` keyspace). The sweeper then reads each noted persona
+with `vtc/events/mine/list/0.3` signed as the persona, in a pass of its own — seven minutes off
+the membership's read and the agenda refresh beside it, and one persona per community per pass
+— never two identities in one read. What it answers is a `mine` entry attributed to the persona
+(`identifier`), and a read as another identity never takes that entry over: one member holds one
+place at an event. A persona the community refuses holds no registration it answers, and is read
+no more.
+
 A **`notified`** entry is an `event` notification held in the context
 ([Notifications](notifications.md)): the community, the event, and the period the notification
 states — nothing read from the event itself (VTI-CAL-020 – 022). A withdrawn notification is
@@ -168,8 +178,9 @@ talks someone means to go to stays with them.
 
 - **Adding** (`agenda/add`) — the context must be held (`contextUnknown`) and read
   (`syncOff`). The VTA reads the session from its community with
-  `vtc/events/sessions/show/0.1`, as the membership identifier the calendar reads that
-  community as (`notFound` where the community answers so, or where no membership is held), and
+  `vtc/events/sessions/show/0.1`, as the identity the calendar holds the event under — the
+  membership identifier, or the persona a persona registration was read as (VTI-CAL-015) —
+  (`notFound` where the community answers so, or where no membership is held), and
   adds it only for an event the principal is `going` to (`notGoing`). A repeat answers the item
   unchanged. Nothing else reaches the community: reading a programme records nothing there
   (VTI-EVT-312).
@@ -196,8 +207,6 @@ talks someone means to go to stays with them.
   tag, returned as `document` for the client to send from a connection that does not name the
   member — never sent from the VTA. The item holds the seat as `requested`; `remove` returns
   the release the same way.
-- **Not yet** — a persona's registration is not read by the calendar, so its sessions are not
-  offered.
 
 ## Not yet
 

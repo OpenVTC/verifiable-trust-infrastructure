@@ -2699,14 +2699,69 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     success_response(&doc, body)
 }
 
+/// Who `mine/list` answers for: a member by their entry, or — VTI-EVT-233 — a persona
+/// identifier by itself, answered its own persona registrations and nothing of the member
+/// behind it.
+enum MineCaller {
+    Member(Box<Viewer>),
+    Persona(String),
+}
+
+/// A `mine/list` caller who is not a member: a persona identifier holding a persona
+/// registration (VTI-EVT-233). Any other signer is refused as a member's act is refused — a
+/// persona with none looks to the community like any stranger. Never the portal's key, never
+/// an identifier the community knows (it is charged to the budget for signers without
+/// standing by the spine).
+async fn persona_mine_caller(
+    state: &AppState,
+    ctx: &JoinAuthCtx,
+    doc: &Doc,
+    refusal: TrustTaskOutcome,
+) -> Result<String, TrustTaskOutcome> {
+    let Some(signer) = ctx.verified_signer.clone() else {
+        return Err(refusal);
+    };
+    let portal = crate::member_portal::delegation::member_for(
+        &state.member_sessions_ks,
+        &signer,
+        &doc.type_uri.to_string(),
+    )
+    .await
+    .map_err(|e| app_error_to_reject(doc, &e))?;
+    let known = crate::acl::get_acl_entry(&state.acl_ks, &signer)
+        .await
+        .map_err(|e| app_error_to_reject(doc, &e))?;
+    if portal.is_some() || known.is_some() {
+        return Err(refusal);
+    }
+    let held = ce::registrations_by(&state.events_ks, &signer)
+        .await
+        .map_err(|e| app_error_to_reject(doc, &e))?;
+    if held
+        .iter()
+        .any(|r| r.persona && r.registrant_did.as_deref() == Some(signer.as_str()))
+    {
+        Ok(signer)
+    } else {
+        Err(refusal)
+    }
+}
+
 async fn handle_mine(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
-    let who = match member(state, ctx, &doc).await {
-        Ok(w) => w,
-        Err(r) => return r,
+    let caller = match member(state, ctx, &doc).await {
+        Ok(w) => MineCaller::Member(Box::new(w)),
+        Err(refusal) => match persona_mine_caller(state, ctx, &doc, refusal).await {
+            Ok(did) => MineCaller::Persona(did),
+            Err(r) => return r,
+        },
     };
     if let Err(r) = parse_spec_payload::<mine_list::Payload>(&doc) {
         return r;
     }
+    let (entry, binding_did, persona_only) = match &caller {
+        MineCaller::Member(who) => (who.entry_id.clone(), who.did.clone(), false),
+        MineCaller::Persona(did) => (Some(did.clone()), did.clone(), true),
+    };
     let p = &doc.payload;
     let since = str_of(p, "updatedSince")
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -2717,12 +2772,16 @@ async fn handle_mine(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
             .map(str::to_string)
             .collect()
     });
-    let (Some(entry), true) = (&who.entry_id, events_on(state).await) else {
+    let (Some(entry), true) = (&entry, events_on(state).await) else {
         return success_response(&doc, json!({ "items": [] }));
     };
     let ks = &state.events_ks;
     let mut rows = Vec::new();
     for reg in tri!(&doc, ce::registrations_by(ks, entry).await) {
+        // VTI-EVT-233: a persona is answered its persona registrations alone.
+        if persona_only && !reg.persona {
+            continue;
+        }
         if statuses
             .as_ref()
             .is_some_and(|s| !s.iter().any(|x| x == reg.status.as_str()))
@@ -2739,7 +2798,7 @@ async fn handle_mine(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         rows.push((changed, reg, ev));
     }
     rows.sort_by(|a, b| (a.0, &a.1.registration_id).cmp(&(b.0, &b.1.registration_id)));
-    let binding = format!("mine|{}|{since:?}|{statuses:?}", who.did);
+    let binding = format!("mine|{binding_did}|{since:?}|{statuses:?}");
     let (rows, next) = match page(state, &doc, &binding, &rows, 100).await {
         Ok(x) => x,
         Err(r) => return r,
