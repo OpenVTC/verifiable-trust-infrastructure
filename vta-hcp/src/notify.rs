@@ -162,19 +162,37 @@ async fn end(
     state: NoticeState,
     outcome: EventOutcome,
 ) -> Result<bool, HcpError> {
+    // HCP 8.2, 6.2.4: the event's data carries the attempts the notice took
+    // and the latest `useUntil` among the copies disclosed under the grant,
+    // so a person's app reads this grant's outcome from the log (question 59).
+    let attempts = match read.record.state {
+        NoticeState::Pending { attempts } => attempts,
+        _ => 0,
+    };
     let mut record = read.record.clone();
     record.state = state;
     if !ctx.stores().replace_notice(read, &record).await? {
         return Ok(false);
     }
-    events::record_best_effort(
-        ctx,
-        &HcpEvent::new(HcpEventKind::RevocationNotified, outcome)
-            .with_notice(&record.notice_id)
-            .with_grant(&record.grant_id)
-            .with_client(&record.client),
-    )
-    .await;
+    let last_use_until = match crate::revoke::last_use_until(ctx, &record.grant_id, &record.client)
+        .await
+    {
+        Ok(at) => at,
+        Err(e) => {
+            // Best effort, as the row itself is: the outcome still lands.
+            tracing::warn!(notice = %record.notice_id, error = %e, "could not read lastUseUntil for an hcp notice");
+            None
+        }
+    };
+    let mut event = HcpEvent::new(HcpEventKind::RevocationNotified, outcome)
+        .with_notice(&record.notice_id)
+        .with_grant(&record.grant_id)
+        .with_client(&record.client)
+        .with_attempts(attempts);
+    if let Some(at) = last_use_until {
+        event = event.with_use_until(at);
+    }
+    events::record_best_effort(ctx, &event).await;
     Ok(true)
 }
 

@@ -731,7 +731,11 @@ notice (HCP 6.2.2, 6.2.3).
   arrives, from any attempt; the VTA then records `revocation.notified`. A
   non-retryable error from the client ends delivery as abandoned, as does the
   24-hour limit, and the VTA records `revocation.notified` with that outcome
-  and meets HCP 6.2.4's duties. A client answering `unavailable` is retried.
+  and meets HCP 6.2.4's duties. The event's `data` carries `outcome`,
+  `attempts` and `lastUseUntil`, the latest `useUntil` disclosed under the
+  grant (HCP 8.2, 6.2.4), so a person's app reads this grant's notice outcome
+  from `hcp/audit/read` (suite question 59). A client answering `unavailable`
+  is retried.
 - **The person is told** (HCP 6.2.4). `hcp/disclosures/summary` carries, per
   client that received context, `notification` (`delivered`, `abandoned` or
   `none`, for the most recent notice) and `usableUntil` (the delivery time

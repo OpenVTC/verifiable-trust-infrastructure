@@ -45,6 +45,42 @@ pub async fn holds_disclosed_entries(
     }))
 }
 
+/// The latest `useUntil` among the copies disclosed to the grant's client
+/// under it (HCP 6.2.4's `lastUseUntil`): every entry a successful
+/// `context.read` under the grant disclosed, and every `context.created` under
+/// it (a create answers with the entry it wrote, carrying a `useUntil`). `None`
+/// when nothing was disclosed. Read from the HCP index, as
+/// [`holds_disclosed_entries`] is.
+pub async fn last_use_until(
+    ctx: &HcpCtx<'_>,
+    grant_id: &GrantId,
+    client: &crate::Vid,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, HcpError> {
+    Ok(events::index_rows(ctx.stores())
+        .await?
+        .iter()
+        .filter(|r| {
+            let e = &r.event;
+            e.outcome == EventOutcome::Success
+                && e.grant_id.as_ref() == Some(grant_id)
+                && e.client.as_ref() == Some(client)
+        })
+        .flat_map(|r| {
+            let e = &r.event;
+            match e.kind {
+                HcpEventKind::ContextRead => e
+                    .disclosed
+                    .iter()
+                    .map(|d| d.use_until)
+                    .chain(e.use_until)
+                    .collect::<Vec<_>>(),
+                HcpEventKind::ContextCreated => e.use_until.into_iter().collect(),
+                _ => Vec::new(),
+            }
+        })
+        .max())
+}
+
 /// Refuse a revoke of `grant_id` for `cause`, recording the refusal best
 /// effort (a refusal is never turned into another answer by the audit trail).
 async fn refuse(
