@@ -148,7 +148,7 @@ fn uri(task: &str) -> String {
     let v = match task {
         "show" | "list" => "0.5",
         "create" | "update" | "publish" | "cancel" | "registrations/list" => "0.4",
-        "registrations/register" | "registrations/decide" => "0.3",
+        "registrations/register" | "registrations/decide" | "mine/list" => "0.3",
         "checkin/challenge" => "0.2",
         _ => "0.1",
     };
@@ -1518,6 +1518,62 @@ async fn vti_evt_230_a_visible_roster_names_a_persona_by_its_identifier() {
     let text = doc.to_string();
     assert!(!text.contains(hs[0].party.did.as_str()), "{doc}");
     assert_eq!(body["othersGoing"], 0, "{doc}");
+}
+
+/// VTI-EVT-233: `mine/list` signed as a persona identifier answers that persona's registrations
+/// alone, naming nothing of the member; the member's own read does not carry them; a signer
+/// holding no persona registration is refused as a stranger is.
+#[tokio::test]
+async fn vti_evt_233_a_persona_reads_its_own_registrations() {
+    let tv = community(true).await;
+    let chair = admin(&tv).await;
+    let hs = holders(&tv, 1).await;
+    let id = published(
+        &tv,
+        &chair,
+        json!({ "title": "Quiet evening", "when": when_in(3), "registration": { "mode": "open" } }),
+    )
+    .await;
+    let ev = shown(&tv, &chair, &id).await;
+    let persona = Party::new();
+    let (status, doc) = as_persona(
+        &tv,
+        &hs[0],
+        &persona,
+        "personas/register",
+        &ev,
+        json!({ "eventId": id, "status": "going" }),
+        Tamper::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+
+    // The persona reads its own registration, and nothing names the member.
+    let (status, doc) = call(&tv, &persona, &uri("mine/list"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let items = payload(&doc)["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{doc}");
+    assert_eq!(
+        items[0]["registration"]["registrantDid"],
+        persona.did.as_str(),
+        "{doc}"
+    );
+    assert_eq!(items[0]["event"]["eventId"], id.as_str(), "{doc}");
+    assert!(!doc.to_string().contains(hs[0].party.did.as_str()), "{doc}");
+
+    // The member's own read carries only the member's own registrations.
+    let (status, doc) = call(&tv, &hs[0].party, &uri("mine/list"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert!(
+        payload(&doc)["items"].as_array().unwrap().is_empty(),
+        "{doc}"
+    );
+
+    // A signer with no persona registration is refused, as any stranger is.
+    let stranger = Party::new();
+    let (status, doc) = call(&tv, &stranger, &uri("mine/list"), json!({})).await;
+    assert_ne!(status, StatusCode::OK, "{doc}");
+    assert!(payload(&doc).get("items").is_none(), "{doc}");
 }
 
 /// VTI-EVT-230 with the registration rules of `register` (VTI-EVT-030 – 038, 194, 196): a persona

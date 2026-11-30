@@ -1192,6 +1192,29 @@ async fn read_community(
     m: &Membership,
     since: Option<DateTime<Utc>>,
 ) -> Result<ReadOutcome, AppError> {
+    #[cfg(test)]
+    if let Some(asked) = crate::operations::agenda::test_seam::answer_as(
+        &m.community,
+        &m.identifier,
+        MINE_LIST_TYPE,
+        &json!({}),
+    ) {
+        use crate::operations::agenda::Asked;
+        return Ok(match asked {
+            Asked::Answered(p) => ReadOutcome::Items(
+                p.get("items")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|it| {
+                        Some((it.get("registration")?.clone(), it.get("event")?.clone()))
+                    })
+                    .collect(),
+            ),
+            Asked::Refused(c) => ReadOutcome::Refused(c),
+            Asked::Unreachable(why) => ReadOutcome::Unavailable(why),
+        });
+    }
     let Some(resolver) = state.did_resolver.as_ref() else {
         return Ok(ReadOutcome::Unavailable(
             "this VTA has no DID resolver".into(),
@@ -1502,42 +1525,10 @@ pub async fn sync_context(
         let outcome = read_community(state, &auth, &m, since).await?;
         let (status, changed, code) = match outcome {
             ReadOutcome::Items(items) => {
+                // VTI-CAL-013: a later answer replaces; reminders computed from an earlier
+                // sequence go with it.
+                let changed = hold_read(state, ctx, &m, items, now).await?;
                 let _g = WRITE_LOCK.lock().await;
-                let mut changed = 0u64;
-                for (registration, event) in items {
-                    let Some(event_id) = event.get("eventId").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let key = ent_key(ctx, &m.community, event_id);
-                    let prior = ks.get::<Entry>(key.clone()).await?;
-                    let mut entry = Entry {
-                        context_id: ctx.to_string(),
-                        community: m.community.clone(),
-                        identifier: m.identifier.clone(),
-                        event_id: event_id.to_string(),
-                        event,
-                        registration,
-                        read_at: now,
-                        host_held: false,
-                        fired_sequence: 0,
-                        fired: Vec::new(),
-                    };
-                    // VTI-CAL-013: a later answer replaces; reminders computed from an
-                    // earlier sequence go with it.
-                    if let Some(p) = prior {
-                        if p.sequence() == entry.sequence() {
-                            entry.fired_sequence = p.fired_sequence;
-                            entry.fired = p.fired;
-                        }
-                        if p.event == entry.event && p.registration == entry.registration {
-                            entry.read_at = p.read_at;
-                            ks.insert(key, &entry).await?;
-                            continue;
-                        }
-                    }
-                    ks.insert(key, &entry).await?;
-                    changed += 1;
-                }
                 ks.insert(
                     mark_key(ctx, &m.community),
                     &ReadMark {
@@ -1585,6 +1576,197 @@ pub async fn sync_context(
         tracing::debug!(context = %ctx, error = %e, "agenda sessions not read");
     }
     Ok(results)
+}
+
+// ─── persona registrations (VTI-CAL-011, 015, VTI-EVT-233) ───────────────
+
+/// A persona identifier this VTA made a persona registration for at one community
+/// (`vta/pcs/member/attest` `personaRegister`, VTI-EVT-230), and where reading it as that
+/// persona stands (VTI-CAL-011, 015).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonaRead {
+    pub context_id: String,
+    pub community: String,
+    pub persona: String,
+    pub noted_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_at: Option<DateTime<Utc>>,
+    /// The `updatedSince` the next read asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<DateTime<Utc>>,
+}
+
+fn pread_prefix(ctx: &str) -> String {
+    format!("pread:{ctx}\0")
+}
+fn pread_key(ctx: &str, community: &str, persona: &str) -> String {
+    format!("pread:{ctx}\0{community}\0{persona}")
+}
+
+/// Remember that this VTA made a persona registration as `persona` at `community`, so the
+/// calendar reads it as that persona (VTI-CAL-011). A persona already noted keeps where its
+/// reading stands.
+///
+/// # Errors
+/// A store failure.
+pub async fn note_persona(
+    state: &AppState,
+    ctx: &str,
+    community: &str,
+    persona: &str,
+) -> Result<(), AppError> {
+    let ks = &state.calendar_ks;
+    let key = pread_key(ctx, community, persona);
+    let _g = WRITE_LOCK.lock().await;
+    if ks.get::<PersonaRead>(key.clone()).await?.is_some() {
+        return Ok(());
+    }
+    ks.insert(
+        key,
+        &PersonaRead {
+            context_id: ctx.to_string(),
+            community: community.to_string(),
+            persona: persona.to_string(),
+            noted_at: Utc::now(),
+            last_read_at: None,
+            since: None,
+        },
+    )
+    .await
+}
+
+/// The personas `ctx` reads as.
+///
+/// # Errors
+/// A store failure.
+pub async fn persona_reads(ks: &KeyspaceHandle, ctx: &str) -> Result<Vec<PersonaRead>, AppError> {
+    values(ks, pread_prefix(ctx)).await
+}
+
+/// One persona pass of `ctx` (VTI-CAL-011, 015): for each community, the persona read longest
+/// ago, alone — one identity per read, and never in the pass that reads the membership or another
+/// persona at that community. What it answers is held as `mine` under the persona
+/// ([`Entry::identifier`]); a persona the community refuses holds no registration it answers, and
+/// is read no more.
+///
+/// # Errors
+/// A store failure.
+pub async fn sync_personas(
+    state: &AppState,
+    ctx: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<SyncResult>, AppError> {
+    let ks = &state.calendar_ks;
+    if !settings(ks, ctx).await?.sync {
+        return Ok(Vec::new());
+    }
+    let mut due: BTreeMap<String, PersonaRead> = BTreeMap::new();
+    for p in persona_reads(ks, ctx).await? {
+        match due.get(&p.community) {
+            Some(held) if held.last_read_at <= p.last_read_at => {}
+            _ => {
+                due.insert(p.community.clone(), p);
+            }
+        }
+    }
+    let auth = acting_as(ctx);
+    let mut results = Vec::new();
+    for (_, p) in due {
+        let m = Membership {
+            community: p.community.clone(),
+            identifier: p.persona.clone(),
+        };
+        let outcome = read_community(state, &auth, &m, p.since).await?;
+        let (status, changed, code) = match outcome {
+            ReadOutcome::Items(items) => {
+                let changed = hold_read(state, ctx, &m, items, now).await?;
+                let _g = WRITE_LOCK.lock().await;
+                ks.insert(
+                    pread_key(ctx, &p.community, &p.persona),
+                    &PersonaRead {
+                        last_read_at: Some(now),
+                        since: Some(now - Duration::seconds(60)),
+                        ..p.clone()
+                    },
+                )
+                .await?;
+                ("read", changed, None)
+            }
+            ReadOutcome::Refused(c) => {
+                // The community answers a persona with no registration as it answers anyone:
+                // there is nothing more to read as it (VTI-CAL-015).
+                let _g = WRITE_LOCK.lock().await;
+                ks.remove(pread_key(ctx, &p.community, &p.persona)).await?;
+                ("refused", 0, Some(c))
+            }
+            ReadOutcome::Unavailable(why) => {
+                tracing::debug!(community = %p.community, %why, "persona read unavailable");
+                ("unavailable", 0, None)
+            }
+        };
+        results.push(SyncResult {
+            context_id: ctx.to_string(),
+            community: p.community,
+            status,
+            changed,
+            last_read_at: (status == "read").then_some(now),
+            code,
+        });
+    }
+    Ok(results)
+}
+
+/// Hold what one read as `m.identifier` answered, as `mine` entries attributed to that
+/// identifier (VTI-CAL-013, 015). Returns how many changed.
+async fn hold_read(
+    state: &AppState,
+    ctx: &str,
+    m: &Membership,
+    items: Vec<(Value, Value)>,
+    now: DateTime<Utc>,
+) -> Result<u64, AppError> {
+    let ks = &state.calendar_ks;
+    let _g = WRITE_LOCK.lock().await;
+    let mut changed = 0u64;
+    for (registration, event) in items {
+        let Some(event_id) = event.get("eventId").and_then(Value::as_str) else {
+            continue;
+        };
+        let key = ent_key(ctx, &m.community, event_id);
+        let prior = ks.get::<Entry>(key.clone()).await?;
+        // One member holds one place at an event (VTI-EVT-230), so an entry another identity
+        // holds is never this one's: a read never takes it over.
+        if prior.as_ref().is_some_and(|p| p.identifier != m.identifier) {
+            continue;
+        }
+        let mut entry = Entry {
+            context_id: ctx.to_string(),
+            community: m.community.clone(),
+            identifier: m.identifier.clone(),
+            event_id: event_id.to_string(),
+            event,
+            registration,
+            read_at: now,
+            host_held: false,
+            fired_sequence: 0,
+            fired: Vec::new(),
+        };
+        if let Some(p) = prior {
+            if p.sequence() == entry.sequence() {
+                entry.fired_sequence = p.fired_sequence;
+                entry.fired = p.fired;
+            }
+            if p.event == entry.event && p.registration == entry.registration {
+                entry.read_at = p.read_at;
+                ks.insert(key, &entry).await?;
+                continue;
+            }
+        }
+        ks.insert(key, &entry).await?;
+        changed += 1;
+    }
+    Ok(changed)
 }
 
 // ─── settings, alerts, shares ────────────────────────────────────────────
@@ -2146,6 +2328,8 @@ pub async fn purge_context(ks: &KeyspaceHandle, context: &str) -> Result<usize, 
         format!("invited:open:{context}\0"),
         format!("invited:out:{context}\0"),
         crate::operations::agenda::context_prefix(context),
+        // The personas the calendar reads as (VTI-CAL-011, 015).
+        pread_prefix(context),
     ]
     .into_iter()
     .chain(super::poll_answering::context_prefixes(context))
@@ -2362,6 +2546,20 @@ pub async fn sweep_loop(state: AppState) {
                     }
                 }
                 Err(e) => tracing::warn!(error = %e, "calendar sync could not list contexts"),
+            }
+        }
+        // VTI-CAL-015: each persona is read in a pass of its own, apart from the membership's
+        // read and the agenda refresh beside it — never one pass reading two identities.
+        if passes % 15 == 7 {
+            match vta_support::contexts::list_contexts(&state.contexts_ks).await {
+                Ok(cs) => {
+                    for c in cs {
+                        if let Err(e) = sync_personas(&state, &c.id, Utc::now()).await {
+                            tracing::warn!(context = %c.id, error = %e, "persona read failed; the next pass tries again");
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "persona reads could not list contexts"),
             }
         }
         passes = passes.wrapping_add(1);

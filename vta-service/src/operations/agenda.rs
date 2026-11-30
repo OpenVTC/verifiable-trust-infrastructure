@@ -269,7 +269,7 @@ pub async fn ask(
     payload: Value,
 ) -> Asked {
     #[cfg(test)]
-    if let Some(asked) = test_seam::answer(&m.community, ty, &payload) {
+    if let Some(asked) = test_seam::answer_as(&m.community, &m.identifier, ty, &payload) {
         return asked;
     }
     let Some(resolver) = state.did_resolver.as_ref() else {
@@ -466,5 +466,36 @@ pub mod test_seam {
             .get(community)
             .map(|(_, f)| f.clone())?;
         Some(f(ty, payload))
+    }
+
+    /// Every task sent to a stood-in community, with the identity it was signed as, in order.
+    static SIGNED_AS: LazyLock<Mutex<HashMap<String, Vec<(String, String)>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    /// [`answer`], recording the identity `ty` was signed as (VTI-CAL-011, 015, 081, 083).
+    pub(crate) fn answer_as(
+        community: &str,
+        identifier: &str,
+        ty: &str,
+        payload: &Value,
+    ) -> Option<Asked> {
+        let asked = answer(community, ty, payload)?;
+        SIGNED_AS
+            .lock()
+            .unwrap()
+            .entry(community.to_string())
+            .or_default()
+            .push((ty.to_string(), identifier.to_string()));
+        Some(asked)
+    }
+
+    /// The tasks sent to `community` so far, each with the identity it was signed as.
+    pub fn signed_as(community: &str) -> Vec<(String, String)> {
+        SIGNED_AS
+            .lock()
+            .unwrap()
+            .get(community)
+            .cloned()
+            .unwrap_or_default()
     }
 }

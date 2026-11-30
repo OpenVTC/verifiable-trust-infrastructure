@@ -395,6 +395,11 @@ badge is offered for it. Refused `identifiedRequired` on an identified event and
 not run anonymous registration); otherwise held to every rule of `registrations/register`.
 `personas/withdraw` needs no attestation.
 
+The persona reads its own registrations with `vtc/events/mine/list/0.3` signed as itself
+(VTI-EVT-233) — the member's agent does so to keep the event in their calendar, apart from the
+member's own read (VTI-CAL-011, 015). It is answered its persona registrations alone and nothing
+of the member; a signer holding none is refused as any stranger is.
+
 ### The member's side
 
 The member's VTA holds the key and makes the documents (`vta/pcs/member/*`,

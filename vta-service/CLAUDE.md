@@ -1246,7 +1246,15 @@ When adding a flow, add it here and a line to the root index.
   the session's reference, the agenda never. An item is a `vta/calendar/list` 0.4 `session`
   entry (`Listed::only_in_0_4`), reminded of as its event is before the session's start, never
   counted as busy beyond its event nor overlapping it. Tests stand a community in with
-  `agenda::test_seam` (cfg(test) only).
+  `agenda::test_seam` (cfg(test) only), which records the identity each task was signed as.
+  `add` reads and reserves as the identity the calendar holds the event under
+  (`Entry::identifier`), never the membership by default.
+- **A persona's registrations** (VTI-CAL-011, 015, VTI-EVT-233): `pcs_member::attest` notes a
+  `personaRegister`'s persona (`calendar::note_persona`, `pread:<ctx>\0<community>\0<persona>`);
+  `sync_personas` reads each as that persona alone, at pass 7 of 15 (never the membership's pass),
+  one persona per community per pass, and forgets one the community refuses. `hold_read` is the
+  one writer of read entries for both identities and never lets a read take over an entry another
+  identity holds. Never read two identities in one request or one pass.
 - **Reminder order** (VTI-CAL-041): the principal's alert for the event, else the event's
   `suggestedReminderMinutes` (on the `EventRef` the community answered), else the context
   default. A `titlesAndPlaces` feed carries the `EventRef`'s `placeSummary` as `LOCATION`.

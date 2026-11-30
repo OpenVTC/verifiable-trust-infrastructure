@@ -1277,3 +1277,140 @@ async fn vti_cal_083_an_anonymous_events_seat_is_returned_for_the_client_to_send
     );
     assert_eq!(reserve_tag, release_tag, "one tag per registration");
 }
+
+/// What a stood-in community answers `vtc/events/mine/list` for `event`: one registration,
+/// going.
+fn answered_mine(event: &str) -> Value {
+    let start = (Utc::now() + Duration::days(3))
+        .naive_utc()
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string();
+    json!({ "items": [{
+        "registration": { "status": "going" },
+        "event": { "eventId": event, "title": "Quiet evening", "status": "published",
+                   "sequence": 1,
+                   "when": { "start": start, "timeZone": "Etc/UTC", "duration": "PT2H" } },
+    }] })
+}
+
+/// VTI-CAL-011, 015: a persona this VTA made a registration for is read as that persona alone,
+/// one identity per read and one persona per community per pass; what it answers is held as
+/// `mine` under the persona, and a read as another identity never takes it over; a persona
+/// the community refuses is read no more.
+#[tokio::test]
+async fn vti_cal_015_a_persona_is_read_as_itself_alone() {
+    use crate::operations::agenda::{Asked, test_seam};
+    let (state, _dir, _) = state().await;
+    sync_on(&state, true).await;
+    let community = did_for_seed(71).0;
+    let persona = "did:key:z6MkPersonaOne";
+    let second = "did:key:z6MkPersonaTwo";
+    test_seam::stand_in(&community, "did:key:z6MkTheMember", |_, _| {
+        Asked::Answered(answered_mine(EVENT))
+    });
+    cal::note_persona(&state, CTX, &community, persona)
+        .await
+        .unwrap();
+    cal::note_persona(&state, CTX, &community, second)
+        .await
+        .unwrap();
+
+    // One pass reads one persona at this community, signed as that persona and nothing else.
+    let results = cal::sync_personas(&state, CTX, Utc::now()).await.unwrap();
+    assert_eq!(results.len(), 1, "one persona per community per pass");
+    assert_eq!(results[0].status, "read");
+    let asked = test_seam::signed_as(&community);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].0, cal::MINE_LIST_TYPE);
+    let first_read = asked[0].1.clone();
+    assert!(first_read == persona || first_read == second);
+    let held = cal::entries(&state.calendar_ks, CTX).await.unwrap();
+    let e = held.iter().find(|e| e.event_id == EVENT).expect("held");
+    assert_eq!(
+        e.identifier, first_read,
+        "attributed to the persona read as"
+    );
+
+    // The next pass reads the other persona; what the first holds is not taken over.
+    cal::sync_personas(&state, CTX, Utc::now() + Duration::minutes(15))
+        .await
+        .unwrap();
+    let asked = test_seam::signed_as(&community);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_ne!(
+        asked[1].1, first_read,
+        "the other persona, in a pass of its own"
+    );
+    let held = cal::entries(&state.calendar_ks, CTX).await.unwrap();
+    let e = held.iter().find(|e| e.event_id == EVENT).expect("held");
+    assert_eq!(e.identifier, first_read);
+
+    // A persona the community refuses is read no more.
+    test_seam::stand_in(&community, "did:key:z6MkTheMember", |_, _| {
+        Asked::Refused("permissionDenied".into())
+    });
+    cal::sync_personas(&state, CTX, Utc::now() + Duration::minutes(30))
+        .await
+        .unwrap();
+    cal::sync_personas(&state, CTX, Utc::now() + Duration::minutes(45))
+        .await
+        .unwrap();
+    assert!(
+        cal::persona_reads(&state.calendar_ks, CTX)
+            .await
+            .unwrap()
+            .is_empty(),
+        "both refused, both forgotten"
+    );
+
+    // Sync off: nothing is read as anyone.
+    cal::note_persona(&state, CTX, &community, persona)
+        .await
+        .unwrap();
+    sync_on(&state, false).await;
+    let before = test_seam::signed_as(&community).len();
+    assert!(
+        cal::sync_personas(&state, CTX, Utc::now())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(test_seam::signed_as(&community).len(), before);
+}
+
+/// VTI-CAL-081, 083 with VTI-CAL-015: a session of an event registered for as a persona goes on
+/// the agenda, read and its seat reserved as the persona — never the membership.
+#[tokio::test]
+async fn vti_cal_083_a_persona_registration_on_the_agenda() {
+    use crate::operations::agenda::{Asked, SEAT_RESERVE_TYPE, SESSION_SHOW_TYPE, test_seam};
+    let (state, _dir, _) = state().await;
+    sync_on(&state, true).await;
+    let community = did_for_seed(72).0;
+    let persona = "did:key:z6MkPersonaAtTheSummit";
+    let member = "did:key:z6MkMemberBehindIt";
+    let session = "ses_PersonaWorkshop00001";
+    going_to(&state, &community, persona, EVENT).await;
+    test_seam::stand_in(&community, member, move |ty, _| {
+        Asked::Answered(answered_session(
+            session,
+            EVENT,
+            Some(5),
+            ty == SEAT_RESERVE_TYPE,
+        ))
+    });
+    let added = ok(&agenda_add(
+        &state,
+        json!({ "contextId": CTX, "community": community, "eventId": EVENT,
+                "sessionId": session, "reserveSeat": true }),
+    )
+    .await);
+    assert_eq!(added["item"]["session"]["seat"], "held");
+    assert_eq!(
+        test_seam::signed_as(&community),
+        vec![
+            (SESSION_SHOW_TYPE.to_string(), persona.to_string()),
+            (SEAT_RESERVE_TYPE.to_string(), persona.to_string()),
+        ],
+        "read and reserved as the persona alone"
+    );
+}

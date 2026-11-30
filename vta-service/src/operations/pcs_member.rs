@@ -1075,6 +1075,16 @@ pub async fn attest(
         (None, Some(k)) => k.sign(doc).await?,
         (None, None) => unreachable!("one signer is always chosen"),
     };
+    // VTI-CAL-011, 015: the calendar reads a persona's registrations as that persona, so it
+    // remembers which persona this VTA made a registration for at which community. A failure
+    // to note it never withholds the document: the read is a convenience of the calendar.
+    if operation == Operation::PersonaRegister
+        && let Some(did) = persona
+        && let Err(e) =
+            crate::operations::calendar::note_persona(state, context_id, community, did).await
+    {
+        tracing::warn!(error = %e, "a persona registration was not noted for the calendar");
+    }
     Ok((signed, tag))
 }
 

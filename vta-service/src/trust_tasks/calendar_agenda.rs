@@ -125,10 +125,23 @@ pub(in crate::trust_tasks) async fn handle_agenda_add(
             "the community answered no such session, or you may not see its event",
         )
     };
-    let m = match ag::membership(state, &ctx, &community).await {
-        Ok(Some(m)) => m,
-        Ok(None) => return not_found(),
+    // The event as the calendar holds it names the identity its registration was made by — the
+    // membership, or a persona the calendar reads as (VTI-CAL-015); the session is read, and a
+    // seat reserved, as that identity alone (VTI-CAL-081, 083).
+    let held = match ag::entry_of(state, &ctx, &community, &event).await {
+        Ok(e) => e,
         Err(e) => return app_error_to_reject(&doc, e),
+    };
+    let m = match held {
+        Some(e) => crate::operations::calendar::Membership {
+            community: community.clone(),
+            identifier: e.identifier,
+        },
+        None => match ag::membership(state, &ctx, &community).await {
+            Ok(Some(m)) => m,
+            Ok(None) => return not_found(),
+            Err(e) => return app_error_to_reject(&doc, e),
+        },
     };
     let auth_bg = ag::acting_as(&ctx);
     let read = match ag::ask(
