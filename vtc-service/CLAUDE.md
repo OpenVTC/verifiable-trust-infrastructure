@@ -326,6 +326,13 @@ When adding a flow, add it here and a line to the root index.
   record. Update writes the host record first and puts it back if the owner's record then
   fails (together or not at all); a delay-only change is a `detailsUpdated` change with no
   profile write. `SIGNAL_DELAY_POLICY` is `Either`, so `signalDelayNotPermitted` is baselined.
+- **Record members** (create 0.6 / update 0.5 / get 0.6): the profile's `recordMembers`
+  (replies and reactions) an administrator sets — kept on `room-profile:<room>` as
+  *requested* until a profile write carries it, then as *written*; a request that set them
+  replaces the read-back's, otherwise the read-back's are carried over. `get/0.6` answers
+  only the written set, never a pending request's; a request arriving while a write is in
+  flight keeps the room pending. Never refuse an unknown value. The console's box starts
+  ticked on create and sends the set on edit only when it changed.
 - **Archive and remove** (`vtc/rooms/community/{archive,unarchive,remove}/0.1`,
   `removal/cancel/0.1`; `rooms::community_lifecycle`): the **owner's** lifecycle, stored on
   `OwnedRoom.status` — `active → archived(readOnly|noAccess) → removalScheduled → purging →
@@ -396,7 +403,9 @@ When adding a flow, add it here and a line to the root index.
 ### VTC member directory (`vtc/directory/*`)
 - **What**: The community's field schema (`fields/*`), each member's card
   (`card/{show,update,assert}`), and browse/search/show (`entries/*`, plus the
-  older `query/0.1`), every read a **projection** for its caller; pictures
+  lookup by DID, `query/0.1` and `0.2`, which also answers the member's
+  `entryId` — only where the answer is given at all, so only to a caller
+  already shown the member), every read a **projection** for its caller; pictures
   (`images/{upload,get}`), external cards (`card/{publish,public}`),
   administrators' notes (`notes/*`), the export, and credential-sourced fields
   (`card/present`). Groups are their own family (*VTC community groups*);
@@ -624,7 +633,57 @@ When adding a flow, add it here and a line to the root index.
   laid out from `rooms.conversation` — the wallet's `assembleRoomRecords` view.
   Never re-derive kinds, ordering, reactions or members' names here: the
   reading rules have one implementation, so the portal, the wallet's console
-  and Keyring show one room alike.
+  and Keyring show one room alike. A chat message is written with the wallet's
+  `putMessage` (text, no title), never as a note with an empty or invented
+  title; a message is offered only when the wallet has the method. A room
+  of notes and files keeps the records list and its Add panel, whose switch
+  starts on Note. A room used for chat **is the page** (`ChatRoom.tsx`): a
+  window-high card with the room's name, tier and what the community sees,
+  the room's DID, epoch, storage and "you post as" folded under *About this
+  room*, the messages (runs of one author grouped by `conversation::runsOf`
+  — layout only), notes and files as cards opened in a drawer, and a docked
+  composer that starts on a message, with a note behind its toggle and a file
+  behind the paperclip. The conversation scrolls in its own window opened at
+  the newest message — layout only, never a reordering. An author the wallet's
+  reading gives **no** name is named as the community's directory shows them
+  (`room-authors.ts`, `vtc/directory/query/0.2` with the portal's key — 0.1
+  for a community that predates it), else by their DID marked as one. Their
+  card's picture is read by the entry 0.2 names (`images/get` through the
+  projection, digest-checked — never a URL), its badges by `badges/wall/show`
+  only when the card opens, and "Open card" links `#/directory/<entryId>`; the room's own name always comes first, and every
+  name in the chat (messages, reactions, rewrites, the drawer's "By", "you
+  post as") goes through `speakerOf` and the same cards. Look authors up only
+  in `open` / `attributed` rooms, whose host already sees who wrote what —
+  never a private room's, which would tell the community who writes there —
+  and send only the DID, never the room.
+  **Replies, reactions and live updates** go only through the wallet's own
+  methods (`putMessage` `replyTo`, `react`, `unreact`, `watch`), feature-
+  detected: a wallet without `react` is offered neither replies nor
+  reactions, one without `watch` keeps the refresh button. A reaction's
+  count, authors and "yours" come from the wallet's reading — the page never
+  counts records; selecting the member's own takes it back (`unreact`). The
+  wallet confirms every message, reply and reaction, except under a grant the
+  member gave this portal in the wallet: a reaction grant (≤30 min, one room,
+  reactions only) or a session grant (messages and reactions while this one
+  page holds the room open through its `watch` — 30 min idle, 8 h cap,
+  rate-limited). Both are revocable and the page can neither ask for nor see
+  one, so never build UI that assumes a window will or will not appear, and
+  keep the `watch` held for exactly as long as the room is shown (stop it on
+  leaving): the wallet ends a session grant when it closes. `recordMembersNotListed` means the
+  room's profile does not list what the write needs and nothing was written:
+  say so, stop offering replies and reactions, and offer the words as a plain
+  message — never drop a reply's target silently. The watch (`room-live.ts`)
+  carries only that the room moved: read it again through the wallet, then
+  `read(v)` with the room's version — the `changed` event's `latestVersion`,
+  never only the highest record the page shows (reactions, names, edits and
+  withdrawals are folded away, and acknowledging below the room's version makes
+  the host fire again at once, forever); while it is `refused`/`unavailable`/`failed` read on
+  a 20-second timer while the tab is visible, and on `closed` watch again with
+  backoff. "Live" is derived from the latest event and drops the moment any
+  other arrives (R6.2) — never latch it. A watch can stop delivering without
+  saying so, so while it is armed the page still reads the room every five
+  minutes (`BACKSTOP_READ_MS`) and at once when the tab is seen again; never
+  remove that backstop.
 - **Elections in the portal** (`src/members/Elections.tsx`, `wallet-elections.ts`):
   the pages talk only to the member's wallet (`window.vtaWallet.elections`). The
   ballot is filled in the wallet's own window and the cast goes from the wallet to

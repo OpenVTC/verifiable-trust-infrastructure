@@ -8,11 +8,12 @@
 // file they add is confirmed there first. Design:
 // `docs/05-design-notes/data-rooms-files.md` §8.5.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Boxes, CornerDownRight, Download, Eye, FileText, FilePlus2, Gift, MessagesSquare, NotebookPen, Plus, RefreshCw, Share2, X } from "lucide-react";
+import { ArrowLeft, Boxes, Download, Eye, FileText, FilePlus2, Gift, MessagesSquare, NotebookPen, Plus, RefreshCw, Send, Share2, X } from "lucide-react";
 
-import { absentWords, byDay, clockTime, excerpt, isConversation, shownTime, speakerOf } from "./conversation";
+import { isConversation } from "./conversation";
+import { ChatRoom, describe } from "./ChatRoom";
 
 import { blobBytes, createLimiter, mayPreview, showBytes, worthAutoPreview, type Shown } from "./file-preview";
 import { InstallWallet } from "./InstallWallet";
@@ -34,8 +35,6 @@ import {
   type RecordSummary,
   type RoomInfo,
   type RoomRecord,
-  type Conversation as ConversationView,
-  type ConversationRecord,
   type TransferProgress,
   type WalletRooms,
 } from "./wallet-rooms";
@@ -454,21 +453,30 @@ export function RoomPage({ hostDid, roomId }: { hostDid: string; roomId: string 
   const wallet = walletRooms();
   return (
     <main className="home home-wide" id="main">
-      <p>
-        <a href="#/rooms" className="back">
-          <ArrowLeft size={14} aria-hidden="true" /> Data rooms
-        </a>
-      </p>
-      <section className="welcome welcome-tight">
-        <p className="eyebrow">Data room</p>
-        {wallet ? (
-          <RoomHeading wallet={wallet} hostDid={hostDid} roomId={roomId} />
-        ) : (
-          <h1 className="wrap room-title">{shortenDid(roomId)}</h1>
-        )}
-      </section>
-      {wallet ? <Room wallet={wallet} hostDid={hostDid} roomId={roomId} /> : <NoWallet />}
+      {wallet ? (
+        <Room wallet={wallet} hostDid={hostDid} roomId={roomId} />
+      ) : (
+        <>
+          <BackToRooms />
+          <section className="welcome welcome-tight">
+            <p className="eyebrow">Data room</p>
+            <h1 className="wrap room-title">{shortenDid(roomId)}</h1>
+          </section>
+          <NoWallet />
+        </>
+      )}
     </main>
+  );
+}
+
+/** The way back to the rooms list. A chat carries its own, in its header. */
+function BackToRooms() {
+  return (
+    <p>
+      <a href="#/rooms" className="back">
+        <ArrowLeft size={14} aria-hidden="true" /> Data rooms
+      </a>
+    </p>
   );
 }
 
@@ -516,44 +524,76 @@ function Room({ wallet, hostDid, roomId }: { wallet: WalletRooms; hostDid: strin
     }
   };
 
+  const heading = (
+    <>
+      <BackToRooms />
+      <section className="welcome welcome-tight">
+        <p className="eyebrow">Data room</p>
+        <RoomHeading wallet={wallet} hostDid={hostDid} roomId={roomId} />
+      </section>
+    </>
+  );
   if (info.isPending || (typeof wallet.conversation === "function" && conversation.isPending)) {
-    return <p className="muted">Asking your wallet…</p>;
+    return (
+      <>
+        {heading}
+        <p className="muted">Asking your wallet…</p>
+      </>
+    );
   }
   if (info.isError) {
     return (
-      <div className="alert" role="alert">
-        <p className="alert-title">This room did not open.</p>
-        <p>{errorText(info.error)}</p>
-        <p>
-          If you have not shared it with this portal, go back and choose <b>Share rooms…</b>.
-        </p>
-      </div>
+      <>
+        {heading}
+        <div className="alert" role="alert">
+          <p className="alert-title">This room did not open.</p>
+          <p>{errorText(info.error)}</p>
+          <p>
+            If you have not shared it with this portal, go back and choose <b>Share rooms…</b>.
+          </p>
+        </div>
+      </>
+    );
+  }
+  // A room used for chat reads as a chat: the conversation is the page.
+  if (conversation.data && isConversation(conversation.data)) {
+    return (
+      <ChatRoom
+        wallet={wallet}
+        hostDid={hostDid}
+        info={info.data}
+        view={conversation.data}
+        onRefresh={() => conversation.refetch()}
+        backHref="#/rooms"
+        byDid={(d) => authorName(d)}
+        renderRecord={(key, onClose, byline) => (
+          <RecordView
+            wallet={wallet}
+            hostDid={hostDid}
+            roomId={roomId}
+            recordKey={key}
+            onClose={onClose}
+            byline={byline}
+          />
+        )}
+      />
     );
   }
   // The list on the left; on the right, sticky, what the member is working on — the record
   // they opened, else the form to add one — so it is never below the fold.
   return (
     <>
+      {heading}
       <RoomFacts info={info.data} />
       <div className={open ? "room-layout has-open" : "room-layout"}>
-        {conversation.data && isConversation(conversation.data) ? (
-          <ConversationCard
-            view={conversation.data}
-            me={info.data.member}
-            open={open}
-            setOpen={setOpen}
-            onRefresh={() => void conversation.refetch()}
-          />
-        ) : (
-          <Records
-            wallet={wallet}
-            hostDid={hostDid}
-            roomId={roomId}
-            me={info.data.member}
-            open={open}
-            setOpen={setOpen}
-          />
-        )}
+        <Records
+          wallet={wallet}
+          hostDid={hostDid}
+          roomId={roomId}
+          me={info.data.member}
+          open={open}
+          setOpen={setOpen}
+        />
         <div className="room-pane" ref={pane}>
           {open ? (
             <RecordView
@@ -678,156 +718,6 @@ function Records({
   );
 }
 
-// ── A room used for chat ────────────────────────────────────────────────────
-
-/**
- * The room as a conversation, oldest first under a divider for each day: each
- * message under the name its author gave themselves in this room (or "You"),
- * replies quoting what they answer, reactions counted beneath; notes and files
- * as one line each, opened in the pane beside. The wallet decided all of it by
- * the reading rules; this lays it out.
- */
-function ConversationCard({
-  view,
-  me,
-  open,
-  setOpen,
-  onRefresh,
-}: {
-  view: ConversationView;
-  me?: string;
-  open: string | null;
-  setOpen: (k: string | null) => void;
-  onRefresh: () => void;
-}) {
-  const byKey = new Map(view.records.map((r) => [r.key, r]));
-  const speaker = (did: string | undefined) => speakerOf(did, me, view.names, (d) => authorName(d));
-  const warning = adverseVerification(view.verification);
-  return (
-    <section className="card" aria-labelledby="conversation-heading">
-      <div className="card-head">
-        <MessagesSquare size={18} aria-hidden="true" />
-        <h2 id="conversation-heading">Conversation</h2>
-        <span className="push" />
-        {open && (
-          <button type="button" className="btn btn-sm" onClick={() => setOpen(null)}>
-            <Plus size={14} aria-hidden="true" /> Add
-          </button>
-        )}
-        <button type="button" className="btn btn-ghost btn-sm" onClick={onRefresh} aria-label="Refresh">
-          <RefreshCw size={14} aria-hidden="true" />
-        </button>
-      </div>
-      {warning && (
-        <div className="alert" role="alert">
-          <p className="alert-title">The host's listing does not add up.</p>
-          <p>{warning} Your wallet still shows what it was given.</p>
-        </div>
-      )}
-      {!view.complete && (
-        <p className="muted small">The listing stopped at a page bound; older messages are not shown.</p>
-      )}
-      <ol className="chat" aria-label="Messages">
-        {byDay(view.records).map(({ day, records }, i) => (
-          <li key={`${day}-${i}`} className="chat-day">
-            {day && <p className="chat-divider">{day}</p>}
-            <ol className="chat-day-items">
-              {records.map((r) => (
-                <ChatItem
-                  key={r.key}
-                  r={r}
-                  target={r.replyTo ? byKey.get(r.replyTo.key) : undefined}
-                  speaker={speaker}
-                  selected={open === r.key}
-                  onOpen={() => setOpen(open === r.key ? null : r.key)}
-                />
-              ))}
-            </ol>
-          </li>
-        ))}
-      </ol>
-    </section>
-  );
-}
-
-function ChatItem({
-  r,
-  target,
-  speaker,
-  selected,
-  onOpen,
-}: {
-  r: ConversationRecord;
-  target?: ConversationRecord;
-  speaker: (did: string | undefined) => ReturnType<typeof speakerOf>;
-  selected: boolean;
-  onOpen: () => void;
-}) {
-  const time = shownTime(r);
-  if (r.shown === "note") {
-    // A note or a file is one line in the conversation; its content opens beside it.
-    return (
-      <li className={selected ? "chat-note selected" : "chat-note"}>
-        {r.file ? <FileText size={14} aria-hidden="true" /> : <NotebookPen size={14} aria-hidden="true" />}
-        <span className="chat-note-title">
-          {r.file && !r.title ? "File" : "Note"}: <b>{r.title || r.file?.name || "(untitled)"}</b>
-          <span className="muted small"> · {speaker(r.author).label}{time ? ` · ${clockTime(time)}` : ""}</span>
-        </span>
-        <button type="button" className="btn btn-ghost btn-sm" onClick={onOpen} aria-current={selected ? "true" : undefined}>
-          See
-        </button>
-      </li>
-    );
-  }
-  if (r.shown !== "message") {
-    return (
-      <li className="chat-absent muted small" title={r.reason}>
-        {absentWords(r)}
-      </li>
-    );
-  }
-  const who = speaker(r.author);
-  const rewriter = r.rewrite ? speaker(r.rewrite.by) : undefined;
-  return (
-    <li className={who.own ? "chat-msg own" : "chat-msg"}>
-      <p className="chat-from" title={r.author}>
-        {who.label}
-        {who.ownName && <span className="muted"> (their own name)</span>}
-      </p>
-      {r.replyTo && (
-        <p className="chat-reply muted small">
-          <CornerDownRight size={12} aria-hidden="true" />{" "}
-          {r.replyTo.available && target
-            ? `${speaker(target.author).label}: ${excerpt(target)}`
-            : "a message that is not available"}
-        </p>
-      )}
-      {/* Another member's words: rendered as text, never as markup. */}
-      <p className="chat-body">{r.body}</p>
-      {r.file && (
-        <button type="button" className="btn btn-ghost btn-sm" onClick={onOpen}>
-          <FileText size={14} aria-hidden="true" /> {r.file.name}
-        </button>
-      )}
-      <p className="chat-meta muted small">
-        {rewriter && <span>rewritten by {rewriter.label} · </span>}
-        {r.edited && <span>edited · </span>}
-        {r.written.arrivedLate && <span title={`claims ${r.written.arrivedLate.claimed}`}>arrived later than it says · </span>}
-        {time && <time dateTime={time} title={formatDateTime(time)}>{clockTime(time)}</time>}
-      </p>
-      {r.reactions.length > 0 && (
-        <p className="chat-reactions">
-          {r.reactions.map((x) => (
-            <span key={x.value} className="chat-reaction" title={x.authors.map((a) => speaker(a).label).join(", ")}>
-              {x.value} {x.count}
-            </span>
-          ))}
-        </p>
-      )}
-    </li>
-  );
-}
-
 /**
  * The records, newest first, one compact row each. Retracted ones have nothing to open, so
  * they are folded away under a count rather than taking a row each.
@@ -947,12 +837,15 @@ function RecordView({
   roomId,
   recordKey,
   onClose,
+  byline,
 }: {
   wallet: WalletRooms;
   hostDid: string;
   roomId: string;
   recordKey: string;
   onClose: () => void;
+  /** How to name the record's author; the list's short form when not given. */
+  byline?: (did: string) => ReactNode;
 }) {
   const rec = useQuery({
     queryKey: ["member-room-record", roomId, recordKey],
@@ -975,7 +868,7 @@ function RecordView({
       ) : rec.isError ? (
         <RecordRefused error={rec.error} />
       ) : (
-        <RecordBody wallet={wallet} hostDid={hostDid} roomId={roomId} rec={rec.data} />
+        <RecordBody wallet={wallet} hostDid={hostDid} roomId={roomId} rec={rec.data} byline={byline} />
       )}
     </section>
   );
@@ -998,11 +891,13 @@ function RecordBody({
   hostDid,
   roomId,
   rec,
+  byline,
 }: {
   wallet: WalletRooms;
   hostDid: string;
   roomId: string;
   rec: RoomRecord;
+  byline?: (did: string) => ReactNode;
 }) {
   if (rec.status === "retracted") return <p className="empty">This record was retracted.</p>;
   return (
@@ -1012,7 +907,7 @@ function RecordBody({
           <div>
             <dt>By</dt>
             <dd title={rec.author}>
-              {authorName(rec.author)}
+              {byline ? byline(rec.author) : authorName(rec.author)}
               <code className="wrap muted small did-under">{rec.author}</code>
             </dd>
           </div>
@@ -1299,26 +1194,28 @@ function FileBox({
   );
 }
 
-function describe(p: TransferProgress | null): string {
-  if (!p) return "Starting…";
-  const words: Record<string, string> = {
-    checking: "Checking the room",
-    sealing: "Encrypting",
-    uploading: "Uploading",
-    writing: "Writing the record",
-    reading: "Reading the record",
-    downloading: "Downloading",
-    verifying: "Verifying",
-  };
-  const w = words[p.stage] ?? p.stage;
-  return p.done !== undefined && p.total ? `${w} ${p.done}/${p.total}` : `${w}…`;
-}
-
 // ── Adding ──────────────────────────────────────────────────────────────────
+
+/** What the compose panel writes: a note (titled, one line in the chat) or a chat message. */
+type ComposeMode = "note" | "message";
+const COMPOSE_MODE_KEY = "vtc-member-room-compose";
+
+/** The member's last choice on this browser, else a note. A convenience only. */
+function rememberedMode(): ComposeMode {
+  try {
+    return window.localStorage.getItem(COMPOSE_MODE_KEY) === "message" ? "message" : "note";
+  } catch {
+    return "note";
+  }
+}
 
 function AddToRoom({ wallet, hostDid, info }: { wallet: WalletRooms; hostDid: string; info: RoomInfo }) {
   const qc = useQueryClient();
   const roomId = info.roomId;
+  // A wallet older than messages takes only notes, and is offered nothing else.
+  const takesMessages = typeof wallet.putMessage === "function";
+  const [mode, setModeState] = useState<ComposeMode>(() => (takesMessages ? rememberedMode() : "note"));
+  const [text, setText] = useState("");
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [file, setFile] = useState<File | null>(null);
@@ -1339,6 +1236,28 @@ function AddToRoom({ wallet, hostDid, info }: { wallet: WalletRooms; hostDid: st
       refresh();
     },
   });
+  const message = useMutation({
+    mutationFn: () => wallet.putMessage!({ hostDid, roomId, body: text }),
+    onSuccess: () => {
+      setText("");
+      setDone("Message sent.");
+      refresh();
+    },
+  });
+  const send = () => {
+    if (!text.trim() || message.isPending) return;
+    setDone(null);
+    message.mutate();
+  };
+  const setMode = (m: ComposeMode) => {
+    setModeState(m);
+    setDone(null);
+    try {
+      window.localStorage.setItem(COMPOSE_MODE_KEY, m);
+    } catch {
+      // Remembering is a convenience; the switch works without it.
+    }
+  };
   const upload = useMutation({
     mutationFn: (f: File) =>
       wallet.putFile({
@@ -1366,37 +1285,85 @@ function AddToRoom({ wallet, hostDid, info }: { wallet: WalletRooms; hostDid: st
         <FilePlus2 size={18} aria-hidden="true" />
         <h2 id="add-heading">Add to this room</h2>
       </div>
+      {takesMessages && (
+        <div className="compose-switch" role="group" aria-label="What to add">
+          <button type="button" className="bd-chip" aria-pressed={mode === "note"} onClick={() => setMode("note")}>
+            <NotebookPen size={13} aria-hidden="true" /> Note
+          </button>
+          <button
+            type="button"
+            className="bd-chip"
+            aria-pressed={mode === "message"}
+            onClick={() => setMode("message")}
+          >
+            <MessagesSquare size={13} aria-hidden="true" /> Message
+          </button>
+        </div>
+      )}
       <p className="muted small">
-        Your wallet shows you what will be added, signed as <b title={info.member}>{authorName(info.member)}</b>,
-        before anything is sent.
+        Your wallet shows you what will be {mode === "message" ? "sent" : "added"}, signed as{" "}
+        <b title={info.member}>{authorName(info.member)}</b>, before anything is sent.
       </p>
       {openTier && (
         <p className="muted small">
-          This room is open: a note is stored in the clear, and a file is stored encrypted under a key its record
-          carries in the clear — so the room&rsquo;s host can read both, as well as its members.
+          This room is open: {mode === "message" ? "a message" : "a note"} is stored in the clear, and a file is
+          stored encrypted under a key its record carries in the clear — so the room&rsquo;s host can read both, as
+          well as its members.
         </p>
       )}
-      <label className="field">
-        <span>Title</span>
-        <input value={title} maxLength={512} onChange={(e) => setTitle(e.target.value)} />
-      </label>
-      <label className="field">
-        <span>Note</span>
-        <textarea value={body} rows={5} onChange={(e) => setBody(e.target.value)} />
-      </label>
-      <div className="actions">
-        <button
-          type="button"
-          className="btn btn-primary"
-          disabled={!title.trim() || note.isPending}
-          onClick={() => {
-            setDone(null);
-            note.mutate();
-          }}
-        >
-          <NotebookPen size={14} aria-hidden="true" /> {note.isPending ? "Waiting for your wallet…" : "Add note"}
-        </button>
-      </div>
+      {mode === "message" ? (
+        <>
+          <label className="field">
+            <span>Message</span>
+            <textarea
+              value={text}
+              rows={3}
+              onChange={(e) => setText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  send();
+                }
+              }}
+            />
+          </label>
+          <p className="muted small">Enter sends; Shift+Enter starts a new line.</p>
+          <div className="actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!text.trim() || message.isPending}
+              onClick={send}
+            >
+              <Send size={14} aria-hidden="true" /> {message.isPending ? "Waiting for your wallet…" : "Send"}
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <label className="field">
+            <span>Title</span>
+            <input value={title} maxLength={512} onChange={(e) => setTitle(e.target.value)} />
+          </label>
+          <label className="field">
+            <span>Note</span>
+            <textarea value={body} rows={5} onChange={(e) => setBody(e.target.value)} />
+          </label>
+          <div className="actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!title.trim() || note.isPending}
+              onClick={() => {
+                setDone(null);
+                note.mutate();
+              }}
+            >
+              <NotebookPen size={14} aria-hidden="true" /> {note.isPending ? "Waiting for your wallet…" : "Add note"}
+            </button>
+          </div>
+        </>
+      )}
       <label className="field">
         <span>Or a file</span>
         <input type="file" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
@@ -1424,9 +1391,9 @@ function AddToRoom({ wallet, hostDid, info }: { wallet: WalletRooms; hostDid: st
           <FilePlus2 size={14} aria-hidden="true" /> {upload.isPending ? describe(progress) : "Add file"}
         </button>
       </div>
-      {(note.isError || upload.isError) && (
+      {(note.isError || message.isError || upload.isError) && (
         <p className="error" role="alert">
-          {errorText(note.error ?? upload.error)}
+          {errorText(note.error ?? message.error ?? upload.error)}
         </p>
       )}
       {done && <p role="status">{done}</p>}

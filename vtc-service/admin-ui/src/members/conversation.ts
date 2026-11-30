@@ -22,11 +22,17 @@ export interface Speaker {
   own: boolean;
   /** `label` is the name the author gave themselves in this room: their claim, said as such. */
   ownName: boolean;
+  /** `label` is the name the community's directory shows this member for the author. */
+  directory: boolean;
+  /** `label` is the author's DID, shortened: there is no name to go by. */
+  did: boolean;
 }
 
 /**
  * The member themselves as "You"; another author by the name they gave
- * themselves in this room, marked as their own; else by their DID's short form.
+ * themselves in this room, marked as their own — the wallet's reading, which
+ * every surface shows alike; else by the name the community's directory shows
+ * this member for their DID; else by their DID's short form, marked as a DID.
  */
 export function speakerOf(
   author: string | undefined,
@@ -34,12 +40,17 @@ export function speakerOf(
   names: Record<string, string>,
   /** How the page names a DID with no name in this room (`authorName`). */
   byDid: (did: string) => string,
+  /** The directory's name for a DID, where it shows one to this member (`room-authors.ts`). */
+  directory: (did: string) => string | null | undefined = () => undefined,
 ): Speaker {
-  if (author === undefined) return { label: "Someone", own: false, ownName: false };
-  if (me !== undefined && author === me) return { label: "You", own: true, ownName: false };
+  const none = { own: false, ownName: false, directory: false, did: false };
+  if (author === undefined) return { ...none, label: "Someone" };
+  if (me !== undefined && author === me) return { ...none, label: "You", own: true };
   const name = names[author]?.trim();
-  if (name) return { label: name, own: false, ownName: true };
-  return { label: byDid(author), own: false, ownName: false };
+  if (name) return { ...none, label: name, ownName: true };
+  const listed = directory(author)?.trim();
+  if (listed) return { ...none, label: listed, directory: true };
+  return { ...none, label: byDid(author), did: true };
 }
 
 /** The instant to show for a record: the author's plausible claim, else when the room got it. None for an implausible claim. */
@@ -113,4 +124,72 @@ export function absentWords(r: Pick<ConversationRecord, "shown">): string {
     default:
       return "";
   }
+}
+
+/** How long between two messages by one author still reads as one run of them. */
+export const RUN_GAP_MS = 5 * 60_000;
+
+/** A record as the chat lays it out: whether it opens and closes a run of its author's messages. */
+export interface Placed<R> {
+  r: R;
+  /** The first of a run: its author's name and avatar go here. */
+  first: boolean;
+  /** The last of a run: the next record is someone else's, or not a message, or later. */
+  last: boolean;
+}
+
+/**
+ * Group consecutive messages by one author, each within `gap` of the one before,
+ * into runs — layout only: the records stay in the wallet's order, and nothing
+ * is merged. A note, a file or an absent record always stands alone. Times are
+ * the ones the page shows (`shownTime`), else when the room got the record.
+ */
+export function runsOf<R extends Pick<ConversationRecord, "author" | "shown" | "written" | "orderAt">>(
+  records: readonly R[],
+  gap = RUN_GAP_MS,
+): Placed<R>[] {
+  const at = (r: R) => Date.parse(shownTime(r) ?? r.orderAt);
+  const joins = (a: R | undefined, b: R | undefined) => {
+    if (!a || !b || a.shown !== "message" || b.shown !== "message") return false;
+    if (a.author === undefined || a.author !== b.author) return false;
+    const d = at(b) - at(a);
+    return Number.isFinite(d) && d >= 0 && d <= gap;
+  };
+  return records.map((r, i) => ({
+    r,
+    first: !joins(records[i - 1], r),
+    last: !joins(r, records[i + 1]),
+  }));
+}
+
+// ── Replying, reacting, and staying current ────────────────────────────────
+
+/** The reactions the picker offers. Any short value a wallet takes is shown as the wallet reads it. */
+export const QUICK_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🙏", "🎉", "👀"] as const;
+
+/** Whether `value` is a reaction a wallet takes: not empty, one line, at most 64 characters. */
+export function reactionValueOk(value: string): boolean {
+  return value.length > 0 && [...value].length <= 64 && !/[\r\n]/.test(value);
+}
+
+/** Whether the member is among those who reacted with `value` — so a click takes it back. */
+export function reactedWith(
+  reactions: readonly { value: string; authors: readonly string[] }[],
+  value: string,
+  me: string | undefined,
+): boolean {
+  if (me === undefined) return false;
+  return reactions.some((x) => x.value === value && x.authors.includes(me));
+}
+
+/** The highest record version the page holds: what a watch is told it has read. */
+export function highestVersion(records: readonly Pick<ConversationRecord, "version">[]): number | undefined {
+  let max: number | undefined;
+  for (const r of records) if (max === undefined || r.version > max) max = r.version;
+  return max;
+}
+
+/** How long to wait before watching again after the `attempt`-th close: doubling from a second, at most a minute. */
+export function rewatchDelay(attempt: number): number {
+  return Math.min(60_000, 1_000 * 2 ** Math.max(0, Math.min(attempt, 6)));
 }

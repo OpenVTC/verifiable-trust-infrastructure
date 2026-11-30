@@ -1060,9 +1060,20 @@ member's VTA and to the room's host as any member's client does. The portal's
 session is still re-checked on every `/v1/member/*` request, and the room pages
 render only for an active member.
 
+**Naming authors.** The wallet's reading names an author by the name they gave
+themselves in the room. For an author with no such name, the page asks the
+community's directory about their DID (`vtc/directory/query/0.1`, signed with
+the portal's delegated key) and shows the name the directory shows this member,
+with a card on hover; where the directory shows nothing, the author is their
+DID, marked as one. Only the DID is sent, never the room, and only for an
+`open` or `attributed` room, whose host already sees who wrote what: asking
+about a `private` room's authors would tell the community who writes there.
+
 **The page asks the wallet, through methods that are the wallet's, not
 through the generic relay.** `window.vtaWallet.rooms.{list, choose, info,
-browse, read, putNote, getFile, putFile, forget}`. `requestTask` and
+browse, read, conversation, putNote, putMessage, getFile, putFile, forget}`
+(`putMessage` is a chat message: text and no title, `kind: "message"` where the
+room's profile takes it). `requestTask` and
 `signTrustTask` keep refusing the whole `rooms/` family
 (`page-task-policy.ts`): the relay returns the agent's reply to the page as it
 is — presentations, persona-signed documents, the agent's own refusal details —
@@ -1152,10 +1163,10 @@ page. An accepted room is then shared here like any other (`choose` with
 
 **Reads ride the grant; every write is confirmed.** `info`, `browse`, `read`
 and `getFile` on a granted room run without a prompt — the member already
-said this portal may show them this room. `putNote` and `putFile` each open a
-confirmation in the extension window, naming the room, the member identity
-that will sign, and what will be written (the title, the file's name and
-size). There is no "remember" on it. A write is the member's signed statement
+said this portal may show them this room. `putNote`, `putMessage` and `putFile`
+each open a confirmation in the extension window, naming the room, the member
+identity that will sign, and what will be written (the title, the message's
+text, the file's name and size). There is no "remember" on it. A write is the member's signed statement
 to every other member, and a page that could add one silently could put words
 in their mouth for as long as it was compromised.
 

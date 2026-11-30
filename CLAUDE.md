@@ -80,6 +80,10 @@ Layer 4 (longest internal chain 4):
   didcomm-test           → vta-sdk, vti-common
   vta-audit              → vta-sdk, vti-common
   vta-keyspaces          → vti-common
+  vta-persona            → vti-common
+  vta-policy             → vta-sdk, vti-common
+  vta-vault              → vta-sdk, vti-common
+  vta-webvh              → vta-sdk, vti-common
   vtc-audit              → vti-common
   vti-rooms              → vti-common, vti-specs-rooms
   vti-secrets            → vta-sdk, vti-common
@@ -88,9 +92,7 @@ Layer 4 (longest internal chain 4):
 
 Layer 5 (longest internal chain 5):
   vta-config             → vta-sdk, vti-common, vti-secrets
-  vta-persona            → vta-keyspaces, vti-common
-  vta-vault              → vta-keyspaces, vta-sdk, vti-common
-  vta-webvh              → vta-keyspaces, vta-sdk, vti-common
+  vta-sweepers           → vta-audit, vta-vault, vti-common
   vtc-client             → vta-sdk, vti-rooms, vti-specs
   vti-oob-server         → vti-common, vti-specs-core, vti-trust-task-server
   vti-rooms-dtg          → vta-sdk, vti-common, vti-rooms
@@ -103,11 +105,9 @@ Layer 5 (longest internal chain 5):
 Layer 6 (longest internal chain 6):
   vta-cli-common         → vta-sdk, vtc-client, vti-common, vti-rooms,
                            vti-specs
-  vta-keys               → vta-config, vta-keyspaces, vta-sdk, vta-signing,
-                           vti-common, vti-secrets
-  vta-policy             → vta-config, vta-keyspaces, vta-sdk, vti-common
+  vta-keys               → vta-config, vta-sdk, vta-signing, vti-common,
+                           vti-secrets
   vta-support            → vta-config, vta-keyspaces, vta-sdk, vti-common
-  vta-sweepers           → vta-audit, vta-keyspaces, vta-vault, vti-common
   vtc-mcp                → vta-sdk, vtc-client, vti-mcp-common, vti-specs
   vti-rooms-host         → vti-common, vti-rooms, vti-rooms-dtg,
                            vti-specs-rooms, vti-trust-task-server
@@ -618,14 +618,17 @@ needs:
 |---|---|
 | `main` | **Yes — the default for everything**: features, fixes, docs, refactors. Branch from `origin/main` (`feat/…`, `fix/…`, `docs/…`). |
 | `nightly` | **Never.** A bot fast-forwards it to the last fully green `main` commit. |
-| `release/<name>` (Eucalyptus, Fig, …) | **Not directly, as a rule.** A fix lands on `main` first; then label the merged PR `backport release/<name>` and `backport.yml` opens the cherry-pick PR. Open one by hand only when the code no longer exists on `main` — base it on `origin/release/<name>` and say why in the description. |
+| `release/<name>` (Eucalyptus, Fig, …) | **Not directly, as a rule.** A fix lands on `main` first; then label the merged PR `backport release/<name>` and `backport.yml` opens the cherry-pick PR. Open one by hand (label `release-direct`) only when the code no longer exists on `main`, or to carry a run of dependent merged PRs as `git cherry-pick -x` commits — base it on `origin/release/<name>` and say why in the description. |
 | `release-plz-*`, `release-prep/*`, `release-cut/*` | **Never** — bots and release scripts open these. |
 
 Rules for anything that does land on a release branch:
 
-- **Fixes, security changes and docs only.** No features. No breaking change
-  to a published crate — `prepare-release-branch.py` refuses one
-  (`cargo semver-checks --release-type patch`); rework the fix to keep the API.
+- **Fixes, security changes and docs; features only when the maintainers
+  decide a named release needs them** (a named release keeps the repositories in
+  step — RELEASES.md). Never a breaking change to a published crate —
+  `prepare-release-branch.py` refuses any major-level `cargo semver-checks`
+  failure; minor-level ones (additions, deprecations) pass. Rework the change to
+  keep the API.
 - **Never edit `version =` or `RELEASE`** — only the *Prepare a named release*
   workflow does, same as the Release PR on `main`.
 - **Never edit `releases/*.toml`** — `cut-release.py` writes it. Each one gives

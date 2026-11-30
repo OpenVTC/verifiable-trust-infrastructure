@@ -9,12 +9,27 @@
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ConfirmDialogProvider } from "@/components/ConfirmDialog";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+// The directory, asked who a room's authors are: by default it shows nobody
+// (no portal key), as in a session that never signed in with the wallet.
+const directory = vi.hoisted(() => ({ send: vi.fn() }));
+vi.mock("./directory-api", async (actual) => {
+  const real = await actual<typeof import("./directory-api")>();
+  return {
+    ...real,
+    send: directory.send,
+    // The module's own reads call its internal `send`: route the picture read through the mock too.
+    getImage: (entryId: string, field: string, sha256: string) =>
+      directory.send("https://trusttasks.org/spec/vtc/directory/images/get/0.1", { entryId, field, sha256 }),
+  };
+});
+
+import { DirectoryError } from "./directory-api";
 import { RoomPage, RoomsPage, downloadName } from "./Rooms";
 import { routeOf } from "./Portal";
-import { fileWontFit, type RoomInfo, type WalletRooms } from "./wallet-rooms";
+import { fileWontFit, type RoomInfo, type RoomWatchEvent, type WalletRooms } from "./wallet-rooms";
 
 const HOST = "did:webvh:QmHost:acme.example";
 const ROOM = "did:webvh:QmRoom:rooms.example";
@@ -81,6 +96,8 @@ describe("data rooms in the portal", () => {
   beforeEach(() => {
     fetchSpy = vi.fn(async () => new Response("{}", { status: 404 }));
     vi.stubGlobal("fetch", fetchSpy);
+    directory.send.mockReset();
+    directory.send.mockRejectedValue(new DirectoryError("noKey", "no key"));
   });
   afterEach(() => {
     delete (window as { vtaWallet?: unknown }).vtaWallet;
@@ -443,12 +460,15 @@ describe("data rooms in the portal", () => {
     verification: { count: "match" },
   };
 
-  it("a room used for chat is its conversation: who said what, under their own names, notes as one line", async () => {
+  it("a room used for chat reads as a chat: who said what, under their own names, notes as small cards", async () => {
     const wallet = fakeWallet({ conversation: vi.fn(async () => CHAT) });
     (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
     renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
-    await screen.findByRole("heading", { name: "Conversation" });
+    await screen.findByRole("list", { name: "Messages" });
+    // The chat is the page: the room is its heading, and there is no records list.
+    expect(screen.getByRole("heading", { level: 1 })).toBeTruthy();
     expect(screen.queryByRole("heading", { name: "Records" })).toBeNull();
+    expect(screen.queryByText("Add to this room")).toBeNull();
     // Another member by the name they gave themselves, said to be theirs; the member as You.
     expect(screen.getAllByText("Alberto Leon").length).toBeGreaterThan(0);
     expect(screen.getByText("(their own name)")).toBeTruthy();
@@ -461,11 +481,472 @@ describe("data rooms in the portal", () => {
     expect(screen.getByText("Message withdrawn by its author")).toBeTruthy();
     // No message is read one by one: the wallet assembled the room.
     expect(wallet.calls.map((c) => c.method)).not.toContain("browse");
-    // A note opens beside the conversation, read through the wallet.
-    fireEvent.click(screen.getByRole("button", { name: "See" }));
-    await screen.findByRole("heading", { name: "Term sheet" });
+    // A note opens in the drawer beside the conversation, read through the wallet.
+    fireEvent.click(screen.getByRole("button", { name: "Open" }));
+    const drawer = await screen.findByRole("complementary", { name: "Opened record" });
+    await within(drawer).findByRole("heading", { name: "Term sheet" });
     expect(wallet.calls.some((c) => c.method === "read" && (c.args as { key: string }).key === "k1")).toBe(true);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  // Authors the room gives no name: the directory's name where it shows one, else the DID, marked.
+  const CAROL = "did:webvh:QmCarol:people.example:airport-electric";
+  const DAVE = "did:webvh:QmDave:people.example:tiger-phrase";
+  const UNNAMED = {
+    ...CHAT,
+    records: [
+      { ...CHAT.records[0]!, key: "c1", author: CAROL, body: "Hey", reactions: [{ value: "👍", count: 1, authors: [DAVE] }] },
+      { ...CHAT.records[0]!, key: "d1", author: DAVE, body: "Hello", reactions: [] },
+      { ...CHAT.records[0]!, key: "a1", author: ALBERTO, body: "Hi all", reactions: [] },
+    ],
+  };
+  const QUERY = "https://trusttasks.org/spec/vtc/directory/query/0.2";
+  const QUERY_V1 = "https://trusttasks.org/spec/vtc/directory/query/0.1";
+  const IMAGES_GET = "https://trusttasks.org/spec/vtc/directory/images/get/0.1";
+  const WALL = "https://trusttasks.org/spec/vtc/badges/wall/show/0.1";
+
+  it("an author the room gives no name is named as the directory shows them, else by a DID marked as one", async () => {
+    directory.send.mockImplementation(async (type: string, p: { subject: string }) => {
+      if (type === QUERY && p.subject === CAROL) {
+        return { subject: CAROL, fields: { displayName: "Carol Chen", pronouns: "she/her", role: "member" } };
+      }
+      throw new DirectoryError("notFound", "no directory entry for that DID is visible to this caller");
+    });
+    const wallet = fakeWallet({ conversation: vi.fn(async () => UNNAMED) });
+    (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+    renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+    const carol = await screen.findByRole("button", { name: "Carol Chen" });
+    // The DID the directory shows no name for stays a DID, and says so.
+    const dave = screen.getByRole("button", { name: /tiger-phrase/ });
+    expect(within(dave).getByText("DID")).toBeTruthy();
+    // The room's own name comes first: the directory is not asked about Alberto.
+    expect(screen.getByRole("button", { name: "Alberto Leon" })).toBeTruthy();
+    const asked = directory.send.mock.calls.map((c) => (c[1] as { subject: string }).subject).sort();
+    // The member's own DID too, for "you post as": their own card is theirs to read.
+    expect(asked).toEqual([CAROL, DAVE, MEMBER].sort());
+    expect(directory.send.mock.calls.every((c) => c[0] === QUERY)).toBe(true);
+    // Hovering opens the member's card.
+    fireEvent.mouseEnter(carol.parentElement!);
+    const card = screen.getByRole("group", { name: "About Carol Chen" });
+    expect(within(card).getByText("she/her")).toBeTruthy();
+    expect(within(card).getByText("Role: member")).toBeTruthy();
+    expect(within(card).getByText(CAROL)).toBeTruthy();
+    expect(within(card).getByRole("button", { name: "Copy DID" })).toBeTruthy();
+    expect(within(card).queryByText(/As the community's directory shows them/)).toBeNull();
+    fireEvent.mouseLeave(carol.parentElement!);
+    expect(screen.queryByRole("group", { name: "About Carol Chen" })).toBeNull();
+    // A DID's card says the directory showed nothing, and gives the whole DID.
+    fireEvent.click(dave);
+    const daveCard = screen.getByRole("group", { name: /About/ });
+    expect(within(daveCard).getByText(/shows you no card/)).toBeTruthy();
+    expect(within(daveCard).getByText(DAVE)).toBeTruthy();
+  });
+
+  it("a member's card shows their picture, read by the entry the directory names, their bio and badges, and opens their full card", async () => {
+    const bytes = new TextEncoder().encode("a picture");
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    const sha256 = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+    const data = btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const ENTRY = "dir_carolcarolcarol01";
+    directory.send.mockImplementation(async (type: string, p: Record<string, unknown>) => {
+      if (type === QUERY && p.subject === CAROL) {
+        return {
+          subject: CAROL,
+          entryId: ENTRY,
+          fields: {
+            displayName: "Carol Chen",
+            bio: "Runs the <b>board</b> papers and the members' library. " + "x".repeat(200),
+            avatar: { sha256, mediaType: "image/png" },
+          },
+        };
+      }
+      if (type === IMAGES_GET && p.entryId === ENTRY && p.field === "avatar" && p.sha256 === sha256) {
+        return { data, image: { sha256, mediaType: "image/png" } };
+      }
+      if (type === WALL && p.entryId === ENTRY) {
+        return {
+          entries: [
+            { badge: { badgeId: "b1", name: "Bug Hunter" }, count: 1, pinned: true, since: "2026-11-17T00:00:00Z" },
+            { badge: { badgeId: "b2", name: "Helping Hand" }, count: 2, pinned: false, since: "2026-11-17T00:00:00Z" },
+          ],
+          visibility: "members",
+        };
+      }
+      throw new DirectoryError("notFound", "no directory entry for that DID is visible to this caller");
+    });
+    const wallet = fakeWallet({ conversation: vi.fn(async () => UNNAMED) });
+    (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+    renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+    const carol = await screen.findByRole("button", { name: "Carol Chen" });
+    // The chat's avatar is her picture, digest-checked, read through the projection by her entry.
+    await waitFor(() => expect(document.querySelector(`img.chat-avatar-face[src^="data:image/png"]`)).not.toBeNull());
+    expect(directory.send.mock.calls.some((c) => c[0] === IMAGES_GET && (c[1] as { entryId: string }).entryId === ENTRY)).toBe(true);
+    fireEvent.click(carol);
+    const card = screen.getByRole("group", { name: "About Carol Chen" });
+    // Her bio is text, never markup, and cut short.
+    expect(within(card).getByText(/^Runs the <b>board<\/b> papers/).textContent!.endsWith("…")).toBe(true);
+    expect(card.querySelector("b b")).toBeNull();
+    // Her badges, read only once the card opened.
+    expect(await within(card).findByText("Bug Hunter")).toBeTruthy();
+    expect(within(card).getByText("Helping Hand ×2")).toBeTruthy();
+    expect(within(card).getByRole("link", { name: /Open card/ }).getAttribute("href")).toBe(`#/directory/${ENTRY}`);
+    fireEvent.click(carol);
+    // Dave, whom the directory does not show, keeps a figure and no link.
+    fireEvent.click(screen.getByRole("button", { name: /tiger-phrase/ }));
+    const daveCard = screen.getByRole("group", { name: /About .*tiger-phrase/ });
+    expect(within(daveCard).queryByRole("link", { name: /Open card/ })).toBeNull();
+  });
+
+  it("a community older than query 0.2 is asked at 0.1, and its card has no picture or link", async () => {
+    directory.send.mockImplementation(async (type: string, p: Record<string, unknown>) => {
+      if (type === QUERY) throw new DirectoryError("unsupportedType", "not served");
+      if (type === QUERY_V1 && p.subject === CAROL) {
+        return { subject: CAROL, fields: { displayName: "Carol Chen", avatar: { sha256: "0".repeat(64), mediaType: "image/png" } } };
+      }
+      throw new DirectoryError("notFound", "no directory entry for that DID is visible to this caller");
+    });
+    const wallet = fakeWallet({ conversation: vi.fn(async () => UNNAMED) });
+    (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+    renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+    const carol = await screen.findByRole("button", { name: "Carol Chen" });
+    fireEvent.click(carol);
+    const card = screen.getByRole("group", { name: "About Carol Chen" });
+    expect(within(card).getByText("CC")).toBeTruthy();
+    expect(within(card).queryByRole("link", { name: /Open card/ })).toBeNull();
+    expect(directory.send.mock.calls.some((c) => c[0] === IMAGES_GET || c[0] === WALL)).toBe(false);
+  });
+
+  it("a private room's authors are never looked up: that would tell the community who writes there", async () => {
+    const wallet = fakeWallet({
+      info: vi.fn(async () => ({ ...INFO, visibility: "private" })),
+      conversation: vi.fn(async () => UNNAMED),
+    });
+    (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+    renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+    await screen.findByRole("button", { name: /airport-electric/ });
+    expect(directory.send).not.toHaveBeenCalled();
+  });
+
+  it("a run of messages by one author carries their name and initials once", async () => {
+    const at = (m: number) => new Date(Date.UTC(2026, 10, 24, 12, m)).toISOString();
+    const run = {
+      ...CHAT,
+      records: [
+        { ...CHAT.records[0]!, key: "r1", body: "one", written: { at: at(0) }, orderAt: at(0), reactions: [] },
+        { ...CHAT.records[0]!, key: "r2", body: "two", written: { at: at(1) }, orderAt: at(1), reactions: [] },
+        { ...CHAT.records[0]!, key: "r3", body: "three", written: { at: at(30) }, orderAt: at(30), reactions: [] },
+      ],
+    };
+    const wallet = fakeWallet({ conversation: vi.fn(async () => run) });
+    (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+    renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+    await screen.findByText("three");
+    // Two within five minutes are one run; the third, half an hour later, starts another.
+    expect(screen.getAllByRole("button", { name: "Alberto Leon" })).toHaveLength(2);
+    const items = screen.getAllByRole("listitem").filter((li) => li.classList.contains("chat-msg"));
+    expect(items.map((li) => li.classList.contains("first"))).toEqual([true, false, true]);
+  });
+
+  it("the room's details are folded under About: its DID, who the member posts as, its epoch and storage", async () => {
+    const wallet = fakeWallet({ conversation: vi.fn(async () => CHAT) });
+    (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+    renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+    await screen.findByRole("list", { name: "Messages" });
+    const about = screen.getByText("About this room").closest("details")!;
+    expect(about.open).toBe(false);
+    expect(within(about).getByText(ROOM)).toBeTruthy();
+    expect(within(about).getByText("You post as")).toBeTruthy();
+    expect(within(about).getByText("3")).toBeTruthy();
+    expect(screen.getByText(/The community sees who added what/)).toBeTruthy();
+  });
+
+  it("the docked composer sends a message on Enter, takes a note behind its toggle, and a file by the paperclip", async () => {
+    const wallet = fakeWallet({
+      conversation: vi.fn(async () => CHAT),
+      putMessage: vi.fn(async () => ({ key: "m9", version: 9 })),
+    });
+    (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+    renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+    const box = await screen.findByLabelText("Message");
+    fireEvent.change(box, { target: { value: "Hello room" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await screen.findByText("Message sent.");
+    expect(wallet.putMessage).toHaveBeenCalledWith({ hostDid: HOST, roomId: ROOM, body: "Hello room" });
+    // A note: its own small form, then back to the message.
+    fireEvent.click(screen.getByRole("button", { name: "Write a note" }));
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Agenda" } });
+    fireEvent.change(screen.getByLabelText("Note"), { target: { value: "1. Budget" } });
+    fireEvent.click(screen.getByRole("button", { name: /Add note/ }));
+    await screen.findByText("Note added.");
+    expect(wallet.calls.find((c) => c.method === "putNote")?.args).toEqual({
+      hostDid: HOST,
+      roomId: ROOM,
+      title: "Agenda",
+      body: "1. Budget",
+    });
+    expect(screen.getByLabelText("Message")).toBeTruthy();
+    // A file: chosen, shown, then added through the wallet.
+    const f = new File(["abc"], "plan.txt", { type: "text/plain" });
+    fireEvent.change(screen.getByLabelText("Choose a file"), { target: { files: [f] } });
+    fireEvent.click(await screen.findByRole("button", { name: "Add file" }));
+    await screen.findByText("File added.");
+    expect(wallet.calls.some((c) => c.method === "putFile")).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  // Replying, reacting and staying current, through a wallet that does all three.
+  const notListedError = () => Object.assign(new Error("the room's profile does not list inReplyTo"), { code: "recordMembersNotListed" });
+  function answeringWallet(over: Partial<WalletRooms> = {}) {
+    return fakeWallet({
+      conversation: vi.fn(async () => CHAT),
+      putMessage: vi.fn(async () => ({ key: "m9", version: 9 })),
+      react: vi.fn(async () => ({ key: "r1", version: 10 })),
+      unreact: vi.fn(async () => ({ withdrawn: 1 })),
+      ...over,
+    });
+  }
+
+  it("a reply names what it answers above the box, and is sent with it", async () => {
+    const wallet = answeringWallet();
+    (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+    renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+    await screen.findByRole("list", { name: "Messages" });
+    // Alberto's "Hi" is the first message; its Reply action is the first.
+    fireEvent.click(screen.getAllByRole("button", { name: "Reply" })[0]!);
+    expect(screen.getByText(/Replying to/).textContent).toContain("Alberto Leon");
+    const box = screen.getByLabelText("Message");
+    fireEvent.change(box, { target: { value: "Hello back" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await screen.findByText("Message sent.");
+    expect(wallet.putMessage).toHaveBeenCalledWith({
+      hostDid: HOST,
+      roomId: ROOM,
+      body: "Hello back",
+      replyTo: { key: "m1", version: 1 },
+    });
+    // Sent: the reply is cleared.
+    expect(screen.queryByText(/Replying to/)).toBeNull();
+    // Cancelling one sends a plain message.
+    fireEvent.click(screen.getAllByRole("button", { name: "Reply" })[0]!);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel the reply" }));
+    expect(screen.queryByText(/Replying to/)).toBeNull();
+  });
+
+  it("a room that takes no replies says so, offers the words as a plain message, and stops offering replies", async () => {
+    const putMessage = vi
+      .fn()
+      .mockRejectedValueOnce(notListedError())
+      .mockResolvedValue({ key: "m9", version: 9 });
+    const wallet = answeringWallet({ putMessage });
+    (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+    renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+    await screen.findByRole("list", { name: "Messages" });
+    fireEvent.click(screen.getAllByRole("button", { name: "Reply" })[0]!);
+    const box = screen.getByLabelText("Message");
+    fireEvent.change(box, { target: { value: "Hello back" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    const plain = await screen.findByRole("button", { name: "Send as a plain message" });
+    // Nothing was written; the member is told why, never shown a raw error.
+    expect(screen.getAllByText(/doesn't take replies/).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+    fireEvent.click(plain);
+    await screen.findByText("Message sent.");
+    expect(putMessage).toHaveBeenLastCalledWith({ hostDid: HOST, roomId: ROOM, body: "Hello back" });
+  });
+
+  it("a reaction goes through the wallet; the member's own is taken back by selecting it", async () => {
+    const wallet = answeringWallet();
+    (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+    renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+    await screen.findByRole("list", { name: "Messages" });
+    fireEvent.click(screen.getAllByRole("button", { name: "React" })[0]!);
+    fireEvent.click(screen.getByRole("button", { name: "React 😂" }));
+    await waitFor(() =>
+      expect(wallet.react).toHaveBeenCalledWith({ hostDid: HOST, roomId: ROOM, key: "m1", version: 1, value: "😂" }),
+    );
+    // The member's own 👍 on "Hi" is theirs to take back.
+    const mine = screen.getByRole("button", { name: "👍 1, including yours" });
+    expect(mine.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(mine);
+    await waitFor(() =>
+      expect(wallet.unreact).toHaveBeenCalledWith({ hostDid: HOST, roomId: ROOM, key: "m1", value: "👍" }),
+    );
+    // A room that takes no reactions says so, and offers none.
+    (wallet.react as ReturnType<typeof vi.fn>).mockRejectedValueOnce(notListedError());
+    fireEvent.click(screen.getAllByRole("button", { name: "React" })[0]!);
+    fireEvent.click(screen.getByRole("button", { name: "React 🎉" }));
+    await screen.findByText(/doesn't take replies and reactions yet/);
+    expect(screen.queryByRole("button", { name: "React" })).toBeNull();
+  });
+
+  it("a wallet older than replies and reactions is offered neither, and the room is refreshed by hand", async () => {
+    const wallet = fakeWallet({
+      conversation: vi.fn(async () => CHAT),
+      putMessage: vi.fn(async () => ({ key: "m9", version: 9 })),
+    });
+    (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+    renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+    await screen.findByRole("list", { name: "Messages" });
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "React" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /including yours/ })).toBeNull();
+    expect(screen.getByText("👍 1")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeTruthy();
+    expect(screen.queryByText("Live")).toBeNull();
+  });
+
+  it("a room whose newest record is folded away (a reaction) is acknowledged at the room's version, so the watch does not fire forever", async () => {
+    let onEvent: ((e: RoomWatchEvent) => void) | undefined;
+    const handle = { read: vi.fn(), stop: vi.fn() };
+    // Version 9 is a reaction: folded into message m1, it is no record the page shows,
+    // so the highest version shown stays 4.
+    const conversation = vi.fn(async () => CHAT);
+    const watch = vi.fn((_p: unknown, on: (e: RoomWatchEvent) => void) => {
+      onEvent = on;
+      return handle;
+    });
+    const wallet = answeringWallet({ conversation, watch });
+    (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+    renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+    await screen.findByRole("list", { name: "Messages" });
+    await waitFor(() => expect(watch).toHaveBeenCalled());
+    act(() => onEvent!({ type: "changed", latestVersion: 9 }));
+    // Told the room's version, never the page's lower one — which the host would
+    // answer by firing again at once.
+    await waitFor(() => expect(handle.read).toHaveBeenCalledWith(9));
+    expect(handle.read).not.toHaveBeenCalledWith(4);
+  });
+
+  it("a watched room is read again when the wallet says it moved, and the watch is told what was read", async () => {
+    let onEvent: ((e: RoomWatchEvent) => void) | undefined;
+    const handle = { read: vi.fn(), stop: vi.fn() };
+    const moved = { ...CHAT, records: [...CHAT.records, { ...CHAT.records[0]!, key: "m5", version: 5, body: "New" }] };
+    const conversation = vi.fn().mockResolvedValueOnce(CHAT).mockResolvedValue(moved);
+    const watch = vi.fn((_p: unknown, on: (e: RoomWatchEvent) => void) => {
+      onEvent = on;
+      return handle;
+    });
+    const wallet = answeringWallet({ conversation, watch });
+    (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+    const view = renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+    await screen.findByRole("list", { name: "Messages" });
+    await waitFor(() => expect(watch).toHaveBeenCalled());
+    // Watched from the highest version the page holds.
+    expect(watch.mock.calls[0]![0]).toEqual({ hostDid: HOST, roomId: ROOM, sinceVersion: 4 });
+    // Armed: live, and no refresh button in the header.
+    act(() => onEvent!({ type: "state", state: "armed" }));
+    expect(screen.getByText("Live")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Refresh" })).toBeNull();
+    // It moved: read again, then the watch is told the room was read to 5.
+    act(() => onEvent!({ type: "changed", latestVersion: 5 }));
+    await screen.findByText("New");
+    await waitFor(() => expect(handle.read).toHaveBeenCalledWith(5));
+    // Anything else and it is not live any more: never latched.
+    act(() => onEvent!({ type: "state", state: "refused" }));
+    expect(screen.queryByText("Live")).toBeNull();
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeTruthy();
+    view.unmount();
+    expect(handle.stop).toHaveBeenCalled();
+  });
+
+  it("a watch the wallet cannot keep falls back to reading the room on a timer", async () => {
+    let onEvent: ((e: RoomWatchEvent) => void) | undefined;
+    const conversation = vi.fn(async () => CHAT);
+    const watch = vi.fn((_p: unknown, on: (e: RoomWatchEvent) => void) => {
+      onEvent = on;
+      return { read: vi.fn(), stop: vi.fn() };
+    });
+    const wallet = answeringWallet({ conversation, watch });
+    (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+    renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+    await screen.findByRole("list", { name: "Messages" });
+    await waitFor(() => expect(watch).toHaveBeenCalled());
+    const before = conversation.mock.calls.length;
+    vi.useFakeTimers();
+    try {
+      act(() => onEvent!({ type: "state", state: "unavailable" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    await waitFor(() => expect(conversation.mock.calls.length).toBeGreaterThan(before));
+  });
+
+  it("a watch that says it is armed is still backed by a slow read, and the room is read when the tab is seen again", async () => {
+    let onEvent: ((e: RoomWatchEvent) => void) | undefined;
+    const handle = { read: vi.fn(), stop: vi.fn() };
+    const conversation = vi.fn(async () => CHAT);
+    const watch = vi.fn((_p: unknown, on: (e: RoomWatchEvent) => void) => {
+      onEvent = on;
+      return handle;
+    });
+    const wallet = answeringWallet({ conversation, watch });
+    (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+    // The backstop's timer starts with the page, so the clock is faked from the start.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+      await screen.findByRole("list", { name: "Messages" });
+      await waitFor(() => expect(watch).toHaveBeenCalled());
+      act(() => onEvent!({ type: "state", state: "armed" }));
+      expect(screen.getByText("Live")).toBeTruthy();
+      // A delivery that broke without a word: nothing arrives, yet the room is read
+      // again within the backstop, and the watch is told what was read.
+      const before = conversation.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+      });
+      await waitFor(() => expect(conversation.mock.calls.length).toBeGreaterThan(before));
+      await waitFor(() => expect(handle.read).toHaveBeenCalled());
+      // Coming back to the tab reads at once.
+      const seen = conversation.mock.calls.length;
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await waitFor(() => expect(conversation.mock.calls.length).toBeGreaterThan(seen));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a wallet older than messages is offered only a note, even in a chat", async () => {
+    const wallet = fakeWallet({ conversation: vi.fn(async () => CHAT) });
+    (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+    renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+    await screen.findByLabelText("Title");
+    expect(screen.queryByLabelText("Message")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Back to the message/ })).toBeNull();
+  });
+
+  it("an opened record names its author as the chat does, and Escape closes it", async () => {
+    const wallet = fakeWallet({ conversation: vi.fn(async () => CHAT) });
+    const read = wallet.read;
+    wallet.read = vi.fn(async (args: Parameters<WalletRooms["read"]>[0]) => ({ ...(await read(args)), author: ALBERTO }));
+    (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+    renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+    const drawer = await screen.findByRole("complementary", { name: "Opened record" });
+    // By the name the room gives them, as in the conversation — not the DID's last segment.
+    await within(drawer).findByRole("button", { name: "Alberto Leon" });
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("complementary", { name: "Opened record" })).toBeNull());
+  });
+
+  it("the conversation scrolls in its own window, opened at the newest, in the wallet's order", async () => {
+    const tall = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(2000);
+    try {
+      const wallet = fakeWallet({ conversation: vi.fn(async () => CHAT) });
+      (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+      renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+      const list = await screen.findByRole("list", { name: "Messages" });
+      const window_ = list.parentElement!;
+      expect(window_.className).toBe("chat-scroll");
+      expect(window_.scrollTop).toBe(2000);
+    } finally {
+      tall.mockRestore();
+    }
   });
 
   it("a room of notes and files stays a list of records, even from a wallet that assembles conversations", async () => {
@@ -503,6 +984,69 @@ describe("data rooms in the portal", () => {
     fireEvent.click(screen.getByRole("button", { name: /Add note/ }));
     await screen.findByText("Note added.");
     await waitFor(() => expect(wallet.calls.find((c) => c.method === "putNote")?.args).toEqual({ hostDid: HOST, roomId: ROOM, title: "Pricing", body: "Hold." }));
+  });
+
+  describe("a chat message", () => {
+    afterEach(() => window.localStorage.clear());
+
+    it("the switch starts on Note; Message sends text with no title, and Enter sends it", async () => {
+      const putMessage = vi.fn(async (_: { hostDid: string; roomId: string; body: string }) => ({ key: "m1", version: 5 }));
+      const wallet = fakeWallet({ putMessage });
+      (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+      renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+      await screen.findByText("Add to this room");
+      const asNote = screen.getByRole("button", { name: "Note" });
+      expect(asNote.getAttribute("aria-pressed")).toBe("true");
+      expect(screen.getByLabelText("Title")).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: "Message" }));
+      expect(screen.queryByLabelText("Title")).toBeNull();
+      const box = screen.getByLabelText("Message");
+      fireEvent.change(box, { target: { value: "Lunch at one?" } });
+      // Shift+Enter is a new line, not a send.
+      fireEvent.keyDown(box, { key: "Enter", shiftKey: true });
+      expect(putMessage).not.toHaveBeenCalled();
+      fireEvent.keyDown(box, { key: "Enter" });
+      await screen.findByText("Message sent.");
+      expect(putMessage.mock.calls.map((c) => c[0])).toEqual([{ hostDid: HOST, roomId: ROOM, body: "Lunch at one?" }]);
+      expect(wallet.calls.some((c) => c.method === "putNote")).toBe(false);
+      expect((screen.getByLabelText("Message") as HTMLTextAreaElement).value).toBe("");
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it("an empty message is never sent", async () => {
+      const putMessage = vi.fn(async () => ({ key: "m1", version: 5 }));
+      const wallet = fakeWallet({ putMessage });
+      (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+      renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+      await screen.findByText("Add to this room");
+      fireEvent.click(screen.getByRole("button", { name: "Message" }));
+      fireEvent.change(screen.getByLabelText("Message"), { target: { value: "  \n " } });
+      fireEvent.keyDown(screen.getByLabelText("Message"), { key: "Enter" });
+      expect((screen.getByRole("button", { name: /Send/ }) as HTMLButtonElement).disabled).toBe(true);
+      expect(putMessage).not.toHaveBeenCalled();
+    });
+
+    it("the member's last choice is kept on this browser", async () => {
+      window.localStorage.setItem("vtc-member-room-compose", "message");
+      const wallet = fakeWallet({ putMessage: vi.fn(async () => ({ key: "m1", version: 5 })) });
+      (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+      renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+      await screen.findByText("Add to this room");
+      expect(screen.getByRole("button", { name: "Message" }).getAttribute("aria-pressed")).toBe("true");
+      fireEvent.click(screen.getByRole("button", { name: "Note" }));
+      expect(window.localStorage.getItem("vtc-member-room-compose")).toBe("note");
+    });
+
+    it("a wallet older than messages is offered notes only", async () => {
+      window.localStorage.setItem("vtc-member-room-compose", "message");
+      const wallet = fakeWallet();
+      (window as { vtaWallet?: unknown }).vtaWallet = { rooms: wallet };
+      renderWith(<RoomPage hostDid={HOST} roomId={ROOM} />);
+      await screen.findByText("Add to this room");
+      expect(screen.queryByRole("button", { name: "Message" })).toBeNull();
+      expect(screen.getByLabelText("Title")).toBeTruthy();
+    });
   });
 
   // rooms/records/put/0.4: an open room takes files too, encrypted under a key
