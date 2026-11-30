@@ -437,6 +437,7 @@ pub use external::presign_split_at;
 pub use external::{open_external_credential, seal_external_secret};
 mod calendar;
 mod collection;
+mod findtime;
 #[cfg(feature = "test-loopback")]
 pub mod loopback;
 mod memory;

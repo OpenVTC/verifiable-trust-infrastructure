@@ -694,6 +694,21 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_EVENTS_INVITED_LIST_0_1, ReadOnly),
     (trust_tasks::TASK_VTA_EVENTS_INVITED_SHOW_0_1, RetrySafe),
     (trust_tasks::TASK_VTA_EVENTS_INVITED_RESPOND_0_1, Keyed),
+    // Finding a time with contacts (VTI-PEV-050 – 063). `create` makes a new request each time
+    // it is sent, so it is keyed. `close` and `delete` repeated find the request closed or gone
+    // and change nothing (a second close makes no second draft). `invited/show` reads the
+    // request from its host again; `invited/answer` sends one document per request key, a
+    // retry resending it (VTI-PEV-063, VTI-PEV-034). `settings/set` sets a state.
+    (trust_tasks::TASK_VTA_FINDTIME_CREATE_0_1, Keyed),
+    (trust_tasks::TASK_VTA_FINDTIME_SHOW_0_1, ReadOnly),
+    (trust_tasks::TASK_VTA_FINDTIME_LIST_0_1, ReadOnly),
+    (trust_tasks::TASK_VTA_FINDTIME_CLOSE_0_1, RetrySafe),
+    (trust_tasks::TASK_VTA_FINDTIME_DELETE_0_1, RetrySafe),
+    (trust_tasks::TASK_VTA_FINDTIME_INVITED_LIST_0_1, ReadOnly),
+    (trust_tasks::TASK_VTA_FINDTIME_INVITED_SHOW_0_1, RetrySafe),
+    (trust_tasks::TASK_VTA_FINDTIME_INVITED_ANSWER_0_1, Keyed),
+    (trust_tasks::TASK_VTA_FINDTIME_SETTINGS_SET_0_1, RetrySafe),
+    (trust_tasks::TASK_VTA_FINDTIME_SETTINGS_SHOW_0_1, ReadOnly),
     // ── Collection (`vta/collection/*`, VTI-NTF-082 – 091) ───────────────
     // Retry class 2 by specification: a claim by the client already holding it
     // is a renewal that sets the end again, and releasing a claim that is

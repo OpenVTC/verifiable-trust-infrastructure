@@ -2333,6 +2333,9 @@ pub async fn purge_context(ks: &KeyspaceHandle, context: &str) -> Result<usize, 
     ]
     .into_iter()
     .chain(super::poll_answering::context_prefixes(context))
+    // Finding a time (`operations::findtime`): requests held, choices, the agent's runs and
+    // the answers kept for a resend.
+    .chain(super::findtime::context_prefixes(context))
     {
         keys.extend(ks.prefix_keys(prefix).await?);
     }
@@ -2526,6 +2529,12 @@ pub async fn sweep_loop(state: AppState) {
         if let Err(e) = super::hosted_invitations::settle_all(&state).await {
             tracing::warn!(error = %e, "invitation pass failed; the next pass tries again");
         }
+        // Requests to find a time: closed at `closesAt`, answers deleted at the end of their
+        // retention, every notification revision not yet sent — the one retry owner of their
+        // notifications (VTI-PEV-051, VTI-PEV-057).
+        if let Err(e) = super::findtime::settle_all(&state).await {
+            tracing::warn!(error = %e, "find-a-time pass failed; the next pass tries again");
+        }
         if passes.is_multiple_of(15) {
             match vta_support::contexts::list_contexts(&state.contexts_ks).await {
                 Ok(cs) => {
@@ -2542,6 +2551,13 @@ pub async fn sweep_loop(state: AppState) {
                             super::poll_answering::settle(&state, &c.id, Utc::now()).await
                         {
                             tracing::warn!(context = %c.id, error = %e, "scheduling polls could not be answered; the next pass tries again");
+                        }
+                        // A person's requests to find a time, answered from the same calendar
+                        // where the principal chose so (VTI-PEV-060 – 062).
+                        if let Err(e) =
+                            super::findtime::settle_invitee(&state, &c.id, Utc::now()).await
+                        {
+                            tracing::warn!(context = %c.id, error = %e, "requests to find a time could not be answered; the next pass tries again");
                         }
                     }
                 }

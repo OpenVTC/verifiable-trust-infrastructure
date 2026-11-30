@@ -82,6 +82,15 @@ pub const KIND_EVENT_FEEDBACK: &str = "eventFeedback";
 pub const EVENT_FEEDBACK_OPEN_WITH: &str =
     "https://trusttasks.org/spec/vtc/events/feedback/show/0.2";
 
+/// The registered notification kind for a person's request to find a time (Appendix G,
+/// VTI-NTF-078): where an invitee's agent may read a request it is asked to answer. It states no
+/// period and is never relayed: its audience is one party.
+pub const KIND_FIND_TIME: &str = "findTime";
+
+/// The task that opens a notified request to find a time: read from its host as the invited
+/// identifier (VTI-NTF-078, VTI-PEV-061).
+pub const FIND_TIME_OPEN_WITH: &str = "https://trusttasks.org/spec/vta/findtime/invitee/show/0.1";
+
 /// Whether this build recognises `kind` (VTI-NTF-012): a recipient does nothing with an
 /// unrecognised kind beyond holding, listing and discarding it.
 #[must_use]
@@ -92,6 +101,7 @@ pub fn is_recognised_kind(kind: &str) -> bool {
         || kind == KIND_SCHEDULING_POLL
         || kind == KIND_EVENT_SPEAKER
         || kind == KIND_EVENT_FEEDBACK
+        || kind == KIND_FIND_TIME
 }
 
 /// Whether a registered kind's definition lets it be relayed (Appendix G). An unregistered
@@ -99,13 +109,14 @@ pub fn is_recognised_kind(kind: &str) -> bool {
 /// `relayable` decides.
 #[must_use]
 pub fn kind_may_be_relayed(kind: &str) -> bool {
-    // `bookingHost`, `schedulingPoll`, `eventFeedback` and `eventSpeaker` are registered as
-    // never relayed (VTI-NTF-069, VTI-NTF-075, VTI-NTF-076, VTI-NTF-077); every other kind
-    // registered in Appendix G today may be.
+    // `bookingHost`, `schedulingPoll`, `eventFeedback`, `eventSpeaker` and `findTime` are
+    // registered as never relayed (VTI-NTF-069, VTI-NTF-075 – 078); every other kind registered
+    // in Appendix G today may be.
     kind != KIND_BOOKING_HOST
         && kind != KIND_SCHEDULING_POLL
         && kind != KIND_EVENT_FEEDBACK
         && kind != KIND_EVENT_SPEAKER
+        && kind != KIND_FIND_TIME
 }
 
 /// What relaying a notification of `kind` discloses about the relayer, for whoever decides

@@ -244,7 +244,7 @@ pub fn answers_for(
 
 /// The authority a background answer acts under: an administrator of exactly the context the
 /// membership identifier's key lives in, as the calendar's background read does.
-fn acting_as(ctx: &str) -> AuthClaims {
+pub(crate) fn acting_as(ctx: &str) -> AuthClaims {
     AuthClaims {
         did: "internal:calendar-polls".into(),
         role: vti_common::acl::Role::Admin,
@@ -328,7 +328,7 @@ async fn notified_polls(
 }
 
 /// The published events the principal hosts in `ctx`, as periods (VTI-CAL-025).
-async fn hosting(
+pub(crate) async fn hosting(
     ks: &KeyspaceHandle,
     ctx: &str,
 ) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, AppError> {

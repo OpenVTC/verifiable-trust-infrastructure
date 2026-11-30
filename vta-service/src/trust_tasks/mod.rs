@@ -173,6 +173,8 @@ pub(crate) mod transport;
 mod calendar;
 /// `vta/collection/*` and what the VTA answers as a persona it collects for.
 pub(crate) mod collection;
+/// Finding a time with contacts (`vta/findtime/*`, VTI-PEV-050 – 063).
+mod findtime;
 /// Events hosted by a person (`vta/events/*`, VTI-PEV-001 – 043).
 mod hosted_events;
 mod hosted_invitations;
@@ -3323,6 +3325,32 @@ dispatch_table! {
         [ Mutating Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITED_RESPOND_0_1 => invited_events::handle_respond
         [ Mutating Metadata false ],
+    // ─── Finding a time with contacts (`vta/findtime/*`, VTI-PEV-050 – 063) ────
+    // The host's client manages its requests; the invitee's client lists what the VTA holds
+    // (sends nothing), and reads or answers one from its host as the invited identifier — so
+    // both are mutating: the host learns it was read. The invitees' own operations
+    // (`invitee/*`) reach the VTA only through the host's collected identifier
+    // (`collection::answer_collected`, VTI-NTF-087's exception).
+    vta_sdk::trust_tasks::TASK_VTA_FINDTIME_CREATE_0_1 => findtime::handle_create
+        [ Mutating Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_FINDTIME_SHOW_0_1 => findtime::handle_show
+        [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_FINDTIME_LIST_0_1 => findtime::handle_list
+        [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_FINDTIME_CLOSE_0_1 => findtime::handle_close
+        [ Mutating Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_FINDTIME_DELETE_0_1 => findtime::handle_delete
+        [ Mutating Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_FINDTIME_INVITED_LIST_0_1 => findtime::handle_invited_list
+        [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_FINDTIME_INVITED_SHOW_0_1 => findtime::handle_invited_show
+        [ Mutating Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_FINDTIME_INVITED_ANSWER_0_1 => findtime::handle_invited_answer
+        [ Mutating Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_FINDTIME_SETTINGS_SET_0_1 => findtime::handle_settings_set
+        [ Mutating None false ],
+    vta_sdk::trust_tasks::TASK_VTA_FINDTIME_SETTINGS_SHOW_0_1 => findtime::handle_settings_show
+        [ None Metadata false ],
     // ─── Collection (`vta/collection/*`, VTI-NTF-080 – 098) ────────
     // Who holds each persona DID's one mediator connection. Served whether or
     // not collection by default is on (VTI-NTF-097); the listing discloses

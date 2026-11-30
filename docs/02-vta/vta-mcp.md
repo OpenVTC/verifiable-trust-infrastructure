@@ -68,13 +68,17 @@ and where to start:
 | "Let Alice's booking page see when I'm busy" | `vta/calendar/busy/share` — **sensitive**: a standing disclosure to a third party |
 | "Host a dinner for my contacts" | `vta/events/create`, `publish`, `invitations/send`, `registrations/list` |
 | "What have I been invited to?" / "Tell Ada I'm coming" | `vta/events/invited/list` (reads what the VTA holds; tells no host), then `vta/events/invited/show` to open one and `vta/events/invited/respond` (`going`, `maybe`, `withdraw`) — both sent to the host **as the invited identifier**, so both are **mutating**; `respond` with `answer: withdraw` is gated as **destructive** |
+| "When can Grace and Alan meet?" | `vta/findtime/create` (2 – 30 times, contacts only, the voters setting fixed), then `vta/findtime/show`, and `vta/findtime/close` with `chosenSlotId` to make a draft of the time chosen — **destructive**: closing withdraws every invitee's notification and takes no further answer |
+| "Has anyone asked me to find a time?" / "Tell Ada Saturday works" | `vta/findtime/invited/list` (reads what the VTA holds; tells no host), then `vta/findtime/invited/show` and `vta/findtime/invited/answer` — both sent to the host **as the invited identifier**, so both are **mutating**; once the principal answers, the agent answers that request no more |
+| "Answer Ada's requests from my calendar" | `vta/findtime/settings/set` (`enabled`, per host) — the VTA then answers each time `yes`, `ifNeedBe` or `no` from the calendar, one word per time |
 | Register anonymously or as a persona at a community | `vta/pcs/member/enrol-request` / `enrol-accept` once per period, then `vta/pcs/member/attest` per document — **sensitive**: it signs as the persona or an anonymous registrant. Send what it returns with `vtc-mcp`'s `vtc_send_signed` |
 | Post to an anonymous event's board | `vta/pcs/member/attest/0.2` (operation `boardPropose`, `boardNote` or `boardWithdraw`, `event` the board's anonymous event, the post naming `boardId`) — **sensitive** — then `vtc_send_signed` (VTI-EVT-253) |
 | An operation `vtc-mcp` refused as the member's own act | `keys/sign-document` over the document `vtc_prepare_document` built (a key of the member's DID, `proofPurpose: "authentication"`), then `vtc_send_signed` |
 
 Cancelling or deleting a hosted event, revoking an invitation or a feed, and
-clearing reminders classify as **destructive**. `vta/events/invitee/*` is not
-in the catalog: an invitee's operations reach the *host's* VTA through its
+clearing reminders classify as **destructive**, as do closing and deleting a
+request to find a time. `vta/events/invitee/*` and `vta/findtime/invitee/*` are
+not in the catalog: an invitee's operations reach the *host's* VTA through its
 collection for the host persona (VTI-NTF-087), never a VTA from its own client.
 The invitee's side is `vta/events/invited/*` (VTI-PEV-032 – 036): the client asks
 its own VTA, which sends the invitee operation to the host as the invited

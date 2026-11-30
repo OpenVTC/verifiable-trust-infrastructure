@@ -303,7 +303,7 @@ async fn actionable(
 
 /// The authority a document is signed as the invited identifier with: the caller's own, which
 /// must reach the identifier's context (VTI-PEV-033) — the signing oracle refuses otherwise.
-fn invitee_doc(ty: &str, host: &str, invitee: &str, id: &str, payload: Value) -> Value {
+pub(crate) fn invitee_doc(ty: &str, host: &str, invitee: &str, id: &str, payload: Value) -> Value {
     let mut doc = super::room_host::build_room_task(ty, host, invitee, payload);
     doc["id"] = json!(id);
     doc
@@ -311,7 +311,7 @@ fn invitee_doc(ty: &str, host: &str, invitee: &str, id: &str, payload: Value) ->
 
 /// Send `doc` (signed as `invitee`) to `host` as `invitee` and read the host's answer to
 /// `ty`: the payload of its `#response`, or the refusal it gave.
-async fn exchange(
+pub(crate) async fn exchange(
     state: &AppState,
     ctx: &str,
     invitee: &str,

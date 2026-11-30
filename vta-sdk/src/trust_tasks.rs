@@ -2893,6 +2893,54 @@ pub const TASK_VTA_EVENTS_INVITED_SHOW_0_1: &str =
 pub const TASK_VTA_EVENTS_INVITED_RESPOND_0_1: &str =
     <vti_specs::vta::events::invited::respond::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `vta/findtime/create/0.1` — a request to find a time with the principal's contacts, held under a host persona (VTI-PEV-050, 051).
+pub const TASK_VTA_FINDTIME_CREATE_0_1: &str =
+    <vti_specs::vta::findtime::create::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/findtime/show/0.1` — one request to find a time, with every invitee's answers as its voters setting allows the host (VTI-PEV-055).
+pub const TASK_VTA_FINDTIME_SHOW_0_1: &str =
+    <vti_specs::vta::findtime::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/findtime/list/0.1` — the requests to find a time held in one trust context (VTI-PEV-050).
+pub const TASK_VTA_FINDTIME_LIST_0_1: &str =
+    <vti_specs::vta::findtime::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/findtime/close/0.1` — close a request to find a time, optionally making a draft event of the time chosen (VTI-PEV-056).
+pub const TASK_VTA_FINDTIME_CLOSE_0_1: &str =
+    <vti_specs::vta::findtime::close::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/findtime/delete/0.1` — delete a request to find a time and its answers (VTI-PEV-050).
+pub const TASK_VTA_FINDTIME_DELETE_0_1: &str =
+    <vti_specs::vta::findtime::delete::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/findtime/invitee/show/0.1` — an invitee reads a request to find a time from its host (VTI-PEV-052, 053).
+pub const TASK_VTA_FINDTIME_INVITEE_SHOW_0_1: &str =
+    <vti_specs::vta::findtime::invitee::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/findtime/invitee/answer/0.1` — an invitee, or an invitee's agent, answers a request to find a time (VTI-PEV-052 – 054).
+pub const TASK_VTA_FINDTIME_INVITEE_ANSWER_0_1: &str =
+    <vti_specs::vta::findtime::invitee::answer::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/findtime/invited/list/0.1` — the requests to find a time held for the principal, from their notifications alone; sends nothing to any host (VTI-PEV-063).
+pub const TASK_VTA_FINDTIME_INVITED_LIST_0_1: &str =
+    <vti_specs::vta::findtime::invited::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/findtime/invited/show/0.1` — read a held request to find a time from its host as the invited identifier (VTI-PEV-061, 063).
+pub const TASK_VTA_FINDTIME_INVITED_SHOW_0_1: &str =
+    <vti_specs::vta::findtime::invited::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/findtime/invited/answer/0.1` — answer a held request to find a time as the invited identifier, stated as the principal's (VTI-PEV-063).
+pub const TASK_VTA_FINDTIME_INVITED_ANSWER_0_1: &str =
+    <vti_specs::vta::findtime::invited::answer::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/findtime/settings/set/0.1` — let, or stop, the VTA answering one host's requests to find a time from the calendar (VTI-PEV-060).
+pub const TASK_VTA_FINDTIME_SETTINGS_SET_0_1: &str =
+    <vti_specs::vta::findtime::settings::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/findtime/settings/show/0.1` — the hosts whose requests to find a time the VTA answers in one trust context (VTI-PEV-060).
+pub const TASK_VTA_FINDTIME_SETTINGS_SHOW_0_1: &str =
+    <vti_specs::vta::findtime::settings::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `vta/notifications/list/0.1` — the notifications the VTA holds for the principal in one trust context, filtered by kind or holder; paged by `limit` and `nextCursor`.
 pub const TASK_VTA_NOTIFICATIONS_LIST_0_1: &str =
     <vti_specs::vta::notifications::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
@@ -3375,6 +3423,18 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_EVENTS_INVITED_LIST_0_1,
     TASK_VTA_EVENTS_INVITED_SHOW_0_1,
     TASK_VTA_EVENTS_INVITED_RESPOND_0_1,
+    // Finding a time with contacts (vta/findtime/*). The invitees' own operations
+    // (`invitee/*`) reach the host's VTA only through its collection for the host persona.
+    TASK_VTA_FINDTIME_CREATE_0_1,
+    TASK_VTA_FINDTIME_SHOW_0_1,
+    TASK_VTA_FINDTIME_LIST_0_1,
+    TASK_VTA_FINDTIME_CLOSE_0_1,
+    TASK_VTA_FINDTIME_DELETE_0_1,
+    TASK_VTA_FINDTIME_INVITED_LIST_0_1,
+    TASK_VTA_FINDTIME_INVITED_SHOW_0_1,
+    TASK_VTA_FINDTIME_INVITED_ANSWER_0_1,
+    TASK_VTA_FINDTIME_SETTINGS_SET_0_1,
+    TASK_VTA_FINDTIME_SETTINGS_SHOW_0_1,
     // Collection slice
     TASK_VTA_COLLECTION_CLAIM_0_1,
     TASK_VTA_COLLECTION_RELEASE_0_1,

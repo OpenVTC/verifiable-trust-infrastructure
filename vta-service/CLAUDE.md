@@ -1320,6 +1320,34 @@ When adding a flow, add it here and a line to the root index.
   `vta-service/src/trust_tasks/collection.rs` (`answer_invitee`).
 - **Docs**: `docs/02-vta/hosted-events.md`.
 
+### Finding a time with contacts (`vta/findtime/*/0.1`)
+- **What**: a scheduling poll a person holds (VTI-PEV-050 – 063). The host's client makes,
+  reads, closes and deletes requests (`create`, `show`, `list`, `close`, `delete`); invitees'
+  `invitee/{show,answer}` reach the host's VTA only through its collection for the host persona
+  (`collection::answer_invitee`, VTI-NTF-087's exception); the invitee's own client lists, reads
+  and answers what its VTA holds (`invited/{list,show,answer}`) and chooses per host whether the
+  VTA answers from the calendar (`settings/{set,show}`).
+- **Invariants to preserve**: the voters setting is fixed when made; invitees are contacts of
+  the host only (VTI-PEV-051, as VTI-PEV-010), ≤ 64, never the host; each `findTime` notice is
+  recorded before it is sent and `findtime::settle` is the only sender (each change, and the
+  calendar sweeper each minute), signed and sent as the host; closing withdraws every notice and
+  takes no further answer; a chosen time makes a **draft** through `hosted_events::draft_from`
+  and invites nobody (VTI-PEV-056). An invitee operation is answered only for an invitee the
+  request names (everything else `notFound`), charged to the without-standing budget. The host
+  never sees who gave an answer; an invitee sees others' answers only under `visible`, by
+  display name, never an identifier; an agent's answer after the invitee's is
+  `inviteeAnswered`. Answers go 30 days after closing, counts kept (VTI-PEV-057). The agent
+  learns of a request only from a held `findTime` notification, reads and answers it as the
+  invited identifier (`invited_events::{invitee_doc, exchange}`), one word per time from
+  `poll_answering::answers_for`, and stops for good on the principal's answer, a close or
+  `notFound` (`Run`). `invited/answer` keeps the signed document under the request key before
+  sending. Audit by reference only. Records live in the `calendar` keyspace (`ftreq:` /
+  `ftset:` / `ftrun:` / `ftout:`), purged with the context.
+- **Code**: `vta-service/src/operations/findtime.rs`,
+  `vta-service/src/trust_tasks/findtime{,_tests}.rs`, `collection.rs` (`answer_invitee`),
+  `vta-cli-common/src/commands/findtime.rs`, `vta-sdk/src/client/findtime.rs`.
+- **Docs**: `docs/02-vta/hosted-events.md` (*Finding a time with contacts*).
+
 ### HCP provider (`hcp/*/0.1`, feature `hcp`)
 - **What**: The VTA as Human Context Protocol Provider and Authorization
   Service (docs/05-design-notes/hcp.md). The provider is `vta-hcp`
