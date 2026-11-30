@@ -165,12 +165,22 @@ def main():
         crate_dir = manifest.parent.relative_to(ROOT).as_posix()
         tag = changed_since_tag(name, old, crate_dir)
         if tag:
-            bumps.append((name, old, next_patch(old), manifest, crate_dir, tag))
+            # A binary-only crate (cnm-cli, pnm-cli) has no API for semver-checks
+            # to compare, and it refuses to run on one ("no library targets").
+            has_api = any(
+                kind in ("lib", "rlib", "proc-macro")
+                for t in pkg["targets"]
+                for kind in t["kind"]
+            )
+            bumps.append((name, old, next_patch(old), manifest, crate_dir, tag, has_api))
 
     # Check every candidate before touching anything, so a refusal leaves the
     # tree as it was.
     refused, minor = [], []
-    for name, old, new, *_ in bumps:
+    for name, old, new, *_, has_api in bumps:
+        if not has_api:
+            print(f"{name}: {old} -> {new} (patch; binary only, no API to semver-check)")
+            continue
         print(f"semver-checks {name}: {old} -> {new} (patch)")
         check = run(
             "cargo", "semver-checks", "-p", name,
@@ -194,7 +204,7 @@ def main():
 
     # Render every changelog first: a failure here must not leave some
     # manifests bumped and others not.
-    logs = [render_changelog(n, d, tag, o, nv) for n, o, nv, _, d, tag in bumps]
+    logs = [render_changelog(n, d, tag, o, nv) for n, o, nv, _, d, tag, _ in bumps]
     for (name, old, new, manifest, *_), log in zip(bumps, logs):
         set_version(manifest, old, new)
         if log:

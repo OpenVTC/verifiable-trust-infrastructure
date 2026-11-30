@@ -2,6 +2,37 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.60.3](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.60.2...cnm-cli-v0.60.3) — 2026-11-30
+
+
+### Added
+
+- **vtc**: The member portal's room chat, for VTI-Fig-R1 (#2931)
+
+* chore: clear cargo manifest and feature-combination build warnings (#2819)
+
+  * chore: clear cargo manifest and feature-combination build warnings
+
+  - Workspace: drop the unused trust-tasks-proof workspace dependency and
+    the workspace.package description / readme no member inherits
+    (cargo::unused_workspace_dependencies, unused_workspace_package_fields).
+  - vta-keys, vta-persona, vta-vault, vta-webvh, vta-policy: vta-keyspaces
+    (and vta-config in vta-policy) is used only by #[cfg(test)] modules, so
+    it moves to dev-dependencies (cargo::unused_dependencies). vta-keys'
+    one intra-doc link to it becomes plain code.
+  - vta-service: trust-tasks-tsp is optional behind tsp (only
+    messaging::tsp_inbound reads it) and urlencoding behind webvh (only
+    operations::vault::password_post, itself webvh-gated). from_toml's
+    create_webs path is read only with webs; without it the binding is
+    discarded instead of warning unused_variables.
+  - vta-config: the retired collect_by_default overlay field is read only
+    where the tee-only overlay is applied; allow dead_code elsewhere.
+  - vtc-service: recursion_limit = 256, as vta-service has. Proving a
+    Trust Task route future Send exceeds 128 on nightly
+    (recursion_depth_exceeding_limit, rust-lang/rust#159228), a
+    future-incompatibility warning in the fuzz build.
+
+
 ## [0.60.2](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.60.1...cnm-cli-v0.60.2) — 2026-11-25
 
 
