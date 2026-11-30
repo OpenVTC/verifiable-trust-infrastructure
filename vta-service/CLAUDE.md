@@ -1338,10 +1338,16 @@ When adding a flow, add it here and a line to the root index.
   a non-retryable `trust-task-error` on the notice thread abandons it
   (`hcp::notice_error`, ahead of the spine's "terminal, not answered" drop); a
   mediator hand-off or a receipt settles nothing. `push::sweep` runs
-  `hcp::expire_notices` to record the 24-hour abandonment. **Holds** are
-  forgotten only by `operations::hcp::sweep_loop` (every minute,
-  `vta_hcp::request::sweep_ended_holds`), with their `consent:` rows, once
-  `remembered_until` has passed — never by the request path.
+  `hcp::requeue_notices` — a notice still owed that no unsettled push carries
+  (its first attempt was never queued) is pushed again through the same engine,
+  never by a loop of its own — then `hcp::expire_notices` to record the 24-hour
+  abandonment. **Holds** are forgotten only by `operations::hcp::sweep_loop`
+  (every minute, `vta_hcp::request::sweep_ended_holds`), with their `consent:`
+  rows, once `remembered_until` has passed — never by the request path; the
+  same loop forgets the token hashes of ended grants
+  (`vta_hcp::check::sweep_ended_tokens`). A per-request check's refusal is
+  recorded through `hcp::refuse_token` (`vta_hcp::check::denied_event`), so a
+  wrong-VID row names the leaked token's grant; the answer never does.
   **The approval is spent only by an issued grant**: `consent_status` takes
   the single-use consent grant and hands it back to `handle_grants_request`,
   which stores it again if the provider fails to issue; never consume it

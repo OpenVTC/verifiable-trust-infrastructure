@@ -341,3 +341,134 @@ async fn hcp_8_each_attempt_is_counted_on_the_pending_notice() {
         NoticeState::Pending { attempts: 3 }
     );
 }
+
+/// Review L5: a pending notice no push carries is handed back to be queued
+/// again — not while the revoke's own first attempt may still be queueing,
+/// not while a push carries it, not once it has ended, and not past its 24
+/// hours, which still run from the first attempt.
+#[tokio::test]
+async fn hcp_8_a_notice_no_push_carries_is_queued_again_until_its_24_hours() {
+    let h = Harness::new();
+    let at = Utc::now();
+    let (_, notice) = revoked_with_notice(&h, "t-unsent", at).await;
+    let first_attempt_at = h
+        .stores
+        .notice(&notice)
+        .await
+        .unwrap()
+        .unwrap()
+        .first_attempt_at;
+    let none = |_: &NoticeId| false;
+    let unsent = |now| crate::notify::unsent(&h.stores, now, none);
+
+    assert!(
+        unsent(at).await.unwrap().is_empty(),
+        "the first attempt's own grace"
+    );
+    let later = at + Duration::minutes(5);
+    let plans = unsent(later).await.unwrap();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].notice_id, notice);
+    assert_eq!(
+        plans[0].gives_up_at,
+        crate::notify::gives_up_at(first_attempt_at),
+        "the 24 hours run from the first attempt"
+    );
+    assert!(
+        crate::notify::unsent(&h.stores, later, |n| n == &notice)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a push carries it"
+    );
+    assert!(
+        unsent(crate::notify::gives_up_at(first_attempt_at))
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing after 24 hours"
+    );
+
+    VtaHcp
+        .notice_answered(
+            &h.ctx(&client_origin(AGENT), later),
+            &notice,
+            NoticeAnswer::Acknowledged,
+        )
+        .await
+        .unwrap();
+    assert!(unsent(later).await.unwrap().is_empty(), "acknowledged");
+}
+
+/// Review I2: the hash of a token whose grant has ended — revoked, or past its
+/// `expiresAt` — is forgotten by the sweep, and the token still answers
+/// `hcp:invalidToken`, exactly as an unknown token does; a live grant's token
+/// is kept and still works.
+#[tokio::test]
+async fn hcp_6_2_2_an_ended_grants_token_hash_is_pruned_and_still_invalid() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let revoked = issue(&h, "t-prune-revoked", now).await;
+    revoke(&h, &grant_id(&revoked), now).await.unwrap();
+    let expiring = issue(&h, "t-prune-expired", now).await;
+    let live = issue(&h, "t-prune-live", now).await;
+    assert_eq!(h.stores.token_rows().await.unwrap().len(), 3);
+
+    let removed = crate::check::sweep_ended_tokens(&h.stores, now)
+        .await
+        .unwrap();
+    assert_eq!(removed, 1, "only the revoked grant's token");
+    assert!(
+        h.stores
+            .token(&revoked.token.hash())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        h.stores
+            .token(&expiring.token.hash())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    verify_grant(
+        &h.ctx(&agent_origin("t-prune-live"), now),
+        &live.token,
+        &read_preferences(),
+    )
+    .await
+    .expect("a live grant's token is kept and still works");
+
+    let expired_at = expiring.token_expires_at;
+    assert_eq!(
+        crate::check::sweep_ended_tokens(&h.stores, expired_at)
+            .await
+            .unwrap(),
+        // The live grant was issued at the same instant, so it ends then too.
+        2
+    );
+    assert!(h.stores.token_rows().await.unwrap().is_empty());
+
+    let unknown = crate::token::AccessToken::mint();
+    for (token, at) in [(&revoked.token, now), (&expiring.token, expired_at)] {
+        let origin = agent_origin("t-prune");
+        let err = verify_grant(&h.ctx(&origin, at), token, &read_preferences())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HcpError::InvalidToken(InvalidTokenCause::Unknown)
+        ));
+        let never = verify_grant(&h.ctx(&origin, at), &unknown, &read_preferences())
+            .await
+            .unwrap_err();
+        let uri = <entries_query::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+        assert_eq!(err.refusal(uri), never.refusal(uri), "as an unknown token");
+        assert_eq!(
+            err.refusal(uri),
+            HcpError::InvalidToken(InvalidTokenCause::Revoked).refusal(uri),
+            "as a revoked token answered before the prune"
+        );
+    }
+}

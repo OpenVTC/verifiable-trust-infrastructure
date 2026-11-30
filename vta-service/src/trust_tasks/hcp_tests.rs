@@ -478,11 +478,13 @@ async fn hcp_6_2_2_a_revoked_token_is_invalid_token_with_its_declared_retryable(
 }
 
 /// The suite's questions 22 and 49: a live token from another VID answers
-/// `permissionDenied`, revealing nothing else, and is a security alert.
+/// `permissionDenied`, revealing nothing else, and is a security alert. The
+/// row names the presenter and (review I1) the grant whose token leaked; the
+/// answer does not.
 #[tokio::test]
 async fn hcp_question_49_another_vids_token_is_permission_denied_and_an_alert() {
     let vta = vta().await;
-    let (token, _) = grant(&vta, "urn:uuid:thread-stolen").await;
+    let (token, grant_id) = grant(&vta, "urn:uuid:thread-stolen").await;
     let doc = document(
         &vta,
         OTHER_AGENT,
@@ -500,6 +502,20 @@ async fn hcp_question_49_another_vids_token_is_permission_denied_and_an_alert() 
     assert_eq!(row.event.refusal.as_deref(), Some("WrongClient"));
     assert!(row.event.security_alert);
     assert_eq!(row.actor, did(OTHER_AGENT));
+    assert_eq!(
+        row.event.client.as_ref().map(|c| c.as_str()),
+        Some(did(OTHER_AGENT).as_str()),
+        "the presenter"
+    );
+    assert_eq!(
+        row.event.grant_id.as_ref().map(|g| g.as_str()),
+        Some(grant_id.as_str()),
+        "the grant whose token leaked"
+    );
+    assert!(
+        !reply.to_string().contains(&grant_id),
+        "the answer names no grant: {reply}"
+    );
 }
 
 /// `hcp:credentialInvalid` reaches the wire as `hcp/entries/create` declares it,
@@ -1715,6 +1731,107 @@ async fn hcp_6_2_4_a_clients_non_retryable_error_abandons_the_notice() {
         .find(|r| r.event.kind == HcpEventKind::RevocationNotified)
         .expect("revocation.notified");
     assert_eq!(row.event.outcome, EventOutcome::Abandoned);
+}
+
+/// Move a notice's first attempt `by` into the past, as if that long ago.
+async fn first_attempt_ago(vta: &Vta, notice: &Value, by: chrono::Duration) {
+    let stores = &vta.state.hcp.stores;
+    let mut record = stores.notice(&notice_id(notice)).await.unwrap().unwrap();
+    record.first_attempt_at -= by;
+    stores.put_notice(&record).await.unwrap();
+}
+
+/// The `hcp/grants/revoked` documents pushed since the last look.
+fn pushed_notices(vta: &Vta) -> Vec<Value> {
+    crate::messaging::push::take_pushes(&vta.state)
+        .into_iter()
+        .filter(|p| p.body["type"] == uris::TASK_HCP_GRANTS_REVOKED_0_1)
+        .map(|p| p.body)
+        .collect()
+}
+
+/// Review L5: the revoke's first attempt cannot be queued (this VTA has no
+/// messaging session, so no transport takes it) and no push carries the
+/// notice. The push sweep queues it again through the same engine, as a fresh
+/// signed attempt on the same thread, and the client's acknowledgement of that
+/// attempt ends it `delivered`; nothing is queued after.
+#[tokio::test]
+async fn hcp_6_2_3_a_notice_whose_first_attempt_was_not_queued_is_queued_again_and_acknowledged() {
+    let vta = vta().await;
+    let (_, _, first) = granted_queried_revoked(&vta, "urn:uuid:thread-requeue").await;
+    assert!(
+        vti_common::trust_task_push::unsettled_threads(&vta.state.trust_task_pushes_ks)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the first attempt was never queued"
+    );
+    hcp::requeue_notices(&vta.state).await;
+    assert!(
+        pushed_notices(&vta).is_empty(),
+        "not while the revoke's own attempt may still be queueing"
+    );
+
+    first_attempt_ago(&vta, &first, chrono::Duration::minutes(5)).await;
+    hcp::requeue_notices(&vta.state).await;
+    let again = pushed_notices(&vta);
+    assert_eq!(again.len(), 1, "queued again");
+    let again = &again[0];
+    assert_ne!(again["id"], first["id"], "a fresh attempt");
+    assert_eq!(again["threadId"], first["threadId"]);
+    assert_eq!(again["payload"], first["payload"]);
+    assert_eq!(again["recipient"], did(AGENT));
+    assert!(again.get("proof").is_some(), "signed");
+    assert!(matches!(
+        notice_state(&vta, &first).await,
+        vta_hcp::model::NoticeState::Pending { attempts: 2 }
+    ));
+
+    let ack = format!("{}#response", uris::TASK_HCP_GRANTS_REVOKED_0_1);
+    assert!(
+        answer_notice(&vta, AGENT, again, &ack, json!({}))
+            .await
+            .is_empty()
+    );
+    assert!(matches!(
+        notice_state(&vta, &first).await,
+        vta_hcp::model::NoticeState::Delivered { .. }
+    ));
+    hcp::requeue_notices(&vta.state).await;
+    assert!(
+        pushed_notices(&vta).is_empty(),
+        "nothing after the acknowledgement"
+    );
+    let notified: Vec<IndexRow> = index(&vta)
+        .await
+        .into_iter()
+        .filter(|r| r.event.kind == HcpEventKind::RevocationNotified)
+        .collect();
+    assert_eq!(notified.len(), 1);
+    assert_eq!(notified[0].event.outcome, EventOutcome::Delivered);
+}
+
+/// Review L5, HCP 6.2.4: a notice never queued and never acknowledged is
+/// abandoned 24 hours after its first attempt, as before, and is not queued
+/// again after them.
+#[tokio::test]
+async fn hcp_6_2_4_a_notice_never_queued_is_abandoned_after_24_hours() {
+    let vta = vta().await;
+    let (_, _, notice) = granted_queried_revoked(&vta, "urn:uuid:thread-requeue-24h").await;
+    first_attempt_ago(&vta, &notice, chrono::Duration::hours(24)).await;
+    crate::messaging::push::sweep(&vta.state).await.unwrap();
+    assert!(pushed_notices(&vta).is_empty(), "nothing after 24 hours");
+    assert!(matches!(
+        notice_state(&vta, &notice).await,
+        vta_hcp::model::NoticeState::Abandoned { .. }
+    ));
+    let notified: Vec<IndexRow> = index(&vta)
+        .await
+        .into_iter()
+        .filter(|r| r.event.kind == HcpEventKind::RevocationNotified)
+        .collect();
+    assert_eq!(notified.len(), 1);
+    assert_eq!(notified[0].event.outcome, EventOutcome::Abandoned);
 }
 
 /// `hcp/grants/revoked`, "When a notice is sent": a client holding no entry

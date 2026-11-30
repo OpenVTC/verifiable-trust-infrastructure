@@ -23,8 +23,9 @@
 //!   carried.
 //! - [`sweep_loop`]: forgets the holds the VTA no longer needs to remember,
 //!   with their `consent:` rows (`vta_hcp::request::sweep_ended_holds`; hcp.md
-//!   §5.2, §10). The one owner of that removal; the request path never
-//!   deletes a hold.
+//!   §5.2, §10), and the token hashes of ended grants
+//!   (`vta_hcp::check::sweep_ended_tokens`). The one owner of those removals;
+//!   the request path never deletes a hold or a token row.
 
 use std::sync::Arc;
 
@@ -158,13 +159,14 @@ pub fn policy_from(
     Ok(policy)
 }
 
-/// How often [`sweep_loop`] looks for holds to forget. A hold is remembered
+/// How often [`sweep_loop`] looks for holds and token hashes to forget. A hold is remembered
 /// for over an hour after its last answerable resubmission, so a minute's lag
 /// is nothing.
 const HOLD_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// One pass: forget every hold past `vta_hcp::request::remembered_until`, and
-/// every `consent:` row whose hold is gone. A failed pass is logged and tried
+/// One pass: forget every hold past `vta_hcp::request::remembered_until`,
+/// every `consent:` row whose hold is gone, and every token hash whose grant
+/// has ended (revoked, or past its `expiresAt`). A failed pass is logged and tried
 /// again next time; nothing depends on it but the keyspace's size.
 pub async fn sweep_holds(state: &crate::server::AppState) {
     match vta_hcp::request::sweep_ended_holds(
@@ -181,6 +183,11 @@ pub async fn sweep_holds(state: &crate::server::AppState) {
             "forgot hcp holds no resubmission can reach"
         ),
         Err(e) => tracing::warn!(error = %e, "hcp hold sweep failed; retrying next pass"),
+    }
+    match vta_hcp::check::sweep_ended_tokens(&state.hcp.stores, chrono::Utc::now()).await {
+        Ok(0) => {}
+        Ok(n) => tracing::debug!(tokens = n, "forgot the token hashes of ended hcp grants"),
+        Err(e) => tracing::warn!(error = %e, "hcp token sweep failed; retrying next pass"),
     }
 }
 

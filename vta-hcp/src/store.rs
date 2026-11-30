@@ -107,6 +107,10 @@ async fn replace_if_unchanged<V: serde::Serialize>(
     Ok(ks.apply_batch(batch).await?.is_applied())
 }
 
+/// The key of one `hcp_tokens` row, as [`HcpStores::token_rows`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenRowKey(Vec<u8>);
+
 /// A row read for a compare-and-set: the bytes as stored, and the record.
 #[derive(Debug, Clone)]
 pub struct Read<V> {
@@ -223,6 +227,25 @@ impl HcpStores {
         } else {
             Err(HcpError::Internal("token hash collision".into()))
         }
+    }
+
+    /// Every token row: its key (an opaque handle for [`Self::remove_token_row`])
+    /// and its record. The hash itself is never handed out.
+    pub async fn token_rows(&self) -> Result<Vec<(TokenRowKey, TokenRecord)>, HcpError> {
+        let rows = self.tokens.prefix_iter_raw("token:".to_owned()).await?;
+        rows.into_iter()
+            .map(|(k, v)| {
+                let record = serde_json::from_slice(&v)
+                    .map_err(|e| HcpError::Internal(format!("corrupt token: row: {e}")))?;
+                Ok((TokenRowKey(k), record))
+            })
+            .collect()
+    }
+
+    /// Remove a token row read by [`Self::token_rows`]: the token then reads as
+    /// unknown, which answers as a revoked or expired one does (`hcp:invalidToken`).
+    pub async fn remove_token_row(&self, key: &TokenRowKey) -> Result<(), HcpError> {
+        Ok(self.tokens.remove(key.0.clone()).await?)
     }
 
     // ---- tombstones (`hcp_tombstones`) -------------------------------------

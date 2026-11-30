@@ -429,6 +429,7 @@ fn stamp(ctx: &HcpCtx<'_>, event: &HcpEvent) -> HcpEvent {
             security_alert = true,
             action = ev.kind.action(),
             sender = %ctx.origin().sender(),
+            grant = ev.grant_id.as_ref().map_or("", |g| g.as_str()),
             refusal = ev.refusal.as_deref().unwrap_or(""),
             "HCP refusal an honest client never triggers"
         );

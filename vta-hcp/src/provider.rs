@@ -202,6 +202,9 @@ pub struct NoticePlan {
     pub recipient: Vid,
     /// The notice's `revokedAt`.
     pub revoked_at: DateTime<Utc>,
+    /// When nothing more is sent: 24 hours after the notice's first attempt
+    /// ([`crate::notify::gives_up_at`]). A push of the notice ends here.
+    pub gives_up_at: DateTime<Utc>,
 }
 
 /// How an `hcp/grants/revoke` came out. The wire response is empty either way.

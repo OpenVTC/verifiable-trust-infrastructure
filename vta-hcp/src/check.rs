@@ -34,7 +34,8 @@ use chrono::{DateTime, Utc};
 
 use crate::ctx::{HcpCtx, Vid};
 use crate::error::{HcpError, InvalidTokenCause, OutsideGrantCause};
-use crate::model::{GrantId, GrantRecord};
+use crate::events::{HcpEvent, HcpEventKind};
+use crate::model::{GrantId, GrantRecord, TokenRecord};
 use crate::token::AccessToken;
 use crate::wire::grants_request;
 
@@ -201,18 +202,12 @@ pub async fn verify_grant(
     };
 
     // 4. Tombstone (HCP 6.2.2), and a grant stored as anything but active.
-    if stores.tombstone(&row.grant_id).await?.is_some()
-        || record.grant.status != grants_request::GrantStatus::Active
-    {
+    if revoked(stores, &record).await? {
         return Err(HcpError::InvalidToken(InvalidTokenCause::Revoked));
     }
 
-    // 5. Expiry. A persistent grant (none in V0) has no `expiresAt`; its
-    //    token still ends within 24 hours of minting (HCP 13.4).
-    let deadline = record
-        .expires_at()
-        .unwrap_or_else(|| row.minted_at + chrono::Duration::hours(24));
-    if now >= deadline {
+    // 5. Expiry.
+    if now >= token_ends_at(&record, &row) {
         return Err(HcpError::InvalidToken(InvalidTokenCause::Expired));
     }
 
@@ -230,6 +225,77 @@ pub async fn verify_grant(
         purpose: demand.purpose.clone(),
         checked_at: now,
     })
+}
+
+/// The audit event for refusing an act of `kind` under `token` with `error`:
+/// [`HcpEvent::denied`], and, for a wrong-VID refusal
+/// ([`HcpError::WrongClient`]), the grant the presented token was minted under
+/// (review I1), so the person's chain names the grant whose token leaked as
+/// well as who presented it. The refusal on the wire is unchanged: it is built
+/// from `error` alone ([`HcpError::refusal`]), which carries no grant.
+///
+/// The grant is read again from the token's row: a wrong-VID refusal comes
+/// only after the check found the token live, so the row is there unless the
+/// grant ended in between, and then the event is recorded without it.
+pub async fn denied_event(
+    ctx: &HcpCtx<'_>,
+    kind: HcpEventKind,
+    token: &AccessToken,
+    error: &HcpError,
+) -> HcpEvent {
+    let event = HcpEvent::denied(kind, error);
+    if !matches!(error, HcpError::WrongClient) {
+        return event;
+    }
+    match ctx.stores().token(&token.hash()).await {
+        Ok(Some(row)) => event.with_grant(&row.grant_id),
+        Ok(None) => event,
+        Err(e) => {
+            tracing::warn!(error = %e, "the leaked token's grant not read for its alert row");
+            event
+        }
+    }
+}
+
+/// Whether `record` is revoked: tombstoned, or stored as anything but active.
+async fn revoked(stores: &crate::HcpStores, record: &GrantRecord) -> Result<bool, HcpError> {
+    Ok(stores.tombstone(&record.grant_id()).await?.is_some()
+        || record.grant.status != grants_request::GrantStatus::Active)
+}
+
+/// When a token minted under `record` stops being honoured: the grant's
+/// `expiresAt` (decision 21). A persistent grant (none in V0) has no
+/// `expiresAt`; its token still ends within 24 hours of minting (HCP 13.4).
+fn token_ends_at(record: &GrantRecord, row: &TokenRecord) -> DateTime<Utc> {
+    record
+        .expires_at()
+        .unwrap_or_else(|| row.minted_at + chrono::Duration::hours(24))
+}
+
+/// Forget every token hash the check answers `hcp:invalidToken` for whatever
+/// happens next (review I2): its grant is tombstoned or not active, past
+/// `expiresAt` (a persistent grant's token past its own 24 hours), or not
+/// stored at all. None of these can come back, so the row only grows the
+/// keyspace; a forgotten token reads as unknown, which answers
+/// `hcp:invalidToken` alike. Returns how many rows this pass removed. Run by
+/// `vta-service`'s `operations::hcp::sweep_loop`, the one owner of the
+/// removal.
+pub async fn sweep_ended_tokens(
+    stores: &crate::HcpStores,
+    now: DateTime<Utc>,
+) -> Result<usize, HcpError> {
+    let mut removed = 0;
+    for (key, row) in stores.token_rows().await? {
+        let ended = match stores.grant(&row.grant_id).await? {
+            None => true,
+            Some(record) => revoked(stores, &record).await? || now >= token_ends_at(&record, &row),
+        };
+        if ended {
+            stores.remove_token_row(&key).await?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// The categories `demand` may touch under `access`, or why it falls outside.

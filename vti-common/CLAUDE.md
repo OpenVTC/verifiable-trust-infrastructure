@@ -40,6 +40,8 @@ by both `vta-service` (VTA) and `vtc-service` (VTC).
   delivery evidence does not settle it; each settled attempt is followed by a
   fresh, re-signed document after `answer_backoff`, until the node's
   `PushReissuer::still_owed` turns false or the deadline passes.
+  `unsettled_threads` lists the `threadId`s the engine still owns, so a node
+  re-pushing a thread whose first push was never queued never doubles one.
 - **Cryptographic primitives with no service-specific policy** — the HMAC
   pagination tokens, the audit-checkpoint signatures, and `slip10` (SLIP-0010
   Ed25519 derivation). See the note below on where the line falls.

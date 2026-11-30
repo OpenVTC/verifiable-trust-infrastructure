@@ -321,6 +321,28 @@ async fn refuse(
     to_wire(doc, &err)
 }
 
+/// [`refuse`] for a refusal by the per-request check of `token`: the HCP 8.1
+/// `denied` row also names, for a wrong-VID token, the grant whose token
+/// leaked (`vta_hcp::check::denied_event`; review I1). The answer is
+/// [`refuse`]'s, from the error alone.
+async fn refuse_token(
+    state: &AppState,
+    ctx: &HcpCtx<'_>,
+    doc: &TrustTask<Value>,
+    token: &AccessToken,
+    err: HcpError,
+) -> TrustTaskOutcome {
+    let type_uri = doc.type_uri.for_routing().to_string();
+    let Some(kind) = event_kind(&type_uri) else {
+        return refuse(state, ctx, doc, err).await;
+    };
+    let ev = vta_hcp::check::denied_event(ctx, kind, token, &err)
+        .await
+        .with_client(ctx.origin().sender());
+    events::record_best_effort(ctx, &ev).await;
+    to_wire(doc, &err)
+}
+
 /// `hcp/*` over REST is refused (hcp.md §4.2, §11 decision 5): REST carries no
 /// sender binding, so neither a token's binding nor the Management Client's
 /// identity can be checked.
@@ -795,7 +817,7 @@ pub(super) async fn handle_entries_query(
     let demand = Demand::read(categories, payload.purpose.0.clone());
     let grant = match verify_grant(&ctx, &token, &demand).await {
         Ok(g) => g,
-        Err(e) => return refuse(state, &ctx, &doc, e).await,
+        Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
     };
     match state
         .hcp
@@ -838,7 +860,7 @@ pub(super) async fn handle_entries_create(
             for category in &payload.classification.categories {
                 match verify_grant(&ctx, &token, &Demand::write(category.to_string())).await {
                     Ok(g) => verified = verified.or(Some(g)),
-                    Err(e) => return refuse(state, &ctx, &doc, e).await,
+                    Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
                 }
             }
             match verified {
@@ -928,7 +950,18 @@ pub(super) async fn handle_grants_revoke(
             // The revocation has taken effect; the notice it may owe is sent
             // after, and its failure never changes this answer (HCP 6.2.3).
             if let Some(plan) = &outcome.notice {
-                send_notice(state, plan).await;
+                match send_notice(state, plan).await {
+                    Ok(push) => tracing::info!(
+                        notice = %plan.notice_id,
+                        push = %push,
+                        "hcp revocation notice queued"
+                    ),
+                    Err(e) => tracing::warn!(
+                        notice = %plan.notice_id,
+                        error = %e,
+                        "hcp revocation notice not queued; the push sweep queues it again"
+                    ),
+                }
             }
             match grants_revoke::Response::builder().try_into() {
                 Ok(response) => {
@@ -942,22 +975,24 @@ pub(super) async fn handle_grants_revoke(
     }
 }
 
-/// How long a revocation notice is retried after its first attempt: 24 hours,
-/// and no attempt after (`hcp/grants/revoked`, "Delivery rules carried from
-/// HCP").
-const NOTICE_DELIVER_BY: std::time::Duration = vta_hcp::policy::NOTICE_GIVE_UP_AFTER;
-
-/// Sign and push the first attempt at a revocation notice (hcp.md §8): a
+/// Sign and push an attempt at a revocation notice (hcp.md §8): a
 /// `hcp/grants/revoked` document to the client's registered VID, its
 /// `threadId` the `noticeId`, through the push engine's one retry loop, which
 /// sends every further attempt as a fresh document until the client answers or
-/// 24 hours pass. Best effort: a notice that cannot be sent is logged, and the
-/// provider abandons it at 24 hours (`expire_notices`).
-async fn send_notice(state: &AppState, plan: &vta_hcp::provider::NoticePlan) {
+/// the plan's `gives_up_at` (24 hours after the first attempt) passes.
+/// `Ok` is the push id: queued, not delivered (delivered means the client
+/// acknowledged). A notice that could not be queued stays pending with no push
+/// carrying it, and [`requeue_notices`] queues it again on the next sweep.
+async fn send_notice(
+    state: &AppState,
+    plan: &vta_hcp::provider::NoticePlan,
+) -> Result<String, String> {
     let Some(vta_did) = state.config.read().await.vta_did.clone() else {
-        tracing::warn!(notice = %plan.notice_id, "no VTA DID; the hcp revocation notice is not sent");
-        return;
+        return Err("no VTA DID".into());
     };
+    let deliver_by = (plan.gives_up_at - Utc::now())
+        .to_std()
+        .map_err(|_| "past its 24 hours".to_string())?;
     let mut doc = serde_json::json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": TASK_HCP_GRANTS_REVOKED_0_1,
@@ -972,24 +1007,59 @@ async fn send_notice(state: &AppState, plan: &vta_hcp::provider::NoticePlan) {
         },
     });
     if !super::sign_outbound_request(state, &mut doc).await {
-        tracing::warn!(notice = %plan.notice_id, "the hcp revocation notice could not be signed");
-        return;
+        return Err("the notice could not be signed".into());
     }
     notice_attempted(state, &doc).await;
-    match crate::messaging::push::push_trust_task_until_answered(
+    crate::messaging::push::push_trust_task_until_answered(
         state,
         plan.recipient.as_str(),
         doc,
-        NOTICE_DELIVER_BY,
+        deliver_by,
     )
     .await
+    .map_err(|e| e.to_string())
+}
+
+/// Queue again every revocation notice still owed that no push carries: its
+/// first attempt could not be queued (no VTA DID yet, a signing failure, no
+/// transport), or a restore brought the notice back without its push (review
+/// L5). Run on the push engine's sweep, through the same engine, so the engine
+/// stays the one retry owner; not a second retry loop. A notice whose queueing
+/// fails again is tried on the next pass, until its 24 hours end and
+/// [`expire_notices`] abandons it.
+pub(crate) async fn requeue_notices(state: &AppState) {
+    let in_flight =
+        match vti_common::trust_task_push::unsettled_threads(&state.trust_task_pushes_ks).await {
+            Ok(threads) => threads,
+            Err(e) => {
+                tracing::warn!(error = %e, "push records not read; hcp notices not re-queued");
+                return;
+            }
+        };
+    let unsent = match vta_hcp::notify::unsent(&state.hcp.stores, Utc::now(), |n| {
+        in_flight.contains(n.as_str())
+    })
+    .await
     {
-        // Queued, not delivered: delivered means the client acknowledged.
-        Ok(push) => {
-            tracing::info!(notice = %plan.notice_id, push = %push, "hcp revocation notice queued")
-        }
+        Ok(unsent) => unsent,
         Err(e) => {
-            tracing::warn!(notice = %plan.notice_id, error = %e, "hcp revocation notice not queued")
+            tracing::warn!(error = %e, "hcp notices not read; none re-queued");
+            return;
+        }
+    };
+    for plan in unsent {
+        match send_notice(state, &plan).await {
+            Ok(push) => tracing::info!(
+                notice = %plan.notice_id,
+                push = %push,
+                "hcp revocation notice re-queued"
+            ),
+            // Logged at debug: it is tried every pass while it is owed.
+            Err(e) => tracing::debug!(
+                notice = %plan.notice_id,
+                error = %e,
+                "hcp revocation notice still not queued; retrying next pass"
+            ),
         }
     }
 }
