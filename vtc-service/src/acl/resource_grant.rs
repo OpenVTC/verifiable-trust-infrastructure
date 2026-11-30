@@ -216,6 +216,8 @@ impl ResourceGrant {
             // A meeting's chair or secretary for that meeting, nothing else (VTI-EVT-257).
             (Capability::EventsChair, _) => exact && cap == Capability::EventsChair,
             (Capability::EventsSecretary, _) => exact && cap == Capability::EventsSecretary,
+            // A resource's manager for that resource, nothing else (VTI-RES-002).
+            (Capability::ResourcesManage, _) => exact && cap == Capability::ResourcesManage,
             _ => false,
         }
     }

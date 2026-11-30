@@ -114,6 +114,8 @@ codes! {
     CREATE_ERR_AUDIENCE_NOT_PROVABLE = ev_create::AUDIENCE_NOT_PROVABLE;
     UPDATE_ERR_EVENTS_OFF = ev_update::EVENTS_OFF;
     UPDATE_ERR_EVENT_CANCELLED = ev_update::EVENT_CANCELLED;
+    UPDATE_ERR_RESOURCE_TAKEN = ev_update::RESOURCE_TAKEN;
+    UPDATE_ERR_RESOURCE_CAPACITY_EXCEEDED = ev_update::RESOURCE_CAPACITY_EXCEEDED;
     UPDATE_ERR_ROSTER_LOCKED = ev_update::ROSTER_LOCKED;
     UPDATE_ERR_TIME_ZONE_UNKNOWN = ev_update::TIME_ZONE_UNKNOWN;
     UPDATE_ERR_WHEN_INVALID = ev_update::WHEN_INVALID;
@@ -130,6 +132,7 @@ codes! {
     UPDATE_ERR_AUDIENCE_NOT_PROVABLE = ev_update::AUDIENCE_NOT_PROVABLE;
     PUBLISH_ERR_EVENTS_OFF = ev_publish::EVENTS_OFF;
     PUBLISH_ERR_NOT_DRAFT = ev_publish::NOT_DRAFT;
+    PUBLISH_ERR_RESOURCE_CAPACITY_EXCEEDED = ev_publish::RESOURCE_CAPACITY_EXCEEDED;
     PUBLISH_ERR_CALENDAR_ARCHIVED = ev_publish::CALENDAR_ARCHIVED;
     PUBLISH_ERR_EVENT_ENDED = ev_publish::EVENT_ENDED;
     PUBLISH_ERR_POLICY_REFUSED = ev_publish::POLICY_REFUSED;
@@ -219,12 +222,14 @@ codes! {
     CHALLENGE_ERR_OCCURRENCE_CANCELLED = chk_challenge::OCCURRENCE_CANCELLED;
     OCC_ERR_EVENTS_OFF = occ_update::EVENTS_OFF;
     OCC_ERR_NOT_SERIES = occ_update::NOT_SERIES;
+    OCC_ERR_RESOURCE_TAKEN = occ_update::RESOURCE_TAKEN;
     OCC_ERR_OCCURRENCE_UNKNOWN = occ_update::OCCURRENCE_UNKNOWN;
     OCC_ERR_EVENT_CANCELLED = occ_update::EVENT_CANCELLED;
     OCC_ERR_OCCURRENCE_ENDED = occ_update::OCCURRENCE_ENDED;
     OCC_ERR_WHEN_INVALID = occ_update::WHEN_INVALID;
     SPLIT_ERR_EVENTS_OFF = series_split::EVENTS_OFF;
     SPLIT_ERR_NOT_SERIES = series_split::NOT_SERIES;
+    SPLIT_ERR_RESOURCE_TAKEN = series_split::RESOURCE_TAKEN;
     SPLIT_ERR_OCCURRENCE_UNKNOWN = series_split::OCCURRENCE_UNKNOWN;
     SPLIT_ERR_FIRST_OCCURRENCE = series_split::FIRST_OCCURRENCE;
     SPLIT_ERR_OCCURRENCE_ENDED = series_split::OCCURRENCE_ENDED;
@@ -334,6 +339,10 @@ pub(crate) mod meetings;
 #[path = "community_event_poll_tasks.rs"]
 pub(crate) mod polls;
 
+/// Bookable resources (`vtc/resources/*`, VTI-RES-001 – 063): a booking for an event follows it.
+#[path = "resource_tasks.rs"]
+pub(crate) mod resources;
+
 /// Register every task this family serves.
 pub(super) fn register(routes: Routes) -> Routes {
     #[cfg(feature = "vetting-pcs")]
@@ -342,6 +351,7 @@ pub(super) fn register(routes: Routes) -> Routes {
     let routes = meetings::register(routes);
     let routes = polls::register(routes);
     let routes = booking::register(routes);
+    let routes = resources::register(routes);
     let routes = on!(routes, cal_create::Payload => |state, ctx, doc| handle_calendar_create(state, ctx, doc));
     let routes = on!(routes, cal_update::Payload => |state, ctx, doc| handle_calendar_update(state, ctx, doc));
     let routes =
@@ -2086,12 +2096,54 @@ async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     ) {
         return declared(&doc, UPDATE_ERR_POLICY_REFUSED, why);
     }
+    // VTI-RES-040: a resource booked for this event moves with it, or the change is refused,
+    // leaving the event and the booking as they were. A series' occurrences move by
+    // occurrences/update and series/split.
+    let res_now = Utc::now();
+    let moves = if ev.recurrence.is_none() {
+        tri!(
+            &doc,
+            crate::resources::moves_for(&state.events_ks, &ev, None, res_now).await
+        )
+    } else {
+        Vec::new()
+    };
+    if !tri!(
+        &doc,
+        crate::resources::moves_fit(&state.events_ks, &moves).await
+    ) {
+        return declared(
+            &doc,
+            UPDATE_ERR_RESOURCE_TAKEN,
+            "A resource booked for this event is taken at the new time; nothing was changed.",
+        );
+    }
+    // VTI-RES-030: a published event's places never grow past a room it holds.
+    if published
+        && ev.settings().capacity != capacity_before
+        && let Some((_, cap)) = tri!(
+            &doc,
+            crate::resources::capacity_problem(&state.events_ks, &ev).await
+        )
+    {
+        return declared(
+            &doc,
+            UPDATE_ERR_RESOURCE_CAPACITY_EXCEEDED,
+            format!(
+                "A room booked for this event holds {cap}; its places may be no more than that."
+            ),
+        );
+    }
     // VTI-EVT-006.
     if published && significant {
         ev.sequence += 1;
     }
     ev.updated_at = Utc::now();
     tri!(&doc, ce::put_event(&state.events_ks, &ev).await);
+    tri!(
+        &doc,
+        crate::resources::apply_moves(&state.events_ks, &moves, res_now).await
+    );
     ce::kick();
     // A larger capacity moves the waitlist (VTI-EVT-033).
     if ev.settings().capacity != capacity_before {
@@ -2208,6 +2260,20 @@ async fn handle_publish(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
     ) {
         return declared(&doc, PUBLISH_ERR_POLICY_REFUSED, why);
     }
+    // VTI-RES-030: an event holding a room with a capacity states places no greater.
+    if let Some((_, cap)) = tri!(
+        &doc,
+        crate::resources::capacity_problem(&state.events_ks, &ev).await
+    ) {
+        return declared(
+            &doc,
+            PUBLISH_ERR_RESOURCE_CAPACITY_EXCEEDED,
+            format!(
+                "A room booked for this event holds {cap}; state a capacity no greater before \
+                 publishing it."
+            ),
+        );
+    }
     // VTI-EVT-213: an anonymous event is made an identity of its own when it is published.
     #[cfg(feature = "vetting-pcs")]
     if ev.roster == Roster::Anonymous {
@@ -2285,8 +2351,24 @@ async fn handle_cancel(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     // by the events sweeper (VTI-EVT-172).
     tri!(&doc, revoke_identity(state, &mut ev).await);
     tri!(&doc, ce::put_event(&state.events_ks, &ev).await);
+    // VTI-RES-041: every resource booked for it is released.
+    let released = tri!(
+        &doc,
+        crate::resources::release_for_event(
+            &state.events_ks,
+            &ev.event_id,
+            None,
+            crate::resources::ReleaseReason::EventCancelled,
+            now,
+        )
+        .await
+    );
     ce::kick();
     drop(_guard);
+    tri!(
+        &doc,
+        resources::audit_released(state, &who.did, &released).await
+    );
     // Invitations go out, or their notifications are withdrawn (VTI-EVT-101, VTI-NTF-065).
     ce::kick();
     tri!(
@@ -2335,7 +2417,23 @@ async fn handle_delete(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     let mut ev = ev;
     tri!(&doc, revoke_identity(state, &mut ev).await);
     tri!(&doc, ce::delete_event(&state.events_ks, &ev.event_id).await);
+    // VTI-RES-041: every resource booked for it is released.
+    let released = tri!(
+        &doc,
+        crate::resources::release_for_event(
+            &state.events_ks,
+            &ev.event_id,
+            None,
+            crate::resources::ReleaseReason::EventDeleted,
+            Utc::now(),
+        )
+        .await
+    );
     drop(_guard);
+    tri!(
+        &doc,
+        resources::audit_released(state, &who.did, &released).await
+    );
     tri!(&doc, hosts::withdraw_all(state, &ev.event_id).await);
     tri!(
         &doc,
@@ -4532,9 +4630,49 @@ async fn handle_occurrence_update(
     {
         ev.sequence += 1;
     }
+    // VTI-RES-040: a resource booked for this occurrence moves with it, or the change is refused.
+    let moves = tri!(
+        &doc,
+        crate::resources::moves_for(&state.events_ks, &ev, Some(&original), now).await
+    );
+    if !tri!(
+        &doc,
+        crate::resources::moves_fit(&state.events_ks, &moves).await
+    ) {
+        return declared(
+            &doc,
+            OCC_ERR_RESOURCE_TAKEN,
+            "A resource booked for this occurrence is taken at the new time; nothing was \
+             changed.",
+        );
+    }
     ev.updated_at = now;
     tri!(&doc, ce::put_event(&state.events_ks, &ev).await);
+    tri!(
+        &doc,
+        crate::resources::apply_moves(&state.events_ks, &moves, now).await
+    );
+    // VTI-RES-041: a cancelled occurrence releases what was booked for it.
+    let released = if after.cancelled && !before.cancelled {
+        tri!(
+            &doc,
+            crate::resources::release_for_event(
+                &state.events_ks,
+                &ev.event_id,
+                Some(&original),
+                crate::resources::ReleaseReason::OccurrenceCancelled,
+                now,
+            )
+            .await
+        )
+    } else {
+        Vec::new()
+    };
     drop(_guard);
+    tri!(
+        &doc,
+        resources::audit_released(state, &who.did, &released).await
+    );
     ce::kick();
     tri!(
         &doc,
@@ -4692,7 +4830,41 @@ async fn handle_split(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
     }
     ev.updated_at = now;
     let ks = &state.events_ks;
+    // VTI-RES-040: each resource booked for an occurrence from `from` on is carried to the
+    // occurrence in the same place of the continuation, or the split is refused.
+    let mut carry = Vec::new();
+    for b in tri!(
+        &doc,
+        crate::resources::upcoming_for(ks, &ev.event_id, None, now).await
+    ) {
+        let Some(pos) = b
+            .occurrence
+            .as_deref()
+            .and_then(|o| all[idx..].iter().position(|a| a.original == o))
+        else {
+            continue;
+        };
+        let Some(to) = next_all.get(pos) else {
+            continue;
+        };
+        carry.push(crate::resources::Move {
+            booking: b,
+            start: to.start,
+            end: to.end,
+            event_id: Some(next.event_id.clone()),
+            occurrence: Some(to.original.clone()),
+        });
+    }
+    if !tri!(&doc, crate::resources::moves_fit(ks, &carry).await) {
+        return declared(
+            &doc,
+            SPLIT_ERR_RESOURCE_TAKEN,
+            "A resource booked for an occurrence from the split onward is taken at the \
+             continuation's time; nothing was changed.",
+        );
+    }
     tri!(&doc, ce::put_event(ks, &next).await);
+    tri!(&doc, crate::resources::apply_moves(ks, &carry, now).await);
     // Every registration concerning the continuation's occurrences is carried into it, with
     // its state, guests and answers (VTI-EVT-197): one for the whole series is copied — it
     // still holds the first series' earlier occurrences — and one for an occurrence from

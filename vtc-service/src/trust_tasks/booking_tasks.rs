@@ -211,7 +211,7 @@ async fn host(state: &AppState, ctx: &JoinAuthCtx, doc: &Doc) -> Result<Viewer, 
 
 /// The caller as themselves: a member (their own key or the portal's for their live
 /// session), or anyone else as the signer.
-async fn signer_viewer(
+pub(super) async fn signer_viewer(
     state: &AppState,
     ctx: &JoinAuthCtx,
     doc: &Doc,
@@ -233,7 +233,7 @@ async fn signer_viewer(
 /// anyone else as the signer. A presentation is verified here, before any page is read and
 /// without reference to one (VTI-BKG-031, VTI-EVT-133); one that fails is refused
 /// `presentation_invalid`. Returns the caller and the partner the presentation proved.
-async fn booker(
+pub(super) async fn booker(
     state: &AppState,
     ctx: &JoinAuthCtx,
     doc: &Doc,
@@ -313,7 +313,7 @@ async fn proven(
 
 /// The key the caller's registrations and bookings are kept under: their directory entry as a
 /// member, else the DID they sign as.
-async fn booker_id_of(state: &AppState, who: &Viewer) -> Result<String, AppError> {
+pub(super) async fn booker_id_of(state: &AppState, who: &Viewer) -> Result<String, AppError> {
     if !who.active_member {
         return Ok(who.did.clone());
     }
@@ -435,7 +435,7 @@ async fn booker_wire(
 
 /// A booking's `when`: the slot's start as local time in the page's zone, or — where that local
 /// time does not name the instant exactly (the hour a zone repeats) — in UTC.
-fn when_for(start: DateTime<Utc>, tz: chrono_tz::Tz, minutes: u64) -> When {
+pub(super) fn when_for(start: DateTime<Utc>, tz: chrono_tz::Tz, minutes: u64) -> When {
     let duration = format!("PT{minutes}M");
     let local = When {
         start: start

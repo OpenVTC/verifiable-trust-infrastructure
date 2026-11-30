@@ -717,7 +717,10 @@ find-a-time hosted by a person across communities.
     default, tiers and approval are set per resource, a booking may attach to an event, and a
     room's capacity caps the events placed in it at publish. Who booked and for what is shown
     only to the resource's managers and the booker; a hidden event shows a resource only as
-    booked. Managed under a `vtc.resources.manage` capability.
+    booked. Managed under a `vtc.resources.manage` capability. **Built** (VTI-RES-001 – 063,
+    `vtc/resources/*`, [Bookable resources](../03-vtc/resources.md)): the server, with the
+    events tasks carrying a booking with its event; console and portal screens, and a link a
+    manager can share with guests, are not yet built.
 21. **Feedback forms are anonymous by default.** A form is sent after an event to those who
     checked in (decision 26), opened by a notification that carries no content
     (VTI-NTF-003). Its mode is fixed when created: `anonymous` through the PCS tag where the

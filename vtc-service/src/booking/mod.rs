@@ -1036,7 +1036,7 @@ impl Availability {
     }
 }
 
-fn merge(mut v: Vec<Interval>) -> Vec<Interval> {
+pub(crate) fn merge(mut v: Vec<Interval>) -> Vec<Interval> {
     v.sort_by_key(|i| i.start);
     let mut out: Vec<Interval> = Vec::with_capacity(v.len());
     for i in v {
@@ -1048,7 +1048,7 @@ fn merge(mut v: Vec<Interval>) -> Vec<Interval> {
     out
 }
 
-fn intersect(a: &[Interval], b: &[Interval]) -> Vec<Interval> {
+pub(crate) fn intersect(a: &[Interval], b: &[Interval]) -> Vec<Interval> {
     let mut out = Vec::new();
     for x in a {
         for y in b {
@@ -1062,7 +1062,7 @@ fn intersect(a: &[Interval], b: &[Interval]) -> Vec<Interval> {
     merge(out)
 }
 
-fn overlaps(a: &Interval, b: &Interval) -> bool {
+pub(crate) fn overlaps(a: &Interval, b: &Interval) -> bool {
     a.start < b.end && b.start < a.end
 }
 
