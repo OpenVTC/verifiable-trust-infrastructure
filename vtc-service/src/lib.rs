@@ -73,6 +73,7 @@ pub mod policy;
 pub mod recognition;
 pub mod registry;
 pub mod relationships;
+pub mod resources;
 pub mod rooms;
 pub mod routes;
 pub mod routing;

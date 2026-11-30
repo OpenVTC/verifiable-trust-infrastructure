@@ -1452,6 +1452,61 @@ When adding a flow, add it here and a line to the root index.
   `vtc-service/tests/it/booking_team.rs`.
 - **Docs**: `docs/03-vtc/booking.md`, `docs/05-design-notes/vtc-events.md` (decision 28).
 
+### VTC bookable resources (`vtc/resources/*`, VTI-RES-001 – 063)
+- **What**: the rooms, equipment and vehicles the community owns, booked by its members. A
+  resource is a community-owned booking page: availability, buffers, notice, horizon and the
+  three proven tiers are read with the booking pages' own code (`booking::read_availability`,
+  `meeting_types_problem`, `rule_admits`, `needs_approval`); only a booking of any length within
+  `minimumLengthMinutes`–`maximumLengthMinutes`, starting on `slotStepMinutes` after local
+  midnight, is the resource's own (`resources::Offer`). `[events] resources` (default on,
+  wherever events are) turns it off: changes answer `resourcesOff`, reads `notFound` / an
+  empty list.
+- **Authority**: `vtc.resources.manage` (`Capability::ResourcesManage`) unqualified creates
+  and manages every resource, qualified `resource:<id>` (`ResourceQualifier::Resource`) manages
+  that one (`Viewer::manages_resource`). Managers' acts (`create`, `update`, `retire`,
+  `bookings/decide`) and booking **for an event** take the signer's own key only — never the
+  portal's (VTI-RES-063); a member's standalone booking may use the portal key. `update` /
+  `retire` answer `permissionDenied` to one who may book but not manage, `notFound` to anyone
+  else.
+- **Two kinds of booking** (`resources::Booking`): **for an event** — by a host of it
+  (`Viewer::hosts`), taking the event's span or, for a series, one occurrence's
+  (`resources::span_of`; a series without `occurrence` is `occurrenceUnknown`); in the members'
+  tier, under its rule's approval. **Standalone** — by a booker the tiers admit; a member's is
+  an event of its own: `EventRecord::booking` set to the booking id, `created_by` the booker,
+  audience `parties`, roster `hidden`, unlisted, `countsAttendance: false`, with the booker's
+  `going` host registration — so it is run and seen by the booker alone and reaches their
+  calendar; a non-member's is a booking alone. Conflicts are checked under
+  `community_events::WRITE_LOCK` against every `pending` / `confirmed` booking, buffers around
+  each (`resources::free`); a pending booking holds its slot.
+- **A booking follows its event** (VTI-RES-040, 041): the events handlers carry it —
+  `update` (non-series `when`), `occurrences/update` and `series/split` compute
+  `resources::moves_for` / the carried occurrences and refuse `resourceTaken` **before** any
+  write when a resource is not free at the new time (`moves_fit`), then `apply_moves`; `cancel`,
+  `delete` and a cancelled occurrence `release_for_event` what has not started
+  (`releasedBecause`), and `retire` releases a resource's. A released standalone booking
+  cancels its own event. Each release is audited.
+- **Capacity** (VTI-RES-030): `resources::capacity_problem` — a live booking for an event of a
+  room with a capacity, the event's `registration.capacity` absent or larger — refuses
+  `publish` and a published event's capacity change (`resourceCapacityExceeded`), a booking for
+  a published event (`capacityExceeded`), an approval (`capacityExceeded`), and a resource
+  capacity lowered below such an event (`capacityBelowBooked`).
+- **Disclosure** (VTI-RES-050 – 052): `bookings/list` and a booking's reads go to the
+  resource's managers, its booker and — for an event — that event's hosts; an event only by its
+  identifier. Everyone else gets `slots/list`'s merged, buffered `booked` intervals and free
+  slots. A booker sees their own tier's rule only (`resource_wire(r, Some(tier))`).
+- **Guests**: the `guests` tier is proven by a link code (`Resource::link_code`), but no task
+  answers it yet — the `Resource` wire has no link — so it admits nobody today.
+- **Retention**: `resources::sweep`, run hourly by the events sweeper on
+  `answers_retention_days`, deletes bookings over and past it, then a retired resource with
+  none left (VTI-RES-003, 061).
+- **Storage**: the `events` keyspace, under the events' write lock so a booking and its event
+  change together — prefixes `res:` (resources), `rbk:` (bookings), `rbkr:` / `rbke:` /
+  `rbkb:` (by resource, by event, by booker).
+- **Code**: `vtc-service/src/resources/mod.rs`, `vtc-service/src/trust_tasks/resource_tasks.rs`
+  (a child of `community_event_tasks`), the resource hooks in `community_event_tasks.rs`,
+  `vtc-service/tests/it/resources.rs`.
+- **Docs**: `docs/03-vtc/resources.md`, `docs/05-design-notes/vtc-events.md` (decision 20).
+
 ### VTC notifications (`notifications/*`, VTI-NTF-040 – 063)
 - **What**: The community as **originator** of the `election` kind — an election under a
   credential roll naming a member party is notified to that party once the ballot box has

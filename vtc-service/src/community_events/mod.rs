@@ -104,6 +104,11 @@ pub struct EventsConfig {
     /// may offer pages where others book time with them. Default on, wherever events are.
     #[serde(default = "yes")]
     pub booking_pages: bool,
+    /// Bookable resources (`vtc/resources/*`, VTI-RES-001 – 063, [`crate::resources`]): whether
+    /// the community lets its members book the rooms, equipment and vehicles it owns. Default
+    /// on, wherever events are (a community offering resources offers events, VTI-RES preamble).
+    #[serde(default = "yes")]
+    pub resources: bool,
 }
 
 fn twenty() -> u32 {
@@ -135,6 +140,7 @@ impl Default for EventsConfig {
             anonymity_floor: 10,
             room_retention_days: 90,
             booking_pages: true,
+            resources: true,
         }
     }
 }
@@ -1467,6 +1473,10 @@ pub fn spawn_sweeper(state: AppState, mut shutdown: tokio::sync::watch::Receiver
             if let Err(e) = polls::sweep_answers(&state, days).await {
                 tracing::warn!(error = %e, "poll retention sweep failed; it runs again within the hour");
             }
+            // Resource bookings that are over, on the same schedule (VTI-RES-061).
+            if let Err(e) = crate::resources::sweep(&state, days).await {
+                tracing::warn!(error = %e, "resource retention sweep failed; it runs again within the hour");
+            }
             if let Err(e) = reconcile_reports(&state).await {
                 tracing::warn!(error = %e, "event reports could not be raised on the action list; the next pass tries again");
             }
@@ -1749,6 +1759,19 @@ impl Viewer {
                 Capability::EventsManage,
                 Some(&ResourceQualifier::Event(ev.event_id.clone())),
             )
+    }
+
+    /// Manages the resource `id` — `vtc.resources.manage` unqualified or qualified by it — or, for
+    /// `None`, may create resources: the capability unqualified (VTI-RES-002).
+    #[must_use]
+    pub fn manages_resource(&self, id: Option<&str>) -> bool {
+        self.can(Capability::ResourcesManage, None)
+            || id.is_some_and(|id| {
+                self.can(
+                    Capability::ResourcesManage,
+                    Some(&ResourceQualifier::Resource(id.to_string())),
+                )
+            })
     }
 
     /// Door staff for `ev`: its hosts, and holders of `vtc.events.checkin` at it

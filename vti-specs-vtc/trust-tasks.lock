@@ -1176,7 +1176,7 @@ digest = "sha256:727203580301682a8305aba663b5e8b333f966b6956c5093104c20dc5905b68
 slug = "vtc/events/occurrences/update"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/occurrences/update/0.1"
-digest = "sha256:e573328f169fc3d1f4bc7c554d0d3a6ad7e2a7e7734e2782104ffd6adcfb3d0e"
+digest = "sha256:6332406117005cfedd05648022ad103618be1c5d9db3c1fee229c55e7bfa7ad9"
 
 [[task]]
 slug = "vtc/events/optouts/list"
@@ -1236,7 +1236,7 @@ digest = "sha256:8d3692877afeec5ec64ec7d179e741fcfb0fa8672a17c50239903bbd3b63299
 slug = "vtc/events/publish"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/vtc/events/publish/0.4"
-digest = "sha256:5787f48a27ce6278f6b2ffaf411511370fdafee9a72bb8463983b304def2fd78"
+digest = "sha256:5c7eb07b25b58dcf9a0efa350c147de03fc926cddedb7e2d3eeaa96e82ed4f49"
 
 [[task]]
 slug = "vtc/events/registrations/decide"
@@ -1278,7 +1278,7 @@ digest = "sha256:86a1253332cb913b985b97480603ef1499bc1f0d6db91d1c0be5b376db2b717
 slug = "vtc/events/series/split"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/series/split/0.1"
-digest = "sha256:c859e2c330e761f4bba1bf746c2e8310e86bd91695c4ff2432b40e9eaec36c93"
+digest = "sha256:53dc518cb0b6038fd83aab76c3a2693060a3d942a47c8ec62e57e8a43ecc19ca"
 
 [[task]]
 slug = "vtc/events/show"
@@ -1296,7 +1296,7 @@ digest = "sha256:cbcc2f91a202e3b7198008cec2cac3cebd6e3adf558a77b57b9aea1a6ca79e3
 slug = "vtc/events/update"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/vtc/events/update/0.4"
-digest = "sha256:2212fc1c0a6b94efb2876d09d8e074afff9bd1eb33dad3cf327ac6e44a67d89a"
+digest = "sha256:182d084dab131f0ecd1f544ffc6f193db25743fc415c6e20a496dae5ad5aeee9"
 
 [[task]]
 slug = "vtc/groups/bindings/add"
@@ -1849,6 +1849,66 @@ slug = "vtc/relationships/suspend"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/vtc/relationships/suspend/0.2"
 digest = "sha256:bfe9ff11e786c9f5a045892e0d3779d0f9d57fb864e80c11dc7e9396bf725134"
+
+[[task]]
+slug = "vtc/resources/bookings/book"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/resources/bookings/book/0.1"
+digest = "sha256:0740c58f6cf4482f6e8ec513efbae90709db1987ec80d99f7f7bfa931d102b31"
+
+[[task]]
+slug = "vtc/resources/bookings/cancel"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/resources/bookings/cancel/0.1"
+digest = "sha256:0daa97ace050ac38b7378fbd152387c140a0366701e2f42ee2036dcd925789c1"
+
+[[task]]
+slug = "vtc/resources/bookings/decide"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/resources/bookings/decide/0.1"
+digest = "sha256:b477bcd8030cac04823b4a92b17a1c809f9c93980160459ab1da2f05c0cef9be"
+
+[[task]]
+slug = "vtc/resources/bookings/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/resources/bookings/list/0.1"
+digest = "sha256:24ca8f5fb78bb84f772a6b8dbfadc261657948535e5ccde67c52b101cd7e5a68"
+
+[[task]]
+slug = "vtc/resources/create"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/resources/create/0.1"
+digest = "sha256:3faa2ecbc53ddb1c3a8740e00210a21aec3c7e730dce1b1a35502bf9cf81eed3"
+
+[[task]]
+slug = "vtc/resources/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/resources/list/0.1"
+digest = "sha256:2839f23dfbe6d11f510f69fe025c9eafe358c8092c8eea3f52102eda22b5fe24"
+
+[[task]]
+slug = "vtc/resources/retire"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/resources/retire/0.1"
+digest = "sha256:02ab2cd4c61cfdaa077979ad4fde075bddc9f44dc232a0c439f66de2d4c0fc7f"
+
+[[task]]
+slug = "vtc/resources/show"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/resources/show/0.1"
+digest = "sha256:24d529a7c477a00a43c1c9f4d0873b1486c57648009e7e045d6523b3c8e8a13b"
+
+[[task]]
+slug = "vtc/resources/slots/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/resources/slots/list/0.1"
+digest = "sha256:49a0d796f057c8177f3fc03f050a17daca2217c2af91929629c6a66a51c0c449"
+
+[[task]]
+slug = "vtc/resources/update"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/resources/update/0.1"
+digest = "sha256:76433f6d37eb1b4168af57da00877d6a5385caa46e982eedf5b8c82eca9e346c"
 
 [[task]]
 slug = "vtc/roles/define"
