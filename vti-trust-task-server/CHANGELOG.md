@@ -2,6 +2,9 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.16.2](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-trust-task-server-v0.16.1...vti-trust-task-server-v0.16.2) — 2026-11-30
+
+
 ## [0.16.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-trust-task-server-v0.16.0...vti-trust-task-server-v0.16.1) — 2026-11-27
 
 
