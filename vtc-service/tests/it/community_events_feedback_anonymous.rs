@@ -166,6 +166,83 @@ async fn answer_doc(
     doc
 }
 
+/// VTI-EVT-313: `feedback/show/0.2` shows an `anonymous` form's verification key and
+/// deployment — the very values `vtc/events/classes/show` answers — and a respondent enrols for
+/// the form's class with them alone; 0.1 carries neither, and a non-anonymous form neither.
+#[tokio::test]
+async fn vti_evt_313_an_anonymous_form_shows_its_verification_key() {
+    let tv = crate::community_events_meetings::community().await;
+    tv.state.config.write().await.events.anonymous = true;
+    let host = admin(&tv).await;
+    let mut people = Vec::new();
+    for _ in 0..10 {
+        people.push(member(&tv).await);
+    }
+    let refs: Vec<&Party> = people.iter().collect();
+    let id = ended_event(&tv, &host, &refs).await;
+    let anon_form = form(&tv, &host, &id, "anonymous").await;
+    let hosts_only = form(&tv, &host, &id, "hostsOnly").await;
+    let form_id = anon_form["formId"].as_str().unwrap().to_string();
+    let show_02 = "https://trusttasks.org/spec/vtc/events/feedback/show/0.2";
+
+    // What `classes/show` answers.
+    let (status, doc) = call(
+        &tv,
+        &people[0],
+        "https://trusttasks.org/spec/vtc/events/classes/show/0.1",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let classes = payload(&doc).clone();
+
+    // 0.2: beside the form's identity, class and floor.
+    let (status, doc) = call(&tv, &people[0], show_02, json!({ "formId": form_id })).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let shown = payload(&doc)["forms"][0]["anonymity"].clone();
+    assert_eq!(
+        shown["verificationKey"], classes["verificationKey"],
+        "{doc}"
+    );
+    assert_eq!(shown["deployment"], classes["deployment"], "{doc}");
+    assert!(shown["pcsIdentity"].is_string() && shown["classLabel"].is_string());
+    // An event's forms at 0.2: the key on the anonymous one only.
+    let (status, doc) = call(&tv, &host, show_02, json!({ "eventId": id })).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    for f in payload(&doc)["forms"].as_array().unwrap() {
+        if f["formId"] == hosts_only["formId"] {
+            assert!(f.get("anonymity").is_none(), "{f}");
+        } else {
+            assert_eq!(
+                f["anonymity"]["verificationKey"],
+                classes["verificationKey"]
+            );
+        }
+    }
+    // 0.1 carries neither.
+    let (status, doc) = call(&tv, &people[0], &uri("show"), json!({ "formId": form_id })).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let old = &payload(&doc)["forms"][0]["anonymity"];
+    assert!(
+        old.get("verificationKey").is_none() && old.get("deployment").is_none(),
+        "{doc}"
+    );
+
+    // What 0.2 shows is enough to enrol for the form's class.
+    let key = shown["verificationKey"].as_str().unwrap();
+    let label = shown["classLabel"].as_str().unwrap();
+    let community = community_did(&tv).await;
+    let mut rng = vti_vetting_pcs::rand::thread_rng();
+    let engine = MemberEngine::from_seed(&community, &[43; 32]).unwrap();
+    let (request, blinding) = engine.enrol_request(key, label, &mut rng).unwrap();
+    let doc = enrol(&tv, &people[1], &form_id, &engine, &request).await;
+    let pre = payload(&doc)["preCredential"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{doc}"))
+        .to_string();
+    engine.accept(key, label, &pre, &blinding).unwrap();
+}
+
 /// VTI-EVT-295, 296: an `anonymous` form opens only at the floor; a respondent enrols once,
 /// blind, as their check-in's identifier (or on an `anonymous` event by an attestation), and
 /// answers, changes and withdraws by tag under a key made for each document; every declared

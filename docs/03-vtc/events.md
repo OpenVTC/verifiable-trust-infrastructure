@@ -605,8 +605,8 @@ event once however many sessions a registrant went to.
 
 ## Feedback forms
 
-A **feedback form** asks those who came how it went (`vtc/events/feedback/*/0.1`,
-VTI-EVT-290 – 299). It confers nothing.
+A **feedback form** asks those who came how it went (`vtc/events/feedback/*/0.1`, and
+`show/0.2`; VTI-EVT-290 – 299, 313). It confers nothing.
 
 - **Making** (`feedback/create`) — by the event's hosts, never through the portal: up to twenty
   questions of the registration question kinds or a `rating` on a scale of 2 to 10, for the
@@ -649,6 +649,13 @@ An `anonymous` form has its own identity in the predicate credential system and 
 `feedback/<formId>` (VTI-EVT-295). It opens only when at least the community's floor of parties
 checked in (VTI-EVT-296); below it the form stays `belowFloor` and its hosts may close it and make
 another in another mode.
+
+`feedback/show/0.2` (VTI-EVT-313) shows, in the form's `anonymity` and to every reader, the
+community's verification key for class credentials and its deployment label — the values
+`vtc/events/classes/show` answers — beside the form's identity, class and floor: what a
+respondent's agent enrols for the form's class and attests under, so a guest or a persona needs
+no credential of the period to learn them. `show/0.1` is still answered, without them; the
+`eventFeedback` notification opens a form with 0.2.
 
 1. **Enrol** (`feedback/enrol`) — the respondent's agent asks for the form's credential, blind:
    signed as the identifier the check-in was recorded under (never the portal's key), or on an

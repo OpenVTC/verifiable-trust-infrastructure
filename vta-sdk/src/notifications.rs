@@ -80,7 +80,7 @@ pub const KIND_EVENT_FEEDBACK: &str = "eventFeedback";
 
 /// The task that opens a notified feedback form (VTI-NTF-076).
 pub const EVENT_FEEDBACK_OPEN_WITH: &str =
-    "https://trusttasks.org/spec/vtc/events/feedback/show/0.1";
+    "https://trusttasks.org/spec/vtc/events/feedback/show/0.2";
 
 /// Whether this build recognises `kind` (VTI-NTF-012): a recipient does nothing with an
 /// unrecognised kind beyond holding, listing and discarding it.

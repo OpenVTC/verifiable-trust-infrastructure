@@ -530,8 +530,9 @@ async fn notices(ks: &KeyspaceHandle, prefix: &str) -> Result<Vec<Notice>, AppEr
 }
 
 /// The `notifications/notify/0.1` payload for `n` (VTI-NTF-076): the community as holder, the
-/// form's identifier, `vtc/events/feedback/show/0.1` to open it, the respondent as audience — no
-/// period, never relayable, and nothing else of the form: not its event, questions or mode.
+/// form's identifier, `vtc/events/feedback/show/0.2` to open it (the version that carries what
+/// an agent enrols under, VTI-EVT-313), the respondent as audience — no period, never
+/// relayable, and nothing else of the form: not its event, questions or mode.
 #[must_use]
 pub fn notice_payload(community: &str, n: &Notice) -> Value {
     json!({
@@ -819,6 +820,11 @@ pub struct Reader {
     pub own: Option<Option<Answer>>,
     pub respondents: Option<u64>,
     pub answers: Option<u64>,
+    /// `feedback/show/0.2` (VTI-EVT-313): the community's verification key for class
+    /// credentials and its deployment label, shown in an `anonymous` form's `anonymity` to
+    /// every reader — what a respondent's agent enrols for the form's class and attests under.
+    /// `None` answers 0.1, which carries neither.
+    pub class_key: Option<(String, String)>,
 }
 
 /// `FeedbackForm` as `reader` is shown it (VTI-EVT-294).
@@ -846,6 +852,10 @@ pub fn wire(form: &Form, reader: &Reader, suite: Option<&str>, now: DateTime<Utc
             "classLabel": form.class_label(),
             "floor": form.floor.unwrap_or(super::MIN_ANONYMITY_FLOOR),
         });
+        if let Some((key, deployment)) = &reader.class_key {
+            a["verificationKey"] = json!(key);
+            a["deployment"] = json!(deployment);
+        }
         if reader.host
             && let Some(n) = form.checked_in
         {
@@ -1161,7 +1171,7 @@ mod tests {
         assert_eq!(note["subject"]["id"], "fbk_A");
         assert_eq!(
             note["subject"]["openWith"],
-            "https://trusttasks.org/spec/vtc/events/feedback/show/0.1"
+            "https://trusttasks.org/spec/vtc/events/feedback/show/0.2"
         );
         assert_eq!(note["audience"], "did:key:zSam");
         assert_eq!(note["relayable"], false);
