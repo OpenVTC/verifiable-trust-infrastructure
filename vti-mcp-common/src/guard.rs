@@ -451,6 +451,10 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     // the VTA holds, and stays `ReadOnly`; `respond` is `Mutating`, raised to
     // `Destructive` for `answer: withdraw` by [`classify_call`].
     ("vta/events/invited/show", Risk::Mutating),
+    // `vta/findtime/invited/show`: reads a person's request to find a time from its host as
+    // the invited identifier (VTI-PEV-061) — the host learns it was read. `invited/list`
+    // reads only the notifications held and stays `ReadOnly`.
+    ("vta/findtime/invited/show", Risk::Mutating),
 ];
 
 /// Final-segment verbs that only ever read.
@@ -1358,6 +1362,10 @@ mod tests {
             "vtc/booking/pages/hosts/accept",
             "vta/events/invited/show",
             "vta/events/invited/respond",
+            "vta/findtime/create",
+            "vta/findtime/invited/show",
+            "vta/findtime/invited/answer",
+            "vta/findtime/settings/set",
         ] {
             assert_eq!(at(slug), Risk::Mutating, "{slug}");
         }
@@ -1371,8 +1379,15 @@ mod tests {
             "vta/calendar/export",
             "vta/events/list",
             "vta/events/invited/list",
+            "vta/findtime/show",
+            "vta/findtime/list",
+            "vta/findtime/invited/list",
+            "vta/findtime/settings/show",
         ] {
             assert_eq!(at(slug), Risk::ReadOnly, "{slug}");
+        }
+        for slug in ["vta/findtime/close", "vta/findtime/delete"] {
+            assert_eq!(at(slug), Risk::Destructive, "{slug}");
         }
     }
 

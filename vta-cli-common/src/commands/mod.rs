@@ -18,6 +18,8 @@ pub mod dids;
 pub mod elections;
 pub mod elections_trustee;
 pub mod external;
+/// Finding a time with contacts (`vta/findtime/*`).
+pub mod findtime;
 pub mod keys;
 pub mod memory;
 pub mod memory_history;

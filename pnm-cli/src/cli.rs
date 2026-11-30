@@ -356,6 +356,17 @@ pub(crate) enum Commands {
         command: CalendarCommands,
     },
 
+    /// Find a time with your contacts, across communities — or answer a contact who asks.
+    ///
+    /// Backed by the `vta/findtime/*/0.1` Trust Tasks (VTI-PEV-050 – 063). Your VTA asks as
+    /// one of your personas; an invitee's VTA answers as the identifier you invited, and only
+    /// one word per time — `yes`, `if need be` or `no` — ever leaves it.
+    #[command(name = "findtime")]
+    Findtime {
+        #[command(subcommand)]
+        command: FindtimeCommands,
+    },
+
     /// The notifications this VTA holds for you — an election you were told of, and who
     /// passed it on.
     ///
@@ -2529,6 +2540,129 @@ pub(crate) enum CalendarFeedsCommands {
     Revoke {
         /// The feed identifier `list` printed.
         feed_id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum FindtimeCommands {
+    /// Ask contacts when they are free: 2 – 30 candidate times, each told by a notification.
+    Create {
+        /// TARGET SCOPE: the context the host persona is held in.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        /// The persona DID to ask as.
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        description: Option<String>,
+        /// Who sees the answers: `visible` (each other, by display name), `hostsOnly` or
+        /// `hidden` (counts only). Fixed once made.
+        #[arg(long, default_value = "hostsOnly")]
+        voters: String,
+        /// A candidate time `<id>=<YYYY-MM-DDTHH:MM>` (repeat 2 – 30 times).
+        #[arg(long = "slot", value_name = "ID=START", required = true)]
+        slots: Vec<String>,
+        /// The IANA zone the times are in.
+        #[arg(long = "time-zone", value_name = "ZONE")]
+        time_zone: String,
+        /// How long each lasts (ISO 8601, e.g. `PT1H`).
+        #[arg(long, default_value = "PT1H")]
+        duration: String,
+        /// A contact to ask (repeatable).
+        #[arg(long = "invite", value_name = "DID", required = true)]
+        invitees: Vec<String>,
+        /// When it stops taking answers (RFC 3339).
+        #[arg(long = "closes-at")]
+        closes_at: Option<String>,
+    },
+    /// One of your requests, with the answers its voters setting lets you see.
+    Show {
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        request_id: String,
+    },
+    /// Your requests in one context.
+    List {
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        /// `open` or `closed`.
+        #[arg(long)]
+        state: Option<String>,
+    },
+    /// Close a request; `--chosen` makes a draft event of that time (nobody is invited yet).
+    Close {
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        request_id: String,
+        #[arg(long)]
+        chosen: Option<String>,
+    },
+    /// Delete a request and its answers.
+    Delete {
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        request_id: String,
+    },
+    /// The requests your contacts sent you. Tells no host.
+    Invited {
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        /// `open` or `closed`.
+        #[arg(long)]
+        status: Option<String>,
+    },
+    /// Read a request from its host, as the identifier it invited.
+    Read {
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        #[arg(long)]
+        host: String,
+        request_id: String,
+    },
+    /// Answer a request yourself; your VTA answers it for you no more.
+    Answer {
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        #[arg(long)]
+        host: String,
+        request_id: String,
+        /// `<id>=yes|if-need-be|no` (repeatable).
+        #[arg(long = "answer", value_name = "ID=CHOICE", required = true)]
+        answers: Vec<String>,
+        /// The name other invitees see, where the host chose `visible`.
+        #[arg(long = "display-name")]
+        display_name: Option<String>,
+    },
+    /// Let your VTA answer one host's requests from your calendar.
+    Auto {
+        #[command(subcommand)]
+        command: FindtimeAutoCommands,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum FindtimeAutoCommands {
+    /// The hosts your VTA answers for, in one context.
+    Show {
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+    },
+    /// Answer (`--on`) or stop (`--off`) one host's requests from your calendar.
+    Set {
+        /// TARGET SCOPE: the context of the identifier the host invites.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long, conflicts_with = "off", required_unless_present = "off")]
+        on: bool,
+        #[arg(long)]
+        off: bool,
+        /// Other contexts whose events count as busy too (repeatable).
+        #[arg(long = "also-count", value_name = "ID")]
+        also_count: Vec<String>,
     },
 }
 

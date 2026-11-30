@@ -3712,6 +3712,111 @@ fn table() -> Vec<(&'static str, Conformance)> {
                                      "payload": { "registration": pev_registration(), "event": pev_ref() } } })
             ),
         ),
+        // ─── vta/findtime/* (VTI-PEV-050 – 063) ─────────────────
+        (
+            uris::TASK_VTA_FINDTIME_CREATE_0_1,
+            checked!(
+                specs::vta::findtime::create::v0_1::Payload,
+                specs::vta::findtime::create::v0_1::Response,
+                ft_create_payload(),
+                json!({ "request": ft_sample().host_view() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_FINDTIME_SHOW_0_1,
+            checked!(
+                specs::vta::findtime::show::v0_1::Payload,
+                specs::vta::findtime::show::v0_1::Response,
+                json!({ "contextId": "friends", "requestId": ft_sample().request_id }),
+                json!({ "request": ft_sample().host_view() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_FINDTIME_LIST_0_1,
+            checked!(
+                specs::vta::findtime::list::v0_1::Payload,
+                specs::vta::findtime::list::v0_1::Response,
+                json!({ "contextId": "friends", "state": "open" }),
+                json!({ "requests": [ft_sample().host_view()] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_FINDTIME_CLOSE_0_1,
+            checked!(
+                specs::vta::findtime::close::v0_1::Payload,
+                specs::vta::findtime::close::v0_1::Response,
+                json!({ "contextId": "friends", "requestId": ft_sample().request_id,
+                        "chosenSlotId": "sat-am" }),
+                json!({ "request": ft_closed().host_view() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_FINDTIME_DELETE_0_1,
+            checked!(
+                specs::vta::findtime::delete::v0_1::Payload,
+                specs::vta::findtime::delete::v0_1::Response,
+                json!({ "contextId": "friends", "requestId": ft_sample().request_id }),
+                json!({ "deleted": true })
+            ),
+        ),
+        (
+            uris::TASK_VTA_FINDTIME_INVITED_LIST_0_1,
+            checked!(
+                specs::vta::findtime::invited::list::v0_1::Payload,
+                specs::vta::findtime::invited::list::v0_1::Response,
+                json!({ "contextId": "friends", "status": "open" }),
+                json!({ "requests": [crate::operations::findtime::Held {
+                    context_id: "friends".into(),
+                    host: PEV_HOST.into(),
+                    request_id: ft_sample().request_id,
+                    invited: PEV_INVITEE.into(),
+                    status: "open",
+                    received_at: chrono::Utc::now(),
+                    answered_by: "agent".into(),
+                }.to_wire()] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_FINDTIME_INVITED_SHOW_0_1,
+            checked!(
+                specs::vta::findtime::invited::show::v0_1::Payload,
+                specs::vta::findtime::invited::show::v0_1::Response,
+                json!({ "contextId": "friends", "host": PEV_HOST,
+                        "requestId": ft_sample().request_id }),
+                json!({ "request": ft_sample().invitee_view(PEV_INVITEE) })
+            ),
+        ),
+        (
+            uris::TASK_VTA_FINDTIME_INVITED_ANSWER_0_1,
+            checked!(
+                specs::vta::findtime::invited::answer::v0_1::Payload,
+                specs::vta::findtime::invited::answer::v0_1::Response,
+                json!({ "contextId": "friends", "host": PEV_HOST,
+                        "requestId": ft_sample().request_id, "displayName": "Grace",
+                        "answers": [{ "slotId": "sat-am", "choice": "yes" },
+                                    { "slotId": "sun-pm", "choice": "ifNeedBe" }] }),
+                json!({ "request": ft_sample().invitee_view(PEV_INVITEE) })
+            ),
+        ),
+        (
+            uris::TASK_VTA_FINDTIME_SETTINGS_SET_0_1,
+            checked!(
+                specs::vta::findtime::settings::set::v0_1::Payload,
+                specs::vta::findtime::settings::set::v0_1::Response,
+                json!({ "contextId": "friends", "host": PEV_HOST, "enabled": true,
+                        "alsoCount": ["work"] }),
+                json!({ "choice": ft_setting().to_wire() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_FINDTIME_SETTINGS_SHOW_0_1,
+            checked!(
+                specs::vta::findtime::settings::show::v0_1::Payload,
+                specs::vta::findtime::settings::show::v0_1::Response,
+                json!({ "contextId": "friends" }),
+                json!({ "choices": [ft_setting().to_wire()] })
+            ),
+        ),
         // ─── vta/collection/* ────────────────────────────────────
         (
             uris::TASK_VTA_COLLECTION_CLAIM_0_1,
@@ -8011,6 +8116,74 @@ fn pev_registration() -> Value {
         updated_at: now,
     }
     .to_wire(None)
+}
+
+/// A find-a-time create payload (VTI-PEV-050).
+fn ft_create_payload() -> Value {
+    json!({
+        "contextId": "friends",
+        "host": PEV_HOST,
+        "title": "Coffee to plan the garden",
+        "voters": "visible",
+        "slots": [
+            { "slotId": "sat-am", "when": { "start": "2026-12-05T10:00:00",
+              "timeZone": "Europe/London", "duration": "PT1H" } },
+            { "slotId": "sun-pm", "when": { "start": "2026-12-06T15:00:00",
+              "timeZone": "Europe/London", "duration": "PT1H" } },
+        ],
+        "invitees": [PEV_INVITEE, "did:key:z6MkAlanTuringPairwiseAlanTuringPairwise0000"],
+    })
+}
+
+/// A request with answers given, by the module's own projections.
+fn ft_sample() -> crate::operations::findtime::FindTime {
+    use crate::operations::findtime as ft;
+    let mut r = ft::new_request(&ft_create_payload(), chrono::Utc::now());
+    let ans = |a: &[(&str, &str)]| {
+        Some(
+            a.iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        )
+    };
+    ft::take_answer(
+        &mut r,
+        PEV_INVITEE,
+        ans(&[("sat-am", "yes"), ("sun-pm", "no")]),
+        "agent",
+        None,
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    ft::take_answer(
+        &mut r,
+        "did:key:z6MkAlanTuringPairwiseAlanTuringPairwise0000",
+        ans(&[("sat-am", "ifNeedBe")]),
+        "invitee",
+        Some("Alan".into()),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    r
+}
+
+/// [`ft_sample`], closed on a chosen time with its draft named.
+fn ft_closed() -> crate::operations::findtime::FindTime {
+    let mut r = ft_sample();
+    crate::operations::findtime::close(&mut r, Some("sat-am"), chrono::Utc::now());
+    r.event_id = Some(PEV_EVENT.into());
+    r
+}
+
+fn ft_setting() -> crate::operations::findtime::Setting {
+    crate::operations::findtime::Setting {
+        context_id: "friends".into(),
+        host: PEV_HOST.into(),
+        enabled: true,
+        also_count: vec!["work".into()],
+        updated_by: "did:key:z6MkPrincipalClient".into(),
+        updated_at: chrono::Utc::now(),
+    }
 }
 
 /// A `VtaEventInviteeView`: the event as its host shows it to an invitee.

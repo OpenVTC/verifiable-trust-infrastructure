@@ -49,6 +49,9 @@ pub mod dids;
 /// `vta keys bundle` CLIs for cold-start environments where PNM can't
 /// reach the VTA over the network.
 pub mod export;
+/// Finding a time with contacts across communities (`vta/findtime/*`, VTI-PEV-050 – 063): the
+/// host's requests and the invitee's agent.
+pub mod findtime;
 /// Per-context key/value store for AI-agent memory. Backs the
 /// `vta/memory/{put,list,delete}/0.1` Trust Tasks. Entries are keyed
 /// `mem:<contextId>:<key>` in the [`MEMORY`](crate::keyspaces::MEMORY) keyspace;

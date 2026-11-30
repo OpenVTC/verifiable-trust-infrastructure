@@ -537,6 +537,78 @@ type_uri = "https://trusttasks.org/spec/vta/events/update/0.1"
 digest = "sha256:6410ebcc87e99a12ac71cec4fca1048291ed76043e4a74944d85653dc4da527a"
 
 [[task]]
+slug = "vta/findtime/close"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/findtime/close/0.1"
+digest = "sha256:7835638ecc41750d3ded787974bc9dd8bc381cb33ea32be19cf8bda4ea77dac4"
+
+[[task]]
+slug = "vta/findtime/create"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/findtime/create/0.1"
+digest = "sha256:1d0cf4f2e07df9309ca6bcac1e3e145ac38fb8b03f6c1a00f59d8da027c5bd73"
+
+[[task]]
+slug = "vta/findtime/delete"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/findtime/delete/0.1"
+digest = "sha256:b575809d061e5f19b41c317e44c4c9f5d6fa0748628295de3ea729076c672569"
+
+[[task]]
+slug = "vta/findtime/invited/answer"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/findtime/invited/answer/0.1"
+digest = "sha256:c9fb938868130030e07a60d63780a7a9a4bf67d58e7c48aca37d491bf7e50f00"
+
+[[task]]
+slug = "vta/findtime/invited/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/findtime/invited/list/0.1"
+digest = "sha256:871a80bb75f6879a4c27c652ee9f5dc632c0c9192777e6b349432fa6285cd2c7"
+
+[[task]]
+slug = "vta/findtime/invited/show"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/findtime/invited/show/0.1"
+digest = "sha256:b2554f3d17fec67d61d74315d6b20f47770fcac65ba63c44b42c448238e8f147"
+
+[[task]]
+slug = "vta/findtime/invitee/answer"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/findtime/invitee/answer/0.1"
+digest = "sha256:50e1ab554496136e29d763abb8e63e6e835b00173bf0d0af8978a18bb4ab7b26"
+
+[[task]]
+slug = "vta/findtime/invitee/show"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/findtime/invitee/show/0.1"
+digest = "sha256:58972e3a1befda899adeccc465859521948aa2037427c3db57ea86d6cb8a1b7b"
+
+[[task]]
+slug = "vta/findtime/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/findtime/list/0.1"
+digest = "sha256:466f127c640409ecb75ba69436538a2ab9bf1d48ebc80a994cbe95faa437fb59"
+
+[[task]]
+slug = "vta/findtime/settings/set"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/findtime/settings/set/0.1"
+digest = "sha256:5bfde13bc3a65a54362b42ebcd4a614c5aabadb38998260a3240fade98806d3d"
+
+[[task]]
+slug = "vta/findtime/settings/show"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/findtime/settings/show/0.1"
+digest = "sha256:afb58fd541a7fe50b887de643bec2b258e63e6a1f9fa1cc6dd1c8eae38531cc7"
+
+[[task]]
+slug = "vta/findtime/show"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/findtime/show/0.1"
+digest = "sha256:15b0c1d45c7cffc04c9a8b04981c3565b4f7f3041cc45464cf7ca600ebaf04cc"
+
+[[task]]
 slug = "vta/health/details"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/health/details/0.1"

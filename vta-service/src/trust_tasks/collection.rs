@@ -532,7 +532,8 @@ pub(crate) async fn answer_collected(
 }
 
 /// Whether `type_uri` is an invitee operation of the person-hosted events chapter
-/// (`vta/events/invitee/*`), which VTI-NTF-087 lets a collected host serve.
+/// (`vta/events/invitee/*`, `vta/findtime/invitee/*`), which VTI-NTF-087 lets a collected host
+/// serve.
 #[cfg(any(feature = "didcomm", feature = "tsp"))]
 fn is_invitee_task(type_uri: &str) -> bool {
     [
@@ -541,6 +542,9 @@ fn is_invitee_task(type_uri: &str) -> bool {
         vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_WITHDRAW_0_1,
         vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_ACCESS_SHOW_0_1,
         vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_MINE_LIST_0_1,
+        // A request to find a time (VTI-PEV-052): the exception extended to this family.
+        vta_sdk::trust_tasks::TASK_VTA_FINDTIME_INVITEE_SHOW_0_1,
+        vta_sdk::trust_tasks::TASK_VTA_FINDTIME_INVITEE_ANSWER_0_1,
     ]
     .contains(&type_uri)
 }
@@ -561,7 +565,11 @@ async fn answer_invitee(
     };
     let uri = doc.type_uri.to_string();
     let uri = uri.as_str();
-    if uri == vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_SHOW_0_1 {
+    if uri == vta_sdk::trust_tasks::TASK_VTA_FINDTIME_INVITEE_SHOW_0_1 {
+        super::findtime::handle_invitee_show(state, &call, doc).await
+    } else if uri == vta_sdk::trust_tasks::TASK_VTA_FINDTIME_INVITEE_ANSWER_0_1 {
+        super::findtime::handle_invitee_answer(state, &call, doc).await
+    } else if uri == vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_SHOW_0_1 {
         hi::handle_invitee_show(state, &call, doc).await
     } else if uri == vta_sdk::trust_tasks::TASK_VTA_EVENTS_INVITEE_REGISTER_0_1 {
         hi::handle_invitee_register(state, &call, doc).await

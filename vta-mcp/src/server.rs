@@ -250,6 +250,10 @@ fn family_label(slug: &str) -> String {
             "hosted events: events the principal hosts as a persona",
         ),
         (
+            "vta/findtime/",
+            "find a time: ask contacts when they are free, or answer a contact's request",
+        ),
+        (
             "vta/pcs/member/",
             "anonymous and persona event registration (PCS)",
         ),

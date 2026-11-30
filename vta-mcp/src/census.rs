@@ -14,16 +14,21 @@ fn every_dispatchable_uri_has_a_known_verb() {
 }
 
 /// The families an assistant manages the principal's time through.
-const SCHEDULING_FAMILIES: &[&str] = &["vta/calendar/", "vta/events/", "vta/pcs/member/"];
+const SCHEDULING_FAMILIES: &[&str] = &[
+    "vta/calendar/",
+    "vta/events/",
+    "vta/findtime/",
+    "vta/pcs/member/",
+];
 
 /// Operations a VTA receives from another party, never from its own client:
 /// an invitee's operations reach the host's VTA through its collection for
-/// the host persona (VTI-PEV-020 – 031, VTI-NTF-087), so `vta_call` cannot and
-/// must not send them to the bridge's own VTA.
-const ADDRESSED_TO_A_HOST: &str = "vta/events/invitee/";
+/// the host persona (VTI-PEV-020 – 031, VTI-PEV-052, VTI-NTF-087), so
+/// `vta_call` cannot and must not send them to the bridge's own VTA.
+const ADDRESSED_TO_A_HOST: &[&str] = &["vta/events/invitee/", "vta/findtime/invitee/"];
 
-/// Census: every pinned request version of the calendar, hosted-events and
-/// PCS-registration families is reachable through `vta_call` — except the
+/// Census: every pinned request version of the calendar, hosted-events,
+/// find-a-time and PCS-registration families is reachable through `vta_call` — except the
 /// operations addressed to a host — so a task the VTA gains in these families
 /// cannot be missing from the assistant's catalog. Derived from the pins, not
 /// a hand list: pinning a version without routing it fails here.
@@ -38,7 +43,7 @@ fn every_scheduling_task_the_vta_pins_is_reachable_through_vta_call() {
         if !SCHEDULING_FAMILIES.iter().any(|f| slug.starts_with(f)) {
             continue;
         }
-        if slug.starts_with(ADDRESSED_TO_A_HOST) {
+        if ADDRESSED_TO_A_HOST.iter().any(|p| slug.starts_with(p)) {
             assert!(
                 !dispatchable.contains(&uri),
                 "{uri} is addressed to a host persona, never to the VTA's own client"

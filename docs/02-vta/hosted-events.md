@@ -125,6 +125,57 @@ invitation held anywhere else is answered `notFound`.
   `invited:out:<ctx>\0<request>`, cleared with the context.
 - **CLI**: `pnm calendar invited {list,show,respond}`.
 
+## Finding a time with contacts
+
+`vta/findtime/*/0.1` (VTI-PEV-050 – 063) is a scheduling poll a person holds: the host's VTA
+proposes candidate times to named contacts, and each invitee — or the invitee's agent — answers
+each one `yes`, `ifNeedBe` or `no`. It works across whatever communities the parties share, or
+none.
+
+**The host's side.**
+
+| Task | What it does |
+|---|---|
+| `vta/findtime/create/0.1` | Holds a request in the host persona's context: 2 – 30 candidate times (each resolving, none repeated), at most 64 invitees (contacts of the host only, each once, never the host), and a voters setting — `visible`, `hostsOnly` or `hidden` — fixed when made. Each invitee is told by a `findTime` notification sent as the host, recorded before it is sent |
+| `vta/findtime/show/0.1`, `list/0.1` | The request with every invitee's answers under `visible` and `hostsOnly`, only the count of each answer under `hidden`; never who gave an answer, agent or invitee (VTI-PEV-055) |
+| `vta/findtime/close/0.1` | Takes no further answer and withdraws every invitee's notification; `chosenSlotId` makes a **draft** event of that time held by the host — a `meeting`, open registration, `hidden` roster — and invites nobody (VTI-PEV-056) |
+| `vta/findtime/delete/0.1` | Removes the request, withdrawing any notification still standing |
+
+- **Invitees reach the host through collection**, as an event's do: `vta/findtime/invitee/show`
+  and `invitee/answer` are accepted only from an invitee the request names, for that request —
+  every other sender is answered `notFound` — charged to the budget for senders without standing,
+  and answered as the host (VTI-PEV-052).
+- **Who answered is kept and told to that invitee alone** (VTI-PEV-054). Once an invitee has
+  answered themselves, an answer stated as their agent's is refused `inviteeAnswered`.
+- **An invitee sees** the title, the times, the voters setting and the counts; their own answers
+  and who gave them; others' answers only under `visible`, by the display name they answered
+  with, never by an identifier (VTI-PEV-053).
+- **A request past `closesAt` is closed** by the calendar sweeper, and a closed request's answers
+  are deleted 30 days after it closed, keeping only the counts (VTI-PEV-057).
+- **The notification** (`findTime`, VTI-NTF-078) names the host, the request and
+  `vta/findtime/invitee/show`; it states no period, carries nothing else and is never relayed.
+- **Audit** by reference — creation, each invitation, closing — never a title, a time or an answer.
+
+**The invitee's side.**
+
+| Task | What it does |
+|---|---|
+| `vta/findtime/invited/list/0.1` | The requests whose `findTime` notifications are held, from the notifications alone, with who answered (`none`, `invitee`, `agent`). **Sends nothing to any host.** |
+| `vta/findtime/invited/show/0.1` | Reads one from its host with `invitee/show`, signed **as the invited identifier** (VTI-PEV-061) — the host learns it was read |
+| `vta/findtime/invited/answer/0.1` | Sends the principal's answers with `invitee/answer`, stated as the principal's, the same document on a resend (VTI-PEV-063); from then on the agent answers that request no more |
+| `vta/findtime/settings/set/0.1`, `show/0.1` | The principal's choice, per host and context, to let the VTA answer that host's requests from the calendar (VTI-PEV-060): off until chosen, refused `syncOff` while the context's calendar is not synced; `alsoCount` names other contexts whose entries count as busy |
+
+- **The agent answers** each time as a community's poll is answered (VTI-CAL-064): `no` where it
+  overlaps something the principal is going to, hosts or booked; `ifNeedBe` where it overlaps
+  something they are `maybe`, pending or waitlisted for; otherwise `yes`. One word per time and
+  nothing else leaves the VTA (VTI-CAL-066). It runs after each calendar sync pass and when the
+  choice is turned on, and stops for good once the principal answered, the request closed or the
+  host no longer shows it. Withdrawing the choice leaves answers already given as they stand.
+- **Records** (`calendar` keyspace, cleared with the context): `ftreq:<ctx>\0<requestId>`
+  (host), `ftset:<ctx>\0<host>`, `ftrun:<ctx>\0<host>\0<requestId>` and
+  `ftout:<ctx>\0<key>` (invitee).
+- **CLI**: `pnm findtime {create,show,list,close,delete,invited,read,answer,auto}`.
+
 ## Not served yet
 
 - **A host the VTA does not collect for.** Invitee operations reach the VTA only through its
@@ -145,3 +196,5 @@ The principal's calendar shows the events it hosts and the events a person invit
 `vta-service/src/trust_tasks/collection.rs` (`answer_invitee`, the route in);
 `vta-service/src/operations/invited_events.rs` and
 `vta-service/src/trust_tasks/invited_events.rs` (+ `_tests.rs`) for the invitee's side.
+`vta-service/src/operations/findtime.rs` and `vta-service/src/trust_tasks/findtime.rs`
+(+ `_tests.rs`) for finding a time.
