@@ -3119,6 +3119,13 @@ pub(crate) enum BackupCommands {
         /// a DID of its own. Without it a backup of another DID is refused.
         #[arg(long)]
         replace_identity: bool,
+        /// A **move**: the backup's VTA has been retired, and this one takes
+        /// over its identity *and* its hosted-DID registrations (which a plain
+        /// `--replace-identity` detaches). Implies `--replace-identity`. Use it
+        /// only when the source no longer runs — two VTAs with one identity
+        /// would publish over each other.
+        #[arg(long = "move")]
+        move_identity: bool,
         /// Read the backup password from this file, or `-` for stdin. Without
         /// it, PNM_BACKUP_PASSWORD is read, then the terminal is asked (no echo).
         /// With none of them and no terminal, the command fails rather than

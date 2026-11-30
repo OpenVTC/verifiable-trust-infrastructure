@@ -382,6 +382,7 @@ pub async fn finalize_import(
                 committer: deps.committer,
                 auth,
                 replace_identity: body.replace_identity(),
+                move_identity: body.move_identity(),
             },
         )
         .await?;
@@ -418,7 +419,7 @@ pub async fn finalize_import(
             &envelope,
             &body.password,
             running_did.as_deref(),
-            body.replace_identity(),
+            body.replace_identity() || body.move_identity(),
         )
         .await?;
         record.state = BundleState::ImportPreviewed;

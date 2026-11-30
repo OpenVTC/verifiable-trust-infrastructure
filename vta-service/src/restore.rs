@@ -555,6 +555,7 @@ mod tests {
                 },
                 auth: &crate::test_support::super_admin_claims(),
                 replace_identity: false,
+                move_identity: false,
             },
         )
         .await

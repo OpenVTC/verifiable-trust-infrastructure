@@ -214,8 +214,9 @@ pub struct FinalizeImportBody {
     pub confirm: bool,
 
     /// Extension members (SPEC §4.5.1). This agent reads
-    /// `ext["org.openvtc"].replaceIdentity` — see
-    /// [`FinalizeImportBody::replace_identity`].
+    /// `ext["org.openvtc"].replaceIdentity` and `.move` — see
+    /// [`FinalizeImportBody::replace_identity`] and
+    /// [`FinalizeImportBody::move_identity`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ext: Option<serde_json::Map<String, serde_json::Value>>,
 }
@@ -230,6 +231,20 @@ impl std::fmt::Debug for FinalizeImportBody {
             .field("ext", &self.ext)
             .finish()
     }
+}
+
+/// What a backup import may do to the identity the VTA already runs as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IdentityChange {
+    /// The backup must be of the identity the VTA runs as (or the VTA has none).
+    #[default]
+    Keep,
+    /// Disaster recovery: a freshly set-up VTA takes over another identity.
+    /// Hosted-DID registrations are detached (they belong to the source).
+    Replace,
+    /// A move: the source is retired and this VTA takes over its identity and
+    /// its hosted-DID registrations.
+    Move,
 }
 
 /// The extension namespace this agent's own members live under.
@@ -250,6 +265,41 @@ impl FinalizeImportBody {
             .and_then(|ns| ns.get("replaceIdentity"))
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
+    }
+
+    /// Whether the import is a **move** (`ext["org.openvtc"].move: true`): the
+    /// source agent is retired, and this one takes over its identity *and* its
+    /// hosted-DID registrations. Implies [`Self::replace_identity`].
+    ///
+    /// A plain replacement detaches hosted DIDs, so a copy cannot republish
+    /// over the source's slots. A move is the one case where the source stops
+    /// and the new agent is the same owner (it holds the same keys), so the
+    /// registrations stay attached. Whether the source really stopped is the
+    /// caller's to guarantee — the agent cannot see it.
+    #[must_use]
+    pub fn move_identity(&self) -> bool {
+        self.ext
+            .as_ref()
+            .and_then(|ext| ext.get(OPENVTC_EXT_NAMESPACE))
+            .and_then(|ns| ns.get("move"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// The `ext` object for an [`IdentityChange`], or `None` for
+    /// [`IdentityChange::Keep`] (a default request carries no extension).
+    #[must_use]
+    pub fn identity_change_ext(
+        change: IdentityChange,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
+        let members = match change {
+            IdentityChange::Keep => return None,
+            IdentityChange::Replace => serde_json::json!({ "replaceIdentity": true }),
+            IdentityChange::Move => serde_json::json!({ "replaceIdentity": true, "move": true }),
+        };
+        let mut ext = serde_json::Map::new();
+        ext.insert(OPENVTC_EXT_NAMESPACE.into(), members);
+        Some(ext)
     }
 
     /// The `ext` object that asks for [`Self::replace_identity`], or `None`
@@ -388,5 +438,34 @@ mod tests {
         let restored: BundleDescriptor = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.bundle_id, descriptor.bundle_id);
         assert_eq!(restored.expected_size_bytes, 1024);
+    }
+}
+
+#[cfg(test)]
+mod identity_change_tests {
+    use super::*;
+
+    fn body(change: IdentityChange) -> FinalizeImportBody {
+        FinalizeImportBody {
+            bundle_id: "b".into(),
+            password: "p".into(),
+            confirm: true,
+            ext: FinalizeImportBody::identity_change_ext(change),
+        }
+    }
+
+    /// A move asks for both members; a replacement only for replaceIdentity;
+    /// keep carries no extension at all.
+    #[test]
+    fn identity_change_round_trips_through_the_extension() {
+        let keep = body(IdentityChange::Keep);
+        assert!(keep.ext.is_none());
+        assert!(!keep.replace_identity() && !keep.move_identity());
+
+        let replace = body(IdentityChange::Replace);
+        assert!(replace.replace_identity() && !replace.move_identity());
+
+        let moved = body(IdentityChange::Move);
+        assert!(moved.replace_identity() && moved.move_identity());
     }
 }
