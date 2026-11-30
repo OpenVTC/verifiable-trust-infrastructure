@@ -354,6 +354,17 @@ pub(super) fn named_member(doc: &TrustTask<Value>) -> Result<Option<String>, Tru
     room_member::named_member(&doc.payload).map_err(super::helpers::malformed_request_response)
 }
 
+/// The highest floor `rooms/keys/chain/0.2` applies from its caller, for a group at MLS
+/// epoch `mls_epoch`: one below the room epoch the group is at (`mls_epoch + 1`).
+///
+/// Never the room epoch itself or above: a floor `F` discards every key for an epoch below
+/// `F`, so a relayed floor above this would destroy the keys the member reads the room with
+/// now — a bare number from the caller is not evidence enough for that. The host's own
+/// floor, applied through catch-up and backfill, is not bounded here.
+fn relayed_floor_bound(mls_epoch: u64) -> u32 {
+    u32::try_from(mls_epoch).unwrap_or(u32::MAX)
+}
+
 /// The rungs a `rooms/keys/chain` request carries, as this crate's type. Converted rather
 /// than clamped: an epoch outside `u32` is a malformed rung.
 fn chain_links(payload: &Value) -> Result<Vec<vti_rooms::wire::EpochLink>, String> {
@@ -372,14 +383,27 @@ fn chain_links(payload: &Value) -> Result<Vec<vti_rooms::wire::EpochLink>, Strin
 /// #869): it discards what it holds below the floor, never stores a rung at or below it,
 /// and reports the floor it now holds.
 ///
-/// # Gated on `RoomOpen`, and that is the whole of the authorization
+/// # Gated on `RoomOpen`, from the principal's own client
 ///
 /// The specification's entitlement is *being this key holder's own principal* — not a
 /// credential the room issued. Fetching these rungs from a host took a room-issued `read`
 /// chain; handing them on takes none, because this VTA is not being asked to believe
 /// anything about the room. It is being handed material it will verify by trying to use it.
 /// `RoomOpen` governs *reading a room's records*, and this extends how far back that
-/// reaches; anything wider (`Sign`) would grant more than the task needs.
+/// reaches; anything wider (`Sign`) would grant more than the task needs. A delegate is
+/// refused as at every other custody task in this family (`room_act::require_not_delegate`):
+/// the specification accepts this "only from the party whose keys it holds".
+///
+/// # A relayed floor is bounded by the epoch this key holder is at
+///
+/// A rung can be verified by trying it; a floor cannot — it is a bare number, and applying
+/// it destroys key material for good. So a relayed floor is applied only up to one below
+/// the room epoch this key holder's group is at ([`relayed_floor_bound`]). A host never
+/// serves a floor that high for a room this member is current in (`rooms/epoch/prune` 0.2
+/// refuses `beforeEpoch` at or above the room's current epoch, so its floor is at most two
+/// below it), so an honest relay is applied whole; the rest of a floor above that bound —
+/// possible only when this key holder lags the room — arrives from the host itself, through
+/// catch-up and `rooms/keys/backfill`, which apply the floor the host served.
 ///
 /// The request is read against its **schema**, not through the generated type: the
 /// generated `Payload` is an untagged enum of "links" or "epochFloor" that, with
@@ -399,6 +423,9 @@ pub(super) async fn handle_chain_v0_2(
     )
     .await
     {
+        return r;
+    }
+    if let Err(r) = super::room_act::require_not_delegate(state, auth, &doc).await {
         return r;
     }
 
@@ -442,16 +469,39 @@ pub(super) async fn handle_chain_v0_2(
     // The floor first (item 2: before answering, and before any rung is stored). With no
     // group, `store_links` refuses as before: never keep a floor for a room this key
     // holder holds nothing for.
-    if let Some(floor) = relayed_floor
-        && room_groups::load(&state.room_groups_ks, &member)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-        && let Err(e) =
-            room_groups::apply_epoch_floor(&state.room_groups_ks, &member, floor, now()).await
-    {
-        return app_error_to_reject(&doc, e);
+    if let Some(relayed) = relayed_floor {
+        let held = match room_groups::load(&state.room_groups_ks, &member).await {
+            Ok(held) => held,
+            Err(e) => return app_error_to_reject(&doc, e),
+        };
+        if let Some(record) = held {
+            let bound = match vti_rooms::mls::RoomGroup::restore(&record.snapshot) {
+                Ok(group) => relayed_floor_bound(group.epoch()),
+                Err(e) => {
+                    return app_error_to_reject(
+                        &doc,
+                        vti_common::error::AppError::Internal(format!("restore the group: {e}")),
+                    );
+                }
+            };
+            let floor = relayed.min(bound);
+            if floor < relayed {
+                tracing::warn!(
+                    room_id = %room_id,
+                    relayed,
+                    applied = floor,
+                    "a relayed epoch floor is above the epoch this key holder is at; \
+                     applying it only up to that bound",
+                );
+            }
+            if floor > 0
+                && let Err(e) =
+                    room_groups::apply_epoch_floor(&state.room_groups_ks, &member, floor, now())
+                        .await
+            {
+                return app_error_to_reject(&doc, e);
+            }
+        }
     }
     let (earliest, stored) =
         match room_groups::store_links(&state.room_groups_ks, &member, links, now()).await {
@@ -3649,6 +3699,161 @@ mod per_member_tests {
                 .unwrap_or_default()
                 .contains("malformed"),
             "{malformed}"
+        );
+    }
+
+    async fn chain_v0_2(state: &AppState, caller: &AuthClaims, payload: Value) -> Value {
+        body(
+            handle_chain_v0_2(
+                state,
+                caller,
+                request(vta_sdk::trust_tasks::TASK_ROOMS_KEYS_CHAIN_0_2, payload),
+            )
+            .await,
+        )
+    }
+
+    /// Alice in the room, then Bob admitted and Alice following: Alice's group is at room
+    /// epoch 3 and holds the rung her commit added. Returns the record the owner sealed
+    /// after, for Alice to open.
+    async fn alice_two_epochs_in(
+        state: &AppState,
+        room: &Party,
+        alice: &Persona,
+        bob: &Persona,
+    ) -> SealedContent {
+        let (owner_state, _od, owner) = owner(&room.did).await;
+        join(
+            state,
+            &alice_caller(),
+            room,
+            &alice.did,
+            &owner_state,
+            &owner,
+        )
+        .await;
+        let (to_bob, _) = join(state, &bob_caller(), room, &bob.did, &owner_state, &owner).await;
+        let followed = commit(state, &alice_caller(), &room.did, &to_bob).await;
+        assert_eq!(followed["payload"]["epoch"], 2, "{followed}");
+        room_groups::seal_record(
+            &owner_state.room_groups_ks,
+            &owner,
+            "notes/1",
+            1,
+            b"current",
+        )
+        .await
+        .unwrap()
+    }
+
+    /// **A relayed floor never reaches the epoch the member reads at.** A floor is a bare
+    /// number the caller asserts, and applying it discards key material for good — so
+    /// `rooms/keys/chain/0.2` applies one only up to one below the room epoch the group is
+    /// at. `u32::MAX` leaves the member reading the room as before, and the floor reported is
+    /// the one held.
+    #[tokio::test]
+    async fn a_relayed_floor_is_bounded_by_the_held_epoch() {
+        let (state, _d, alice, bob) = shared_vta().await;
+        let room = Party::new();
+        let current = alice_two_epochs_in(&state, &room, &alice, &bob).await;
+        let member = Member::new(&room.did, &alice.did).unwrap();
+        let room_epoch = {
+            let held = room_groups::load(&state.room_groups_ks, &member)
+                .await
+                .unwrap()
+                .unwrap();
+            RoomGroup::restore(&held.snapshot).unwrap().epoch() + 1
+        };
+
+        let answered = chain_v0_2(
+            &state,
+            &alice_caller(),
+            serde_json::json!({ "roomId": room.did, "epochFloor": u32::MAX }),
+        )
+        .await;
+        let held_floor = answered["payload"]["epochFloor"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{answered}"));
+        assert_eq!(held_floor, room_epoch - 1, "{answered}");
+        assert_eq!(
+            u64::from(
+                room_groups::epoch_floor(&state.room_groups_ks, &member)
+                    .await
+                    .unwrap()
+            ),
+            room_epoch - 1
+        );
+
+        let opened = open(&state, &alice_caller(), &room.did, &current).await;
+        assert_eq!(plaintext(&opened), b"current", "{opened}");
+    }
+
+    /// **An honest relay is applied whole.** A floor below the bound — what a host serves
+    /// after a prune — is kept as relayed, and rungs at or below it go.
+    #[tokio::test]
+    async fn a_relayed_floor_below_the_held_epoch_is_applied() {
+        let (state, _d, alice, bob) = shared_vta().await;
+        let room = Party::new();
+        alice_two_epochs_in(&state, &room, &alice, &bob).await;
+        let member = Member::new(&room.did, &alice.did).unwrap();
+
+        let answered = chain_v0_2(
+            &state,
+            &alice_caller(),
+            serde_json::json!({ "roomId": room.did, "epochFloor": 1 }),
+        )
+        .await;
+        assert_eq!(answered["payload"]["epochFloor"], 1, "{answered}");
+        assert_eq!(
+            room_groups::epoch_floor(&state.room_groups_ks, &member)
+                .await
+                .unwrap(),
+            1
+        );
+        let held = room_groups::load(&state.room_groups_ks, &member)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(held.links.iter().all(|l| l.epoch > 1), "{:?}", held.links);
+    }
+
+    /// **A delegate is refused**, as at every custody task in this family: the
+    /// specification accepts this only from the party whose keys the VTA holds. The floor
+    /// it carried is not applied.
+    #[tokio::test]
+    async fn a_delegate_cannot_relay_a_floor() {
+        let (state, _d, alice, bob) = shared_vta().await;
+        let room = Party::new();
+        alice_two_epochs_in(&state, &room, &alice, &bob).await;
+        let member = Member::new(&room.did, &alice.did).unwrap();
+
+        const AGENT: &str = "did:key:z6MkAgentOfAlice";
+        let agent: vti_common::acl::AclEntry = serde_json::from_value(serde_json::json!({
+            "did": AGENT, "role": "admin", "label": null,
+            "allowed_contexts": ["alice"], "created_at": 0, "created_by": "test",
+            "kind": { "kind": "service", "serviceKind": "ai-agent" },
+        }))
+        .unwrap();
+        vti_common::acl::store_acl_entry(&state.acl_ks, &agent)
+            .await
+            .unwrap();
+        let caller = AuthClaims {
+            did: AGENT.into(),
+            ..alice_caller()
+        };
+
+        let refused = chain_v0_2(
+            &state,
+            &caller,
+            serde_json::json!({ "roomId": room.did, "epochFloor": 1 }),
+        )
+        .await;
+        assert_eq!(refused["payload"]["code"], "permissionDenied", "{refused}");
+        assert_eq!(
+            room_groups::epoch_floor(&state.room_groups_ks, &member)
+                .await
+                .unwrap(),
+            0
         );
     }
 

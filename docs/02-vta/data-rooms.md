@@ -2278,6 +2278,12 @@ What it does, and what it does not:
   derive below it (`beyondChain` with an earliest epoch at or above it), and never
   takes such a rung back — not from a mirror that was not pruned, not from its
   principal. It keeps the floor in its own row, for as long as it holds the room.
+  A floor *relayed* by `rooms/keys/chain/0.2` is a bare number from the caller, so
+  the VTA takes it only from the member's own client (never a delegate) and
+  applies it only up to one below the room epoch its group is at — a prune never
+  makes the epoch a member reads at unreadable. Anything higher, which arises only
+  when the VTA lags the room, comes from the host itself through catch-up and
+  backfill.
   It is not a recall: anything already read, decrypted or exported stays, and a
   key holder that does not conform keeps what it held. A browser member
   (`vti-rooms-wasm`) applies it with `applyEpochFloor` and keeps it in its
@@ -2513,7 +2519,7 @@ and `vtc-service` — the same tasks and versions on both:
 | `rooms/keys/profile/write/0.1` | `roomOpen` capability; refused to a delegate. The persona's `write` and `curate` or `admin` (`noAuthority` before the host); clearing takes `curate` |
 | `rooms/keys/browse/0.3`, `0.4`, `0.5`, `0.6` | `roomOpen` capability; passes the host's `lastPrune` through. 0.4 lists with `rooms/records/list/0.6` (else 0.5) and passes its `RecordMetadataV3` rows through as served: `createdAt`, `bodyStoredAt`, `createdBy` (`open`, `attributed`), `kind` (`open`). 0.5 lists with list/0.7, passing `order` through, stops at `maxPages`, and answers `nextCursor` exactly when `complete` is false; `newestFirst` at a host without list/0.7 is `hostRefused`. 0.6 lists with list/0.8 (else 0.7), passing `beforeVersion` through; `beforeVersion` at a host without list/0.8 is `hostRefused`, and a listing bounded by it is never compared |
 | `rooms/keys/read/0.1`, `0.2` | `roomOpen` capability. 0.2 fetches with `rooms/records/get/0.3` (else 0.2) and passes `createdAt`, `createdBy` and `bodyStoredAt` through; `keys` reads up to 32 records, each answered on its own in `results` (`notAttempted` past 512 KiB of answers or 15 s), repairing once per batch |
-| `rooms/keys/chain/0.2` | `roomOpen` capability; applies a relayed `epochFloor` (alone or with rungs) and reports the floor held |
+| `rooms/keys/chain/0.2` | `roomOpen` capability, the member's own client only (a delegate is `permissionDenied`); applies a relayed `epochFloor` (alone or with rungs) up to one below the held room epoch, and reports the floor held |
 | `rooms/keys/backfill/0.2` | `roomOpen` capability; fetches with `rooms/epoch/chain/0.2`, applies and reports the floor |
 | `rooms/keys/present/0.2` | `roomPresent` capability + acting in the persona's context |
 | `rooms/changed/0.1` | none — a host's one-way signal to a watch's address, from a sender with no ACL entry. At a `rooms/keys/watch` address, passed on once as `rooms/keys/changed/0.1` when the transport proved the watch's host and it names the watch's room; anything else, and anything at the VTA's own DID, dropped and answered with nothing |

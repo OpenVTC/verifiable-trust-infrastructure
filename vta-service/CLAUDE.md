@@ -1029,6 +1029,11 @@ When adding a flow, add it here and a line to the root index.
   serves a rung at or below it. A member's VTA keeps the floor in its own
   `room-epoch-floor` row, discards rungs at or below it before answering, applies it in
   every chain walk (`SealedRoom::apply_epoch_floor`), and never takes such a rung back.
+  A floor relayed on `rooms/keys/chain/0.2` is the caller's bare assertion: accept it
+  only from the member's own client (`room_act::require_not_delegate`) and apply it only
+  up to `relayed_floor_bound` (one below the held room epoch) — never let a caller's
+  number discard the keys a member reads at; the host's floor comes through catch-up and
+  backfill, unbounded.
   Hosts never prune on their own. **Newest first** (`rooms/records/list/0.7`,
   `rooms/keys/browse/0.5`; #1088): a cursor is bound to its order (`v<N>` / `n<N>`) and
   refused `invalidCursor` under the other; `sinceVersion` stays a lower bound; browse 0.5
