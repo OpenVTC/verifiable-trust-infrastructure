@@ -1149,6 +1149,10 @@ const SPINE_DOCUMENT_TYPES: &[&str] = &[
     "https://trusttasks.org/spec/vtc/booking/bookings/reschedule/0.1",
     "https://trusttasks.org/spec/vtc/booking/pages/create/0.2",
     "https://trusttasks.org/spec/vtc/booking/pages/delete/0.1",
+    // Accepting and leaving a team page's hosting: the console only, signed with the member's own
+    // key — the spine refuses a portal's delegated key for both (VTI-BKG-061, 066).
+    "https://trusttasks.org/spec/vtc/booking/pages/hosts/accept/0.1",
+    "https://trusttasks.org/spec/vtc/booking/pages/hosts/leave/0.1",
     "https://trusttasks.org/spec/vtc/booking/pages/list/0.2",
     "https://trusttasks.org/spec/vtc/booking/pages/show/0.2",
     "https://trusttasks.org/spec/vtc/booking/pages/update/0.2",
