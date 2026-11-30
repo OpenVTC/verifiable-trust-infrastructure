@@ -721,7 +721,7 @@ async fn vti_evt_304_rooms_and_attachments() {
     let (status, doc) = call(
         &tv,
         &boss,
-        &format!("{SPEC}vtc/resources/create/0.1"),
+        &format!("{SPEC}vtc/resources/create/0.2"),
         json!({
             "name": "Room B", "kind": "room", "capacity": 20,
             "availability": { "timeZone": "Etc/UTC", "weekly": days.iter().map(|d| json!({ "day": d, "startTime": "00:00", "endTime": "23:30" })).collect::<Vec<_>>() },
