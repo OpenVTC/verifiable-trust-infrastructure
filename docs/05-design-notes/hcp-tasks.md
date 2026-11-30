@@ -218,7 +218,7 @@ by raising a count or growing an allowlist.
     `vta-service/tests/it/main.rs`.
   - Deps: A2 (on `StubHcp` first).
 
-- [x] **A9 — Integration tests.** *(#2874: Keyring over DIDComm through the embedded mediator; the transcript is `vta-service/tests/it/hcp_demo.transcript.golden.txt`. Since #PRNUM the agent uses its own mediator socket; the TSP relationship gate is exercised.)*
+- [x] **A9 — Integration tests.** *(#2874: Keyring over DIDComm through the embedded mediator; the transcript is `vta-service/tests/it/hcp_demo.transcript.golden.txt`. Since #2906 the agent uses its own mediator socket; the TSP relationship gate is exercised.)*
   - Acceptance: one `hcp_demo` module in the single `it` binary, file-level
     `#![cfg(feature = "hcp")]`, through `MockVta` with the `transport-harness` feature
     over TSP with real gates; the happy path and each refusal (another VID's
