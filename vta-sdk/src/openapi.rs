@@ -70,6 +70,7 @@ use vti_specs::vtc::join_requests::manifest;
 use vti_specs::vtc::members::credentials as member_credentials;
 use vti_specs::vtc::networks;
 use vti_specs::vtc::registry::{records, sync_jobs};
+use vti_specs::vtc::resources;
 use vti_specs::vtc::rooms::{
     community as rooms_community, get as rooms_get, limits::set as rooms_limits_set,
     storage::assign as rooms_storage_assign, storage::migrate as rooms_storage_migrate,
@@ -826,6 +827,46 @@ spec_types! {
     BookingSlotsList01Payload(booking::slots::list::v0_1::Payload);
     /// `vtc/booking/slots/list/0.1#response`.
     BookingSlotsList01Response(booking::slots::list::v0_1::Response);
+    /// `vtc/resources/create/0.2` payload — a resource made.
+    ResourcesCreate02Payload(resources::create::v0_2::Payload);
+    /// `vtc/resources/create/0.2#response`.
+    ResourcesCreate02Response(resources::create::v0_2::Response);
+    /// `vtc/resources/update/0.2` payload — a resource changed.
+    ResourcesUpdate02Payload(resources::update::v0_2::Payload);
+    /// `vtc/resources/update/0.2#response`.
+    ResourcesUpdate02Response(resources::update::v0_2::Response);
+    /// `vtc/resources/retire/0.1` payload — a resource retired.
+    ResourcesRetire01Payload(resources::retire::v0_1::Payload);
+    /// `vtc/resources/retire/0.1#response`.
+    ResourcesRetire01Response(resources::retire::v0_1::Response);
+    /// `vtc/resources/show/0.2` payload — one resource.
+    ResourcesShow02Payload(resources::show::v0_2::Payload);
+    /// `vtc/resources/show/0.2#response`.
+    ResourcesShow02Response(resources::show::v0_2::Response);
+    /// `vtc/resources/list/0.2` payload — resources listed.
+    ResourcesList02Payload(resources::list::v0_2::Payload);
+    /// `vtc/resources/list/0.2#response`.
+    ResourcesList02Response(resources::list::v0_2::Response);
+    /// `vtc/resources/slots/list/0.1` payload — a resource's free slots.
+    ResourcesSlotsList01Payload(resources::slots::list::v0_1::Payload);
+    /// `vtc/resources/slots/list/0.1#response`.
+    ResourcesSlotsList01Response(resources::slots::list::v0_1::Response);
+    /// `vtc/resources/bookings/book/0.1` payload — a resource booked.
+    ResourcesBookingsBook01Payload(resources::bookings::book::v0_1::Payload);
+    /// `vtc/resources/bookings/book/0.1#response`.
+    ResourcesBookingsBook01Response(resources::bookings::book::v0_1::Response);
+    /// `vtc/resources/bookings/decide/0.1` payload — a resource booking decided.
+    ResourcesBookingsDecide01Payload(resources::bookings::decide::v0_1::Payload);
+    /// `vtc/resources/bookings/decide/0.1#response`.
+    ResourcesBookingsDecide01Response(resources::bookings::decide::v0_1::Response);
+    /// `vtc/resources/bookings/cancel/0.1` payload — a resource booking cancelled.
+    ResourcesBookingsCancel01Payload(resources::bookings::cancel::v0_1::Payload);
+    /// `vtc/resources/bookings/cancel/0.1#response`.
+    ResourcesBookingsCancel01Response(resources::bookings::cancel::v0_1::Response);
+    /// `vtc/resources/bookings/list/0.1` payload — resource bookings listed.
+    ResourcesBookingsList01Payload(resources::bookings::list::v0_1::Payload);
+    /// `vtc/resources/bookings/list/0.1#response`.
+    ResourcesBookingsList01Response(resources::bookings::list::v0_1::Response);
     /// `vtc/events/attachments/add/0.1` payload — something attached to an event.
     EventsAttachmentsAdd01Payload(events::attachments::add::v0_1::Payload);
     /// `vtc/events/attachments/add/0.1#response`.
@@ -1625,6 +1666,26 @@ mod tests {
         check::<BookingPagesUpdate02Response>();
         check::<BookingSlotsList01Payload>();
         check::<BookingSlotsList01Response>();
+        check::<ResourcesCreate02Payload>();
+        check::<ResourcesCreate02Response>();
+        check::<ResourcesUpdate02Payload>();
+        check::<ResourcesUpdate02Response>();
+        check::<ResourcesRetire01Payload>();
+        check::<ResourcesRetire01Response>();
+        check::<ResourcesShow02Payload>();
+        check::<ResourcesShow02Response>();
+        check::<ResourcesList02Payload>();
+        check::<ResourcesList02Response>();
+        check::<ResourcesSlotsList01Payload>();
+        check::<ResourcesSlotsList01Response>();
+        check::<ResourcesBookingsBook01Payload>();
+        check::<ResourcesBookingsBook01Response>();
+        check::<ResourcesBookingsDecide01Payload>();
+        check::<ResourcesBookingsDecide01Response>();
+        check::<ResourcesBookingsCancel01Payload>();
+        check::<ResourcesBookingsCancel01Response>();
+        check::<ResourcesBookingsList01Payload>();
+        check::<ResourcesBookingsList01Response>();
         check::<EventsAttachmentsAdd01Payload>();
         check::<EventsAttachmentsAdd01Response>();
         check::<EventsAttachmentsEnter01Payload>();

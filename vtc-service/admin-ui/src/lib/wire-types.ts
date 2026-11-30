@@ -614,3 +614,19 @@ export type EventPollsShowPayload = Schemas["VtcEventsPollsShowV0_2Payload"];
 export type EventPollsShowResponse = Schemas["VtcEventsPollsShowV0_2Response"];
 export type EventPublicationSetPayload = Schemas["VtcEventsPublicationSetV0_1Payload"];
 export type EventPublicationSetResponse = Schemas["VtcEventsPublicationSetV0_1Response"];
+
+// ── Bookable resources (VTI-RES-001 – 063) ───────────────────────────────
+export type ResourcesCreatePayload = Schemas["VtcResourcesCreateV0_2Payload"];
+export type ResourcesCreateResponse = Schemas["VtcResourcesCreateV0_2Response"];
+export type ResourcesUpdatePayload = Schemas["VtcResourcesUpdateV0_2Payload"];
+export type ResourcesUpdateResponse = Schemas["VtcResourcesUpdateV0_2Response"];
+export type ResourcesRetireResponse = Schemas["VtcResourcesRetireV0_1Response"];
+export type ResourcesShowResponse = Schemas["VtcResourcesShowV0_2Response"];
+export type ResourcesListResponse = Schemas["VtcResourcesListV0_2Response"];
+export type ResourcesSlotsListResponse = Schemas["VtcResourcesSlotsListV0_1Response"];
+export type ResourcesBookPayload = Schemas["VtcResourcesBookingsBookV0_1Payload"];
+export type ResourcesBookResponse = Schemas["VtcResourcesBookingsBookV0_1Response"];
+export type ResourcesDecideResponse = Schemas["VtcResourcesBookingsDecideV0_1Response"];
+export type ResourcesCancelResponse = Schemas["VtcResourcesBookingsCancelV0_1Response"];
+export type ResourcesBookingsListPayload = Schemas["VtcResourcesBookingsListV0_1Payload"];
+export type ResourcesBookingsListResponse = Schemas["VtcResourcesBookingsListV0_1Response"];

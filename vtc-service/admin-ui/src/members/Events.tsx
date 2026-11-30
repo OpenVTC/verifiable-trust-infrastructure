@@ -18,6 +18,7 @@ import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Accessibility as AccessibilityIcon,
+  Boxes,
   CalendarPlus,
   Check,
   Clock,
@@ -75,6 +76,7 @@ import {
 import { DirectoryError } from "./directory-api";
 import { AttachmentsPanel, MeetingPanel, MyActions } from "./EventsMore";
 import { bookHref } from "./events-more-api";
+import { resourcesHref } from "./resources-api";
 import { Crumbs } from "./member-card";
 import "./events.css";
 
@@ -219,6 +221,9 @@ export function EventsPage() {
         <p>
           <a className="btn btn-ghost btn-sm" href={bookHref}>
             <CalendarPlus size={14} aria-hidden="true" /> Book a meeting with a member
+          </a>{" "}
+          <a className="btn btn-ghost btn-sm" href={resourcesHref}>
+            <Boxes size={14} aria-hidden="true" /> Book a room or equipment
           </a>
         </p>
       </section>

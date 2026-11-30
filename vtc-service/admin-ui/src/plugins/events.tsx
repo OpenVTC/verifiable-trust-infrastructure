@@ -15,7 +15,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, Route, Routes, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CalendarClock, CalendarDays, CalendarPlus, Vote, DoorOpen, Eye, EyeOff, Lock, Plus, RefreshCw, Trash2, UserMinus, UserPlus } from "lucide-react";
+import { Boxes, CalendarClock, CalendarDays, CalendarPlus, Vote, DoorOpen, Eye, EyeOff, Lock, Plus, RefreshCw, Trash2, UserMinus, UserPlus } from "lucide-react";
 
 import { useConfirm } from "@/components/ConfirmDialog";
 import { DataTable } from "@/components/DataTable";
@@ -84,6 +84,7 @@ import {
   PollsPage,
   PublicPageCard,
 } from "@/plugins/eventMore";
+import { EventResourcesCard, ResourceEditor, ResourcesPage } from "@/plugins/resources";
 
 const CALENDARS_KEY = [...EVENTS_KEY, "calendars"] as const;
 
@@ -98,6 +99,8 @@ export function Events() {
         <Route path="polls/:pollId" element={<PollPage />} />
         <Route path="booking" element={<BookingPagesPage />} />
         <Route path="booking/:pageId" element={<BookingPageEditor />} />
+        <Route path="resources" element={<ResourcesPage />} />
+        <Route path="resources/:resourceId" element={<ResourceEditor />} />
         <Route path=":id" element={<EventPage />} />
       </Routes>
     </section>
@@ -160,6 +163,9 @@ function EventsList() {
             </Link>
             <Link className="secondary" to="booking">
               <CalendarClock size={14} aria-hidden="true" /> My booking pages
+            </Link>
+            <Link className="secondary" to="resources">
+              <Boxes size={14} aria-hidden="true" /> Resources
             </Link>
             {runs && (
               <Link className="primary" to="new">
@@ -1387,6 +1393,7 @@ function EventPage() {
             />
           )}
           {ev.audience.scope !== "parties" && ev.status !== "draft" && <PublicPageCard ev={ev} />}
+          {ev.audience.scope !== "parties" && ev.status !== "cancelled" && <EventResourcesCard ev={ev} />}
           {ev.status === "published" && ev.audience.scope !== "parties" && (
             <section className="card form-stack">
               <h3>Cancel the event</h3>
