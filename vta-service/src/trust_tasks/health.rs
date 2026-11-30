@@ -175,10 +175,25 @@ pub(super) async fn handle_restore_status(
     if let Some(p) = provenance {
         let rfc3339 =
             |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        // `stagedBy` must be a DID. A restore committed by the offline operator
+        // before staging recorded the VTA's DID for it held the operator's
+        // `cli:` sentinel instead; that operator acts as the VTA, so report the
+        // VTA rather than fail the whole answer on its own schema.
+        let staged_by = if p.staged_by.starts_with("did:") {
+            p.staged_by
+        } else {
+            state
+                .config
+                .read()
+                .await
+                .vta_did
+                .clone()
+                .unwrap_or(p.staged_by)
+        };
         let mut record = serde_json::json!({
             "appliedAt": rfc3339(p.applied_at),
             "stagedAt": rfc3339(p.staged_at),
-            "stagedBy": p.staged_by,
+            "stagedBy": staged_by,
             "targetEnvironment": p.target_environment.to_string(),
         });
         if let Some(did) = p.source_did {
@@ -454,5 +469,52 @@ mod tests {
             !public.to_string().contains("z6MkStager"),
             "the public answer leaked the restore record: {public}"
         );
+    }
+
+    /// A restore record whose `staged_by` is the offline operator's `cli:`
+    /// sentinel — written before staging recorded the VTA's DID for it —
+    /// still answers: `stagedBy` must be a DID, so the VTA's own is reported
+    /// (the offline operator acts as the VTA), never a schema failure.
+    #[tokio::test]
+    async fn restore_status_answers_for_a_restore_the_offline_operator_staged() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        let provenance = vta_backup::restore::RestoreProvenance {
+            restore_id: "restore-cli".into(),
+            applied_at: chrono::Utc::now(),
+            staged_at: chrono::Utc::now(),
+            staged_by: "cli:setup".into(),
+            source_did: Some("did:webvh:QmOld:vta-old.example.com".into()),
+            source_environment: None,
+            target_environment:
+                vta_sdk::protocols::backup_management::types::BackupEnvironment::Plain,
+            internal_keys_lost: vec![],
+            hosted_dids_detached: vec![],
+            moved: false,
+            audited: true,
+        };
+        state
+            .keys_ks
+            .insert(vta_backup::restore::PROVENANCE_KEY, &provenance)
+            .await
+            .expect("write the provenance row");
+        let vta_did = state
+            .config
+            .read()
+            .await
+            .vta_did
+            .clone()
+            .expect("the test VTA has a DID");
+
+        let did = seed_acl(&state, 0x68, Role::Admin, vec![]).await;
+        let body = signed_body(
+            &state,
+            0x68,
+            vta_sdk::trust_tasks::TASK_VTA_RESTORE_STATUS_0_1,
+        )
+        .await;
+        let resp = dispatch(&state, &claims(&did, Role::Admin, vec![]), &body).await;
+        let p = &resp["payload"];
+        assert_eq!(p["restored"], true, "{resp}");
+        assert_eq!(p["restore"]["stagedBy"], vta_did.as_str(), "{resp}");
     }
 }
