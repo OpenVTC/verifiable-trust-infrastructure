@@ -2646,6 +2646,39 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            // VTI-EVT-295: enrolment for an anonymous feedback form's class.
+            uris::TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_2,
+            checked!(
+                specs::vta::pcs::member::enrol_request::v0_2::Payload,
+                specs::vta::pcs::member::enrol_request::v0_2::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY, "memberDid": MEMBER_DID,
+                    "parameters": { "suite": "ps-ddh-bls12381", "pcsIdentity": PCS_B58,
+                        "classLabel": "feedback/fbk_QuietMeetingForm01", "floor": 10 },
+                    "form": { "formId": "fbk_QuietMeetingForm01", "eventId": "evt_QuietMeetingNov2026",
+                        "questions": [{ "questionId": "overall", "label": "How was it?", "kind": "rating", "scale": 5 }],
+                        "mode": "anonymous", "state": "open", "closesAt": "2026-12-30T18:30:00Z",
+                        "anonymity": { "suite": "ps-ddh-bls12381", "pcsIdentity": PCS_B58,
+                            "classLabel": "feedback/fbk_QuietMeetingForm01", "floor": 10 } } }),
+                json!({ "document": {
+                    "id": "urn:uuid:5a1e7c3d-2b9f-4e6a-8d01-7c4b2e9f6a14",
+                    "type": "https://trusttasks.org/spec/vtc/events/feedback/enrol/0.1",
+                    "issuer": MEMBER_DID, "recipient": PCS_COMMUNITY, "issuedAt": TS,
+                    "payload": { "formId": "fbk_QuietMeetingForm01", "pcsIdentity": PCS_B58,
+                        "request": PCS_B58 } } })
+            ),
+        ),
+        (
+            uris::TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_2,
+            checked!(
+                specs::vta::pcs::member::enrol_accept::v0_2::Payload,
+                specs::vta::pcs::member::enrol_accept::v0_2::Response,
+                json!({ "contextId": "personal", "community": PCS_COMMUNITY,
+                    "response": { "formId": "fbk_QuietMeetingForm01",
+                        "classLabel": "feedback/fbk_QuietMeetingForm01", "preCredential": PCS_B58 } }),
+                json!({ "classes": ["feedback/fbk_QuietMeetingForm01"] })
+            ),
+        ),
+        (
             uris::TASK_VTA_PCS_MEMBER_ATTEST_0_1,
             checked!(
                 specs::vta::pcs::member::attest::v0_1::Payload,

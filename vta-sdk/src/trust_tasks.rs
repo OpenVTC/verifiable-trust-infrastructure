@@ -2532,13 +2532,27 @@ pub const TASK_VTA_PCS_VOTER_READ_0_7: &str =
     <vti_specs::vta::pcs::voter::read::v0_7::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/pcs/member/enrol-request/0.1` — blinded requests for the community's event classes,
-/// as a `vtc/events/classes/enrol` request signed as the member (VTI-EVT-212).
+/// as a `vtc/events/classes/enrol` request signed as the member (VTI-EVT-212). Superseded by
+/// 0.2, still served.
+#[allow(deprecated)]
 pub const TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1: &str =
     <vti_specs::vta::pcs::member::enrol_request::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `vta/pcs/member/enrol-request/0.2` — as 0.1, or given `form` the blinded request for an
+/// anonymous feedback form's class, as a `vtc/events/feedback/enrol` request (VTI-EVT-295).
+pub const TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_2: &str =
+    <vti_specs::vta::pcs::member::enrol_request::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `vta/pcs/member/enrol-accept/0.1` — unblind the community's answer into class credentials.
+/// Superseded by 0.2, still served.
+#[allow(deprecated)]
 pub const TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_1: &str =
     <vti_specs::vta::pcs::member::enrol_accept::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/pcs/member/enrol-accept/0.2` — as 0.1, or the answer to `vtc/events/feedback/enrol`:
+/// a feedback form's credential, kept until the form closes (VTI-EVT-295).
+pub const TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_2: &str =
+    <vti_specs::vta::pcs::member::enrol_accept::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/pcs/member/attest/0.1` — an anonymous or persona events document, with its attestation
 /// to the event's identity (VTI-EVT-213 – 215, 230). Superseded by 0.2, still served.
@@ -3283,7 +3297,9 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_PCS_VOTER_READ_0_6,
     TASK_VTA_PCS_VOTER_READ_0_7,
     TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1,
+    TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_2,
     TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_1,
+    TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_2,
     TASK_VTA_PCS_MEMBER_ATTEST_0_1,
     TASK_VTA_PCS_MEMBER_ATTEST_0_2,
     TASK_VTA_PCS_VOTER_ACCEPT_0_1,

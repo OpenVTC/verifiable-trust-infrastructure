@@ -714,13 +714,25 @@ digest = "sha256:a7881fd5f70f25de7fbd57ea3ac5db9aa358911cd02d93570e2f2d4c52b7a5d
 slug = "vta/pcs/member/enrol-accept"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/pcs/member/enrol-accept/0.1"
-digest = "sha256:872503d9ced540085283a47123991c8a91faee503a11f9a471d83c675f319408"
+digest = "sha256:31f7cfcc89dcc7f7ca3a6a0ce7c8c61e56dc9ca4ae1465aed5af272ffd5e31b3"
+
+[[task]]
+slug = "vta/pcs/member/enrol-accept"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vta/pcs/member/enrol-accept/0.2"
+digest = "sha256:72ccef85c57df7fe4d4c83213ce434c16489c7b56c80237682d967bfb1ca330c"
 
 [[task]]
 slug = "vta/pcs/member/enrol-request"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/pcs/member/enrol-request/0.1"
-digest = "sha256:d88fa3c744591fc413c4bb0d1c323b39ef9b14170cc557dfe3402d948d55b115"
+digest = "sha256:dc78f77af3b126af2049a2299bba24e001ab93a6ce52fcf5d990c755630671a2"
+
+[[task]]
+slug = "vta/pcs/member/enrol-request"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vta/pcs/member/enrol-request/0.2"
+digest = "sha256:44ebd5e9e55cf8f2cafd3cb0ff582a20a3424fe4c65b4dbb8849da91ae49435e"
 
 [[task]]
 slug = "vta/pcs/prove"

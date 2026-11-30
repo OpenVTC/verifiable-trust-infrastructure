@@ -292,8 +292,19 @@ persona registration for community events, gated on `pcs-voter` in the context.
    `notAnonymous`. The seat operations `seatReserve` and `seatRelease` (VTI-EVT-309) work the
    same way for a session of an anonymous event: the payload names `sessionId`, never the
    event, and the documents are `vtc/events/sessions/seats/anonymous/reserve` and `release`.
-   `feedbackAnswer`, which 0.2 also declares, is refused `operationInvalid` until it is built.
-   0.1 is still served and declares no board or seat operation.
+   `feedbackAnswer` (VTI-EVT-295) takes `form` instead of `event`: the answer is attested to the
+   form's own identity under the form's class credential, bound to
+   `vtc/events/feedback/anonymous/answer`, its `id` and a one-time key (`notAnonymousForm` for
+   a form that is not `anonymous`, `noCredential` before enrolling for it). 0.1 is still served
+   and declares no board, seat or feedback operation.
+5. `enrol-request/0.2` and `enrol-accept/0.2` also enrol for an anonymous feedback form's class
+   (`feedback/<formId>`): given `form`, one blinded request and the
+   `vtc/events/feedback/enrol` request, signed as `signAs` (a persona) or the member — or, given
+   `event` (an anonymous event's form), carrying an attestation to the event under the
+   registration's tag and signed by a key made for it alone. The form's `anonymity` names no
+   verification key, so the engine takes `parameters.verificationKey` where the client passes
+   one, else the key its period credentials were issued under. A form's credential is kept
+   apart from the period's classes and dropped once the form closes.
 
 The cryptography is `vti_vetting_pcs::events`: new, **unaudited** protocol code over the audited
 PCS primitives.

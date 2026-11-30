@@ -733,8 +733,8 @@ find-a-time hosted by a person across communities.
     answers are deleted on the retention schedule, keeping aggregates; personas and guests
     may answer and are shown as such. **Built at the community** (VTI-EVT-290 – 299,
     VTI-NTF-076; `docs/03-vtc/events.md` § Feedback forms): every mode, the anonymous form's own
-    identity, class and blind enrolment; the member's VTA half of an anonymous answer
-    (`vta/pcs/member/attest` 0.2 `feedbackAnswer`, `enrol-request`/`enrol-accept` 0.2) and the
+    identity, class and blind enrolment; and the member's VTA half of an anonymous answer
+    (`vta/pcs/member/attest` 0.2 `feedbackAnswer`, `enrol-request`/`enrol-accept` 0.2). The
     console and portal screens are not yet.
 22. **Multi-session events are one event with sessions.** Sessions (tracks, rooms, times
     within the event's span, their own access details and optional capacity) are child
