@@ -165,9 +165,17 @@ impl TspDemux {
         self.pending.lock().await.clear();
     }
 
-    /// Pull the correlation keys out of an outbound request document: its `id`
-    /// (what a threaded `#response` sets `threadId` to) and any
-    /// `payload.nonce` (the fallback an unthreaded responder echoes).
+    /// Pull the correlation keys out of an outbound request document: the
+    /// thread its reply will carry, and any `payload.nonce` (the fallback an
+    /// unthreaded responder echoes).
+    ///
+    /// The thread is the request's own `threadId` when it has one, else its
+    /// `id`: a responder's `threadId` is the request's `threadId`, falling back
+    /// to its `id` (`TrustTask::respond_with`). Keying on `id` alone left a
+    /// request that continues a thread (an HCP grant request and its
+    /// resubmission, a notice's acknowledgement) unable to recognise its own
+    /// reply, so it timed out. The `id` is still required: a document without
+    /// one is malformed.
     ///
     /// Returns `String` errors, not `Box<dyn Error>` — see [`crate::session`]'s
     /// `await_reply` note: a boxed error is not `Send`, and one living across an
@@ -178,7 +186,11 @@ impl TspDemux {
         let request_id = parsed
             .get("id")
             .and_then(|v| v.as_str())
-            .ok_or("TSP request document has no `id` to correlate its reply on")?
+            .ok_or("TSP request document has no `id` to correlate its reply on")?;
+        let request_id = parsed
+            .get("threadId")
+            .and_then(|v| v.as_str())
+            .unwrap_or(request_id)
             .to_string();
         let nonce = parsed
             .get("payload")
@@ -198,7 +210,8 @@ impl TspDemux {
 /// from the raw inner document.
 ///
 /// Correlation is the Trust-Task `threadId`, which a responder sets to the
-/// request's `id` (`doc.respond_with`). The echoed `payload.nonce` is accepted
+/// request's `threadId`, or its `id` when it has none (`doc.respond_with`);
+/// [`TspDemux::request_keys`] chooses which, and `request_id` is that key. The echoed `payload.nonce` is accepted
 /// as a fallback for a responder that replies with a fresh document rather than
 /// a threaded `#response`.
 ///
@@ -389,6 +402,24 @@ mod tests {
         let (id, nonce) = TspDemux::request_keys(&serde_json::to_vec(&doc).unwrap()).unwrap();
         assert_eq!(id, "urn:uuid:req-1");
         assert_eq!(nonce.as_deref(), Some("n-1"));
+    }
+
+    /// A request continuing a thread is answered on that thread, not on its own
+    /// `id` (`TrustTask::respond_with`), so its reply is keyed by `threadId`.
+    #[test]
+    fn request_keys_reads_the_thread_a_threaded_request_is_answered_on() {
+        let doc = json!({ "id": "urn:uuid:req-1", "threadId": "urn:uuid:thread-1" });
+        let (key, nonce) = TspDemux::request_keys(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert_eq!(key, "urn:uuid:thread-1");
+        assert_eq!(nonce, None);
+        assert!(correlates(
+            &json!({ "threadId": "urn:uuid:thread-1" }),
+            &key,
+            None
+        ));
+        // Still a request: the thread alone, with no `id`, is refused.
+        let doc = json!({ "threadId": "urn:uuid:thread-1" });
+        assert!(TspDemux::request_keys(&serde_json::to_vec(&doc).unwrap()).is_err());
     }
 
     /// A document with no `id` has nothing to correlate a reply on, so it is
