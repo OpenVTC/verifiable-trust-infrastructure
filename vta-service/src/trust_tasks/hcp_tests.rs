@@ -1318,6 +1318,79 @@ async fn hcp_9_6_a_redelivered_create_gets_the_original_answer_and_one_event() {
     assert_eq!(created, 1);
 }
 
+/// The raw body `seed`'s `doc` is answered with over DIDComm.
+async fn didcomm_raw(vta: &Vta, seed: u8, doc: &TrustTask<Value>) -> Vec<u8> {
+    transport::with_binding(
+        "didcomm",
+        accept_from_proven_sender(
+            &vta.state,
+            &did(seed),
+            &bytes(doc),
+            TransportConfidentiality::EndToEnd,
+        ),
+    )
+    .await
+    .body
+}
+
+/// The text of the `"entry":` member's value in a create's raw answer, as
+/// sent: balanced braces from its first `{`, strings respected.
+fn raw_entry(body: &[u8]) -> String {
+    let text = std::str::from_utf8(body).unwrap();
+    let start = text.find("\"entry\":").expect("an entry member") + "\"entry\":".len();
+    let rest = &text[start..];
+    let open = rest.find('{').unwrap();
+    let (mut depth, mut in_str, mut esc) = (0usize, false, false);
+    for (i, c) in rest[open..].char_indices() {
+        match (in_str, esc, c) {
+            (true, true, _) => esc = false,
+            (true, false, '\\') => esc = true,
+            (true, false, '"') => in_str = false,
+            (false, _, '"') => in_str = true,
+            (false, _, '{') => depth += 1,
+            (false, _, '}') => {
+                depth -= 1;
+                if depth == 0 {
+                    return rest[open..=open + i].to_owned();
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unbalanced entry");
+}
+
+/// trust-tasks-tf #1421 (a whole `Entry` lost on a typed JSON round trip):
+/// the duplicate-execution record keeps a create's answer as the JSON it
+/// sent and replays it, never read back through the generated response type.
+/// A re-delivered create is answered with a byte-identical `Entry`, carrying
+/// the person's own `subject.id` (HCP 3.4), not the junk one it was sent.
+#[tokio::test]
+async fn hcp_9_6_a_redelivered_create_replays_a_byte_identical_entry() {
+    let vta = vta().await;
+    let mut body = entry(None);
+    body["subject"]["id"] = json!("urn:x:junk-the-provider-ignores");
+    let doc = document(&vta, ADMIN, uris::TASK_HCP_ENTRIES_CREATE_0_1, body, None);
+    let first = didcomm_raw(&vta, ADMIN, &doc).await;
+    let again = didcomm_raw(&vta, ADMIN, &doc).await;
+    let entry = raw_entry(&first);
+    assert_eq!(entry, raw_entry(&again), "the replayed Entry differs");
+    let parsed: Value = serde_json::from_str(&entry).unwrap();
+    assert!(
+        parsed["id"].is_string() && parsed["record"]["version"] == 1,
+        "{entry}"
+    );
+    let person = parsed["subject"]["id"].as_str().unwrap();
+    assert!(person.starts_with("urn:vti:hcp:subject:"), "{entry}");
+    assert_eq!(
+        parsed["record"]["provenance"]["assertedBy"]["id"].as_str(),
+        Some(person)
+    );
+    assert!(!entry.contains("junk"), "{entry}");
+    // The whole signed answer is replayed as sent, byte for byte.
+    assert_eq!(first, again);
+}
+
 // ---- the governance reads (A6) --------------------------------------------------
 
 /// HCP 8.3, 8.6, 6.1.9: a Context Client never reads the log or the summary —

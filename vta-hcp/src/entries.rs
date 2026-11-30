@@ -22,6 +22,18 @@
 //!   admin DID); a write under a token needs `write` on every category it
 //!   names (the spine's per-request check, [`crate::check::Demand::write`])
 //!   and must be about the grant's subject.
+//! - HCP 3.4, the suite's `hcp/entries/create` ("`subject.id` is the
+//!   per-client pseudonym from its grant"): each party sees the Context
+//!   Subject only through its own pseudonym. The person's own id, as the
+//!   Management Client sees it, is the same pairwise construction every
+//!   client gets, keyed by the resolved Management Client's DID
+//!   ([`person_subject_id`]). A tokenless create is stored under that id
+//!   whatever `subject.id` it carried, `assertedBy` is that id, and the
+//!   `context.created` row names the person by it, never by the admin DID.
+//!   The request's own `subject.id` is ignored, not checked: Keyring cannot
+//!   compute an HMAC under the VTA's secret, so it learns its id from the
+//!   first create's answer. This is the VTA's reading, pending HCP
+//!   confirmation (the demo contract, §2 item 10 and "Questions to raise").
 //! - HCP 5.2.4: an entry's versions are linear, from 1. V0 has no revise, so
 //!   every entry is version 1.
 //! - VTI-AUD-003: `context.created` is recorded before the entry is stored,
@@ -44,7 +56,7 @@ use chrono::{DateTime, Duration, Timelike, Utc};
 use serde_json::{Value, json};
 
 use crate::check::VerifiedGrant;
-use crate::ctx::HcpCtx;
+use crate::ctx::{HcpCtx, ManagementAuthority};
 use crate::error::{HcpError, OutsideGrantCause};
 use crate::events::{self, EventOutcome, HcpEvent, HcpEventKind};
 use crate::model::{EntryAuthorRecord, EntryRecord, GrantId};
@@ -105,6 +117,17 @@ pub(crate) fn provider_id(ctx: &HcpCtx<'_>) -> String {
         .provider_id
         .clone()
         .unwrap_or_else(|| UNCONFIGURED_PROVIDER.to_owned())
+}
+
+/// The person's own `subject.id` as the Management Client `by` sees it
+/// (HCP 3.4): the pairwise id of the resolved Management Client's DID, the
+/// same keyed hash every client's pseudonym is. Stable across restores
+/// (custody rule 8), and equal to no client's.
+pub async fn person_subject_id(
+    ctx: &HcpCtx<'_>,
+    by: &ManagementAuthority,
+) -> Result<String, HcpError> {
+    ctx.keys().pairwise_subject_id(by.admin()).await
 }
 
 fn read<T: serde::de::DeserializeOwned>(what: &str, v: Value) -> Result<T, HcpError> {
@@ -177,20 +200,26 @@ pub(crate) fn disclosure_json(
 }
 
 /// A stored entry whole, with the provider-assigned members (HCP 4.2,
-/// 5.2.3): what the Management Client receives.
-async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<Value, HcpError> {
+/// 5.2.3): what the Management Client receives. For the person's own entry,
+/// `subject.id`, `assertedBy` and the Management Client's operator are the
+/// person's own id ([`person_subject_id`]), never the admin DID.
+pub(crate) async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<Value, HcpError> {
     let write = serde_json::to_value(&entry.write)
         .map_err(|e| HcpError::Internal(format!("stored entry: {e}")))?;
-    let subject_id = write.pointer("/subject/id").cloned().unwrap_or(Value::Null);
+    let mut subject = write.get("subject").cloned().unwrap_or(Value::Null);
     let (submitted_by, authorized_under) = match &entry.author {
-        EntryAuthorRecord::Person { admin } => (
-            json!({
-                "id": admin.as_str(),
-                "name": MANAGEMENT_CLIENT_NAME,
-                "operator": { "id": admin.as_str(), "name": MANAGEMENT_CLIENT_OPERATOR },
-            }),
-            admin.to_string(),
-        ),
+        EntryAuthorRecord::Person { admin } => {
+            let person = ctx.keys().pairwise_subject_id(admin).await?;
+            subject = json!({ "id": person });
+            (
+                json!({
+                    "id": admin.as_str(),
+                    "name": MANAGEMENT_CLIENT_NAME,
+                    "operator": { "id": person, "name": MANAGEMENT_CLIENT_OPERATOR },
+                }),
+                admin.to_string(),
+            )
+        }
         EntryAuthorRecord::Client { client, grant_id } => {
             let reg = ctx.stores().client(client).await?;
             let (name, operator) = match reg {
@@ -212,6 +241,7 @@ async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<Value, HcpE
         #[allow(unreachable_patterns)]
         _ => return Err(HcpError::Internal("unknown entry author".into())),
     };
+    let subject_id = subject.get("id").cloned().unwrap_or(Value::Null);
     let asserted_at = write
         .pointer("/record/provenance/assertedAt")
         .and_then(Value::as_str)
@@ -224,7 +254,7 @@ async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<Value, HcpE
         "schema": ENTRY_SCHEMA,
         "id": entry.id.as_str(),
         "type": [ENTRY_TYPE],
-        "subject": write.get("subject").cloned().unwrap_or(Value::Null),
+        "subject": subject,
         "content": write.get("content").cloned().unwrap_or(Value::Null),
         "assertion": write.get("assertion").cloned().unwrap_or(Value::Null),
         "classification": write.get("classification").cloned().unwrap_or(Value::Null),
@@ -281,19 +311,21 @@ pub async fn create(
     author: EntryAuthor,
     payload: entries_create::Payload,
 ) -> Result<entries_create::Response, HcpError> {
-    let (author_rec, grant) = match author {
+    let (author_rec, grant, person) = match author {
         EntryAuthor::Grant(g) => (
             EntryAuthorRecord::Client {
                 client: g.client().clone(),
                 grant_id: g.grant_id(),
             },
             Some(*g),
+            None,
         ),
         EntryAuthor::Person(m) => (
             EntryAuthorRecord::Person {
                 admin: m.admin().clone(),
             },
             None,
+            Some(person_subject_id(ctx, &m).await?),
         ),
         #[allow(unreachable_patterns)]
         _ => return Err(HcpError::Internal("unknown entry author".into())),
@@ -315,6 +347,9 @@ pub async fn create(
         if let Some(g) = &grant_id {
             ev = ev.with_grant(g);
         }
+        if let Some(p) = &person {
+            ev = ev.with_subject(p);
+        }
         async move {
             events::record_best_effort(ctx, &ev).await;
             Err(err)
@@ -323,6 +358,15 @@ pub async fn create(
 
     let mut write = payload;
     write.access_token = None;
+    // The person's own write is stored under the person's own id, whatever
+    // `subject.id` it carried (HCP 3.4; the module's requirements). Done
+    // before the re-delivery comparison, so a re-delivered document compares
+    // equal however it named the subject.
+    if let Some(p) = &person {
+        write.subject.id = p
+            .parse()
+            .map_err(|e| HcpError::Internal(format!("person subject id: {e}")))?;
+    }
     let write_json = serde_json::to_value(&write)
         .map_err(|e| HcpError::Internal(format!("create payload: {e}")))?;
     if let Err(e) = check_write(&write_json) {
@@ -356,6 +400,9 @@ pub async fn create(
             .with_grant(&g.grant_id())
             .with_client(g.client())
             .with_refs(vec![r#ref]);
+    }
+    if let Some(p) = &person {
+        ev = ev.with_subject(p);
     }
     events::record(ctx, &ev).await?;
     let record = EntryRecord::new(id.clone(), write, author_rec, ctx.now());

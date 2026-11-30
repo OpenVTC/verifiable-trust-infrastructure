@@ -345,6 +345,166 @@ async fn hcp_9_6_a_redelivered_create_gets_the_original_answer_and_no_second_eve
     assert_eq!(h.stores.entries().await.unwrap().len(), 1);
 }
 
+// ---- the person's own subject id ----------------------------------------------
+
+/// The person's own id, as the Management Client (the enrolled admin DID)
+/// sees it: the pairwise construction every client gets.
+async fn person_id() -> String {
+    TestKeys
+        .pairwise_subject_id(&Vid::new(ADMIN))
+        .await
+        .unwrap()
+}
+
+/// HCP 3.4: a tokenless create is stored under the person's own id whatever
+/// `subject.id` it carried; the answered `Entry` shows that id as `subject.id`,
+/// `assertedBy` and the Management Client's operator, never the admin DID; two
+/// creates carry the same id; and the `context.created` row (and the audit
+/// event the person reads) names the person by it.
+#[tokio::test]
+async fn hcp_3_4_the_persons_create_is_stored_under_the_persons_own_id() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let person = person_id().await;
+
+    let mut junk = write("Vegetarian", &["preferences"]);
+    junk["subject"]["id"] = json!("urn:x:junk-the-provider-ignores");
+    let first = person_creates(&h, &admin_doc(), junk, now).await.unwrap();
+    assert_valid(&first);
+    let first = serde_json::to_value(first).unwrap();
+    let e = &first["entry"];
+    assert_eq!(e["subject"]["id"], person.as_str(), "{e:#}");
+    let prov = &e["record"]["provenance"];
+    assert_eq!(prov["assertedBy"]["id"], person.as_str());
+    assert_eq!(prov["submittedByClient"]["operator"]["id"], person.as_str());
+    assert_eq!(
+        prov["submittedByClient"]["id"], ADMIN,
+        "the client is the admin DID"
+    );
+    assert!(
+        !e["subject"].to_string().contains(ADMIN),
+        "the person is never the admin DID"
+    );
+
+    // A second create, carrying the id the first answered, gets the same id.
+    let mut learned = write("Window seat", &["preferences"]);
+    learned["subject"]["id"] = e["subject"]["id"].clone();
+    let second = person_creates(&h, &admin_doc(), learned, now)
+        .await
+        .unwrap();
+    let second = serde_json::to_value(second).unwrap();
+    assert_eq!(second["entry"]["subject"]["id"], person.as_str());
+
+    let stored = h.stores.entries().await.unwrap();
+    assert_eq!(stored.len(), 2);
+    for entry in &stored {
+        assert_eq!(entry.write.subject.id.as_str(), person.as_str());
+    }
+
+    let created = rows(&h, HcpEventKind::ContextCreated, EventOutcome::Success).await;
+    assert_eq!(created.len(), 2);
+    let o = admin_doc();
+    let by = ManagementAuthority::from_enrolled_admin(&o, &Vid::new(ADMIN)).unwrap();
+    for row in &created {
+        assert_eq!(row.event.subject.as_deref(), Some(person.as_str()));
+        assert_eq!(row.actor, ADMIN, "the admin DID is the actor only");
+        let ev = crate::audit::event_json(&h.ctx(&o, now), &by, row)
+            .await
+            .unwrap();
+        assert_eq!(
+            ev["participants"]["authorizingPrincipal"]["id"],
+            person.as_str()
+        );
+    }
+}
+
+/// HCP 3.4: the person's id joins no client: it differs from every client's
+/// pairwise id for the same person, and a client's create under its grant is
+/// still checked against, and stored under, its grant's subject.
+#[tokio::test]
+async fn hcp_3_4_the_persons_id_is_no_clients_and_a_client_is_still_checked() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let person = person_id().await;
+    let issued = issue(&h, "t-p", now).await;
+    assert_ne!(person, issued.grant.subject.id.as_str());
+    for client in [AGENT, crate::tests::OTHER] {
+        let theirs = TestKeys
+            .pairwise_subject_id(&Vid::new(client))
+            .await
+            .unwrap();
+        assert_ne!(person, theirs, "{client}");
+    }
+
+    let origin = agent_origin("t-p");
+    let ctx = h.ctx(&origin, now);
+    let grant = || async {
+        verify_grant(&ctx, &issued.token, &Demand::write("preferences"))
+            .await
+            .unwrap()
+    };
+    // The person's id is not the client's pseudonym: refused as before.
+    let mut body = write("x", &["preferences"]);
+    body["subject"]["id"] = json!(person);
+    let err = VtaHcp
+        .create_entry(
+            &ctx,
+            EntryAuthor::Grant(Box::new(grant().await)),
+            payload(body),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        HcpError::OutsideGrant(OutsideGrantCause::Subject)
+    ));
+    assert_create_refused(&h, &err, StandardCode::PermissionDenied, "Subject").await;
+
+    // Under its own pseudonym it writes, and the entry keeps that pseudonym.
+    let mut body = write("y", &["preferences"]);
+    body["subject"]["id"] = json!(issued.grant.subject.id.as_str());
+    body["accessToken"] = json!(issued.token.expose());
+    VtaHcp
+        .create_entry(
+            &ctx,
+            EntryAuthor::Grant(Box::new(grant().await)),
+            payload(body),
+        )
+        .await
+        .unwrap();
+    let stored = h.stores.entries().await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        stored[0].write.subject.id.as_str(),
+        issued.grant.subject.id.as_str()
+    );
+    let row = &rows(&h, HcpEventKind::ContextCreated, EventOutcome::Success).await[0];
+    assert!(
+        row.event.subject.is_none(),
+        "a client's row names no person"
+    );
+}
+
+/// The answer path keeps the JSON it built: the `Entry` the Management Client
+/// is answered is exactly the provider's JSON for the stored entry, with
+/// nothing dropped by the generated type it is carried in (trust-tasks-tf
+/// #1421: an `anyOf` response member could lose a whole `Entry` when *read*;
+/// the provider never reads one, it only writes one).
+#[tokio::test]
+async fn hcp_5_2_3_the_answered_entry_is_the_providers_json_whole() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let origin = admin_doc();
+    let r = person_creates(&h, &origin, write("Vegetarian", &["preferences"]), now)
+        .await
+        .unwrap();
+    let stored = h.stores.entries().await.unwrap();
+    let built = crate::entries::entry_json(&h.ctx(&origin, now), &stored[0])
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_value(r).unwrap()["entry"], built);
+}
+
 #[tokio::test]
 async fn vti_aud_003_a_create_or_query_is_refused_when_its_audit_row_cannot_be_written() {
     let mut h = Harness::new();
