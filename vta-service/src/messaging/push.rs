@@ -106,13 +106,18 @@ pub async fn push_trust_task_until_answered(
 }
 
 /// One pass over every push: settle, escalate, and expire. Then, with `hcp`,
-/// record the end of every revocation notice the engine has stopped sending
-/// for 24 hours after its first attempt (`vta_hcp::notify::expire_due`).
+/// queue again every revocation notice still owed that no push carries
+/// (`trust_tasks::hcp::requeue_notices`), and record the end of every one the
+/// engine has stopped sending for 24 hours after its first attempt
+/// (`vta_hcp::notify::expire_due`).
 pub async fn sweep(state: &AppState) -> Result<(), AppError> {
     let wiring = state.didcomm_bridge.push_wiring();
     let swept = trust_task_push::sweep(&context(state, &wiring)).await;
     #[cfg(feature = "hcp")]
-    crate::trust_tasks::hcp::expire_notices(state).await;
+    {
+        crate::trust_tasks::hcp::requeue_notices(state).await;
+        crate::trust_tasks::hcp::expire_notices(state).await;
+    }
     swept
 }
 

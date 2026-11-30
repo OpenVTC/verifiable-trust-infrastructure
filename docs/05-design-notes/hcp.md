@@ -147,7 +147,7 @@ in more detail; `vta-service/CLAUDE.md` ("HCP provider") keeps the spine's.
 | A3 | The person's approval is spent only by an issued grant, and every change to a hold or a notice is a compare-and-set, so racing requests issue one grant, ask the person once and record `revocation.notified` once (X4's review, M1 and L1–L4) | `vta_hcp::request::{first_submission, resubmission, issue}`; `vta_hcp::store::HcpStores::{insert_hold, replace_hold, replace_notice}`; `vta_hcp::notify`; `trust_tasks::hcp::handle_grants_request` (the approval put back after a failed issue) |
 | A3 | The client is registered at approval, never from the request, its `issuer` VID the notice VID (decision 10, question 52) | `vta_hcp::request::record_decision`; `trust_tasks::hcp::consent_decided` |
 | A5 | A revoke takes effect at once and is never charged, rate-limited or gated (decision 8, HCP 6.2.1); a repeat succeeds quietly, an unknown grant is `permissionDenied` | `vta_hcp::revoke::revoke_grant`; `trust_tasks::UNCONDITIONED_URIS` (`hcp_decision_8_unconditioned_census`) |
-| A5 | A notice goes only to a client holding a disclosed entry, at its registered VID; a fresh document per attempt, one `noticeId`, one retry owner; delivered means acknowledged by that VID; nothing after 24 hours (§8) | `vta_hcp::revoke::holds_disclosed_entries`, `vta_hcp::notify`; `trust_tasks::hcp::{send_notice, notice_still_owed, handle_notice_answer, notice_error, expire_notices}`; `messaging::push::push_trust_task_until_answered` |
+| A5 | A notice goes only to a client holding a disclosed entry, at its registered VID; a fresh document per attempt, one `noticeId`, one retry owner; delivered means acknowledged by that VID; nothing after 24 hours (§8) | `vta_hcp::revoke::holds_disclosed_entries`, `vta_hcp::notify`; `trust_tasks::hcp::{send_notice, requeue_notices, notice_still_owed, handle_notice_answer, notice_error, expire_notices}`; `messaging::push::push_trust_task_until_answered` |
 | A8 | The agent client has no ACL entry and is admitted only to `grants/request`, `entries/query` and the notice acknowledgement, after the ACL refused it, on a zero-authority claim (§4.3, decision 6) | `trust_tasks::hcp::is_context_client_task`; `messaging/auth.rs` |
 | A8 | Governance and a tokenless `entries/create` answer only the enrolled admin DID, the Management Client a held request is put to (§4.4, decision 7) | `trust_tasks::hcp::{management_authority, management_client}`; `ManagementAuthority::from_enrolled_admin` |
 | A8 | `hcp/*` over REST is `permissionDenied`; a missing proof is refused before any HCP code (decision 5, question 53) | `trust_tasks::hcp::refuse_unbound`; the spine's specification-policy check |
@@ -675,7 +675,12 @@ notice (HCP 6.2.2, 6.2.3).
   4 hours) until `PushReissuer::still_owed` says the notice is answered or the
   24 hours pass. There is no second retry loop (see
   [retry-and-idempotency.md](retry-and-idempotency.md)); the provider's
-  `notify::expire_due`, run on the engine's sweep, only records the end.
+  `notify::expire_due`, run on the engine's sweep, only records the end. A
+  first attempt that could not be queued (no VTA DID yet, a signing failure,
+  no transport) is queued again by that sweep through the same engine: a
+  notice still pending inside its 24 hours that no unsettled push carries
+  (`notify::unsent`, `trust_tasks::hcp::requeue_notices`); the 24 hours still
+  run from the first attempt.
 - **Fresh document per attempt, stable `noticeId`.** Each attempt is re-signed
   with a new `id` and `issuedAt` (`PushReissuer`, on every scheduled attempt
   of such a push, not only past the acceptance window), so the
@@ -844,7 +849,7 @@ purge declared. No bare keyspace literals.
 |---|---|---|
 | `hcp_grants` | Grants (HCP 6.1.5): status, client, purposes, expiry | Backed up; a restored grant comes back suspended, because no token hash or hold is restored with it |
 | `hcp_clients` | Client registrations made at the person's first approval (§5.2): the confirmed name, the Client Operator, the notice VID | Backed up |
-| `hcp_tokens` | SHA-256 of each token → grant | Excluded: never restored |
+| `hcp_tokens` | SHA-256 of each token → grant, until the grant ends (revoked, or past `expiresAt`), when the VTA's sweep forgets it (`vta_hcp::check::sweep_ended_tokens`, `operations::hcp::sweep_loop`); a forgotten token answers `hcp:invalidToken` as an unknown one does | Excluded: never restored |
 | `hcp_tombstones` | Revoked grant ids; never removed within one store | Backed up. A restore of an older backup can lose tombstones written after it; that is harmless, since token hashes and holds are never restored, so a restored grant has no way in until it expires |
 | `hcp_holds` | Held `grants/request` by (`threadId`, `issuer`), and ended threads for as long as a resubmission on them would be accepted (§5.2): until the hold's 300 seconds, the approval's 600-second collection window and the one-hour resubmission window have passed (`vta_hcp::request::remembered_until`), when the VTA's sweep forgets the hold and its `consent:` row (`operations::hcp::sweep_loop`); a request on the thread after that is a new request | Excluded |
 | `hcp_entries` | Entries, with linear versions | Backed up |

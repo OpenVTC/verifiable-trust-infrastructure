@@ -17,6 +17,12 @@
 //! - 24 hours pass after the first attempt with neither ([`expire_due`]):
 //!   `revocation.notified`, `abandoned`, and nothing more is sent.
 //!
+//! A first attempt that could not be queued at all (no VTA DID yet, a signing
+//! failure, no transport) leaves a pending notice no push carries. The spine's
+//! push sweep asks [`unsent`] for those and queues each again through the same
+//! push engine, so the engine stays the one retry owner and the 24 hours still
+//! run from the first attempt.
+//!
 //! Each records its event once, best effort (HCP 6.2.3): a notice is never
 //! held up, or answered differently, for want of an audit row.
 
@@ -26,7 +32,7 @@ use crate::ctx::HcpCtx;
 use crate::error::HcpError;
 use crate::events::{self, EventOutcome, HcpEvent, HcpEventKind};
 use crate::model::{GrantRecord, NoticeId, NoticeRecord, NoticeState};
-use crate::policy::NOTICE_GIVE_UP_AFTER;
+use crate::policy::{NOTICE_GIVE_UP_AFTER, NOTICE_REQUEUE_AFTER};
 use crate::provider::{NoticeAnswer, NoticePlan};
 
 fn give_up_after() -> Duration {
@@ -63,12 +69,45 @@ pub async fn plan_notice(
         state: NoticeState::Pending { attempts: 0 },
     };
     ctx.stores().put_notice(&record).await?;
-    Ok(Some(NoticePlan {
+    Ok(Some(plan_of(record)))
+}
+
+fn plan_of(record: NoticeRecord) -> NoticePlan {
+    NoticePlan {
+        gives_up_at: gives_up_at(record.first_attempt_at),
         notice_id: record.notice_id,
         grant_id: record.grant_id,
         recipient: record.notice_vid,
         revoked_at: record.revoked_at,
-    }))
+    }
+}
+
+fn requeue_after() -> Duration {
+    Duration::from_std(NOTICE_REQUEUE_AFTER).unwrap_or(Duration::minutes(1))
+}
+
+/// Every notice still owed at `now` that no push carries (`in_flight` is
+/// false for it), so the spine queues it again: pending, inside its 24 hours,
+/// and planned at least [`NOTICE_REQUEUE_AFTER`] ago, so a revoke's own first
+/// attempt, still being queued, is never doubled. Each plan's `gives_up_at`
+/// is still 24 hours from the first attempt.
+pub async fn unsent(
+    stores: &crate::HcpStores,
+    now: DateTime<Utc>,
+    in_flight: impl Fn(&NoticeId) -> bool,
+) -> Result<Vec<NoticePlan>, HcpError> {
+    Ok(stores
+        .notices()
+        .await?
+        .into_iter()
+        .filter(|n| {
+            matches!(n.state, NoticeState::Pending { .. })
+                && now < gives_up_at(n.first_attempt_at)
+                && now >= n.first_attempt_at + requeue_after()
+                && !in_flight(&n.notice_id)
+        })
+        .map(plan_of)
+        .collect())
 }
 
 /// Whether `notice` is still owed at `now`: pending, and inside its 24 hours.

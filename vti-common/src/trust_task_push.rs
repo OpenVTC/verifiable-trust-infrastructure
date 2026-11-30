@@ -954,6 +954,34 @@ pub async fn outcome(
         .map(|o| (o.delivered, o.via, o.evidence)))
 }
 
+/// The `threadId` of every push not yet settled: an attempt in flight, or one
+/// waiting for its next attempt. A push the engine has ended, and a push whose
+/// document carries no `threadId`, is not listed.
+///
+/// For a node that starts a push again for a thread whose first push may never
+/// have been queued (an HCP revocation notice): it pushes only a thread not
+/// listed here, so the engine stays the one retry owner of each thread.
+pub async fn unsettled_threads(
+    records: &KeyspaceHandle,
+) -> Result<std::collections::HashSet<String>, AppError> {
+    let mut threads = std::collections::HashSet::new();
+    for (_, bytes) in records
+        .prefix_iter_raw(RECORD_PREFIX.as_bytes().to_vec())
+        .await?
+    {
+        let Ok(record) = serde_json::from_slice::<PushRecord>(&bytes) else {
+            continue;
+        };
+        if record.outcome.is_some() {
+            continue;
+        }
+        if let Some(thread) = record.document.get("threadId").and_then(Value::as_str) {
+            threads.insert(thread.to_owned());
+        }
+    }
+    Ok(threads)
+}
+
 /// Queue the attempt `record.current`, and store the record.
 ///
 /// `window_end_ms` pins when the attempt's window closes, for an attempt that
@@ -2173,6 +2201,58 @@ mod tests {
     #[test]
     fn a_document_without_services_advertises_nothing() {
         assert!(!Reach::from_document(&json!({ "id": "did:key:z6Mk" })).advertises_anything());
+    }
+
+    /// `unsettled_threads` lists the thread of a push in flight and of one
+    /// waiting for its next attempt, never one the engine has ended.
+    #[tokio::test]
+    async fn unsettled_threads_lists_only_pushes_the_engine_still_owns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            crate::store::test_fixture::open_with_keyspaces(dir.path(), &["pushes"]).unwrap();
+        let ks = store.keyspace("pushes").unwrap();
+        let record = |id: &str, thread: Option<&str>, ended: bool| {
+            let mut document = serde_json::json!({ "type": "x" });
+            if let Some(t) = thread {
+                document["threadId"] = t.into();
+            }
+            PushRecord {
+                id: id.into(),
+                recipient: "did:example:peer".into(),
+                document,
+                reissues: 0,
+                until_answered: Some(UntilAnswered {
+                    sent: 1,
+                    next_at_ms: None,
+                }),
+                remaining: Vec::new(),
+                current: Protocol::Didcomm,
+                attempt_key: String::new(),
+                attempt: 0,
+                peer_tsp_mediator: None,
+                rest_base: None,
+                deadline_ms: u64::MAX,
+                queued_at_ms: 0,
+                outcome: ended.then(|| PushOutcome {
+                    delivered: false,
+                    via: Protocol::Didcomm,
+                    evidence: UNANSWERED.into(),
+                    at_ms: now_ms(),
+                }),
+            }
+        };
+        for r in [
+            record("a", Some("urn:uuid:in-flight"), false),
+            record("b", Some("urn:uuid:ended"), true),
+            record("c", None, false),
+        ] {
+            ks.insert(record_key(&r.id), &r).await.unwrap();
+        }
+        let threads = unsettled_threads(&ks).await.unwrap();
+        assert_eq!(
+            threads,
+            std::collections::HashSet::from(["urn:uuid:in-flight".to_string()])
+        );
     }
 
     /// The URL guard runs before anything is dialled: a refused endpoint is

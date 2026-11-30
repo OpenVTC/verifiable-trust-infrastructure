@@ -20,7 +20,7 @@ use crate::error::{
     HcpError, INVALID_TOKEN_MESSAGE, InvalidTokenCause, NotPermittedCause, OutsideGrantCause,
     PERMISSION_DENIED_MESSAGE, RefusalCode,
 };
-use crate::events::{self, EventOutcome, HcpEvent, HcpEventKind};
+use crate::events::{self, EventOutcome, HcpEventKind};
 use crate::model::{EntryId, GrantId};
 use crate::policy::HcpPolicy;
 use crate::provider::{GrantRequest, GrantRequestOutcome, HcpProvider, IssuedGrant};
@@ -177,7 +177,7 @@ struct Refused {
 }
 
 /// Run the check as the spine would and, on a refusal, record it the way
-/// every caller must (`events::record` with `HcpEvent::denied`), returning
+/// every caller must (`events::record` with `check::denied_event`), returning
 /// the error with its audit row.
 async fn check_as(
     h: &Harness,
@@ -190,7 +190,7 @@ async fn check_as(
     match verify_grant(&ctx, token, demand).await {
         Ok(g) => Ok(g),
         Err(err) => {
-            let ev = HcpEvent::denied(HcpEventKind::ContextRead, &err);
+            let ev = crate::check::denied_event(&ctx, HcpEventKind::ContextRead, token, &err).await;
             events::record(&ctx, &ev).await.unwrap();
             let row = h
                 .index()
@@ -459,6 +459,13 @@ async fn hcp_question_49_a_wrong_vid_token_is_permission_denied_and_a_security_a
         );
         let row = err_row;
         assert!(row.event.security_alert, "a wrong-VID refusal is an alert");
+        // Review I1: the row names the grant whose token leaked; the refusal,
+        // built from the error alone, does not.
+        assert_eq!(
+            row.event.grant_id.as_ref().map(|g| g.as_str()),
+            Some(issued.grant.grant_id.to_string().as_str())
+        );
+        assert_eq!(r, HcpError::WrongClient.refusal(query_uri()));
     }
 }
 
