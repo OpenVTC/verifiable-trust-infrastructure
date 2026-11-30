@@ -30,6 +30,7 @@
 pub mod anonymity;
 pub mod attachments;
 pub mod door;
+pub mod feedback;
 pub mod hosts;
 pub mod identity;
 pub mod invitations;
@@ -1462,6 +1463,11 @@ pub fn spawn_sweeper(state: AppState, mut shutdown: tokio::sync::watch::Receiver
             if let Err(e) = poll_notices::settle(&state, Utc::now()).await {
                 tracing::warn!(error = %e, "scheduling poll notifications could not be settled; the next pass tries again");
             }
+            // Feedback forms: opened as their events end, and the one sender of
+            // `eventFeedback` (VTI-EVT-293, VTI-NTF-076).
+            if let Err(e) = feedback::settle(&state).await {
+                tracing::warn!(error = %e, "feedback forms could not be settled; the next pass tries again");
+            }
             // Team booking page invitations: the one sender of `bookingHost` (VTI-BKG-068).
             if let Err(e) = crate::booking::notices::settle(&state).await {
                 tracing::warn!(error = %e, "booking host notifications could not be settled; the next pass tries again");
@@ -1493,6 +1499,10 @@ pub fn spawn_sweeper(state: AppState, mut shutdown: tokio::sync::watch::Receiver
             // Resource bookings that are over, on the same schedule (VTI-RES-061).
             if let Err(e) = crate::resources::sweep(&state, days).await {
                 tracing::warn!(error = %e, "resource retention sweep failed; it runs again within the hour");
+            }
+            // A closed feedback form's answers, on the same schedule (VTI-EVT-298).
+            if let Err(e) = feedback::sweep(&state, days).await {
+                tracing::warn!(error = %e, "feedback retention sweep failed; it runs again within the hour");
             }
             if let Err(e) = reconcile_reports(&state).await {
                 tracing::warn!(error = %e, "event reports could not be raised on the action list; the next pass tries again");
