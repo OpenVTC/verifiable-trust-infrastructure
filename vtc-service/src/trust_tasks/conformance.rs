@@ -3648,6 +3648,78 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"attachmentId": "att_CircleOptInRoom001", "changed": true}"##).unwrap()
         ),
         checked!(
+            s::events::sessions::create::v0_1::Payload,
+            s::events::sessions::create::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_SummitDecember2026Day1", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "startsAfterMinutes": 240, "durationMinutes": 90, "placeSummary": "Room B", "capacity": 20, "attachmentIds": ["att_SummitWorkshopRoom01"]}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"session": {"sessionId": "ses_RustWorkshopRoomB001", "eventId": "evt_SummitDecember2026Day1", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "startsAfterMinutes": 240, "durationMinutes": 90, "startsAt": "2026-12-12T13:00:00Z", "endsAt": "2026-12-12T14:30:00Z", "placeSummary": "Room B", "attachmentIds": ["att_SummitWorkshopRoom01"], "status": "scheduled", "speakers": [], "seats": {"capacity": 20, "taken": {"exact": 0}}, "createdAt": "2026-11-20T09:05:00Z", "updatedAt": "2026-11-20T09:05:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::sessions::update::v0_1::Payload,
+            s::events::sessions::update::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"sessionId": "ses_KeynoteOpeningTalk01", "startsAfterMinutes": 45}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"session": {"sessionId": "ses_KeynoteOpeningTalk01", "eventId": "evt_SummitDecember2026Day1", "title": "Opening keynote: keeping our own calendars", "track": "Main stage", "startsAfterMinutes": 45, "durationMinutes": 45, "startsAt": "2026-12-12T09:45:00Z", "endsAt": "2026-12-12T10:30:00Z", "placeSummary": "Main hall", "resourceBookingId": "rbk_MainHallSummitBooking1", "status": "scheduled", "speakers": [{"speakerId": "spk_AdaKeynoteSpeaker01", "sessionId": "ses_KeynoteOpeningTalk01", "eventId": "evt_SummitDecember2026Day1", "identifier": "did:example:ada-persona", "state": "accepted", "displayName": "Ada", "invitedAt": "2026-11-20T10:00:00Z", "acceptedAt": "2026-11-21T08:00:00Z"}], "createdAt": "2026-11-20T09:00:00Z", "updatedAt": "2026-11-25T10:00:00Z"}, "changed": true}"##).unwrap()
+        ),
+        checked!(
+            s::events::sessions::remove::v0_1::Payload,
+            s::events::sessions::remove::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"sessionId": "ses_RustWorkshopRoomB001"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"deleted": false, "session": {"sessionId": "ses_RustWorkshopRoomB001", "eventId": "evt_SummitDecember2026Day1", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "startsAfterMinutes": 240, "durationMinutes": 90, "startsAt": "2026-12-12T13:00:00Z", "endsAt": "2026-12-12T14:30:00Z", "placeSummary": "Room B", "attachmentIds": ["att_SummitWorkshopRoom01"], "status": "cancelled", "speakers": [], "seats": {"capacity": 20, "taken": {"exact": 0}}, "createdAt": "2026-11-20T09:05:00Z", "updatedAt": "2026-12-01T09:00:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::sessions::list::v0_1::Payload,
+            s::events::sessions::list::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"eventId": "evt_SummitDecember2026Day1"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"items": [{"sessionId": "ses_KeynoteOpeningTalk01", "eventId": "evt_SummitDecember2026Day1", "title": "Opening keynote: keeping our own calendars", "track": "Main stage", "startsAfterMinutes": 30, "durationMinutes": 45, "startsAt": "2026-12-12T09:30:00Z", "endsAt": "2026-12-12T10:15:00Z", "placeSummary": "Main hall", "status": "scheduled", "speakers": [{"speakerId": "spk_AdaKeynoteSpeaker01", "sessionId": "ses_KeynoteOpeningTalk01", "identifier": "did:example:ada-persona", "state": "accepted", "displayName": "Ada", "acceptedAt": "2026-11-21T08:00:00Z"}], "createdAt": "2026-11-20T09:00:00Z", "updatedAt": "2026-11-21T08:00:00Z"}, {"sessionId": "ses_RustWorkshopRoomB001", "eventId": "evt_SummitDecember2026Day1", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "startsAfterMinutes": 240, "durationMinutes": 90, "startsAt": "2026-12-12T13:00:00Z", "endsAt": "2026-12-12T14:30:00Z", "placeSummary": "Room B", "attachmentIds": ["att_SummitWorkshopRoom01"], "status": "scheduled", "speakers": [], "seats": {"capacity": 20, "taken": {"exact": 12}, "mine": true}, "createdAt": "2026-11-20T09:05:00Z", "updatedAt": "2026-11-20T09:05:00Z"}]}"##).unwrap()
+        ),
+        checked!(
+            s::events::sessions::show::v0_1::Payload,
+            s::events::sessions::show::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"sessionId": "ses_RustWorkshopRoomB001"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"session": {"sessionId": "ses_RustWorkshopRoomB001", "eventId": "evt_SummitDecember2026Day1", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "startsAfterMinutes": 240, "durationMinutes": 90, "startsAt": "2026-12-12T13:00:00Z", "endsAt": "2026-12-12T14:30:00Z", "placeSummary": "Room B", "attachmentIds": ["att_SummitWorkshopRoom01"], "status": "scheduled", "speakers": [], "seats": {"capacity": 20, "taken": {"exact": 14}, "mine": true}, "createdAt": "2026-11-20T09:05:00Z", "updatedAt": "2026-11-20T09:05:00Z", "access": {"places": [{"name": "Room B, first floor", "description": "Up the stairs on the left."}], "notes": "Bring a laptop."}}}"##).unwrap()
+        ),
+        checked!(
+            s::events::speakers::appoint::v0_1::Payload,
+            s::events::speakers::appoint::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"sessionId": "ses_KeynoteOpeningTalk01", "identifier": "did:example:ada-persona"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"speaker": {"speakerId": "spk_AdaKeynoteSpeaker01", "sessionId": "ses_KeynoteOpeningTalk01", "eventId": "evt_SummitDecember2026Day1", "identifier": "did:example:ada-persona", "state": "invited", "invitedAt": "2026-11-20T10:00:00Z"}}"##).unwrap()
+        ),
+        checked!(
+            s::events::speakers::accept::v0_1::Payload,
+            s::events::speakers::accept::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"speakerId": "spk_AdaKeynoteSpeaker01", "displayName": "Ada"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"speaker": {"speakerId": "spk_AdaKeynoteSpeaker01", "sessionId": "ses_KeynoteOpeningTalk01", "eventId": "evt_SummitDecember2026Day1", "identifier": "did:example:ada-persona", "state": "accepted", "invitedAt": "2026-11-20T10:00:00Z", "displayName": "Ada", "acceptedAt": "2026-11-21T08:00:00Z"}, "changed": true}"##).unwrap()
+        ),
+        checked!(
+            s::events::speakers::decline::v0_1::Payload,
+            s::events::speakers::decline::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"speakerId": "spk_AdaKeynoteSpeaker01"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"ended": true}"##).unwrap()
+        ),
+        checked!(
+            s::events::speakers::remove::v0_1::Payload,
+            s::events::speakers::remove::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"speakerId": "spk_AdaKeynoteSpeaker01"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"ended": true}"##).unwrap()
+        ),
+        checked!(
+            s::events::speakers::list::v0_1::Payload,
+            s::events::speakers::list::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"mine": true}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"items": [{"speakerId": "spk_AdaKeynoteSpeaker01", "sessionId": "ses_KeynoteOpeningTalk01", "eventId": "evt_SummitDecember2026Day1", "identifier": "did:example:ada-persona", "state": "invited", "invitedAt": "2026-11-20T10:00:00Z"}]}"##).unwrap()
+        ),
+        checked!(
+            s::events::sessions::seats::reserve::v0_1::Payload,
+            s::events::sessions::seats::reserve::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"sessionId": "ses_RustWorkshopRoomB001"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"session": {"sessionId": "ses_RustWorkshopRoomB001", "eventId": "evt_SummitDecember2026Day1", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "startsAfterMinutes": 240, "durationMinutes": 90, "startsAt": "2026-12-12T13:00:00Z", "endsAt": "2026-12-12T14:30:00Z", "placeSummary": "Room B", "attachmentIds": ["att_SummitWorkshopRoom01"], "status": "scheduled", "speakers": [], "seats": {"capacity": 20, "taken": {"exact": 13}, "mine": true}, "createdAt": "2026-11-20T09:05:00Z", "updatedAt": "2026-11-20T09:05:00Z"}, "changed": true}"##).unwrap()
+        ),
+        checked!(
+            s::events::sessions::seats::release::v0_1::Payload,
+            s::events::sessions::seats::release::v0_1::Response,
+            serde_json::from_str::<Value>(r##"{"sessionId": "ses_RustWorkshopRoomB001"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"session": {"sessionId": "ses_RustWorkshopRoomB001", "eventId": "evt_SummitDecember2026Day1", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "startsAfterMinutes": 240, "durationMinutes": 90, "startsAt": "2026-12-12T13:00:00Z", "endsAt": "2026-12-12T14:30:00Z", "placeSummary": "Room B", "attachmentIds": ["att_SummitWorkshopRoom01"], "status": "scheduled", "speakers": [], "seats": {"capacity": 20, "taken": {"exact": 12}, "mine": false}, "createdAt": "2026-11-20T09:05:00Z", "updatedAt": "2026-11-20T09:05:00Z"}, "changed": true}"##).unwrap()
+        ),
+        checked!(
             s::events::meeting::show::v0_1::Payload,
             s::events::meeting::show::v0_1::Response,
             serde_json::from_str::<Value>(r##"{"eventId": "evt_AGM2026HarbourRowing"}"##).unwrap(),

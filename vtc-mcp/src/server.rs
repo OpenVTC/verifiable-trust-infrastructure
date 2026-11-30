@@ -450,6 +450,14 @@ fn family_label(slug: &str) -> Option<&'static str> {
             "event attachments: the event's room, board, election and materials",
         ),
         (
+            "vtc/events/sessions/",
+            "an event's programme: sessions, tracks and seats",
+        ),
+        (
+            "vtc/events/speakers/",
+            "speakers at an event's sessions: asked by the hosts, accepted by the speaker",
+        ),
+        (
             "vtc/events/anonymous/",
             "anonymous event registration (signed by the member's VTA)",
         ),

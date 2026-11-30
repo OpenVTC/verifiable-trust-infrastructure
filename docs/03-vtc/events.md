@@ -550,6 +550,52 @@ VTI-EVT-270 – 276): two to thirty candidate times put to an audience, each ans
   answers (`answers_retention_days` after it closed); its counts stay, and nobody is named any
   more.
 
+## Sessions, speakers and seats
+
+An event may be a **programme**: a keynote, two tracks of talks, a workshop that needs a seat,
+all on one day (`vtc/events/sessions/*`, `vtc/events/speakers/*`,
+`vtc/events/sessions/seats/*`, VTI-EVT-300 – 312). Each is a **session** of the one event:
+registration, tickets, check-in and attendance stay the event's, and attendance counts the
+event once however many sessions a registrant went to.
+
+- **Keeping the programme** (`sessions/{create,update,remove}`) — the event's hosts only, never
+  through the portal. A session is held as minutes after the event's start and a duration
+  (5 minutes to a day), so it **moves with its event**; it must lie wholly within it
+  (`outsideEvent`), and `vtc/events/update` refuses a `when` that would leave one running past
+  the end (`sessionOutsideEvent`) or making an event with sessions a series
+  (`recurrenceInvalid`). A series takes none (`seriesUnsupported`); an event holds at most 200
+  (`tooManySessions`). A session may name an accepted booking of a resource held for its event
+  as its room (`resourceBookingUnknown`), never two scheduled sessions overlapping in one
+  booking (`roomTaken`) nor more seats than the room (`capacityExceedsRoom`), and the event's
+  own attachments (`attachmentUnknown`). On a published event a change of time, place or access
+  raises the event's `sequence`. Removing a draft's session deletes it; removing a published
+  event's cancels it — kept, shown as cancelled — releasing its seats and ending every request
+  to speak at it.
+- **Reading it** (`sessions/{list,show}`) — whoever may see the event (a draft: its hosts);
+  nothing is recorded of who read it. A session's own access details reach only a registrant
+  who is `going` — and, where it has seats, holds one — and its accepted speakers, from the
+  event's `revealAt`; the resource booking only its hosts.
+- **Speakers** (`speakers/*`) — the hosts ask a party to speak by the identifier they are to
+  speak as (a membership identifier, a persona's or a guest's). The party is told by an
+  `eventSpeaker` notification that carries only the request's identifier (VTI-NTF-077: written
+  before it is sent, withdrawn if the hosts end the request or the session goes before the party
+  answers, lapsing on the party's own answer). They are named on the programme only after they
+  **accept by a request signed as that identifier** — never a host's act, never the portal's
+  key — and may decline or step down; `speakers/list` with `mine` answers the signer's own
+  requests. A session holds at most ten requests. A speaker is not a host and holds no
+  authority; they see the session they were asked to speak at, and its access details (or the
+  event's, where it has none).
+- **Seats** (`sessions/seats/{reserve,release}`) — only where a session has a number of seats: a
+  registrant going holds one per session, refused when full, ended, cancelled, seatless or
+  overlapping a session they already hold a seat in, under the events write lock so the last
+  seat goes to one registration. A seat goes the moment its registration stops being `going`
+  (`community_events::put_registration` releases it). On a `visible` roster the hosts see which
+  registrations hold seats; on a `hidden` one only how many; anyone else a count under the
+  event's threshold, and a registrant whether they hold one. An anonymous event's seats take the
+  anonymous tasks (`anonymousEvent`), which this node does not yet serve.
+- **Audit** — every change, request, answer and seat by the session's reference alone: never a
+  registration, never a tag.
+
 ## Public pages
 
 A calendar's runners may make the calendar public, and an event's hosts the event

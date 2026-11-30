@@ -1281,10 +1281,82 @@ type_uri = "https://trusttasks.org/spec/vtc/events/series/split/0.1"
 digest = "sha256:53dc518cb0b6038fd83aab76c3a2693060a3d942a47c8ec62e57e8a43ecc19ca"
 
 [[task]]
+slug = "vtc/events/sessions/create"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/sessions/create/0.1"
+digest = "sha256:e6eb861b71794e43348afbbd7491ad2870103a6e08a925798ac6038a063483a8"
+
+[[task]]
+slug = "vtc/events/sessions/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/sessions/list/0.1"
+digest = "sha256:1cfb6a97d8bc842aa67afa5b6e16f567ebd278d4ae91d85f87eb481fd070e702"
+
+[[task]]
+slug = "vtc/events/sessions/remove"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/sessions/remove/0.1"
+digest = "sha256:5f98834a76150923f009e5a361430bdf541b1af827e8d92d0cfa61f5d55271a6"
+
+[[task]]
+slug = "vtc/events/sessions/seats/release"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/sessions/seats/release/0.1"
+digest = "sha256:22a94303641536223088782a3dd95e93bbece14d00e637ee39ae0f3739eb764e"
+
+[[task]]
+slug = "vtc/events/sessions/seats/reserve"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/sessions/seats/reserve/0.1"
+digest = "sha256:3815dfc8e79a31d16cdf289cc1e18610230b272dc9fc33d9328e10e2262e0d4d"
+
+[[task]]
+slug = "vtc/events/sessions/show"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/sessions/show/0.1"
+digest = "sha256:d6eab3bb27c424e8e48f0f6906f4a3caee245394470e943fd18d6708964c5dee"
+
+[[task]]
+slug = "vtc/events/sessions/update"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/sessions/update/0.1"
+digest = "sha256:ac8dd5c79c59143c2424a8a3ed26c525b67985e4e2f5cb58a23057824ef5c136"
+
+[[task]]
 slug = "vtc/events/show"
 version = "0.5"
 type_uri = "https://trusttasks.org/spec/vtc/events/show/0.5"
 digest = "sha256:aaecd0844dc3cf3bd1e2af9de8d62bc48350d4e58a0b4ce830b80a01813ae66c"
+
+[[task]]
+slug = "vtc/events/speakers/accept"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/speakers/accept/0.1"
+digest = "sha256:0ce166abf736449496d9c8c36c9e4f8fb559d0483aa0bceb0d497f38865192d4"
+
+[[task]]
+slug = "vtc/events/speakers/appoint"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/speakers/appoint/0.1"
+digest = "sha256:b5ad8c440c1614f8b5cd3f09b83e6f1ee62919b2e392baceb86509c060e8a2e5"
+
+[[task]]
+slug = "vtc/events/speakers/decline"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/speakers/decline/0.1"
+digest = "sha256:ecb097ececb855ec4bf4cd66c04ab9fed08448ffcd3a926808405f7ff294d30e"
+
+[[task]]
+slug = "vtc/events/speakers/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/speakers/list/0.1"
+digest = "sha256:ec50bb65555b9d2123dcbbfa174b27ecc2b3cfd5920d589c0b070ba376ce95ed"
+
+[[task]]
+slug = "vtc/events/speakers/remove"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/speakers/remove/0.1"
+digest = "sha256:4f2d08dedfc2fb1c43fa36ffe09e7eda5a3a78f651546bb1c475eb11c8330890"
 
 [[task]]
 slug = "vtc/events/tickets/show"
@@ -1296,7 +1368,7 @@ digest = "sha256:cbcc2f91a202e3b7198008cec2cac3cebd6e3adf558a77b57b9aea1a6ca79e3
 slug = "vtc/events/update"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/vtc/events/update/0.4"
-digest = "sha256:182d084dab131f0ecd1f544ffc6f193db25743fc415c6e20a496dae5ad5aeee9"
+digest = "sha256:3fe34bfd7a42f0fee946335f6b0479ba760abfc0006493f7be08f1524371b056"
 
 [[task]]
 slug = "vtc/groups/bindings/add"
