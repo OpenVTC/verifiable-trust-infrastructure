@@ -186,6 +186,19 @@ item names where the VTA side is held; an item not yet built names its task.
    instead. A re-delivered create (the same document `id`) gets the same
    answer and no second `context.created`. *Held by A4
    (`vta_hcp::entries::create`).*
+10. **Keyring's `subject.id` is learned from the first create.** The
+    person's id, as Keyring sees it, is the VTA's pairwise id for the
+    Management Client's DID: the same construction as every client's
+    pseudonym, stable across restores, equal to no client's
+    ([hcp.md](hcp.md) §4.4). Keyring cannot compute it, so on a tokenless
+    `hcp/entries/create` the VTA ignores the `subject.id` sent (any value is
+    accepted) and stores, asserts (`assertedBy`) and audits the entry under
+    its own id. Keyring reads its id from the first create's `Entry`
+    (`subject.id`) and caches it; later creates may send it or anything else.
+    The `context.created` event names the person by it
+    (`participants.authorizingPrincipal` in `hcp/audit/read`), never by the
+    admin DID. The VTA's reading, pending HCP confirmation (§4, "Questions to
+    raise"). *Held by A4 (`vta_hcp::entries::{create, person_subject_id}`).*
 
 ## 3. The VTI specification drafts (X1)
 
@@ -243,6 +256,37 @@ match over the entry Keyring wrote in the same section).
 Question 59: the summary reads `none` while a notice is retried (the spine's
 `hcp_8_6_*` test, before the acknowledgement) and `delivered` once the
 client acknowledges (§16), from the client's most recent notice.
+
+### 4.1 Questions to raise
+
+Proposed for the suite's `specs/hcp/_shared/0.1/QUESTIONS.md`, as a new
+question, sent with the others above. Not filed from this repository.
+
+> **The Management Client's view of the Context Subject's identifier.**
+> HCP 3.4 has each party see the Context Subject only through its own
+> pseudonym, and `hcp/entries/create` says a client-supplied `subject.id` "is
+> the per-client pseudonym from its grant". A Management Client writing for
+> the person with no `accessToken` (question 56) holds no grant, so no
+> pseudonym was ever issued to it. Which `subject.id` does such a create
+> carry, and which does the provider store, record as `assertedBy` and name
+> the person by in its audit events?
+>
+> *Sections:* HCP 3.2.3, 3.4, 4.2, 5.2.3, 8.2. *Related:* questions 22, 53, 56.
+>
+> *Assumption taken (the VTA's reading, pending confirmation):* the provider
+> derives the Management Client's view of the person exactly as it derives
+> every client's pseudonym, keyed by the Management Client's identifier, so
+> it is stable and correlates with no client. On a tokenless create the
+> provider ignores the `subject.id` sent and stores, asserts and audits the
+> entry under that pseudonym, and its response's `Entry` carries it, from
+> which the Management Client learns it. The provider cannot require an
+> exact match, because the client cannot compute a keyed hash under the
+> provider's secret before its first create.
+>
+> *Alternatives:* (a) the provider issues the Management Client its
+> pseudonym at enrolment and refuses a create naming another; (b)
+> `subject.id` is optional, or omitted, on a tokenless create, and the
+> provider fills it in.
 
 **V0's remaining exit item** is the tunnelled lab run, twice, with the client
 team's agent client and Keyring (hcp-tasks.md, CHECKPOINT V0). Every VTA task

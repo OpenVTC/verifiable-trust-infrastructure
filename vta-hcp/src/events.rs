@@ -173,6 +173,12 @@ pub struct HcpEvent {
     /// The Context Client concerned, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<Vid>,
+    /// The person, by their own `subject.id` as the Management Client sees
+    /// it (`entries::person_subject_id`), on a row for the person's own act
+    /// (`context.created` with no grant). Never the admin DID, which is the
+    /// row's actor only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
     /// The purpose (its IRI), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
@@ -226,6 +232,7 @@ impl HcpEvent {
             outcome,
             grant_id: None,
             client: None,
+            subject: None,
             purpose: None,
             categories: Vec::new(),
             refs: Vec::new(),
@@ -263,6 +270,13 @@ impl HcpEvent {
     #[must_use]
     pub fn with_client(mut self, client: &Vid) -> Self {
         self.client = Some(client.clone());
+        self
+    }
+
+    /// With the person, by their own `subject.id`.
+    #[must_use]
+    pub fn with_subject(mut self, subject: impl Into<String>) -> Self {
+        self.subject = Some(subject.into());
         self
     }
 

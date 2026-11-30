@@ -155,7 +155,7 @@ in more detail; `vta-service/CLAUDE.md` ("HCP provider") keeps the spine's.
 | A8 | Discovery lists the six served tasks with the feature and none without; `vta_call` refuses `hcp/*` (§9.4) | `trust_tasks::hcp_tests::hcp_9_4_*`; `vti_mcp_common::guard::never_bridged` |
 | A9 | The demo end to end over real transports, and each refusal | `vta-service/tests/it/hcp_demo.rs`, its transcript `hcp_demo.transcript.golden.txt` |
 | A4 | A query returns at most min(`maxEntries`, 20) of the grant's entries for its purpose, never padded, in lexical relevance order with recency breaking ties, each a `Disclosure` under a grant-scoped `ref` with `useUntil` = min(+1 h, the grant's `expiresAt`); `context.read` recorded first, failing closed (§6, question 58) | `vta_hcp::query::query`, `vta_hcp::refs::disclosure_ref`, `vta_hcp::entries::use_until` |
-| A4 | A create is `person-declared` only (`model-inferred` refused `malformedRequest`, HCP 15.1); under a token it needs `write` on every category and the grant's subject; no token is stored; a re-delivered document gets the original answer and no second `context.created` | `vta_hcp::entries::create`, `vta_hcp::refs::entry_id_for_write`; `trust_tasks::hcp::handle_entries_create` (the write check, `permittedPurposes`) |
+| A4 | A create is `person-declared` only (`model-inferred` refused `malformedRequest`, HCP 15.1); under a token it needs `write` on every category and the grant's subject; with none it is stored, asserted and audited under the person's own id, the Management Client's pairwise id, whatever `subject.id` it carried (§4.4); no token is stored; a re-delivered document gets the original answer and no second `context.created` | `vta_hcp::entries::create`, `vta_hcp::refs::entry_id_for_write`; `trust_tasks::hcp::handle_entries_create` (the write check, `permittedPurposes`) |
 | A6 | The audit log and the disclosure summary answer only the Management Client (a Context Client is refused both), are read from the HCP index (the chain's projection) and append no HCP event; the log is HCP 8.2 events, entries by id, references only; the summary is per client with the notice state from the client's last notice (question 59); paging by an opaque server-side cursor, absent on the last page (§7) | `vta_hcp::audit::read`, `vta_hcp::disclosures::summary`, `vta_hcp::cursor`; `trust_tasks::hcp::{governance, record_read}` |
 
 ## 3. Roles and components
@@ -367,6 +367,36 @@ at all. HCP otherwise reserves governance to a Management Client holding an HCP
 credential (HCP 3.2.3, 5.4, 6.1.9). V1 adds dedicated opaque management tokens;
 until then the VTA relies on the suite's assumption, and the departure from
 HCP's token model is recorded (§12).
+
+**The person's own `subject.id`.** Each party sees the Context Subject only
+through its own pseudonym (HCP 3.4), and the suite's `hcp/entries/create`
+says a client-supplied `subject.id` "is the per-client pseudonym from its
+grant". The Management Client holds no grant, so the VTA gives it the same
+pairwise construction every client gets: the person's provider-side
+`subject.id`, as the Management Client sees it, is
+`HcpKeys::pairwise_subject_id` of the resolved Management Client's DID
+(`vta_hcp::entries::person_subject_id`). It is stable across restores (custody
+rule 8) and equal to no client's. On a tokenless `hcp/entries/create`:
+
+- the entry is stored under that id, and `assertedBy` (the entry is
+  `person-declared`) and the Management Client's `operator` are that id, never
+  the admin DID;
+- the request's own `subject.id` is **ignored**, not checked: it may carry that
+  id or any value. Keyring cannot compute an HMAC under the VTA's secret, so an
+  exact match would make its first create impossible; it learns and caches its
+  id from the first create's answer, the whole `Entry`, whose `subject.id` is
+  the stored value;
+- the `context.created` row names the person by that id (`HcpEvent::subject`,
+  answered by `hcp/audit/read` as `participants.authorizingPrincipal`). The
+  admin DID stays the chain row's actor and the event's `initiator`, the
+  Management Client that acted, never the person.
+
+Wherever the provider answers a whole `Entry` to the Management Client its
+`subject.id` is that id (`hcp/entries/query` is not open to it in V0). A
+client's create under a grant is checked exactly as before: its `subject.id`
+must equal the grant's pairwise subject, else `permissionDenied`. This is the
+VTA's reading, pending HCP confirmation; the proposed suite question is in the
+[demo contract](hcp-demo-contract.md) ("Questions to raise").
 
 Keyring's own governance tasks are **never held** for consent in V0: each is
 the person's own act, authenticated as above, and only `hcp/grants/request`

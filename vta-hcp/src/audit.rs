@@ -106,6 +106,11 @@ pub(crate) async fn event_json(
     let mut participants = Map::new();
     participants.insert("initiator".into(), initiator(row, by, &provider));
     participants.insert("provider".into(), json!({ "id": provider }));
+    // The person's own act names the person, the Authorizing Principal, by
+    // their own `subject.id`, never the admin DID (HCP 3.4, 8.2).
+    if let Some(person) = &e.subject {
+        participants.insert("authorizingPrincipal".into(), json!({ "id": person }));
+    }
     if let Some(client) = &e.client
         && let Some(reg) = ctx.stores().client(client).await?
     {
