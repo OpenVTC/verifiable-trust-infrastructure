@@ -58,11 +58,21 @@ pub const KIND_BOOKING_HOST: &str = "bookingHost";
 /// The task that opens a notified booking page (VTI-NTF-069).
 pub const BOOKING_HOST_OPEN_WITH: &str = "https://trusttasks.org/spec/vtc/booking/pages/show/0.2";
 
+/// The registered notification kind for a community's scheduling poll (Appendix G,
+/// VTI-NTF-075): where a member's agent may find a poll it may answer. Never relayed.
+pub const KIND_SCHEDULING_POLL: &str = "schedulingPoll";
+
+/// The task that opens a notified scheduling poll (VTI-NTF-075).
+pub const SCHEDULING_POLL_OPEN_WITH: &str = "https://trusttasks.org/spec/vtc/events/polls/show/0.2";
+
 /// Whether this build recognises `kind` (VTI-NTF-012): a recipient does nothing with an
 /// unrecognised kind beyond holding, listing and discarding it.
 #[must_use]
 pub fn is_recognised_kind(kind: &str) -> bool {
-    kind == KIND_ELECTION || kind == KIND_EVENT || kind == KIND_BOOKING_HOST
+    kind == KIND_ELECTION
+        || kind == KIND_EVENT
+        || kind == KIND_BOOKING_HOST
+        || kind == KIND_SCHEDULING_POLL
 }
 
 /// Whether a registered kind's definition lets it be relayed (Appendix G). An unregistered
@@ -70,9 +80,9 @@ pub fn is_recognised_kind(kind: &str) -> bool {
 /// `relayable` decides.
 #[must_use]
 pub fn kind_may_be_relayed(kind: &str) -> bool {
-    // `bookingHost` is registered as never relayed (VTI-NTF-069); every other kind
-    // registered in Appendix G today may be.
-    kind != KIND_BOOKING_HOST
+    // `bookingHost` and `schedulingPoll` are registered as never relayed (VTI-NTF-069,
+    // VTI-NTF-075); every other kind registered in Appendix G today may be.
+    kind != KIND_BOOKING_HOST && kind != KIND_SCHEDULING_POLL
 }
 
 /// What relaying a notification of `kind` discloses about the relayer, for whoever decides

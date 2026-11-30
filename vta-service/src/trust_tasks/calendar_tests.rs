@@ -369,6 +369,72 @@ async fn vti_cal_060_sharing_busy_times_needs_sync() {
     assert_eq!(shared["share"]["enabled"], true);
 }
 
+// ─── find-a-time (VTI-CAL-062 – 066) ──────────────────────────────────────
+
+/// VTI-CAL-062: the choice to let the VTA answer a community's polls is per community, off until
+/// made, needs sync on, counts other contexts only where the caller has standing in them, is
+/// audited (VTI-CAL-071), and reads back with `show` — enabled or not.
+#[tokio::test]
+async fn vti_cal_062_the_choice_to_answer_polls() {
+    let (state, _dir, _) = state().await;
+    let alice = admin_claims_for_context(CTX);
+    let set = |payload: Value| task(uris::TASK_VTA_CALENDAR_POLLS_SETTINGS_SET_0_1, payload);
+    let show = || {
+        task(
+            uris::TASK_VTA_CALENDAR_POLLS_SETTINGS_SHOW_0_1,
+            json!({ "contextId": CTX }),
+        )
+    };
+    // Off until chosen.
+    assert_eq!(
+        ok(&handle_polls_settings_show(&state, &alice, show()).await)["choices"],
+        json!([])
+    );
+
+    // Item 3: answers come from the synced calendar.
+    let on = json!({ "contextId": CTX, "community": community(), "enabled": true });
+    let out = handle_polls_settings_set(&state, &alice, set(on.clone())).await;
+    assert_eq!(code(&out), "vta/calendar/polls/settings/set:syncOff");
+
+    ok(&handle_settings_update(
+        &state,
+        &alice,
+        task(
+            uris::TASK_VTA_CALENDAR_SETTINGS_UPDATE_0_1,
+            json!({ "contextId": CTX, "sync": true }),
+        ),
+    )
+    .await);
+
+    // Item 2: a context the VTA does not hold, or one the caller has no standing in.
+    for other in ["nowhere", OTHER] {
+        let mut p = on.clone();
+        p["alsoCount"] = json!([other]);
+        let out = handle_polls_settings_set(&state, &alice, set(p)).await;
+        assert_eq!(
+            code(&out),
+            "vta/calendar/polls/settings/set:contextUnknown",
+            "{other}"
+        );
+    }
+
+    let chose = ok(&handle_polls_settings_set(&state, &alice, set(on)).await);
+    assert_eq!(chose["choice"]["enabled"], true);
+    assert!(chose["choice"].get("alsoCount").is_none());
+
+    // Item 6: withdrawn, it is kept as a choice not to answer.
+    let off = json!({ "contextId": CTX, "community": community(), "enabled": false });
+    ok(&handle_polls_settings_set(&state, &alice, set(off)).await);
+    let shown = ok(&handle_polls_settings_show(&state, &alice, show()).await);
+    assert_eq!(shown["choices"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["choices"][0]["enabled"], false);
+
+    // VTI-CAL-001: no standing in the context, nothing answered.
+    let bob = admin_claims_for_context(OTHER);
+    let out = handle_polls_settings_show(&state, &bob, show()).await;
+    assert_eq!(code(&out), "permissionDenied");
+}
+
 // ─── feeds (VTI-CAL-050 – 055) ───────────────────────────────────────────
 
 /// VTI-CAL-051 / 052 / 054: the address is returned once and never listed; an unknown, revoked

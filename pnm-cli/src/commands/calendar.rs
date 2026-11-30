@@ -5,7 +5,8 @@ use vta_cli_common::commands::calendar::{self as cal, FeedCreate, ListOptions, S
 use vta_sdk::client::VtaClient;
 
 use crate::cli::{
-    CalendarAlertsCommands, CalendarCommands, CalendarFeedsCommands, CalendarSettingsCommands,
+    CalendarAlertsCommands, CalendarCommands, CalendarFeedsCommands, CalendarPollsCommands,
+    CalendarSettingsCommands,
 };
 
 pub(crate) async fn run(
@@ -93,6 +94,18 @@ pub(crate) async fn run(
             CalendarFeedsCommands::Revoke { feed_id } => {
                 cal::cmd_calendar_feeds_revoke(client, &feed_id).await
             }
+        },
+        CalendarCommands::Polls { command } => match command {
+            CalendarPollsCommands::Show { context } => {
+                cal::cmd_calendar_polls_show(client, &context).await
+            }
+            CalendarPollsCommands::Set {
+                context,
+                community,
+                on,
+                off: _,
+                also_count,
+            } => cal::cmd_calendar_polls_set(client, &context, &community, on, &also_count).await,
         },
         CalendarCommands::Export {
             contexts,

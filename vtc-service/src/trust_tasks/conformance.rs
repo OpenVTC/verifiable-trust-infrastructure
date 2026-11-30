@@ -3726,16 +3726,16 @@ fn table() -> Vec<Conformance> {
             serde_json::from_str::<Value>(r##"{"poll": {"pollId": "pol_AGM2026TimesPoll01", "calendarId": "cal_HarbourRowingMain", "kind": "meeting", "title": "AGM 2026", "slots": [{"slotId": "sat-5", "when": {"start": "2026-12-05T10:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}, {"slotId": "sun-6", "when": {"start": "2026-12-06T14:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}], "audience": {"scope": "members"}, "voters": "hidden", "state": "open", "createdAt": "2026-11-20T09:00:00Z"}}"##).unwrap()
         ),
         checked!(
-            s::events::polls::show::v0_1::Payload,
-            s::events::polls::show::v0_1::Response,
+            s::events::polls::show::v0_2::Payload,
+            s::events::polls::show::v0_2::Response,
             serde_json::from_str::<Value>(r##"{"pollId": "pol_AGM2026TimesPoll01"}"##).unwrap(),
-            serde_json::from_str::<Value>(r##"{"poll": {"pollId": "pol_AGM2026TimesPoll01", "calendarId": "cal_HarbourRowingMain", "title": "AGM 2026", "slots": [{"slotId": "sat-5", "when": {"start": "2026-12-05T10:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}, {"slotId": "sun-6", "when": {"start": "2026-12-06T14:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}], "audience": {"scope": "members"}, "voters": "visible", "state": "open", "createdAt": "2026-11-20T09:00:00Z"}, "tallies": [{"slotId": "sat-5", "yes": 1, "ifNeedBe": 0, "no": 0, "voters": {"dir_MaryOkafor00000000": "yes"}}, {"slotId": "sun-6", "yes": 0, "ifNeedBe": 1, "no": 0, "voters": {"dir_MaryOkafor00000000": "ifNeedBe"}}], "myAnswers": {"sat-5": "yes", "sun-6": "ifNeedBe"}}"##).unwrap()
+            serde_json::from_str::<Value>(r##"{"poll": {"pollId": "pol_AGM2026TimesPoll01", "calendarId": "cal_HarbourRowingMain", "title": "AGM 2026", "slots": [{"slotId": "sat-5", "when": {"start": "2026-12-05T10:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}, {"slotId": "sun-6", "when": {"start": "2026-12-06T14:00:00", "timeZone": "Europe/London", "duration": "PT3H"}}], "audience": {"scope": "members"}, "voters": "visible", "state": "open", "createdAt": "2026-11-20T09:00:00Z"}, "tallies": [{"slotId": "sat-5", "yes": 1, "ifNeedBe": 0, "no": 0, "voters": {"dir_MaryOkafor00000000": "yes"}}, {"slotId": "sun-6", "yes": 0, "ifNeedBe": 1, "no": 0, "voters": {"dir_MaryOkafor00000000": "ifNeedBe"}}], "myAnswers": {"sat-5": "yes", "sun-6": "ifNeedBe"}, "myAnswersBy": "agent"}"##).unwrap()
         ),
         checked!(
-            s::events::polls::answer::v0_1::Payload,
-            s::events::polls::answer::v0_1::Response,
-            serde_json::from_str::<Value>(r##"{"pollId": "pol_AGM2026TimesPoll01", "answers": {"sat-5": "yes", "sun-6": "ifNeedBe"}}"##).unwrap(),
-            serde_json::from_str::<Value>(r##"{"pollId": "pol_AGM2026TimesPoll01", "myAnswers": {"sat-5": "yes", "sun-6": "ifNeedBe"}}"##).unwrap()
+            s::events::polls::answer::v0_2::Payload,
+            s::events::polls::answer::v0_2::Response,
+            serde_json::from_str::<Value>(r##"{"pollId": "pol_AGM2026TimesPoll01", "answers": {"sat-5": "yes", "sun-6": "ifNeedBe"}, "answeredBy": "agent"}"##).unwrap(),
+            serde_json::from_str::<Value>(r##"{"pollId": "pol_AGM2026TimesPoll01", "myAnswers": {"sat-5": "yes", "sun-6": "ifNeedBe"}, "answeredBy": "agent"}"##).unwrap()
         ),
         checked!(
             s::events::polls::close::v0_1::Payload,

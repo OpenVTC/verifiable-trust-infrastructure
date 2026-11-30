@@ -513,8 +513,8 @@ other kind (`notAMeeting`), and nothing a meeting records confers authority.
 
 ## Scheduling polls
 
-A **poll** finds a time (`vtc/events/polls/{create,show,answer,close}/0.1`,
-VTI-EVT-270 – 273): two to thirty candidate times put to an audience, each answered `yes`,
+A **poll** finds a time (`vtc/events/polls/{create,close}/0.1`, `polls/{show,answer}/0.2`,
+VTI-EVT-270 – 276): two to thirty candidate times put to an audience, each answered `yes`,
 `ifNeedBe` or `no`. It confers nothing.
 
 - **Opening** (`polls/create`) — by whoever runs the calendar, never through the portal. The
@@ -531,6 +531,17 @@ VTI-EVT-270 – 273): two to thirty candidate times put to an audience, each ans
   members (through the portal too). An answer replaces the member's earlier ones. A closed poll,
   or one past `closesAt`, takes none (`pollClosed`); an answer for a time the poll does not hold
   is `slotUnknown`.
+- **Find-a-time: answered by the member's agent** (VTI-EVT-274 – 276) — when a poll opens, the
+  community records a `schedulingPoll` notification for each member its audience admits and
+  sends it on the durable member push (`community_events::poll_notices`, the one sender, run by
+  the events sweeper); it carries only the community, the poll's identifier and
+  `vtc/events/polls/show/0.2`, and is withdrawn when the poll closes or the member leaves its
+  audience. A member's VTA, where the member chose, answers from the member's calendar with
+  `answeredBy: agent` (`docs/02-vta/calendar.md`). Who gave a member's answers is held beside
+  them and told only to that member (`answeredBy` in the answer's response, `myAnswersBy` in
+  `polls/show`); counts and `voters` treat both alike. The agent's answer replaces only the
+  agent's earlier answers, and once the member answers themselves the agent is refused for good
+  (`memberAnswered`).
 - **Closing** (`polls/close`) — by its creator or whoever runs its calendar. It may name the
   time chosen, and with `createEvent` make a **draft** of the poll's kind, in its calendar, at
   that time, with the poll's audience — exactly as `vtc/events/create` makes one, with every

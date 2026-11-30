@@ -710,7 +710,9 @@ find-a-time hosted by a person across communities.
     override. Only the per-candidate answer leaves the VTA — never busy intervals — and the
     poll's `voters` setting still governs who sees per-person answers. Community polls come
     first; a person-hosted find-a-time across communities (`vta/findtime/*`, sent as the host
-    persona) comes after.
+    persona) comes after. **Built (community polls)**: VTI-EVT-274 – 276, VTI-CAL-062 – 066,
+    the `schedulingPoll` notification (VTI-NTF-075); `polls/{answer,show}/0.2`,
+    `vta/calendar/polls/settings/*`, `pnm calendar polls`.
 20. **A bookable resource is a community-owned booking page.** A room, projector or van is a
     variant of a booking page (decision 28) whose host is the community, reusing the slot
     engine: a conflicting booking is refused (`slotTaken`), with buffers. Members book by

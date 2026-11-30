@@ -35,6 +35,7 @@ pub mod identity;
 pub mod invitations;
 pub mod meetings;
 pub mod policy;
+pub mod poll_notices;
 pub mod polls;
 pub mod publication;
 pub mod series;
@@ -1448,6 +1449,10 @@ pub fn spawn_sweeper(state: AppState, mut shutdown: tokio::sync::watch::Receiver
             // Invitations and their notifications: the one sender (VTI-EVT-102).
             if let Err(e) = invitations::settle(&state, Utc::now()).await {
                 tracing::warn!(error = %e, "event invitations could not be settled; the next pass tries again");
+            }
+            // Scheduling polls: the one sender of `schedulingPoll` (VTI-EVT-274).
+            if let Err(e) = poll_notices::settle(&state, Utc::now()).await {
+                tracing::warn!(error = %e, "scheduling poll notifications could not be settled; the next pass tries again");
             }
             // Team booking page invitations: the one sender of `bookingHost` (VTI-BKG-068).
             if let Err(e) = crate::booking::notices::settle(&state).await {

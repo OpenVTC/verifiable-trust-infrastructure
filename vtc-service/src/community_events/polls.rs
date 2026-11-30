@@ -12,7 +12,13 @@
 //! | Key | Value |
 //! |---|---|
 //! | `epoll:<pollId>` | [`Poll`] |
-//! | `epans:<pollId>:<entryId>` | [`PollAnswers`]: one member's answers, replaced whole |
+//! | `epans:<pollId>:<entryId>` | [`PollAnswers`]: one member's answers, replaced whole, with who gave them |
+//! | `pnote:<pollId>:<entryId>:<notificationId>` | [`super::poll_notices::PollNotice`]: the `schedulingPoll` notification told one member |
+//!
+//! A member's answers may be their own or their agent's, computed from their calendar
+//! (VTI-EVT-275): which is held beside them and told to that member alone; the counts and the
+//! `voters` setting treat both alike. Once the member answers themselves, the agent's answers are
+//! refused for good (VTI-EVT-276).
 
 use std::collections::BTreeMap;
 
@@ -156,6 +162,36 @@ impl Poll {
     }
 }
 
+/// Who gave a member's answers (`answeredBy`, VTI-EVT-275).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AnsweredBy {
+    /// The member themselves — what an answer that does not say otherwise is.
+    #[default]
+    Member,
+    /// The member's agent, from the member's calendar (VTI-CAL-062 – 066).
+    Agent,
+}
+
+impl AnsweredBy {
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "member" => Some(Self::Member),
+            "agent" => Some(Self::Agent),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::Agent => "agent",
+        }
+    }
+}
+
 /// One member's answers to a poll, keyed by candidate time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -164,6 +200,28 @@ pub struct PollAnswers {
     pub entry_id: String,
     pub answers: BTreeMap<String, String>,
     pub updated_at: DateTime<Utc>,
+    /// Who gave them (VTI-EVT-275). Answers held before agents could answer were the member's.
+    #[serde(default)]
+    pub answered_by: AnsweredBy,
+}
+
+/// Why an answer may not replace what is held (VTI-EVT-276).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Replace {
+    /// It replaces what is held.
+    Yes,
+    /// The agent's answer, after the member answered themselves: refused.
+    MemberAnswered,
+}
+
+/// Whether an answer given `by` may replace `held` (VTI-EVT-276): a member's replaces every
+/// earlier answer; an agent's replaces only the agent's own, never the member's.
+#[must_use]
+pub fn may_replace(held: Option<&PollAnswers>, by: AnsweredBy) -> Replace {
+    match (by, held.map(|h| h.answered_by)) {
+        (AnsweredBy::Agent, Some(AnsweredBy::Member)) => Replace::MemberAnswered,
+        _ => Replace::Yes,
+    }
 }
 
 fn stamp(t: DateTime<Utc>) -> String {
@@ -346,7 +404,46 @@ mod tests {
             .into_iter()
             .collect(),
             updated_at: Utc::now(),
+            answered_by: AnsweredBy::Member,
         }
+    }
+
+    /// VTI-EVT-276: a member's answer replaces anything; an agent's replaces only the agent's,
+    /// and is refused once the member has answered themselves.
+    #[test]
+    fn vti_evt_276_the_members_answer_wins_for_good() {
+        let mut held = answer("dir_a", "yes", "no");
+        assert_eq!(may_replace(None, AnsweredBy::Agent), Replace::Yes);
+        assert_eq!(may_replace(None, AnsweredBy::Member), Replace::Yes);
+        assert_eq!(
+            may_replace(Some(&held), AnsweredBy::Agent),
+            Replace::MemberAnswered
+        );
+        assert_eq!(may_replace(Some(&held), AnsweredBy::Member), Replace::Yes);
+        held.answered_by = AnsweredBy::Agent;
+        assert_eq!(may_replace(Some(&held), AnsweredBy::Agent), Replace::Yes);
+        assert_eq!(may_replace(Some(&held), AnsweredBy::Member), Replace::Yes);
+    }
+
+    /// VTI-EVT-275: the counts treat the member's and the agent's answers alike.
+    #[test]
+    fn vti_evt_275_counts_treat_both_alike() {
+        let p = poll(Voters::Visible);
+        let mut by_agent = answer("dir_b", "yes", "no");
+        by_agent.answered_by = AnsweredBy::Agent;
+        let t = tallies(&p, &[answer("dir_a", "yes", "no"), by_agent], true);
+        assert_eq!(t[0]["yes"], 2);
+        assert_eq!(t[0]["voters"]["dir_b"], "yes", "no mark of who gave it");
+    }
+
+    /// Answers held before agents could answer read as the member's.
+    #[test]
+    fn answers_held_before_read_as_the_members() {
+        let v = json!({
+            "pollId": "pol_x", "entryId": "dir_a", "answers": {}, "updatedAt": "2026-11-29T10:00:00Z"
+        });
+        let a: PollAnswers = serde_json::from_value(v).unwrap();
+        assert_eq!(a.answered_by, AnsweredBy::Member);
     }
 
     #[test]

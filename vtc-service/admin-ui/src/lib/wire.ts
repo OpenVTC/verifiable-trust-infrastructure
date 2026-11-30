@@ -15841,32 +15841,42 @@ export interface components {
          * @description An answer for one candidate time: `yes`, `ifNeedBe` or `no`.
          * @enum {string}
          */
-        VtcEventsPollsAnswerV0_1EventPollChoice: "yes" | "ifNeedBe" | "no";
+        VtcEventsPollsAnswerV0_2EventPollChoice: "yes" | "ifNeedBe" | "no";
         /** @description Opaque identifier of a poll: `pol_` followed by 16 to 64 base64url characters, unique within the community. */
-        VtcEventsPollsAnswerV0_1EventPollId: string;
+        VtcEventsPollsAnswerV0_2EventPollId: string;
         /** @description A candidate time's key within its poll. */
-        VtcEventsPollsAnswerV0_1EventPollSlotId: string;
+        VtcEventsPollsAnswerV0_2EventPollSlotId: string;
         /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
-        VtcEventsPollsAnswerV0_1Ext: {
+        VtcEventsPollsAnswerV0_2Ext: {
             [key: string]: unknown;
         };
-        /** @description A member of a poll's audience answers it: yes, if need be or no for each candidate time, replacing their earlier answers. The outer document members are owned by the framework — SPEC §6.3. */
-        VtcEventsPollsAnswerV0_1Payload: {
+        /** @description A member of a poll's audience — or the member's agent, from the member's calendar — answers it: yes, if need be or no for each candidate time. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsPollsAnswerV0_2Payload: {
+            /**
+             * @description Who gave these answers: `member` (the default when absent) or `agent`, the member's VTA computing them from the member's calendar (VTI-EVT-275, VTI-CAL-064). An `agent` answer is refused once the member has answered the poll themselves (VTI-EVT-276).
+             * @enum {string}
+             */
+            answeredBy?: "member" | "agent";
             /** @description An answer for each time the caller answers; it replaces the caller's earlier answers. */
             answers: {
-                [key: string]: components["schemas"]["VtcEventsPollsAnswerV0_1EventPollChoice"];
+                [key: string]: components["schemas"]["VtcEventsPollsAnswerV0_2EventPollChoice"];
             };
-            ext?: components["schemas"]["VtcEventsPollsAnswerV0_1Ext"];
-            pollId: components["schemas"]["VtcEventsPollsAnswerV0_1EventPollId"];
+            ext?: components["schemas"]["VtcEventsPollsAnswerV0_2Ext"];
+            pollId: components["schemas"]["VtcEventsPollsAnswerV0_2EventPollId"];
         };
-        /** @description The success response to a vtc/events/polls/answer/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/polls/answer/0.1#response. */
-        VtcEventsPollsAnswerV0_1Response: {
-            ext?: components["schemas"]["VtcEventsPollsAnswerV0_1Ext"];
+        /** @description The success response to a vtc/events/polls/answer/0.2 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/polls/answer/0.2#response. */
+        VtcEventsPollsAnswerV0_2Response: {
+            /**
+             * @description Who gave the answers now held: the member or their agent. Answered to the member alone (VTI-EVT-275).
+             * @enum {string}
+             */
+            answeredBy: "member" | "agent";
+            ext?: components["schemas"]["VtcEventsPollsAnswerV0_2Ext"];
             /** @description The caller's answers now held. */
             myAnswers: {
-                [key: string]: components["schemas"]["VtcEventsPollsAnswerV0_1EventPollChoice"];
+                [key: string]: components["schemas"]["VtcEventsPollsAnswerV0_2EventPollChoice"];
             };
-            pollId: components["schemas"]["VtcEventsPollsAnswerV0_1EventPollId"];
+            pollId: components["schemas"]["VtcEventsPollsAnswerV0_2EventPollId"];
         };
         /** @description Opaque identifier of a calendar: `cal_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-010). */
         VtcEventsPollsCloseV0_1CalendarId: string;
@@ -16148,43 +16158,43 @@ export interface components {
             timeZone: components["schemas"]["VtcEventsPollsCreateV0_1TimeZoneId"];
         };
         /** @description Opaque identifier of a calendar: `cal_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-010). */
-        VtcEventsPollsShowV0_1CalendarId: string;
+        VtcEventsPollsShowV0_2CalendarId: string;
         /** @description A dynamic group's membership rule: a member belongs when every condition holds and they have not opted out. The community evaluates it under its `groups` policy and recomputes membership whenever a fact it reads changes, always excluding opted-out entries. */
-        VtcEventsPollsShowV0_1DynamicRule: {
-            all: components["schemas"]["VtcEventsPollsShowV0_1RuleCondition"][];
+        VtcEventsPollsShowV0_2DynamicRule: {
+            all: components["schemas"]["VtcEventsPollsShowV0_2RuleCondition"][];
         };
         /** @description Opaque identifier of one directory entry: `dir_` followed by 16 to 64 base64url characters. Random, scoped to one community, and stable for the life of the membership — it survives a rotation of the member's DID, which is why groups, notes and cards are keyed by it. It MUST NOT be derived from, and MUST NOT reveal, any DID of the member, and the same person's entries in two communities MUST NOT share one. Compared by exact string equality. */
-        VtcEventsPollsShowV0_1EntryId: string;
+        VtcEventsPollsShowV0_2EntryId: string;
         /** @description Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it. */
-        VtcEventsPollsShowV0_1EventAudience: {
+        VtcEventsPollsShowV0_2EventAudience: {
             /** @description Present exactly when `scope` is `groups`. */
-            groups?: components["schemas"]["VtcEventsPollsShowV0_1GroupId"][];
+            groups?: components["schemas"]["VtcEventsPollsShowV0_2GroupId"][];
             /** @description Optional: partner communities whose members are also in the audience, each proving it by presenting their partner membership credential (VTI-EVT-130 – VTI-EVT-133). The partner is sent one `event` notification and decides any relay. */
-            partners?: components["schemas"]["VtcEventsPollsShowV0_1PartnerDid"][];
+            partners?: components["schemas"]["VtcEventsPollsShowV0_2PartnerDid"][];
             /** @description Present exactly when `scope` is `roles`. */
-            roles?: components["schemas"]["VtcEventsPollsShowV0_1RoleName"][];
-            rule?: components["schemas"]["VtcEventsPollsShowV0_1DynamicRule"];
-            scope: components["schemas"]["VtcEventsPollsShowV0_1EventAudienceScope"];
+            roles?: components["schemas"]["VtcEventsPollsShowV0_2RoleName"][];
+            rule?: components["schemas"]["VtcEventsPollsShowV0_2DynamicRule"];
+            scope: components["schemas"]["VtcEventsPollsShowV0_2EventAudienceScope"];
         };
         /**
          * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`.
          * @enum {string}
          */
-        VtcEventsPollsShowV0_1EventAudienceScope: "members" | "groups" | "roles";
+        VtcEventsPollsShowV0_2EventAudienceScope: "members" | "groups" | "roles";
         /** @description What the event or calendar is. Plain text; a reader MUST NOT treat it as instructions. */
-        VtcEventsPollsShowV0_1EventDescription: string;
+        VtcEventsPollsShowV0_2EventDescription: string;
         /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
-        VtcEventsPollsShowV0_1EventId: string;
+        VtcEventsPollsShowV0_2EventId: string;
         /**
          * @description `event`: anything that happens at a time — a meetup, a workshop, a social. `meeting`: an event that may also carry an agenda, a chair, a quorum, minutes and motions; tasks that only mean something for a meeting refuse an event. Fixed for the event's life (VTI-EVT-003).
          * @enum {string}
          */
-        VtcEventsPollsShowV0_1EventKind: "event" | "meeting";
+        VtcEventsPollsShowV0_2EventKind: "event" | "meeting";
         /** @description A scheduling poll as its reader may see it. */
-        VtcEventsPollsShowV0_1EventPoll: {
-            audience: components["schemas"]["VtcEventsPollsShowV0_1EventAudience"];
-            calendarId: components["schemas"]["VtcEventsPollsShowV0_1CalendarId"];
-            chosenSlotId?: components["schemas"]["VtcEventsPollsShowV0_1EventPollSlotId"];
+        VtcEventsPollsShowV0_2EventPoll: {
+            audience: components["schemas"]["VtcEventsPollsShowV0_2EventAudience"];
+            calendarId: components["schemas"]["VtcEventsPollsShowV0_2CalendarId"];
+            chosenSlotId?: components["schemas"]["VtcEventsPollsShowV0_2EventPollSlotId"];
             /**
              * Format: date-time
              * @description When it stops taking answers, where set.
@@ -16195,45 +16205,45 @@ export interface components {
              * @description When it was created.
              */
             createdAt: string;
-            description?: components["schemas"]["VtcEventsPollsShowV0_1EventDescription"];
-            eventId?: components["schemas"]["VtcEventsPollsShowV0_1EventId"];
-            kind?: components["schemas"]["VtcEventsPollsShowV0_1EventKind"];
-            pollId: components["schemas"]["VtcEventsPollsShowV0_1EventPollId"];
+            description?: components["schemas"]["VtcEventsPollsShowV0_2EventDescription"];
+            eventId?: components["schemas"]["VtcEventsPollsShowV0_2EventId"];
+            kind?: components["schemas"]["VtcEventsPollsShowV0_2EventKind"];
+            pollId: components["schemas"]["VtcEventsPollsShowV0_2EventPollId"];
             /** @description The candidate times. */
-            slots: components["schemas"]["VtcEventsPollsShowV0_1EventPollSlot"][];
-            state: components["schemas"]["VtcEventsPollsShowV0_1EventPollState"];
-            title: components["schemas"]["VtcEventsPollsShowV0_1EventTitle"];
-            voters: components["schemas"]["VtcEventsPollsShowV0_1EventPollVoters"];
+            slots: components["schemas"]["VtcEventsPollsShowV0_2EventPollSlot"][];
+            state: components["schemas"]["VtcEventsPollsShowV0_2EventPollState"];
+            title: components["schemas"]["VtcEventsPollsShowV0_2EventTitle"];
+            voters: components["schemas"]["VtcEventsPollsShowV0_2EventPollVoters"];
         };
         /**
          * @description An answer for one candidate time: `yes`, `ifNeedBe` or `no`.
          * @enum {string}
          */
-        VtcEventsPollsShowV0_1EventPollChoice: "yes" | "ifNeedBe" | "no";
+        VtcEventsPollsShowV0_2EventPollChoice: "yes" | "ifNeedBe" | "no";
         /** @description Opaque identifier of a poll: `pol_` followed by 16 to 64 base64url characters, unique within the community. */
-        VtcEventsPollsShowV0_1EventPollId: string;
+        VtcEventsPollsShowV0_2EventPollId: string;
         /** @description One candidate time, as an event's `when` states it. */
-        VtcEventsPollsShowV0_1EventPollSlot: {
-            slotId: components["schemas"]["VtcEventsPollsShowV0_1EventPollSlotId"];
-            when: components["schemas"]["VtcEventsPollsShowV0_1When"];
+        VtcEventsPollsShowV0_2EventPollSlot: {
+            slotId: components["schemas"]["VtcEventsPollsShowV0_2EventPollSlotId"];
+            when: components["schemas"]["VtcEventsPollsShowV0_2When"];
         };
         /** @description A candidate time's key within its poll. */
-        VtcEventsPollsShowV0_1EventPollSlotId: string;
+        VtcEventsPollsShowV0_2EventPollSlotId: string;
         /**
          * @description `open`: takes answers. `closed`: takes none; may name the chosen time and the event made from it.
          * @enum {string}
          */
-        VtcEventsPollsShowV0_1EventPollState: "open" | "closed";
+        VtcEventsPollsShowV0_2EventPollState: "open" | "closed";
         /** @description How a candidate time was answered: counts, and — only where the poll's `voters` setting admits the reader — who answered what. */
-        VtcEventsPollsShowV0_1EventPollTally: {
+        VtcEventsPollsShowV0_2EventPollTally: {
             /** @description Answers of `ifNeedBe`. */
             ifNeedBe: number;
             /** @description Answers of `no`. */
             no: number;
-            slotId: components["schemas"]["VtcEventsPollsShowV0_1EventPollSlotId"];
+            slotId: components["schemas"]["VtcEventsPollsShowV0_2EventPollSlotId"];
             /** @description Each answerer's choice, keyed by entry — only where the reader may see who answered. */
             voters?: {
-                [key: string]: components["schemas"]["VtcEventsPollsShowV0_1EventPollChoice"];
+                [key: string]: components["schemas"]["VtcEventsPollsShowV0_2EventPollChoice"];
             };
             /** @description Answers of `yes`. */
             yes: number;
@@ -16242,50 +16252,55 @@ export interface components {
          * @description Who sees who answered what (VTI-EVT-271). `visible`: everyone the poll's audience admits. `hostsOnly`: the poll's creator and the hosts of its calendar. `hidden`: nobody — every reader, the creator included, sees counts only. Fixed when the poll is created.
          * @enum {string}
          */
-        VtcEventsPollsShowV0_1EventPollVoters: "visible" | "hostsOnly" | "hidden";
+        VtcEventsPollsShowV0_2EventPollVoters: "visible" | "hostsOnly" | "hidden";
         /** @description A short name. Plain text; a reader MUST NOT treat it as instructions. */
-        VtcEventsPollsShowV0_1EventTitle: string;
+        VtcEventsPollsShowV0_2EventTitle: string;
         /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
-        VtcEventsPollsShowV0_1Ext: {
+        VtcEventsPollsShowV0_2Ext: {
             [key: string]: unknown;
         };
         /** @description Identifier of a directory field. A key with no `.` is a BASE field, the same in every community: `displayName`, `nickname`, `avatar`, `pronouns`, `bio`, `links` (written by the member) and `role`, `joinedAt`, `did`, `personhood` (derived from the community's own records, never stored on a card). A community-defined field MUST use a reverse-DNS key (`org.example.employer`), so a base key never collides with one, and a key is never reused with a different meaning once defined. */
-        VtcEventsPollsShowV0_1FieldKey: string;
+        VtcEventsPollsShowV0_2FieldKey: string;
         /** @description Opaque identifier of a community group: `grp_` followed by 16 to 64 base64url characters. Random and community-scoped; not the group's DID. */
-        VtcEventsPollsShowV0_1GroupId: string;
+        VtcEventsPollsShowV0_2GroupId: string;
         /** @description A non-negative duration in the subset of ISO 8601 JSCalendar uses: `P` then weeks or days, then `T` with hours, minutes and seconds, such as `PT1H30M`, `P1D` or `P2W`. No months or years. Used only for `When.duration`, which carries JSCalendar's own member and encoding verbatim; this family's own offsets are integers naming their unit (`ReminderMinutes`). */
-        VtcEventsPollsShowV0_1JSCalendarDuration: string;
+        VtcEventsPollsShowV0_2JSCalendarDuration: string;
         /** @description A local date and time with no offset, `YYYY-MM-DDTHH:MM:SS`, as JSCalendar's LocalDateTime. Read in the event's `timeZone`. */
-        VtcEventsPollsShowV0_1LocalDateTime: string;
+        VtcEventsPollsShowV0_2LocalDateTime: string;
         /** @description A partner community, by its DID: a community that is a member of this one, or with which it holds a relationship in force (VTI-EVT-130). */
-        VtcEventsPollsShowV0_1PartnerDid: string;
+        VtcEventsPollsShowV0_2PartnerDid: string;
         /** @description Read a scheduling poll: its times, the counts for each, who answered what where the poll's voters setting admits the caller, and the caller's own answers. The outer document members are owned by the framework — SPEC §6.3. */
-        VtcEventsPollsShowV0_1Payload: {
-            ext?: components["schemas"]["VtcEventsPollsShowV0_1Ext"];
-            pollId: components["schemas"]["VtcEventsPollsShowV0_1EventPollId"];
+        VtcEventsPollsShowV0_2Payload: {
+            ext?: components["schemas"]["VtcEventsPollsShowV0_2Ext"];
+            pollId: components["schemas"]["VtcEventsPollsShowV0_2EventPollId"];
         };
-        /** @description The success response to a vtc/events/polls/show/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/polls/show/0.1#response. */
-        VtcEventsPollsShowV0_1Response: {
-            ext?: components["schemas"]["VtcEventsPollsShowV0_1Ext"];
+        /** @description The success response to a vtc/events/polls/show/0.2 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/polls/show/0.2#response. */
+        VtcEventsPollsShowV0_2Response: {
+            ext?: components["schemas"]["VtcEventsPollsShowV0_2Ext"];
             /** @description The caller's own answers, where they answered. */
             myAnswers?: {
-                [key: string]: components["schemas"]["VtcEventsPollsShowV0_1EventPollChoice"];
+                [key: string]: components["schemas"]["VtcEventsPollsShowV0_2EventPollChoice"];
             };
-            poll: components["schemas"]["VtcEventsPollsShowV0_1EventPoll"];
+            /**
+             * @description Who gave the caller's own answers: the member or their agent (VTI-EVT-275). Present only where `myAnswers` is; told to the caller alone.
+             * @enum {string}
+             */
+            myAnswersBy?: "member" | "agent";
+            poll: components["schemas"]["VtcEventsPollsShowV0_2EventPoll"];
             /** @description Each candidate time's counts, in the poll's order. */
-            tallies: components["schemas"]["VtcEventsPollsShowV0_1EventPollTally"][];
+            tallies: components["schemas"]["VtcEventsPollsShowV0_2EventPollTally"][];
         };
         /** @description A role identifier: lowercase, hyphen-separated, at most 64 characters. Compared by exact string equality. It is the value an AclEntry 0.2 carries in `role`. */
-        VtcEventsPollsShowV0_1RoleName: string;
+        VtcEventsPollsShowV0_2RoleName: string;
         /** @description One test over a verified fact about a member. `fact: role` tests the member's community role; `fact: field` tests an `admin`- or `credential`-sourced directory field named by `field`; `fact: personhood` tests whether a personhood assertion is on file; `fact: joinedAt` tests when they joined. A rule never reads a self-asserted (`member`-sourced) field: a member must not be able to join a group by editing their card. `kudosReceived`, `ideasSelected` and `electionTickets` are counts the community keeps of its own records (kudos the member accepted, ideas of theirs a board selected, elections it issued them a ticket in), compared with `atLeast`; only a badge's group reads them (VTI-BDG-015), and any other group refuses them with `ruleInvalid`. `eventsAttended` (VTI-EVT-184) counts the community events the member checked in to that count toward attendance, optionally only in `calendarId` and only within `withinDays` before evaluation, compared with `atLeast`; read by a badge's group, as the other counts are. */
-        VtcEventsPollsShowV0_1RuleCondition: {
+        VtcEventsPollsShowV0_2RuleCondition: {
             /** @description With `eventsAttended` only: count events in this calendar alone. */
             calendarId?: string;
             /** @description With `atLeast`: the least a count fact (`kudosReceived`, `ideasSelected`, `electionTickets`, `eventsAttended`) must be. Present exactly when `op` is `atLeast`. */
             count?: number;
             /** @enum {string} */
             fact: "role" | "field" | "personhood" | "joinedAt" | "kudosReceived" | "ideasSelected" | "electionTickets" | "eventsAttended";
-            field?: components["schemas"]["VtcEventsPollsShowV0_1FieldKey"];
+            field?: components["schemas"]["VtcEventsPollsShowV0_2FieldKey"];
             /**
              * @description `equals` compares with `value`; `oneOf` with any of `values`; `exists` needs neither; `before` and `after` compare a date fact with `value`; `atLeast` compares a count fact with `count`.
              * @enum {string}
@@ -16297,14 +16312,14 @@ export interface components {
             withinDays?: number;
         };
         /** @description An IANA time zone name, such as `Europe/London`, or `Etc/UTC`. A responder MUST refuse a name its time zone database does not know. */
-        VtcEventsPollsShowV0_1TimeZoneId: string;
+        VtcEventsPollsShowV0_2TimeZoneId: string;
         /** @description When the event happens, in JSCalendar's terms. `start` is local time in `timeZone`; `duration` is how long it lasts. With `showWithoutTime` true it is an all-day event: `start`'s time MUST be `T00:00:00` and `duration` whole days (VTI-EVT-005). */
-        VtcEventsPollsShowV0_1When: {
-            duration: components["schemas"]["VtcEventsPollsShowV0_1JSCalendarDuration"];
+        VtcEventsPollsShowV0_2When: {
+            duration: components["schemas"]["VtcEventsPollsShowV0_2JSCalendarDuration"];
             /** @description An all-day event. Absent means false. */
             showWithoutTime?: boolean;
-            start: components["schemas"]["VtcEventsPollsShowV0_1LocalDateTime"];
-            timeZone: components["schemas"]["VtcEventsPollsShowV0_1TimeZoneId"];
+            start: components["schemas"]["VtcEventsPollsShowV0_2LocalDateTime"];
+            timeZone: components["schemas"]["VtcEventsPollsShowV0_2TimeZoneId"];
         };
         /** @description Opaque identifier of a calendar: `cal_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-010). */
         VtcEventsPublicationSetV0_1CalendarId: string;

@@ -3267,6 +3267,10 @@ dispatch_table! {
         [ Mutating Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_CALENDAR_BUSY_SHARE_0_1 => calendar::handle_busy_share
         [ Mutating None false ],
+    vta_sdk::trust_tasks::TASK_VTA_CALENDAR_POLLS_SETTINGS_SET_0_1 => calendar::handle_polls_settings_set
+        [ Mutating None false ],
+    vta_sdk::trust_tasks::TASK_VTA_CALENDAR_POLLS_SETTINGS_SHOW_0_1 => calendar::handle_polls_settings_show
+        [ None Metadata false ],
     // ─── Events hosted by a person (`vta/events/*`, VTI-PEV-001 – 043) ────
     // The principal's client manages the events this VTA holds under a persona; classes as
     // each specification declares them. An event discloses its own metadata.

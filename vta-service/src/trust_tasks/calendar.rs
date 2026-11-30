@@ -800,6 +800,121 @@ pub(super) async fn handle_busy_share(
     respond::<t::Response>(&doc, json!({ "share": share.to_wire() }))
 }
 
+// ─── find-a-time ─────────────────────────────────────────────────────────
+
+/// `vta/calendar/polls/settings/set/0.1` (items 1 – 6, VTI-CAL-062).
+pub(super) async fn handle_polls_settings_set(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: Doc,
+) -> TrustTaskOutcome {
+    use crate::operations::poll_answering::{self as pa, PollChoice};
+    use spec::polls::settings::set::v0_1 as t;
+    if let Err(r) = parse_payload::<t::Payload>(&doc) {
+        return r;
+    }
+    // Item 2.
+    let ctx = match one_context(&doc, auth) {
+        Ok(c) => c.to_string(),
+        Err(r) => return r,
+    };
+    let p = doc.payload.clone();
+    let community = str_of(&p, "community").unwrap_or_default().to_string();
+    let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let mut also_count = strings(&p, "alsoCount").unwrap_or_default();
+    also_count.retain(|c| c != &ctx);
+    also_count.sort();
+    also_count.dedup();
+    // Item 2: every context counted is one the VTA holds and the caller has standing in.
+    if !also_count.is_empty() {
+        let held = match vta_support::contexts::list_contexts(&state.contexts_ks).await {
+            Ok(cs) => cs.into_iter().map(|c| c.id).collect::<Vec<_>>(),
+            Err(e) => return app_error_to_reject(&doc, e),
+        };
+        if also_count
+            .iter()
+            .any(|c| !held.contains(c) || !auth.has_context_access(c))
+        {
+            return reject_declared(
+                &doc,
+                t::error_codes::CONTEXT_UNKNOWN,
+                "`alsoCount` names a context this VTA does not hold, or one you have no standing in",
+            );
+        }
+    }
+    // Item 3: the answers come from the synced calendar (VTI-CAL-010).
+    if enabled {
+        match cal::settings(&state.calendar_ks, &ctx).await {
+            Ok(s) if s.sync => {}
+            Ok(_) => {
+                return reject_declared(
+                    &doc,
+                    t::error_codes::SYNC_OFF,
+                    "polls are answered from the synced calendar; turn sync on for this context first",
+                );
+            }
+            Err(e) => return app_error_to_reject(&doc, e),
+        }
+    }
+    // Item 4.
+    let choice = PollChoice {
+        context_id: ctx.clone(),
+        community,
+        enabled,
+        also_count,
+        updated_by: auth.did.clone(),
+        updated_at: Utc::now(),
+    };
+    if let Err(e) = pa::set_choice(&state.calendar_ks, &choice).await {
+        return app_error_to_reject(&doc, e);
+    }
+    audit(
+        state,
+        "calendar.polls.settings.set",
+        &auth.did,
+        Some(&ctx),
+        &format!(
+            "enabled {enabled}, counting {} other context(s)",
+            choice.also_count.len()
+        ),
+    )
+    .await;
+    // Item 5: polls already notified are answered now, rather than at the next sync pass,
+    // which stays the retry owner. Item 6 needs nothing: a disabled choice answers nothing.
+    if enabled {
+        let background = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = pa::settle(&background, &ctx, Utc::now()).await {
+                tracing::warn!(context = %ctx, error = %e, "scheduling polls could not be answered; the next sync pass tries again");
+            }
+        });
+    }
+    respond::<t::Response>(&doc, json!({ "choice": choice.to_wire() }))
+}
+
+/// `vta/calendar/polls/settings/show/0.1` (items 1 – 3).
+pub(super) async fn handle_polls_settings_show(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: Doc,
+) -> TrustTaskOutcome {
+    use spec::polls::settings::show::v0_1 as t;
+    if let Err(r) = parse_payload::<t::Payload>(&doc) {
+        return r;
+    }
+    let ctx = match one_context(&doc, auth) {
+        Ok(c) => c.to_string(),
+        Err(r) => return r,
+    };
+    match crate::operations::poll_answering::choices(&state.calendar_ks, &ctx).await {
+        Ok(cs) => respond::<t::Response>(
+            &doc,
+            json!({ "choices": cs.iter().map(|c| c.to_wire()).collect::<Vec<_>>() }),
+        ),
+        Err(e) => app_error_to_reject(&doc, e),
+    }
+}
+
 #[cfg(test)]
 #[path = "calendar_tests.rs"]
 mod tests;

@@ -1997,7 +1997,10 @@ pub async fn purge_context(ks: &KeyspaceHandle, context: &str) -> Result<usize, 
         rcpt_prefix(context),
         format!("rcptdig:{context}\0"),
         busy_prefix(context),
-    ] {
+    ]
+    .into_iter()
+    .chain(super::poll_answering::context_prefixes(context))
+    {
         keys.extend(ks.prefix_keys(prefix).await?);
     }
     for k in keys {
@@ -2199,6 +2202,13 @@ pub async fn sweep_loop(state: AppState) {
                         }
                         if let Err(e) = supply_busy(&state, &c.id, Utc::now()).await {
                             tracing::warn!(context = %c.id, error = %e, "busy times could not be supplied; the next pass tries again");
+                        }
+                        // Find-a-time: notified polls answered from the calendar just read
+                        // (VTI-CAL-062 – 066) — the one retry owner of those answers.
+                        if let Err(e) =
+                            super::poll_answering::settle(&state, &c.id, Utc::now()).await
+                        {
+                            tracing::warn!(context = %c.id, error = %e, "scheduling polls could not be answered; the next pass tries again");
                         }
                     }
                 }

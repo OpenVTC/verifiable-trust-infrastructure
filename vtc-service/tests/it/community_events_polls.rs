@@ -23,8 +23,9 @@ const POLL_CREATE_ERR_CALENDAR_ARCHIVED: &str =
     pl::create::v0_1::error_codes::CALENDAR_ARCHIVED.code;
 const POLL_CREATE_ERR_SLOTS_INVALID: &str = pl::create::v0_1::error_codes::SLOTS_INVALID.code;
 const POLL_CREATE_ERR_AUDIENCE_INVALID: &str = pl::create::v0_1::error_codes::AUDIENCE_INVALID.code;
-const POLL_ANSWER_ERR_POLL_CLOSED: &str = pl::answer::v0_1::error_codes::POLL_CLOSED.code;
-const POLL_ANSWER_ERR_SLOT_UNKNOWN: &str = pl::answer::v0_1::error_codes::SLOT_UNKNOWN.code;
+const POLL_ANSWER_ERR_POLL_CLOSED: &str = pl::answer::v0_2::error_codes::POLL_CLOSED.code;
+const POLL_ANSWER_ERR_SLOT_UNKNOWN: &str = pl::answer::v0_2::error_codes::SLOT_UNKNOWN.code;
+const POLL_ANSWER_ERR_MEMBER_ANSWERED: &str = pl::answer::v0_2::error_codes::MEMBER_ANSWERED.code;
 const POLL_CLOSE_ERR_POLL_CLOSED: &str = pl::close::v0_1::error_codes::POLL_CLOSED.code;
 const POLL_CLOSE_ERR_SLOT_UNKNOWN: &str = pl::close::v0_1::error_codes::SLOT_UNKNOWN.code;
 const POLL_CLOSE_ERR_NO_SLOT_CHOSEN: &str = pl::close::v0_1::error_codes::NO_SLOT_CHOSEN.code;
@@ -37,7 +38,7 @@ fn uri(task: &str) -> String {
     let v = match task {
         "show" | "list" => "0.5",
         "create" | "update" | "publish" | "cancel" => "0.4",
-        "calendars/create" | "calendars/update" => "0.2",
+        "calendars/create" | "calendars/update" | "polls/answer" | "polls/show" => "0.2",
         _ => "0.1",
     };
     format!("{SPEC}vtc/events/{task}/{v}")
@@ -340,6 +341,102 @@ async fn vti_evt_270_answer_refusals() {
     assert_eq!(status, StatusCode::OK, "{doc}");
     let doc = answer(&tv, &ada, &poll, "yes", "yes").await;
     assert_eq!(tt_error_code(&doc), POLL_ANSWER_ERR_POLL_CLOSED, "{doc}");
+}
+
+async fn agent_answer(tv: &TestVtc, who: &Party, poll: &str, sat: &str, sun: &str) -> Value {
+    let (_, doc) = call(
+        tv,
+        who,
+        &uri("polls/answer"),
+        json!({ "pollId": poll, "answers": { "sat-5": sat, "sun-6": sun }, "answeredBy": "agent" }),
+    )
+    .await;
+    doc
+}
+
+/// VTI-EVT-275 – 276: an answer stated as the agent's is held as the agent's and told to the
+/// member alone; the agent may replace its own answers, but once the member answers themselves
+/// the agent's are refused with `memberAnswered` and the member's stand.
+#[tokio::test]
+async fn vti_evt_276_the_agent_never_replaces_the_member() {
+    let tv = community().await;
+    let chair = admin(&tv).await;
+    let ada = member(&tv).await;
+    let bo = member(&tv).await;
+    let poll = open_poll(&tv, &chair, "visible").await;
+
+    // The agent answers, then answers again after a calendar change: replaced.
+    let doc = agent_answer(&tv, &ada, &poll, "no", "yes").await;
+    assert_eq!(payload(&doc)["answeredBy"], "agent", "{doc}");
+    let doc = agent_answer(&tv, &ada, &poll, "yes", "yes").await;
+    assert_eq!(payload(&doc)["myAnswers"]["sat-5"], "yes", "{doc}");
+    let doc = show(&tv, &ada, &poll).await;
+    assert_eq!(payload(&doc)["myAnswersBy"], "agent", "{doc}");
+
+    // VTI-EVT-275: nobody else learns who gave them — not another member, not its creator,
+    // though `visible` shows them who answered what.
+    for reader in [&bo, &chair] {
+        let doc = show(&tv, reader, &poll).await;
+        assert!(payload(&doc).get("myAnswersBy").is_none(), "{doc}");
+        let tallies = payload(&doc)["tallies"].to_string();
+        assert!(!tallies.contains("agent"), "{doc}");
+        assert_eq!(payload(&doc)["tallies"][0]["yes"], 1, "{doc}");
+    }
+
+    // The member answers: theirs, and it wins for good.
+    let doc = answer(&tv, &ada, &poll, "ifNeedBe", "no").await;
+    assert_eq!(payload(&doc)["answeredBy"], "member", "{doc}");
+    let doc = agent_answer(&tv, &ada, &poll, "yes", "yes").await;
+    assert_eq!(
+        tt_error_code(&doc),
+        POLL_ANSWER_ERR_MEMBER_ANSWERED,
+        "{doc}"
+    );
+    let doc = show(&tv, &ada, &poll).await;
+    assert_eq!(payload(&doc)["myAnswersBy"], "member", "{doc}");
+    assert_eq!(payload(&doc)["myAnswers"]["sat-5"], "ifNeedBe", "{doc}");
+}
+
+/// VTI-EVT-274: opening a poll records a `schedulingPoll` notification for each member its
+/// audience admits, before anything is sent; closing it withdraws them — and one never queued
+/// is dropped, since nothing was told.
+#[tokio::test]
+async fn vti_evt_274_a_poll_tells_its_audience_and_withdraws_on_close() {
+    use vtc_service::community_events::poll_notices;
+    let tv = community().await;
+    let chair = admin(&tv).await;
+    let ada = member(&tv).await;
+    let bo = member(&tv).await;
+    let ada_entry = entry_of(&tv, &ada).await;
+    let bo_entry = entry_of(&tv, &bo).await;
+    let poll = open_poll(&tv, &chair, "hidden").await;
+    let ks = &tv.state.events_ks;
+
+    poll_notices::settle(&tv.state, Utc::now()).await.unwrap();
+    let held = poll_notices::notices_of(ks, &poll).await.unwrap();
+    for entry in [&ada_entry, &bo_entry] {
+        let n = held
+            .iter()
+            .find(|n| &n.entry_id == entry)
+            .unwrap_or_else(|| panic!("{entry} told: {held:?}"));
+        assert_eq!(n.revision, 1);
+        assert!(!n.withdrawn);
+    }
+    // Settling again tells nobody twice.
+    poll_notices::settle(&tv.state, Utc::now()).await.unwrap();
+    assert_eq!(
+        poll_notices::notices_of(ks, &poll).await.unwrap().len(),
+        held.len()
+    );
+
+    let (status, doc) = call(&tv, &chair, &uri("polls/close"), json!({ "pollId": poll })).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    poll_notices::settle(&tv.state, Utc::now()).await.unwrap();
+    let after = poll_notices::notices_of(ks, &poll).await.unwrap();
+    assert!(
+        after.is_empty(),
+        "never queued here, so withdrawn by dropping: {after:?}"
+    );
 }
 
 /// VTI-EVT-272: closing names the time chosen and may make a draft of the poll's kind, in its

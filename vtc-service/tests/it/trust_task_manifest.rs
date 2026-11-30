@@ -1173,10 +1173,10 @@ const SPINE_DOCUMENT_TYPES: &[&str] = &[
     "https://trusttasks.org/spec/vtc/events/meeting/roles/appoint/0.1",
     "https://trusttasks.org/spec/vtc/events/meeting/roles/remove/0.1",
     "https://trusttasks.org/spec/vtc/events/meeting/show/0.1",
-    "https://trusttasks.org/spec/vtc/events/polls/answer/0.1",
+    "https://trusttasks.org/spec/vtc/events/polls/answer/0.2",
     "https://trusttasks.org/spec/vtc/events/polls/close/0.1",
     "https://trusttasks.org/spec/vtc/events/polls/create/0.1",
-    "https://trusttasks.org/spec/vtc/events/polls/show/0.1",
+    "https://trusttasks.org/spec/vtc/events/polls/show/0.2",
     "https://trusttasks.org/spec/vtc/events/publication/set/0.1",
     // The Notifications page: a community's received notifications and the relay decision
     // (VTI-NTF-070 – 074).
