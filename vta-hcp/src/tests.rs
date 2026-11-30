@@ -860,3 +860,72 @@ async fn hcp_7_the_index_is_rebuilt_from_the_chain() {
         .collect();
     assert_eq!(before, after);
 }
+
+/// Questions 22 and 49, trust-tasks-tf #1427: the binding is checked before
+/// the token's status and expiry, so a token presented from another VID
+/// answers `permissionDenied` whether it is live, revoked or expired. The
+/// presenter learns nothing about whether a token it should not hold is worth
+/// using; the owner still gets `hcp:invalidToken` for a dead one.
+#[tokio::test]
+async fn hcp_question_49_a_dead_token_from_another_vid_is_permission_denied_too() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let other = RequestOrigin::new(
+        Vid::new(OTHER),
+        Some(Vid::new(OTHER)),
+        Transport::Tsp,
+        "urn:uuid:00000000-0000-4000-8000-0000000000c1",
+        None,
+    );
+
+    // Expired: from another VID, permissionDenied; from the owner, invalidToken.
+    let expiring = issue(&h, "t-dead-exp", now).await;
+    let later = expiring.token_expires_at + Duration::seconds(1);
+    let Refused { err, .. } = check_as(&h, &other, &expiring.token, &read_preferences(), later)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, HcpError::WrongClient), "{err:?}");
+    assert_permission_denied(&err);
+    let Refused { err, .. } = check_as(
+        &h,
+        &agent_origin("t-dead-exp"),
+        &expiring.token,
+        &read_preferences(),
+        later,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        HcpError::InvalidToken(InvalidTokenCause::Expired)
+    ));
+
+    // Revoked: the same.
+    let revoked = issue(&h, "t-dead-rev", now).await;
+    let admin = admin_origin();
+    let by = ManagementAuthority::from_enrolled_admin(&admin, &Vid::new(ADMIN)).unwrap();
+    let revoke: grants_revoke::Payload =
+        serde_json::from_value(json!({ "grantId": revoked.grant.grant_id.to_string() })).unwrap();
+    StubHcp
+        .revoke_grant(&h.ctx(&admin, now), &by, &revoke)
+        .await
+        .unwrap();
+    let Refused { err, .. } = check_as(&h, &other, &revoked.token, &read_preferences(), now)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, HcpError::WrongClient), "{err:?}");
+    assert_permission_denied(&err);
+    let Refused { err, .. } = check_as(
+        &h,
+        &agent_origin("t-dead-rev"),
+        &revoked.token,
+        &read_preferences(),
+        now,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        HcpError::InvalidToken(InvalidTokenCause::Revoked)
+    ));
+}

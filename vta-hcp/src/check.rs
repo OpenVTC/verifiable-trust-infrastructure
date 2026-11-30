@@ -201,19 +201,24 @@ pub async fn verify_grant(
         return Err(HcpError::InvalidToken(InvalidTokenCause::GrantMissing));
     };
 
-    // 4. Tombstone (HCP 6.2.2), and a grant stored as anything but active.
+    // 4. Binding: client == sender == proven issuer (questions 22, 49).
+    //    Before the token's status and expiry, so a token presented from
+    //    another VID answers `permissionDenied` whether it is live, revoked or
+    //    expired: the presenter learns nothing about whether a token it should
+    //    not hold is worth using (the suite's reference providers, trust-tasks-tf
+    //    #1427).
+    if origin.sender() != &record.client || issuer != &record.client {
+        return Err(HcpError::WrongClient);
+    }
+
+    // 5. Tombstone (HCP 6.2.2), and a grant stored as anything but active.
     if revoked(stores, &record).await? {
         return Err(HcpError::InvalidToken(InvalidTokenCause::Revoked));
     }
 
-    // 5. Expiry.
+    // 6. Expiry.
     if now >= token_ends_at(&record, &row) {
         return Err(HcpError::InvalidToken(InvalidTokenCause::Expired));
-    }
-
-    // 6. Binding: client == sender == proven issuer (questions 22, 49).
-    if origin.sender() != &record.client || issuer != &record.client {
-        return Err(HcpError::WrongClient);
     }
 
     // 7. Scope (HCP 5.2.1, 6.1.5.2).
