@@ -36,6 +36,30 @@ pub const SESSION_SHOW_TYPE: &str =
 pub const SEAT_RESERVE_TYPE: &str = <vti_specs::vtc::events::sessions::seats::reserve::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 /// The task that releases a seat (VTI-CAL-083).
 pub const SEAT_RELEASE_TYPE: &str = <vti_specs::vtc::events::sessions::seats::release::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+/// The task that reads one event, as the attestation for an anonymous event's seat needs it
+/// (its identity and live classes, VTI-CAL-083).
+pub const EVENT_SHOW_TYPE: &str =
+    <vti_specs::vtc::events::show::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// The event `event` at `m.community` where its roster is `anonymous` (VTI-CAL-083), as the
+/// community shows it to `m.identifier`: `Ok(None)` for any other roster.
+///
+/// # Errors
+/// What the community answered, where it did not show the event.
+pub async fn anonymous_event(
+    state: &AppState,
+    auth: &AuthClaims,
+    m: &Membership,
+    event: &str,
+) -> Result<Option<Value>, Asked> {
+    match ask(state, auth, m, EVENT_SHOW_TYPE, json!({ "eventId": event })).await {
+        Asked::Answered(p) => {
+            let ev = p.get("event").cloned().unwrap_or(Value::Null);
+            Ok((ev.get("roster").and_then(Value::as_str) == Some("anonymous")).then_some(ev))
+        }
+        other => Err(other),
+    }
+}
 
 /// `VtaCalendarAgendaSeat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
