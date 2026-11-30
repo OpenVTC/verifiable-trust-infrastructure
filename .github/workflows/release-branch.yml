@@ -29,7 +29,10 @@ jobs:
     name: Prepare ${{ inputs.kind }} on ${{ github.ref_name }}
     if: startsWith(github.ref, 'refs/heads/release/')
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # A change to the root Cargo.toml patches every published crate (~42),
+    # and each is semver-checked in turn — two rustdoc builds apiece. Fig's GA
+    # and R1 preps both ran past 90 minutes and were cancelled mid-check.
+    timeout-minutes: 300
     permissions:
       contents: write
       pull-requests: write
@@ -65,7 +68,8 @@ jobs:
       - name: Bump changed crates, write changelogs, move RELEASE
         env:
           KIND: ${{ inputs.kind }}
-        run: python3 scripts/prepare-release-branch.py --kind "$KIND" --pr-body "$RUNNER_TEMP/body.md"
+        # -u: progress shows as each crate is checked, not all at once at the end.
+        run: python3 -u scripts/prepare-release-branch.py --kind "$KIND" --pr-body "$RUNNER_TEMP/body.md"
       # Minted again: the semver checks above can outlast an App installation
       # token's one-hour life.
       - name: Release token (for the push)
