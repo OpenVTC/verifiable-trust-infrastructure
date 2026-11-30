@@ -515,6 +515,15 @@ impl AuthState for AppState {
     fn sessions_ks(&self) -> &KeyspaceHandle {
         &self.sessions_ks
     }
+    /// The subject's entry as it stands, under sign-in's own rule
+    /// ([`crate::auth::backend::current_authority`]) — never the token's
+    /// `role` / `contexts` claims (VTI-ACL-001, VTI-ACL-004).
+    async fn current_authority(
+        &self,
+        claims: &vti_common::auth::jwt::Claims,
+    ) -> Result<(vti_common::acl::Role, Vec<String>), AppError> {
+        crate::auth::backend::current_authority(&self.acl_ks, &claims.sub).await
+    }
 }
 
 /// Run-path-specific shared components injected into [`build_app_state`].

@@ -93,6 +93,7 @@ async fn sessions_list_returns_only_callers_active_sessions() {
     .await;
 
     // Bearer for the caller (its own session is sess-a).
+    ctx.ensure_acl_entry(did, "admin", vec![]).await;
     let claims = ctx.jwt_keys.new_claims(
         did.into(),
         "sess-a".into(),

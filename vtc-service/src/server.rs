@@ -429,6 +429,22 @@ impl AuthState for AppState {
     fn sessions_ks(&self) -> &KeyspaceHandle {
         &self.sessions_ks
     }
+    /// The token's own claims, on purpose. The VTC has no contexts, and its
+    /// sessions' claims authorize nothing: every administrative gate reads the
+    /// signer's live entry (`acl::require_capability`, `AdminActor`;
+    /// VTI-ACL-030, #2580), and a member's standing is read at each use. Some
+    /// sessions here are also held by subjects with no community entry (a
+    /// recognised cross-community caller), which a stored-entry re-read would
+    /// refuse.
+    async fn current_authority(
+        &self,
+        claims: &vti_common::auth::jwt::Claims,
+    ) -> Result<(vti_common::acl::Role, Vec<String>), crate::error::AppError> {
+        Ok((
+            vti_common::acl::Role::parse(&claims.role)?,
+            claims.contexts.clone(),
+        ))
+    }
 }
 
 impl PasskeyState for AppState {

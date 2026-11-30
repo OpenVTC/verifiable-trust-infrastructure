@@ -66,6 +66,7 @@ async fn revoke(
     target: &str,
     doc_id: &str,
 ) -> (StatusCode, Value) {
+    ctx.set_acl_authority(&caller(), role, vec![]).await;
     let claims = ctx.jwt_keys.new_claims(
         caller(),
         caller_session.into(),

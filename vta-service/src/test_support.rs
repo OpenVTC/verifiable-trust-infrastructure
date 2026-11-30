@@ -944,6 +944,50 @@ impl TestAppContext {
         )
     }
 
+    /// Write the ACL row a hand-minted token for `did` stands for, when there is
+    /// none (a row the test seeded itself is left as it is).
+    ///
+    /// Every bearer request is authorized from the subject's stored entry, never
+    /// from the token's `role` / `contexts` claims (VTI-ACL-001, VTI-ACL-004), so
+    /// a token whose subject has no entry authenticates nothing. A test that
+    /// encodes its own claims calls this with the same role and contexts.
+    pub async fn ensure_acl_entry(&self, did: &str, role: &str, contexts: Vec<String>) {
+        if let Ok(parsed) = crate::acl::Role::parse(role)
+            && crate::acl::get_acl_entry(&self.acl_ks, did)
+                .await
+                .expect("read ACL")
+                .is_none()
+        {
+            seed_acl_entry(&self.acl_ks, did, parsed, contexts).await;
+        }
+    }
+
+    /// Give `did`'s entry exactly `role` and `contexts`, creating it if absent
+    /// and keeping every other member of an existing one.
+    ///
+    /// For a test that encodes its own claims to stand for "a caller with this
+    /// role in these contexts": the request is decided by the entry, so the
+    /// entry has to say what the token says. Several tokens for one DID with
+    /// different authority are successive states of its one entry — call this
+    /// before using each.
+    pub async fn set_acl_authority(&self, did: &str, role: &str, contexts: Vec<String>) {
+        let role = crate::acl::Role::parse(role).expect("a role the ACL knows");
+        let entry = match crate::acl::get_acl_entry(&self.acl_ks, did)
+            .await
+            .expect("read ACL")
+        {
+            Some(mut e) => {
+                e.role = role;
+                e.allowed_contexts = contexts;
+                e
+            }
+            None => crate::acl::AclEntry::new(did, role, "test-support").with_contexts(contexts),
+        };
+        crate::acl::store_acl_entry(&self.acl_ks, &entry)
+            .await
+            .expect("store acl entry");
+    }
+
     /// Mint an access token for `did` with `role` + `contexts`, bypassing the
     /// live challenge-response handshake. The SDK's `challenge_response` packs a
     /// DIDComm envelope the server unpacks via ATM; a REST-only `MockVta` has
@@ -957,14 +1001,7 @@ impl TestAppContext {
     /// itself is left as it is.
     pub async fn mint_token(&self, did: &str, role: &str, contexts: Vec<String>) -> String {
         use vti_common::auth::session::{Session, SessionState, store_session};
-        if let Ok(parsed) = crate::acl::Role::parse(role)
-            && crate::acl::get_acl_entry(&self.acl_ks, did)
-                .await
-                .expect("read ACL")
-                .is_none()
-        {
-            seed_acl_entry(&self.acl_ks, did, parsed, contexts.clone()).await;
-        }
+        self.ensure_acl_entry(did, role, contexts.clone()).await;
         let session_id = format!("sess-{}", uuid::Uuid::new_v4());
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

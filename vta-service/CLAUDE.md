@@ -391,7 +391,13 @@ When adding a flow, add it here and a line to the root index.
     authenticate/refresh `{tokens,session}`) — those `deny_unknown_fields`, so
     don't add extras like `teeAttestation`.
 - **Claims**: `{ aud, sub, session_id, role, contexts, exp }`. Audience
-  separates VTA from VTC — cross-audience tokens are rejected.
+  separates VTA from VTC — cross-audience tokens are rejected. The token's
+  `role` / `contexts` are what the subject held at sign-in and authorize
+  nothing: every bearer request takes them from the stored entry
+  (`AuthState::current_authority` → `auth::backend::current_authority`, the
+  rule sign-in uses — live, unexpired, device not disabled or wiped), so a
+  revoke, narrowing, expiry or `device/disable` binds the next request
+  (VTI-ACL-001, VTI-ACL-004). Never build `AuthClaims` from the token's claims.
 - **Code**: `vta-service/src/routes/auth.rs`, `vti-common/src/auth/`.
 
 ### Context + context-admin bootstrap

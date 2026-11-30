@@ -8,7 +8,7 @@ use axum_extra::headers::authorization::Bearer;
 use tracing::warn;
 
 use crate::acl::{ActScope, Role, act_scope_for};
-use crate::auth::jwt::JwtKeys;
+use crate::auth::jwt::{Claims, JwtKeys};
 use crate::auth::session::{Session, SessionState, get_session, now_epoch, touch_last_seen};
 use crate::error::AppError;
 use crate::store::KeyspaceHandle;
@@ -18,6 +18,30 @@ use crate::store::KeyspaceHandle;
 pub trait AuthState: Clone + Send + Sync + 'static {
     fn jwt_keys(&self) -> Option<&Arc<JwtKeys>>;
     fn sessions_ks(&self) -> &KeyspaceHandle;
+
+    /// The role and contexts a bearer token's subject holds **now**.
+    ///
+    /// Called on every authenticated request, after the token and its session
+    /// have been verified, and what it answers is what [`AuthClaims`] carries —
+    /// never the role and contexts the token was minted with. A token records
+    /// what the subject held at sign-in; an ACL revoke, a narrowing, an
+    /// entry's expiry or a disabled device must bind the next request, not the
+    /// next sign-in (**VTI-ACL-001**: every decision from an access control
+    /// entry, never from possession of a transport credential; **VTI-ACL-004**:
+    /// expiry evaluated at every authorization decision, never only when a
+    /// session is established).
+    ///
+    /// An implementation reads the subject's stored entry and refuses
+    /// ([`AppError::Forbidden`] or [`AppError::Unauthorized`]) when it confers
+    /// nothing: absent, expired, or — where the node has device bindings — on a
+    /// disabled or wiped device. The extractor answers a refusal as
+    /// `Unauthorized`, so the client re-authenticates and is refused there.
+    /// There is deliberately no default: a node that decides not to re-read
+    /// (its gates read the live entry themselves) says so in its own impl.
+    fn current_authority(
+        &self,
+        claims: &Claims,
+    ) -> impl std::future::Future<Output = Result<(Role, Vec<String>), AppError>> + Send;
 }
 
 /// Extracted from a valid JWT Bearer token on protected routes.
@@ -283,13 +307,28 @@ async fn authenticate_token<S: AuthState>(
             return Err(AppError::Unauthorized("token superseded".into()));
         }
 
-        let role = Role::parse(&claims.role)?;
+        // The authority comes from the subject's entry as it stands now, not
+        // from the token (VTI-ACL-001, VTI-ACL-004) — see
+        // [`AuthState::current_authority`].
+        let (role, allowed_contexts) = match state.current_authority(&claims).await {
+            Ok(authority) => authority,
+            Err(AppError::Forbidden(reason) | AppError::Unauthorized(reason)) => {
+                warn!(
+                    session_id = %claims.session_id,
+                    did = %claims.sub,
+                    %reason,
+                    "auth rejected: the subject's access control entry no longer confers access",
+                );
+                return Err(AppError::Unauthorized("access withdrawn".into()));
+            }
+            Err(e) => return Err(e),
+        };
 
         Ok((
             AuthClaims {
                 did: claims.sub,
                 role,
-                allowed_contexts: claims.contexts,
+                allowed_contexts,
                 session_id: claims.session_id,
                 access_expires_at: claims.exp,
                 issued_at: claims.iat,
@@ -832,6 +871,8 @@ mod tests {
     struct TestState {
         keys: Arc<JwtKeys>,
         sessions: KeyspaceHandle,
+        /// Stands in for the subject's entry having been removed.
+        withdrawn: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl AuthState for TestState {
@@ -840,6 +881,18 @@ mod tests {
         }
         fn sessions_ks(&self) -> &KeyspaceHandle {
             &self.sessions
+        }
+        async fn current_authority(
+            &self,
+            claims: &Claims,
+        ) -> Result<(Role, Vec<String>), AppError> {
+            if self.withdrawn.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(AppError::Forbidden(format!(
+                    "DID not in ACL: {}",
+                    claims.sub
+                )));
+            }
+            Ok((Role::parse(&claims.role)?, claims.contexts.clone()))
         }
     }
 
@@ -852,6 +905,7 @@ mod tests {
         let state = TestState {
             keys: Arc::new(JwtKeys::from_ed25519_bytes(&[7u8; 32], "VTA").expect("build jwt keys")),
             sessions: store.keyspace("sessions").expect("keyspace"),
+            withdrawn: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         (state, dir)
     }
@@ -983,6 +1037,29 @@ mod tests {
         assert!(
             matches!(err, AppError::StepUpRequired(_)),
             "expected StepUpRequired, got {err:?}"
+        );
+    }
+
+    /// VTI-ACL-001 / VTI-ACL-004: a token that still verifies does not carry
+    /// authority its subject's entry no longer confers. The refusal is
+    /// `Unauthorized`, whatever the state answered, so the client signs in
+    /// again (and is refused there).
+    #[tokio::test]
+    async fn a_live_token_is_refused_once_the_entry_is_withdrawn() {
+        let (state, _dir) = test_state();
+        let mut parts = authed_parts(&state, "aal1", None).await;
+        AuthClaims::from_request_parts(&mut parts, &state)
+            .await
+            .expect("authenticates while the entry stands");
+        state
+            .withdrawn
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = AuthClaims::from_request_parts(&mut parts, &state)
+            .await
+            .expect_err("the same token must be refused once the entry is gone");
+        assert!(
+            matches!(err, AppError::Unauthorized(_)),
+            "expected Unauthorized, got {err:?}"
         );
     }
 
