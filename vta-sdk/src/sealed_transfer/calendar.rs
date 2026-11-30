@@ -1,0 +1,105 @@
+//! The sealed payload of a calendar connector's CalDAV password
+//! (`vta/calendar/connectors/create/0.1` `caldav.sealedPassword`,
+//! `vta/calendar/connectors/update/0.1` `caldavPassword`; VTI-CAL-106).
+//!
+//! A client seals the app-specific password to a single-use wrapping key from
+//! `keys/import-wrapping-key`, naming the server and the account inside the
+//! seal, so a bundle sealed for one account cannot be replayed into a
+//! connector for another: the VTA refuses a bundle whose `endpoint` or
+//! `username` differs from the request's.
+
+use serde::{Deserialize, Serialize};
+
+/// The payload of
+/// [`SealedPayloadV1::CalendarCredential`](super::SealedPayloadV1::CalendarCredential).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CalendarCredentialPayload {
+    /// The CalDAV server's HTTPS address, as the request names it.
+    pub endpoint: String,
+    /// The account's user name, as the request names it.
+    pub username: String,
+    /// The app-specific password.
+    pub password: String,
+}
+
+impl Drop for CalendarCredentialPayload {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.password);
+    }
+}
+
+/// Written by hand so the password never reaches a log.
+impl std::fmt::Debug for CalendarCredentialPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalendarCredentialPayload")
+            .field("endpoint", &self.endpoint)
+            .field("username", &"<redacted>")
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Seal a CalDAV password in the client to `wrapping_did_key` (the `wrappingKey`
+/// of a fresh `keys/import-wrapping-key/0.1` answer), naming the server and the
+/// account it is for. Returns the armor `caldav.sealedPassword` /
+/// `caldavPassword` carries (VTI-CAL-106).
+///
+/// # Errors
+/// The wrapping key is not an Ed25519 `did:key`, or sealing fails.
+pub async fn seal_calendar_credential(
+    wrapping_did_key: &str,
+    endpoint: &str,
+    username: &str,
+    password: &str,
+) -> Result<String, super::SealedTransferError> {
+    use super::{
+        AssertionProof, InMemoryNonceStore, ProducerAssertion, SealedPayloadV1, armor,
+        generate_ed25519_keypair, seal_payload,
+    };
+    let recipient = affinidi_crypto::did_key::did_key_to_ed25519_pub(wrapping_did_key)
+        .and_then(|ed| affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(&ed))
+        .map_err(|e| {
+            super::SealedTransferError::Hpke(format!("wrapping key is not an Ed25519 did:key: {e}"))
+        })?;
+    // The request carrying the bundle is authenticated and the wrapping key is
+    // single-use and seconds old, so `PinnedOnly` is the honest assertion.
+    let (_seed, producer) = generate_ed25519_keypair();
+    let mut bundle_id = [0u8; 16];
+    getrandom::fill(&mut bundle_id)
+        .map_err(|e| super::SealedTransferError::Hpke(format!("no randomness: {e}")))?;
+    let payload = SealedPayloadV1::CalendarCredential(Box::new(CalendarCredentialPayload {
+        endpoint: endpoint.to_string(),
+        username: username.to_string(),
+        password: password.to_string(),
+    }));
+    let bundle = seal_payload(
+        &recipient,
+        bundle_id,
+        ProducerAssertion {
+            producer_did: affinidi_crypto::did_key::ed25519_pub_to_did_key(&producer),
+            proof: AssertionProof::PinnedOnly,
+        },
+        &payload,
+        &InMemoryNonceStore::new(),
+    )
+    .await?;
+    Ok(armor::encode(&bundle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_password_never_reaches_debug() {
+        let p = CalendarCredentialPayload {
+            endpoint: "https://caldav.example/".into(),
+            username: "ada@example.com".into(),
+            password: "hunter2-app".into(),
+        };
+        let shown = format!("{p:?}");
+        assert!(!shown.contains("hunter2"));
+        assert!(!shown.contains("ada@example.com"));
+    }
+}

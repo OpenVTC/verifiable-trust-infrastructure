@@ -145,6 +145,142 @@ impl Default for HcpConfig {
     }
 }
 
+/// The member's calendar (`[calendar]`).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[non_exhaustive]
+pub struct CalendarConfig {
+    /// Calendar connectors (`vta/calendar/connectors/*`, VTI-CAL-100 – 118).
+    #[serde(default)]
+    pub connectors: CalendarConnectorsConfig,
+}
+
+/// **Calendar connectors** (`[calendar.connectors]`, VTI-CAL-100 – 118): the
+/// providers this VTA may write a principal's calendar into and read free/busy
+/// back from.
+///
+/// Google and Microsoft are reached only through an OAuth client the **operator
+/// registered** with the provider for this VTA; there is no shared or default
+/// client, so a provider with no `[calendar.connectors.google]` (or
+/// `microsoft`) table is not offered (`providerUnavailable`). CalDAV needs no
+/// registration: a principal names their server, which must be HTTPS and, when
+/// [`caldav_hosts`](Self::caldav_hosts) is set, one of its hosts (VTI-CAL-107).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[non_exhaustive]
+pub struct CalendarConnectorsConfig {
+    /// Google Calendar's OAuth client.
+    #[serde(default)]
+    pub google: Option<OAuthClientConfig>,
+    /// Microsoft Graph's OAuth client (Microsoft 365, Outlook.com).
+    #[serde(default)]
+    pub microsoft: Option<OAuthClientConfig>,
+    /// Offer CalDAV (Apple iCloud, Fastmail, Nextcloud). On by default.
+    #[serde(default = "default_true")]
+    pub caldav: bool,
+    /// The CalDAV hosts a principal may name, e.g. `caldav.icloud.com`. Empty:
+    /// any public HTTPS host.
+    #[serde(default)]
+    pub caldav_hosts: Vec<String>,
+    /// How many connectors this VTA holds in all (VTI-CAL-115). Default 8.
+    #[serde(default = "default_connector_limit")]
+    pub limit: usize,
+}
+
+fn default_connector_limit() -> usize {
+    8
+}
+
+impl Default for CalendarConnectorsConfig {
+    fn default() -> Self {
+        Self {
+            google: None,
+            microsoft: None,
+            caldav: true,
+            caldav_hosts: Vec::new(),
+            limit: default_connector_limit(),
+        }
+    }
+}
+
+/// An OAuth 2.0 client the operator registered with a calendar provider.
+///
+/// `client_secret` is secret: it is never logged (`Debug` redacts it) and is
+/// stripped from the configuration attestation view.
+#[derive(Clone, Deserialize, Serialize)]
+#[non_exhaustive]
+pub struct OAuthClientConfig {
+    /// The client identifier the provider issued.
+    pub client_id: String,
+    /// The client secret, for a client type that has one (a Google "Web" or
+    /// "Desktop" client). Absent for a public client.
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    /// The redirect addresses registered with the provider for this client: a
+    /// loopback `http://127.0.0.1/…` address (RFC 8252 §7.3; any port matches)
+    /// for `pnm`, and the browser extension's own HTTPS redirect address
+    /// (VTI-CAL-102). A request naming any other is `redirectInvalid`.
+    #[serde(default)]
+    pub redirect_uris: Vec<String>,
+    /// Microsoft only: the tenant (`common`, `consumers`, `organizations` or a
+    /// tenant id). Default `common`.
+    #[serde(default)]
+    pub tenant: Option<String>,
+}
+
+impl OAuthClientConfig {
+    /// A client with `client_id` and these redirect addresses.
+    #[must_use]
+    pub fn new(client_id: impl Into<String>, redirect_uris: Vec<String>) -> Self {
+        Self {
+            client_id: client_id.into(),
+            client_secret: None,
+            redirect_uris,
+            tenant: None,
+        }
+    }
+
+    /// Whether `uri` is one of [`redirect_uris`](Self::redirect_uris): exactly,
+    /// or — for a loopback address — the same but for its port (RFC 8252 §7.3).
+    #[must_use]
+    pub fn admits_redirect(&self, uri: &str) -> bool {
+        let without_port = |u: &str| -> Option<String> {
+            let rest = u
+                .strip_prefix("http://127.0.0.1")
+                .or_else(|| u.strip_prefix("http://[::1]"))?;
+            let host = &u[..u.len() - rest.len()];
+            let path = match rest.strip_prefix(':') {
+                Some(r) => {
+                    let digits = r.chars().take_while(char::is_ascii_digit).count();
+                    &r[digits..]
+                }
+                None => rest,
+            };
+            Some(format!("{host}{path}"))
+        };
+        self.redirect_uris.iter().any(|r| {
+            r == uri
+                || matches!(
+                    (without_port(r), without_port(uri)),
+                    (Some(a), Some(b)) if a == b
+                )
+        })
+    }
+}
+
+/// Written by hand so the client secret never reaches a log.
+impl std::fmt::Debug for OAuthClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthClientConfig")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("redirect_uris", &self.redirect_uris)
+            .field("tenant", &self.tenant)
+            .finish()
+    }
+}
+
 /// **Collection** of the principal's identifiers (`vta/collection/*`,
 /// VTI-NTF-080 – 098): the VTA holding the one mediator connection of each
 /// persona DID whose keys it holds and that no client has claimed.
@@ -465,6 +601,10 @@ pub struct AppConfig {
     /// operator's "collection by default" setting, off unless enabled.
     #[serde(default)]
     pub collection: CollectionConfig,
+    /// The member's calendar: its connectors to Google, Microsoft and CalDAV
+    /// (`[calendar.connectors]`, VTI-CAL-100 – 118).
+    #[serde(default)]
+    pub calendar: CalendarConfig,
     /// The Human Context Protocol provider (`[hcp]`), read only with the
     /// `hcp` feature: purposes, the Client Operator, the Management Client.
     #[serde(default)]
@@ -1407,6 +1547,15 @@ impl AppConfig {
         let mut view = self.clone();
         view.auth.jwt_signing_key = None;
         view.secrets = SecretsConfig::default();
+        for client in [
+            view.calendar.connectors.google.as_mut(),
+            view.calendar.connectors.microsoft.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            client.client_secret = None;
+        }
         view.effective_config_digest = None;
         view.effective_config_view = None;
         // RFC 8785 canonical JSON, not `serde_json::to_vec`: the config holds
@@ -2216,10 +2365,36 @@ mod validate_tests {
             .expect("rest-without-public_url is advisory, not an error");
     }
 
+    /// VTI-CAL-102: a redirect is admitted exactly, or a loopback one with any port.
+    #[test]
+    fn calendar_connector_redirects_are_admitted_exactly_or_by_loopback_port() {
+        let c = OAuthClientConfig::new(
+            "id",
+            vec![
+                "http://127.0.0.1/callback".into(),
+                "https://abc.chromiumapp.org/cal".into(),
+            ],
+        );
+        assert!(c.admits_redirect("http://127.0.0.1:53124/callback"));
+        assert!(c.admits_redirect("http://127.0.0.1/callback"));
+        assert!(c.admits_redirect("https://abc.chromiumapp.org/cal"));
+        assert!(!c.admits_redirect("http://127.0.0.1:53124/other"));
+        assert!(!c.admits_redirect("https://abc.chromiumapp.org/cal2"));
+        assert!(!c.admits_redirect("http://localhost:53124/callback"));
+        let parsed = cfg("[calendar.connectors.google]\nclient_id = \"x\"\n");
+        assert_eq!(parsed.calendar.connectors.limit, 8);
+        assert!(parsed.calendar.connectors.caldav);
+        assert!(!format!("{:?}", parsed.calendar.connectors.google).contains("secret\": Some"));
+    }
+
     #[test]
     fn config_attestation_view_strips_secrets_and_capture_fields() {
         let mut config = cfg("[auth]\njwt_signing_key = \"jwt-secret-sentinel\"\n\
-             [secrets]\nseed = \"seed-secret-sentinel\"\n");
+             [secrets]\nseed = \"seed-secret-sentinel\"\n\
+             [calendar.connectors.google]\nclient_id = \"g-client\"\n\
+             client_secret = \"google-secret-sentinel\"\n\
+             [calendar.connectors.microsoft]\nclient_id = \"m-client\"\n\
+             client_secret = \"microsoft-secret-sentinel\"\n");
         config.effective_config_digest = Some(vec![0x11; 48]);
         config.effective_config_view = Some(b"prior-view-sentinel".to_vec());
 
@@ -2229,6 +2404,9 @@ mod validate_tests {
         let text = std::str::from_utf8(&bytes).expect("JSON is UTF-8");
         assert!(!text.contains("jwt-secret-sentinel"));
         assert!(!text.contains("seed-secret-sentinel"));
+        assert!(!text.contains("google-secret-sentinel"));
+        assert!(!text.contains("microsoft-secret-sentinel"));
+        assert!(text.contains("g-client"), "the client id is no secret");
         assert!(!text.contains("prior-view-sentinel"));
 
         let view: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON view");

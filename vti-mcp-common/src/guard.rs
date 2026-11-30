@@ -445,6 +445,15 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     // principal's busy times to a booking page (VTI-CAL-060) — disclosure to a
     // third party on the principal's behalf, approved per call.
     ("vta/calendar/busy/share", Risk::Sensitive),
+    // `vta/calendar/connectors/create` and `update`: start (or widen) a standing
+    // disclosure of the principal's calendar to a third-party provider, and take a
+    // sealed password (VTI-CAL-103, 106) — approved per call, like `busy/share`.
+    ("vta/calendar/connectors/create", Risk::Sensitive),
+    ("vta/calendar/connectors/update", Risk::Sensitive),
+    // `vta/calendar/connectors/authorize/complete`: relays the provider's code so the
+    // VTA keeps the grant the principal already gave in the browser (VTI-CAL-101).
+    // The verb is unclassified; the effect is a mutation.
+    ("vta/calendar/connectors/authorize/complete", Risk::Mutating),
     // `vta/events/invited/show`: opens a person's invitation by reading the event from
     // its host as the invited identifier — the host learns it was opened (VTI-PEV-033),
     // so it is not the read its verb suggests. `vta/events/invited/list` reads only what
@@ -1342,6 +1351,7 @@ mod tests {
             "vta/events/delete",
             "vtc/events/registrations/withdraw",
             "vta/calendar/feeds/revoke",
+            "vta/calendar/connectors/remove",
             "vtc/events/feedback/close",
         ] {
             assert_eq!(at(slug), Risk::Destructive, "{slug}");
@@ -1350,6 +1360,8 @@ mod tests {
             "vta/pcs/member/attest",
             "vta/calendar/feeds/create",
             "vta/calendar/busy/share",
+            "vta/calendar/connectors/create",
+            "vta/calendar/connectors/update",
             "vtc/events/feedback/enrol",
         ] {
             assert_eq!(at(slug), Risk::Sensitive, "{slug}");
@@ -1366,6 +1378,7 @@ mod tests {
             "vta/findtime/invited/show",
             "vta/findtime/invited/answer",
             "vta/findtime/settings/set",
+            "vta/calendar/connectors/authorize/complete",
         ] {
             assert_eq!(at(slug), Risk::Mutating, "{slug}");
         }
@@ -1377,6 +1390,8 @@ mod tests {
             "vtc/booking/pages/show",
             "vta/calendar/list",
             "vta/calendar/export",
+            "vta/calendar/connectors/list",
+            "vta/calendar/connectors/show",
             "vta/events/list",
             "vta/events/invited/list",
             "vta/findtime/show",

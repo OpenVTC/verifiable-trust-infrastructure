@@ -128,6 +128,11 @@ pub enum SealedPayloadV1 {
     /// community reads it as received. Write-only: no task ever returns it. Additive
     /// variant — no existing variant changes.
     StorageCredential(Box<super::storage::StorageCredentialPayload>),
+    /// A calendar connector's CalDAV app-specific password, sealed in the principal's
+    /// client to a single-use wrapping key for `vta/calendar/connectors/create/0.1` or
+    /// `update/0.1` (VTI-CAL-106). Write-only: no task ever returns it. Additive variant —
+    /// no existing variant changes.
+    CalendarCredential(Box<super::calendar::CalendarCredentialPayload>),
 }
 
 /// The payload of [`SealedPayloadV1::SeedMnemonic`].

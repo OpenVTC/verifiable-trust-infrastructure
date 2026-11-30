@@ -658,6 +658,28 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // Creates a feed whose address is returned once: a repeat must not mint a second,
     // and the answer carries a bearer credential.
     (trust_tasks::TASK_VTA_CALENDAR_FEEDS_CREATE_0_1, KeyedSecret),
+    // ── Calendar connectors (VTI-CAL-100 – 118) ───────────────────────────
+    (trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_1, ReadOnly),
+    (trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_1, ReadOnly),
+    // A second create holds a second connector (the specification's third retry class).
+    (trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_1, Keyed),
+    // A `state` is accepted once: a repeat after success is answered with the stored
+    // response, and one after a refusal is refused again (the second class).
+    (
+        trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_AUTHORIZE_COMPLETE_0_1,
+        RetrySafe,
+    ),
+    // Set-a-state: the same change again changes nothing (`reauthorize` answers a fresh
+    // request, which the older one is replaced by).
+    (
+        trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_1,
+        RetrySafe,
+    ),
+    // Removing one already `removing` answers it again; one forgotten is `notFound`.
+    (
+        trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_1,
+        RetrySafe,
+    ),
     // ── Events hosted by a person (`vta/events/*`, VTI-PEV-001 – 043) ─────
     // Reads of what the VTA holds.
     (trust_tasks::TASK_VTA_EVENTS_LIST_0_1, ReadOnly),

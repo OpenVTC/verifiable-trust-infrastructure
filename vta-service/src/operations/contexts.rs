@@ -1510,7 +1510,10 @@ async fn purge_context_rows(
         // Every collection claim for the context's identifiers ends with it
         // (VTI-NTF-090); the collector stops on its next pass.
         collection: super::collection::purge_context(ks.collection, context_id).await?,
-        calendar: super::calendar::purge_context(ks.calendar, context_id).await?,
+        calendar: super::calendar::purge_context(ks.calendar, context_id).await?
+            // Its calendar connectors, with their credentials (VTI-CAL-100, 106).
+            + super::calendar_connectors::purge_context(ks.calendar, ks.external_secrets, context_id)
+                .await?,
         // The context's did:webs records. Their key records go with the
         // context's keys; the hosted slot is left, as it is for a did:webvh
         // whose server cannot be reached.

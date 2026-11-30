@@ -94,6 +94,7 @@
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::LazyLock;
 
 use trust_tasks_rs::validate::ValidatedPayload;
 use vta_sdk::trust_tasks as uris;
@@ -3533,6 +3534,70 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::vta::calendar::agenda::list::v0_1::Response,
                 serde_json::from_str::<Value>(r##"{"contextId": "ctx-riverside"}"##).unwrap(),
                 serde_json::from_str::<Value>(r##"{"items": [{"contextId": "ctx-riverside", "community": "did:example:community", "eventId": "evt_SummitDecember2026Day1", "session": {"sessionId": "ses_RustWorkshopRoomB001", "title": "Hands-on: a Trust Task in an afternoon", "track": "Workshops", "seat": "held"}, "period": {"startsAt": "2026-12-12T13:00:00Z", "endsAt": "2026-12-12T14:30:00Z"}, "addedAt": "2026-12-05T18:05:00Z", "readAt": "2026-12-05T18:05:00Z"}]}"##).unwrap()
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_1,
+            checked!(
+                specs::vta::calendar::connectors::create::v0_1::Payload,
+                specs::vta::calendar::connectors::create::v0_1::Response,
+                json!({ "contextId": "personal", "provider": "google", "label": "Work calendar",
+                        "coverage": [{ "contextId": "personal", "write": "busy",
+                                       "communities": [{ "community": CAL_COMMUNITY, "write": "titles" }] }],
+                        "busy": { "enabled": true },
+                        "redirectUri": "http://127.0.0.1:53124/callback" }),
+                json!({ "connector": CONNECTOR_AUTHORIZING.clone(),
+                        "authorization": { "url": "https://accounts.google.com/o/oauth2/v2/auth?response_type=code",
+                                           "state": "S7q2Lw9Ks6Pm1Tq8Zr2Lw9Ks6Pm1Tq8Zr2Lw9Ks6Pm1",
+                                           "expiresAt": "2026-11-30T09:10:00Z" } })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_AUTHORIZE_COMPLETE_0_1,
+            checked!(
+                specs::vta::calendar::connectors::authorize::complete::v0_1::Payload,
+                specs::vta::calendar::connectors::authorize::complete::v0_1::Response,
+                json!({ "connectorId": CONNECTOR_ID,
+                        "state": "S7q2Lw9Ks6Pm1Tq8Zr2Lw9Ks6Pm1Tq8Zr2Lw9Ks6Pm1",
+                        "code": "4/0AeanS0aExampleAuthorizationCode" }),
+                json!({ "connector": CONNECTOR_ACTIVE.clone() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_1,
+            checked!(
+                specs::vta::calendar::connectors::list::v0_1::Payload,
+                specs::vta::calendar::connectors::list::v0_1::Response,
+                json!({ "contextId": "personal" }),
+                json!({ "connectors": [CONNECTOR_ACTIVE.clone()] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_1,
+            checked!(
+                specs::vta::calendar::connectors::show::v0_1::Payload,
+                specs::vta::calendar::connectors::show::v0_1::Response,
+                json!({ "connectorId": CONNECTOR_ID }),
+                json!({ "connector": CONNECTOR_ACTIVE.clone() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_1,
+            checked!(
+                specs::vta::calendar::connectors::update::v0_1::Payload,
+                specs::vta::calendar::connectors::update::v0_1::Response,
+                json!({ "connectorId": CONNECTOR_ID, "label": "Work",
+                        "busy": { "enabled": true, "contextIds": ["personal", "work"] } }),
+                json!({ "connector": CONNECTOR_ACTIVE.clone() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_1,
+            checked!(
+                specs::vta::calendar::connectors::remove::v0_1::Payload,
+                specs::vta::calendar::connectors::remove::v0_1::Response,
+                json!({ "connectorId": CONNECTOR_ID }),
+                json!({ "connector": CONNECTOR_REMOVING.clone() })
             ),
         ),
         (
@@ -8216,6 +8281,37 @@ fn pev_ref() -> Value {
 // ─── vta/calendar/* fixtures ────────────────────────────────────────────
 
 const CAL_COMMUNITY: &str = "did:webvh:QmCommunity:vtc.example.org";
+
+const CONNECTOR_ID: &str = "cconn_Q7xk2Lw9Ks6Pm1Tq8Zr2";
+
+fn connector_in(state: &str, extra: Value) -> Value {
+    let mut c = json!({
+        "connectorId": CONNECTOR_ID, "contextId": "personal", "provider": "google",
+        "label": "Work calendar", "state": state,
+        "coverage": [{ "contextId": "personal", "write": "busy" }],
+        "busy": { "enabled": true }, "pendingWrites": 0,
+        "createdAt": "2026-11-30T09:00:00Z", "updatedAt": "2026-11-30T09:01:00Z",
+    });
+    for (k, v) in extra.as_object().expect("object") {
+        c[k] = v.clone();
+    }
+    c
+}
+
+static CONNECTOR_AUTHORIZING: LazyLock<Value> =
+    LazyLock::new(|| connector_in("authorizing", json!({})));
+static CONNECTOR_ACTIVE: LazyLock<Value> = LazyLock::new(|| {
+    connector_in(
+        "active",
+        json!({ "lastWriteAt": "2026-11-30T09:02:00Z", "lastReadAt": "2026-11-30T09:02:00Z" }),
+    )
+});
+static CONNECTOR_REMOVING: LazyLock<Value> = LazyLock::new(|| {
+    connector_in(
+        "removing",
+        json!({ "lastFault": { "code": "rateLimited", "occurredAt": "2026-11-30T09:03:00Z" } }),
+    )
+});
 const CAL_EVENT: &str = "evt_AAAAAAAAAAAAAAAA";
 
 fn cal_entry() -> Value {

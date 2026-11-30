@@ -1282,6 +1282,32 @@ When adding a flow, add it here and a line to the root index.
   `vta-cli-common/src/commands/calendar.rs`.
 - **Docs**: `docs/02-vta/calendar.md`.
 
+### Calendar connectors (`vta/calendar/connectors/*/0.1`)
+- **What**: calendars at Google, Microsoft or a CalDAV server the VTA writes the principal's
+  events into and reads busy time from (VTI-CAL-100 – 118): `create`, `authorize/complete`,
+  `list`, `show`, `update`, `remove`. `pnm calendar connectors …`.
+- **Invariants**: the connection lives in the VTA. Never answer, log, audit or export a
+  credential, a code, a PKCE verifier or the provider account's name or address (VTI-CAL-106) —
+  `Connector::to_wire` omits them and audit names the connector only. Credentials are wrapped
+  under the imported-secret KEK in `external_secrets` (**excluded from backups**; a restored
+  connector goes `reauthorizationRequired`), keyed `cconn:<id>` / `cconn-auth:<id>`; access
+  tokens are memory-only. A CalDAV password arrives only as `SealedPayloadV1::CalendarCredential`
+  naming its endpoint and account. PKCE S256, `state` ≥ 256 bits kept as its digest, single use,
+  10 minutes; the client relays the code, the VTA never receives a redirect. Every provider
+  fetch is the foreign-fetch client (`vta_sdk::http`), no redirects — never
+  `reqwest::Client::new()`. Writes only into a calendar the VTA created, only times (+ title in
+  `titles` mode); UIDs per connector. One pass per connector at a time (`pass_lock`): the
+  sweeper and a task's kick must not both delete a calendar. A CalDAV 403 is not a refused
+  password (iCloud answers it to `free-busy-query`); only 401 is.
+- **Retry owner**: `calendar::sweep_loop` → `calendar_connectors::settle_all`, every minute;
+  backoff to 6 h, `Retry-After` honoured.
+- **Not yet**: the Microsoft Graph adapter (`create` answers `providerUnavailable`).
+- **Code**: `vta-service/src/operations/calendar_connectors/{mod,provider}.rs`,
+  `vta-service/src/trust_tasks/{calendar_connectors,calendar_connectors_tests}.rs`,
+  `vta-config` (`CalendarConnectorsConfig`), `vta-sdk/src/sealed_transfer/calendar.rs`,
+  `vta-cli-common/src/commands/calendar_connectors.rs`.
+- **Docs**: `docs/02-vta/calendar.md` (operator OAuth registration, egress allowlist).
+
 ### Events hosted by a person (`vta/events/*/0.1`)
 - **What**: events the VTA holds for its principal outside any community, under one of the
   principal's persona identifiers (the host), VTI-PEV-001 – 043: `create`, `update`,
