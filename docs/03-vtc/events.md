@@ -102,8 +102,16 @@ no listing task, so the console remembers the polls this browser made. *My booki
 the operator's own pages: weekly windows in their zone, meeting types with length, notice, a
 day's cap and, per tier, approval, partner communities, relationships and a limit per booker;
 the guest link and when the operator's agent last supplied busy time; the bookings on a page,
-cancelled from there and decided from the booking event's *Registrations*. Signed with the
-console key only.
+cancelled from there and decided from the booking event's *Registrations*. Every event but a
+booking or a series has *Programme*: sessions as minutes after the event's start and a length,
+kept within the event, with a track, a place, optional seats and a resource booking held for
+the event; speakers asked by identifier and shown as asked or accepted; a session's seats as a
+count, and their holders on a visible roster only. Every event but a booking has *Feedback*:
+make a form (a title, rating, text, choice and yes/no questions, its mode fixed once made or
+left to the community), see its state, close it, and read its results exactly as the community
+answers them — under `hostsOnly` and `anonymous` only once it closes. *Speaking* lists the
+requests to speak made to the identifier the console signs as, accepted under a name on the
+programme or declined (stepping down once accepted). Signed with the console key only.
 
 **The member portal** (`#/events`, a home tile and attention lines for registrations waiting on
 the hosts or a place, and the next event within a week): *Upcoming*, *Mine* and *Month*, with
@@ -123,6 +131,12 @@ last. `#/book` lists the pages the member may book and their own bookings (resch
 open slot, cancel); `#/book/<pageId>` shows a page's meeting types and open slots over the next
 two weeks and books one, with the type's questions, read by the host only. A guest without a
 membership books from the link with their own agent, not the portal.
+An event with sessions shows its programme — times, tracks, places and accepted speakers only —
+and a registrant going by membership reserves or releases a seat; on an anonymous event, or for
+a persona's registration, the seat is reserved from the wallet. A speaker answers a request to
+speak in the console or their wallet, never here. An event's feedback form is answered here
+when it is `identified` or `hostsOnly` (changed or withdrawn while open); an `anonymous` form
+is answered from the wallet.
 Signed with the portal key the member delegated `vtc/events` to.
 
 ## Invitations

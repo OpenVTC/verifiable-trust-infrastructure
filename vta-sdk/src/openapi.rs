@@ -887,6 +887,74 @@ spec_types! {
     EventsAttachmentsRemove01Payload(events::attachments::remove::v0_1::Payload);
     /// `vtc/events/attachments/remove/0.1#response`.
     EventsAttachmentsRemove01Response(events::attachments::remove::v0_1::Response);
+    /// `vtc/events/feedback/answer/0.1` payload — a respondent's feedback answer, changed or withdrawn.
+    EventsFeedbackAnswer01Payload(events::feedback::answer::v0_1::Payload);
+    /// `vtc/events/feedback/answer/0.1#response`.
+    EventsFeedbackAnswer01Response(events::feedback::answer::v0_1::Response);
+    /// `vtc/events/feedback/close/0.1` payload — a feedback form closed.
+    EventsFeedbackClose01Payload(events::feedback::close::v0_1::Payload);
+    /// `vtc/events/feedback/close/0.1#response`.
+    EventsFeedbackClose01Response(events::feedback::close::v0_1::Response);
+    /// `vtc/events/feedback/create/0.1` payload — a feedback form made.
+    EventsFeedbackCreate01Payload(events::feedback::create::v0_1::Payload);
+    /// `vtc/events/feedback/create/0.1#response`.
+    EventsFeedbackCreate01Response(events::feedback::create::v0_1::Response);
+    /// `vtc/events/feedback/results/0.1` payload — a feedback form's results.
+    EventsFeedbackResults01Payload(events::feedback::results::v0_1::Payload);
+    /// `vtc/events/feedback/results/0.1#response`.
+    EventsFeedbackResults01Response(events::feedback::results::v0_1::Response);
+    /// `vtc/events/feedback/show/0.1` payload — a feedback form, or an event's forms.
+    EventsFeedbackShow01Payload(events::feedback::show::v0_1::Payload);
+    /// `vtc/events/feedback/show/0.1#response`.
+    EventsFeedbackShow01Response(events::feedback::show::v0_1::Response);
+    /// `vtc/events/sessions/create/0.1` payload — a session added to an event's programme.
+    EventsSessionsCreate01Payload(events::sessions::create::v0_1::Payload);
+    /// `vtc/events/sessions/create/0.1#response`.
+    EventsSessionsCreate01Response(events::sessions::create::v0_1::Response);
+    /// `vtc/events/sessions/list/0.1` payload — an event's sessions.
+    EventsSessionsList01Payload(events::sessions::list::v0_1::Payload);
+    /// `vtc/events/sessions/list/0.1#response`.
+    EventsSessionsList01Response(events::sessions::list::v0_1::Response);
+    /// `vtc/events/sessions/remove/0.1` payload — a session removed.
+    EventsSessionsRemove01Payload(events::sessions::remove::v0_1::Payload);
+    /// `vtc/events/sessions/remove/0.1#response`.
+    EventsSessionsRemove01Response(events::sessions::remove::v0_1::Response);
+    /// `vtc/events/sessions/seats/release/0.1` payload — a seat in a session released.
+    EventsSessionsSeatsRelease01Payload(events::sessions::seats::release::v0_1::Payload);
+    /// `vtc/events/sessions/seats/release/0.1#response`.
+    EventsSessionsSeatsRelease01Response(events::sessions::seats::release::v0_1::Response);
+    /// `vtc/events/sessions/seats/reserve/0.1` payload — a seat in a session reserved.
+    EventsSessionsSeatsReserve01Payload(events::sessions::seats::reserve::v0_1::Payload);
+    /// `vtc/events/sessions/seats/reserve/0.1#response`.
+    EventsSessionsSeatsReserve01Response(events::sessions::seats::reserve::v0_1::Response);
+    /// `vtc/events/sessions/show/0.1` payload — one session.
+    EventsSessionsShow01Payload(events::sessions::show::v0_1::Payload);
+    /// `vtc/events/sessions/show/0.1#response`.
+    EventsSessionsShow01Response(events::sessions::show::v0_1::Response);
+    /// `vtc/events/sessions/update/0.1` payload — a session changed.
+    EventsSessionsUpdate01Payload(events::sessions::update::v0_1::Payload);
+    /// `vtc/events/sessions/update/0.1#response`.
+    EventsSessionsUpdate01Response(events::sessions::update::v0_1::Response);
+    /// `vtc/events/speakers/accept/0.1` payload — a speaker accepts.
+    EventsSpeakersAccept01Payload(events::speakers::accept::v0_1::Payload);
+    /// `vtc/events/speakers/accept/0.1#response`.
+    EventsSpeakersAccept01Response(events::speakers::accept::v0_1::Response);
+    /// `vtc/events/speakers/appoint/0.1` payload — a speaker asked.
+    EventsSpeakersAppoint01Payload(events::speakers::appoint::v0_1::Payload);
+    /// `vtc/events/speakers/appoint/0.1#response`.
+    EventsSpeakersAppoint01Response(events::speakers::appoint::v0_1::Response);
+    /// `vtc/events/speakers/decline/0.1` payload — a speaker declines or steps down.
+    EventsSpeakersDecline01Payload(events::speakers::decline::v0_1::Payload);
+    /// `vtc/events/speakers/decline/0.1#response`.
+    EventsSpeakersDecline01Response(events::speakers::decline::v0_1::Response);
+    /// `vtc/events/speakers/list/0.1` payload — an event's speakers, or the caller's own requests.
+    EventsSpeakersList01Payload(events::speakers::list::v0_1::Payload);
+    /// `vtc/events/speakers/list/0.1#response`.
+    EventsSpeakersList01Response(events::speakers::list::v0_1::Response);
+    /// `vtc/events/speakers/remove/0.1` payload — a speaker's request ended by the hosts.
+    EventsSpeakersRemove01Payload(events::speakers::remove::v0_1::Payload);
+    /// `vtc/events/speakers/remove/0.1#response`.
+    EventsSpeakersRemove01Response(events::speakers::remove::v0_1::Response);
     /// `vtc/events/meeting/actions/add/0.1` payload — an action item added.
     EventsMeetingActionsAdd01Payload(events::meeting::actions::add::v0_1::Payload);
     /// `vtc/events/meeting/actions/add/0.1#response`.
@@ -1696,6 +1764,40 @@ mod tests {
         check::<EventsAttachmentsList01Response>();
         check::<EventsAttachmentsRemove01Payload>();
         check::<EventsAttachmentsRemove01Response>();
+        check::<EventsFeedbackAnswer01Payload>();
+        check::<EventsFeedbackAnswer01Response>();
+        check::<EventsFeedbackClose01Payload>();
+        check::<EventsFeedbackClose01Response>();
+        check::<EventsFeedbackCreate01Payload>();
+        check::<EventsFeedbackCreate01Response>();
+        check::<EventsFeedbackResults01Payload>();
+        check::<EventsFeedbackResults01Response>();
+        check::<EventsFeedbackShow01Payload>();
+        check::<EventsFeedbackShow01Response>();
+        check::<EventsSessionsCreate01Payload>();
+        check::<EventsSessionsCreate01Response>();
+        check::<EventsSessionsList01Payload>();
+        check::<EventsSessionsList01Response>();
+        check::<EventsSessionsRemove01Payload>();
+        check::<EventsSessionsRemove01Response>();
+        check::<EventsSessionsSeatsRelease01Payload>();
+        check::<EventsSessionsSeatsRelease01Response>();
+        check::<EventsSessionsSeatsReserve01Payload>();
+        check::<EventsSessionsSeatsReserve01Response>();
+        check::<EventsSessionsShow01Payload>();
+        check::<EventsSessionsShow01Response>();
+        check::<EventsSessionsUpdate01Payload>();
+        check::<EventsSessionsUpdate01Response>();
+        check::<EventsSpeakersAccept01Payload>();
+        check::<EventsSpeakersAccept01Response>();
+        check::<EventsSpeakersAppoint01Payload>();
+        check::<EventsSpeakersAppoint01Response>();
+        check::<EventsSpeakersDecline01Payload>();
+        check::<EventsSpeakersDecline01Response>();
+        check::<EventsSpeakersList01Payload>();
+        check::<EventsSpeakersList01Response>();
+        check::<EventsSpeakersRemove01Payload>();
+        check::<EventsSpeakersRemove01Response>();
         check::<EventsMeetingActionsAdd01Payload>();
         check::<EventsMeetingActionsAdd01Response>();
         check::<EventsMeetingActionsList01Payload>();

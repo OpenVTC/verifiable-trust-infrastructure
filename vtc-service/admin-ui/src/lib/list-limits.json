@@ -35,6 +35,8 @@
   "https://trusttasks.org/spec/vtc/events/meeting/actions/list/0.1": 100,
   "https://trusttasks.org/spec/vtc/booking/pages/list/0.2": 100,
   "https://trusttasks.org/spec/vtc/booking/bookings/list/0.1": 100,
+  "https://trusttasks.org/spec/vtc/events/sessions/list/0.1": 200,
+  "https://trusttasks.org/spec/vtc/events/speakers/list/0.1": 200,
   "https://trusttasks.org/spec/vtc/groups/list/0.2": 200,
   "https://trusttasks.org/spec/vtc/groups/members/list/0.2": 200,
   "https://trusttasks.org/spec/vtc/groups/requests/list/0.2": 200,

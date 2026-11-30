@@ -13284,6 +13284,420 @@ export interface components {
             eventId: components["schemas"]["VtcEventsDeleteV0_1EventId"];
             ext?: components["schemas"]["VtcEventsDeleteV0_1Ext"];
         };
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcEventsFeedbackAnswerV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description An answer to one question: a string for `text` and `choice`, a boolean for `boolean`, a whole number for `rating`. */
+        VtcEventsFeedbackAnswerV0_1FeedbackAnswerValue: string | boolean | number;
+        /** @description Answers keyed by `questionId`. */
+        VtcEventsFeedbackAnswerV0_1FeedbackAnswers: {
+            [key: string]: components["schemas"]["VtcEventsFeedbackAnswerV0_1FeedbackAnswerValue"];
+        };
+        /** @description Opaque identifier of a feedback form: `fbk_` followed by 16 to 64 base64url characters, unique within the community. */
+        VtcEventsFeedbackAnswerV0_1FeedbackFormId: string;
+        /** @description A respondent who checked in answers an identified or hosts-only feedback form, changes their answer, or withdraws it. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsFeedbackAnswerV0_1Payload: {
+            answers?: components["schemas"]["VtcEventsFeedbackAnswerV0_1FeedbackAnswers"];
+            ext?: components["schemas"]["VtcEventsFeedbackAnswerV0_1Ext"];
+            formId: components["schemas"]["VtcEventsFeedbackAnswerV0_1FeedbackFormId"];
+            /**
+             * @description Delete the respondent's answer.
+             * @enum {unknown}
+             */
+            withdraw?: true;
+        } & (unknown | unknown);
+        /** @description A question's key within its event. */
+        VtcEventsFeedbackAnswerV0_1RegistrationQuestionId: string;
+        /** @description The success response to a vtc/events/feedback/answer/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/feedback/answer/0.1#response. */
+        VtcEventsFeedbackAnswerV0_1Response: {
+            /** @description Whether the form now holds an answer from the caller. */
+            answered: boolean;
+            /**
+             * Format: date-time
+             * @description When it was taken, where `answered`.
+             */
+            answeredAt?: string;
+            ext?: components["schemas"]["VtcEventsFeedbackAnswerV0_1Ext"];
+            formId: components["schemas"]["VtcEventsFeedbackAnswerV0_1FeedbackFormId"];
+        };
+        /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
+        VtcEventsFeedbackCloseV0_1EventId: string;
+        /** @description A multibase (base58btc, `z…`) encoding of a predicate-credential-system value: an identity, a tag, an attestation, a key, a blinded request or a pre-credential. */
+        VtcEventsFeedbackCloseV0_1EventMultibase: string;
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcEventsFeedbackCloseV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description What an `anonymous` form shows of itself (VTI-EVT-295, 296). */
+        VtcEventsFeedbackCloseV0_1FeedbackAnonymity: {
+            /** @description Once the form's event or occurrence has ended: how many parties had a recorded check-in for it. */
+            checkedIn?: number;
+            classLabel: components["schemas"]["VtcEventsFeedbackCloseV0_1FeedbackClassLabel"];
+            /** @description The community's floor (VTI-EVT-217): the fewest check-ins the form opens with. */
+            floor: number;
+            pcsIdentity: components["schemas"]["VtcEventsFeedbackCloseV0_1EventMultibase"];
+            /** @description The predicate-credential-system suite, as the community publishes it. */
+            suite: string;
+        };
+        /** @description An answer to one question: a string for `text` and `choice`, a boolean for `boolean`, a whole number for `rating`. */
+        VtcEventsFeedbackCloseV0_1FeedbackAnswerValue: string | boolean | number;
+        /** @description Answers keyed by `questionId`. */
+        VtcEventsFeedbackCloseV0_1FeedbackAnswers: {
+            [key: string]: components["schemas"]["VtcEventsFeedbackCloseV0_1FeedbackAnswerValue"];
+        };
+        /** @description The class label of an `anonymous` form (VTI-EVT-295): `feedback/<formId>`, shared by every respondent who obtained a credential for it. */
+        VtcEventsFeedbackCloseV0_1FeedbackClassLabel: string;
+        /** @description A feedback form as a reader is shown it (VTI-EVT-294). `respondents`, `answers` and `anonymity.checkedIn` are shown to the event's hosts; `answered` and `myAnswers` to a respondent alone. */
+        VtcEventsFeedbackCloseV0_1FeedbackForm: {
+            anonymity?: components["schemas"]["VtcEventsFeedbackCloseV0_1FeedbackAnonymity"];
+            /** @description To a respondent in `identified` or `hostsOnly` mode: whether they hold an answer. Never present for an `anonymous` form, whose community cannot tell. */
+            answered?: boolean;
+            /** @description Hosts only: how many answers it holds. */
+            answers?: number;
+            /**
+             * Format: date-time
+             * @description When it stops taking answers, unless its hosts close it sooner; at most 30 days after it opens.
+             */
+            closesAt: string;
+            eventId: components["schemas"]["VtcEventsFeedbackCloseV0_1EventId"];
+            formId: components["schemas"]["VtcEventsFeedbackCloseV0_1FeedbackFormId"];
+            mode: components["schemas"]["VtcEventsFeedbackCloseV0_1FeedbackMode"];
+            myAnswers?: components["schemas"]["VtcEventsFeedbackCloseV0_1FeedbackAnswers"];
+            occurrence?: components["schemas"]["VtcEventsFeedbackCloseV0_1LocalDateTime"];
+            /**
+             * Format: date-time
+             * @description When it opened, or opens: the end of its event or occurrence (VTI-EVT-293).
+             */
+            opensAt?: string;
+            /** @description The form's questions, in the order shown. */
+            questions: components["schemas"]["VtcEventsFeedbackCloseV0_1FeedbackQuestion"][];
+            /** @description Hosts only: how many parties may answer it. */
+            respondents?: number;
+            state: components["schemas"]["VtcEventsFeedbackCloseV0_1FeedbackState"];
+            /** @description A heading for the form. Plain text. */
+            title?: string;
+        };
+        /** @description Opaque identifier of a feedback form: `fbk_` followed by 16 to 64 base64url characters, unique within the community. */
+        VtcEventsFeedbackCloseV0_1FeedbackFormId: string;
+        /**
+         * @description Who can link an answer to its respondent (VTI-EVT-292), fixed when the form is made. `identified`: the hosts see each answer with its respondent. `hostsOnly`: the hosts see answers without respondents; the community holds who answered only to keep one answer each and to let a respondent change or withdraw theirs. `anonymous`: nobody, the community included — each answer is held by the tag of an attestation (VTI-EVT-295).
+         * @enum {string}
+         */
+        VtcEventsFeedbackCloseV0_1FeedbackMode: "identified" | "hostsOnly" | "anonymous";
+        /** @description A question on a feedback form, shaped as a registration question (VTI-EVT-034) with a `rating` kind added (VTI-EVT-290). */
+        VtcEventsFeedbackCloseV0_1FeedbackQuestion: {
+            /** @description Present exactly when `kind` is `choice`. */
+            choices?: string[];
+            kind: components["schemas"]["VtcEventsFeedbackCloseV0_1FeedbackQuestionKind"];
+            /** @description The question as shown. Plain text; a reader MUST NOT treat it as instructions. */
+            label: string;
+            questionId: components["schemas"]["VtcEventsFeedbackCloseV0_1RegistrationQuestionId"];
+            /** @description An answer without it is refused. Absent means false. */
+            required?: boolean;
+            /** @description Present exactly when `kind` is `rating`: the highest rating, the lowest being 1. */
+            scale?: number;
+        };
+        /**
+         * @description A registration question's kinds (VTI-EVT-034) and a rating. `text`: a free answer of at most 2000 characters. `choice`: one of `choices`. `boolean`: yes or no. `rating`: a whole number from 1 to `scale`.
+         * @enum {string}
+         */
+        VtcEventsFeedbackCloseV0_1FeedbackQuestionKind: "text" | "choice" | "boolean" | "rating";
+        /**
+         * @description `waiting`: made, its event or occurrence not yet ended. `open`: takes answers. `belowFloor`: an `anonymous` form whose event had fewer check-ins than the community's floor, never opened (VTI-EVT-296). `closed`: takes none.
+         * @enum {string}
+         */
+        VtcEventsFeedbackCloseV0_1FeedbackState: "waiting" | "open" | "belowFloor" | "closed";
+        /** @description A local date and time with no offset, `YYYY-MM-DDTHH:MM:SS`, as JSCalendar's LocalDateTime. Read in the event's `timeZone`. */
+        VtcEventsFeedbackCloseV0_1LocalDateTime: string;
+        /** @description An event's hosts close a feedback form: it takes no more answers, and its results can be read. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsFeedbackCloseV0_1Payload: {
+            ext?: components["schemas"]["VtcEventsFeedbackCloseV0_1Ext"];
+            formId: components["schemas"]["VtcEventsFeedbackCloseV0_1FeedbackFormId"];
+        };
+        /** @description A question's key within its event. */
+        VtcEventsFeedbackCloseV0_1RegistrationQuestionId: string;
+        /** @description The success response to a vtc/events/feedback/close/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/feedback/close/0.1#response. */
+        VtcEventsFeedbackCloseV0_1Response: {
+            ext?: components["schemas"]["VtcEventsFeedbackCloseV0_1Ext"];
+            form: components["schemas"]["VtcEventsFeedbackCloseV0_1FeedbackForm"];
+        };
+        /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
+        VtcEventsFeedbackCreateV0_1EventId: string;
+        /** @description A multibase (base58btc, `z…`) encoding of a predicate-credential-system value: an identity, a tag, an attestation, a key, a blinded request or a pre-credential. */
+        VtcEventsFeedbackCreateV0_1EventMultibase: string;
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcEventsFeedbackCreateV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description What an `anonymous` form shows of itself (VTI-EVT-295, 296). */
+        VtcEventsFeedbackCreateV0_1FeedbackAnonymity: {
+            /** @description Once the form's event or occurrence has ended: how many parties had a recorded check-in for it. */
+            checkedIn?: number;
+            classLabel: components["schemas"]["VtcEventsFeedbackCreateV0_1FeedbackClassLabel"];
+            /** @description The community's floor (VTI-EVT-217): the fewest check-ins the form opens with. */
+            floor: number;
+            pcsIdentity: components["schemas"]["VtcEventsFeedbackCreateV0_1EventMultibase"];
+            /** @description The predicate-credential-system suite, as the community publishes it. */
+            suite: string;
+        };
+        /** @description An answer to one question: a string for `text` and `choice`, a boolean for `boolean`, a whole number for `rating`. */
+        VtcEventsFeedbackCreateV0_1FeedbackAnswerValue: string | boolean | number;
+        /** @description Answers keyed by `questionId`. */
+        VtcEventsFeedbackCreateV0_1FeedbackAnswers: {
+            [key: string]: components["schemas"]["VtcEventsFeedbackCreateV0_1FeedbackAnswerValue"];
+        };
+        /** @description The class label of an `anonymous` form (VTI-EVT-295): `feedback/<formId>`, shared by every respondent who obtained a credential for it. */
+        VtcEventsFeedbackCreateV0_1FeedbackClassLabel: string;
+        /** @description A feedback form as a reader is shown it (VTI-EVT-294). `respondents`, `answers` and `anonymity.checkedIn` are shown to the event's hosts; `answered` and `myAnswers` to a respondent alone. */
+        VtcEventsFeedbackCreateV0_1FeedbackForm: {
+            anonymity?: components["schemas"]["VtcEventsFeedbackCreateV0_1FeedbackAnonymity"];
+            /** @description To a respondent in `identified` or `hostsOnly` mode: whether they hold an answer. Never present for an `anonymous` form, whose community cannot tell. */
+            answered?: boolean;
+            /** @description Hosts only: how many answers it holds. */
+            answers?: number;
+            /**
+             * Format: date-time
+             * @description When it stops taking answers, unless its hosts close it sooner; at most 30 days after it opens.
+             */
+            closesAt: string;
+            eventId: components["schemas"]["VtcEventsFeedbackCreateV0_1EventId"];
+            formId: components["schemas"]["VtcEventsFeedbackCreateV0_1FeedbackFormId"];
+            mode: components["schemas"]["VtcEventsFeedbackCreateV0_1FeedbackMode"];
+            myAnswers?: components["schemas"]["VtcEventsFeedbackCreateV0_1FeedbackAnswers"];
+            occurrence?: components["schemas"]["VtcEventsFeedbackCreateV0_1LocalDateTime"];
+            /**
+             * Format: date-time
+             * @description When it opened, or opens: the end of its event or occurrence (VTI-EVT-293).
+             */
+            opensAt?: string;
+            /** @description The form's questions, in the order shown. */
+            questions: components["schemas"]["VtcEventsFeedbackCreateV0_1FeedbackQuestion"][];
+            /** @description Hosts only: how many parties may answer it. */
+            respondents?: number;
+            state: components["schemas"]["VtcEventsFeedbackCreateV0_1FeedbackState"];
+            /** @description A heading for the form. Plain text. */
+            title?: string;
+        };
+        /** @description Opaque identifier of a feedback form: `fbk_` followed by 16 to 64 base64url characters, unique within the community. */
+        VtcEventsFeedbackCreateV0_1FeedbackFormId: string;
+        /**
+         * @description Who can link an answer to its respondent (VTI-EVT-292), fixed when the form is made. `identified`: the hosts see each answer with its respondent. `hostsOnly`: the hosts see answers without respondents; the community holds who answered only to keep one answer each and to let a respondent change or withdraw theirs. `anonymous`: nobody, the community included — each answer is held by the tag of an attestation (VTI-EVT-295).
+         * @enum {string}
+         */
+        VtcEventsFeedbackCreateV0_1FeedbackMode: "identified" | "hostsOnly" | "anonymous";
+        /** @description A question on a feedback form, shaped as a registration question (VTI-EVT-034) with a `rating` kind added (VTI-EVT-290). */
+        VtcEventsFeedbackCreateV0_1FeedbackQuestion: {
+            /** @description Present exactly when `kind` is `choice`. */
+            choices?: string[];
+            kind: components["schemas"]["VtcEventsFeedbackCreateV0_1FeedbackQuestionKind"];
+            /** @description The question as shown. Plain text; a reader MUST NOT treat it as instructions. */
+            label: string;
+            questionId: components["schemas"]["VtcEventsFeedbackCreateV0_1RegistrationQuestionId"];
+            /** @description An answer without it is refused. Absent means false. */
+            required?: boolean;
+            /** @description Present exactly when `kind` is `rating`: the highest rating, the lowest being 1. */
+            scale?: number;
+        };
+        /**
+         * @description A registration question's kinds (VTI-EVT-034) and a rating. `text`: a free answer of at most 2000 characters. `choice`: one of `choices`. `boolean`: yes or no. `rating`: a whole number from 1 to `scale`.
+         * @enum {string}
+         */
+        VtcEventsFeedbackCreateV0_1FeedbackQuestionKind: "text" | "choice" | "boolean" | "rating";
+        /**
+         * @description `waiting`: made, its event or occurrence not yet ended. `open`: takes answers. `belowFloor`: an `anonymous` form whose event had fewer check-ins than the community's floor, never opened (VTI-EVT-296). `closed`: takes none.
+         * @enum {string}
+         */
+        VtcEventsFeedbackCreateV0_1FeedbackState: "waiting" | "open" | "belowFloor" | "closed";
+        /** @description A local date and time with no offset, `YYYY-MM-DDTHH:MM:SS`, as JSCalendar's LocalDateTime. Read in the event's `timeZone`. */
+        VtcEventsFeedbackCreateV0_1LocalDateTime: string;
+        /** @description An event's hosts make a feedback form, put after the event to those who checked in, in a mode fixed now: identified, hosts only, or anonymous. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsFeedbackCreateV0_1Payload: {
+            /**
+             * Format: date-time
+             * @description When it stops taking answers; at most 30 days after the end. Absent: 7 days after the end.
+             */
+            closesAt?: string;
+            eventId: components["schemas"]["VtcEventsFeedbackCreateV0_1EventId"];
+            ext?: components["schemas"]["VtcEventsFeedbackCreateV0_1Ext"];
+            mode?: components["schemas"]["VtcEventsFeedbackCreateV0_1FeedbackMode"];
+            occurrence?: components["schemas"]["VtcEventsFeedbackCreateV0_1LocalDateTime"];
+            /** @description The form's questions, in the order shown. */
+            questions: components["schemas"]["VtcEventsFeedbackCreateV0_1FeedbackQuestion"][];
+            /** @description A heading for the form. Plain text. */
+            title?: string;
+        };
+        /** @description A question's key within its event. */
+        VtcEventsFeedbackCreateV0_1RegistrationQuestionId: string;
+        /** @description The success response to a vtc/events/feedback/create/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/feedback/create/0.1#response. */
+        VtcEventsFeedbackCreateV0_1Response: {
+            ext?: components["schemas"]["VtcEventsFeedbackCreateV0_1Ext"];
+            form: components["schemas"]["VtcEventsFeedbackCreateV0_1FeedbackForm"];
+        };
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcEventsFeedbackResultsV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description Opaque identifier of a feedback form: `fbk_` followed by 16 to 64 base64url characters, unique within the community. */
+        VtcEventsFeedbackResultsV0_1FeedbackFormId: string;
+        /** @description One question's results: the number of each answer for a `choice`, `boolean` or `rating` question, keyed by the answer as a string (`true`, `false`, `1` … `10`, or the choice); the text answers for a `text` question (VTI-EVT-297). */
+        VtcEventsFeedbackResultsV0_1FeedbackQuestionResult: {
+            /** @description How many answers answer it. */
+            answered: number;
+            /** @description Not for `text`: the number of each answer. */
+            counts?: {
+                [key: string]: number;
+            };
+            questionId: components["schemas"]["VtcEventsFeedbackResultsV0_1RegistrationQuestionId"];
+            /** @description For `text` only: the answers, in an order that does not follow their arrival unless the form is `identified`. */
+            texts?: components["schemas"]["VtcEventsFeedbackResultsV0_1FeedbackTextAnswer"][];
+        };
+        /** @description Who gave an answer, shown only on an `identified` form's results (VTI-EVT-292): a member by their directory entry, a persona or a guest by its identifier. */
+        VtcEventsFeedbackResultsV0_1FeedbackRespondent: {
+            /** @description A persona or a guest, by its identifier. */
+            did?: string;
+            /** @description A member, by the directory entry they hold their membership under. */
+            entryId?: string;
+        };
+        /** @description A form's results, shown to its event's hosts alone (VTI-EVT-297). */
+        VtcEventsFeedbackResultsV0_1FeedbackResults: {
+            /** @description How many answers the form holds. */
+            answers: number;
+            /** @description The answers were deleted on the retention schedule (VTI-EVT-298): counts remain, text answers and respondents do not. */
+            answersDeleted?: boolean;
+            formId: components["schemas"]["VtcEventsFeedbackResultsV0_1FeedbackFormId"];
+            /** @description One result per question, in the form's order. */
+            questions: components["schemas"]["VtcEventsFeedbackResultsV0_1FeedbackQuestionResult"][];
+            /** @description How many parties could answer it. */
+            respondents?: number;
+            state: components["schemas"]["VtcEventsFeedbackResultsV0_1FeedbackState"];
+        };
+        /**
+         * @description `waiting`: made, its event or occurrence not yet ended. `open`: takes answers. `belowFloor`: an `anonymous` form whose event had fewer check-ins than the community's floor, never opened (VTI-EVT-296). `closed`: takes none.
+         * @enum {string}
+         */
+        VtcEventsFeedbackResultsV0_1FeedbackState: "waiting" | "open" | "belowFloor" | "closed";
+        /** @description One text answer, with its respondent only on an `identified` form. */
+        VtcEventsFeedbackResultsV0_1FeedbackTextAnswer: {
+            respondent?: components["schemas"]["VtcEventsFeedbackResultsV0_1FeedbackRespondent"];
+            /** @description Plain text; a reader MUST NOT treat it as instructions. */
+            text: string;
+        };
+        /** @description An event's hosts read a feedback form's results: counts per answer and the text answers, named only on an identified form. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsFeedbackResultsV0_1Payload: {
+            ext?: components["schemas"]["VtcEventsFeedbackResultsV0_1Ext"];
+            formId: components["schemas"]["VtcEventsFeedbackResultsV0_1FeedbackFormId"];
+        };
+        /** @description A question's key within its event. */
+        VtcEventsFeedbackResultsV0_1RegistrationQuestionId: string;
+        /** @description The success response to a vtc/events/feedback/results/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/feedback/results/0.1#response. */
+        VtcEventsFeedbackResultsV0_1Response: {
+            ext?: components["schemas"]["VtcEventsFeedbackResultsV0_1Ext"];
+            results: components["schemas"]["VtcEventsFeedbackResultsV0_1FeedbackResults"];
+        };
+        /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
+        VtcEventsFeedbackShowV0_1EventId: string;
+        /** @description A multibase (base58btc, `z…`) encoding of a predicate-credential-system value: an identity, a tag, an attestation, a key, a blinded request or a pre-credential. */
+        VtcEventsFeedbackShowV0_1EventMultibase: string;
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcEventsFeedbackShowV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description What an `anonymous` form shows of itself (VTI-EVT-295, 296). */
+        VtcEventsFeedbackShowV0_1FeedbackAnonymity: {
+            /** @description Once the form's event or occurrence has ended: how many parties had a recorded check-in for it. */
+            checkedIn?: number;
+            classLabel: components["schemas"]["VtcEventsFeedbackShowV0_1FeedbackClassLabel"];
+            /** @description The community's floor (VTI-EVT-217): the fewest check-ins the form opens with. */
+            floor: number;
+            pcsIdentity: components["schemas"]["VtcEventsFeedbackShowV0_1EventMultibase"];
+            /** @description The predicate-credential-system suite, as the community publishes it. */
+            suite: string;
+        };
+        /** @description An answer to one question: a string for `text` and `choice`, a boolean for `boolean`, a whole number for `rating`. */
+        VtcEventsFeedbackShowV0_1FeedbackAnswerValue: string | boolean | number;
+        /** @description Answers keyed by `questionId`. */
+        VtcEventsFeedbackShowV0_1FeedbackAnswers: {
+            [key: string]: components["schemas"]["VtcEventsFeedbackShowV0_1FeedbackAnswerValue"];
+        };
+        /** @description The class label of an `anonymous` form (VTI-EVT-295): `feedback/<formId>`, shared by every respondent who obtained a credential for it. */
+        VtcEventsFeedbackShowV0_1FeedbackClassLabel: string;
+        /** @description A feedback form as a reader is shown it (VTI-EVT-294). `respondents`, `answers` and `anonymity.checkedIn` are shown to the event's hosts; `answered` and `myAnswers` to a respondent alone. */
+        VtcEventsFeedbackShowV0_1FeedbackForm: {
+            anonymity?: components["schemas"]["VtcEventsFeedbackShowV0_1FeedbackAnonymity"];
+            /** @description To a respondent in `identified` or `hostsOnly` mode: whether they hold an answer. Never present for an `anonymous` form, whose community cannot tell. */
+            answered?: boolean;
+            /** @description Hosts only: how many answers it holds. */
+            answers?: number;
+            /**
+             * Format: date-time
+             * @description When it stops taking answers, unless its hosts close it sooner; at most 30 days after it opens.
+             */
+            closesAt: string;
+            eventId: components["schemas"]["VtcEventsFeedbackShowV0_1EventId"];
+            formId: components["schemas"]["VtcEventsFeedbackShowV0_1FeedbackFormId"];
+            mode: components["schemas"]["VtcEventsFeedbackShowV0_1FeedbackMode"];
+            myAnswers?: components["schemas"]["VtcEventsFeedbackShowV0_1FeedbackAnswers"];
+            occurrence?: components["schemas"]["VtcEventsFeedbackShowV0_1LocalDateTime"];
+            /**
+             * Format: date-time
+             * @description When it opened, or opens: the end of its event or occurrence (VTI-EVT-293).
+             */
+            opensAt?: string;
+            /** @description The form's questions, in the order shown. */
+            questions: components["schemas"]["VtcEventsFeedbackShowV0_1FeedbackQuestion"][];
+            /** @description Hosts only: how many parties may answer it. */
+            respondents?: number;
+            state: components["schemas"]["VtcEventsFeedbackShowV0_1FeedbackState"];
+            /** @description A heading for the form. Plain text. */
+            title?: string;
+        };
+        /** @description Opaque identifier of a feedback form: `fbk_` followed by 16 to 64 base64url characters, unique within the community. */
+        VtcEventsFeedbackShowV0_1FeedbackFormId: string;
+        /**
+         * @description Who can link an answer to its respondent (VTI-EVT-292), fixed when the form is made. `identified`: the hosts see each answer with its respondent. `hostsOnly`: the hosts see answers without respondents; the community holds who answered only to keep one answer each and to let a respondent change or withdraw theirs. `anonymous`: nobody, the community included — each answer is held by the tag of an attestation (VTI-EVT-295).
+         * @enum {string}
+         */
+        VtcEventsFeedbackShowV0_1FeedbackMode: "identified" | "hostsOnly" | "anonymous";
+        /** @description A question on a feedback form, shaped as a registration question (VTI-EVT-034) with a `rating` kind added (VTI-EVT-290). */
+        VtcEventsFeedbackShowV0_1FeedbackQuestion: {
+            /** @description Present exactly when `kind` is `choice`. */
+            choices?: string[];
+            kind: components["schemas"]["VtcEventsFeedbackShowV0_1FeedbackQuestionKind"];
+            /** @description The question as shown. Plain text; a reader MUST NOT treat it as instructions. */
+            label: string;
+            questionId: components["schemas"]["VtcEventsFeedbackShowV0_1RegistrationQuestionId"];
+            /** @description An answer without it is refused. Absent means false. */
+            required?: boolean;
+            /** @description Present exactly when `kind` is `rating`: the highest rating, the lowest being 1. */
+            scale?: number;
+        };
+        /**
+         * @description A registration question's kinds (VTI-EVT-034) and a rating. `text`: a free answer of at most 2000 characters. `choice`: one of `choices`. `boolean`: yes or no. `rating`: a whole number from 1 to `scale`.
+         * @enum {string}
+         */
+        VtcEventsFeedbackShowV0_1FeedbackQuestionKind: "text" | "choice" | "boolean" | "rating";
+        /**
+         * @description `waiting`: made, its event or occurrence not yet ended. `open`: takes answers. `belowFloor`: an `anonymous` form whose event had fewer check-ins than the community's floor, never opened (VTI-EVT-296). `closed`: takes none.
+         * @enum {string}
+         */
+        VtcEventsFeedbackShowV0_1FeedbackState: "waiting" | "open" | "belowFloor" | "closed";
+        /** @description A local date and time with no offset, `YYYY-MM-DDTHH:MM:SS`, as JSCalendar's LocalDateTime. Read in the event's `timeZone`. */
+        VtcEventsFeedbackShowV0_1LocalDateTime: string;
+        /** @description A host or a respondent reads a feedback form, or an event's forms: its questions, mode and state, and to a respondent their own answer. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsFeedbackShowV0_1Payload: {
+            eventId?: components["schemas"]["VtcEventsFeedbackShowV0_1EventId"];
+            ext?: components["schemas"]["VtcEventsFeedbackShowV0_1Ext"];
+            formId?: components["schemas"]["VtcEventsFeedbackShowV0_1FeedbackFormId"];
+        } & (unknown | unknown);
+        /** @description A question's key within its event. */
+        VtcEventsFeedbackShowV0_1RegistrationQuestionId: string;
+        /** @description The success response to a vtc/events/feedback/show/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/feedback/show/0.1#response. */
+        VtcEventsFeedbackShowV0_1Response: {
+            ext?: components["schemas"]["VtcEventsFeedbackShowV0_1Ext"];
+            /** @description The forms the caller may see, newest first: one where `formId` was given. */
+            forms: components["schemas"]["VtcEventsFeedbackShowV0_1FeedbackForm"][];
+        };
         /** @description Opaque identifier of one directory entry: `dir_` followed by 16 to 64 base64url characters. Random, scoped to one community, and stable for the life of the membership — it survives a rotation of the member's DID, which is why groups, notes and cards are keyed by it. It MUST NOT be derived from, and MUST NOT reveal, any DID of the member, and the same person's entries in two communities MUST NOT share one. Compared by exact string equality. */
         VtcEventsGuestsRegisterV0_1EntryId: string;
         /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
@@ -17659,6 +18073,1040 @@ export interface components {
             timeZone: components["schemas"]["VtcEventsSeriesSplitV0_1TimeZoneId"];
         };
         /** @description Where the event happens and how to join it (VTI-EVT-060 – 063). Answered by vtc/events/access/show to a registrant who is going, from `revealAt` if set; included in the event itself only where `public` is true. */
+        VtcEventsSessionsCreateV0_1AccessDetails: {
+            /** @description Anything else attendees need. Plain text. */
+            notes?: string;
+            places?: components["schemas"]["VtcEventsSessionsCreateV0_1Place"][];
+            /** @description Show the access details with the event to its whole audience. Absent means false. */
+            public?: boolean;
+            revealAt?: components["schemas"]["VtcEventsSessionsCreateV0_1EventInstant"];
+            virtualPlaces?: components["schemas"]["VtcEventsSessionsCreateV0_1VirtualPlace"][];
+        };
+        /** @description A number of registrants as shown to someone who is not a host: `exact` at or above the event's count threshold, `fewerThan` (the threshold) below it, so a small count does not single anyone out (VTI-EVT-054). Exactly one of the two. */
+        VtcEventsSessionsCreateV0_1Count: {
+            exact?: number;
+            fewerThan?: number;
+        };
+        /** @description Opaque identifier of one attachment: `att_` followed by 16 to 64 base64url characters, unique within the community. */
+        VtcEventsSessionsCreateV0_1EventAttachmentId: string;
+        /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
+        VtcEventsSessionsCreateV0_1EventId: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcEventsSessionsCreateV0_1EventInstant: string;
+        /** @description One session of an event as the reader may see it (VTI-EVT-300 – 304). `startsAt` and `endsAt` are computed from the event's start and the session's offset, in the event's time zone. `access` is present only where it is released to the reader (VTI-EVT-302). */
+        VtcEventsSessionsCreateV0_1EventSession: {
+            access?: components["schemas"]["VtcEventsSessionsCreateV0_1AccessDetails"];
+            /** @description The event's attachments shown with this session (VTI-EVT-304). Naming one changes no admission. */
+            attachmentIds?: components["schemas"]["VtcEventsSessionsCreateV0_1EventAttachmentId"][];
+            createdAt?: components["schemas"]["VtcEventsSessionsCreateV0_1EventInstant"];
+            description?: components["schemas"]["VtcEventsSessionsCreateV0_1EventSessionDescription"];
+            durationMinutes: components["schemas"]["VtcEventsSessionsCreateV0_1EventSessionDurationMinutes"];
+            endsAt: components["schemas"]["VtcEventsSessionsCreateV0_1EventInstant"];
+            eventId: components["schemas"]["VtcEventsSessionsCreateV0_1EventId"];
+            placeSummary?: components["schemas"]["VtcEventsSessionsCreateV0_1PlaceSummary"];
+            resourceBookingId?: components["schemas"]["VtcEventsSessionsCreateV0_1ResourceBookingId"];
+            seats?: components["schemas"]["VtcEventsSessionsCreateV0_1EventSessionSeats"];
+            sessionId: components["schemas"]["VtcEventsSessionsCreateV0_1EventSessionId"];
+            /** @description Its accepted speakers; to the event's hosts, its invited ones too. */
+            speakers?: components["schemas"]["VtcEventsSessionsCreateV0_1EventSpeaker"][];
+            startsAfterMinutes: components["schemas"]["VtcEventsSessionsCreateV0_1EventSessionStartsAfterMinutes"];
+            startsAt: components["schemas"]["VtcEventsSessionsCreateV0_1EventInstant"];
+            status: components["schemas"]["VtcEventsSessionsCreateV0_1EventSessionStatus"];
+            title: components["schemas"]["VtcEventsSessionsCreateV0_1EventSessionTitle"];
+            track?: components["schemas"]["VtcEventsSessionsCreateV0_1EventSessionTrack"];
+            updatedAt?: components["schemas"]["VtcEventsSessionsCreateV0_1EventInstant"];
+        };
+        /** @description How many seats the session has (VTI-EVT-308). Absent: anyone going to the event may come, and nothing is reserved. */
+        VtcEventsSessionsCreateV0_1EventSessionCapacity: number;
+        /** @description What the session is. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcEventsSessionsCreateV0_1EventSessionDescription: string;
+        /** @description How long the session lasts, in minutes: at least 5, at most a day. */
+        VtcEventsSessionsCreateV0_1EventSessionDurationMinutes: number;
+        /** @description Opaque identifier of one session of one event: `ses_` followed by 16 to 64 base64url characters. Random and unique within the community. */
+        VtcEventsSessionsCreateV0_1EventSessionId: string;
+        /** @description A session's seats as the reader may see them (VTI-EVT-308 – 310). `taken` is exact to the event's hosts and a `Count` to anyone else; `holders` only to the hosts, and only on a `visible` roster; `mine` only to a registrant asking for their own. */
+        VtcEventsSessionsCreateV0_1EventSessionSeats: {
+            capacity: components["schemas"]["VtcEventsSessionsCreateV0_1EventSessionCapacity"];
+            /** @description No seat is left. Absent means false. */
+            full?: boolean;
+            /** @description Hosts only, `visible` roster only: the registrations holding a seat. */
+            holders?: components["schemas"]["VtcEventsSessionsCreateV0_1RegistrationId"][];
+            /** @description The caller's registration — or, on an `anonymous` event, the registration whose tag the caller proved — holds a seat. Present only in an answer to that registrant. */
+            mine?: boolean;
+            taken: components["schemas"]["VtcEventsSessionsCreateV0_1Count"];
+        };
+        /** @description How many minutes after the event's start the session starts (VTI-EVT-301). A session moves with its event. */
+        VtcEventsSessionsCreateV0_1EventSessionStartsAfterMinutes: number;
+        /**
+         * @description `scheduled`: on the programme. `cancelled`: removed from a published event; shown as cancelled to those who held a seat, and its seats released (VTI-EVT-303).
+         * @enum {string}
+         */
+        VtcEventsSessionsCreateV0_1EventSessionStatus: "scheduled" | "cancelled";
+        /** @description A session's name. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcEventsSessionsCreateV0_1EventSessionTitle: string;
+        /** @description The track a session belongs to, as the hosts name it — `Main stage`, `Workshops`. Plain text; sessions sharing a track are shown together. */
+        VtcEventsSessionsCreateV0_1EventSessionTrack: string;
+        /** @description One party asked to speak at one session. On the programme only an `accepted` speaker is shown, by `displayName` and `identifier`; an `invited` one is shown only to the event's hosts and to the party (VTI-EVT-305, 306). */
+        VtcEventsSessionsCreateV0_1EventSpeaker: {
+            acceptedAt?: components["schemas"]["VtcEventsSessionsCreateV0_1EventInstant"];
+            displayName?: components["schemas"]["VtcEventsSessionsCreateV0_1EventSpeakerDisplayName"];
+            eventId?: components["schemas"]["VtcEventsSessionsCreateV0_1EventId"];
+            /** @description The identifier the party speaks as and accepts by: a membership identifier, a persona's identifier or a guest's own identifier. Never linked to any other identifier of theirs. */
+            identifier: string;
+            invitedAt?: components["schemas"]["VtcEventsSessionsCreateV0_1EventInstant"];
+            sessionId: components["schemas"]["VtcEventsSessionsCreateV0_1EventSessionId"];
+            speakerId: components["schemas"]["VtcEventsSessionsCreateV0_1EventSpeakerId"];
+            state: components["schemas"]["VtcEventsSessionsCreateV0_1EventSpeakerState"];
+        };
+        /** @description The name a speaker gave on accepting, shown on the programme. Plain text. */
+        VtcEventsSessionsCreateV0_1EventSpeakerDisplayName: string;
+        /** @description Opaque identifier of one request that a party speak at one session: `spk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSessionsCreateV0_1EventSpeakerId: string;
+        /**
+         * @description `invited`: a host asked; the party has not answered, and nobody but the hosts and the party sees the request. `accepted`: the party accepted by their own signed request and is named on the programme (VTI-EVT-305).
+         * @enum {string}
+         */
+        VtcEventsSessionsCreateV0_1EventSpeakerState: "invited" | "accepted";
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcEventsSessionsCreateV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description An event's hosts add a session to it: a part of the programme at a time within the event, in a track, with its own access details and seats where they choose. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsSessionsCreateV0_1Payload: {
+            access?: components["schemas"]["VtcEventsSessionsCreateV0_1AccessDetails"];
+            /** @description The event's attachments to show with this session (VTI-EVT-304). */
+            attachmentIds?: components["schemas"]["VtcEventsSessionsCreateV0_1EventAttachmentId"][];
+            capacity?: components["schemas"]["VtcEventsSessionsCreateV0_1EventSessionCapacity"];
+            description?: components["schemas"]["VtcEventsSessionsCreateV0_1EventSessionDescription"];
+            durationMinutes: components["schemas"]["VtcEventsSessionsCreateV0_1EventSessionDurationMinutes"];
+            eventId: components["schemas"]["VtcEventsSessionsCreateV0_1EventId"];
+            ext?: components["schemas"]["VtcEventsSessionsCreateV0_1Ext"];
+            placeSummary?: components["schemas"]["VtcEventsSessionsCreateV0_1PlaceSummary"];
+            resourceBookingId?: components["schemas"]["VtcEventsSessionsCreateV0_1ResourceBookingId"];
+            startsAfterMinutes: components["schemas"]["VtcEventsSessionsCreateV0_1EventSessionStartsAfterMinutes"];
+            title: components["schemas"]["VtcEventsSessionsCreateV0_1EventSessionTitle"];
+            track?: components["schemas"]["VtcEventsSessionsCreateV0_1EventSessionTrack"];
+        };
+        /** @description A physical location, as JSCalendar's Location. */
+        VtcEventsSessionsCreateV0_1Place: {
+            address?: string;
+            /** @description Directions, a door code. Plain text. */
+            description?: string;
+            name: string;
+        };
+        /** @description A coarse hint shown with the event to its whole audience — `Central London`, `Online` — never the address. Plain text. */
+        VtcEventsSessionsCreateV0_1PlaceSummary: string;
+        /** @description Opaque identifier of one registrant's registration for one event: `reg_` followed by 16 to 64 base64url characters. Random and unique within the community; a registrant has at most one registration per event (VTI-EVT-030). */
+        VtcEventsSessionsCreateV0_1RegistrationId: string;
+        /** @description Opaque identifier of one booking of a resource: `rbk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSessionsCreateV0_1ResourceBookingId: string;
+        /** @description The success response to a vtc/events/sessions/create/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/sessions/create/0.1#response. */
+        VtcEventsSessionsCreateV0_1Response: {
+            ext?: components["schemas"]["VtcEventsSessionsCreateV0_1Ext"];
+            session: components["schemas"]["VtcEventsSessionsCreateV0_1EventSession"];
+        };
+        /**
+         * @description What a virtual location offers, as JSCalendar's VirtualLocation `features`.
+         * @enum {string}
+         */
+        VtcEventsSessionsCreateV0_1VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
+        /** @description A way to join online, as JSCalendar's VirtualLocation. */
+        VtcEventsSessionsCreateV0_1VirtualPlace: {
+            /** @description A passcode, dial-in numbers. Plain text. */
+            description?: string;
+            features?: components["schemas"]["VtcEventsSessionsCreateV0_1VirtualFeature"][];
+            name?: string;
+            /**
+             * Format: uri
+             * @description How to join: an `https` link, or a `tel`, `sip` or `sips` URI for a dial-in. No other scheme.
+             */
+            uri: string;
+        };
+        /** @description Where the event happens and how to join it (VTI-EVT-060 – 063). Answered by vtc/events/access/show to a registrant who is going, from `revealAt` if set; included in the event itself only where `public` is true. */
+        VtcEventsSessionsListV0_1AccessDetails: {
+            /** @description Anything else attendees need. Plain text. */
+            notes?: string;
+            places?: components["schemas"]["VtcEventsSessionsListV0_1Place"][];
+            /** @description Show the access details with the event to its whole audience. Absent means false. */
+            public?: boolean;
+            revealAt?: components["schemas"]["VtcEventsSessionsListV0_1EventInstant"];
+            virtualPlaces?: components["schemas"]["VtcEventsSessionsListV0_1VirtualPlace"][];
+        };
+        /** @description A number of registrants as shown to someone who is not a host: `exact` at or above the event's count threshold, `fewerThan` (the threshold) below it, so a small count does not single anyone out (VTI-EVT-054). Exactly one of the two. */
+        VtcEventsSessionsListV0_1Count: {
+            exact?: number;
+            fewerThan?: number;
+        };
+        /** @description Opaque identifier of one attachment: `att_` followed by 16 to 64 base64url characters, unique within the community. */
+        VtcEventsSessionsListV0_1EventAttachmentId: string;
+        /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
+        VtcEventsSessionsListV0_1EventId: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcEventsSessionsListV0_1EventInstant: string;
+        /** @description One session of an event as the reader may see it (VTI-EVT-300 – 304). `startsAt` and `endsAt` are computed from the event's start and the session's offset, in the event's time zone. `access` is present only where it is released to the reader (VTI-EVT-302). */
+        VtcEventsSessionsListV0_1EventSession: {
+            access?: components["schemas"]["VtcEventsSessionsListV0_1AccessDetails"];
+            /** @description The event's attachments shown with this session (VTI-EVT-304). Naming one changes no admission. */
+            attachmentIds?: components["schemas"]["VtcEventsSessionsListV0_1EventAttachmentId"][];
+            createdAt?: components["schemas"]["VtcEventsSessionsListV0_1EventInstant"];
+            description?: components["schemas"]["VtcEventsSessionsListV0_1EventSessionDescription"];
+            durationMinutes: components["schemas"]["VtcEventsSessionsListV0_1EventSessionDurationMinutes"];
+            endsAt: components["schemas"]["VtcEventsSessionsListV0_1EventInstant"];
+            eventId: components["schemas"]["VtcEventsSessionsListV0_1EventId"];
+            placeSummary?: components["schemas"]["VtcEventsSessionsListV0_1PlaceSummary"];
+            resourceBookingId?: components["schemas"]["VtcEventsSessionsListV0_1ResourceBookingId"];
+            seats?: components["schemas"]["VtcEventsSessionsListV0_1EventSessionSeats"];
+            sessionId: components["schemas"]["VtcEventsSessionsListV0_1EventSessionId"];
+            /** @description Its accepted speakers; to the event's hosts, its invited ones too. */
+            speakers?: components["schemas"]["VtcEventsSessionsListV0_1EventSpeaker"][];
+            startsAfterMinutes: components["schemas"]["VtcEventsSessionsListV0_1EventSessionStartsAfterMinutes"];
+            startsAt: components["schemas"]["VtcEventsSessionsListV0_1EventInstant"];
+            status: components["schemas"]["VtcEventsSessionsListV0_1EventSessionStatus"];
+            title: components["schemas"]["VtcEventsSessionsListV0_1EventSessionTitle"];
+            track?: components["schemas"]["VtcEventsSessionsListV0_1EventSessionTrack"];
+            updatedAt?: components["schemas"]["VtcEventsSessionsListV0_1EventInstant"];
+        };
+        /** @description How many seats the session has (VTI-EVT-308). Absent: anyone going to the event may come, and nothing is reserved. */
+        VtcEventsSessionsListV0_1EventSessionCapacity: number;
+        /** @description What the session is. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcEventsSessionsListV0_1EventSessionDescription: string;
+        /** @description How long the session lasts, in minutes: at least 5, at most a day. */
+        VtcEventsSessionsListV0_1EventSessionDurationMinutes: number;
+        /** @description Opaque identifier of one session of one event: `ses_` followed by 16 to 64 base64url characters. Random and unique within the community. */
+        VtcEventsSessionsListV0_1EventSessionId: string;
+        /** @description A session's seats as the reader may see them (VTI-EVT-308 – 310). `taken` is exact to the event's hosts and a `Count` to anyone else; `holders` only to the hosts, and only on a `visible` roster; `mine` only to a registrant asking for their own. */
+        VtcEventsSessionsListV0_1EventSessionSeats: {
+            capacity: components["schemas"]["VtcEventsSessionsListV0_1EventSessionCapacity"];
+            /** @description No seat is left. Absent means false. */
+            full?: boolean;
+            /** @description Hosts only, `visible` roster only: the registrations holding a seat. */
+            holders?: components["schemas"]["VtcEventsSessionsListV0_1RegistrationId"][];
+            /** @description The caller's registration — or, on an `anonymous` event, the registration whose tag the caller proved — holds a seat. Present only in an answer to that registrant. */
+            mine?: boolean;
+            taken: components["schemas"]["VtcEventsSessionsListV0_1Count"];
+        };
+        /** @description How many minutes after the event's start the session starts (VTI-EVT-301). A session moves with its event. */
+        VtcEventsSessionsListV0_1EventSessionStartsAfterMinutes: number;
+        /**
+         * @description `scheduled`: on the programme. `cancelled`: removed from a published event; shown as cancelled to those who held a seat, and its seats released (VTI-EVT-303).
+         * @enum {string}
+         */
+        VtcEventsSessionsListV0_1EventSessionStatus: "scheduled" | "cancelled";
+        /** @description A session's name. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcEventsSessionsListV0_1EventSessionTitle: string;
+        /** @description The track a session belongs to, as the hosts name it — `Main stage`, `Workshops`. Plain text; sessions sharing a track are shown together. */
+        VtcEventsSessionsListV0_1EventSessionTrack: string;
+        /** @description One party asked to speak at one session. On the programme only an `accepted` speaker is shown, by `displayName` and `identifier`; an `invited` one is shown only to the event's hosts and to the party (VTI-EVT-305, 306). */
+        VtcEventsSessionsListV0_1EventSpeaker: {
+            acceptedAt?: components["schemas"]["VtcEventsSessionsListV0_1EventInstant"];
+            displayName?: components["schemas"]["VtcEventsSessionsListV0_1EventSpeakerDisplayName"];
+            eventId?: components["schemas"]["VtcEventsSessionsListV0_1EventId"];
+            /** @description The identifier the party speaks as and accepts by: a membership identifier, a persona's identifier or a guest's own identifier. Never linked to any other identifier of theirs. */
+            identifier: string;
+            invitedAt?: components["schemas"]["VtcEventsSessionsListV0_1EventInstant"];
+            sessionId: components["schemas"]["VtcEventsSessionsListV0_1EventSessionId"];
+            speakerId: components["schemas"]["VtcEventsSessionsListV0_1EventSpeakerId"];
+            state: components["schemas"]["VtcEventsSessionsListV0_1EventSpeakerState"];
+        };
+        /** @description The name a speaker gave on accepting, shown on the programme. Plain text. */
+        VtcEventsSessionsListV0_1EventSpeakerDisplayName: string;
+        /** @description Opaque identifier of one request that a party speak at one session: `spk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSessionsListV0_1EventSpeakerId: string;
+        /**
+         * @description `invited`: a host asked; the party has not answered, and nobody but the hosts and the party sees the request. `accepted`: the party accepted by their own signed request and is named on the programme (VTI-EVT-305).
+         * @enum {string}
+         */
+        VtcEventsSessionsListV0_1EventSpeakerState: "invited" | "accepted";
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcEventsSessionsListV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description A reader lists an event's programme: its sessions, in start order, with their accepted speakers and seats as the reader may see them. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsSessionsListV0_1Payload: {
+            /** @description An opaque cursor from a previous response's `nextCursor`, for the same caller and filters. */
+            cursor?: string;
+            eventId: components["schemas"]["VtcEventsSessionsListV0_1EventId"];
+            ext?: components["schemas"]["VtcEventsSessionsListV0_1Ext"];
+            /** @description The most items to return, at most 200; the community chooses a default (50) and MAY return fewer. */
+            limit?: number;
+            track?: components["schemas"]["VtcEventsSessionsListV0_1EventSessionTrack"];
+        };
+        /** @description A physical location, as JSCalendar's Location. */
+        VtcEventsSessionsListV0_1Place: {
+            address?: string;
+            /** @description Directions, a door code. Plain text. */
+            description?: string;
+            name: string;
+        };
+        /** @description A coarse hint shown with the event to its whole audience — `Central London`, `Online` — never the address. Plain text. */
+        VtcEventsSessionsListV0_1PlaceSummary: string;
+        /** @description Opaque identifier of one registrant's registration for one event: `reg_` followed by 16 to 64 base64url characters. Random and unique within the community; a registrant has at most one registration per event (VTI-EVT-030). */
+        VtcEventsSessionsListV0_1RegistrationId: string;
+        /** @description Opaque identifier of one booking of a resource: `rbk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSessionsListV0_1ResourceBookingId: string;
+        /** @description The success response to a vtc/events/sessions/list/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/sessions/list/0.1#response. */
+        VtcEventsSessionsListV0_1Response: {
+            ext?: components["schemas"]["VtcEventsSessionsListV0_1Ext"];
+            /** @description Earliest start first, then track and session identifier. */
+            items: components["schemas"]["VtcEventsSessionsListV0_1EventSession"][];
+            /** @description Present when more items remain. */
+            nextCursor?: string;
+        };
+        /**
+         * @description What a virtual location offers, as JSCalendar's VirtualLocation `features`.
+         * @enum {string}
+         */
+        VtcEventsSessionsListV0_1VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
+        /** @description A way to join online, as JSCalendar's VirtualLocation. */
+        VtcEventsSessionsListV0_1VirtualPlace: {
+            /** @description A passcode, dial-in numbers. Plain text. */
+            description?: string;
+            features?: components["schemas"]["VtcEventsSessionsListV0_1VirtualFeature"][];
+            name?: string;
+            /**
+             * Format: uri
+             * @description How to join: an `https` link, or a `tel`, `sip` or `sips` URI for a dial-in. No other scheme.
+             */
+            uri: string;
+        };
+        /** @description Where the event happens and how to join it (VTI-EVT-060 – 063). Answered by vtc/events/access/show to a registrant who is going, from `revealAt` if set; included in the event itself only where `public` is true. */
+        VtcEventsSessionsRemoveV0_1AccessDetails: {
+            /** @description Anything else attendees need. Plain text. */
+            notes?: string;
+            places?: components["schemas"]["VtcEventsSessionsRemoveV0_1Place"][];
+            /** @description Show the access details with the event to its whole audience. Absent means false. */
+            public?: boolean;
+            revealAt?: components["schemas"]["VtcEventsSessionsRemoveV0_1EventInstant"];
+            virtualPlaces?: components["schemas"]["VtcEventsSessionsRemoveV0_1VirtualPlace"][];
+        };
+        /** @description A number of registrants as shown to someone who is not a host: `exact` at or above the event's count threshold, `fewerThan` (the threshold) below it, so a small count does not single anyone out (VTI-EVT-054). Exactly one of the two. */
+        VtcEventsSessionsRemoveV0_1Count: {
+            exact?: number;
+            fewerThan?: number;
+        };
+        /** @description Opaque identifier of one attachment: `att_` followed by 16 to 64 base64url characters, unique within the community. */
+        VtcEventsSessionsRemoveV0_1EventAttachmentId: string;
+        /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
+        VtcEventsSessionsRemoveV0_1EventId: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcEventsSessionsRemoveV0_1EventInstant: string;
+        /** @description One session of an event as the reader may see it (VTI-EVT-300 – 304). `startsAt` and `endsAt` are computed from the event's start and the session's offset, in the event's time zone. `access` is present only where it is released to the reader (VTI-EVT-302). */
+        VtcEventsSessionsRemoveV0_1EventSession: {
+            access?: components["schemas"]["VtcEventsSessionsRemoveV0_1AccessDetails"];
+            /** @description The event's attachments shown with this session (VTI-EVT-304). Naming one changes no admission. */
+            attachmentIds?: components["schemas"]["VtcEventsSessionsRemoveV0_1EventAttachmentId"][];
+            createdAt?: components["schemas"]["VtcEventsSessionsRemoveV0_1EventInstant"];
+            description?: components["schemas"]["VtcEventsSessionsRemoveV0_1EventSessionDescription"];
+            durationMinutes: components["schemas"]["VtcEventsSessionsRemoveV0_1EventSessionDurationMinutes"];
+            endsAt: components["schemas"]["VtcEventsSessionsRemoveV0_1EventInstant"];
+            eventId: components["schemas"]["VtcEventsSessionsRemoveV0_1EventId"];
+            placeSummary?: components["schemas"]["VtcEventsSessionsRemoveV0_1PlaceSummary"];
+            resourceBookingId?: components["schemas"]["VtcEventsSessionsRemoveV0_1ResourceBookingId"];
+            seats?: components["schemas"]["VtcEventsSessionsRemoveV0_1EventSessionSeats"];
+            sessionId: components["schemas"]["VtcEventsSessionsRemoveV0_1EventSessionId"];
+            /** @description Its accepted speakers; to the event's hosts, its invited ones too. */
+            speakers?: components["schemas"]["VtcEventsSessionsRemoveV0_1EventSpeaker"][];
+            startsAfterMinutes: components["schemas"]["VtcEventsSessionsRemoveV0_1EventSessionStartsAfterMinutes"];
+            startsAt: components["schemas"]["VtcEventsSessionsRemoveV0_1EventInstant"];
+            status: components["schemas"]["VtcEventsSessionsRemoveV0_1EventSessionStatus"];
+            title: components["schemas"]["VtcEventsSessionsRemoveV0_1EventSessionTitle"];
+            track?: components["schemas"]["VtcEventsSessionsRemoveV0_1EventSessionTrack"];
+            updatedAt?: components["schemas"]["VtcEventsSessionsRemoveV0_1EventInstant"];
+        };
+        /** @description How many seats the session has (VTI-EVT-308). Absent: anyone going to the event may come, and nothing is reserved. */
+        VtcEventsSessionsRemoveV0_1EventSessionCapacity: number;
+        /** @description What the session is. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcEventsSessionsRemoveV0_1EventSessionDescription: string;
+        /** @description How long the session lasts, in minutes: at least 5, at most a day. */
+        VtcEventsSessionsRemoveV0_1EventSessionDurationMinutes: number;
+        /** @description Opaque identifier of one session of one event: `ses_` followed by 16 to 64 base64url characters. Random and unique within the community. */
+        VtcEventsSessionsRemoveV0_1EventSessionId: string;
+        /** @description A session's seats as the reader may see them (VTI-EVT-308 – 310). `taken` is exact to the event's hosts and a `Count` to anyone else; `holders` only to the hosts, and only on a `visible` roster; `mine` only to a registrant asking for their own. */
+        VtcEventsSessionsRemoveV0_1EventSessionSeats: {
+            capacity: components["schemas"]["VtcEventsSessionsRemoveV0_1EventSessionCapacity"];
+            /** @description No seat is left. Absent means false. */
+            full?: boolean;
+            /** @description Hosts only, `visible` roster only: the registrations holding a seat. */
+            holders?: components["schemas"]["VtcEventsSessionsRemoveV0_1RegistrationId"][];
+            /** @description The caller's registration — or, on an `anonymous` event, the registration whose tag the caller proved — holds a seat. Present only in an answer to that registrant. */
+            mine?: boolean;
+            taken: components["schemas"]["VtcEventsSessionsRemoveV0_1Count"];
+        };
+        /** @description How many minutes after the event's start the session starts (VTI-EVT-301). A session moves with its event. */
+        VtcEventsSessionsRemoveV0_1EventSessionStartsAfterMinutes: number;
+        /**
+         * @description `scheduled`: on the programme. `cancelled`: removed from a published event; shown as cancelled to those who held a seat, and its seats released (VTI-EVT-303).
+         * @enum {string}
+         */
+        VtcEventsSessionsRemoveV0_1EventSessionStatus: "scheduled" | "cancelled";
+        /** @description A session's name. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcEventsSessionsRemoveV0_1EventSessionTitle: string;
+        /** @description The track a session belongs to, as the hosts name it — `Main stage`, `Workshops`. Plain text; sessions sharing a track are shown together. */
+        VtcEventsSessionsRemoveV0_1EventSessionTrack: string;
+        /** @description One party asked to speak at one session. On the programme only an `accepted` speaker is shown, by `displayName` and `identifier`; an `invited` one is shown only to the event's hosts and to the party (VTI-EVT-305, 306). */
+        VtcEventsSessionsRemoveV0_1EventSpeaker: {
+            acceptedAt?: components["schemas"]["VtcEventsSessionsRemoveV0_1EventInstant"];
+            displayName?: components["schemas"]["VtcEventsSessionsRemoveV0_1EventSpeakerDisplayName"];
+            eventId?: components["schemas"]["VtcEventsSessionsRemoveV0_1EventId"];
+            /** @description The identifier the party speaks as and accepts by: a membership identifier, a persona's identifier or a guest's own identifier. Never linked to any other identifier of theirs. */
+            identifier: string;
+            invitedAt?: components["schemas"]["VtcEventsSessionsRemoveV0_1EventInstant"];
+            sessionId: components["schemas"]["VtcEventsSessionsRemoveV0_1EventSessionId"];
+            speakerId: components["schemas"]["VtcEventsSessionsRemoveV0_1EventSpeakerId"];
+            state: components["schemas"]["VtcEventsSessionsRemoveV0_1EventSpeakerState"];
+        };
+        /** @description The name a speaker gave on accepting, shown on the programme. Plain text. */
+        VtcEventsSessionsRemoveV0_1EventSpeakerDisplayName: string;
+        /** @description Opaque identifier of one request that a party speak at one session: `spk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSessionsRemoveV0_1EventSpeakerId: string;
+        /**
+         * @description `invited`: a host asked; the party has not answered, and nobody but the hosts and the party sees the request. `accepted`: the party accepted by their own signed request and is named on the programme (VTI-EVT-305).
+         * @enum {string}
+         */
+        VtcEventsSessionsRemoveV0_1EventSpeakerState: "invited" | "accepted";
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcEventsSessionsRemoveV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description An event's hosts remove a session: deleted from a draft, cancelled on a published event with its seats released. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsSessionsRemoveV0_1Payload: {
+            ext?: components["schemas"]["VtcEventsSessionsRemoveV0_1Ext"];
+            sessionId: components["schemas"]["VtcEventsSessionsRemoveV0_1EventSessionId"];
+        };
+        /** @description A physical location, as JSCalendar's Location. */
+        VtcEventsSessionsRemoveV0_1Place: {
+            address?: string;
+            /** @description Directions, a door code. Plain text. */
+            description?: string;
+            name: string;
+        };
+        /** @description A coarse hint shown with the event to its whole audience — `Central London`, `Online` — never the address. Plain text. */
+        VtcEventsSessionsRemoveV0_1PlaceSummary: string;
+        /** @description Opaque identifier of one registrant's registration for one event: `reg_` followed by 16 to 64 base64url characters. Random and unique within the community; a registrant has at most one registration per event (VTI-EVT-030). */
+        VtcEventsSessionsRemoveV0_1RegistrationId: string;
+        /** @description Opaque identifier of one booking of a resource: `rbk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSessionsRemoveV0_1ResourceBookingId: string;
+        /** @description The success response to a vtc/events/sessions/remove/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/sessions/remove/0.1#response. */
+        VtcEventsSessionsRemoveV0_1Response: {
+            /** @description `true` where the event was a draft and the session is gone; `false` where it is kept, cancelled. */
+            deleted: boolean;
+            ext?: components["schemas"]["VtcEventsSessionsRemoveV0_1Ext"];
+            session?: components["schemas"]["VtcEventsSessionsRemoveV0_1EventSession"];
+        };
+        /**
+         * @description What a virtual location offers, as JSCalendar's VirtualLocation `features`.
+         * @enum {string}
+         */
+        VtcEventsSessionsRemoveV0_1VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
+        /** @description A way to join online, as JSCalendar's VirtualLocation. */
+        VtcEventsSessionsRemoveV0_1VirtualPlace: {
+            /** @description A passcode, dial-in numbers. Plain text. */
+            description?: string;
+            features?: components["schemas"]["VtcEventsSessionsRemoveV0_1VirtualFeature"][];
+            name?: string;
+            /**
+             * Format: uri
+             * @description How to join: an `https` link, or a `tel`, `sip` or `sips` URI for a dial-in. No other scheme.
+             */
+            uri: string;
+        };
+        /** @description Where the event happens and how to join it (VTI-EVT-060 – 063). Answered by vtc/events/access/show to a registrant who is going, from `revealAt` if set; included in the event itself only where `public` is true. */
+        VtcEventsSessionsSeatsReleaseV0_1AccessDetails: {
+            /** @description Anything else attendees need. Plain text. */
+            notes?: string;
+            places?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1Place"][];
+            /** @description Show the access details with the event to its whole audience. Absent means false. */
+            public?: boolean;
+            revealAt?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventInstant"];
+            virtualPlaces?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1VirtualPlace"][];
+        };
+        /** @description A number of registrants as shown to someone who is not a host: `exact` at or above the event's count threshold, `fewerThan` (the threshold) below it, so a small count does not single anyone out (VTI-EVT-054). Exactly one of the two. */
+        VtcEventsSessionsSeatsReleaseV0_1Count: {
+            exact?: number;
+            fewerThan?: number;
+        };
+        /** @description Opaque identifier of one attachment: `att_` followed by 16 to 64 base64url characters, unique within the community. */
+        VtcEventsSessionsSeatsReleaseV0_1EventAttachmentId: string;
+        /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
+        VtcEventsSessionsSeatsReleaseV0_1EventId: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcEventsSessionsSeatsReleaseV0_1EventInstant: string;
+        /** @description One session of an event as the reader may see it (VTI-EVT-300 – 304). `startsAt` and `endsAt` are computed from the event's start and the session's offset, in the event's time zone. `access` is present only where it is released to the reader (VTI-EVT-302). */
+        VtcEventsSessionsSeatsReleaseV0_1EventSession: {
+            access?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1AccessDetails"];
+            /** @description The event's attachments shown with this session (VTI-EVT-304). Naming one changes no admission. */
+            attachmentIds?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventAttachmentId"][];
+            createdAt?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventInstant"];
+            description?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventSessionDescription"];
+            durationMinutes: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventSessionDurationMinutes"];
+            endsAt: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventInstant"];
+            eventId: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventId"];
+            placeSummary?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1PlaceSummary"];
+            resourceBookingId?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1ResourceBookingId"];
+            seats?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventSessionSeats"];
+            sessionId: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventSessionId"];
+            /** @description Its accepted speakers; to the event's hosts, its invited ones too. */
+            speakers?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventSpeaker"][];
+            startsAfterMinutes: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventSessionStartsAfterMinutes"];
+            startsAt: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventInstant"];
+            status: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventSessionStatus"];
+            title: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventSessionTitle"];
+            track?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventSessionTrack"];
+            updatedAt?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventInstant"];
+        };
+        /** @description How many seats the session has (VTI-EVT-308). Absent: anyone going to the event may come, and nothing is reserved. */
+        VtcEventsSessionsSeatsReleaseV0_1EventSessionCapacity: number;
+        /** @description What the session is. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcEventsSessionsSeatsReleaseV0_1EventSessionDescription: string;
+        /** @description How long the session lasts, in minutes: at least 5, at most a day. */
+        VtcEventsSessionsSeatsReleaseV0_1EventSessionDurationMinutes: number;
+        /** @description Opaque identifier of one session of one event: `ses_` followed by 16 to 64 base64url characters. Random and unique within the community. */
+        VtcEventsSessionsSeatsReleaseV0_1EventSessionId: string;
+        /** @description A session's seats as the reader may see them (VTI-EVT-308 – 310). `taken` is exact to the event's hosts and a `Count` to anyone else; `holders` only to the hosts, and only on a `visible` roster; `mine` only to a registrant asking for their own. */
+        VtcEventsSessionsSeatsReleaseV0_1EventSessionSeats: {
+            capacity: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventSessionCapacity"];
+            /** @description No seat is left. Absent means false. */
+            full?: boolean;
+            /** @description Hosts only, `visible` roster only: the registrations holding a seat. */
+            holders?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1RegistrationId"][];
+            /** @description The caller's registration — or, on an `anonymous` event, the registration whose tag the caller proved — holds a seat. Present only in an answer to that registrant. */
+            mine?: boolean;
+            taken: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1Count"];
+        };
+        /** @description How many minutes after the event's start the session starts (VTI-EVT-301). A session moves with its event. */
+        VtcEventsSessionsSeatsReleaseV0_1EventSessionStartsAfterMinutes: number;
+        /**
+         * @description `scheduled`: on the programme. `cancelled`: removed from a published event; shown as cancelled to those who held a seat, and its seats released (VTI-EVT-303).
+         * @enum {string}
+         */
+        VtcEventsSessionsSeatsReleaseV0_1EventSessionStatus: "scheduled" | "cancelled";
+        /** @description A session's name. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcEventsSessionsSeatsReleaseV0_1EventSessionTitle: string;
+        /** @description The track a session belongs to, as the hosts name it — `Main stage`, `Workshops`. Plain text; sessions sharing a track are shown together. */
+        VtcEventsSessionsSeatsReleaseV0_1EventSessionTrack: string;
+        /** @description One party asked to speak at one session. On the programme only an `accepted` speaker is shown, by `displayName` and `identifier`; an `invited` one is shown only to the event's hosts and to the party (VTI-EVT-305, 306). */
+        VtcEventsSessionsSeatsReleaseV0_1EventSpeaker: {
+            acceptedAt?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventInstant"];
+            displayName?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventSpeakerDisplayName"];
+            eventId?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventId"];
+            /** @description The identifier the party speaks as and accepts by: a membership identifier, a persona's identifier or a guest's own identifier. Never linked to any other identifier of theirs. */
+            identifier: string;
+            invitedAt?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventInstant"];
+            sessionId: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventSessionId"];
+            speakerId: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventSpeakerId"];
+            state: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventSpeakerState"];
+        };
+        /** @description The name a speaker gave on accepting, shown on the programme. Plain text. */
+        VtcEventsSessionsSeatsReleaseV0_1EventSpeakerDisplayName: string;
+        /** @description Opaque identifier of one request that a party speak at one session: `spk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSessionsSeatsReleaseV0_1EventSpeakerId: string;
+        /**
+         * @description `invited`: a host asked; the party has not answered, and nobody but the hosts and the party sees the request. `accepted`: the party accepted by their own signed request and is named on the programme (VTI-EVT-305).
+         * @enum {string}
+         */
+        VtcEventsSessionsSeatsReleaseV0_1EventSpeakerState: "invited" | "accepted";
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcEventsSessionsSeatsReleaseV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description A registrant gives up their seat in a session, signed as the identifier they registered by. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsSessionsSeatsReleaseV0_1Payload: {
+            ext?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1Ext"];
+            sessionId: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventSessionId"];
+        };
+        /** @description A physical location, as JSCalendar's Location. */
+        VtcEventsSessionsSeatsReleaseV0_1Place: {
+            address?: string;
+            /** @description Directions, a door code. Plain text. */
+            description?: string;
+            name: string;
+        };
+        /** @description A coarse hint shown with the event to its whole audience — `Central London`, `Online` — never the address. Plain text. */
+        VtcEventsSessionsSeatsReleaseV0_1PlaceSummary: string;
+        /** @description Opaque identifier of one registrant's registration for one event: `reg_` followed by 16 to 64 base64url characters. Random and unique within the community; a registrant has at most one registration per event (VTI-EVT-030). */
+        VtcEventsSessionsSeatsReleaseV0_1RegistrationId: string;
+        /** @description Opaque identifier of one booking of a resource: `rbk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSessionsSeatsReleaseV0_1ResourceBookingId: string;
+        /** @description The success response to a vtc/events/sessions/seats/release/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/sessions/seats/release/0.1#response. */
+        VtcEventsSessionsSeatsReleaseV0_1Response: {
+            /** @description `false` where the registration held no seat. */
+            changed: boolean;
+            ext?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1Ext"];
+            session: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1EventSession"];
+        };
+        /**
+         * @description What a virtual location offers, as JSCalendar's VirtualLocation `features`.
+         * @enum {string}
+         */
+        VtcEventsSessionsSeatsReleaseV0_1VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
+        /** @description A way to join online, as JSCalendar's VirtualLocation. */
+        VtcEventsSessionsSeatsReleaseV0_1VirtualPlace: {
+            /** @description A passcode, dial-in numbers. Plain text. */
+            description?: string;
+            features?: components["schemas"]["VtcEventsSessionsSeatsReleaseV0_1VirtualFeature"][];
+            name?: string;
+            /**
+             * Format: uri
+             * @description How to join: an `https` link, or a `tel`, `sip` or `sips` URI for a dial-in. No other scheme.
+             */
+            uri: string;
+        };
+        /** @description Where the event happens and how to join it (VTI-EVT-060 – 063). Answered by vtc/events/access/show to a registrant who is going, from `revealAt` if set; included in the event itself only where `public` is true. */
+        VtcEventsSessionsSeatsReserveV0_1AccessDetails: {
+            /** @description Anything else attendees need. Plain text. */
+            notes?: string;
+            places?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1Place"][];
+            /** @description Show the access details with the event to its whole audience. Absent means false. */
+            public?: boolean;
+            revealAt?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventInstant"];
+            virtualPlaces?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1VirtualPlace"][];
+        };
+        /** @description A number of registrants as shown to someone who is not a host: `exact` at or above the event's count threshold, `fewerThan` (the threshold) below it, so a small count does not single anyone out (VTI-EVT-054). Exactly one of the two. */
+        VtcEventsSessionsSeatsReserveV0_1Count: {
+            exact?: number;
+            fewerThan?: number;
+        };
+        /** @description Opaque identifier of one attachment: `att_` followed by 16 to 64 base64url characters, unique within the community. */
+        VtcEventsSessionsSeatsReserveV0_1EventAttachmentId: string;
+        /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
+        VtcEventsSessionsSeatsReserveV0_1EventId: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcEventsSessionsSeatsReserveV0_1EventInstant: string;
+        /** @description One session of an event as the reader may see it (VTI-EVT-300 – 304). `startsAt` and `endsAt` are computed from the event's start and the session's offset, in the event's time zone. `access` is present only where it is released to the reader (VTI-EVT-302). */
+        VtcEventsSessionsSeatsReserveV0_1EventSession: {
+            access?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1AccessDetails"];
+            /** @description The event's attachments shown with this session (VTI-EVT-304). Naming one changes no admission. */
+            attachmentIds?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventAttachmentId"][];
+            createdAt?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventInstant"];
+            description?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventSessionDescription"];
+            durationMinutes: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventSessionDurationMinutes"];
+            endsAt: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventInstant"];
+            eventId: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventId"];
+            placeSummary?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1PlaceSummary"];
+            resourceBookingId?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1ResourceBookingId"];
+            seats?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventSessionSeats"];
+            sessionId: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventSessionId"];
+            /** @description Its accepted speakers; to the event's hosts, its invited ones too. */
+            speakers?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventSpeaker"][];
+            startsAfterMinutes: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventSessionStartsAfterMinutes"];
+            startsAt: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventInstant"];
+            status: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventSessionStatus"];
+            title: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventSessionTitle"];
+            track?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventSessionTrack"];
+            updatedAt?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventInstant"];
+        };
+        /** @description How many seats the session has (VTI-EVT-308). Absent: anyone going to the event may come, and nothing is reserved. */
+        VtcEventsSessionsSeatsReserveV0_1EventSessionCapacity: number;
+        /** @description What the session is. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcEventsSessionsSeatsReserveV0_1EventSessionDescription: string;
+        /** @description How long the session lasts, in minutes: at least 5, at most a day. */
+        VtcEventsSessionsSeatsReserveV0_1EventSessionDurationMinutes: number;
+        /** @description Opaque identifier of one session of one event: `ses_` followed by 16 to 64 base64url characters. Random and unique within the community. */
+        VtcEventsSessionsSeatsReserveV0_1EventSessionId: string;
+        /** @description A session's seats as the reader may see them (VTI-EVT-308 – 310). `taken` is exact to the event's hosts and a `Count` to anyone else; `holders` only to the hosts, and only on a `visible` roster; `mine` only to a registrant asking for their own. */
+        VtcEventsSessionsSeatsReserveV0_1EventSessionSeats: {
+            capacity: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventSessionCapacity"];
+            /** @description No seat is left. Absent means false. */
+            full?: boolean;
+            /** @description Hosts only, `visible` roster only: the registrations holding a seat. */
+            holders?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1RegistrationId"][];
+            /** @description The caller's registration — or, on an `anonymous` event, the registration whose tag the caller proved — holds a seat. Present only in an answer to that registrant. */
+            mine?: boolean;
+            taken: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1Count"];
+        };
+        /** @description How many minutes after the event's start the session starts (VTI-EVT-301). A session moves with its event. */
+        VtcEventsSessionsSeatsReserveV0_1EventSessionStartsAfterMinutes: number;
+        /**
+         * @description `scheduled`: on the programme. `cancelled`: removed from a published event; shown as cancelled to those who held a seat, and its seats released (VTI-EVT-303).
+         * @enum {string}
+         */
+        VtcEventsSessionsSeatsReserveV0_1EventSessionStatus: "scheduled" | "cancelled";
+        /** @description A session's name. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcEventsSessionsSeatsReserveV0_1EventSessionTitle: string;
+        /** @description The track a session belongs to, as the hosts name it — `Main stage`, `Workshops`. Plain text; sessions sharing a track are shown together. */
+        VtcEventsSessionsSeatsReserveV0_1EventSessionTrack: string;
+        /** @description One party asked to speak at one session. On the programme only an `accepted` speaker is shown, by `displayName` and `identifier`; an `invited` one is shown only to the event's hosts and to the party (VTI-EVT-305, 306). */
+        VtcEventsSessionsSeatsReserveV0_1EventSpeaker: {
+            acceptedAt?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventInstant"];
+            displayName?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventSpeakerDisplayName"];
+            eventId?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventId"];
+            /** @description The identifier the party speaks as and accepts by: a membership identifier, a persona's identifier or a guest's own identifier. Never linked to any other identifier of theirs. */
+            identifier: string;
+            invitedAt?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventInstant"];
+            sessionId: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventSessionId"];
+            speakerId: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventSpeakerId"];
+            state: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventSpeakerState"];
+        };
+        /** @description The name a speaker gave on accepting, shown on the programme. Plain text. */
+        VtcEventsSessionsSeatsReserveV0_1EventSpeakerDisplayName: string;
+        /** @description Opaque identifier of one request that a party speak at one session: `spk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSessionsSeatsReserveV0_1EventSpeakerId: string;
+        /**
+         * @description `invited`: a host asked; the party has not answered, and nobody but the hosts and the party sees the request. `accepted`: the party accepted by their own signed request and is named on the programme (VTI-EVT-305).
+         * @enum {string}
+         */
+        VtcEventsSessionsSeatsReserveV0_1EventSpeakerState: "invited" | "accepted";
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcEventsSessionsSeatsReserveV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description A registrant going to an event reserves a seat in one of its sessions that has seats, signed as the identifier they registered by. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsSessionsSeatsReserveV0_1Payload: {
+            ext?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1Ext"];
+            sessionId: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventSessionId"];
+        };
+        /** @description A physical location, as JSCalendar's Location. */
+        VtcEventsSessionsSeatsReserveV0_1Place: {
+            address?: string;
+            /** @description Directions, a door code. Plain text. */
+            description?: string;
+            name: string;
+        };
+        /** @description A coarse hint shown with the event to its whole audience — `Central London`, `Online` — never the address. Plain text. */
+        VtcEventsSessionsSeatsReserveV0_1PlaceSummary: string;
+        /** @description Opaque identifier of one registrant's registration for one event: `reg_` followed by 16 to 64 base64url characters. Random and unique within the community; a registrant has at most one registration per event (VTI-EVT-030). */
+        VtcEventsSessionsSeatsReserveV0_1RegistrationId: string;
+        /** @description Opaque identifier of one booking of a resource: `rbk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSessionsSeatsReserveV0_1ResourceBookingId: string;
+        /** @description The success response to a vtc/events/sessions/seats/reserve/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/sessions/seats/reserve/0.1#response. */
+        VtcEventsSessionsSeatsReserveV0_1Response: {
+            /** @description `false` where the registration already held a seat. */
+            changed: boolean;
+            ext?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1Ext"];
+            session: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1EventSession"];
+        };
+        /**
+         * @description What a virtual location offers, as JSCalendar's VirtualLocation `features`.
+         * @enum {string}
+         */
+        VtcEventsSessionsSeatsReserveV0_1VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
+        /** @description A way to join online, as JSCalendar's VirtualLocation. */
+        VtcEventsSessionsSeatsReserveV0_1VirtualPlace: {
+            /** @description A passcode, dial-in numbers. Plain text. */
+            description?: string;
+            features?: components["schemas"]["VtcEventsSessionsSeatsReserveV0_1VirtualFeature"][];
+            name?: string;
+            /**
+             * Format: uri
+             * @description How to join: an `https` link, or a `tel`, `sip` or `sips` URI for a dial-in. No other scheme.
+             */
+            uri: string;
+        };
+        /** @description Where the event happens and how to join it (VTI-EVT-060 – 063). Answered by vtc/events/access/show to a registrant who is going, from `revealAt` if set; included in the event itself only where `public` is true. */
+        VtcEventsSessionsShowV0_1AccessDetails: {
+            /** @description Anything else attendees need. Plain text. */
+            notes?: string;
+            places?: components["schemas"]["VtcEventsSessionsShowV0_1Place"][];
+            /** @description Show the access details with the event to its whole audience. Absent means false. */
+            public?: boolean;
+            revealAt?: components["schemas"]["VtcEventsSessionsShowV0_1EventInstant"];
+            virtualPlaces?: components["schemas"]["VtcEventsSessionsShowV0_1VirtualPlace"][];
+        };
+        /** @description A number of registrants as shown to someone who is not a host: `exact` at or above the event's count threshold, `fewerThan` (the threshold) below it, so a small count does not single anyone out (VTI-EVT-054). Exactly one of the two. */
+        VtcEventsSessionsShowV0_1Count: {
+            exact?: number;
+            fewerThan?: number;
+        };
+        /** @description Opaque identifier of one attachment: `att_` followed by 16 to 64 base64url characters, unique within the community. */
+        VtcEventsSessionsShowV0_1EventAttachmentId: string;
+        /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
+        VtcEventsSessionsShowV0_1EventId: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcEventsSessionsShowV0_1EventInstant: string;
+        /** @description One session of an event as the reader may see it (VTI-EVT-300 – 304). `startsAt` and `endsAt` are computed from the event's start and the session's offset, in the event's time zone. `access` is present only where it is released to the reader (VTI-EVT-302). */
+        VtcEventsSessionsShowV0_1EventSession: {
+            access?: components["schemas"]["VtcEventsSessionsShowV0_1AccessDetails"];
+            /** @description The event's attachments shown with this session (VTI-EVT-304). Naming one changes no admission. */
+            attachmentIds?: components["schemas"]["VtcEventsSessionsShowV0_1EventAttachmentId"][];
+            createdAt?: components["schemas"]["VtcEventsSessionsShowV0_1EventInstant"];
+            description?: components["schemas"]["VtcEventsSessionsShowV0_1EventSessionDescription"];
+            durationMinutes: components["schemas"]["VtcEventsSessionsShowV0_1EventSessionDurationMinutes"];
+            endsAt: components["schemas"]["VtcEventsSessionsShowV0_1EventInstant"];
+            eventId: components["schemas"]["VtcEventsSessionsShowV0_1EventId"];
+            placeSummary?: components["schemas"]["VtcEventsSessionsShowV0_1PlaceSummary"];
+            resourceBookingId?: components["schemas"]["VtcEventsSessionsShowV0_1ResourceBookingId"];
+            seats?: components["schemas"]["VtcEventsSessionsShowV0_1EventSessionSeats"];
+            sessionId: components["schemas"]["VtcEventsSessionsShowV0_1EventSessionId"];
+            /** @description Its accepted speakers; to the event's hosts, its invited ones too. */
+            speakers?: components["schemas"]["VtcEventsSessionsShowV0_1EventSpeaker"][];
+            startsAfterMinutes: components["schemas"]["VtcEventsSessionsShowV0_1EventSessionStartsAfterMinutes"];
+            startsAt: components["schemas"]["VtcEventsSessionsShowV0_1EventInstant"];
+            status: components["schemas"]["VtcEventsSessionsShowV0_1EventSessionStatus"];
+            title: components["schemas"]["VtcEventsSessionsShowV0_1EventSessionTitle"];
+            track?: components["schemas"]["VtcEventsSessionsShowV0_1EventSessionTrack"];
+            updatedAt?: components["schemas"]["VtcEventsSessionsShowV0_1EventInstant"];
+        };
+        /** @description How many seats the session has (VTI-EVT-308). Absent: anyone going to the event may come, and nothing is reserved. */
+        VtcEventsSessionsShowV0_1EventSessionCapacity: number;
+        /** @description What the session is. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcEventsSessionsShowV0_1EventSessionDescription: string;
+        /** @description How long the session lasts, in minutes: at least 5, at most a day. */
+        VtcEventsSessionsShowV0_1EventSessionDurationMinutes: number;
+        /** @description Opaque identifier of one session of one event: `ses_` followed by 16 to 64 base64url characters. Random and unique within the community. */
+        VtcEventsSessionsShowV0_1EventSessionId: string;
+        /** @description A session's seats as the reader may see them (VTI-EVT-308 – 310). `taken` is exact to the event's hosts and a `Count` to anyone else; `holders` only to the hosts, and only on a `visible` roster; `mine` only to a registrant asking for their own. */
+        VtcEventsSessionsShowV0_1EventSessionSeats: {
+            capacity: components["schemas"]["VtcEventsSessionsShowV0_1EventSessionCapacity"];
+            /** @description No seat is left. Absent means false. */
+            full?: boolean;
+            /** @description Hosts only, `visible` roster only: the registrations holding a seat. */
+            holders?: components["schemas"]["VtcEventsSessionsShowV0_1RegistrationId"][];
+            /** @description The caller's registration — or, on an `anonymous` event, the registration whose tag the caller proved — holds a seat. Present only in an answer to that registrant. */
+            mine?: boolean;
+            taken: components["schemas"]["VtcEventsSessionsShowV0_1Count"];
+        };
+        /** @description How many minutes after the event's start the session starts (VTI-EVT-301). A session moves with its event. */
+        VtcEventsSessionsShowV0_1EventSessionStartsAfterMinutes: number;
+        /**
+         * @description `scheduled`: on the programme. `cancelled`: removed from a published event; shown as cancelled to those who held a seat, and its seats released (VTI-EVT-303).
+         * @enum {string}
+         */
+        VtcEventsSessionsShowV0_1EventSessionStatus: "scheduled" | "cancelled";
+        /** @description A session's name. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcEventsSessionsShowV0_1EventSessionTitle: string;
+        /** @description The track a session belongs to, as the hosts name it — `Main stage`, `Workshops`. Plain text; sessions sharing a track are shown together. */
+        VtcEventsSessionsShowV0_1EventSessionTrack: string;
+        /** @description One party asked to speak at one session. On the programme only an `accepted` speaker is shown, by `displayName` and `identifier`; an `invited` one is shown only to the event's hosts and to the party (VTI-EVT-305, 306). */
+        VtcEventsSessionsShowV0_1EventSpeaker: {
+            acceptedAt?: components["schemas"]["VtcEventsSessionsShowV0_1EventInstant"];
+            displayName?: components["schemas"]["VtcEventsSessionsShowV0_1EventSpeakerDisplayName"];
+            eventId?: components["schemas"]["VtcEventsSessionsShowV0_1EventId"];
+            /** @description The identifier the party speaks as and accepts by: a membership identifier, a persona's identifier or a guest's own identifier. Never linked to any other identifier of theirs. */
+            identifier: string;
+            invitedAt?: components["schemas"]["VtcEventsSessionsShowV0_1EventInstant"];
+            sessionId: components["schemas"]["VtcEventsSessionsShowV0_1EventSessionId"];
+            speakerId: components["schemas"]["VtcEventsSessionsShowV0_1EventSpeakerId"];
+            state: components["schemas"]["VtcEventsSessionsShowV0_1EventSpeakerState"];
+        };
+        /** @description The name a speaker gave on accepting, shown on the programme. Plain text. */
+        VtcEventsSessionsShowV0_1EventSpeakerDisplayName: string;
+        /** @description Opaque identifier of one request that a party speak at one session: `spk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSessionsShowV0_1EventSpeakerId: string;
+        /**
+         * @description `invited`: a host asked; the party has not answered, and nobody but the hosts and the party sees the request. `accepted`: the party accepted by their own signed request and is named on the programme (VTI-EVT-305).
+         * @enum {string}
+         */
+        VtcEventsSessionsShowV0_1EventSpeakerState: "invited" | "accepted";
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcEventsSessionsShowV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description A reader reads one session: its time, track, accepted speakers, seats and — where released to them — its access details. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsSessionsShowV0_1Payload: {
+            ext?: components["schemas"]["VtcEventsSessionsShowV0_1Ext"];
+            sessionId: components["schemas"]["VtcEventsSessionsShowV0_1EventSessionId"];
+        };
+        /** @description A physical location, as JSCalendar's Location. */
+        VtcEventsSessionsShowV0_1Place: {
+            address?: string;
+            /** @description Directions, a door code. Plain text. */
+            description?: string;
+            name: string;
+        };
+        /** @description A coarse hint shown with the event to its whole audience — `Central London`, `Online` — never the address. Plain text. */
+        VtcEventsSessionsShowV0_1PlaceSummary: string;
+        /** @description Opaque identifier of one registrant's registration for one event: `reg_` followed by 16 to 64 base64url characters. Random and unique within the community; a registrant has at most one registration per event (VTI-EVT-030). */
+        VtcEventsSessionsShowV0_1RegistrationId: string;
+        /** @description Opaque identifier of one booking of a resource: `rbk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSessionsShowV0_1ResourceBookingId: string;
+        /** @description The success response to a vtc/events/sessions/show/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/sessions/show/0.1#response. */
+        VtcEventsSessionsShowV0_1Response: {
+            ext?: components["schemas"]["VtcEventsSessionsShowV0_1Ext"];
+            session: components["schemas"]["VtcEventsSessionsShowV0_1EventSession"];
+        };
+        /**
+         * @description What a virtual location offers, as JSCalendar's VirtualLocation `features`.
+         * @enum {string}
+         */
+        VtcEventsSessionsShowV0_1VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
+        /** @description A way to join online, as JSCalendar's VirtualLocation. */
+        VtcEventsSessionsShowV0_1VirtualPlace: {
+            /** @description A passcode, dial-in numbers. Plain text. */
+            description?: string;
+            features?: components["schemas"]["VtcEventsSessionsShowV0_1VirtualFeature"][];
+            name?: string;
+            /**
+             * Format: uri
+             * @description How to join: an `https` link, or a `tel`, `sip` or `sips` URI for a dial-in. No other scheme.
+             */
+            uri: string;
+        };
+        /** @description Where the event happens and how to join it (VTI-EVT-060 – 063). Answered by vtc/events/access/show to a registrant who is going, from `revealAt` if set; included in the event itself only where `public` is true. */
+        VtcEventsSessionsUpdateV0_1AccessDetails: {
+            /** @description Anything else attendees need. Plain text. */
+            notes?: string;
+            places?: components["schemas"]["VtcEventsSessionsUpdateV0_1Place"][];
+            /** @description Show the access details with the event to its whole audience. Absent means false. */
+            public?: boolean;
+            revealAt?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventInstant"];
+            virtualPlaces?: components["schemas"]["VtcEventsSessionsUpdateV0_1VirtualPlace"][];
+        };
+        /** @description A number of registrants as shown to someone who is not a host: `exact` at or above the event's count threshold, `fewerThan` (the threshold) below it, so a small count does not single anyone out (VTI-EVT-054). Exactly one of the two. */
+        VtcEventsSessionsUpdateV0_1Count: {
+            exact?: number;
+            fewerThan?: number;
+        };
+        /** @description Opaque identifier of one attachment: `att_` followed by 16 to 64 base64url characters, unique within the community. */
+        VtcEventsSessionsUpdateV0_1EventAttachmentId: string;
+        /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
+        VtcEventsSessionsUpdateV0_1EventId: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcEventsSessionsUpdateV0_1EventInstant: string;
+        /** @description One session of an event as the reader may see it (VTI-EVT-300 – 304). `startsAt` and `endsAt` are computed from the event's start and the session's offset, in the event's time zone. `access` is present only where it is released to the reader (VTI-EVT-302). */
+        VtcEventsSessionsUpdateV0_1EventSession: {
+            access?: components["schemas"]["VtcEventsSessionsUpdateV0_1AccessDetails"];
+            /** @description The event's attachments shown with this session (VTI-EVT-304). Naming one changes no admission. */
+            attachmentIds?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventAttachmentId"][];
+            createdAt?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventInstant"];
+            description?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSessionDescription"];
+            durationMinutes: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSessionDurationMinutes"];
+            endsAt: components["schemas"]["VtcEventsSessionsUpdateV0_1EventInstant"];
+            eventId: components["schemas"]["VtcEventsSessionsUpdateV0_1EventId"];
+            placeSummary?: components["schemas"]["VtcEventsSessionsUpdateV0_1PlaceSummary"];
+            resourceBookingId?: components["schemas"]["VtcEventsSessionsUpdateV0_1ResourceBookingId"];
+            seats?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSessionSeats"];
+            sessionId: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSessionId"];
+            /** @description Its accepted speakers; to the event's hosts, its invited ones too. */
+            speakers?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSpeaker"][];
+            startsAfterMinutes: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSessionStartsAfterMinutes"];
+            startsAt: components["schemas"]["VtcEventsSessionsUpdateV0_1EventInstant"];
+            status: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSessionStatus"];
+            title: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSessionTitle"];
+            track?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSessionTrack"];
+            updatedAt?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventInstant"];
+        };
+        /** @description How many seats the session has (VTI-EVT-308). Absent: anyone going to the event may come, and nothing is reserved. */
+        VtcEventsSessionsUpdateV0_1EventSessionCapacity: number;
+        /** @description What the session is. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcEventsSessionsUpdateV0_1EventSessionDescription: string;
+        /** @description How long the session lasts, in minutes: at least 5, at most a day. */
+        VtcEventsSessionsUpdateV0_1EventSessionDurationMinutes: number;
+        /** @description Opaque identifier of one session of one event: `ses_` followed by 16 to 64 base64url characters. Random and unique within the community. */
+        VtcEventsSessionsUpdateV0_1EventSessionId: string;
+        /** @description A session's seats as the reader may see them (VTI-EVT-308 – 310). `taken` is exact to the event's hosts and a `Count` to anyone else; `holders` only to the hosts, and only on a `visible` roster; `mine` only to a registrant asking for their own. */
+        VtcEventsSessionsUpdateV0_1EventSessionSeats: {
+            capacity: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSessionCapacity"];
+            /** @description No seat is left. Absent means false. */
+            full?: boolean;
+            /** @description Hosts only, `visible` roster only: the registrations holding a seat. */
+            holders?: components["schemas"]["VtcEventsSessionsUpdateV0_1RegistrationId"][];
+            /** @description The caller's registration — or, on an `anonymous` event, the registration whose tag the caller proved — holds a seat. Present only in an answer to that registrant. */
+            mine?: boolean;
+            taken: components["schemas"]["VtcEventsSessionsUpdateV0_1Count"];
+        };
+        /** @description How many minutes after the event's start the session starts (VTI-EVT-301). A session moves with its event. */
+        VtcEventsSessionsUpdateV0_1EventSessionStartsAfterMinutes: number;
+        /**
+         * @description `scheduled`: on the programme. `cancelled`: removed from a published event; shown as cancelled to those who held a seat, and its seats released (VTI-EVT-303).
+         * @enum {string}
+         */
+        VtcEventsSessionsUpdateV0_1EventSessionStatus: "scheduled" | "cancelled";
+        /** @description A session's name. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcEventsSessionsUpdateV0_1EventSessionTitle: string;
+        /** @description The track a session belongs to, as the hosts name it — `Main stage`, `Workshops`. Plain text; sessions sharing a track are shown together. */
+        VtcEventsSessionsUpdateV0_1EventSessionTrack: string;
+        /** @description One party asked to speak at one session. On the programme only an `accepted` speaker is shown, by `displayName` and `identifier`; an `invited` one is shown only to the event's hosts and to the party (VTI-EVT-305, 306). */
+        VtcEventsSessionsUpdateV0_1EventSpeaker: {
+            acceptedAt?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventInstant"];
+            displayName?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSpeakerDisplayName"];
+            eventId?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventId"];
+            /** @description The identifier the party speaks as and accepts by: a membership identifier, a persona's identifier or a guest's own identifier. Never linked to any other identifier of theirs. */
+            identifier: string;
+            invitedAt?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventInstant"];
+            sessionId: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSessionId"];
+            speakerId: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSpeakerId"];
+            state: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSpeakerState"];
+        };
+        /** @description The name a speaker gave on accepting, shown on the programme. Plain text. */
+        VtcEventsSessionsUpdateV0_1EventSpeakerDisplayName: string;
+        /** @description Opaque identifier of one request that a party speak at one session: `spk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSessionsUpdateV0_1EventSpeakerId: string;
+        /**
+         * @description `invited`: a host asked; the party has not answered, and nobody but the hosts and the party sees the request. `accepted`: the party accepted by their own signed request and is named on the programme (VTI-EVT-305).
+         * @enum {string}
+         */
+        VtcEventsSessionsUpdateV0_1EventSpeakerState: "invited" | "accepted";
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcEventsSessionsUpdateV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description An event's hosts change a session: its title, time, track, place, access details, seats, room or attachments. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsSessionsUpdateV0_1Payload: {
+            access?: components["schemas"]["VtcEventsSessionsUpdateV0_1AccessDetails"];
+            /** @description The event's attachments to show with this session (VTI-EVT-304). */
+            attachmentIds?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventAttachmentId"][];
+            capacity?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSessionCapacity"];
+            /** @description Members to remove. A member named here MUST NOT also be given. */
+            clear?: ("description" | "track" | "placeSummary" | "access" | "capacity" | "resourceBookingId" | "attachmentIds")[];
+            description?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSessionDescription"];
+            durationMinutes?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSessionDurationMinutes"];
+            ext?: components["schemas"]["VtcEventsSessionsUpdateV0_1Ext"];
+            placeSummary?: components["schemas"]["VtcEventsSessionsUpdateV0_1PlaceSummary"];
+            resourceBookingId?: components["schemas"]["VtcEventsSessionsUpdateV0_1ResourceBookingId"];
+            sessionId: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSessionId"];
+            startsAfterMinutes?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSessionStartsAfterMinutes"];
+            title?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSessionTitle"];
+            track?: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSessionTrack"];
+        };
+        /** @description A physical location, as JSCalendar's Location. */
+        VtcEventsSessionsUpdateV0_1Place: {
+            address?: string;
+            /** @description Directions, a door code. Plain text. */
+            description?: string;
+            name: string;
+        };
+        /** @description A coarse hint shown with the event to its whole audience — `Central London`, `Online` — never the address. Plain text. */
+        VtcEventsSessionsUpdateV0_1PlaceSummary: string;
+        /** @description Opaque identifier of one registrant's registration for one event: `reg_` followed by 16 to 64 base64url characters. Random and unique within the community; a registrant has at most one registration per event (VTI-EVT-030). */
+        VtcEventsSessionsUpdateV0_1RegistrationId: string;
+        /** @description Opaque identifier of one booking of a resource: `rbk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSessionsUpdateV0_1ResourceBookingId: string;
+        /** @description The success response to a vtc/events/sessions/update/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/sessions/update/0.1#response. */
+        VtcEventsSessionsUpdateV0_1Response: {
+            /** @description `false` where nothing changed. */
+            changed: boolean;
+            ext?: components["schemas"]["VtcEventsSessionsUpdateV0_1Ext"];
+            session: components["schemas"]["VtcEventsSessionsUpdateV0_1EventSession"];
+        };
+        /**
+         * @description What a virtual location offers, as JSCalendar's VirtualLocation `features`.
+         * @enum {string}
+         */
+        VtcEventsSessionsUpdateV0_1VirtualFeature: "audio" | "chat" | "feed" | "moderator" | "phone" | "screen" | "video";
+        /** @description A way to join online, as JSCalendar's VirtualLocation. */
+        VtcEventsSessionsUpdateV0_1VirtualPlace: {
+            /** @description A passcode, dial-in numbers. Plain text. */
+            description?: string;
+            features?: components["schemas"]["VtcEventsSessionsUpdateV0_1VirtualFeature"][];
+            name?: string;
+            /**
+             * Format: uri
+             * @description How to join: an `https` link, or a `tel`, `sip` or `sips` URI for a dial-in. No other scheme.
+             */
+            uri: string;
+        };
+        /** @description Where the event happens and how to join it (VTI-EVT-060 – 063). Answered by vtc/events/access/show to a registrant who is going, from `revealAt` if set; included in the event itself only where `public` is true. */
         VtcEventsShowV0_5AccessDetails: {
             /** @description Anything else attendees need. Plain text. */
             notes?: string;
@@ -18067,6 +19515,195 @@ export interface components {
             showWithoutTime?: boolean;
             start: components["schemas"]["VtcEventsShowV0_5LocalDateTime"];
             timeZone: components["schemas"]["VtcEventsShowV0_5TimeZoneId"];
+        };
+        /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
+        VtcEventsSpeakersAcceptV0_1EventId: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcEventsSpeakersAcceptV0_1EventInstant: string;
+        /** @description Opaque identifier of one session of one event: `ses_` followed by 16 to 64 base64url characters. Random and unique within the community. */
+        VtcEventsSpeakersAcceptV0_1EventSessionId: string;
+        /** @description One party asked to speak at one session. On the programme only an `accepted` speaker is shown, by `displayName` and `identifier`; an `invited` one is shown only to the event's hosts and to the party (VTI-EVT-305, 306). */
+        VtcEventsSpeakersAcceptV0_1EventSpeaker: {
+            acceptedAt?: components["schemas"]["VtcEventsSpeakersAcceptV0_1EventInstant"];
+            displayName?: components["schemas"]["VtcEventsSpeakersAcceptV0_1EventSpeakerDisplayName"];
+            eventId?: components["schemas"]["VtcEventsSpeakersAcceptV0_1EventId"];
+            /** @description The identifier the party speaks as and accepts by: a membership identifier, a persona's identifier or a guest's own identifier. Never linked to any other identifier of theirs. */
+            identifier: string;
+            invitedAt?: components["schemas"]["VtcEventsSpeakersAcceptV0_1EventInstant"];
+            sessionId: components["schemas"]["VtcEventsSpeakersAcceptV0_1EventSessionId"];
+            speakerId: components["schemas"]["VtcEventsSpeakersAcceptV0_1EventSpeakerId"];
+            state: components["schemas"]["VtcEventsSpeakersAcceptV0_1EventSpeakerState"];
+        };
+        /** @description The name a speaker gave on accepting, shown on the programme. Plain text. */
+        VtcEventsSpeakersAcceptV0_1EventSpeakerDisplayName: string;
+        /** @description Opaque identifier of one request that a party speak at one session: `spk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSpeakersAcceptV0_1EventSpeakerId: string;
+        /**
+         * @description `invited`: a host asked; the party has not answered, and nobody but the hosts and the party sees the request. `accepted`: the party accepted by their own signed request and is named on the programme (VTI-EVT-305).
+         * @enum {string}
+         */
+        VtcEventsSpeakersAcceptV0_1EventSpeakerState: "invited" | "accepted";
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcEventsSpeakersAcceptV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description A party asked to speak at a session accepts, signed as the identifier they were asked to speak as, and gives the name the programme shows. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsSpeakersAcceptV0_1Payload: {
+            displayName: components["schemas"]["VtcEventsSpeakersAcceptV0_1EventSpeakerDisplayName"];
+            ext?: components["schemas"]["VtcEventsSpeakersAcceptV0_1Ext"];
+            speakerId: components["schemas"]["VtcEventsSpeakersAcceptV0_1EventSpeakerId"];
+        };
+        /** @description The success response to a vtc/events/speakers/accept/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/speakers/accept/0.1#response. */
+        VtcEventsSpeakersAcceptV0_1Response: {
+            /** @description `false` where the party had already accepted under this name. */
+            changed: boolean;
+            ext?: components["schemas"]["VtcEventsSpeakersAcceptV0_1Ext"];
+            speaker: components["schemas"]["VtcEventsSpeakersAcceptV0_1EventSpeaker"];
+        };
+        /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
+        VtcEventsSpeakersAppointV0_1EventId: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcEventsSpeakersAppointV0_1EventInstant: string;
+        /** @description Opaque identifier of one session of one event: `ses_` followed by 16 to 64 base64url characters. Random and unique within the community. */
+        VtcEventsSpeakersAppointV0_1EventSessionId: string;
+        /** @description One party asked to speak at one session. On the programme only an `accepted` speaker is shown, by `displayName` and `identifier`; an `invited` one is shown only to the event's hosts and to the party (VTI-EVT-305, 306). */
+        VtcEventsSpeakersAppointV0_1EventSpeaker: {
+            acceptedAt?: components["schemas"]["VtcEventsSpeakersAppointV0_1EventInstant"];
+            displayName?: components["schemas"]["VtcEventsSpeakersAppointV0_1EventSpeakerDisplayName"];
+            eventId?: components["schemas"]["VtcEventsSpeakersAppointV0_1EventId"];
+            /** @description The identifier the party speaks as and accepts by: a membership identifier, a persona's identifier or a guest's own identifier. Never linked to any other identifier of theirs. */
+            identifier: string;
+            invitedAt?: components["schemas"]["VtcEventsSpeakersAppointV0_1EventInstant"];
+            sessionId: components["schemas"]["VtcEventsSpeakersAppointV0_1EventSessionId"];
+            speakerId: components["schemas"]["VtcEventsSpeakersAppointV0_1EventSpeakerId"];
+            state: components["schemas"]["VtcEventsSpeakersAppointV0_1EventSpeakerState"];
+        };
+        /** @description The name a speaker gave on accepting, shown on the programme. Plain text. */
+        VtcEventsSpeakersAppointV0_1EventSpeakerDisplayName: string;
+        /** @description Opaque identifier of one request that a party speak at one session: `spk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSpeakersAppointV0_1EventSpeakerId: string;
+        /**
+         * @description `invited`: a host asked; the party has not answered, and nobody but the hosts and the party sees the request. `accepted`: the party accepted by their own signed request and is named on the programme (VTI-EVT-305).
+         * @enum {string}
+         */
+        VtcEventsSpeakersAppointV0_1EventSpeakerState: "invited" | "accepted";
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcEventsSpeakersAppointV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description An event's hosts ask a party to speak at a session, naming the identifier they are to speak as; the party is named on the programme only once they accept. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsSpeakersAppointV0_1Payload: {
+            ext?: components["schemas"]["VtcEventsSpeakersAppointV0_1Ext"];
+            /** @description The identifier the party is to speak as and accept by: their membership identifier, a persona's identifier or a guest's own (VTI-EVT-305). */
+            identifier: string;
+            sessionId: components["schemas"]["VtcEventsSpeakersAppointV0_1EventSessionId"];
+        };
+        /** @description The success response to a vtc/events/speakers/appoint/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/speakers/appoint/0.1#response. */
+        VtcEventsSpeakersAppointV0_1Response: {
+            ext?: components["schemas"]["VtcEventsSpeakersAppointV0_1Ext"];
+            speaker: components["schemas"]["VtcEventsSpeakersAppointV0_1EventSpeaker"];
+        };
+        /** @description Opaque identifier of one request that a party speak at one session: `spk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSpeakersDeclineV0_1EventSpeakerId: string;
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcEventsSpeakersDeclineV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description A party asked to speak at a session declines, or steps down after accepting, signed as the identifier the request names. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsSpeakersDeclineV0_1Payload: {
+            ext?: components["schemas"]["VtcEventsSpeakersDeclineV0_1Ext"];
+            speakerId: components["schemas"]["VtcEventsSpeakersDeclineV0_1EventSpeakerId"];
+        };
+        /** @description The success response to a vtc/events/speakers/decline/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/speakers/decline/0.1#response. */
+        VtcEventsSpeakersDeclineV0_1Response: {
+            /**
+             * @description The request is ended.
+             * @enum {boolean}
+             */
+            ended: true;
+            ext?: components["schemas"]["VtcEventsSpeakersDeclineV0_1Ext"];
+        };
+        /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
+        VtcEventsSpeakersListV0_1EventId: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcEventsSpeakersListV0_1EventInstant: string;
+        /** @description Opaque identifier of one session of one event: `ses_` followed by 16 to 64 base64url characters. Random and unique within the community. */
+        VtcEventsSpeakersListV0_1EventSessionId: string;
+        /** @description One party asked to speak at one session. On the programme only an `accepted` speaker is shown, by `displayName` and `identifier`; an `invited` one is shown only to the event's hosts and to the party (VTI-EVT-305, 306). */
+        VtcEventsSpeakersListV0_1EventSpeaker: {
+            acceptedAt?: components["schemas"]["VtcEventsSpeakersListV0_1EventInstant"];
+            displayName?: components["schemas"]["VtcEventsSpeakersListV0_1EventSpeakerDisplayName"];
+            eventId?: components["schemas"]["VtcEventsSpeakersListV0_1EventId"];
+            /** @description The identifier the party speaks as and accepts by: a membership identifier, a persona's identifier or a guest's own identifier. Never linked to any other identifier of theirs. */
+            identifier: string;
+            invitedAt?: components["schemas"]["VtcEventsSpeakersListV0_1EventInstant"];
+            sessionId: components["schemas"]["VtcEventsSpeakersListV0_1EventSessionId"];
+            speakerId: components["schemas"]["VtcEventsSpeakersListV0_1EventSpeakerId"];
+            state: components["schemas"]["VtcEventsSpeakersListV0_1EventSpeakerState"];
+        };
+        /** @description The name a speaker gave on accepting, shown on the programme. Plain text. */
+        VtcEventsSpeakersListV0_1EventSpeakerDisplayName: string;
+        /** @description Opaque identifier of one request that a party speak at one session: `spk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSpeakersListV0_1EventSpeakerId: string;
+        /**
+         * @description `invited`: a host asked; the party has not answered, and nobody but the hosts and the party sees the request. `accepted`: the party accepted by their own signed request and is named on the programme (VTI-EVT-305).
+         * @enum {string}
+         */
+        VtcEventsSpeakersListV0_1EventSpeakerState: "invited" | "accepted";
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcEventsSpeakersListV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description An event's hosts list the requests that parties speak at its sessions; a party lists the requests made to the identifier they sign as. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsSpeakersListV0_1Payload: {
+            /** @description An opaque cursor from a previous response's `nextCursor`, for the same caller and filters. */
+            cursor?: string;
+            eventId?: components["schemas"]["VtcEventsSpeakersListV0_1EventId"];
+            ext?: components["schemas"]["VtcEventsSpeakersListV0_1Ext"];
+            /** @description The most items to return, at most 200; default 50. */
+            limit?: number;
+            /**
+             * @description The requests made to the identifier the document is signed as.
+             * @enum {boolean}
+             */
+            mine?: true;
+        } & (unknown | unknown);
+        /** @description The success response to a vtc/events/speakers/list/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/speakers/list/0.1#response. */
+        VtcEventsSpeakersListV0_1Response: {
+            ext?: components["schemas"]["VtcEventsSpeakersListV0_1Ext"];
+            /** @description Session start order, then identifier. */
+            items: components["schemas"]["VtcEventsSpeakersListV0_1EventSpeaker"][];
+            /** @description Present when more items remain. */
+            nextCursor?: string;
+        };
+        /** @description Opaque identifier of one request that a party speak at one session: `spk_` followed by 16 to 64 base64url characters. */
+        VtcEventsSpeakersRemoveV0_1EventSpeakerId: string;
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcEventsSpeakersRemoveV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description An event's hosts withdraw a request that a party speak at a session, or take an accepted speaker off the programme. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcEventsSpeakersRemoveV0_1Payload: {
+            ext?: components["schemas"]["VtcEventsSpeakersRemoveV0_1Ext"];
+            speakerId: components["schemas"]["VtcEventsSpeakersRemoveV0_1EventSpeakerId"];
+        };
+        /** @description The success response to a vtc/events/speakers/remove/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/events/speakers/remove/0.1#response. */
+        VtcEventsSpeakersRemoveV0_1Response: {
+            /**
+             * @description The request is ended.
+             * @enum {boolean}
+             */
+            ended: true;
+            ext?: components["schemas"]["VtcEventsSpeakersRemoveV0_1Ext"];
         };
         /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
         VtcEventsTicketsShowV0_1EventId: string;

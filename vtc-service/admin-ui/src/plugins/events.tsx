@@ -15,7 +15,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, Route, Routes, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Boxes, CalendarClock, CalendarDays, CalendarPlus, Vote, DoorOpen, Eye, EyeOff, Lock, Plus, RefreshCw, Trash2, UserMinus, UserPlus } from "lucide-react";
+import { Boxes, CalendarClock, CalendarDays, CalendarPlus, Vote, DoorOpen, Eye, EyeOff, Lock, Mic, Plus, RefreshCw, Trash2, UserMinus, UserPlus } from "lucide-react";
 
 import { useConfirm } from "@/components/ConfirmDialog";
 import { DataTable } from "@/components/DataTable";
@@ -85,6 +85,7 @@ import {
   PublicPageCard,
 } from "@/plugins/eventMore";
 import { EventResourcesCard, ResourceEditor, ResourcesPage } from "@/plugins/resources";
+import { FeedbackTab, ProgrammeTab, SpeakingPage } from "@/plugins/eventProgramme";
 
 const CALENDARS_KEY = [...EVENTS_KEY, "calendars"] as const;
 
@@ -101,6 +102,7 @@ export function Events() {
         <Route path="booking/:pageId" element={<BookingPageEditor />} />
         <Route path="resources" element={<ResourcesPage />} />
         <Route path="resources/:resourceId" element={<ResourceEditor />} />
+        <Route path="speaking" element={<SpeakingPage />} />
         <Route path=":id" element={<EventPage />} />
       </Routes>
     </section>
@@ -166,6 +168,9 @@ function EventsList() {
             </Link>
             <Link className="secondary" to="resources">
               <Boxes size={14} aria-hidden="true" /> Resources
+            </Link>
+            <Link className="secondary" to="speaking">
+              <Mic size={14} aria-hidden="true" /> Speaking
             </Link>
             {runs && (
               <Link className="primary" to="new">
@@ -1226,7 +1231,17 @@ function QuestionsField({ questions, onChange }: { questions: Question[]; onChan
 
 // ─── one event ────────────────────────────────────────────────────────────
 
-type Tab = "details" | "occurrences" | "registrations" | "invitations" | "hosts" | "meeting" | "attachments" | "door";
+type Tab =
+  | "details"
+  | "occurrences"
+  | "registrations"
+  | "invitations"
+  | "hosts"
+  | "meeting"
+  | "attachments"
+  | "programme"
+  | "feedback"
+  | "door";
 
 function EventPage() {
   const { id = "" } = useParams();
@@ -1342,6 +1357,8 @@ function EventPage() {
             ["hosts", "Hosts"],
             ...(ev.kind === "meeting" ? ([["meeting", "Meeting"]] as const) : []),
             ...(ev.audience.scope === "parties" ? [] : ([["attachments", "Attachments"]] as const)),
+            ...(ev.recurrence || ev.audience.scope === "parties" ? [] : ([["programme", "Programme"]] as const)),
+            ...(ev.audience.scope === "parties" ? [] : ([["feedback", "Feedback"]] as const)),
             ...(ev.status === "published" ? ([["door", "Door"]] as const) : []),
           ] as const
         ).map(([t, label]) => (
@@ -1426,6 +1443,8 @@ function EventPage() {
       {tab === "occurrences" && ev.recurrence && <OccurrencesTab eventId={eventId} published={ev.status === "published"} />}
       {tab === "meeting" && ev.kind === "meeting" && <MeetingTab ev={ev} />}
       {tab === "attachments" && <AttachmentsTab ev={ev} />}
+      {tab === "programme" && !ev.recurrence && <ProgrammeTab ev={ev} />}
+      {tab === "feedback" && <FeedbackTab ev={ev} />}
       {tab === "door" && ev.status === "published" && <DoorTab eventId={eventId} />}
     </>
   );

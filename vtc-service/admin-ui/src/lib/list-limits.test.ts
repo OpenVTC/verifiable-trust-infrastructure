@@ -72,6 +72,8 @@ const EVENTS_CHECKINS = `${T}/vtc/events/checkin/list/0.2`;
 const MEETING_ACTIONS = `${T}/vtc/events/meeting/actions/list/0.1`;
 const BOOKING_PAGES = `${T}/vtc/booking/pages/list/0.2`;
 const BOOKINGS = `${T}/vtc/booking/bookings/list/0.1`;
+const SESSIONS = `${T}/vtc/events/sessions/list/0.1`;
+const SPEAKERS = `${T}/vtc/events/speakers/list/0.1`;
 const NETWORKS_LIST = `${T}/vtc/networks/list/0.2`;
 const BOARDS_SHOW = `${T}/vtc/boards/show/0.1`;
 const BOARDS_NOTES = `${T}/vtc/boards/notes/list/0.1`;
@@ -159,6 +161,11 @@ const SITES: Site[] = [
   { file: "lib/events-more.ts", site: "eventId,\n      limit: PAGE", uri: MEETING_ACTIONS, from: ["PAGE"] },
   { file: "lib/events-more.ts", site: "mine: true,\n      limit: PAGE", uri: BOOKING_PAGES, from: ["PAGE"] },
   { file: "lib/events-more.ts", site: "pageId,\n      limit: PAGE", uri: BOOKINGS, from: ["PAGE"] },
+  // An event's programme and the operator's own requests to speak, followed to the end.
+  { file: "lib/events-programme.ts", site: "eventId,\n      limit: PAGE", uri: SESSIONS, from: ["PAGE"] },
+  { file: "lib/events-programme.ts", site: "mine: true,\n      limit: PAGE", uri: SPEAKERS, from: ["PAGE"] },
+  // The member's view of an event's programme: one page.
+  { file: "members/events-programme-api.ts", site: "{ eventId, limit: 200 }", uri: SESSIONS, from: ["200"] },
   // The member's own action items, the pages they may book and their bookings: one page each.
   { file: "members/events-more-api.ts", site: "{ assignedToMe: true, limit: 100 }", uri: MEETING_ACTIONS, from: ["100"] },
   { file: "members/events-more-api.ts", site: "(PAGES_LIST_TASK, { limit: 100 }", uri: BOOKING_PAGES, from: ["100"] },
