@@ -20556,6 +20556,1380 @@ export interface components {
             reason: "inFlight" | "held" | "notFound";
         };
         /**
+         * @description Who a rule is for (VTI-BKG-030). `members`: active members of the community. `known`: parties the community knows without their being members — a partner community's member proving it by credential, or a party with a relationship in force. `guests`: any party identified by its own identifier.
+         * @enum {string}
+         */
+        VtcResourcesBookingsBookV0_1BookingTier: "members" | "known" | "guests";
+        /** @description Opaque identifier of one directory entry: `dir_` followed by 16 to 64 base64url characters. Random, scoped to one community, and stable for the life of the membership — it survives a rotation of the member's DID, which is why groups, notes and cards are keyed by it. It MUST NOT be derived from, and MUST NOT reveal, any DID of the member, and the same person's entries in two communities MUST NOT share one. Compared by exact string equality. */
+        VtcResourcesBookingsBookV0_1EntryId: string;
+        /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
+        VtcResourcesBookingsBookV0_1EventId: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcResourcesBookingsBookV0_1EventInstant: string;
+        /**
+         * @description `draft`: seen only by its hosts, changes freely, takes no registrations. `published`: seen by its audience, takes registrations; its roster setting is fixed. `cancelled`: will not happen; kept so registrants and their agents see it was cancelled, and takes no registrations. Whether a published event has ended is read from its time, never stored (VTI-EVT-004).
+         * @enum {string}
+         */
+        VtcResourcesBookingsBookV0_1EventLifecycle: "draft" | "published" | "cancelled";
+        /** @description What a receipt says of the event a registration belongs to: enough for the registrant's agent to show it as it was when the community answered (VTI-EVT-092). */
+        VtcResourcesBookingsBookV0_1EventRef: {
+            eventId: components["schemas"]["VtcResourcesBookingsBookV0_1EventId"];
+            occurrence?: components["schemas"]["VtcResourcesBookingsBookV0_1LocalDateTime"];
+            placeSummary?: components["schemas"]["VtcResourcesBookingsBookV0_1PlaceSummary"];
+            sequence: number;
+            status: components["schemas"]["VtcResourcesBookingsBookV0_1EventLifecycle"];
+            /** @description The reminders the event's hosts suggest, as minutes before its start, so the registrant's agent can fire them without reading the event again (VTI-CAL-041). Absent where the hosts suggest none. */
+            suggestedReminderMinutes?: components["schemas"]["VtcResourcesBookingsBookV0_1ReminderMinutes"][];
+            title: components["schemas"]["VtcResourcesBookingsBookV0_1EventTitle"];
+            when: components["schemas"]["VtcResourcesBookingsBookV0_1When"];
+        };
+        /** @description A short name. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcResourcesBookingsBookV0_1EventTitle: string;
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcResourcesBookingsBookV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description A non-negative duration in the subset of ISO 8601 JSCalendar uses: `P` then weeks or days, then `T` with hours, minutes and seconds, such as `PT1H30M`, `P1D` or `P2W`. No months or years. Used only for `When.duration`, which carries JSCalendar's own member and encoding verbatim; this family's own offsets are integers naming their unit (`ReminderMinutes`). */
+        VtcResourcesBookingsBookV0_1JSCalendarDuration: string;
+        /** @description A local date and time with no offset, `YYYY-MM-DDTHH:MM:SS`, as JSCalendar's LocalDateTime. Read in the event's `timeZone`. */
+        VtcResourcesBookingsBookV0_1LocalDateTime: string;
+        /** @description A partner member's presentation of the membership credential a partner the event's audience names issued them, made by the credential's subject — who signs the request — and bound to it: its `nonce` the request's `id`, its `domain` this community's DID (VTI-EVT-132). The community verifies it before, and without reference to, the event, and discards it once it has decided (VTI-EVT-133). */
+        VtcResourcesBookingsBookV0_1MembershipPresentation: Record<string, never> | string;
+        /** @description Book a resource — for an event the caller hosts, taking the event's span, or standalone, for a time the caller chooses. The reply is the receipt. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcResourcesBookingsBookV0_1Payload: {
+            end?: components["schemas"]["VtcResourcesBookingsBookV0_1EventInstant"];
+            eventId?: components["schemas"]["VtcResourcesBookingsBookV0_1EventId"];
+            ext?: components["schemas"]["VtcResourcesBookingsBookV0_1Ext"];
+            /** @description The code from a resource's link, for a guest. */
+            linkCode?: string;
+            occurrence?: components["schemas"]["VtcResourcesBookingsBookV0_1LocalDateTime"];
+            presentation?: components["schemas"]["VtcResourcesBookingsBookV0_1MembershipPresentation"];
+            resourceId: components["schemas"]["VtcResourcesBookingsBookV0_1ResourceId"];
+            start?: components["schemas"]["VtcResourcesBookingsBookV0_1EventInstant"];
+            title?: components["schemas"]["VtcResourcesBookingsBookV0_1EventTitle"];
+        };
+        /** @description A coarse hint shown with the event to its whole audience — `Central London`, `Online` — never the address. Plain text. */
+        VtcResourcesBookingsBookV0_1PlaceSummary: string;
+        /** @description A reminder's offset: how many minutes before the event's start it is due. At most four weeks. */
+        VtcResourcesBookingsBookV0_1ReminderMinutes: number;
+        /** @description One booking of a resource (VTI-RES-020). Read only by the resource's managers, the booker and, for a booking for an event, that event's hosts (VTI-RES-050); a manager learns an event only by its identifier (VTI-RES-052). */
+        VtcResourcesBookingsBookV0_1ResourceBooking: {
+            /** @description A booker who is not a member, by their identifier. */
+            bookerDid?: string;
+            bookerEntryId?: components["schemas"]["VtcResourcesBookingsBookV0_1EntryId"];
+            bookingId: components["schemas"]["VtcResourcesBookingsBookV0_1ResourceBookingId"];
+            createdAt: components["schemas"]["VtcResourcesBookingsBookV0_1EventInstant"];
+            end: components["schemas"]["VtcResourcesBookingsBookV0_1EventInstant"];
+            eventId?: components["schemas"]["VtcResourcesBookingsBookV0_1EventId"];
+            occurrence?: components["schemas"]["VtcResourcesBookingsBookV0_1LocalDateTime"];
+            releasedBecause?: components["schemas"]["VtcResourcesBookingsBookV0_1ResourceReleaseReason"];
+            resourceId: components["schemas"]["VtcResourcesBookingsBookV0_1ResourceId"];
+            /** @description True for a standalone booking; absent or false for a booking for an event. */
+            standalone?: boolean;
+            start: components["schemas"]["VtcResourcesBookingsBookV0_1EventInstant"];
+            status: components["schemas"]["VtcResourcesBookingsBookV0_1ResourceBookingStatus"];
+            tier: components["schemas"]["VtcResourcesBookingsBookV0_1BookingTier"];
+            updatedAt: components["schemas"]["VtcResourcesBookingsBookV0_1EventInstant"];
+        };
+        /** @description Opaque identifier of one booking of a resource: `rbk_` followed by 16 to 64 base64url characters. */
+        VtcResourcesBookingsBookV0_1ResourceBookingId: string;
+        /**
+         * @description `pending`: awaiting a manager's decision, holding its slot (VTI-RES-021, 022). `confirmed`: booked. `declined`: a manager refused it. `cancelled`: its booker, its event's host or a manager cancelled it. `released`: ended by its event's cancellation or deletion, its occurrence's cancellation, or the resource's retirement (VTI-RES-041).
+         * @enum {string}
+         */
+        VtcResourcesBookingsBookV0_1ResourceBookingStatus: "pending" | "confirmed" | "declined" | "cancelled" | "released";
+        /** @description Opaque identifier of a resource: `res_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-RES-001). */
+        VtcResourcesBookingsBookV0_1ResourceId: string;
+        /**
+         * @description Why a booking was released (VTI-RES-041).
+         * @enum {string}
+         */
+        VtcResourcesBookingsBookV0_1ResourceReleaseReason: "eventCancelled" | "eventDeleted" | "occurrenceCancelled" | "resourceRetired";
+        /** @description The success response to a vtc/resources/bookings/book/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/resources/bookings/book/0.1#response. */
+        VtcResourcesBookingsBookV0_1Response: {
+            booking: components["schemas"]["VtcResourcesBookingsBookV0_1ResourceBooking"];
+            event?: components["schemas"]["VtcResourcesBookingsBookV0_1EventRef"];
+            ext?: components["schemas"]["VtcResourcesBookingsBookV0_1Ext"];
+        };
+        /** @description An IANA time zone name, such as `Europe/London`, or `Etc/UTC`. A responder MUST refuse a name its time zone database does not know. */
+        VtcResourcesBookingsBookV0_1TimeZoneId: string;
+        /** @description When the event happens, in JSCalendar's terms. `start` is local time in `timeZone`; `duration` is how long it lasts. With `showWithoutTime` true it is an all-day event: `start`'s time MUST be `T00:00:00` and `duration` whole days (VTI-EVT-005). */
+        VtcResourcesBookingsBookV0_1When: {
+            duration: components["schemas"]["VtcResourcesBookingsBookV0_1JSCalendarDuration"];
+            /** @description An all-day event. Absent means false. */
+            showWithoutTime?: boolean;
+            start: components["schemas"]["VtcResourcesBookingsBookV0_1LocalDateTime"];
+            timeZone: components["schemas"]["VtcResourcesBookingsBookV0_1TimeZoneId"];
+        };
+        /**
+         * @description Who a rule is for (VTI-BKG-030). `members`: active members of the community. `known`: parties the community knows without their being members — a partner community's member proving it by credential, or a party with a relationship in force. `guests`: any party identified by its own identifier.
+         * @enum {string}
+         */
+        VtcResourcesBookingsCancelV0_1BookingTier: "members" | "known" | "guests";
+        /** @description Opaque identifier of one directory entry: `dir_` followed by 16 to 64 base64url characters. Random, scoped to one community, and stable for the life of the membership — it survives a rotation of the member's DID, which is why groups, notes and cards are keyed by it. It MUST NOT be derived from, and MUST NOT reveal, any DID of the member, and the same person's entries in two communities MUST NOT share one. Compared by exact string equality. */
+        VtcResourcesBookingsCancelV0_1EntryId: string;
+        /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
+        VtcResourcesBookingsCancelV0_1EventId: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcResourcesBookingsCancelV0_1EventInstant: string;
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcResourcesBookingsCancelV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description A local date and time with no offset, `YYYY-MM-DDTHH:MM:SS`, as JSCalendar's LocalDateTime. Read in the event's `timeZone`. */
+        VtcResourcesBookingsCancelV0_1LocalDateTime: string;
+        /** @description Cancel a booking of a resource: by its booker within their tier's notice, by a host of the event it is for, or by a manager at any time. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcResourcesBookingsCancelV0_1Payload: {
+            bookingId: components["schemas"]["VtcResourcesBookingsCancelV0_1ResourceBookingId"];
+            ext?: components["schemas"]["VtcResourcesBookingsCancelV0_1Ext"];
+            /** @description Why, for the audit trail. Plain text. */
+            reason?: string;
+        };
+        /** @description One booking of a resource (VTI-RES-020). Read only by the resource's managers, the booker and, for a booking for an event, that event's hosts (VTI-RES-050); a manager learns an event only by its identifier (VTI-RES-052). */
+        VtcResourcesBookingsCancelV0_1ResourceBooking: {
+            /** @description A booker who is not a member, by their identifier. */
+            bookerDid?: string;
+            bookerEntryId?: components["schemas"]["VtcResourcesBookingsCancelV0_1EntryId"];
+            bookingId: components["schemas"]["VtcResourcesBookingsCancelV0_1ResourceBookingId"];
+            createdAt: components["schemas"]["VtcResourcesBookingsCancelV0_1EventInstant"];
+            end: components["schemas"]["VtcResourcesBookingsCancelV0_1EventInstant"];
+            eventId?: components["schemas"]["VtcResourcesBookingsCancelV0_1EventId"];
+            occurrence?: components["schemas"]["VtcResourcesBookingsCancelV0_1LocalDateTime"];
+            releasedBecause?: components["schemas"]["VtcResourcesBookingsCancelV0_1ResourceReleaseReason"];
+            resourceId: components["schemas"]["VtcResourcesBookingsCancelV0_1ResourceId"];
+            /** @description True for a standalone booking; absent or false for a booking for an event. */
+            standalone?: boolean;
+            start: components["schemas"]["VtcResourcesBookingsCancelV0_1EventInstant"];
+            status: components["schemas"]["VtcResourcesBookingsCancelV0_1ResourceBookingStatus"];
+            tier: components["schemas"]["VtcResourcesBookingsCancelV0_1BookingTier"];
+            updatedAt: components["schemas"]["VtcResourcesBookingsCancelV0_1EventInstant"];
+        };
+        /** @description Opaque identifier of one booking of a resource: `rbk_` followed by 16 to 64 base64url characters. */
+        VtcResourcesBookingsCancelV0_1ResourceBookingId: string;
+        /**
+         * @description `pending`: awaiting a manager's decision, holding its slot (VTI-RES-021, 022). `confirmed`: booked. `declined`: a manager refused it. `cancelled`: its booker, its event's host or a manager cancelled it. `released`: ended by its event's cancellation or deletion, its occurrence's cancellation, or the resource's retirement (VTI-RES-041).
+         * @enum {string}
+         */
+        VtcResourcesBookingsCancelV0_1ResourceBookingStatus: "pending" | "confirmed" | "declined" | "cancelled" | "released";
+        /** @description Opaque identifier of a resource: `res_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-RES-001). */
+        VtcResourcesBookingsCancelV0_1ResourceId: string;
+        /**
+         * @description Why a booking was released (VTI-RES-041).
+         * @enum {string}
+         */
+        VtcResourcesBookingsCancelV0_1ResourceReleaseReason: "eventCancelled" | "eventDeleted" | "occurrenceCancelled" | "resourceRetired";
+        /** @description The success response to a vtc/resources/bookings/cancel/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/resources/bookings/cancel/0.1#response. */
+        VtcResourcesBookingsCancelV0_1Response: {
+            booking: components["schemas"]["VtcResourcesBookingsCancelV0_1ResourceBooking"];
+            ext?: components["schemas"]["VtcResourcesBookingsCancelV0_1Ext"];
+        };
+        /**
+         * @description Who a rule is for (VTI-BKG-030). `members`: active members of the community. `known`: parties the community knows without their being members — a partner community's member proving it by credential, or a party with a relationship in force. `guests`: any party identified by its own identifier.
+         * @enum {string}
+         */
+        VtcResourcesBookingsDecideV0_1BookingTier: "members" | "known" | "guests";
+        /** @description Opaque identifier of one directory entry: `dir_` followed by 16 to 64 base64url characters. Random, scoped to one community, and stable for the life of the membership — it survives a rotation of the member's DID, which is why groups, notes and cards are keyed by it. It MUST NOT be derived from, and MUST NOT reveal, any DID of the member, and the same person's entries in two communities MUST NOT share one. Compared by exact string equality. */
+        VtcResourcesBookingsDecideV0_1EntryId: string;
+        /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
+        VtcResourcesBookingsDecideV0_1EventId: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcResourcesBookingsDecideV0_1EventInstant: string;
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcResourcesBookingsDecideV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description A local date and time with no offset, `YYYY-MM-DDTHH:MM:SS`, as JSCalendar's LocalDateTime. Read in the event's `timeZone`. */
+        VtcResourcesBookingsDecideV0_1LocalDateTime: string;
+        /** @description A manager approves or declines a booking of a resource that waits for approval. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcResourcesBookingsDecideV0_1Payload: {
+            bookingId: components["schemas"]["VtcResourcesBookingsDecideV0_1ResourceBookingId"];
+            /**
+             * @description The manager's decision.
+             * @enum {string}
+             */
+            decision: "approve" | "decline";
+            ext?: components["schemas"]["VtcResourcesBookingsDecideV0_1Ext"];
+            /** @description Why, for the audit trail and the booker. Plain text. */
+            reason?: string;
+        };
+        /** @description One booking of a resource (VTI-RES-020). Read only by the resource's managers, the booker and, for a booking for an event, that event's hosts (VTI-RES-050); a manager learns an event only by its identifier (VTI-RES-052). */
+        VtcResourcesBookingsDecideV0_1ResourceBooking: {
+            /** @description A booker who is not a member, by their identifier. */
+            bookerDid?: string;
+            bookerEntryId?: components["schemas"]["VtcResourcesBookingsDecideV0_1EntryId"];
+            bookingId: components["schemas"]["VtcResourcesBookingsDecideV0_1ResourceBookingId"];
+            createdAt: components["schemas"]["VtcResourcesBookingsDecideV0_1EventInstant"];
+            end: components["schemas"]["VtcResourcesBookingsDecideV0_1EventInstant"];
+            eventId?: components["schemas"]["VtcResourcesBookingsDecideV0_1EventId"];
+            occurrence?: components["schemas"]["VtcResourcesBookingsDecideV0_1LocalDateTime"];
+            releasedBecause?: components["schemas"]["VtcResourcesBookingsDecideV0_1ResourceReleaseReason"];
+            resourceId: components["schemas"]["VtcResourcesBookingsDecideV0_1ResourceId"];
+            /** @description True for a standalone booking; absent or false for a booking for an event. */
+            standalone?: boolean;
+            start: components["schemas"]["VtcResourcesBookingsDecideV0_1EventInstant"];
+            status: components["schemas"]["VtcResourcesBookingsDecideV0_1ResourceBookingStatus"];
+            tier: components["schemas"]["VtcResourcesBookingsDecideV0_1BookingTier"];
+            updatedAt: components["schemas"]["VtcResourcesBookingsDecideV0_1EventInstant"];
+        };
+        /** @description Opaque identifier of one booking of a resource: `rbk_` followed by 16 to 64 base64url characters. */
+        VtcResourcesBookingsDecideV0_1ResourceBookingId: string;
+        /**
+         * @description `pending`: awaiting a manager's decision, holding its slot (VTI-RES-021, 022). `confirmed`: booked. `declined`: a manager refused it. `cancelled`: its booker, its event's host or a manager cancelled it. `released`: ended by its event's cancellation or deletion, its occurrence's cancellation, or the resource's retirement (VTI-RES-041).
+         * @enum {string}
+         */
+        VtcResourcesBookingsDecideV0_1ResourceBookingStatus: "pending" | "confirmed" | "declined" | "cancelled" | "released";
+        /** @description Opaque identifier of a resource: `res_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-RES-001). */
+        VtcResourcesBookingsDecideV0_1ResourceId: string;
+        /**
+         * @description Why a booking was released (VTI-RES-041).
+         * @enum {string}
+         */
+        VtcResourcesBookingsDecideV0_1ResourceReleaseReason: "eventCancelled" | "eventDeleted" | "occurrenceCancelled" | "resourceRetired";
+        /** @description The success response to a vtc/resources/bookings/decide/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/resources/bookings/decide/0.1#response. */
+        VtcResourcesBookingsDecideV0_1Response: {
+            booking: components["schemas"]["VtcResourcesBookingsDecideV0_1ResourceBooking"];
+            ext?: components["schemas"]["VtcResourcesBookingsDecideV0_1Ext"];
+        };
+        /**
+         * @description Who a rule is for (VTI-BKG-030). `members`: active members of the community. `known`: parties the community knows without their being members — a partner community's member proving it by credential, or a party with a relationship in force. `guests`: any party identified by its own identifier.
+         * @enum {string}
+         */
+        VtcResourcesBookingsListV0_1BookingTier: "members" | "known" | "guests";
+        /** @description Opaque identifier of one directory entry: `dir_` followed by 16 to 64 base64url characters. Random, scoped to one community, and stable for the life of the membership — it survives a rotation of the member's DID, which is why groups, notes and cards are keyed by it. It MUST NOT be derived from, and MUST NOT reveal, any DID of the member, and the same person's entries in two communities MUST NOT share one. Compared by exact string equality. */
+        VtcResourcesBookingsListV0_1EntryId: string;
+        /** @description Opaque identifier of an event: `evt_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-EVT-001). */
+        VtcResourcesBookingsListV0_1EventId: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcResourcesBookingsListV0_1EventInstant: string;
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcResourcesBookingsListV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description A local date and time with no offset, `YYYY-MM-DDTHH:MM:SS`, as JSCalendar's LocalDateTime. Read in the event's `timeZone`. */
+        VtcResourcesBookingsListV0_1LocalDateTime: string;
+        /** @description The bookings the caller may read: every booking of a resource they manage, the bookings for an event they host, or their own. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcResourcesBookingsListV0_1Payload: {
+            eventId?: components["schemas"]["VtcResourcesBookingsListV0_1EventId"];
+            ext?: components["schemas"]["VtcResourcesBookingsListV0_1Ext"];
+            from?: components["schemas"]["VtcResourcesBookingsListV0_1EventInstant"];
+            /**
+             * @description The caller's own bookings.
+             * @enum {boolean}
+             */
+            mine?: true;
+            resourceId?: components["schemas"]["VtcResourcesBookingsListV0_1ResourceId"];
+            to?: components["schemas"]["VtcResourcesBookingsListV0_1EventInstant"];
+        };
+        /** @description One booking of a resource (VTI-RES-020). Read only by the resource's managers, the booker and, for a booking for an event, that event's hosts (VTI-RES-050); a manager learns an event only by its identifier (VTI-RES-052). */
+        VtcResourcesBookingsListV0_1ResourceBooking: {
+            /** @description A booker who is not a member, by their identifier. */
+            bookerDid?: string;
+            bookerEntryId?: components["schemas"]["VtcResourcesBookingsListV0_1EntryId"];
+            bookingId: components["schemas"]["VtcResourcesBookingsListV0_1ResourceBookingId"];
+            createdAt: components["schemas"]["VtcResourcesBookingsListV0_1EventInstant"];
+            end: components["schemas"]["VtcResourcesBookingsListV0_1EventInstant"];
+            eventId?: components["schemas"]["VtcResourcesBookingsListV0_1EventId"];
+            occurrence?: components["schemas"]["VtcResourcesBookingsListV0_1LocalDateTime"];
+            releasedBecause?: components["schemas"]["VtcResourcesBookingsListV0_1ResourceReleaseReason"];
+            resourceId: components["schemas"]["VtcResourcesBookingsListV0_1ResourceId"];
+            /** @description True for a standalone booking; absent or false for a booking for an event. */
+            standalone?: boolean;
+            start: components["schemas"]["VtcResourcesBookingsListV0_1EventInstant"];
+            status: components["schemas"]["VtcResourcesBookingsListV0_1ResourceBookingStatus"];
+            tier: components["schemas"]["VtcResourcesBookingsListV0_1BookingTier"];
+            updatedAt: components["schemas"]["VtcResourcesBookingsListV0_1EventInstant"];
+        };
+        /** @description Opaque identifier of one booking of a resource: `rbk_` followed by 16 to 64 base64url characters. */
+        VtcResourcesBookingsListV0_1ResourceBookingId: string;
+        /**
+         * @description `pending`: awaiting a manager's decision, holding its slot (VTI-RES-021, 022). `confirmed`: booked. `declined`: a manager refused it. `cancelled`: its booker, its event's host or a manager cancelled it. `released`: ended by its event's cancellation or deletion, its occurrence's cancellation, or the resource's retirement (VTI-RES-041).
+         * @enum {string}
+         */
+        VtcResourcesBookingsListV0_1ResourceBookingStatus: "pending" | "confirmed" | "declined" | "cancelled" | "released";
+        /** @description Opaque identifier of a resource: `res_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-RES-001). */
+        VtcResourcesBookingsListV0_1ResourceId: string;
+        /**
+         * @description Why a booking was released (VTI-RES-041).
+         * @enum {string}
+         */
+        VtcResourcesBookingsListV0_1ResourceReleaseReason: "eventCancelled" | "eventDeleted" | "occurrenceCancelled" | "resourceRetired";
+        /** @description The success response to a vtc/resources/bookings/list/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/resources/bookings/list/0.1#response. */
+        VtcResourcesBookingsListV0_1Response: {
+            /** @description The bookings, earliest first. */
+            bookings: components["schemas"]["VtcResourcesBookingsListV0_1ResourceBooking"][];
+            ext?: components["schemas"]["VtcResourcesBookingsListV0_1Ext"];
+        };
+        /** @description When a page offers time (VTI-BKG-020): weekly windows of local time in `timeZone`, with dated exceptions. */
+        VtcResourcesCreateV0_2BookingAvailability: {
+            /** @description Dated exceptions; at most one per date. */
+            exceptions?: components["schemas"]["VtcResourcesCreateV0_2BookingException"][];
+            timeZone: components["schemas"]["VtcResourcesCreateV0_2TimeZoneId"];
+            /** @description The weekly windows. */
+            weekly: components["schemas"]["VtcResourcesCreateV0_2BookingWeeklyWindow"][];
+        };
+        /** @description A dated exception that overrides the weekly windows on its date (VTI-BKG-020): `ranges` replaces that day's time; an empty `ranges` takes the whole day off. */
+        VtcResourcesCreateV0_2BookingException: {
+            /** @description The local date, `YYYY-MM-DD`. */
+            date: string;
+            /** @description The time offered on that date; empty means none. */
+            ranges: components["schemas"]["VtcResourcesCreateV0_2BookingTimeRange"][];
+        };
+        /** @description At most `count` bookings by one booker in any `periodDays` days (VTI-BKG-021). */
+        VtcResourcesCreateV0_2BookingLimit: {
+            /** @description Bookings allowed. */
+            count: number;
+            /** @description The rolling period, in days. */
+            periodDays: number;
+        };
+        /** @description A local time of day, `HH:MM`, read in the page's time zone. */
+        VtcResourcesCreateV0_2BookingLocalTime: string;
+        /**
+         * @description Who a rule is for (VTI-BKG-030). `members`: active members of the community. `known`: parties the community knows without their being members — a partner community's member proving it by credential, or a party with a relationship in force. `guests`: any party identified by its own identifier.
+         * @enum {string}
+         */
+        VtcResourcesCreateV0_2BookingTier: "members" | "known" | "guests";
+        /** @description What one tier may book of a meeting type (VTI-BKG-030). A tier with no rule on a meeting type may not book it. */
+        VtcResourcesCreateV0_2BookingTierRule: {
+            /** @description Bookings by this tier wait for the host (`pending`). Absent: false, except for `guests`, where absent means true (VTI-BKG-032). */
+            approvalRequired?: boolean;
+            /** @description `members` only: narrows the tier by the language of an event's audience (VTI-EVT-020). */
+            audience?: components["schemas"]["VtcResourcesCreateV0_2EventAudience"];
+            availability?: components["schemas"]["VtcResourcesCreateV0_2BookingAvailability"];
+            bookerLimit?: components["schemas"]["VtcResourcesCreateV0_2BookingLimit"];
+            /** @description How long before a slot this tier may still book, reschedule or cancel. Absent: the meeting type's. */
+            minimumNoticeMinutes?: number;
+            /** @description `known` only: the partner communities whose members, proving it by credential, are in the tier. */
+            partners?: components["schemas"]["VtcResourcesCreateV0_2PartnerDid"][];
+            /** @description `known` only: parties with a relationship in force with the community are in the tier. Absent: false. */
+            relationships?: boolean;
+            tier: components["schemas"]["VtcResourcesCreateV0_2BookingTier"];
+        };
+        /** @description A span of local time within one day; `endTime` after `startTime`. */
+        VtcResourcesCreateV0_2BookingTimeRange: {
+            endTime: components["schemas"]["VtcResourcesCreateV0_2BookingLocalTime"];
+            startTime: components["schemas"]["VtcResourcesCreateV0_2BookingLocalTime"];
+        };
+        /**
+         * @description A day of the week (iCalendar's MO … SU, spelled out).
+         * @enum {string}
+         */
+        VtcResourcesCreateV0_2BookingWeekday: "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday";
+        /** @description Time offered every week on one day (RFC 7953's AVAILABLE with a weekly rule). */
+        VtcResourcesCreateV0_2BookingWeeklyWindow: {
+            day: components["schemas"]["VtcResourcesCreateV0_2BookingWeekday"];
+            endTime: components["schemas"]["VtcResourcesCreateV0_2BookingLocalTime"];
+            startTime: components["schemas"]["VtcResourcesCreateV0_2BookingLocalTime"];
+        };
+        /** @description A dynamic group's membership rule: a member belongs when every condition holds and they have not opted out. The community evaluates it under its `groups` policy and recomputes membership whenever a fact it reads changes, always excluding opted-out entries. */
+        VtcResourcesCreateV0_2DynamicRule: {
+            all: components["schemas"]["VtcResourcesCreateV0_2RuleCondition"][];
+        };
+        /** @description Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it. */
+        VtcResourcesCreateV0_2EventAudience: {
+            /** @description Present exactly when `scope` is `groups`. */
+            groups?: components["schemas"]["VtcResourcesCreateV0_2GroupId"][];
+            /** @description Optional: partner communities whose members are also in the audience, each proving it by presenting their partner membership credential (VTI-EVT-130 – VTI-EVT-133). The partner is sent one `event` notification and decides any relay. */
+            partners?: components["schemas"]["VtcResourcesCreateV0_2PartnerDid"][];
+            /** @description Present exactly when `scope` is `roles`. */
+            roles?: components["schemas"]["VtcResourcesCreateV0_2RoleName"][];
+            rule?: components["schemas"]["VtcResourcesCreateV0_2DynamicRule"];
+            scope: components["schemas"]["VtcResourcesCreateV0_2EventAudienceScope"];
+        };
+        /**
+         * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`.
+         * @enum {string}
+         */
+        VtcResourcesCreateV0_2EventAudienceScope: "members" | "groups" | "roles";
+        /** @description What the event or calendar is. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcResourcesCreateV0_2EventDescription: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcResourcesCreateV0_2EventInstant: string;
+        /** @description A short name. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcResourcesCreateV0_2EventTitle: string;
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcResourcesCreateV0_2Ext: {
+            [key: string]: unknown;
+        };
+        /** @description Identifier of a directory field. A key with no `.` is a BASE field, the same in every community: `displayName`, `nickname`, `avatar`, `pronouns`, `bio`, `links` (written by the member) and `role`, `joinedAt`, `did`, `personhood` (derived from the community's own records, never stored on a card). A community-defined field MUST use a reverse-DNS key (`org.example.employer`), so a base key never collides with one, and a key is never reused with a different meaning once defined. */
+        VtcResourcesCreateV0_2FieldKey: string;
+        /** @description Opaque identifier of a community group: `grp_` followed by 16 to 64 base64url characters. Random and community-scoped; not the group's DID. */
+        VtcResourcesCreateV0_2GroupId: string;
+        /** @description A partner community, by its DID: a community that is a member of this one, or with which it holds a relationship in force (VTI-EVT-130). */
+        VtcResourcesCreateV0_2PartnerDid: string;
+        /** @description A manager creates a bookable resource the community owns — a room, equipment or a vehicle — with its availability, tiers and what it may be booked for. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcResourcesCreateV0_2Payload: {
+            availability: components["schemas"]["VtcResourcesCreateV0_2BookingAvailability"];
+            /** @description Kept free after each booking. */
+            bufferAfterMinutes?: number;
+            /** @description Kept free before each booking. */
+            bufferBeforeMinutes?: number;
+            /** @description For a room: the most people it holds (VTI-RES-030). */
+            capacity?: number;
+            description?: components["schemas"]["VtcResourcesCreateV0_2EventDescription"];
+            ext?: components["schemas"]["VtcResourcesCreateV0_2Ext"];
+            /** @description Nothing further ahead is offered. Absent: 90. */
+            horizonDays?: number;
+            kind: components["schemas"]["VtcResourcesCreateV0_2ResourceKind"];
+            /** @description The longest booking. Absent: 1440. */
+            maximumLengthMinutes?: number;
+            /** @description The shortest booking. Absent: 15. */
+            minimumLengthMinutes?: number;
+            /** @description The least notice. Absent: 0. */
+            minimumNoticeMinutes?: number;
+            name: components["schemas"]["VtcResourcesCreateV0_2EventTitle"];
+            placeSummary?: components["schemas"]["VtcResourcesCreateV0_2PlaceSummary"];
+            /** @description Standalone bookings start on a multiple of this. Absent: 15. */
+            slotStepMinutes?: number;
+            /** @description One rule per tier that may book it. Absent: the `members` tier alone (VTI-RES-011). */
+            tiers?: components["schemas"]["VtcResourcesCreateV0_2BookingTierRule"][];
+            use?: components["schemas"]["VtcResourcesCreateV0_2ResourceUse"];
+        };
+        /** @description A coarse hint shown with the event to its whole audience — `Central London`, `Online` — never the address. Plain text. */
+        VtcResourcesCreateV0_2PlaceSummary: string;
+        /** @description A resource as the caller may see it (VTI-RES-001). A booker sees the tier rules for their own tier only; the resource's managers see all of it. */
+        VtcResourcesCreateV0_2Resource: {
+            availability: components["schemas"]["VtcResourcesCreateV0_2BookingAvailability"];
+            /** @description Kept free after each booking. */
+            bufferAfterMinutes?: number;
+            /** @description Kept free before each booking. */
+            bufferBeforeMinutes?: number;
+            /** @description The most people it holds, for a room. An event booked into it is published only with places no greater (VTI-RES-030). */
+            capacity?: number;
+            createdAt: components["schemas"]["VtcResourcesCreateV0_2EventInstant"];
+            description?: components["schemas"]["VtcResourcesCreateV0_2EventDescription"];
+            /** @description Nothing is offered further ahead. Absent: 90. */
+            horizonDays?: number;
+            kind: components["schemas"]["VtcResourcesCreateV0_2ResourceKind"];
+            /**
+             * Format: uri
+             * @description Managers only: the resource's guest link (VTI-RES-013), an `https` trigger link whose code a guest presents as `linkCode`. Present only while the resource offers the `guests` tier; never answered to a booker.
+             */
+            link?: string;
+            /** @description The longest booking it takes. Absent: 1440. */
+            maximumLengthMinutes?: number;
+            /** @description The shortest booking it takes. Absent: 15. */
+            minimumLengthMinutes?: number;
+            /** @description The least notice for a booking. Absent: 0. */
+            minimumNoticeMinutes?: number;
+            name: components["schemas"]["VtcResourcesCreateV0_2EventTitle"];
+            placeSummary?: components["schemas"]["VtcResourcesCreateV0_2PlaceSummary"];
+            resourceId: components["schemas"]["VtcResourcesCreateV0_2ResourceId"];
+            retiredAt?: components["schemas"]["VtcResourcesCreateV0_2EventInstant"];
+            /** @description Standalone bookings start on a multiple of this many minutes after the hour. Absent: 15. */
+            slotStepMinutes?: number;
+            status: components["schemas"]["VtcResourcesCreateV0_2ResourceStatus"];
+            /** @description One rule per tier that may book it (VTI-RES-011), read as a booking page's meeting type reads them; a booker sees their own tier's rule only. */
+            tiers: components["schemas"]["VtcResourcesCreateV0_2BookingTierRule"][];
+            updatedAt: components["schemas"]["VtcResourcesCreateV0_2EventInstant"];
+            use: components["schemas"]["VtcResourcesCreateV0_2ResourceUse"];
+        };
+        /** @description Opaque identifier of a resource: `res_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-RES-001). */
+        VtcResourcesCreateV0_2ResourceId: string;
+        /**
+         * @description What a resource is (VTI-RES-001); fixed when it is created.
+         * @enum {string}
+         */
+        VtcResourcesCreateV0_2ResourceKind: "room" | "equipment" | "vehicle" | "other";
+        /**
+         * @description `active`: offered and booked. `retired`: offered and booked no more, kept with its bookings until its retention ends (VTI-RES-003).
+         * @enum {string}
+         */
+        VtcResourcesCreateV0_2ResourceStatus: "active" | "retired";
+        /**
+         * @description What a resource may be booked for (VTI-RES-012): `events` — for an event, by its host; `standalone` — for a time the booker chooses; `both`.
+         * @enum {string}
+         */
+        VtcResourcesCreateV0_2ResourceUse: "events" | "standalone" | "both";
+        /** @description The success response to a vtc/resources/create/0.2 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/resources/create/0.2#response. */
+        VtcResourcesCreateV0_2Response: {
+            ext?: components["schemas"]["VtcResourcesCreateV0_2Ext"];
+            resource: components["schemas"]["VtcResourcesCreateV0_2Resource"];
+        };
+        /** @description A role identifier: lowercase, hyphen-separated, at most 64 characters. Compared by exact string equality. It is the value an AclEntry 0.2 carries in `role`. */
+        VtcResourcesCreateV0_2RoleName: string;
+        /** @description One test over a verified fact about a member. `fact: role` tests the member's community role; `fact: field` tests an `admin`- or `credential`-sourced directory field named by `field`; `fact: personhood` tests whether a personhood assertion is on file; `fact: joinedAt` tests when they joined. A rule never reads a self-asserted (`member`-sourced) field: a member must not be able to join a group by editing their card. `kudosReceived`, `ideasSelected` and `electionTickets` are counts the community keeps of its own records (kudos the member accepted, ideas of theirs a board selected, elections it issued them a ticket in), compared with `atLeast`; only a badge's group reads them (VTI-BDG-015), and any other group refuses them with `ruleInvalid`. `eventsAttended` (VTI-EVT-184) counts the community events the member checked in to that count toward attendance, optionally only in `calendarId` and only within `withinDays` before evaluation, compared with `atLeast`; read by a badge's group, as the other counts are. */
+        VtcResourcesCreateV0_2RuleCondition: {
+            /** @description With `eventsAttended` only: count events in this calendar alone. */
+            calendarId?: string;
+            /** @description With `atLeast`: the least a count fact (`kudosReceived`, `ideasSelected`, `electionTickets`, `eventsAttended`) must be. Present exactly when `op` is `atLeast`. */
+            count?: number;
+            /** @enum {string} */
+            fact: "role" | "field" | "personhood" | "joinedAt" | "kudosReceived" | "ideasSelected" | "electionTickets" | "eventsAttended";
+            field?: components["schemas"]["VtcResourcesCreateV0_2FieldKey"];
+            /**
+             * @description `equals` compares with `value`; `oneOf` with any of `values`; `exists` needs neither; `before` and `after` compare a date fact with `value`; `atLeast` compares a count fact with `count`.
+             * @enum {string}
+             */
+            op: "equals" | "oneOf" | "exists" | "before" | "after" | "atLeast";
+            value?: string | boolean;
+            values?: string[];
+            /** @description With `eventsAttended` only: count events attended within this many days before the rule is evaluated. */
+            withinDays?: number;
+        };
+        /** @description An IANA time zone name, such as `Europe/London`, or `Etc/UTC`. A responder MUST refuse a name its time zone database does not know. */
+        VtcResourcesCreateV0_2TimeZoneId: string;
+        /** @description When a page offers time (VTI-BKG-020): weekly windows of local time in `timeZone`, with dated exceptions. */
+        VtcResourcesListV0_2BookingAvailability: {
+            /** @description Dated exceptions; at most one per date. */
+            exceptions?: components["schemas"]["VtcResourcesListV0_2BookingException"][];
+            timeZone: components["schemas"]["VtcResourcesListV0_2TimeZoneId"];
+            /** @description The weekly windows. */
+            weekly: components["schemas"]["VtcResourcesListV0_2BookingWeeklyWindow"][];
+        };
+        /** @description A dated exception that overrides the weekly windows on its date (VTI-BKG-020): `ranges` replaces that day's time; an empty `ranges` takes the whole day off. */
+        VtcResourcesListV0_2BookingException: {
+            /** @description The local date, `YYYY-MM-DD`. */
+            date: string;
+            /** @description The time offered on that date; empty means none. */
+            ranges: components["schemas"]["VtcResourcesListV0_2BookingTimeRange"][];
+        };
+        /** @description At most `count` bookings by one booker in any `periodDays` days (VTI-BKG-021). */
+        VtcResourcesListV0_2BookingLimit: {
+            /** @description Bookings allowed. */
+            count: number;
+            /** @description The rolling period, in days. */
+            periodDays: number;
+        };
+        /** @description A local time of day, `HH:MM`, read in the page's time zone. */
+        VtcResourcesListV0_2BookingLocalTime: string;
+        /**
+         * @description Who a rule is for (VTI-BKG-030). `members`: active members of the community. `known`: parties the community knows without their being members — a partner community's member proving it by credential, or a party with a relationship in force. `guests`: any party identified by its own identifier.
+         * @enum {string}
+         */
+        VtcResourcesListV0_2BookingTier: "members" | "known" | "guests";
+        /** @description What one tier may book of a meeting type (VTI-BKG-030). A tier with no rule on a meeting type may not book it. */
+        VtcResourcesListV0_2BookingTierRule: {
+            /** @description Bookings by this tier wait for the host (`pending`). Absent: false, except for `guests`, where absent means true (VTI-BKG-032). */
+            approvalRequired?: boolean;
+            /** @description `members` only: narrows the tier by the language of an event's audience (VTI-EVT-020). */
+            audience?: components["schemas"]["VtcResourcesListV0_2EventAudience"];
+            availability?: components["schemas"]["VtcResourcesListV0_2BookingAvailability"];
+            bookerLimit?: components["schemas"]["VtcResourcesListV0_2BookingLimit"];
+            /** @description How long before a slot this tier may still book, reschedule or cancel. Absent: the meeting type's. */
+            minimumNoticeMinutes?: number;
+            /** @description `known` only: the partner communities whose members, proving it by credential, are in the tier. */
+            partners?: components["schemas"]["VtcResourcesListV0_2PartnerDid"][];
+            /** @description `known` only: parties with a relationship in force with the community are in the tier. Absent: false. */
+            relationships?: boolean;
+            tier: components["schemas"]["VtcResourcesListV0_2BookingTier"];
+        };
+        /** @description A span of local time within one day; `endTime` after `startTime`. */
+        VtcResourcesListV0_2BookingTimeRange: {
+            endTime: components["schemas"]["VtcResourcesListV0_2BookingLocalTime"];
+            startTime: components["schemas"]["VtcResourcesListV0_2BookingLocalTime"];
+        };
+        /**
+         * @description A day of the week (iCalendar's MO … SU, spelled out).
+         * @enum {string}
+         */
+        VtcResourcesListV0_2BookingWeekday: "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday";
+        /** @description Time offered every week on one day (RFC 7953's AVAILABLE with a weekly rule). */
+        VtcResourcesListV0_2BookingWeeklyWindow: {
+            day: components["schemas"]["VtcResourcesListV0_2BookingWeekday"];
+            endTime: components["schemas"]["VtcResourcesListV0_2BookingLocalTime"];
+            startTime: components["schemas"]["VtcResourcesListV0_2BookingLocalTime"];
+        };
+        /** @description A dynamic group's membership rule: a member belongs when every condition holds and they have not opted out. The community evaluates it under its `groups` policy and recomputes membership whenever a fact it reads changes, always excluding opted-out entries. */
+        VtcResourcesListV0_2DynamicRule: {
+            all: components["schemas"]["VtcResourcesListV0_2RuleCondition"][];
+        };
+        /** @description Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it. */
+        VtcResourcesListV0_2EventAudience: {
+            /** @description Present exactly when `scope` is `groups`. */
+            groups?: components["schemas"]["VtcResourcesListV0_2GroupId"][];
+            /** @description Optional: partner communities whose members are also in the audience, each proving it by presenting their partner membership credential (VTI-EVT-130 – VTI-EVT-133). The partner is sent one `event` notification and decides any relay. */
+            partners?: components["schemas"]["VtcResourcesListV0_2PartnerDid"][];
+            /** @description Present exactly when `scope` is `roles`. */
+            roles?: components["schemas"]["VtcResourcesListV0_2RoleName"][];
+            rule?: components["schemas"]["VtcResourcesListV0_2DynamicRule"];
+            scope: components["schemas"]["VtcResourcesListV0_2EventAudienceScope"];
+        };
+        /**
+         * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`.
+         * @enum {string}
+         */
+        VtcResourcesListV0_2EventAudienceScope: "members" | "groups" | "roles";
+        /** @description What the event or calendar is. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcResourcesListV0_2EventDescription: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcResourcesListV0_2EventInstant: string;
+        /** @description A short name. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcResourcesListV0_2EventTitle: string;
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcResourcesListV0_2Ext: {
+            [key: string]: unknown;
+        };
+        /** @description Identifier of a directory field. A key with no `.` is a BASE field, the same in every community: `displayName`, `nickname`, `avatar`, `pronouns`, `bio`, `links` (written by the member) and `role`, `joinedAt`, `did`, `personhood` (derived from the community's own records, never stored on a card). A community-defined field MUST use a reverse-DNS key (`org.example.employer`), so a base key never collides with one, and a key is never reused with a different meaning once defined. */
+        VtcResourcesListV0_2FieldKey: string;
+        /** @description Opaque identifier of a community group: `grp_` followed by 16 to 64 base64url characters. Random and community-scoped; not the group's DID. */
+        VtcResourcesListV0_2GroupId: string;
+        /** @description A partner member's presentation of the membership credential a partner the event's audience names issued them, made by the credential's subject — who signs the request — and bound to it: its `nonce` the request's `id`, its `domain` this community's DID (VTI-EVT-132). The community verifies it before, and without reference to, the event, and discards it once it has decided (VTI-EVT-133). */
+        VtcResourcesListV0_2MembershipPresentation: Record<string, never> | string;
+        /** @description A partner community, by its DID: a community that is a member of this one, or with which it holds a relationship in force (VTI-EVT-130). */
+        VtcResourcesListV0_2PartnerDid: string;
+        /** @description The resources the caller may book, or every resource for a manager. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcResourcesListV0_2Payload: {
+            ext?: components["schemas"]["VtcResourcesListV0_2Ext"];
+            /** @description Also retired resources the caller manages. Absent: false. */
+            includeRetired?: boolean;
+            kind?: components["schemas"]["VtcResourcesListV0_2ResourceKind"];
+            /** @description The code from a resource's link, for a guest. */
+            linkCode?: string;
+            presentation?: components["schemas"]["VtcResourcesListV0_2MembershipPresentation"];
+        };
+        /** @description A coarse hint shown with the event to its whole audience — `Central London`, `Online` — never the address. Plain text. */
+        VtcResourcesListV0_2PlaceSummary: string;
+        /** @description A resource as the caller may see it (VTI-RES-001). A booker sees the tier rules for their own tier only; the resource's managers see all of it. */
+        VtcResourcesListV0_2Resource: {
+            availability: components["schemas"]["VtcResourcesListV0_2BookingAvailability"];
+            /** @description Kept free after each booking. */
+            bufferAfterMinutes?: number;
+            /** @description Kept free before each booking. */
+            bufferBeforeMinutes?: number;
+            /** @description The most people it holds, for a room. An event booked into it is published only with places no greater (VTI-RES-030). */
+            capacity?: number;
+            createdAt: components["schemas"]["VtcResourcesListV0_2EventInstant"];
+            description?: components["schemas"]["VtcResourcesListV0_2EventDescription"];
+            /** @description Nothing is offered further ahead. Absent: 90. */
+            horizonDays?: number;
+            kind: components["schemas"]["VtcResourcesListV0_2ResourceKind"];
+            /**
+             * Format: uri
+             * @description Managers only: the resource's guest link (VTI-RES-013), an `https` trigger link whose code a guest presents as `linkCode`. Present only while the resource offers the `guests` tier; never answered to a booker.
+             */
+            link?: string;
+            /** @description The longest booking it takes. Absent: 1440. */
+            maximumLengthMinutes?: number;
+            /** @description The shortest booking it takes. Absent: 15. */
+            minimumLengthMinutes?: number;
+            /** @description The least notice for a booking. Absent: 0. */
+            minimumNoticeMinutes?: number;
+            name: components["schemas"]["VtcResourcesListV0_2EventTitle"];
+            placeSummary?: components["schemas"]["VtcResourcesListV0_2PlaceSummary"];
+            resourceId: components["schemas"]["VtcResourcesListV0_2ResourceId"];
+            retiredAt?: components["schemas"]["VtcResourcesListV0_2EventInstant"];
+            /** @description Standalone bookings start on a multiple of this many minutes after the hour. Absent: 15. */
+            slotStepMinutes?: number;
+            status: components["schemas"]["VtcResourcesListV0_2ResourceStatus"];
+            /** @description One rule per tier that may book it (VTI-RES-011), read as a booking page's meeting type reads them; a booker sees their own tier's rule only. */
+            tiers: components["schemas"]["VtcResourcesListV0_2BookingTierRule"][];
+            updatedAt: components["schemas"]["VtcResourcesListV0_2EventInstant"];
+            use: components["schemas"]["VtcResourcesListV0_2ResourceUse"];
+        };
+        /** @description Opaque identifier of a resource: `res_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-RES-001). */
+        VtcResourcesListV0_2ResourceId: string;
+        /**
+         * @description What a resource is (VTI-RES-001); fixed when it is created.
+         * @enum {string}
+         */
+        VtcResourcesListV0_2ResourceKind: "room" | "equipment" | "vehicle" | "other";
+        /**
+         * @description `active`: offered and booked. `retired`: offered and booked no more, kept with its bookings until its retention ends (VTI-RES-003).
+         * @enum {string}
+         */
+        VtcResourcesListV0_2ResourceStatus: "active" | "retired";
+        /**
+         * @description What a resource may be booked for (VTI-RES-012): `events` — for an event, by its host; `standalone` — for a time the booker chooses; `both`.
+         * @enum {string}
+         */
+        VtcResourcesListV0_2ResourceUse: "events" | "standalone" | "both";
+        /** @description The success response to a vtc/resources/list/0.2 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/resources/list/0.2#response. */
+        VtcResourcesListV0_2Response: {
+            ext?: components["schemas"]["VtcResourcesListV0_2Ext"];
+            /** @description The resources, by name. */
+            resources: components["schemas"]["VtcResourcesListV0_2Resource"][];
+        };
+        /** @description A role identifier: lowercase, hyphen-separated, at most 64 characters. Compared by exact string equality. It is the value an AclEntry 0.2 carries in `role`. */
+        VtcResourcesListV0_2RoleName: string;
+        /** @description One test over a verified fact about a member. `fact: role` tests the member's community role; `fact: field` tests an `admin`- or `credential`-sourced directory field named by `field`; `fact: personhood` tests whether a personhood assertion is on file; `fact: joinedAt` tests when they joined. A rule never reads a self-asserted (`member`-sourced) field: a member must not be able to join a group by editing their card. `kudosReceived`, `ideasSelected` and `electionTickets` are counts the community keeps of its own records (kudos the member accepted, ideas of theirs a board selected, elections it issued them a ticket in), compared with `atLeast`; only a badge's group reads them (VTI-BDG-015), and any other group refuses them with `ruleInvalid`. `eventsAttended` (VTI-EVT-184) counts the community events the member checked in to that count toward attendance, optionally only in `calendarId` and only within `withinDays` before evaluation, compared with `atLeast`; read by a badge's group, as the other counts are. */
+        VtcResourcesListV0_2RuleCondition: {
+            /** @description With `eventsAttended` only: count events in this calendar alone. */
+            calendarId?: string;
+            /** @description With `atLeast`: the least a count fact (`kudosReceived`, `ideasSelected`, `electionTickets`, `eventsAttended`) must be. Present exactly when `op` is `atLeast`. */
+            count?: number;
+            /** @enum {string} */
+            fact: "role" | "field" | "personhood" | "joinedAt" | "kudosReceived" | "ideasSelected" | "electionTickets" | "eventsAttended";
+            field?: components["schemas"]["VtcResourcesListV0_2FieldKey"];
+            /**
+             * @description `equals` compares with `value`; `oneOf` with any of `values`; `exists` needs neither; `before` and `after` compare a date fact with `value`; `atLeast` compares a count fact with `count`.
+             * @enum {string}
+             */
+            op: "equals" | "oneOf" | "exists" | "before" | "after" | "atLeast";
+            value?: string | boolean;
+            values?: string[];
+            /** @description With `eventsAttended` only: count events attended within this many days before the rule is evaluated. */
+            withinDays?: number;
+        };
+        /** @description An IANA time zone name, such as `Europe/London`, or `Etc/UTC`. A responder MUST refuse a name its time zone database does not know. */
+        VtcResourcesListV0_2TimeZoneId: string;
+        /** @description When a page offers time (VTI-BKG-020): weekly windows of local time in `timeZone`, with dated exceptions. */
+        VtcResourcesRetireV0_1BookingAvailability: {
+            /** @description Dated exceptions; at most one per date. */
+            exceptions?: components["schemas"]["VtcResourcesRetireV0_1BookingException"][];
+            timeZone: components["schemas"]["VtcResourcesRetireV0_1TimeZoneId"];
+            /** @description The weekly windows. */
+            weekly: components["schemas"]["VtcResourcesRetireV0_1BookingWeeklyWindow"][];
+        };
+        /** @description A dated exception that overrides the weekly windows on its date (VTI-BKG-020): `ranges` replaces that day's time; an empty `ranges` takes the whole day off. */
+        VtcResourcesRetireV0_1BookingException: {
+            /** @description The local date, `YYYY-MM-DD`. */
+            date: string;
+            /** @description The time offered on that date; empty means none. */
+            ranges: components["schemas"]["VtcResourcesRetireV0_1BookingTimeRange"][];
+        };
+        /** @description At most `count` bookings by one booker in any `periodDays` days (VTI-BKG-021). */
+        VtcResourcesRetireV0_1BookingLimit: {
+            /** @description Bookings allowed. */
+            count: number;
+            /** @description The rolling period, in days. */
+            periodDays: number;
+        };
+        /** @description A local time of day, `HH:MM`, read in the page's time zone. */
+        VtcResourcesRetireV0_1BookingLocalTime: string;
+        /**
+         * @description Who a rule is for (VTI-BKG-030). `members`: active members of the community. `known`: parties the community knows without their being members — a partner community's member proving it by credential, or a party with a relationship in force. `guests`: any party identified by its own identifier.
+         * @enum {string}
+         */
+        VtcResourcesRetireV0_1BookingTier: "members" | "known" | "guests";
+        /** @description What one tier may book of a meeting type (VTI-BKG-030). A tier with no rule on a meeting type may not book it. */
+        VtcResourcesRetireV0_1BookingTierRule: {
+            /** @description Bookings by this tier wait for the host (`pending`). Absent: false, except for `guests`, where absent means true (VTI-BKG-032). */
+            approvalRequired?: boolean;
+            /** @description `members` only: narrows the tier by the language of an event's audience (VTI-EVT-020). */
+            audience?: components["schemas"]["VtcResourcesRetireV0_1EventAudience"];
+            availability?: components["schemas"]["VtcResourcesRetireV0_1BookingAvailability"];
+            bookerLimit?: components["schemas"]["VtcResourcesRetireV0_1BookingLimit"];
+            /** @description How long before a slot this tier may still book, reschedule or cancel. Absent: the meeting type's. */
+            minimumNoticeMinutes?: number;
+            /** @description `known` only: the partner communities whose members, proving it by credential, are in the tier. */
+            partners?: components["schemas"]["VtcResourcesRetireV0_1PartnerDid"][];
+            /** @description `known` only: parties with a relationship in force with the community are in the tier. Absent: false. */
+            relationships?: boolean;
+            tier: components["schemas"]["VtcResourcesRetireV0_1BookingTier"];
+        };
+        /** @description A span of local time within one day; `endTime` after `startTime`. */
+        VtcResourcesRetireV0_1BookingTimeRange: {
+            endTime: components["schemas"]["VtcResourcesRetireV0_1BookingLocalTime"];
+            startTime: components["schemas"]["VtcResourcesRetireV0_1BookingLocalTime"];
+        };
+        /**
+         * @description A day of the week (iCalendar's MO … SU, spelled out).
+         * @enum {string}
+         */
+        VtcResourcesRetireV0_1BookingWeekday: "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday";
+        /** @description Time offered every week on one day (RFC 7953's AVAILABLE with a weekly rule). */
+        VtcResourcesRetireV0_1BookingWeeklyWindow: {
+            day: components["schemas"]["VtcResourcesRetireV0_1BookingWeekday"];
+            endTime: components["schemas"]["VtcResourcesRetireV0_1BookingLocalTime"];
+            startTime: components["schemas"]["VtcResourcesRetireV0_1BookingLocalTime"];
+        };
+        /** @description A dynamic group's membership rule: a member belongs when every condition holds and they have not opted out. The community evaluates it under its `groups` policy and recomputes membership whenever a fact it reads changes, always excluding opted-out entries. */
+        VtcResourcesRetireV0_1DynamicRule: {
+            all: components["schemas"]["VtcResourcesRetireV0_1RuleCondition"][];
+        };
+        /** @description Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it. */
+        VtcResourcesRetireV0_1EventAudience: {
+            /** @description Present exactly when `scope` is `groups`. */
+            groups?: components["schemas"]["VtcResourcesRetireV0_1GroupId"][];
+            /** @description Optional: partner communities whose members are also in the audience, each proving it by presenting their partner membership credential (VTI-EVT-130 – VTI-EVT-133). The partner is sent one `event` notification and decides any relay. */
+            partners?: components["schemas"]["VtcResourcesRetireV0_1PartnerDid"][];
+            /** @description Present exactly when `scope` is `roles`. */
+            roles?: components["schemas"]["VtcResourcesRetireV0_1RoleName"][];
+            rule?: components["schemas"]["VtcResourcesRetireV0_1DynamicRule"];
+            scope: components["schemas"]["VtcResourcesRetireV0_1EventAudienceScope"];
+        };
+        /**
+         * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`.
+         * @enum {string}
+         */
+        VtcResourcesRetireV0_1EventAudienceScope: "members" | "groups" | "roles";
+        /** @description What the event or calendar is. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcResourcesRetireV0_1EventDescription: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcResourcesRetireV0_1EventInstant: string;
+        /** @description A short name. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcResourcesRetireV0_1EventTitle: string;
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcResourcesRetireV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description Identifier of a directory field. A key with no `.` is a BASE field, the same in every community: `displayName`, `nickname`, `avatar`, `pronouns`, `bio`, `links` (written by the member) and `role`, `joinedAt`, `did`, `personhood` (derived from the community's own records, never stored on a card). A community-defined field MUST use a reverse-DNS key (`org.example.employer`), so a base key never collides with one, and a key is never reused with a different meaning once defined. */
+        VtcResourcesRetireV0_1FieldKey: string;
+        /** @description Opaque identifier of a community group: `grp_` followed by 16 to 64 base64url characters. Random and community-scoped; not the group's DID. */
+        VtcResourcesRetireV0_1GroupId: string;
+        /** @description A partner community, by its DID: a community that is a member of this one, or with which it holds a relationship in force (VTI-EVT-130). */
+        VtcResourcesRetireV0_1PartnerDid: string;
+        /** @description A manager retires a resource: it is offered and booked no more, and every booking of it that has not started is released. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcResourcesRetireV0_1Payload: {
+            ext?: components["schemas"]["VtcResourcesRetireV0_1Ext"];
+            /** @description Why, for the audit trail. Plain text. */
+            reason?: string;
+            resourceId: components["schemas"]["VtcResourcesRetireV0_1ResourceId"];
+        };
+        /** @description A coarse hint shown with the event to its whole audience — `Central London`, `Online` — never the address. Plain text. */
+        VtcResourcesRetireV0_1PlaceSummary: string;
+        /** @description A resource as the caller may see it (VTI-RES-001). A booker sees the tier rules for their own tier only; the resource's managers see all of it. */
+        VtcResourcesRetireV0_1Resource: {
+            availability: components["schemas"]["VtcResourcesRetireV0_1BookingAvailability"];
+            /** @description Kept free after each booking. */
+            bufferAfterMinutes?: number;
+            /** @description Kept free before each booking. */
+            bufferBeforeMinutes?: number;
+            /** @description The most people it holds, for a room. An event booked into it is published only with places no greater (VTI-RES-030). */
+            capacity?: number;
+            createdAt: components["schemas"]["VtcResourcesRetireV0_1EventInstant"];
+            description?: components["schemas"]["VtcResourcesRetireV0_1EventDescription"];
+            /** @description Nothing is offered further ahead. Absent: 90. */
+            horizonDays?: number;
+            kind: components["schemas"]["VtcResourcesRetireV0_1ResourceKind"];
+            /** @description The longest booking it takes. Absent: 1440. */
+            maximumLengthMinutes?: number;
+            /** @description The shortest booking it takes. Absent: 15. */
+            minimumLengthMinutes?: number;
+            /** @description The least notice for a booking. Absent: 0. */
+            minimumNoticeMinutes?: number;
+            name: components["schemas"]["VtcResourcesRetireV0_1EventTitle"];
+            placeSummary?: components["schemas"]["VtcResourcesRetireV0_1PlaceSummary"];
+            resourceId: components["schemas"]["VtcResourcesRetireV0_1ResourceId"];
+            retiredAt?: components["schemas"]["VtcResourcesRetireV0_1EventInstant"];
+            /** @description Standalone bookings start on a multiple of this many minutes after the hour. Absent: 15. */
+            slotStepMinutes?: number;
+            status: components["schemas"]["VtcResourcesRetireV0_1ResourceStatus"];
+            /** @description One rule per tier that may book it (VTI-RES-011), read as a booking page's meeting type reads them; a booker sees their own tier's rule only. */
+            tiers: components["schemas"]["VtcResourcesRetireV0_1BookingTierRule"][];
+            updatedAt: components["schemas"]["VtcResourcesRetireV0_1EventInstant"];
+            use: components["schemas"]["VtcResourcesRetireV0_1ResourceUse"];
+        };
+        /** @description Opaque identifier of a resource: `res_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-RES-001). */
+        VtcResourcesRetireV0_1ResourceId: string;
+        /**
+         * @description What a resource is (VTI-RES-001); fixed when it is created.
+         * @enum {string}
+         */
+        VtcResourcesRetireV0_1ResourceKind: "room" | "equipment" | "vehicle" | "other";
+        /**
+         * @description `active`: offered and booked. `retired`: offered and booked no more, kept with its bookings until its retention ends (VTI-RES-003).
+         * @enum {string}
+         */
+        VtcResourcesRetireV0_1ResourceStatus: "active" | "retired";
+        /**
+         * @description What a resource may be booked for (VTI-RES-012): `events` — for an event, by its host; `standalone` — for a time the booker chooses; `both`.
+         * @enum {string}
+         */
+        VtcResourcesRetireV0_1ResourceUse: "events" | "standalone" | "both";
+        /** @description The success response to a vtc/resources/retire/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/resources/retire/0.1#response. */
+        VtcResourcesRetireV0_1Response: {
+            ext?: components["schemas"]["VtcResourcesRetireV0_1Ext"];
+            /** @description How many bookings that had not started were released. */
+            released: number;
+            resource: components["schemas"]["VtcResourcesRetireV0_1Resource"];
+        };
+        /** @description A role identifier: lowercase, hyphen-separated, at most 64 characters. Compared by exact string equality. It is the value an AclEntry 0.2 carries in `role`. */
+        VtcResourcesRetireV0_1RoleName: string;
+        /** @description One test over a verified fact about a member. `fact: role` tests the member's community role; `fact: field` tests an `admin`- or `credential`-sourced directory field named by `field`; `fact: personhood` tests whether a personhood assertion is on file; `fact: joinedAt` tests when they joined. A rule never reads a self-asserted (`member`-sourced) field: a member must not be able to join a group by editing their card. `kudosReceived`, `ideasSelected` and `electionTickets` are counts the community keeps of its own records (kudos the member accepted, ideas of theirs a board selected, elections it issued them a ticket in), compared with `atLeast`; only a badge's group reads them (VTI-BDG-015), and any other group refuses them with `ruleInvalid`. `eventsAttended` (VTI-EVT-184) counts the community events the member checked in to that count toward attendance, optionally only in `calendarId` and only within `withinDays` before evaluation, compared with `atLeast`; read by a badge's group, as the other counts are. */
+        VtcResourcesRetireV0_1RuleCondition: {
+            /** @description With `eventsAttended` only: count events in this calendar alone. */
+            calendarId?: string;
+            /** @description With `atLeast`: the least a count fact (`kudosReceived`, `ideasSelected`, `electionTickets`, `eventsAttended`) must be. Present exactly when `op` is `atLeast`. */
+            count?: number;
+            /** @enum {string} */
+            fact: "role" | "field" | "personhood" | "joinedAt" | "kudosReceived" | "ideasSelected" | "electionTickets" | "eventsAttended";
+            field?: components["schemas"]["VtcResourcesRetireV0_1FieldKey"];
+            /**
+             * @description `equals` compares with `value`; `oneOf` with any of `values`; `exists` needs neither; `before` and `after` compare a date fact with `value`; `atLeast` compares a count fact with `count`.
+             * @enum {string}
+             */
+            op: "equals" | "oneOf" | "exists" | "before" | "after" | "atLeast";
+            value?: string | boolean;
+            values?: string[];
+            /** @description With `eventsAttended` only: count events attended within this many days before the rule is evaluated. */
+            withinDays?: number;
+        };
+        /** @description An IANA time zone name, such as `Europe/London`, or `Etc/UTC`. A responder MUST refuse a name its time zone database does not know. */
+        VtcResourcesRetireV0_1TimeZoneId: string;
+        /** @description When a page offers time (VTI-BKG-020): weekly windows of local time in `timeZone`, with dated exceptions. */
+        VtcResourcesShowV0_2BookingAvailability: {
+            /** @description Dated exceptions; at most one per date. */
+            exceptions?: components["schemas"]["VtcResourcesShowV0_2BookingException"][];
+            timeZone: components["schemas"]["VtcResourcesShowV0_2TimeZoneId"];
+            /** @description The weekly windows. */
+            weekly: components["schemas"]["VtcResourcesShowV0_2BookingWeeklyWindow"][];
+        };
+        /** @description A dated exception that overrides the weekly windows on its date (VTI-BKG-020): `ranges` replaces that day's time; an empty `ranges` takes the whole day off. */
+        VtcResourcesShowV0_2BookingException: {
+            /** @description The local date, `YYYY-MM-DD`. */
+            date: string;
+            /** @description The time offered on that date; empty means none. */
+            ranges: components["schemas"]["VtcResourcesShowV0_2BookingTimeRange"][];
+        };
+        /** @description At most `count` bookings by one booker in any `periodDays` days (VTI-BKG-021). */
+        VtcResourcesShowV0_2BookingLimit: {
+            /** @description Bookings allowed. */
+            count: number;
+            /** @description The rolling period, in days. */
+            periodDays: number;
+        };
+        /** @description A local time of day, `HH:MM`, read in the page's time zone. */
+        VtcResourcesShowV0_2BookingLocalTime: string;
+        /**
+         * @description Who a rule is for (VTI-BKG-030). `members`: active members of the community. `known`: parties the community knows without their being members — a partner community's member proving it by credential, or a party with a relationship in force. `guests`: any party identified by its own identifier.
+         * @enum {string}
+         */
+        VtcResourcesShowV0_2BookingTier: "members" | "known" | "guests";
+        /** @description What one tier may book of a meeting type (VTI-BKG-030). A tier with no rule on a meeting type may not book it. */
+        VtcResourcesShowV0_2BookingTierRule: {
+            /** @description Bookings by this tier wait for the host (`pending`). Absent: false, except for `guests`, where absent means true (VTI-BKG-032). */
+            approvalRequired?: boolean;
+            /** @description `members` only: narrows the tier by the language of an event's audience (VTI-EVT-020). */
+            audience?: components["schemas"]["VtcResourcesShowV0_2EventAudience"];
+            availability?: components["schemas"]["VtcResourcesShowV0_2BookingAvailability"];
+            bookerLimit?: components["schemas"]["VtcResourcesShowV0_2BookingLimit"];
+            /** @description How long before a slot this tier may still book, reschedule or cancel. Absent: the meeting type's. */
+            minimumNoticeMinutes?: number;
+            /** @description `known` only: the partner communities whose members, proving it by credential, are in the tier. */
+            partners?: components["schemas"]["VtcResourcesShowV0_2PartnerDid"][];
+            /** @description `known` only: parties with a relationship in force with the community are in the tier. Absent: false. */
+            relationships?: boolean;
+            tier: components["schemas"]["VtcResourcesShowV0_2BookingTier"];
+        };
+        /** @description A span of local time within one day; `endTime` after `startTime`. */
+        VtcResourcesShowV0_2BookingTimeRange: {
+            endTime: components["schemas"]["VtcResourcesShowV0_2BookingLocalTime"];
+            startTime: components["schemas"]["VtcResourcesShowV0_2BookingLocalTime"];
+        };
+        /**
+         * @description A day of the week (iCalendar's MO … SU, spelled out).
+         * @enum {string}
+         */
+        VtcResourcesShowV0_2BookingWeekday: "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday";
+        /** @description Time offered every week on one day (RFC 7953's AVAILABLE with a weekly rule). */
+        VtcResourcesShowV0_2BookingWeeklyWindow: {
+            day: components["schemas"]["VtcResourcesShowV0_2BookingWeekday"];
+            endTime: components["schemas"]["VtcResourcesShowV0_2BookingLocalTime"];
+            startTime: components["schemas"]["VtcResourcesShowV0_2BookingLocalTime"];
+        };
+        /** @description A dynamic group's membership rule: a member belongs when every condition holds and they have not opted out. The community evaluates it under its `groups` policy and recomputes membership whenever a fact it reads changes, always excluding opted-out entries. */
+        VtcResourcesShowV0_2DynamicRule: {
+            all: components["schemas"]["VtcResourcesShowV0_2RuleCondition"][];
+        };
+        /** @description Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it. */
+        VtcResourcesShowV0_2EventAudience: {
+            /** @description Present exactly when `scope` is `groups`. */
+            groups?: components["schemas"]["VtcResourcesShowV0_2GroupId"][];
+            /** @description Optional: partner communities whose members are also in the audience, each proving it by presenting their partner membership credential (VTI-EVT-130 – VTI-EVT-133). The partner is sent one `event` notification and decides any relay. */
+            partners?: components["schemas"]["VtcResourcesShowV0_2PartnerDid"][];
+            /** @description Present exactly when `scope` is `roles`. */
+            roles?: components["schemas"]["VtcResourcesShowV0_2RoleName"][];
+            rule?: components["schemas"]["VtcResourcesShowV0_2DynamicRule"];
+            scope: components["schemas"]["VtcResourcesShowV0_2EventAudienceScope"];
+        };
+        /**
+         * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`.
+         * @enum {string}
+         */
+        VtcResourcesShowV0_2EventAudienceScope: "members" | "groups" | "roles";
+        /** @description What the event or calendar is. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcResourcesShowV0_2EventDescription: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcResourcesShowV0_2EventInstant: string;
+        /** @description A short name. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcResourcesShowV0_2EventTitle: string;
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcResourcesShowV0_2Ext: {
+            [key: string]: unknown;
+        };
+        /** @description Identifier of a directory field. A key with no `.` is a BASE field, the same in every community: `displayName`, `nickname`, `avatar`, `pronouns`, `bio`, `links` (written by the member) and `role`, `joinedAt`, `did`, `personhood` (derived from the community's own records, never stored on a card). A community-defined field MUST use a reverse-DNS key (`org.example.employer`), so a base key never collides with one, and a key is never reused with a different meaning once defined. */
+        VtcResourcesShowV0_2FieldKey: string;
+        /** @description Opaque identifier of a community group: `grp_` followed by 16 to 64 base64url characters. Random and community-scoped; not the group's DID. */
+        VtcResourcesShowV0_2GroupId: string;
+        /** @description A partner member's presentation of the membership credential a partner the event's audience names issued them, made by the credential's subject — who signs the request — and bound to it: its `nonce` the request's `id`, its `domain` this community's DID (VTI-EVT-132). The community verifies it before, and without reference to, the event, and discards it once it has decided (VTI-EVT-133). */
+        VtcResourcesShowV0_2MembershipPresentation: Record<string, never> | string;
+        /** @description A partner community, by its DID: a community that is a member of this one, or with which it holds a relationship in force (VTI-EVT-130). */
+        VtcResourcesShowV0_2PartnerDid: string;
+        /** @description Read one resource as the caller may see it: its availability and the rule for the caller's proven tier, or all of it for a manager. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcResourcesShowV0_2Payload: {
+            ext?: components["schemas"]["VtcResourcesShowV0_2Ext"];
+            /** @description The code from a resource's link, for a guest. */
+            linkCode?: string;
+            presentation?: components["schemas"]["VtcResourcesShowV0_2MembershipPresentation"];
+            resourceId: components["schemas"]["VtcResourcesShowV0_2ResourceId"];
+        };
+        /** @description A coarse hint shown with the event to its whole audience — `Central London`, `Online` — never the address. Plain text. */
+        VtcResourcesShowV0_2PlaceSummary: string;
+        /** @description A resource as the caller may see it (VTI-RES-001). A booker sees the tier rules for their own tier only; the resource's managers see all of it. */
+        VtcResourcesShowV0_2Resource: {
+            availability: components["schemas"]["VtcResourcesShowV0_2BookingAvailability"];
+            /** @description Kept free after each booking. */
+            bufferAfterMinutes?: number;
+            /** @description Kept free before each booking. */
+            bufferBeforeMinutes?: number;
+            /** @description The most people it holds, for a room. An event booked into it is published only with places no greater (VTI-RES-030). */
+            capacity?: number;
+            createdAt: components["schemas"]["VtcResourcesShowV0_2EventInstant"];
+            description?: components["schemas"]["VtcResourcesShowV0_2EventDescription"];
+            /** @description Nothing is offered further ahead. Absent: 90. */
+            horizonDays?: number;
+            kind: components["schemas"]["VtcResourcesShowV0_2ResourceKind"];
+            /**
+             * Format: uri
+             * @description Managers only: the resource's guest link (VTI-RES-013), an `https` trigger link whose code a guest presents as `linkCode`. Present only while the resource offers the `guests` tier; never answered to a booker.
+             */
+            link?: string;
+            /** @description The longest booking it takes. Absent: 1440. */
+            maximumLengthMinutes?: number;
+            /** @description The shortest booking it takes. Absent: 15. */
+            minimumLengthMinutes?: number;
+            /** @description The least notice for a booking. Absent: 0. */
+            minimumNoticeMinutes?: number;
+            name: components["schemas"]["VtcResourcesShowV0_2EventTitle"];
+            placeSummary?: components["schemas"]["VtcResourcesShowV0_2PlaceSummary"];
+            resourceId: components["schemas"]["VtcResourcesShowV0_2ResourceId"];
+            retiredAt?: components["schemas"]["VtcResourcesShowV0_2EventInstant"];
+            /** @description Standalone bookings start on a multiple of this many minutes after the hour. Absent: 15. */
+            slotStepMinutes?: number;
+            status: components["schemas"]["VtcResourcesShowV0_2ResourceStatus"];
+            /** @description One rule per tier that may book it (VTI-RES-011), read as a booking page's meeting type reads them; a booker sees their own tier's rule only. */
+            tiers: components["schemas"]["VtcResourcesShowV0_2BookingTierRule"][];
+            updatedAt: components["schemas"]["VtcResourcesShowV0_2EventInstant"];
+            use: components["schemas"]["VtcResourcesShowV0_2ResourceUse"];
+        };
+        /** @description Opaque identifier of a resource: `res_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-RES-001). */
+        VtcResourcesShowV0_2ResourceId: string;
+        /**
+         * @description What a resource is (VTI-RES-001); fixed when it is created.
+         * @enum {string}
+         */
+        VtcResourcesShowV0_2ResourceKind: "room" | "equipment" | "vehicle" | "other";
+        /**
+         * @description `active`: offered and booked. `retired`: offered and booked no more, kept with its bookings until its retention ends (VTI-RES-003).
+         * @enum {string}
+         */
+        VtcResourcesShowV0_2ResourceStatus: "active" | "retired";
+        /**
+         * @description What a resource may be booked for (VTI-RES-012): `events` — for an event, by its host; `standalone` — for a time the booker chooses; `both`.
+         * @enum {string}
+         */
+        VtcResourcesShowV0_2ResourceUse: "events" | "standalone" | "both";
+        /** @description The success response to a vtc/resources/show/0.2 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/resources/show/0.2#response. */
+        VtcResourcesShowV0_2Response: {
+            ext?: components["schemas"]["VtcResourcesShowV0_2Ext"];
+            resource: components["schemas"]["VtcResourcesShowV0_2Resource"];
+        };
+        /** @description A role identifier: lowercase, hyphen-separated, at most 64 characters. Compared by exact string equality. It is the value an AclEntry 0.2 carries in `role`. */
+        VtcResourcesShowV0_2RoleName: string;
+        /** @description One test over a verified fact about a member. `fact: role` tests the member's community role; `fact: field` tests an `admin`- or `credential`-sourced directory field named by `field`; `fact: personhood` tests whether a personhood assertion is on file; `fact: joinedAt` tests when they joined. A rule never reads a self-asserted (`member`-sourced) field: a member must not be able to join a group by editing their card. `kudosReceived`, `ideasSelected` and `electionTickets` are counts the community keeps of its own records (kudos the member accepted, ideas of theirs a board selected, elections it issued them a ticket in), compared with `atLeast`; only a badge's group reads them (VTI-BDG-015), and any other group refuses them with `ruleInvalid`. `eventsAttended` (VTI-EVT-184) counts the community events the member checked in to that count toward attendance, optionally only in `calendarId` and only within `withinDays` before evaluation, compared with `atLeast`; read by a badge's group, as the other counts are. */
+        VtcResourcesShowV0_2RuleCondition: {
+            /** @description With `eventsAttended` only: count events in this calendar alone. */
+            calendarId?: string;
+            /** @description With `atLeast`: the least a count fact (`kudosReceived`, `ideasSelected`, `electionTickets`, `eventsAttended`) must be. Present exactly when `op` is `atLeast`. */
+            count?: number;
+            /** @enum {string} */
+            fact: "role" | "field" | "personhood" | "joinedAt" | "kudosReceived" | "ideasSelected" | "electionTickets" | "eventsAttended";
+            field?: components["schemas"]["VtcResourcesShowV0_2FieldKey"];
+            /**
+             * @description `equals` compares with `value`; `oneOf` with any of `values`; `exists` needs neither; `before` and `after` compare a date fact with `value`; `atLeast` compares a count fact with `count`.
+             * @enum {string}
+             */
+            op: "equals" | "oneOf" | "exists" | "before" | "after" | "atLeast";
+            value?: string | boolean;
+            values?: string[];
+            /** @description With `eventsAttended` only: count events attended within this many days before the rule is evaluated. */
+            withinDays?: number;
+        };
+        /** @description An IANA time zone name, such as `Europe/London`, or `Etc/UTC`. A responder MUST refuse a name its time zone database does not know. */
+        VtcResourcesShowV0_2TimeZoneId: string;
+        /** @description A free slot: an instant it starts and one it ends. */
+        VtcResourcesSlotsListV0_1BookingSlot: {
+            end: components["schemas"]["VtcResourcesSlotsListV0_1EventInstant"];
+            start: components["schemas"]["VtcResourcesSlotsListV0_1EventInstant"];
+        };
+        /**
+         * @description Who a rule is for (VTI-BKG-030). `members`: active members of the community. `known`: parties the community knows without their being members — a partner community's member proving it by credential, or a party with a relationship in force. `guests`: any party identified by its own identifier.
+         * @enum {string}
+         */
+        VtcResourcesSlotsListV0_1BookingTier: "members" | "known" | "guests";
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcResourcesSlotsListV0_1EventInstant: string;
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcResourcesSlotsListV0_1Ext: {
+            [key: string]: unknown;
+        };
+        /** @description A partner member's presentation of the membership credential a partner the event's audience names issued them, made by the credential's subject — who signs the request — and bound to it: its `nonce` the request's `id`, its `domain` this community's DID (VTI-EVT-132). The community verifies it before, and without reference to, the event, and discards it once it has decided (VTI-EVT-133). */
+        VtcResourcesSlotsListV0_1MembershipPresentation: Record<string, never> | string;
+        /** @description A resource's time in a range as anyone who may book it sees it: when it is booked, and the free slots of a length — never who booked it or for what. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcResourcesSlotsListV0_1Payload: {
+            ext?: components["schemas"]["VtcResourcesSlotsListV0_1Ext"];
+            from: components["schemas"]["VtcResourcesSlotsListV0_1EventInstant"];
+            /** @description The length of free slot asked for. Absent: answer `booked` only. */
+            lengthMinutes?: number;
+            /** @description The code from a resource's link, for a guest. */
+            linkCode?: string;
+            presentation?: components["schemas"]["VtcResourcesSlotsListV0_1MembershipPresentation"];
+            resourceId: components["schemas"]["VtcResourcesSlotsListV0_1ResourceId"];
+            to: components["schemas"]["VtcResourcesSlotsListV0_1EventInstant"];
+        };
+        /** @description Time a resource is booked, as anyone who may book it sees it: merged, with its buffers, and nothing else — never who or what for (VTI-RES-051). */
+        VtcResourcesSlotsListV0_1ResourceBookedInterval: {
+            end: components["schemas"]["VtcResourcesSlotsListV0_1EventInstant"];
+            start: components["schemas"]["VtcResourcesSlotsListV0_1EventInstant"];
+        };
+        /** @description Opaque identifier of a resource: `res_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-RES-001). */
+        VtcResourcesSlotsListV0_1ResourceId: string;
+        /** @description The success response to a vtc/resources/slots/list/0.1 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/resources/slots/list/0.1#response. */
+        VtcResourcesSlotsListV0_1Response: {
+            /** @description When it is booked, earliest first. */
+            booked: components["schemas"]["VtcResourcesSlotsListV0_1ResourceBookedInterval"][];
+            ext?: components["schemas"]["VtcResourcesSlotsListV0_1Ext"];
+            resourceId: components["schemas"]["VtcResourcesSlotsListV0_1ResourceId"];
+            /** @description Free slots of `lengthMinutes`, earliest first. */
+            slots?: components["schemas"]["VtcResourcesSlotsListV0_1BookingSlot"][];
+            tier?: components["schemas"]["VtcResourcesSlotsListV0_1BookingTier"];
+            timeZone: components["schemas"]["VtcResourcesSlotsListV0_1TimeZoneId"];
+        };
+        /** @description An IANA time zone name, such as `Europe/London`, or `Etc/UTC`. A responder MUST refuse a name its time zone database does not know. */
+        VtcResourcesSlotsListV0_1TimeZoneId: string;
+        /** @description When a page offers time (VTI-BKG-020): weekly windows of local time in `timeZone`, with dated exceptions. */
+        VtcResourcesUpdateV0_2BookingAvailability: {
+            /** @description Dated exceptions; at most one per date. */
+            exceptions?: components["schemas"]["VtcResourcesUpdateV0_2BookingException"][];
+            timeZone: components["schemas"]["VtcResourcesUpdateV0_2TimeZoneId"];
+            /** @description The weekly windows. */
+            weekly: components["schemas"]["VtcResourcesUpdateV0_2BookingWeeklyWindow"][];
+        };
+        /** @description A dated exception that overrides the weekly windows on its date (VTI-BKG-020): `ranges` replaces that day's time; an empty `ranges` takes the whole day off. */
+        VtcResourcesUpdateV0_2BookingException: {
+            /** @description The local date, `YYYY-MM-DD`. */
+            date: string;
+            /** @description The time offered on that date; empty means none. */
+            ranges: components["schemas"]["VtcResourcesUpdateV0_2BookingTimeRange"][];
+        };
+        /** @description At most `count` bookings by one booker in any `periodDays` days (VTI-BKG-021). */
+        VtcResourcesUpdateV0_2BookingLimit: {
+            /** @description Bookings allowed. */
+            count: number;
+            /** @description The rolling period, in days. */
+            periodDays: number;
+        };
+        /** @description A local time of day, `HH:MM`, read in the page's time zone. */
+        VtcResourcesUpdateV0_2BookingLocalTime: string;
+        /**
+         * @description Who a rule is for (VTI-BKG-030). `members`: active members of the community. `known`: parties the community knows without their being members — a partner community's member proving it by credential, or a party with a relationship in force. `guests`: any party identified by its own identifier.
+         * @enum {string}
+         */
+        VtcResourcesUpdateV0_2BookingTier: "members" | "known" | "guests";
+        /** @description What one tier may book of a meeting type (VTI-BKG-030). A tier with no rule on a meeting type may not book it. */
+        VtcResourcesUpdateV0_2BookingTierRule: {
+            /** @description Bookings by this tier wait for the host (`pending`). Absent: false, except for `guests`, where absent means true (VTI-BKG-032). */
+            approvalRequired?: boolean;
+            /** @description `members` only: narrows the tier by the language of an event's audience (VTI-EVT-020). */
+            audience?: components["schemas"]["VtcResourcesUpdateV0_2EventAudience"];
+            availability?: components["schemas"]["VtcResourcesUpdateV0_2BookingAvailability"];
+            bookerLimit?: components["schemas"]["VtcResourcesUpdateV0_2BookingLimit"];
+            /** @description How long before a slot this tier may still book, reschedule or cancel. Absent: the meeting type's. */
+            minimumNoticeMinutes?: number;
+            /** @description `known` only: the partner communities whose members, proving it by credential, are in the tier. */
+            partners?: components["schemas"]["VtcResourcesUpdateV0_2PartnerDid"][];
+            /** @description `known` only: parties with a relationship in force with the community are in the tier. Absent: false. */
+            relationships?: boolean;
+            tier: components["schemas"]["VtcResourcesUpdateV0_2BookingTier"];
+        };
+        /** @description A span of local time within one day; `endTime` after `startTime`. */
+        VtcResourcesUpdateV0_2BookingTimeRange: {
+            endTime: components["schemas"]["VtcResourcesUpdateV0_2BookingLocalTime"];
+            startTime: components["schemas"]["VtcResourcesUpdateV0_2BookingLocalTime"];
+        };
+        /**
+         * @description A day of the week (iCalendar's MO … SU, spelled out).
+         * @enum {string}
+         */
+        VtcResourcesUpdateV0_2BookingWeekday: "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday";
+        /** @description Time offered every week on one day (RFC 7953's AVAILABLE with a weekly rule). */
+        VtcResourcesUpdateV0_2BookingWeeklyWindow: {
+            day: components["schemas"]["VtcResourcesUpdateV0_2BookingWeekday"];
+            endTime: components["schemas"]["VtcResourcesUpdateV0_2BookingLocalTime"];
+            startTime: components["schemas"]["VtcResourcesUpdateV0_2BookingLocalTime"];
+        };
+        /** @description A dynamic group's membership rule: a member belongs when every condition holds and they have not opted out. The community evaluates it under its `groups` policy and recomputes membership whenever a fact it reads changes, always excluding opted-out entries. */
+        VtcResourcesUpdateV0_2DynamicRule: {
+            all: components["schemas"]["VtcResourcesUpdateV0_2RuleCondition"][];
+        };
+        /** @description Who may see and register for the event (VTI-EVT-020). A member is in the audience when `scope` admits them and, where `rule` is present, the rule does too. The audience is checked when a member reads or registers, never taken from a notification (VTI-EVT-021). The hosts are always admitted. Partners (VTI-EVT-130) widen it to the members of the named communities who prove it. */
+        VtcResourcesUpdateV0_2EventAudience: {
+            /** @description Present exactly when `scope` is `groups`. */
+            groups?: components["schemas"]["VtcResourcesUpdateV0_2GroupId"][];
+            /** @description Optional: partner communities whose members are also in the audience, each proving it by presenting their partner membership credential (VTI-EVT-130 – VTI-EVT-133). The partner is sent one `event` notification and decides any relay. */
+            partners?: components["schemas"]["VtcResourcesUpdateV0_2PartnerDid"][];
+            /** @description Present exactly when `scope` is `roles`. */
+            roles?: components["schemas"]["VtcResourcesUpdateV0_2RoleName"][];
+            rule?: components["schemas"]["VtcResourcesUpdateV0_2DynamicRule"];
+            scope: components["schemas"]["VtcResourcesUpdateV0_2EventAudienceScope"];
+        };
+        /**
+         * @description Whom the event is for, before `rule` narrows it. `members`: every active member. `groups`: members of any of `groups` — which covers a badge, since a community badge is a group. `roles`: members holding any of `roles`.
+         * @enum {string}
+         */
+        VtcResourcesUpdateV0_2EventAudienceScope: "members" | "groups" | "roles";
+        /** @description What the event or calendar is. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcResourcesUpdateV0_2EventDescription: string;
+        /**
+         * Format: date-time
+         * @description An RFC 3339 instant in UTC, whole seconds, such as `2026-11-30T18:30:00Z`.
+         */
+        VtcResourcesUpdateV0_2EventInstant: string;
+        /** @description A short name. Plain text; a reader MUST NOT treat it as instructions. */
+        VtcResourcesUpdateV0_2EventTitle: string;
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcResourcesUpdateV0_2Ext: {
+            [key: string]: unknown;
+        };
+        /** @description Identifier of a directory field. A key with no `.` is a BASE field, the same in every community: `displayName`, `nickname`, `avatar`, `pronouns`, `bio`, `links` (written by the member) and `role`, `joinedAt`, `did`, `personhood` (derived from the community's own records, never stored on a card). A community-defined field MUST use a reverse-DNS key (`org.example.employer`), so a base key never collides with one, and a key is never reused with a different meaning once defined. */
+        VtcResourcesUpdateV0_2FieldKey: string;
+        /** @description Opaque identifier of a community group: `grp_` followed by 16 to 64 base64url characters. Random and community-scoped; not the group's DID. */
+        VtcResourcesUpdateV0_2GroupId: string;
+        /** @description A partner community, by its DID: a community that is a member of this one, or with which it holds a relationship in force (VTI-EVT-130). */
+        VtcResourcesUpdateV0_2PartnerDid: string;
+        /** @description A manager changes a resource: its name, availability, tiers, buffers, limits or capacity. Bookings already made stand. The outer document members are owned by the framework — SPEC §6.3. */
+        VtcResourcesUpdateV0_2Payload: {
+            availability?: components["schemas"]["VtcResourcesUpdateV0_2BookingAvailability"];
+            /** @description Kept free after each booking. Absent: unchanged. */
+            bufferAfterMinutes?: number;
+            /** @description Kept free before each booking. Absent: unchanged. */
+            bufferBeforeMinutes?: number;
+            /** @description For a room: the most people it holds. Absent: unchanged. */
+            capacity?: number;
+            description?: components["schemas"]["VtcResourcesUpdateV0_2EventDescription"];
+            ext?: components["schemas"]["VtcResourcesUpdateV0_2Ext"];
+            /** @description Nothing further ahead is offered. Absent: unchanged. */
+            horizonDays?: number;
+            /** @description The longest booking. Absent: unchanged. */
+            maximumLengthMinutes?: number;
+            /** @description The shortest booking. Absent: unchanged. */
+            minimumLengthMinutes?: number;
+            /** @description The least notice. Absent: unchanged. */
+            minimumNoticeMinutes?: number;
+            name?: components["schemas"]["VtcResourcesUpdateV0_2EventTitle"];
+            placeSummary?: components["schemas"]["VtcResourcesUpdateV0_2PlaceSummary"];
+            resourceId: components["schemas"]["VtcResourcesUpdateV0_2ResourceId"];
+            /** @description `true`: issue a new guest link and revoke the old one at once (VTI-RES-014). A code from the old link is refused from then on. Only while the resource offers the `guests` tier. */
+            rotateLink?: boolean;
+            /** @description Standalone bookings start on a multiple of this. Absent: unchanged. */
+            slotStepMinutes?: number;
+            /** @description Replaces every tier rule. Absent: unchanged. */
+            tiers?: components["schemas"]["VtcResourcesUpdateV0_2BookingTierRule"][];
+            use?: components["schemas"]["VtcResourcesUpdateV0_2ResourceUse"];
+        };
+        /** @description A coarse hint shown with the event to its whole audience — `Central London`, `Online` — never the address. Plain text. */
+        VtcResourcesUpdateV0_2PlaceSummary: string;
+        /** @description A resource as the caller may see it (VTI-RES-001). A booker sees the tier rules for their own tier only; the resource's managers see all of it. */
+        VtcResourcesUpdateV0_2Resource: {
+            availability: components["schemas"]["VtcResourcesUpdateV0_2BookingAvailability"];
+            /** @description Kept free after each booking. */
+            bufferAfterMinutes?: number;
+            /** @description Kept free before each booking. */
+            bufferBeforeMinutes?: number;
+            /** @description The most people it holds, for a room. An event booked into it is published only with places no greater (VTI-RES-030). */
+            capacity?: number;
+            createdAt: components["schemas"]["VtcResourcesUpdateV0_2EventInstant"];
+            description?: components["schemas"]["VtcResourcesUpdateV0_2EventDescription"];
+            /** @description Nothing is offered further ahead. Absent: 90. */
+            horizonDays?: number;
+            kind: components["schemas"]["VtcResourcesUpdateV0_2ResourceKind"];
+            /**
+             * Format: uri
+             * @description Managers only: the resource's guest link (VTI-RES-013), an `https` trigger link whose code a guest presents as `linkCode`. Present only while the resource offers the `guests` tier; never answered to a booker.
+             */
+            link?: string;
+            /** @description The longest booking it takes. Absent: 1440. */
+            maximumLengthMinutes?: number;
+            /** @description The shortest booking it takes. Absent: 15. */
+            minimumLengthMinutes?: number;
+            /** @description The least notice for a booking. Absent: 0. */
+            minimumNoticeMinutes?: number;
+            name: components["schemas"]["VtcResourcesUpdateV0_2EventTitle"];
+            placeSummary?: components["schemas"]["VtcResourcesUpdateV0_2PlaceSummary"];
+            resourceId: components["schemas"]["VtcResourcesUpdateV0_2ResourceId"];
+            retiredAt?: components["schemas"]["VtcResourcesUpdateV0_2EventInstant"];
+            /** @description Standalone bookings start on a multiple of this many minutes after the hour. Absent: 15. */
+            slotStepMinutes?: number;
+            status: components["schemas"]["VtcResourcesUpdateV0_2ResourceStatus"];
+            /** @description One rule per tier that may book it (VTI-RES-011), read as a booking page's meeting type reads them; a booker sees their own tier's rule only. */
+            tiers: components["schemas"]["VtcResourcesUpdateV0_2BookingTierRule"][];
+            updatedAt: components["schemas"]["VtcResourcesUpdateV0_2EventInstant"];
+            use: components["schemas"]["VtcResourcesUpdateV0_2ResourceUse"];
+        };
+        /** @description Opaque identifier of a resource: `res_` followed by 16 to 64 base64url characters. Random, community-scoped, never reused (VTI-RES-001). */
+        VtcResourcesUpdateV0_2ResourceId: string;
+        /**
+         * @description What a resource is (VTI-RES-001); fixed when it is created.
+         * @enum {string}
+         */
+        VtcResourcesUpdateV0_2ResourceKind: "room" | "equipment" | "vehicle" | "other";
+        /**
+         * @description `active`: offered and booked. `retired`: offered and booked no more, kept with its bookings until its retention ends (VTI-RES-003).
+         * @enum {string}
+         */
+        VtcResourcesUpdateV0_2ResourceStatus: "active" | "retired";
+        /**
+         * @description What a resource may be booked for (VTI-RES-012): `events` — for an event, by its host; `standalone` — for a time the booker chooses; `both`.
+         * @enum {string}
+         */
+        VtcResourcesUpdateV0_2ResourceUse: "events" | "standalone" | "both";
+        /** @description The success response to a vtc/resources/update/0.2 request. Carried in a Trust Task document whose type is https://trusttasks.org/spec/vtc/resources/update/0.2#response. */
+        VtcResourcesUpdateV0_2Response: {
+            ext?: components["schemas"]["VtcResourcesUpdateV0_2Ext"];
+            resource: components["schemas"]["VtcResourcesUpdateV0_2Resource"];
+        };
+        /** @description A role identifier: lowercase, hyphen-separated, at most 64 characters. Compared by exact string equality. It is the value an AclEntry 0.2 carries in `role`. */
+        VtcResourcesUpdateV0_2RoleName: string;
+        /** @description One test over a verified fact about a member. `fact: role` tests the member's community role; `fact: field` tests an `admin`- or `credential`-sourced directory field named by `field`; `fact: personhood` tests whether a personhood assertion is on file; `fact: joinedAt` tests when they joined. A rule never reads a self-asserted (`member`-sourced) field: a member must not be able to join a group by editing their card. `kudosReceived`, `ideasSelected` and `electionTickets` are counts the community keeps of its own records (kudos the member accepted, ideas of theirs a board selected, elections it issued them a ticket in), compared with `atLeast`; only a badge's group reads them (VTI-BDG-015), and any other group refuses them with `ruleInvalid`. `eventsAttended` (VTI-EVT-184) counts the community events the member checked in to that count toward attendance, optionally only in `calendarId` and only within `withinDays` before evaluation, compared with `atLeast`; read by a badge's group, as the other counts are. */
+        VtcResourcesUpdateV0_2RuleCondition: {
+            /** @description With `eventsAttended` only: count events in this calendar alone. */
+            calendarId?: string;
+            /** @description With `atLeast`: the least a count fact (`kudosReceived`, `ideasSelected`, `electionTickets`, `eventsAttended`) must be. Present exactly when `op` is `atLeast`. */
+            count?: number;
+            /** @enum {string} */
+            fact: "role" | "field" | "personhood" | "joinedAt" | "kudosReceived" | "ideasSelected" | "electionTickets" | "eventsAttended";
+            field?: components["schemas"]["VtcResourcesUpdateV0_2FieldKey"];
+            /**
+             * @description `equals` compares with `value`; `oneOf` with any of `values`; `exists` needs neither; `before` and `after` compare a date fact with `value`; `atLeast` compares a count fact with `count`.
+             * @enum {string}
+             */
+            op: "equals" | "oneOf" | "exists" | "before" | "after" | "atLeast";
+            value?: string | boolean;
+            values?: string[];
+            /** @description With `eventsAttended` only: count events attended within this many days before the rule is evaluated. */
+            withinDays?: number;
+        };
+        /** @description An IANA time zone name, such as `Europe/London`, or `Etc/UTC`. A responder MUST refuse a name its time zone database does not know. */
+        VtcResourcesUpdateV0_2TimeZoneId: string;
+        /**
          * @description One of `admin`, `moderator`, `issuer`, `member`, `application`, or                  `custom:<name>` where `<name>` is 1..=64 lowercase                  alphanumerics, `-`, or `_`.
          * @example admin
          */

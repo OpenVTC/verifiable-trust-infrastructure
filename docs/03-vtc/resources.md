@@ -110,9 +110,20 @@ The events tasks carry the resource rules for the bookings an event holds: `vtc/
 and `publish` 0.4 (`resourceTaken`, `resourceCapacityExceeded`), `occurrences/update` and
 `series/split` 0.1 (`resourceTaken`), `cancel` 0.4 and `delete` 0.1 (release).
 
-## Not yet
+## Screens
 
-- Screens for resource managers in the console, and booking a resource from the member portal.
+- **Console** (`/admin/events/resources`, `plugins/resources.tsx`): a manager makes, changes and
+  retires a resource; sets its tiers, windows, buffers, lengths and capacity; sees, copies and
+  rotates its guest link; and reads its bookings, approving or declining those waiting and
+  cancelling others. On an event's Details tab its host books a resource for the event and
+  releases it; the community's refusals (`slotTaken`, `resourceTaken`, a room too small) are shown
+  as it words them.
+- **Member portal** (`#/resources`, `#/resources/<resourceId>`, `members/Resources.tsx`): the
+  resources the member may book on their own, their free times for a chosen length, booking one,
+  and the member's own bookings with cancelling. The portal's key is accepted for these; a
+  manager's act and a booking for an event take the console.
+
+A guest has no screen here: a guest books with their own agent, presenting the guest link's code.
 
 Code: `vtc-service/src/resources/mod.rs`, `vtc-service/src/trust_tasks/resource_tasks.rs`.
 Design: `docs/05-design-notes/vtc-events.md`, decision 20.

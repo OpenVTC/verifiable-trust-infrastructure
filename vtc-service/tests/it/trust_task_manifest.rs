@@ -1153,6 +1153,18 @@ const SPINE_DOCUMENT_TYPES: &[&str] = &[
     // key — the spine refuses a portal's delegated key for both (VTI-BKG-061, 066).
     "https://trusttasks.org/spec/vtc/booking/pages/hosts/accept/0.1",
     "https://trusttasks.org/spec/vtc/booking/pages/hosts/leave/0.1",
+    // Bookable resources (`trust_tasks::resource_tasks`): the console's manager and event-host
+    // screens and the member portal's standalone booking, as signed documents.
+    "https://trusttasks.org/spec/vtc/resources/create/0.2",
+    "https://trusttasks.org/spec/vtc/resources/update/0.2",
+    "https://trusttasks.org/spec/vtc/resources/retire/0.1",
+    "https://trusttasks.org/spec/vtc/resources/show/0.2",
+    "https://trusttasks.org/spec/vtc/resources/list/0.2",
+    "https://trusttasks.org/spec/vtc/resources/slots/list/0.1",
+    "https://trusttasks.org/spec/vtc/resources/bookings/book/0.1",
+    "https://trusttasks.org/spec/vtc/resources/bookings/decide/0.1",
+    "https://trusttasks.org/spec/vtc/resources/bookings/cancel/0.1",
+    "https://trusttasks.org/spec/vtc/resources/bookings/list/0.1",
     "https://trusttasks.org/spec/vtc/booking/pages/list/0.2",
     "https://trusttasks.org/spec/vtc/booking/pages/show/0.2",
     "https://trusttasks.org/spec/vtc/booking/pages/update/0.2",

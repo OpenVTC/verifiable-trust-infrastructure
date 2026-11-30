@@ -1530,6 +1530,12 @@ When adding a flow, add it here and a line to the root index.
 - **Code**: `vtc-service/src/resources/mod.rs`, `vtc-service/src/trust_tasks/resource_tasks.rs`
   (a child of `community_event_tasks`), the resource hooks in `community_event_tasks.rs`,
   `vtc-service/tests/it/resources.rs`.
+- **Screens**: console `plugins/resources.tsx` (managers at `/events/resources`; an event's
+  host books one from the event's Details tab, `EventResourcesCard`) over `lib/resources.ts`;
+  portal `members/Resources.tsx` (`#/resources`, standalone booking and cancelling) over
+  `members/resources-api.ts`. Every task the console or portal sends is in
+  `trust_task_manifest::SPINE_DOCUMENT_TYPES`; the wire types are the `vta_sdk::openapi`
+  `Resources*` wrappers.
 - **Docs**: `docs/03-vtc/resources.md`, `docs/05-design-notes/vtc-events.md` (decision 20).
 
 ### VTC notifications (`notifications/*`, VTI-NTF-040 – 063)
