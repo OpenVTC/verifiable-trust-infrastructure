@@ -134,7 +134,7 @@ in more detail; `vta-service/CLAUDE.md` ("HCP provider") keeps the spine's.
 | Task | Invariant | Held in |
 |---|---|---|
 | A1 | The seven `hcp/*` 0.1 bundles are pinned byte for byte, by digest | `vti-specs-hcp/trust-tasks.lock`; `trust-tasks -C vti-specs-hcp check`; the build checks every bundle against the lock |
-| A2 | Only the per-request check builds a `VerifiedGrant`; its order is proof, token, grant, tombstone, expiry, binding (client = sender = proven issuer), scope (§4.2) | `vta-hcp/src/check.rs` (`verify_grant`, private fields, a `compile_fail` doctest) |
+| A2 | Only the per-request check builds a `VerifiedGrant`; its order is proof, token, grant, binding (client = sender = proven issuer), tombstone, expiry, scope (§4.2) | `vta-hcp/src/check.rs` (`verify_grant`, private fields, a `compile_fail` doctest) |
 | A2 | Revoked, expired and unknown tokens answer `hcp:invalidToken`; outside the grant, `permissionDenied` with one fixed message; a wrong-VID token, `permissionDenied` and a security alert; never `scope-denied` or `invalid-token` (decision 20) | `vta-hcp/src/error.rs` (`HcpError::refusal`, `PERMISSION_DENIED_MESSAGE`); `tests::hcp_decision_20_*` |
 | A2 | Tokens are 256-bit, stored only as SHA-256, `Zeroizing`, with a redacting `Debug`; `tokenExpiresAt` = the grant's `expiresAt` (decisions 5, 21) | `vta-hcp/src/token.rs`; `store::HcpStores::insert_token`; `provider::IssuedGrant` |
 | A2 | The `subject.id` and `ref` secrets are reached only through key custody (§10) | `vta_hcp::ctx::HcpKeys`; `vta-service/src/operations/hcp.rs` (`CustodyHcpKeys`) over `vta_keys::custody::derive_instance_secret` (custody rule 8) |
@@ -290,9 +290,12 @@ purposes, whether it is temporary or persistent, and when it expires.
   V0 reaches only the first. A code only one task can reach is namespaced under
   that task (`hcp/export:tooLarge`, V2). Throttling answers `unavailable` with
   `retryAfter`, never on a revocation (§8). A token presented by the wrong VID
-  answers `permissionDenied` (the suite's token binding, question 22), which
-  tells the sender the token is live where an unknown one answers
-  `hcp:invalidToken`; that is the suite's rule today and question 49 (N6).
+  answers `permissionDenied` (the suite's token binding, question 22). The
+  binding is checked before the token's status and expiry, so the answer is the
+  same whether the token is live, revoked or expired: the presenter learns
+  nothing about whether a token it should not hold is still worth using, as the
+  suite's reference providers do (trust-tasks-tf #1427). Only an unknown token
+  answers `hcp:invalidToken` to anyone; question 49 (N6) is still open.
 - **A proof on every token-carrying request.** The suite makes the request
   proof REQUIRED wherever a request carries `accessToken` (question 53), so the
   binding always applies: an unsigned request with a valid token is refused,

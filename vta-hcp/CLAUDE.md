@@ -12,7 +12,7 @@ This crate must never depend on `vta-service`, which depends on it
 | Invariant | Held in |
 |---|---|
 | Only the per-request check builds a `VerifiedGrant` (hcp.md §4.2) | `src/check.rs`: private fields, built only in `verify_grant`; a `compile_fail` doctest pins it |
-| The check's order: proof, token, grant, tombstone, expiry, binding (client == sender == proven issuer), scope | `check::verify_grant` |
+| The check's order: proof, token, grant, binding (client == sender == proven issuer), tombstone, expiry, scope — the binding before status and expiry, so another VID gets `permissionDenied` whatever state the token is in (question 49, trust-tasks-tf #1427) | `check::verify_grant` |
 | A token-carrying request with no proof is refused (question 53) | `check::verify_grant` step 1 → `HcpError::ProofRequired` |
 | Revoked, expired and unknown tokens answer `hcp:invalidToken`, `retryable: false` | `check::verify_grant` → `HcpError::InvalidToken`; `HcpError::refusal` takes the code from the answered task's generated `ERROR_CODES`, never a literal |
 | Outside the grant answers `permissionDenied` with one fixed message (HCP 5.5) | `error::PERMISSION_DENIED_MESSAGE`; every message is a `&'static str` chosen in `error.rs` |
