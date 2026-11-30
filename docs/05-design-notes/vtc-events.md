@@ -649,6 +649,10 @@ Of phase 9, multi-session events are built — sessions, speakers and seats at t
 a `bookingHost` notification the member's agent holds — the agent passes the portal only
 election notifications, so the portal reads the invitation from the community's record
 (VTI-BKG-069 is met by the member's agent).
+The console and portal have the feedback-form and programme screens: forms, results, sessions,
+speakers and seats in the console, a speaker's requests under *Speaking*, and the programme,
+seats and identified or hosts-only answers in the portal; anonymous answers and anonymous seats
+are the member's agent's.
 
 ## Settled (2026-11-27)
 

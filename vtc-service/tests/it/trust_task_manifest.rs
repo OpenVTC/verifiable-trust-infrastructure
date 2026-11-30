@@ -1190,6 +1190,25 @@ const SPINE_DOCUMENT_TYPES: &[&str] = &[
     "https://trusttasks.org/spec/vtc/events/polls/create/0.1",
     "https://trusttasks.org/spec/vtc/events/polls/show/0.2",
     "https://trusttasks.org/spec/vtc/events/publication/set/0.1",
+    // Feedback forms and an event's programme: the console's (plugins/eventProgramme.tsx) and the
+    // portal's (members/EventsProgramme.tsx). A speaker accepts or declines from the console only,
+    // signed as the identifier they were asked as — never a portal key (VTI-EVT-305).
+    "https://trusttasks.org/spec/vtc/events/feedback/answer/0.1",
+    "https://trusttasks.org/spec/vtc/events/feedback/close/0.1",
+    "https://trusttasks.org/spec/vtc/events/feedback/create/0.1",
+    "https://trusttasks.org/spec/vtc/events/feedback/results/0.1",
+    "https://trusttasks.org/spec/vtc/events/feedback/show/0.1",
+    "https://trusttasks.org/spec/vtc/events/sessions/create/0.1",
+    "https://trusttasks.org/spec/vtc/events/sessions/list/0.1",
+    "https://trusttasks.org/spec/vtc/events/sessions/remove/0.1",
+    "https://trusttasks.org/spec/vtc/events/sessions/seats/release/0.1",
+    "https://trusttasks.org/spec/vtc/events/sessions/seats/reserve/0.1",
+    "https://trusttasks.org/spec/vtc/events/sessions/update/0.1",
+    "https://trusttasks.org/spec/vtc/events/speakers/accept/0.1",
+    "https://trusttasks.org/spec/vtc/events/speakers/appoint/0.1",
+    "https://trusttasks.org/spec/vtc/events/speakers/decline/0.1",
+    "https://trusttasks.org/spec/vtc/events/speakers/list/0.1",
+    "https://trusttasks.org/spec/vtc/events/speakers/remove/0.1",
     // The Notifications page: a community's received notifications and the relay decision
     // (VTI-NTF-070 – 074).
     "https://trusttasks.org/spec/vtc/notifications/list/0.1",

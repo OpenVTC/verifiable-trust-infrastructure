@@ -75,6 +75,7 @@ import {
 } from "./events-api";
 import { DirectoryError } from "./directory-api";
 import { AttachmentsPanel, MeetingPanel, MyActions } from "./EventsMore";
+import { FeedbackPanel, ProgrammePanel } from "./EventsProgramme";
 import { bookHref } from "./events-more-api";
 import { resourcesHref } from "./resources-api";
 import { Crumbs } from "./member-card";
@@ -732,7 +733,9 @@ export function EventPage({ eventId, challenge }: { eventId: string; challenge?:
             </section>
           )}
           {ev.kind === "meeting" && <MeetingPanel eventId={ev.eventId} />}
+          <ProgrammePanel ev={ev} mine={mine} />
           <AttachmentsPanel ev={ev} mine={mine} />
+          <FeedbackPanel ev={ev} />
           <Announcements eventId={ev.eventId} />
           <ReportForm eventId={ev.eventId} />
         </div>
