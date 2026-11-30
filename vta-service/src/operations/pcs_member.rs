@@ -368,8 +368,10 @@ fn anonymous_form(form: &Value) -> Result<AnonymousForm> {
 /// event's form), carrying an attestation to the event under the registration's tag and signed
 /// by a key made for it alone. The client sends it unchanged.
 ///
-/// The form's `anonymity` names no verification key, so the key is `parameters.verificationKey`
-/// where the client passes one, else the one this engine's period credentials were issued under.
+/// The verification key is `parameters.verificationKey`: the form's `anonymity` as
+/// `feedback/show/0.2` shows it (VTI-EVT-313), passed as the parameters — `form` itself is
+/// typed at `feedback/_shared/0.1`, whose `anonymity` carries no key. Absent, the one this
+/// engine's period credentials were issued under.
 #[allow(clippy::too_many_arguments)]
 pub async fn enrol_request_form(
     state: &AppState,
@@ -417,8 +419,9 @@ pub async fn enrol_request_form(
         .or_else(|| st.verification_key.clone())
         .ok_or_else(|| {
             PcsError::ParametersInvalid(
-                "no verification key: pass vtc/events/classes/show's verificationKey in \
-                 parameters, or enrol for this period's classes first"
+                "no verification key: read the form with vtc/events/feedback/show/0.2, pass \
+                 vtc/events/classes/show's verificationKey in parameters, or enrol for this \
+                 period's classes first"
                     .into(),
             )
         })?;

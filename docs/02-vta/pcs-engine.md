@@ -301,10 +301,14 @@ persona registration for community events, gated on `pcs-voter` in the context.
    (`feedback/<formId>`): given `form`, one blinded request and the
    `vtc/events/feedback/enrol` request, signed as `signAs` (a persona) or the member — or, given
    `event` (an anonymous event's form), carrying an attestation to the event under the
-   registration's tag and signed by a key made for it alone. The form's `anonymity` names no
-   verification key, so the engine takes `parameters.verificationKey` where the client passes
-   one, else the key its period credentials were issued under. A form's credential is kept
-   apart from the period's classes and dropped once the form closes.
+   registration's tag and signed by a key made for it alone. The client passes the form's
+   `anonymity` as `vtc/events/feedback/show/0.2` shows it (VTI-EVT-313: the community's
+   verification key and deployment beside the form's identity and class) as `parameters`, so a
+   guest or a persona needs no credential of the period. `form` itself is typed at
+   `feedback/_shared/0.1`, whose `anonymity` carries no key, so pass the 0.1-shaped form there.
+   Without a key in `parameters` the engine falls back to the key its period credentials were
+   issued under. A form's credential is kept apart from the period's classes and dropped once
+   the form closes.
 
 The cryptography is `vti_vetting_pcs::events`: new, **unaudited** protocol code over the audited
 PCS primitives.
