@@ -1876,15 +1876,15 @@ digest = "sha256:24ca8f5fb78bb84f772a6b8dbfadc261657948535e5ccde67c52b101cd7e5a6
 
 [[task]]
 slug = "vtc/resources/create"
-version = "0.1"
-type_uri = "https://trusttasks.org/spec/vtc/resources/create/0.1"
-digest = "sha256:3faa2ecbc53ddb1c3a8740e00210a21aec3c7e730dce1b1a35502bf9cf81eed3"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vtc/resources/create/0.2"
+digest = "sha256:141e00502a636aa889c3e8c444e6331ad162e24e79d0e622e5c3ec03b7f08831"
 
 [[task]]
 slug = "vtc/resources/list"
-version = "0.1"
-type_uri = "https://trusttasks.org/spec/vtc/resources/list/0.1"
-digest = "sha256:2839f23dfbe6d11f510f69fe025c9eafe358c8092c8eea3f52102eda22b5fe24"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vtc/resources/list/0.2"
+digest = "sha256:ed55b864aaeccf31242f3b5d829ece6f0b66912eb91d38a364f80069655c4c9e"
 
 [[task]]
 slug = "vtc/resources/retire"
@@ -1894,9 +1894,9 @@ digest = "sha256:02ab2cd4c61cfdaa077979ad4fde075bddc9f44dc232a0c439f66de2d4c0fc7
 
 [[task]]
 slug = "vtc/resources/show"
-version = "0.1"
-type_uri = "https://trusttasks.org/spec/vtc/resources/show/0.1"
-digest = "sha256:24d529a7c477a00a43c1c9f4d0873b1486c57648009e7e045d6523b3c8e8a13b"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vtc/resources/show/0.2"
+digest = "sha256:dd3287d6ad8424ba5c2931dbaf22f47a7bf6f3dd2bf1725dbc031ae40e7db768"
 
 [[task]]
 slug = "vtc/resources/slots/list"
@@ -1906,9 +1906,9 @@ digest = "sha256:49a0d796f057c8177f3fc03f050a17daca2217c2af91929629c6a66a51c0c44
 
 [[task]]
 slug = "vtc/resources/update"
-version = "0.1"
-type_uri = "https://trusttasks.org/spec/vtc/resources/update/0.1"
-digest = "sha256:76433f6d37eb1b4168af57da00877d6a5385caa46e982eedf5b8c82eca9e346c"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vtc/resources/update/0.2"
+digest = "sha256:3851764fd1d28288cca3c6470332e0392178ee6b475f191db1a66c5b4634a12d"
 
 [[task]]
 slug = "vtc/roles/define"

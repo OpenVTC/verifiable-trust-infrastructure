@@ -19,23 +19,24 @@ use crate::common::signed::{admin, call, error_code, party_with_role, payload};
 use vti_specs::vtc::events as e;
 use vti_specs::vtc::resources as r;
 
-const CREATE_ERR_RESOURCES_OFF: &str = r::create::v0_1::error_codes::RESOURCES_OFF.code;
+const CREATE_ERR_RESOURCES_OFF: &str = r::create::v0_2::error_codes::RESOURCES_OFF.code;
 const CREATE_ERR_AVAILABILITY_INVALID: &str =
-    r::create::v0_1::error_codes::AVAILABILITY_INVALID.code;
-const CREATE_ERR_TIERS_INVALID: &str = r::create::v0_1::error_codes::TIERS_INVALID.code;
-const CREATE_ERR_LENGTH_INVALID: &str = r::create::v0_1::error_codes::LENGTH_INVALID.code;
-const UPDATE_ERR_RESOURCES_OFF: &str = r::update::v0_1::error_codes::RESOURCES_OFF.code;
-const UPDATE_ERR_RESOURCE_RETIRED: &str = r::update::v0_1::error_codes::RESOURCE_RETIRED.code;
+    r::create::v0_2::error_codes::AVAILABILITY_INVALID.code;
+const CREATE_ERR_TIERS_INVALID: &str = r::create::v0_2::error_codes::TIERS_INVALID.code;
+const CREATE_ERR_LENGTH_INVALID: &str = r::create::v0_2::error_codes::LENGTH_INVALID.code;
+const UPDATE_ERR_RESOURCES_OFF: &str = r::update::v0_2::error_codes::RESOURCES_OFF.code;
+const UPDATE_ERR_RESOURCE_RETIRED: &str = r::update::v0_2::error_codes::RESOURCE_RETIRED.code;
 const UPDATE_ERR_AVAILABILITY_INVALID: &str =
-    r::update::v0_1::error_codes::AVAILABILITY_INVALID.code;
-const UPDATE_ERR_TIERS_INVALID: &str = r::update::v0_1::error_codes::TIERS_INVALID.code;
-const UPDATE_ERR_LENGTH_INVALID: &str = r::update::v0_1::error_codes::LENGTH_INVALID.code;
+    r::update::v0_2::error_codes::AVAILABILITY_INVALID.code;
+const UPDATE_ERR_TIERS_INVALID: &str = r::update::v0_2::error_codes::TIERS_INVALID.code;
+const UPDATE_ERR_LENGTH_INVALID: &str = r::update::v0_2::error_codes::LENGTH_INVALID.code;
 const UPDATE_ERR_CAPACITY_BELOW_BOOKED: &str =
-    r::update::v0_1::error_codes::CAPACITY_BELOW_BOOKED.code;
+    r::update::v0_2::error_codes::CAPACITY_BELOW_BOOKED.code;
 const RETIRE_ERR_RESOURCES_OFF: &str = r::retire::v0_1::error_codes::RESOURCES_OFF.code;
 const RETIRE_ERR_RESOURCE_RETIRED: &str = r::retire::v0_1::error_codes::RESOURCE_RETIRED.code;
-const SHOW_ERR_PRESENTATION_INVALID: &str = r::show::v0_1::error_codes::PRESENTATION_INVALID.code;
-const LIST_ERR_PRESENTATION_INVALID: &str = r::list::v0_1::error_codes::PRESENTATION_INVALID.code;
+const SHOW_ERR_PRESENTATION_INVALID: &str = r::show::v0_2::error_codes::PRESENTATION_INVALID.code;
+const SHOW_NOT_FOUND: &str = r::show::v0_2::error_codes::NOT_FOUND.code;
+const LIST_ERR_PRESENTATION_INVALID: &str = r::list::v0_2::error_codes::PRESENTATION_INVALID.code;
 const SLOTS_ERR_RANGE_INVALID: &str = r::slots::list::v0_1::error_codes::RANGE_INVALID.code;
 const SLOTS_ERR_LENGTH_INVALID: &str = r::slots::list::v0_1::error_codes::LENGTH_INVALID.code;
 const SLOTS_ERR_NOT_STANDALONE: &str = r::slots::list::v0_1::error_codes::NOT_STANDALONE.code;
@@ -79,7 +80,11 @@ const SPLIT_ERR_RESOURCE_TAKEN: &str = e::series::split::v0_1::error_codes::RESO
 const SPEC: &str = "https://trusttasks.org/spec/";
 
 fn uri(task: &str) -> String {
-    format!("{SPEC}vtc/resources/{task}/0.1")
+    let v = match task {
+        "create" | "update" | "show" | "list" => "0.2",
+        _ => "0.1",
+    };
+    format!("{SPEC}vtc/resources/{task}/{v}")
 }
 
 fn events_uri(task: &str) -> String {
@@ -1262,7 +1267,7 @@ async fn every_resource_task_answers_its_declared_not_found() {
             "update",
             &boss,
             json!({ "resourceId": nowhere, "name": "x" }),
-            r::update::v0_1::error_codes::NOT_FOUND.code,
+            r::update::v0_2::error_codes::NOT_FOUND.code,
         ),
         (
             "retire",
@@ -1274,7 +1279,7 @@ async fn every_resource_task_answers_its_declared_not_found() {
             "show",
             &alice,
             json!({ "resourceId": nowhere }),
-            r::show::v0_1::error_codes::NOT_FOUND.code,
+            r::show::v0_2::error_codes::NOT_FOUND.code,
         ),
         (
             "slots/list",
@@ -1310,4 +1315,188 @@ async fn every_resource_task_answers_its_declared_not_found() {
         let (_, doc) = call(&tv, who, &uri(task), p).await;
         assert_eq!(tt_error_code(&doc), not_found, "{task}: {doc}");
     }
+}
+
+/// The handle a guest presents: the `_id` of the resource's guest link.
+fn code_of(link: &str) -> String {
+    link.rsplit_once("_id=")
+        .map(|(_, c)| c.to_string())
+        .unwrap_or_else(|| panic!("no handle in {link}"))
+}
+
+fn guest_workshop() -> Value {
+    let mut body = workshop();
+    body["tiers"] = json!([
+        { "tier": "members", "approvalRequired": false },
+        { "tier": "guests", "approvalRequired": true }
+    ]);
+    body
+}
+
+/// VTI-RES-013: a resource offering `guests` has a guest link, answered to its managers only,
+/// and a guest is placed in `guests` only by presenting its code.
+#[tokio::test]
+async fn vti_res_013_a_guest_link_shown_to_managers_only() {
+    let tv = community().await;
+    let boss = manager(&tv, None).await;
+    let alice = member(&tv).await;
+    let guest = Party::new();
+
+    // A resource without the guests tier has no link.
+    let plain = create(&tv, &boss, workshop()).await;
+    let (_, doc) = call(&tv, &boss, &uri("show"), json!({ "resourceId": plain })).await;
+    assert!(payload(&doc)["resource"].get("link").is_none(), "{doc}");
+
+    // One offering it does, from creation, and only managers are answered it.
+    let (status, doc) = call(&tv, &boss, &uri("create"), guest_workshop()).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let id = payload(&doc)["resource"]["resourceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let link = payload(&doc)["resource"]["link"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no link: {doc}"))
+        .to_string();
+    assert!(link.starts_with("https://"), "{link}");
+    let code = code_of(&link);
+    assert!(code.len() >= 43, "a code of at least 256 bits: {code}");
+    let (_, doc) = call(&tv, &alice, &uri("show"), json!({ "resourceId": id })).await;
+    assert!(payload(&doc)["resource"].get("link").is_none(), "{doc}");
+
+    // A guest with no code sees nothing; with it, this resource alone, and never its link.
+    let (status, _) = call(&tv, &guest, &uri("show"), json!({ "resourceId": id })).await;
+    assert_ne!(status, StatusCode::OK);
+    let (status, doc) = call(
+        &tv,
+        &guest,
+        &uri("show"),
+        json!({ "resourceId": id, "linkCode": code }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert!(payload(&doc)["resource"].get("link").is_none(), "{doc}");
+    let (_, doc) = call(&tv, &guest, &uri("list"), json!({ "linkCode": code })).await;
+    let listed = payload(&doc)["resources"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{doc}");
+    assert_eq!(listed[0]["resourceId"], id.as_str());
+    assert!(listed[0].get("link").is_none(), "{doc}");
+}
+
+/// VTI-RES-014: rotating issues a new link and revokes the old at once; a stale code proves
+/// nothing, bookings made with it stand, and withdrawing `guests` or retiring revokes the link.
+#[tokio::test]
+async fn vti_res_014_rotation_and_revocation() {
+    let tv = community().await;
+    let boss = manager(&tv, None).await;
+    let guest = Party::new();
+    let (_, doc) = call(&tv, &boss, &uri("create"), guest_workshop()).await;
+    let id = payload(&doc)["resource"]["resourceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let old = code_of(payload(&doc)["resource"]["link"].as_str().unwrap());
+
+    // A guest books with the current code.
+    let doc = book(
+        &tv,
+        &guest,
+        json!({ "resourceId": id, "start": stamp(at(3, 10)), "end": stamp(at(3, 11)), "linkCode": old }),
+    )
+    .await;
+    let held = booking_id(&doc);
+
+    // Rotation: a new link, the old one refused from then on.
+    let (status, doc) = call(
+        &tv,
+        &boss,
+        &uri("update"),
+        json!({ "resourceId": id, "rotateLink": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let new = code_of(payload(&doc)["resource"]["link"].as_str().unwrap());
+    assert_ne!(new, old);
+    let (_, doc) = call(
+        &tv,
+        &guest,
+        &uri("show"),
+        json!({ "resourceId": id, "linkCode": old }),
+    )
+    .await;
+    assert_eq!(tt_error_code(&doc), SHOW_NOT_FOUND, "{doc}");
+    let doc = book(
+        &tv,
+        &guest,
+        json!({ "resourceId": id, "start": stamp(at(4, 10)), "end": stamp(at(4, 11)), "linkCode": old }),
+    )
+    .await;
+    assert!(
+        payload(&doc).get("booking").is_none(),
+        "a stale code books nothing: {doc}"
+    );
+    let (status, _) = call(
+        &tv,
+        &guest,
+        &uri("show"),
+        json!({ "resourceId": id, "linkCode": new }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The booking made with the old code stands.
+    let (_, doc) = call(
+        &tv,
+        &boss,
+        &uri("bookings/list"),
+        json!({ "resourceId": id, "from": stamp(at(0, 0)), "to": stamp(at(30, 0)) }),
+    )
+    .await;
+    let bookings = payload(&doc)["bookings"].as_array().unwrap();
+    assert!(
+        bookings.iter().any(|b| b["bookingId"] == held.as_str()),
+        "{doc}"
+    );
+
+    // Rotating without the guests tier is refused.
+    let plain = create(&tv, &boss, workshop()).await;
+    let (_, doc) = call(
+        &tv,
+        &boss,
+        &uri("update"),
+        json!({ "resourceId": plain, "rotateLink": true }),
+    )
+    .await;
+    assert_eq!(tt_error_code(&doc), UPDATE_ERR_TIERS_INVALID, "{doc}");
+
+    // Withdrawing guests revokes the link; offering it again issues a new one.
+    let (_, doc) = call(
+        &tv,
+        &boss,
+        &uri("update"),
+        json!({ "resourceId": id, "tiers": [{ "tier": "members" }] }),
+    )
+    .await;
+    assert!(payload(&doc)["resource"].get("link").is_none(), "{doc}");
+    let (_, doc) = call(
+        &tv,
+        &guest,
+        &uri("show"),
+        json!({ "resourceId": id, "linkCode": new }),
+    )
+    .await;
+    assert_eq!(tt_error_code(&doc), SHOW_NOT_FOUND, "{doc}");
+    let (_, doc) = call(
+        &tv,
+        &boss,
+        &uri("update"),
+        json!({ "resourceId": id, "tiers": guest_workshop()["tiers"].clone() }),
+    )
+    .await;
+    let again = code_of(payload(&doc)["resource"]["link"].as_str().unwrap());
+    assert!(again != new && again != old);
+
+    // Retiring revokes it.
+    let (_, doc) = call(&tv, &boss, &uri("retire"), json!({ "resourceId": id })).await;
+    assert!(payload(&doc)["resource"].get("link").is_none(), "{doc}");
 }

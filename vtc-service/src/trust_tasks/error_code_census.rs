@@ -5967,61 +5967,61 @@ fn resource_witnesses() -> Vec<Witness> {
     use vti_specs::vtc as s;
     let mut out = vec![
         witness!(
-            s::resources::create::v0_1::error_codes::RESOURCES_OFF,
+            s::resources::create::v0_2::error_codes::RESOURCES_OFF,
             crate::trust_tasks::community_event_tasks::resources::CREATE_ERR_RESOURCES_OFF,
             "resources.rs",
             "vti_res_002_resource_refusals"
         ),
         witness!(
-            s::resources::create::v0_1::error_codes::AVAILABILITY_INVALID,
+            s::resources::create::v0_2::error_codes::AVAILABILITY_INVALID,
             crate::trust_tasks::community_event_tasks::resources::CREATE_ERR_AVAILABILITY_INVALID,
             "resources.rs",
             "vti_res_002_resource_refusals"
         ),
         witness!(
-            s::resources::create::v0_1::error_codes::TIERS_INVALID,
+            s::resources::create::v0_2::error_codes::TIERS_INVALID,
             crate::trust_tasks::community_event_tasks::resources::CREATE_ERR_TIERS_INVALID,
             "resources.rs",
             "vti_res_002_resource_refusals"
         ),
         witness!(
-            s::resources::create::v0_1::error_codes::LENGTH_INVALID,
+            s::resources::create::v0_2::error_codes::LENGTH_INVALID,
             crate::trust_tasks::community_event_tasks::resources::CREATE_ERR_LENGTH_INVALID,
             "resources.rs",
             "vti_res_002_resource_refusals"
         ),
         witness!(
-            s::resources::update::v0_1::error_codes::RESOURCES_OFF,
+            s::resources::update::v0_2::error_codes::RESOURCES_OFF,
             crate::trust_tasks::community_event_tasks::resources::UPDATE_ERR_RESOURCES_OFF,
             "resources.rs",
             "vti_res_002_resource_refusals"
         ),
         witness!(
-            s::resources::update::v0_1::error_codes::RESOURCE_RETIRED,
+            s::resources::update::v0_2::error_codes::RESOURCE_RETIRED,
             crate::trust_tasks::community_event_tasks::resources::UPDATE_ERR_RESOURCE_RETIRED,
             "resources.rs",
             "vti_res_002_resource_refusals"
         ),
         witness!(
-            s::resources::update::v0_1::error_codes::AVAILABILITY_INVALID,
+            s::resources::update::v0_2::error_codes::AVAILABILITY_INVALID,
             crate::trust_tasks::community_event_tasks::resources::UPDATE_ERR_AVAILABILITY_INVALID,
             "resources.rs",
             "vti_res_002_resource_refusals"
         ),
         witness!(
-            s::resources::update::v0_1::error_codes::TIERS_INVALID,
+            s::resources::update::v0_2::error_codes::TIERS_INVALID,
             crate::trust_tasks::community_event_tasks::resources::UPDATE_ERR_TIERS_INVALID,
             "resources.rs",
             "vti_res_002_resource_refusals"
         ),
         witness!(
-            s::resources::update::v0_1::error_codes::LENGTH_INVALID,
+            s::resources::update::v0_2::error_codes::LENGTH_INVALID,
             crate::trust_tasks::community_event_tasks::resources::UPDATE_ERR_LENGTH_INVALID,
             "resources.rs",
             "vti_res_002_resource_refusals"
         ),
         witness!(
-            s::resources::update::v0_1::error_codes::CAPACITY_BELOW_BOOKED,
+            s::resources::update::v0_2::error_codes::CAPACITY_BELOW_BOOKED,
             crate::trust_tasks::community_event_tasks::resources::UPDATE_ERR_CAPACITY_BELOW_BOOKED,
             "resources.rs",
             "vti_res_002_resource_refusals"
@@ -6039,13 +6039,13 @@ fn resource_witnesses() -> Vec<Witness> {
             "vti_res_002_resource_refusals"
         ),
         witness!(
-            s::resources::show::v0_1::error_codes::PRESENTATION_INVALID,
+            s::resources::show::v0_2::error_codes::PRESENTATION_INVALID,
             crate::trust_tasks::community_event_tasks::resources::SHOW_ERR_PRESENTATION_INVALID,
             "resources.rs",
             "vti_res_051_a_resource_as_the_caller_may_see_it"
         ),
         witness!(
-            s::resources::list::v0_1::error_codes::PRESENTATION_INVALID,
+            s::resources::list::v0_2::error_codes::PRESENTATION_INVALID,
             crate::trust_tasks::community_event_tasks::resources::LIST_ERR_PRESENTATION_INVALID,
             "resources.rs",
             "vti_res_051_a_resource_as_the_caller_may_see_it"
@@ -6234,9 +6234,9 @@ fn resource_witnesses() -> Vec<Witness> {
         };
     }
     not_found![
-        update::v0_1,
+        update::v0_2,
         retire::v0_1,
-        show::v0_1,
+        show::v0_2,
         slots::list::v0_1,
         bookings::book::v0_1,
         bookings::decide::v0_1,
