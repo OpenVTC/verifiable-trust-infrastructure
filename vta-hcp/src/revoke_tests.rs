@@ -472,3 +472,49 @@ async fn hcp_6_2_2_an_ended_grants_token_hash_is_pruned_and_still_invalid() {
         );
     }
 }
+
+/// HCP 8.2, 6.2.4, question 59: the `revocation.notified` row carries the
+/// attempts the notice took and the latest `useUntil` among the copies
+/// disclosed under the grant, so a person's app reads this grant's outcome
+/// from the log; `hcp/audit/read` answers both in the event's `data`.
+#[tokio::test]
+async fn hcp_8_2_revocation_notified_carries_attempts_and_last_use_until() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let (issued, notice) = revoked_with_notice(&h, "t-data", now).await;
+    for _ in 0..2 {
+        crate::notify::attempted(&h.stores, &notice).await.unwrap();
+    }
+    VtaHcp
+        .notice_answered(
+            &h.ctx(&client_origin(AGENT), now),
+            &notice,
+            NoticeAnswer::Acknowledged,
+        )
+        .await
+        .unwrap();
+
+    let gid = issued.grant.grant_id.to_string();
+    let expected = rows(&h, HcpEventKind::ContextRead)
+        .await
+        .into_iter()
+        .filter(|r| r.event.grant_id.as_ref().map(|g| g.as_str()) == Some(gid.as_str()))
+        .filter_map(|r| r.event.use_until)
+        .max();
+    assert!(expected.is_some(), "the disclosure recorded its useUntil");
+
+    let notified = rows(&h, HcpEventKind::RevocationNotified).await;
+    assert_eq!(notified.len(), 1);
+    let e = &notified[0].event;
+    assert_eq!(e.outcome, EventOutcome::Delivered);
+    assert_eq!(e.attempts, Some(2));
+    assert_eq!(e.use_until, expected);
+
+    let admin = client_origin(ADMIN);
+    let json = crate::audit::event_json(&h.ctx(&admin, now), &by(&admin), &notified[0])
+        .await
+        .unwrap();
+    assert_eq!(json["data"]["outcome"], "delivered");
+    assert_eq!(json["data"]["attempts"], 2);
+    assert!(json["data"]["lastUseUntil"].is_string());
+}

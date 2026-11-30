@@ -1535,6 +1535,8 @@
       },
       {
         "data": {
+          "attempts": 1,
+          "lastUseUntil": "<time>",
           "noticeId": "urn:uuid:id-28",
           "outcome": "delivered"
         },

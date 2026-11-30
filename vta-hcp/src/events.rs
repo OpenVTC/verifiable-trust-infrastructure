@@ -213,6 +213,10 @@ pub struct HcpEvent {
     /// The notice concerned (`revocation.notified`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_id: Option<NoticeId>,
+    /// How many attempts the notice took (`revocation.notified`, HCP 8.2,
+    /// 6.2.4): counted by the provider over its pushes, the last included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u32>,
     /// For a denial, the typed cause (the error's `Debug`), never sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
@@ -243,6 +247,7 @@ impl HcpEvent {
             modality: None,
             acr: None,
             notice_id: None,
+            attempts: None,
             refusal: None,
             security_alert: false,
         }
@@ -339,6 +344,13 @@ impl HcpEvent {
     #[must_use]
     pub fn with_notice(mut self, notice: &NoticeId) -> Self {
         self.notice_id = Some(notice.clone());
+        self
+    }
+
+    /// How many attempts a revocation notice took (`revocation.notified`).
+    #[must_use]
+    pub fn with_attempts(mut self, attempts: u32) -> Self {
+        self.attempts = Some(attempts);
         self
     }
 }

@@ -160,8 +160,12 @@ pub(crate) async fn event_json(
             .modality
             .as_ref()
             .map(|m| json!({ "modality": m, "acr": e.acr })),
+        // HCP 8.2, 6.2.4: `outcome`, `attempts` and `lastUseUntil` (question 59
+        // reads this grant's notice outcome from here); `noticeId` is ours.
         HcpEventKind::RevocationNotified => Some(json!({
             "outcome": e.outcome.as_str(),
+            "attempts": e.attempts,
+            "lastUseUntil": e.use_until.map(at),
             "noticeId": e.notice_id.as_ref().map(|n| n.as_str()),
         })),
         _ => None,
