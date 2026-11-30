@@ -618,14 +618,17 @@ needs:
 |---|---|
 | `main` | **Yes — the default for everything**: features, fixes, docs, refactors. Branch from `origin/main` (`feat/…`, `fix/…`, `docs/…`). |
 | `nightly` | **Never.** A bot fast-forwards it to the last fully green `main` commit. |
-| `release/<name>` (Eucalyptus, Fig, …) | **Not directly, as a rule.** A fix lands on `main` first; then label the merged PR `backport release/<name>` and `backport.yml` opens the cherry-pick PR. Open one by hand only when the code no longer exists on `main` — base it on `origin/release/<name>` and say why in the description. |
+| `release/<name>` (Eucalyptus, Fig, …) | **Not directly, as a rule.** A fix lands on `main` first; then label the merged PR `backport release/<name>` and `backport.yml` opens the cherry-pick PR. Open one by hand (label `release-direct`) only when the code no longer exists on `main`, or to carry a run of dependent merged PRs as `git cherry-pick -x` commits — base it on `origin/release/<name>` and say why in the description. |
 | `release-plz-*`, `release-prep/*`, `release-cut/*` | **Never** — bots and release scripts open these. |
 
 Rules for anything that does land on a release branch:
 
-- **Fixes, security changes and docs only.** No features. No breaking change
-  to a published crate — `prepare-release-branch.py` refuses one
-  (`cargo semver-checks --release-type patch`); rework the fix to keep the API.
+- **Fixes, security changes and docs; features only when the maintainers
+  decide a named release needs them** (a named release keeps the repositories in
+  step — RELEASES.md). Never a breaking change to a published crate —
+  `prepare-release-branch.py` refuses any major-level `cargo semver-checks`
+  failure; minor-level ones (additions, deprecations) pass. Rework the change to
+  keep the API.
 - **Never edit `version =` or `RELEASE`** — only the *Prepare a named release*
   workflow does, same as the Release PR on `main`.
 - **Never edit `releases/*.toml`** — `cut-release.py` writes it. Each one gives

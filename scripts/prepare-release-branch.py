@@ -7,14 +7,18 @@ so it would derive a version from code the branch does not contain. (Its
 publish step is fine: that checks the exact `name@version`, so the same
 `publish.yml` job publishes from `release/**` as from main.)
 
-A release branch only ever takes patches, so the rule is simple enough to own:
+A release branch only ever publishes patch versions, so the rule is simple
+enough to own:
 
   * a published crate whose directory — or the root Cargo.toml it inherits
     from — changed since its last tag (`<crate>-v<version>`) gets the next
     patch version;
-  * that patch must be API-compatible — `cargo semver-checks --release-type
-    patch` against the published version, refused otherwise (a breaking change
-    belongs on main, not in a patch release);
+  * that patch must not break the API — `cargo semver-checks --release-type
+    patch` against the published version, refused on any major-level failure (a
+    breaking change belongs on main, not in a point release). Minor-level
+    failures — an addition or a new `#[deprecated]` that a point release
+    carrying a feature brings — are allowed and listed in the PR body
+    (RELEASES.md: a point release may carry features, never a breaking change);
   * its CHANGELOG gains an entry from the commits that touched it (git-cliff,
     same `cliff.toml` as main);
   * `RELEASE` moves on, in the project's tag convention (the tags Aspen to
@@ -44,6 +48,9 @@ REPO_URL = "https://github.com/OpenVTC/verifiable-trust-infrastructure"
 # VTI-<Name>, VTI-<Name>-RC-<n>, VTI-<Name>-R<n>: the convention of every
 # release tag before this tooling existed (VTI-Dogwood-RC-1, VTI-Dogwood-R1).
 RELEASE_RE = re.compile(r"^VTI-([A-Z][a-z]+)(?:-RC-(\d+)|-R(\d+))?$")
+# cargo-semver-checks' summary of a failed check, e.g. "semver requires new
+# minor version: 0 major and 1 minor checks failed".
+SEMVER_SUMMARY_RE = re.compile(r"(\d+) major and (\d+) minor checks? failed")
 
 
 def run(*cmd, check=True):
@@ -71,6 +78,18 @@ def next_release(current, kind):
 def next_patch(v):
     major, minor, patch = (int(x) for x in v.split("-")[0].split("."))
     return f"{major}.{minor}.{patch + 1}"
+
+
+def semver_verdict(output):
+    """(breaking, minor_lints) for a failed `cargo semver-checks` run.
+
+    Breaking unless the summary says no major-level check failed: a run that
+    failed without a summary (a build error) is refused, never waved through.
+    """
+    m = SEMVER_SUMMARY_RE.search(output)
+    if not m or int(m.group(1)):
+        return True, []
+    return False, sorted(set(re.findall(r"--- failure (\w+):", output)))
 
 
 def changed_since_tag(name, version, crate_dir):
@@ -150,7 +169,7 @@ def main():
 
     # Check every candidate before touching anything, so a refusal leaves the
     # tree as it was.
-    refused = []
+    refused, minor = [], []
     for name, old, new, *_ in bumps:
         print(f"semver-checks {name}: {old} -> {new} (patch)")
         check = run(
@@ -159,9 +178,15 @@ def main():
             check=False,
         )
         if check.returncode:
-            refused.append(f"{name}: {check.stdout[-2000:]}{check.stderr[-2000:]}")
+            output = check.stdout + check.stderr
+            breaking, lints = semver_verdict(output)
+            if breaking:
+                refused.append(f"{name}: {check.stdout[-2000:]}{check.stderr[-2000:]}")
+            else:
+                print(f"  {name}: minor-level only ({', '.join(lints)}): allowed")
+                minor.append((name, lints))
     if refused:
-        print("A patch release cannot carry a breaking change. Revert the backport, or", file=sys.stderr)
+        print("A point release cannot carry a breaking change. Revert the backport, or", file=sys.stderr)
         print("rework it so the API stays compatible:\n", file=sys.stderr)
         for r in refused:
             print(r, file=sys.stderr)
@@ -184,8 +209,16 @@ def main():
         branch = "release/" + RELEASE_RE.match(target).group(1).lower()
         lines = [f"Prepares **{target}** on `{branch}`.", ""]
         if bumps:
-            lines += ["Crates this publishes (API-compatible patches, checked):", ""]
+            lines += ["Crates this publishes (no breaking change, checked):", ""]
             lines += [f"- `{n}` {o} → {nv}" for n, o, nv, *_ in bumps]
+        if minor:
+            lines += [
+                "",
+                "Minor-level semver changes these patches carry (additions or deprecations,",
+                "allowed in a point release — RELEASES.md):",
+                "",
+            ]
+            lines += [f"- `{n}`: {', '.join(f'`{l}`' for l in lints)}" for n, lints in minor]
         else:
             lines += ["No published crate changed; this release ships deployables only."]
         lines += [
