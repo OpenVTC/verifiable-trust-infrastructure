@@ -414,6 +414,31 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     // the confirmation the verbs `decline` and `hide` carry elsewhere.
     ("vtc/badges/mine/decline", Risk::Mutating),
     ("vtc/badges/mine/hide", Risk::Mutating),
+    // Events and scheduling. `cancel` is a mutation elsewhere (`auth/oob/cancel`,
+    // a parked action); here it ends an event every registrant was told of, or a
+    // booking the other party holds, and none has a task that undoes it: a
+    // host confirms it, as `delete`.
+    ("vtc/events/cancel", Risk::Destructive),
+    ("vtc/booking/bookings/cancel", Risk::Destructive),
+    ("vta/events/cancel", Risk::Destructive),
+    // `vtc/events/report`: a member files a report on an event with the
+    // community's administrators (VTI-EVT-081). The verb `report` reads
+    // elsewhere (`vta/attestation/config-report`); this one writes a record
+    // that names the reporter, so it is not `--read-only`.
+    ("vtc/events/report", Risk::Mutating),
+    // `vta/pcs/member/attest`: signs an events document as the principal's
+    // persona, or by a key made for it alone with an attestation from their
+    // class credential (VTI-EVT-213, 230). Key authority exercised — and it
+    // spends nothing, unlike the vetter's `vta/pcs/attest` the verb is placed for.
+    ("vta/pcs/member/attest", Risk::Sensitive),
+    // `vta/calendar/feeds/create`: the feed's address is returned once, and
+    // anyone holding it reads the principal's calendar (VTI-CAL-050, 051): a
+    // bearer capability, emitted.
+    ("vta/calendar/feeds/create", Risk::Sensitive),
+    // `vta/calendar/busy/share`: starts a standing disclosure of the
+    // principal's busy times to a booking page (VTI-CAL-060) — disclosure to a
+    // third party on the principal's behalf, approved per call.
+    ("vta/calendar/busy/share", Risk::Sensitive),
 ];
 
 /// Final-segment verbs that only ever read.
@@ -1231,6 +1256,61 @@ mod tests {
         );
         assert_eq!(classify(KEYS_SIGN), Risk::Sensitive);
         assert_eq!(classify(ACL_GRANT), Risk::Sensitive);
+    }
+
+    /// Events, calendar and booking: the placements the verb alone would get
+    /// wrong, held so a reordering of the verb tables cannot undo them, and
+    /// every read in those families held to `ReadOnly` (a `--read-only`
+    /// assistant can answer "what's on my calendar" and nothing else).
+    #[test]
+    fn events_calendar_and_booking_are_placed_by_what_they_do() {
+        let at = |slug: &str| {
+            let uri = vti_specs::schema_index::type_uris()
+                .filter(|u| !u.contains('#'))
+                .find(|u| slug_of(u) == Some(slug))
+                .unwrap_or_else(|| panic!("{slug} is not pinned"));
+            classify(uri)
+        };
+        for slug in [
+            "vtc/events/cancel",
+            "vtc/booking/bookings/cancel",
+            "vta/events/cancel",
+            "vtc/events/delete",
+            "vtc/booking/pages/delete",
+            "vta/events/delete",
+            "vtc/events/registrations/withdraw",
+            "vta/calendar/feeds/revoke",
+        ] {
+            assert_eq!(at(slug), Risk::Destructive, "{slug}");
+        }
+        for slug in [
+            "vta/pcs/member/attest",
+            "vta/calendar/feeds/create",
+            "vta/calendar/busy/share",
+        ] {
+            assert_eq!(at(slug), Risk::Sensitive, "{slug}");
+        }
+        for slug in [
+            "vtc/events/report",
+            "vtc/events/registrations/register",
+            "vtc/booking/bookings/book",
+            "vtc/events/polls/answer",
+            "vtc/booking/pages/hosts/accept",
+        ] {
+            assert_eq!(at(slug), Risk::Mutating, "{slug}");
+        }
+        for slug in [
+            "vtc/events/list",
+            "vtc/events/show",
+            "vtc/events/mine/list",
+            "vtc/booking/slots/list",
+            "vtc/booking/pages/show",
+            "vta/calendar/list",
+            "vta/calendar/export",
+            "vta/events/list",
+        ] {
+            assert_eq!(at(slug), Risk::ReadOnly, "{slug}");
+        }
     }
 
     #[test]

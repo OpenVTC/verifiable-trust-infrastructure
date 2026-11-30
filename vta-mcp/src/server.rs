@@ -47,7 +47,7 @@ use serde_json::{Value, json};
 use vta_sdk::agent_session::AgentSession;
 use vta_sdk::error::VtaError;
 use vta_sdk::protocols::key_management::sign::SignAlgorithm;
-use vti_mcp_common::guard::{Decision, Guard, Risk, classify, never_bridged};
+use vti_mcp_common::guard::{Decision, Guard, Risk, classify, glob_match, never_bridged, slug_of};
 use vti_mcp_common::observability::{CallRecord, Recorder, redact_call};
 use vti_mcp_common::tool_error::{CallFailure, ToolError};
 
@@ -201,6 +201,89 @@ fn family_of(type_uri: &str) -> Option<&str> {
         .then_some(family)
 }
 
+/// Exactly the set `vta_call` can invoke, sorted — ALL_URIS minus the
+/// REST-routed (pre-login auth + attestation) operations, and minus the
+/// families no bridge carries (`hcp/*`, refused by the guard whatever the
+/// flags).
+fn dispatchable_uris() -> Vec<&'static str> {
+    let mut uris = vta_sdk::trust_tasks::dispatch_routed_uris();
+    uris.retain(|uri| never_bridged(uri).is_none());
+    uris.sort_unstable();
+    uris
+}
+
+/// A version's components, for ordering `0.10` after `0.9`.
+fn version_key(type_uri: &str) -> Vec<u64> {
+    type_uri
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .map(|n| n.parse().unwrap_or(0))
+        .collect()
+}
+
+/// Whether `uri` is the newest version of its task that `vta_call` can reach
+/// — the one an assistant should send. An older one stays dispatchable for
+/// clients that still send it (the migration window), never as the default.
+fn is_latest(uri: &str, dispatchable: &[&str]) -> bool {
+    let Some(family) = family_of(uri) else {
+        return true;
+    };
+    let mine = version_key(uri);
+    !dispatchable
+        .iter()
+        .any(|other| family_of(other) == Some(family) && version_key(other) > mine)
+}
+
+/// What an operation is for, in a few words an assistant can search: the
+/// families this bridge's users ask for by name. Everything else is labelled
+/// by its slug's first segments.
+fn family_label(slug: &str) -> String {
+    const NAMED: &[(&str, &str)] = &[
+        (
+            "vta/calendar/",
+            "calendar: the principal's calendar across communities",
+        ),
+        (
+            "vta/events/",
+            "hosted events: events the principal hosts as a persona",
+        ),
+        (
+            "vta/pcs/member/",
+            "anonymous and persona event registration (PCS)",
+        ),
+        (
+            "vta/pcs/",
+            "predicate credentials: hidden vetting and voting",
+        ),
+    ];
+    if let Some((_, label)) = NAMED.iter().find(|(prefix, _)| slug.starts_with(prefix)) {
+        return (*label).to_string();
+    }
+    let mut parts = slug.split('/');
+    match (parts.next(), parts.next()) {
+        (Some("vta"), Some(second)) => format!("vta/{second}"),
+        (Some(first), _) => first.to_string(),
+        _ => slug.to_string(),
+    }
+}
+
+/// The pinned specification's own description of the request — never a
+/// hand-written one. `None` for an unpinnable framework specification.
+fn spec_description(uri: &str) -> Option<String> {
+    let entry = vta_sdk::specs::schema_index::entry(uri)?;
+    let schema: Value = serde_json::from_str(entry.schema?).ok()?;
+    let text = schema.get("description")?.as_str()?;
+    // The framework's closing sentence names the outer document's members —
+    // true of every task and no help in choosing one.
+    let text = text
+        .split(" The outer document members are owned by the framework")
+        .next()
+        .unwrap_or(text);
+    Some(text.trim().to_string())
+}
+
 /// Check `operation` against what the VTA said it serves (#2594).
 ///
 /// `None` when it is served — or when nothing can be said, so the call goes
@@ -311,6 +394,15 @@ pub struct DeviceHeartbeatParams {
     /// Updated platform string, if changed.
     #[serde(default)]
     pub platform: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct ListOperationsParams {
+    /// Slug-glob patterns, ORed: `vta/calendar/*` for the principal's
+    /// calendar, `vta/events/*` for events the VTA hosts, `vault/*`, or an
+    /// exact slug (`vta/calendar/list`). Omit for everything.
+    #[serde(default)]
+    pub patterns: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1027,12 +1119,18 @@ impl VtaMcp {
     }
 
     #[tool(
-        description = "List every VTA operation reachable via `vta_call` — the catalog of \
+        description = "List the VTA operations reachable via `vta_call` — the catalog of \
                        dispatcher-routed Trust Task URIs (contexts, keys, acl, did-management, \
-                       webvh, did-templates, device, vault, seeds, audit, backup, discovery, …), \
-                       each with the risk class this bridge assigns it and whether its local \
-                       policy would allow, confirm or refuse it. Pre-login auth and attestation \
-                       are excluded (handled by the bridge itself / not vta_call-able).",
+                       webvh, did-templates, device, vault, seeds, audit, backup, discovery, \
+                       the principal's calendar `vta/calendar/*`, events the principal hosts \
+                       `vta/events/*`, the PCS engine `vta/pcs/*`, …), each with its \
+                       description from the pinned specification, whether it is the newest \
+                       version the VTA dispatches (`latest`), the risk class this bridge assigns \
+                       it and whether its local policy would allow, confirm or refuse it. \
+                       Narrow with slug globs: `vta/calendar/*` answers \"what's on my \
+                       calendar\" (`vta/calendar/list`), `vta/events/*` \"host an event\". \
+                       Pre-login auth and attestation are excluded (handled by the bridge \
+                       itself / not vta_call-able).",
         annotations(
             title = "List VTA operations",
             read_only_hint = true,
@@ -1043,38 +1141,64 @@ impl VtaMcp {
     )]
     async fn vta_list_operations(
         &self,
+        Parameters(p): Parameters<ListOperationsParams>,
         peer: Peer<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let call = match self
-            .begin("vta_list_operations", None, json!({}), &peer)
+            .begin(
+                "vta_list_operations",
+                None,
+                json!({ "patterns": p.patterns }),
+                &peer,
+            )
             .await
         {
             Ok(call) => call,
             Err(refused) => return *refused,
         };
-        call.finish(Ok::<_, ToolError>(self.operations_catalog()))
+        let patterns: Vec<&str> = p.patterns.iter().map(String::as_str).collect();
+        call.finish(Ok::<_, ToolError>(self.operations_catalog_for(&patterns)))
     }
 
-    /// The catalog `vta_call` can reach, annotated with this bridge's own view
-    /// of each entry. Shared with the `vta://operations` resource.
+    /// The whole catalog `vta_call` can reach. Shared with the
+    /// `vta://operations` resource.
     fn operations_catalog(&self) -> Value {
-        // Exactly the set `vta_call` can invoke — ALL_URIS minus the REST-routed
-        // (pre-login auth + attestation) operations, and minus the families no
-        // bridge carries (`hcp/*`, refused by the guard whatever the flags).
-        let mut uris = vta_sdk::trust_tasks::dispatch_routed_uris();
-        uris.retain(|uri| never_bridged(uri).is_none());
-        uris.sort_unstable();
+        self.operations_catalog_for(&[])
+    }
+
+    /// The catalog `vta_call` can reach, narrowed to slugs matching any of
+    /// `patterns` (all of it when empty), annotated with this bridge's own view
+    /// of each entry.
+    fn operations_catalog_for(&self, patterns: &[&str]) -> Value {
+        let uris = dispatchable_uris();
         let operations: Vec<Value> = uris
-            .into_iter()
+            .iter()
+            .filter(|uri| {
+                patterns.is_empty()
+                    || slug_of(uri).is_some_and(|slug| patterns.iter().any(|p| glob_match(p, slug)))
+            })
             .map(|uri| {
-                json!({
+                let mut entry = json!({
                     "operation": uri,
                     "risk": classify(uri).label(),
                     "policy": self.guard.decide(uri).label(),
-                })
+                    "latest": is_latest(uri, &uris),
+                });
+                if let Some(slug) = slug_of(uri) {
+                    entry["slug"] = json!(slug);
+                    entry["family"] = json!(family_label(slug));
+                }
+                if let Some(description) = spec_description(uri) {
+                    entry["description"] = json!(description);
+                }
+                entry
             })
             .collect();
-        json!({ "policy": self.guard.summary(), "operations": operations })
+        json!({
+            "policy": self.guard.summary(),
+            "count": operations.len(),
+            "operations": operations,
+        })
     }
 
     #[tool(
@@ -1612,6 +1736,54 @@ mod tests {
         assert!(
             ops.iter()
                 .any(|o| o["policy"] == json!("deny") && o["risk"] == json!("destructive"))
+        );
+    }
+
+    /// "What's on my calendar?" is answerable from the catalog: the calendar
+    /// family narrows by glob, each entry carries the specification's own
+    /// description, and exactly one version of each task is `latest` — the
+    /// one to send (`vta/calendar/list/0.3`, not the migration-window 0.1).
+    #[test]
+    fn the_catalog_narrows_to_the_calendar_and_marks_the_version_to_send() {
+        let catalog = bridge().operations_catalog_for(&["vta/calendar/*"]);
+        let ops = catalog["operations"].as_array().unwrap();
+        assert!(!ops.is_empty());
+        for op in ops {
+            assert!(
+                op["slug"].as_str().unwrap().starts_with("vta/calendar/"),
+                "{op}"
+            );
+            assert!(
+                op["description"].as_str().is_some_and(|d| !d.is_empty()),
+                "{op}"
+            );
+            assert!(
+                op["family"].as_str().unwrap().starts_with("calendar"),
+                "{op}"
+            );
+        }
+        let list = |v: &str| {
+            ops.iter()
+                .find(|o| {
+                    o["operation"].as_str()
+                        == Some(&format!(
+                            "https://trusttasks.org/spec/vta/calendar/list/{v}"
+                        ))
+                })
+                .unwrap_or_else(|| panic!("vta/calendar/list/{v} missing"))
+                .clone()
+        };
+        assert_eq!(list("0.3")["latest"], json!(true));
+        assert_eq!(list("0.1")["latest"], json!(false));
+        // Glob narrowing is by slug: a `vta/events/*` pattern brings nothing of
+        // the calendar back.
+        let hosted = bridge().operations_catalog_for(&["vta/events/*"]);
+        assert!(
+            hosted["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|o| o["slug"].as_str().unwrap().starts_with("vta/events/"))
         );
     }
 

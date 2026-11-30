@@ -31,8 +31,10 @@ operator guides describe, and the action list.
 
 | Tool | What it does | Risk class |
 |---|---|---|
-| `vtc_list_operations` | The catalog of every Trust Task `vtc_call` can send — read from the pinned specification bundles, never hand-written: description, risk class, **this bridge's policy decision**, and (once the community has been asked) whether it serves the task. `detail: "full"` adds the payload schema and declared error codes | read-only |
-| `vtc_call` | Send any pinned operation by Type URI with a JSON payload. A result with `status: "parked"` is not a failure (§2.3) | *per operation* |
+| `vtc_list_operations` | The catalog of every Trust Task `vtc_call` can send — read from the pinned specification bundles, never hand-written: description, `latest` (the newest version pinned, the one to send), risk class, **this bridge's policy decision**, (once the community has been asked) whether it serves the task, a `family` for the events, booking and boards families, and `signer` / `signWith` for the operations this bridge must not sign itself (§1.1). `detail: "full"` adds the payload schema and declared error codes | read-only |
+| `vtc_call` | Send any pinned operation by Type URI with a JSON payload. A result with `status: "parked"` is not a failure (§2.3). An operation another party must sign is refused locally with `needsAnotherSigner` and the path that signs it (§1.1) | *per operation* |
+| `vtc_prepare_document` | Build the unsigned request document for an operation someone other than this bridge signs — validated against the pinned schema, addressed to this community; signs and sends nothing (§1.1) | read-only |
+| `vtc_send_signed` | Send a request document the member's VTA signed to the community **unchanged**, over its HTTPS door and never this bridge's own session (§1.1) | *per operation* |
 | `vtc_supported_tasks` | What the connected community serves (`trust-task-discovery/0.4`) | read-only |
 | `vtc_whoami` | What the community knows of this identity (`auth/whoami`), beside the configured identity | read-only |
 | `vtc_status` | What this bridge is: identity, community, transport and whether it is reaching the community, how MCP is served, policy, counters, recent calls | read-only |
@@ -56,6 +58,8 @@ built against:
 | `vtc://guide/directory` | [Member directory](member-directory.md) |
 | `vtc://guide/admin-access` | [Administrators, roles and consent](admin-access.md) |
 | `vtc://guide/badges` | [Member badges](badges.md) |
+| `vtc://guide/events` | [Community events, meetings and scheduling polls](events.md) |
+| `vtc://guide/booking` | [Booking pages](booking.md) |
 
 **Prompts.** One per multi-step job, each an ordered brief: the preconditions
 to check, the tasks to send in order, which of them **park** on the action
@@ -77,6 +81,48 @@ to the pinned index).
 Every tool carries MCP **tool annotations**; a test asserts each agrees with
 the shared classifier's verdict on the operation the tool sends, so they cannot
 drift.
+
+### 1.1 Events, booking and scheduling
+
+Every community events, meetings, polls, attachments, booking-page and board
+operation is in the catalog the moment it is pinned (a census test holds
+every pinned version of `vtc/events/*`, `vtc/booking/*`, `vtc/boards/*` and
+`vtc/resources/*` to it, with exactly one marked `latest`). What an assistant
+is asked, and where to start:
+
+| Asked | Start with |
+|---|---|
+| "What events are coming up?" / "What am I registered for?" | `vtc/events/list`, `vtc/events/mine/list` |
+| "Register me" / "Withdraw me" | `vtc/events/registrations/register`, `withdraw` |
+| "Find a time for the working group" | `vtc/events/polls/create`, `answer`, `close` |
+| "Book a meeting with Alice" | `vtc/booking/pages/list`, `vtc/booking/slots/list`, `vtc/booking/bookings/book` |
+| "Run the meeting" | `vtc/events/meeting/*`: agenda, quorum, motions, minutes, action items |
+| Hosting | `vtc/events/create`, `publish`, `invitations/send`, `checkin/*`, `attachments/*` |
+
+Cancelling an event or a booking, and deleting either, classify as
+**destructive** and are confirmed under the default `--confirm`; a report on an
+event is a mutation, not a read.
+
+**What this bridge does not sign.** A few operations are made by the member's
+VTA, or signed as a persona or with the member's own key; signed by this
+bridge they would be refused — and an anonymous one would have named the
+member first. `vtc_call` refuses them locally with `needsAnotherSigner` and the
+path in `next`; the catalog shows the same as `signer` / `signWith`:
+
+| Operation | Who signs | The path |
+|---|---|---|
+| `vtc/events/anonymous/{register,withdraw,checkin}` | a key the VTA makes for that document, with an attestation from the member's class credential (VTI-EVT-213 – 215) | `vta-mcp`: `vta_call vta/pcs/member/attest`, then `vtc_send_signed` with what it returns |
+| `vtc/events/personas/register` | the persona (VTI-EVT-230) | `vta_call vta/pcs/member/attest` (`personaRegister`), then `vtc_send_signed` |
+| `vtc/events/classes/enrol` | the member, carrying the PCS engine's blinded requests (VTI-EVT-212) | `vta_call vta/pcs/member/enrol-request`, `vtc_send_signed`, then `vta/pcs/member/enrol-accept` with the answer |
+| `vtc/events/personas/withdraw` | the persona | `vtc_prepare_document` (issuer: the persona), `vta_call keys/sign-document` (proofPurpose `authentication`), `vtc_send_signed` |
+| `vtc/booking/pages/hosts/{accept,leave}` | the member's own key — never the portal's (VTI-BKG-061, 066); refused locally only after a member sign-in | `vtc_prepare_document` (issuer: the member), `vta_call keys/sign-document`, `vtc_send_signed` |
+| `vtc/boards/anonymous/*` | a key the VTA makes, with an attestation (VTI-EVT-252) | none yet: `vta/pcs/member/attest/0.1` has no board operation |
+
+`vtc_send_signed` posts the document unchanged to the community's HTTPS
+Trust Task door, never over this bridge's session, so nothing attributes it to
+the bridge's DID. VTI-EVT-214 asks for a pause between the VTA making an
+anonymous document and sending it; the bridge cannot know how long ago the VTA
+made it, so leave one.
 
 ---
 
@@ -662,6 +708,10 @@ error, so the model reads it: a JSON body with a stable `error` kind
 ---
 
 ## 11. Not built yet
+
+- **Anonymous board posts** (`vtc/boards/anonymous/*`): the member's VTA
+  attests each one, and `vta/pcs/member/attest/0.1` has no operation for a
+  board post; a version that does has to be specified and pinned first.
 
 - **Approving someone else's action** is a decision signed by your own DID,
   which a delegated key may not sign: use the console, your wallet or

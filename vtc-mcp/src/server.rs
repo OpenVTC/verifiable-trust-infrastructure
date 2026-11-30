@@ -363,6 +363,10 @@ struct CatalogEntry {
     uri: &'static str,
     slug: &'static str,
     version: &'static str,
+    /// The newest version of its task this bridge pins — the one to send,
+    /// where the community serves it. An older one stays for a community that
+    /// has not moved yet.
+    latest: bool,
     description: String,
     schema: Value,
     error_codes: Vec<&'static str>,
@@ -377,7 +381,8 @@ fn catalog() -> &'static [CatalogEntry] {
             .filter(|uri| !uri.contains('#'))
             .collect();
         uris.sort_unstable();
-        uris.into_iter()
+        let mut entries = uris
+            .into_iter()
             .filter_map(|uri| {
                 let entry = vti_specs::schema_index::entry(uri)?;
                 let slug = slug_of(uri)?;
@@ -399,13 +404,81 @@ fn catalog() -> &'static [CatalogEntry] {
                     uri,
                     slug,
                     version,
+                    latest: false,
                     description,
                     schema,
                     error_codes,
                 })
             })
-            .collect()
+            .collect::<Vec<_>>();
+        // Mark the newest version of each slug.
+        let mut newest: std::collections::HashMap<&str, Vec<u64>> = Default::default();
+        for e in &entries {
+            let v = version_key(e.version);
+            let slot = newest.entry(e.slug).or_default();
+            if v > *slot {
+                *slot = v;
+            }
+        }
+        for e in &mut entries {
+            e.latest = newest.get(e.slug) == Some(&version_key(e.version));
+        }
+        entries
     })
+}
+
+/// A version's components, for ordering `0.10` after `0.9`.
+fn version_key(version: &str) -> Vec<u64> {
+    version.split('.').map(|n| n.parse().unwrap_or(0)).collect()
+}
+
+/// What a family is for, in the words an assistant is asked in — the events,
+/// calendar and booking families by name. `None` for the rest, whose slug
+/// says enough.
+fn family_label(slug: &str) -> Option<&'static str> {
+    const NAMED: &[(&str, &str)] = &[
+        (
+            "vtc/events/meeting/",
+            "meetings: agenda, chair and secretary, quorum, motions, minutes, action items",
+        ),
+        (
+            "vtc/events/polls/",
+            "scheduling polls: find a time for an event",
+        ),
+        (
+            "vtc/events/attachments/",
+            "event attachments: the event's room, board, election and materials",
+        ),
+        (
+            "vtc/events/anonymous/",
+            "anonymous event registration (signed by the member's VTA)",
+        ),
+        (
+            "vtc/events/personas/",
+            "persona event registration (signed by the member's VTA)",
+        ),
+        (
+            "vtc/events/",
+            "community events: list, show, register, invite, host, check in",
+        ),
+        (
+            "vtc/booking/",
+            "booking pages: book a meeting with a member, team pages, slots",
+        ),
+        (
+            "vtc/resources/",
+            "bookable resources: rooms and equipment the community lends",
+        ),
+        (
+            "vtc/boards/anonymous/",
+            "anonymous posts to an event's board",
+        ),
+        ("vtc/boards/", "community boards: ideas and notes"),
+    ];
+    NAMED
+        .iter()
+        .find(|(prefix, _)| slug.starts_with(prefix))
+        .map(|(_, label)| *label)
 }
 
 /// MCP server bridging to one community, as one identity.
@@ -714,10 +787,12 @@ impl VtcMcp {
         payload: Value,
     ) -> Result<Value, ToolError> {
         let client = self.client()?;
-        let served = self.served.read().await.clone();
-        if let Some(served) = served
-            && let Some(refusal) = check_served(operation, &served)
-        {
+        // An operation this bridge's key must not sign is refused before
+        // anything is sent, naming the path that signs it (`signers`).
+        if let Some(refusal) = self.signer_refusal(operation).await {
+            return Err(refusal);
+        }
+        if let Some(refusal) = self.served_refusal(operation).await {
             return Err(refusal);
         }
         outcome(
@@ -726,15 +801,28 @@ impl VtcMcp {
         )
     }
 
+    /// The refusal for an operation the community said it does not serve;
+    /// `None` when it does, or when it has not been asked.
+    pub(crate) async fn served_refusal(&self, operation: &str) -> Option<ToolError> {
+        let served = self.served.read().await.clone()?;
+        check_served(operation, &served)
+    }
+
     #[tool(
         description = "List the community operations `vtc_call` can send — every pinned Trust \
-                       Task (groups, boards, elections, rooms, directory, members, join \
-                       requests, roles, acl, policy, notifications, backup, …), each with its \
-                       description from the specification, its risk class, this bridge's local \
-                       policy decision (allow / confirm / deny) and, once known, whether the \
-                       connected community serves it. Narrow with slug globs such as \
-                       'vtc/groups/*'; ask for detail 'full' to get an operation's payload \
-                       schema and declared error codes before calling it.",
+                       Task (events and meetings, booking pages, boards, groups, elections, \
+                       rooms, directory, members, join requests, roles, acl, policy, \
+                       notifications, backup, …), each with its description from the \
+                       specification, whether it is the newest version this bridge pins \
+                       (`latest`), its risk class, this bridge's local policy decision (allow / \
+                       confirm / deny), once known whether the connected community serves it, \
+                       and — for the few this bridge must not sign itself — `signer` and \
+                       `signWith`, the path that does. Narrow with slug globs: \
+                       'vtc/events/*' (list my events: vtc/events/mine/list; register; \
+                       invite; host), 'vtc/events/polls/*' (find a time), 'vtc/booking/*' \
+                       (book a meeting with a member), 'vtc/groups/*'. Ask for detail 'full' \
+                       to get an operation's payload schema and declared error codes before \
+                       calling it.",
         annotations(
             title = "List community operations",
             read_only_hint = true,
@@ -787,11 +875,19 @@ impl VtcMcp {
                     "operation": e.uri,
                     "slug": e.slug,
                     "version": e.version,
+                    "latest": e.latest,
                     "description": e.description,
                     "risk": classify(e.uri).label(),
                     "policy": self.guard.decide(e.uri).label(),
                     "served": served.as_ref().map(|s| s.iter().any(|u| u == e.uri)),
                 });
+                if let Some(family) = family_label(e.slug) {
+                    entry["family"] = json!(family);
+                }
+                if let Some((signer, path)) = crate::signers::rule_for(e.uri) {
+                    entry["signer"] = json!(signer.label());
+                    entry["signWith"] = json!(path);
+                }
                 if full {
                     entry["payloadSchema"] = e.schema.clone();
                     entry["errorCodes"] = json!(e.error_codes);
@@ -814,7 +910,11 @@ impl VtcMcp {
                        this bridge will allow. A result with status 'parked' means the \
                        community needs other administrators' approval: nothing failed, do not \
                        resend, follow the named action. Subject to this identity's standing at \
-                       the community, and to the bridge's own local policy.",
+                       the community, and to the bridge's own local policy. An operation this \
+                       bridge must not sign itself (anonymous or persona event registration, a \
+                       team-page host's own act after a member sign-in) is refused with \
+                       'needsAnotherSigner' and the path that signs it: the member's VTA \
+                       signs, vtc_send_signed sends.",
         annotations(
             title = "Send any community operation",
             read_only_hint = false,
@@ -1009,7 +1109,7 @@ impl VtcMcp {
     }
 }
 
-#[tool_handler(router = (Self::tool_router() + Self::workflow_router() + Self::signin_router()))]
+#[tool_handler(router = (Self::tool_router() + Self::workflow_router() + Self::signin_router() + Self::signer_router()))]
 impl ServerHandler for VtcMcp {
     /// Up to `2025-11-25`, never `2026-07-28`. Confirmation (`--confirm`) and
     /// `vtc_actions_decide` ask the human with a server-to-client elicitation
@@ -1285,7 +1385,10 @@ mod tests {
 
     #[test]
     fn tool_router_exposes_the_expected_tools() {
-        let router = VtcMcp::tool_router() + VtcMcp::workflow_router() + VtcMcp::signin_router();
+        let router = VtcMcp::tool_router()
+            + VtcMcp::workflow_router()
+            + VtcMcp::signin_router()
+            + VtcMcp::signer_router();
         let expected = [
             "vtc_sign_in",
             "vtc_sign_in_finish",
@@ -1307,6 +1410,8 @@ mod tests {
             "vtc_actions_show",
             "vtc_actions_decide",
             "vtc_actions_cancel",
+            "vtc_prepare_document",
+            "vtc_send_signed",
         ];
         let have: Vec<String> = router
             .list_all()
@@ -1357,18 +1462,25 @@ mod tests {
         ("vtc_sign_in_finish", Some(vtc_client::signin::task::REDEEM)),
         ("vtc_sign_in_cancel", Some(vtc_client::signin::task::CANCEL)),
         ("vtc_enrol_signing_key", Some(crate::signin::ENROLL)),
+        // Builds a document locally; signs and sends nothing.
+        ("vtc_prepare_document", None),
+        // Classified per call, from the document's own type, as `vtc_call`.
+        ("vtc_send_signed", None),
     ];
 
     /// The tools that never leave the process and only read.
-    const LOCAL_READS: &[&str] = &["vtc_list_operations", "vtc_status"];
+    const LOCAL_READS: &[&str] = &["vtc_list_operations", "vtc_status", "vtc_prepare_document"];
 
     /// Hosts render `readOnlyHint` and some gate on it, so each annotation is
     /// checked against the shared classifier's verdict on the URI the tool
     /// actually sends.
     #[test]
     fn tool_annotations_agree_with_the_risk_classifier() {
-        for tool in
-            (VtcMcp::tool_router() + VtcMcp::workflow_router() + VtcMcp::signin_router()).list_all()
+        for tool in (VtcMcp::tool_router()
+            + VtcMcp::workflow_router()
+            + VtcMcp::signin_router()
+            + VtcMcp::signer_router())
+        .list_all()
         {
             let annotations = tool
                 .annotations
@@ -1506,6 +1618,123 @@ mod tests {
         assert_eq!(document["payload"], payload);
         assert_eq!(document["recipient"], VTC_DID);
         assert!(document["proof"].is_object());
+    }
+
+    #[tokio::test]
+    async fn vti_evt_214_a_document_the_vta_signed_is_sent_unchanged_and_never_by_vtc_call() {
+        // The anonymous registration the member's VTA made: refused by
+        // `vtc_call` before anything is sent (nothing listens yet).
+        let unreachable = Arc::new(VtcClient::with_key(
+            "http://127.0.0.1:9/v1",
+            VTC_DID,
+            holder(),
+        ));
+        let bridge = VtcMcp::new(
+            unreachable,
+            identity(),
+            Guard::default(),
+            Arc::new(Recorder::default()),
+        );
+        let anon = "https://trusttasks.org/spec/vtc/events/anonymous/register/0.1";
+        let err = bridge.call_operation(anon, json!({})).await.unwrap_err();
+        assert_eq!(err.to_json()["error"], json!("needsAnotherSigner"));
+
+        // The same document, signed by the VTA, goes out byte-for-byte.
+        let (base, served) = one_shot_vtc(
+            "200 OK",
+            reply_doc(
+                &format!("{anon}#response"),
+                json!({ "registrationState": "going" }),
+            ),
+        )
+        .await;
+        let client = Arc::new(VtcClient::with_key(&base, VTC_DID, holder()));
+        let bridge = VtcMcp::new(
+            client,
+            identity(),
+            Guard::default(),
+            Arc::new(Recorder::default()),
+        );
+        let signed = json!({
+            "id": "urn:uuid:4d2c3f4e-1b2a-4c3d-8e9f-0a1b2c3d4e5f",
+            "type": anon,
+            "issuer": "did:key:z6MkoneTimeKeyMadeByTheVta",
+            "recipient": VTC_DID,
+            "issuedAt": "2026-11-29T00:00:00Z",
+            "payload": { "eventId": "evt_0123456789abcdef" },
+            "proof": { "type": "DataIntegrityProof", "proofValue": "zSig" },
+        });
+        let answer = bridge.send_presigned(&signed).await.unwrap();
+        assert_eq!(answer["registrationState"], json!("going"));
+        assert_eq!(served.await.unwrap(), signed, "sent unchanged");
+
+        // A document addressed elsewhere, or unsigned, is never sent.
+        let mut elsewhere = signed.clone();
+        elsewhere["recipient"] = json!("did:web:another.example");
+        assert!(bridge.send_presigned(&elsewhere).await.is_err());
+    }
+
+    /// Census over the scheduling families: every pinned request version of
+    /// events, booking, boards and (once pinned) resources is in the catalog,
+    /// exactly one version of each task is marked `latest`, and each carries a
+    /// family an assistant can search by.
+    #[tokio::test]
+    async fn the_catalog_carries_every_scheduling_task_with_one_version_to_send() {
+        const FAMILIES: &[&str] = &[
+            "vtc/events/",
+            "vtc/booking/",
+            "vtc/boards/",
+            "vtc/resources/",
+        ];
+        let bridge = bridge();
+        let catalog = bridge
+            .operations_catalog(
+                &[
+                    "vtc/events/*",
+                    "vtc/booking/*",
+                    "vtc/boards/*",
+                    "vtc/resources/*",
+                ],
+                false,
+            )
+            .await;
+        let ops = catalog["operations"].as_array().unwrap();
+        let listed: Vec<&str> = ops.iter().filter_map(|o| o["operation"].as_str()).collect();
+        let pinned: Vec<&str> = vti_specs::schema_index::type_uris()
+            .filter(|u| !u.contains('#'))
+            .filter(|u| slug_of(u).is_some_and(|s| FAMILIES.iter().any(|f| s.starts_with(f))))
+            .collect();
+        assert!(pinned.len() > 100, "only {} pinned", pinned.len());
+        for uri in &pinned {
+            assert!(listed.contains(uri), "{uri} is pinned but not catalogued");
+        }
+        let mut latest: std::collections::HashMap<&str, usize> = Default::default();
+        for op in ops {
+            assert!(op["family"].is_string(), "{op}");
+            if op["latest"] == json!(true) {
+                *latest.entry(op["slug"].as_str().unwrap()).or_default() += 1;
+            }
+        }
+        for op in ops {
+            let slug = op["slug"].as_str().unwrap();
+            assert_eq!(
+                latest.get(slug),
+                Some(&1),
+                "{slug} has no single latest version"
+            );
+        }
+        // The anonymous registration names the VTA's path in the catalog itself.
+        let anon = ops
+            .iter()
+            .find(|o| o["slug"] == json!("vtc/events/anonymous/register"))
+            .expect("anonymous registration catalogued");
+        assert_eq!(anon["signer"], json!("memberVta"));
+        assert!(
+            anon["signWith"]
+                .as_str()
+                .unwrap()
+                .contains("vtc_send_signed")
+        );
     }
 
     #[tokio::test]
