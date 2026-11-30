@@ -81,21 +81,31 @@ The tags keep the convention every release before this tooling used
   make one.
 
 "Supported" means fixes for security problems and for defects that break a
-deployment are backported and released. Features never are.
+deployment are backported and released. Features may be too: a named release is
+what keeps the repositories it spans in step, so when work that several of them
+depend on lands after the cut, it goes out as a point release of the current
+named release rather than waiting for the next one (VTI-Fig-R1 took the member
+portal's room chat this way).
 
 ## What goes on a release branch
 
-**Fix on `main` first, then backport.** Label the merged PR
+**Land on `main` first, then backport.** Label the merged PR
 `backport release/<name>` (one label per target branch); `backport.yml` opens the
 cherry-pick as a PR on that branch, as a draft carrying the conflict if it does
-not apply cleanly. Only fix on the release branch directly when the code there
-no longer exists on `main`: a maintainer adds the `release-direct` label to that
-PR, and its description says why.
+not apply cleanly. A PR made on the release branch by hand carries the
+`release-direct` label, added by a maintainer, and its description says why:
+when the code there no longer exists on `main`, or when a run of merged PRs that
+build on one another goes over as one PR of `git cherry-pick -x` commits (it
+names each PR it carries) rather than as a chain of backports each waiting on
+the last.
 
-A release branch takes fixes, security changes and docs. It never takes a
-feature, and it **cannot** take a breaking change to a published crate:
-`prepare-release-branch.py` runs `cargo semver-checks --release-type patch` and
-refuses. Rework the fix to keep the API, or leave it on `main`.
+A release branch takes fixes, security changes, docs and — when the
+maintainers decide a named release needs it — features. It **cannot** take a
+breaking change to a published crate: `prepare-release-branch.py` runs
+`cargo semver-checks --release-type patch` and refuses on any major-level
+failure. Minor-level failures (an addition, a new `#[deprecated]`) are allowed
+and listed in the prep PR. Rework the change to keep the API, or leave it on
+`main`.
 
 The `branch rules` check (`check-branch-rules.py`) holds all of this: a PR into
 `release/**` is a bot backport, a prep PR or labelled `release-direct`; only the
