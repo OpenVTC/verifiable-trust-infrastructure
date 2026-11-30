@@ -538,8 +538,11 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // Each request draws fresh blinding state and replaces the last for its classes, so a
     // retry must get the original document, whose answer the kept state unblinds.
     (trust_tasks::TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1, Keyed),
+    // 0.2 adds a feedback form's class (VTI-EVT-295): fresh blinding state each time too.
+    (trust_tasks::TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_2, Keyed),
     // A repeat finds no enrolment in flight; keyed so it gets the original answer.
     (trust_tasks::TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_1, Keyed),
+    (trust_tasks::TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_2, Keyed),
     // Each execution is a new attestation under a new one-time key: keyed so a retry is
     // answered with the same document rather than a second one the community would take as
     // another document.

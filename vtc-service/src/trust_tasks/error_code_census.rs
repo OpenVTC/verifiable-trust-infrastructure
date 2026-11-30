@@ -95,6 +95,143 @@ macro_rules! witness {
 /// VTI-EVT-210 – 232): bound only with `vetting-pcs`, and witnessed only there.
 #[cfg(feature = "vetting-pcs")]
 fn anonymous_event_witnesses() -> Vec<Witness> {
+    let mut out = anonymous_seat_witnesses();
+    out.extend(anonymous_event_witnesses_before_seats());
+    out
+}
+
+/// Seats in an anonymous event's sessions (`vtc/events/sessions/seats/anonymous/*`,
+/// VTI-EVT-309).
+#[cfg(feature = "vetting-pcs")]
+fn anonymous_seat_witnesses() -> Vec<Witness> {
+    use crate::trust_tasks::community_event_tasks::sessions::anonymous_seats as c;
+    use vti_specs::vtc::events::sessions::seats::anonymous as s;
+    vec![
+        witness!(
+            s::reserve::v0_1::error_codes::EVENTS_OFF,
+            c::SEAT_ANON_RESERVE_ERR_EVENTS_OFF,
+            "community_events_anonymous.rs",
+            "vti_evt_309_anonymous_seats_are_refused_where_they_do_not_fit"
+        ),
+        witness!(
+            s::reserve::v0_1::error_codes::NOT_FOUND,
+            c::SEAT_ANON_RESERVE_ERR_NOT_FOUND,
+            "community_events_anonymous.rs",
+            "vti_evt_309_anonymous_seats_are_refused_where_they_do_not_fit"
+        ),
+        witness!(
+            s::reserve::v0_1::error_codes::NOT_ANONYMOUS,
+            c::SEAT_ANON_RESERVE_ERR_NOT_ANONYMOUS,
+            "community_events_anonymous.rs",
+            "vti_evt_309_anonymous_seats_are_refused_where_they_do_not_fit"
+        ),
+        witness!(
+            s::reserve::v0_1::error_codes::ATTESTATION_INVALID,
+            c::SEAT_ANON_RESERVE_ERR_ATTESTATION_INVALID,
+            "community_events_anonymous.rs",
+            "vti_evt_309_anonymous_seats_are_refused_where_they_do_not_fit"
+        ),
+        witness!(
+            s::reserve::v0_1::error_codes::CLASS_NOT_IN_AUDIENCE,
+            c::SEAT_ANON_RESERVE_ERR_CLASS_NOT_IN_AUDIENCE,
+            "community_events_anonymous.rs",
+            "vti_evt_309_anonymous_seats_are_refused_where_they_do_not_fit"
+        ),
+        witness!(
+            s::reserve::v0_1::error_codes::ATTESTATION_REPLAYED,
+            c::SEAT_ANON_RESERVE_ERR_ATTESTATION_REPLAYED,
+            "community_events_anonymous.rs",
+            "vti_evt_309_anonymous_seats_are_refused_where_they_do_not_fit"
+        ),
+        witness!(
+            s::reserve::v0_1::error_codes::SIGNER_KNOWN,
+            c::SEAT_ANON_RESERVE_ERR_SIGNER_KNOWN,
+            "community_events_anonymous.rs",
+            "vti_evt_309_anonymous_seats_are_refused_where_they_do_not_fit"
+        ),
+        witness!(
+            s::reserve::v0_1::error_codes::NOT_GOING,
+            c::SEAT_ANON_RESERVE_ERR_NOT_GOING,
+            "community_events_anonymous.rs",
+            "vti_evt_309_an_anonymous_registrant_holds_a_seat_by_tag"
+        ),
+        witness!(
+            s::reserve::v0_1::error_codes::SESSION_CANCELLED,
+            c::SEAT_ANON_RESERVE_ERR_SESSION_CANCELLED,
+            "community_events_anonymous.rs",
+            "vti_evt_309_an_anonymous_registrant_holds_a_seat_by_tag"
+        ),
+        witness!(
+            s::reserve::v0_1::error_codes::NO_SEATS,
+            c::SEAT_ANON_RESERVE_ERR_NO_SEATS,
+            "community_events_anonymous.rs",
+            "vti_evt_309_an_anonymous_registrant_holds_a_seat_by_tag"
+        ),
+        witness!(
+            s::reserve::v0_1::error_codes::SESSION_FULL,
+            c::SEAT_ANON_RESERVE_ERR_SESSION_FULL,
+            "community_events_anonymous.rs",
+            "vti_evt_309_an_anonymous_registrant_holds_a_seat_by_tag"
+        ),
+        witness!(
+            s::reserve::v0_1::error_codes::SEAT_OVERLAP,
+            c::SEAT_ANON_RESERVE_ERR_SEAT_OVERLAP,
+            "community_events_anonymous.rs",
+            "vti_evt_309_an_anonymous_registrant_holds_a_seat_by_tag"
+        ),
+        witness!(
+            s::reserve::v0_1::error_codes::SESSION_ENDED,
+            c::SEAT_ANON_RESERVE_ERR_SESSION_ENDED,
+            "community_events_anonymous.rs",
+            "vti_evt_309_an_anonymous_registrant_holds_a_seat_by_tag"
+        ),
+        witness!(
+            s::release::v0_1::error_codes::EVENTS_OFF,
+            c::SEAT_ANON_RELEASE_ERR_EVENTS_OFF,
+            "community_events_anonymous.rs",
+            "vti_evt_309_anonymous_seats_are_refused_where_they_do_not_fit"
+        ),
+        witness!(
+            s::release::v0_1::error_codes::NOT_FOUND,
+            c::SEAT_ANON_RELEASE_ERR_NOT_FOUND,
+            "community_events_anonymous.rs",
+            "vti_evt_309_anonymous_seats_are_refused_where_they_do_not_fit"
+        ),
+        witness!(
+            s::release::v0_1::error_codes::NOT_ANONYMOUS,
+            c::SEAT_ANON_RELEASE_ERR_NOT_ANONYMOUS,
+            "community_events_anonymous.rs",
+            "vti_evt_309_anonymous_seats_are_refused_where_they_do_not_fit"
+        ),
+        witness!(
+            s::release::v0_1::error_codes::ATTESTATION_INVALID,
+            c::SEAT_ANON_RELEASE_ERR_ATTESTATION_INVALID,
+            "community_events_anonymous.rs",
+            "vti_evt_309_anonymous_seats_are_refused_where_they_do_not_fit"
+        ),
+        witness!(
+            s::release::v0_1::error_codes::CLASS_NOT_IN_AUDIENCE,
+            c::SEAT_ANON_RELEASE_ERR_CLASS_NOT_IN_AUDIENCE,
+            "community_events_anonymous.rs",
+            "vti_evt_309_anonymous_seats_are_refused_where_they_do_not_fit"
+        ),
+        witness!(
+            s::release::v0_1::error_codes::ATTESTATION_REPLAYED,
+            c::SEAT_ANON_RELEASE_ERR_ATTESTATION_REPLAYED,
+            "community_events_anonymous.rs",
+            "vti_evt_309_anonymous_seats_are_refused_where_they_do_not_fit"
+        ),
+        witness!(
+            s::release::v0_1::error_codes::SIGNER_KNOWN,
+            c::SEAT_ANON_RELEASE_ERR_SIGNER_KNOWN,
+            "community_events_anonymous.rs",
+            "vti_evt_309_anonymous_seats_are_refused_where_they_do_not_fit"
+        ),
+    ]
+}
+
+#[cfg(feature = "vetting-pcs")]
+fn anonymous_event_witnesses_before_seats() -> Vec<Witness> {
     use vti_specs::vtc as s;
     vec![
         witness!(

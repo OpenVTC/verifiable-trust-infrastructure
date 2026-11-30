@@ -7,10 +7,13 @@
 //! as (VTI-CAL-081, 083). A seat is audited by the session's reference; the agenda never is
 //! (VTI-CAL-084).
 //!
-//! An `anonymous` event's seat is made with the attestation operation `seatReserve` and
-//! returned to the client (VTI-CAL-083). An anonymous registration is never named by the
-//! community, so the calendar holds no `going` registration for such an event and `add` answers
-//! `notGoing` for it until the anonymous path is served.
+//! An `anonymous` event's seat is made with the attestation operation `seatReserve` (or
+//! `seatRelease`) by the member's events engine and returned to the client as `document`, which
+//! sends it from a connection that does not name the member (VTI-CAL-083, VTI-EVT-214); the item
+//! holds the seat as `requested`. An anonymous registration is never named by the community, so
+//! the calendar holds no `going` entry for such an event: `add` reads the event to learn its
+//! roster is `anonymous`, and leaves whether the registration holding the tag is `going` to the
+//! community, which refuses the seat request `notGoing` where it is not.
 
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -25,6 +28,7 @@ use super::{
 use crate::auth::AuthClaims;
 use crate::operations::agenda::{self as ag, AgendaItem, Asked, Seat};
 use crate::operations::calendar as cal;
+use crate::operations::pcs_member::Operation;
 use crate::server::AppState;
 
 /// The context the payload names: one the caller has standing in, and one the VTA holds.
@@ -153,17 +157,61 @@ pub(in crate::trust_tasks) async fn handle_agenda_add(
         Ok(e) => e,
         Err(e) => return app_error_to_reject(&doc, e),
     };
+    // An anonymous registration is never named by the community, so the calendar holds no
+    // `going` entry for an anonymous event: that event is read as the community shows it, and
+    // its seat is the community's to refuse (VTI-CAL-083).
+    let mut anonymous: Option<Value> = None;
     if entry.as_ref().is_none_or(|e| e.status() != "going") {
-        return reject_declared(
-            &doc,
-            t::error_codes::NOT_GOING,
-            "a session goes on the agenda only for an event you are going to",
-        );
+        match ag::anonymous_event(state, &auth_bg, &m, &event).await {
+            Ok(Some(ev)) => anonymous = Some(ev),
+            Ok(None) | Err(Asked::Refused(_)) | Err(Asked::Answered(_)) => {
+                return reject_declared(
+                    &doc,
+                    t::error_codes::NOT_GOING,
+                    "a session goes on the agenda only for an event you are going to",
+                );
+            }
+            Err(Asked::Unreachable(why)) => {
+                return reject_declared(
+                    &doc,
+                    t::error_codes::COMMUNITY_UNREACHABLE,
+                    format!("the community did not answer: {why}"),
+                );
+            }
+        }
     }
     // Item 3.
     let mut seat = Seat::None;
     let mut session_now = read;
-    if reserve {
+    let mut document = None;
+    if reserve && let Some(ev) = &anonymous {
+        if !ag::has_seats(&session_now) {
+            return reject_declared(
+                &doc,
+                t::error_codes::NO_SEATS,
+                "this session has no seats: anyone going to the event may come",
+            );
+        }
+        // Made here, sent by the client from a connection that does not name the member
+        // (VTI-EVT-214): the seat is requested until the community's answer is read back.
+        match anonymous_seat(
+            state,
+            auth,
+            &ctx,
+            &community,
+            ev,
+            &session,
+            Operation::SeatReserve,
+        )
+        .await
+        {
+            Ok(d) => {
+                document = Some(d);
+                seat = Seat::Requested;
+            }
+            Err(e) => return app_error_to_reject(&doc, e),
+        }
+    } else if reserve {
         if !ag::has_seats(&session_now) {
             return reject_declared(
                 &doc,
@@ -217,17 +265,62 @@ pub(in crate::trust_tasks) async fn handle_agenda_add(
         return app_error_to_reject(&doc, e);
     }
     // Item 5: a seat, by the session's reference; never the agenda itself.
-    if seat == Seat::Held {
+    if seat != Seat::None {
         audit(
             state,
-            "calendar.agenda.seat.reserve",
+            if seat == Seat::Held {
+                "calendar.agenda.seat.reserve"
+            } else {
+                "calendar.agenda.seat.request"
+            },
             &auth.did,
             Some(&ctx),
             &format!("session {session}"),
         )
         .await;
     }
-    respond::<t::Response>(&doc, json!({ "item": item.to_wire(entry.as_ref()) }))
+    let mut out = json!({ "item": item.to_wire(entry.as_ref()) });
+    if let Some(d) = document {
+        out["document"] = d;
+    }
+    respond::<t::Response>(&doc, out)
+}
+
+/// The signed `vtc/events/sessions/seats/anonymous/{reserve,release}` document for `session` of
+/// the anonymous event `ev`, made by the member's events engine with a key made for it alone
+/// (VTI-CAL-083, VTI-EVT-309). Never sent from here.
+async fn anonymous_seat(
+    state: &AppState,
+    auth: &AuthClaims,
+    ctx: &str,
+    community: &str,
+    ev: &Value,
+    session: &str,
+    operation: Operation,
+) -> Result<Value, vti_common::error::AppError> {
+    let caller = crate::operations::pcs::Caller {
+        did: &auth.did,
+        channel: super::TRANSPORT_TRUST_TASK,
+    };
+    crate::operations::pcs_member::attest(
+        state,
+        &caller,
+        auth,
+        ctx,
+        community,
+        ev,
+        operation,
+        &json!({ "sessionId": session }),
+        None,
+    )
+    .await
+    .map(|(document, _tag)| document)
+    .map_err(|e| match e {
+        crate::operations::pcs::PcsError::App(a) => a,
+        other => vti_common::error::AppError::Validation(format!(
+            "the member's events engine cannot make the seat request: {other}"
+        )),
+    })
 }
 
 /// `vta/calendar/agenda/remove/0.1` (items 1 – 3).
@@ -305,6 +398,46 @@ pub(in crate::trust_tasks) async fn handle_agenda_remove(
             }
         }
     }
+    // On an anonymous event the release is made here and returned for the client to send
+    // (VTI-CAL-083): the community never learns whose seat it was.
+    let mut document = None;
+    if item.seat == Seat::Requested && !keep {
+        let m = cal::Membership {
+            community: item.community.clone(),
+            identifier: item.identifier.clone(),
+        };
+        let ev = match ag::anonymous_event(state, &ag::acting_as(&ctx), &m, &event).await {
+            Ok(Some(ev)) => ev,
+            Ok(None) | Err(Asked::Refused(_)) | Err(Asked::Answered(_)) => {
+                return reject_declared(
+                    &doc,
+                    t::error_codes::NOT_FOUND,
+                    "the community no longer shows this session's anonymous event",
+                );
+            }
+            Err(Asked::Unreachable(why)) => {
+                return reject_declared(
+                    &doc,
+                    t::error_codes::COMMUNITY_UNREACHABLE,
+                    format!("the community did not answer: {why}"),
+                );
+            }
+        };
+        match anonymous_seat(
+            state,
+            auth,
+            &ctx,
+            &item.community,
+            &ev,
+            &session,
+            Operation::SeatRelease,
+        )
+        .await
+        {
+            Ok(d) => document = Some(d),
+            Err(e) => return app_error_to_reject(&doc, e),
+        }
+    }
     // Item 3.
     if let Err(e) = ag::remove(ks, &item).await {
         return app_error_to_reject(&doc, e);
@@ -322,6 +455,9 @@ pub(in crate::trust_tasks) async fn handle_agenda_remove(
     let mut out = json!({ "removed": true });
     if item.seat == Seat::Held && !keep {
         out["seatReleased"] = json!(released);
+    }
+    if let Some(d) = document {
+        out["document"] = d;
     }
     respond::<t::Response>(&doc, out)
 }

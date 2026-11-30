@@ -126,6 +126,22 @@ pub(crate) const SIGNER_RULES: &[(&str, Signer, &str)] = &[
          board's anonymous event and the withdrawal naming boardId) on the member's VTA, then \
          vtc_send_signed with the document it returns",
     ),
+    // VTI-EVT-309: attest 0.2 makes a seat in a session of an anonymous event, bound to the
+    // session's event and signed by a key made for that one document.
+    (
+        "vtc/events/sessions/seats/anonymous/reserve",
+        Signer::VtaMade,
+        "vta_call vta/pcs/member/attest/0.2 (operation seatReserve, with event set to the \
+         session's anonymous event and the payload naming sessionId) on the member's VTA, then \
+         vtc_send_signed with the document it returns",
+    ),
+    (
+        "vtc/events/sessions/seats/anonymous/release",
+        Signer::VtaMade,
+        "vta_call vta/pcs/member/attest/0.2 (operation seatRelease, with event set to the \
+         session's anonymous event and the payload naming sessionId) on the member's VTA, then \
+         vtc_send_signed with the document it returns",
+    ),
     (
         "vtc/events/feedback/enrol",
         Signer::VtaMade,

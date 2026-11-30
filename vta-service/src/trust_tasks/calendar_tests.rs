@@ -967,12 +967,16 @@ async fn vti_cal_081_a_session_goes_on_the_agenda_only_for_an_event_going_to() {
     let out = agenda_add(&state, p.clone()).await;
     assert_eq!(code(&out), "vta/calendar/agenda/add:communityUnreachable");
 
-    // It answers the session, but the principal is not going.
+    // It answers the session, but the principal is not going (and the event is not anonymous,
+    // whose registrations the calendar never holds).
     test_seam::stand_in(&community, "did:key:z6MkAgendaMember", move |ty, _| {
+        if ty == crate::operations::agenda::EVENT_SHOW_TYPE {
+            return Asked::Answered(json!({ "event": { "eventId": EVENT, "roster": "visible" } }));
+        }
         assert_eq!(
             ty,
             crate::operations::agenda::SESSION_SHOW_TYPE,
-            "nothing but the session is asked for"
+            "nothing but the session and its event is asked for"
         );
         Asked::Answered(answered_session(session, EVENT, None, false))
     });
@@ -1131,4 +1135,145 @@ async fn vti_cal_083_a_seat_only_where_asked() {
     sync_on(&state, false).await;
     let out = agenda_remove(&state, leave("ses_StuckWorkshop0000001", false)).await;
     assert_eq!(code(&out), "vta/calendar/agenda/remove:syncOff");
+}
+
+/// VTI-CAL-083, VTI-EVT-309: on an anonymous event the seat request is made by the member's
+/// events engine — a document signed by a key made for it alone, carrying an attestation under
+/// the registration's tag — and returned to the client to send; nothing is sent from here, and
+/// the item holds the seat as `requested`. Removing it returns the release the same way.
+#[tokio::test]
+async fn vti_cal_083_an_anonymous_events_seat_is_returned_for_the_client_to_send() {
+    use crate::operations::agenda::{Asked, EVENT_SHOW_TYPE, SESSION_SHOW_TYPE, test_seam};
+    use crate::operations::pcs::Caller;
+    use crate::operations::pcs_member;
+    use vti_vetting_pcs::events::{Binding, ClassIssuer, EventAttestation};
+
+    let (state, _dir, member) = state().await;
+    sync_on(&state, true).await;
+    let community = did_for_seed(63).0;
+    let event = "evt_AnonymousSummit00001";
+    let session = "ses_AnonWorkshop00000001";
+    let issuer = ClassIssuer::derive(&community, &[7; 32]).unwrap();
+    let period = Utc::now().format("%Y-%m").to_string();
+    let label = format!("member/{period}");
+
+    // The principal's events engine holds this period's membership class (VTI-EVT-212).
+    let caller = Caller {
+        did: "did:key:z6MkAgendaTest",
+        channel: "test",
+    };
+    let auth = admin_claims_for_context(CTX);
+    let params = json!({
+        "suite": vti_vetting_pcs::events::SUITE,
+        "verificationKey": issuer.verification_key().unwrap(),
+        "deployment": format!("{community}#events-pcs"),
+        "period": period,
+        "periodEndsAt": (Utc::now() + Duration::days(20))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "classes": [label],
+        "floor": 10,
+    });
+    let req = pcs_member::enrol_request(
+        &state,
+        &caller,
+        &auth,
+        CTX,
+        &community,
+        &member,
+        &params,
+        std::slice::from_ref(&label),
+    )
+    .await
+    .unwrap();
+    let mut rng = vti_vetting_pcs::rand::thread_rng();
+    let pre = issuer
+        .issue(
+            &label,
+            req["payload"]["pcsIdentity"].as_str().unwrap(),
+            req["payload"]["requests"][0]["request"].as_str().unwrap(),
+            &mut rng,
+        )
+        .unwrap();
+    pcs_member::enrol_accept(
+        &state,
+        &caller,
+        CTX,
+        &community,
+        &json!({ "period": period, "preCredentials": [{ "classLabel": label, "preCredential": pre }] }),
+    )
+    .await
+    .unwrap();
+
+    // The community shows the anonymous event and its session; the calendar holds no `going`
+    // entry for it, since an anonymous registration names nobody.
+    let ev = json!({
+        "eventId": event, "calendarId": "cal_CommunityCalendar01", "kind": "event",
+        "status": "published", "title": "Quiet summit",
+        "when": { "start": "2026-12-30T09:00:00", "timeZone": "Etc/UTC", "duration": "PT8H" },
+        "audience": { "scope": "members" }, "registration": { "mode": "open" },
+        "roster": "anonymous", "listed": true, "sequence": 0,
+        "createdAt": "2026-11-20T09:00:01Z", "updatedAt": "2026-11-20T09:00:01Z",
+        "anonymity": {
+            "suite": vti_vetting_pcs::events::SUITE,
+            "pcsIdentity": issuer.event_identity(event).unwrap(),
+            "classes": [label], "period": period,
+            "periodEndsAt": "2026-12-31T00:00:00Z", "holderCount": 10,
+        },
+    });
+    let shown = ev.clone();
+    test_seam::stand_in(&community, &member, move |ty, _| {
+        if ty == EVENT_SHOW_TYPE {
+            Asked::Answered(json!({ "event": shown.clone() }))
+        } else {
+            assert_eq!(
+                ty, SESSION_SHOW_TYPE,
+                "no seat request is sent from the VTA"
+            );
+            Asked::Answered(answered_session(session, event, Some(5), false))
+        }
+    });
+    let p = json!({ "contextId": CTX, "community": community, "eventId": event,
+                    "sessionId": session, "reserveSeat": true });
+    let added = ok(&agenda_add(&state, p.clone()).await);
+    assert_eq!(added["item"]["session"]["seat"], "requested", "{added}");
+    let accepts = |d: &Value, ty: &str| {
+        assert_eq!(d["type"], ty);
+        let signer = d["issuer"].as_str().unwrap();
+        assert!(
+            signer.starts_with("did:key:") && signer != member,
+            "a key made for it alone"
+        );
+        assert!(d["payload"].get("eventId").is_none());
+        let att: EventAttestation =
+            serde_json::from_value(d["payload"]["attestation"].clone()).unwrap();
+        let binding = Binding {
+            community: community.clone(),
+            event_identity: issuer.event_identity(event).unwrap(),
+            event_id: event.into(),
+            operation: ty.into(),
+            document_id: d["id"].as_str().unwrap().into(),
+            signer: signer.into(),
+            challenge: None,
+        };
+        issuer
+            .verify(&binding, &att, std::slice::from_ref(&label))
+            .expect("the community accepts the attestation")
+            .tag()
+            .to_string()
+    };
+    let reserve_tag = accepts(
+        &added["document"],
+        "https://trusttasks.org/spec/vtc/events/sessions/seats/anonymous/reserve/0.1",
+    );
+
+    // Removed: the release is made the same way and returned, under the same tag.
+    let mut leave = p;
+    leave.as_object_mut().unwrap().remove("reserveSeat");
+    let removed = ok(&agenda_remove(&state, leave).await);
+    assert_eq!(removed["removed"], true);
+    let release_tag = accepts(
+        &removed["document"],
+        "https://trusttasks.org/spec/vtc/events/sessions/seats/anonymous/release/0.1",
+    );
+    assert_eq!(reserve_tag, release_tag, "one tag per registration");
 }

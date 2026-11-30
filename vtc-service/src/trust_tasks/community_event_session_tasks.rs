@@ -9,9 +9,11 @@
 //! | `speakers/{accept,decline}/0.1` | the party, signed as the identifier the request names — never a portal key (VTI-EVT-305) |
 //! | `speakers/list/0.1` | `eventId`: whoever may see the event (invited requests only to its hosts); `mine`: the signer's own requests — never a portal key |
 //! | `sessions/seats/{reserve,release}/0.1` | a registrant of the event who is `going`, as the identifier the registration was made by; a member portal acting as the member itself (VTI-EVT-308) |
+//! | `sessions/seats/anonymous/{reserve,release}/0.1` | on an `anonymous` event, a fresh attestation whose tag the registration holds, in a document signed by a key made for it alone (VTI-EVT-309); built with `vetting-pcs`, served under `[events] anonymous` |
 //!
-//! The anonymous seat tasks (`sessions/seats/anonymous/*`, VTI-EVT-309) are not served yet: an
-//! anonymous event's seat requests are refused with `anonymousEvent`, pointing at them.
+//! The identified seat tasks refuse an anonymous event with `anonymousEvent`, pointing at the
+//! anonymous ones; the hosts of an anonymous event see a count of seats, never which
+//! registration holds one (VTI-EVT-310).
 
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -113,7 +115,11 @@ pub(super) fn register(routes: Routes) -> Routes {
         on!(routes, spk_list::Payload => |state, ctx, doc| handle_speakers(state, ctx, doc));
     let routes =
         on!(routes, seat_reserve::Payload => |state, ctx, doc| handle_reserve(state, ctx, doc));
-    on!(routes, seat_release::Payload => |state, ctx, doc| handle_release(state, ctx, doc))
+    let routes =
+        on!(routes, seat_release::Payload => |state, ctx, doc| handle_release(state, ctx, doc));
+    #[cfg(feature = "vetting-pcs")]
+    let routes = anonymous_seats::register(routes);
+    routes
 }
 
 macro_rules! tri {
@@ -1179,69 +1185,10 @@ async fn handle_reserve(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
              vtc/events/sessions/seats/anonymous/reserve.",
         );
     }
-    let Some(reg) = seen.own.clone().filter(|r| r.status == RegStatus::Going) else {
-        return declared(
-            &doc,
-            RESERVE_ERR_NOT_GOING,
-            "A seat is reserved for a registration that is going to the event.",
-        );
+    let held = match hold_seat(state, &doc, &seen, &s, &RESERVE_CODES).await {
+        Ok(h) => h,
+        Err(r) => return r,
     };
-    if s.status == Status::Cancelled || seen.ev.status == Lifecycle::Cancelled {
-        return declared(
-            &doc,
-            RESERVE_ERR_SESSION_CANCELLED,
-            "The session, or its event, is cancelled.",
-        );
-    }
-    let Some(capacity) = s.capacity else {
-        return declared(
-            &doc,
-            RESERVE_ERR_NO_SEATS,
-            "This session has no seats: anyone going to the event may come.",
-        );
-    };
-    let ks = &state.events_ks;
-    let seats = tri!(&doc, ses::seats_of(ks, &s.session_id).await);
-    let held = seats
-        .iter()
-        .any(|x| x.registration_id == reg.registration_id);
-    let now = Utc::now();
-    if !held {
-        if seats.len() >= capacity as usize {
-            return declared(&doc, RESERVE_ERR_SESSION_FULL, "Every seat is held.");
-        }
-        if s.interval(&seen.ev).is_some_and(|(_, end)| end <= now) {
-            return declared(&doc, RESERVE_ERR_SESSION_ENDED, "The session has ended.");
-        }
-        let mine = tri!(&doc, ses::seats_held_by(ks, &reg.registration_id).await);
-        for other in mine {
-            if let Some(o) = tri!(&doc, ses::get_session(ks, &other.session_id).await)
-                && o.session_id != s.session_id
-                && o.status == Status::Scheduled
-                && o.overlaps(&s)
-            {
-                return declared_with(
-                    &doc,
-                    RESERVE_ERR_SEAT_OVERLAP,
-                    "Your registration already holds a seat in a session at the same time.",
-                    json!({ "sessionId": o.session_id }),
-                );
-            }
-        }
-        // Item 3: under the write lock, so the last seat goes to one registration.
-        tri!(
-            &doc,
-            ses::put_seat(
-                ks,
-                &Seat {
-                    session_id: s.session_id.clone(),
-                    registration_id: reg.registration_id.clone(),
-                    reserved_at: now,
-                }
-            )
-            .await
-        );
-    }
     drop(_guard);
     // Item 5: by the session's reference alone.
     if !held {
@@ -1313,4 +1260,414 @@ async fn handle_release(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
     }
     let out = tri!(&doc, reader_wire(state, &seen, &s, Some(&who.did)).await);
     success_response(&doc, json!({ "session": out, "changed": released }))
+}
+
+/// The codes the seat rules answer with, per task (VTI-EVT-308).
+struct SeatCodes {
+    not_going: &'static str,
+    session_cancelled: &'static str,
+    no_seats: &'static str,
+    session_full: &'static str,
+    session_ended: &'static str,
+    seat_overlap: &'static str,
+}
+
+const RESERVE_CODES: SeatCodes = SeatCodes {
+    not_going: RESERVE_ERR_NOT_GOING,
+    session_cancelled: RESERVE_ERR_SESSION_CANCELLED,
+    no_seats: RESERVE_ERR_NO_SEATS,
+    session_full: RESERVE_ERR_SESSION_FULL,
+    session_ended: RESERVE_ERR_SESSION_ENDED,
+    seat_overlap: RESERVE_ERR_SEAT_OVERLAP,
+};
+
+/// Hold a seat in `s` for `seen.own` (VTI-EVT-308), under the events write lock the caller
+/// holds: one per registration per session, refused when the registration is not `going`, the
+/// session or its event is cancelled, the session has no capacity, is full or has ended, or
+/// overlaps a session the registration already holds a seat in. `Ok(true)`: it was held
+/// already (`changed: false`).
+async fn hold_seat(
+    state: &AppState,
+    doc: &Doc,
+    seen: &Seen,
+    s: &Session,
+    codes: &SeatCodes,
+) -> Result<bool, TrustTaskOutcome> {
+    let fail = |e: AppError| super::event_reject(doc, &e);
+    let Some(reg) = seen.own.as_ref().filter(|r| r.status == RegStatus::Going) else {
+        return Err(declared(
+            doc,
+            codes.not_going,
+            "A seat is reserved for a registration that is going to the event.",
+        ));
+    };
+    if s.status == Status::Cancelled || seen.ev.status == Lifecycle::Cancelled {
+        return Err(declared(
+            doc,
+            codes.session_cancelled,
+            "The session, or its event, is cancelled.",
+        ));
+    }
+    let Some(capacity) = s.capacity else {
+        return Err(declared(
+            doc,
+            codes.no_seats,
+            "This session has no seats: anyone going to the event may come.",
+        ));
+    };
+    let ks = &state.events_ks;
+    let seats = ses::seats_of(ks, &s.session_id).await.map_err(fail)?;
+    if seats
+        .iter()
+        .any(|x| x.registration_id == reg.registration_id)
+    {
+        return Ok(true);
+    }
+    if seats.len() >= capacity as usize {
+        return Err(declared(doc, codes.session_full, "Every seat is held."));
+    }
+    let now = Utc::now();
+    if s.interval(&seen.ev).is_some_and(|(_, end)| end <= now) {
+        return Err(declared(doc, codes.session_ended, "The session has ended."));
+    }
+    for other in ses::seats_held_by(ks, &reg.registration_id)
+        .await
+        .map_err(fail)?
+    {
+        if let Some(o) = ses::get_session(ks, &other.session_id)
+            .await
+            .map_err(fail)?
+            && o.session_id != s.session_id
+            && o.status == Status::Scheduled
+            && o.overlaps(s)
+        {
+            return Err(declared_with(
+                doc,
+                codes.seat_overlap,
+                "Your registration already holds a seat in a session at the same time.",
+                json!({ "sessionId": o.session_id }),
+            ));
+        }
+    }
+    // Under the write lock, so the last seat goes to one registration.
+    ses::put_seat(
+        ks,
+        &Seat {
+            session_id: s.session_id.clone(),
+            registration_id: reg.registration_id.clone(),
+            reserved_at: now,
+        },
+    )
+    .await
+    .map_err(fail)?;
+    Ok(false)
+}
+
+// ─── anonymous seats (VTI-EVT-309) ───────────────────────────────────────
+
+/// Seats on an event whose roster is `anonymous` (`sessions/seats/anonymous/*`, VTI-EVT-309):
+/// asked for by a fresh attestation whose tag a registration holds, in a document signed by a
+/// key made for it alone (VTI-EVT-213 – 215). Built with `vetting-pcs`, served only under
+/// `[events] anonymous`, as anonymous registration is.
+#[cfg(feature = "vetting-pcs")]
+pub(crate) mod anonymous_seats {
+    use super::super::anonymous::{AttCodes, checked_attestation};
+    use super::*;
+    use crate::community_events::anonymity as anon;
+    use vti_specs::vtc::events::sessions::seats::anonymous::{
+        release::v0_1 as anon_release, reserve::v0_1 as anon_reserve,
+    };
+
+    // The file's `tri!`, one module further down.
+    macro_rules! tri {
+        ($doc:expr, $e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) => return super::super::event_reject($doc, &e),
+            }
+        };
+    }
+
+    codes! {
+        SEAT_ANON_RESERVE_ERR_EVENTS_OFF = anon_reserve::EVENTS_OFF;
+        SEAT_ANON_RESERVE_ERR_NOT_FOUND = anon_reserve::NOT_FOUND;
+        SEAT_ANON_RESERVE_ERR_NOT_ANONYMOUS = anon_reserve::NOT_ANONYMOUS;
+        SEAT_ANON_RESERVE_ERR_ATTESTATION_INVALID = anon_reserve::ATTESTATION_INVALID;
+        SEAT_ANON_RESERVE_ERR_CLASS_NOT_IN_AUDIENCE = anon_reserve::CLASS_NOT_IN_AUDIENCE;
+        SEAT_ANON_RESERVE_ERR_ATTESTATION_REPLAYED = anon_reserve::ATTESTATION_REPLAYED;
+        SEAT_ANON_RESERVE_ERR_SIGNER_KNOWN = anon_reserve::SIGNER_KNOWN;
+        SEAT_ANON_RESERVE_ERR_NOT_GOING = anon_reserve::NOT_GOING;
+        SEAT_ANON_RESERVE_ERR_SESSION_CANCELLED = anon_reserve::SESSION_CANCELLED;
+        SEAT_ANON_RESERVE_ERR_NO_SEATS = anon_reserve::NO_SEATS;
+        SEAT_ANON_RESERVE_ERR_SESSION_FULL = anon_reserve::SESSION_FULL;
+        SEAT_ANON_RESERVE_ERR_SEAT_OVERLAP = anon_reserve::SEAT_OVERLAP;
+        SEAT_ANON_RESERVE_ERR_SESSION_ENDED = anon_reserve::SESSION_ENDED;
+        SEAT_ANON_RELEASE_ERR_EVENTS_OFF = anon_release::EVENTS_OFF;
+        SEAT_ANON_RELEASE_ERR_NOT_FOUND = anon_release::NOT_FOUND;
+        SEAT_ANON_RELEASE_ERR_NOT_ANONYMOUS = anon_release::NOT_ANONYMOUS;
+        SEAT_ANON_RELEASE_ERR_ATTESTATION_INVALID = anon_release::ATTESTATION_INVALID;
+        SEAT_ANON_RELEASE_ERR_CLASS_NOT_IN_AUDIENCE = anon_release::CLASS_NOT_IN_AUDIENCE;
+        SEAT_ANON_RELEASE_ERR_ATTESTATION_REPLAYED = anon_release::ATTESTATION_REPLAYED;
+        SEAT_ANON_RELEASE_ERR_SIGNER_KNOWN = anon_release::SIGNER_KNOWN;
+    }
+
+    const ANON_RESERVE_CODES: SeatCodes = SeatCodes {
+        not_going: SEAT_ANON_RESERVE_ERR_NOT_GOING,
+        session_cancelled: SEAT_ANON_RESERVE_ERR_SESSION_CANCELLED,
+        no_seats: SEAT_ANON_RESERVE_ERR_NO_SEATS,
+        session_full: SEAT_ANON_RESERVE_ERR_SESSION_FULL,
+        session_ended: SEAT_ANON_RESERVE_ERR_SESSION_ENDED,
+        seat_overlap: SEAT_ANON_RESERVE_ERR_SEAT_OVERLAP,
+    };
+    const RESERVE_ATT: AttCodes = AttCodes {
+        invalid: SEAT_ANON_RESERVE_ERR_ATTESTATION_INVALID,
+        class_not_in_audience: SEAT_ANON_RESERVE_ERR_CLASS_NOT_IN_AUDIENCE,
+        replayed: SEAT_ANON_RESERVE_ERR_ATTESTATION_REPLAYED,
+    };
+    const RELEASE_ATT: AttCodes = AttCodes {
+        invalid: SEAT_ANON_RELEASE_ERR_ATTESTATION_INVALID,
+        class_not_in_audience: SEAT_ANON_RELEASE_ERR_CLASS_NOT_IN_AUDIENCE,
+        replayed: SEAT_ANON_RELEASE_ERR_ATTESTATION_REPLAYED,
+    };
+
+    /// The door codes of one anonymous seat task.
+    struct Door {
+        events_off: &'static str,
+        not_found: &'static str,
+        not_anonymous: &'static str,
+    }
+
+    const RESERVE_DOOR: Door = Door {
+        events_off: SEAT_ANON_RESERVE_ERR_EVENTS_OFF,
+        not_found: SEAT_ANON_RESERVE_ERR_NOT_FOUND,
+        not_anonymous: SEAT_ANON_RESERVE_ERR_NOT_ANONYMOUS,
+    };
+    const RELEASE_DOOR: Door = Door {
+        events_off: SEAT_ANON_RELEASE_ERR_EVENTS_OFF,
+        not_found: SEAT_ANON_RELEASE_ERR_NOT_FOUND,
+        not_anonymous: SEAT_ANON_RELEASE_ERR_NOT_ANONYMOUS,
+    };
+
+    pub(in super::super) fn register(routes: Routes) -> Routes {
+        let routes = on!(routes, anon_reserve::Payload => |state, ctx, doc| handle_anon_reserve(state, ctx, doc));
+        on!(routes, anon_release::Payload => |state, ctx, doc| handle_anon_release(state, ctx, doc))
+    }
+
+    /// The document's signer: a key made for it alone. A key the community knows as an
+    /// access-control entry's, or a member portal's delegated key, would name a party, so both
+    /// are refused `signerKnown` (VTI-EVT-214).
+    async fn one_time_signer(
+        state: &AppState,
+        ctx: &JoinAuthCtx,
+        doc: &Doc,
+        known: &str,
+    ) -> Result<String, TrustTaskOutcome> {
+        let Some(signer) = ctx.verified_signer.clone() else {
+            return Err(denied(
+                doc,
+                "sign this document with a key made for it alone",
+            ));
+        };
+        let portal = crate::member_portal::delegation::member_for(
+            &state.member_sessions_ks,
+            &signer,
+            &doc.type_uri.to_string(),
+        )
+        .await
+        .map_err(|e| app_error_to_reject(doc, &e))?;
+        let entry = crate::acl::get_acl_entry(&state.acl_ks, &signer)
+            .await
+            .map_err(|e| app_error_to_reject(doc, &e))?;
+        if portal.is_some() || entry.is_some() {
+            return Err(declared(
+                doc,
+                known,
+                "An anonymous seat is asked for by a key made for the document alone, never one \
+                 this community knows.",
+            ));
+        }
+        Ok(signer)
+    }
+
+    /// The session `doc` names and its anonymous event, published or cancelled (item 1).
+    async fn anonymous_session(
+        state: &AppState,
+        doc: &Doc,
+        door: &Door,
+    ) -> Result<(Seen, Session), TrustTaskOutcome> {
+        let (enabled, anonymous) = {
+            let c = state.config.read().await;
+            (c.events.enabled, c.events.anonymous)
+        };
+        if !enabled {
+            return Err(declared(
+                doc,
+                door.events_off,
+                "Events are turned off in this community.",
+            ));
+        }
+        let gone = || {
+            declared(
+                doc,
+                door.not_found,
+                "No session of an event you may see has this identifier.",
+            )
+        };
+        // Anonymous registration not running here: no anonymous event is reachable.
+        if !anonymous {
+            return Err(gone());
+        }
+        let fail = |e: AppError| super::super::event_reject(doc, &e);
+        let ks = &state.events_ks;
+        let id = str_of(&doc.payload, "sessionId").unwrap_or_default();
+        let Some(s) = ses::get_session(ks, id).await.map_err(fail)? else {
+            return Err(gone());
+        };
+        let Some(ev) = ce::get_event(ks, &s.event_id)
+            .await
+            .map_err(fail)?
+            .filter(|e| e.status != Lifecycle::Draft)
+        else {
+            return Err(gone());
+        };
+        if ev.roster != Roster::Anonymous {
+            return Err(declared(
+                doc,
+                door.not_anonymous,
+                "This session's event is not anonymous: use vtc/events/sessions/seats/reserve or \
+                 release.",
+            ));
+        }
+        let cal = ce::get_calendar(ks, &ev.calendar_id).await.map_err(fail)?;
+        Ok((
+            Seen {
+                ev,
+                cal,
+                host: false,
+                own: None,
+            },
+            s,
+        ))
+    }
+
+    /// The registration to `event` that holds `tag` (VTI-EVT-213), whatever its status.
+    async fn registration_of_tag(
+        state: &AppState,
+        event: &str,
+        tag: &str,
+    ) -> Result<Option<ce::Registration>, AppError> {
+        let key = anon::anonymous_key(tag);
+        Ok(ce::registrations_of(&state.events_ks, event)
+            .await?
+            .into_iter()
+            .find(|r| r.entry_id == key))
+    }
+
+    /// `sessions/seats/anonymous/reserve/0.1` (items 1 – 5).
+    async fn handle_anon_reserve(
+        state: &AppState,
+        ctx: &JoinAuthCtx,
+        doc: Doc,
+    ) -> TrustTaskOutcome {
+        let signer =
+            match one_time_signer(state, ctx, &doc, SEAT_ANON_RESERVE_ERR_SIGNER_KNOWN).await {
+                Ok(s) => s,
+                Err(r) => return r,
+            };
+        if let Err(r) = parse_spec_payload::<anon_reserve::Payload>(&doc) {
+            return r;
+        }
+        // Item 1.
+        let (mut seen, s) = match anonymous_session(state, &doc, &RESERVE_DOOR).await {
+            Ok(x) => x,
+            Err(r) => return r,
+        };
+        let _guard = ce::WRITE_LOCK.lock().await;
+        // Item 2: before anything about the registrations is read.
+        let att =
+            match checked_attestation(state, &doc, &signer, &seen.ev, None, &RESERVE_ATT).await {
+                Ok(a) => a,
+                Err(r) => return r,
+            };
+        // Item 3: the registration the tag holds.
+        seen.own = tri!(
+            &doc,
+            registration_of_tag(state, &seen.ev.event_id, att.tag()).await
+        );
+        let held = match hold_seat(state, &doc, &seen, &s, &ANON_RESERVE_CODES).await {
+            Ok(h) => h,
+            Err(r) => return r,
+        };
+        drop(_guard);
+        // Item 5: by the session's reference alone, never the tag.
+        if !held {
+            tri!(
+                &doc,
+                audit(
+                    state,
+                    &signer,
+                    session_change(&s.event_id, &s.session_id, "seat.reserved")
+                )
+                .await
+            );
+        }
+        // Item 4: the answer shows the tag's own seat, never the tag.
+        let out = tri!(&doc, reader_wire(state, &seen, &s, None).await);
+        success_response(&doc, json!({ "session": out, "changed": !held }))
+    }
+
+    /// `sessions/seats/anonymous/release/0.1` (items 1 – 5).
+    async fn handle_anon_release(
+        state: &AppState,
+        ctx: &JoinAuthCtx,
+        doc: Doc,
+    ) -> TrustTaskOutcome {
+        let signer =
+            match one_time_signer(state, ctx, &doc, SEAT_ANON_RELEASE_ERR_SIGNER_KNOWN).await {
+                Ok(s) => s,
+                Err(r) => return r,
+            };
+        if let Err(r) = parse_spec_payload::<anon_release::Payload>(&doc) {
+            return r;
+        }
+        // Item 1.
+        let (mut seen, s) = match anonymous_session(state, &doc, &RELEASE_DOOR).await {
+            Ok(x) => x,
+            Err(r) => return r,
+        };
+        let _guard = ce::WRITE_LOCK.lock().await;
+        // Item 2.
+        let att =
+            match checked_attestation(state, &doc, &signer, &seen.ev, None, &RELEASE_ATT).await {
+                Ok(a) => a,
+                Err(r) => return r,
+            };
+        seen.own = tri!(
+            &doc,
+            registration_of_tag(state, &seen.ev.event_id, att.tag()).await
+        );
+        // Item 3: whatever the registration's status; none held is `changed: false`.
+        let released = match &seen.own {
+            Some(reg) => tri!(
+                &doc,
+                ses::release_seat(&state.events_ks, &s.session_id, &reg.registration_id).await
+            ),
+            None => false,
+        };
+        drop(_guard);
+        // Item 5.
+        if released {
+            tri!(
+                &doc,
+                audit(
+                    state,
+                    &signer,
+                    session_change(&s.event_id, &s.session_id, "seat.released")
+                )
+                .await
+            );
+        }
+        let out = tri!(&doc, reader_wire(state, &seen, &s, None).await);
+        success_response(&doc, json!({ "session": out, "changed": released }))
+    }
 }

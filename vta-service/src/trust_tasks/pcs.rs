@@ -1636,7 +1636,9 @@ async fn member_preamble<P: DeserializeOwned>(
 }
 
 /// `vta/pcs/member/enrol-request/0.1`: the blinded class requests, as a signed
-/// `vtc/events/classes/enrol` request for the client to send unchanged.
+/// `vtc/events/classes/enrol` request for the client to send unchanged. Superseded by 0.2,
+/// still served.
+#[allow(deprecated)]
 pub(super) async fn handle_member_enrol_request(
     state: &AppState,
     auth: &AuthClaims,
@@ -1690,7 +1692,132 @@ pub(super) async fn handle_member_enrol_request(
     }
 }
 
+/// `vta/pcs/member/enrol-request/0.2`: as 0.1 given `classes`; given `form`, the blinded request
+/// for an anonymous feedback form's class, as a signed `vtc/events/feedback/enrol` request —
+/// as `signAs` or the member, or on an anonymous event by a key made for it alone with an
+/// attestation under the registration's tag (VTI-EVT-295). Audited by community alone.
+pub(super) async fn handle_member_enrol_request_v0_2(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use spec::member::enrol_request::v0_2 as t;
+    let (context, community) = match member_preamble::<t::Payload>(state, auth, &doc).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let codes = |e: &PcsError| match e {
+        PcsError::UnsupportedSuite(_) => Some(t::error_codes::UNSUPPORTED_SUITE),
+        PcsError::ParametersInvalid(_) => Some(t::error_codes::PARAMETERS_INVALID),
+        PcsError::MemberUnknown(_) => Some(t::error_codes::MEMBER_UNKNOWN),
+        PcsError::ClassNotOffered(_) => Some(t::error_codes::CLASS_NOT_OFFERED),
+        PcsError::NotAnonymousForm => Some(t::error_codes::NOT_ANONYMOUS_FORM),
+        PcsError::PersonaUnknown(_) => Some(t::error_codes::PERSONA_UNKNOWN),
+        PcsError::NoCredential => Some(t::error_codes::NO_CREDENTIAL),
+        _ => None,
+    };
+    let made = match doc.payload.get("form").filter(|f| !f.is_null()) {
+        Some(form) => {
+            crate::operations::pcs_member::enrol_request_form(
+                state,
+                &caller(auth),
+                auth,
+                &context,
+                &community,
+                str_of(&doc, "memberDid"),
+                &value_of(&doc, "parameters"),
+                form,
+                doc.payload.get("signAs").and_then(Value::as_str),
+                doc.payload.get("event").filter(|e| !e.is_null()),
+            )
+            .await
+        }
+        None => {
+            let classes: Vec<String> = doc.payload["classes"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            crate::operations::pcs_member::enrol_request(
+                state,
+                &caller(auth),
+                auth,
+                &context,
+                &community,
+                str_of(&doc, "memberDid"),
+                &value_of(&doc, "parameters"),
+                &classes,
+            )
+            .await
+        }
+    };
+    match made {
+        Ok(document) => {
+            audit(
+                state,
+                "pcs.member.enrol_request",
+                auth,
+                &community,
+                &context,
+                None,
+            )
+            .await;
+            respond::<t::Response>(&doc, json!({ "document": document }))
+        }
+        Err(e) => refuse(&doc, e, codes),
+    }
+}
+
+/// `vta/pcs/member/enrol-accept/0.2`: as 0.1, or the answer to `vtc/events/feedback/enrol` —
+/// the form's credential, kept until the form closes (VTI-EVT-295).
+pub(super) async fn handle_member_enrol_accept_v0_2(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use spec::member::enrol_accept::v0_2 as t;
+    let (context, community) = match member_preamble::<t::Payload>(state, auth, &doc).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match crate::operations::pcs_member::enrol_accept(
+        state,
+        &caller(auth),
+        &context,
+        &community,
+        &value_of(&doc, "response"),
+    )
+    .await
+    {
+        Ok(held) => {
+            audit(
+                state,
+                "pcs.member.enrol_accept",
+                auth,
+                &community,
+                &context,
+                None,
+            )
+            .await;
+            respond::<t::Response>(&doc, held)
+        }
+        Err(e) => refuse(&doc, e, |e| match e {
+            PcsError::UnsupportedSuite(_) => Some(t::error_codes::UNSUPPORTED_SUITE),
+            PcsError::ParametersInvalid(_) => Some(t::error_codes::PARAMETERS_INVALID),
+            PcsError::NoEnrolmentPending => Some(t::error_codes::NO_ENROLMENT_PENDING),
+            PcsError::PreCredentialInvalid(_) => Some(t::error_codes::PRE_CREDENTIAL_INVALID),
+            _ => None,
+        }),
+    }
+}
+
 /// `vta/pcs/member/enrol-accept/0.1`: unblind the community's answer into class credentials.
+/// Superseded by 0.2, still served; a feedback form's answer is 0.2's alone.
+#[allow(deprecated)]
 pub(super) async fn handle_member_enrol_accept(
     state: &AppState,
     auth: &AuthClaims,
@@ -1701,6 +1828,19 @@ pub(super) async fn handle_member_enrol_accept(
         Ok(v) => v,
         Err(r) => return r,
     };
+    if doc.payload.pointer("/response/formId").is_some() {
+        return refuse(
+            &doc,
+            PcsError::ParametersInvalid(
+                "a feedback form's credential is accepted with vta/pcs/member/enrol-accept/0.2"
+                    .into(),
+            ),
+            |e| match e {
+                PcsError::ParametersInvalid(_) => Some(t::error_codes::PARAMETERS_INVALID),
+                _ => None,
+            },
+        );
+    }
     match crate::operations::pcs_member::enrol_accept(
         state,
         &caller(auth),
@@ -1776,17 +1916,6 @@ pub(super) async fn handle_member_attest(
     .await
 }
 
-/// Operations `vta/pcs/member/attest/0.2` declares that this engine does not make yet, with
-/// what each would have made.
-const NOT_YET_MADE: &[(&str, &str)] = &[
-    (
-        "feedbackAnswer",
-        "attestations for anonymous feedback forms",
-    ),
-    ("seatReserve", "attestations for session seats"),
-    ("seatRelease", "attestations for session seats"),
-];
-
 /// `vta/pcs/member/attest/0.2`: as 0.1, and the attestation for a post to an anonymous event's
 /// board — `vtc/boards/anonymous/{propose,note,withdraw}` (VTI-EVT-253) — bound to the board
 /// operation, the document's `id` and a key made for that document alone. Refused
@@ -1825,19 +1954,32 @@ pub(super) async fn handle_member_attest_v0_2(
     {
         return refuse(&doc, PcsError::NotAnonymousForm, codes);
     }
-    // Operations 0.2 declares that this engine does not make yet — an anonymous feedback
-    // answer, a seat in a session — are refused as operations it cannot make, never as a
-    // request it cannot read.
-    if let Some(what) = NOT_YET_MADE
-        .iter()
-        .find(|(op, _)| *op == named)
-        .map(|(_, what)| *what)
-    {
-        return refuse(
-            &doc,
-            PcsError::OperationInvalid(format!("this agent does not yet make {what}")),
-            codes,
-        );
+    // An anonymous feedback answer (VTI-EVT-295): attested to the form's identity under the
+    // form's class credential, never the event's.
+    if named == "feedbackAnswer" {
+        let Some(form) = doc.payload.get("form").filter(|f| !f.is_null()) else {
+            return refuse(
+                &doc,
+                PcsError::OperationInvalid("`feedbackAnswer` names the form".into()),
+                codes,
+            );
+        };
+        return match crate::operations::pcs_member::attest_feedback(
+            state,
+            &caller(auth),
+            &context,
+            &community,
+            form,
+            &value_of(&doc, "payload"),
+        )
+        .await
+        {
+            Ok((document, tag)) => {
+                audit(state, "pcs.member.attest", auth, &community, &context, None).await;
+                respond::<t::Response>(&doc, json!({ "document": document, "tag": tag }))
+            }
+            Err(e) => refuse(&doc, e, codes),
+        };
     }
     let Some(operation) = Operation::parse_v0_2(named) else {
         return refuse(

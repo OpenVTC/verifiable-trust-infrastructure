@@ -1242,7 +1242,10 @@ When adding a flow, add it here and a line to the root index.
   exist only on a session with `capacity`, are reserved under `WRITE_LOCK`, and are released by
   `put_registration` the moment a registration stops being `going` — keep that the one place.
   Who holds a seat follows the roster setting (hosts on `visible` only). Audit by the session's
-  reference only. The anonymous seat tasks are not served yet.
+  reference only. On an `anonymous` event seats take `sessions/seats/anonymous/*`
+  (`vetting-pcs`, `[events] anonymous`): checked by `checked_attestation` before any
+  registration is read, the registration found by its tag, then the same `hold_seat` rules the
+  identified task uses — keep one copy of those rules.
 - **Announcements** (VTI-EVT-120): no `sequence` change, but `updated_at` moves; text never in
   a notification; read by hosts and live registrants only (`notRegistered` otherwise); within
   `[events] announcements_per_day` per event (invitations: `invitations_per_day` per inviter).
@@ -1377,7 +1380,8 @@ When adding a flow, add it here and a line to the root index.
   through the anonymous door's `checked_attestation`; `anonymous/answer` verifies against the
   form's identity with `Binding { event_identity: form identity, event_id: formId, .. }` and
   records the attestation carried before the answer changes. The member's VTA half
-  (`attest` 0.2 `feedbackAnswer`, `enrol-request`/`enrol-accept` 0.2) is not served yet.
+  (`attest` 0.2 `feedbackAnswer`, `enrol-request`/`enrol-accept` 0.2) is served by
+  `vta-service`'s events engine (`docs/02-vta/pcs-engine.md`).
 - **Phase 5 — series** (VTI-EVT-190 – 198, `community_events::series`): `recurrence` is one
   rule of the JSCalendar subset plus overrides keyed by **original start**; occurrences are
   expanded on read only (≤ 400 days, `series::within`), never stored. Never key anything by an

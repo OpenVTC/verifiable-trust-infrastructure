@@ -187,11 +187,17 @@ talks someone means to go to stays with them.
   event. 0.1 and 0.3 answers leave it out. Each sync pass reads the agenda's sessions again
   (VTI-CAL-084): a session cancelled, its event cancelled or the registration no longer
   `going` shows as cancelled, and a seat the community no longer holds is shown as none.
-- **Not yet** — an `anonymous` event's seats (VTI-CAL-083, VTI-EVT-309): an anonymous
-  registration is never named by the community, so the calendar holds none for it and `add`
-  answers `notGoing`. The attested `seatReserve` / `seatRelease` path follows
-  `vta/pcs/member/attest` 0.2. A persona's registration is not read by the calendar, so its
-  sessions are not yet offered either.
+- **An anonymous event** (VTI-CAL-083, VTI-EVT-309) — an anonymous registration is never named
+  by the community, so the calendar holds no `going` entry for it: where none is held, `add`
+  reads the event (`vtc/events/show/0.5`) and, for an `anonymous` roster, adds the session and
+  leaves whether the tag's registration is `going` to the community. A seat is made by the
+  member's events engine (`vta/pcs/member/attest` 0.2, `seatReserve` / `seatRelease`): a
+  document signed by a key made for it alone, carrying an attestation under the registration's
+  tag, returned as `document` for the client to send from a connection that does not name the
+  member — never sent from the VTA. The item holds the seat as `requested`; `remove` returns
+  the release the same way.
+- **Not yet** — a persona's registration is not read by the calendar, so its sessions are not
+  offered.
 
 ## Not yet
 

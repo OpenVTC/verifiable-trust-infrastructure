@@ -1341,6 +1341,18 @@ type_uri = "https://trusttasks.org/spec/vtc/events/sessions/remove/0.1"
 digest = "sha256:5f98834a76150923f009e5a361430bdf541b1af827e8d92d0cfa61f5d55271a6"
 
 [[task]]
+slug = "vtc/events/sessions/seats/anonymous/release"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/sessions/seats/anonymous/release/0.1"
+digest = "sha256:10743fb81cd4bbf806834b76e6a865e060d571ce34c08f1886dc8fafac719115"
+
+[[task]]
+slug = "vtc/events/sessions/seats/anonymous/reserve"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/events/sessions/seats/anonymous/reserve/0.1"
+digest = "sha256:75b8fb296a8456e077f1cbe57694660779a86f510a623748d656e41613878281"
+
+[[task]]
 slug = "vtc/events/sessions/seats/release"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/events/sessions/seats/release/0.1"

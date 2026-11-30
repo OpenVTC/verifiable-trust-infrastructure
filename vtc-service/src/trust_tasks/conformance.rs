@@ -5100,6 +5100,27 @@ fn anonymous_event_witnesses() -> Vec<Conformance> {
                 registration.replace("\"going\"", "\"withdrawn\"")
             ))
         ),
+        // A seat in an anonymous event's session (VTI-EVT-309): the tag's own seat, a count.
+        checked!(
+            s::sessions::seats::anonymous::reserve::v0_1::Payload,
+            s::sessions::seats::anonymous::reserve::v0_1::Response,
+            v(&format!(
+                r#"{{"sessionId": "ses_RustWorkshopRoomB001", "attestation": {ATT}}}"#
+            )),
+            v(
+                r#"{"session": {"sessionId": "ses_RustWorkshopRoomB001", "eventId": "evt_QuietMeetingNov2026", "title": "Hands-on", "startsAfterMinutes": 0, "durationMinutes": 60, "startsAt": "2026-11-30T18:30:00Z", "endsAt": "2026-11-30T19:30:00Z", "status": "scheduled", "speakers": [], "seats": {"capacity": 20, "taken": {"exact": 13}, "mine": true}, "createdAt": "2026-11-20T09:05:00Z", "updatedAt": "2026-11-20T09:05:00Z"}, "changed": true}"#
+            )
+        ),
+        checked!(
+            s::sessions::seats::anonymous::release::v0_1::Payload,
+            s::sessions::seats::anonymous::release::v0_1::Response,
+            v(&format!(
+                r#"{{"sessionId": "ses_RustWorkshopRoomB001", "attestation": {ATT}}}"#
+            )),
+            v(
+                r#"{"session": {"sessionId": "ses_RustWorkshopRoomB001", "eventId": "evt_QuietMeetingNov2026", "title": "Hands-on", "startsAfterMinutes": 0, "durationMinutes": 60, "startsAt": "2026-11-30T18:30:00Z", "endsAt": "2026-11-30T19:30:00Z", "status": "scheduled", "speakers": [], "seats": {"capacity": 20, "taken": {"exact": 12}, "mine": false}, "createdAt": "2026-11-20T09:05:00Z", "updatedAt": "2026-11-20T09:05:00Z"}, "changed": true}"#
+            )
+        ),
         // Posting to an anonymous event's board (VTI-EVT-251, 252): shown with no author.
         checked!(
             vti_specs::vtc::boards::anonymous::propose::v0_1::Payload,
