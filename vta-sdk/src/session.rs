@@ -3474,14 +3474,16 @@ impl TspSession {
     ///   lost a race with the live notification and stranded the reply for
     ///   days (affinidi-tdk-rs#957); for `provision/integration` that reply
     ///   carried the only copy of a freshly minted admin key (OpenVTC #501).
-    /// - **A closed socket is reopened, once.** The mediator closes every
+    /// - **A closed socket is reopened.** The mediator closes every
     ///   websocket when the access token it was opened with expires (close
     ///   1008, "authentication token expired" — 15 minutes by default), and a
     ///   session that kept the dead socket failed every later request with
     ///   "closed by the mediator" for the rest of its life. Now a request that
-    ///   finds the socket gone reconnects once — a fresh authentication, so a
-    ///   fresh token — and keeps waiting on the same waiter until its own
-    ///   deadline, or [`STRANDED_REPLY_GRACE`] if that is sooner. The request
+    ///   finds the socket gone reconnects — a fresh authentication, so a fresh
+    ///   token — and keeps waiting on the same waiter until its own deadline,
+    ///   or [`STRANDED_REPLY_GRACE`] if that is later. It does so each time the
+    ///   socket closes before the reply comes, at most three times: a reopened
+    ///   socket's token can itself expire while the request waits. The request
     ///   went out over the TSP transport's HTTP post, not this socket, so the
     ///   reply is in the inbox and the new socket's flush-on-connect delivers
     ///   it. Nothing is resent.
@@ -3530,12 +3532,11 @@ impl TspSession {
 
         let deadline = Instant::now() + timeout;
         let mut outcome = self.await_reply(&request_id, &mut rx, deadline).await;
-        // At most one reconnect per request, whichever way the first wait
-        // failed, so every request stays bounded (R1.2). In both arms the
-        // waiter is still registered, so whatever the reconnect flushes is
-        // routed to it like any other frame.
-        match &outcome {
-            Err(ReplyFailure::TimedOut(_)) => match self.reconnect(None).await {
+        // A reply timeout reconnects once, to collect a stranded reply. In
+        // every arm below the waiter is still registered, so whatever a
+        // reconnect flushes is routed to it like any other frame.
+        if let Err(ReplyFailure::TimedOut(_)) = &outcome {
+            match self.reconnect(None).await {
                 Ok(()) => {
                     tracing::debug!(
                         request_id,
@@ -3547,27 +3548,44 @@ impl TspSession {
                 Err(e) => {
                     tracing::debug!(request_id, error = %e, "TSP reconnect after a reply timeout failed");
                 }
-            },
-            Err(ReplyFailure::SocketGone { generation, reason }) => {
-                let reason = reason.clone();
-                match self.reconnect(Some(*generation)).await {
-                    Ok(()) => {
-                        tracing::info!(
-                            request_id,
-                            %reason,
-                            "TSP websocket was closed; reconnected to collect the reply"
-                        );
-                        // The request's own budget, but never less than the
-                        // grace: the close may have come just before it ran out.
-                        let resume = deadline.max(Instant::now() + STRANDED_REPLY_GRACE);
-                        outcome = self.await_reply(&request_id, &mut rx, resume).await;
-                    }
-                    Err(e) => {
-                        tracing::warn!(request_id, %reason, error = %e, "TSP reconnect after the websocket closed failed");
-                    }
+            }
+        }
+        // A closed socket is reopened each time it closes before the reply
+        // comes, up to `MAX_SOCKET_REOPENS_PER_REQUEST` times. Once was not
+        // enough: the reopened socket carries a token of the mediator's full
+        // access lifetime, and a reply that has not arrived when that token
+        // expires meets a second close — which used to fail the request with
+        // its own deadline still running, though the reply was in the inbox
+        // and the next socket's flush-on-connect would have delivered it.
+        // Bounded (R1.2): at most that many reopens, each connect bounded by
+        // `STRANDED_REPLY_GRACE`, each wait by the request's deadline or the
+        // grace, whichever is later.
+        let mut resume = deadline;
+        let mut reopens = 0;
+        while let Err(ReplyFailure::SocketGone { generation, reason }) = &outcome {
+            if reopens == MAX_SOCKET_REOPENS_PER_REQUEST {
+                break;
+            }
+            reopens += 1;
+            let (generation, reason) = (*generation, reason.clone());
+            match self.reconnect(Some(generation)).await {
+                Ok(()) => {
+                    tracing::info!(
+                        request_id,
+                        %reason,
+                        reopen = reopens,
+                        "TSP websocket was closed; reconnected to collect the reply"
+                    );
+                    // The request's own budget, but never less than the
+                    // grace: the close may have come just before it ran out.
+                    resume = resume.max(Instant::now() + STRANDED_REPLY_GRACE);
+                    outcome = self.await_reply(&request_id, &mut rx, resume).await;
+                }
+                Err(e) => {
+                    tracing::warn!(request_id, %reason, error = %e, "TSP reconnect after the websocket closed failed");
+                    break;
                 }
             }
-            _ => {}
         }
         // Always deregister — a timed-out or failed request must not leave a
         // waiter behind for the pump to deliver into.
@@ -3853,6 +3871,12 @@ impl TspSession {
 /// genuinely slow rather than stranded and lands during the window.
 #[cfg(feature = "tsp")]
 pub const STRANDED_REPLY_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How many times one [`TspSession::request`] reopens a socket the mediator
+/// closed before its reply came. More than one, because a reopened socket can
+/// itself outlive its token while the request waits; few, because each reopen
+/// is a fresh authentication and connect.
+const MAX_SOCKET_REOPENS_PER_REQUEST: u32 = 3;
 
 /// How long one turn at the socket lasts before the holder must release it.
 ///
