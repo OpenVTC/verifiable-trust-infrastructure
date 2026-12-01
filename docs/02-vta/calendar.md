@@ -291,11 +291,37 @@ open, and relays the code itself; a client that catches the redirect elsewhere u
 `--redirect-uri` and `pnm calendar connectors complete <id> --state … --code …`. At most 8
 connectors per VTA (`[calendar.connectors] limit`, `limitReached`).
 
+### Built-in clients: signing in with nothing to register
+
+The VTA ships the OAuth clients **OpenVTC publishes** for Google and Microsoft, the way a desktop
+mail or calendar application ships its publisher's client (`vta-config/src/builtin_oauth_clients.rs`).
+Where they are present, a principal connects by signing in — nobody registers an application.
+They are **empty until OpenVTC registers them** (the maintainer checklist is
+[`openvtc-oauth-clients.md`](../04-reference/openvtc-oauth-clients.md)); until then a provider is
+offered only through the operator's own clients, as below.
+
+- Google's built-in client is a *Desktop app* client for `pnm`'s loopback redirect. A built-in
+  Google *Web application* client for the browser extension is shipped only if the maintainers
+  accept publishing its secret, which Google treats as confidential; without one, the extension
+  signs in to Google through an operator's own Web client. Microsoft's built-in app serves both
+  redirects.
+- The operator's own clients always come **first**: where both admit a redirect, the operator's is
+  used, and an operator registering a built-in id itself overrides it.
+- `[calendar.connectors] builtin_clients = false` turns them off. A connector made through a
+  built-in client records that (`clientBuiltin` on its record), so its refreshes keep using it;
+  once turned off, such a connector needs connecting again through the operator's client.
+- The config attestation view lists the built-in client ids in use (`builtin_in_use`) — ids are
+  public — and never a secret.
+
+An operator configures its own clients to show its **own name and privacy policy** on the
+provider's consent screen, to have its **own API quota** rather than sharing OpenVTC's, or because
+it prefers no shared client identity across VTAs.
+
 ### Operator setup
 
-Each operator registers its **own** OAuth clients with each provider it offers — there is no
-shared client — and names them in the VTA's config. A provider with no client configured answers
-`providerUnavailable`; CalDAV needs none.
+An operator may register its **own** OAuth clients with each provider and name them in the VTA's
+config. A provider with neither an operator's client nor a built-in one answers
+`providerUnavailable`, whose message says the operator must configure one; CalDAV needs none.
 
 A provider may need **several clients**, one per kind of redirect: Google issues a *Desktop app*
 client for `pnm`'s loopback redirect and a separate *Web application* client, with its own id,
@@ -320,7 +346,9 @@ different id.
 limit = 8
 caldav = true                       # allow CalDAV connectors
 caldav_hosts = []                   # empty: any public HTTPS host; or e.g. ["caldav.icloud.com", "caldav.fastmail.com"]
+builtin_clients = true              # offer OpenVTC's built-in clients after the operator's own
 
+# Optional — the operator's own clients, tried before the built-in ones.
 # Google: a "Desktop app" client for pnm …
 [[calendar.connectors.google.clients]]
 client_id = "1234-desktop.apps.googleusercontent.com"

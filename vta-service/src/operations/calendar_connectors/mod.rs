@@ -268,6 +268,11 @@ pub struct Connector {
     /// before clients were recorded: the client admitting its redirect is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// Whether that client is one OpenVTC publishes rather than the operator's own. A built-in
+    /// client the operator turns off (`builtin_clients = false`) is no longer offered, and the
+    /// connector then needs connecting again through one of the operator's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_builtin: bool,
     /// The scopes the provider granted.
     #[serde(default)]
     pub scopes: Vec<String>,
@@ -828,17 +833,18 @@ fn caldav_slug(id: &str) -> String {
     )
 }
 
-/// The OAuth clients the operator registered for `p`, where it registered any (VTI-CAL-107).
+/// The OAuth clients offered for `p` (VTI-CAL-107): the operator's own, then the ones OpenVTC
+/// publishes unless the operator turned them off. `None` when there are none.
 fn oauth_provider(
     cfg: &vta_config::CalendarConnectorsConfig,
     p: Provider,
-) -> Option<&vta_config::OAuthProviderConfig> {
+) -> Option<vta_config::OAuthProviderConfig> {
     match p {
-        Provider::Google => cfg.google.as_ref(),
-        Provider::Microsoft => cfg.microsoft.as_ref(),
+        Provider::Google => cfg.google_clients(),
+        Provider::Microsoft => cfg.microsoft_clients(),
         Provider::Caldav => None,
     }
-    .filter(|pc| pc.is_offered())
+    .filter(vta_config::OAuthProviderConfig::is_offered)
 }
 
 /// The client a connector's grant was made with: the one its record names, or — for a
@@ -920,7 +926,7 @@ pub async fn create(
         ));
     }
     // The client whose redirect addresses admit the one named (VTI-CAL-102).
-    let client = match (offered, redirect) {
+    let client = match (offered.as_ref(), redirect) {
         (Some(pc), Some(r)) => Some(pc.client_for_redirect(r).ok_or(Refusal::RedirectInvalid)?),
         _ => None,
     };
@@ -941,6 +947,7 @@ pub async fn create(
         caldav_home: None,
         redirect_uri: None,
         client_id: None,
+        client_builtin: false,
         scopes: Vec::new(),
         calendar: None,
         seed_id: None,
@@ -1150,6 +1157,7 @@ pub async fn complete(
     keep_credential(state, &mut c, refresh).await?;
     // The credential was issued to this client: every refresh uses it from now on.
     c.client_id = Some(client.client_id.clone());
+    c.client_builtin = cfg.is_builtin(&client.client_id);
     ACCESS.lock().await.insert(
         c.connector_id.clone(),
         (tokens.access_token.clone(), tokens.expires_at),
