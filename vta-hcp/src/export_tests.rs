@@ -12,7 +12,7 @@ use crate::events::{EventOutcome, HcpEventKind};
 use crate::export::export_within;
 use crate::provider::HcpProvider;
 use crate::tests::{ADMIN, Harness, assert_permission_denied};
-use crate::wire::{entries_revise, entries_withdraw, export};
+use crate::wire::{entries_revise_0_2, entries_withdraw_0_2, export};
 
 fn admin_origin() -> RequestOrigin {
     RequestOrigin::new(
@@ -46,20 +46,20 @@ async fn seeded(h: &Harness, now: chrono::DateTime<Utc>) -> (String, String) {
     let origin = admin_origin();
     let ctx = h.ctx(&origin, now);
     let by = by(&origin);
-    let revise: entries_revise::Payload = serde_json::from_value(json!({
+    // The Management Client's request names no token (0.2, question 56).
+    let revise: entries_revise_0_2::Payload = serde_json::from_value(json!({
         "entryId": kept.as_str(),
         "expectedVersion": 1,
         "content": { "profile": crate::stub::fixtures::TEXT_PROFILE, "value": "Prefers an aisle seat" },
         "reason": "Changed their mind.",
-        "accessToken": "presented",
     }))
     .unwrap();
     VtaHcp
         .revise_entry_managed(&ctx, &by, &revise)
         .await
         .unwrap();
-    let withdraw: entries_withdraw::Payload = serde_json::from_value(json!({
-        "entryId": gone.as_str(), "reason": "Forget it.", "accessToken": "presented",
+    let withdraw: entries_withdraw_0_2::Payload = serde_json::from_value(json!({
+        "entryId": gone.as_str(), "reason": "Forget it.",
     }))
     .unwrap();
     VtaHcp
