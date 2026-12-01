@@ -87,6 +87,10 @@ pub async fn apply_pending_restore(
     // audit chain (docs/05-design-notes/hcp.md §7, §10).
     #[cfg(feature = "hcp")]
     crate::operations::hcp::rebuild_index_after_restore(|name| target.keyspace(name)).await?;
+    // A restored grant is never live: end them all, so a revocation made after
+    // the backup was taken survives the restore (hcp.md §10).
+    #[cfg(feature = "hcp")]
+    crate::operations::hcp::end_grants_after_restore(|name| target.keyspace(name)).await?;
     ready.finish(&target).await?;
     info!(
         restore_id = %applied.provenance.restore_id,

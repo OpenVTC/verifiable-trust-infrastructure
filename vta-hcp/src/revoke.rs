@@ -154,3 +154,45 @@ pub async fn revoke_grant(
         notice,
     })
 }
+
+/// Who a restore's tombstones name as revoking ([`end_restored_grants`]): no
+/// person revoked them, so no admin DID.
+pub const RESTORE_REVOKER: &str = "urn:openvtc:hcp:restore";
+
+/// End every grant a restore brought back live (hcp.md §10): tombstone each
+/// grant that is neither tombstoned nor past its `expiresAt` at `now`, naming
+/// [`RESTORE_REVOKER`]. Returns how many it ended.
+///
+/// A backup is a snapshot: a grant the person revoked **after** it was taken
+/// comes back with no tombstone. Token hashes and holds are never restored, so
+/// no restored grant could be used anyway; ending them all makes that state
+/// explicit (the summary and every read see the grant ended, not active), and
+/// it is what makes a revocation survive the restore of any older backup. The
+/// client asks again, and the person decides again.
+///
+/// Idempotent (a tombstone is written only where none is), so a restore that
+/// dies part-way re-runs it. Sends no notice and records no `hcp.*` event: this
+/// is not a person's revocation, and the restore writes its own audit row
+/// (`backup.restore.applied`).
+pub async fn end_restored_grants(
+    stores: &crate::HcpStores,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<usize, HcpError> {
+    let mut ended = 0;
+    for grant in stores.grants().await? {
+        if grant.expires_at().is_some_and(|e| now >= e) {
+            continue;
+        }
+        if stores
+            .insert_tombstone(&Tombstone {
+                grant_id: grant.grant_id(),
+                revoked_at: now,
+                revoked_by: crate::Vid::new(RESTORE_REVOKER),
+            })
+            .await?
+        {
+            ended += 1;
+        }
+    }
+    Ok(ended)
+}

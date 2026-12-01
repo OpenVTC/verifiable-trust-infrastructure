@@ -113,8 +113,8 @@ pub struct ConsentEvidence {
 ///
 /// Live-ness is not a field: the per-request check reads the tombstone, then
 /// the expiry, and only then this record. A restored grant comes back with no
-/// token (token hashes are never restored) and no hold, so nothing can use it
-/// until it expires: that is the "comes back suspended" of hcp.md §10.
+/// token (token hashes are never restored) and no hold, and the restore
+/// tombstones it ([`crate::revoke::end_restored_grants`], hcp.md §10).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GrantRecord {

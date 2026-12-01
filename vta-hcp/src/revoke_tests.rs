@@ -398,6 +398,67 @@ fn hcp_6_2_4_an_abandoned_notice_alerts_the_operator_once() {
     );
 }
 
+/// hcp.md §10: a restore ends every grant it brought back live, so a
+/// revocation made after the backup was taken cannot come back undone. An
+/// already-revoked grant keeps its own tombstone, an expired one is left as it
+/// ended, and a re-run (a restore that died part-way) ends nothing more.
+#[tokio::test]
+async fn hcp_10_a_restore_ends_every_restored_live_grant() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let live = GrantId::new(grant_id(&issue(&h, "t-restore-live", now).await));
+    let revoked = grant_id(&issue(&h, "t-restore-revoked", now).await);
+    revoke(&h, &revoked, now).await.unwrap();
+    let revoked = GrantId::new(revoked);
+    let before = h.stores.tombstone(&revoked).await.unwrap().unwrap();
+
+    let later = now + Duration::minutes(5);
+    assert_eq!(
+        crate::revoke::end_restored_grants(&h.stores, later)
+            .await
+            .unwrap(),
+        1
+    );
+    let tomb = h.stores.tombstone(&live).await.unwrap().unwrap();
+    assert_eq!(tomb.revoked_at, later);
+    assert_eq!(tomb.revoked_by.as_str(), crate::revoke::RESTORE_REVOKER);
+    assert_eq!(
+        h.stores
+            .tombstone(&revoked)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at,
+        before.revoked_at,
+        "the person's own revocation stands"
+    );
+    assert_eq!(
+        crate::revoke::end_restored_grants(&h.stores, later)
+            .await
+            .unwrap(),
+        0,
+        "idempotent"
+    );
+
+    let expired = GrantId::new(grant_id(&issue(&h, "t-restore-expired", now).await));
+    let ends = h
+        .stores
+        .grant(&expired)
+        .await
+        .unwrap()
+        .unwrap()
+        .expires_at()
+        .expect("a V0 grant expires");
+    assert_eq!(
+        crate::revoke::end_restored_grants(&h.stores, ends)
+            .await
+            .unwrap(),
+        0,
+        "an expired grant has already ended"
+    );
+    assert!(h.stores.tombstone(&expired).await.unwrap().is_none());
+}
+
 /// Each signed attempt is counted on the pending notice.
 #[tokio::test]
 async fn hcp_8_each_attempt_is_counted_on_the_pending_notice() {

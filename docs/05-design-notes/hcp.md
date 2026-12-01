@@ -894,10 +894,10 @@ purge declared. No bare keyspace literals.
 
 | Keyspace | Holds | Backup |
 |---|---|---|
-| `hcp_grants` | Grants (HCP 6.1.5): status, client, purposes, expiry | Backed up; a restored grant comes back suspended, because no token hash or hold is restored with it |
+| `hcp_grants` | Grants (HCP 6.1.5): status, client, purposes, expiry | Backed up; a restored grant comes back **ended**: no token hash or hold is restored with it, and the restore tombstones every grant it brings back live (`vta_hcp::revoke::end_restored_grants`, `operations::hcp::end_grants_after_restore`); the client asks again |
 | `hcp_clients` | Client registrations made at the person's first approval (§5.2): the confirmed name, the Client Operator, the notice VID | Backed up |
 | `hcp_tokens` | SHA-256 of each token → grant, until the grant ends (revoked, or past `expiresAt`), when the VTA's sweep forgets it (`vta_hcp::check::sweep_ended_tokens`, `operations::hcp::sweep_loop`); a forgotten token answers `hcp:invalidToken` as an unknown one does | Excluded: never restored |
-| `hcp_tombstones` | Revoked grant ids; never removed within one store | Backed up. A restore of an older backup can lose tombstones written after it; that is harmless, since token hashes and holds are never restored, so a restored grant has no way in until it expires |
+| `hcp_tombstones` | Revoked grant ids; never removed within one store | Backed up. A revocation made after the backup was taken survives its restore: the restore tombstones every restored grant not already tombstoned or expired, naming `urn:openvtc:hcp:restore` as the revoker, with no notice and no `hcp.*` event (it is not the person's act; the restore's own `backup.restore.applied` row records it) |
 | `hcp_holds` | Held `grants/request` by (`threadId`, `issuer`), and ended threads for as long as a resubmission on them would be accepted (§5.2): until the hold's 300 seconds, the approval's 600-second collection window and the one-hour resubmission window have passed (`vta_hcp::request::remembered_until`), when the VTA's sweep forgets the hold and its `consent:` row (`operations::hcp::sweep_loop`); a request on the thread after that is a new request | Excluded |
 | `hcp_entries` | Entries, with linear versions | Backed up |
 | `hcp_directives` | Directives (A7) | Backed up |
