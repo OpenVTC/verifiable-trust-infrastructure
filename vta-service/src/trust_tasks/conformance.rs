@@ -6355,6 +6355,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
 /// handlers answer with until A3–A6), the grant response a raw grant with the
 /// token the handler copies out.
 #[cfg(feature = "hcp")]
+#[allow(deprecated)] // entries/{get,revise,withdraw}/0.1: superseded by 0.2, still served
 fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
     use specs::hcp;
     use vta_hcp::stub::fixtures;
@@ -6548,6 +6549,55 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             (
                 json!({ "ref": "ref-1", "status": "deleted", "hardDeleted": false, "respondedAt": TS }),
                 parses::<hcp::entries::withdraw::v0_1::Response>,
+            ),
+        ),
+        // 0.2: the Management Client's tokenless request, by `entryId`
+        // (question 56). A token-carrying 0.2 request is 0.1's shape.
+        (
+            uris::TASK_HCP_ENTRIES_GET_0_2,
+            (
+                json!({ "entryId": fixtures::ENTRY_ID, "purpose": PURPOSE }),
+                parses::<hcp::entries::get::v0_2::Payload>,
+                validates::<hcp::entries::get::v0_2::Payload>,
+            ),
+            (
+                json!({
+                    "entry": disclosure,
+                    "retrievalId": "urn:uuid:0e7d4c2b-9a1f-4e3d-8b6c-2a5f1e0d9c83",
+                    "minimization": { "method": "none" },
+                    "directives": null,
+                    "respondedAt": TS,
+                }),
+                parses::<hcp::entries::get::v0_2::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_REVISE_0_2,
+            (
+                json!({
+                    "entryId": fixtures::ENTRY_ID,
+                    "expectedVersion": 1,
+                    "content": { "profile": fixtures::TEXT_PROFILE, "value": "Vegan" },
+                    "reason": "The person corrected it.",
+                }),
+                parses::<hcp::entries::revise::v0_2::Payload>,
+                validates::<hcp::entries::revise::v0_2::Payload>,
+            ),
+            (
+                json!({ "entry": disclosure }),
+                parses::<hcp::entries::revise::v0_2::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_WITHDRAW_0_2,
+            (
+                json!({ "entryId": fixtures::ENTRY_ID, "reason": "Forget it." }),
+                parses::<hcp::entries::withdraw::v0_2::Payload>,
+                validates::<hcp::entries::withdraw::v0_2::Payload>,
+            ),
+            (
+                json!({ "entryId": fixtures::ENTRY_ID, "status": "deleted", "hardDeleted": false, "respondedAt": TS }),
+                parses::<hcp::entries::withdraw::v0_2::Response>,
             ),
         ),
         (

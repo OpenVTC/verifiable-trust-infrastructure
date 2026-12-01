@@ -1414,13 +1414,15 @@ When adding a flow, add it here and a line to the root index.
   A5's `revoke`/`notify`, A6's `audit`/`disclosures`, A7's `directives`,
   H1's `entry_ops`/`own_grant`/`shares` and `export` modules, configured
   by `[hcp]`; nothing is answered from `StubHcp`'s fixtures); `trust_tasks/hcp.rs` is the
-  spine's half: it authenticates, the provider decides. Fourteen tasks are served
+  spine's half: it authenticates, the provider decides. Seventeen task versions are served
   behind the feature (`grants/request`, `entries/{query,create}`,
-  `grants/revoke`, `audit/read`, `disclosures/summary`, `directives/set`, and
+  `grants/revoke`, `audit/read`, `disclosures/summary`, `directives/set`,
   H1's `entries/{get,revise,withdraw}`, `grants/{read-own,relinquish}`,
-  `shares/report`, and `export`, pulled forward from V2); `directives/set`
-  and `export` are governance like `grants/revoke` (`export` is never on the
-  agent's zero-authority hook, and is refused at the ACL from it), and
+  `shares/report`, `export`, pulled forward from V2, and
+  `entries/{get,revise,withdraw}/0.2` beside their superseded 0.1);
+  `directives/set` and `export` are governance like `grants/revoke` (`export`
+  is never on the agent's zero-authority hook, and is refused at the ACL from
+  it), and
   every query result carries the directives that apply to its client (HCP
   6.4); H1's six come from the agent under its token (`Demand::read` for get,
   `Demand::write_any` for revise and withdraw, `Demand::grant_only` for the
@@ -1446,7 +1448,10 @@ When adding a flow, add it here and a line to the root index.
   resolved Management Client — on governance, `entries/create` and
   `entries/{get,revise,withdraw}` by `entryId`; it is looked up before the
   Management Client is resolved, so a Context Client's request never lists the
-  ACL. No task issues one yet: never invent a wire member for it. `hcp/*` over
+  ACL. No task issues one yet: never invent a wire member for it. Keyring
+  reaches `entries/{get,revise,withdraw}` instead through 0.2 with no
+  `accessToken` (question 56, `hcp::tokenless_management`): the same gate as a
+  governance task, by `entryId` only; with a token, 0.2 is handled as 0.1. `hcp/*` over
   REST is `permissionDenied` (`UnboundTransport`). A token-carrying request runs
   `verify_grant` before the provider. An `HcpError` reaches the wire only
   through `HcpError::refusal`: a declared code with its declared `retryable`

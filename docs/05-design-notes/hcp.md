@@ -440,14 +440,16 @@ token (`vta_hcp::management`):
   The provider's own check is `ManagementAuthority::by_management_token`.
 - **Not yet issuable over the wire.** No suite task issues a Management
   Client token ("no HCP operation issues a Management Client token", question
-  56), and the VTA does not invent one (§12). Until a task carries
-  `management::issue`, Keyring keeps governing by proof alone and cannot reach
-  the three entry tasks by `entryId`. Two ways to close it, both specification
-  work in dtgwg-trust-tasks-tf first: a task that issues the token to the
-  proven Management Client, or extending question 56's assumption to
-  `hcp/entries/{get,revise,withdraw}` (`accessToken` OPTIONAL for a
-  proof-authenticated enrolled Management Client), which needs no token at
-  all.
+  56), and the VTA does not invent one (§12); `management::issue` is reachable
+  only from code.
+- **Keyring's path is the proof alone** (`hcp/entries/{get,revise,withdraw}/0.2`,
+  dtgwg-trust-tasks-tf #1468): with no `accessToken`, the request is the
+  Management Client's, authenticated by its proof as the enrolled admin DID
+  with the admin role (`trust_tasks::hcp::tokenless_management`, the same gate
+  as the governance tasks), and must name the entry by `entryId` (a `ref` is
+  `permissionDenied`); anyone else is `permissionDenied`. It reaches the same
+  `entry_ops::{get,revise,withdraw}_managed`. With a token, 0.2 is 0.1. Both
+  versions are served; 0.1 is superseded.
 
 ### 4.5 Configuration (`[hcp]`)
 
@@ -1030,7 +1032,6 @@ Three registers hold them:
 | A Context Client acts with no ACL entry, through a zero-authority hook | VTI-ACL-001 | Appendix F |
 | `hcp/grants/revoke` exempt from the operation budget | VTI-TRN-029 | Appendix F |
 | `hcp/grants/relinquish` is never conditioned by the policy gate, but stays bounded by the budget for senders without standing (the agent has none), so a throttled relinquishment can be refused `unavailable` | `hcp/grants/relinquish` 0.1, Errors (MUST NOT refuse it for throttling); HCP 6.2.1 | This note (H1); exempting a sender without standing from its budget would let a stranger spend it (VTI-TRN-029), so the gap stands until relinquishment has a bound of its own |
-| A Management Client's `hcp/entries/{get,revise,withdraw}` by `entryId` is served to a Management Client token (H0, §4.4), but no task issues one, so Keyring cannot reach them yet | `hcp/entries/{get,revise,withdraw}` 0.1, Request; question 56 ("no HCP operation issues a Management Client token") | This note (§4.4); needs a suite task that issues the token, or `accessToken` OPTIONAL on these three for a proof-authenticated Management Client (dtgwg-trust-tasks-tf first) |
 | Management by DID-proven request, not an HCP token (V0) | HCP 1.6, 5.4 | Appendix F; the suite's working assumption, questions 56 and 37 |
 | `hcp/*` refused over REST (V0), so the decision depends on the transport | VTI-TRN-002, VTI-OPS-092 | Appendix F |
 | A token is bound to the `issuer` VID, and every token-carrying request needs a proof | HCP 9.3, a plain Bearer token (stricter) | Suite carriage rule; questions 22 and 53 |

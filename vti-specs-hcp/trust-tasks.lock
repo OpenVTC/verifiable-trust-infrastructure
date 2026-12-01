@@ -30,7 +30,13 @@ digest = "sha256:4b8446154872a42071981986aadabc57dc8135e26755fda77f6ca519fafce98
 slug = "hcp/entries/get"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/entries/get/0.1"
-digest = "sha256:0ae00c30988392fd1c8094657bf110947f8972ee94c81dbb777261d7edafbff9"
+digest = "sha256:a054329be372d907bd34f87b4f4d448e0b638851f5f84da5fdfd8d4151f4eb5b"
+
+[[task]]
+slug = "hcp/entries/get"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/hcp/entries/get/0.2"
+digest = "sha256:295373a2f2f990eb349cd8fe030c62b1479c8847e3a1be67b523c7b55f87ce28"
 
 [[task]]
 slug = "hcp/entries/query"
@@ -42,13 +48,25 @@ digest = "sha256:0ab943e462141d4eea33bc0e71f887e3c389920b045af2b51b356f7648d69e0
 slug = "hcp/entries/revise"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/entries/revise/0.1"
-digest = "sha256:59b8657f7a37b47e3b02cfab6d46ea6ec9bf98c886e5d40e9d4dd240310f49f7"
+digest = "sha256:89ef88d86bcf31da4033bdd7e5a2a9350d980263aa090c95d6bdeea3760bfd03"
+
+[[task]]
+slug = "hcp/entries/revise"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/hcp/entries/revise/0.2"
+digest = "sha256:e312655f92b264eda953c1888b6fcfba68f9afa309c4206dd3f9a1c37207fa4d"
 
 [[task]]
 slug = "hcp/entries/withdraw"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/entries/withdraw/0.1"
-digest = "sha256:3408fffd71ac00c3e3226dca422b9a69fdaff36f7ed6b0ea3db4b6766f2b3a5f"
+digest = "sha256:7a241f43b4b75dc6df9e9600f5abfebb5e3f0a7718ad50275134bc054eadc874"
+
+[[task]]
+slug = "hcp/entries/withdraw"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/hcp/entries/withdraw/0.2"
+digest = "sha256:06958d8b6f15bd28223d2bb31c8f297803b55b4efef24914d1364858aedcdf77"
 
 [[task]]
 slug = "hcp/export"

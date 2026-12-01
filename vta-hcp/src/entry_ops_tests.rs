@@ -3,6 +3,8 @@
 //! asserts the wire code, the typed error and the audit row; every response is
 //! validated against its pinned schema.
 
+#![allow(deprecated)] // 0.1 is superseded by 0.2 and still served (a Context Client's token path).
+
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use trust_tasks_rs::StandardCode;

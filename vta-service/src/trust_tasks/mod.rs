@@ -340,8 +340,11 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
     vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_GET_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_GET_0_2,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_REVISE_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_REVISE_0_2,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_2,
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_READ_OWN_0_1,
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_RELINQUISH_0_1,
     vta_sdk::trust_tasks::TASK_HCP_SHARES_REPORT_0_1,
@@ -3984,11 +3987,23 @@ dispatch_table! {
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_GET_0_1 => hcp::handle_entries_get
         [ None Metadata false ],
+    // 0.2: with no token, the Management Client by `entryId` (question 56).
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_GET_0_2 => hcp::handle_entries_get_0_2
+        [ None Metadata false ],
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_REVISE_0_1 => hcp::handle_entries_revise
         [ Mutating Metadata false ],
+    // 0.2: with no token, the Management Client by `entryId` (question 56).
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_REVISE_0_2 => hcp::handle_entries_revise_0_2
+        [ Mutating Metadata false ],
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_1 => hcp::handle_entries_withdraw
+        [ Mutating Metadata false ],
+    // 0.2: with no token, the Management Client by `entryId` (question 56).
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_2 => hcp::handle_entries_withdraw_0_2
         [ Mutating Metadata false ],
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_READ_OWN_0_1 => hcp::handle_grants_read_own

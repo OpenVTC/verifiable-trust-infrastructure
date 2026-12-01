@@ -258,13 +258,32 @@ by raising a count or growing an allowlist.
     `vti-mcp-common/src/guard.rs`.
   - Not done: the HTTP carriage (A10, dropped — no client needs it). Not yet: purpose IRIs from the registry,
     persistent grants, a notice service on the agent's DID, Go interop. The
-    Management Client's `entryId` path came with management tokens (H0,
-    [hcp.md](hcp.md) §4.4), not yet issuable over the wire.
+    Management Client's `entryId` path is 0.2 with no token (below), and
+    with a management token at either version (H0, [hcp.md](hcp.md) §4.4).
   - Deps: A2, A4, A5, A7, A8.
+
+- [x] **H0 — the Management Client's entries by proof alone (0.2).** *(V1, 2026-12-01. `trust_tasks::hcp::{handle_entries_get_0_2, handle_entries_revise_0_2, handle_entries_withdraw_0_2, tokenless_management}`; dtgwg-trust-tasks-tf #1468.)*
+  - Acceptance: `hcp/entries/{get,revise,withdraw}/0.2` are served beside
+    0.1. With no `accessToken`, the request is the Management Client's:
+    proven as the enrolled admin DID with the admin role, as the governance
+    tasks are; it names the entry by `entryId` (a `ref` is
+    `permissionDenied`) and reaches `entry_ops::{get,revise,withdraw}_managed`
+    (any state, the whole `Entry`, `directives` null, the person's write under
+    no grant, events with no client); a tokenless request from anyone else is
+    `permissionDenied`. With a token, 0.2 is 0.1. `hcp/*` over REST stays
+    refused.
+  - Verify: `cargo nextest run -p vta-hcp --locked`; `cargo test -p
+    vta-service --features hcp --lib -- hcp`.
+  - Files: `vti-specs-hcp` (three 0.2 pins), `vta-hcp/src/{lib,entry_ops,
+    provider,vta_provider,stub,management_tests}.rs`,
+    `vta-service/src/trust_tasks/{hcp,hcp_tests,mod,conformance}.rs`,
+    `vta-sdk/src/{trust_tasks,retry_safety}.rs`, `vti-mcp-common/src/guard.rs`.
+  - Deps: H1, management tokens (H0).
 
 - [x] **A8 — Spine wiring.**
   - Acceptance: with the feature, discovery lists the six served `hcp/*`
-    (seven since A7, thirteen since H1, fourteen with export)
+    (seven since A7, thirteen since H1, fourteen with export, seventeen with the
+    three 0.2 entry tasks)
     tasks, and without it none; `hcp/grants/revoked` has a `TASK_*` const and
     is not served; `hcp/*` over REST is refused; a missing proof is refused;
     the agent-sent tasks are admitted with no ACL entry only through
