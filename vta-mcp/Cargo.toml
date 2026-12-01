@@ -44,6 +44,13 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 clap = { workspace = true, features = ["env"] }
+# The HCP Context Client (`src/hcp.rs`): it builds, signs and sends its own
+# `hcp/*` documents so the access token never leaves this process (HCP 10.5).
+trust-tasks-rs = { workspace = true }
+async-trait = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+zeroize = { workspace = true }
 
 [lints]
 workspace = true

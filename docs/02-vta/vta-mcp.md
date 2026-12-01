@@ -37,6 +37,10 @@ conveniences with typed schemas:
 | `device_heartbeat` | Check in; returns queued operations | mutating |
 | `resolve_did` | Resolve any DID via the shared resolver cache | read-only |
 | `issue_vp` | Build a holder-bound OID4VP `vp_token`, signed locally | sensitive |
+| `hcp_request_access` | Ask the person for access to part of their context (`hcp/grants/request`); returns a grant handle, never the token (§1.2) | mutating |
+| `hcp_access_status` | Where a request stands, by handle; re-asks a held one once `retryAfter` has passed | mutating |
+| `hcp_query` | Query the person's context under a grant, by handle (`hcp/entries/query`) | read-only |
+| `hcp_list_grants` | The grant handles this bridge holds and their state (local) | read-only |
 
 Three read-only **resources** are published alongside them, so a host can read
 the bridge's own state without spending a tool call:
@@ -83,6 +87,53 @@ collection for the host persona (VTI-NTF-087), never a VTA from its own client.
 The invitee's side is `vta/events/invited/*` (VTI-PEV-032 – 036): the client asks
 its own VTA, which sends the invitee operation to the host as the invited
 identifier and keeps the host's reply as a receipt.
+
+### 1.2 The person's context: the HCP tools
+
+The Human Context Protocol (`hcp/*`, the VTA's `hcp` feature,
+`docs/05-design-notes/hcp.md`) lets an agent ask the person for access to part
+of their personal context and query it under the grant they give. Every HCP
+request carries an **access token**, a bearer secret, and HCP 10.5 keeps it out
+of the model's context and out of every tool result. So `vta_call` refuses
+`hcp/*` whatever the flags, and four dedicated tools do the work instead:
+
+1. `hcp_request_access` with the `hcp/grants/request/0.1` payload (`access`:
+   the categories, actions and purposes asked for). The person decides on their
+   own device, so the answer is usually `pending` with `retryAfterSeconds` and a
+   **grant handle** (`hcp-…`).
+2. `hcp_access_status` with the handle, once `retryAfterSeconds` have passed:
+   the bridge resubmits the same request on the same thread (what the VTA
+   matches on) and answers `pending`, `granted` (the grant's scope and expiry),
+   or `ended` (declined or refused). It never re-asks before `retryAfter`.
+3. `hcp_query` with the handle, the question and a purpose the grant names: the
+   disclosed entries, each with `useUntil`, and the person's directives.
+
+The token lives only in the bridge process. A grant response is stored without
+it, every reply is scrubbed of it before it is returned, the recorder sees only
+the handle and the question, and the only document that carries it is the
+`hcp/entries/query` the bridge signs and sends to the VTA.
+
+**The HCP client has its own identity.** The agent client is a third party to
+the VTA and holds **no ACL entry** (an entry confers authority, VTI-ACL-001;
+hcp.md §4.3), so it is configured apart from the bridge's own identity, and
+must differ from it:
+
+```bash
+VTA_MCP_HCP_CLIENT_DID=did:key:z6Mk…   # or VTA_MCP_HCP_CLIENT_SECRETS=<bundle>
+VTA_MCP_HCP_CLIENT_KEY=z…
+VTA_MCP_VTA_DID=did:webvh:…            # the person's VTA
+VTA_MCP_MEDIATOR_DID=did:web:…         # the mediator it receives through
+```
+
+It connects on first use, over DIDComm through that mediator (`hcp/*` is
+refused over REST). It works in degraded mode too: it does not use the bridge's
+VTA session. When the person revokes a grant, the VTA pushes a signed
+`hcp/grants/revoked`; the bridge checks it came from the VTA, forgets the
+grant's token, and acknowledges it, and the handle reads `ended`.
+
+The policy flags apply as to any tool: `--deny 'hcp/*'` turns them off,
+`--read-only` permits `hcp_query` but not a new request, and `--allow` must name
+`hcp/*` when it is set. Only `vta_call` is refused the family outright.
 
 ---
 

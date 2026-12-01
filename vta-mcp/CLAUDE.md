@@ -43,3 +43,19 @@ entry carries the specification's own description and `latest` — never a
 hand-written description. What `vta_call` produces for a community
 (`vta/pcs/member/*`, `keys/sign-document`) is sent by `vtc-mcp`'s
 `vtc_send_signed`, unchanged. Docs: `docs/02-vta/vta-mcp.md` §1.1.
+
+## The HCP tools
+
+`hcp_request_access`, `hcp_access_status`, `hcp_query` and `hcp_list_grants`
+(`src/hcp.rs`) are the HCP Context Client: they build, sign and send their own
+`hcp/*` documents so the access token never leaves this process (HCP 10.5,
+`docs/05-design-notes/hcp.md` §9.4). Rules: never return, log or record the
+token (`Token` has no printing `Debug`; every reply goes through `scrub`; the
+recorder sees the handle and the question only); gate them with
+`begin_dedicated` (`Guard::decide_dedicated`), never by opening `hcp/*` to
+`vta_call`, which keeps refusing it; the client runs under its own identity
+(`--hcp-client-*`), never the bridge's, because the agent client holds no ACL
+entry (hcp.md §4.3); a held request is resubmitted on its own `threadId` with
+its own payload, never before `retryAfter`; a `hcp/grants/revoked` notice is
+verified as the VTA's, purges the grant, and is acknowledged on every attempt.
+Docs: `docs/02-vta/vta-mcp.md` §1.2.

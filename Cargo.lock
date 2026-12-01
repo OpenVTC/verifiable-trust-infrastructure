@@ -11969,6 +11969,8 @@ name = "vta-mcp"
 version = "0.1.5"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "chrono",
  "clap",
  "rmcp",
  "schemars 1.2.3",
@@ -11976,8 +11978,11 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "trust-tasks-rs",
+ "uuid",
  "vta-sdk",
  "vti-mcp-common",
+ "zeroize",
 ]
 
 [[package]]
