@@ -295,6 +295,42 @@ impl StoredCredential {
         self.lifecycle.is_active()
     }
 
+    /// The validity status as of `now`: the stored [`Self::status`], read
+    /// as [`CredentialStatus::Expired`] once `now` reaches `valid_until`.
+    ///
+    /// Nothing writes `Expired` to the record. Receive stores `Valid` or
+    /// `Unknown`, and the status task only reads status lists, which do not
+    /// decide time expiry. So the lapse is worked out wherever the status is
+    /// read, and every reader that excludes `Expired` must use this, not the
+    /// stored field (#2970).
+    ///
+    /// Receive stores a credential that has already lapsed, deliberately: it
+    /// stays held as evidence of something past, reachable by id, while
+    /// search and present never offer it.
+    ///
+    /// `Revoked` wins over `Expired`. A `valid_until` that does not parse as
+    /// RFC-3339 reads as `Expired`: nobody can show such a credential is
+    /// still inside its window, and present refuses it too
+    /// (`present::credential_temporally_valid`).
+    pub fn effective_status(&self, now: chrono::DateTime<chrono::Utc>) -> CredentialStatus {
+        if matches!(
+            self.status,
+            CredentialStatus::Revoked | CredentialStatus::Expired
+        ) {
+            return self.status;
+        }
+        let lapsed = self.valid_until.as_deref().is_some_and(|until| {
+            until
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .map_or(true, |until| now >= until)
+        });
+        if lapsed {
+            CredentialStatus::Expired
+        } else {
+            self.status
+        }
+    }
+
     /// `Active → Archived`. Refused (`NotActive`) otherwise.
     pub fn archive(&mut self, now: &str) -> Result<(), LifecycleError> {
         if self.lifecycle != VaultStatus::Active {

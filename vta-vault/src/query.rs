@@ -68,7 +68,11 @@
 //! indexed filter match, so it holds even when the caller does not constrain
 //! on `status` — and even if a caller explicitly asks for
 //! `status = revoked`, the result is empty (there is no "show me my revoked
-//! credentials" surface here). `Unknown` and `Valid` are surfaced; resolving
+//! credentials" surface here). The status is the one in effect now
+//! ([`StoredCredential::effective_status`]): nothing writes `Expired` to a
+//! record, so a credential whose `validUntil` has passed is excluded by
+//! reading its window here, not its stored status (#2970).
+//! `Unknown` and `Valid` are surfaced; resolving
 //! `Unknown` → `Valid`/`Revoked` is the status task's job, run before a
 //! present.
 
@@ -144,13 +148,13 @@ impl CredentialDescriptor {
     /// field is *not* read — this is the only place the metadata→descriptor
     /// mapping lives, so "descriptors never carry the body" is enforced in
     /// one spot.
-    fn from_record(cred: &StoredCredential) -> Self {
+    fn from_record(cred: &StoredCredential, status: CredentialStatus) -> Self {
         CredentialDescriptor {
             id: cred.id.clone(),
             types: cred.types.clone(),
             issuer_did: cred.issuer_did.clone(),
             purpose: cred.purpose.clone(),
-            status: cred.status,
+            status,
             lifecycle: cred.lifecycle,
             valid_from: cred.valid_from.clone(),
             valid_until: cred.valid_until.clone(),
@@ -256,7 +260,12 @@ impl CredentialQuery {
 /// index semantics in [`StoredCredential::index_terms`] so the in-memory
 /// re-check of the non-anchor constraints agrees exactly with what the index
 /// scan would have matched.
-fn matches_constraint(cred: &StoredCredential, field: IndexField, value: &str) -> bool {
+fn matches_constraint(
+    cred: &StoredCredential,
+    status: CredentialStatus,
+    field: IndexField,
+    value: &str,
+) -> bool {
     match field {
         IndexField::Type => cred.types.iter().any(|t| t == value),
         IndexField::CommunityDid => cred.community_did.as_deref() == Some(value),
@@ -266,7 +275,7 @@ fn matches_constraint(cred: &StoredCredential, field: IndexField, value: &str) -
             .as_ref()
             .map(|p| p.as_index_token() == value)
             .unwrap_or(false),
-        IndexField::Status => cred.status.as_index_token() == value,
+        IndexField::Status => status.as_index_token() == value,
     }
 }
 
@@ -313,6 +322,7 @@ pub async fn search(
     let (anchor_field, anchor_value) = &constraints[0];
     let candidates = super::storage::find_by_index(vault, *anchor_field, anchor_value).await?;
 
+    let now = chrono::Utc::now();
     let mut out = Vec::new();
     for cred in &candidates {
         // Archival lifecycle gate, applied here (after the indexed match): an
@@ -339,7 +349,11 @@ pub async fn search(
         // for `status = revoked`. This is the load-bearing exclusion that keeps
         // the status task's revocation verdict from being undone by search
         // surfacing the credential to a verifier as presentable.
-        if is_excluded_status(cred.status) {
+        //
+        // The status is read as of now: a credential past its `validUntil`
+        // is `Expired` here though its record still says `valid` (#2970).
+        let status = cred.effective_status(now);
+        if is_excluded_status(status) {
             continue;
         }
         // Custody gate: `context_id` records which context in *this* VTA owns
@@ -359,9 +373,9 @@ pub async fn search(
         // constraints in memory. AND semantics: any miss drops the record.
         let all_match = constraints[1..]
             .iter()
-            .all(|(field, value)| matches_constraint(cred, *field, value));
+            .all(|(field, value)| matches_constraint(cred, status, *field, value));
         if all_match {
-            out.push(CredentialDescriptor::from_record(cred));
+            out.push(CredentialDescriptor::from_record(cred, status));
         }
     }
     Ok(out)
@@ -439,7 +453,7 @@ mod tests {
             purpose: Some(CredentialPurpose::Invite),
             status: CredentialStatus::Unknown,
             valid_from: Some("2026-01-01T00:00:00Z".into()),
-            valid_until: Some("2027-01-01T00:00:00Z".into()),
+            valid_until: Some("2099-01-01T00:00:00Z".into()),
             received_at: "2026-06-03T00:00:00Z".into(),
             source: Some("exchange:thread-42".into()),
             tags: std::collections::BTreeMap::from([("label".into(), "alice-invite".into())]),
@@ -475,7 +489,7 @@ mod tests {
         assert_eq!(d.purpose, Some(CredentialPurpose::Invite));
         assert_eq!(d.status, CredentialStatus::Unknown);
         assert_eq!(d.valid_from.as_deref(), Some("2026-01-01T00:00:00Z"));
-        assert_eq!(d.valid_until.as_deref(), Some("2027-01-01T00:00:00Z"));
+        assert_eq!(d.valid_until.as_deref(), Some("2099-01-01T00:00:00Z"));
     }
 
     #[tokio::test]
@@ -705,6 +719,78 @@ mod tests {
             ..Default::default()
         };
         assert!(search(&vault, &q, &ActScope::All).await.unwrap().is_empty());
+    }
+
+    /// #2970: nothing writes `Expired` to a record, so a credential whose
+    /// `validUntil` has passed still reads `valid` in the store. Search reads
+    /// the status in effect now and excludes it (§14 invariant 5) — with no
+    /// status filter, with `status = valid`, and with `status = expired`.
+    #[tokio::test]
+    async fn credential_past_valid_until_is_excluded_though_stored_valid() {
+        let (_dir, _store, vault) = fresh_vault();
+        let mut live = sample("cred-live");
+        live.status = CredentialStatus::Valid;
+        let mut lapsed = sample("cred-lapsed");
+        lapsed.status = CredentialStatus::Valid;
+        lapsed.valid_until = Some("2020-01-01T00:00:00Z".into());
+        let mut unknown_lapsed = sample("cred-unknown-lapsed");
+        unknown_lapsed.valid_until = Some("2020-01-01T00:00:00Z".into());
+        let mut unparseable = sample("cred-bad-until");
+        unparseable.status = CredentialStatus::Valid;
+        unparseable.valid_until = Some("next tuesday".into());
+        for c in [&live, &lapsed, &unknown_lapsed, &unparseable] {
+            put(&vault, c).await.unwrap();
+        }
+
+        for status in [None, Some(CredentialStatus::Valid)] {
+            let q = CredentialQuery {
+                community_did: Some("did:web:acme".into()),
+                status,
+                ..Default::default()
+            };
+            let ids: Vec<_> = search(&vault, &q, &ActScope::All)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|d| d.id)
+                .collect();
+            assert_eq!(
+                ids,
+                vec!["cred-live".to_string()],
+                "status filter {status:?}"
+            );
+        }
+        let q = CredentialQuery {
+            status: Some(CredentialStatus::Expired),
+            ..Default::default()
+        };
+        assert!(search(&vault, &q, &ActScope::All).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn effective_status_reads_the_window_as_of_now() {
+        let now: chrono::DateTime<chrono::Utc> = "2026-06-01T00:00:00Z".parse().unwrap();
+        let mut c = sample("c");
+        c.status = CredentialStatus::Valid;
+        c.valid_until = Some("2026-06-01T00:00:01Z".into());
+        assert_eq!(c.effective_status(now), CredentialStatus::Valid);
+        // `validUntil` is exclusive: at that instant the credential has lapsed,
+        // matching present's window check.
+        c.valid_until = Some("2026-06-01T00:00:00Z".into());
+        assert_eq!(c.effective_status(now), CredentialStatus::Expired);
+        c.status = CredentialStatus::Unknown;
+        assert_eq!(c.effective_status(now), CredentialStatus::Expired);
+        // Revoked outranks a lapse.
+        c.status = CredentialStatus::Revoked;
+        assert_eq!(c.effective_status(now), CredentialStatus::Revoked);
+        // No `validUntil`: the stored status stands.
+        c.status = CredentialStatus::Unknown;
+        c.valid_until = None;
+        assert_eq!(c.effective_status(now), CredentialStatus::Unknown);
+        // Unparseable reads as lapsed — the most restrictive reading.
+        c.status = CredentialStatus::Valid;
+        c.valid_until = Some("soon".into());
+        assert_eq!(c.effective_status(now), CredentialStatus::Expired);
     }
 
     #[tokio::test]
