@@ -1437,6 +1437,12 @@ jobs:
       - name: vta-service hcp (the spine's tests and the V0 demo over a real mediator)
         run: cargo test -p vta-service --features hcp,vta-test-support/transport-harness --no-fail-fast --lib --test it -- hcp
 
+      # `vta-test-support`'s own harness tests (`vault_release_didcomm`,
+      # `inbox_unprocessable`): `transport-harness` is not a default feature, so
+      # no other step builds them.
+      - name: vta-test-support tests over a real mediator
+        run: cargo test -p vta-test-support --features transport-harness --no-fail-fast --tests
+
       # The VTC's TSP **receive** path. `transport-harness` is not a default
       # feature, so `cargo test --workspace` never builds this; and compiling
       # `messaging::handle_tsp` was never the problem — it compiled fine
