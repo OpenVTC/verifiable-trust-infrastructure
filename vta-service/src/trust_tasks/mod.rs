@@ -345,6 +345,7 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_READ_OWN_0_1,
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_RELINQUISH_0_1,
     vta_sdk::trust_tasks::TASK_HCP_SHARES_REPORT_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_EXPORT_0_1,
 ];
 
 /// URIs this dispatcher serves that the published Trust-Tasks registry does
@@ -3973,6 +3974,11 @@ dispatch_table! {
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1 => hcp::handle_directives_set
         [ Mutating Metadata false ],
+    // A governance read (HCP 5.4.1): the person's own export, by Keyring. It
+    // changes nothing but the `context.exported` row, as a query does.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_EXPORT_0_1 => hcp::handle_export
+        [ None Metadata false ],
     // H1, the context plane: all from the agent client under its token, with
     // no ACL entry (`hcp::is_context_client_task`).
     #[cfg(feature = "hcp")]

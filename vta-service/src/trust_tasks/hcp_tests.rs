@@ -273,7 +273,7 @@ async fn denied_row(vta: &Vta, kind: HcpEventKind) -> IndexRow {
 // ---- discovery ---------------------------------------------------------------
 
 /// hcp.md §9.4, decision 26: discovery advertises the served `hcp/*` tasks (V0's
-/// six, A7's `directives/set` and H1's six), and never `hcp/grants/revoked`,
+/// six, A7's `directives/set`, H1's six and `export`), and never `hcp/grants/revoked`,
 /// which the VTA sends.
 #[test]
 fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
@@ -295,6 +295,7 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
         uris::TASK_HCP_GRANTS_READ_OWN_0_1,
         uris::TASK_HCP_GRANTS_RELINQUISH_0_1,
         uris::TASK_HCP_SHARES_REPORT_0_1,
+        uris::TASK_HCP_EXPORT_0_1,
     ];
     let mut served_sorted = served.clone();
     served_sorted.sort_unstable();
@@ -959,6 +960,144 @@ async fn hcp_4_4_the_management_client_gets_revises_and_withdraws_by_entry_id() 
     assert!(code(&reply).is_none(), "withdraw: {reply}");
     assert_eq!(reply["payload"]["entryId"], id.as_str());
     assert_eq!(reply["payload"]["status"], "deleted");
+}
+
+// ---- export ------------------------------------------------------------------
+
+/// HCP 5.4.1 (the suite's `hcp/export`): Keyring, DID-proven with no token,
+/// exports the person's context over DIDComm and finds every entry, a
+/// withdrawn one included, with its `id`; `context.exported` is recorded.
+#[tokio::test]
+async fn hcp_5_4_1_the_management_client_exports_every_entry_with_its_id() {
+    let vta = vta().await;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let create = document(
+            &vta,
+            ADMIN,
+            uris::TASK_HCP_ENTRIES_CREATE_0_1,
+            entry(None),
+            None,
+        );
+        let reply = didcomm(&vta, ADMIN, &create).await;
+        ids.push(
+            reply
+                .pointer("/payload/entry/id")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("created: {reply}"))
+                .to_owned(),
+        );
+    }
+    let token = management_token(&vta).await;
+    let withdraw = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_WITHDRAW_0_1,
+        json!({ "entryId": ids[1], "reason": "Forget it.", "accessToken": token }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &withdraw).await;
+    assert!(code(&reply).is_none(), "withdraw: {reply}");
+
+    let export = document(&vta, ADMIN, uris::TASK_HCP_EXPORT_0_1, json!({}), None);
+    let reply = didcomm(&vta, ADMIN, &export).await;
+    assert!(code(&reply).is_none(), "export: {reply}");
+    let entries = reply["payload"]["export"]["entries"].as_array().unwrap();
+    let mut got: Vec<&str> = entries.iter().map(|e| e["id"].as_str().unwrap()).collect();
+    got.sort_unstable();
+    let mut want: Vec<&str> = ids.iter().map(String::as_str).collect();
+    want.sort_unstable();
+    assert_eq!(got, want);
+    let withdrawn = entries.iter().find(|e| e["id"] == ids[1].as_str()).unwrap();
+    assert_eq!(withdrawn["record"]["status"], "deleted");
+    assert!(!reply.to_string().contains(&token));
+    assert!(
+        index(&vta)
+            .await
+            .iter()
+            .any(|r| r.event.kind == HcpEventKind::ContextExported
+                && r.event.outcome == EventOutcome::Success)
+    );
+
+    // `excludeDeleted` leaves the withdrawn one out.
+    let export = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_EXPORT_0_1,
+        json!({ "excludeDeleted": true }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &export).await;
+    let entries = reply["payload"]["export"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], ids[0].as_str());
+}
+
+/// The suite's `hcp/export`, "Export size": an export too large for one
+/// document is sent as the task's declared `hcp/export:tooLarge`, not
+/// retryable, never as a truncated export (the provider's refusal is tested in
+/// `vta-hcp`'s `export_tests`).
+#[test]
+fn hcp_export_size_a_too_large_export_is_sent_as_declared() {
+    let refusal = vta_hcp::HcpError::ExportTooLarge.refusal(uris::TASK_HCP_EXPORT_0_1);
+    let vta_hcp::RefusalCode::Declared(code) = refusal.code() else {
+        panic!("tooLarge is declared by hcp/export");
+    };
+    assert_eq!(code.code, "hcp/export:tooLarge");
+    assert!(!code.retryable);
+    assert!(!refusal.security_alert());
+}
+
+/// HCP 5.1, 6.1.9: export is governance. A caller without the admin role, the
+/// admin DID presenting a Context Client's token, and the agent are each
+/// refused; nothing is exported.
+#[tokio::test]
+async fn hcp_6_1_9_only_the_management_client_exports() {
+    let vta = vta().await;
+    let doc = document(&vta, READER, uris::TASK_HCP_EXPORT_0_1, json!({}), None);
+    assert_eq!(
+        code(&didcomm(&vta, READER, &doc).await),
+        Some("permissionDenied")
+    );
+    let row = denied_row(&vta, HcpEventKind::ContextExported).await;
+    assert_eq!(
+        row.event.refusal.as_deref(),
+        Some("NotPermitted(NotManagementClient)")
+    );
+
+    let (token, _) = grant(&vta, "urn:uuid:thread-export-token").await;
+    let doc = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_EXPORT_0_1,
+        json!({ "accessToken": token }),
+        None,
+    );
+    assert_eq!(
+        code(&didcomm(&vta, ADMIN, &doc).await),
+        Some("permissionDenied")
+    );
+
+    // The agent holds no ACL entry and export is not one of its tasks: refused
+    // at the ACL.
+    let doc = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_EXPORT_0_1,
+        json!({ "accessToken": token }),
+        None,
+    );
+    assert_eq!(
+        code(&tsp(&vta, AGENT, &doc).await),
+        Some("permissionDenied")
+    );
+    assert!(
+        !index(&vta)
+            .await
+            .iter()
+            .any(|r| r.event.kind == HcpEventKind::ContextExported
+                && r.event.outcome == EventOutcome::Success)
+    );
 }
 
 /// HCP 3.2.3 (question 56): the Management Client may govern with its token

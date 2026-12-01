@@ -36,7 +36,7 @@
 //! | `hcp/entries/create` with no `accessToken` | Keyring, the admin DID | the admin role through `act_scope()`, then [`ManagementAuthority::from_enrolled_admin`] against the resolved Management Client ([`management_client`], hcp.md §4.4) |
 //! | `hcp/entries/create` with an `accessToken` | a client under a grant, or Keyring with a Management Client token | the per-request check, or [`management_by_token`] |
 //! | `hcp/entries/{get,revise,withdraw}` | the agent client under a grant, or Keyring with a Management Client token (by `entryId`) | the per-request check, or [`management_by_token`] |
-//! | `hcp/grants/revoke`, `hcp/audit/read`, `hcp/disclosures/summary`, `hcp/directives/set` | Keyring, the admin DID | the admin role and [`ManagementAuthority`] against the resolved Management Client — the DID a held request is put to, and no other admin — proven by the request alone, or by a Management Client token in `accessToken` ([`management_by_token`]); a Context Client's token is refused |
+//! | `hcp/grants/revoke`, `hcp/audit/read`, `hcp/disclosures/summary`, `hcp/directives/set`, `hcp/export` | Keyring, the admin DID | the admin role and [`ManagementAuthority`] against the resolved Management Client — the DID a held request is put to, and no other admin — proven by the request alone, or by a Management Client token in `accessToken` ([`management_by_token`]); a Context Client's token is refused |
 //!
 //! The agent client holds no ACL entry: an entry confers authority under
 //! VTI-ACL-001, and its authority is meant to be the grant and nothing else.
@@ -113,6 +113,7 @@ use vti_specs::hcp::entries::get::v0_1 as entries_get;
 use vti_specs::hcp::entries::query::v0_1 as entries_query;
 use vti_specs::hcp::entries::revise::v0_1 as entries_revise;
 use vti_specs::hcp::entries::withdraw::v0_1 as entries_withdraw;
+use vti_specs::hcp::export::v0_1 as export;
 use vti_specs::hcp::grants::read_own::v0_1 as grants_read_own;
 use vti_specs::hcp::grants::relinquish::v0_1 as grants_relinquish;
 use vti_specs::hcp::grants::request::v0_1 as grants_request;
@@ -122,9 +123,9 @@ use vti_specs::hcp::shares::report::v0_1 as shares_report;
 use vta_sdk::trust_tasks::{
     TASK_HCP_AUDIT_READ_0_1, TASK_HCP_DIRECTIVES_SET_0_1, TASK_HCP_DISCLOSURES_SUMMARY_0_1,
     TASK_HCP_ENTRIES_CREATE_0_1, TASK_HCP_ENTRIES_GET_0_1, TASK_HCP_ENTRIES_QUERY_0_1,
-    TASK_HCP_ENTRIES_REVISE_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_1, TASK_HCP_GRANTS_READ_OWN_0_1,
-    TASK_HCP_GRANTS_RELINQUISH_0_1, TASK_HCP_GRANTS_REQUEST_0_1, TASK_HCP_GRANTS_REVOKE_0_1,
-    TASK_HCP_GRANTS_REVOKED_0_1, TASK_HCP_SHARES_REPORT_0_1,
+    TASK_HCP_ENTRIES_REVISE_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_1, TASK_HCP_EXPORT_0_1,
+    TASK_HCP_GRANTS_READ_OWN_0_1, TASK_HCP_GRANTS_RELINQUISH_0_1, TASK_HCP_GRANTS_REQUEST_0_1,
+    TASK_HCP_GRANTS_REVOKE_0_1, TASK_HCP_GRANTS_REVOKED_0_1, TASK_HCP_SHARES_REPORT_0_1,
 };
 
 use crate::auth::AuthClaims;
@@ -214,6 +215,7 @@ pub(crate) fn carries_token(type_uri: &str) -> bool {
         TASK_HCP_GRANTS_READ_OWN_0_1,
         TASK_HCP_GRANTS_RELINQUISH_0_1,
         TASK_HCP_SHARES_REPORT_0_1,
+        TASK_HCP_EXPORT_0_1,
     ]
     .contains(&uri)
 }
@@ -259,6 +261,7 @@ fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
         u if u == TASK_HCP_ENTRIES_WITHDRAW_0_1 => Some(HcpEventKind::ContextWithdrawn),
         u if u == TASK_HCP_GRANTS_RELINQUISH_0_1 => Some(HcpEventKind::GrantRevoked),
         u if u == TASK_HCP_SHARES_REPORT_0_1 => Some(HcpEventKind::ContextShared),
+        u if u == TASK_HCP_EXPORT_0_1 => Some(HcpEventKind::ContextExported),
         _ => None,
     }
 }
@@ -1469,6 +1472,43 @@ pub(super) async fn handle_directives_set(
         Err(out) => return out,
     };
     match state.hcp.provider.set_directive(&ctx, &by, &payload).await {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// `hcp/export/0.1` (HCP 5.4.1): the Management Client's export of the
+/// person's context, every entry in every state with its `id`, so Keyring can
+/// name an entry by `entryId`. A governance task: Keyring, DID-proven with no
+/// token or with a Management Client token; a Context Client's token is
+/// refused. The provider records `context.exported` before answering, failing
+/// closed, and records its own refusals; an export too large for one document
+/// is `hcp/export:tooLarge` and records nothing.
+pub(super) async fn handle_export(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: export::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    let by = match governance(
+        state,
+        auth,
+        &ctx,
+        &doc,
+        payload.access_token.as_ref().map(|t| t.as_str()),
+    )
+    .await
+    {
+        Ok(by) => by,
+        Err(out) => return out,
+    };
+    match state.hcp.provider.export(&ctx, &by, &payload).await {
         Ok(response) => success_response(&doc, response),
         Err(e) => to_wire(&doc, &e),
     }

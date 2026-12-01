@@ -78,11 +78,13 @@ pub enum HcpEventKind {
     RevocationNotified,
     /// `directive.set`.
     DirectiveSet,
+    /// `context.exported` (HCP 5.4.1, 8.1).
+    ContextExported,
 }
 
 impl HcpEventKind {
     /// Every kind, in HCP 8.1's order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::GrantIssued,
         Self::ContextRead,
         Self::ContextCreated,
@@ -92,6 +94,7 @@ impl HcpEventKind {
         Self::GrantRevoked,
         Self::RevocationNotified,
         Self::DirectiveSet,
+        Self::ContextExported,
     ];
 
     /// The HCP 8.1 name, as `hcp/audit/read` reports it (`eventType`).
@@ -107,6 +110,7 @@ impl HcpEventKind {
             Self::GrantRevoked => "grant.revoked",
             Self::RevocationNotified => "revocation.notified",
             Self::DirectiveSet => "directive.set",
+            Self::ContextExported => "context.exported",
         }
     }
 
@@ -123,6 +127,7 @@ impl HcpEventKind {
             Self::GrantRevoked => "hcp.grant.revoked",
             Self::RevocationNotified => "hcp.revocation.notified",
             Self::DirectiveSet => "hcp.directive.set",
+            Self::ContextExported => "hcp.context.exported",
         }
     }
 
@@ -245,6 +250,10 @@ pub struct HcpEvent {
     /// The share reported (`context.shared`, HCP 5.2.8, 8.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<ShareFacts>,
+    /// The options an export was made with (`context.exported`, HCP 5.4.1,
+    /// 8.2: "recording in its `options` detail the options used").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<ExportFacts>,
     /// For a denial, the typed cause (the error's `Debug`), never sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
@@ -280,6 +289,7 @@ impl HcpEvent {
             version: None,
             reason: None,
             share: None,
+            export: None,
             refusal: None,
             security_alert: false,
         }
@@ -407,6 +417,13 @@ impl HcpEvent {
         self
     }
 
+    /// The options an export was made with (`context.exported`).
+    #[must_use]
+    pub fn with_export(mut self, export: ExportFacts) -> Self {
+        self.export = Some(export);
+        self
+    }
+
     /// How many attempts a revocation notice took (`revocation.notified`).
     #[must_use]
     pub fn with_attempts(mut self, attempts: u32) -> Self {
@@ -522,6 +539,32 @@ impl ShareFacts {
             name: name.into(),
             shared_at,
             permitted,
+        }
+    }
+}
+
+/// What a `context.exported` event records (HCP 5.4.1, 8.2): the options the
+/// export was made with. Never anything the export held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ExportFacts {
+    /// Whether entries marked `deleted` were left out.
+    pub exclude_deleted: bool,
+    /// Whether superseded versions were included.
+    pub include_versions: bool,
+    /// Whether the audit log was included.
+    pub include_audit: bool,
+}
+
+impl ExportFacts {
+    /// The options of one export.
+    #[must_use]
+    pub fn new(exclude_deleted: bool, include_versions: bool, include_audit: bool) -> Self {
+        Self {
+            exclude_deleted,
+            include_versions,
+            include_audit,
         }
     }
 }

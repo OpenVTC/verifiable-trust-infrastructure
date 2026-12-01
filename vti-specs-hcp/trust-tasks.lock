@@ -51,6 +51,12 @@ type_uri = "https://trusttasks.org/spec/hcp/entries/withdraw/0.1"
 digest = "sha256:3408fffd71ac00c3e3226dca422b9a69fdaff36f7ed6b0ea3db4b6766f2b3a5f"
 
 [[task]]
+slug = "hcp/export"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/export/0.1"
+digest = "sha256:feeb1eb8b131ca8dd8e0dd27d5158c3a8472431821028182b78499a50a7a7189"
+
+[[task]]
 slug = "hcp/grants/read-own"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/grants/read-own/0.1"

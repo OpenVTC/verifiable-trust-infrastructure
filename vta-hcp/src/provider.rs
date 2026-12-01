@@ -59,7 +59,7 @@ use crate::model::{ConsentEvidence, GrantId, HoldKey, NoticeId};
 use crate::token::AccessToken;
 use crate::wire::{
     audit_read, directives_set, disclosures_summary, entries_create, entries_get, entries_query,
-    entries_revise, entries_withdraw, grants_read_own, grants_relinquish, grants_request,
+    entries_revise, entries_withdraw, export, grants_read_own, grants_relinquish, grants_request,
     grants_revoke, shares_report,
 };
 
@@ -440,5 +440,18 @@ pub trait HcpProvider: Send + Sync {
     ) -> Result<shares_report::Response, HcpError> {
         let _ = (ctx, grant, payload);
         Err(not_served("hcp/shares/report"))
+    }
+
+    /// `hcp/export` (HCP 5.4.1): the Management Client's export of the
+    /// person's context, recording `context.exported`. Defaults to
+    /// `internalError`, so adding it breaks no other implementation.
+    async fn export(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &export::Payload,
+    ) -> Result<export::Response, HcpError> {
+        let _ = (ctx, by, payload);
+        Err(not_served("hcp/export"))
     }
 }

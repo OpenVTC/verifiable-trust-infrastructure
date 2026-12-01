@@ -6586,6 +6586,31 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
             (json!({}), parses::<hcp::shares::report::v0_1::Response>),
         ),
+        (
+            uris::TASK_HCP_EXPORT_0_1,
+            (
+                json!({ "excludeDeleted": true, "includeVersions": true }),
+                parses::<hcp::export::v0_1::Payload>,
+                validates::<hcp::export::v0_1::Payload>,
+            ),
+            (
+                json!({ "export": {
+                    "@context": ["https://hcp.example/contexts/v2"],
+                    "type": "ContextExport",
+                    "schema": "https://hcp.example/spec/export/2.0",
+                    "subject": { "id": "urn:x:subject" },
+                    "exportedBy": "did:key:z6MkProvider",
+                    "exportedAt": TS,
+                    "options": { "excludeDeleted": true, "includeVersions": true, "includeAudit": false },
+                    "entries": [],
+                    "rules": [],
+                    "directives": [],
+                    "delegations": [],
+                    "versions": [],
+                }}),
+                parses::<hcp::export::v0_1::Response>,
+            ),
+        ),
     ]
 }
 
