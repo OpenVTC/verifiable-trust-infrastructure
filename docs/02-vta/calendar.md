@@ -216,11 +216,12 @@ or, for busy time alone, a private iCalendar address the VTA reads and never wri
 The connection lives in the VTA — the grant, the refresh token or app password, the outbox —
 never in a browser extension or a phone: a client only starts it and relays the code.
 
-`create`, `list`, `show` and `update` are served at **0.2** (the ways in below) and still at
-**0.1**, which the browser extension sends: a 0.1 caller never sees an `icsBusy` connector, reads
+`create`, `list`, `show`, `update` and `remove` are served at **0.2** (the ways in below) and still at
+**0.1**, which the browser extension sends: a 0.1 caller never sees an `icsBusy` connector (and
+cannot remove one — `remove/0.1` answers it `notFound`), reads
 an open device authorization as `authorizing`, and reads the new fault classes as the nearest 0.1
 has (`authorizationDenied` / `authorizationExpired` → `grantRevoked`, `addressRejected` →
-`providerRefused`). `remove` and `authorize/complete` have one version.
+`providerRefused`). `authorize/complete` has one version.
 
 | Task | What it does |
 |---|---|
@@ -229,7 +230,7 @@ has (`authorizationDenied` / `authorizationExpired` → `grantRevoked`, `address
 | `authorize/complete` | The client relays the code the provider redirected back with, and the `state`. The VTA redeems it with a PKCE verifier only it holds. |
 | `list` / `show` | Connectors the caller has standing for — never a credential, a code, the provider account's name or address, or an iCal address. 0.2 adds the `flow` a grant was taken by. |
 | `update` | Change label, coverage or busy reading; `reauthorize` asks the provider again, by either flow; `caldavPassword` replaces a CalDAV password, `icsAddress` an iCal address (each checked before the old one is dropped). |
-| `remove` | Goes `removing`; the sweeper deletes the VTA's calendar at the provider (unless `keepCalendar`), revokes the grant, erases the credential and everything written or read, and forgets the connector. |
+| `remove` | Goes `removing` and closes any open device authorization at once; the sweeper deletes the VTA's calendar at the provider (unless `keepCalendar`), revokes the grant, erases the credential and everything written or read, and forgets the connector. An `icsBusy` connector holds no calendar and no grant: removing it erases the address and the busy time read from it. |
 
 ### Connecting: `pnm calendar connect`
 

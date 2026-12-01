@@ -686,17 +686,27 @@ pub async fn cmd_connectors_update(
     }
 }
 
-/// `connectors remove` → `vta/calendar/connectors/remove/0.1`.
+/// `connectors remove` → `vta/calendar/connectors/remove/0.2`, which removes a connector of any
+/// kind, an `icsBusy` one included.
 pub async fn cmd_connectors_remove(client: &VtaClient, id: &str, keep_calendar: bool) -> CmdResult {
     let resp = call(
         client,
-        tt::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_1,
+        tt::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_2,
         json!({ "connectorId": id, "keepCalendar": keep_calendar }),
         Some(id),
     )
     .await?;
     if is_json_output() {
         return Ok(print_json(&resp)?);
+    }
+    // An `icsBusy` connector holds no calendar and no grant: removing it erases the address.
+    if resp["connector"]["provider"].as_str() == Some("icsBusy") {
+        println!(
+            "{GREEN}\u{2713}{RESET} Removing. The VTA erases the calendar address and the busy \
+             time read from it, and forgets the connector; `pnm calendar connectors list` \
+             shows it until then."
+        );
+        return Ok(());
     }
     println!(
         "{GREEN}\u{2713}{RESET} Removing. The VTA {}, revokes its grant and forgets the \

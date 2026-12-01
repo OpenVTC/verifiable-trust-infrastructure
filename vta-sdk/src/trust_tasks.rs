@@ -2854,8 +2854,13 @@ pub const TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_1: &str =
     <vti_specs::vta::calendar::connectors::providers::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/calendar/connectors/remove/0.1` — remove a connector: the VTA deletes the calendar it created at the provider, revokes the grant where it can and erases the credential (VTI-CAL-116).
+#[allow(deprecated)] // superseded by 0.2, still served (the browser plugin sends 0.1)
 pub const TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_1: &str =
     <vti_specs::vta::calendar::connectors::remove::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/connectors/remove/0.2` — remove a connector of any kind, an `icsBusy` one included, answered in the 0.2 connector shape; also closes an open device authorization (VTI-CAL-116, 122).
+pub const TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_2: &str =
+    <vti_specs::vta::calendar::connectors::remove::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/calendar/polls/settings/set/0.1` — the principal's choice to let the VTA answer one community's scheduling polls from their calendar (VTI-CAL-062).
 pub const TASK_VTA_CALENDAR_POLLS_SETTINGS_SET_0_1: &str =
@@ -3522,6 +3527,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_CALENDAR_CONNECTORS_LIST_0_2,
     TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2,
     TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_2,
+    TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_2,
     TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_1,
     // Events hosted by a person (vta/events/*)
     TASK_VTA_EVENTS_CREATE_0_1,

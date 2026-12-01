@@ -204,7 +204,13 @@ digest = "sha256:6a16017a00afbaa8db58ca6dbb110b1ff5ed4592ea6f7cb4c7fe6d2ea1d314e
 slug = "vta/calendar/connectors/remove"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/calendar/connectors/remove/0.1"
-digest = "sha256:2905ffd68512f846a9744dd108ae1b67c347d6d1a5c177c09dcf91c151fd6da9"
+digest = "sha256:3fed4352c95bed6abacf785a0861c9ee01652cd6c543c0725dec48a09774c0e1"
+
+[[task]]
+slug = "vta/calendar/connectors/remove"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vta/calendar/connectors/remove/0.2"
+digest = "sha256:ba55fe35ce3ae6e67fc5b813c4ce8e0388d0e2604d4e39fbec176c49079b9db4"
 
 [[task]]
 slug = "vta/calendar/connectors/show"
