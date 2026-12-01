@@ -513,7 +513,7 @@ mod descriptor_envelope_tests {
             .unwrap_or_else(|e| panic!("{type_uri}: the payload does not conform: {e}"));
 
         let doc = client
-            .signed_task_document(type_uri, payload)
+            .signed_task_document(type_uri, payload, None)
             .await
             .unwrap_or_else(|e| panic!("{type_uri}: building the request failed: {e}"));
 

@@ -159,6 +159,19 @@ pub enum VtaError {
         exclude_requester: bool,
     },
 
+    /// The peer understood the request but left it **open** with a
+    /// `trust-task-next-step` (SPEC §8.6): it waits on something first — for an
+    /// `hcp/grants/request`, the person's decision. Never a result and never a
+    /// refusal.
+    ///
+    /// Returned by every dispatch that receives a next step, so a next step is
+    /// never read as the request's result. `dispatch_trust_task_held` resubmits
+    /// as the continuation asks and returns this only when it cannot (a
+    /// `proceed` continuation, a next step naming another task, or a hold that
+    /// outlasted its wait).
+    #[error("{0}")]
+    NextStep(Box<crate::next_step::NextStep>),
+
     /// Serialization/deserialization error.
     #[error("serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
@@ -870,6 +883,9 @@ impl VtaError {
             // would have to guess, and guessing wrong sends the operator to the
             // wrong screen. The CLI's consent loop says it precisely instead.
             Self::ConsentRequired { .. } => None,
+            // The task is open, not failed: what to do depends on what it waits
+            // on, which the next step names.
+            Self::NextStep(_) => None,
             Self::NotFound(_)
             | Self::DidcommRemote { .. }
             | Self::Protocol(_)

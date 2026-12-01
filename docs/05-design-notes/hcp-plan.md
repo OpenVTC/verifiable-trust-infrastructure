@@ -144,9 +144,12 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   adopted: VTI pins the 0.43 stack and `trust-tasks-build` 0.3.0 (#2849), with
   `trust-tasks-tsp` 0.43 refusing a TSP draft (`tsp/0.3`); the 0.44 adoption,
   which brings the library's replay exclusion (dtgwg-trust-tasks-tf #1423), is
-  V1's; SDK client methods and `pnm` commands with `--json`; held replies
-  in `vta-sdk` (a `threadId` on every request, a `trust-task-next-step` never
-  returned as the result, resubmission per its continuation) and a dedicated
+  V1's; SDK client methods (done: `VtaClient::hcp_*`, one per served task, on
+  the generated types) and `pnm` commands with `--json` (not yet); held replies
+  in `vta-sdk` (done: a `threadId` on every `hcp/*` request, a
+  `trust-task-next-step` never returned as the result — `VtaError::NextStep` —
+  and resubmission per its continuation, honouring `hint.retryAfter`, in
+  `dispatch_trust_task_held` / `hcp_grants_request`) and a dedicated
   HCP tool in `vta-mcp` that keeps the token out of the model's context (HCP
   10.5; [hcp.md](hcp.md) §9.4), replacing the V0 refusal in `vta_call`; a fuzz target
   for the admission parser; the demo branch rebased onto `main` with a map of

@@ -417,7 +417,8 @@ name = "gen_fuzz_seeds"
 required-features = ["sealed-transfer", "provision-integration"]
 
 [dev-dependencies]
-tokio = { workspace = true }
+# `test-util`: paused time, so the HCP hold tests wait out `retryAfter` instantly.
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 wiremock = { workspace = true }
 # tests/shared_did_resolver.rs mints a real `did:webvh` log to serve, so the

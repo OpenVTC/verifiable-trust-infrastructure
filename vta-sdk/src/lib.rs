@@ -193,6 +193,9 @@ pub mod budget;
 // error — and what each permits. Always-on and dependency-free: a peer on the
 // other end of the wire needs the same answer, and two copies of it drift.
 pub mod inbound;
+// Reading a `trust-task-next-step` reply: a task left open, never a result.
+// Always-on and dependency-free for the same reason `inbound` is.
+pub mod next_step;
 // `resolver` wraps `affinidi-did-resolver-cache-sdk`. The cfg lists every
 // feature that adds that dependency, not just `didcomm`: this module now also
 // owns the loopback-host decision (`webvh_host_policy`), and each of these

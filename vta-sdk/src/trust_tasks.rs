@@ -3106,6 +3106,21 @@ pub const HCP_URIS: &[&str] = &[
     TASK_HCP_SHARES_REPORT_0_1,
 ];
 
+/// Whether `type_uri` is an `hcp/*` **request** (no fragment, or `#request`).
+///
+/// The client starts a thread for each one ([`crate::client::VtaClient`] sets
+/// `threadId`): the family keys a held request by (`threadId`, `issuer`). A
+/// `#response` — the acknowledgement of a revocation notice — is not a request
+/// and continues the notice's thread, never one of its own.
+pub fn is_hcp_type(type_uri: &str) -> bool {
+    let (bare, fragment) = match type_uri.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (type_uri, None),
+    };
+    bare.starts_with("https://trusttasks.org/spec/hcp/")
+        && matches!(fragment, None | Some("request"))
+}
+
 /// Every URI registered in this module — handy for the dispatcher's
 /// parity harness and for operator tooling that wants to enumerate
 /// the VTA's wire surface programmatically.
