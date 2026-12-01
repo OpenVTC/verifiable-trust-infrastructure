@@ -154,7 +154,8 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   and resubmission per its continuation, honouring `hint.retryAfter`, in
   `dispatch_trust_task_held` / `hcp_grants_request`) and a dedicated
   HCP tool in `vta-mcp` that keeps the token out of the model's context (HCP
-  10.5; [hcp.md](hcp.md) §9.4), replacing the V0 refusal in `vta_call`; a fuzz target
+  10.5; [hcp.md](hcp.md) §9.4) — done: the `hcp_*` tools, with `vta_call`
+  still refusing `hcp/*`; a fuzz target
   for the admission parser; the demo branch rebased onto `main` with a map of
   old to new commits.
 - **H1, context plane:** `hcp/entries/{get,revise,withdraw}`,

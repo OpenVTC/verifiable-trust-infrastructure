@@ -421,6 +421,41 @@ pub struct VtaCallParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct HcpRequestAccessParams {
+    /// The `hcp/grants/request/0.1` payload: `access`, an array of
+    /// authorization details, each `{ type, actions, categories, purposes }`
+    /// (`actions` from `read`/`write`/`provenance`; each purpose `{ code,
+    /// description }`); optionally `expiresIn` (seconds), `grantType`,
+    /// `requestingParty`, `subjectHint`. Never a token.
+    pub request: Value,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct HcpHandleParams {
+    /// The grant handle `hcp_request_access` returned (`hcp-…`).
+    pub handle: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct HcpQueryParams {
+    /// The grant handle `hcp_request_access` returned (`hcp-…`).
+    pub handle: String,
+    /// What you want to know about the person, in their terms.
+    pub query: String,
+    /// The purpose IRI the query is for; the grant must name it.
+    pub purpose: String,
+    /// Narrow to these categories, each within the grant.
+    #[serde(default)]
+    pub categories: Option<Vec<String>>,
+    /// At most this many entries (the VTA caps it at 20).
+    #[serde(default, rename = "maxEntries")]
+    pub max_entries: Option<u64>,
+    /// A sentence saying what the answer will be used for.
+    #[serde(default, rename = "purposeDescription")]
+    pub purpose_description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ResolveDidParams {
     /// The DID to resolve (any method the resolver supports).
     pub did: String,
@@ -519,6 +554,10 @@ pub struct VtaMcp {
     started: Arc<str>,
     /// What the VTA said it serves, once asked — see [`VtaMcp::served`].
     served: Arc<tokio::sync::RwLock<Option<Arc<Vec<String>>>>>,
+    /// The HCP Context Client behind the `hcp_*` tools, when configured. It
+    /// runs under its own identity, independent of the bridge's VTA session,
+    /// so it works in degraded mode too (`crate::hcp`).
+    hcp: Option<Arc<crate::hcp::HcpClient>>,
 }
 
 /// One in-flight guarded call. Created by [`VtaMcp::begin`], consumed by
@@ -631,6 +670,7 @@ impl VtaMcp {
             recorder,
             started: vti_mcp_common::observability::now_rfc3339().into(),
             served: Arc::default(),
+            hcp: None,
         }
     }
 
@@ -658,7 +698,19 @@ impl VtaMcp {
             recorder,
             started: vti_mcp_common::observability::now_rfc3339().into(),
             served: Arc::default(),
+            hcp: None,
         }
+    }
+
+    /// Attach the HCP Context Client the `hcp_*` tools use.
+    pub fn with_hcp(mut self, hcp: Option<Arc<crate::hcp::HcpClient>>) -> Self {
+        self.hcp = hcp;
+        self
+    }
+
+    /// The HCP client, or the error the `hcp_*` tools give without one.
+    fn hcp_client(&self) -> Result<Arc<crate::hcp::HcpClient>, ToolError> {
+        self.hcp.clone().ok_or_else(crate::hcp::not_configured)
     }
 
     /// The VTA client behind the session — every tool that talks to the VTA
@@ -724,6 +776,34 @@ impl VtaMcp {
         args: Value,
         peer: &Peer<RoleServer>,
     ) -> Result<CallGuard, Box<Result<CallToolResult, McpError>>> {
+        self.begin_with(tool, operation, args, peer, false).await
+    }
+
+    /// [`begin`](Self::begin) for a **dedicated** HCP tool, which sends its
+    /// `hcp/*` task itself and holds the access token in this process: the
+    /// guard's refusal of `hcp/*` to a generic gateway does not apply, every
+    /// other rule of the operator's policy does
+    /// ([`Guard::decide_dedicated`](vti_mcp_common::guard::Guard::decide_dedicated)).
+    /// `operation` is fixed by the tool, never chosen by the model.
+    async fn begin_dedicated(
+        &self,
+        tool: &'static str,
+        operation: &'static str,
+        args: Value,
+        peer: &Peer<RoleServer>,
+    ) -> Result<CallGuard, Box<Result<CallToolResult, McpError>>> {
+        self.begin_with(tool, Some(operation), args, peer, true)
+            .await
+    }
+
+    async fn begin_with(
+        &self,
+        tool: &'static str,
+        operation: Option<&str>,
+        args: Value,
+        peer: &Peer<RoleServer>,
+        dedicated: bool,
+    ) -> Result<CallGuard, Box<Result<CallToolResult, McpError>>> {
         let seq = self.recorder.next_seq();
         // A call's risk is read from its payload too, where the operation's depends on it
         // (`vta/events/invited/respond` with `answer: withdraw`).
@@ -731,8 +811,13 @@ impl VtaMcp {
         let risk = operation.map_or(Risk::ReadOnly, |uri| {
             vti_mcp_common::guard::classify_call(uri, &payload)
         });
-        let decision =
-            operation.map_or(Decision::Allow, |uri| self.guard.decide_call(uri, &payload));
+        let decision = operation.map_or(Decision::Allow, |uri| {
+            if dedicated {
+                self.guard.decide_dedicated(uri, &payload)
+            } else {
+                self.guard.decide_call(uri, &payload)
+            }
+        });
 
         let guard = CallGuard {
             seq,
@@ -1373,6 +1458,152 @@ impl VtaMcp {
     }
 
     #[tool(
+        description = "Ask the person, through their VTA, for access to part of their \
+                       personal context (Human Context Protocol, hcp/grants/request). The person \
+                       decides on their own device, so the first answer is usually `pending` with \
+                       `retryAfterSeconds`: tell the person, then call hcp_access_status with the \
+                       returned handle. Returns a grant handle; the access token stays inside \
+                       this bridge and is never shown to you.",
+        annotations(
+            title = "Request access to the person's context",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_request_access(
+        &self,
+        Parameters(p): Parameters<HcpRequestAccessParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self
+            .begin_dedicated(
+                "hcp_request_access",
+                crate::hcp::REQUEST,
+                json!({ "payload": p.request }),
+                &peer,
+            )
+            .await
+        {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => hcp.request_access(p.request).await,
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
+        description = "Where a request for access to the person's context stands, by its grant \
+                       handle: `pending` (with retryAfterSeconds), `granted` (with the grant's \
+                       scope and expiry), `expired`, or `ended` (declined, refused or revoked). \
+                       A pending request is re-asked once retryAfterSeconds has passed. Never \
+                       returns the access token.",
+        annotations(
+            title = "Access request status",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_access_status(
+        &self,
+        Parameters(p): Parameters<HcpHandleParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self
+            .begin_dedicated(
+                "hcp_access_status",
+                crate::hcp::REQUEST,
+                json!({ "handle": p.handle }),
+                &peer,
+            )
+            .await
+        {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => hcp.access_status(&p.handle).await,
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
+        description = "Query the person's personal context under a grant (Human Context \
+                       Protocol, hcp/entries/query), by its grant handle, for a purpose the \
+                       grant names. Returns the disclosed entries (each with a use limit), the \
+                       directives the person set, and how the result was minimised. Use what it \
+                       returns only for the stated purpose and only until each entry's \
+                       useUntil.",
+        annotations(
+            title = "Query the person's context",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_query(
+        &self,
+        Parameters(p): Parameters<HcpQueryParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self
+            .begin_dedicated(
+                "hcp_query",
+                crate::hcp::QUERY,
+                json!({ "handle": p.handle, "purpose": p.purpose, "query": p.query }),
+                &peer,
+            )
+            .await
+        {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let args = crate::hcp::QueryArgs {
+            query: p.query,
+            purpose: p.purpose,
+            categories: p.categories,
+            max_entries: p.max_entries,
+            purpose_description: p.purpose_description,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => hcp.query(&p.handle, args).await,
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
+        description = "List the grant handles this bridge holds for the person's context and \
+                       the state of each. Local: asks the VTA nothing, and never shows a token.",
+        annotations(
+            title = "List context grants",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_list_grants(&self, peer: Peer<RoleServer>) -> Result<CallToolResult, McpError> {
+        let call = match self.begin("hcp_list_grants", None, json!({}), &peer).await {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => Ok(hcp.list().await),
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
         description = "Report what this bridge is: which identity it authenticated as, which \
                        transports it is using, its local operation policy, how many calls it has \
                        served, and the most recent ones. Ask this first when a VTA tool fails or \
@@ -1424,6 +1655,7 @@ impl VtaMcp {
                 "did": h.did,
                 "verificationMethod": format!("{}#{}", h.did, h.vm_fragment),
             })),
+            "hcp": self.hcp.as_ref().map(|h| json!({ "clientDid": h.did() })),
             "calls": self.recorder.counters().snapshot(),
             "auditLog": self.recorder.audit_path().map(|p| p.display().to_string()),
             "recentCalls": self.recorder.recent(recent),
@@ -1574,6 +1806,10 @@ mod tests {
             "resolve_did",
             "issue_vp",
             "vta_status",
+            "hcp_request_access",
+            "hcp_access_status",
+            "hcp_query",
+            "hcp_list_grants",
         ];
         let have: Vec<String> = router
             .list_all()
@@ -1603,6 +1839,10 @@ mod tests {
         ("resolve_did", None),
         ("issue_vp", Some(wire::KEYS_SIGN)),
         ("vta_status", None),
+        ("hcp_request_access", Some(crate::hcp::REQUEST)),
+        ("hcp_access_status", Some(crate::hcp::REQUEST)),
+        ("hcp_query", Some(crate::hcp::QUERY)),
+        ("hcp_list_grants", None),
     ];
 
     /// Hosts render `readOnlyHint` and some gate on it, so a mutating tool

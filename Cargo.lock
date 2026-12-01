@@ -11968,16 +11968,29 @@ dependencies = [
 name = "vta-mcp"
 version = "0.1.5"
 dependencies = [
+ "affinidi-did-resolver-cache-sdk",
+ "affinidi-tdk",
  "anyhow",
+ "async-trait",
+ "chrono",
  "clap",
+ "ed25519-dalek 3.0.0",
+ "multibase",
  "rmcp",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "trust-tasks-rs",
+ "uuid",
+ "vta-hcp",
  "vta-sdk",
+ "vta-service",
+ "vta-test-support",
  "vti-mcp-common",
+ "x25519-dalek 3.0.0",
+ "zeroize",
 ]
 
 [[package]]

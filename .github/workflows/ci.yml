@@ -1437,6 +1437,13 @@ jobs:
       - name: vta-service hcp (the spine's tests and the V0 demo over a real mediator)
         run: cargo test -p vta-service --features hcp,vta-test-support/transport-harness --no-fail-fast --lib --test it -- hcp
 
+      # `vta-mcp`'s HCP client end to end (`src/hcp_e2e.rs`): over TSP and over
+      # DIDComm against a real VTA with `hcp` and the embedded mediator, the
+      # revocation notice received and acknowledged. Feature `hcp-e2e` builds
+      # the VTA, so no other step compiles it.
+      - name: vta-mcp HCP client over a real mediator
+        run: cargo test -p vta-mcp --features hcp-e2e --no-fail-fast -- hcp_e2e
+
       # `vta-test-support`'s own harness tests (`vault_release_didcomm`,
       # `inbox_unprocessable`): `transport-harness` is not a default feature, so
       # no other step builds them.

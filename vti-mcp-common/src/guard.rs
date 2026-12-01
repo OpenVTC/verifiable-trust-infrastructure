@@ -1196,14 +1196,16 @@ pub struct Guard {
 /// keeps the token out of a model's context and out of every tool result
 /// (docs/05-design-notes/hcp.md §4.2, §9.4). A generic gateway such as
 /// `vta_call` takes its payload from the model, so it would put the token
-/// there. A dedicated HCP tool that holds the token itself is V1 work; until
-/// then the family is refused here, before `--allow` is read, so no operator
-/// flag can open it.
+/// there. The family is refused here, before `--allow` is read, so no operator
+/// flag opens it to a generic gateway. A dedicated tool that holds the token
+/// itself (`vta-mcp`'s `hcp_*` tools) is gated by
+/// [`Guard::decide_dedicated`] instead, which applies the rest of the policy.
 const NEVER_BRIDGED: &[(&str, &str)] = &[(
     "hcp/",
     "the Human Context Protocol (hcp/*) is never carried by a generic bridge: its access \
-     token must stay out of the model's context (HCP 10.5). Use an HCP client that holds \
-     the token itself",
+     token must stay out of the model's context (HCP 10.5). Use the bridge's dedicated HCP \
+     tools (vta-mcp's hcp_request_access, hcp_access_status and hcp_query), which hold the \
+     token themselves",
 )];
 
 /// Why `uri` is never bridged, or `None` when the risk rules decide it.
@@ -1228,12 +1230,32 @@ impl Guard {
         self.decide_at(uri, classify_call(uri, payload))
     }
 
-    fn decide_at(&self, uri: &str, risk: Risk) -> Decision {
-        let slug = slug_of(uri).unwrap_or(uri);
+    /// [`decide_call`](Self::decide_call) for a **dedicated** tool: one that
+    /// sends a [`never_bridged`] family's task itself and holds that family's
+    /// secret in this process, so the reason the family is refused to a
+    /// generic gateway does not apply (the HCP tools of `vta-mcp`, which keep
+    /// the access token out of the model's context, HCP 10.5).
+    ///
+    /// Every other rule still applies, in the same order: `--deny`, `--allow`,
+    /// `--read-only`, then the confirmation level. Never call this for a URI
+    /// the model chose: a generic gateway goes through
+    /// [`decide_call`](Self::decide_call), which refuses the family whatever
+    /// the flags.
+    pub fn decide_dedicated(&self, uri: &str, payload: &serde_json::Value) -> Decision {
+        self.decide_policy(uri, classify_call(uri, payload))
+    }
 
+    fn decide_at(&self, uri: &str, risk: Risk) -> Decision {
         if let Some(why) = never_bridged(uri) {
             return Decision::Deny(why.to_string());
         }
+        self.decide_policy(uri, risk)
+    }
+
+    /// The operator's policy for one call: `--deny`, `--allow`, `--read-only`,
+    /// then the confirmation level.
+    fn decide_policy(&self, uri: &str, risk: Risk) -> Decision {
+        let slug = slug_of(uri).unwrap_or(uri);
 
         if let Some(p) = self.deny.iter().find(|p| glob_match(p, slug)) {
             return Decision::Deny(format!(
@@ -1543,6 +1565,60 @@ mod tests {
             open.decide("https://trusttasks.org/spec/keys/list/0.2"),
             Decision::Allow
         );
+    }
+
+    /// The dedicated HCP tools are gated by the operator's policy like any
+    /// other tool — `--deny`, `--allow`, `--read-only`, the confirmation level —
+    /// and only the generic-gateway refusal is lifted for them.
+    #[test]
+    fn hcp_9_4_a_dedicated_tool_is_still_held_to_the_operators_policy() {
+        let request = "https://trusttasks.org/spec/hcp/grants/request/0.1";
+        let query = "https://trusttasks.org/spec/hcp/entries/query/0.1";
+        let none = serde_json::Value::Null;
+
+        let open = Guard {
+            confirm: ConfirmLevel::Never,
+            ..Guard::default()
+        };
+        assert_eq!(open.decide_dedicated(request, &none), Decision::Allow);
+        assert_eq!(open.decide_dedicated(query, &none), Decision::Allow);
+        // The generic path still refuses the same URIs.
+        assert!(matches!(
+            open.decide_call(request, &none),
+            Decision::Deny(_)
+        ));
+
+        let denied = Guard {
+            deny: vec!["hcp/*".into()],
+            confirm: ConfirmLevel::Never,
+            ..Guard::default()
+        };
+        assert!(matches!(
+            denied.decide_dedicated(query, &none),
+            Decision::Deny(_)
+        ));
+
+        let elsewhere = Guard {
+            allow: vec!["vta/memory/*".into()],
+            confirm: ConfirmLevel::Never,
+            ..Guard::default()
+        };
+        assert!(matches!(
+            elsewhere.decide_dedicated(query, &none),
+            Decision::Deny(_)
+        ));
+
+        // A read-only bridge may query under a grant but not ask for one.
+        let read_only = Guard {
+            read_only: true,
+            confirm: ConfirmLevel::Never,
+            ..Guard::default()
+        };
+        assert_eq!(read_only.decide_dedicated(query, &none), Decision::Allow);
+        assert!(matches!(
+            read_only.decide_dedicated(request, &none),
+            Decision::Deny(_)
+        ));
     }
 
     #[test]

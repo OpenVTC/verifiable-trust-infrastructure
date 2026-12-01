@@ -36,6 +36,9 @@
 
 #[cfg(test)]
 mod census;
+mod hcp;
+#[cfg(all(test, feature = "hcp-e2e"))]
+mod hcp_e2e;
 mod server;
 
 use std::net::SocketAddr;
@@ -190,6 +193,25 @@ struct Args {
     /// `~/.local/state/vta-mcp`), created on first use.
     #[arg(long, env = "VTA_MCP_LISTEN")]
     listen: Option<SocketAddr>,
+
+    /// The HCP Context Client's own `did:key`, for the `hcp_*` tools (Human
+    /// Context Protocol). A third party to the VTA with no ACL entry: never the
+    /// bridge's own `--agent-did`. Requires `--hcp-client-key` and `--vta-did`;
+    /// the VTA's DID document chooses TSP or DIDComm and the mediator.
+    /// Mutually exclusive with `--hcp-client-secrets`.
+    #[arg(long, env = "VTA_MCP_HCP_CLIENT_DID")]
+    hcp_client_did: Option<String>,
+
+    /// The HCP client's Ed25519 signing key (multibase). Stays in this process;
+    /// never sent over MCP. Prefer the environment variable.
+    #[arg(long, env = "VTA_MCP_HCP_CLIENT_KEY")]
+    hcp_client_key: Option<String>,
+
+    /// The HCP client's identity as a did:webvh secrets bundle (a path to a
+    /// JSON `DidSecretsBundle`, or the inline JSON). Mutually exclusive with
+    /// `--hcp-client-did`/`--hcp-client-key`.
+    #[arg(long, env = "VTA_MCP_HCP_CLIENT_SECRETS")]
+    hcp_client_secrets: Option<String>,
 }
 
 /// This bridge, as the shared listener names it.
@@ -231,6 +253,15 @@ impl std::fmt::Debug for Args {
             .field("log_format", &self.log_format)
             .field("audit_log", &self.audit_log)
             .field("listen", &self.listen)
+            .field("hcp_client_did", &self.hcp_client_did)
+            .field(
+                "hcp_client_key",
+                &self.hcp_client_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "hcp_client_secrets",
+                &self.hcp_client_secrets.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -296,6 +327,10 @@ async fn main() -> anyhow::Result<()> {
     let serving = Serving::from_listen(&BRIDGE, args.listen).map_err(|e| anyhow::anyhow!(e))?;
     let connect = agent_connect_from(&args);
     let holder = holder_identity(&args);
+    // A configured HCP client that cannot be built is a configuration error,
+    // fatal like the policy above: serving without it would hand the model
+    // tools that answer "not configured" to an operator who configured them.
+    let hcp = hcp_client(&args).map_err(|e| anyhow::anyhow!(e))?;
 
     // A misconfigured rung — nothing set at all, a typo'd env var, three of the
     // four did:key fields — is the single most common way this bridge fails,
@@ -314,8 +349,9 @@ async fn main() -> anyhow::Result<()> {
                 ..BridgeIdentity::default()
             };
             return serve(
-                VtaMcp::degraded(message, holder, identity, guard, recorder),
+                VtaMcp::degraded(message, holder, identity, guard, recorder).with_hcp(hcp.clone()),
                 None,
+                hcp,
                 serving,
             )
             .await;
@@ -367,19 +403,19 @@ async fn main() -> anyhow::Result<()> {
         Ok(agent) => {
             tracing::info!(serving = %serving.label(), "connected to VTA; serving MCP");
             (
-                VtaMcp::new(agent.clone(), holder, identity, guard, recorder),
+                VtaMcp::new(agent.clone(), holder, identity, guard, recorder).with_hcp(hcp.clone()),
                 Some(agent),
             )
         }
         Err(message) => {
             tracing::error!(error = %message, "serving in degraded mode — tools will report this");
             (
-                VtaMcp::degraded(message, holder, identity, guard, recorder),
+                VtaMcp::degraded(message, holder, identity, guard, recorder).with_hcp(hcp.clone()),
                 None,
             )
         }
     };
-    serve(bridge, session, serving).await
+    serve(bridge, session, hcp, serving).await
 }
 
 /// Serve MCP until the host disconnects (stdio) or the process is told to stop
@@ -394,6 +430,7 @@ async fn main() -> anyhow::Result<()> {
 async fn serve(
     bridge: VtaMcp,
     session: Option<Arc<AgentSession>>,
+    hcp: Option<Arc<hcp::HcpClient>>,
     serving: Serving,
 ) -> anyhow::Result<()> {
     let served = match serving {
@@ -413,6 +450,10 @@ async fn serve(
     };
     if let Some(agent) = session {
         agent.shutdown().await;
+    }
+    // The HCP client's own mediator session, likewise (a no-op if never opened).
+    if let Some(hcp) = hcp {
+        hcp.shutdown().await;
     }
     served
 }
@@ -503,6 +544,81 @@ fn identity_of(args: &Args, mode: &ConnectMode) -> BridgeIdentity {
     }
 }
 
+/// The HCP Context Client, when one is configured (`--hcp-client-*`).
+///
+/// Its identity must be its own: the agent client holds no ACL entry at the
+/// VTA (an entry confers authority, VTI-ACL-001; hcp.md §4.3), and a second
+/// session on the bridge's DID would duel it on the mediator, which allows one
+/// socket per DID.
+fn hcp_client(args: &Args) -> Result<Option<Arc<hcp::HcpClient>>, String> {
+    let client = match (
+        &args.hcp_client_did,
+        &args.hcp_client_key,
+        &args.hcp_client_secrets,
+    ) {
+        (None, None, None) => return Ok(None),
+        (Some(did), Some(key), None) => hcp::ClientSecrets::DidKey {
+            did: did.clone(),
+            key_multibase: key.clone(),
+        },
+        (None, None, Some(raw)) => {
+            let json = if std::path::Path::new(raw).exists() {
+                std::fs::read_to_string(raw)
+                    .map_err(|e| format!("reading --hcp-client-secrets {raw}: {e}"))?
+            } else {
+                raw.clone()
+            };
+            hcp::ClientSecrets::Bundle(
+                serde_json::from_str(&json)
+                    .map_err(|e| format!("parsing --hcp-client-secrets: {e}"))?,
+            )
+        }
+        (_, _, Some(_)) => {
+            return Err(
+                "--hcp-client-secrets and --hcp-client-did/--hcp-client-key are mutually \
+                 exclusive: give the HCP client one identity"
+                    .into(),
+            );
+        }
+        _ => {
+            return Err("--hcp-client-did needs --hcp-client-key (and the other way round)".into());
+        }
+    };
+    let Some(vta_did) = &args.vta_did else {
+        return Err(
+            "the HCP client needs --vta-did: the person's VTA, whose DID document names the \
+             transport (TSP, else DIDComm) and the mediator it uses"
+                .into(),
+        );
+    };
+    let bridge_dids = [args.agent_did.as_deref(), args.holder_did.as_deref()];
+    if bridge_dids.contains(&Some(client.did())) {
+        return Err(format!(
+            "the HCP client must have an identity of its own, not {} — the agent client holds no \
+             ACL entry at the VTA, and a second session on one DID duels the first on the \
+             mediator",
+            client.did()
+        ));
+    }
+    if let Some(bundle) = &args.agent_secrets
+        && bundle.contains(client.did())
+    {
+        return Err(format!(
+            "the HCP client must have an identity of its own, not the bridge's {}",
+            client.did()
+        ));
+    }
+    tracing::info!(client_did = client.did(), "HCP client configured");
+    hcp::HcpClient::new(hcp::HcpConfig {
+        client,
+        vta_did: vta_did.clone(),
+        mediator_did: args.mediator_did.clone(),
+        hub: None,
+        resolver: None,
+    })
+    .map(Some)
+}
+
 /// Warn when key material arrived as a command-line argument.
 ///
 /// `/proc/<pid>/cmdline` and `ps` are readable by other processes on the same
@@ -510,7 +626,13 @@ fn identity_of(args: &Args, mode: &ConnectMode) -> BridgeIdentity {
 /// stay supported — an operator scripting a one-off should not have to export
 /// variables — but they should know.
 fn warn_about_argv_secrets() {
-    const SECRET_FLAGS: &[&str] = &["--agent-key", "--holder-key", "--agent-secrets"];
+    const SECRET_FLAGS: &[&str] = &[
+        "--agent-key",
+        "--holder-key",
+        "--agent-secrets",
+        "--hcp-client-key",
+        "--hcp-client-secrets",
+    ];
     let args: Vec<String> = std::env::args().collect();
     for flag in SECRET_FLAGS {
         if args
