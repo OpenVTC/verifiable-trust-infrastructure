@@ -71,7 +71,6 @@ Layer 2 (longest internal chain 2):
   vta-sdk                → vta-signing, vti-specs
 
 Layer 3 (longest internal chain 3):
-  vta-mcp                → vta-sdk, vti-mcp-common
   vta-mobile-core        → vta-sdk, vti-specs
   vti-common             → vta-sdk
   vti-vetting-pcs        → vta-sdk
@@ -144,6 +143,10 @@ Layer 8 (longest internal chain 8):
 Layer 9 (longest internal chain 9):
   vta-enclave            → vta-service, vta-tee
   vta-test-support       → vta-sdk, vta-service, vti-common, vti-specs
+
+Layer 10 (longest internal chain 10):
+  vta-mcp                → vta-hcp, vta-sdk, vta-service, vta-test-support,
+                           vti-mcp-common
 ```
 <!-- crate-map:end -->
 

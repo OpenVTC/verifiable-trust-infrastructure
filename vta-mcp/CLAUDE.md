@@ -55,7 +55,12 @@ recorder sees the handle and the question only); gate them with
 `begin_dedicated` (`Guard::decide_dedicated`), never by opening `hcp/*` to
 `vta_call`, which keeps refusing it; the client runs under its own identity
 (`--hcp-client-*`), never the bridge's, because the agent client holds no ACL
-entry (hcp.md §4.3); a held request is resubmitted on its own `threadId` with
+entry (hcp.md §4.3); its transport is TSP > DIDComm from the VTA's DID document
+by service `type` (`hcp::choose_leg`), `NoMatchingProtocol` rather than REST,
+on one mediator session whose socket TSP rides — never a second `TspSession`
+for the same DID — and notices are read off both legs; a held request is resubmitted on its own `threadId` with
 its own payload, never before `retryAfter`; a `hcp/grants/revoked` notice is
 verified as the VTA's, purges the grant, and is acknowledged on every attempt.
+End to end over both transports against a real VTA and mediator:
+`cargo test -p vta-mcp --features hcp-e2e -- hcp_e2e` (`src/hcp_e2e.rs`).
 Docs: `docs/02-vta/vta-mcp.md` §1.2.

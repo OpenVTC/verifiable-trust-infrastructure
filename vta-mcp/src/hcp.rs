@@ -85,8 +85,8 @@ const SEEN_NOTICES: usize = 256;
 /// What the model is told to do when the HCP client cannot be used at all.
 const NEXT_UNAVAILABLE: &str = "only the operator can configure the bridge's HCP client \
                                 (--hcp-client-did and --hcp-client-key, or --hcp-client-secrets, \
-                                with --vta-did and --mediator-did), and vta-mcp has to be \
-                                restarted for it. Do not retry.";
+                                with --vta-did), and vta-mcp has to be restarted for it. Do not \
+                                retry.";
 
 // ─── The token ────────────────────────────────────────────────────────────
 
@@ -148,43 +148,132 @@ pub trait HcpWire: Send + Sync {
     async fn next_inbound(&self, timeout_secs: u64) -> Result<Option<Value>, VtaError>;
     /// Close the connection.
     async fn shutdown(&self) {}
+    /// The transport the documents go over (`tsp`, `didcomm`).
+    fn transport(&self) -> &'static str {
+        "test"
+    }
 }
 
-/// The client's DIDComm session through the VTA's mediator.
-struct DidcommWire {
+/// Which leg of the client's one mediator session carries its documents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leg {
+    /// TSP, multiplexed on the DIDComm session's socket (the mediator permits
+    /// one websocket per DID, so TSP never gets a socket of its own).
+    Tsp,
+    /// DIDComm authcrypt, in the Trust Task binding envelope.
+    Didcomm,
+}
+
+impl Leg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Tsp => "tsp",
+            Self::Didcomm => "didcomm",
+        }
+    }
+}
+
+/// The client's session with its mediator: one socket, the documents on the
+/// leg chosen from what the VTA advertises.
+struct SessionWire {
     session: vta_sdk::didcomm_session::DIDCommSession,
     vta_did: String,
+    leg: Leg,
+}
+
+impl SessionWire {
+    /// A reply or push read off either leg: the Trust Task document.
+    fn document_of(raw: &str, leg: Leg) -> Result<Option<Value>, VtaError> {
+        let value: Value = serde_json::from_str(raw).map_err(|e| {
+            VtaError::Protocol(format!(
+                "an inbound {} frame is not JSON: {e}",
+                leg.as_str()
+            ))
+        })?;
+        Ok(match leg {
+            // TSP hands back the unpacked Trust Task document itself.
+            Leg::Tsp => Some(value).filter(|d| d.get("type").is_some()),
+            // DIDComm hands back the unpacked message; the document is its body.
+            Leg::Didcomm => value
+                .get("body")
+                .filter(|b| b.get("type").is_some())
+                .cloned(),
+        })
+    }
 }
 
 #[async_trait::async_trait]
-impl HcpWire for DidcommWire {
+impl HcpWire for SessionWire {
     async fn exchange(&self, document: Value) -> Result<Value, VtaError> {
-        self.session
-            .send_and_wait_trust_task(ENVELOPE, document, REPLY_TIMEOUT_SECS)
-            .await
+        match self.leg {
+            Leg::Tsp => {
+                // TSP §7.2.2: no application message before the relationship.
+                self.session.relate_tsp(&self.vta_did).await?;
+                let body = serde_json::to_vec(&document)
+                    .map_err(|e| VtaError::Protocol(format!("serialising the document: {e}")))?;
+                let raw = self
+                    .session
+                    .request_tsp(
+                        &self.vta_did,
+                        &body,
+                        Duration::from_secs(REPLY_TIMEOUT_SECS),
+                    )
+                    .await?;
+                Self::document_of(&raw, Leg::Tsp)?.ok_or_else(|| {
+                    VtaError::Protocol("the VTA's TSP reply is not a Trust Task document".into())
+                })
+            }
+            Leg::Didcomm => {
+                self.session
+                    .send_and_wait_trust_task(ENVELOPE, document, REPLY_TIMEOUT_SECS)
+                    .await
+            }
+        }
     }
 
     async fn send(&self, document: Value) -> Result<(), VtaError> {
-        self.session
-            .send_one_way(&self.vta_did, ENVELOPE, document)
-            .await
+        match self.leg {
+            Leg::Tsp => {
+                self.session.relate_tsp(&self.vta_did).await?;
+                let body = serde_json::to_vec(&document)
+                    .map_err(|e| VtaError::Protocol(format!("serialising the document: {e}")))?;
+                self.session.send_tsp_document(&self.vta_did, &body).await
+            }
+            Leg::Didcomm => {
+                self.session
+                    .send_one_way(&self.vta_did, ENVELOPE, document)
+                    .await
+            }
+        }
     }
 
+    /// A push arrives on whichever leg the VTA chose to send it on (its own
+    /// choice, from what it knows of this client), so both are read.
     async fn next_inbound(&self, timeout_secs: u64) -> Result<Option<Value>, VtaError> {
-        let Some(raw) = self.session.receive_next(timeout_secs).await? else {
-            return Ok(None);
-        };
-        // The unpacked DIDComm message; the Trust Task document is its body.
-        let message: Value = serde_json::from_str(&raw)
-            .map_err(|e| VtaError::Protocol(format!("an inbound message is not JSON: {e}")))?;
-        Ok(message
-            .get("body")
-            .filter(|b| b.get("type").is_some())
-            .cloned())
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
+        loop {
+            if let Some(raw) = self.session.receive_next_tsp(1).await?
+                && let Some(doc) = Self::document_of(&raw, Leg::Tsp)?
+            {
+                return Ok(Some(doc));
+            }
+            if let Some(raw) = self.session.receive_next(1).await?
+                && let Some(doc) = Self::document_of(&raw, Leg::Didcomm)?
+            {
+                return Ok(Some(doc));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+        }
     }
 
     async fn shutdown(&self) {
         self.session.shutdown().await;
+    }
+
+    fn transport(&self) -> &'static str {
+        self.leg.as_str()
     }
 }
 
@@ -241,44 +330,157 @@ impl ClientSecrets {
 }
 
 /// Everything the client needs to reach the VTA.
-#[derive(Debug)]
 pub struct HcpConfig {
     /// The client's identity.
     pub client: ClientSecrets,
-    /// The VTA — the HCP Provider.
+    /// The VTA — the HCP Provider. Its DID document decides the transport and
+    /// the mediator.
     pub vta_did: String,
-    /// The mediator the VTA receives through.
-    pub mediator_did: String,
+    /// The mediator the operator expects (`--mediator-did`). Advisory: the
+    /// VTA's DID document is authoritative, and a mismatch is logged.
+    pub mediator_did: Option<String>,
+    /// Open the session on this hub rather than a private one (tests: a hub
+    /// whose resolver knows the client's own document).
+    pub hub: Option<Arc<vta_sdk::session_hub::SessionHub>>,
+    /// Resolve the VTA's DID with this rather than the environment's resolver.
+    pub resolver: Option<affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+}
+
+/// Written by hand: the client's keys never reach a log.
+impl std::fmt::Debug for HcpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HcpConfig")
+            .field("client", &self.client)
+            .field("vta_did", &self.vta_did)
+            .field("mediator_did", &self.mediator_did)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the HCP client can send over: TSP and DIDComm. Never REST, where
+/// `hcp/*` is refused (hcp.md §4.2).
+fn our_transports() -> vta_sdk::protocol::matching::ServiceCapabilities {
+    vta_sdk::protocol::matching::ServiceCapabilities {
+        tsp: Some("self".into()),
+        didcomm: Some("self".into()),
+        rest: None,
+    }
+}
+
+/// The leg and the VTA's mediator for it: the highest-preference transport
+/// both sides speak, TSP > DIDComm, read from the VTA's DID document by
+/// service `type`. No match is [`VtaError::NoMatchingProtocol`], never a
+/// downgrade past what the VTA advertises.
+pub fn choose_leg(vta_did: &str, vta_document: &Value) -> Result<(Leg, String), VtaError> {
+    use vta_sdk::protocol::matching::{Protocol, ServiceCapabilities, select_protocol};
+    let theirs = ServiceCapabilities::from_did_document(vta_document);
+    // A TSP or DIDComm endpoint names the VTA's mediator; anything that is not
+    // a DID cannot be routed through, so it does not count as advertised.
+    let theirs = ServiceCapabilities {
+        tsp: theirs.tsp.filter(|m| m.starts_with("did:")),
+        didcomm: theirs.didcomm.filter(|m| m.starts_with("did:")),
+        rest: theirs.rest,
+    };
+    let chosen = select_protocol(&our_transports(), &theirs, vta_did)?;
+    let leg = match chosen.protocol {
+        Protocol::Tsp => Leg::Tsp,
+        Protocol::Didcomm => Leg::Didcomm,
+        // `our_transports` has no REST, so `select_protocol` cannot pick it.
+        Protocol::Rest => {
+            return Err(VtaError::NoMatchingProtocol {
+                counterparty_did: vta_did.to_string(),
+                ours: our_transports().advertised(),
+                theirs: theirs.advertised(),
+            });
+        }
+    };
+    Ok((leg, chosen.peer_endpoint))
 }
 
 impl HcpConfig {
-    async fn connect(&self) -> Result<Arc<dyn HcpWire>, String> {
-        let session = match &self.client {
-            ClientSecrets::DidKey { did, key_multibase } => {
-                vta_sdk::didcomm_session::DIDCommSession::connect(
-                    did,
-                    key_multibase,
-                    &self.vta_did,
-                    &self.mediator_did,
-                )
-                .await
+    async fn vta_document(&self) -> Result<Value, VtaError> {
+        let shared;
+        let resolver = match &self.resolver {
+            Some(r) => r,
+            None => {
+                shared = vta_sdk::resolver::shared_did_resolver_from_env()
+                    .await
+                    .map_err(|e| VtaError::Protocol(format!("DID resolver: {e}")))?;
+                &shared
             }
-            ClientSecrets::Bundle(bundle) => {
-                let secrets = vta_sdk::did_key::secrets_from_bundle(bundle)
-                    .map_err(|e| format!("the HCP client's secrets bundle: {e}"))?;
-                vta_sdk::didcomm_session::DIDCommSession::connect_with_secrets(
-                    &bundle.did,
-                    secrets,
-                    &self.vta_did,
-                    &self.mediator_did,
-                )
-                .await
-            }
+        };
+        let resolved = resolver.resolve(&self.vta_did).await.map_err(|e| {
+            VtaError::Protocol(format!(
+                "the VTA's DID {} does not resolve: {e}",
+                self.vta_did
+            ))
+        })?;
+        serde_json::to_value(&resolved.doc)
+            .map_err(|e| VtaError::Protocol(format!("the VTA's DID document: {e}")))
+    }
+
+    async fn connect(&self) -> Result<Arc<dyn HcpWire>, VtaError> {
+        use vta_sdk::didcomm_session::DIDCommSession;
+        let document = self.vta_document().await?;
+        let (leg, mediator) = choose_leg(&self.vta_did, &document)?;
+        if let Some(configured) = &self.mediator_did
+            && configured != &mediator
+        {
+            tracing::warn!(
+                configured = %configured,
+                advertised = %mediator,
+                "the VTA's DID document names a different mediator than --mediator-did; \
+                 the HCP client uses the advertised one"
+            );
         }
-        .map_err(|e| format!("connecting the HCP client to its mediator: {e}"))?;
-        Ok(Arc::new(DidcommWire {
+        let failed = |e: Box<dyn std::error::Error>| {
+            VtaError::DidcommTransport(format!("connecting the HCP client to {mediator}: {e}"))
+        };
+        let session = match (&self.client, &self.hub) {
+            (ClientSecrets::DidKey { did, key_multibase }, None) => {
+                DIDCommSession::connect(did, key_multibase, &self.vta_did, &mediator)
+                    .await
+                    .map_err(failed)?
+            }
+            (ClientSecrets::DidKey { did, key_multibase }, Some(hub)) => {
+                DIDCommSession::connect_on(hub, did, key_multibase, &self.vta_did, &mediator)
+                    .await
+                    .map_err(failed)?
+            }
+            (ClientSecrets::Bundle(bundle), hub) => {
+                let secrets = vta_sdk::did_key::secrets_from_bundle(bundle).map_err(|e| {
+                    VtaError::Validation(format!("the HCP client's secrets bundle: {e}"))
+                })?;
+                match hub {
+                    None => DIDCommSession::connect_with_secrets(
+                        &bundle.did,
+                        secrets,
+                        &self.vta_did,
+                        &mediator,
+                    )
+                    .await
+                    .map_err(failed)?,
+                    Some(hub) => DIDCommSession::connect_with_secrets_on(
+                        hub,
+                        &bundle.did,
+                        secrets,
+                        &self.vta_did,
+                        &mediator,
+                    )
+                    .await
+                    .map_err(failed)?,
+                }
+            }
+        };
+        tracing::info!(
+            transport = leg.as_str(),
+            mediator = %mediator,
+            "HCP client connected"
+        );
+        Ok(Arc::new(SessionWire {
             session,
             vta_did: self.vta_did.clone(),
+            leg,
         }))
     }
 }
@@ -389,6 +591,16 @@ impl HcpClient {
         &self.did
     }
 
+    /// Let a held request be resubmitted now, whatever its `retryAfter` (tests
+    /// that cannot wait the VTA's hint out).
+    #[cfg(all(test, feature = "hcp-e2e"))]
+    pub(crate) async fn ready_now(&self, handle: &str) {
+        if let Some(Slot::Pending { retry_at, .. }) = self.state.lock().await.slots.get_mut(handle)
+        {
+            *retry_at = Instant::now();
+        }
+    }
+
     /// Close the connection and stop listening for notices.
     pub async fn shutdown(&self) {
         self.stopping.store(true, Ordering::SeqCst);
@@ -402,20 +614,30 @@ impl HcpClient {
         let wire = self
             .wire
             .get_or_try_init(|| async {
-                let config = self
-                    .config
-                    .as_ref()
-                    .ok_or_else(|| "the HCP client has no configuration".to_string())?;
+                let config = self.config.as_ref().ok_or_else(|| {
+                    VtaError::Validation("the HCP client has no configuration".into())
+                })?;
                 let wire = config.connect().await?;
                 spawn_notice_listener(Arc::downgrade(self), wire.clone());
-                Ok::<_, String>(wire)
+                Ok::<_, VtaError>(wire)
             })
             .await
-            .map_err(|e| {
-                ToolError::new("hcpUnavailable", e).with_next(
-                    "the bridge's HCP client could not reach its mediator. Call vta_status; \
-                     the operator may have to fix --mediator-did or the client identity.",
+            .map_err(|e| match e {
+                VtaError::NoMatchingProtocol { .. } => ToolError::new(
+                    "noMatchingProtocol",
+                    format!(
+                        "{e}. The HCP client speaks TSP and DIDComm (hcp/* is refused over REST)"
+                    ),
                 )
+                .with_next(
+                    "the person's VTA advertises no transport the HCP client can use. Only the \
+                     VTA's operator can enable TSP or DIDComm on it. Do not retry.",
+                ),
+                other => ToolError::new("hcpUnavailable", other.to_string()).with_next(
+                    "the bridge's HCP client could not reach the VTA through its mediator. Call \
+                     vta_status; the operator may have to fix the client identity or the VTA's \
+                     DID.",
+                ),
             })?;
         Ok(wire.clone())
     }
@@ -727,7 +949,11 @@ impl HcpClient {
             .into_iter()
             .map(|h| describe(h, &state.slots[h]))
             .collect();
-        json!({ "clientDid": self.did, "grants": grants })
+        json!({
+            "clientDid": self.did,
+            "transport": self.wire.get().map(|w| w.transport()),
+            "grants": grants,
+        })
     }
 
     /// One document the VTA pushed: a `hcp/grants/revoked` notice is verified,
@@ -1239,6 +1465,54 @@ mod tests {
 
         assert_eq!(c.access_status(&handle).await.unwrap()["status"], "granted");
         assert!(vta.acks.lock().unwrap().is_empty());
+    }
+
+    fn vta_document(services: Value) -> Value {
+        json!({ "id": "did:webvh:abc:vta.example", "service": services })
+    }
+
+    /// TSP > DIDComm, from the VTA's document, matched on service `type` — not
+    /// on the `#id` fragment.
+    #[test]
+    fn the_vta_document_chooses_tsp_over_didcomm() {
+        let both = vta_document(json!([
+            { "id": "#vta-didcomm", "type": "DIDCommMessaging",
+              "serviceEndpoint": [{ "uri": "did:web:didcomm.example" }] },
+            { "id": "#whatever", "type": "TSPTransport", "serviceEndpoint": "did:web:tsp.example" },
+        ]));
+        let (leg, mediator) = choose_leg("did:webvh:abc:vta.example", &both).unwrap();
+        assert_eq!(leg, Leg::Tsp);
+        assert_eq!(mediator, "did:web:tsp.example");
+
+        let didcomm = vta_document(json!([
+            { "id": "#tsp", "type": "DIDCommMessaging",
+              "serviceEndpoint": [{ "uri": "did:web:didcomm.example" }] },
+        ]));
+        let (leg, mediator) = choose_leg("did:webvh:abc:vta.example", &didcomm).unwrap();
+        assert_eq!(leg, Leg::Didcomm);
+        assert_eq!(mediator, "did:web:didcomm.example");
+    }
+
+    /// A VTA that advertises only REST — or nothing — is a typed
+    /// `NoMatchingProtocol`, never a downgrade to REST, where `hcp/*` is refused.
+    #[test]
+    fn no_tsp_or_didcomm_is_no_matching_protocol() {
+        for services in [
+            json!([{ "id": "#vta-rest", "type": "VTARest", "serviceEndpoint": "https://vta.example" }]),
+            json!([]),
+            // A TSP entry that names no mediator DID cannot be routed through.
+            json!([{ "id": "#tsp", "type": "TSPTransport", "serviceEndpoint": "https://tsp.example" }]),
+        ] {
+            match choose_leg("did:webvh:abc:vta.example", &vta_document(services.clone())) {
+                Err(VtaError::NoMatchingProtocol { ours, .. }) => {
+                    assert!(!ours.contains(&vta_sdk::protocol::matching::Protocol::Rest));
+                }
+                other => panic!(
+                    "{services}: expected NoMatchingProtocol, got {:?}",
+                    other.map(|(l, _)| l)
+                ),
+            }
+        }
     }
 
     #[test]

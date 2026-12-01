@@ -122,14 +122,22 @@ must differ from it:
 VTA_MCP_HCP_CLIENT_DID=did:key:z6Mk…   # or VTA_MCP_HCP_CLIENT_SECRETS=<bundle>
 VTA_MCP_HCP_CLIENT_KEY=z…
 VTA_MCP_VTA_DID=did:webvh:…            # the person's VTA
-VTA_MCP_MEDIATOR_DID=did:web:…         # the mediator it receives through
 ```
 
-It connects on first use, over DIDComm through that mediator (`hcp/*` is
-refused over REST). It works in degraded mode too: it does not use the bridge's
-VTA session. When the person revokes a grant, the VTA pushes a signed
-`hcp/grants/revoked`; the bridge checks it came from the VTA, forgets the
-grant's token, and acknowledges it, and the handle reads `ended`.
+**The VTA's DID document chooses the transport.** On first use the client
+resolves the VTA's DID and takes the highest-preference transport both sides
+speak — **TSP, then DIDComm** — matched on the service `type` (`TSPTransport`,
+`DIDCommMessaging`), with the mediator that service names. A VTA that
+advertises neither is `noMatchingProtocol`: the client never falls back to REST,
+where `hcp/*` is refused. Either way it opens **one** session with the mediator
+(which permits one websocket per DID) and TSP rides that session's socket.
+`--mediator-did`, when set, is only checked against what the VTA advertises.
+
+It works in degraded mode too: it does not use the bridge's VTA session. When
+the person revokes a grant, the VTA pushes a signed `hcp/grants/revoked` over
+whichever transport it chooses for the client; the bridge reads both, checks
+the notice came from the VTA, forgets the grant's token and acknowledges it, and
+the handle reads `ended`.
 
 The policy flags apply as to any tool: `--deny 'hcp/*'` turns them off,
 `--read-only` permits `hcp_query` but not a new request, and `--allow` must name

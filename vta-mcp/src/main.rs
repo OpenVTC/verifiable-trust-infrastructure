@@ -37,6 +37,8 @@
 #[cfg(test)]
 mod census;
 mod hcp;
+#[cfg(all(test, feature = "hcp-e2e"))]
+mod hcp_e2e;
 mod server;
 
 use std::net::SocketAddr;
@@ -194,8 +196,9 @@ struct Args {
 
     /// The HCP Context Client's own `did:key`, for the `hcp_*` tools (Human
     /// Context Protocol). A third party to the VTA with no ACL entry: never the
-    /// bridge's own `--agent-did`. Requires `--hcp-client-key`, `--vta-did` and
-    /// `--mediator-did`. Mutually exclusive with `--hcp-client-secrets`.
+    /// bridge's own `--agent-did`. Requires `--hcp-client-key` and `--vta-did`;
+    /// the VTA's DID document chooses TSP or DIDComm and the mediator.
+    /// Mutually exclusive with `--hcp-client-secrets`.
     #[arg(long, env = "VTA_MCP_HCP_CLIENT_DID")]
     hcp_client_did: Option<String>,
 
@@ -581,9 +584,10 @@ fn hcp_client(args: &Args) -> Result<Option<Arc<hcp::HcpClient>>, String> {
             return Err("--hcp-client-did needs --hcp-client-key (and the other way round)".into());
         }
     };
-    let (Some(vta_did), Some(mediator_did)) = (&args.vta_did, &args.mediator_did) else {
+    let Some(vta_did) = &args.vta_did else {
         return Err(
-            "the HCP client reaches the VTA over DIDComm: it needs --vta-did and --mediator-did"
+            "the HCP client needs --vta-did: the person's VTA, whose DID document names the \
+             transport (TSP, else DIDComm) and the mediator it uses"
                 .into(),
         );
     };
@@ -608,7 +612,9 @@ fn hcp_client(args: &Args) -> Result<Option<Arc<hcp::HcpClient>>, String> {
     hcp::HcpClient::new(hcp::HcpConfig {
         client,
         vta_did: vta_did.clone(),
-        mediator_did: mediator_did.clone(),
+        mediator_did: args.mediator_did.clone(),
+        hub: None,
+        resolver: None,
     })
     .map(Some)
 }
