@@ -9,6 +9,12 @@ type_uri = "https://trusttasks.org/spec/hcp/audit/read/0.1"
 digest = "sha256:6fddb4cbe14275fe38a44230b2dec294581d1553cb1e8e1594e6488928cb6b51"
 
 [[task]]
+slug = "hcp/directives/set"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/directives/set/0.1"
+digest = "sha256:52a33d9c980789194a7de47da559c9eb783ac0d0cfc9eafc8567c1e3cdfc01a5"
+
+[[task]]
 slug = "hcp/disclosures/summary"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/disclosures/summary/0.1"

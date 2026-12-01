@@ -6389,6 +6389,31 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 parses::<hcp::disclosures::summary::v0_1::Response>,
             ),
         ),
+        (
+            uris::TASK_HCP_DIRECTIVES_SET_0_1,
+            (
+                json!({
+                    "action": "share",
+                    "effect": "deny",
+                    "text": "Never pass my health context to another agent.",
+                    "categories": ["health_context"],
+                }),
+                parses::<hcp::directives::set::v0_1::Payload>,
+                validates::<hcp::directives::set::v0_1::Payload>,
+            ),
+            (
+                json!({ "directive": {
+                    "directiveId": "urn:uuid:d5f7b9c1-3e2a-4d6f-8b0e-2c4a6e8f0b19",
+                    "action": "share",
+                    "effect": "deny",
+                    "text": "Never pass my health context to another agent.",
+                    "categories": ["health_context"],
+                    "setBy": "context-subject",
+                    "createdAt": "2026-11-25T12:00:01Z",
+                }}),
+                parses::<hcp::directives::set::v0_1::Response>,
+            ),
+        ),
     ]
 }
 

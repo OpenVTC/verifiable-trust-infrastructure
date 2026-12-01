@@ -1397,11 +1397,14 @@ When adding a flow, add it here and a line to the root index.
 - **What**: The VTA as Human Context Protocol Provider and Authorization
   Service (docs/05-design-notes/hcp.md). The provider is `vta-hcp`
   (`AppState.hcp`, `VtaHcp`: A3's `request`, A4's `entries`/`query`,
-  A5's `revoke`/`notify` and A6's `audit`/`disclosures` modules, configured
+  A5's `revoke`/`notify`, A6's `audit`/`disclosures` and A7's `directives`
+  modules, configured
   by `[hcp]`; nothing is answered from `StubHcp`'s fixtures); `trust_tasks/hcp.rs` is the
-  spine's half: it authenticates, the provider decides. Six tasks are served
+  spine's half: it authenticates, the provider decides. Seven tasks are served
   behind the feature (`grants/request`, `entries/{query,create}`,
-  `grants/revoke`, `audit/read`, `disclosures/summary`); `grants/revoked` is
+  `grants/revoke`, `audit/read`, `disclosures/summary`, `directives/set`);
+  `directives/set` is governance like `grants/revoke`, and every query result
+  carries the directives that apply to its client (HCP 6.4); `grants/revoked` is
   sent, never served, and its acknowledgement (`#response`) is dispatched to
   `notice_answered` rather than dropped as a reply nobody waits on.
 - **Invariants to preserve**: the agent client holds **no ACL entry** and is

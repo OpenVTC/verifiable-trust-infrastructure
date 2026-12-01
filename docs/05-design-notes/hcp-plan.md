@@ -112,7 +112,9 @@ after the demo. Task-level detail for V0 (acceptance, verify, files) is in
 | A9 | **Integration tests** in `vta-service/tests/it/hcp_demo.rs` through `MockVta` with the `transport-harness` feature, over TSP, real gates, no auth bypass: the happy path and the refusals (another VID's token, a revoked grant, a wrong purpose, REST, revoke under an exhausted budget, a decline and a timed-out hold, each followed by a resubmission that gets the same `permissionDenied` and no grant), each asserting the wire `code`, its typed error and its audit row; a `did:webvh` agent VID, not only `did:key`. Records a transcript the agent client's and Keyring's fakes are regenerated from | A3–A6, A8 |
 
 A7 (`hcp/directives/set`) was moved to V1 with the Keyring screen that uses it,
-so V0's discovery serves six `hcp/*` tasks and V1's seven.
+so V0's discovery serves six `hcp/*` tasks and V1's seven. A7 was pulled forward
+and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
+"Answers on" can be set against a real VTA.
 
 ### 3.3 Outside this repository (V0)
 
@@ -129,8 +131,8 @@ so V0's discovery serves six `hcp/*` tasks and V1's seven.
   an `hcp-http` feature, through `REST_EXCEPTIONS` with an auth extractor,
   OpenAPI wrappers and the snapshot committed; the per-IP limiter only on
   unauthenticated routes. Parity test: same handler, same result.
-- **A7:** `hcp/directives/set`, delivered with query results; null and empty
-  told apart.
+- **A7 (done, pulled forward):** `hcp/directives/set`, delivered with query
+  results; null and empty told apart.
 - **H0, harden:** X1 filed; REST `hcp/*` with a required `issuer` proof; the
   full notice schedule and the abandonment alert (HCP 6.2.4); tombstones that
   survive a restore; a redaction census (no token in any retained store);

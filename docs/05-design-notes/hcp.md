@@ -152,7 +152,8 @@ in more detail; `vta-service/CLAUDE.md` ("HCP provider") keeps the spine's.
 | A8 | Governance and a tokenless `entries/create` answer only the enrolled admin DID, the Management Client a held request is put to (§4.4, decision 7) | `trust_tasks::hcp::{management_authority, management_client}`; `ManagementAuthority::from_enrolled_admin` |
 | A8 | `hcp/*` over REST is `permissionDenied`; a missing proof is refused before any HCP code (decision 5, question 53) | `trust_tasks::hcp::refuse_unbound`; the spine's specification-policy check |
 | A8 | No token in the duplicate-execution record, the idempotency cache or a log | `trust_tasks::hcp::{response_carries_token, reissued_on_redelivery, carries_token}`; `vta_sdk::retry_safety`; `hcp_token_census` |
-| A8 | Discovery lists the six served tasks with the feature and none without; `vta_call` refuses `hcp/*` (§9.4) | `trust_tasks::hcp_tests::hcp_9_4_*`; `vti_mcp_common::guard::never_bridged` |
+| A8 | Discovery lists the seven served tasks (six in V0, `directives/set` with A7) with the feature and none without; `vta_call` refuses `hcp/*` (§9.4) | `trust_tasks::hcp_tests::hcp_9_4_*`; `vti_mcp_common::guard::never_bridged` |
+| A7 | `hcp/directives/set` from the Management Client only; `directive.set` recorded first, failing closed, never the `text`; every query result carries the directives whose operators and categories apply (HCP 6.4) | `vta_hcp::directives::{set, for_client, operator_matches}`; `trust_tasks::hcp::handle_directives_set` |
 | A9 | The demo end to end over real transports, and each refusal | `vta-service/tests/it/hcp_demo.rs`, its transcript `hcp_demo.transcript.golden.txt` |
 | A4 | A query returns at most min(`maxEntries`, 20) of the grant's entries for its purpose, never padded, in lexical relevance order with recency breaking ties, each a `Disclosure` under a grant-scoped `ref` with `useUntil` = min(+1 h, the grant's `expiresAt`); `context.read` recorded first, failing closed (§6, question 58) | `vta_hcp::query::query`, `vta_hcp::refs::disclosure_ref`, `vta_hcp::entries::use_until` |
 | A4 | A create is `person-declared` only (`model-inferred` refused `malformedRequest`, HCP 15.1); under a token it needs `write` on every category and the grant's subject; with none it is stored, asserted and audited under the person's own id, the Management Client's pairwise id, whatever `subject.id` it carried (§4.4); no token is stored; a re-delivered document gets the original answer and no second `context.created` | `vta_hcp::entries::create`, `vta_hcp::refs::entry_id_for_write`; `trust_tasks::hcp::handle_entries_create` (the write check, `permittedPurposes`) |
@@ -630,7 +631,8 @@ sequenceDiagram
   `model-inferred` ones obliges the provider to claim the Memory Manager
   Profile (HCP 4.7, 15.1), so the VTA refuses them until that profile lands
   (V3).
-- **Directives** (HCP 6.4) are delivered with query results from V1; the
+- **Directives** (HCP 6.4) are set with `hcp/directives/set` (A7, pulled
+  forward from V1) and delivered with every query result they apply to; the
   client applies them in code, never in a model's context. "Answers other
   people" has no HCP action, so its custom action URI is on a domain the
   Keyring team controls, read from configuration like the purposes
@@ -890,7 +892,7 @@ purge declared. No bare keyspace literals.
 | `hcp_tombstones` | Revoked grant ids; never removed within one store | Backed up. A restore of an older backup can lose tombstones written after it; that is harmless, since token hashes and holds are never restored, so a restored grant has no way in until it expires |
 | `hcp_holds` | Held `grants/request` by (`threadId`, `issuer`), and ended threads for as long as a resubmission on them would be accepted (§5.2): until the hold's 300 seconds, the approval's 600-second collection window and the one-hour resubmission window have passed (`vta_hcp::request::remembered_until`), when the VTA's sweep forgets the hold and its `consent:` row (`operations::hcp::sweep_loop`); a request on the thread after that is a new request | Excluded |
 | `hcp_entries` | Entries, with linear versions | Backed up |
-| `hcp_directives` | Directives (V1) | Backed up |
+| `hcp_directives` | Directives (A7) | Backed up |
 | `hcp_notices` | The notice schedule per `noticeId` | Backed up |
 | `hcp_audit_index` | The HCP read index over the `hcp.*` audit rows (§7) | Excluded: rebuilt from the audit chain after a restore |
 

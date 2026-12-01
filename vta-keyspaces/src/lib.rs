@@ -502,7 +502,7 @@ pub const HCP_HOLDS: &str = "hcp_holds";
 ///
 /// In [`BACKED_UP`]: the person's context.
 pub const HCP_ENTRIES: &str = "hcp_entries";
-/// HCP directives (V1; nothing writes it in V0).
+/// HCP directives (`hcp/directives/set`, A7).
 ///
 /// In [`BACKED_UP`]: the person's choices.
 pub const HCP_DIRECTIVES: &str = "hcp_directives";

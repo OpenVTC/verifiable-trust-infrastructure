@@ -49,7 +49,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ctx::{HcpCtx, Vid};
 use crate::error::HcpError;
-use crate::model::{EntryId, GrantId, NoticeId};
+use crate::model::{DirectiveId, EntryId, GrantId, NoticeId};
 
 /// The `hcp.` prefix every HCP action carries.
 pub const ACTION_PREFIX: &str = "hcp.";
@@ -217,6 +217,11 @@ pub struct HcpEvent {
     /// 6.2.4): counted by the provider over its pushes, the last included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts: Option<u32>,
+    /// The directive concerned (`directive.set`, HCP 8.1, 8.2): its id and the
+    /// members HCP records, never its `text` (VTI-AUD-005). Its categories are
+    /// in [`categories`](Self::categories).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directive: Option<DirectiveFacts>,
     /// For a denial, the typed cause (the error's `Debug`), never sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
@@ -248,6 +253,7 @@ impl HcpEvent {
             acr: None,
             notice_id: None,
             attempts: None,
+            directive: None,
             refusal: None,
             security_alert: false,
         }
@@ -347,6 +353,13 @@ impl HcpEvent {
         self
     }
 
+    /// With the directive concerned (`directive.set`).
+    #[must_use]
+    pub fn with_directive(mut self, directive: DirectiveFacts) -> Self {
+        self.directive = Some(directive);
+        self
+    }
+
     /// How many attempts a revocation notice took (`revocation.notified`).
     #[must_use]
     pub fn with_attempts(mut self, attempts: u32) -> Self {
@@ -387,6 +400,46 @@ impl DisclosedEntry {
             version,
             use_until,
             categories,
+        }
+    }
+}
+
+/// What a `directive.set` event records of the directive (HCP 8.1, 8.2):
+/// `directiveId`, `action`, `effect`, `operators` and `setBy`, the categories
+/// riding on the event's own `categories`. Never the `text`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct DirectiveFacts {
+    /// The directive's id.
+    pub directive_id: DirectiveId,
+    /// Its `action`.
+    pub action: String,
+    /// Its `effect`.
+    pub effect: String,
+    /// Its `operators`; empty when absent (every operator).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operators: Vec<String>,
+    /// Its `setBy`.
+    pub set_by: String,
+}
+
+impl DirectiveFacts {
+    /// The facts of one directive.
+    #[must_use]
+    pub fn new(
+        directive_id: DirectiveId,
+        action: impl Into<String>,
+        effect: impl Into<String>,
+        operators: Vec<String>,
+        set_by: impl Into<String>,
+    ) -> Self {
+        Self {
+            directive_id,
+            action: action.into(),
+            effect: effect.into(),
+            operators,
+            set_by: set_by.into(),
         }
     }
 }

@@ -1225,6 +1225,9 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_HCP_ENTRIES_CREATE_0_1, Keyed),
     (trust_tasks::TASK_HCP_AUDIT_READ_0_1, ReadOnly),
     (trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_1, ReadOnly),
+    // A second execution sets a second, identical directive (the suite's
+    // "Repeated requests"); its response carries no token.
+    (trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1, Keyed),
 ];
 
 /// The retry-safety class of `uri`, or `None` if it is not a task this VTA

@@ -20,6 +20,7 @@
 //! | [`Tombstone`] | `hcp_tombstones` | backed up; never removed within one store |
 //! | [`HoldRecord`] | `hcp_holds` | excluded |
 //! | [`EntryRecord`] | `hcp_entries` | backed up |
+//! | [`DirectiveRecord`] | `hcp_directives` | backed up |
 //! | [`NoticeRecord`] | `hcp_notices` | backed up |
 
 use std::fmt;
@@ -29,7 +30,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::ctx::Vid;
-use crate::wire::{entries_create, grants_request};
+use crate::wire::{directives_set, entries_create, grants_request};
 
 macro_rules! urn_id {
     ($(#[$doc:meta])* $name:ident) => {
@@ -80,6 +81,11 @@ urn_id!(
     /// An entry's id (HCP 4.2). Never on the wire to a Context Client, which
     /// sees only a grant-scoped `ref` (HCP 7.4).
     EntryId
+);
+urn_id!(
+    /// A directive's `directiveId` (HCP 6.4): a URN, minted when it is set and
+    /// stable for its life.
+    DirectiveId
 );
 urn_id!(
     /// A revocation notice's `noticeId`: stable across every attempt, each a
@@ -351,4 +357,34 @@ pub struct NoticeRecord {
     pub first_attempt_at: DateTime<Utc>,
     /// Where it stands.
     pub state: NoticeState,
+}
+
+/// A directive the person set (HCP 6.4; `hcp/directives/set`, A7).
+///
+/// Keeps the wire [`Directive`](directives_set::Directive) exactly as the
+/// provider answered it, beside who set it here. A directive carries no
+/// context and no token; its `text` is the person's own words, delivered to
+/// every client it applies to (HCP 6.4), so it is never written to an audit
+/// row (VTI-AUD-005).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectiveRecord {
+    /// The directive, as held and answered.
+    pub directive: directives_set::Directive,
+    /// The Management Client that set it (the enrolled admin DID).
+    pub set_by_client: Vid,
+}
+
+impl DirectiveRecord {
+    /// The directive's id.
+    #[must_use]
+    pub fn id(&self) -> DirectiveId {
+        DirectiveId::new(self.directive.directive_id.to_string())
+    }
+
+    /// When it was set.
+    #[must_use]
+    pub fn created_at(&self) -> DateTime<Utc> {
+        self.directive.created_at.0
+    }
 }

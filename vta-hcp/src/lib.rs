@@ -48,6 +48,8 @@
 //! - [`audit`], [`disclosures`] and [`cursor`]: `hcp/audit/read` and
 //!   `hcp/disclosures/summary` over the HCP index, and their paging cursors
 //!   (A6).
+//! - [`directives`]: `hcp/directives/set`, and the directives a query
+//!   result carries (A7).
 //! - [`revoke`] and [`notify`]: `hcp/grants/revoke` and the revocation
 //!   notice's record and end (A5).
 //! - [`vta_provider`]: [`VtaHcp`], the real provider: each method calls its
@@ -74,6 +76,7 @@ pub mod audit;
 pub mod check;
 pub mod ctx;
 pub mod cursor;
+pub mod directives;
 pub mod disclosures;
 pub mod entries;
 pub mod error;
@@ -93,6 +96,8 @@ pub mod vta_provider;
 
 #[cfg(test)]
 mod audit_tests;
+#[cfg(test)]
+mod directives_tests;
 #[cfg(test)]
 mod entries_tests;
 #[cfg(test)]
@@ -117,6 +122,7 @@ pub use vta_provider::VtaHcp;
 /// rest of the crate names them by.
 pub mod wire {
     pub use vti_specs_hcp::hcp::audit::read::v0_1 as audit_read;
+    pub use vti_specs_hcp::hcp::directives::set::v0_1 as directives_set;
     pub use vti_specs_hcp::hcp::disclosures::summary::v0_1 as disclosures_summary;
     pub use vti_specs_hcp::hcp::entries::create::v0_1 as entries_create;
     pub use vti_specs_hcp::hcp::entries::query::v0_1 as entries_query;
