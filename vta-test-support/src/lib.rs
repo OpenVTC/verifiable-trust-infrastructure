@@ -1064,6 +1064,159 @@ impl MockVta {
             .expect("register a local mediator account");
     }
 
+    /// The VTA listener's inbox health, as its health endpoint reads it.
+    #[cfg(feature = "transport-harness")]
+    pub fn inbox_health(&self) -> vti_common::inbox::InboxHealth {
+        self.transports
+            .as_ref()
+            .expect("inbox_health() requires start_with_transports()")
+            .messaging
+            .inbox
+            .snapshot()
+    }
+
+    /// Send `to` (the VTA, or a [`listener_identity`](Self::listener_identity))
+    /// `n` frames it cannot unpack, from a fresh account on the embedded
+    /// mediator: anoncrypted DIDComm messages, which the listener's SDK refuses
+    /// by policy, reports on its unprocessable channel and deletes. The sender's
+    /// socket is shut down before this returns.
+    #[cfg(feature = "transport-harness")]
+    pub async fn send_unreadable_frames(&self, to: &str, n: usize) {
+        use affinidi_tdk::common::TDKSharedState;
+        use affinidi_tdk::common::config::TDKConfig;
+        use affinidi_tdk::didcomm::Message;
+        use affinidi_tdk::messaging::ATM;
+        use affinidi_tdk::messaging::config::ATMConfig;
+        use affinidi_tdk::messaging::profiles::ATMProfile;
+        use affinidi_tdk::secrets_resolver::SecretsResolver;
+
+        let t = self
+            .transports
+            .as_ref()
+            .expect("send_unreadable_frames() requires start_with_transports()");
+        let (did, secrets) = vta_service::operations::did_peer::mint_did_peer_with_services(
+            vta_service::operations::did_peer::mediator_did_didcomm_service(
+                &t.mediator_did,
+                vec![],
+                vec![],
+            ),
+        )
+        .expect("mint the sender's did:peer");
+        t.mediator
+            .register_local_did(&did)
+            .await
+            .expect("register the sender as a local mediator account");
+
+        let tdk = TDKSharedState::new(TDKConfig::builder().build().expect("TDK config"))
+            .await
+            .expect("TDK shared state");
+        for s in secrets {
+            tdk.secrets_resolver().insert(s).await;
+        }
+        let atm = ATM::new(
+            ATMConfig::builder().build().expect("ATM config"),
+            Arc::new(tdk),
+        )
+        .await
+        .expect("sender ATM");
+        let profile = ATMProfile::new(&atm, None, did, Some(t.mediator_did.clone()))
+            .await
+            .expect("sender profile");
+        let profile = atm
+            .profile_add(&profile, false)
+            .await
+            .expect("register the sender profile");
+        atm.profile_enable_websocket(&profile)
+            .await
+            .expect("sender websocket");
+
+        let vta_did = to.to_string();
+        for _ in 0..n {
+            let msg = Message::build(
+                uuid::Uuid::new_v4().to_string(),
+                "https://example.org/unreadable/1.0".to_string(),
+                serde_json::json!({}),
+            )
+            .to(vta_did.clone())
+            .finalize();
+            let (jwe, _) = atm
+                .pack_encrypted(&msg, &vta_did, None, None)
+                .await
+                .expect("anoncrypt pack");
+            atm.forward_and_send_message(
+                &profile,
+                false,
+                &jwe,
+                Some(&msg.id),
+                &t.mediator_did,
+                &vta_did,
+                None,
+                None,
+                false,
+            )
+            .await
+            .expect("forward_and_send_message");
+        }
+        atm.graceful_shutdown().await;
+    }
+
+    /// A second VTA-shaped identity on the embedded mediator — a `did:peer`
+    /// whose DIDComm service names the mediator, registered as a local account
+    /// — with its secrets, for a test that builds a listener of its own with
+    /// [`build_listener`](Self::build_listener). Frames sent to it before then
+    /// wait at the mediator.
+    #[cfg(feature = "transport-harness")]
+    pub async fn listener_identity(
+        &self,
+    ) -> (String, Vec<affinidi_tdk::secrets_resolver::secrets::Secret>) {
+        let t = self
+            .transports
+            .as_ref()
+            .expect("listener_identity() requires start_with_transports()");
+        let (did, secrets) = vta_service::operations::did_peer::mint_did_peer_with_services(
+            vta_service::operations::did_peer::mediator_did_didcomm_service(
+                &t.mediator_did,
+                vec![],
+                vec![],
+            ),
+        )
+        .expect("mint the listener's did:peer");
+        t.mediator
+            .register_local_did(&did)
+            .await
+            .expect("register the listener as a local mediator account");
+        (did, secrets)
+    }
+
+    /// Run the production [`build_messaging`](vta_service::messaging::service::build_messaging)
+    /// for `did` on the embedded mediator — the listener's socket and its
+    /// background tasks, without `run_inbound_loop`. Call
+    /// `atm.graceful_shutdown()` on the result when done.
+    #[cfg(feature = "transport-harness")]
+    pub async fn build_listener(
+        &self,
+        did: &str,
+        secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
+    ) -> vta_service::messaging::service::VtaMessaging {
+        let t = self
+            .transports
+            .as_ref()
+            .expect("build_listener() requires start_with_transports()");
+        vta_service::messaging::service::build_messaging(
+            secrets,
+            did,
+            &t.mediator_did,
+            self.ctx.outbox_ks.clone(),
+            self.ctx.state.trust_task_pushes_ks.clone(),
+            self.ctx.relationships_ks.clone(),
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            self.ctx.state.did_resolver.as_ref(),
+            None,
+        )
+        .await
+        .expect("build a listener over the test mediator")
+    }
+
     /// Bind an ephemeral loopback port, serve `router` in a background task,
     /// and return once bound. Shared by [`start`](Self::start) /
     /// [`start_provisionable`](Self::start_provisionable).

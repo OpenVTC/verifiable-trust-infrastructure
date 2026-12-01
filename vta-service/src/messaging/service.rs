@@ -66,7 +66,9 @@ pub struct VtaMessaging {
     #[cfg(feature = "tsp")]
     pub tsp: crate::messaging::tsp_transport::TspTransport,
     /// Whether this session is collecting its mediator inbox (written by the
-    /// inbox watch [`run_inbound_loop`] runs alongside the dispatcher).
+    /// inbox watch [`run_inbound_loop`] runs alongside the dispatcher, and the
+    /// unprocessable-frame reporter [`build_messaging`] starts before the
+    /// socket opens).
     pub inbox: vti_common::inbox::InboxWatch,
     /// Recipients the mediator refused `limits.queue.peer` for: reported once
     /// each rather than once per reply, and not sent relationship accepts while
@@ -168,6 +170,22 @@ pub async fn build_messaging(
         .await
         .map_err(|e| format!("create ATM: {e}"))?,
     );
+
+    // The session's inbox health, and the count of frames the SDK could not
+    // unpack, started before the websocket can deliver anything. The SDK
+    // reports such a frame on a broadcast channel, which reaches only the
+    // receivers that exist when it is sent: subscribed after the connect (in
+    // `run_inbound_loop`, as it was), every frame reported in between went
+    // uncounted. The reporter ends when the channel closes, with the last
+    // handle on this ATM — `graceful_shutdown` on every path that gives the
+    // session up.
+    let inbox = vti_common::inbox::InboxWatch::new();
+    if let Some(rx) = atm.get_unprocessable_message_channel() {
+        tokio::spawn(vti_common::inbox::run_unprocessable_report(
+            rx,
+            inbox.clone(),
+        ));
+    }
 
     let profile = ATMProfile::new(
         &atm,
@@ -293,7 +311,7 @@ pub async fn build_messaging(
         profile,
         #[cfg(feature = "tsp")]
         tsp,
-        inbox: vti_common::inbox::InboxWatch::new(),
+        inbox,
         uncollected: Arc::new(vti_common::inbox::UncollectedPeers::new()),
     })
 }
@@ -419,13 +437,6 @@ pub async fn run_inbound_loop(
         messaging.inbox.clone(),
         reconnects,
     ));
-    let unprocessable = messaging.atm.get_unprocessable_message_channel().map(|rx| {
-        tokio::spawn(vti_common::inbox::run_unprocessable_report(
-            rx,
-            messaging.inbox.clone(),
-        ))
-    });
-
     loop {
         tokio::select! {
             exit = &mut watch => {
@@ -486,9 +497,6 @@ pub async fn run_inbound_loop(
         }
     }
     watch.abort();
-    if let Some(unprocessable) = unprocessable {
-        unprocessable.abort();
-    }
     info!("VTA messaging stopped");
 }
 
