@@ -34,6 +34,11 @@ vta-sdk = { path = "../vta-sdk", features = ["attest-verify", "sealed-transfer",
 # `keyring`: vtc-service does not build with no features at all today
 # (`url`, `website` and the TSP sealing are used outside their gates).
 vtc-service = { path = "../vtc-service", default-features = false, features = ["setup", "website", "tsp"] }
+# What an HCP agent client may send with no ACL entry (hcp.md §4.3): the
+# generated `hcp/*` wire types, the grant request's consent effects, and a
+# presented token's hash. The spine's routing predicates around them are
+# string comparisons in vta-service and are not driven here.
+vta-hcp = { path = "../vta-hcp" }
 
 [[bin]]
 name = "fuzz_nitro_quote"
@@ -80,6 +85,13 @@ bench = false
 [[bin]]
 name = "fuzz_oid4vci_proof"
 path = "fuzz_targets/fuzz_oid4vci_proof.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_hcp_admission"
+path = "fuzz_targets/fuzz_hcp_admission.rs"
 test = false
 doc = false
 bench = false

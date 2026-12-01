@@ -22,6 +22,7 @@ check.
 | `fuzz_sd_jwt_presentation` | `vtc_service::credentials::exchange::parse_sd_jwt_presentation` | `seeds/sd-jwt-presentation/` |
 | `fuzz_vp_token` | `flatten_vp_token`, then `parse_sd_jwt_presentation` per entry | `seeds/vp-token/` |
 | `fuzz_oid4vci_proof` | `vtc_service::credentials::exchange::verify_oid4vci_proof` (fixed audience + clock) | `seeds/oid4vci-proof/` |
+| `fuzz_hcp_admission` | What an HCP agent client sends with no ACL entry: the `hcp/grants/request` and `hcp/entries/query` payloads through their pinned schemas and generated types, then `vta_hcp::request::effects` (the consent checklist built from a request) and `vta_hcp::AccessToken::presented(..).hash()` | `seeds/hcp-admission/` |
 
 Each asserts totality: every input is accepted or refused with a typed error,
 never a panic.
@@ -46,7 +47,7 @@ needing nightly.
 ## In CI
 
 `.github/workflows/fuzz.yml` builds every target on a pull request that touches
-`fuzz/`, `vta-sdk/` or `vtc-service/src/credentials/exchange/`, and every night
+`fuzz/`, `vta-sdk/`, `vta-hcp/` or `vtc-service/src/credentials/exchange/`, and every night
 runs each one for five minutes over its seeds, uploading `artifacts/` when one
 crashes. The nightly toolchain there is pinned to a date.
 
