@@ -293,9 +293,27 @@ connectors per VTA (`[calendar.connectors] limit`, `limitReached`).
 
 ### Operator setup
 
-Each operator registers its **own** OAuth client with each provider it offers — there is no
-shared client — and names it in the VTA's config. A provider with no client configured answers
+Each operator registers its **own** OAuth clients with each provider it offers — there is no
+shared client — and names them in the VTA's config. A provider with no client configured answers
 `providerUnavailable`; CalDAV needs none.
+
+A provider may need **several clients**, one per kind of redirect: Google issues a *Desktop app*
+client for `pnm`'s loopback redirect and a separate *Web application* client, with its own id,
+for the browser extension's redirect. A grant uses the client whose `redirect_uris` admit the
+redirect it names — exactly, or a loopback address listed there on any port — and a redirect no
+client lists is `redirectInvalid`. The connector keeps that client's id, so its refreshes use the
+client its credential was issued to; a reauthorization through another client takes over only
+once it completes.
+
+The browser extension's redirect is
+
+```
+https://<extension-id>.chromiumapp.org/connectors
+```
+
+— for the plugin built from its committed key, `https://dbjgfkjlgfamanmbiihldgncpjeknphl.chromiumapp.org/connectors`.
+Check the id against the extension's Chrome Web Store item id: a store key that differs gives a
+different id.
 
 ```toml
 [calendar.connectors]
@@ -303,32 +321,46 @@ limit = 8
 caldav = true                       # allow CalDAV connectors
 caldav_hosts = []                   # empty: any public HTTPS host; or e.g. ["caldav.icloud.com", "caldav.fastmail.com"]
 
-[calendar.connectors.google]
-client_id = "1234-abc.apps.googleusercontent.com"
-client_secret = "GOCSPX-…"          # a "Desktop app" client's secret is not confidential, but is sent
-redirect_uris = ["https://<extension-id>.chromiumapp.org/"]   # loopback addresses are always admitted
+# Google: a "Desktop app" client for pnm …
+[[calendar.connectors.google.clients]]
+client_id = "1234-desktop.apps.googleusercontent.com"
+client_secret = "GOCSPX-…"          # a Desktop client's secret is not confidential, but is sent
+redirect_uris = ["http://127.0.0.1/callback"]                  # any port
 
-[calendar.connectors.microsoft]
+# … and a "Web application" client for the browser extension.
+[[calendar.connectors.google.clients]]
+client_id = "1234-web.apps.googleusercontent.com"
+client_secret = "GOCSPX-…"
+redirect_uris = ["https://<extension-id>.chromiumapp.org/connectors"]
+
+# Microsoft: one registration serves both redirects.
+[[calendar.connectors.microsoft.clients]]
 client_id = "00000000-0000-0000-0000-000000000000"
 tenant = "common"
-redirect_uris = []
+redirect_uris = ["http://127.0.0.1/callback", "https://<extension-id>.chromiumapp.org/connectors"]
 ```
 
-`client_secret` is stripped from the config attestation view.
+The original one-client shape — `client_id`, `client_secret`, `redirect_uris` and `tenant`
+written directly in `[calendar.connectors.google]` — is still read, as the provider's first
+client. Every `client_secret` is stripped from the config attestation view and never logged.
 
 **Google** — in the Google Cloud console: create a project; enable the *Google Calendar API*;
 configure the OAuth consent screen (External; add the scopes
 `https://www.googleapis.com/auth/calendar.app.created` and, for busy reading,
 `https://www.googleapis.com/auth/calendar.freebusy`; publish it, or add test users); create an
-OAuth client ID of type **Desktop app** (loopback redirects on any port are admitted) — and, for a
-browser extension, a **Web application** client listing the extension's redirect.
+OAuth client ID of type **Desktop app** for `pnm` (loopback redirects on any port), and — for the
+browser extension — a second client of type **Web application** whose authorised redirect URI is
+`https://<extension-id>.chromiumapp.org/connectors`. List each as its own
+`[[calendar.connectors.google.clients]]` entry.
 `calendar.app.created` lets the VTA see only calendars it created, which is why it is asked
 instead of `calendar`.
 
 **Microsoft** — in Microsoft Entra ID → App registrations: a new registration (accounts in any
 organisational directory and personal Microsoft accounts, for `tenant = "common"`); a *Mobile and
 desktop applications* platform with redirect `http://localhost` (loopback ports are matched
-loosely); API permissions `Calendars.ReadWrite` and `offline_access` (delegated). Microsoft has
+loosely) for `pnm`, and a *Single-page application* (or *Web*) platform with redirect
+`https://<extension-id>.chromiumapp.org/connectors` for the browser extension — one registration,
+one client id, both redirects listed in its `redirect_uris`; API permissions `Calendars.ReadWrite` and `offline_access` (delegated). Microsoft has
 no narrower calendar permission: **`Calendars.ReadWrite` lets the VTA read and change every
 calendar in the account**, and the connect flow says so. The VTA writes only to the calendar it
 creates and reads only start, end and free/busy status. Microsoft rotates refresh tokens; the

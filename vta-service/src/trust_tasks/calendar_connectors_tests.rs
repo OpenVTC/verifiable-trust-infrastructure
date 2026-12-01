@@ -45,6 +45,8 @@ struct Fake {
     scopes: String,
     /// Refresh refused (the grant was revoked at the provider).
     refresh_refused: bool,
+    /// Each Google token request's grant type and client id, in order.
+    token_clients: Vec<(String, String)>,
     freebusy_reads: usize,
     /// Google calendars' descriptions (the VTA's marker), and how many were created.
     google_desc: BTreeMap<String, String>,
@@ -80,6 +82,10 @@ async fn fake(
     // ── Google ──
     if path == "/token" {
         let p = form_of(&body);
+        f.token_clients.push((
+            p.get("grant_type").cloned().unwrap_or_default(),
+            p.get("client_id").cloned().unwrap_or_default(),
+        ));
         return match (
             p.get("grant_type").map(String::as_str),
             p.get("code").map(String::as_str),
@@ -413,10 +419,8 @@ async fn state() -> (AppState, tempfile::TempDir) {
         .unwrap();
     {
         let mut cfg = state.config.write().await;
-        cfg.calendar.connectors.google = Some(vta_config::OAuthClientConfig::new(
-            "client-1",
-            vec![REDIRECT.into()],
-        ));
+        cfg.calendar.connectors.google =
+            Some(vta_config::OAuthClientConfig::new("client-1", vec![REDIRECT.into()]).into());
     }
     (state, dir)
 }
@@ -1130,12 +1134,103 @@ async fn vti_cal_107_an_unreachable_server_is_retryable() {
     );
 }
 
+// ─── several clients at one provider ─────────────────────────────────────
+
+const EXTENSION_REDIRECT: &str = "https://abc.chromiumapp.org/connectors";
+
+/// Two Google clients: a desktop one for `pnm`'s loopback redirect and a web one, with its
+/// own secret, for a browser extension's redirect.
+async fn with_two_google_clients(state: &AppState) {
+    let desktop = vta_config::OAuthClientConfig::new("client-desk", vec![REDIRECT.into()]);
+    let mut web = vta_config::OAuthClientConfig::new("client-web", vec![EXTENSION_REDIRECT.into()]);
+    web.client_secret = Some("web-secret".into());
+    let mut pc = vta_config::OAuthProviderConfig::default();
+    pc.clients = vec![desktop, web];
+    state.config.write().await.calendar.connectors.google = Some(pc);
+}
+
+async fn create_google_at(state: &AppState, redirect: &str) -> TrustTaskOutcome {
+    handle_create(
+        state,
+        &alice(),
+        task(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_1,
+            json!({ "contextId": CTX, "provider": "google", "label": "Work",
+                    "coverage": [{ "contextId": CTX, "write": "busy" }],
+                    "busy": { "enabled": true }, "redirectUri": redirect }),
+        ),
+    )
+    .await
+}
+
+/// VTI-CAL-102: a provider may have several clients; a grant uses the one whose redirect
+/// addresses admit the redirect named, and every later refresh uses the client the credential
+/// was issued to — even when a reauthorization through another client is abandoned.
+#[tokio::test]
+async fn vti_cal_102_a_grant_uses_the_client_its_redirect_names() {
+    let _g = SERIAL.lock().await;
+    let (fake, _) = start_fake().await;
+    let (state, _dir) = state().await;
+    with_two_google_clients(&state).await;
+
+    // A redirect no client registers.
+    let out = create_google_at(&state, "https://evil.chromiumapp.org/connectors").await;
+    assert_eq!(code(&out), "vta/calendar/connectors/create:redirectInvalid");
+
+    // The extension's redirect: the web client.
+    let web = ok(&create_google_at(&state, EXTENSION_REDIRECT).await);
+    let url = web["authorization"]["url"].as_str().unwrap();
+    assert!(url.contains("client_id=client-web"), "{url}");
+    let id = web["connector"]["connectorId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let st = web["authorization"]["state"].as_str().unwrap().to_string();
+    ok(&complete(&state, &id, &st, json!({ "code": "good" })).await);
+
+    // A loopback redirect on any port: the desktop client.
+    let desk = ok(&create_google_at(&state, "http://127.0.0.1:53124/callback").await);
+    let url = desk["authorization"]["url"].as_str().unwrap();
+    assert!(url.contains("client_id=client-desk"), "{url}");
+
+    // A reauthorization begun through the desktop client and never finished leaves the
+    // connector on the web client its credential was issued to.
+    ok(&handle_update(
+        &state,
+        &alice(),
+        task(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_1,
+            json!({ "connectorId": id, "reauthorize": { "redirectUri": REDIRECT } }),
+        ),
+    )
+    .await);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    conn::forget_access(&id).await;
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+
+    let seen = fake.lock().unwrap().token_clients.clone();
+    assert!(
+        seen.contains(&("authorization_code".into(), "client-web".into())),
+        "{seen:?}"
+    );
+    let refreshes: Vec<_> = seen
+        .iter()
+        .filter(|(g, _)| g == "refresh_token")
+        .map(|(_, c)| c.as_str())
+        .collect();
+    assert!(!refreshes.is_empty(), "{seen:?}");
+    assert!(
+        refreshes.iter().all(|c| *c == "client-web"),
+        "every refresh uses the client the credential was issued to: {seen:?}"
+    );
+}
+
 // ─── Microsoft, and creation remote first ────────────────────────────────
 
 async fn with_microsoft(state: &AppState) {
     let mut c = vta_config::OAuthClientConfig::new("ms-client", vec![REDIRECT.into()]);
     c.tenant = Some("contoso".into());
-    state.config.write().await.calendar.connectors.microsoft = Some(c);
+    state.config.write().await.calendar.connectors.microsoft = Some(c.into());
 }
 
 async fn create_microsoft(state: &AppState, write: &str) -> (String, String, String) {

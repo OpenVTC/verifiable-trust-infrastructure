@@ -167,12 +167,12 @@ pub struct CalendarConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct CalendarConnectorsConfig {
-    /// Google Calendar's OAuth client.
+    /// Google Calendar's OAuth clients.
     #[serde(default)]
-    pub google: Option<OAuthClientConfig>,
-    /// Microsoft Graph's OAuth client (Microsoft 365, Outlook.com).
+    pub google: Option<OAuthProviderConfig>,
+    /// Microsoft Graph's OAuth clients (Microsoft 365, Outlook.com).
     #[serde(default)]
-    pub microsoft: Option<OAuthClientConfig>,
+    pub microsoft: Option<OAuthProviderConfig>,
     /// Offer CalDAV (Apple iCloud, Fastmail, Nextcloud). On by default.
     #[serde(default = "default_true")]
     pub caldav: bool,
@@ -198,6 +198,137 @@ impl Default for CalendarConnectorsConfig {
             caldav_hosts: Vec::new(),
             limit: default_connector_limit(),
         }
+    }
+}
+
+/// The OAuth clients the operator registered with one calendar provider.
+///
+/// A provider may need more than one: Google issues a *Desktop app* client for
+/// `pnm`'s loopback redirect and a separate *Web application* client for a
+/// browser extension's HTTPS redirect, each with its own client id. A grant
+/// uses the client whose [`redirect_uris`](OAuthClientConfig::redirect_uris)
+/// admit the redirect the request names ([`client_for_redirect`]), and the
+/// connector keeps that client's id so every later refresh and revocation uses
+/// the same client ([`client_by_id`]).
+///
+/// Two shapes are read, and may be combined:
+///
+/// ```toml
+/// # one client, written directly in the table (the original shape)
+/// [calendar.connectors.google]
+/// client_id = "…"
+/// redirect_uris = ["http://127.0.0.1/callback"]
+///
+/// # several clients
+/// [[calendar.connectors.google.clients]]
+/// client_id = "…desktop…"
+/// redirect_uris = ["http://127.0.0.1/callback"]
+/// [[calendar.connectors.google.clients]]
+/// client_id = "…web…"
+/// client_secret = "…"
+/// redirect_uris = ["https://<extension-id>.chromiumapp.org/connectors"]
+/// ```
+///
+/// [`client_for_redirect`]: Self::client_for_redirect
+/// [`client_by_id`]: Self::client_by_id
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[non_exhaustive]
+pub struct OAuthProviderConfig {
+    /// The original shape's client id: one client written in the table itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// The original shape's client secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    /// The original shape's redirect addresses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirect_uris: Vec<String>,
+    /// The original shape's Microsoft tenant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    /// Further clients, each with its own id, secret and redirect addresses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<OAuthClientConfig>,
+}
+
+impl OAuthProviderConfig {
+    /// Every client registered: the original shape's first, where it names one,
+    /// then [`clients`](Self::clients) in order.
+    #[must_use]
+    pub fn all_clients(&self) -> Vec<OAuthClientConfig> {
+        let mut out = Vec::with_capacity(self.clients.len() + 1);
+        if let Some(id) = &self.client_id {
+            out.push(OAuthClientConfig {
+                client_id: id.clone(),
+                client_secret: self.client_secret.clone(),
+                redirect_uris: self.redirect_uris.clone(),
+                tenant: self.tenant.clone(),
+            });
+        }
+        out.extend(self.clients.iter().cloned());
+        out
+    }
+
+    /// Whether any client is registered (VTI-CAL-107: a provider with none is
+    /// not offered).
+    #[must_use]
+    pub fn is_offered(&self) -> bool {
+        self.client_id.is_some() || !self.clients.is_empty()
+    }
+
+    /// The client a grant asked for with `redirect_uri` uses: the first whose
+    /// redirect addresses name it exactly, else the first that admits it as a
+    /// loopback address with another port (RFC 8252 §7.3). `None` when no
+    /// client admits it (`redirectInvalid`, VTI-CAL-102).
+    #[must_use]
+    pub fn client_for_redirect(&self, redirect_uri: &str) -> Option<OAuthClientConfig> {
+        let all = self.all_clients();
+        all.iter()
+            .find(|c| c.redirect_uris.iter().any(|r| r == redirect_uri))
+            .or_else(|| all.iter().find(|c| c.admits_redirect(redirect_uri)))
+            .cloned()
+    }
+
+    /// The client with id `client_id`, the one a connector's grant was made
+    /// with. `None` once the operator has removed it.
+    #[must_use]
+    pub fn client_by_id(&self, client_id: &str) -> Option<OAuthClientConfig> {
+        self.all_clients()
+            .into_iter()
+            .find(|c| c.client_id == client_id)
+    }
+
+    /// Every client secret this table holds, cleared — for the attestation view.
+    pub fn strip_secrets(&mut self) {
+        self.client_secret = None;
+        for c in &mut self.clients {
+            c.client_secret = None;
+        }
+    }
+}
+
+impl From<OAuthClientConfig> for OAuthProviderConfig {
+    fn from(c: OAuthClientConfig) -> Self {
+        Self {
+            clients: vec![c],
+            ..Self::default()
+        }
+    }
+}
+
+/// Written by hand so no client secret reaches a log.
+impl std::fmt::Debug for OAuthProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthProviderConfig")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("redirect_uris", &self.redirect_uris)
+            .field("tenant", &self.tenant)
+            .field("clients", &self.clients)
+            .finish()
     }
 }
 
@@ -1547,14 +1678,14 @@ impl AppConfig {
         let mut view = self.clone();
         view.auth.jwt_signing_key = None;
         view.secrets = SecretsConfig::default();
-        for client in [
+        for provider in [
             view.calendar.connectors.google.as_mut(),
             view.calendar.connectors.microsoft.as_mut(),
         ]
         .into_iter()
         .flatten()
         {
-            client.client_secret = None;
+            provider.strip_secrets();
         }
         view.effective_config_digest = None;
         view.effective_config_view = None;
@@ -2385,6 +2516,62 @@ mod validate_tests {
         assert_eq!(parsed.calendar.connectors.limit, 8);
         assert!(parsed.calendar.connectors.caldav);
         assert!(!format!("{:?}", parsed.calendar.connectors.google).contains("secret\": Some"));
+    }
+
+    /// VTI-CAL-102, 107: a provider table read in its original one-client shape, in the
+    /// `clients` array shape, and both together; a grant's client chosen by the redirect.
+    #[test]
+    fn calendar_connector_clients_are_read_in_both_shapes_and_chosen_by_redirect() {
+        let one = cfg("[calendar.connectors.google]\nclient_id = \"g-desk\"\n\
+             redirect_uris = [\"http://127.0.0.1/callback\"]\n");
+        let g = one.calendar.connectors.google.as_ref().unwrap();
+        assert!(g.is_offered());
+        assert_eq!(g.all_clients().len(), 1);
+        assert_eq!(
+            g.client_for_redirect("http://127.0.0.1:5000/callback")
+                .unwrap()
+                .client_id,
+            "g-desk"
+        );
+
+        let both = cfg("[calendar.connectors.google]\nclient_id = \"g-desk\"\n\
+             redirect_uris = [\"http://127.0.0.1/callback\"]\n\
+             [[calendar.connectors.google.clients]]\nclient_id = \"g-web\"\n\
+             client_secret = \"web-secret-sentinel\"\n\
+             redirect_uris = [\"https://abc.chromiumapp.org/connectors\"]\n\
+             [[calendar.connectors.microsoft.clients]]\nclient_id = \"m-1\"\n\
+             tenant = \"contoso\"\nredirect_uris = [\"http://127.0.0.1/callback\"]\n");
+        let g = both.calendar.connectors.google.as_ref().unwrap();
+        let ids: Vec<_> = g.all_clients().into_iter().map(|c| c.client_id).collect();
+        assert_eq!(ids, ["g-desk", "g-web"]);
+        let web = g
+            .client_for_redirect("https://abc.chromiumapp.org/connectors")
+            .unwrap();
+        assert_eq!(web.client_id, "g-web");
+        assert_eq!(web.client_secret.as_deref(), Some("web-secret-sentinel"));
+        assert_eq!(
+            g.client_for_redirect("http://127.0.0.1:61000/callback")
+                .unwrap()
+                .client_id,
+            "g-desk"
+        );
+        assert!(
+            g.client_for_redirect("https://evil.chromiumapp.org/connectors")
+                .is_none()
+        );
+        assert_eq!(g.client_by_id("g-web").unwrap().client_id, "g-web");
+        assert!(g.client_by_id("gone").is_none());
+        assert!(!format!("{g:?}").contains("web-secret-sentinel"));
+        let m = both.calendar.connectors.microsoft.as_ref().unwrap();
+        assert_eq!(m.all_clients()[0].tenant.as_deref(), Some("contoso"));
+
+        // A table with no client offers nothing.
+        let none = cfg("[calendar.connectors.google]\n");
+        assert!(!none.calendar.connectors.google.unwrap().is_offered());
+
+        let text = String::from_utf8(both.compute_config_attestation_view().unwrap()).unwrap();
+        assert!(!text.contains("web-secret-sentinel"));
+        assert!(text.contains("g-web"));
     }
 
     #[test]

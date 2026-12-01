@@ -106,6 +106,12 @@ fn pass_lock(id: &str) -> std::sync::Arc<Mutex<()>> {
 static ACCESS: LazyLock<Mutex<HashMap<String, (Zeroizing<String>, DateTime<Utc>)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Drop a connector's access token held in memory, so its next pass refreshes.
+#[cfg(test)]
+pub(crate) async fn forget_access(connector_id: &str) {
+    ACCESS.lock().await.remove(connector_id);
+}
+
 // ─── the record ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +262,12 @@ pub struct Connector {
     /// OAuth: the redirect address the grant was asked for with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirect_uri: Option<String>,
+    /// OAuth: the id of the operator's client the grant was made with, so every refresh and
+    /// revocation uses that client — a provider may have several (a desktop client for a
+    /// loopback redirect, a web client for a browser extension's). Absent on a connector made
+    /// before clients were recorded: the client admitting its redirect is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
     /// The scopes the provider granted.
     #[serde(default)]
     pub scopes: Vec<String>,
@@ -565,6 +577,11 @@ struct PendingGrant {
     verifier: String,
     redirect_uri: String,
     expires_at: DateTime<Utc>,
+    /// The id of the operator's client the grant was asked for with: the code is redeemed
+    /// with it, and it becomes the connector's client only once redeemed — an abandoned
+    /// reauthorization leaves the connector on the client its credential was issued to.
+    #[serde(default)]
+    client_id: Option<String>,
 }
 
 impl Drop for PendingGrant {
@@ -616,6 +633,7 @@ async fn begin_grant(
         verifier: verifier.to_string(),
         redirect_uri: redirect_uri.to_string(),
         expires_at,
+        client_id: Some(client.client_id.clone()),
     };
     let raw =
         Zeroizing::new(serde_json::to_vec(&grant).map_err(|e| AppError::Internal(e.to_string()))?);
@@ -810,15 +828,31 @@ fn caldav_slug(id: &str) -> String {
     )
 }
 
-/// The OAuth client the operator registered for `p`, if any (VTI-CAL-107).
-fn oauth_client(
+/// The OAuth clients the operator registered for `p`, where it registered any (VTI-CAL-107).
+fn oauth_provider(
     cfg: &vta_config::CalendarConnectorsConfig,
     p: Provider,
-) -> Option<vta_config::OAuthClientConfig> {
+) -> Option<&vta_config::OAuthProviderConfig> {
     match p {
-        Provider::Google => cfg.google.clone(),
-        Provider::Microsoft => cfg.microsoft.clone(),
+        Provider::Google => cfg.google.as_ref(),
+        Provider::Microsoft => cfg.microsoft.as_ref(),
         Provider::Caldav => None,
+    }
+    .filter(|pc| pc.is_offered())
+}
+
+/// The client a connector's grant was made with: the one its record names, or — for a
+/// connector made before clients were recorded — the one admitting its redirect, else the
+/// first. `None` when the operator no longer registers it.
+fn connector_client(
+    cfg: &vta_config::CalendarConnectorsConfig,
+    c: &Connector,
+) -> Option<vta_config::OAuthClientConfig> {
+    let pc = oauth_provider(cfg, c.provider)?;
+    match (&c.client_id, &c.redirect_uri) {
+        (Some(id), _) => pc.client_by_id(id),
+        (None, Some(r)) => pc.client_for_redirect(r),
+        (None, None) => pc.all_clients().into_iter().next(),
     }
 }
 
@@ -871,8 +905,8 @@ pub async fn create(
     let redirect = str_of(p, "redirectUri");
     let caldav = p.get("caldav");
     // Which providers this VTA offers (VTI-CAL-107).
-    let client = oauth_client(&cfg, provider);
-    if (provider.oauth() && client.is_none()) || (provider == Provider::Caldav && !cfg.caldav) {
+    let offered = oauth_provider(&cfg, provider);
+    if (provider.oauth() && offered.is_none()) || (provider == Provider::Caldav && !cfg.caldav) {
         return Err(Refusal::ProviderUnavailable);
     }
     if provider.oauth() && (redirect.is_none() || caldav.is_some()) {
@@ -885,11 +919,11 @@ pub async fn create(
             "`caldav` takes `caldav` and no `redirectUri`".into(),
         ));
     }
-    if let (Some(c), Some(r)) = (&client, redirect)
-        && !c.admits_redirect(r)
-    {
-        return Err(Refusal::RedirectInvalid);
-    }
+    // The client whose redirect addresses admit the one named (VTI-CAL-102).
+    let client = match (offered, redirect) {
+        (Some(pc), Some(r)) => Some(pc.client_for_redirect(r).ok_or(Refusal::RedirectInvalid)?),
+        _ => None,
+    };
     if all(&state.calendar_ks).await?.len() >= cfg.limit {
         return Err(Refusal::LimitReached(cfg.limit));
     }
@@ -906,6 +940,7 @@ pub async fn create(
         caldav_username: None,
         caldav_home: None,
         redirect_uri: None,
+        client_id: None,
         scopes: Vec::new(),
         calendar: None,
         seed_id: None,
@@ -1049,7 +1084,12 @@ pub async fn complete(
     }
     let code = Zeroizing::new(str_of(p, "code").unwrap_or_default().to_string());
     let cfg = state.config.read().await.calendar.connectors.clone();
-    let Some(client) = oauth_client(&cfg, c.provider) else {
+    // The client the grant was asked for with; one the operator has since removed is refused.
+    let client = match &grant.client_id {
+        Some(cid) => oauth_provider(&cfg, c.provider).and_then(|pc| pc.client_by_id(cid)),
+        None => connector_client(&cfg, &c),
+    };
+    let Some(client) = client else {
         return Err(Refusal::ProviderRefused);
     };
     let oc = provider::OAuthClient {
@@ -1108,6 +1148,8 @@ pub async fn complete(
     // Item 5: the refresh token kept sealed, the connector's own calendar created.
     let renewal = c.seed_id.is_some();
     keep_credential(state, &mut c, refresh).await?;
+    // The credential was issued to this client: every refresh uses it from now on.
+    c.client_id = Some(client.client_id.clone());
     ACCESS.lock().await.insert(
         c.connector_id.clone(),
         (tokens.access_token.clone(), tokens.expires_at),
@@ -1196,7 +1238,7 @@ pub async fn update(
         changed.push("label");
     }
     let cfg = state.config.read().await.calendar.connectors.clone();
-    let client = oauth_client(&cfg, c.provider);
+    let offered = oauth_provider(&cfg, c.provider);
     let mut authorization = None;
     let reauthorize = p
         .pointer("/reauthorize/redirectUri")
@@ -1213,12 +1255,15 @@ pub async fn update(
         .map(str::to_string)
         .or_else(|| needs_scope.then(|| c.redirect_uri.clone()).flatten());
     if let Some(r) = redirect {
-        let Some(client) = client else {
+        let Some(pc) = offered else {
             return Err(Refusal::ProviderRefused);
         };
-        if !client.admits_redirect(&r) {
+        // The client admitting this redirect, which may be another than the one the current
+        // credential was issued to (a grant renewed from the browser extension rather than
+        // `pnm`): it becomes the connector's client once the new grant is redeemed.
+        let Some(client) = pc.client_for_redirect(&r) else {
             return Err(Refusal::RedirectInvalid);
-        }
+        };
         authorization = Some(begin_grant(state, &mut c, &client, &r, now).await?);
         changed.push("reauthorize");
     }
@@ -1556,7 +1601,8 @@ async fn open(state: &AppState, c: &Connector) -> Result<Option<Session>, Fault>
                 return Ok(Some(wrap_token(t.clone())));
             }
             let cfg = state.config.read().await.calendar.connectors.clone();
-            let Some(client) = oauth_client(&cfg, c.provider) else {
+            // The client the credential was issued to (VTI-CAL-106).
+            let Some(client) = connector_client(&cfg, c) else {
                 return Err(Fault::of(FaultCode::ProviderRefused));
             };
             let oc = provider::OAuthClient {
