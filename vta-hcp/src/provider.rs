@@ -22,6 +22,7 @@
 //! | the `hcp/grants/revoked` acknowledgement | none (zero-authority admission) | [`notice_answered`](HcpProvider::notice_answered) |
 //! | `hcp/audit/read` | [`ManagementAuthority`] | [`read_audit`](HcpProvider::read_audit) |
 //! | `hcp/disclosures/summary` | [`ManagementAuthority`] | [`disclosures_summary`](HcpProvider::disclosures_summary) |
+//! | `hcp/directives/set` | [`ManagementAuthority`] | [`set_directive`](HcpProvider::set_directive) |
 //!
 //! A method that needs a grant takes a [`VerifiedGrant`], so it cannot be
 //! called without the check; a governance method takes a
@@ -54,7 +55,8 @@ use crate::error::HcpError;
 use crate::model::{ConsentEvidence, GrantId, HoldKey, NoticeId};
 use crate::token::AccessToken;
 use crate::wire::{
-    audit_read, disclosures_summary, entries_create, entries_query, grants_request, grants_revoke,
+    audit_read, directives_set, disclosures_summary, entries_create, entries_query, grants_request,
+    grants_revoke,
 };
 
 /// An `hcp/grants/request` as the provider sees it.
@@ -299,4 +301,21 @@ pub trait HcpProvider: Send + Sync {
         by: &ManagementAuthority,
         payload: &disclosures_summary::Payload,
     ) -> Result<disclosures_summary::Response, HcpError>;
+
+    /// `hcp/directives/set` (A7): store a directive the person set, delivered
+    /// from then on with every query result it applies to (HCP 6.4).
+    ///
+    /// Defaults to `internalError` for a provider that does not serve
+    /// directives, so adding the method breaks no other implementation.
+    async fn set_directive(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &directives_set::Payload,
+    ) -> Result<directives_set::Response, HcpError> {
+        let _ = (ctx, by, payload);
+        Err(HcpError::Internal(
+            "hcp/directives/set is not served by this provider".into(),
+        ))
+    }
 }

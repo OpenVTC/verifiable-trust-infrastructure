@@ -19,8 +19,11 @@
 //!   ([`crate::refs::disclosure_ref`]), never its `id`.
 //! - HCP 7.6: `useUntil` is the lesser of the retrieval time plus an hour and
 //!   the grant's `expiresAt` ([`crate::entries::use_until`]).
-//! - HCP 6.4, question 42: `directives` is a list for a Context Client, empty
-//!   while V0 sets none. A token's holder is always a Context Client in V0.
+//! - HCP 6.4, question 42: `directives` is a list for a Context Client: every
+//!   directive whose operators match the client's Client Operator and whose
+//!   categories include a category of an entry disclosed, either absent
+//!   meaning every ([`crate::directives::for_client`], A7). A token's holder
+//!   is always a Context Client.
 //! - HCP 8.1, VTI-AUD-003: `context.read` is recorded before anything is
 //!   disclosed, failing closed, with each entry's id, version and `useUntil`
 //!   and the `ref`s given; never the query text (HCP 8.2).
@@ -174,6 +177,12 @@ pub async fn query(
         refs.push(r#ref);
     }
     let retrieval_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+    let disclosed_categories: BTreeSet<String> = ranked
+        .iter()
+        .flat_map(|(_, _, within)| within.iter().cloned())
+        .collect();
+    let directives =
+        crate::directives::for_client(ctx, grant.client(), &disclosed_categories).await?;
 
     // Audit before disclosing, failing closed (VTI-AUD-003, HCP 8.1). A
     // retrieval that disclosed nothing is recorded too, with no `useUntil`.
@@ -193,7 +202,7 @@ pub async fn query(
         "retrievalId": retrieval_id,
         "minimization": { "method": METHOD },
         "categoriesSearched": searched,
-        "directives": [],
+        "directives": directives,
         "respondedAt": at(now),
     }))
     .map_err(|e| HcpError::Internal(format!("query response: {e}")))

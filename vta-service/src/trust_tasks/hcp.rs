@@ -35,7 +35,7 @@
 //! | the `hcp/grants/revoked` acknowledgement | the agent client, no ACL entry | none ([`is_context_client_task`]) |
 //! | `hcp/entries/create` with no `accessToken` | Keyring, the admin DID | the admin role through `act_scope()`, then [`ManagementAuthority::from_enrolled_admin`] against the resolved Management Client ([`management_client`], hcp.md §4.4) |
 //! | `hcp/entries/create` with an `accessToken` | a client under a grant | the per-request check |
-//! | `hcp/grants/revoke`, `hcp/audit/read`, `hcp/disclosures/summary` | Keyring, the admin DID | the admin role, no `accessToken`, [`ManagementAuthority`] against the resolved Management Client — the DID a held request is put to, and no other admin |
+//! | `hcp/grants/revoke`, `hcp/audit/read`, `hcp/disclosures/summary`, `hcp/directives/set` | Keyring, the admin DID | the admin role, no `accessToken`, [`ManagementAuthority`] against the resolved Management Client — the DID a held request is put to, and no other admin |
 //!
 //! The agent client holds no ACL entry: an entry confers authority under
 //! VTI-ACL-001, and its authority is meant to be the grant and nothing else.
@@ -105,6 +105,7 @@ use vta_hcp::{
     AccessToken, HcpCtx, HcpError, ManagementAuthority, RefusalCode, RequestOrigin, Transport, Vid,
 };
 use vti_specs::hcp::audit::read::v0_1 as audit_read;
+use vti_specs::hcp::directives::set::v0_1 as directives_set;
 use vti_specs::hcp::disclosures::summary::v0_1 as disclosures_summary;
 use vti_specs::hcp::entries::create::v0_1 as entries_create;
 use vti_specs::hcp::entries::query::v0_1 as entries_query;
@@ -112,9 +113,9 @@ use vti_specs::hcp::grants::request::v0_1 as grants_request;
 use vti_specs::hcp::grants::revoke::v0_1 as grants_revoke;
 
 use vta_sdk::trust_tasks::{
-    TASK_HCP_AUDIT_READ_0_1, TASK_HCP_DISCLOSURES_SUMMARY_0_1, TASK_HCP_ENTRIES_CREATE_0_1,
-    TASK_HCP_ENTRIES_QUERY_0_1, TASK_HCP_GRANTS_REQUEST_0_1, TASK_HCP_GRANTS_REVOKE_0_1,
-    TASK_HCP_GRANTS_REVOKED_0_1,
+    TASK_HCP_AUDIT_READ_0_1, TASK_HCP_DIRECTIVES_SET_0_1, TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+    TASK_HCP_ENTRIES_CREATE_0_1, TASK_HCP_ENTRIES_QUERY_0_1, TASK_HCP_GRANTS_REQUEST_0_1,
+    TASK_HCP_GRANTS_REVOKE_0_1, TASK_HCP_GRANTS_REVOKED_0_1,
 };
 
 use crate::auth::AuthClaims;
@@ -165,6 +166,7 @@ pub(crate) fn carries_token(type_uri: &str) -> bool {
         TASK_HCP_ENTRIES_CREATE_0_1,
         TASK_HCP_AUDIT_READ_0_1,
         TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+        TASK_HCP_DIRECTIVES_SET_0_1,
     ]
     .contains(&uri)
 }
@@ -196,6 +198,7 @@ fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
         u if u == TASK_HCP_ENTRIES_QUERY_0_1 => Some(HcpEventKind::ContextRead),
         u if u == TASK_HCP_ENTRIES_CREATE_0_1 => Some(HcpEventKind::ContextCreated),
         u if u == TASK_HCP_GRANTS_REVOKE_0_1 => Some(HcpEventKind::GrantRevoked),
+        u if u == TASK_HCP_DIRECTIVES_SET_0_1 => Some(HcpEventKind::DirectiveSet),
         _ => None,
     }
 }
@@ -1265,6 +1268,33 @@ pub(super) async fn handle_disclosures_summary(
             success_response(&doc, response)
         }
         Err(e) => refuse(state, &ctx, &doc, e).await,
+    }
+}
+
+/// `hcp/directives/set/0.1` (HCP 6.4, A7): the Management Client sets a
+/// directive for the person, delivered from then on with every query result
+/// it applies to. A governance task: Keyring, the admin DID, with no
+/// `accessToken`. The provider records `directive.set` before storing it,
+/// failing closed, and records its own refusals.
+pub(super) async fn handle_directives_set(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: directives_set::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    let by = match governance(state, auth, &ctx, &doc, payload.access_token.is_some()).await {
+        Ok(by) => by,
+        Err(out) => return out,
+    };
+    match state.hcp.provider.set_directive(&ctx, &by, &payload).await {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
     }
 }
 

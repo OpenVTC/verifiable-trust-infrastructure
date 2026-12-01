@@ -168,6 +168,23 @@ pub(crate) async fn event_json(
             "lastUseUntil": e.use_until.map(at),
             "noticeId": e.notice_id.as_ref().map(|n| n.as_str()),
         })),
+        // HCP 8.2: `directive.set` records `directiveId`, `action`, `effect`,
+        // `categories`, `operators` and `setBy`; never the `text`.
+        HcpEventKind::DirectiveSet => e.directive.as_ref().map(|d| {
+            let mut data = json!({
+                "directiveId": d.directive_id.as_str(),
+                "action": d.action,
+                "effect": d.effect,
+                "setBy": d.set_by,
+            });
+            if !e.categories.is_empty() {
+                data["categories"] = json!(e.categories);
+            }
+            if !d.operators.is_empty() {
+                data["operators"] = json!(d.operators);
+            }
+            data
+        }),
         _ => None,
     };
     if let Some(d) = data {

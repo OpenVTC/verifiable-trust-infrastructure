@@ -272,10 +272,10 @@ async fn denied_row(vta: &Vta, kind: HcpEventKind) -> IndexRow {
 
 // ---- discovery ---------------------------------------------------------------
 
-/// hcp.md §9.4, decision 26: discovery advertises the six served `hcp/*` tasks,
+/// hcp.md §9.4, decision 26: discovery advertises the seven served `hcp/*` tasks,
 /// and never `hcp/grants/revoked`, which the VTA sends.
 #[test]
-fn hcp_9_4_discovery_lists_the_six_served_hcp_tasks() {
+fn hcp_9_4_discovery_lists_the_seven_served_hcp_tasks() {
     let served: Vec<&str> = dispatched_uris()
         .into_iter()
         .filter(|u| u.starts_with("https://trusttasks.org/spec/hcp/"))
@@ -287,6 +287,7 @@ fn hcp_9_4_discovery_lists_the_six_served_hcp_tasks() {
         uris::TASK_HCP_ENTRIES_CREATE_0_1,
         uris::TASK_HCP_AUDIT_READ_0_1,
         uris::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+        uris::TASK_HCP_DIRECTIVES_SET_0_1,
     ];
     let mut served_sorted = served.clone();
     served_sorted.sort_unstable();
@@ -817,6 +818,118 @@ async fn hcp_4_4_a_governance_task_with_a_token_is_permission_denied() {
             .await
             .unwrap()
             .is_none()
+    );
+}
+
+// ---- directives (A7) ------------------------------------------------------------
+
+fn directive(categories: Option<&[&str]>) -> Value {
+    let mut v = json!({
+        "action": "share",
+        "effect": "deny",
+        "text": "Never pass my preferences to another agent.",
+    });
+    if let Some(c) = categories {
+        v["categories"] = json!(c);
+    }
+    v
+}
+
+/// HCP 6.4, A7: Keyring, the admin DID, sets a directive with no token; the
+/// agent's next query carries it (the suite's "Delivery"), and
+/// `directive.set` is recorded.
+#[tokio::test]
+async fn hcp_6_4_the_admin_did_sets_a_directive_and_the_next_query_carries_it() {
+    let vta = vta().await;
+    let (token, _) = grant(&vta, "urn:uuid:thread-directive").await;
+    let create = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        entry(None),
+        None,
+    );
+    assert!(code(&didcomm(&vta, ADMIN, &create).await).is_none());
+
+    let set = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_DIRECTIVES_SET_0_1,
+        directive(Some(&["preferences"])),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &set).await;
+    assert!(code(&reply).is_none(), "set: {reply}");
+    let held = &reply["payload"]["directive"];
+    assert_eq!(held["setBy"], "context-subject");
+    assert!(
+        index(&vta)
+            .await
+            .iter()
+            .any(|r| r.event.kind == HcpEventKind::DirectiveSet
+                && r.event.outcome == EventOutcome::Success)
+    );
+
+    let q = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_QUERY_0_1,
+        query(&token),
+        None,
+    );
+    let answer = tsp(&vta, AGENT, &q).await;
+    assert_eq!(
+        answer.pointer("/payload/directives"),
+        Some(&json!([held])),
+        "{answer}"
+    );
+}
+
+/// HCP 6.1.9, hcp.md §4.4: setting a directive is governance. A caller without
+/// the admin role, and the admin DID presenting a Context Client's token, are
+/// `permissionDenied` with a `directive.set` denial; nothing is stored.
+#[tokio::test]
+async fn hcp_6_1_9_only_the_management_client_sets_a_directive() {
+    let vta = vta().await;
+    let doc = document(
+        &vta,
+        READER,
+        uris::TASK_HCP_DIRECTIVES_SET_0_1,
+        directive(None),
+        None,
+    );
+    assert_eq!(
+        code(&didcomm(&vta, READER, &doc).await),
+        Some("permissionDenied")
+    );
+    let row = denied_row(&vta, HcpEventKind::DirectiveSet).await;
+    assert_eq!(
+        row.event.refusal.as_deref(),
+        Some("NotPermitted(NotManagementClient)")
+    );
+
+    let (token, _) = grant(&vta, "urn:uuid:thread-directive-token").await;
+    let mut body = directive(None);
+    body["accessToken"] = json!(token);
+    let doc = document(&vta, ADMIN, uris::TASK_HCP_DIRECTIVES_SET_0_1, body, None);
+    assert_eq!(
+        code(&didcomm(&vta, ADMIN, &doc).await),
+        Some("permissionDenied")
+    );
+    let rows = index(&vta).await;
+    assert!(
+        rows.iter()
+            .any(|r| r.event.kind == HcpEventKind::DirectiveSet
+                && r.event.refusal.as_deref() == Some("NotPermitted(ContextClientOnGovernance)"))
+    );
+    assert!(
+        vta.state
+            .hcp
+            .stores
+            .all_directives()
+            .await
+            .unwrap()
+            .is_empty()
     );
 }
 

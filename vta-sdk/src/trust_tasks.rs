@@ -3052,7 +3052,12 @@ pub const TASK_HCP_AUDIT_READ_0_1: &str =
 pub const TASK_HCP_DISCLOSURES_SUMMARY_0_1: &str =
     <vti_specs::hcp::disclosures::summary::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// Every `hcp/*` URI in this module: the six a VTA with the `hcp` feature
+/// `hcp/directives/set/0.1` — the person sets a directive, delivered with every
+/// query result it applies to (HCP 6.4).
+pub const TASK_HCP_DIRECTIVES_SET_0_1: &str =
+    <vti_specs::hcp::directives::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// Every `hcp/*` URI in this module: the seven a VTA with the `hcp` feature
 /// serves, and the notice it sends.
 pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_1,
@@ -3062,6 +3067,7 @@ pub const HCP_URIS: &[&str] = &[
     TASK_HCP_ENTRIES_CREATE_0_1,
     TASK_HCP_AUDIT_READ_0_1,
     TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+    TASK_HCP_DIRECTIVES_SET_0_1,
 ];
 
 /// Every URI registered in this module — handy for the dispatcher's
@@ -3533,6 +3539,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_HCP_ENTRIES_CREATE_0_1,
     TASK_HCP_AUDIT_READ_0_1,
     TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+    TASK_HCP_DIRECTIVES_SET_0_1,
 ];
 
 /// The subset of [`ALL_URIS`] **not reachable through the session-gated
@@ -3601,7 +3608,7 @@ mod tests {
     /// all pinned versions.
     #[test]
     fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
-        assert_eq!(HCP_URIS.len(), 7);
+        assert_eq!(HCP_URIS.len(), 8);
         for uri in HCP_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(

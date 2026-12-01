@@ -185,8 +185,28 @@ by raising a count or growing an allowlist.
     only if an action helper is needed.
   - Deps: A2.
 
+- [x] **A7 — `hcp/directives/set` and delivery.** *(V1, pulled forward on 2026-11-30. `vta_hcp::directives`; tests in `vta-hcp/src/directives_tests.rs` and the spine's `hcp_tests.rs`.)*
+  - Acceptance: the enrolled admin DID, with no `accessToken`, sets a
+    directive; `directiveId`, `setBy` (`context-subject`) and `createdAt` are
+    the provider's; absent `categories` and `operators` stay absent, never
+    `[]`; `directive.set` is recorded before the directive is stored, failing
+    closed, with `directiveId`, `action`, `effect`, `categories`, `operators`
+    and `setBy` and never the `text`; a Context Client's token or another
+    caller is `permissionDenied` with a denied row; every query result
+    carries, as a list, each directive whose operators match the client's
+    Client Operator (a DNS domain by host or subdomain, anything else
+    exactly) and whose categories include a disclosed entry's, either absent
+    meaning every; `hcp/audit/read` shows the event.
+  - Verify: `cargo nextest run -p vta-hcp --locked`; `cargo nextest run -p
+    vta-service --features hcp hcp`.
+  - Files: `vti-specs-hcp` (the pin), `vta-hcp/src/{directives,query,model,
+    store,events,audit,provider}.rs`, `vta-service/src/trust_tasks/{hcp,mod,
+    conformance}.rs`, `vta-sdk/src/{trust_tasks,retry_safety}.rs`.
+  - Deps: A2, A4, A8.
+
 - [x] **A8 — Spine wiring.**
   - Acceptance: with the feature, discovery lists the six served `hcp/*`
+    (seven since A7)
     tasks, and without it none; `hcp/grants/revoked` has a `TASK_*` const and
     is not served; `hcp/*` over REST is refused; a missing proof is refused;
     the agent-sent tasks are admitted with no ACL entry only through

@@ -54,6 +54,16 @@ This crate must never depend on `vta-service`, which depends on it
 | A notice ends once — acknowledged by the VID it went to, refused for good, or 24 hours unanswered — recording `revocation.notified` once, with the attempts it took and the latest `useUntil` disclosed under the grant (`attempts`, `lastUseUntil`: HCP 8.2, 6.2.4, question 59) | `notify::notice_answered` (sender checked), `notify::expire_due`, `notify::still_owed` (what the push engine asks before each attempt); `notify::end` (the row), `revoke::last_use_until`, `audit::event_json` (its `data`) |
 | A pending notice no push carries (its first attempt never queued) is queued again through the same push engine, after `policy::NOTICE_REQUEUE_AFTER`, until 24 hours after its first attempt; never a second retry loop (review L5) | `notify::unsent` (each plan's `gives_up_at` from `first_attempt_at`); `vta-service`'s `trust_tasks::hcp::requeue_notices`, on the push sweep, which skips a thread `vti_common::trust_task_push::unsettled_threads` lists |
 
+A7's invariants: a directive is set only by the Management Client (the
+spine's `governance`, and `directives::set` refuses a token itself); its
+`directiveId`, `setBy` and `createdAt` are the provider's; `directive.set` is
+recorded before it is stored, failing closed, and never carries the `text`
+(`events::DirectiveFacts`); every query result carries the directives whose
+operators match the client's Client Operator and whose categories include a
+disclosed entry's (`directives::for_client`, `directives::operator_matches`).
+`HcpProvider::set_directive` has a default (`internalError`), so adding it
+broke no other implementation.
+
 ## The contract other tasks build on
 
 `HcpProvider` (`src/provider.rs`), `HcpCtx` (`src/ctx.rs`), `HcpError`
@@ -73,6 +83,7 @@ method calls its task module; none delegates to `StubHcp` (`src/stub.rs`):
 | `revoke_grant`, `notice_answered` | `revoke`, `notify` | A5 |
 | `query_entries`, `create_entry` | `query`, `entries`, `refs` | A4 |
 | `read_audit`, `disclosures_summary` | `audit`, `disclosures`, `cursor` | A6 |
+| `set_directive` | `directives` | A7 |
 
 `StubHcp` stays, unchanged, as the clients' fakes and for tests (its fixtures
 are validated against the pinned schemas in `src/tests.rs`); nothing installs

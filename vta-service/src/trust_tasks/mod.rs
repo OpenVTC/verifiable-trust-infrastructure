@@ -327,7 +327,7 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_DID_MANAGEMENT_REGISTRY_ADMIN_REGISTER_0_2,
     vta_sdk::trust_tasks::TASK_DID_MANAGEMENT_REGISTRY_DEREGISTER_0_1,
     // The Human Context Protocol — requires `hcp` (docs/05-design-notes/hcp.md).
-    // The six served tasks are `dispatch_table!` entries under the feature.
+    // The seven served tasks are `dispatch_table!` entries under the feature.
     // `hcp/grants/revoked` is an outbound producer URI like the did-management
     // ones above: the VTA sends the notice and receives only its
     // acknowledgement (`hcp::handle_notice_answer`).
@@ -338,6 +338,7 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CREATE_0_1,
     vta_sdk::trust_tasks::TASK_HCP_AUDIT_READ_0_1,
     vta_sdk::trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1,
 ];
 
 /// URIs this dispatcher serves that the published Trust-Tasks registry does
@@ -3938,6 +3939,9 @@ dispatch_table! {
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_1 => hcp::handle_disclosures_summary
         [ None Metadata false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1 => hcp::handle_directives_set
+        [ Mutating Metadata false ],
 }
 
 #[cfg(test)]

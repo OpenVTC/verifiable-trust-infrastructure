@@ -17,6 +17,7 @@
 //! | `hcp_holds` | `hold:<threadId>\0<issuer>` | [`HoldRecord`] |
 //! | `hcp_holds` | `consent:<task-consent digest>` | the [`HoldKey`] that consent decides |
 //! | `hcp_entries` | `entry:<entryId>` | [`EntryRecord`] |
+//! | `hcp_directives` | `directive:<directiveId>` | [`DirectiveRecord`] |
 //! | `hcp_notices` | `notice:<noticeId>` | [`NoticeRecord`] |
 //! | `hcp_audit_index` | see [`crate::events`] | index rows |
 //!
@@ -30,8 +31,8 @@ use vti_common::store::{Batch, KeyspaceHandle, Store};
 use crate::ctx::Vid;
 use crate::error::HcpError;
 use crate::model::{
-    ClientRegistration, EntryId, EntryRecord, GrantId, GrantRecord, HoldKey, HoldRecord, NoticeId,
-    NoticeRecord, TokenRecord, Tombstone,
+    ClientRegistration, DirectiveId, DirectiveRecord, EntryId, EntryRecord, GrantId, GrantRecord,
+    HoldKey, HoldRecord, NoticeId, NoticeRecord, TokenRecord, Tombstone,
 };
 use crate::token::TokenHash;
 
@@ -58,6 +59,9 @@ fn consent_key(digest: &str) -> String {
 }
 fn entry_key(id: &EntryId) -> String {
     format!("entry:{id}")
+}
+fn directive_key(id: &DirectiveId) -> String {
+    format!("directive:{id}")
 }
 fn notice_key(id: &NoticeId) -> String {
     format!("notice:{id}")
@@ -159,10 +163,37 @@ impl HcpStores {
         })
     }
 
-    /// `hcp_directives` (V1; nothing writes it in V0).
+    /// `hcp_directives`, the raw handle (kept for its existing callers; the
+    /// typed reads and writes are below).
     #[must_use]
     pub fn directives(&self) -> &KeyspaceHandle {
         &self.directives
+    }
+
+    // ---- directives (`hcp_directives`, A7) --------------------------------
+
+    /// Store a newly set directive; `false` if the id is taken.
+    pub async fn insert_directive(&self, rec: &DirectiveRecord) -> Result<bool, HcpError> {
+        Ok(self
+            .directives
+            .insert_if_absent(directive_key(&rec.id()), rec)
+            .await?)
+    }
+
+    /// A directive.
+    pub async fn directive(&self, id: &DirectiveId) -> Result<Option<DirectiveRecord>, HcpError> {
+        Ok(self.directives.get(directive_key(id)).await?)
+    }
+
+    /// Every directive, oldest first.
+    pub async fn all_directives(&self) -> Result<Vec<DirectiveRecord>, HcpError> {
+        let mut all: Vec<DirectiveRecord> = all_under(&self.directives, "directive:").await?;
+        all.sort_by(|a, b| {
+            a.created_at()
+                .cmp(&b.created_at())
+                .then_with(|| a.id().cmp(&b.id()))
+        });
+        Ok(all)
     }
 
     /// `hcp_audit_index`, for [`crate::events`].

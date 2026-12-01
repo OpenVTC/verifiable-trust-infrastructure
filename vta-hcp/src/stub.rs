@@ -25,6 +25,8 @@
 //!   event; an unknown grant, or a token-carrying request, is
 //!   `permissionDenied`. No notice.
 //! - `hcp/audit/read` and `hcp/disclosures/summary` answer their fixtures.
+//! - `hcp/directives/set` stores the directive as the real provider does
+//!   (A7): a directive has no behaviour worth faking.
 //!
 //! Every fixture validates against its task's pinned response schema
 //! (`stub_fixtures_validate_against_their_pinned_schemas`).
@@ -46,7 +48,9 @@ use crate::provider::{
     NoticeAnswer, RevokeOutcome,
 };
 use crate::token::AccessToken;
-use crate::wire::{audit_read, disclosures_summary, entries_create, entries_query, grants_revoke};
+use crate::wire::{
+    audit_read, directives_set, disclosures_summary, entries_create, entries_query, grants_revoke,
+};
 
 /// The consent modality the stub records: no person was asked.
 pub const STUB_MODALITY: &str = "stub";
@@ -382,6 +386,15 @@ impl HcpProvider for StubHcp {
         _payload: &disclosures_summary::Payload,
     ) -> Result<disclosures_summary::Response, HcpError> {
         fixtures::summary_response(ctx.policy(), ctx.now())
+    }
+
+    async fn set_directive(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &directives_set::Payload,
+    ) -> Result<directives_set::Response, HcpError> {
+        crate::directives::set(ctx, by, payload).await
     }
 }
 

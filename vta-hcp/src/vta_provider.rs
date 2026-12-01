@@ -14,6 +14,7 @@
 //! | `revoke_grant`, `notice_answered` | [`crate::revoke`], [`crate::notify`] | A5 |
 //! | `query_entries`, `create_entry` | [`crate::query`], [`crate::entries`] | A4 |
 //! | `read_audit`, `disclosures_summary` | [`crate::audit`], [`crate::disclosures`] | A6 |
+//! | `set_directive` | [`crate::directives`] | A7 |
 //!
 //! No method delegates to [`StubHcp`](crate::StubHcp) any more; the stub's
 //! fixtures stay the clients' fakes and serve tests.
@@ -28,7 +29,9 @@ use crate::provider::{
     ConsentDecision, EntryAuthor, GrantRequest, GrantRequestOutcome, HcpProvider, NoticeAnswer,
     RevokeOutcome,
 };
-use crate::wire::{audit_read, disclosures_summary, entries_create, entries_query, grants_revoke};
+use crate::wire::{
+    audit_read, directives_set, disclosures_summary, entries_create, entries_query, grants_revoke,
+};
 
 /// The VTA's HCP provider: one task module per method group.
 #[derive(Debug, Default, Clone, Copy)]
@@ -105,5 +108,14 @@ impl HcpProvider for VtaHcp {
         payload: &disclosures_summary::Payload,
     ) -> Result<disclosures_summary::Response, HcpError> {
         crate::disclosures::summary(ctx, by, payload).await
+    }
+
+    async fn set_directive(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &directives_set::Payload,
+    ) -> Result<directives_set::Response, HcpError> {
+        crate::directives::set(ctx, by, payload).await
     }
 }
