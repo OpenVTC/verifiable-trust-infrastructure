@@ -979,6 +979,8 @@ Three registers hold them:
 | No HCP `conformsTo` until V2: an aligned pilot | HCP 18.1 (posture, not a breach) | This note §1; `trust-task-discovery` (no HCP discovery document until V2, §9.4) |
 | A Context Client acts with no ACL entry, through a zero-authority hook | VTI-ACL-001 | Appendix F |
 | `hcp/grants/revoke` exempt from the operation budget | VTI-TRN-029 | Appendix F |
+| `hcp/grants/relinquish` is never conditioned by the policy gate, but stays bounded by the budget for senders without standing (the agent has none), so a throttled relinquishment can be refused `unavailable` | `hcp/grants/relinquish` 0.1, Errors (MUST NOT refuse it for throttling); HCP 6.2.1 | This note (H1); exempting a sender without standing from its budget would let a stranger spend it (VTI-TRN-029), so the gap stands until relinquishment has a bound of its own |
+| A Management Client's `hcp/entries/{get,revise,withdraw}` by `entryId` is not served: those tasks require `accessToken`, and the VTA issues the Management Client no token (V0's DID-proven management), so every caller is a Context Client and `entryId` is `permissionDenied` | `hcp/entries/{get,revise,withdraw}` 0.1, Request | This note (H1); closed by management tokens (H0) |
 | Management by DID-proven request, not an HCP token (V0) | HCP 1.6, 5.4 | Appendix F; the suite's working assumption, questions 56 and 37 |
 | `hcp/*` refused over REST (V0), so the decision depends on the transport | VTI-TRN-002, VTI-OPS-092 | Appendix F |
 | A token is bound to the `issuer` VID, and every token-carrying request needs a proof | HCP 9.3, a plain Bearer token (stricter) | Suite carriage rule; questions 22 and 53 |

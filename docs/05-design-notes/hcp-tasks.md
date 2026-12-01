@@ -204,9 +204,44 @@ by raising a count or growing an allowlist.
     conformance}.rs`, `vta-sdk/src/{trust_tasks,retry_safety}.rs`.
   - Deps: A2, A4, A8.
 
+- [x] **H1 (part) — the context plane's six tasks and version history.** *(V1, 2026-12-01. `vta_hcp::{entry_ops,own_grant,shares}`; tests in `vta-hcp/src/{entry_ops_tests,own_grant_tests}.rs` and the spine's `hcp_tests.rs`.)*
+  - Acceptance: `hcp/entries/get` answers a `Disclosure` of an entry the
+    client was disclosed under the same grant, named by its `ref`
+    (`entryId`, a Management Client's, is `permissionDenied`: every caller
+    holds a Context Client's token; both or neither is `malformedRequest`),
+    any version it has, `minimization.method` `none`, the directives as a
+    list, `context.read` recorded first; `hcp/entries/revise` needs `write` on
+    every category of the entry, writes `expectedVersion + 1` and keeps the
+    replaced version whole, a stale `expectedVersion` is
+    `hcp:versionConflict` (after the authorization checks) and changes
+    nothing, `context.revised` carries the version and the `reason`;
+    `hcp/entries/withdraw` sets the entry `deleted` (never hard), answers
+    `hardDeleted: false`, a repeat succeeds and is audited again, and a
+    withdrawn entry is never disclosed, got or revised again;
+    `hcp/grants/read-own` answers the client's own grant and its directives;
+    `hcp/grants/relinquish` tombstones only the token's own grant (another
+    `grantId` is `permissionDenied`), records one `grant.revoked` best effort
+    and sends no notice, and is never conditioned by the policy gate;
+    `hcp/shares/report` records `context.shared` with `permitted` either way
+    and answers `permissionDenied` for a share no detail with
+    `onwardSharing` allowed (purpose, `domains`, `notTo`, every entry
+    disclosed and active). All six are agent-sent, admitted on the
+    zero-authority hook, token-carrying, refused over REST.
+  - Verify: `cargo nextest run -p vta-hcp --locked`; `cargo nextest run -p
+    vta-service --features hcp hcp`.
+  - Files: `vti-specs-hcp` (six pins), `vta-hcp/src/{entry_ops,own_grant,
+    shares,refs,store,model,events,audit,check,error,provider,query,entries,
+    revoke}.rs`, `vta-service/src/trust_tasks/{hcp,mod,conformance,
+    response_record_census}.rs`, `vta-sdk/src/{trust_tasks,retry_safety}.rs`,
+    `vti-mcp-common/src/guard.rs`.
+  - Not yet: the HTTP carriage (A10), purpose IRIs from the registry,
+    persistent grants, a notice service on the agent's DID, Go interop, and a
+    Management Client's `entryId` path (management tokens, H0).
+  - Deps: A2, A4, A5, A7, A8.
+
 - [x] **A8 — Spine wiring.**
   - Acceptance: with the feature, discovery lists the six served `hcp/*`
-    (seven since A7)
+    (seven since A7, thirteen since H1)
     tasks, and without it none; `hcp/grants/revoked` has a `TASK_*` const and
     is not served; `hcp/*` over REST is refused; a missing proof is refused;
     the agent-sent tasks are admitted with no ACL entry only through

@@ -24,7 +24,8 @@ use crate::wire::grants_revoke;
 
 /// Whether the grant's client holds an entry disclosed under it: a successful
 /// `context.read` under the grant that disclosed at least one `ref`, or a
-/// `context.created` under it (a create answers with the entry it wrote).
+/// `context.created` or `context.revised` under it (each answers with the
+/// entry it wrote).
 /// Read from the HCP index, which holds what the chain holds (§7): a
 /// disclosure is audited before it is made (VTI-AUD-003), so none is missed.
 pub async fn holds_disclosed_entries(
@@ -39,7 +40,7 @@ pub async fn holds_disclosed_entries(
             && e.client.as_ref() == Some(&grant.client)
             && match e.kind {
                 HcpEventKind::ContextRead => !e.refs.is_empty(),
-                HcpEventKind::ContextCreated => true,
+                HcpEventKind::ContextCreated | HcpEventKind::ContextRevised => true,
                 _ => false,
             }
     }))
@@ -74,7 +75,9 @@ pub async fn last_use_until(
                     .map(|d| d.use_until)
                     .chain(e.use_until)
                     .collect::<Vec<_>>(),
-                HcpEventKind::ContextCreated => e.use_until.into_iter().collect(),
+                HcpEventKind::ContextCreated | HcpEventKind::ContextRevised => {
+                    e.use_until.into_iter().collect()
+                }
                 _ => Vec::new(),
             }
         })

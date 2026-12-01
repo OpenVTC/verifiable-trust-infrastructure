@@ -16,7 +16,8 @@
 //! | `hcp_tombstones` | `tomb:<grantId>` | [`Tombstone`] |
 //! | `hcp_holds` | `hold:<threadId>\0<issuer>` | [`HoldRecord`] |
 //! | `hcp_holds` | `consent:<task-consent digest>` | the [`HoldKey`] that consent decides |
-//! | `hcp_entries` | `entry:<entryId>` | [`EntryRecord`] |
+//! | `hcp_entries` | `entry:<entryId>` | [`EntryRecord`], the current version |
+//! | `hcp_entries` | `version:<entryId>\0<version, 20 digits>` | [`EntryRecord`], a version a revision replaced |
 //! | `hcp_directives` | `directive:<directiveId>` | [`DirectiveRecord`] |
 //! | `hcp_notices` | `notice:<noticeId>` | [`NoticeRecord`] |
 //! | `hcp_audit_index` | see [`crate::events`] | index rows |
@@ -59,6 +60,12 @@ fn consent_key(digest: &str) -> String {
 }
 fn entry_key(id: &EntryId) -> String {
     format!("entry:{id}")
+}
+fn version_prefix(id: &EntryId) -> String {
+    format!("version:{id}\0")
+}
+fn version_key(id: &EntryId, version: u64) -> String {
+    format!("{}{version:020}", version_prefix(id))
 }
 fn directive_key(id: &DirectiveId) -> String {
     format!("directive:{id}")
@@ -405,6 +412,75 @@ impl HcpStores {
             .entries
             .insert_if_absent(entry_key(&rec.id), rec)
             .await?)
+    }
+
+    /// An entry, read for [`revise_entry`](Self::revise_entry) or
+    /// [`replace_entry`](Self::replace_entry).
+    pub async fn entry_for_update(
+        &self,
+        id: &EntryId,
+    ) -> Result<Option<Read<EntryRecord>>, HcpError> {
+        Ok(read_raw(&self.entries, entry_key(id))
+            .await?
+            .map(|(raw, record)| Read { raw, record }))
+    }
+
+    /// Replace the entry `read` with `new` only if it is unchanged since it
+    /// was read (compare and set); `false` when another writer changed it.
+    pub async fn replace_entry(
+        &self,
+        read: &Read<EntryRecord>,
+        new: &EntryRecord,
+    ) -> Result<bool, HcpError> {
+        replace_if_unchanged(
+            &self.entries,
+            entry_key(&read.record.id),
+            read.raw.clone(),
+            new,
+        )
+        .await
+    }
+
+    /// Write `new` as the entry's current version and keep the version `read`
+    /// held, in one batch, only if the entry is unchanged since it was read
+    /// (HCP 5.2.4: the prior version is versioned, never deleted). `false`
+    /// when another writer changed it first: nothing is written.
+    pub async fn revise_entry(
+        &self,
+        read: &Read<EntryRecord>,
+        new: &EntryRecord,
+    ) -> Result<bool, HcpError> {
+        let prior = &read.record;
+        let mut batch = Batch::new();
+        batch
+            .require_unchanged(entry_key(&prior.id), read.raw.clone())
+            .insert(version_key(&prior.id, prior.version.get()), prior)?
+            .insert(entry_key(&prior.id), new)?;
+        Ok(self.entries.apply_batch(batch).await?.is_applied())
+    }
+
+    /// The version `version` of an entry: the current one, or one a revision
+    /// replaced. `None` for a version it does not have.
+    pub async fn entry_version(
+        &self,
+        id: &EntryId,
+        version: u64,
+    ) -> Result<Option<EntryRecord>, HcpError> {
+        match self.entry(id).await? {
+            Some(current) if current.version.get() == version => Ok(Some(current)),
+            Some(current) if version < current.version.get() => {
+                Ok(self.entries.get(version_key(id, version)).await?)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Every version a revision replaced, oldest first.
+    pub async fn entry_versions(&self, id: &EntryId) -> Result<Vec<EntryRecord>, HcpError> {
+        let mut all: Vec<EntryRecord> = all_under(&self.entries, &version_prefix(id)).await?;
+        all.retain(|v| &v.id == id);
+        all.sort_by_key(|v| v.version);
+        Ok(all)
     }
 
     /// Every entry, newest first.

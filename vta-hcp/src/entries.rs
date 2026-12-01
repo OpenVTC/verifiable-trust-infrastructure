@@ -34,8 +34,8 @@
 //!   compute an HMAC under the VTA's secret, so it learns its id from the
 //!   first create's answer. This is the VTA's reading, pending HCP
 //!   confirmation (the demo contract, §2 item 10 and "Questions to raise").
-//! - HCP 5.2.4: an entry's versions are linear, from 1. V0 has no revise, so
-//!   every entry is version 1.
+//! - HCP 5.2.4: an entry's versions are linear, from 1. A create writes
+//!   version 1; `hcp/entries/revise` ([`crate::entry_ops`]) writes the next.
 //! - VTI-AUD-003: `context.created` is recorded before the entry is stored,
 //!   failing closed ([`events::record`]); a refusal leaves a denied row.
 //! - HCP 4.2, hcp.md §4.2: the stored record keeps no `accessToken`
@@ -136,7 +136,7 @@ fn read<T: serde::de::DeserializeOwned>(what: &str, v: Value) -> Result<T, HcpEr
 
 /// What a write may not carry, checked on its JSON (the schema leaves each
 /// open). The first rule broken is the refusal.
-fn check_write(write: &Value) -> Result<(), HcpError> {
+pub(crate) fn check_write(write: &Value) -> Result<(), HcpError> {
     if write.get("schema").and_then(Value::as_str) != Some(ENTRY_SCHEMA) {
         return Err(HcpError::Malformed(
             "schema is https://hcp.example/spec/entry/2.0",
@@ -245,7 +245,7 @@ pub(crate) async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<
     let asserted_at = write
         .pointer("/record/provenance/assertedAt")
         .and_then(Value::as_str)
-        .map_or_else(|| at(entry.created_at), str::to_owned);
+        .map_or_else(|| at(entry.recorded_at()), str::to_owned);
     let source = write
         .pointer("/record/provenance/source")
         .cloned()
@@ -259,7 +259,7 @@ pub(crate) async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<
         "assertion": write.get("assertion").cloned().unwrap_or(Value::Null),
         "classification": write.get("classification").cloned().unwrap_or(Value::Null),
         "record": {
-            "status": "active",
+            "status": entry.status.as_str(),
             "version": entry.version.get(),
             "provenance": {
                 // A person-declared entry is asserted by the Context Subject
@@ -270,7 +270,7 @@ pub(crate) async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<
                 "submittedByClient": submitted_by,
                 "authorizedUnder": authorized_under,
                 "recordedByProvider": provider_id(ctx),
-                "recordedAt": at(entry.created_at),
+                "recordedAt": at(entry.recorded_at()),
             },
         },
     }))

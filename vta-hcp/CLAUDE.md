@@ -64,6 +64,30 @@ disclosed entry's (`directives::for_client`, `directives::operator_matches`).
 `HcpProvider::set_directive` has a default (`internalError`), so adding it
 broke no other implementation.
 
+H1's invariants (the context plane's six tasks): a Context Client names an
+entry only by a `ref` disclosed to it under the same grant
+(`refs::resolve_disclosed`, held to the HCP index), never by `entryId` (every
+caller here holds a Context Client's token); a missing, foreign, withdrawn or
+unknown-version entry answers the one `permissionDenied`; revise and withdraw
+need `write` on every category of the entry (`check::Demand::write_any`,
+`entry_ops::writable`); a revision is a compare-and-set that writes the next
+version and keeps the replaced one whole under `version:<id>\0<n>`
+(`HcpStores::revise_entry`), refuses a stale `expectedVersion` with
+`hcp:versionConflict` only after the authorization checks, and never changes
+`schema`, `subject` or `classification`; a withdrawal sets `deleted` (never a
+hard delete) and every query, get and revision skips it; `context.read`,
+`context.revised` and `context.withdrawn` are recorded before the act, failing
+closed, the latter two with the client's `reason`; read-own and relinquish and
+shares/report take `check::Demand::grant_only` (the grant itself is the
+authority); a relinquishment tombstones only the token's own grant and sends
+no notice; `context.shared` is recorded with `permitted` whether or not the
+grant allowed the share, as a `success` row, and a disallowed one is then
+`permissionDenied` (`shares::detail_allows`). The H1 provider methods have
+defaults (`internalError`). Adding `HcpEventKind::{ContextRevised,
+ContextWithdrawn}` changed the type of `HcpEventKind::ALL`, and
+`EntryRecord` gained `status` and `version_recorded_at`, so H1 is a breaking
+change to `vta-hcp`.
+
 ## The contract other tasks build on
 
 `HcpProvider` (`src/provider.rs`), `HcpCtx` (`src/ctx.rs`), `HcpError`
@@ -84,6 +108,9 @@ method calls its task module; none delegates to `StubHcp` (`src/stub.rs`):
 | `query_entries`, `create_entry` | `query`, `entries`, `refs` | A4 |
 | `read_audit`, `disclosures_summary` | `audit`, `disclosures`, `cursor` | A6 |
 | `set_directive` | `directives` | A7 |
+| `get_entry`, `revise_entry`, `withdraw_entry` | `entry_ops` | H1 |
+| `read_own_grant`, `relinquish_grant` | `own_grant` | H1 |
+| `report_share` | `shares` | H1 |
 
 `StubHcp` stays, unchanged, as the clients' fakes and for tests (its fixtures
 are validated against the pinned schemas in `src/tests.rs`); nothing installs

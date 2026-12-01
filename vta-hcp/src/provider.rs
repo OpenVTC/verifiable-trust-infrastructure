@@ -23,6 +23,9 @@
 //! | `hcp/audit/read` | [`ManagementAuthority`] | [`read_audit`](HcpProvider::read_audit) |
 //! | `hcp/disclosures/summary` | [`ManagementAuthority`] | [`disclosures_summary`](HcpProvider::disclosures_summary) |
 //! | `hcp/directives/set` | [`ManagementAuthority`] | [`set_directive`](HcpProvider::set_directive) |
+//! | `hcp/entries/get` | `verify_grant` (read, every granted category, the purpose) | [`get_entry`](HcpProvider::get_entry) |
+//! | `hcp/entries/revise`, `hcp/entries/withdraw` | `verify_grant` (write, every granted category) | [`revise_entry`](HcpProvider::revise_entry), [`withdraw_entry`](HcpProvider::withdraw_entry) |
+//! | `hcp/grants/read-own`, `hcp/grants/relinquish`, `hcp/shares/report` | `verify_grant` (the grant alone) | [`read_own_grant`](HcpProvider::read_own_grant), [`relinquish_grant`](HcpProvider::relinquish_grant), [`report_share`](HcpProvider::report_share) |
 //!
 //! A method that needs a grant takes a [`VerifiedGrant`], so it cannot be
 //! called without the check; a governance method takes a
@@ -55,9 +58,15 @@ use crate::error::HcpError;
 use crate::model::{ConsentEvidence, GrantId, HoldKey, NoticeId};
 use crate::token::AccessToken;
 use crate::wire::{
-    audit_read, directives_set, disclosures_summary, entries_create, entries_query, grants_request,
-    grants_revoke,
+    audit_read, directives_set, disclosures_summary, entries_create, entries_get, entries_query,
+    entries_revise, entries_withdraw, grants_read_own, grants_relinquish, grants_request,
+    grants_revoke, shares_report,
 };
+
+/// The answer of a provider that does not serve an H1 task.
+fn not_served(task: &str) -> HcpError {
+    HcpError::Internal(format!("{task} is not served by this provider"))
+}
 
 /// An `hcp/grants/request` as the provider sees it.
 #[derive(Debug)]
@@ -317,5 +326,79 @@ pub trait HcpProvider: Send + Sync {
         Err(HcpError::Internal(
             "hcp/directives/set is not served by this provider".into(),
         ))
+    }
+
+    /// `hcp/entries/get` (H1): one entry the client was disclosed, by its
+    /// `ref`, for a purpose (HCP 5.2.2).
+    ///
+    /// The H1 methods default to `internalError` for a provider that does not
+    /// serve them, so adding them breaks no other implementation.
+    async fn get_entry(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &entries_get::Payload,
+    ) -> Result<entries_get::Response, HcpError> {
+        let _ = (ctx, grant, payload);
+        Err(not_served("hcp/entries/get"))
+    }
+
+    /// `hcp/entries/revise` (H1): a new version of an entry, if the version
+    /// named is still current (HCP 5.2.4).
+    async fn revise_entry(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &entries_revise::Payload,
+    ) -> Result<entries_revise::Response, HcpError> {
+        let _ = (ctx, grant, payload);
+        Err(not_served("hcp/entries/revise"))
+    }
+
+    /// `hcp/entries/withdraw` (H1): the entry becomes `deleted` (HCP 5.2.5).
+    async fn withdraw_entry(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &entries_withdraw::Payload,
+    ) -> Result<entries_withdraw::Response, HcpError> {
+        let _ = (ctx, grant, payload);
+        Err(not_served("hcp/entries/withdraw"))
+    }
+
+    /// `hcp/grants/read-own` (H1): the grant the client acts under, with its
+    /// directives (HCP 5.2.6).
+    async fn read_own_grant(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+    ) -> Result<grants_read_own::Response, HcpError> {
+        let _ = (ctx, grant);
+        Err(not_served("hcp/grants/read-own"))
+    }
+
+    /// `hcp/grants/relinquish` (H1): the client gives up its own grant
+    /// (HCP 5.2.7). Never refused for an audit failure or a rate limit
+    /// (HCP 6.2.1).
+    async fn relinquish_grant(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &grants_relinquish::Payload,
+    ) -> Result<grants_relinquish::Response, HcpError> {
+        let _ = (ctx, grant, payload);
+        Err(not_served("hcp/grants/relinquish"))
+    }
+
+    /// `hcp/shares/report` (H1): a share the client made, recorded whether or
+    /// not the grant allowed it (HCP 5.2.8).
+    async fn report_share(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &shares_report::Payload,
+    ) -> Result<shares_report::Response, HcpError> {
+        let _ = (ctx, grant, payload);
+        Err(not_served("hcp/shares/report"))
     }
 }

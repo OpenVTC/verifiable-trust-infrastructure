@@ -50,6 +50,10 @@
 //!   (A6).
 //! - [`directives`]: `hcp/directives/set`, and the directives a query
 //!   result carries (A7).
+//! - [`entry_ops`]: `hcp/entries/{get,revise,withdraw}`, an entry's version
+//!   history and its withdrawal (H1).
+//! - [`own_grant`] and [`shares`]: `hcp/grants/{read-own,relinquish}` and
+//!   `hcp/shares/report` (H1).
 //! - [`revoke`] and [`notify`]: `hcp/grants/revoke` and the revocation
 //!   notice's record and end (A5).
 //! - [`vta_provider`]: [`VtaHcp`], the real provider: each method calls its
@@ -79,16 +83,19 @@ pub mod cursor;
 pub mod directives;
 pub mod disclosures;
 pub mod entries;
+pub mod entry_ops;
 pub mod error;
 pub mod events;
 pub mod model;
 pub mod notify;
+pub mod own_grant;
 pub mod policy;
 pub mod provider;
 pub mod query;
 pub mod refs;
 pub mod request;
 pub mod revoke;
+pub mod shares;
 pub mod store;
 pub mod stub;
 pub mod token;
@@ -100,6 +107,10 @@ mod audit_tests;
 mod directives_tests;
 #[cfg(test)]
 mod entries_tests;
+#[cfg(test)]
+mod entry_ops_tests;
+#[cfg(test)]
+mod own_grant_tests;
 #[cfg(test)]
 mod request_tests;
 #[cfg(test)]
@@ -125,8 +136,14 @@ pub mod wire {
     pub use vti_specs_hcp::hcp::directives::set::v0_1 as directives_set;
     pub use vti_specs_hcp::hcp::disclosures::summary::v0_1 as disclosures_summary;
     pub use vti_specs_hcp::hcp::entries::create::v0_1 as entries_create;
+    pub use vti_specs_hcp::hcp::entries::get::v0_1 as entries_get;
     pub use vti_specs_hcp::hcp::entries::query::v0_1 as entries_query;
+    pub use vti_specs_hcp::hcp::entries::revise::v0_1 as entries_revise;
+    pub use vti_specs_hcp::hcp::entries::withdraw::v0_1 as entries_withdraw;
+    pub use vti_specs_hcp::hcp::grants::read_own::v0_1 as grants_read_own;
+    pub use vti_specs_hcp::hcp::grants::relinquish::v0_1 as grants_relinquish;
     pub use vti_specs_hcp::hcp::grants::request::v0_1 as grants_request;
     pub use vti_specs_hcp::hcp::grants::revoke::v0_1 as grants_revoke;
     pub use vti_specs_hcp::hcp::grants::revoked::v0_1 as grants_revoked;
+    pub use vti_specs_hcp::hcp::shares::report::v0_1 as shares_report;
 }

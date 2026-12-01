@@ -20,6 +20,7 @@
 //! | [`Tombstone`] | `hcp_tombstones` | backed up; never removed within one store |
 //! | [`HoldRecord`] | `hcp_holds` | excluded |
 //! | [`EntryRecord`] | `hcp_entries` | backed up |
+//! | [`EntryRecord`], a superseded version | `hcp_entries` | backed up |
 //! | [`DirectiveRecord`] | `hcp_directives` | backed up |
 //! | [`NoticeRecord`] | `hcp_notices` | backed up |
 
@@ -276,8 +277,35 @@ pub enum EntryAuthorRecord {
     },
 }
 
-/// An entry, in `hcp_entries` under `entry:<entryId>` (task A4 owns its
-/// shape beyond this).
+/// An entry's `record.status` (HCP 4.2, 5.2.5). Absent from a row written
+/// before H1, which reads as [`Active`](Self::Active).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum EntryStatus {
+    /// Disclosed, revised and withdrawn as the grant allows.
+    #[default]
+    Active,
+    /// Withdrawn (`hcp/entries/withdraw`, HCP 5.2.5): never disclosed again,
+    /// kept, with its versions, until a hard delete (not served).
+    Deleted,
+}
+
+impl EntryStatus {
+    /// The HCP `record.status` value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Deleted => "deleted",
+        }
+    }
+}
+
+/// An entry, in `hcp_entries` under `entry:<entryId>`: its current version.
+/// Each version a revision replaces is kept, whole, under
+/// `version:<entryId>\0<version>` (HCP 5.1, 5.2.4: "the prior version is never
+/// deleted; it is versioned").
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntryRecord {
@@ -285,12 +313,22 @@ pub struct EntryRecord {
     pub id: EntryId,
     /// Its linear version (HCP 5.2.4), from 1.
     pub version: NonZeroU64,
-    /// The write it was created from, with `accessToken` removed.
+    /// This version's write, with `accessToken` removed: the create's, or the
+    /// create's `schema`, `subject` and `classification` with a revision's
+    /// `content`, `assertion` and `record` (a revision never changes the
+    /// first three, HCP 4.2.1, 5.2.4).
     pub write: entries_create::Payload,
-    /// Who wrote it.
+    /// Who wrote this version.
     pub author: EntryAuthorRecord,
-    /// When it was created.
+    /// When the entry was created (version 1).
     pub created_at: DateTime<Utc>,
+    /// When this version was recorded; `None` for version 1, recorded at
+    /// [`created_at`](Self::created_at).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_recorded_at: Option<DateTime<Utc>>,
+    /// The entry's status (HCP 5.2.5).
+    #[serde(default)]
+    pub status: EntryStatus,
 }
 
 impl EntryRecord {
@@ -310,7 +348,32 @@ impl EntryRecord {
             write,
             author,
             created_at: now,
+            version_recorded_at: None,
+            status: EntryStatus::Active,
         }
+    }
+
+    /// When this version was recorded.
+    #[must_use]
+    pub fn recorded_at(&self) -> DateTime<Utc> {
+        self.version_recorded_at.unwrap_or(self.created_at)
+    }
+
+    /// Whether the entry is `active`.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.status == EntryStatus::Active
+    }
+
+    /// The categories it is classified under.
+    #[must_use]
+    pub fn categories(&self) -> Vec<String> {
+        self.write
+            .classification
+            .categories
+            .iter()
+            .map(|c| c.as_str().to_owned())
+            .collect()
     }
 }
 

@@ -15,6 +15,9 @@
 //! | `query_entries`, `create_entry` | [`crate::query`], [`crate::entries`] | A4 |
 //! | `read_audit`, `disclosures_summary` | [`crate::audit`], [`crate::disclosures`] | A6 |
 //! | `set_directive` | [`crate::directives`] | A7 |
+//! | `get_entry`, `revise_entry`, `withdraw_entry` | [`crate::entry_ops`] | H1 |
+//! | `read_own_grant`, `relinquish_grant` | [`crate::own_grant`] | H1 |
+//! | `report_share` | [`crate::shares`] | H1 |
 //!
 //! No method delegates to [`StubHcp`](crate::StubHcp) any more; the stub's
 //! fixtures stay the clients' fakes and serve tests.
@@ -30,7 +33,9 @@ use crate::provider::{
     RevokeOutcome,
 };
 use crate::wire::{
-    audit_read, directives_set, disclosures_summary, entries_create, entries_query, grants_revoke,
+    audit_read, directives_set, disclosures_summary, entries_create, entries_get, entries_query,
+    entries_revise, entries_withdraw, grants_read_own, grants_relinquish, grants_revoke,
+    shares_report,
 };
 
 /// The VTA's HCP provider: one task module per method group.
@@ -117,5 +122,58 @@ impl HcpProvider for VtaHcp {
         payload: &directives_set::Payload,
     ) -> Result<directives_set::Response, HcpError> {
         crate::directives::set(ctx, by, payload).await
+    }
+
+    async fn get_entry(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &entries_get::Payload,
+    ) -> Result<entries_get::Response, HcpError> {
+        crate::entry_ops::get(ctx, grant, payload).await
+    }
+
+    async fn revise_entry(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &entries_revise::Payload,
+    ) -> Result<entries_revise::Response, HcpError> {
+        crate::entry_ops::revise(ctx, grant, payload).await
+    }
+
+    async fn withdraw_entry(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &entries_withdraw::Payload,
+    ) -> Result<entries_withdraw::Response, HcpError> {
+        crate::entry_ops::withdraw(ctx, grant, payload).await
+    }
+
+    async fn read_own_grant(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+    ) -> Result<grants_read_own::Response, HcpError> {
+        crate::own_grant::read_own(ctx, grant).await
+    }
+
+    async fn relinquish_grant(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &grants_relinquish::Payload,
+    ) -> Result<grants_relinquish::Response, HcpError> {
+        crate::own_grant::relinquish(ctx, grant, payload).await
+    }
+
+    async fn report_share(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &shares_report::Payload,
+    ) -> Result<shares_report::Response, HcpError> {
+        crate::shares::report(ctx, grant, payload).await
     }
 }

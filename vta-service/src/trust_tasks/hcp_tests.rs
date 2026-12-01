@@ -272,10 +272,11 @@ async fn denied_row(vta: &Vta, kind: HcpEventKind) -> IndexRow {
 
 // ---- discovery ---------------------------------------------------------------
 
-/// hcp.md §9.4, decision 26: discovery advertises the seven served `hcp/*` tasks,
-/// and never `hcp/grants/revoked`, which the VTA sends.
+/// hcp.md §9.4, decision 26: discovery advertises the served `hcp/*` tasks (V0's
+/// six, A7's `directives/set` and H1's six), and never `hcp/grants/revoked`,
+/// which the VTA sends.
 #[test]
-fn hcp_9_4_discovery_lists_the_seven_served_hcp_tasks() {
+fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
     let served: Vec<&str> = dispatched_uris()
         .into_iter()
         .filter(|u| u.starts_with("https://trusttasks.org/spec/hcp/"))
@@ -288,6 +289,12 @@ fn hcp_9_4_discovery_lists_the_seven_served_hcp_tasks() {
         uris::TASK_HCP_AUDIT_READ_0_1,
         uris::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
         uris::TASK_HCP_DIRECTIVES_SET_0_1,
+        uris::TASK_HCP_ENTRIES_GET_0_1,
+        uris::TASK_HCP_ENTRIES_REVISE_0_1,
+        uris::TASK_HCP_ENTRIES_WITHDRAW_0_1,
+        uris::TASK_HCP_GRANTS_READ_OWN_0_1,
+        uris::TASK_HCP_GRANTS_RELINQUISH_0_1,
+        uris::TASK_HCP_SHARES_REPORT_0_1,
     ];
     let mut served_sorted = served.clone();
     served_sorted.sort_unstable();
@@ -341,7 +348,8 @@ async fn hcp_9_4_the_agent_discovers_the_served_hcp_tasks() {
 // ---- admission -----------------------------------------------------------------
 
 /// hcp.md §4.3: exactly the agent-sent tasks are admitted with no ACL entry —
-/// `grants/request`, `entries/query` and the notice's acknowledgement.
+/// `grants/request`, the token-carrying context tasks (`entries/query` and
+/// H1's six) and the notice's acknowledgement.
 #[test]
 fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
     let admitted: Vec<String> = vta_sdk::trust_tasks::HCP_URIS
@@ -355,6 +363,12 @@ fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
             uris::TASK_HCP_GRANTS_REQUEST_0_1.to_string(),
             format!("{}#response", uris::TASK_HCP_GRANTS_REVOKED_0_1),
             uris::TASK_HCP_ENTRIES_QUERY_0_1.to_string(),
+            uris::TASK_HCP_ENTRIES_GET_0_1.to_string(),
+            uris::TASK_HCP_ENTRIES_REVISE_0_1.to_string(),
+            uris::TASK_HCP_ENTRIES_WITHDRAW_0_1.to_string(),
+            uris::TASK_HCP_GRANTS_READ_OWN_0_1.to_string(),
+            uris::TASK_HCP_GRANTS_RELINQUISH_0_1.to_string(),
+            uris::TASK_HCP_SHARES_REPORT_0_1.to_string(),
         ]
     );
     assert!(!is_public_task(uris::TASK_HCP_GRANTS_REQUEST_0_1));
@@ -2223,13 +2237,26 @@ fn hcp_decision_8_unconditioned_census() {
         .into_iter()
         .filter(|u| is_unconditioned(u))
         .collect();
-    assert_eq!(unconditioned, vec![uris::TASK_HCP_GRANTS_REVOKE_0_1]);
-    assert_eq!(UNCONDITIONED_URIS, &[uris::TASK_HCP_GRANTS_REVOKE_0_1]);
+    let both = [
+        uris::TASK_HCP_GRANTS_REVOKE_0_1,
+        uris::TASK_HCP_GRANTS_RELINQUISH_0_1,
+    ];
+    let mut sorted = unconditioned.clone();
+    sorted.sort_unstable();
+    let mut expected = both.to_vec();
+    expected.sort_unstable();
+    assert_eq!(sorted, expected);
+    assert_eq!(UNCONDITIONED_URIS, &both);
+    // The person's revoke comes only from the admin; a relinquishment only
+    // from the agent, which has no standing, so the budget for senders
+    // without standing still bounds it (`operation_budget`).
+    assert!(!hcp::is_context_client_task(
+        uris::TASK_HCP_GRANTS_REVOKE_0_1
+    ));
+    assert!(hcp::is_context_client_task(
+        uris::TASK_HCP_GRANTS_RELINQUISH_0_1
+    ));
     for u in UNCONDITIONED_URIS {
-        assert!(
-            !hcp::is_context_client_task(u),
-            "{u} is admitted only from the admin"
-        );
         assert!(!is_public_task(u));
     }
 }
@@ -2501,4 +2528,213 @@ async fn hcp_provider_id_follows_a_vta_did_set_after_boot() {
         Some(later.as_str()),
         "the live DID, without a restart"
     );
+}
+
+// ---- H1, the context plane ----------------------------------------------------
+
+/// The agent's `ref` for the one entry its query discloses.
+async fn disclosed_ref(vta: &Vta, token: &str) -> String {
+    let q = document(
+        vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_QUERY_0_1,
+        query(token),
+        None,
+    );
+    let answer = tsp(vta, AGENT, &q).await;
+    answer
+        .pointer("/payload/entries/0/ref")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("a disclosed entry: {answer}"))
+        .to_owned()
+}
+
+/// HCP 5.2.2, 5.2.4, 5.2.5 over TSP, from the agent with no ACL entry: it gets
+/// the entry it was disclosed, revises it (the replaced version kept, a stale
+/// `expectedVersion` refused `hcp:versionConflict`), and withdraws it, after
+/// which it is never disclosed again.
+#[tokio::test]
+async fn hcp_h1_the_agent_gets_revises_and_withdraws_an_entry_it_was_disclosed() {
+    let vta = vta().await;
+    let (token, _) = grant(&vta, "urn:uuid:thread-h1").await;
+    let create = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        entry(None),
+        None,
+    );
+    assert!(code(&didcomm(&vta, ADMIN, &create).await).is_none());
+    let r#ref = disclosed_ref(&vta, &token).await;
+
+    let get = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_GET_0_1,
+        json!({ "ref": r#ref, "purpose": PURPOSE, "accessToken": token }),
+        None,
+    );
+    let got = tsp(&vta, AGENT, &get).await;
+    assert!(code(&got).is_none(), "get: {got}");
+    assert_eq!(got["payload"]["entry"]["ref"], r#ref.as_str());
+    assert_eq!(got["payload"]["minimization"]["method"], "none");
+    assert_eq!(got["payload"]["directives"], json!([]));
+
+    let revision = |expected: u64| {
+        json!({
+            "ref": r#ref,
+            "expectedVersion": expected,
+            "content": { "profile": vta_hcp::stub::fixtures::TEXT_PROFILE, "value": "Vegan" },
+            "reason": "The person corrected it.",
+            "accessToken": token,
+        })
+    };
+    let revise = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_REVISE_0_1,
+        revision(1),
+        None,
+    );
+    let revised = tsp(&vta, AGENT, &revise).await;
+    assert!(code(&revised).is_none(), "revise: {revised}");
+    assert_eq!(revised["payload"]["entry"]["version"], 2);
+    let stale = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_REVISE_0_1,
+        revision(1),
+        None,
+    );
+    assert_eq!(
+        code(&tsp(&vta, AGENT, &stale).await),
+        Some("hcp:versionConflict")
+    );
+    assert!(
+        index(&vta)
+            .await
+            .iter()
+            .any(|r| r.event.kind == HcpEventKind::ContextRevised
+                && r.event.outcome == EventOutcome::Success)
+    );
+
+    let withdraw = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_WITHDRAW_0_1,
+        json!({ "ref": r#ref, "reason": "Forget it.", "accessToken": token }),
+        None,
+    );
+    let withdrawn = tsp(&vta, AGENT, &withdraw).await;
+    assert!(code(&withdrawn).is_none(), "withdraw: {withdrawn}");
+    assert_eq!(withdrawn["payload"]["status"], "deleted");
+    let q = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_QUERY_0_1,
+        query(&token),
+        None,
+    );
+    assert_eq!(tsp(&vta, AGENT, &q).await["payload"]["entries"], json!([]));
+    let again = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_GET_0_1,
+        json!({ "ref": r#ref, "purpose": PURPOSE, "accessToken": token }),
+        None,
+    );
+    assert_eq!(
+        code(&tsp(&vta, AGENT, &again).await),
+        Some("permissionDenied")
+    );
+}
+
+/// HCP 5.2.6 – 5.2.8 over TSP: the agent reads its own grant, a share the grant
+/// did not allow is recorded and refused, and a relinquishment ends the grant
+/// at once (a later request presents a token that is no longer valid).
+#[tokio::test]
+async fn hcp_h1_the_agent_reads_reports_on_and_relinquishes_its_grant() {
+    let vta = vta().await;
+    let (token, grant_id) = grant(&vta, "urn:uuid:thread-h1-grant").await;
+    let create = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        entry(None),
+        None,
+    );
+    assert!(code(&didcomm(&vta, ADMIN, &create).await).is_none());
+    let r#ref = disclosed_ref(&vta, &token).await;
+
+    let own = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_GRANTS_READ_OWN_0_1,
+        json!({ "accessToken": token }),
+        None,
+    );
+    let read = tsp(&vta, AGENT, &own).await;
+    assert!(code(&read).is_none(), "read-own: {read}");
+    assert_eq!(read["payload"]["grant"]["grantId"], grant_id.as_str());
+    assert_eq!(read["payload"]["directives"], json!([]));
+
+    // The grant has no onward sharing: recorded, then refused.
+    let report = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_SHARES_REPORT_0_1,
+        json!({
+            "recipient": { "domain": "restaurants.example", "name": "Example Bistro" },
+            "refs": [r#ref],
+            "purpose": PURPOSE,
+            "sharedAt": "2026-11-25T13:10:00Z",
+            "accessToken": token,
+        }),
+        None,
+    );
+    assert_eq!(
+        code(&tsp(&vta, AGENT, &report).await),
+        Some("permissionDenied")
+    );
+    let shared: Vec<IndexRow> = index(&vta)
+        .await
+        .into_iter()
+        .filter(|r| r.event.kind == HcpEventKind::ContextShared)
+        .collect();
+    assert_eq!(shared.len(), 1);
+    assert!(!shared[0].event.share.as_ref().unwrap().permitted);
+
+    let relinquish = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_GRANTS_RELINQUISH_0_1,
+        json!({ "grantId": grant_id, "accessToken": token }),
+        None,
+    );
+    let out = tsp(&vta, AGENT, &relinquish).await;
+    assert!(code(&out).is_none(), "relinquish: {out}");
+    let q = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_QUERY_0_1,
+        query(&token),
+        None,
+    );
+    assert_eq!(code(&tsp(&vta, AGENT, &q).await), Some("hcp:invalidToken"));
+}
+
+/// hcp.md §4.2: the H1 tasks, like every token-carrying `hcp/*` task, are
+/// refused over REST, whose sender is not bound to the token.
+#[test]
+fn hcp_h1_tasks_carry_tokens() {
+    for u in [
+        uris::TASK_HCP_ENTRIES_GET_0_1,
+        uris::TASK_HCP_ENTRIES_REVISE_0_1,
+        uris::TASK_HCP_ENTRIES_WITHDRAW_0_1,
+        uris::TASK_HCP_GRANTS_READ_OWN_0_1,
+        uris::TASK_HCP_GRANTS_RELINQUISH_0_1,
+        uris::TASK_HCP_SHARES_REPORT_0_1,
+    ] {
+        assert!(hcp::carries_token(u), "{u}");
+    }
 }

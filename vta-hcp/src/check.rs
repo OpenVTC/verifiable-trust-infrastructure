@@ -56,6 +56,9 @@ pub struct Demand {
     action: grants_request::GrantAction,
     categories: CategoryDemand,
     purpose: Option<String>,
+    /// `false` for a request whose authority is the grant itself, with no
+    /// action, category or purpose to check ([`Demand::grant_only`]).
+    scoped: bool,
 }
 
 impl Demand {
@@ -67,6 +70,7 @@ impl Demand {
             action: grants_request::GrantAction::Read,
             categories: categories.map_or(CategoryDemand::AnyGranted, CategoryDemand::Named),
             purpose: Some(purpose.into()),
+            scoped: true,
         }
     }
 
@@ -78,6 +82,38 @@ impl Demand {
             action: grants_request::GrantAction::Write,
             categories: CategoryDemand::Named(vec![category.into()]),
             purpose: None,
+            scoped: true,
+        }
+    }
+
+    /// A write to an entry the request names by `ref`
+    /// (`hcp/entries/{revise,withdraw}`), whose categories only the provider
+    /// knows: the grant must give `write` on some category, and
+    /// [`VerifiedGrant::categories`] is every category it gives `write` on,
+    /// which the provider then holds the entry's categories to (HCP 5.2.4,
+    /// 5.2.5).
+    #[must_use]
+    pub fn write_any() -> Self {
+        Self {
+            action: grants_request::GrantAction::Write,
+            categories: CategoryDemand::AnyGranted,
+            purpose: None,
+            scoped: true,
+        }
+    }
+
+    /// A request whose authority is the grant itself
+    /// (`hcp/grants/{read-own,relinquish}`, `hcp/shares/report`, HCP 5.2.6 –
+    /// 5.2.8): the token, its binding, the tombstone and the expiry are
+    /// checked, and no scope. [`VerifiedGrant::categories`] is empty: the
+    /// provider decides from the grant's `access` itself.
+    #[must_use]
+    pub fn grant_only() -> Self {
+        Self {
+            action: grants_request::GrantAction::Read,
+            categories: CategoryDemand::Named(Vec::new()),
+            purpose: None,
+            scoped: false,
         }
     }
 
@@ -221,8 +257,12 @@ pub async fn verify_grant(
         return Err(HcpError::InvalidToken(InvalidTokenCause::Expired));
     }
 
-    // 7. Scope (HCP 5.2.1, 6.1.5.2).
-    let categories = scope(&record.grant.access, demand)?;
+    // 7. Scope (HCP 5.2.1, 6.1.5.2), unless the grant itself is the authority.
+    let categories = if demand.scoped {
+        scope(&record.grant.access, demand)?
+    } else {
+        Vec::new()
+    };
     Ok(VerifiedGrant {
         client: record.client.clone(),
         record,
