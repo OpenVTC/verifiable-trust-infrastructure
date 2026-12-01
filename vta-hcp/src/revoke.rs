@@ -171,9 +171,11 @@ pub const RESTORE_REVOKER: &str = "urn:openvtc:hcp:restore";
 /// client asks again, and the person decides again.
 ///
 /// Idempotent (a tombstone is written only where none is), so a restore that
-/// dies part-way re-runs it. Sends no notice and records no `hcp.*` event: this
-/// is not a person's revocation, and the restore writes its own audit row
-/// (`backup.restore.applied`).
+/// dies part-way re-runs it. Sends no notice: this is not a person's
+/// revocation. It records no event either, because it runs before the VTA has
+/// an audit sink (the trail is part of what the restore replaced); the first
+/// boot with one records a `grant.revoked` for each grant it ended
+/// ([`record_restore_revocations`]).
 pub async fn end_restored_grants(
     stores: &crate::HcpStores,
     now: chrono::DateTime<chrono::Utc>,
@@ -195,4 +197,54 @@ pub async fn end_restored_grants(
         }
     }
     Ok(ended)
+}
+
+/// Record one `grant.revoked` for every grant a restore ended
+/// ([`end_restored_grants`]) that has none yet, so `hcp/audit/read` and
+/// `hcp/disclosures/summary` show the client disconnected (hcp.md §10). Returns
+/// how many it recorded.
+///
+/// Run on every boot that has an audit sink, after the restore's own data is in
+/// place: a grant whose tombstone names [`RESTORE_REVOKER`] and whose
+/// `grant.revoked` is not yet in the index gets one, and a grant never gets a
+/// second.
+///
+/// Through [`events::record`], not the best-effort door a person's revocation
+/// uses (HCP 6.2.1, 6.2.3): the revocation took effect when the restore wrote
+/// the tombstone, before any sink existed, so there is no act left for a failed
+/// row to refuse — and `record` indexes a row only once the chain has it. The
+/// first failure stops the pass with [`HcpError::AuditUnavailable`], and the
+/// next boot records what is still missing. Sends no notice.
+pub async fn record_restore_revocations(ctx: &HcpCtx<'_>) -> Result<usize, HcpError> {
+    let stores = ctx.stores();
+    let recorded: std::collections::HashSet<GrantId> = events::index_rows(stores)
+        .await?
+        .into_iter()
+        .filter(|r| {
+            r.event.kind == HcpEventKind::GrantRevoked && r.event.outcome == EventOutcome::Success
+        })
+        .filter_map(|r| r.event.grant_id)
+        .collect();
+    let mut n = 0;
+    for grant in stores.grants().await? {
+        let id = grant.grant_id();
+        if recorded.contains(&id) {
+            continue;
+        }
+        let Some(tomb) = stores.tombstone(&id).await? else {
+            continue;
+        };
+        if tomb.revoked_by.as_str() != RESTORE_REVOKER {
+            continue;
+        }
+        events::record(
+            ctx,
+            &HcpEvent::new(HcpEventKind::GrantRevoked, EventOutcome::Success)
+                .with_grant(&id)
+                .with_client(&grant.client),
+        )
+        .await?;
+        n += 1;
+    }
+    Ok(n)
 }

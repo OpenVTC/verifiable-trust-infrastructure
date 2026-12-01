@@ -1534,6 +1534,10 @@ pub async fn run_with(
         if let Err(e) = crate::restore::audit_restore_once(&app_state).await {
             warn!(error = %e, "could not record the applied restore in the audit trail yet");
         }
+        // The grants a restore ended get their `grant.revoked` here, the
+        // first boot with a sink (hcp.md §10); retried on every boot.
+        #[cfg(feature = "hcp")]
+        crate::trust_tasks::hcp::record_restore_revocations(&app_state).await;
 
         // Key custody scan: report every derived key record whose path its
         // context does not own (a record planted through the pre-FTL-29904
