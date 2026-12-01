@@ -660,6 +660,27 @@ function partnersOf(f: Form): string[] {
 const utcOf = (local: string) => (local ? new Date(local).toISOString().replace(/\.\d{3}Z$/, "Z") : undefined);
 
 /** The payload a form stands for (create's members; update takes the same minus calendar and kind). */
+/**
+ * The update a save sends. A published event's roster, rule and registration scope are
+ * fixed (VTI-EVT-051, 194), and a published series' `when` too, so they are left out —
+ * omitted, never set to `undefined`: the document is signed over its JCS form, which
+ * refuses an undefined member rather than drop it silently.
+ */
+export function eventPatch<T extends Record<string, unknown>>(
+  eventId: string,
+  rest: T,
+  ev: { status?: string; recurrence?: unknown } | undefined,
+): { eventId: string } & Partial<T> {
+  const patch: Record<string, unknown> = { eventId, ...rest };
+  if (ev?.status === "published") {
+    delete patch.roster;
+    delete patch.recurrence;
+    delete patch.registrationScope;
+    if (ev.recurrence) delete patch.when;
+  }
+  return patch as { eventId: string } & Partial<T>;
+}
+
 function draftOf(f: Form): EventDraft {
   const access =
     f.placeName || f.joinUri || f.accessNotes
@@ -1177,15 +1198,14 @@ function QuestionsField({ questions, onChange }: { questions: Question[]; onChan
             value={q.kind}
             onChange={(e) =>
               onChange(
-                questions.map((x, j) =>
-                  j === i
-                    ? {
-                        ...x,
-                        kind: e.target.value as Question["kind"],
-                        choices: e.target.value === "choice" ? (x.choices ?? ["Yes", "No"]) : undefined,
-                      }
-                    : x,
-                ),
+                questions.map((x, j) => {
+                  if (j !== i) return x;
+                  // Omit `choices` rather than set it to `undefined`: the document is
+                  // signed over its JCS form, which refuses an undefined member.
+                  const { choices: _prev, ...rest } = x;
+                  const kind = e.target.value as Question["kind"];
+                  return kind === "choice" ? { ...rest, kind, choices: x.choices ?? ["Yes", "No"] } : { ...rest, kind };
+                }),
               )
             }
           >
@@ -1260,10 +1280,7 @@ function EventPage() {
     mutationFn: () => {
       const d = draftOf(form!);
       const { calendarId: _c, kind: _k, identity: _i, ...rest } = d;
-      // Fixed at publish (VTI-EVT-051, 194): a published event's roster, rule and scope are not sent.
-      const fixed = ev?.status === "published" ? { roster: undefined, recurrence: undefined, registrationScope: undefined, when: ev?.recurrence ? undefined : rest.when } : {};
-      const patch = { eventId, ...rest, ...fixed };
-      return updateEvent(patch);
+      return updateEvent(eventPatch(eventId, rest, ev));
     },
     onSuccess: () => {
       setForm(null);
