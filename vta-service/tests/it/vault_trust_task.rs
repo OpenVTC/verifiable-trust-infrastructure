@@ -110,6 +110,7 @@ async fn authed(ctx: &TestAppContext, role: &str, allowed_contexts: &[&str]) -> 
     store_session(&ctx.sessions_ks, &session).await.unwrap();
 
     let contexts: Vec<String> = allowed_contexts.iter().map(|s| s.to_string()).collect();
+    ctx.set_acl_authority(&did, role, contexts.clone()).await;
     let claims = ctx
         .jwt_keys
         .new_claims(did, session_id, role.to_string(), contexts, 900, false);

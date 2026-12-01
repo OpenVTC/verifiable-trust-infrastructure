@@ -81,6 +81,7 @@ async fn post(
     body: Vec<u8>,
 ) -> (StatusCode, axum::http::HeaderMap, Value) {
     let did = vta_service::test_support::did_for_seed(CALLER_SEED).0;
+    ctx.ensure_acl_entry(&did, "admin", vec![]).await;
     let claims = ctx.jwt_keys.new_claims(
         did,
         "sess-budget".into(),
