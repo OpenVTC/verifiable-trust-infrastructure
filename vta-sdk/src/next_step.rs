@@ -226,7 +226,9 @@ mod tests {
         );
         assert!(
             NextStep::from_document(
-                &json!({ "type": "https://trusttasks.org/spec/trust-task-error/0.1" }),
+                // Composed from the prefix, not written out, so the VTC's
+                // manifest scan does not read a test fixture as a binding.
+                &json!({ "type": format!("{}0.6", crate::inbound::TRUST_TASK_ERROR_PREFIX) }),
                 REQ
             )
             .is_none()
