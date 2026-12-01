@@ -2,6 +2,43 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.9.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-audit-v0.8.0...vtc-audit-v0.9.0) — 2026-12-01
+
+
+### Added
+
+- **vtc**: Entering an opt-in room and posting anonymously to an event's board (VTI-EVT-246, 252) ([#2881](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2881))
+
+Pins and serves the five tasks of trustoverip/dtgwg-trust-tasks-tf#1428, closing
+  the two Appendix F.5d rows dtgwg-vti-spec#144 recorded.
+
+  Opt-in rooms (vtc/events/attachments/{enter,leave}/0.1, VTI-EVT-244, 246): a
+  registrant going on a hidden roster enters by their own signed request, as the
+  identifier they registered by — the one they are a member by, or a persona's —
+  naming the digest of the disclosure they were shown. Each entry is kept as the
+  source of an admission the room bindings' reconciler offers to that identifier:
+  an opt-in room is read as a binding of `event:<eventId>` whose members are its
+  entries that still stand, so offers, sources and removals keep one owner. An
+  entry ends on leaving, on its registration being withdrawn, removed or no longer
+  going, or on the room being detached, and once ended it is gone for good — a
+  registrant who registers again is not readmitted without asking. A persona whose
+  entry stands lists and accepts its own offer (vtc/rooms/offers/*). Nothing about
+  an entry is answered to anyone; it is audited by attachment only.
+
+  Anonymous event boards (vtc/boards/anonymous/{propose,note,withdraw}/0.1,
+  VTI-EVT-251, 252; vetting-pcs, under `[events] anonymous`): a one-time key, a
+  fresh attestation to the event's identity bound to the document and recorded as
+  carried, and a registration going that holds its tag. The post is kept by its
+  tag, which holds the registration to the board's idea limit and note rate and
+  lets only the same tag withdraw it; every reader sees the author as `{}`, and
+  the tag is never shown. Audited by post, never by tag or member.
+
+  Every declared refusal is driven and asserted (error-code census, no baseline
+  growth); conformance witnesses for all five; `enter` and `note` classified as
+  mutating in the MCP guard.
+
+
+
 ## [0.8.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-audit-v0.7.0...vtc-audit-v0.8.0) — 2026-11-28
 
 

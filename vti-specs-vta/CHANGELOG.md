@@ -2,6 +2,375 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.15.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vta-v0.14.0...vti-specs-vta-v0.15.0) — 2026-12-01
+
+
+### Added
+
+- **vta**: Calendar connectors — Google and CalDAV (VTI-CAL-100 – 118) ([#2949](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2949))
+
+A principal's calendar at Google or a CalDAV server (iCloud, Fastmail,
+  Nextcloud) that the VTA writes events into and reads busy time back from,
+  over vta/calendar/connectors/{create,authorize/complete,list,show,update,remove}/0.1.
+  The connection lives in the VTA; a client only starts the grant and relays the code.
+
+  - Grant: PKCE S256, a 256-bit single-use state kept as its digest, 10 minutes;
+    the client's loopback or registered redirect (VTI-CAL-101, 102).
+  - Credentials wrapped under the imported-secret KEK in external_secrets,
+    excluded from backups; a restored connector reports reauthorizationRequired.
+    CalDAV passwords arrive only as the additive SealedPayloadV1::CalendarCredential
+    (VTI-CAL-106). Nothing answers, logs or audits a credential or the account.
+  - Writes only into a calendar the VTA created; off / busy / titles per context
+    and community; per-connector UIDs; a diff outbox driven by the calendar
+    sweeper with backoff (VTI-CAL-103, 104, 108, 109).
+  - Busy pull through Google freeBusy or CalDAV free-busy-query, falling back to
+    a calendar-query reading only times (VTI-CAL-110 - 113).
+  - Remove deletes the calendar, revokes the grant, forgets (VTI-CAL-116); limit 8
+    (VTI-CAL-115). Provider fetches use the foreign-fetch client only.
+  - pnm calendar connectors {create,complete,list,show,update,remove} with a
+    loopback redirect listener; MCP guard rows; docs with operator OAuth
+    registration and the egress allowlist.
+
+  Microsoft Graph is not yet implemented: create answers providerUnavailable
+  (VTI-CAL-105 stays open).
+
+- **vta**: Find a time with contacts across communities (VTI-PEV-050 – 063) ([#2934](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2934))
+
+A scheduling poll a person holds, served at the host's VTA and the
+  invitee's (dtgwg-vti-spec #172, trust-tasks #1448).
+
+  Host (`vta/findtime/{create,show,list,close,delete}/0.1`): a request
+  is held in the host persona's context with 2 - 30 times, at most 64
+  invitees (contacts of the host only, each once, never the host) and a
+  voters setting fixed when made. Each invitee's `findTime` notification
+  (VTI-NTF-078) is recorded before it is sent; `findtime::settle` is the
+  only sender, signed and sent as the host, run on every change and by
+  the calendar sweeper each minute. Closing takes no further answer and
+  withdraws every notification; a chosen time makes a draft event that
+  invites nobody (VTI-PEV-056). A request past `closesAt` is closed, and
+  answers are deleted 30 days after closing, keeping the counts
+  (VTI-PEV-057). The host sees answers under `visible` and `hostsOnly`,
+  counts only under `hidden`, never who gave one (VTI-PEV-055).
+
+  Invitees' `invitee/{show,answer}` reach the host's VTA only through
+  its collection for the host persona: VTI-NTF-087's exception, extended
+  to this family (VTI-PEV-052), answered only for an invitee the request
+  names and charged to the budget for senders without standing. An
+  invitee sees others' answers only under `visible`, by display name;
+  who answered is told to that invitee alone, and an agent's answer after
+  the invitee's own is `inviteeAnswered` (VTI-PEV-053, 054).
+
+  Invitee (`invited/{list,show,answer}`, `settings/{set,show}`): the VTA
+  learns of a request only from a held `findTime` notification, reads and
+  answers it as the invited identifier, and - where the principal chose
+  so for that host - answers each time from the calendar as a community's
+  poll is answered (VTI-CAL-064), one word per time, stopping for good
+  once the principal answers or the request closes (VTI-PEV-060 - 063).
+
+- Anonymous feedback answers and anonymous seats through the member's VTA (VTI-EVT-295, 309, VTI-CAL-083) ([#2917](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2917))
+
+* feat: anonymous seats through the member's VTA (VTI-EVT-309)
+
+  On an event whose roster is anonymous a registrant reserves and releases
+  a seat in a session by a fresh attestation whose tag the registration
+  holds, in a document signed by a key made for it alone.
+
+  - vtc-service serves vtc/events/sessions/seats/anonymous/{reserve,release}
+    0.1 (vetting-pcs, [events] anonymous): the attestation checked before
+    any registration is read, a key the community knows refused
+    signerKnown, then the same seat rules the identified task uses, now
+    one shared hold_seat. The hosts see a count, never which registration
+    holds a seat; the tag is never shown or audited (VTI-EVT-310, 311).
+  - vta-service's vta/pcs/member/attest/0.2 makes seatReserve and
+    seatRelease: the payload names the session, never the event, bound
+    to the seat operation, the document id and a one-time key.
+  - vtc-mcp names the attest 0.2 -> vtc_send_signed path for both.
+  - Census: 20 error-code witnesses and 2 conformance witnesses.
+
+- **vta**: The personal agenda (VTI-CAL-080 – 084) ([#2914](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2914))
+
+The principal's personal agenda: sessions (VTI-EVT-300) of events they
+  are going to, held by this VTA alone and never sent anywhere
+  (vta/calendar/agenda/{add,remove,list}/0.1, operations::agenda).
+
+  - add reads the session from its community with
+    vtc/events/sessions/show/0.1 as the membership identifier the calendar
+    reads it as (VTI-CAL-081), only for an event the principal is going to
+    (notGoing); a repeat answers the item unchanged.
+  - A seat only where the principal asks and the session has seats
+    (noSeats): reserved and released with vtc/events/sessions/seats/*,
+    signed as the same identifier (VTI-CAL-083). A community's refusal is
+    communityRefused with its code in details.code and keeps nothing.
+    Seats are audited by the session's reference; the agenda never is
+    (VTI-CAL-084).
+  - vta/calendar/list/0.4: each item a mine session entry for the
+    session's own time, carrying its event, reminded of as the event is
+    before the session's start, adding no busy time and never overlapping
+    its own event (VTI-CAL-082). 0.1 and 0.3 leave it out; pnm moves to
+    0.4 and VtaClient gains calendar_list_v0_4. Each sync pass reads the
+    agenda's sessions again, showing cancellations and lost seats.
+
+  Not yet: an anonymous event's seats (the attested seatReserve /
+  seatRelease of vta/pcs/member/attest 0.2), and sessions of a persona's
+  registration, which the calendar does not read.
+
+- **vta**: Anonymous board attestations and answering a person's invitation (VTI-EVT-253, VTI-PEV-032 – 036) ([#2909](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2909))
+
+Closes two end-to-end gaps: a member could not post anonymously to an
+  anonymous event's board, and nobody could answer an invitation to an
+  event a person hosts.
+
+  Anonymous board posts (VTI-EVT-253). vta/pcs/member/attest/0.2 is
+  pinned and served beside 0.1: boardPropose, boardNote and boardWithdraw
+  build vtc/boards/anonymous/{propose,note,withdraw}, the payload naming
+  the board and never the event, the attestation bound to the board
+  operation, the document id and a key made for that one document, under
+  the tag the member's registration holds. A board whose event's roster
+  is not anonymous is refused notAnonymous. 0.2's feedbackAnswer is
+  refused operationInvalid until it is built; 0.1 declares no board
+  operation and is still served.
+
+  Answering an invitation (VTI-PEV-032 – 036). vta/events/invited/
+  {list,show,respond}/0.1: list reads the held event notifications that
+  open with vta/events/invitee/show and sends nothing; show and respond
+  send vta/events/invitee/{show,register,withdraw} to the host as the
+  invited identifier (send_as, VTI-TRN-023), with the caller's standing
+  in the context. respond keeps the signed document under the request's
+  idempotencyKey (else its id) before sending and the host's reply beside
+  it, so a retry resends the same document or answers from the reply.
+  The reply is kept as a receipt (calendar::deposit_host_receipt, which
+  vta/calendar deposit does not reach); a host refusal is hostRefused
+  with the host's code in details. pnm calendar invited {list,show,respond}.
+
+  MCP. vta-mcp gates a call by its payload too (guard::classify_call):
+  invited/respond with answer withdraw is destructive, invited/show is
+  mutating since the host learns it was opened, invited/list is
+  read-only. vtc-mcp's refusal for vtc/boards/anonymous/* now names the
+  path: vta_call vta/pcs/member/attest/0.2, then vtc_send_signed.
+
+  The 0.2 pin waited on dtgwg-trust-tasks-tf #1443, which removed an
+  if/then/else the Rust generator cannot express. enrol-request and
+  enrol-accept 0.1 keep their previous lock entries; their 0.2 belongs to
+  the feedback-forms work.
+
+- Find-a-time — the member's VTA answers scheduling polls (VTI-EVT-274 – 276, VTI-CAL-062 – 066) ([#2907](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2907))
+
+Phase 9's first item (design note decision 19), against dtgwg-vti-spec
+  #156 and trust-tasks-tf #1437.
+
+  Community (vtc-service):
+  - polls/answer and polls/show move to 0.2 (0.1 no longer served; the
+    console and portal were the only senders and now send 0.2).
+  - An answer carries `answeredBy` (`member` when absent), held on
+    PollAnswers::answered_by and told only to that member: `answeredBy` in
+    the answer's response, `myAnswersBy` in polls/show. Counts and the
+    `voters` setting treat both alike (VTI-EVT-275).
+  - An agent's answer replaces only the agent's earlier answers, and once
+    the member has answered themselves it is refused with `memberAnswered`
+    for good (VTI-EVT-276, polls::may_replace).
+  - community_events::poll_notices is the one sender of the new
+    `schedulingPoll` notification (VTI-EVT-274, VTI-NTF-075): a row per
+    member the audience admits while the poll takes answers, recorded
+    before it is pushed on the durable member push, withdrawn when the poll
+    closes or the member leaves its audience; a never-queued withdrawal is
+    dropped. It carries only the community, the poll's identifier and
+    polls/show/0.2 — no period, never relayed. Run by the events sweeper
+    and kicked on poll create and close.
+
+  VTA (vta-service):
+  - vta/calendar/polls/settings/set and show 0.1: the principal's choice,
+    per community, to let the VTA answer that community's polls — off until
+    made, `syncOff` without sync, `contextUnknown` for an `alsoCount`
+    context the VTA does not hold or the caller has no standing in, audited
+    (VTI-CAL-062, VTI-CAL-071).
+  - operations::poll_answering::settle, after each sync pass (the one retry
+    owner) and when the choice is turned on: learns of a poll only from a
+    held `schedulingPoll` notification addressed to the membership
+    identifier (VTI-CAL-063), reads it with polls/show/0.2 and answers with
+    polls/answer/0.2, `answeredBy: agent`, both signed as that identifier.
+    answers_for is VTI-CAL-064 (going / hosted -> no; maybe / pending /
+    waitlisted -> ifNeedBe; else yes; notified-only, cancelled and action
+    items never count); only one answer per time leaves the VTA
+    (VTI-CAL-066). A poll is given up for good on `myAnswersBy: member`,
+    `memberAnswered`, a closed poll or notFound.
+  - The context purge takes the choices and per-poll records with it.
+
+  SDK and CLI:
+  - vta_sdk::notifications::KIND_SCHEDULING_POLL (recognised, never
+    relayed), the two settings task constants, retry_safety rows,
+    VtaClient::calendar_polls_settings_{set,show}, OpenAPI wrappers moved
+    to polls 0.2.
+  - pnm calendar polls show|set.
+
+- **vta**: Hosted events, hosts' events and action items in the calendar (VTI-CAL-024, 025, VTI-PEV-030) ([#2892](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2892))
+
+`vta/calendar/list/0.3` is served beside 0.1. It carries what 0.1 cannot
+  state, and a 0.1 answer leaves those entries out rather than misname them
+  (0.3 spec, "Changes from 0.1 to 0.2"):
+
+  - Events the principal hosts (VTI-CAL-025): each published one is a
+    `mine` entry of the host's context, as the VTA holds it, named by
+    `host` and marked `hosting`, never with access details, with reminders
+    computed from its suggested reminders — and fired by the reminder pass,
+    which keeps what has fired per hosted event (`hfired:`).
+  - Events a person invited the principal to (VTI-PEV-030): for each held
+    `event` notification that opens with vta/events/invitee/show, the sync
+    pass reads the host with vta/events/invitee/mine/list, signed as the
+    invited identifier and sent as it. New `send_as_and_wait`: over HTTPS
+    the reply comes back on the request; over TSP/DIDComm it comes back to
+    the identifier, so it is received only where this VTA collects for it —
+    the collector hands a reply to its waiter (`pending_replies`) before it
+    could be dispatched as a request; otherwise nothing is sent. Answers
+    are held as entries named by `host`. A notified entry from a host is
+    named by `host` too.
+  - Action items (VTI-CAL-024): the sync pass reads each community with
+    vtc/events/meeting/actions/list (`assignedToMe`) as the membership
+    identifier, only where the context's reading is on, and holds the items
+    with a due date (`act:`), replacing what was held for that community.
+    Each is a `mine` entry at its due date, held by its community, naming
+    its meeting, never reminded.
+
+- **vta**: Hosted-event invitations and invitee operations (VTI-PEV-010 – 031) ([#2891](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2891))
+
+Phase 8, part 2. The VTA invites contacts of an event's host and serves
+  the invitees' own operations, as the Events Hosted by a Person chapter
+  and its tasks require.
+
+  Invitations (vta/events/invitations/{send,revoke}/0.1):
+  - Only to contacts of the host in its context — a contact filed as known
+    by the host, or a relationship credential in that context — or nobody
+    is invited (`notContact` names the rest) (VTI-PEV-010).
+  - Recorded before anything is sent (VTI-PEV-011), with the `event`
+    notification each carries. `hosted_invitations::settle` is the only
+    sender: every change that may move one settles the event at once, and
+    the calendar sweeper settles all of them each minute. A new revision on
+    every `sequence` change, a withdrawal on cancellation or revocation
+    (VTI-PEV-012); a revision is marked sent only once the first hop
+    accepted it (R1.1).
+  - The notification is notifications/notify/0.1, kind `event`, naming the
+    host as holder, the invitee as audience, vta/events/invitee/show as the
+    task that opens it and the period — nothing else (VTI-NTF-003, 064,
+    068) — signed as the host with a key its document lists for
+    `authentication` (VTI-NTF-006, 021), under an authority confined to the
+    event's context, and sent as the host (operations::send_as).
+
+  Registrations (vta/events/registrations/{list,decide}/0.1) for the
+  principal's client, and the invitees' own operations
+  (vta/events/invitee/{show,register,withdraw,access/show,mine/list}/0.1):
+  - An invitee operation reaches the VTA only through its collection for
+    the host — VTI-NTF-087's exception (dtgwg-vti-spec #151). The collector
+    binds the document's proof to the proven sender, charges it to the
+    budget for senders without standing whatever the invitee's standing
+    (VTI-PEV-021), and signs the answer as the host (VTI-PEV-022).
+  - Accepted only from the identifier an active invitation names, for an
+    event held under that host and published or cancelled; everything else
+    is the task's `notFound` (VTI-PEV-020, 040). A withdrawal is accepted
+    from the registrant after revocation or cancellation (VTI-PEV-023).
+  - Capacity, the waitlist (moved in order), approval, guests, answers and
+    the code of conduct as the community events chapter has them; a
+    declined or removed registration is not re-opened (`hostDecided`).
+  - Access details only to a registrant who is going, from `revealAt`; the
+    roster only under `visible`, to a registrant going or maybe, by display
+    name, never an identifier (VTI-PEV-024, 041).
+  - vta/events/show now answers the invitations and the counts.
+
+  Records live in the calendar keyspace (`pevinv:` / `pevreg:` under the
+  event's context), purged with the context. Audit by reference only
+  (VTI-PEV-043); an invitee's operations are audited by registration, never
+  by the invitee's identifier.
+
+- **vta**: Send as an identifier (VTI-TRN-023, 024) ([#2887](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2887))
+
+A VTA acts for its principal under identifiers other than its own, and
+  must now send as one: a hosted event's invitations are signed as its host
+  (VTI-PEV-011, VTI-NTF-021). `operations::outbound` cannot carry such a
+  document over a messaging transport — its TSP and DIDComm senders
+  authenticate the VTA's own DID — so it rode HTTPS alone.
+
+- **vta**: Events hosted by a person — the event lifecycle (VTI-PEV-001 – 003, 043) ([#2885](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2885))
+
+The member's VTA holds an event for its principal outside any community, under one of
+  the principal's persona identifiers (the host), in that persona's trust context:
+  `vta/events/{create,update,publish,cancel,delete,list,show}/0.1`, pinned in
+  vti-specs-vta and served on the Trust Task spine.
+
+  - The host must be an identifier this VTA holds in `contextId` (`hostUnknown`).
+  - Every task needs standing in the host's context; an event held where the caller has
+    none is answered as one that does not exist (VTI-PEV-001), and a listing never
+    carries access details or says another context holds events.
+  - The community events rules, read for a person: a draft at sequence 0; time zone and
+    duration checked (VTI-EVT-005, at most 31 days); the roster is visible or hidden and
+    fixed at publication (VTI-PEV-002, VTI-EVT-051); a published event's sequence rises
+    when its time, access or kind changes and on cancellation (VTI-EVT-006, 063).
+  - Creation, publication, cancellation and deletion are audited by reference only
+    (VTI-PEV-043).
+  - Records live in the `calendar` keyspace (`pev:` / `pevid:`), backed up and purged
+    with their context.
+
+  Invitations (VTI-PEV-010 – 013) and the invitees' operations (VTI-PEV-020 – 031) are not
+  served: the VTA does not yet send as a persona, and VTI-NTF-087 refuses every operation
+  collected for a persona identifier but a notification, which leaves no lawful path for
+  an invitee's operation to reach the host. Both are recorded in the specification's
+  divergence register (Appendix F.5f).
+
+- **vtc**: Recurring event series and anonymous drafting (VTI-EVT-190 – 198, 210 – 217) ([#2863](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2863))
+
+Phase 5 of community events. vtc/events create/update/publish/cancel/show/list
+  move to 0.4, registrations/* and mine/list to 0.3, checkin/* and access/show to
+  0.2; occurrences/update and series/split are new at 0.1. The superseded
+  versions are no longer served.
+
+  Series (VTI-EVT-190 – 198): one JSCalendar rule of the subset plus overrides
+  keyed by original start, expanded on read only (at most 400 days) in the
+  series' zone; one occurrence changed or cancelled without the others;
+  registration for the whole series or per occurrence, fixed at publish, with
+  capacity, waitlist, access details, door challenges, check-in and attendance
+  per occurrence; a cancelled occurrence keeps its registrations and releases,
+  admits and counts nothing; "this and following" ends the series with `until`
+  and continues it as a linked series carrying registrations and hosts; a
+  series' notification states only its next occurrence.
+
+  Anonymous (VTI-EVT-210, 211, 216, 217): experimental, behind
+  `[events] anonymous` (config file only, off by default). An audience that
+  cannot be proven anonymously is refused first (audienceNotProvable), then the
+  setting (anonymityUnavailable). Class credentials, anonymous and persona
+  registration and the VTA member engine (VTI-EVT-212 – 215, 218, 230 – 232)
+  are pinned but not served, so no member holds a class credential and
+  publishing an anonymous event is refused anonymitySetTooSmall.
+
+
+
+### Fixed
+
+- Booking, badges, networks and webvh servers answer notFound as declared ([#2889](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2889))
+
+trustoverip/dtgwg-trust-tasks-tf#1433 declared `<task>:notFound` in place
+  in 22 task versions whose prose already required it. Each now answers that
+  code for a thing the caller may not see, not a generic `taskFailed` with
+  reason `not_found`; the `not_found` reason stays beside the code, as
+  `task_error_to_reject` keeps it, so a client that does not know the code
+  still recovers the typed variant.
+
+  - vtc/booking (bookings/cancel, bookings/reschedule, busy/put,
+    pages/delete, pages/show, pages/update) and vtc/badges (show, update,
+    promote, retire, awards/offer, mine/accept, mine/decline, mine/show,
+    mine/hide, kudos/list, kudos/give): every not-found path goes through
+    `helpers::reject_declaring_not_found`, which reads the code off the
+    pinned specification (the events module from #2886 now shares it).
+  - vtc/badges/kudos/list: a named `badgeId` that is no kudos badge is
+    `notFound`, as its specification says, not an empty list.
+  - vtc/networks/show (0.2): a network the community holds no membership
+    of answers `vtc/networks/show:notFound`.
+  - vta/webvh/servers/{domains,reconcile,retire-orphan}: a server this VTA
+    has no registration for answers the task's declared `notFound`.
+  - Re-pins those 22 bundles from trusttasks.org (payload and response
+    schemas unchanged). vtc/networks/show 0.1 is not pinned here.
+  - Witnessed: one table test per family in booking.rs and badges.rs, one
+    in networks.rs, and one dispatch test in vta-service's webvh module. No
+    baseline growth.
+
+
+
 ## [0.14.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vta-v0.13.0...vti-specs-vta-v0.14.0) — 2026-11-28
 
 

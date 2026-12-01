@@ -2,6 +2,29 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.45.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.44.0...vti-rooms-v0.45.0) — 2026-12-01
+
+
+### Fixed
+
+- **vtc-service**: Subscribe to unprocessable-frame reports before the mediator socket opens ([#2936](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2936))
+
+The SDK reports a frame it could not unpack on a broadcast channel, which
+  reaches only the receivers that exist when it is sent. The VTC subscribed
+  after build_messaging had connected the websocket and after publishing its
+  messaging handle, so a frame reported in between was never counted in
+  unprocessable_seen. inbox_collection::an_unreadable_frame_is_deleted_by_the_sdk_and_counted
+  hit exactly that window (SDK deleted 3, VTC counted 0). build_messaging now
+  subscribes right after ATM::new and hands the receiver on.
+
+  vti-rooms' watch tests waited a fixed 400 ms for a signal sent from a
+  spawned task; on a loaded runner it had not run yet
+  (vti_watch_v2_a_request_without_live_makes_the_watch_one_shot). Tests that
+  expect a signal now wait for it (up to 10 s), then settle 400 ms so a
+  signal too many still shows.
+
+
+
 ## [0.44.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.42.0...vti-rooms-v0.44.0) — 2026-11-28
 
 
