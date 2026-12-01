@@ -45,7 +45,7 @@ pub async fn set(
     by: &ManagementAuthority,
     payload: &directives_set::Payload,
 ) -> Result<directives_set::Response, HcpError> {
-    if payload.access_token.is_some() {
+    if payload.access_token.is_some() && !by.by_management_token() {
         let err = HcpError::NotPermitted(NotPermittedCause::ContextClientOnGovernance);
         events::record_best_effort(ctx, &HcpEvent::denied(HcpEventKind::DirectiveSet, &err)).await;
         return Err(err);

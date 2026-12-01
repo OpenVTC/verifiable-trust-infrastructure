@@ -175,6 +175,9 @@ impl RequestOrigin {
 #[derive(Debug)]
 pub struct ManagementAuthority {
     admin: Vid,
+    /// Established by a Management Client token, not by the request's proof
+    /// alone ([`Self::by_management_token`]).
+    by_token: bool,
 }
 
 impl ManagementAuthority {
@@ -195,7 +198,28 @@ impl ManagementAuthority {
         }
         Ok(Self {
             admin: enrolled_admin.clone(),
+            by_token: false,
         })
+    }
+
+    /// The Management Client a [`crate::management::authority`] check found
+    /// presenting a live Management Client token minted for it, sent and
+    /// proven by it, and still the enrolled admin DID. Only that check calls
+    /// this.
+    pub(crate) fn from_management_token(enrolled_admin: Vid) -> Self {
+        Self {
+            admin: enrolled_admin,
+            by_token: true,
+        }
+    }
+
+    /// Whether the request presented a Management Client token, verified by
+    /// [`crate::management::authority`]. A governance request carrying an
+    /// `accessToken` is honoured only then: any other token is a Context
+    /// Client's (HCP 6.1.9).
+    #[must_use]
+    pub fn by_management_token(&self) -> bool {
+        self.by_token
     }
 
     /// The admin DID, for the audit row's actor.

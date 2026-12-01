@@ -13,6 +13,7 @@
 //! | `hcp_grants` | `grant:<grantId>` | [`GrantRecord`] |
 //! | `hcp_clients` | `client:<vid>` | [`ClientRegistration`] |
 //! | `hcp_tokens` | `token:<sha256 hex>` | [`TokenRecord`] |
+//! | `hcp_tokens` | `mgmt:<sha256 hex>` | [`ManagementTokenRecord`] |
 //! | `hcp_tombstones` | `tomb:<grantId>` | [`Tombstone`] |
 //! | `hcp_holds` | `hold:<threadId>\0<issuer>` | [`HoldRecord`] |
 //! | `hcp_holds` | `consent:<task-consent digest>` | the [`HoldKey`] that consent decides |
@@ -33,7 +34,7 @@ use crate::ctx::Vid;
 use crate::error::HcpError;
 use crate::model::{
     ClientRegistration, DirectiveId, DirectiveRecord, EntryId, EntryRecord, GrantId, GrantRecord,
-    HoldKey, HoldRecord, NoticeId, NoticeRecord, TokenRecord, Tombstone,
+    HoldKey, HoldRecord, ManagementTokenRecord, NoticeId, NoticeRecord, TokenRecord, Tombstone,
 };
 use crate::token::TokenHash;
 
@@ -45,6 +46,9 @@ fn client_key(vid: &Vid) -> String {
 }
 fn token_key(hash: &TokenHash) -> String {
     format!("token:{}", hash.to_hex())
+}
+fn management_token_key(hash: &TokenHash) -> String {
+    format!("mgmt:{}", hash.to_hex())
 }
 fn tomb_key(id: &GrantId) -> String {
     format!("tomb:{id}")
@@ -275,6 +279,46 @@ impl HcpStores {
             .map(|(k, v)| {
                 let record = serde_json::from_slice(&v)
                     .map_err(|e| HcpError::Internal(format!("corrupt token: row: {e}")))?;
+                Ok((TokenRowKey(k), record))
+            })
+            .collect()
+    }
+
+    /// The Management Client token row for a presented token's hash.
+    pub async fn management_token(
+        &self,
+        hash: &TokenHash,
+    ) -> Result<Option<ManagementTokenRecord>, HcpError> {
+        Ok(self.tokens.get(management_token_key(hash)).await?)
+    }
+
+    /// Store a freshly minted Management Client token's hash.
+    pub async fn insert_management_token(
+        &self,
+        hash: &TokenHash,
+        rec: &ManagementTokenRecord,
+    ) -> Result<(), HcpError> {
+        if self
+            .tokens
+            .insert_if_absent(management_token_key(hash), rec)
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(HcpError::Internal("token hash collision".into()))
+        }
+    }
+
+    /// Every Management Client token row, as [`Self::token_rows`] lists grant
+    /// tokens; removed through [`Self::remove_token_row`].
+    pub async fn management_token_rows(
+        &self,
+    ) -> Result<Vec<(TokenRowKey, ManagementTokenRecord)>, HcpError> {
+        let rows = self.tokens.prefix_iter_raw("mgmt:".to_owned()).await?;
+        rows.into_iter()
+            .map(|(k, v)| {
+                let record = serde_json::from_slice(&v)
+                    .map_err(|e| HcpError::Internal(format!("corrupt mgmt: row: {e}")))?;
                 Ok((TokenRowKey(k), record))
             })
             .collect()

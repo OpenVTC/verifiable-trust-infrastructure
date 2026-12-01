@@ -138,8 +138,11 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   survive a restore; a redaction census (no token in any retained store);
   the `hcp/*` tasks in `trust-task-discovery` and still no HCP discovery
   document, which needs an HCP binding in `conformsTo` (V2,
-  [hcp.md](hcp.md) §9.4); management tokens replacing DID-proven
-  management; the suite's first release and the Rust presence fix (both
+  [hcp.md](hcp.md) §9.4); management tokens beside DID-proven
+  management (done: `vta_hcp::management`, the Management Client's
+  `hcp/entries/{get,revise,withdraw}` by `entryId`, and governance with the
+  token; issuing one over the wire waits on a suite task, [hcp.md](hcp.md)
+  §4.4, §12); the suite's first release and the Rust presence fix (both
   first in `trust-tasks-rs` 0.42.0 and `trust-tasks-build` 0.3.0) are already
   adopted: VTI pins the 0.43 stack and `trust-tasks-build` 0.3.0 (#2849), with
   `trust-tasks-tsp` 0.43 refusing a TSP draft (`tsp/0.3`); the 0.44 adoption,

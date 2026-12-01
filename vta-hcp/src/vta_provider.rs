@@ -16,6 +16,7 @@
 //! | `read_audit`, `disclosures_summary` | [`crate::audit`], [`crate::disclosures`] | A6 |
 //! | `set_directive` | [`crate::directives`] | A7 |
 //! | `get_entry`, `revise_entry`, `withdraw_entry` | [`crate::entry_ops`] | H1 |
+//! | `get_entry_managed`, `revise_entry_managed`, `withdraw_entry_managed` | [`crate::entry_ops`] | H0 (management tokens) |
 //! | `read_own_grant`, `relinquish_grant` | [`crate::own_grant`] | H1 |
 //! | `report_share` | [`crate::shares`] | H1 |
 //!
@@ -149,6 +150,33 @@ impl HcpProvider for VtaHcp {
         payload: &entries_withdraw::Payload,
     ) -> Result<entries_withdraw::Response, HcpError> {
         crate::entry_ops::withdraw(ctx, grant, payload).await
+    }
+
+    async fn get_entry_managed(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &entries_get::Payload,
+    ) -> Result<entries_get::Response, HcpError> {
+        crate::entry_ops::get_managed(ctx, by, payload).await
+    }
+
+    async fn revise_entry_managed(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &entries_revise::Payload,
+    ) -> Result<entries_revise::Response, HcpError> {
+        crate::entry_ops::revise_managed(ctx, by, payload).await
+    }
+
+    async fn withdraw_entry_managed(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &entries_withdraw::Payload,
+    ) -> Result<entries_withdraw::Response, HcpError> {
+        crate::entry_ops::withdraw_managed(ctx, by, payload).await
     }
 
     async fn read_own_grant(

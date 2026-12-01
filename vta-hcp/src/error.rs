@@ -112,6 +112,10 @@ pub enum NotPermittedCause {
     /// A Context Client naming an entry by its `id` (the suite's question 6):
     /// it knows only the `ref`s disclosed to it.
     EntryIdFromContextClient,
+    /// A Management Client naming an entry by a `ref` (the suite's question
+    /// 6): a `ref` is grant-scoped, and the Management Client holds no grant;
+    /// it names entries by `id`.
+    RefFromManagementClient,
     /// A relinquishment naming a grant other than the one the token was
     /// issued under (HCP 5.2.7).
     OtherGrant,

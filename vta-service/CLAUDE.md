@@ -1423,7 +1423,14 @@ When adding a flow, add it here and a line to the root index.
   against the resolved Management Client (`hcp::management_client`, the DID a
   held request is put to) — never any other unrestricted admin, and nobody
   while none resolves;
-  a governance task carrying `accessToken` is `permissionDenied`. `hcp/*` over
+  a governance task carrying a Context Client's `accessToken` is
+  `permissionDenied`. A **Management Client token** (`vta_hcp::management`,
+  hcp.md §4.4) is honoured through `hcp::management_by_token` only — the admin
+  role, then the holder bound to the sender and proven issuer and still the
+  resolved Management Client — on governance, `entries/create` and
+  `entries/{get,revise,withdraw}` by `entryId`; it is looked up before the
+  Management Client is resolved, so a Context Client's request never lists the
+  ACL. No task issues one yet: never invent a wire member for it. `hcp/*` over
   REST is `permissionDenied` (`UnboundTransport`). A token-carrying request runs
   `verify_grant` before the provider. An `HcpError` reaches the wire only
   through `HcpError::refusal`: a declared code with its declared `retryable`

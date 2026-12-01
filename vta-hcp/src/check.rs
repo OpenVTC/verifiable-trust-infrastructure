@@ -340,6 +340,8 @@ pub async fn sweep_ended_tokens(
             removed += 1;
         }
     }
+    // Management Client tokens end on their own clock (hcp.md §4.4).
+    removed += crate::management::sweep_ended(stores, now).await?;
     Ok(removed)
 }
 
