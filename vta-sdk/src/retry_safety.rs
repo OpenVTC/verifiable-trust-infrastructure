@@ -1243,6 +1243,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // A second execution sets a second, identical directive (the suite's
     // "Repeated requests"); its response carries no token.
     (trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1, Keyed),
+    // Consequential: a re-delivered document produces no second export and no
+    // second `context.exported`, and is answered with the original response
+    // (the suite's `hcp/export`, "Repeated requests"); it carries no token.
+    (trust_tasks::TASK_HCP_EXPORT_0_1, Keyed),
     // A read; its `context.read` row is the audit trail, not state.
     (trust_tasks::TASK_HCP_ENTRIES_GET_0_1, ReadOnly),
     // A second execution of the same revision fails with a version conflict

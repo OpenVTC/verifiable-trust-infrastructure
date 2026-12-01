@@ -86,6 +86,7 @@ pub mod entries;
 pub mod entry_ops;
 pub mod error;
 pub mod events;
+pub mod export;
 pub mod management;
 pub mod model;
 pub mod notify;
@@ -110,6 +111,8 @@ mod directives_tests;
 mod entries_tests;
 #[cfg(test)]
 mod entry_ops_tests;
+#[cfg(test)]
+mod export_tests;
 #[cfg(test)]
 mod management_tests;
 #[cfg(test)]
@@ -143,6 +146,7 @@ pub mod wire {
     pub use vti_specs_hcp::hcp::entries::query::v0_1 as entries_query;
     pub use vti_specs_hcp::hcp::entries::revise::v0_1 as entries_revise;
     pub use vti_specs_hcp::hcp::entries::withdraw::v0_1 as entries_withdraw;
+    pub use vti_specs_hcp::hcp::export::v0_1 as export;
     pub use vti_specs_hcp::hcp::grants::read_own::v0_1 as grants_read_own;
     pub use vti_specs_hcp::hcp::grants::relinquish::v0_1 as grants_relinquish;
     pub use vti_specs_hcp::hcp::grants::request::v0_1 as grants_request;

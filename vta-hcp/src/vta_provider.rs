@@ -19,6 +19,7 @@
 //! | `get_entry_managed`, `revise_entry_managed`, `withdraw_entry_managed` | [`crate::entry_ops`] | H0 (management tokens) |
 //! | `read_own_grant`, `relinquish_grant` | [`crate::own_grant`] | H1 |
 //! | `report_share` | [`crate::shares`] | H1 |
+//! | `export` | [`crate::export`] | export, pulled forward from V2 |
 //!
 //! No method delegates to [`StubHcp`](crate::StubHcp) any more; the stub's
 //! fixtures stay the clients' fakes and serve tests.
@@ -35,7 +36,7 @@ use crate::provider::{
 };
 use crate::wire::{
     audit_read, directives_set, disclosures_summary, entries_create, entries_get, entries_query,
-    entries_revise, entries_withdraw, grants_read_own, grants_relinquish, grants_revoke,
+    entries_revise, entries_withdraw, export, grants_read_own, grants_relinquish, grants_revoke,
     shares_report,
 };
 
@@ -203,5 +204,14 @@ impl HcpProvider for VtaHcp {
         payload: &shares_report::Payload,
     ) -> Result<shares_report::Response, HcpError> {
         crate::shares::report(ctx, grant, payload).await
+    }
+
+    async fn export(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &export::Payload,
+    ) -> Result<export::Response, HcpError> {
+        crate::export::export(ctx, by, payload).await
     }
 }

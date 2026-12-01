@@ -106,6 +106,21 @@ disclosure summary never counts it. The `*_managed` provider methods have
 defaults; `ManagementTokenRecord` and `NotPermittedCause::RefFromManagementClient`
 are additions (the cause enum is `#[non_exhaustive]`).
 
+Export's invariants (`hcp/export`, HCP 5.4.1): only the Management Client
+exports (`export::export` takes a `ManagementAuthority` and refuses a
+Context Client's token itself); every entry the VTA holds, in every state,
+with its `id`, oldest first; `excludeDeleted`, superseded versions and the
+audit log only where asked, `options` always naming `includeVersions` and
+`includeAudit`; the directives, and `rules` and `delegations` `[]` (none held);
+one document under `export::EXPORT_BYTES`, else `HcpError::ExportTooLarge`
+(`hcp/export:tooLarge`), never truncated, recording nothing; otherwise
+`context.exported` (`events::ExportFacts`, the options only) recorded before
+the answer, failing closed, so the export's own event is not in its `audit`.
+Adding `HcpEventKind::ContextExported` changed the type of
+`HcpEventKind::ALL`, so this is a breaking change to `vta-hcp`;
+`HcpProvider::export` has a default, `HcpEvent::export` is a new field of a
+`#[non_exhaustive]` struct.
+
 ## The contract other tasks build on
 
 `HcpProvider` (`src/provider.rs`), `HcpCtx` (`src/ctx.rs`), `HcpError`
@@ -130,6 +145,7 @@ method calls its task module; none delegates to `StubHcp` (`src/stub.rs`):
 | `get_entry_managed`, `revise_entry_managed`, `withdraw_entry_managed` | `entry_ops` (with `management`) | H0, management tokens |
 | `read_own_grant`, `relinquish_grant` | `own_grant` | H1 |
 | `report_share` | `shares` | H1 |
+| `export` | `export` | export, pulled forward from V2 |
 
 `StubHcp` stays, unchanged, as the clients' fakes and for tests (its fixtures
 are validated against the pinned schemas in `src/tests.rs`); nothing installs

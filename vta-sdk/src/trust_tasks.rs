@@ -3111,7 +3111,12 @@ pub const TASK_HCP_GRANTS_RELINQUISH_0_1: &str =
 pub const TASK_HCP_SHARES_REPORT_0_1: &str =
     <vti_specs::hcp::shares::report::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// Every `hcp/*` URI in this module: the thirteen a VTA with the `hcp` feature
+/// `hcp/export/0.1` — the Management Client's export of the person's context:
+/// every entry in every state, with its `id` (HCP 5.4.1).
+pub const TASK_HCP_EXPORT_0_1: &str =
+    <vti_specs::hcp::export::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// Every `hcp/*` URI in this module: the fourteen a VTA with the `hcp` feature
 /// serves, and the notice it sends.
 pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_1,
@@ -3128,6 +3133,7 @@ pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_READ_OWN_0_1,
     TASK_HCP_GRANTS_RELINQUISH_0_1,
     TASK_HCP_SHARES_REPORT_0_1,
+    TASK_HCP_EXPORT_0_1,
 ];
 
 /// Whether `type_uri` is an `hcp/*` **request** (no fragment, or `#request`).
@@ -3626,6 +3632,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_HCP_GRANTS_READ_OWN_0_1,
     TASK_HCP_GRANTS_RELINQUISH_0_1,
     TASK_HCP_SHARES_REPORT_0_1,
+    TASK_HCP_EXPORT_0_1,
 ];
 
 /// The subset of [`ALL_URIS`] **not reachable through the session-gated
@@ -3694,7 +3701,7 @@ mod tests {
     /// all pinned versions.
     #[test]
     fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
-        assert_eq!(HCP_URIS.len(), 14);
+        assert_eq!(HCP_URIS.len(), 15);
         for uri in HCP_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(

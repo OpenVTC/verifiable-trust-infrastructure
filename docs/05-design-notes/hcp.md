@@ -153,6 +153,7 @@ in more detail; `vta-service/CLAUDE.md` ("HCP provider") keeps the spine's.
 | A8 | `hcp/*` over REST is `permissionDenied`; a missing proof is refused before any HCP code (decision 5, question 53) | `trust_tasks::hcp::refuse_unbound`; the spine's specification-policy check |
 | A8 | No token in the duplicate-execution record, the idempotency cache or a log | `trust_tasks::hcp::{response_carries_token, reissued_on_redelivery, carries_token}`; `vta_sdk::retry_safety`; `hcp_token_census` |
 | A8 | Discovery lists the seven served tasks (six in V0, `directives/set` with A7) with the feature and none without; `vta_call` refuses `hcp/*` (§9.4) | `trust_tasks::hcp_tests::hcp_9_4_*`; `vti_mcp_common::guard::never_bridged` |
+| export | `hcp/export` (pulled forward from V2) from the Management Client only (a Context Client's token refused, the agent refused at the ACL); every entry in every state with its `id`, `excludeDeleted`, superseded versions and the audit log only where asked (`options` always says which), the directives, `rules` and `delegations` `[]` (none held); one document under 14 MiB, else `hcp/export:tooLarge` with nothing recorded; `context.exported` with the options, before the answer, failing closed (HCP 5.4.1) | `vta_hcp::export::{export, export_within}`; `trust_tasks::hcp::handle_export` |
 | A7 | `hcp/directives/set` from the Management Client only; `directive.set` recorded first, failing closed, never the `text`; every query result carries the directives whose operators and categories apply (HCP 6.4) | `vta_hcp::directives::{set, for_client, operator_matches}`; `trust_tasks::hcp::handle_directives_set` |
 | A9 | The demo end to end over real transports, and each refusal | `vta-service/tests/it/hcp_demo.rs`, its transcript `hcp_demo.transcript.golden.txt` |
 | A4 | A query returns at most min(`maxEntries`, 20) of the grant's entries for its purpose, never padded, in lexical relevance order with recency breaking ties, each a `Disclosure` under a grant-scoped `ref` with `useUntil` = min(+1 h, the grant's `expiresAt`); `context.read` recorded first, failing closed (§6, question 58) | `vta_hcp::query::query`, `vta_hcp::refs::disclosure_ref`, `vta_hcp::entries::use_until` |
@@ -289,7 +290,7 @@ purposes, whether it is temporary or persistent, and when it expires.
   codes, `hcp:invalidToken`, `hcp:versionConflict` and `hcp:credentialInvalid`,
   are defined once in the suite's `CONVENTIONS.md` §1, each `retryable: false`;
   V0 reaches only the first. A code only one task can reach is namespaced under
-  that task (`hcp/export:tooLarge`, V2). Throttling answers `unavailable` with
+  that task (`hcp/export:tooLarge`, served since export was pulled forward). Throttling answers `unavailable` with
   `retryAfter`, never on a revocation (§8). A token presented by the wrong VID
   answers `permissionDenied` (the suite's token binding, question 22). The
   binding is checked before the token's status and expiry, so the answer is the
@@ -679,6 +680,13 @@ sequenceDiagram
   people" has no HCP action, so its custom action URI is on a domain the
   Keyring team controls, read from configuration like the purposes
   (decision 16); whether such a URI is an extension point is question N8.
+- **Export** (HCP 5.4.1) is served with `hcp/export`, pulled forward from V2
+  so a Management Client can find every entry's `id` (an `hcp/entries/query`
+  stays a Context Client's operation, HCP 5.1). It holds every entry in every
+  state, the directives, and empty `rules` and `delegations` (the VTA holds
+  neither yet); superseded versions and the audit log only where asked. The
+  export's own `context.exported` is recorded after it is built, so it is not
+  in the `audit` it carries.
 - **`vta/memory/*` stays beside the HCP entry store in V0**, unchanged. The
   two are separate stores: nothing is copied between them, and a Context
   Client with a grant sees only `hcp_entries`. A bridge between them, or a

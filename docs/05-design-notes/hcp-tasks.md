@@ -204,6 +204,28 @@ by raising a count or growing an allowlist.
     conformance}.rs`, `vta-sdk/src/{trust_tasks,retry_safety}.rs`.
   - Deps: A2, A4, A8.
 
+- [x] **Export — `hcp/export/0.1`, pulled forward from V2.** *(V1, 2026-12-01. `vta_hcp::export`; tests in `vta-hcp/src/export_tests.rs` and the spine's `hcp_tests.rs`.)*
+  - Acceptance: the Management Client (DID-proven with no token, or with a
+    Management Client token) exports the person's context over DIDComm:
+    every entry the VTA holds, in every state, with its `id`; `excludeDeleted`
+    leaves out `deleted` ones; superseded versions and the audit log only
+    where asked, with `options` always naming `includeVersions` and
+    `includeAudit`; the directives; `rules` and `delegations` `[]`. A Context
+    Client's token is `permissionDenied`, the agent is refused at the ACL.
+    An export over the 14 MiB bound is `hcp/export:tooLarge`, never
+    truncated, and records nothing; otherwise `context.exported`, with the
+    options, is recorded before the answer, failing closed. No token or token
+    hash is ever in an export.
+  - Verify: `cargo nextest run -p vta-hcp export`; `cargo nextest run -p
+    vta-service --features hcp hcp`.
+  - Files: `vti-specs-hcp` (the pin), `vta-hcp/src/{export,export_tests,
+    events,audit,error,provider,vta_provider,lib}.rs`,
+    `vta-service/src/trust_tasks/{hcp,hcp_tests,mod,conformance}.rs`,
+    `vta-sdk/src/{trust_tasks,retry_safety}.rs`, `vti-mcp-common/src/guard.rs`.
+  - Breaking: `HcpEventKind::ContextExported` changes the type of
+    `HcpEventKind::ALL` (`[Self; 10]`).
+  - Deps: H1, management tokens.
+
 - [x] **H1 (part) — the context plane's six tasks and version history.** *(V1, 2026-12-01. `vta_hcp::{entry_ops,own_grant,shares}`; tests in `vta-hcp/src/{entry_ops_tests,own_grant_tests}.rs` and the spine's `hcp_tests.rs`.)*
   - Acceptance: `hcp/entries/get` answers a `Disclosure` of an entry the
     client was disclosed under the same grant, named by its `ref`
@@ -242,7 +264,7 @@ by raising a count or growing an allowlist.
 
 - [x] **A8 — Spine wiring.**
   - Acceptance: with the feature, discovery lists the six served `hcp/*`
-    (seven since A7, thirteen since H1)
+    (seven since A7, thirteen since H1, fourteen with export)
     tasks, and without it none; `hcp/grants/revoked` has a `TASK_*` const and
     is not served; `hcp/*` over REST is refused; a missing proof is refused;
     the agent-sent tasks are admitted with no ACL entry only through

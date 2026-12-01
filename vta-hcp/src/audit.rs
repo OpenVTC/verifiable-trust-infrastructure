@@ -184,6 +184,16 @@ pub(crate) async fn event_json(
                 "permitted": sh.permitted,
             })
         }),
+        // HCP 5.4.1, 8.2: `context.exported` records the options used.
+        HcpEventKind::ContextExported => e.export.as_ref().map(|x| {
+            json!({
+                "options": {
+                    "excludeDeleted": x.exclude_deleted,
+                    "includeVersions": x.include_versions,
+                    "includeAudit": x.include_audit,
+                }
+            })
+        }),
         // HCP 8.2: `directive.set` records `directiveId`, `action`, `effect`,
         // `categories`, `operators` and `setBy`; never the `text`.
         HcpEventKind::DirectiveSet => e.directive.as_ref().map(|d| {

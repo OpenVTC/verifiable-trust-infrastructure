@@ -477,6 +477,9 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     ("hcp/grants/relinquish", Risk::Destructive),
     // The next version of an entry; the prior one is kept.
     ("hcp/entries/revise", Risk::Mutating),
+    // The person's whole context, every entry in every state (HCP 5.4.1): the
+    // most a provider releases in one document.
+    ("hcp/export", Risk::Sensitive),
 ];
 
 /// Final-segment verbs that only ever read.
@@ -1556,7 +1559,7 @@ mod tests {
         let hcp: Vec<&str> = vti_specs::schema_index::type_uris()
             .filter(|u| !u.contains('#') && u.starts_with("https://trusttasks.org/spec/hcp/"))
             .collect();
-        assert_eq!(hcp.len(), 14, "the fourteen pinned hcp/* tasks");
+        assert_eq!(hcp.len(), 15, "the fifteen pinned hcp/* tasks");
         for uri in hcp {
             assert!(never_bridged(uri).is_some(), "{uri}");
             assert!(

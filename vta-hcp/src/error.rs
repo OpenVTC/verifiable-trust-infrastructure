@@ -183,6 +183,13 @@ pub enum HcpError {
     #[error("audit trail unavailable")]
     AuditUnavailable,
 
+    /// An export too large for one document → `hcp/export:tooLarge`, where
+    /// the task declares it (the suite's `hcp/export`, "Export size"). Never
+    /// a truncated export: a partial one would hide what HCP 5.4.1 requires it
+    /// to show.
+    #[error("export too large for one document")]
+    ExportTooLarge,
+
     /// HCP "subject unavailable" → `unavailable`.
     #[error("subject unavailable")]
     SubjectUnavailable,
@@ -315,6 +322,18 @@ impl HcpError {
                 },
                 None => standard(StandardCode::TaskFailed, why, false),
             },
+            Self::ExportTooLarge => {
+                let message =
+                    "the export exceeds the size this task can carry; use narrower options";
+                match declared(type_uri, family::EXPORT_TOO_LARGE) {
+                    Some(code) => HcpRefusal {
+                        code: RefusalCode::Declared(code),
+                        message,
+                        security_alert: false,
+                    },
+                    None => standard(StandardCode::TaskFailed, message, false),
+                }
+            }
             Self::AuditUnavailable | Self::SubjectUnavailable => {
                 standard(StandardCode::Unavailable, "temporarily unavailable", false)
             }
@@ -333,6 +352,8 @@ mod family {
     pub(super) const INVALID_TOKEN: &str = error_codes::INVALID_TOKEN.code;
     pub(super) const CREDENTIAL_INVALID: &str = error_codes::CREDENTIAL_INVALID.code;
     pub(super) const VERSION_CONFLICT: &str = revise_codes::VERSION_CONFLICT.code;
+    pub(super) const EXPORT_TOO_LARGE: &str =
+        vti_specs_hcp::hcp::export::v0_1::error_codes::TOO_LARGE.code;
 }
 
 /// `code` as the task at `type_uri` declares it, or `None` if it does not.

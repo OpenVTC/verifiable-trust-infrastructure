@@ -135,6 +135,11 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   client needs it.
 - **A7 (done, pulled forward):** `hcp/directives/set`, delivered with query
   results; null and empty told apart.
+- **`hcp/export` (done, pulled forward from V2):** the Management Client's
+  export of the person's context, every entry in every state with its `id`,
+  so Keyring can name an entry by `entryId`; `context.exported` recorded;
+  one document under the task's 14 MiB bound, `hcp/export:tooLarge` beyond
+  it. No standing rules or delegations are held yet, so both are `[]`.
 - **H0, harden:** X1 filed; REST `hcp/*` with a required `issuer` proof; the
   full notice schedule and the abandonment alert (HCP 6.2.4); tombstones that
   survive a restore; a redaction census (no token in any retained store);
@@ -172,7 +177,7 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   rooms); X6.
 
 **V2: H2.** `hcp/grants/list`, `hcp/rules/*`, `hcp/directives/{list,remove}`,
-`hcp/export`, `hcp/import`,
+`hcp/import` (`hcp/export` was pulled forward to V1),
 `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}`; the
 full HTTP Binding (HCP 9.5–9.9); the HCP discovery document (HCP 19), bound
 to the VTA's VID as every `hcp/*` specification's "Parties" rule requires;
