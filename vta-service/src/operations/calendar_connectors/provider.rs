@@ -1,5 +1,7 @@
 //! The providers a calendar connector writes to and reads free/busy from (VTI-CAL-100 – 118):
-//! Google Calendar and Microsoft Graph (OAuth 2.0), and CalDAV (an app-specific password).
+//! Google Calendar and Microsoft Graph (OAuth 2.0 — and for Microsoft, the device
+//! authorization grant of RFC 8628, VTI-CAL-119 – 122), CalDAV (an app-specific password), and
+//! a private iCalendar address read for busy time alone (VTI-CAL-123, 124).
 //!
 //! Every request goes through the shared foreign-fetch client — no proxy, no redirect followed
 //! (so never to another host), bounded time, and a guarded resolver — and every body read is
@@ -24,6 +26,12 @@ pub enum FaultCode {
     GrantRevoked,
     CalendarMissing,
     CredentialRejected,
+    /// A device authorization the principal (or their organisation) refused (VTI-CAL-122).
+    AuthorizationDenied,
+    /// A device authorization that lapsed before the principal entered the code.
+    AuthorizationExpired,
+    /// A private iCalendar address that no longer answers with a calendar (VTI-CAL-124).
+    AddressRejected,
 }
 
 impl FaultCode {
@@ -36,6 +44,9 @@ impl FaultCode {
             Self::GrantRevoked => "grantRevoked",
             Self::CalendarMissing => "calendarMissing",
             Self::CredentialRejected => "credentialRejected",
+            Self::AuthorizationDenied => "authorizationDenied",
+            Self::AuthorizationExpired => "authorizationExpired",
+            Self::AddressRejected => "addressRejected",
         }
     }
 
@@ -48,6 +59,9 @@ impl FaultCode {
             "grantRevoked" => Self::GrantRevoked,
             "calendarMissing" => Self::CalendarMissing,
             "credentialRejected" => Self::CredentialRejected,
+            "authorizationDenied" => Self::AuthorizationDenied,
+            "authorizationExpired" => Self::AuthorizationExpired,
+            "addressRejected" => Self::AddressRejected,
             _ => return None,
         })
     }
@@ -56,7 +70,25 @@ impl FaultCode {
     /// principal grants access again (VTI-CAL-108).
     #[must_use]
     pub fn needs_reauthorization(self) -> bool {
-        matches!(self, Self::GrantRevoked | Self::CredentialRejected)
+        matches!(
+            self,
+            Self::GrantRevoked
+                | Self::CredentialRejected
+                | Self::AuthorizationDenied
+                | Self::AuthorizationExpired
+                | Self::AddressRejected
+        )
+    }
+
+    /// The class as a `…/0.1` connector names it: 0.1 has no device flow and no iCalendar
+    /// address, so their faults read as the nearest it knows.
+    #[must_use]
+    pub fn as_v1_str(self) -> &'static str {
+        match self {
+            Self::AuthorizationDenied | Self::AuthorizationExpired => "grantRevoked",
+            Self::AddressRejected => "providerRefused",
+            other => other.as_str(),
+        }
     }
 }
 
@@ -770,6 +802,240 @@ pub async fn microsoft_refresh(
     .await
 }
 
+/// A device authorization Microsoft opened (RFC 8628 §3.2). The user code is answered only
+/// to the party that asked and never kept (VTI-CAL-121); the device code is kept sealed, and
+/// only the VTA presents it (VTI-CAL-120).
+pub struct DeviceAuthorization {
+    pub device_code: Zeroizing<String>,
+    pub user_code: Zeroizing<String>,
+    pub verification_uri: String,
+    pub verification_uri_complete: Option<String>,
+    pub expires_in: i64,
+    pub interval: i64,
+}
+
+/// Why a device authorization could not be opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DeviceStartError {
+    /// The provider refused: the app does not allow public client flows, or the tenant
+    /// forbids the device flow (`flowUnavailable`).
+    Refused,
+    /// The provider did not answer.
+    Unreachable,
+}
+
+/// An address a principal is told to visit: the provider's own, over HTTPS.
+fn provider_page(v: Option<&str>) -> Option<String> {
+    let v = v?;
+    let ok = v.starts_with("https://") || (endpoints().allow_private && v.starts_with("http://"));
+    (ok && url::Url::parse(v).is_ok()).then(|| v.to_string())
+}
+
+/// Ask Microsoft for a device authorization for the connector scopes alone (VTI-CAL-105, 120).
+/// A public client: no secret is sent.
+///
+/// # Errors
+/// [`DeviceStartError`].
+pub async fn microsoft_device_authorize(
+    client_id: &str,
+    tenant: Option<&str>,
+) -> Result<DeviceAuthorization, DeviceStartError> {
+    let endpoint = format!(
+        "{}/{}/oauth2/v2.0/devicecode",
+        endpoints().microsoft_login,
+        enc(microsoft_tenant(tenant))
+    );
+    let resp = client()
+        .post(endpoint)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(form(&[
+            ("client_id", client_id),
+            ("scope", MICROSOFT_SCOPES),
+        ]))
+        .send()
+        .await
+        .map_err(|_| DeviceStartError::Unreachable)?;
+    if resp.status().is_server_error() || resp.status().as_u16() == 429 {
+        return Err(DeviceStartError::Unreachable);
+    }
+    if !resp.status().is_success() {
+        return Err(DeviceStartError::Refused);
+    }
+    let v = json_body(resp)
+        .await
+        .map_err(|_| DeviceStartError::Refused)?;
+    let text = |k: &str| v.get(k).and_then(Value::as_str);
+    let (Some(device_code), Some(user_code), Some(verification_uri)) = (
+        text("device_code"),
+        text("user_code"),
+        provider_page(text("verification_uri")),
+    ) else {
+        return Err(DeviceStartError::Refused);
+    };
+    Ok(DeviceAuthorization {
+        device_code: Zeroizing::new(device_code.to_string()),
+        user_code: Zeroizing::new(user_code.to_string()),
+        verification_uri,
+        verification_uri_complete: provider_page(text("verification_uri_complete")),
+        expires_in: v
+            .get("expires_in")
+            .and_then(Value::as_i64)
+            .unwrap_or(900)
+            .clamp(60, 3600),
+        // RFC 8628 §3.2: five seconds when the provider names none.
+        interval: v
+            .get("interval")
+            .and_then(Value::as_i64)
+            .unwrap_or(5)
+            .clamp(1, 300),
+    })
+}
+
+/// What one poll of the token endpoint answered (RFC 8628 §3.5).
+pub enum DevicePoll {
+    Granted(Tokens),
+    /// `authorization_pending`: ask again after the interval.
+    Pending,
+    /// `slow_down`: ask again after a longer interval.
+    SlowDown,
+    /// `authorization_declined` / `access_denied`, or any other refusal.
+    Denied,
+    /// `expired_token`.
+    Expired,
+    /// No answer, or a server error: ask again.
+    Unreachable,
+}
+
+/// Poll Microsoft's token endpoint with the device code (VTI-CAL-120).
+pub async fn microsoft_device_poll(
+    client_id: &str,
+    tenant: Option<&str>,
+    device_code: &str,
+) -> DevicePoll {
+    let resp = match client()
+        .post(microsoft_token_endpoint(tenant))
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(form(&[
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("client_id", client_id),
+            ("device_code", device_code),
+        ]))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return DevicePoll::Unreachable,
+    };
+    let status = resp.status();
+    if status.is_server_error() || status.as_u16() == 429 {
+        return DevicePoll::Unreachable;
+    }
+    let Ok(v) = json_body(resp).await else {
+        return DevicePoll::Unreachable;
+    };
+    if status.is_success() {
+        return match tokens_of(&v, Utc::now()) {
+            Ok(t) => DevicePoll::Granted(t),
+            Err(_) => DevicePoll::Denied,
+        };
+    }
+    match v.get("error").and_then(Value::as_str).unwrap_or_default() {
+        "authorization_pending" => DevicePoll::Pending,
+        "slow_down" => DevicePoll::SlowDown,
+        "expired_token" | "code_expired" => DevicePoll::Expired,
+        _ => DevicePoll::Denied,
+    }
+}
+
+// ─── a private iCalendar address (VTI-CAL-123, 124) ──────────────────────
+
+/// The largest published calendar read: years of history fit, and no more.
+const MAX_ICS_BODY: usize = 4 * 1024 * 1024;
+
+/// `webcal://` is the same address over HTTPS (calendar applications' convention).
+#[must_use]
+pub fn ics_address(address: &str) -> String {
+    let a = address.trim();
+    match a.get(..9) {
+        Some(p) if p.eq_ignore_ascii_case("webcal://") => format!("https://{}", &a[9..]),
+        _ => a.to_string(),
+    }
+}
+
+/// Read a private iCalendar address. Refused (`addressRejected`) when it is gone, forbidden,
+/// too large or answers anything but an iCalendar object (VTI-CAL-124).
+///
+/// # Errors
+/// A [`Fault`].
+pub async fn ics_fetch(address: &str) -> Result<Zeroizing<Vec<u8>>, Fault> {
+    // A published calendar may move to another of its provider's hosts (iCloud answers from
+    // whichever `pNN-caldav` holds it): a redirect is followed a few times, each hop checked
+    // as the address itself was (VTI-CAL-107) and never logged.
+    let mut at = Zeroizing::new(address.to_string());
+    let mut hops = 0;
+    let resp = loop {
+        let resp = send(
+            client()
+                .get(at.as_str())
+                .header(reqwest::header::ACCEPT, "text/calendar"),
+        )
+        .await?;
+        if !resp.status().is_redirection() {
+            break resp;
+        }
+        hops += 1;
+        let next = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|l| l.to_str().ok())
+            .and_then(|l| url::Url::parse(at.as_str()).ok()?.join(l).ok())
+            .map(String::from);
+        match next {
+            Some(n) if hops <= 3 && reachable(&n) => at = Zeroizing::new(n),
+            _ => return Err(Fault::of(FaultCode::AddressRejected)),
+        }
+    };
+    let status = resp.status().as_u16();
+    if status == 429 || (500..=599).contains(&status) {
+        return Err(fault_of(&resp, false));
+    }
+    if !resp.status().is_success() {
+        return Err(Fault::of(FaultCode::AddressRejected));
+    }
+    let bytes = match vta_sdk::http::read_body_capped(resp, MAX_ICS_BODY).await {
+        Ok(b) => Zeroizing::new(b),
+        Err(vta_sdk::http::ForeignFetchError::BodyTooLarge { .. }) => {
+            return Err(Fault::of(FaultCode::AddressRejected));
+        }
+        Err(_) => return Err(Fault::of(FaultCode::ProviderUnreachable)),
+    };
+    if !super::ics::is_calendar(&bytes) {
+        return Err(Fault::of(FaultCode::AddressRejected));
+    }
+    Ok(bytes)
+}
+
+/// The busy time a private iCalendar address holds within `[from, to)`: times only.
+///
+/// # Errors
+/// A [`Fault`] from [`ics_fetch`].
+pub async fn ics_free_busy(
+    address: &str,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, Fault> {
+    let bytes = ics_fetch(address).await?;
+    let text = Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned());
+    Ok(super::ics::busy(&text, from, to))
+}
+
 fn graph(path: &str) -> String {
     format!("{}{path}", endpoints().microsoft_graph)
 }
@@ -1387,7 +1653,7 @@ pub fn vevent(uid: &str, w: &Written, now: DateTime<Utc>) -> String {
 }
 
 /// iCalendar content lines, unfolded (RFC 5545 §3.1).
-fn unfold(text: &str) -> Vec<String> {
+pub(super) fn unfold(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for raw in text.split('\n') {
         let line = raw.trim_end_matches('\r');
@@ -1403,7 +1669,7 @@ fn unfold(text: &str) -> Vec<String> {
 }
 
 /// An iCalendar date or date-time, in UTC: `…Z`, a floating or `TZID=` local time, or a date.
-fn ical_instant(params: &str, value: &str) -> Option<DateTime<Utc>> {
+pub(super) fn ical_instant(params: &str, value: &str) -> Option<DateTime<Utc>> {
     use chrono::{NaiveDate, NaiveDateTime, TimeZone as _};
     let v = value.trim();
     if params.contains("VALUE=DATE") && !params.contains("DATE-TIME") || v.len() == 8 {

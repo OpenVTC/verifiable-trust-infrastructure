@@ -1,6 +1,6 @@
-//! Calendar connectors through their own handlers (VTI-CAL-100 – 118), against a fake Google
-//! Calendar, a fake Microsoft Graph and a fake CalDAV server on a loopback port — no real
-//! network. Each declared code
+//! Calendar connectors through their own handlers (VTI-CAL-100 – 126), against a fake Google
+//! Calendar, a fake Microsoft Graph (with its device authorization endpoint), a fake CalDAV
+//! server and a published iCalendar address on a loopback port — no real network. Each declared code
 //! is driven and asserted; the grant, the writes per mode, the free/busy read, its counting
 //! and the removal are each followed end to end.
 
@@ -62,6 +62,19 @@ struct Fake {
     ms_next: usize,
     /// MKCALENDAR makes the calendar but answers 500, as an answer lost would.
     mkcalendar_lost: bool,
+    /// Device authorizations asked for, and whether Microsoft refuses them (an app that does
+    /// not allow public client flows).
+    ms_device_requests: usize,
+    ms_device_refuse: bool,
+    /// What each device-code poll answers, in order: `pending`, `slow_down`, `declined`,
+    /// `expired` or `granted`. Empty answers `pending`.
+    ms_device_answers: std::collections::VecDeque<&'static str>,
+    ms_device_polls: usize,
+    /// The published calendar `/ics/cal.ics` answers, and how often it was read.
+    ics_body: String,
+    ics_reads: usize,
+    /// `/ics/cal.ics` is gone (`404`).
+    ics_gone: bool,
 }
 
 type Shared = Arc<StdMutex<Fake>>;
@@ -189,12 +202,86 @@ async fn fake(
             _ => return StatusCode::NOT_FOUND.into_response(),
         }
     }
+    // ── a published calendar ──
+    if path == "/ics/cal.ics" {
+        f.ics_reads += 1;
+        if f.ics_gone {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return (
+            [(axum::http::header::CONTENT_TYPE, "text/calendar")],
+            f.ics_body.clone(),
+        )
+            .into_response();
+    }
+    if path == "/ics/moved.ics" {
+        return (
+            StatusCode::MOVED_PERMANENTLY,
+            [(axum::http::header::LOCATION, "/ics/cal.ics")],
+        )
+            .into_response();
+    }
+    if path == "/ics/page.html" {
+        return "<!doctype html><html>Sign in to see this calendar</html>".into_response();
+    }
     // ── Microsoft ──
     if let Some(rest) = path.strip_prefix("/ms/") {
+        if rest.ends_with("/oauth2/v2.0/devicecode") {
+            f.ms_device_requests += 1;
+            let p = form_of(&body);
+            assert_eq!(
+                p.get("scope").map(String::as_str),
+                Some(provider::MICROSOFT_SCOPES),
+                "the connector scopes alone (VTI-CAL-120)"
+            );
+            assert!(!p.contains_key("client_secret"), "a public client");
+            if f.ms_device_refuse {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "invalid_client" })),
+                )
+                    .into_response();
+            }
+            return Json(json!({
+                "device_code": "dc-secret-device-code",
+                "user_code": "FJ3K8PLMN",
+                "verification_uri": "https://microsoft.com/devicelogin",
+                "expires_in": 900,
+                "interval": 5,
+                "message": "To sign in, use a web browser to open the page…",
+            }))
+            .into_response();
+        }
         if !rest.ends_with("/oauth2/v2.0/token") {
             return StatusCode::NOT_FOUND.into_response();
         }
         let p = form_of(&body);
+        if p.get("grant_type").map(String::as_str)
+            == Some("urn:ietf:params:oauth:grant-type:device_code")
+        {
+            assert_eq!(
+                p.get("device_code").map(String::as_str),
+                Some("dc-secret-device-code")
+            );
+            f.ms_device_polls += 1;
+            let error =
+                |e: &str| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+            return match f.ms_device_answers.pop_front().unwrap_or("pending") {
+                "granted" => {
+                    f.ms_next += 1;
+                    let rt = format!("ms-rt-{}", f.ms_next);
+                    Json(
+                        json!({ "access_token": "ms-at", "expires_in": f.ms_expires_in,
+                                 "refresh_token": rt, "scope": f.ms_scope }),
+                    )
+                    .into_response()
+                }
+                "slow_down" => error("slow_down"),
+                "declined" => error("authorization_declined"),
+                "expired" => error("expired_token"),
+                _ => error("authorization_pending"),
+            };
+        }
         let next_rt = |f: &mut Fake| {
             f.ms_next += 1;
             format!("ms-rt-{}", f.ms_next)
@@ -1560,4 +1647,648 @@ async fn vti_cal_108_a_caldav_creation_that_does_not_finish_is_undone() {
     let left = conn::get(&state.calendar_ks, &id).await.unwrap();
     assert!(left.is_none(), "{left:#?}");
     assert!(fake.lock().unwrap().dav.keys().all(|k| !k.contains("vti-")));
+}
+
+// ─── ways in (VTI-CAL-119 – 126) ─────────────────────────────────────────
+
+/// A Microsoft client whose app allows public client flows, beside the redirect one.
+async fn with_microsoft_device(state: &AppState) {
+    let mut c = vta_config::OAuthClientConfig::new("ms-client", vec![REDIRECT.into()]);
+    c.tenant = Some("contoso".into());
+    state.config.write().await.calendar.connectors.microsoft = Some(c.with_device_code().into());
+}
+
+fn create_v2(p: Value) -> TrustTask<Value> {
+    task(uris::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_2, p)
+}
+
+fn update_v2(p: Value) -> TrustTask<Value> {
+    task(uris::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_2, p)
+}
+
+async fn show_v2(state: &AppState, id: &str) -> Value {
+    ok(&handle_show_v2(
+        state,
+        &alice(),
+        task(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2,
+            json!({ "connectorId": id }),
+        ),
+    )
+    .await)["connector"]
+        .clone()
+}
+
+/// A Microsoft connector by a device code: its id and the answer.
+async fn create_device(state: &AppState) -> (String, Value) {
+    let p = ok(&handle_create_v2(
+        state,
+        &alice(),
+        create_v2(
+            json!({ "contextId": CTX, "provider": "microsoft", "label": "Outlook",
+                          "coverage": [{ "contextId": CTX, "write": "busy" }],
+                          "busy": { "enabled": true }, "flow": "deviceCode" }),
+        ),
+    )
+    .await);
+    (
+        p["connector"]["connectorId"].as_str().unwrap().to_string(),
+        p,
+    )
+}
+
+/// The record as stored, as text.
+async fn stored(state: &AppState, id: &str) -> String {
+    serde_json::to_string(&conn::get(&state.calendar_ks, id).await.unwrap().unwrap()).unwrap()
+}
+
+/// VTI-CAL-119, 125: the ways in this VTA can complete, recommended first; never a client id
+/// or secret; a context without standing is not found.
+#[tokio::test]
+async fn vti_cal_125_providers_list_answers_the_ways_in() {
+    let _g = SERIAL.lock().await;
+    let (_fake, _) = start_fake().await;
+    let (state, _dir) = state().await;
+    let list = |ctx: Option<&str>| {
+        let state = state.clone();
+        let p = ctx.map_or(json!({}), |c| json!({ "contextId": c }));
+        async move {
+            handle_providers_list(
+                &state,
+                &alice(),
+                task(uris::TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_1, p),
+            )
+            .await
+        }
+    };
+    let by = |v: &Value, p: &str| -> Value {
+        v["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["provider"] == p)
+            .cloned()
+            .unwrap()
+    };
+
+    // Google only, by an authorization code: Microsoft not configured.
+    let v = ok(&list(Some(CTX)).await);
+    assert_eq!(v["connectorsHeld"], 0);
+    assert_eq!(v["connectorLimit"], 8);
+    let google = by(&v, "google");
+    assert_eq!(google["available"], true);
+    assert_eq!(
+        google["flows"],
+        json!([{ "flow": "authorizationCode", "redirectKinds": ["loopback"], "builtIn": false }]),
+        "never a device code for Google (VTI-CAL-119)"
+    );
+    let ms = by(&v, "microsoft");
+    assert_eq!(ms["available"], false);
+    assert_eq!(ms["unavailableBecause"], "notConfigured");
+    assert_eq!(by(&v, "caldav")["available"], true);
+    let ics = by(&v, "icsBusy");
+    assert_eq!(ics["available"], true);
+    assert_eq!(ics["writes"], false);
+    assert_eq!(ics["readsBusy"], true);
+
+    // Microsoft with a public client: the device code recommended first.
+    with_microsoft_device(&state).await;
+    {
+        let mut cfg = state.config.write().await;
+        cfg.calendar.connectors.caldav_hosts = vec!["CalDAV.iCloud.com".into()];
+        let mut g = vta_config::OAuthClientConfig::new(
+            "google-web",
+            vec!["https://ext.chromiumapp.org/connectors".into()],
+        );
+        g.client_secret = Some("web-secret".into());
+        cfg.calendar.connectors.google = Some(vta_config::OAuthProviderConfig::from(g));
+    }
+    let v = ok(&list(None).await);
+    let ms = by(&v, "microsoft");
+    let flows: Vec<&str> = ms["flows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["flow"].as_str().unwrap())
+        .collect();
+    assert_eq!(flows, ["deviceCode", "authorizationCode"]);
+    assert_eq!(
+        by(&v, "google")["flows"][0]["redirectKinds"],
+        json!(["extension"])
+    );
+    assert_eq!(
+        by(&v, "caldav")["caldavHosts"],
+        json!(["caldav.icloud.com"])
+    );
+    let text = v.to_string();
+    for never in ["ms-client", "google-web", "web-secret", "contoso"] {
+        assert!(
+            !text.contains(never),
+            "{never} is never answered (VTI-CAL-125)"
+        );
+    }
+
+    // The operator turned CalDAV and iCalendar addresses off.
+    {
+        let mut cfg = state.config.write().await;
+        cfg.calendar.connectors.caldav = false;
+        cfg.calendar.connectors.ics_busy = false;
+    }
+    let v = ok(&list(None).await);
+    for p in ["caldav", "icsBusy"] {
+        assert_eq!(by(&v, p)["available"], false);
+        assert_eq!(by(&v, p)["unavailableBecause"], "disabledByOperator");
+    }
+
+    // A context the caller has no standing in.
+    assert_eq!(
+        code(&list(Some(OTHER)).await),
+        "vta/calendar/connectors/providers/list:notFound"
+    );
+}
+
+/// VTI-CAL-119: a way in the VTA cannot complete is refused as `flowUnavailable`; a device
+/// code takes no redirect.
+#[tokio::test]
+async fn vti_cal_119_a_way_in_that_cannot_be_completed_is_refused() {
+    let _g = SERIAL.lock().await;
+    let (fake, _) = start_fake().await;
+    let (state, _dir) = state().await;
+    let create = |p: Value| {
+        let state = state.clone();
+        async move { handle_create_v2(&state, &alice(), create_v2(p)).await }
+    };
+    let base = json!({ "contextId": CTX, "label": "Cal",
+                       "coverage": [{ "contextId": CTX, "write": "busy" }],
+                       "busy": { "enabled": true } });
+    let with = |extra: Value| {
+        let mut p = base.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p
+    };
+
+    // Google admits no calendar scope by a device code.
+    let out = create(with(json!({ "provider": "google", "flow": "deviceCode" }))).await;
+    assert_eq!(code(&out), "vta/calendar/connectors/create:flowUnavailable");
+
+    // Microsoft without a client allowing public client flows.
+    with_microsoft(&state).await;
+    let out = create(with(
+        json!({ "provider": "microsoft", "flow": "deviceCode" }),
+    ))
+    .await;
+    assert_eq!(code(&out), "vta/calendar/connectors/create:flowUnavailable");
+    assert_eq!(fake.lock().unwrap().ms_device_requests, 0);
+
+    // A device code with a redirect, or no redirect for a code, or no coverage.
+    with_microsoft_device(&state).await;
+    let out = create(with(json!({ "provider": "microsoft", "flow": "deviceCode",
+                                  "redirectUri": "http://127.0.0.1:5/cb" })))
+    .await;
+    assert_eq!(
+        code(&out),
+        "vta/calendar/connectors/create:parametersInvalid"
+    );
+    let out = create(with(json!({ "provider": "microsoft" }))).await;
+    assert_eq!(
+        code(&out),
+        "vta/calendar/connectors/create:parametersInvalid"
+    );
+    let mut no_coverage = with(json!({ "provider": "microsoft", "flow": "deviceCode" }));
+    no_coverage.as_object_mut().unwrap().remove("coverage");
+    let out = create(no_coverage).await;
+    assert_eq!(
+        code(&out),
+        "vta/calendar/connectors/create:parametersInvalid"
+    );
+
+    // Microsoft refuses: the app does not allow public client flows after all.
+    fake.lock().unwrap().ms_device_refuse = true;
+    let out = create(with(
+        json!({ "provider": "microsoft", "flow": "deviceCode" }),
+    ))
+    .await;
+    assert_eq!(code(&out), "vta/calendar/connectors/create:flowUnavailable");
+    assert!(
+        conn::all(&state.calendar_ks).await.unwrap().is_empty(),
+        "nothing recorded for an authorization the provider would not open"
+    );
+}
+
+/// VTI-CAL-120 – 122, 126: the VTA opens a device authorization, answers the user code once,
+/// keeps the device code sealed, polls no sooner than asked (slower after `slow_down`) and
+/// takes the grant itself.
+#[tokio::test]
+async fn vti_cal_120_the_vta_takes_a_device_code_grant_itself() {
+    let _g = SERIAL.lock().await;
+    let (fake, _) = start_fake().await;
+    let (state, _dir) = state().await;
+    with_microsoft_device(&state).await;
+    put_entry(
+        &state,
+        "evt_AAAAAAAAAAAAAAAA",
+        "Soldering night",
+        3,
+        "going",
+    )
+    .await;
+
+    let t0 = Utc::now();
+    let (id, p) = create_device(&state).await;
+    let d = &p["deviceAuthorization"];
+    assert_eq!(d["userCode"], "FJ3K8PLMN");
+    assert_eq!(d["verificationUri"], "https://microsoft.com/devicelogin");
+    assert_eq!(d["checkAfterSeconds"], 5);
+    assert!(p.get("authorization").is_none());
+    assert_eq!(p["connector"]["state"], "awaitingUser");
+    assert_eq!(p["connector"]["flow"], "deviceCode");
+
+    // Never recorded, answered again or shown (VTI-CAL-121).
+    let rec = stored(&state, &id).await;
+    for never in ["FJ3K8PLMN", "dc-secret-device-code"] {
+        assert!(!rec.contains(never), "{never} is not in the record");
+        assert!(!show_v2(&state, &id).await.to_string().contains(never));
+    }
+    // 0.1 reads it as authorizing.
+    let v1 = ok(&handle_show(
+        &state,
+        &alice(),
+        task(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_1,
+            json!({ "connectorId": id }),
+        ),
+    )
+    .await);
+    assert_eq!(v1["connector"]["state"], "authorizing");
+    assert!(v1["connector"].get("flow").is_none());
+
+    // Not before the interval.
+    conn::settle_one(&state, &id, t0 + Duration::seconds(2))
+        .await
+        .unwrap();
+    assert_eq!(fake.lock().unwrap().ms_device_polls, 0);
+    // Pending, then slow down: the interval grows by five seconds.
+    fake.lock()
+        .unwrap()
+        .ms_device_answers
+        .extend(["pending", "slow_down", "granted"]);
+    conn::settle_one(&state, &id, t0 + Duration::seconds(6))
+        .await
+        .unwrap();
+    conn::settle_one(&state, &id, t0 + Duration::seconds(12))
+        .await
+        .unwrap();
+    assert_eq!(fake.lock().unwrap().ms_device_polls, 2);
+    let c = conn::get(&state.calendar_ks, &id).await.unwrap().unwrap();
+    assert_eq!(c.device.as_ref().unwrap().interval_secs, 10);
+    // Ten seconds, not five, after the slow-down.
+    conn::settle_one(&state, &id, t0 + Duration::seconds(18))
+        .await
+        .unwrap();
+    assert_eq!(fake.lock().unwrap().ms_device_polls, 2);
+    conn::settle_one(&state, &id, t0 + Duration::seconds(23))
+        .await
+        .unwrap();
+    assert_eq!(fake.lock().unwrap().ms_device_polls, 3);
+
+    // Granted: active, the device code gone, writing begins.
+    let shown = show_v2(&state, &id).await;
+    assert_eq!(shown["state"], "active", "{shown:#}");
+    assert_eq!(shown["flow"], "deviceCode");
+    let c = conn::get(&state.calendar_ks, &id).await.unwrap().unwrap();
+    assert!(c.device.is_none());
+    assert_eq!(c.client_id.as_deref(), Some("ms-client"));
+    assert!(
+        state
+            .external_secrets_ks
+            .get_raw(format!("secret:cconn-device:{id}"))
+            .await
+            .unwrap()
+            .is_none(),
+        "the device code is erased once the grant is taken"
+    );
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    assert_eq!(ms_events(&fake).len(), 1, "written once granted");
+    // Polling has stopped (VTI-CAL-122).
+    conn::settle_one(&state, &id, Utc::now() + Duration::minutes(2))
+        .await
+        .unwrap();
+    assert_eq!(fake.lock().unwrap().ms_device_polls, 3);
+}
+
+/// VTI-CAL-122: a refused renewal leaves the earlier grant in use; a refused or lapsed first
+/// grant needs a grant again, with the outcome's class.
+#[tokio::test]
+async fn vti_cal_122_a_refused_device_authorization_keeps_or_needs_a_grant() {
+    let _g = SERIAL.lock().await;
+    let (fake, _) = start_fake().await;
+    let (state, _dir) = state().await;
+    with_microsoft_device(&state).await;
+
+    // A first grant that lapses.
+    let t0 = Utc::now();
+    let (lapsed, _) = create_device(&state).await;
+    conn::settle_one(&state, &lapsed, t0 + Duration::minutes(16))
+        .await
+        .unwrap();
+    let shown = show_v2(&state, &lapsed).await;
+    assert_eq!(shown["state"], "reauthorizationRequired");
+    assert_eq!(shown["lastFault"]["code"], "authorizationExpired");
+
+    // A first grant the principal declines.
+    let (declined, _) = create_device(&state).await;
+    fake.lock().unwrap().ms_device_answers.push_back("declined");
+    conn::settle_one(&state, &declined, Utc::now() + Duration::seconds(6))
+        .await
+        .unwrap();
+    let shown = show_v2(&state, &declined).await;
+    assert_eq!(shown["state"], "reauthorizationRequired");
+    assert_eq!(shown["lastFault"]["code"], "authorizationDenied");
+
+    // An active connector renewing by a device code, declined: still active on its grant.
+    let (id, st, _) = create_microsoft(&state, "busy").await;
+    ok(&complete(&state, &id, &st, json!({ "code": "good" })).await);
+    let renew = ok(&handle_update_v2(
+        &state,
+        &alice(),
+        update_v2(json!({ "connectorId": id, "reauthorize": { "flow": "deviceCode" } })),
+    )
+    .await);
+    assert_eq!(renew["connector"]["state"], "awaitingUser");
+    assert_eq!(renew["deviceAuthorization"]["userCode"], "FJ3K8PLMN");
+    fake.lock().unwrap().ms_device_answers.push_back("declined");
+    conn::settle_one(&state, &id, Utc::now() + Duration::seconds(6))
+        .await
+        .unwrap();
+    let shown = show_v2(&state, &id).await;
+    assert_eq!(shown["state"], "active", "{shown:#}");
+    assert_eq!(shown["lastFault"]["code"], "authorizationDenied");
+    assert_eq!(shown["flow"], "authorizationCode");
+    // 0.1 reads the new class as the nearest it has.
+    let v1 = ok(&handle_show(
+        &state,
+        &alice(),
+        task(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_1,
+            json!({ "connectorId": id }),
+        ),
+    )
+    .await);
+    assert_eq!(v1["connector"]["lastFault"]["code"], "grantRevoked");
+    // …and its grant still works.
+    put_entry(
+        &state,
+        "evt_AAAAAAAAAAAAAAAA",
+        "Soldering night",
+        3,
+        "going",
+    )
+    .await;
+    conn::settle_one(&state, &id, Utc::now() + Duration::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(ms_events(&fake).len(), 1);
+
+    // A device code is never offered for Google, on update either.
+    let (gid, _) = create_google(&state, "busy", false).await;
+    let out = handle_update_v2(
+        &state,
+        &alice(),
+        update_v2(json!({ "connectorId": gid, "reauthorize": { "flow": "deviceCode" } })),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/calendar/connectors/update:flowUnavailable");
+}
+
+/// A published calendar from tomorrow: a weekly series of three (the second moved by an
+/// override), a free event and a cancelled one, each with what the VTA must not keep.
+fn published_calendar() -> String {
+    let day = (Utc::now() + Duration::days(1))
+        .format("%Y%m%d")
+        .to_string();
+    let next = (Utc::now() + Duration::days(8))
+        .format("%Y%m%d")
+        .to_string();
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Example//EN\r\n\
+         BEGIN:VEVENT\r\nUID:standup\r\nSUMMARY:Private standup\r\nLOCATION:Room 4\r\n\
+         DTSTART:{day}T090000Z\r\nDTEND:{day}T093000Z\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\nEND:VEVENT\r\n\
+         BEGIN:VEVENT\r\nUID:standup\r\nRECURRENCE-ID:{next}T090000Z\r\n\
+         DTSTART:{next}T140000Z\r\nDTEND:{next}T143000Z\r\nEND:VEVENT\r\n\
+         BEGIN:VEVENT\r\nUID:lunch\r\nDTSTART:{day}T120000Z\r\nDTEND:{day}T130000Z\r\nTRANSP:TRANSPARENT\r\nEND:VEVENT\r\n\
+         BEGIN:VEVENT\r\nUID:gone\r\nDTSTART:{day}T150000Z\r\nDTEND:{day}T160000Z\r\nSTATUS:CANCELLED\r\nEND:VEVENT\r\n\
+         END:VCALENDAR\r\n"
+    )
+}
+
+async fn sealed_address(state: &AppState, address: &str) -> String {
+    let key = state.wrapping_cache.generate().await;
+    vta_sdk::sealed_transfer::seal_calendar_ics_address(&key.public_did, address)
+        .await
+        .unwrap()
+}
+
+/// VTI-CAL-123, 124, 126: busy time from a private iCalendar address — sealed, checked to be a
+/// calendar, never answered or recorded, read for times alone, writing nothing.
+#[tokio::test]
+async fn vti_cal_123_busy_time_from_a_private_ics_address() {
+    let _g = SERIAL.lock().await;
+    let (fake, base) = start_fake().await;
+    let (state, _dir) = state().await;
+    fake.lock().unwrap().ics_body = published_calendar();
+    let address = format!("{base}/ics/cal.ics");
+    let create = |p: Value| {
+        let state = state.clone();
+        async move { handle_create_v2(&state, &alice(), create_v2(p)).await }
+    };
+    let ics_create = |sealed: String| {
+        json!({ "contextId": CTX, "provider": "icsBusy", "label": "Personal",
+                "busy": { "enabled": true }, "ics": { "sealedAddress": sealed } })
+    };
+
+    // What an icsBusy connector does not take.
+    let sealed = sealed_address(&state, &address).await;
+    let mut p = ics_create(sealed.clone());
+    p["coverage"] = json!([{ "contextId": CTX, "write": "busy" }]);
+    assert_eq!(
+        code(&create(p).await),
+        "vta/calendar/connectors/create:parametersInvalid"
+    );
+    let mut p = ics_create(sealed.clone());
+    p["busy"] = json!({ "enabled": false });
+    assert_eq!(
+        code(&create(p).await),
+        "vta/calendar/connectors/create:parametersInvalid"
+    );
+    let mut p = ics_create(sealed.clone());
+    p["flow"] = json!("deviceCode");
+    assert_eq!(
+        code(&create(p).await),
+        "vta/calendar/connectors/create:parametersInvalid"
+    );
+    // Sealed as a password rather than an address; not HTTPS.
+    let pw = sealed_password(&state, "https://caldav.example/", "ada", "x").await;
+    assert_eq!(
+        code(&create(ics_create(pw)).await),
+        "vta/calendar/connectors/create:secretInvalid"
+    );
+    let ftp = sealed_address(&state, "ftp://calendar.example/cal.ics").await;
+    assert_eq!(
+        code(&create(ics_create(ftp)).await),
+        "vta/calendar/connectors/create:endpointInvalid"
+    );
+    // An address answering a page, not a calendar.
+    let page = sealed_address(&state, &format!("{base}/ics/page.html")).await;
+    assert_eq!(
+        code(&create(ics_create(page)).await),
+        "vta/calendar/connectors/create:addressRejected"
+    );
+    // Turned off by the operator.
+    state.config.write().await.calendar.connectors.ics_busy = false;
+    assert_eq!(
+        code(&create(ics_create(sealed.clone())).await),
+        "vta/calendar/connectors/create:providerUnavailable"
+    );
+    state.config.write().await.calendar.connectors.ics_busy = true;
+
+    // Created, through a redirect the provider answers with.
+    let moved = sealed_address(&state, &format!("{base}/ics/moved.ics")).await;
+    let made = ok(&create(ics_create(moved)).await);
+    let id = made["connector"]["connectorId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(made["connector"]["state"], "active");
+    assert_eq!(made["connector"]["provider"], "icsBusy");
+    assert_eq!(made["connector"]["coverage"], json!([]));
+    assert!(made["connector"].get("flow").is_none());
+    for text in [made.to_string(), stored(&state, &id).await] {
+        assert!(
+            !text.contains("/ics/"),
+            "the address is never answered or recorded"
+        );
+    }
+
+    // Read for times alone: the series (one moved), not the free or cancelled events.
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    let counted = conn::busy_counted(&state.calendar_ks, CTX).await.unwrap();
+    let hours: Vec<String> = counted
+        .iter()
+        .map(|(s, _)| s.format("%H:%M").to_string())
+        .collect();
+    assert_eq!(hours, ["09:00", "14:00", "09:00"], "{counted:?}");
+    {
+        let f = fake.lock().unwrap();
+        assert!(
+            f.google.is_empty() && f.ms_events.is_empty() && f.dav.is_empty(),
+            "writes nothing"
+        );
+    }
+    let read = state
+        .calendar_ks
+        .get_raw(format!("cconnb:{id}"))
+        .await
+        .unwrap()
+        .unwrap();
+    let read = String::from_utf8_lossy(&read).to_string();
+    for never in ["standup", "Private", "Room 4"] {
+        assert!(!read.contains(never), "only times are kept (VTI-CAL-124)");
+    }
+
+    // Not a 0.1 connector: 0.1 neither lists nor shows it.
+    let v1 = ok(&handle_list(
+        &state,
+        &alice(),
+        task(uris::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_1, json!({})),
+    )
+    .await);
+    assert!(v1["connectors"].as_array().unwrap().is_empty());
+    let v2 = ok(&handle_list_v2(
+        &state,
+        &alice(),
+        task(uris::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_2, json!({})),
+    )
+    .await);
+    assert_eq!(v2["connectors"].as_array().unwrap().len(), 1);
+    let out = handle_show(
+        &state,
+        &alice(),
+        task(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_1,
+            json!({ "connectorId": id }),
+        ),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/calendar/connectors/show:notFound");
+
+    // Update: what it does not take, and a replaced address.
+    let up = |p: Value| {
+        let state = state.clone();
+        async move { handle_update_v2(&state, &alice(), update_v2(p)).await }
+    };
+    let out = up(json!({ "connectorId": id,
+                         "coverage": [{ "contextId": CTX, "write": "busy" }] }))
+    .await;
+    assert_eq!(
+        code(&out),
+        "vta/calendar/connectors/update:parametersInvalid"
+    );
+    let page = sealed_address(&state, &format!("{base}/ics/page.html")).await;
+    let out = up(json!({ "connectorId": id, "icsAddress": page })).await;
+    assert_eq!(code(&out), "vta/calendar/connectors/update:addressRejected");
+    let ftp = sealed_address(&state, "ftp://calendar.example/cal.ics").await;
+    let out = up(json!({ "connectorId": id, "icsAddress": ftp })).await;
+    assert_eq!(code(&out), "vta/calendar/connectors/update:endpointInvalid");
+
+    // The address stops answering: a new one is needed.
+    fake.lock().unwrap().ics_gone = true;
+    conn::settle_one(&state, &id, Utc::now() + Duration::minutes(61))
+        .await
+        .unwrap();
+    let shown = show_v2(&state, &id).await;
+    assert_eq!(shown["state"], "reauthorizationRequired");
+    assert_eq!(shown["lastFault"]["code"], "addressRejected");
+    assert!(
+        conn::busy_counted(&state.calendar_ks, CTX)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    fake.lock().unwrap().ics_gone = false;
+    let fresh = sealed_address(&state, &address).await;
+    let replaced = ok(&up(json!({ "connectorId": id, "icsAddress": fresh })).await);
+    assert_eq!(replaced["connector"]["state"], "active");
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    assert_eq!(
+        conn::busy_counted(&state.calendar_ks, CTX)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // Removed (through remove/0.1, the only version), with nothing left behind.
+    let removed = handle_remove(
+        &state,
+        &alice(),
+        task(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_1,
+            json!({ "connectorId": id }),
+        ),
+    )
+    .await;
+    assert_eq!(body(&removed)["payload"]["connector"]["state"], "removing");
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    assert!(conn::get(&state.calendar_ks, &id).await.unwrap().is_none());
+    assert!(
+        state
+            .external_secrets_ks
+            .get_raw(format!("secret:cconn:{id}"))
+            .await
+            .unwrap()
+            .is_none(),
+        "the address is erased"
+    );
 }

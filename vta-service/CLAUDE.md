@@ -1293,10 +1293,23 @@ When adding a flow, add it here and a line to the root index.
   `vta-cli-common/src/commands/calendar.rs`.
 - **Docs**: `docs/02-vta/calendar.md`.
 
-### Calendar connectors (`vta/calendar/connectors/*/0.1`)
+### Calendar connectors (`vta/calendar/connectors/*`)
 - **What**: calendars at Google, Microsoft or a CalDAV server the VTA writes the principal's
-  events into and reads busy time from (VTI-CAL-100 – 118): `create`, `authorize/complete`,
-  `list`, `show`, `update`, `remove`. `pnm calendar connectors …`.
+  events into and reads busy time from, or a private iCal address read for busy time alone
+  (`icsBusy`) (VTI-CAL-100 – 126): `providers/list`, `create`, `authorize/complete`, `list`,
+  `show`, `update`, `remove`. `create`/`list`/`show`/`update` served at 0.2 and 0.1 (the
+  browser extension's; `to_wire_v1` hides `icsBusy` and maps `awaitingUser` and the new faults).
+  `pnm calendar connect` (guided) and `pnm calendar connectors …`.
+- **Ways in** (VTI-CAL-119 – 125): `providers/list` answers only what can be completed — never a
+  device code for Google; a Microsoft device code only for a client with `device_code = true`
+  (Entra "Allow public client flows"). The VTA polls the token endpoint itself (`poll_device`,
+  from `watch_device` and the sweeper, under `pass_lock`, never sooner than `next_poll_at`); the
+  user code is answered once and never stored (create/update 0.2 are in `BEARER_RESPONSES`); the
+  device code is wrapped at `cconn-device:<id>`. A refused or lapsed **renewal** restores the
+  earlier state and keeps the earlier grant (VTI-CAL-122). An `icsBusy` address arrives only as
+  `SealedPayloadV1::CalendarIcsAddress`, is kept as the credential, never answered or audited,
+  and is read by `ics_pass` (`ics.rs`: times only, a bounded RRULE subset). DIVERGENCE: there is
+  no `remove/0.2`, so `remove/0.1` answers an `icsBusy` connector in the 0.2 shape.
 - **Invariants**: the connection lives in the VTA. Never answer, log, audit or export a
   credential, a code, a PKCE verifier or the provider account's name or address (VTI-CAL-106) —
   `Connector::to_wire` omits them and audit names the connector only. Credentials are wrapped

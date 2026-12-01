@@ -174,13 +174,31 @@ digest = "sha256:542ac36c177bc912c92086b68f392f3fb0a08fe72753863fba3760a5d242227
 slug = "vta/calendar/connectors/create"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/calendar/connectors/create/0.1"
-digest = "sha256:0fefeedf2212c9ca1311fdba1972662c8e1929a8d0f2a6e3232b14f18c8aef0b"
+digest = "sha256:63d98ff5d86d5de8ac681b8353c3f235caa3f1aa6b7b4872a5b3f7ce4f02f02c"
+
+[[task]]
+slug = "vta/calendar/connectors/create"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vta/calendar/connectors/create/0.2"
+digest = "sha256:156ee9847af9511f3492b121383bf674629f0ae91d72b0a678500129651e1806"
 
 [[task]]
 slug = "vta/calendar/connectors/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/calendar/connectors/list/0.1"
-digest = "sha256:64dd6ef9606081be091a77341e3f448a4cfc9f9c737097c2736b8992586a2b49"
+digest = "sha256:a30ab380d4b103f2131601b1bea8ba89b185ee9ad92be4a91034e7f85601ff25"
+
+[[task]]
+slug = "vta/calendar/connectors/list"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vta/calendar/connectors/list/0.2"
+digest = "sha256:e7dfdd1a5e5cb10230d35e9bd27eafc9e9ad77ae4d1080f8de6d20fb66779ce5"
+
+[[task]]
+slug = "vta/calendar/connectors/providers/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/calendar/connectors/providers/list/0.1"
+digest = "sha256:6a16017a00afbaa8db58ca6dbb110b1ff5ed4592ea6f7cb4c7fe6d2ea1d314ea"
 
 [[task]]
 slug = "vta/calendar/connectors/remove"
@@ -192,13 +210,25 @@ digest = "sha256:2905ffd68512f846a9744dd108ae1b67c347d6d1a5c177c09dcf91c151fd6da
 slug = "vta/calendar/connectors/show"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/calendar/connectors/show/0.1"
-digest = "sha256:891af530ffb03ea2760da23090ea7ae17719e889a91dfcc4efbaa28d499b5695"
+digest = "sha256:f61a87a3268bad0d4292c0f0897f8b9e072d7475fa75ab4a88e8d5ba8fbad2eb"
+
+[[task]]
+slug = "vta/calendar/connectors/show"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vta/calendar/connectors/show/0.2"
+digest = "sha256:241745022d3b5665fb2f71a9aefb76cbccdc949d4674a1ec6156ad6122847a97"
 
 [[task]]
 slug = "vta/calendar/connectors/update"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/calendar/connectors/update/0.1"
-digest = "sha256:e79d3bae1a2d80c42136b87686705fb64487e2e08a98a916fa64033715602b67"
+digest = "sha256:97b5245a7163dd48eb3d30173d72040d58649790fe7e242bc9527d8c971a92d0"
+
+[[task]]
+slug = "vta/calendar/connectors/update"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vta/calendar/connectors/update/0.2"
+digest = "sha256:837223b8201d01184b06edd914513fa7eca024dda5f9fc3d2dcf34952b41057a"
 
 [[task]]
 slug = "vta/calendar/export"

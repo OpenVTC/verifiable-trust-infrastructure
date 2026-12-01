@@ -2810,6 +2810,7 @@ pub const TASK_VTA_CALENDAR_AGENDA_LIST_0_1: &str =
     <vti_specs::vta::calendar::agenda::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/calendar/connectors/create/0.1` — connect the principal's calendar to a provider calendar (Google, Microsoft or CalDAV), choosing what is written per community and whether free/busy is read back (VTI-CAL-100 – 118).
+#[allow(deprecated)] // superseded by 0.2, still served (the browser plugin sends 0.1)
 pub const TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_1: &str =
     <vti_specs::vta::calendar::connectors::create::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
@@ -2818,16 +2819,39 @@ pub const TASK_VTA_CALENDAR_CONNECTORS_AUTHORIZE_COMPLETE_0_1: &str =
     <vti_specs::vta::calendar::connectors::authorize::complete::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/calendar/connectors/list/0.1` — the principal's calendar connectors the caller may see; never a credential.
+#[allow(deprecated)] // superseded by 0.2, still served (the browser plugin sends 0.1)
 pub const TASK_VTA_CALENDAR_CONNECTORS_LIST_0_1: &str =
     <vti_specs::vta::calendar::connectors::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/calendar/connectors/show/0.1` — one calendar connector; never a credential.
+#[allow(deprecated)] // superseded by 0.2, still served (the browser plugin sends 0.1)
 pub const TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_1: &str =
     <vti_specs::vta::calendar::connectors::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/calendar/connectors/update/0.1` — change a connector's label, write modes or free/busy choice, ask for a new grant, or replace a CalDAV password.
+#[allow(deprecated)] // superseded by 0.2, still served (the browser plugin sends 0.1)
 pub const TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_1: &str =
     <vti_specs::vta::calendar::connectors::update::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/connectors/create/0.2` — connect the principal's calendar: Google, Microsoft (an authorization code or a device code), CalDAV, or busy read from a private iCalendar address (VTI-CAL-100 – 126).
+pub const TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_2: &str =
+    <vti_specs::vta::calendar::connectors::create::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/connectors/list/0.2` — the principal's calendar connectors the caller may see, with the way each was signed in; never a credential.
+pub const TASK_VTA_CALENDAR_CONNECTORS_LIST_0_2: &str =
+    <vti_specs::vta::calendar::connectors::list::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/connectors/show/0.2` — one calendar connector; never a credential.
+pub const TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2: &str =
+    <vti_specs::vta::calendar::connectors::show::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/connectors/update/0.2` — change a connector, ask for a new grant by either flow, or replace a CalDAV password or an iCalendar address.
+pub const TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_2: &str =
+    <vti_specs::vta::calendar::connectors::update::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/connectors/providers/list/0.1` — the providers this VTA offers and the ways in to each, so a client offers only what can be completed (VTI-CAL-119, 125); never a client id or secret.
+pub const TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_1: &str =
+    <vti_specs::vta::calendar::connectors::providers::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/calendar/connectors/remove/0.1` — remove a connector: the VTA deletes the calendar it created at the provider, revokes the grant where it can and erases the credential (VTI-CAL-116).
 pub const TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_1: &str =
@@ -3494,6 +3518,11 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_1,
     TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_1,
     TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_1,
+    TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_2,
+    TASK_VTA_CALENDAR_CONNECTORS_LIST_0_2,
+    TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2,
+    TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_2,
+    TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_1,
     // Events hosted by a person (vta/events/*)
     TASK_VTA_EVENTS_CREATE_0_1,
     TASK_VTA_EVENTS_UPDATE_0_1,

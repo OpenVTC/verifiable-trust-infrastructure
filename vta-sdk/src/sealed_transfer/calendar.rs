@@ -7,6 +7,10 @@
 //! seal, so a bundle sealed for one account cannot be replayed into a
 //! connector for another: the VTA refuses a bundle whose `endpoint` or
 //! `username` differs from the request's.
+//!
+//! The private iCalendar address of an `icsBusy` connector (`create/0.2`
+//! `ics.sealedAddress`, `update/0.2` `icsAddress`; VTI-CAL-124) is sealed the
+//! same way: whoever holds it reads the calendar, so it is a credential.
 
 use serde::{Deserialize, Serialize};
 
@@ -53,9 +57,67 @@ pub async fn seal_calendar_credential(
     username: &str,
     password: &str,
 ) -> Result<String, super::SealedTransferError> {
+    seal(
+        wrapping_did_key,
+        super::SealedPayloadV1::CalendarCredential(Box::new(CalendarCredentialPayload {
+            endpoint: endpoint.to_string(),
+            username: username.to_string(),
+            password: password.to_string(),
+        })),
+    )
+    .await
+}
+
+/// The payload of
+/// [`SealedPayloadV1::CalendarIcsAddress`](super::SealedPayloadV1::CalendarIcsAddress).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CalendarIcsAddressPayload {
+    /// The private iCalendar address (`https://` or `webcal://`).
+    pub address: String,
+}
+
+impl Drop for CalendarIcsAddressPayload {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.address);
+    }
+}
+
+/// Written by hand so the address never reaches a log (VTI-CAL-124).
+impl std::fmt::Debug for CalendarIcsAddressPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalendarIcsAddressPayload")
+            .field("address", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Seal a private iCalendar address in the client to `wrapping_did_key` (the
+/// `wrappingKey` of a fresh `keys/import-wrapping-key/0.1` answer). Returns the
+/// armor `ics.sealedAddress` / `icsAddress` carries (VTI-CAL-124).
+///
+/// # Errors
+/// The wrapping key is not an Ed25519 `did:key`, or sealing fails.
+pub async fn seal_calendar_ics_address(
+    wrapping_did_key: &str,
+    address: &str,
+) -> Result<String, super::SealedTransferError> {
+    seal(
+        wrapping_did_key,
+        super::SealedPayloadV1::CalendarIcsAddress(Box::new(CalendarIcsAddressPayload {
+            address: address.to_string(),
+        })),
+    )
+    .await
+}
+
+async fn seal(
+    wrapping_did_key: &str,
+    payload: super::SealedPayloadV1,
+) -> Result<String, super::SealedTransferError> {
     use super::{
-        AssertionProof, InMemoryNonceStore, ProducerAssertion, SealedPayloadV1, armor,
-        generate_ed25519_keypair, seal_payload,
+        AssertionProof, InMemoryNonceStore, ProducerAssertion, armor, generate_ed25519_keypair,
+        seal_payload,
     };
     let recipient = affinidi_crypto::did_key::did_key_to_ed25519_pub(wrapping_did_key)
         .and_then(|ed| affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(&ed))
@@ -68,11 +130,6 @@ pub async fn seal_calendar_credential(
     let mut bundle_id = [0u8; 16];
     getrandom::fill(&mut bundle_id)
         .map_err(|e| super::SealedTransferError::Hpke(format!("no randomness: {e}")))?;
-    let payload = SealedPayloadV1::CalendarCredential(Box::new(CalendarCredentialPayload {
-        endpoint: endpoint.to_string(),
-        username: username.to_string(),
-        password: password.to_string(),
-    }));
     let bundle = seal_payload(
         &recipient,
         bundle_id,
@@ -101,5 +158,13 @@ mod tests {
         let shown = format!("{p:?}");
         assert!(!shown.contains("hunter2"));
         assert!(!shown.contains("ada@example.com"));
+    }
+
+    #[test]
+    fn the_ics_address_never_reaches_debug() {
+        let p = CalendarIcsAddressPayload {
+            address: "https://p01-caldav.icloud.com/published/2/SECRET".into(),
+        };
+        assert!(!format!("{p:?}").contains("SECRET"));
     }
 }

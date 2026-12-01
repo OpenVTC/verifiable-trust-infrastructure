@@ -28,7 +28,10 @@ pub use bundle::{
     IssuedCredentialBundle, LabeledKey, MessagingBridgeCredentialsBundle, ProducerAssertion,
     RawPrivateKey, SealedBundle, SealedPayloadV1, SeedMnemonicBundle,
 };
-pub use calendar::{CalendarCredentialPayload, seal_calendar_credential};
+pub use calendar::{
+    CalendarCredentialPayload, CalendarIcsAddressPayload, seal_calendar_credential,
+    seal_calendar_ics_address,
+};
 pub use chunk::{ChunkPlaintext, MAX_PAYLOAD_FRAGMENT, VERSION};
 pub use error::SealedTransferError;
 pub use external::{ExternalCredentialPayload, ExternalSecretPayload, PresignedEntry};

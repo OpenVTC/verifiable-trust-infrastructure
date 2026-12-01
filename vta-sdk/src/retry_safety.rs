@@ -680,6 +680,21 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
         trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_1,
         RetrySafe,
     ),
+    // 0.2 (VTI-CAL-119 – 126), classed as 0.1 is. A create answering a device authorization
+    // is still Keyed: a repeat must not open a second, and its user code is never recorded
+    // for redelivery (VTI-CAL-121) — a redelivery is absorbed with no body, never replayed.
+    (trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_2, ReadOnly),
+    (trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2, ReadOnly),
+    (trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_2, Keyed),
+    (
+        trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_2,
+        RetrySafe,
+    ),
+    // What this VTA offers: reads configuration and counts connectors.
+    (
+        trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_1,
+        ReadOnly,
+    ),
     // ── Events hosted by a person (`vta/events/*`, VTI-PEV-001 – 043) ─────
     // Reads of what the VTA holds.
     (trust_tasks::TASK_VTA_EVENTS_LIST_0_1, ReadOnly),

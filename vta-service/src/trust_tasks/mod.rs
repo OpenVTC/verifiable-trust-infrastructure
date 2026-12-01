@@ -767,10 +767,14 @@ fn carries_personal_state(type_uri: &str) -> bool {
 ///   presented;
 /// - a calendar connector's `authorization.state` (`create`, `update`), which binds
 ///   the grant: the VTA keeps it only as its digest (VTI-CAL-101), so the replay record
-///   must not hold it either.
+///   must not hold it either; and at 0.2 a `deviceAuthorization.userCode`, which admits
+///   whoever enters it to the grant and is answered once, never recorded for redelivery
+///   (VTI-CAL-121).
 const BEARER_RESPONSES: &[&str] = &[
     vta_sdk::trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_1,
     vta_sdk::trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_1,
+    vta_sdk::trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_2,
+    vta_sdk::trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_2,
     vta_sdk::trust_tasks::TASK_BACKUP_INITIATE_EXPORT_1_1,
     vta_sdk::trust_tasks::TASK_BACKUP_INITIATE_IMPORT_1_1,
     vta_sdk::protocols::credential_exchange::PENDING_APPROVE,
@@ -3322,6 +3326,19 @@ dispatch_table! {
         [ Mutating Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_1 => calendar_connectors::handle_remove
         [ Mutating None false ],
+    // 0.2 (VTI-CAL-119 – 126): create and update also ingest a sealed iCalendar address and
+    // open a device authorization whose user code is answered once (`BEARER_RESPONSES`);
+    // providers/list answers what this VTA offers, never a client id or secret.
+    vta_sdk::trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_2 => calendar_connectors::handle_create_v2
+        [ Mutating Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_2 => calendar_connectors::handle_list_v2
+        [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2 => calendar_connectors::handle_show_v2
+        [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_2 => calendar_connectors::handle_update_v2
+        [ Mutating Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_1 => calendar_connectors::handle_providers_list
+        [ None Metadata false ],
     // ─── Events hosted by a person (`vta/events/*`, VTI-PEV-001 – 043) ────
     // The principal's client manages the events this VTA holds under a persona; classes as
     // each specification declares them. An event discloses its own metadata.
