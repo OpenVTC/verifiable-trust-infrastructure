@@ -30,7 +30,7 @@ vti-common = { path = "../vti-common", version = "0.74" }
 # The keyspace names (`HCP_*`), so no keyspace is named by a literal here.
 vta-keyspaces = { path = "../vta-keyspaces", version = "0.48" }
 # The chained audit sink the `hcp.*` events are written to (hcp.md §7).
-vta-audit = { path = "../vta-audit", version = "0.45" }
+vta-audit = { path = "../vta-audit", version = "0.46" }
 # `AuditLogEntry`, the flat audit row `events::rebuild_index` also reads.
 vta-sdk = { path = "../vta-sdk", version = "0.98" }
 async-trait = { workspace = true }
