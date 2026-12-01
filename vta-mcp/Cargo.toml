@@ -78,3 +78,8 @@ multibase = { workspace = true, optional = true }
 
 [lints]
 workspace = true
+
+# `vta-service` is named only so the `hcp-e2e` feature can turn on
+# `vta-service/hcp` for the end-to-end test VTA; no code here imports it.
+[package.metadata.cargo-machete]
+ignored = ["vta-service"]
