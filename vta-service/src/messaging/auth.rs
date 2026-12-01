@@ -134,6 +134,14 @@ pub(crate) async fn resolve_trust_task_sender(
             ceremony::ceremony_claims(sender_did),
             Standing::ZeroAuthority,
         )),
+        // The same client asking which `hcp/*` tasks are served (hcp.md §9.4,
+        // decision 26): discovery, answered with only what a caller without an
+        // ACL entry may invoke (`hcp::stranger_may_invoke`).
+        #[cfg(feature = "hcp")]
+        Some(uri) if crate::trust_tasks::hcp::is_context_client_discovery(uri) => Ok((
+            ceremony::ceremony_claims(sender_did),
+            Standing::ZeroAuthority,
+        )),
         Some(uri) if crate::trust_tasks::credential_exchange::is_counterparty_task(uri) => {
             tracing::debug!(
                 sender = %sender_did,

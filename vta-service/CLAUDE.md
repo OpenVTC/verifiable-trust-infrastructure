@@ -1410,7 +1410,7 @@ When adding a flow, add it here and a line to the root index.
 - **Invariants to preserve**: the agent client holds **no ACL entry** and is
   admitted only through `hcp::is_context_client_task` (grants/request,
   entries/query, the notice acknowledgement), after the ACL refused it, on a
-  zero-authority claim — never `PUBLIC_URIS`. Keyring's tasks (governance and a
+  zero-authority claim — never `PUBLIC_URIS`. It may also ask `trust-task-discovery/0.4` (`hcp::is_context_client_discovery`), which tells a caller the ACL does not know only `hcp::stranger_may_invoke` — never widen that to every served task. Keyring's tasks (governance and a
   tokenless `entries/create`) need an unrestricted admin (`is_super_admin`,
   through `act_scope()`) and then `ManagementAuthority::from_enrolled_admin`
   against the resolved Management Client (`hcp::management_client`, the DID a

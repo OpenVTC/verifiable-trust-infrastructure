@@ -145,6 +145,25 @@ pub(crate) fn is_context_client_task(type_uri: &str) -> bool {
     uri == TASK_HCP_GRANTS_REQUEST_0_1 || uri == TASK_HCP_ENTRIES_QUERY_0_1 || is_notice_answer(uri)
 }
 
+/// Whether `type_uri` is `trust-task-discovery/0.4`, which the agent client —
+/// holding no ACL entry — asks to learn the `hcp/*` tasks this VTA serves
+/// (hcp.md §9.4, decision 26: they are advertised through discovery, and there
+/// is no HCP discovery document before V2). Admitted beside
+/// [`is_context_client_task`], on the same zero-authority claim; a caller with
+/// no ACL entry is answered [`stranger_may_invoke`] only.
+pub(crate) fn is_context_client_discovery(type_uri: &str) -> bool {
+    bare(type_uri) == vta_sdk::trust_tasks::TASK_TRUST_TASK_DISCOVERY_0_4
+}
+
+/// The served tasks a caller with no ACL entry is told of in a discovery
+/// answer: the `hcp/*` tasks, discovery itself, and the public tasks
+/// (`PUBLIC_URIS`). An ACL holder is told every served task, as before.
+pub(crate) fn stranger_may_invoke(type_uri: &str) -> bool {
+    type_uri.starts_with("https://trusttasks.org/spec/hcp/")
+        || is_context_client_discovery(type_uri)
+        || super::is_public_task(type_uri)
+}
+
 /// Whether `type_uri` is a client's acknowledgement of a `hcp/grants/revoked`
 /// notice: its `#response`. The spine dispatches it rather than dropping it as
 /// a reply nobody waits on (a notice is retried for up to 24 hours, long after

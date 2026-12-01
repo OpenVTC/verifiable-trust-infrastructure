@@ -39,13 +39,26 @@ use super::helpers::{parse_payload, success_response};
 /// none: a client believes a task is available and finds out on a live call,
 /// which on DIDComm is a 30-second timeout with no explanation.
 pub(super) async fn handle_trust_task_discovery(
-    _state: &AppState,
-    _auth: &AuthClaims,
+    #[cfg_attr(not(feature = "hcp"), allow(unused))] state: &AppState,
+    #[cfg_attr(not(feature = "hcp"), allow(unused))] auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
     #[allow(deprecated)] // 0.3 is superseded, and still answered
     use trust_tasks_rs::specs::trust_task_discovery::v0_3;
     use trust_tasks_rs::specs::trust_task_discovery::v0_4;
+
+    #[allow(unused_mut)]
+    let mut served = super::dispatched_uris();
+    // The HCP agent client reaches discovery with no ACL entry (hcp.md §9.4):
+    // a caller the ACL does not know is told only what it may invoke. A store
+    // error tells it the same — never more.
+    #[cfg(feature = "hcp")]
+    if !matches!(
+        vti_common::acl::get_acl_entry(&state.acl_ks, &auth.did).await,
+        Ok(Some(_))
+    ) {
+        served.retain(|u| super::hcp::stranger_may_invoke(u));
+    }
 
     if doc.type_uri.for_routing().to_string() == discovery::DISCOVERY_V0_3 {
         #[allow(deprecated)]
@@ -53,19 +66,13 @@ pub(super) async fn handle_trust_task_discovery(
             Ok(r) => r,
             Err(resp) => return resp,
         };
-        return success_response(
-            &doc,
-            discovery::respond_v0_3(super::dispatched_uris(), &req),
-        );
+        return success_response(&doc, discovery::respond_v0_3(served, &req));
     }
     let req: v0_4::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    success_response(
-        &doc,
-        discovery::respond_v0_4(super::dispatched_uris(), &req),
-    )
+    success_response(&doc, discovery::respond_v0_4(served, &req))
 }
 
 #[cfg(test)]
