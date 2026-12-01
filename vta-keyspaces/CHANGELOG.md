@@ -2,6 +2,88 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.49.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.48.0...vta-keyspaces-v0.49.0) — 2026-12-01
+
+
+### Added
+
+- **vta**: Connector ways in — Microsoft device code, provider discovery and busy from a private iCal address (VTI-CAL-119 – 126) ([#2972](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2972))
+
+Pins and serves vta/calendar/connectors/{create,list,show,update}/0.2 and
+  providers/list/0.1 beside the 0.1 tasks the browser extension still sends,
+  and adds `pnm calendar connect`, a guided wizard over them.
+
+  - providers/list (VTI-CAL-119, 125): each provider, whether it is available
+    and why not, its ways in in the order recommended (a Microsoft device code
+    first where a client allows it), the redirect kinds an authorization code
+    accepts, whether a built-in client stands behind a way, and CalDAV's hosts.
+    Never a client id or secret. Never a device code for Google.
+  - Microsoft device code (VTI-CAL-120 – 122): `flow: deviceCode` opens a
+    device authorization for the connector scopes alone, only for a client with
+    `device_code = true` (Entra "Allow public client flows"; vta-config
+    `OAuthClientConfig::device_code`, `BuiltinClient::with_device_code`). The
+    user code is answered once and never recorded — create/update 0.2 are in
+    BEARER_RESPONSES — and the device code is wrapped at
+    `cconn-device:<id>` in external_secrets (excluded from backups). The
+    connector shows `awaitingUser` while the VTA polls the token endpoint
+    itself, never sooner than its interval and five seconds slower after each
+    `slow_down`, from a per-connector watcher and the sweeper's minute. A
+    refused or lapsed first grant goes `reauthorizationRequired` with
+    `authorizationDenied` / `authorizationExpired`; a refused renewal restores
+    the earlier state and keeps the earlier grant.
+  - icsBusy (VTI-CAL-123, 124): busy time from a private iCalendar address,
+    writing nothing. The address arrives only sealed — new additive variant
+    `SealedPayloadV1::CalendarIcsAddress`, `seal_calendar_ics_address` — is
+    kept as the connector's credential, and is never answered, logged, audited,
+    exported or backed up. HTTPS only (webcal:// read as https://, up to three
+    redirects each checked); anything not an iCalendar object is
+    `addressRejected`. A new reader (`calendar_connectors/ics.rs`) keeps only
+    each event's times and free/cancelled marks and expands a bounded RRULE
+    subset in the event's own zone (DAILY/WEEKLY/MONTHLY/YEARLY, INTERVAL,
+    COUNT, UNTIL, BYDAY incl. monthly ordinals, BYMONTHDAY, EXDATE,
+    RECURRENCE-ID overrides); any other rule counts its first instance only.
+    `[calendar.connectors] ics_busy` (default on).
+  - Audit (VTI-CAL-126): calendar.connector.device.open,
+    calendar.connector.device.outcome and calendar.connector.address.replace,
+    by connector id and provider only.
+  - 0.1 compatibility: a 0.1 caller never sees an icsBusy connector, reads
+    `awaitingUser` as `authorizing`, and reads the new fault classes as the
+    nearest 0.1 has.
+  - Divergence: there is no remove/0.2, and remove/0.1's connector cannot name
+    `icsBusy`; such a connector is removed and answered in the 0.2 connector
+    shape (checked against show/0.2's schema) until remove/0.2 is published.
+    Recorded in the specification's divergence register.
+
+- **hcp**: Serve hcp/directives/set (A7) ([#2956](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2956))
+
+The VTA now serves hcp/directives/set/0.1 behind the `hcp` feature, pulled
+  forward from V1 so Keyring can set "Answers on" against a real VTA.
+
+  - Pins hcp/directives/set 0.1 in vti-specs-hcp.
+  - vta-hcp: `directives::set` stores the directive the Management Client
+    sets for the person (HCP 6.4). The provider sets `directiveId`, `setBy`
+    (`context-subject`) and `createdAt`. Absent `categories` and `operators`
+    stay absent. `directive.set` is recorded before the directive is stored,
+    failing closed (VTI-AUD-003, HCP 8.4), with `directiveId`, `action`,
+    `effect`, `categories`, `operators` and `setBy`, never the `text`
+    (VTI-AUD-005); hcp/audit/read shows it.
+  - Every hcp/entries/query result carries, as a list, each directive whose
+    operators match the client's Client Operator (a DNS domain by host or
+    subdomain, anything else exactly, as for standing rules, HCP 6.3) and
+    whose categories include a disclosed entry's category, either absent
+    meaning every (HCP 6.4, 5.2.1).
+  - `HcpProvider::set_directive` has a default implementation, so adding it
+    breaks no other implementation; `HcpStores::directives()` keeps its
+    signature and `all_directives()` lists them.
+  - Spine: governance like hcp/grants/revoke (the enrolled admin DID, no
+    `accessToken`, HCP 6.1.9); a dispatch entry under the feature, the
+    token-carrying list, the `directive.set` refusal event, a `Keyed`
+    retry-safety row, a conformance witness, HCP_URIS, and the MCP guard
+    census count.
+  - Docs: hcp-plan.md, hcp-tasks.md (A7 done), hcp.md, the CLAUDE.md files.
+
+
+
 ## [0.48.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.47.0...vta-keyspaces-v0.48.0) — 2026-12-01
 
 

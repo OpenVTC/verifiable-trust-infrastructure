@@ -2,6 +2,226 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.99.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.98.0...vta-sdk-v0.99.0) — 2026-12-01
+
+
+### Added
+
+- **hcp**: Serve entries/{get,revise,withdraw} 0.2 for the Management Client ([#2977](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2977))
+
+* feat(hcp): serve entries/{get,revise,withdraw} 0.2 for the Management Client
+
+  Pins hcp/entries/{get,revise,withdraw}/0.2 beside 0.1 (dtgwg-trust-tasks-tf
+  `accessToken` being optional: with none, the request is the Management
+  Client's, proven by its request as the enrolled admin DID with the admin role,
+  the same gate as the governance tasks (question 56). It must name the entry by
+  `entryId` (a `ref` is permissionDenied), and reaches the Management Client's
+  entry operations from #2969: any state, the whole Entry, `directives` null,
+  the person's write under no grant, events with no client. A tokenless request
+  from anyone else is permissionDenied. With a token, 0.2 is handled as 0.1.
+
+  Keyring can now edit and delete entries without a management token, which no
+  HCP operation issues. The `*_managed` provider methods take the 0.2 payloads
+  (a 0.1 payload always fits them); they are unreleased since #2969, so this is
+  not a break. The hcp.md §12 divergence about Keyring having no `entryId` path
+  is removed.
+
+- **hcp**: Serve hcp/export for the Management Client ([#2979](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2979))
+
+Pulls hcp/export/0.1 (HCP 5.4.1) forward from V2 so a Management Client
+  (Keyring) can find the id of every entry it reads, revises or withdraws by
+  entryId. HCP keeps entries/query a Context Client operation (HCP 5.1); the
+  suite's path for the Management Client to list entries is export.
+
+  - Governance: the enrolled Management Client, DID-proven with no token or
+    with a Management Client token; a Context Client's token is
+    permissionDenied, and the agent is refused at the ACL (export is not on
+    its zero-authority hook).
+  - Content: every entry the VTA holds, in every state, with its id;
+    excludeDeleted, superseded versions and the audit log only where asked,
+    options always naming includeVersions and includeAudit (question 42);
+    the directives; rules and delegations [] (the VTA holds neither yet).
+  - Size: one document under the task's 14 MiB response bound; beyond it
+    hcp/export:tooLarge, never truncated, recording nothing.
+  - Audit: context.exported with the options used, recorded before the answer,
+    failing closed (HCP 8.1, 8.4).
+  - Repeated requests: Keyed, so a re-delivered document is answered with the
+    original response and no second event.
+
+  Breaking for vta-hcp: HcpEventKind::ContextExported changes the type of
+  HcpEventKind::ALL ([Self; 10]). HcpProvider::export has a default.
+
+- **vta**: Connector ways in — Microsoft device code, provider discovery and busy from a private iCal address (VTI-CAL-119 – 126) ([#2972](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2972))
+
+Pins and serves vta/calendar/connectors/{create,list,show,update}/0.2 and
+  providers/list/0.1 beside the 0.1 tasks the browser extension still sends,
+  and adds `pnm calendar connect`, a guided wizard over them.
+
+  - providers/list (VTI-CAL-119, 125): each provider, whether it is available
+    and why not, its ways in in the order recommended (a Microsoft device code
+    first where a client allows it), the redirect kinds an authorization code
+    accepts, whether a built-in client stands behind a way, and CalDAV's hosts.
+    Never a client id or secret. Never a device code for Google.
+  - Microsoft device code (VTI-CAL-120 – 122): `flow: deviceCode` opens a
+    device authorization for the connector scopes alone, only for a client with
+    `device_code = true` (Entra "Allow public client flows"; vta-config
+    `OAuthClientConfig::device_code`, `BuiltinClient::with_device_code`). The
+    user code is answered once and never recorded — create/update 0.2 are in
+    BEARER_RESPONSES — and the device code is wrapped at
+    `cconn-device:<id>` in external_secrets (excluded from backups). The
+    connector shows `awaitingUser` while the VTA polls the token endpoint
+    itself, never sooner than its interval and five seconds slower after each
+    `slow_down`, from a per-connector watcher and the sweeper's minute. A
+    refused or lapsed first grant goes `reauthorizationRequired` with
+    `authorizationDenied` / `authorizationExpired`; a refused renewal restores
+    the earlier state and keeps the earlier grant.
+  - icsBusy (VTI-CAL-123, 124): busy time from a private iCalendar address,
+    writing nothing. The address arrives only sealed — new additive variant
+    `SealedPayloadV1::CalendarIcsAddress`, `seal_calendar_ics_address` — is
+    kept as the connector's credential, and is never answered, logged, audited,
+    exported or backed up. HTTPS only (webcal:// read as https://, up to three
+    redirects each checked); anything not an iCalendar object is
+    `addressRejected`. A new reader (`calendar_connectors/ics.rs`) keeps only
+    each event's times and free/cancelled marks and expands a bounded RRULE
+    subset in the event's own zone (DAILY/WEEKLY/MONTHLY/YEARLY, INTERVAL,
+    COUNT, UNTIL, BYDAY incl. monthly ordinals, BYMONTHDAY, EXDATE,
+    RECURRENCE-ID overrides); any other rule counts its first instance only.
+    `[calendar.connectors] ics_busy` (default on).
+  - Audit (VTI-CAL-126): calendar.connector.device.open,
+    calendar.connector.device.outcome and calendar.connector.address.replace,
+    by connector id and provider only.
+  - 0.1 compatibility: a 0.1 caller never sees an icsBusy connector, reads
+    `awaitingUser` as `authorizing`, and reads the new fault classes as the
+    nearest 0.1 has.
+  - Divergence: there is no remove/0.2, and remove/0.1's connector cannot name
+    `icsBusy`; such a connector is removed and answered in the 0.2 connector
+    shape (checked against show/0.2's schema) until remove/0.2 is published.
+    Recorded in the specification's divergence register.
+
+- **vta-sdk**: Follow an HCP hold, and never read a next step as a result ([#2960](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2960))
+
+* feat(vta-sdk): follow an HCP hold, and never read a next step as a result
+
+  H0 "held replies in vta-sdk" (hcp-plan.md §3.4):
+
+  - Every `hcp/*` request carries a `threadId`: a request starts its own
+    (`threadId` = its `id`), and a resubmission continues the caller's thread as
+    a new document with a fresh `id` (SPEC §8.4, §8.6). The provider keys a held
+    grant request by (`threadId`, `issuer`) and refuses one without a thread.
+    Other families are unchanged; several read a present `threadId` as a
+    continuation. A `#response` (a notice acknowledgement) starts no thread.
+  - A `trust-task-next-step` is never returned as a result. Every dispatch that
+    receives one answers the new `VtaError::NextStep` (`vta_sdk::next_step`),
+    instead of handing back `{continuation, expects}` to deserialise as the
+    response. `VtaError` is `#[non_exhaustive]`, so the variant is additive.
+  - `VtaClient::dispatch_trust_task_held` and `hcp_grants_request` follow a hold:
+    while the next step asks for the same request again (`continuation:
+    resubmit`, `expects` naming it), wait its `hint.retryAfter` — read only as
+    `hcp/grants/request/0.1#next-step-hint` defines it, else ignored — and
+    resubmit on the same thread, under a `HoldPolicy` (15 minutes by default).
+    `proceed`, a next step expecting another task, or a hold past `max_wait` is
+    returned as `NextStep`. The loop owns resubmission only: a fault inside it is
+    returned at once, retrying stays `idempotent`'s.
+  - Typed client methods for every served task on the generated types:
+    `hcp_entries_{query,create}`, `hcp_grants_revoke`, `hcp_audit_read`,
+    `hcp_disclosures_summary`, `hcp_directives_set`.
+
+- **hcp**: Serve the H1 context plane: entries get/revise/withdraw, grants read-own/relinquish, shares/report ([#2963](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2963))
+
+The VTA now serves six more hcp/* 0.1 tasks behind the `hcp` feature, all
+  sent by the agent client under its grant token over TSP or DIDComm, admitted
+  like hcp/entries/query on the zero-authority hook (hcp-plan.md §3.4, H1).
+
+  - Pins hcp/entries/{get,revise,withdraw}, hcp/grants/{read-own,relinquish}
+    and hcp/shares/report 0.1 in vti-specs-hcp.
+  - hcp/entries/get (HCP 5.2.2): one entry the client was disclosed under the
+    same grant, by its `ref`, any version it has; `minimization.method` `none`;
+    the directives as a list; `context.read` recorded first. A ref never given
+    under the grant, a withdrawn entry, a version it lacks, or a purpose the
+    entry's `permittedPurposes` exclude answer the one permissionDenied.
+  - hcp/entries/revise (HCP 5.1, 5.2.4): needs `write` on every category of the
+    entry; a compare-and-set writes `expectedVersion + 1` and keeps the
+    replaced version whole (entry version history in hcp_entries,
+    `version:<id>\0<n>`); a stale `expectedVersion` is hcp:versionConflict
+    after the authorization checks and changes nothing; schema, subject and
+    classification never change; the create write rules hold
+    (person-declared only); `context.revised` carries the version and reason.
+  - hcp/entries/withdraw (HCP 5.2.5, question 10): the entry becomes
+    `deleted`, never hard-deleted; a repeat succeeds and is audited again; a
+    withdrawn entry is never queried, got or revised again.
+  - hcp/grants/read-own (HCP 5.2.6, question 18): the client's own grant and
+    the directives that apply to it.
+  - hcp/grants/relinquish (HCP 5.2.7): tombstones only the token's own grant
+    (another grantId is permissionDenied), records one grant.revoked best
+    effort, sends no notice; on UNCONDITIONED_URIS beside grants/revoke.
+  - hcp/shares/report (HCP 5.2.8): `context.shared` recorded with `permitted`
+    either way; a share no `onwardSharing` detail allowed (purpose, domains,
+    notTo, every entry disclosed and active) is then permissionDenied.
+  - Every caller holds a Context Client's token (the VTA issues no Management
+    Client token yet), so `entryId` is permissionDenied (question 6).
+
+  BREAKING CHANGE (vta-hcp): `HcpEventKind` gains `ContextRevised` and
+  `ContextWithdrawn`, so `HcpEventKind::ALL` is now `[Self; 9]`, and
+  `EntryRecord` gains `status` and `version_recorded_at` (serde defaults, so
+  stored rows read unchanged). The new `HcpProvider` methods have defaults.
+
+  Divergences recorded in hcp.md §12: a relinquishment from the agent, which
+  has no standing, stays bounded by the budget for senders without standing
+  (VTI-TRN-029), so it can be refused `unavailable` when throttled, against
+  hcp/grants/relinquish's MUST NOT; the Management Client's `entryId` path
+  waits on management tokens (H0). The HTTP carriage waits on A10.
+
+- **hcp**: Serve hcp/directives/set (A7) ([#2956](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2956))
+
+The VTA now serves hcp/directives/set/0.1 behind the `hcp` feature, pulled
+  forward from V1 so Keyring can set "Answers on" against a real VTA.
+
+  - Pins hcp/directives/set 0.1 in vti-specs-hcp.
+  - vta-hcp: `directives::set` stores the directive the Management Client
+    sets for the person (HCP 6.4). The provider sets `directiveId`, `setBy`
+    (`context-subject`) and `createdAt`. Absent `categories` and `operators`
+    stay absent. `directive.set` is recorded before the directive is stored,
+    failing closed (VTI-AUD-003, HCP 8.4), with `directiveId`, `action`,
+    `effect`, `categories`, `operators` and `setBy`, never the `text`
+    (VTI-AUD-005); hcp/audit/read shows it.
+  - Every hcp/entries/query result carries, as a list, each directive whose
+    operators match the client's Client Operator (a DNS domain by host or
+    subdomain, anything else exactly, as for standing rules, HCP 6.3) and
+    whose categories include a disclosed entry's category, either absent
+    meaning every (HCP 6.4, 5.2.1).
+  - `HcpProvider::set_directive` has a default implementation, so adding it
+    breaks no other implementation; `HcpStores::directives()` keeps its
+    signature and `all_directives()` lists them.
+  - Spine: governance like hcp/grants/revoke (the enrolled admin DID, no
+    `accessToken`, HCP 6.1.9); a dispatch entry under the feature, the
+    token-carrying list, the `directive.set` refusal event, a `Keyed`
+    retry-safety row, a conformance witness, HCP_URIS, and the MCP guard
+    census count.
+  - Docs: hcp-plan.md, hcp-tasks.md (A7 done), hcp.md, the CLAUDE.md files.
+
+
+
+### Fixed
+
+- **vta**: Connectors remove answers at 0.2 ([#2978](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2978))
+
+`vta/calendar/connectors/remove` had only a 0.1, whose connector cannot
+  name the `icsBusy` provider, so #2972 removed such a connector and
+  answered it in the 0.2 shape, a recorded divergence (VTI-CAL-116, 123).
+  tt-tf #1469 published remove/0.2 on the 0.2 shapes.
+
+  - Pin and serve remove/0.2, answered in the 0.2 connector shape; it also
+    closes an open device authorization at once (VTI-CAL-122).
+  - remove/0.1 stays served (the browser extension sends it) and answers an
+    `icsBusy` connector notFound, as show/0.1 does, instead of a shape its
+    schema cannot describe.
+  - pnm sends remove/0.2, and no longer tells the user an `icsBusy`
+    connector's calendar is deleted or its grant revoked.
+  - Retry class, dispatch, conformance witness, tests and docs.
+
+- **vta-sdk**: Reopen a TSP socket each time it closes before the reply ([#2976](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2976))
+
+
 ## [0.98.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.97.0...vta-sdk-v0.98.0) — 2026-12-01
 
 

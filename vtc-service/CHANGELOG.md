@@ -2,6 +2,23 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.38.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.38.0...vtc-service-v0.38.1) — 2026-12-01
+
+
+### Fixed
+
+- **vtc**: Saving a published event no longer fails to sign ([#2966](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2966))
+
+The console's event editor marked a published event's fixed fields
+  (roster, recurrence, registration scope, and a series' when — VTI-EVT-051,
+  194) as `undefined` to leave them out. The update is signed over its JCS
+  form, and jcsCanonicalize refuses an undefined member rather than drop it,
+  so every save of a published event failed with 'JCS cannot encode value of
+  type undefined'. The patch now omits those keys (eventPatch), and changing
+  a registration question away from 'choice' omits `choices` the same way.
+
+
+
 ## [0.38.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.37.0...vtc-service-v0.38.0) — 2026-12-01
 
 
