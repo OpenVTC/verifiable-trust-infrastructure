@@ -1189,6 +1189,39 @@ pub(crate) async fn expire_notices(state: &AppState) {
     }
 }
 
+/// Record a `grant.revoked` for each grant a restore ended and has none yet
+/// ([`vta_hcp::revoke::record_restore_revocations`]). Run on every boot once
+/// the audit sink exists, since the restore itself runs before there is one;
+/// a failure is logged and made up by the next boot.
+pub(crate) async fn record_restore_revocations(state: &AppState) {
+    let vta_did = state
+        .config
+        .read()
+        .await
+        .vta_did
+        .clone()
+        .unwrap_or_default();
+    let origin = RequestOrigin::new(
+        Vid::new(vta_did.clone()),
+        Some(Vid::new(vta_did)),
+        Transport::Didcomm,
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        None,
+    );
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    match vta_hcp::revoke::record_restore_revocations(&ctx).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(
+            recorded = n,
+            "hcp: recorded grant.revoked for the grants a restore ended"
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "hcp: restore revocations not recorded yet; retried next boot")
+        }
+    }
+}
+
 /// A client's `trust-task-error` on a revocation notice's thread (hcp.md §8;
 /// `hcp/grants/revoked`, "Errors"): a non-retryable one abandons delivery; a
 /// retryable one (`unavailable`) leaves the notice to be retried. Honoured only

@@ -459,6 +459,72 @@ async fn hcp_10_a_restore_ends_every_restored_live_grant() {
     assert!(h.stores.tombstone(&expired).await.unwrap().is_none());
 }
 
+/// hcp.md §10: the first boot after a restore records one `grant.revoked` per
+/// grant the restore ended, as the VTA, with no notice; none for a grant the
+/// person revoked (an expired one is never ended: the test above), none twice,
+/// and a failed chain write leaves the grant for the next boot rather than
+/// marking it done.
+#[tokio::test]
+async fn hcp_10_a_restore_s_ended_grants_are_recorded_once() {
+    let mut h = Harness::new();
+    let now = Utc::now();
+    let live = grant_id(&issue(&h, "t-rr-live", now).await);
+    let revoked = grant_id(&issue(&h, "t-rr-revoked", now).await);
+    revoke(&h, &revoked, now).await.unwrap();
+    let restored_at = now + Duration::minutes(5);
+    assert_eq!(
+        crate::revoke::end_restored_grants(&h.stores, restored_at)
+            .await
+            .unwrap(),
+        1,
+        "only the live grant is ended; the revoked one keeps its own tombstone"
+    );
+    let before = rows(&h, HcpEventKind::GrantRevoked).await.len();
+
+    // The sink is down at the first boot: nothing is recorded, nothing indexed.
+    let live_sink = std::mem::replace(&mut h.audit, Arc::new(DeadSink));
+    let vta = client_origin("did:example:vta");
+    let err = crate::revoke::record_restore_revocations(&h.ctx(&vta, restored_at))
+        .await
+        .expect_err("a chain that cannot take the row stops the pass");
+    assert!(matches!(err, HcpError::AuditUnavailable), "{err:?}");
+    assert_eq!(rows(&h, HcpEventKind::GrantRevoked).await.len(), before);
+
+    // The next boot records it, once.
+    h.audit = live_sink;
+    assert_eq!(
+        crate::revoke::record_restore_revocations(&h.ctx(&vta, restored_at))
+            .await
+            .unwrap(),
+        1
+    );
+    let revoked_rows = rows(&h, HcpEventKind::GrantRevoked).await;
+    assert_eq!(revoked_rows.len(), before + 1);
+    let row = revoked_rows.last().unwrap();
+    assert_eq!(
+        row.event.grant_id.as_ref().map(GrantId::to_string),
+        Some(live.clone())
+    );
+    assert_eq!(row.event.outcome, EventOutcome::Success);
+    assert_eq!(row.event.client.as_ref().map(Vid::as_str), Some(AGENT));
+    assert_eq!(row.actor, "did:example:vta");
+    assert_eq!(
+        crate::revoke::record_restore_revocations(&h.ctx(&vta, restored_at))
+            .await
+            .unwrap(),
+        0,
+        "a re-run records nothing more"
+    );
+    assert!(
+        rows(&h, HcpEventKind::RevocationNotified).await.is_empty(),
+        "a restore sends no notice"
+    );
+    assert!(
+        h.stores.notices().await.unwrap().is_empty(),
+        "nor schedules one"
+    );
+}
+
 /// Each signed attempt is counted on the pending notice.
 #[tokio::test]
 async fn hcp_8_each_attempt_is_counted_on_the_pending_notice() {
