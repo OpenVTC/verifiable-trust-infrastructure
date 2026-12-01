@@ -44,6 +44,8 @@
 //!   spine's duplicate-execution record and answered with the original
 //!   response (SPEC §7.2 item 11; the suite's "Repeated requests").
 
+#![allow(deprecated)] // 0.1 is superseded by 0.2 and still served (a Context Client's token path).
+
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
@@ -56,7 +58,10 @@ use crate::error::{HcpError, NotPermittedCause, OutsideGrantCause};
 use crate::events::{self, DisclosedEntry, EventOutcome, HcpEvent, HcpEventKind};
 use crate::model::{EntryAuthorRecord, EntryId, EntryRecord, EntryStatus};
 use crate::refs::resolve_disclosed;
-use crate::wire::{entries_get, entries_revise, entries_withdraw};
+use crate::wire::{
+    entries_get, entries_get_0_2, entries_revise, entries_revise_0_2, entries_withdraw,
+    entries_withdraw_0_2,
+};
 
 /// The `minimization.method` of a get: none, since the caller names one entry
 /// (HCP 5.2.2, 7.5).
@@ -230,10 +235,39 @@ fn overlay(base: &Value, over: &Value) -> Value {
 /// defaulting to the prior one, or the prior assertion when the revision names
 /// none; and its `record.provenance` over the prior one (whose `source` a
 /// revision need not repeat).
-fn revised_write(
-    prior: &EntryRecord,
-    payload: &entries_revise::Payload,
-) -> Result<Value, HcpError> {
+/// The members of a revision both `hcp/entries/revise` versions carry, read as
+/// JSON: 0.2 differs from 0.1 only in `accessToken` being optional (the
+/// suite's question 56), so the next version is built the same way from
+/// either.
+trait Revision {
+    fn content(&self) -> Result<Value, serde_json::Error>;
+    fn evidence(&self) -> Option<Result<Value, serde_json::Error>>;
+    fn assertion(&self) -> Option<Result<Value, serde_json::Error>>;
+    fn record(&self) -> Option<Result<Value, serde_json::Error>>;
+}
+
+macro_rules! revision {
+    ($payload:ty) => {
+        impl Revision for $payload {
+            fn content(&self) -> Result<Value, serde_json::Error> {
+                serde_json::to_value(&self.content)
+            }
+            fn evidence(&self) -> Option<Result<Value, serde_json::Error>> {
+                self.evidence.as_ref().map(serde_json::to_value)
+            }
+            fn assertion(&self) -> Option<Result<Value, serde_json::Error>> {
+                self.assertion.as_ref().map(serde_json::to_value)
+            }
+            fn record(&self) -> Option<Result<Value, serde_json::Error>> {
+                self.record.as_ref().map(serde_json::to_value)
+            }
+        }
+    };
+}
+revision!(entries_revise::Payload);
+revision!(entries_revise_0_2::Payload);
+
+fn revised_write(prior: &EntryRecord, payload: &impl Revision) -> Result<Value, HcpError> {
     let enc = |what: &str, v: Result<Value, serde_json::Error>| {
         v.map_err(|e| HcpError::Internal(format!("{what}: {e}")))
     };
@@ -241,18 +275,12 @@ fn revised_write(
     let obj = write
         .as_object_mut()
         .ok_or_else(|| HcpError::Internal("stored entry".into()))?;
-    obj.insert(
-        "content".into(),
-        enc("revised content", serde_json::to_value(&payload.content))?,
-    );
-    if let Some(evidence) = &payload.evidence {
-        obj.insert(
-            "evidence".into(),
-            enc("revised evidence", serde_json::to_value(evidence))?,
-        );
+    obj.insert("content".into(), enc("revised content", payload.content())?);
+    if let Some(evidence) = payload.evidence() {
+        obj.insert("evidence".into(), enc("revised evidence", evidence)?);
     }
-    if let Some(assertion) = &payload.assertion {
-        let mut revised = enc("revised assertion", serde_json::to_value(assertion))?;
+    if let Some(assertion) = payload.assertion() {
+        let mut revised = enc("revised assertion", assertion)?;
         if let Some(r) = revised.as_object_mut()
             && !r.contains_key("declarationType")
             && let Some(dt) = obj
@@ -264,8 +292,8 @@ fn revised_write(
         }
         obj.insert("assertion".into(), revised);
     }
-    if let Some(record) = &payload.record {
-        let revised = enc("revised record", serde_json::to_value(record))?;
+    if let Some(record) = payload.record() {
+        let revised = enc("revised record", record)?;
         let prior_record = obj.get("record").cloned().unwrap_or(Value::Null);
         let mut merged: Map<String, Value> = prior_record.as_object().cloned().unwrap_or_default();
         if let Some(p) = revised.get("provenance") {
@@ -477,8 +505,8 @@ async fn refused_managed<T>(
 pub async fn get_managed(
     ctx: &HcpCtx<'_>,
     by: &ManagementAuthority,
-    payload: &entries_get::Payload,
-) -> Result<entries_get::Response, HcpError> {
+    payload: &entries_get_0_2::Payload,
+) -> Result<entries_get_0_2::Response, HcpError> {
     let kind = HcpEventKind::ContextRead;
     let now = ctx.now();
     let id = match named_id(
@@ -546,8 +574,8 @@ pub async fn get_managed(
 pub async fn revise_managed(
     ctx: &HcpCtx<'_>,
     by: &ManagementAuthority,
-    payload: &entries_revise::Payload,
-) -> Result<entries_revise::Response, HcpError> {
+    payload: &entries_revise_0_2::Payload,
+) -> Result<entries_revise_0_2::Response, HcpError> {
     let kind = HcpEventKind::ContextRevised;
     let now = ctx.now();
     let id = match named_id(
@@ -624,8 +652,8 @@ pub async fn revise_managed(
 pub async fn withdraw_managed(
     ctx: &HcpCtx<'_>,
     by: &ManagementAuthority,
-    payload: &entries_withdraw::Payload,
-) -> Result<entries_withdraw::Response, HcpError> {
+    payload: &entries_withdraw_0_2::Payload,
+) -> Result<entries_withdraw_0_2::Response, HcpError> {
     let kind = HcpEventKind::ContextWithdrawn;
     let id = match named_id(
         payload.ref_.is_some(),

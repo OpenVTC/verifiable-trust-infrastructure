@@ -35,9 +35,9 @@ use crate::provider::{
     RevokeOutcome,
 };
 use crate::wire::{
-    audit_read, directives_set, disclosures_summary, entries_create, entries_get, entries_query,
-    entries_revise, entries_withdraw, export, grants_read_own, grants_relinquish, grants_revoke,
-    shares_report,
+    audit_read, directives_set, disclosures_summary, entries_create, entries_get, entries_get_0_2,
+    entries_query, entries_revise, entries_revise_0_2, entries_withdraw, entries_withdraw_0_2,
+    export, grants_read_own, grants_relinquish, grants_revoke, shares_report,
 };
 
 /// The VTA's HCP provider: one task module per method group.
@@ -126,6 +126,7 @@ impl HcpProvider for VtaHcp {
         crate::directives::set(ctx, by, payload).await
     }
 
+    #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served (a Context Client's token path).
     async fn get_entry(
         &self,
         ctx: &HcpCtx<'_>,
@@ -135,6 +136,7 @@ impl HcpProvider for VtaHcp {
         crate::entry_ops::get(ctx, grant, payload).await
     }
 
+    #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served (a Context Client's token path).
     async fn revise_entry(
         &self,
         ctx: &HcpCtx<'_>,
@@ -144,6 +146,7 @@ impl HcpProvider for VtaHcp {
         crate::entry_ops::revise(ctx, grant, payload).await
     }
 
+    #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served (a Context Client's token path).
     async fn withdraw_entry(
         &self,
         ctx: &HcpCtx<'_>,
@@ -157,8 +160,8 @@ impl HcpProvider for VtaHcp {
         &self,
         ctx: &HcpCtx<'_>,
         by: &ManagementAuthority,
-        payload: &entries_get::Payload,
-    ) -> Result<entries_get::Response, HcpError> {
+        payload: &entries_get_0_2::Payload,
+    ) -> Result<entries_get_0_2::Response, HcpError> {
         crate::entry_ops::get_managed(ctx, by, payload).await
     }
 
@@ -166,8 +169,8 @@ impl HcpProvider for VtaHcp {
         &self,
         ctx: &HcpCtx<'_>,
         by: &ManagementAuthority,
-        payload: &entries_revise::Payload,
-    ) -> Result<entries_revise::Response, HcpError> {
+        payload: &entries_revise_0_2::Payload,
+    ) -> Result<entries_revise_0_2::Response, HcpError> {
         crate::entry_ops::revise_managed(ctx, by, payload).await
     }
 
@@ -175,8 +178,8 @@ impl HcpProvider for VtaHcp {
         &self,
         ctx: &HcpCtx<'_>,
         by: &ManagementAuthority,
-        payload: &entries_withdraw::Payload,
-    ) -> Result<entries_withdraw::Response, HcpError> {
+        payload: &entries_withdraw_0_2::Payload,
+    ) -> Result<entries_withdraw_0_2::Response, HcpError> {
         crate::entry_ops::withdraw_managed(ctx, by, payload).await
     }
 

@@ -3088,18 +3088,39 @@ pub const TASK_HCP_DIRECTIVES_SET_0_1: &str =
 
 /// `hcp/entries/get/0.1` — a Context Client reads one entry it was disclosed,
 /// by its `ref`, for a purpose (HCP 5.2.2).
+#[allow(deprecated)] // superseded by 0.2, still served
 pub const TASK_HCP_ENTRIES_GET_0_1: &str =
     <vti_specs::hcp::entries::get::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `hcp/entries/get/0.2` — as 0.1, and the Management Client reads an
+/// entry by `entryId` with no `accessToken`, proven by its DID (the suite's
+/// question 56).
+pub const TASK_HCP_ENTRIES_GET_0_2: &str =
+    <vti_specs::hcp::entries::get::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `hcp/entries/revise/0.1` — a Context Client writes the next version of an
 /// entry, if the version it read is still current (HCP 5.2.4).
+#[allow(deprecated)] // superseded by 0.2, still served
 pub const TASK_HCP_ENTRIES_REVISE_0_1: &str =
     <vti_specs::hcp::entries::revise::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `hcp/entries/revise/0.2` — as 0.1, and the Management Client revises an
+/// entry by `entryId` with no `accessToken`, proven by its DID (the suite's
+/// question 56).
+pub const TASK_HCP_ENTRIES_REVISE_0_2: &str =
+    <vti_specs::hcp::entries::revise::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `hcp/entries/withdraw/0.1` — a Context Client withdraws an entry; never a
 /// hard delete (HCP 5.2.5).
+#[allow(deprecated)] // superseded by 0.2, still served
 pub const TASK_HCP_ENTRIES_WITHDRAW_0_1: &str =
     <vti_specs::hcp::entries::withdraw::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/entries/withdraw/0.2` — as 0.1, and the Management Client withdraws an
+/// entry by `entryId` with no `accessToken`, proven by its DID (the suite's
+/// question 56).
+pub const TASK_HCP_ENTRIES_WITHDRAW_0_2: &str =
+    <vti_specs::hcp::entries::withdraw::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `hcp/grants/read-own/0.1` — a Context Client reads the grant it acts under,
 /// with its directives (HCP 5.2.6).
@@ -3121,7 +3142,7 @@ pub const TASK_HCP_SHARES_REPORT_0_1: &str =
 pub const TASK_HCP_EXPORT_0_1: &str =
     <vti_specs::hcp::export::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// Every `hcp/*` URI in this module: the fourteen a VTA with the `hcp` feature
+/// Every `hcp/*` URI in this module: the seventeen a VTA with the `hcp` feature
 /// serves, and the notice it sends.
 pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_1,
@@ -3133,8 +3154,11 @@ pub const HCP_URIS: &[&str] = &[
     TASK_HCP_DISCLOSURES_SUMMARY_0_1,
     TASK_HCP_DIRECTIVES_SET_0_1,
     TASK_HCP_ENTRIES_GET_0_1,
+    TASK_HCP_ENTRIES_GET_0_2,
     TASK_HCP_ENTRIES_REVISE_0_1,
+    TASK_HCP_ENTRIES_REVISE_0_2,
     TASK_HCP_ENTRIES_WITHDRAW_0_1,
+    TASK_HCP_ENTRIES_WITHDRAW_0_2,
     TASK_HCP_GRANTS_READ_OWN_0_1,
     TASK_HCP_GRANTS_RELINQUISH_0_1,
     TASK_HCP_SHARES_REPORT_0_1,
@@ -3633,8 +3657,11 @@ pub const ALL_URIS: &[&str] = &[
     TASK_HCP_DISCLOSURES_SUMMARY_0_1,
     TASK_HCP_DIRECTIVES_SET_0_1,
     TASK_HCP_ENTRIES_GET_0_1,
+    TASK_HCP_ENTRIES_GET_0_2,
     TASK_HCP_ENTRIES_REVISE_0_1,
+    TASK_HCP_ENTRIES_REVISE_0_2,
     TASK_HCP_ENTRIES_WITHDRAW_0_1,
+    TASK_HCP_ENTRIES_WITHDRAW_0_2,
     TASK_HCP_GRANTS_READ_OWN_0_1,
     TASK_HCP_GRANTS_RELINQUISH_0_1,
     TASK_HCP_SHARES_REPORT_0_1,
@@ -3707,7 +3734,7 @@ mod tests {
     /// all pinned versions.
     #[test]
     fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
-        assert_eq!(HCP_URIS.len(), 15);
+        assert_eq!(HCP_URIS.len(), 18);
         for uri in HCP_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(

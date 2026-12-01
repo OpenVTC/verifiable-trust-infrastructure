@@ -143,9 +143,16 @@ pub mod wire {
     pub use vti_specs_hcp::hcp::disclosures::summary::v0_1 as disclosures_summary;
     pub use vti_specs_hcp::hcp::entries::create::v0_1 as entries_create;
     pub use vti_specs_hcp::hcp::entries::get::v0_1 as entries_get;
+    /// `hcp/entries/get/0.2`: `accessToken` optional, for the Management
+    /// Client's tokenless, DID-proven request by `entryId` (question 56).
+    pub use vti_specs_hcp::hcp::entries::get::v0_2 as entries_get_0_2;
     pub use vti_specs_hcp::hcp::entries::query::v0_1 as entries_query;
     pub use vti_specs_hcp::hcp::entries::revise::v0_1 as entries_revise;
+    /// `hcp/entries/revise/0.2`, as `entries_get_0_2`.
+    pub use vti_specs_hcp::hcp::entries::revise::v0_2 as entries_revise_0_2;
     pub use vti_specs_hcp::hcp::entries::withdraw::v0_1 as entries_withdraw;
+    /// `hcp/entries/withdraw/0.2`, as `entries_get_0_2`.
+    pub use vti_specs_hcp::hcp::entries::withdraw::v0_2 as entries_withdraw_0_2;
     pub use vti_specs_hcp::hcp::export::v0_1 as export;
     pub use vti_specs_hcp::hcp::grants::read_own::v0_1 as grants_read_own;
     pub use vti_specs_hcp::hcp::grants::relinquish::v0_1 as grants_relinquish;

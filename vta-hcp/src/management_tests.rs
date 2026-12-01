@@ -19,7 +19,7 @@ use crate::model::{EntryId, EntryStatus};
 use crate::provider::HcpProvider;
 use crate::tests::{ADMIN, AGENT, Harness, OTHER, PURPOSE, agent_origin, assert_permission_denied};
 use crate::token::AccessToken;
-use crate::wire::{entries_get, entries_revise, entries_withdraw};
+use crate::wire::{entries_get, entries_get_0_2, entries_revise_0_2, entries_withdraw_0_2};
 
 fn origin_from(vid: &str, proven: bool) -> RequestOrigin {
     RequestOrigin::new(
@@ -50,6 +50,7 @@ async fn by_token(
     authority(&h.ctx(from, now), token, Some(&admin())).await
 }
 
+#[allow(deprecated)] // 0.1 is superseded by 0.2 and still served (a Context Client's token path).
 fn invalid_token(err: &HcpError) {
     let uri = <entries_get::Payload as trust_tasks_rs::Payload>::TYPE_URI;
     let RefusalCode::Declared(code) = err.refusal(uri).code() else {
@@ -193,9 +194,9 @@ async fn managed(h: &Harness, now: chrono::DateTime<Utc>) -> (ManagementAuthorit
     (by, origin)
 }
 
-fn get_body(name: Value) -> entries_get::Payload {
+/// The Management Client's request names no token (0.2, question 56).
+fn get_body(name: Value) -> entries_get_0_2::Payload {
     let mut body = name;
-    body["accessToken"] = json!("presented");
     body["purpose"] = json!(PURPOSE);
     serde_json::from_value(body).unwrap()
 }
@@ -237,8 +238,8 @@ async fn hcp_5_2_2_the_management_client_gets_any_entry_whole_by_its_id_in_every
     assert!(row.event.client.is_none() && row.event.grant_id.is_none());
 
     // Withdrawn, it is still the person's to see.
-    let w: entries_withdraw::Payload = serde_json::from_value(json!({
-        "entryId": id.as_str(), "reason": "Forget it.", "accessToken": "presented",
+    let w: entries_withdraw_0_2::Payload = serde_json::from_value(json!({
+        "entryId": id.as_str(), "reason": "Forget it.",
     }))
     .unwrap();
     VtaHcp.withdraw_entry_managed(&ctx, &by, &w).await.unwrap();
@@ -297,13 +298,12 @@ async fn hcp_5_2_4_the_management_client_revises_an_entry_by_id_under_no_grant()
     let id = person_creates(&h, "Prefers a window seat", &["preferences"], now).await;
     let (by, origin) = managed(&h, now).await;
     let ctx = h.ctx(&origin, now);
-    let body = |expected: u64| -> entries_revise::Payload {
+    let body = |expected: u64| -> entries_revise_0_2::Payload {
         serde_json::from_value(json!({
             "entryId": id.as_str(),
             "expectedVersion": expected,
             "content": { "profile": crate::stub::fixtures::TEXT_PROFILE, "value": "Prefers an aisle seat" },
             "reason": "The person changed their mind.",
-            "accessToken": "presented",
         }))
         .unwrap()
     };
@@ -348,8 +348,8 @@ async fn hcp_5_2_5_the_management_client_withdraws_by_id_and_a_repeat_succeeds()
     let id = person_creates(&h, "Prefers a window seat", &["preferences"], now).await;
     let (by, origin) = managed(&h, now).await;
     let ctx = h.ctx(&origin, now);
-    let body: entries_withdraw::Payload = serde_json::from_value(json!({
-        "entryId": id.as_str(), "reason": "Forget it.", "accessToken": "presented",
+    let body: entries_withdraw_0_2::Payload = serde_json::from_value(json!({
+        "entryId": id.as_str(), "reason": "Forget it.",
     }))
     .unwrap();
     for _ in 0..2 {
@@ -377,10 +377,10 @@ async fn hcp_5_2_5_the_management_client_withdraws_by_id_and_a_repeat_succeeds()
     assert_eq!(withdrawn, 2, "a repeat is audited again");
 
     // A withdrawn entry cannot be revised.
-    let revise: entries_revise::Payload = serde_json::from_value(json!({
+    let revise: entries_revise_0_2::Payload = serde_json::from_value(json!({
         "entryId": id.as_str(), "expectedVersion": 1,
         "content": { "profile": crate::stub::fixtures::TEXT_PROFILE, "value": "x" },
-        "reason": "r", "accessToken": "presented",
+        "reason": "r",
     }))
     .unwrap();
     let err = VtaHcp

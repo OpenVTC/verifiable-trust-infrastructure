@@ -1253,12 +1253,15 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_HCP_EXPORT_0_1, Keyed),
     // A read; its `context.read` row is the audit trail, not state.
     (trust_tasks::TASK_HCP_ENTRIES_GET_0_1, ReadOnly),
+    (trust_tasks::TASK_HCP_ENTRIES_GET_0_2, ReadOnly),
     // A second execution of the same revision fails with a version conflict
     // (HCP 9.6), so its first answer is kept for the replay.
     (trust_tasks::TASK_HCP_ENTRIES_REVISE_0_1, Keyed),
+    (trust_tasks::TASK_HCP_ENTRIES_REVISE_0_2, Keyed),
     // Withdrawing a withdrawn entry succeeds with the same result (HCP 9.6,
     // question 10).
     (trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_1, RetrySafe),
+    (trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_2, RetrySafe),
     (trust_tasks::TASK_HCP_GRANTS_READ_OWN_0_1, ReadOnly),
     // Once relinquished, the grant has ended; a retry with a new document is
     // `hcp:invalidToken`, so the same document is the retry (question 2).

@@ -110,9 +110,12 @@ use vti_specs::hcp::directives::set::v0_1 as directives_set;
 use vti_specs::hcp::disclosures::summary::v0_1 as disclosures_summary;
 use vti_specs::hcp::entries::create::v0_1 as entries_create;
 use vti_specs::hcp::entries::get::v0_1 as entries_get;
+use vti_specs::hcp::entries::get::v0_2 as entries_get_0_2;
 use vti_specs::hcp::entries::query::v0_1 as entries_query;
 use vti_specs::hcp::entries::revise::v0_1 as entries_revise;
+use vti_specs::hcp::entries::revise::v0_2 as entries_revise_0_2;
 use vti_specs::hcp::entries::withdraw::v0_1 as entries_withdraw;
+use vti_specs::hcp::entries::withdraw::v0_2 as entries_withdraw_0_2;
 use vti_specs::hcp::export::v0_1 as export;
 use vti_specs::hcp::grants::read_own::v0_1 as grants_read_own;
 use vti_specs::hcp::grants::relinquish::v0_1 as grants_relinquish;
@@ -122,8 +125,9 @@ use vti_specs::hcp::shares::report::v0_1 as shares_report;
 
 use vta_sdk::trust_tasks::{
     TASK_HCP_AUDIT_READ_0_1, TASK_HCP_DIRECTIVES_SET_0_1, TASK_HCP_DISCLOSURES_SUMMARY_0_1,
-    TASK_HCP_ENTRIES_CREATE_0_1, TASK_HCP_ENTRIES_GET_0_1, TASK_HCP_ENTRIES_QUERY_0_1,
-    TASK_HCP_ENTRIES_REVISE_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_1, TASK_HCP_EXPORT_0_1,
+    TASK_HCP_ENTRIES_CREATE_0_1, TASK_HCP_ENTRIES_GET_0_1, TASK_HCP_ENTRIES_GET_0_2,
+    TASK_HCP_ENTRIES_QUERY_0_1, TASK_HCP_ENTRIES_REVISE_0_1, TASK_HCP_ENTRIES_REVISE_0_2,
+    TASK_HCP_ENTRIES_WITHDRAW_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_2, TASK_HCP_EXPORT_0_1,
     TASK_HCP_GRANTS_READ_OWN_0_1, TASK_HCP_GRANTS_RELINQUISH_0_1, TASK_HCP_GRANTS_REQUEST_0_1,
     TASK_HCP_GRANTS_REVOKE_0_1, TASK_HCP_GRANTS_REVOKED_0_1, TASK_HCP_SHARES_REPORT_0_1,
 };
@@ -158,8 +162,11 @@ pub(crate) fn is_context_client_task(type_uri: &str) -> bool {
         TASK_HCP_GRANTS_REQUEST_0_1,
         TASK_HCP_ENTRIES_QUERY_0_1,
         TASK_HCP_ENTRIES_GET_0_1,
+        TASK_HCP_ENTRIES_GET_0_2,
         TASK_HCP_ENTRIES_REVISE_0_1,
+        TASK_HCP_ENTRIES_REVISE_0_2,
         TASK_HCP_ENTRIES_WITHDRAW_0_1,
+        TASK_HCP_ENTRIES_WITHDRAW_0_2,
         TASK_HCP_GRANTS_READ_OWN_0_1,
         TASK_HCP_GRANTS_RELINQUISH_0_1,
         TASK_HCP_SHARES_REPORT_0_1,
@@ -210,8 +217,11 @@ pub(crate) fn carries_token(type_uri: &str) -> bool {
         TASK_HCP_DISCLOSURES_SUMMARY_0_1,
         TASK_HCP_DIRECTIVES_SET_0_1,
         TASK_HCP_ENTRIES_GET_0_1,
+        TASK_HCP_ENTRIES_GET_0_2,
         TASK_HCP_ENTRIES_REVISE_0_1,
+        TASK_HCP_ENTRIES_REVISE_0_2,
         TASK_HCP_ENTRIES_WITHDRAW_0_1,
+        TASK_HCP_ENTRIES_WITHDRAW_0_2,
         TASK_HCP_GRANTS_READ_OWN_0_1,
         TASK_HCP_GRANTS_RELINQUISH_0_1,
         TASK_HCP_SHARES_REPORT_0_1,
@@ -256,9 +266,15 @@ fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
         u if u == TASK_HCP_ENTRIES_CREATE_0_1 => Some(HcpEventKind::ContextCreated),
         u if u == TASK_HCP_GRANTS_REVOKE_0_1 => Some(HcpEventKind::GrantRevoked),
         u if u == TASK_HCP_DIRECTIVES_SET_0_1 => Some(HcpEventKind::DirectiveSet),
-        u if u == TASK_HCP_ENTRIES_GET_0_1 => Some(HcpEventKind::ContextRead),
-        u if u == TASK_HCP_ENTRIES_REVISE_0_1 => Some(HcpEventKind::ContextRevised),
-        u if u == TASK_HCP_ENTRIES_WITHDRAW_0_1 => Some(HcpEventKind::ContextWithdrawn),
+        u if u == TASK_HCP_ENTRIES_GET_0_1 || u == TASK_HCP_ENTRIES_GET_0_2 => {
+            Some(HcpEventKind::ContextRead)
+        }
+        u if u == TASK_HCP_ENTRIES_REVISE_0_1 || u == TASK_HCP_ENTRIES_REVISE_0_2 => {
+            Some(HcpEventKind::ContextRevised)
+        }
+        u if u == TASK_HCP_ENTRIES_WITHDRAW_0_1 || u == TASK_HCP_ENTRIES_WITHDRAW_0_2 => {
+            Some(HcpEventKind::ContextWithdrawn)
+        }
         u if u == TASK_HCP_GRANTS_RELINQUISH_0_1 => Some(HcpEventKind::GrantRevoked),
         u if u == TASK_HCP_SHARES_REPORT_0_1 => Some(HcpEventKind::ContextShared),
         u if u == TASK_HCP_EXPORT_0_1 => Some(HcpEventKind::ContextExported),
@@ -1553,8 +1569,40 @@ pub(super) async fn handle_notice_answer(
 #[path = "hcp_tests.rs"]
 mod tests;
 
+/// `payload` read as the other version of its task. `hcp/entries/{get,revise,withdraw}`
+/// 0.1 and 0.2 differ only in 0.2's `accessToken` being optional (the suite's
+/// question 56), so a 0.1 payload always reads as 0.2, and a 0.2 payload that
+/// carries a token always reads as 0.1.
+fn reread<T: serde::Serialize, U: serde::de::DeserializeOwned>(payload: &T) -> Result<U, HcpError> {
+    serde_json::to_value(payload)
+        .and_then(serde_json::from_value)
+        .map_err(|e| HcpError::Internal(format!("re-read an entry task's payload: {e}")))
+}
+
+/// The Management Client's tokenless request (`hcp/entries/{get,revise,withdraw}/0.2`,
+/// the suite's question 56): proven by the request alone, as the enrolled admin
+/// DID with the admin role ([`management_authority`]), as the governance tasks
+/// are. Any other issuer is `permissionDenied` with the same refusal as every
+/// caller who is not authorized; REST is refused as for every `hcp/*` task.
+async fn tokenless_management(
+    state: &AppState,
+    auth: &AuthClaims,
+    ctx: &HcpCtx<'_>,
+    doc: &TrustTask<Value>,
+) -> Result<ManagementAuthority, TrustTaskOutcome> {
+    if let Some(out) = refuse_unbound(state, ctx, doc).await {
+        return Err(out);
+    }
+    match management_authority(state, auth, ctx.origin()).await {
+        Ok(by) => Ok(by),
+        Err(e) => Err(refuse(state, ctx, doc, e).await),
+    }
+}
+
 /// `hcp/entries/get/0.1` (HCP 5.2.2): from the agent client, on a zero-authority claim. Its
-/// authority is the per-request check on its token (a read, every granted category, under the stated purpose).
+/// authority is the per-request check on its token (a read, every granted category, under the
+/// stated purpose), or a Management Client token.
+#[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
 pub(super) async fn handle_entries_get(
     state: &AppState,
     auth: &AuthClaims,
@@ -1564,41 +1612,93 @@ pub(super) async fn handle_entries_get(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    entries_get_with_token(state, auth, &doc, payload).await
+}
+
+/// `hcp/entries/get/0.2`: with a token, exactly 0.1; with none, the Management
+/// Client reads the entry it names by `entryId`, in any state, whole
+/// ([`tokenless_management`]).
+pub(super) async fn handle_entries_get_0_2(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: entries_get_0_2::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if payload.access_token.is_some() {
+        return match reread(&payload) {
+            Ok(p) => entries_get_with_token(state, auth, &doc, p).await,
+            Err(e) => to_wire(&doc, &e),
+        };
+    }
     let origin = origin_of(auth, &doc);
     let policy = live_policy(state).await;
     let ctx = ctx(state, &policy, &origin);
-    if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
-        return out;
-    }
-    let token = AccessToken::presented(&payload.access_token);
-    match management_by_token(state, auth, &ctx, &token).await {
-        Ok(Some(by)) => {
-            return match state
-                .hcp
-                .provider
-                .get_entry_managed(&ctx, &by, &payload)
-                .await
-            {
-                Ok(response) => success_response(&doc, response),
-                Err(e) => to_wire(&doc, &e),
-            };
-        }
-        Ok(None) => {}
-        Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
-    }
-    let grant =
-        match verify_grant(&ctx, &token, &Demand::read(None, payload.purpose.0.clone())).await {
-            Ok(g) => g,
-            Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
-        };
-    match state.hcp.provider.get_entry(&ctx, &grant, &payload).await {
+    let by = match tokenless_management(state, auth, &ctx, &doc).await {
+        Ok(by) => by,
+        Err(out) => return out,
+    };
+    match state
+        .hcp
+        .provider
+        .get_entry_managed(&ctx, &by, &payload)
+        .await
+    {
         Ok(response) => success_response(&doc, response),
         Err(e) => to_wire(&doc, &e),
     }
 }
 
+#[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
+async fn entries_get_with_token(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    payload: entries_get::Payload,
+) -> TrustTaskOutcome {
+    let origin = origin_of(auth, doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    if let Some(out) = refuse_unbound(state, &ctx, doc).await {
+        return out;
+    }
+    let token = AccessToken::presented(&payload.access_token);
+    match management_by_token(state, auth, &ctx, &token).await {
+        Ok(Some(by)) => {
+            let managed = match reread::<_, entries_get_0_2::Payload>(&payload) {
+                Ok(p) => p,
+                Err(e) => return to_wire(doc, &e),
+            };
+            return match state
+                .hcp
+                .provider
+                .get_entry_managed(&ctx, &by, &managed)
+                .await
+            {
+                Ok(response) => success_response(doc, response),
+                Err(e) => to_wire(doc, &e),
+            };
+        }
+        Ok(None) => {}
+        Err(e) => return refuse_token(state, &ctx, doc, &token, e).await,
+    }
+    let grant =
+        match verify_grant(&ctx, &token, &Demand::read(None, payload.purpose.0.clone())).await {
+            Ok(g) => g,
+            Err(e) => return refuse_token(state, &ctx, doc, &token, e).await,
+        };
+    match state.hcp.provider.get_entry(&ctx, &grant, &payload).await {
+        Ok(response) => success_response(doc, response),
+        Err(e) => to_wire(doc, &e),
+    }
+}
+
 /// `hcp/entries/revise/0.1` (HCP 5.2.4): from the agent client, on a zero-authority claim. Its
-/// authority is the per-request check on its token (`write`; the provider holds the entry's categories to it).
+/// authority is the per-request check on its token (`write`; the provider holds the entry's
+/// categories to it), or a Management Client token.
+#[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
 pub(super) async fn handle_entries_revise(
     state: &AppState,
     auth: &AuthClaims,
@@ -1608,36 +1708,38 @@ pub(super) async fn handle_entries_revise(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    entries_revise_with_token(state, auth, &doc, payload).await
+}
+
+/// `hcp/entries/revise/0.2`: with a token, exactly 0.1; with none, the
+/// Management Client writes the next version of the entry it names by
+/// `entryId`, as the person's write under no grant ([`tokenless_management`]).
+pub(super) async fn handle_entries_revise_0_2(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: entries_revise_0_2::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if payload.access_token.is_some() {
+        return match reread(&payload) {
+            Ok(p) => entries_revise_with_token(state, auth, &doc, p).await,
+            Err(e) => to_wire(&doc, &e),
+        };
+    }
     let origin = origin_of(auth, &doc);
     let policy = live_policy(state).await;
     let ctx = ctx(state, &policy, &origin);
-    if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
-        return out;
-    }
-    let token = AccessToken::presented(&payload.access_token);
-    match management_by_token(state, auth, &ctx, &token).await {
-        Ok(Some(by)) => {
-            return match state
-                .hcp
-                .provider
-                .revise_entry_managed(&ctx, &by, &payload)
-                .await
-            {
-                Ok(response) => success_response(&doc, response),
-                Err(e) => to_wire(&doc, &e),
-            };
-        }
-        Ok(None) => {}
-        Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
-    }
-    let grant = match verify_grant(&ctx, &token, &Demand::write_any()).await {
-        Ok(g) => g,
-        Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+    let by = match tokenless_management(state, auth, &ctx, &doc).await {
+        Ok(by) => by,
+        Err(out) => return out,
     };
     match state
         .hcp
         .provider
-        .revise_entry(&ctx, &grant, &payload)
+        .revise_entry_managed(&ctx, &by, &payload)
         .await
     {
         Ok(response) => success_response(&doc, response),
@@ -1645,8 +1747,58 @@ pub(super) async fn handle_entries_revise(
     }
 }
 
+#[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
+async fn entries_revise_with_token(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    payload: entries_revise::Payload,
+) -> TrustTaskOutcome {
+    let origin = origin_of(auth, doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    if let Some(out) = refuse_unbound(state, &ctx, doc).await {
+        return out;
+    }
+    let token = AccessToken::presented(&payload.access_token);
+    match management_by_token(state, auth, &ctx, &token).await {
+        Ok(Some(by)) => {
+            let managed = match reread::<_, entries_revise_0_2::Payload>(&payload) {
+                Ok(p) => p,
+                Err(e) => return to_wire(doc, &e),
+            };
+            return match state
+                .hcp
+                .provider
+                .revise_entry_managed(&ctx, &by, &managed)
+                .await
+            {
+                Ok(response) => success_response(doc, response),
+                Err(e) => to_wire(doc, &e),
+            };
+        }
+        Ok(None) => {}
+        Err(e) => return refuse_token(state, &ctx, doc, &token, e).await,
+    }
+    let grant = match verify_grant(&ctx, &token, &Demand::write_any()).await {
+        Ok(g) => g,
+        Err(e) => return refuse_token(state, &ctx, doc, &token, e).await,
+    };
+    match state
+        .hcp
+        .provider
+        .revise_entry(&ctx, &grant, &payload)
+        .await
+    {
+        Ok(response) => success_response(doc, response),
+        Err(e) => to_wire(doc, &e),
+    }
+}
+
 /// `hcp/entries/withdraw/0.1` (HCP 5.2.5): from the agent client, on a zero-authority claim. Its
-/// authority is the per-request check on its token (`write`; the provider holds the entry's categories to it).
+/// authority is the per-request check on its token (`write`; the provider holds the entry's
+/// categories to it), or a Management Client token.
+#[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
 pub(super) async fn handle_entries_withdraw(
     state: &AppState,
     auth: &AuthClaims,
@@ -1656,31 +1808,81 @@ pub(super) async fn handle_entries_withdraw(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    entries_withdraw_with_token(state, auth, &doc, payload).await
+}
+
+/// `hcp/entries/withdraw/0.2`: with a token, exactly 0.1; with none, the
+/// Management Client sets the entry it names by `entryId` `deleted`, never a
+/// hard delete ([`tokenless_management`]).
+pub(super) async fn handle_entries_withdraw_0_2(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: entries_withdraw_0_2::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if payload.access_token.is_some() {
+        return match reread(&payload) {
+            Ok(p) => entries_withdraw_with_token(state, auth, &doc, p).await,
+            Err(e) => to_wire(&doc, &e),
+        };
+    }
     let origin = origin_of(auth, &doc);
     let policy = live_policy(state).await;
     let ctx = ctx(state, &policy, &origin);
-    if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
+    let by = match tokenless_management(state, auth, &ctx, &doc).await {
+        Ok(by) => by,
+        Err(out) => return out,
+    };
+    match state
+        .hcp
+        .provider
+        .withdraw_entry_managed(&ctx, &by, &payload)
+        .await
+    {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+#[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
+async fn entries_withdraw_with_token(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    payload: entries_withdraw::Payload,
+) -> TrustTaskOutcome {
+    let origin = origin_of(auth, doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    if let Some(out) = refuse_unbound(state, &ctx, doc).await {
         return out;
     }
     let token = AccessToken::presented(&payload.access_token);
     match management_by_token(state, auth, &ctx, &token).await {
         Ok(Some(by)) => {
+            let managed = match reread::<_, entries_withdraw_0_2::Payload>(&payload) {
+                Ok(p) => p,
+                Err(e) => return to_wire(doc, &e),
+            };
             return match state
                 .hcp
                 .provider
-                .withdraw_entry_managed(&ctx, &by, &payload)
+                .withdraw_entry_managed(&ctx, &by, &managed)
                 .await
             {
-                Ok(response) => success_response(&doc, response),
-                Err(e) => to_wire(&doc, &e),
+                Ok(response) => success_response(doc, response),
+                Err(e) => to_wire(doc, &e),
             };
         }
         Ok(None) => {}
-        Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+        Err(e) => return refuse_token(state, &ctx, doc, &token, e).await,
     }
     let grant = match verify_grant(&ctx, &token, &Demand::write_any()).await {
         Ok(g) => g,
-        Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+        Err(e) => return refuse_token(state, &ctx, doc, &token, e).await,
     };
     match state
         .hcp
@@ -1688,8 +1890,8 @@ pub(super) async fn handle_entries_withdraw(
         .withdraw_entry(&ctx, &grant, &payload)
         .await
     {
-        Ok(response) => success_response(&doc, response),
-        Err(e) => to_wire(&doc, &e),
+        Ok(response) => success_response(doc, response),
+        Err(e) => to_wire(doc, &e),
     }
 }
 

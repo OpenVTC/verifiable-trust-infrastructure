@@ -273,7 +273,8 @@ async fn denied_row(vta: &Vta, kind: HcpEventKind) -> IndexRow {
 // ---- discovery ---------------------------------------------------------------
 
 /// hcp.md §9.4, decision 26: discovery advertises the served `hcp/*` tasks (V0's
-/// six, A7's `directives/set`, H1's six and `export`), and never `hcp/grants/revoked`,
+/// six, A7's `directives/set`, H1's six, `export` and
+/// `entries/{get,revise,withdraw}/0.2`), and never `hcp/grants/revoked`,
 /// which the VTA sends.
 #[test]
 fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
@@ -292,6 +293,9 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
         uris::TASK_HCP_ENTRIES_GET_0_1,
         uris::TASK_HCP_ENTRIES_REVISE_0_1,
         uris::TASK_HCP_ENTRIES_WITHDRAW_0_1,
+        uris::TASK_HCP_ENTRIES_GET_0_2,
+        uris::TASK_HCP_ENTRIES_REVISE_0_2,
+        uris::TASK_HCP_ENTRIES_WITHDRAW_0_2,
         uris::TASK_HCP_GRANTS_READ_OWN_0_1,
         uris::TASK_HCP_GRANTS_RELINQUISH_0_1,
         uris::TASK_HCP_SHARES_REPORT_0_1,
@@ -349,8 +353,9 @@ async fn hcp_9_4_the_agent_discovers_the_served_hcp_tasks() {
 // ---- admission -----------------------------------------------------------------
 
 /// hcp.md §4.3: exactly the agent-sent tasks are admitted with no ACL entry —
-/// `grants/request`, the token-carrying context tasks (`entries/query` and
-/// H1's six) and the notice's acknowledgement.
+/// `grants/request`, the token-carrying context tasks (`entries/query`, H1's
+/// six, and `entries/{get,revise,withdraw}/0.2`, which carry a token when the
+/// agent sends them) and the notice's acknowledgement.
 #[test]
 fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
     let admitted: Vec<String> = vta_sdk::trust_tasks::HCP_URIS
@@ -365,8 +370,11 @@ fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
             format!("{}#response", uris::TASK_HCP_GRANTS_REVOKED_0_1),
             uris::TASK_HCP_ENTRIES_QUERY_0_1.to_string(),
             uris::TASK_HCP_ENTRIES_GET_0_1.to_string(),
+            uris::TASK_HCP_ENTRIES_GET_0_2.to_string(),
             uris::TASK_HCP_ENTRIES_REVISE_0_1.to_string(),
+            uris::TASK_HCP_ENTRIES_REVISE_0_2.to_string(),
             uris::TASK_HCP_ENTRIES_WITHDRAW_0_1.to_string(),
+            uris::TASK_HCP_ENTRIES_WITHDRAW_0_2.to_string(),
             uris::TASK_HCP_GRANTS_READ_OWN_0_1.to_string(),
             uris::TASK_HCP_GRANTS_RELINQUISH_0_1.to_string(),
             uris::TASK_HCP_SHARES_REPORT_0_1.to_string(),
@@ -1155,6 +1163,172 @@ async fn hcp_question_49_a_management_token_from_the_agent_is_permission_denied(
     let row = denied_row(&vta, HcpEventKind::ContextRead).await;
     assert_eq!(row.event.refusal.as_deref(), Some("WrongClient"));
     assert!(row.event.security_alert);
+}
+
+// ---- the Management Client with no token (entries 0.2, question 56) ---------------
+
+/// Keyring creates an entry and returns its `entryId`.
+async fn created_entry(vta: &Vta) -> String {
+    let create = document(
+        vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        entry(None),
+        None,
+    );
+    let reply = didcomm(vta, ADMIN, &create).await;
+    reply
+        .pointer("/payload/entry/id")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("created: {reply}"))
+        .to_owned()
+}
+
+/// Question 56, `hcp/entries/{get,revise,withdraw}/0.2`: Keyring, the enrolled
+/// Management Client, proven by its request alone with no `accessToken`, gets
+/// the person's entry by `entryId` over DIDComm (whole, `directives` null),
+/// revises it as the person's write, and withdraws it; a get afterwards still
+/// reads it, `deleted`. Each act is recorded with no client.
+#[tokio::test]
+async fn hcp_question_56_keyring_gets_revises_and_withdraws_by_entry_id_with_no_token() {
+    let vta = vta().await;
+    let id = created_entry(&vta).await;
+
+    let get = |vta: &Vta| {
+        document(
+            vta,
+            ADMIN,
+            uris::TASK_HCP_ENTRIES_GET_0_2,
+            json!({ "entryId": id, "purpose": PURPOSE }),
+            None,
+        )
+    };
+    let reply = didcomm(&vta, ADMIN, &get(&vta)).await;
+    assert!(code(&reply).is_none(), "get: {reply}");
+    assert_eq!(reply["payload"]["entry"]["id"], id.as_str());
+    assert_eq!(reply["payload"]["directives"], Value::Null);
+
+    let revise = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_REVISE_0_2,
+        json!({
+            "entryId": id,
+            "expectedVersion": 1,
+            "content": { "profile": vta_hcp::stub::fixtures::TEXT_PROFILE, "value": "Vegan" },
+            "reason": "The person changed it.",
+        }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &revise).await;
+    assert!(code(&reply).is_none(), "revise: {reply}");
+    assert_eq!(reply["payload"]["entry"]["record"]["version"], 2);
+    assert_eq!(reply["payload"]["entry"]["content"]["value"], "Vegan");
+
+    let withdraw = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_WITHDRAW_0_2,
+        json!({ "entryId": id, "reason": "Forget it." }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &withdraw).await;
+    assert!(code(&reply).is_none(), "withdraw: {reply}");
+    assert_eq!(reply["payload"]["status"], "deleted");
+
+    let reply = didcomm(&vta, ADMIN, &get(&vta)).await;
+    assert!(code(&reply).is_none(), "get after withdraw: {reply}");
+    assert_eq!(reply["payload"]["entry"]["record"]["status"], "deleted");
+
+    let rows = index(&vta).await;
+    for kind in [
+        HcpEventKind::ContextRead,
+        HcpEventKind::ContextRevised,
+        HcpEventKind::ContextWithdrawn,
+    ] {
+        let row = rows
+            .iter()
+            .rev()
+            .find(|r| r.event.kind == kind && r.event.outcome == EventOutcome::Success)
+            .unwrap_or_else(|| panic!("a {kind:?} row"));
+        assert!(row.event.client.is_none(), "{kind:?} names no client");
+        assert!(row.event.grant_id.is_none(), "{kind:?} is under no grant");
+    }
+}
+
+/// Question 56: a tokenless request must name the entry by `entryId`; a `ref`
+/// exists only under a grant, so naming one is `permissionDenied`.
+#[tokio::test]
+async fn hcp_question_56_a_tokenless_request_by_ref_is_permission_denied() {
+    let vta = vta().await;
+    let doc = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_GET_0_2,
+        json!({ "ref": "hcp-ref-anything", "purpose": PURPOSE }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &doc).await;
+    assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
+}
+
+/// Question 56: a tokenless 0.2 request from anyone but the enrolled
+/// Management Client — here the agent, with no ACL entry, over TSP — is
+/// `permissionDenied`, and reaches no entry.
+#[tokio::test]
+async fn hcp_question_56_a_tokenless_request_from_another_did_is_permission_denied() {
+    let vta = vta().await;
+    let id = created_entry(&vta).await;
+    for (uri, payload) in [
+        (
+            uris::TASK_HCP_ENTRIES_GET_0_2,
+            json!({ "entryId": id, "purpose": PURPOSE }),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_WITHDRAW_0_2,
+            json!({ "entryId": id, "reason": "Forget it." }),
+        ),
+    ] {
+        let doc = document(&vta, AGENT, uri, payload, None);
+        let reply = tsp(&vta, AGENT, &doc).await;
+        assert_eq!(code(&reply), Some("permissionDenied"), "{uri}: {reply}");
+    }
+    let stored = vta
+        .state
+        .hcp
+        .stores
+        .entry(&vta_hcp::model::EntryId::new(&id))
+        .await
+        .unwrap()
+        .expect("the entry");
+    assert!(stored.is_active(), "a refused withdraw changes nothing");
+}
+
+/// Question 56: with a token, 0.2 is exactly 0.1 — the agent gets the entry it
+/// was disclosed, by its `ref`, under its grant, with its directives list.
+#[tokio::test]
+async fn hcp_question_56_with_a_token_0_2_is_0_1() {
+    let vta = vta().await;
+    let (token, _) = grant(&vta, "urn:uuid:thread-0-2-token").await;
+    created_entry(&vta).await;
+    let r#ref = disclosed_ref(&vta, &token).await;
+    let get = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_GET_0_2,
+        json!({ "ref": r#ref, "purpose": PURPOSE, "accessToken": token }),
+        None,
+    );
+    let got = tsp(&vta, AGENT, &get).await;
+    assert!(code(&got).is_none(), "get: {got}");
+    assert_eq!(got["payload"]["entry"]["ref"], r#ref.as_str());
+    assert_eq!(got["payload"]["directives"], json!([]));
+    assert!(
+        got["type"]
+            .as_str()
+            .is_some_and(|t| t.starts_with(uris::TASK_HCP_ENTRIES_GET_0_2)),
+        "answered as 0.2: {got}"
+    );
 }
 
 // ---- directives (A7) ------------------------------------------------------------

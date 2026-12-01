@@ -58,9 +58,9 @@ use crate::error::HcpError;
 use crate::model::{ConsentEvidence, GrantId, HoldKey, NoticeId};
 use crate::token::AccessToken;
 use crate::wire::{
-    audit_read, directives_set, disclosures_summary, entries_create, entries_get, entries_query,
-    entries_revise, entries_withdraw, export, grants_read_own, grants_relinquish, grants_request,
-    grants_revoke, shares_report,
+    audit_read, directives_set, disclosures_summary, entries_create, entries_get, entries_get_0_2,
+    entries_query, entries_revise, entries_revise_0_2, entries_withdraw, entries_withdraw_0_2,
+    export, grants_read_own, grants_relinquish, grants_request, grants_revoke, shares_report,
 };
 
 /// The answer of a provider that does not serve an H1 task.
@@ -333,6 +333,7 @@ pub trait HcpProvider: Send + Sync {
     ///
     /// The H1 methods default to `internalError` for a provider that does not
     /// serve them, so adding them breaks no other implementation.
+    #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served (a Context Client's token path).
     async fn get_entry(
         &self,
         ctx: &HcpCtx<'_>,
@@ -345,6 +346,7 @@ pub trait HcpProvider: Send + Sync {
 
     /// `hcp/entries/revise` (H1): a new version of an entry, if the version
     /// named is still current (HCP 5.2.4).
+    #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served (a Context Client's token path).
     async fn revise_entry(
         &self,
         ctx: &HcpCtx<'_>,
@@ -356,6 +358,7 @@ pub trait HcpProvider: Send + Sync {
     }
 
     /// `hcp/entries/withdraw` (H1): the entry becomes `deleted` (HCP 5.2.5).
+    #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served (a Context Client's token path).
     async fn withdraw_entry(
         &self,
         ctx: &HcpCtx<'_>,
@@ -366,7 +369,9 @@ pub trait HcpProvider: Send + Sync {
         Err(not_served("hcp/entries/withdraw"))
     }
 
-    /// `hcp/entries/get` from the Management Client (H0, management tokens):
+    /// `hcp/entries/get` from the Management Client (H0): by a management
+    /// token at 0.1, or with no token, DID-proven, at 0.2 (question 56). The
+    /// payload is the 0.2 shape, which a 0.1 payload always fits. The entry is
     /// an entry by its `id`, in any state, whole, with no directives
     /// (HCP 4.2.4, 5.2.2, 9.4.2).
     ///
@@ -376,8 +381,8 @@ pub trait HcpProvider: Send + Sync {
         &self,
         ctx: &HcpCtx<'_>,
         by: &ManagementAuthority,
-        payload: &entries_get::Payload,
-    ) -> Result<entries_get::Response, HcpError> {
+        payload: &entries_get_0_2::Payload,
+    ) -> Result<entries_get_0_2::Response, HcpError> {
         let _ = (ctx, by, payload);
         Err(not_served("hcp/entries/get by entryId"))
     }
@@ -388,8 +393,8 @@ pub trait HcpProvider: Send + Sync {
         &self,
         ctx: &HcpCtx<'_>,
         by: &ManagementAuthority,
-        payload: &entries_revise::Payload,
-    ) -> Result<entries_revise::Response, HcpError> {
+        payload: &entries_revise_0_2::Payload,
+    ) -> Result<entries_revise_0_2::Response, HcpError> {
         let _ = (ctx, by, payload);
         Err(not_served("hcp/entries/revise by entryId"))
     }
@@ -400,8 +405,8 @@ pub trait HcpProvider: Send + Sync {
         &self,
         ctx: &HcpCtx<'_>,
         by: &ManagementAuthority,
-        payload: &entries_withdraw::Payload,
-    ) -> Result<entries_withdraw::Response, HcpError> {
+        payload: &entries_withdraw_0_2::Payload,
+    ) -> Result<entries_withdraw_0_2::Response, HcpError> {
         let _ = (ctx, by, payload);
         Err(not_served("hcp/entries/withdraw by entryId"))
     }

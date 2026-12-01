@@ -403,6 +403,7 @@ impl HcpProvider for StubHcp {
         crate::directives::set(ctx, by, payload).await
     }
 
+    #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served (a Context Client's token path).
     async fn get_entry(
         &self,
         ctx: &HcpCtx<'_>,
@@ -412,6 +413,7 @@ impl HcpProvider for StubHcp {
         crate::entry_ops::get(ctx, grant, payload).await
     }
 
+    #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served (a Context Client's token path).
     async fn revise_entry(
         &self,
         ctx: &HcpCtx<'_>,
@@ -421,6 +423,7 @@ impl HcpProvider for StubHcp {
         crate::entry_ops::revise(ctx, grant, payload).await
     }
 
+    #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served (a Context Client's token path).
     async fn withdraw_entry(
         &self,
         ctx: &HcpCtx<'_>,
