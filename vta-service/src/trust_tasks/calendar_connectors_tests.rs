@@ -1,5 +1,6 @@
 //! Calendar connectors through their own handlers (VTI-CAL-100 – 118), against a fake Google
-//! Calendar and a fake CalDAV server on a loopback port — no real network. Each declared code
+//! Calendar, a fake Microsoft Graph and a fake CalDAV server on a loopback port — no real
+//! network. Each declared code
 //! is driven and asserted; the grant, the writes per mode, the free/busy read, its counting
 //! and the removal are each followed end to end.
 
@@ -45,6 +46,20 @@ struct Fake {
     /// Refresh refused (the grant was revoked at the provider).
     refresh_refused: bool,
     freebusy_reads: usize,
+    /// Google calendars' descriptions (the VTA's marker), and how many were created.
+    google_desc: BTreeMap<String, String>,
+    google_created: usize,
+    /// Microsoft calendars (id → name), events (id → (calendar, event)), transaction ids
+    /// seen (→ event id), and each refresh token presented, in order.
+    ms_calendars: BTreeMap<String, String>,
+    ms_events: BTreeMap<String, (String, Value)>,
+    ms_tx: BTreeMap<String, String>,
+    ms_refreshes: Vec<String>,
+    ms_scope: String,
+    ms_expires_in: i64,
+    ms_next: usize,
+    /// MKCALENDAR makes the calendar but answers 500, as an answer lost would.
+    mkcalendar_lost: bool,
 }
 
 type Shared = Arc<StdMutex<Fake>>;
@@ -101,7 +116,20 @@ async fn fake(
         if rest == "/calendars" && method == Method::POST {
             let id = format!("vti-cal-{}", f.google.len() + 1);
             f.google.insert(id.clone(), BTreeMap::new());
+            let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+            if let Some(d) = v["description"].as_str() {
+                f.google_desc.insert(id.clone(), d.to_string());
+            }
+            f.google_created += 1;
             return Json(json!({ "id": id })).into_response();
+        }
+        if rest == "/users/me/calendarList" {
+            let items: Vec<Value> = f
+                .google
+                .keys()
+                .map(|id| json!({ "id": id, "description": f.google_desc.get(id) }))
+                .collect();
+            return Json(json!({ "items": items })).into_response();
         }
         if rest == "/freeBusy" {
             f.freebusy_reads += 1;
@@ -155,6 +183,120 @@ async fn fake(
             _ => return StatusCode::NOT_FOUND.into_response(),
         }
     }
+    // ── Microsoft ──
+    if let Some(rest) = path.strip_prefix("/ms/") {
+        if !rest.ends_with("/oauth2/v2.0/token") {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let p = form_of(&body);
+        let next_rt = |f: &mut Fake| {
+            f.ms_next += 1;
+            format!("ms-rt-{}", f.ms_next)
+        };
+        return match p.get("grant_type").map(String::as_str) {
+            Some("authorization_code")
+                if p.get("code").map(String::as_str) == Some("good")
+                    && p.contains_key("code_verifier") =>
+            {
+                let rt = next_rt(&mut f);
+                Json(
+                    json!({ "access_token": "ms-at", "expires_in": f.ms_expires_in,
+                             "refresh_token": rt, "scope": f.ms_scope }),
+                )
+                .into_response()
+            }
+            Some("refresh_token") => {
+                let presented = p.get("refresh_token").cloned().unwrap_or_default();
+                f.ms_refreshes.push(presented);
+                let rt = next_rt(&mut f);
+                Json(
+                    json!({ "access_token": "ms-at", "expires_in": f.ms_expires_in,
+                             "refresh_token": rt, "scope": f.ms_scope }),
+                )
+                .into_response()
+            }
+            _ => StatusCode::BAD_REQUEST.into_response(),
+        };
+    }
+    if let Some(rest) = path.strip_prefix("/graph/v1.0/me") {
+        if headers.get("authorization").and_then(|h| h.to_str().ok()) != Some("Bearer ms-at") {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let parts: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
+        let day = (Utc::now() + Duration::days(1)).format("%Y-%m-%d");
+        return match (method.as_str(), parts.as_slice()) {
+            ("GET", ["calendars"]) => Json(json!({ "value": f.ms_calendars.iter()
+                .map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>() }))
+            .into_response(),
+            ("POST", ["calendars"]) => {
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                let id = format!("mscal-{}", f.ms_calendars.len() + 1);
+                f.ms_calendars
+                    .insert(id.clone(), v["name"].as_str().unwrap().to_string());
+                Json(json!({ "id": id })).into_response()
+            }
+            ("DELETE", ["calendars", id]) => {
+                let id = urlencoding_decode(id);
+                f.ms_calendars.remove(&id);
+                f.ms_events.retain(|_, (cal, _)| *cal != id);
+                f.calendars_deleted.push(id);
+                StatusCode::NO_CONTENT.into_response()
+            }
+            ("POST", ["calendars", cal, "events"]) => {
+                let cal = urlencoding_decode(cal);
+                if !f.ms_calendars.contains_key(&cal) {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                let tx = v["transactionId"].as_str().unwrap_or_default().to_string();
+                if let Some(id) = f.ms_tx.get(&tx).cloned() {
+                    return (StatusCode::CREATED, Json(json!({ "id": id }))).into_response();
+                }
+                let id = format!("msevt-{}", f.ms_tx.len() + 1);
+                f.ms_tx.insert(tx, id.clone());
+                f.ms_events.insert(id.clone(), (cal, v));
+                (StatusCode::CREATED, Json(json!({ "id": id }))).into_response()
+            }
+            ("PATCH", ["events", id]) => {
+                let id = urlencoding_decode(id);
+                match f.ms_events.get_mut(&id) {
+                    Some((_, e)) => {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        for (k, val) in v.as_object().unwrap() {
+                            e[k] = val.clone();
+                        }
+                        Json(json!({ "id": id })).into_response()
+                    }
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+            ("DELETE", ["events", id]) => {
+                f.ms_events.remove(&urlencoding_decode(id));
+                StatusCode::NO_CONTENT.into_response()
+            }
+            ("GET", ["calendars", id, "calendarView"]) => {
+                f.freebusy_reads += 1;
+                let id = urlencoding_decode(id);
+                let value = if id == "work" {
+                    json!([
+                        { "start": { "dateTime": format!("{day}T09:07:00.0000000"), "timeZone": "UTC" },
+                          "end": { "dateTime": format!("{day}T09:50:00.0000000"), "timeZone": "UTC" },
+                          "showAs": "busy", "isCancelled": false },
+                        { "start": { "dateTime": format!("{day}T13:00:00.0000000"), "timeZone": "UTC" },
+                          "end": { "dateTime": format!("{day}T14:00:00.0000000"), "timeZone": "UTC" },
+                          "showAs": "free", "isCancelled": false },
+                    ])
+                } else {
+                    // The VTA's own calendar: never read (VTI-CAL-112).
+                    json!([{ "start": { "dateTime": format!("{day}T16:00:00.0000000") },
+                             "end": { "dateTime": format!("{day}T17:00:00.0000000") },
+                             "showAs": "busy", "isCancelled": false }])
+                };
+                Json(json!({ "value": value })).into_response()
+            }
+            _ => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
     // ── CalDAV ──
     if let Some(rest) = path.strip_prefix("/dav") {
         use base64::Engine as _;
@@ -176,6 +318,9 @@ async fn fake(
             )),
             ("MKCALENDAR", p) => {
                 f.dav.insert(format!("/dav{p}"), String::new());
+                if f.mkcalendar_lost {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
                 StatusCode::CREATED.into_response()
             }
             ("PUT", p) => {
@@ -221,8 +366,13 @@ fn urlencoding_decode(s: &str) -> String {
 
 /// Start the fake providers and point every provider at them.
 async fn start_fake() -> (Shared, String) {
+    let mut ms_calendars = BTreeMap::new();
+    ms_calendars.insert("work".to_string(), "Calendar".to_string());
     let shared: Shared = Arc::new(StdMutex::new(Fake {
         scopes: format!("{APP_CREATED} {FREEBUSY}"),
+        ms_calendars,
+        ms_scope: "https://graph.microsoft.com/Calendars.ReadWrite".into(),
+        ms_expires_in: 3600,
         ..Fake::default()
     }));
     let app = axum::Router::new()
@@ -238,6 +388,8 @@ async fn start_fake() -> (Shared, String) {
         google_token_endpoint: format!("{base}/token"),
         google_revoke: format!("{base}/revoke"),
         google_api: format!("{base}/calendar/v3"),
+        microsoft_login: format!("{base}/ms"),
+        microsoft_graph: format!("{base}/graph/v1.0"),
         allow_private: true,
     });
     (shared, base)
@@ -954,7 +1106,9 @@ async fn vti_cal_107_an_unreachable_server_is_retryable() {
         .as_str()
         .unwrap()
         .to_string();
-    // Let the pass the creation started finish first.
+    // Let the pass the creation started finish first, so it cannot write the record back over
+    // the change below.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     conn::settle_one(&state, &id, Utc::now()).await.unwrap();
     // The server moves out of reach.
     let mut rec = conn::get(&state.calendar_ks, &id).await.unwrap().unwrap();
@@ -974,4 +1128,268 @@ async fn vti_cal_107_an_unreachable_server_is_retryable() {
         code(&out),
         "vta/calendar/connectors/update:providerUnreachable"
     );
+}
+
+// ─── Microsoft, and creation remote first ────────────────────────────────
+
+async fn with_microsoft(state: &AppState) {
+    let mut c = vta_config::OAuthClientConfig::new("ms-client", vec![REDIRECT.into()]);
+    c.tenant = Some("contoso".into());
+    state.config.write().await.calendar.connectors.microsoft = Some(c);
+}
+
+async fn create_microsoft(state: &AppState, write: &str) -> (String, String, String) {
+    let out = handle_create(
+        state,
+        &alice(),
+        task(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_1,
+            json!({ "contextId": CTX, "provider": "microsoft", "label": "Outlook",
+                    "coverage": [{ "contextId": CTX, "write": write }],
+                    "busy": { "enabled": true },
+                    "redirectUri": "http://127.0.0.1:53124/callback" }),
+        ),
+    )
+    .await;
+    let p = ok(&out);
+    (
+        p["connector"]["connectorId"].as_str().unwrap().to_string(),
+        p["authorization"]["state"].as_str().unwrap().to_string(),
+        p["authorization"]["url"].as_str().unwrap().to_string(),
+    )
+}
+
+fn ms_events(fake: &Shared) -> Vec<Value> {
+    fake.lock()
+        .unwrap()
+        .ms_events
+        .values()
+        .map(|(_, e)| e.clone())
+        .collect()
+}
+
+/// VTI-CAL-101, 103 – 105, 108 – 110, 112, 116: a Microsoft connector end to end — the grant
+/// at the tenant the operator named, the VTA's own calendar, each entry created once under its
+/// transaction id and then changed in place, busy time read from every calendar but its own,
+/// the rotated refresh token kept each time, and removal with no revocation to ask for.
+#[tokio::test]
+async fn vti_cal_105_a_microsoft_connector_grants_writes_and_reads_back() {
+    let _g = SERIAL.lock().await;
+    let (fake, base) = start_fake().await;
+    let (state, _dir) = state().await;
+    with_microsoft(&state).await;
+    put_entry(
+        &state,
+        "evt_AAAAAAAAAAAAAAAA",
+        "Soldering night",
+        3,
+        "going",
+    )
+    .await;
+
+    let (id, st, url) = create_microsoft(&state, "busy").await;
+    assert!(
+        url.starts_with(&format!("{base}/ms/contoso/oauth2/v2.0/authorize?")),
+        "{url}"
+    );
+    assert!(url.contains("code_challenge_method=S256"));
+    assert!(
+        url.contains("scope=offline_access+Calendars.ReadWrite"),
+        "the narrowest Graph offers, and nothing of mail or identity: {url}"
+    );
+    assert!(!url.contains("Mail") && !url.contains("User.Read"));
+
+    // Scopes short of what the connector needs.
+    fake.lock().unwrap().ms_scope = "https://graph.microsoft.com/User.Read".into();
+    let out = complete(&state, &id, &st, json!({ "code": "good" })).await;
+    assert_eq!(
+        code(&out),
+        "vta/calendar/connectors/authorize/complete:scopeInsufficient"
+    );
+    fake.lock().unwrap().ms_scope = "https://graph.microsoft.com/Calendars.ReadWrite".into();
+
+    let (id, st, _) = create_microsoft(&state, "busy").await;
+    // Every access token lapses at once, so every pass refreshes — and rotates.
+    fake.lock().unwrap().ms_expires_in = 0;
+    let active = ok(&complete(&state, &id, &st, json!({ "code": "good" })).await);
+    assert_eq!(active["connector"]["state"], "active");
+    let own: Vec<String> = fake
+        .lock()
+        .unwrap()
+        .ms_calendars
+        .iter()
+        .filter(|(_, n)| n.starts_with("VTI "))
+        .map(|(id, _)| id.clone())
+        .collect();
+    assert_eq!(own.len(), 1, "one calendar of its own");
+
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    let e = ms_events(&fake);
+    assert_eq!(e.len(), 1, "{e:#?}");
+    assert_eq!(e[0]["subject"], "", "busy carries no title");
+    assert_eq!(e[0]["showAs"], "busy");
+    assert_eq!(e[0]["isReminderOn"], false);
+    assert!(e[0].get("attendees").is_none() && e[0].get("body").is_none());
+    assert_eq!(
+        e[0]["transactionId"],
+        conn::entry_uid(&id, &did_for_seed(51).0, "evt_AAAAAAAAAAAAAAAA")
+    );
+
+    // Titles: the same event changed in place, never a second one (VTI-CAL-108, 109).
+    ok(&handle_update(
+        &state,
+        &alice(),
+        task(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_1,
+            json!({ "connectorId": id, "coverage": [{ "contextId": CTX, "write": "titles" }] }),
+        ),
+    )
+    .await);
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    let e = ms_events(&fake);
+    assert_eq!(e.len(), 1);
+    assert_eq!(e[0]["subject"], "Soldering night");
+
+    // Busy time from the work calendar, never the VTA's own, free time not at all.
+    let counted = conn::busy_counted(&state.calendar_ks, CTX).await.unwrap();
+    assert_eq!(counted.len(), 1, "{counted:?}");
+    assert_eq!(counted[0].0.format("%H:%M").to_string(), "09:00");
+    assert_eq!(counted[0].1.format("%H:%M").to_string(), "10:00");
+
+    // Off removes what was written.
+    ok(&handle_update(
+        &state,
+        &alice(),
+        task(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_1,
+            json!({ "connectorId": id, "coverage": [{ "contextId": CTX, "write": "off" }] }),
+        ),
+    )
+    .await);
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    assert!(ms_events(&fake).is_empty());
+
+    // Each refresh presented the token the one before it answered (VTI-CAL-106).
+    let seen = fake.lock().unwrap().ms_refreshes.clone();
+    assert!(seen.len() >= 2, "{seen:?}");
+    for (i, rt) in seen.iter().enumerate() {
+        assert_eq!(
+            rt,
+            &format!("ms-rt-{}", i + 2),
+            "rotated and kept: {seen:?}"
+        );
+    }
+
+    // Removed: its calendar deleted; Microsoft has no revocation of one grant.
+    ok(&handle_remove(
+        &state,
+        &alice(),
+        task(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_1,
+            json!({ "connectorId": id }),
+        ),
+    )
+    .await);
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    assert!(
+        fake.lock().unwrap().calendars_deleted.contains(&own[0]),
+        "the VTA's calendar is gone"
+    );
+    assert!(fake.lock().unwrap().revoked.is_empty());
+    assert!(conn::get(&state.calendar_ks, &id).await.unwrap().is_none());
+}
+
+/// VTI-CAL-103, 108: a Google calendar made by an attempt whose answer was lost is found by
+/// its marker and used, never made twice.
+#[tokio::test]
+async fn vti_cal_108_a_google_calendar_is_found_again_not_made_twice() {
+    let _g = SERIAL.lock().await;
+    let (fake, _) = start_fake().await;
+    let (state, _dir) = state().await;
+    let (id, st) = create_google(&state, "busy", false).await;
+    {
+        let mut f = fake.lock().unwrap();
+        f.google.insert("made-before".into(), BTreeMap::new());
+        f.google_desc
+            .insert("made-before".into(), provider::calendar_marker(&id));
+    }
+    ok(&complete(&state, &id, &st, json!({ "code": "good" })).await);
+    assert_eq!(fake.lock().unwrap().google_created, 0, "none made");
+    let rec = conn::get(&state.calendar_ks, &id).await.unwrap().unwrap();
+    assert_eq!(rec.calendar.as_deref(), Some("made-before"));
+}
+
+/// VTI-CAL-108: a CalDAV connector is recorded before its calendar is made, so a creation
+/// that does not finish is undone — the calendar deleted at its fixed address, the record
+/// forgotten — rather than leaving a calendar nothing knows of.
+#[tokio::test]
+async fn vti_cal_108_a_caldav_creation_that_does_not_finish_is_undone() {
+    let _g = SERIAL.lock().await;
+    let (fake, base) = start_fake().await;
+    let (state, _dir) = state().await;
+    let endpoint = format!("{base}/dav/");
+
+    // The server makes the calendar but its answer is lost.
+    fake.lock().unwrap().mkcalendar_lost = true;
+    let sealed = sealed_password(&state, &endpoint, "ada", PASSWORD).await;
+    let out = handle_create(&state, &alice(), caldav_create(&endpoint, &sealed)).await;
+    assert_eq!(
+        code(&out),
+        "vta/calendar/connectors/create:providerUnreachable"
+    );
+    fake.lock().unwrap().mkcalendar_lost = false;
+    // Nothing is answered of it meanwhile.
+    let listed = ok(&handle_list(
+        &state,
+        &alice(),
+        task(uris::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_1, json!({})),
+    )
+    .await);
+    assert_eq!(listed["connectors"], json!([]));
+    for c in conn::all(&state.calendar_ks).await.unwrap() {
+        conn::settle_one(&state, &c.connector_id, Utc::now())
+            .await
+            .unwrap();
+    }
+    assert!(conn::all(&state.calendar_ks).await.unwrap().is_empty());
+    assert!(
+        fake.lock().unwrap().dav.keys().all(|k| !k.contains("vti-")),
+        "the calendar made is deleted: {:?}",
+        fake.lock().unwrap().dav.keys().collect::<Vec<_>>()
+    );
+
+    // The process stops between making the calendar and marking the connector active.
+    let sealed = sealed_password(&state, &endpoint, "ada", PASSWORD).await;
+    let created = ok(&handle_create(&state, &alice(), caldav_create(&endpoint, &sealed)).await);
+    let id = created["connector"]["connectorId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Let the pass the creation started finish, so it cannot mark the record active again.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    let mut rec = conn::get(&state.calendar_ks, &id).await.unwrap().unwrap();
+    rec.provisioning = true;
+    rec.state = conn::ConnectorState::Authorizing;
+    conn::put(&state.calendar_ks, &rec).await.unwrap();
+    // Within the time a creation takes it is left alone, and answered to no one.
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    assert!(conn::get(&state.calendar_ks, &id).await.unwrap().is_some());
+    let shown = handle_show(
+        &state,
+        &alice(),
+        task(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_1,
+            json!({ "connectorId": id }),
+        ),
+    )
+    .await;
+    assert_eq!(code(&shown), "vta/calendar/connectors/show:notFound");
+    // After it, undone.
+    conn::settle_one(&state, &id, Utc::now() + Duration::minutes(11))
+        .await
+        .unwrap();
+    let left = conn::get(&state.calendar_ks, &id).await.unwrap();
+    assert!(left.is_none(), "{left:#?}");
+    assert!(fake.lock().unwrap().dav.keys().all(|k| !k.contains("vti-")));
 }

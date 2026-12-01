@@ -224,7 +224,8 @@ never in a browser extension or a phone: a client only starts it and relays the 
 | `remove` | Goes `removing`; the sweeper deletes the VTA's calendar at the provider (unless `keepCalendar`), revokes the grant, erases the credential and everything written or read, and forgets the connector. |
 
 **What is written** (VTI-CAL-103, 104, 109). Only into a calendar the VTA creates for the
-connector (`VTI` at Google, `vti-<id>` on a CalDAV server), never the principal's own. Per
+connector (`VTI` at Google, `VTI <tag>` at Microsoft, `vti-<id>` on a CalDAV server), never
+the principal's own. Per
 context and community the principal picks `off`, `busy` (start and end only) or `titles` (start,
 end and the event's title). Nothing else ever leaves: no description, place, attendee, link or
 community. Each entry's UID is `sha256(connector ‖ community ‖ event)` truncated, so it is stable
@@ -239,8 +240,20 @@ backs off exponentially (honouring `Retry-After`) up to 6 hours; `grantRevoked` 
 `credentialRejected` stops the connector at `reauthorizationRequired` until the principal grants
 access again. A calendar deleted at the provider is created again and rewritten.
 
+**Never made twice** (VTI-CAL-108). The VTA finds its calendar again rather than making a
+second one when an answer is lost: a CalDAV calendar by its fixed address, a Google one by a
+marker in its description, a Microsoft one by a tag in its name. A CalDAV connector is
+recorded — answered to no one while it is being made — before its calendar is created; a
+creation that is refused or interrupted is undone by the sweeper, which deletes the calendar
+at that address and forgets the connector. Microsoft names its events itself: the VTA keeps
+the id it answers and creates each entry with its UID as `transactionId`, which Graph uses to
+refuse a duplicate.
+
 **Busy time read back** (VTI-CAL-110 – 113). With `busy.enabled`, a pass reads free/busy at
-most every hour: Google's `freeBusy` (the primary calendar, or the ones named); a CalDAV
+most every hour: Google's `freeBusy` (the primary calendar, or the ones named); each
+Microsoft calendar's `calendarView` asking only `start`, `end`, `showAs` and `isCancelled`
+(every calendar but the VTA's own, or the ones named — `getSchedule` would answer for the
+whole mailbox, the VTA's own calendar included); a CalDAV
 `free-busy-query`, falling back — where the server refuses it, as iCloud does — to a
 `calendar-query` that asks for `DTSTART`, `DTEND`, `DURATION`, `TRANSP` and `STATUS` only, read
 and discarded in memory. Only the intervals are kept, widened to quarter hours; never a title,
@@ -318,9 +331,10 @@ desktop applications* platform with redirect `http://localhost` (loopback ports 
 loosely); API permissions `Calendars.ReadWrite` and `offline_access` (delegated). Microsoft has
 no narrower calendar permission: **`Calendars.ReadWrite` lets the VTA read and change every
 calendar in the account**, and the connect flow says so. The VTA writes only to the calendar it
-creates and reads only start, end and free/busy status. *The Microsoft adapter is not yet
-implemented: a `microsoft` connector answers `providerUnavailable` (VTI-CAL-105 open in the
-divergence register).*
+creates and reads only start, end and free/busy status. Microsoft rotates refresh tokens; the
+VTA keeps each new one in place of the old. Microsoft offers no revocation of a single grant,
+so removing a connector deletes the VTA's calendar and erases the token, and the principal
+removes the app under their account's permissions to end the grant there.
 
 **CalDAV** — nothing to register. The principal makes an app-specific password (Apple ID →
 Sign-In and Security → App-Specific Passwords; Fastmail → Settings → Privacy & Security →
@@ -337,8 +351,6 @@ redirects, capped bodies.
 ## Not yet
 
 - **Reminders on devices without a wake channel** are seen at the device's next read.
-- **Microsoft connectors** (Graph): configured clients are accepted, but `create` answers
-  `providerUnavailable` until the adapter lands.
 
 ## Code
 

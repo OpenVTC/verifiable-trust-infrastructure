@@ -1,5 +1,5 @@
 //! The providers a calendar connector writes to and reads free/busy from (VTI-CAL-100 – 118):
-//! Google Calendar (OAuth 2.0) and CalDAV (an app-specific password). Microsoft Graph follows.
+//! Google Calendar and Microsoft Graph (OAuth 2.0), and CalDAV (an app-specific password).
 //!
 //! Every request goes through the shared foreign-fetch client — no proxy, no redirect followed
 //! (so never to another host), bounded time, and a guarded resolver — and every body read is
@@ -95,6 +95,9 @@ pub struct Endpoints {
     pub google_token_endpoint: String,
     pub google_revoke: String,
     pub google_api: String,
+    /// Microsoft's identity platform; the tenant and `/oauth2/v2.0/…` follow it.
+    pub microsoft_login: String,
+    pub microsoft_graph: String,
     /// Admit private and loopback hosts and `http` (tests only).
     pub allow_private: bool,
 }
@@ -106,9 +109,24 @@ impl Default for Endpoints {
             google_token_endpoint: "https://oauth2.googleapis.com/token".into(),
             google_revoke: "https://oauth2.googleapis.com/revoke".into(),
             google_api: "https://www.googleapis.com/calendar/v3".into(),
+            microsoft_login: "https://login.microsoftonline.com".into(),
+            microsoft_graph: "https://graph.microsoft.com/v1.0".into(),
             allow_private: false,
         }
     }
+}
+
+/// The name of the connector's own calendar at a provider, and — where the provider lets the
+/// VTA keep one beside it — the marker that finds it again: derived from the connector alone,
+/// never the principal or a community (VTI-CAL-104). A creation whose answer was lost is
+/// found by its marker rather than made twice (VTI-CAL-108).
+#[must_use]
+pub fn calendar_marker(connector_id: &str) -> String {
+    use sha2::Digest as _;
+    let d = hex::encode(sha2::Sha256::digest(
+        format!("vti-cal-connector-calendar\0{connector_id}").as_bytes(),
+    ));
+    format!("vti-{}", &d[..24])
 }
 
 #[cfg(test)]
@@ -300,29 +318,37 @@ pub enum RedeemError {
     Unreachable,
 }
 
-/// Redeem an authorization code with the verifier only the VTA holds (VTI-CAL-101).
-///
-/// # Errors
-/// [`RedeemError`].
-pub async fn google_redeem(
-    client_id: &str,
-    client_secret: Option<&str>,
+/// An OAuth client as a token request names it.
+pub struct OAuthClient<'a> {
+    pub client_id: &'a str,
+    pub client_secret: Option<&'a str>,
+}
+
+/// Redeem an authorization code at `token_endpoint` with the verifier only the VTA holds
+/// (VTI-CAL-101). `scope` is sent where the provider wants it again (Microsoft).
+async fn redeem_at(
+    token_endpoint: &str,
+    c: &OAuthClient<'_>,
     redirect_uri: &str,
     code: &str,
     verifier: &str,
+    scope: Option<&str>,
 ) -> Result<Tokens, RedeemError> {
     let mut pairs = vec![
         ("grant_type", "authorization_code"),
         ("code", code),
         ("redirect_uri", redirect_uri),
-        ("client_id", client_id),
+        ("client_id", c.client_id),
         ("code_verifier", verifier),
     ];
-    if let Some(s) = client_secret {
+    if let Some(s) = c.client_secret {
         pairs.push(("client_secret", s));
     }
+    if let Some(s) = scope {
+        pairs.push(("scope", s));
+    }
     let resp = client()
-        .post(endpoints().google_token_endpoint)
+        .post(token_endpoint)
         .header(
             reqwest::header::CONTENT_TYPE,
             "application/x-www-form-urlencoded",
@@ -341,26 +367,28 @@ pub async fn google_redeem(
     tokens_of(&v, Utc::now()).map_err(|_| RedeemError::Refused)
 }
 
-/// A fresh access token from the refresh token.
-///
-/// # Errors
-/// A [`Fault`]: `grantRevoked` when the provider no longer honours the grant.
-pub async fn google_refresh(
-    client_id: &str,
-    client_secret: Option<&str>,
+/// A fresh access token from the refresh token at `token_endpoint`. A provider that rotates
+/// refresh tokens (Microsoft) answers a new one, which replaces the old.
+async fn refresh_at(
+    token_endpoint: &str,
+    c: &OAuthClient<'_>,
     refresh_token: &str,
+    scope: Option<&str>,
 ) -> Result<Tokens, Fault> {
     let mut pairs = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
-        ("client_id", client_id),
+        ("client_id", c.client_id),
     ];
-    if let Some(s) = client_secret {
+    if let Some(s) = c.client_secret {
         pairs.push(("client_secret", s));
+    }
+    if let Some(s) = scope {
+        pairs.push(("scope", s));
     }
     let resp = send(
         client()
-            .post(endpoints().google_token_endpoint)
+            .post(token_endpoint)
             .header(
                 reqwest::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
@@ -377,6 +405,48 @@ pub async fn google_refresh(
         return Err(fault_of(&resp, false));
     }
     tokens_of(&json_body(resp).await?, Utc::now())
+}
+
+/// Redeem a Google authorization code (VTI-CAL-101).
+///
+/// # Errors
+/// [`RedeemError`].
+pub async fn google_redeem(
+    client_id: &str,
+    client_secret: Option<&str>,
+    redirect_uri: &str,
+    code: &str,
+    verifier: &str,
+) -> Result<Tokens, RedeemError> {
+    let c = OAuthClient {
+        client_id,
+        client_secret,
+    };
+    redeem_at(
+        &endpoints().google_token_endpoint,
+        &c,
+        redirect_uri,
+        code,
+        verifier,
+        None,
+    )
+    .await
+}
+
+/// A fresh Google access token.
+///
+/// # Errors
+/// A [`Fault`]: `grantRevoked` when the provider no longer honours the grant.
+pub async fn google_refresh(
+    client_id: &str,
+    client_secret: Option<&str>,
+    refresh_token: &str,
+) -> Result<Tokens, Fault> {
+    let c = OAuthClient {
+        client_id,
+        client_secret,
+    };
+    refresh_at(&endpoints().google_token_endpoint, &c, refresh_token, None).await
 }
 
 /// Revoke the grant at Google (VTI-CAL-116). Best effort: a grant already revoked is gone.
@@ -400,16 +470,40 @@ fn enc(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-/// Create the connector's own calendar (VTI-CAL-103). Returns the provider's identifier.
+/// The connector's own calendar (VTI-CAL-103): the one already made under `marker` — by an
+/// attempt whose answer was lost — or a new one carrying it. Returns the provider's identifier.
 ///
 /// # Errors
 /// A [`Fault`].
-pub async fn google_create_calendar(token: &str) -> Result<String, Fault> {
+pub async fn google_ensure_calendar(token: &str, marker: &str) -> Result<String, Fault> {
+    // `calendar.app.created` lists only the calendars this client made.
+    let resp = send(
+        client()
+            .get(google_api(
+                "/users/me/calendarList?minAccessRole=owner&maxResults=250",
+            ))
+            .bearer_auth(token),
+    )
+    .await?;
+    if !resp.status().is_success() {
+        return Err(fault_of(&resp, false));
+    }
+    if let Some(id) = json_body(resp)
+        .await?
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|c| c.get("description").and_then(Value::as_str) == Some(marker))
+        .and_then(|c| c.get("id").and_then(Value::as_str))
+    {
+        return Ok(id.to_string());
+    }
     let resp = send(
         client()
             .post(google_api("/calendars"))
             .bearer_auth(token)
-            .json(&json!({ "summary": "VTI" })),
+            .json(&json!({ "summary": "VTI", "description": marker })),
     )
     .await?;
     if !resp.status().is_success() {
@@ -577,6 +671,370 @@ pub async fn google_free_busy(
     Ok(out)
 }
 
+// ─── Microsoft Graph (Microsoft 365, Outlook.com) ───────────────────────
+
+/// The Microsoft scopes a connector asks for (VTI-CAL-105). Graph offers no permission
+/// narrower than every calendar in the account, nor free/busy alone, so these serve both
+/// writing and reading back; the VTA writes only to its own calendar and reads only times.
+pub const MICROSOFT_SCOPES: &str = "offline_access Calendars.ReadWrite";
+
+fn microsoft_tenant(tenant: Option<&str>) -> &str {
+    tenant.filter(|t| !t.is_empty()).unwrap_or("common")
+}
+
+fn microsoft_token_endpoint(tenant: Option<&str>) -> String {
+    format!(
+        "{}/{}/oauth2/v2.0/token",
+        endpoints().microsoft_login,
+        enc(microsoft_tenant(tenant))
+    )
+}
+
+/// The address the principal's browser is sent to, to grant access (VTI-CAL-101).
+#[must_use]
+pub fn microsoft_authorize_url(
+    client_id: &str,
+    tenant: Option<&str>,
+    redirect_uri: &str,
+    state: &str,
+    verifier: &str,
+) -> String {
+    let base = format!(
+        "{}/{}/oauth2/v2.0/authorize",
+        endpoints().microsoft_login,
+        enc(microsoft_tenant(tenant))
+    );
+    let mut url = url::Url::parse(&base).expect("a fixed endpoint parses");
+    url.query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("response_mode", "query")
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("scope", MICROSOFT_SCOPES)
+        .append_pair("state", state)
+        .append_pair("code_challenge", &pkce_challenge(verifier))
+        .append_pair("code_challenge_method", "S256");
+    url.into()
+}
+
+/// Whether the scopes Microsoft granted serve the connector: `Calendars.ReadWrite`, whether
+/// answered bare or as `https://graph.microsoft.com/Calendars.ReadWrite`.
+#[must_use]
+pub fn microsoft_scope_ok(granted: &[String]) -> bool {
+    granted.iter().any(|s| {
+        s.rsplit('/')
+            .next()
+            .unwrap_or(s)
+            .eq_ignore_ascii_case("Calendars.ReadWrite")
+    })
+}
+
+/// Redeem a Microsoft authorization code (VTI-CAL-101).
+///
+/// # Errors
+/// [`RedeemError`].
+pub async fn microsoft_redeem(
+    c: &OAuthClient<'_>,
+    tenant: Option<&str>,
+    redirect_uri: &str,
+    code: &str,
+    verifier: &str,
+) -> Result<Tokens, RedeemError> {
+    redeem_at(
+        &microsoft_token_endpoint(tenant),
+        c,
+        redirect_uri,
+        code,
+        verifier,
+        Some(MICROSOFT_SCOPES),
+    )
+    .await
+}
+
+/// A fresh Microsoft access token. Microsoft rotates refresh tokens: the answer's replaces the
+/// one kept.
+///
+/// # Errors
+/// A [`Fault`]: `grantRevoked` when Microsoft no longer honours the grant.
+pub async fn microsoft_refresh(
+    c: &OAuthClient<'_>,
+    tenant: Option<&str>,
+    refresh_token: &str,
+) -> Result<Tokens, Fault> {
+    refresh_at(
+        &microsoft_token_endpoint(tenant),
+        c,
+        refresh_token,
+        Some(MICROSOFT_SCOPES),
+    )
+    .await
+}
+
+fn graph(path: &str) -> String {
+    format!("{}{path}", endpoints().microsoft_graph)
+}
+
+/// The connector's own calendar at Microsoft (VTI-CAL-103): the one already named `VTI <tag>`
+/// for this connector — made by an attempt whose answer was lost — or a new one. Graph keeps
+/// no description beside a calendar, so the marker's tag is in its name. Returns its id.
+///
+/// # Errors
+/// A [`Fault`].
+pub async fn graph_ensure_calendar(token: &str, marker: &str) -> Result<String, Fault> {
+    let name = format!("VTI {}", &marker[marker.len().saturating_sub(6)..]);
+    let resp = send(
+        client()
+            .get(graph("/me/calendars?$select=id,name&$top=250"))
+            .bearer_auth(token),
+    )
+    .await?;
+    if !resp.status().is_success() {
+        return Err(fault_of(&resp, false));
+    }
+    if let Some(id) = json_body(resp)
+        .await?
+        .get("value")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|c| c.get("name").and_then(Value::as_str) == Some(name.as_str()))
+        .and_then(|c| c.get("id").and_then(Value::as_str))
+    {
+        return Ok(id.to_string());
+    }
+    let resp = send(
+        client()
+            .post(graph("/me/calendars"))
+            .bearer_auth(token)
+            .json(&json!({ "name": name })),
+    )
+    .await?;
+    if !resp.status().is_success() {
+        return Err(fault_of(&resp, false));
+    }
+    json_body(resp)
+        .await?
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| Fault::of(FaultCode::ProviderRefused))
+}
+
+/// Delete the connector's own calendar. Gone already is done.
+///
+/// # Errors
+/// A [`Fault`].
+pub async fn graph_delete_calendar(token: &str, calendar: &str) -> Result<(), Fault> {
+    let resp = send(
+        client()
+            .delete(graph(&format!("/me/calendars/{}", enc(calendar))))
+            .bearer_auth(token),
+    )
+    .await?;
+    let s = resp.status().as_u16();
+    if resp.status().is_success() || s == 404 || s == 410 {
+        Ok(())
+    } else {
+        Err(fault_of(&resp, false))
+    }
+}
+
+fn graph_time(t: DateTime<Utc>) -> Value {
+    json!({ "dateTime": t.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC" })
+}
+
+fn graph_event(w: &Written) -> Value {
+    json!({
+        // Busy is times alone: no subject, body, place or attendee (VTI-CAL-104).
+        "subject": w.title.clone().unwrap_or_default(),
+        "start": graph_time(w.start),
+        "end": graph_time(w.end),
+        "showAs": "busy",
+        "sensitivity": "private",
+        "isReminderOn": false,
+        "responseRequested": false,
+    })
+}
+
+/// Write one entry. Graph names events itself, so an entry already written is changed under
+/// the identifier it answered (`known`); a new one is created with the VTA's identifier as
+/// `transactionId`, which Graph uses to refuse a second creation of the same entry, so a resend
+/// whose answer was lost does not make it twice (VTI-CAL-108). Returns Graph's identifier.
+///
+/// # Errors
+/// A [`Fault`]; `calendarMissing` when the connector's calendar is gone.
+pub async fn graph_upsert(
+    token: &str,
+    calendar: &str,
+    uid: &str,
+    known: Option<&str>,
+    w: &Written,
+) -> Result<String, Fault> {
+    let body = graph_event(w);
+    if let Some(id) = known {
+        let resp = send(
+            client()
+                .patch(graph(&format!("/me/events/{}", enc(id))))
+                .bearer_auth(token)
+                .json(&body),
+        )
+        .await?;
+        if resp.status().is_success() {
+            return Ok(id.to_string());
+        }
+        if resp.status().as_u16() != 404 {
+            return Err(fault_of(&resp, false));
+        }
+        // Deleted at Microsoft: written again below.
+    }
+    let mut create = body;
+    create["transactionId"] = json!(uid);
+    let resp = send(
+        client()
+            .post(graph(&format!("/me/calendars/{}/events", enc(calendar))))
+            .bearer_auth(token)
+            .json(&create),
+    )
+    .await?;
+    if !resp.status().is_success() {
+        return Err(fault_of(&resp, true));
+    }
+    json_body(resp)
+        .await?
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| Fault::of(FaultCode::ProviderRefused))
+}
+
+/// Remove one entry by Graph's identifier. Gone already is done.
+///
+/// # Errors
+/// A [`Fault`].
+pub async fn graph_delete(token: &str, id: &str) -> Result<(), Fault> {
+    let resp = send(
+        client()
+            .delete(graph(&format!("/me/events/{}", enc(id))))
+            .bearer_auth(token),
+    )
+    .await?;
+    let s = resp.status().as_u16();
+    if resp.status().is_success() || s == 404 || s == 410 {
+        Ok(())
+    } else {
+        Err(fault_of(&resp, false))
+    }
+}
+
+/// The most pages of one calendar's view read in one pass.
+const GRAPH_MAX_PAGES: usize = 20;
+
+/// Busy time between `from` and `to` from `calendars` — or, absent, every calendar in the
+/// account but the connector's own — reading each event's start, end, `showAs` and whether it
+/// is cancelled, and nothing else (VTI-CAL-110, 112). Graph's `getSchedule` would answer for
+/// the whole mailbox, the VTA's own calendar included, so the view is read per calendar.
+///
+/// # Errors
+/// A [`Fault`].
+pub async fn graph_free_busy(
+    token: &str,
+    own: &str,
+    calendars: &[String],
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, Fault> {
+    let targets: Vec<String> = if calendars.is_empty() {
+        let resp = send(
+            client()
+                .get(graph("/me/calendars?$select=id&$top=250"))
+                .bearer_auth(token),
+        )
+        .await?;
+        if !resp.status().is_success() {
+            return Err(fault_of(&resp, false));
+        }
+        json_body(resp)
+            .await?
+            .get("value")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect()
+    } else {
+        calendars.to_vec()
+    };
+    let at = |v: &Value| {
+        v.get("dateTime")
+            .and_then(Value::as_str)
+            .and_then(|s| {
+                chrono::NaiveDateTime::parse_from_str(
+                    s.trim_end_matches('Z'),
+                    "%Y-%m-%dT%H:%M:%S%.f",
+                )
+                .ok()
+            })
+            .map(|n| n.and_utc())
+    };
+    let origin = endpoints().microsoft_graph;
+    let mut out = Vec::new();
+    for cal in targets.iter().filter(|c| c.as_str() != own) {
+        let mut url = url::Url::parse(&graph(&format!("/me/calendars/{}/calendarView", enc(cal))))
+            .map_err(|_| Fault::of(FaultCode::ProviderRefused))?;
+        url.query_pairs_mut()
+            .append_pair("startDateTime", &rfc3339(from))
+            .append_pair("endDateTime", &rfc3339(to))
+            .append_pair("$select", "start,end,showAs,isCancelled")
+            .append_pair("$top", "100");
+        let mut next = Some(String::from(url));
+        let mut pages = 0;
+        while let Some(u) = next.take() {
+            pages += 1;
+            if pages > GRAPH_MAX_PAGES {
+                break;
+            }
+            let resp = send(
+                client()
+                    .get(&u)
+                    .header("Prefer", "outlook.timezone=\"UTC\"")
+                    .bearer_auth(token),
+            )
+            .await?;
+            if !resp.status().is_success() {
+                return Err(fault_of(&resp, false));
+            }
+            let v = json_body(resp).await?;
+            for e in v
+                .get("value")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let busy = matches!(
+                    e.get("showAs").and_then(Value::as_str),
+                    Some("busy" | "tentative" | "oof")
+                );
+                if !busy || e.get("isCancelled").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                if let (Some(s), Some(en)) =
+                    (e.get("start").and_then(at), e.get("end").and_then(at))
+                    && en > s
+                {
+                    out.push((s, en));
+                }
+            }
+            // Follow the next page only at Graph itself (VTI-CAL-107).
+            next = v
+                .get("@odata.nextLink")
+                .and_then(Value::as_str)
+                .filter(|n| n.starts_with(&origin))
+                .map(str::to_string);
+        }
+    }
+    Ok(out)
+}
+
 // ─── CalDAV (RFC 4791) ───────────────────────────────────────────────────
 
 /// A CalDAV account: the server the principal named, its user name and the app-specific
@@ -707,13 +1165,22 @@ impl Caldav<'_> {
             .ok_or_else(|| Fault::of(FaultCode::ProviderRefused))
     }
 
-    /// Create the connector's own calendar under `home` (VTI-CAL-103). Returns its address.
+    /// The address the connector's own calendar has under `home`: fixed by its name, so it is
+    /// known — and recorded — before anything is created at the server (VTI-CAL-108).
+    #[must_use]
+    pub fn calendar_url(home: &str, slug: &str) -> Option<String> {
+        absolute(home, &format!("{slug}/"))
+    }
+
+    /// Create the connector's own calendar under `home` (VTI-CAL-103). Returns its address. One
+    /// already there under this name — made by an attempt whose answer was lost — is taken as
+    /// made.
     ///
     /// # Errors
     /// A [`Fault`].
     pub async fn create_calendar(&self, home: &str, slug: &str) -> Result<String, Fault> {
-        let url = absolute(home, &format!("{slug}/"))
-            .ok_or_else(|| Fault::of(FaultCode::ProviderRefused))?;
+        let url =
+            Self::calendar_url(home, slug).ok_or_else(|| Fault::of(FaultCode::ProviderRefused))?;
         let body = r#"<?xml version="1.0" encoding="utf-8"?><c:mkcalendar xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:set><d:prop><d:displayname>VTI</d:displayname></d:prop></d:set></c:mkcalendar>"#;
         let resp = self
             .dav(
