@@ -147,9 +147,17 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   §4.4, §12); the suite's first release and the Rust presence fix (both
   first in `trust-tasks-rs` 0.42.0 and `trust-tasks-build` 0.3.0) are already
   adopted: VTI pins the 0.43 stack and `trust-tasks-build` 0.3.0 (#2849), with
-  `trust-tasks-tsp` 0.43 refusing a TSP draft (`tsp/0.3`); the 0.44 adoption,
-  which brings the library's replay exclusion (dtgwg-trust-tasks-tf #1423), is
-  V1's; SDK client methods (done: `VtaClient::hcp_*`, one per served task, on
+  `trust-tasks-tsp` 0.43 refusing a TSP draft (`tsp/0.3`); the 0.44 adoption
+  is done: VTI pins `trust-tasks-*` 0.44 and `trust-tasks-build` 0.3.1, whose
+  anyOf fix (dtgwg-trust-tasks-tf #1421) lets the SDK read a whole `Entry` from
+  `hcp/entries/{create,get,revise,query}`. The library's replay exclusion
+  (#1423, `Delivery::withhold_response`) acts only inside its own consume
+  pipelines, which the VTA's spine does not run: the spine keeps its own
+  duplicate-execution record (`vti-trust-task-server`'s `accepted_store`, keyed
+  by the document's digest), and A8's wiring already gives it the same
+  semantics — the token-bearing response is never recorded
+  (`hcp::response_carries_token`) and a re-delivery reaches the handler again
+  (`hcp::reissued_on_redelivery`); SDK client methods (done: `VtaClient::hcp_*`, one per served task, on
   the generated types) and `pnm` commands with `--json` (not yet); held replies
   in `vta-sdk` (done: a `threadId` on every `hcp/*` request, a
   `trust-task-next-step` never returned as the result — `VtaError::NextStep` —
@@ -234,7 +242,7 @@ P2 items are separable and ship on their own exits.
 | Dependency | Where | What VTI needs | When |
 |---|---|---|---|
 | The `hcp/*` suite | dtgwg-trust-tasks-tf `main`: merged as #1380 (28 `hcp/*` tasks at `0.1`, `draft`, framework `0.6.0`), #1381 (declared unchecked rules) and #1382 (demos in four languages) | The suite frozen at X0 for V0: the published bundles pinned by digest, since a draft can change in place | X0 |
-| The suite's first release | **Done 2026-11-27**: published at trusttasks.org; `trust-tasks-rs` 0.42.0, `trust-tasks-build` 0.3.0, `@openvtc/trust-tasks` 0.31.10 | Digests from the published registry. The gate "nothing HCP merges to VTI `main` before it" is met. Adopted: VTI pins `trust-tasks-*` 0.43 and `trust-tasks-build` 0.3.0 across the workspace (#2849, merged at `eb0e77b3a`). `trust-tasks` 0.44.x is published upstream; the library's replay exclusion (a handler keeping its response out of the replay record, dtgwg-trust-tasks-tf #1423) ships in the next release, 0.44.1, and its adoption is a 0.43 → 0.44 bump, a workspace event. V0 keeps the token-bearing response out of the duplicate-execution record by A8's own wiring | Done for 0.43; 0.44 in V1 (H0) |
+| The suite's first release | **Done 2026-11-27**: published at trusttasks.org; `trust-tasks-rs` 0.42.0, `trust-tasks-build` 0.3.0, `@openvtc/trust-tasks` 0.31.10 | Digests from the published registry. The gate "nothing HCP merges to VTI `main` before it" is met. Adopted: VTI pins `trust-tasks-*` 0.43 and `trust-tasks-build` 0.3.0 across the workspace (#2849, merged at `eb0e77b3a`). Moved to `trust-tasks-*` 0.44 and `trust-tasks-build` 0.3.1 in H0. The library's replay exclusion (dtgwg-trust-tasks-tf #1423) applies only inside the library's consume pipelines; the VTA's spine keeps its own record, so A8's wiring (`response_carries_token`, `reissued_on_redelivery`) stays the mechanism, with the same semantics | Done (0.44 in H0) |
 | The Rust presence fix | Released in the same release (#1385, `trust-tasks-rs` 0.42.0 and `trust-tasks-build` 0.3.0) | Optional and nullable members keep "empty", "absent" and "null" apart; field types change in every `vti-specs-*` crate. Adopted with the 0.43 stack (#2849, its own `!` PR) | Done |
 | TSP 1.0 and binding `tsp/0.3` | Released: `trust-tasks-tsp` 0.42.0 (refuses a TSP draft as `UnsupportedTspVersion`), `@openvtc/trust-tasks-tsp` 0.2.0 | The VTA already speaks TSP 1.0 (`affinidi-tsp` 0.5); the agent client needs the TypeScript 0.2.0 package to reach it at all | X0 for the agent client; done for the VTA (`trust-tasks-tsp` 0.43, #2849) |
 | Go 1.24 for the Go library | dtgwg-trust-tasks-tf; released in the Go core `v0.14.0` | Required-nullable members no longer omitted; `trusttasks.Nullable` (absent, null and a value kept apart, #1376) is merged but not yet in a release; affects the Go interop client, not VTI | Before H1's Go interop test |

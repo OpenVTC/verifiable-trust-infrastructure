@@ -223,6 +223,14 @@ pub(crate) fn carries_token(type_uri: &str) -> bool {
 /// copies"). The `response_record_census` holds every dispatched response with a
 /// token member to `records_response`; `hcp_token_census` holds this one by
 /// value.
+///
+/// The spine's own counterpart of `trust_tasks_rs::Delivery::withhold_response`
+/// (dtgwg-trust-tasks-tf #1423): that acts only inside the library's consume
+/// pipelines, and the spine keeps its own duplicate-execution record
+/// (`AppState::accepted_ids`, keyed by the document's digest), so it is wired
+/// here by type instead, with the same effect — the `id` stays executed, the
+/// response is not kept, and a duplicate reaches the handler again
+/// ([`reissued_on_redelivery`]).
 pub(crate) fn response_carries_token(type_uri: &str) -> bool {
     type_uri.split('#').next() == Some(TASK_HCP_GRANTS_REQUEST_0_1)
 }
