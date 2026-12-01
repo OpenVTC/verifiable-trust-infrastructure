@@ -161,6 +161,7 @@ async fn end(
     read: &crate::store::Read<NoticeRecord>,
     state: NoticeState,
     outcome: EventOutcome,
+    cause: EndCause,
 ) -> Result<bool, HcpError> {
     // HCP 8.2, 6.2.4: the event's data carries the attempts the notice took
     // and the latest `useUntil` among the copies disclosed under the grant,
@@ -193,7 +194,62 @@ async fn end(
         event = event.with_use_until(at);
     }
     events::record_best_effort(ctx, &event).await;
+    if matches!(outcome, EventOutcome::Abandoned) {
+        alert_abandoned(&record, attempts, last_use_until, cause);
+    }
     Ok(true)
+}
+
+/// Why a notice ended, for the abandonment alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndCause {
+    /// The client acknowledged it.
+    Acknowledged,
+    /// The client refused it with a non-retryable error.
+    Refused,
+    /// 24 hours passed after the first attempt with no answer.
+    Unanswered,
+}
+
+impl EndCause {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Acknowledged => "acknowledged",
+            Self::Refused => "refused",
+            Self::Unanswered => "unanswered",
+        }
+    }
+}
+
+/// The counter [`alert_abandoned`] increments, labelled by `cause`
+/// (`refused` | `unanswered`).
+pub const NOTICES_ABANDONED_METRIC: &str = "hcp_notices_abandoned_total";
+
+/// HCP 6.2.4: a revoked grant's client was not told. The person learns it from
+/// `hcp/disclosures/summary` (`notification: abandoned`) and the
+/// `revocation.notified` row; this tells the **operator**, once per notice,
+/// whichever of a refusal and the 24-hour sweep ended it: a `warn!` carrying
+/// `hcp_alert = "notice_abandoned"` and the notice, grant, client, attempts and
+/// the last disclosed copy's `useUntil` (until when that client may still hold
+/// usable context), and the [`NOTICES_ABANDONED_METRIC`] counter. Neither
+/// carries a token or an entry's content.
+fn alert_abandoned(
+    record: &NoticeRecord,
+    attempts: u32,
+    last_use_until: Option<DateTime<Utc>>,
+    cause: EndCause,
+) {
+    tracing::warn!(
+        hcp_alert = "notice_abandoned",
+        cause = cause.as_str(),
+        notice = %record.notice_id,
+        grant = %record.grant_id,
+        client = %record.client,
+        attempts,
+        last_use_until = last_use_until.map(|t| t.to_rfc3339()).as_deref().unwrap_or("none"),
+        "hcp revocation notice abandoned: the revoked grant's client was not told (HCP 6.2.4)"
+    );
+    metrics::counter!(NOTICES_ABANDONED_METRIC, "cause" => cause.as_str()).increment(1);
 }
 
 /// [`HcpProvider::notice_answered`](crate::HcpProvider::notice_answered) (A5):
@@ -222,26 +278,33 @@ pub async fn notice_answered(
         if !matches!(record.state, NoticeState::Pending { .. }) {
             return Ok(());
         }
-        let (state, outcome) = if ctx.now() >= gives_up_at(record.first_attempt_at) {
+        let (state, outcome, cause) = if ctx.now() >= gives_up_at(record.first_attempt_at) {
             // Too late to count: it is abandoned, as `expire_due` records.
             (
                 NoticeState::Abandoned {
                     at: gives_up_at(record.first_attempt_at),
                 },
                 EventOutcome::Abandoned,
+                EndCause::Unanswered,
             )
         } else {
             let at = ctx.now();
             match answer {
-                NoticeAnswer::Acknowledged => {
-                    (NoticeState::Delivered { at }, EventOutcome::Delivered)
-                }
-                NoticeAnswer::Refused => (NoticeState::Abandoned { at }, EventOutcome::Abandoned),
+                NoticeAnswer::Acknowledged => (
+                    NoticeState::Delivered { at },
+                    EventOutcome::Delivered,
+                    EndCause::Acknowledged,
+                ),
+                NoticeAnswer::Refused => (
+                    NoticeState::Abandoned { at },
+                    EventOutcome::Abandoned,
+                    EndCause::Refused,
+                ),
                 #[allow(unreachable_patterns)]
                 _ => return Ok(()),
             }
         };
-        if end(ctx, &read, state, outcome).await? {
+        if end(ctx, &read, state, outcome, cause).await? {
             return Ok(());
         }
     }
@@ -274,6 +337,7 @@ pub async fn expire_due(ctx: &HcpCtx<'_>) -> Result<usize, HcpError> {
                 &read,
                 NoticeState::Abandoned { at },
                 EventOutcome::Abandoned,
+                EndCause::Unanswered,
             )
             .await?
             {

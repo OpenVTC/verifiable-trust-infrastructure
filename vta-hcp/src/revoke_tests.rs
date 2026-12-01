@@ -328,6 +328,76 @@ async fn hcp_6_2_4_a_notice_unanswered_for_24_hours_is_abandoned() {
     assert_eq!(notified[0].event.outcome, EventOutcome::Abandoned);
 }
 
+/// HCP 6.2.4, the operator's half: a notice that ends abandoned — refused by
+/// the client, or unanswered for 24 hours — raises the abandonment alert once,
+/// labelled by its cause, however often the end is reached again; a delivered
+/// notice raises none.
+#[test]
+fn hcp_6_2_4_an_abandoned_notice_alerts_the_operator_once() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    metrics::with_local_recorder(&recorder, || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let h = Harness::new();
+                let now = Utc::now();
+                let agent = client_origin(AGENT);
+
+                let (_, told) = revoked_with_notice(&h, "t-alert-told", now).await;
+                VtaHcp
+                    .notice_answered(&h.ctx(&agent, now), &told, NoticeAnswer::Acknowledged)
+                    .await
+                    .unwrap();
+
+                let (_, refused) = revoked_with_notice(&h, "t-alert-refused", now).await;
+                for _ in 0..2 {
+                    VtaHcp
+                        .notice_answered(&h.ctx(&agent, now), &refused, NoticeAnswer::Refused)
+                        .await
+                        .unwrap();
+                }
+
+                revoked_with_notice(&h, "t-alert-silent", now).await;
+                let later = now + Duration::hours(24);
+                let vta = client_origin("did:example:vta");
+                for _ in 0..2 {
+                    crate::notify::expire_due(&h.ctx(&vta, later))
+                        .await
+                        .unwrap();
+                }
+            });
+    });
+
+    let mut by_cause: Vec<(String, u64)> = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, _, _, _)| key.key().name() == crate::notify::NOTICES_ABANDONED_METRIC)
+        .map(|(key, _, _, value)| {
+            let cause = key
+                .key()
+                .labels()
+                .find(|l| l.key() == "cause")
+                .map(|l| l.value().to_string())
+                .unwrap_or_default();
+            let DebugValue::Counter(n) = value else {
+                panic!("the abandonment metric is not a counter: {value:?}");
+            };
+            (cause, n)
+        })
+        .collect();
+    by_cause.sort();
+    assert_eq!(
+        by_cause,
+        vec![("refused".to_string(), 1), ("unanswered".to_string(), 1)]
+    );
+}
+
 /// Each signed attempt is counted on the pending notice.
 #[tokio::test]
 async fn hcp_8_each_attempt_is_counted_on_the_pending_notice() {

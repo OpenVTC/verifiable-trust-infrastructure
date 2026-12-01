@@ -750,6 +750,14 @@ notice (HCP 6.2.2, 6.2.3).
   last copy stops being usable on `abandoned`. HCP's values have no "in
   progress" state, so "Telling…" is Keyring's reading of `none` after its own
   revoke; see §12.
+- **The operator is told too** (HCP 6.2.4). A notice that ends abandoned —
+  refused by the client, or unanswered for 24 hours — raises one alert, from
+  whichever end reached it first (`vta_hcp::notify`): a `warn!` with
+  `hcp_alert = "notice_abandoned"`, its `cause` (`refused` | `unanswered`),
+  the notice, grant, client, attempts and `last_use_until` (until when the
+  client's last copy is usable), and the counter
+  `hcp_notices_abandoned_total{cause}`. Neither carries a token or an entry's
+  content. A delivered notice raises nothing.
 
 Read the diagram as the person's view (Keyring, top) and the client's view
 (the notice loop) running side by side after one revoke:

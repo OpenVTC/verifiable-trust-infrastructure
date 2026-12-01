@@ -11903,6 +11903,8 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "hex",
+ "metrics",
+ "metrics-util",
  "rand 0.10.2",
  "serde",
  "serde_json",
