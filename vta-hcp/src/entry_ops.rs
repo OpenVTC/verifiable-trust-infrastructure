@@ -524,22 +524,19 @@ pub async fn get_managed(
         );
     events::record(ctx, &ev).await?;
 
-    let mut response: entries_get::Response = read(
+    // The `anyOf` member reads as its `Entry` branch: trust-tasks-build 0.3.1
+    // reads each branch from its own copy of the value (trust-tasks-tf #1421)
+    // and refuses a value no branch reads, so the whole response is read once.
+    read(
         "managed get response",
         json!({
-            "entry": {},
+            "entry": whole,
             "retrievalId": retrieval_id,
             "minimization": { "method": GET_METHOD },
             "directives": Value::Null,
             "respondedAt": at(now),
         }),
-    )?;
-    // The `anyOf` member is set by its branch: the whole `Entry` (as
-    // `entries::respond` does for a create).
-    let mut entry_out = entries_get::ResponseEntry::default();
-    entry_out.subtype_1 = Some(read("managed get entry", whole)?);
-    response.entry = entry_out;
-    Ok(response)
+    )
 }
 
 /// [`HcpProvider::revise_entry_managed`](crate::HcpProvider::revise_entry_managed):
@@ -614,15 +611,10 @@ pub async fn revise_managed(
         return refused_managed(ctx, kind, Some(&id), HcpError::VersionConflict).await;
     }
 
-    let mut entry_out = entries_revise::ResponseEntry::default();
-    entry_out.subtype_1 = Some(read(
-        "managed revise entry",
-        entry_json(ctx, &revised).await?,
-    )?);
-    let mut response: entries_revise::Response =
-        read("managed revise response", json!({ "entry": {} }))?;
-    response.entry = entry_out;
-    Ok(response)
+    read(
+        "managed revise response",
+        json!({ "entry": entry_json(ctx, &revised).await? }),
+    )
 }
 
 /// [`HcpProvider::withdraw_entry_managed`](crate::HcpProvider::withdraw_entry_managed):
