@@ -144,10 +144,34 @@ pub(crate) async fn run(
                 also_count,
             } => cal::cmd_calendar_polls_set(client, &context, &community, on, &also_count).await,
         },
+        CalendarCommands::Connect {
+            provider,
+            context,
+            label,
+            write,
+            no_busy,
+            flow,
+            username,
+            endpoint,
+            non_interactive,
+        } => {
+            let mut opts = vta_cli_common::commands::calendar_connect::ConnectOptions::new();
+            opts.provider = provider;
+            opts.context = context;
+            opts.label = label;
+            opts.write = write;
+            opts.no_busy = no_busy;
+            opts.flow = flow;
+            opts.username = username;
+            opts.endpoint = endpoint;
+            opts.non_interactive = non_interactive;
+            vta_cli_common::commands::calendar_connect::cmd_calendar_connect(client, &opts).await
+        }
         CalendarCommands::Connectors { command } => match command {
             CalendarConnectorsCommands::Create {
                 context,
                 provider,
+                device_code,
                 label,
                 write,
                 read_busy,
@@ -168,6 +192,7 @@ pub(crate) async fn run(
                     redirect_uri,
                     endpoint,
                     username,
+                    device_code,
                 };
                 conn::cmd_connectors_create(client, &opts).await
             }
@@ -200,6 +225,8 @@ pub(crate) async fn run(
                 busy_contexts,
                 reauthorize,
                 redirect_uri,
+                device_code,
+                ics_address,
                 password,
                 endpoint,
                 username,
@@ -216,6 +243,8 @@ pub(crate) async fn run(
                     reauthorize,
                     redirect_uri,
                     password_for,
+                    device_code,
+                    ics_address,
                 };
                 conn::cmd_connectors_update(client, &connector_id, &opts).await
             }

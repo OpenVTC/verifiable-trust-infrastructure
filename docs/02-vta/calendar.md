@@ -208,20 +208,104 @@ talks someone means to go to stays with them.
   member — never sent from the VTA. The item holds the seat as `requested`; `remove` returns
   the release the same way.
 
-## Calendar connectors: Google, Microsoft, CalDAV
+## Calendar connectors: Google, Microsoft, CalDAV, a private iCal address
 
-A **connector** (`vta/calendar/connectors/*/0.1`, VTI-CAL-100 – 118) is a calendar at a
-provider the VTA writes the principal's events into, and optionally reads busy time back from.
+A **connector** (`vta/calendar/connectors/*`, VTI-CAL-100 – 126) is a calendar at a
+provider the VTA writes the principal's events into, and optionally reads busy time back from —
+or, for busy time alone, a private iCalendar address the VTA reads and never writes (`icsBusy`).
 The connection lives in the VTA — the grant, the refresh token or app password, the outbox —
 never in a browser extension or a phone: a client only starts it and relays the code.
 
+`create`, `list`, `show` and `update` are served at **0.2** (the ways in below) and still at
+**0.1**, which the browser extension sends: a 0.1 caller never sees an `icsBusy` connector, reads
+an open device authorization as `authorizing`, and reads the new fault classes as the nearest 0.1
+has (`authorizationDenied` / `authorizationExpired` → `grantRevoked`, `addressRejected` →
+`providerRefused`). `remove` and `authorize/complete` have one version.
+
 | Task | What it does |
 |---|---|
-| `create` | A connector in one context: provider, label, what to write per context and community (`coverage`), whether to read busy time (`busy`). For Google / Microsoft it answers an `authorization` (URL + `state`); for CalDAV it takes the password sealed and goes `active` at once. |
+| `providers/list` | What this VTA offers (VTI-CAL-125): each provider, whether it is available (and if not, why — `notConfigured`, `disabledByOperator`), its ways in in the order recommended, with the redirect kinds an authorization code accepts and whether a built-in client stands behind each; CalDAV's allowed hosts; how many connectors are held and allowed. Never a client id or secret. |
+| `create` | A connector in one context: provider, label, what to write per context and community (`coverage`), whether to read busy time (`busy`). For Google / Microsoft it answers an `authorization` (URL + `state`) — or, with `flow: deviceCode` (Microsoft), a `deviceAuthorization` (user code + address); for CalDAV it takes the password sealed, and for `icsBusy` the address sealed, and goes `active` at once. |
 | `authorize/complete` | The client relays the code the provider redirected back with, and the `state`. The VTA redeems it with a PKCE verifier only it holds. |
-| `list` / `show` | Connectors the caller has standing for — never a credential, a code, or the provider account's name or address. |
-| `update` | Change label, coverage or busy reading; `reauthorize` asks the provider again; `caldavPassword` replaces a CalDAV password (checked with the server before the old one is dropped). |
+| `list` / `show` | Connectors the caller has standing for — never a credential, a code, the provider account's name or address, or an iCal address. 0.2 adds the `flow` a grant was taken by. |
+| `update` | Change label, coverage or busy reading; `reauthorize` asks the provider again, by either flow; `caldavPassword` replaces a CalDAV password, `icsAddress` an iCal address (each checked before the old one is dropped). |
 | `remove` | Goes `removing`; the sweeper deletes the VTA's calendar at the provider (unless `keepCalendar`), revokes the grant, erases the credential and everything written or read, and forgets the connector. |
+
+### Connecting: `pnm calendar connect`
+
+The guided way in. It asks the VTA what it offers, shows only that, and connects with the
+defaults most people want — **write busy time (no titles)** and **read busy time back**:
+
+```console
+$ pnm calendar connect
+? Which calendar?
+> Apple iCloud
+  Google Calendar
+  Microsoft (Outlook.com, Microsoft 365)
+  Busy time only, from a private iCal address (any calendar)
+  Another CalDAV server (Fastmail, Nextcloud, …)
+```
+
+- **Apple iCloud** asks for your Apple ID and an **app-specific password** (account.apple.com →
+  Sign-In and Security → App-Specific Passwords) — never your Apple ID password — and seals it
+  to the VTA.
+- **Google** prints Google's sign-in address and waits on a loopback port for it to redirect
+  back. Google has no device code for calendars, so this is the only way (VTI-CAL-119).
+- **Microsoft** recommends a **device code** where the VTA offers one: it shows a short code and
+  `https://microsoft.com/devicelogin`; you enter the code there, on any device, and the **VTA
+  polls Microsoft for the grant itself** — nothing passes through `pnm`, and nothing needs to run
+  on the machine the VTA runs on. The code is shown once, never stored or logged (VTI-CAL-121):
+  enter it only because your own terminal is showing it to you. If your organisation forbids
+  signing in with a code, Microsoft refuses it and `pnm` offers the browser instead
+  (VTI-CAL-122).
+- **Busy time only** takes a calendar's private address in iCal format (Google: Settings → your
+  calendar → *Secret address in iCal format*; Outlook: Settings → Calendar → Shared calendars →
+  *Publish a calendar* → ICS; iCloud: a calendar shared publicly), read without echo and sealed.
+  The VTA reads it hourly for busy time and writes nothing.
+
+Every question has a flag, and without a terminal (or with `--non-interactive`) nothing is
+asked: a missing value is refused with the flag that gives it. A password or address is read
+from stdin when piped.
+
+```sh
+pnm calendar connect --provider microsoft --context work                 # device code if offered
+pnm calendar connect --provider microsoft --flow authorization-code --context work
+pnm calendar connect --provider apple --username ada@icloud.com --context personal --write titles
+pnm calendar connect --provider ics-busy --context work < address.txt
+pnm calendar connect --provider google --context personal --no-busy
+```
+
+**The device code** (VTI-CAL-120 – 122). The VTA asks Microsoft for a device authorization for
+the connector's scopes alone, only for a party with standing, and answers the user code to that
+party only — the replay record never holds it (`BEARER_RESPONSES`). The device code is wrapped
+like a credential (`cconn-device:<id>` in `external_secrets`, excluded from backups). The
+connector shows `awaitingUser` while the VTA polls Microsoft's token endpoint itself — no sooner
+than Microsoft's interval, five seconds slower after each `slow_down` — from a watcher per
+connector and from the sweeper's minute, so an authorization survives a restart. It stops on the
+grant (`active`, `flow: deviceCode`), a refusal or the code's expiry: a first grant then needs
+granting again (`reauthorizationRequired`, `lastFault` `authorizationDenied` or
+`authorizationExpired`); a **renewal** refused or lapsed leaves the earlier grant in use, the
+connector back in its state before with the `lastFault` recorded. While a renewal is open the
+connector writes nothing (its earlier busy time still counts). At most one device authorization
+is open per connector; a new one, or an authorization code, replaces it.
+
+**A private iCal address** (`icsBusy`, VTI-CAL-123, 124). The address is a credential — whoever
+holds it reads the calendar — so it reaches the VTA only sealed
+(`SealedPayloadV1::CalendarIcsAddress`), is kept like a password, and is never answered, logged,
+audited, exported or backed up. It must be HTTPS at a public host (`webcal://` reads as
+`https://`); up to three redirects are followed, each checked the same way (iCloud answers from
+another `pNN` host). An address that does not answer with an iCalendar object is refused
+(`addressRejected`) — at `create`, at `update`, and in a later read, which stops the connector at
+`reauthorizationRequired` until a new address is given. Of each event only its start, end and
+whether it is free or cancelled is kept; recurring events are expanded within the 90-day window
+in their own time zone (`FREQ` daily / weekly / monthly / yearly with `INTERVAL`, `COUNT`,
+`UNTIL`, `BYDAY` — an ordinal in a monthly rule — `BYMONTHDAY`, `EXDATE` and overridden
+instances); a rule using anything else counts its first instance only, so busy time is
+under-counted, never invented. `[calendar.connectors] ics_busy = false` turns these off.
+
+**Audit** (VTI-CAL-126): `calendar.connector.device.open` and `calendar.connector.device.outcome`
+(`granted`, `authorizationDenied`, `authorizationExpired`), and
+`calendar.connector.address.replace` — by connector id and provider, never a code or an address.
 
 **What is written** (VTI-CAL-103, 104, 109). Only into a calendar the VTA creates for the
 connector (`VTI` at Google, `VTI <tag>` at Microsoft, `vti-<id>` on a CalDAV server), never
@@ -276,13 +360,18 @@ single use, 10 minutes. The redirect is the client's — a loopback address on a
 VTA never receives it. A grant that comes back with fewer scopes than asked is revoked and
 refused (`scopeInsufficient`).
 
+The lower-level commands, one per task:
+
 ```sh
 pnm calendar connectors create --context personal --provider google --label Work --write titles --read-busy
 pnm calendar connectors create --context personal --provider caldav \
     --endpoint https://caldav.icloud.com/ --username ada@icloud.com --read-busy   # asks for the app-specific password
+pnm calendar connectors create --context work --provider microsoft --device-code --read-busy
+pnm calendar connectors create --context work --provider icsBusy --label "Work (busy)"   # asks for the address
 pnm calendar connectors list
 pnm calendar connectors update <connector-id> --write busy
-pnm calendar connectors update <connector-id> --reauthorize
+pnm calendar connectors update <connector-id> --reauthorize [--device-code]
+pnm calendar connectors update <connector-id> --ics-address
 pnm calendar connectors remove <connector-id>
 ```
 
@@ -345,6 +434,7 @@ different id.
 [calendar.connectors]
 limit = 8
 caldav = true                       # allow CalDAV connectors
+ics_busy = true                     # allow busy time from a private iCal address
 caldav_hosts = []                   # empty: any public HTTPS host; or e.g. ["caldav.icloud.com", "caldav.fastmail.com"]
 builtin_clients = true              # offer OpenVTC's built-in clients after the operator's own
 
@@ -361,11 +451,13 @@ client_id = "1234-web.apps.googleusercontent.com"
 client_secret = "GOCSPX-…"
 redirect_uris = ["https://<extension-id>.chromiumapp.org/connectors"]
 
-# Microsoft: one registration serves both redirects.
+# Microsoft: one registration serves both redirects — and, with "Allow public client
+# flows" enabled on it, a device code too.
 [[calendar.connectors.microsoft.clients]]
 client_id = "00000000-0000-0000-0000-000000000000"
 tenant = "common"
 redirect_uris = ["http://127.0.0.1/callback", "https://<extension-id>.chromiumapp.org/connectors"]
+device_code = true                  # only after enabling "Allow public client flows" (below)
 ```
 
 The original one-client shape — `client_id`, `client_secret`, `redirect_uris` and `tenant`
@@ -396,6 +488,17 @@ VTA keeps each new one in place of the old. Microsoft offers no revocation of a 
 so removing a connector deletes the VTA's calendar and erases the token, and the principal
 removes the app under their account's permissions to end the grant there.
 
+**Microsoft device code** — for a principal signing in from a device with no browser, or with no
+loopback port to catch a redirect (a VTA in the cloud, a phone), the VTA can take the grant by a
+device code (RFC 8628). In Entra ID → App registrations → your app → **Authentication** →
+*Advanced settings*, set **Allow public client flows** to **Yes**, save, and add
+`device_code = true` to that client. Without the setting Microsoft refuses the request, which the
+VTA answers as `flowUnavailable`; `providers/list` offers a device code only for a client with
+`device_code = true`. The device flow sends no client secret. A tenant can forbid the device flow
+for its accounts (Conditional Access → *Authentication flows*); Microsoft then refuses the code at
+sign-in, the connector shows `authorizationDenied`, and the principal signs in through the
+browser instead. Google has no device flow for calendar scopes, so none is offered for it.
+
 **CalDAV** — nothing to register. The principal makes an app-specific password (Apple ID →
 Sign-In and Security → App-Specific Passwords; Fastmail → Settings → Privacy & Security →
 Integrations). `caldav_hosts` narrows which servers may be named.
@@ -404,9 +507,12 @@ Integrations). `caldav_hosts` narrows which servers may be named.
 the principal's browser; the VTA itself reaches `oauth2.googleapis.com` and `www.googleapis.com`
 for Google, `login.microsoftonline.com` and `graph.microsoft.com` for Microsoft, and each CalDAV
 host in `caldav_hosts` (`caldav.icloud.com` and the `pNN-caldav.icloud.com` partition hosts it
-redirects to — the VTA follows no redirects, so name the partition host as the endpoint if iCloud
-answers with one). Every fetch goes through the foreign-fetch client: public addresses only, no
-redirects, capped bodies.
+redirects to — the VTA follows no CalDAV redirects, so name the partition host as the endpoint if
+iCloud answers with one). A private iCal address is fetched from whatever host it names
+(`calendar.google.com`, `outlook.office365.com`, `pNN-caldav.icloud.com`, …), so an allowlist
+that should admit `icsBusy` connectors names those hosts. Every fetch goes through the
+foreign-fetch client: public addresses only, no redirects (bar an iCal address's three, each
+checked), capped bodies.
 
 ## Not yet
 
@@ -421,7 +527,8 @@ redirects, capped bodies.
 `vta-service/src/trust_tasks/calendar.rs` (+ `calendar_tests.rs`),
 `vta-service/src/routes/calendar_feed.rs`, `vta-sdk/src/client/calendar.rs`,
 `vta-cli-common/src/commands/calendar.rs`; connectors:
-`vta-service/src/operations/calendar_connectors/{mod,provider}.rs`,
+`vta-service/src/operations/calendar_connectors/{mod,provider,ics}.rs`,
 `vta-service/src/trust_tasks/calendar_connectors.rs` (+ `calendar_connectors_tests.rs`, against a
-fake Google and CalDAV server on a loopback port), `vta-sdk/src/sealed_transfer/calendar.rs`,
-`vta-cli-common/src/commands/calendar_connectors.rs`.
+fake Google, Microsoft, CalDAV server and published calendar on a loopback port),
+`vta-sdk/src/sealed_transfer/calendar.rs`,
+`vta-cli-common/src/commands/{calendar_connect,calendar_connectors}.rs`.

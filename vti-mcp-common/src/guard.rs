@@ -447,7 +447,9 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     ("vta/calendar/busy/share", Risk::Sensitive),
     // `vta/calendar/connectors/create` and `update`: start (or widen) a standing
     // disclosure of the principal's calendar to a third-party provider, and take a
-    // sealed password (VTI-CAL-103, 106) — approved per call, like `busy/share`.
+    // sealed password (VTI-CAL-103, 106) — approved per call, like `busy/share`. At 0.2
+    // they also open a device authorization whose user code admits whoever enters it to
+    // the grant (VTI-CAL-121), and take a sealed iCalendar address (VTI-CAL-124).
     ("vta/calendar/connectors/create", Risk::Sensitive),
     ("vta/calendar/connectors/update", Risk::Sensitive),
     // `vta/calendar/connectors/authorize/complete`: relays the provider's code so the
@@ -1425,6 +1427,8 @@ mod tests {
             "vta/calendar/export",
             "vta/calendar/connectors/list",
             "vta/calendar/connectors/show",
+            // What this VTA offers (VTI-CAL-125): configuration, never a secret.
+            "vta/calendar/connectors/providers/list",
             "vta/events/list",
             "vta/events/invited/list",
             "vta/findtime/show",

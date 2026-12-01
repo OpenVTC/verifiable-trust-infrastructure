@@ -133,6 +133,11 @@ pub enum SealedPayloadV1 {
     /// `update/0.1` (VTI-CAL-106). Write-only: no task ever returns it. Additive variant —
     /// no existing variant changes.
     CalendarCredential(Box<super::calendar::CalendarCredentialPayload>),
+    /// A connector's private iCalendar address, sealed in the principal's client to a
+    /// single-use wrapping key for `vta/calendar/connectors/create/0.2` (`ics.sealedAddress`)
+    /// or `update/0.2` (`icsAddress`). The address is a credential (VTI-CAL-124): write-only,
+    /// no task ever returns it. Additive variant — no existing variant changes.
+    CalendarIcsAddress(Box<super::calendar::CalendarIcsAddressPayload>),
 }
 
 /// The payload of [`SealedPayloadV1::SeedMnemonic`].

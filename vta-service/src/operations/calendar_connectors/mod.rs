@@ -1,7 +1,15 @@
-//! **Calendar connectors** (`vta/calendar/connectors/*`, VTI-CAL-100 – 118): the VTA writes
+//! **Calendar connectors** (`vta/calendar/connectors/*`, VTI-CAL-100 – 126): the VTA writes
 //! the principal's calendar into a calendar it creates at a provider — Google Calendar,
 //! Microsoft 365 / Outlook.com (Graph), or a CalDAV server (Apple iCloud, Fastmail, Nextcloud)
-//! — and reads free/busy back.
+//! — and reads free/busy back; or, for busy time alone, reads a private iCalendar address
+//! the principal holds (`icsBusy`) and writes nothing.
+//!
+//! - **Ways in** (VTI-CAL-119 – 122, 125): an authorization code relayed by the principal's
+//!   client; for Microsoft, a device code the principal enters at the provider while the VTA
+//!   polls for the grant itself ([`poll_device`]) — the user code is answered once, to the
+//!   party that asked, and never kept, and the device code is kept sealed like a credential
+//!   (`cconn-device:<id>`); an app-specific password for CalDAV; or a sealed iCalendar
+//!   address. [`providers`] answers which of these this VTA can complete.
 //!
 //! - **Remote first** (VTI-CAL-108): the connector's own calendar is found again rather than
 //!   made twice — a CalDAV calendar by its fixed address, a Google one by a marker in its
@@ -32,6 +40,7 @@
 //!   revokes the grant where the provider offers it, erases the credential and discards what
 //!   was read, then forgets the connector (VTI-CAL-116).
 
+mod ics;
 pub mod provider;
 
 use std::collections::{BTreeMap, HashMap};
@@ -65,6 +74,10 @@ const MAX_BACKOFF_SECONDS: i64 = 6 * 3600;
 
 const CREDENTIAL_TYPE: &str = "calendar-connector-credential";
 const AUTH_TYPE: &str = "calendar-connector-grant";
+const DEVICE_TYPE: &str = "calendar-connector-device";
+/// The least time between two polls of a device authorization, whatever the provider names
+/// (RFC 8628 §3.5 lets it be no shorter than the provider's).
+const DEVICE_MIN_INTERVAL_SECONDS: i64 = 5;
 
 /// Minutes added to the clock, so a test can let a grant lapse.
 #[cfg(test)]
@@ -120,6 +133,8 @@ pub enum Provider {
     Google,
     Microsoft,
     Caldav,
+    /// Busy time only, from a private iCalendar address; writes nothing (VTI-CAL-123).
+    IcsBusy,
 }
 
 impl Provider {
@@ -129,6 +144,7 @@ impl Provider {
             Self::Google => "google",
             Self::Microsoft => "microsoft",
             Self::Caldav => "caldav",
+            Self::IcsBusy => "icsBusy",
         }
     }
 
@@ -138,13 +154,47 @@ impl Provider {
             "google" => Self::Google,
             "microsoft" => Self::Microsoft,
             "caldav" => Self::Caldav,
+            "icsBusy" => Self::IcsBusy,
             _ => return None,
         })
     }
 
     #[must_use]
     pub fn oauth(self) -> bool {
-        !matches!(self, Self::Caldav)
+        matches!(self, Self::Google | Self::Microsoft)
+    }
+
+    /// Whether the connector writes the principal's calendar (VTI-CAL-123: `icsBusy` does not).
+    #[must_use]
+    pub fn writes(self) -> bool {
+        !matches!(self, Self::IcsBusy)
+    }
+}
+
+/// How a grant is taken at an OAuth provider (VTI-CAL-119).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Flow {
+    AuthorizationCode,
+    DeviceCode,
+}
+
+impl Flow {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthorizationCode => "authorizationCode",
+            Self::DeviceCode => "deviceCode",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "authorizationCode" => Self::AuthorizationCode,
+            "deviceCode" => Self::DeviceCode,
+            _ => return None,
+        })
     }
 }
 
@@ -156,6 +206,8 @@ pub enum ConnectorState {
     Failing,
     ReauthorizationRequired,
     Removing,
+    /// A device authorization is open and the VTA is polling (VTI-CAL-120).
+    AwaitingUser,
 }
 
 impl ConnectorState {
@@ -167,6 +219,7 @@ impl ConnectorState {
             Self::Failing => "failing",
             Self::ReauthorizationRequired => "reauthorizationRequired",
             Self::Removing => "removing",
+            Self::AwaitingUser => "awaitingUser",
         }
     }
 }
@@ -240,6 +293,26 @@ pub struct LastFault {
     pub occurred_at: DateTime<Utc>,
 }
 
+/// An open device authorization, as the record keeps it: never the user code (VTI-CAL-121), and
+/// the device code only sealed beside it (`cconn-device:<id>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevicePending {
+    /// The client it was opened with: the grant becomes the connector's with it.
+    pub client_id: String,
+    pub expires_at: DateTime<Utc>,
+    /// The provider's interval, grown by each `slow_down` (RFC 8628 §3.5).
+    pub interval_secs: i64,
+    pub next_poll_at: DateTime<Utc>,
+    /// Opened to renew a grant the connector already holds: a refused or expired one leaves
+    /// that grant in use (VTI-CAL-122).
+    pub renewal: bool,
+    /// The state the connector returns to when a renewal is refused or lapses.
+    pub previous_state: ConnectorState,
+    /// The seed generation the device code is wrapped under.
+    pub seed_id: u32,
+}
+
 /// A calendar connector as the VTA holds it — never a credential.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -308,6 +381,12 @@ pub struct Connector {
     /// one, and undone by the sweeper if its creation does not finish.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provisioning: bool,
+    /// OAuth: how the grant was (or is being) taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<Flow>,
+    /// An open device authorization (VTI-CAL-120 – 122).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DevicePending>,
 }
 
 impl Connector {
@@ -332,16 +411,46 @@ impl Connector {
         }
     }
 
-    /// The connector on the wire (`VtaCalendarConnector`): never a credential, the provider
-    /// account's name or address, or an authorization request (VTI-CAL-106).
+    /// The connector on the wire (`VtaCalendarConnector` of `…/0.2`): never a credential, the
+    /// provider account's name or address, an iCalendar address, a user or device code, or an
+    /// authorization request (VTI-CAL-106, 121, 124).
     #[must_use]
     pub fn to_wire(&self) -> Value {
+        let mut v = self.wire_common(self.state.as_str());
+        if let Some(f) = &self.last_fault {
+            v["lastFault"] = json!({ "code": f.code, "occurredAt": stamp(f.occurred_at) });
+        }
+        if let (true, Some(flow)) = (self.provider.oauth(), self.flow) {
+            v["flow"] = json!(flow.as_str());
+        }
+        v
+    }
+
+    /// The connector as a `…/0.1` task answers it. 0.1 knows no device flow and no `icsBusy`
+    /// connector — a caller filters those out first — so an open device authorization reads
+    /// as `authorizing` and the new fault classes as the nearest 0.1 has.
+    #[must_use]
+    pub fn to_wire_v1(&self) -> Value {
+        let state = match self.state {
+            ConnectorState::AwaitingUser => ConnectorState::Authorizing,
+            s => s,
+        };
+        let mut v = self.wire_common(state.as_str());
+        if let Some(f) = &self.last_fault {
+            let code = FaultCode::parse(&f.code)
+                .map_or_else(|| f.code.clone(), |c| c.as_v1_str().to_string());
+            v["lastFault"] = json!({ "code": code, "occurredAt": stamp(f.occurred_at) });
+        }
+        v
+    }
+
+    fn wire_common(&self, state: &str) -> Value {
         let mut v = json!({
             "connectorId": self.connector_id,
             "contextId": self.context_id,
             "provider": self.provider.as_str(),
             "label": self.label,
-            "state": self.state.as_str(),
+            "state": state,
             "coverage": self.coverage.iter().map(|c| {
                 let mut cv = json!({ "contextId": c.context_id, "write": mode_str(c.write) });
                 if !c.communities.is_empty() {
@@ -361,9 +470,6 @@ impl Connector {
         }
         if let Some(t) = self.last_read_at {
             v["lastReadAt"] = json!(stamp(t));
-        }
-        if let Some(f) = &self.last_fault {
-            v["lastFault"] = json!({ "code": f.code, "occurredAt": stamp(f.occurred_at) });
         }
         v
     }
@@ -433,6 +539,10 @@ fn credential_key(id: &str) -> String {
 
 fn auth_key(id: &str) -> String {
     format!("cconn-auth:{id}")
+}
+
+fn device_key(id: &str) -> String {
+    format!("cconn-device:{id}")
 }
 
 /// # Errors
@@ -659,7 +769,7 @@ async fn begin_grant(
             &st,
             &verifier,
         ),
-        Provider::Caldav => {
+        Provider::Caldav | Provider::IcsBusy => {
             return Err(AppError::Internal(
                 "no OAuth grant for this provider".into(),
             ));
@@ -672,6 +782,354 @@ async fn begin_grant(
     })
 }
 
+/// An open device authorization as answered to the party that asked
+/// (`VtaCalendarConnectorDeviceAuthorization`): once, never recorded, logged or audited
+/// (VTI-CAL-121).
+pub struct DeviceStart {
+    pub user_code: Zeroizing<String>,
+    pub verification_uri: String,
+    pub verification_uri_complete: Option<String>,
+    pub expires_at: DateTime<Utc>,
+    pub check_after_seconds: i64,
+}
+
+impl DeviceStart {
+    #[must_use]
+    pub fn to_wire(&self) -> Value {
+        let mut v = json!({
+            "userCode": self.user_code.as_str(),
+            "verificationUri": self.verification_uri,
+            "expiresAt": stamp(self.expires_at),
+            "checkAfterSeconds": self.check_after_seconds.clamp(1, 300),
+        });
+        if let Some(u) = &self.verification_uri_complete {
+            v["verificationUriComplete"] = json!(u);
+        }
+        v
+    }
+}
+
+/// What a task began at the provider: a grant by an authorization code, or a device
+/// authorization.
+pub enum Grant {
+    Code(Authorization),
+    Device(DeviceStart),
+}
+
+/// The client a device code is asked for with: Microsoft's first whose app allows public
+/// client flows. Never Google, whose device flow admits no calendar scope (VTI-CAL-119).
+fn device_client(
+    p: Provider,
+    pc: &vta_config::OAuthProviderConfig,
+) -> Option<vta_config::OAuthClientConfig> {
+    (p == Provider::Microsoft)
+        .then(|| pc.all_clients().into_iter().find(|c| c.device_code))
+        .flatten()
+}
+
+/// Open a device authorization for `c` (VTI-CAL-120): keep the device code sealed, record the
+/// authorization (never the user code) and show the connector `awaitingUser`. One open at a
+/// time: a new one replaces the old (VTI-CAL-121). The caller writes the record.
+async fn begin_device(
+    state: &AppState,
+    c: &mut Connector,
+    client: &vta_config::OAuthClientConfig,
+    now: DateTime<Utc>,
+) -> Result<DeviceStart, Refusal> {
+    let d = provider::microsoft_device_authorize(&client.client_id, client.tenant.as_deref())
+        .await
+        .map_err(|e| match e {
+            provider::DeviceStartError::Unreachable => Refusal::ProviderUnreachable,
+            _ => Refusal::FlowUnavailable,
+        })?;
+    let seed_id = wrap(
+        state,
+        &device_key(&c.connector_id),
+        DEVICE_TYPE,
+        d.device_code.as_bytes(),
+    )
+    .await?;
+    // A renewal leaves the earlier grant in use if it is refused or lapses (VTI-CAL-122); the
+    // state to return to is the one before any device authorization was opened.
+    let previous_state = match (&c.device, c.state) {
+        (Some(old), _) => old.previous_state,
+        (None, ConnectorState::AwaitingUser) => ConnectorState::ReauthorizationRequired,
+        (None, s) => s,
+    };
+    let interval = d.interval.max(DEVICE_MIN_INTERVAL_SECONDS);
+    let expires_at = now + Duration::seconds(d.expires_in);
+    c.device = Some(DevicePending {
+        client_id: client.client_id.clone(),
+        expires_at,
+        interval_secs: interval,
+        next_poll_at: now + Duration::seconds(interval),
+        renewal: c.seed_id.is_some(),
+        previous_state,
+        seed_id,
+    });
+    c.state = ConnectorState::AwaitingUser;
+    Ok(DeviceStart {
+        user_code: d.user_code,
+        verification_uri: d.verification_uri,
+        verification_uri_complete: d.verification_uri_complete,
+        expires_at,
+        check_after_seconds: interval,
+    })
+}
+
+/// Close an open device authorization without a grant — replaced by an authorization code, or
+/// the connector removed: the device code erased and the earlier state restored.
+async fn cancel_device(state: &AppState, c: &mut Connector) -> Result<(), AppError> {
+    if let Some(d) = c.device.take() {
+        erase(state, &device_key(&c.connector_id)).await?;
+        if c.state == ConnectorState::AwaitingUser {
+            c.state = d.previous_state;
+        }
+    }
+    Ok(())
+}
+
+/// Poll the open device authorization when it is due (VTI-CAL-120 – 122): the grant taken,
+/// refused or lapsed, or the next poll scheduled — later after each `slow_down`. Run under the
+/// connector's pass lock, by its own watcher and by the sweeper's minute, so the provider is
+/// never asked sooner than its interval.
+///
+/// # Errors
+/// A store failure.
+pub async fn poll_device(
+    state: &AppState,
+    c: &Connector,
+    now: DateTime<Utc>,
+) -> Result<(), AppError> {
+    let Some(d) = c.device.clone() else {
+        return Ok(());
+    };
+    if now >= d.expires_at {
+        return finish_device(state, c, FaultCode::AuthorizationExpired, now).await;
+    }
+    if now < d.next_poll_at {
+        return Ok(());
+    }
+    let Some(raw) = unwrap(
+        state,
+        &device_key(&c.connector_id),
+        DEVICE_TYPE,
+        Some(d.seed_id),
+    )
+    .await?
+    else {
+        // Nothing kept (a restore): it cannot be completed.
+        return finish_device(state, c, FaultCode::AuthorizationExpired, now).await;
+    };
+    let code = Zeroizing::new(String::from_utf8_lossy(&raw).into_owned());
+    let cfg = state.config.read().await.calendar.connectors.clone();
+    let Some(client) =
+        oauth_provider(&cfg, c.provider).and_then(|pc| pc.client_by_id(&d.client_id))
+    else {
+        // The operator removed the client meanwhile.
+        return finish_device(state, c, FaultCode::AuthorizationDenied, now).await;
+    };
+    let next = |secs: i64| {
+        let id = c.connector_id.clone();
+        async move {
+            change(state, &id, |r| {
+                if let Some(rd) = r.device.as_mut() {
+                    rd.interval_secs = secs;
+                    rd.next_poll_at = now + Duration::seconds(secs);
+                }
+            })
+            .await
+            .map(|_| ())
+        }
+    };
+    match provider::microsoft_device_poll(&client.client_id, client.tenant.as_deref(), &code).await
+    {
+        provider::DevicePoll::Pending | provider::DevicePoll::Unreachable => {
+            next(d.interval_secs).await
+        }
+        // RFC 8628 §3.5: five seconds more, from now on.
+        provider::DevicePoll::SlowDown => next(d.interval_secs + 5).await,
+        provider::DevicePoll::Denied => {
+            finish_device(state, c, FaultCode::AuthorizationDenied, now).await
+        }
+        provider::DevicePoll::Expired => {
+            finish_device(state, c, FaultCode::AuthorizationExpired, now).await
+        }
+        provider::DevicePoll::Granted(tokens) => {
+            grant_device(state, c, &cfg, &client, &tokens, now).await
+        }
+    }
+}
+
+/// The grant a device authorization issued: kept as the connector's credential (a renewal's
+/// replaces the earlier one), the connector `active`.
+async fn grant_device(
+    state: &AppState,
+    c: &Connector,
+    cfg: &vta_config::CalendarConnectorsConfig,
+    client: &vta_config::OAuthClientConfig,
+    tokens: &provider::Tokens,
+    now: DateTime<Utc>,
+) -> Result<(), AppError> {
+    let id = c.connector_id.as_str();
+    let Some(refresh) = tokens.refresh_token.as_ref() else {
+        return finish_device(state, c, FaultCode::AuthorizationDenied, now).await;
+    };
+    if !provider::microsoft_scope_ok(&tokens.scopes) {
+        // Less than the connector needs (VTI-CAL-105); Microsoft has no per-grant
+        // revocation, so nothing is kept of it.
+        return finish_device(state, c, FaultCode::AuthorizationDenied, now).await;
+    }
+    erase(state, &device_key(id)).await?;
+    let seed_id = wrap(
+        state,
+        &credential_key(id),
+        CREDENTIAL_TYPE,
+        refresh.as_bytes(),
+    )
+    .await?;
+    ACCESS.lock().await.insert(
+        id.to_string(),
+        (tokens.access_token.clone(), tokens.expires_at),
+    );
+    let calendar = match &c.calendar {
+        Some(cal) => Some(cal.clone()),
+        // Found again if an earlier attempt made it; otherwise left to the sweeper.
+        None => {
+            provider::graph_ensure_calendar(&tokens.access_token, &provider::calendar_marker(id))
+                .await
+                .ok()
+        }
+    };
+    let renewal = c.device.as_ref().is_some_and(|d| d.renewal);
+    let builtin = cfg.is_builtin(&client.client_id);
+    let updated = change(state, id, |r| {
+        if r.state == ConnectorState::Removing {
+            return;
+        }
+        r.seed_id = Some(seed_id);
+        r.client_id = Some(client.client_id.clone());
+        r.client_builtin = builtin;
+        r.scopes = tokens.scopes.clone();
+        if r.calendar.is_none() {
+            r.calendar.clone_from(&calendar);
+        }
+        r.flow = Some(Flow::DeviceCode);
+        r.device = None;
+        r.state = ConnectorState::Active;
+        r.attempts = 0;
+        r.next_attempt_at = None;
+        r.updated_at = now;
+    })
+    .await?;
+    let Some(u) = updated else {
+        // Forgotten meanwhile: keep nothing.
+        erase(state, &credential_key(id)).await?;
+        ACCESS.lock().await.remove(id);
+        return Ok(());
+    };
+    audit(
+        state,
+        "calendar.connector.device.outcome",
+        "vta",
+        &u,
+        "granted",
+    )
+    .await;
+    if u.state == ConnectorState::Active {
+        audit(
+            state,
+            if renewal {
+                "calendar.connector.grant.renew"
+            } else {
+                "calendar.connector.grant.complete"
+            },
+            "vta",
+            &u,
+            "deviceCode",
+        )
+        .await;
+        kick(state, id);
+    }
+    Ok(())
+}
+
+/// A device authorization refused or lapsed (VTI-CAL-122): polling stops, the device code is
+/// erased, and the connector shows the outcome — needing a grant again, or, for a renewal,
+/// back on the grant it already held.
+async fn finish_device(
+    state: &AppState,
+    c: &Connector,
+    code: FaultCode,
+    now: DateTime<Utc>,
+) -> Result<(), AppError> {
+    erase(state, &device_key(&c.connector_id)).await?;
+    let updated = change(state, &c.connector_id, |r| {
+        let Some(d) = r.device.take() else {
+            return;
+        };
+        if r.state == ConnectorState::Removing {
+            return;
+        }
+        r.state = if d.renewal {
+            d.previous_state
+        } else {
+            ConnectorState::ReauthorizationRequired
+        };
+        r.last_fault = Some(LastFault {
+            code: code.as_str().into(),
+            occurred_at: now,
+        });
+        r.updated_at = now;
+    })
+    .await?;
+    if let Some(u) = updated {
+        audit(
+            state,
+            "calendar.connector.device.outcome",
+            "vta",
+            &u,
+            code.as_str(),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+/// Poll a connector's open device authorization in the background until it closes, each time
+/// the provider's interval comes round (VTI-CAL-120). The sweeper's minute polls too, so an
+/// authorization opened before a restart is still seen through.
+fn watch_device(state: &AppState, id: &str) {
+    if cfg!(test) {
+        // Tests poll by hand, at the instants they choose.
+        return;
+    }
+    let state = state.clone();
+    let id = id.to_string();
+    tokio::spawn(async move {
+        loop {
+            let Ok(Some(c)) = get(&state.calendar_ks, &id).await else {
+                return;
+            };
+            let Some(d) = c.device else {
+                return;
+            };
+            let wait = (d.next_poll_at - Utc::now())
+                .to_std()
+                .unwrap_or_default()
+                .max(std::time::Duration::from_secs(1));
+            tokio::time::sleep(wait).await;
+            if let Err(e) = settle_one(&state, &id, Utc::now()).await {
+                tracing::warn!(error = %e, "polling a device authorization failed; trying again");
+                tokio::time::sleep(std::time::Duration::from_secs(
+                    u64::try_from(d.interval_secs).unwrap_or(5),
+                ))
+                .await;
+            }
+        }
+    });
+}
+
 // ─── what a task asks ────────────────────────────────────────────────────
 
 /// Why a connector task is refused: each maps to the task's own declared code.
@@ -681,6 +1139,10 @@ pub enum Refusal {
     NotFound,
     PermissionDenied(String),
     ProviderUnavailable,
+    /// The provider is offered, but not by the way in asked for (VTI-CAL-119).
+    FlowUnavailable,
+    /// An iCalendar address that does not answer with a calendar (VTI-CAL-124).
+    AddressRejected,
     ParametersInvalid(String),
     RedirectInvalid,
     CoverageInvalid(String),
@@ -818,6 +1280,49 @@ async fn open_password(
     Ok(Zeroizing::new(p.password.clone()))
 }
 
+/// The private iCalendar address a request carries, opened: sealed to one of this VTA's
+/// wrapping keys (VTI-CAL-124). `webcal://` reads as `https://`.
+async fn open_ics_address(state: &AppState, sealed: &str) -> Result<Zeroizing<String>, Refusal> {
+    use vta_sdk::sealed_transfer::SealedPayloadV1;
+    let (opened, _) = state
+        .wrapping_cache
+        .open_sealed(sealed)
+        .await
+        .map_err(|_| {
+            Refusal::SecretInvalid(
+                "the address does not open as a bundle sealed to this VTA".into(),
+            )
+        })?;
+    let SealedPayloadV1::CalendarIcsAddress(p) = opened.payload else {
+        return Err(Refusal::SecretInvalid(
+            "the bundle does not carry an iCalendar address".into(),
+        ));
+    };
+    if p.address.trim().is_empty() {
+        return Err(Refusal::SecretInvalid("the sealed address is empty".into()));
+    }
+    Ok(Zeroizing::new(provider::ics_address(&p.address)))
+}
+
+/// An iCalendar address this VTA may read, answering with a calendar (VTI-CAL-107, 124).
+async fn check_ics(address: &str) -> Result<(), Refusal> {
+    if !provider::reachable(address) {
+        return Err(Refusal::EndpointInvalid);
+    }
+    match provider::ics_fetch(address).await {
+        Ok(_) => Ok(()),
+        Err(f)
+            if matches!(
+                f.code,
+                FaultCode::ProviderUnreachable | FaultCode::RateLimited
+            ) =>
+        {
+            Err(Refusal::ProviderUnreachable)
+        }
+        Err(_) => Err(Refusal::AddressRejected),
+    }
+}
+
 fn caldav_fault(f: Fault) -> Refusal {
     match f.code {
         FaultCode::CredentialRejected | FaultCode::GrantRevoked => Refusal::CredentialRejected,
@@ -842,7 +1347,7 @@ fn oauth_provider(
     match p {
         Provider::Google => cfg.google_clients(),
         Provider::Microsoft => cfg.microsoft_clients(),
-        Provider::Caldav => None,
+        Provider::Caldav | Provider::IcsBusy => None,
     }
     .filter(vta_config::OAuthProviderConfig::is_offered)
 }
@@ -885,8 +1390,8 @@ async fn audit(state: &AppState, action: &str, actor: &str, c: &Connector, detai
     .await;
 }
 
-/// `vta/calendar/connectors/create/0.1`: the connector, and for an OAuth provider where the
-/// principal grants access.
+/// `vta/calendar/connectors/create/0.1` and `/0.2`: the connector, and for an OAuth provider
+/// where — or by which code — the principal grants access.
 ///
 /// # Errors
 /// A [`Refusal`].
@@ -895,39 +1400,90 @@ pub async fn create(
     auth: &AuthClaims,
     p: &Value,
     now: DateTime<Utc>,
-) -> Result<(Connector, Option<Authorization>), Refusal> {
+) -> Result<(Connector, Option<Grant>), Refusal> {
     let ctx = str_of(p, "contextId").unwrap_or_default().to_string();
     if !auth.has_context_access(&ctx) {
         return Err(Refusal::PermissionDenied(
             "no standing in this trust context".into(),
         ));
     }
-    let coverage = coverage_of(auth, p.get("coverage").unwrap_or(&Value::Null))?;
-    let busy = busy_of(auth, p.get("busy"))?;
     let provider = str_of(p, "provider")
         .and_then(Provider::parse)
         .ok_or_else(|| Refusal::ParametersInvalid("unknown provider".into()))?;
     let cfg = state.config.read().await.calendar.connectors.clone();
     let redirect = str_of(p, "redirectUri");
     let caldav = p.get("caldav");
-    // Which providers this VTA offers (VTI-CAL-107).
+    let ics = p.get("ics");
+    let asked_flow = match str_of(p, "flow") {
+        Some(f) => {
+            Some(Flow::parse(f).ok_or_else(|| Refusal::ParametersInvalid("unknown flow".into()))?)
+        }
+        None => None,
+    };
+    // Which providers this VTA offers (VTI-CAL-107, 125).
     let offered = oauth_provider(&cfg, provider);
-    if (provider.oauth() && offered.is_none()) || (provider == Provider::Caldav && !cfg.caldav) {
+    let available = match provider {
+        Provider::Google | Provider::Microsoft => offered.is_some(),
+        Provider::Caldav => cfg.caldav,
+        Provider::IcsBusy => cfg.ics_busy,
+    };
+    if !available {
         return Err(Refusal::ProviderUnavailable);
     }
-    if provider.oauth() && (redirect.is_none() || caldav.is_some()) {
-        return Err(Refusal::ParametersInvalid(
-            "an OAuth provider takes `redirectUri` and no `caldav`".into(),
-        ));
-    }
-    if provider == Provider::Caldav && (caldav.is_none() || redirect.is_some()) {
-        return Err(Refusal::ParametersInvalid(
-            "`caldav` takes `caldav` and no `redirectUri`".into(),
-        ));
-    }
-    // The client whose redirect addresses admit the one named (VTI-CAL-102).
-    let client = match (offered.as_ref(), redirect) {
-        (Some(pc), Some(r)) => Some(pc.client_for_redirect(r).ok_or(Refusal::RedirectInvalid)?),
+    // What each provider takes.
+    let only = |ok: bool, why: &str| {
+        if ok {
+            Ok(())
+        } else {
+            Err(Refusal::ParametersInvalid(why.into()))
+        }
+    };
+    only(
+        caldav.is_some() == (provider == Provider::Caldav),
+        "`caldav` is given for a CalDAV connector, and only for one",
+    )?;
+    only(
+        ics.is_some() == (provider == Provider::IcsBusy),
+        "`ics` is given for an icsBusy connector, and only for one",
+    )?;
+    only(
+        asked_flow.is_none() || provider.oauth(),
+        "`flow` is an OAuth provider's alone",
+    )?;
+    let flow = provider
+        .oauth()
+        .then(|| asked_flow.unwrap_or(Flow::AuthorizationCode));
+    only(
+        redirect.is_some() == (flow == Some(Flow::AuthorizationCode)),
+        "`redirectUri` is given for an authorization code, and only for one",
+    )?;
+    let coverage = if provider.writes() {
+        let Some(cov) = p.get("coverage") else {
+            return Err(Refusal::ParametersInvalid(
+                "`coverage` is required for a connector that writes".into(),
+            ));
+        };
+        coverage_of(auth, cov)?
+    } else {
+        only(
+            p.get("coverage").is_none(),
+            "an icsBusy connector writes nothing: it takes no `coverage`",
+        )?;
+        Vec::new()
+    };
+    let busy = busy_of(auth, p.get("busy"))?;
+    only(
+        provider.writes() || busy.enabled,
+        "an icsBusy connector reads busy time: `busy.enabled` is true",
+    )?;
+    // The client for the way in asked (VTI-CAL-102, 119).
+    let client = match (flow, offered.as_ref(), redirect) {
+        (Some(Flow::AuthorizationCode), Some(pc), Some(r)) => {
+            Some(pc.client_for_redirect(r).ok_or(Refusal::RedirectInvalid)?)
+        }
+        (Some(Flow::DeviceCode), Some(pc), _) => {
+            Some(device_client(provider, pc).ok_or(Refusal::FlowUnavailable)?)
+        }
         _ => None,
     };
     if all(&state.calendar_ks).await?.len() >= cfg.limit {
@@ -963,14 +1519,49 @@ pub async fn create(
         pending_writes: 0,
         keep_calendar: false,
         provisioning: false,
+        flow,
+        device: None,
     };
-    if let (Some(client), Some(r)) = (client, redirect) {
-        let a = begin_grant(state, &mut c, &client, r, now).await?;
-        let _g = WRITE_LOCK.lock().await;
-        put(&state.calendar_ks, &c).await?;
-        drop(_g);
+    match (flow, client, redirect) {
+        (Some(Flow::AuthorizationCode), Some(client), Some(r)) => {
+            let a = begin_grant(state, &mut c, &client, r, now).await?;
+            let _g = WRITE_LOCK.lock().await;
+            put(&state.calendar_ks, &c).await?;
+            drop(_g);
+            audit(state, "calendar.connector.create", &auth.did, &c, "").await;
+            return Ok((c, Some(Grant::Code(a))));
+        }
+        (Some(Flow::DeviceCode), Some(client), _) => {
+            // The provider is asked first: nothing is recorded for a device authorization it
+            // will not open.
+            let d = begin_device(state, &mut c, &client, now).await?;
+            let _g = WRITE_LOCK.lock().await;
+            put(&state.calendar_ks, &c).await?;
+            drop(_g);
+            audit(state, "calendar.connector.create", &auth.did, &c, "").await;
+            audit(state, "calendar.connector.device.open", &auth.did, &c, "").await;
+            watch_device(state, &c.connector_id);
+            return Ok((c, Some(Grant::Device(d))));
+        }
+        _ => {}
+    }
+    if provider == Provider::IcsBusy {
+        // Busy time from a private iCalendar address (VTI-CAL-123, 124): opened, checked to
+        // answer with a calendar, and kept sealed as the connector's credential.
+        let sealed = ics
+            .and_then(|i| str_of(i, "sealedAddress"))
+            .unwrap_or_default();
+        let address = open_ics_address(state, sealed).await?;
+        check_ics(&address).await?;
+        keep_credential(state, &mut c, &address).await?;
+        c.state = ConnectorState::Active;
+        {
+            let _g = WRITE_LOCK.lock().await;
+            put(&state.calendar_ks, &c).await?;
+        }
         audit(state, "calendar.connector.create", &auth.did, &c, "").await;
-        return Ok((c, Some(a)));
+        kick(state, &c.connector_id);
+        return Ok((c, None));
     }
     // CalDAV: the server, the account and the sealed password (VTI-CAL-106, 107).
     let cd = caldav.unwrap_or(&Value::Null);
@@ -1043,6 +1634,124 @@ fn caldav_host_allowed(cfg: &vta_config::CalendarConnectorsConfig, endpoint: &st
         .ok()
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
         .is_some_and(|h| cfg.caldav_hosts.iter().any(|a| a.eq_ignore_ascii_case(&h)))
+}
+
+/// `vta/calendar/connectors/providers/list/0.1`: which providers this VTA offers and the ways
+/// in to each, recommended first — so a client offers only what can be completed
+/// (VTI-CAL-119, 125). Never a client identifier or secret, nor anything of a connector.
+///
+/// # Errors
+/// `notFound` for a context the caller has no standing in, or a store failure.
+pub async fn providers(state: &AppState, auth: &AuthClaims, p: &Value) -> Result<Value, Refusal> {
+    if let Some(ctx) = str_of(p, "contextId")
+        && !auth.has_context_access(ctx)
+    {
+        return Err(Refusal::NotFound);
+    }
+    let cfg = state.config.read().await.calendar.connectors.clone();
+    let offers: Vec<Value> = [
+        Provider::Google,
+        Provider::Microsoft,
+        Provider::Caldav,
+        Provider::IcsBusy,
+    ]
+    .into_iter()
+    .map(|p| provider_offer(&cfg, p))
+    .collect();
+    let held = all(&state.calendar_ks).await?.len();
+    Ok(json!({
+        "providers": offers,
+        "connectorsHeld": held,
+        "connectorLimit": cfg.limit,
+    }))
+}
+
+/// One provider's `VtaCalendarConnectorProviderOffer`.
+fn provider_offer(cfg: &vta_config::CalendarConnectorsConfig, p: Provider) -> Value {
+    let mut v = json!({
+        "provider": p.as_str(),
+        "available": true,
+        "flows": [],
+        "writes": p.writes(),
+        "readsBusy": true,
+    });
+    match p {
+        Provider::Google | Provider::Microsoft => {
+            let Some(pc) = oauth_provider(cfg, p) else {
+                v["available"] = json!(false);
+                v["unavailableBecause"] = json!("notConfigured");
+                return v;
+            };
+            let clients = pc.all_clients();
+            let built_in = |cs: &[&vta_config::OAuthClientConfig]| {
+                !cs.is_empty() && cs.iter().all(|c| cfg.is_builtin(&c.client_id))
+            };
+            let mut flows = Vec::new();
+            // A device code asks least of the principal — no browser on this machine, no
+            // port — so it is recommended first where it can be completed (VTI-CAL-119).
+            let device: Vec<_> = if p == Provider::Microsoft {
+                clients.iter().filter(|c| c.device_code).collect()
+            } else {
+                Vec::new()
+            };
+            if !device.is_empty() {
+                flows.push(json!({ "flow": "deviceCode", "builtIn": built_in(&device) }));
+            }
+            let code: Vec<_> = clients
+                .iter()
+                .filter(|c| !c.redirect_uris.is_empty())
+                .collect();
+            let mut kinds = Vec::new();
+            if code
+                .iter()
+                .flat_map(|c| &c.redirect_uris)
+                .any(|r| r.starts_with("http://127.0.0.1") || r.starts_with("http://[::1]"))
+            {
+                kinds.push("loopback");
+            }
+            if code
+                .iter()
+                .flat_map(|c| &c.redirect_uris)
+                .any(|r| r.starts_with("https://"))
+            {
+                kinds.push("extension");
+            }
+            if !code.is_empty() {
+                flows.push(json!({
+                    "flow": "authorizationCode",
+                    "redirectKinds": kinds,
+                    "builtIn": built_in(&code),
+                }));
+            }
+            if flows.is_empty() {
+                v["available"] = json!(false);
+                v["unavailableBecause"] = json!("notConfigured");
+            }
+            v["flows"] = json!(flows);
+        }
+        Provider::Caldav => {
+            if !cfg.caldav {
+                v["available"] = json!(false);
+                v["unavailableBecause"] = json!("disabledByOperator");
+            } else if !cfg.caldav_hosts.is_empty() {
+                let mut hosts: Vec<String> = cfg
+                    .caldav_hosts
+                    .iter()
+                    .map(|h| h.to_ascii_lowercase())
+                    .collect();
+                hosts.sort();
+                hosts.dedup();
+                v["caldavHosts"] = json!(hosts);
+            }
+        }
+        Provider::IcsBusy => {
+            if !cfg.ics_busy {
+                v["available"] = json!(false);
+                v["unavailableBecause"] = json!("disabledByOperator");
+            }
+        }
+    }
+    v
 }
 
 /// A connector the caller may see, or `notFound` (VTI-CAL-100).
@@ -1163,6 +1872,7 @@ pub async fn complete(
         (tokens.access_token.clone(), tokens.expires_at),
     );
     c.scopes = tokens.scopes.clone();
+    c.flow = Some(Flow::AuthorizationCode);
     if c.calendar.is_none() {
         // Found again if an earlier attempt made it; a provider that does not answer now
         // leaves it to the sweeper (VTI-CAL-117).
@@ -1202,8 +1912,8 @@ fn constant_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// `vta/calendar/connectors/update/0.1`: the connector, and an authorization request where a
-/// new grant was asked for.
+/// `vta/calendar/connectors/update/0.1` and `/0.2`: the connector, and an authorization
+/// request or a device authorization where a new grant was asked for.
 ///
 /// # Errors
 /// A [`Refusal`].
@@ -1212,23 +1922,38 @@ pub async fn update(
     auth: &AuthClaims,
     p: &Value,
     now: DateTime<Utc>,
-) -> Result<(Connector, Option<Authorization>), Refusal> {
+) -> Result<(Connector, Option<Grant>), Refusal> {
     let id = str_of(p, "connectorId").unwrap_or_default();
     let mut c = visible_one(state, auth, id).await?;
     if c.state == ConnectorState::Removing {
         return Err(Refusal::Removing);
     }
-    let changes = ["label", "coverage", "busy", "reauthorize", "caldavPassword"];
+    let changes = [
+        "label",
+        "coverage",
+        "busy",
+        "reauthorize",
+        "caldavPassword",
+        "icsAddress",
+    ];
     if !changes.iter().any(|k| p.get(*k).is_some()) {
         return Err(Refusal::ParametersInvalid(
             "nothing was asked to change".into(),
         ));
     }
     if (p.get("reauthorize").is_some() && !c.provider.oauth())
-        || (p.get("caldavPassword").is_some() && c.provider.oauth())
+        || (p.get("caldavPassword").is_some() && c.provider != Provider::Caldav)
+        || (p.get("icsAddress").is_some() && c.provider != Provider::IcsBusy)
     {
         return Err(Refusal::ParametersInvalid(
-            "`reauthorize` is an OAuth provider's, `caldavPassword` a CalDAV server's".into(),
+            "`reauthorize` is an OAuth provider's, `caldavPassword` a CalDAV server's and \
+             `icsAddress` an icsBusy connector's"
+                .into(),
+        ));
+    }
+    if !c.provider.writes() && p.get("coverage").is_some() {
+        return Err(Refusal::ParametersInvalid(
+            "an icsBusy connector writes nothing: it takes no `coverage`".into(),
         ));
     }
     let mut changed: Vec<&str> = Vec::new();
@@ -1239,6 +1964,12 @@ pub async fn update(
     let was_reading = c.busy.enabled;
     if p.get("busy").is_some() {
         c.busy = busy_of(auth, p.get("busy"))?;
+        if !c.provider.writes() && !c.busy.enabled {
+            return Err(Refusal::ParametersInvalid(
+                "an icsBusy connector reads busy time: `busy.enabled` is true; remove it instead"
+                    .into(),
+            ));
+        }
         changed.push("busy");
     }
     if let Some(l) = str_of(p, "label") {
@@ -1247,10 +1978,38 @@ pub async fn update(
     }
     let cfg = state.config.read().await.calendar.connectors.clone();
     let offered = oauth_provider(&cfg, c.provider);
-    let mut authorization = None;
+    let mut grant = None;
+    let flow = match p.pointer("/reauthorize/flow").and_then(Value::as_str) {
+        Some(f) => {
+            Flow::parse(f).ok_or_else(|| Refusal::ParametersInvalid("unknown flow".into()))?
+        }
+        None => Flow::AuthorizationCode,
+    };
     let reauthorize = p
         .pointer("/reauthorize/redirectUri")
         .and_then(Value::as_str);
+    if p.get("reauthorize").is_some() && reauthorize.is_some() != (flow == Flow::AuthorizationCode)
+    {
+        return Err(Refusal::ParametersInvalid(
+            "`reauthorize.redirectUri` is given for an authorization code, and only for one".into(),
+        ));
+    }
+    let mut opened_device = false;
+    if p.get("reauthorize").is_some() && flow == Flow::DeviceCode {
+        let Some(pc) = offered.as_ref() else {
+            return Err(Refusal::ProviderRefused);
+        };
+        let Some(client) = device_client(c.provider, pc) else {
+            return Err(Refusal::FlowUnavailable);
+        };
+        // One request at a time: a pending authorization code is dropped.
+        erase(state, &auth_key(&c.connector_id)).await?;
+        grant = Some(Grant::Device(
+            begin_device(state, &mut c, &client, now).await?,
+        ));
+        opened_device = true;
+        changed.push("reauthorize");
+    }
     // Reading turned on at a provider that granted no free/busy: a new grant is asked for
     // where the redirect is known (VTI-CAL-105).
     let needs_scope = c.provider == Provider::Google
@@ -1262,7 +2021,7 @@ pub async fn update(
     let redirect = reauthorize
         .map(str::to_string)
         .or_else(|| needs_scope.then(|| c.redirect_uri.clone()).flatten());
-    if let Some(r) = redirect {
+    if let (Some(r), false) = (redirect, opened_device) {
         let Some(pc) = offered else {
             return Err(Refusal::ProviderRefused);
         };
@@ -1272,7 +2031,11 @@ pub async fn update(
         let Some(client) = pc.client_for_redirect(&r) else {
             return Err(Refusal::RedirectInvalid);
         };
-        authorization = Some(begin_grant(state, &mut c, &client, &r, now).await?);
+        // One request at a time: an open device authorization is closed.
+        cancel_device(state, &mut c).await?;
+        grant = Some(Grant::Code(
+            begin_grant(state, &mut c, &client, &r, now).await?,
+        ));
         changed.push("reauthorize");
     }
     if let Some(sealed) = str_of(p, "caldavPassword") {
@@ -1299,6 +2062,24 @@ pub async fn update(
         }
         changed.push("password");
     }
+    let mut address_replaced = false;
+    if let Some(sealed) = str_of(p, "icsAddress") {
+        // Checked to answer with a calendar before the old one is erased (VTI-CAL-124).
+        let address = open_ics_address(state, sealed).await?;
+        check_ics(&address).await?;
+        keep_credential(state, &mut c, &address).await?;
+        if matches!(
+            c.state,
+            ConnectorState::ReauthorizationRequired | ConnectorState::Failing
+        ) {
+            c.state = ConnectorState::Active;
+            c.attempts = 0;
+        }
+        // Read from the new address at once.
+        c.last_read_at = None;
+        address_replaced = true;
+        changed.push("address");
+    }
     // Item 4: reading turned off discards what was read (VTI-CAL-111).
     if !c.busy.enabled {
         state.calendar_ks.remove(busy_key(&c.connector_id)).await?;
@@ -1321,8 +2102,23 @@ pub async fn update(
         &changed.join(", "),
     )
     .await;
+    if opened_device {
+        audit(state, "calendar.connector.device.open", &auth.did, &c, "").await;
+        watch_device(state, &c.connector_id);
+    }
+    if address_replaced {
+        // VTI-CAL-126: by the connector and provider alone, never the address.
+        audit(
+            state,
+            "calendar.connector.address.replace",
+            &auth.did,
+            &c,
+            "",
+        )
+        .await;
+    }
     kick(state, &c.connector_id);
-    Ok((c, authorization))
+    Ok((c, grant))
 }
 
 /// `vta/calendar/connectors/remove/0.1`: stop at once and answer the connector `removing`;
@@ -1349,9 +2145,11 @@ pub async fn begin_remove(
     c.updated_at = now;
     c.next_attempt_at = None;
     c.attempts = 0;
-    // Busy time stops counting at once.
+    // Busy time stops counting at once; an open device authorization is no longer polled.
     state.calendar_ks.remove(busy_key(id)).await?;
     erase(state, &auth_key(id)).await?;
+    erase(state, &device_key(id)).await?;
+    c.device = None;
     let _g = WRITE_LOCK.lock().await;
     put(&state.calendar_ks, &c).await?;
     drop(_g);
@@ -1593,6 +2391,8 @@ async fn open(state: &AppState, c: &Connector) -> Result<Option<Session>, Fault>
         return Ok(None);
     };
     match c.provider {
+        // Nothing is ever written or deleted at an iCalendar address (VTI-CAL-123).
+        Provider::IcsBusy => Ok(None),
         Provider::Caldav => Ok(Some(Session::Caldav {
             endpoint: c.caldav_endpoint.clone().unwrap_or_default(),
             username: c.caldav_username.clone().unwrap_or_default(),
@@ -1754,6 +2554,11 @@ pub async fn settle_one(state: &AppState, id: &str, now: DateTime<Utc>) -> Resul
     let Some(c) = get(&state.calendar_ks, id).await? else {
         return Ok(());
     };
+    // An open device authorization is polled on its own interval, whatever the backoff
+    // (VTI-CAL-120); nothing is written or read meanwhile.
+    if c.device.is_some() && c.state != ConnectorState::Removing {
+        return poll_device(state, &c, now).await;
+    }
     if c.next_attempt_at.is_some_and(|t| t > now) {
         return Ok(());
     }
@@ -1774,10 +2579,67 @@ pub async fn settle_one(state: &AppState, id: &str, now: DateTime<Utc>) -> Resul
             };
             remove_pass(state, &c, now).await
         }
-        ConnectorState::Authorizing | ConnectorState::ReauthorizationRequired => Ok(()),
+        ConnectorState::Authorizing
+        | ConnectorState::ReauthorizationRequired
+        | ConnectorState::AwaitingUser => Ok(()),
         ConnectorState::Removing => remove_pass(state, &c, now).await,
+        ConnectorState::Active | ConnectorState::Failing if c.provider == Provider::IcsBusy => {
+            ics_pass(state, c, now).await
+        }
         ConnectorState::Active | ConnectorState::Failing => write_pass(state, c, now).await,
     }
+}
+
+/// An `icsBusy` connector's pass: read the address when due and keep its busy intervals —
+/// nothing is ever written (VTI-CAL-123, 124).
+async fn ics_pass(state: &AppState, c: Connector, now: DateTime<Utc>) -> Result<(), AppError> {
+    let due = c.state == ConnectorState::Failing
+        || c.last_read_at
+            .is_none_or(|t| now - t >= Duration::minutes(BUSY_READ_EVERY_MINUTES));
+    if !due {
+        return Ok(());
+    }
+    let address = match credential(state, &c).await? {
+        Some(a) => a,
+        // Nothing kept (a restore): the principal gives the address again (VTI-CAL-106).
+        None => {
+            return record_fault(state, &c, Fault::of(FaultCode::AddressRejected), now).await;
+        }
+    };
+    let to = now + Duration::days(crate::operations::calendar::BUSY_HORIZON_DAYS);
+    let periods = match provider::ics_free_busy(&address, now, to).await {
+        Ok(p) => p,
+        Err(f) => return record_fault(state, &c, f, now).await,
+    };
+    let intervals = crate::operations::calendar::busy_intervals(&periods, now);
+    state
+        .calendar_ks
+        .insert(
+            busy_key(&c.connector_id),
+            &BusyRead {
+                intervals,
+                read_at: now,
+            },
+        )
+        .await?;
+    let before = c.state;
+    let updated = change(state, &c.connector_id, |r| {
+        if r.state == ConnectorState::Removing {
+            return;
+        }
+        r.state = ConnectorState::Active;
+        r.attempts = 0;
+        r.next_attempt_at = None;
+        r.last_read_at = Some(now);
+    })
+    .await?;
+    if before == ConnectorState::Failing
+        && let Some(u) = updated
+        && u.state == ConnectorState::Active
+    {
+        audit(state, "calendar.connector.state", "vta", &u, "active").await;
+    }
+    Ok(())
 }
 
 async fn write_pass(state: &AppState, c: Connector, now: DateTime<Utc>) -> Result<(), AppError> {
@@ -1940,8 +2802,14 @@ pub async fn busy_counted(
 ) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, AppError> {
     let mut out = Vec::new();
     for c in all(ks).await? {
+        // A renewal awaiting the principal still holds its earlier grant (VTI-CAL-122).
+        let renewing = c.device.as_ref().is_some_and(|d| d.renewal)
+            && matches!(
+                c.device.as_ref().map(|d| d.previous_state),
+                Some(ConnectorState::Active | ConnectorState::Failing)
+            );
         if !c.busy.enabled
-            || !matches!(c.state, ConnectorState::Active | ConnectorState::Failing)
+            || !(matches!(c.state, ConnectorState::Active | ConnectorState::Failing) || renewing)
             || !c.counted_contexts().iter().any(|x| x == ctx)
         {
             continue;
@@ -1999,6 +2867,7 @@ async fn remove_pass(state: &AppState, c: &Connector, now: DateTime<Utc>) -> Res
 async fn forget(secrets: &KeyspaceHandle, ks: &KeyspaceHandle, id: &str) -> Result<(), AppError> {
     vta_keys::imported::delete_secret(secrets, &credential_key(id)).await?;
     vta_keys::imported::delete_secret(secrets, &auth_key(id)).await?;
+    vta_keys::imported::delete_secret(secrets, &device_key(id)).await?;
     for k in ks.prefix_keys(written_prefix(id)).await? {
         ks.remove(k).await?;
     }
@@ -2039,6 +2908,7 @@ pub async fn purge_context(
         }
         vta_keys::imported::delete_secret(secrets, &credential_key(&c.connector_id)).await?;
         vta_keys::imported::delete_secret(secrets, &auth_key(&c.connector_id)).await?;
+        vta_keys::imported::delete_secret(secrets, &device_key(&c.connector_id)).await?;
         for k in ks.prefix_keys(written_prefix(&c.connector_id)).await? {
             ks.remove(k).await?;
         }

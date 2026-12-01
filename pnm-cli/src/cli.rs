@@ -2354,6 +2354,40 @@ pub(crate) enum CalendarCommands {
         #[command(subcommand)]
         command: CalendarPollsCommands,
     },
+    /// Connect a calendar, guided: Apple iCloud, Google, Microsoft, busy time from a private
+    /// iCal address, or another CalDAV server — only what this VTA offers. Writes busy time
+    /// (no titles) and reads busy time back unless told otherwise; every question has a flag.
+    Connect {
+        /// `apple`, `google`, `microsoft`, `ics-busy` or `caldav`; asked when omitted.
+        #[arg(long, value_parser = ["apple", "icloud", "google", "microsoft", "ics-busy", "caldav"])]
+        provider: Option<String>,
+        /// TARGET SCOPE: the context the connector belongs to; asked when omitted.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: Option<String>,
+        /// Your own name for it (never sent to the provider).
+        #[arg(long)]
+        label: Option<String>,
+        /// What is written: `busy` (times only; the default), `titles` or `off`.
+        #[arg(long, value_parser = ["busy", "titles", "off"])]
+        write: Option<String>,
+        /// Do not read busy time back.
+        #[arg(long)]
+        no_busy: bool,
+        /// Google or Microsoft: `device-code` (enter a code at the provider, on any device)
+        /// or `authorization-code` (a browser on this machine). Default: what the VTA
+        /// recommends.
+        #[arg(long, value_parser = ["device-code", "authorization-code"])]
+        flow: Option<String>,
+        /// iCloud or CalDAV: the account (an Apple ID for iCloud).
+        #[arg(long)]
+        username: Option<String>,
+        /// Another CalDAV server: its HTTPS address.
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Ask nothing; fail with the missing flag instead. The default without a terminal.
+        #[arg(long)]
+        non_interactive: bool,
+    },
     /// Calendars at Google, Microsoft or a CalDAV server (iCloud, Fastmail) the VTA writes
     /// your events into and reads busy time from. The connection is held by the VTA.
     Connectors {
@@ -2513,16 +2547,23 @@ pub(crate) enum CalendarAlertsCommands {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum CalendarConnectorsCommands {
-    /// Connect a calendar. For Google or Microsoft this prints the provider's address to
-    /// open in a browser and waits on a loopback port for it to redirect back; for CalDAV it
-    /// asks for an app-specific password and seals it to the VTA.
+    /// Connect a calendar (`pnm calendar connect` is the guided way). For Google or Microsoft
+    /// this prints the provider's address to open in a browser and waits on a loopback port
+    /// for it to redirect back — or, with `--device-code`, shows a code to enter at Microsoft;
+    /// for CalDAV it asks for an app-specific password, and for `icsBusy` a private iCal
+    /// address, and seals it to the VTA.
     Create {
         /// TARGET SCOPE: the context the connector belongs to.
         #[arg(long = "context", alias = "context-id", value_name = "ID")]
         context: String,
-        /// `google`, `microsoft` or `caldav`.
-        #[arg(long, value_parser = ["google", "microsoft", "caldav"])]
+        /// `google`, `microsoft`, `caldav` or `icsBusy` (busy time only, from a private iCal
+        /// address).
+        #[arg(long, value_parser = ["google", "microsoft", "caldav", "icsBusy"])]
         provider: String,
+        /// Microsoft: sign in by entering a code at Microsoft on any device; the VTA takes the
+        /// grant itself.
+        #[arg(long, conflicts_with = "redirect_uri")]
+        device_code: bool,
         /// Your own name for it (never sent to the provider).
         #[arg(long, default_value = "My calendar")]
         label: String,
@@ -2591,6 +2632,12 @@ pub(crate) enum CalendarConnectorsCommands {
         /// With `--reauthorize`: a redirect address your own client handles.
         #[arg(long, requires = "reauthorize")]
         redirect_uri: Option<String>,
+        /// With `--reauthorize`: by a code entered at Microsoft rather than a redirect.
+        #[arg(long, requires = "reauthorize", conflicts_with = "redirect_uri")]
+        device_code: bool,
+        /// A new private iCal address (`icsBusy`), read without echo or from stdin.
+        #[arg(long)]
+        ics_address: bool,
         /// A new app-specific password (CalDAV); give the server and account again.
         #[arg(long, requires_all = ["endpoint", "username"])]
         password: bool,

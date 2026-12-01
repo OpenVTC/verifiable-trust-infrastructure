@@ -201,6 +201,11 @@ pub struct CalendarConnectorsConfig {
     /// clients; empty (and absent) everywhere else.
     #[serde(skip_deserializing, default, skip_serializing_if = "Vec::is_empty")]
     pub builtin_in_use: Vec<String>,
+    /// Offer busy read from a private iCalendar address (`icsBusy`, VTI-CAL-123, 124):
+    /// the address a principal's calendar publishes, read for free/busy only, never
+    /// written. On by default.
+    #[serde(default = "default_true")]
+    pub ics_busy: bool,
 }
 
 fn default_connector_limit() -> usize {
@@ -218,6 +223,7 @@ impl Default for CalendarConnectorsConfig {
             builtin_clients: true,
             builtin: BuiltinClients::default(),
             builtin_in_use: Vec::new(),
+            ics_busy: true,
         }
     }
 }
@@ -280,6 +286,7 @@ impl CalendarConnectorsConfig {
                     client_secret: b.client_secret.map(str::to_string),
                     redirect_uris: b.redirect_uris.iter().map(|r| (*r).to_string()).collect(),
                     tenant: b.tenant.map(str::to_string),
+                    device_code: b.device_code,
                 });
             }
         }
@@ -335,6 +342,9 @@ pub struct OAuthProviderConfig {
     /// The original shape's Microsoft tenant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+    /// The original shape's device-code switch (see [`OAuthClientConfig::device_code`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device_code: bool,
     /// Further clients, each with its own id, secret and redirect addresses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clients: Vec<OAuthClientConfig>,
@@ -352,6 +362,7 @@ impl OAuthProviderConfig {
                 client_secret: self.client_secret.clone(),
                 redirect_uris: self.redirect_uris.clone(),
                 tenant: self.tenant.clone(),
+                device_code: self.device_code,
             });
         }
         out.extend(self.clients.iter().cloned());
@@ -416,6 +427,7 @@ impl std::fmt::Debug for OAuthProviderConfig {
             )
             .field("redirect_uris", &self.redirect_uris)
             .field("tenant", &self.tenant)
+            .field("device_code", &self.device_code)
             .field("clients", &self.clients)
             .finish()
     }
@@ -444,6 +456,14 @@ pub struct OAuthClientConfig {
     /// tenant id). Default `common`.
     #[serde(default)]
     pub tenant: Option<String>,
+    /// Microsoft only: the app registration allows public client flows, so this
+    /// client may sign a principal in with a device code (RFC 8628, VTI-CAL-119,
+    /// 120) — on a device that cannot open a browser, or with no loopback port.
+    /// Turn it on only after enabling **Allow public client flows** on the app
+    /// registration in Microsoft Entra; otherwise the provider refuses the
+    /// request. Never offered for Google (VTI-CAL-119). Default `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device_code: bool,
 }
 
 impl OAuthClientConfig {
@@ -455,7 +475,15 @@ impl OAuthClientConfig {
             client_secret: None,
             redirect_uris,
             tenant: None,
+            device_code: false,
         }
+    }
+
+    /// The same client, allowed to sign in with a device code (Microsoft only).
+    #[must_use]
+    pub fn with_device_code(mut self) -> Self {
+        self.device_code = true;
+        self
     }
 
     /// Whether `uri` is one of [`redirect_uris`](Self::redirect_uris): exactly,
@@ -497,6 +525,7 @@ impl std::fmt::Debug for OAuthClientConfig {
             )
             .field("redirect_uris", &self.redirect_uris)
             .field("tenant", &self.tenant)
+            .field("device_code", &self.device_code)
             .finish()
     }
 }

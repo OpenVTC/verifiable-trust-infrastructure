@@ -38,6 +38,9 @@ pub struct BuiltinClient {
     pub redirect_uris: &'static [&'static str],
     /// Microsoft only: the tenant. `common` admits work, school and personal accounts.
     pub tenant: Option<&'static str>,
+    /// Microsoft only: the app registration allows public client flows, so the client may
+    /// sign in with a device code (VTI-CAL-119, 120).
+    pub device_code: bool,
 }
 
 impl BuiltinClient {
@@ -49,6 +52,7 @@ impl BuiltinClient {
             client_secret: None,
             redirect_uris,
             tenant: None,
+            device_code: false,
         }
     }
 
@@ -56,6 +60,14 @@ impl BuiltinClient {
     #[must_use]
     pub const fn with_secret(mut self, secret: &'static str) -> Self {
         self.client_secret = Some(secret);
+        self
+    }
+
+    /// The same client, allowed to sign in with a device code — Microsoft, after **Allow
+    /// public client flows** is enabled on the app registration.
+    #[must_use]
+    pub const fn with_device_code(mut self) -> Self {
+        self.device_code = true;
         self
     }
 
@@ -75,6 +87,7 @@ impl std::fmt::Debug for BuiltinClient {
             .field("client_secret", &self.client_secret.map(|_| "<redacted>"))
             .field("redirect_uris", &self.redirect_uris)
             .field("tenant", &self.tenant)
+            .field("device_code", &self.device_code)
             .finish()
     }
 }
@@ -135,7 +148,8 @@ pub const EXTENSION_REDIRECT: &str =
 /// ],
 /// microsoft: &[
 ///     BuiltinClient::new("<application-id>", &[LOOPBACK_REDIRECT, EXTENSION_REDIRECT])
-///         .with_tenant("common"),
+///         .with_tenant("common")
+///         .with_device_code(), // after enabling "Allow public client flows" in Entra
 /// ],
 /// ```
 pub const OPENVTC: BuiltinClients = BuiltinClients {

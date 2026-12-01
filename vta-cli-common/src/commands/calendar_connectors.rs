@@ -1,13 +1,17 @@
 //! `pnm calendar connectors …` — calendars at Google, Microsoft or a CalDAV server
-//! (iCloud, Fastmail, Nextcloud) the VTA writes your events into and reads busy time from
-//! (`vta/calendar/connectors/*/0.1`, VTI-CAL-100 – 118).
+//! (iCloud, Fastmail, Nextcloud) the VTA writes your events into and reads busy time from,
+//! or a private iCalendar address it reads busy time from alone
+//! (`vta/calendar/connectors/*/0.2`, VTI-CAL-100 – 126). `pnm calendar connect` is the guided
+//! way in ([`super::calendar_connect`]).
 //!
 //! The connection lives in the VTA, never here: for an OAuth provider this command opens a
 //! one-shot listener on a loopback port (RFC 8252 §7.3), prints the provider's address to
 //! open in a browser, and relays the code the provider redirects back with to the VTA — the
-//! VTA alone redeems it, with a PKCE verifier only it holds (VTI-CAL-101, 102). A CalDAV
-//! password is sealed in this process to a single-use wrapping key from the VTA and never
-//! sent in the clear (VTI-CAL-106).
+//! VTA alone redeems it, with a PKCE verifier only it holds (VTI-CAL-101, 102). For a
+//! Microsoft device code it shows the code the VTA was given and waits while the VTA polls
+//! for the grant itself (VTI-CAL-120). A CalDAV password or an iCalendar address is sealed in
+//! this process to a single-use wrapping key from the VTA and never sent in the clear
+//! (VTI-CAL-106, 124).
 
 use std::io::{IsTerminal, Read};
 
@@ -25,20 +29,40 @@ type CmdResult = Result<(), Box<dyn std::error::Error>>;
 /// authorization request lasts 10 minutes (VTI-CAL-101).
 const LISTEN_SECONDS: u64 = 600;
 
-fn local_code(e: &VtaError) -> Option<&str> {
+pub(crate) fn local_code(e: &VtaError) -> Option<&str> {
     e.rejection_code()
         .map(|c| c.rsplit_once(':').map_or(c, |(_, l)| l))
 }
 
 /// The command that fixes a refusal, when the operator's intent maps to one.
-fn fix_for(code: &str, id: Option<&str>) -> Option<String> {
+pub(crate) fn fix_for(code: &str, id: Option<&str>) -> Option<String> {
     let id = id.unwrap_or("<connector-id>");
     Some(match code {
-        "providerUnavailable" => "This VTA's operator has not registered an OAuth client for \
-             that provider ([calendar.connectors] in the VTA's config; docs/02-vta/calendar.md). \
-             A CalDAV server needs none:\n    pnm calendar connectors create --provider caldav \
-             --endpoint https://caldav.icloud.com/ --username <apple-id> --context <id>"
+        "providerUnavailable" => "This VTA does not offer that provider: its operator has not \
+             registered an OAuth client for it, or turned it off ([calendar.connectors] in the \
+             VTA's config; docs/02-vta/calendar.md). See what it does offer:\n    \
+             pnm calendar connect\nAn iCloud calendar needs no registration:\n    \
+             pnm calendar connect --provider apple --username <apple-id> --context <id>"
             .to_string(),
+        "flowUnavailable" => "This VTA cannot take a grant from that provider that way: Google \
+             has no device code for calendars, and a Microsoft device code needs a client whose \
+             app registration allows public client flows. Sign in through the browser instead:\n    \
+             pnm calendar connect --provider microsoft --flow authorization-code --context <id>"
+            .to_string(),
+        "addressRejected" => "That address did not answer with a calendar. Copy the calendar's \
+             private address in iCal format again (Google: Settings → your calendar → \
+             \"Secret address in iCal format\"; Outlook: Settings → Calendar → Shared calendars \
+             → Publish a calendar → ICS) and:\n    \
+             pnm calendar connect --provider ics-busy --context <id>"
+            .to_string(),
+        "endpointInvalid" => "The address must be HTTPS at a public host this VTA may reach \
+             (a webcal:// address is read as https://)."
+            .to_string(),
+        "authorizationDenied" => format!(
+            "The provider did not grant access. If your organisation forbids signing in with a \
+             code, sign in through the browser:\n    \
+             pnm calendar connectors update {id} --reauthorize"
+        ),
         "limitReached" => "Remove a connector you no longer use first:\n    \
              pnm calendar connectors list\n    pnm calendar connectors remove <connector-id>"
             .to_string(),
@@ -60,7 +84,7 @@ fn fix_for(code: &str, id: Option<&str>) -> Option<String> {
     })
 }
 
-async fn call(
+pub(crate) async fn call(
     client: &VtaClient,
     uri: &str,
     payload: Value,
@@ -94,6 +118,9 @@ pub struct ConnectorCreate {
     /// CalDAV.
     pub endpoint: Option<String>,
     pub username: Option<String>,
+    /// Microsoft: sign in with a device code the VTA polls for, rather than through a
+    /// redirect to this machine (VTI-CAL-120).
+    pub device_code: bool,
 }
 
 /// What `update` was asked.
@@ -109,9 +136,13 @@ pub struct ConnectorUpdate {
     /// A new app-specific password for a CalDAV connector, for this server and account
     /// (the VTA never answers them, VTI-CAL-106, so they are given again).
     pub password_for: Option<(String, String)>,
+    /// With `reauthorize`: by a device code (Microsoft) rather than a redirect.
+    pub device_code: bool,
+    /// A new private iCalendar address for an `icsBusy` connector (VTI-CAL-124).
+    pub ics_address: bool,
 }
 
-fn busy_choice(on: bool, contexts: &[String], calendars: &[String]) -> Value {
+pub(crate) fn busy_choice(on: bool, contexts: &[String], calendars: &[String]) -> Value {
     let mut b = json!({ "enabled": on });
     if !contexts.is_empty() {
         b["contextIds"] = json!(contexts);
@@ -122,6 +153,20 @@ fn busy_choice(on: bool, contexts: &[String], calendars: &[String]) -> Value {
     b
 }
 
+/// Read a secret without echo, or from stdin when piped.
+pub(crate) fn read_secret(
+    prompt: &str,
+) -> Result<zeroize::Zeroizing<String>, Box<dyn std::error::Error>> {
+    let s = zeroize::Zeroizing::new(if std::io::stdin().is_terminal() {
+        dialoguer::Password::new().with_prompt(prompt).interact()?
+    } else {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s)?;
+        s.trim_end_matches(['\r', '\n']).to_string()
+    });
+    Ok(s)
+}
+
 /// Read a password without echo (or from stdin when piped), and seal it to a fresh wrapping
 /// key from the VTA, naming the server and account inside the seal.
 async fn sealed_password(
@@ -129,15 +174,17 @@ async fn sealed_password(
     endpoint: &str,
     username: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let password = zeroize::Zeroizing::new(if std::io::stdin().is_terminal() {
-        dialoguer::Password::new()
-            .with_prompt(format!("App-specific password for {username}"))
-            .interact()?
-    } else {
-        let mut s = String::new();
-        std::io::stdin().read_to_string(&mut s)?;
-        s.trim_end_matches(['\r', '\n']).to_string()
-    });
+    let password = read_secret(&format!("App-specific password for {username}"))?;
+    seal_password(client, endpoint, username, &password).await
+}
+
+/// Seal a CalDAV password to a fresh wrapping key from the VTA (VTI-CAL-106).
+pub(crate) async fn seal_password(
+    client: &VtaClient,
+    endpoint: &str,
+    username: &str,
+    password: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
     if password.is_empty() {
         return Err("no password was given".into());
     }
@@ -146,19 +193,37 @@ async fn sealed_password(
         &wrapping.wrapping_key,
         endpoint,
         username,
-        &password,
+        password,
     )
     .await?)
 }
 
+/// Seal a private iCalendar address to a fresh wrapping key from the VTA: the address reads
+/// the calendar, so it never leaves this process in the clear (VTI-CAL-124).
+pub(crate) async fn seal_ics_address(
+    client: &VtaClient,
+    address: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let address = address.trim();
+    let lower = address.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("webcal://")) {
+        return Err("a private calendar address starts with https:// or webcal://".into());
+    }
+    let wrapping = client.get_wrapping_key().await?;
+    Ok(
+        vta_sdk::sealed_transfer::seal_calendar_ics_address(&wrapping.wrapping_key, address)
+            .await?,
+    )
+}
+
 /// A one-shot loopback listener for the provider's redirect (RFC 8252 §7.3).
-struct Loopback {
+pub(crate) struct Loopback {
     listener: tokio::net::TcpListener,
-    redirect_uri: String,
+    pub(crate) redirect_uri: String,
 }
 
 impl Loopback {
-    async fn bind() -> Result<Self, Box<dyn std::error::Error>> {
+    pub(crate) async fn bind() -> Result<Self, Box<dyn std::error::Error>> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         Ok(Self {
@@ -243,8 +308,84 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Show the device authorization the VTA opened and wait while the VTA polls for the grant
+/// (VTI-CAL-120 – 122): read the connector each `checkAfterSeconds` until it leaves
+/// `awaitingUser`. Answers the connector as last read.
+pub(crate) async fn device_wait(
+    client: &VtaClient,
+    id: &str,
+    device: &Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let uri = device["verificationUri"].as_str().unwrap_or("?");
+    let code = device["userCode"].as_str().unwrap_or("?");
+    let every = device["checkAfterSeconds"]
+        .as_u64()
+        .unwrap_or(5)
+        .clamp(1, 300);
+    let until = device["expiresAt"]
+        .as_str()
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&chrono::Utc));
+    if !is_json_output() {
+        println!("On any device, open {BOLD}{uri}{RESET} and enter the code:");
+        println!();
+        println!("    {BOLD}{CYAN}{code}{RESET}");
+        println!();
+        println!(
+            "{DIM}Enter it only at the provider's own address, and only because this terminal \
+             is showing it to you: whoever enters it grants their account to this VTA.{RESET}"
+        );
+        if let Some(t) = until {
+            println!(
+                "{DIM}Waiting for you to sign in (until {} UTC)…{RESET}",
+                t.format("%H:%M")
+            );
+        }
+    }
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(every)).await;
+        let shown = call(
+            client,
+            tt::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2,
+            json!({ "connectorId": id }),
+            Some(id),
+        )
+        .await?;
+        let c = &shown["connector"];
+        if c["state"] != "awaitingUser" {
+            return Ok(shown);
+        }
+        // The VTA closes it at expiry; allow it a couple of polls past that.
+        if until.is_some_and(|t| chrono::Utc::now() > t + chrono::Duration::seconds(30)) {
+            return Ok(shown);
+        }
+    }
+}
+
+/// What a device authorization opened at `opened` (the connector's `updatedAt` in the answer
+/// that opened it) ended as: connected, or the refusal and its fix. A renewal refused leaves
+/// the connector active on its earlier grant (VTI-CAL-122), so a fault since `opened` is what
+/// says it was refused.
+pub(crate) fn device_outcome(id: &str, opened: &str, shown: &Value) -> CmdResult {
+    let c = &shown["connector"];
+    let refused_since = c["lastFault"]["occurredAt"]
+        .as_str()
+        .is_some_and(|t| t >= opened);
+    if c["state"] == "active" && !refused_since {
+        if !is_json_output() {
+            println!("{GREEN}\u{2713}{RESET} Connected.");
+        }
+        return done(shown);
+    }
+    let fault = c["lastFault"]["code"]
+        .as_str()
+        .unwrap_or("authorizationExpired");
+    let fix = fix_for(fault, Some(id)).unwrap_or_default();
+    Err(format!("the provider did not grant access ({fault}).\n  {fix}").into())
+}
+
 /// Print where to grant access, wait on the loopback listener, and relay what came back.
-async fn grant(
+pub(crate) async fn grant(
     client: &VtaClient,
     id: &str,
     provider: &str,
@@ -301,11 +442,16 @@ fn print_connector(c: &Value) {
         .as_str()
         .map(|f| format!(" · last fault {f}"))
         .unwrap_or_default();
+    let flow = match c["flow"].as_str() {
+        Some("deviceCode") => " (device code)",
+        _ => "",
+    };
     println!(
-        "  {CYAN}{}{RESET}  {BOLD}{}{RESET}  {DIM}{} · {} · context {} · {} pending{}{RESET}",
+        "  {CYAN}{}{RESET}  {BOLD}{}{RESET}  {DIM}{}{} · {} · context {} · {} pending{}{RESET}",
         c["connectorId"].as_str().unwrap_or("?"),
         c["label"].as_str().unwrap_or(""),
         c["provider"].as_str().unwrap_or("?"),
+        flow,
         c["state"].as_str().unwrap_or("?"),
         c["contextId"].as_str().unwrap_or("?"),
         c["pendingWrites"].as_u64().unwrap_or(0),
@@ -329,7 +475,7 @@ fn print_connector(c: &Value) {
     }
 }
 
-fn done(resp: &Value) -> CmdResult {
+pub(crate) fn done(resp: &Value) -> CmdResult {
     if is_json_output() {
         return Ok(print_json(resp)?);
     }
@@ -339,18 +485,28 @@ fn done(resp: &Value) -> CmdResult {
     Ok(())
 }
 
-/// `connectors create` → `vta/calendar/connectors/create/0.1`, then — for an OAuth provider —
-/// the grant through a loopback listener and `authorize/complete`.
+/// `connectors create` → `vta/calendar/connectors/create/0.2`, then — for an OAuth provider —
+/// the grant through a loopback listener and `authorize/complete`, or a device code the VTA
+/// polls for.
 pub async fn cmd_connectors_create(client: &VtaClient, opts: &ConnectorCreate) -> CmdResult {
     let mut req = json!({
         "contextId": opts.context,
         "provider": opts.provider,
         "label": opts.label,
-        "coverage": [{ "contextId": opts.context, "write": opts.write }],
         "busy": busy_choice(opts.busy, &opts.busy_contexts, &opts.busy_calendars),
     });
+    if opts.provider != "icsBusy" {
+        req["coverage"] = json!([{ "contextId": opts.context, "write": opts.write }]);
+    }
     let mut listener = None;
-    if opts.provider == "caldav" {
+    if opts.provider == "icsBusy" {
+        // Busy time alone: reading is the point (VTI-CAL-123).
+        req["busy"] = busy_choice(true, &opts.busy_contexts, &[]);
+        let address = read_secret("Private iCal address (https:// or webcal://)")?;
+        req["ics"] = json!({ "sealedAddress": seal_ics_address(client, &address).await? });
+    } else if opts.device_code {
+        req["flow"] = json!("deviceCode");
+    } else if opts.provider == "caldav" {
         let (Some(endpoint), Some(username)) = (&opts.endpoint, &opts.username) else {
             return Err("a CalDAV connector needs --endpoint and --username".into());
         };
@@ -366,7 +522,7 @@ pub async fn cmd_connectors_create(client: &VtaClient, opts: &ConnectorCreate) -
     }
     let resp = call(
         client,
-        tt::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_1,
+        tt::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_2,
         req,
         None,
     )
@@ -375,6 +531,11 @@ pub async fn cmd_connectors_create(client: &VtaClient, opts: &ConnectorCreate) -
         .as_str()
         .unwrap_or_default()
         .to_string();
+    if let Some(device) = resp.get("deviceAuthorization") {
+        let opened = resp["connector"]["updatedAt"].as_str().unwrap_or_default();
+        let shown = device_wait(client, &id, device).await?;
+        return device_outcome(&id, opened, &shown);
+    }
     let Some(authorization) = resp.get("authorization") else {
         if !is_json_output() {
             println!("{GREEN}\u{2713}{RESET} Connected.");
@@ -421,22 +582,19 @@ pub async fn cmd_connectors_complete(
     done(&resp)
 }
 
-/// `connectors list` → `vta/calendar/connectors/list/0.1`.
+/// `connectors list` → `vta/calendar/connectors/list/0.2`.
 pub async fn cmd_connectors_list(client: &VtaClient, context: Option<&str>) -> CmdResult {
     let mut req = json!({});
     if let Some(c) = context {
         req["contextId"] = json!(c);
     }
-    let resp = call(client, tt::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_1, req, None).await?;
+    let resp = call(client, tt::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_2, req, None).await?;
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
     let items = resp["connectors"].as_array().cloned().unwrap_or_default();
     if items.is_empty() {
-        println!(
-            "No connectors. `pnm calendar connectors create --provider google --context <id>` \
-             makes one."
-        );
+        println!("No connectors. `pnm calendar connect` makes one.");
     }
     for c in &items {
         print_connector(c);
@@ -444,11 +602,11 @@ pub async fn cmd_connectors_list(client: &VtaClient, context: Option<&str>) -> C
     Ok(())
 }
 
-/// `connectors show` → `vta/calendar/connectors/show/0.1`.
+/// `connectors show` → `vta/calendar/connectors/show/0.2`.
 pub async fn cmd_connectors_show(client: &VtaClient, id: &str) -> CmdResult {
     let resp = call(
         client,
-        tt::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_1,
+        tt::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2,
         json!({ "connectorId": id }),
         Some(id),
     )
@@ -459,7 +617,7 @@ pub async fn cmd_connectors_show(client: &VtaClient, id: &str) -> CmdResult {
     done(&resp)
 }
 
-/// `connectors update` → `vta/calendar/connectors/update/0.1` (and, with `--reauthorize`, the
+/// `connectors update` → `vta/calendar/connectors/update/0.2` (and, with `--reauthorize`, the
 /// grant again).
 pub async fn cmd_connectors_update(
     client: &VtaClient,
@@ -468,7 +626,7 @@ pub async fn cmd_connectors_update(
 ) -> CmdResult {
     let current = call(
         client,
-        tt::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_1,
+        tt::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2,
         json!({ "connectorId": id }),
         Some(id),
     )
@@ -487,7 +645,9 @@ pub async fn cmd_connectors_update(
     }
     let mut listener = None;
     if opts.reauthorize {
-        if let Some(r) = &opts.redirect_uri {
+        if opts.device_code {
+            req["reauthorize"] = json!({ "flow": "deviceCode" });
+        } else if let Some(r) = &opts.redirect_uri {
             req["reauthorize"] = json!({ "redirectUri": r });
         } else {
             let l = Loopback::bind().await?;
@@ -498,13 +658,22 @@ pub async fn cmd_connectors_update(
     if let Some((endpoint, username)) = &opts.password_for {
         req["caldavPassword"] = json!(sealed_password(client, endpoint, username).await?);
     }
+    if opts.ics_address {
+        let address = read_secret("New private iCal address (https:// or webcal://)")?;
+        req["icsAddress"] = json!(seal_ics_address(client, &address).await?);
+    }
     let resp = call(
         client,
-        tt::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_1,
+        tt::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_2,
         req,
         Some(id),
     )
     .await?;
+    if let Some(device) = resp.get("deviceAuthorization") {
+        let opened = resp["connector"]["updatedAt"].as_str().unwrap_or_default();
+        let shown = device_wait(client, id, device).await?;
+        return device_outcome(id, opened, &shown);
+    }
     match resp.get("authorization") {
         Some(a) => {
             let completed = grant(client, id, &provider, a, listener).await?;

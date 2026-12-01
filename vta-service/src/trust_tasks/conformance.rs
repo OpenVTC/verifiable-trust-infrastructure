@@ -3601,6 +3601,71 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_2,
+            checked!(
+                specs::vta::calendar::connectors::create::v0_2::Payload,
+                specs::vta::calendar::connectors::create::v0_2::Response,
+                json!({ "contextId": "personal", "provider": "microsoft", "label": "Work calendar",
+                        "coverage": [{ "contextId": "personal", "write": "busy" }],
+                        "busy": { "enabled": true }, "flow": "deviceCode" }),
+                json!({ "connector": CONNECTOR_AWAITING.clone(),
+                        "deviceAuthorization": { "userCode": "FJ3K8PLMN",
+                                                 "verificationUri": "https://microsoft.com/devicelogin",
+                                                 "expiresAt": "2026-11-30T09:15:00Z",
+                                                 "checkAfterSeconds": 5 } })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_2,
+            checked!(
+                specs::vta::calendar::connectors::list::v0_2::Payload,
+                specs::vta::calendar::connectors::list::v0_2::Response,
+                json!({ "contextId": "personal" }),
+                json!({ "connectors": [CONNECTOR_AWAITING.clone(), CONNECTOR_ICS.clone()] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2,
+            checked!(
+                specs::vta::calendar::connectors::show::v0_2::Payload,
+                specs::vta::calendar::connectors::show::v0_2::Response,
+                json!({ "connectorId": CONNECTOR_ID }),
+                json!({ "connector": CONNECTOR_ICS.clone() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_2,
+            checked!(
+                specs::vta::calendar::connectors::update::v0_2::Payload,
+                specs::vta::calendar::connectors::update::v0_2::Response,
+                json!({ "connectorId": CONNECTOR_ID, "reauthorize": { "flow": "deviceCode" } }),
+                json!({ "connector": CONNECTOR_AWAITING.clone(),
+                        "deviceAuthorization": { "userCode": "FJ3K8PLMN",
+                                                 "verificationUri": "https://microsoft.com/devicelogin",
+                                                 "expiresAt": "2026-11-30T09:15:00Z",
+                                                 "checkAfterSeconds": 5 } })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_1,
+            checked!(
+                specs::vta::calendar::connectors::providers::list::v0_1::Payload,
+                specs::vta::calendar::connectors::providers::list::v0_1::Response,
+                json!({ "contextId": "personal" }),
+                json!({ "providers": [
+                    { "provider": "google", "available": true, "writes": true, "readsBusy": true,
+                      "flows": [{ "flow": "authorizationCode", "redirectKinds": ["loopback"], "builtIn": true }] },
+                    { "provider": "microsoft", "available": true, "writes": true, "readsBusy": true,
+                      "flows": [{ "flow": "deviceCode", "builtIn": true },
+                                { "flow": "authorizationCode", "redirectKinds": ["loopback", "extension"], "builtIn": true }] },
+                    { "provider": "caldav", "available": true, "writes": true, "readsBusy": true, "flows": [] },
+                    { "provider": "icsBusy", "available": false, "unavailableBecause": "disabledByOperator",
+                      "writes": false, "readsBusy": true, "flows": [] }
+                  ],
+                  "connectorsHeld": 1, "connectorLimit": 8 })
+            ),
+        ),
+        (
             uris::TASK_VTA_CALENDAR_LIST_0_4,
             checked!(
                 specs::vta::calendar::list::v0_4::Payload,
@@ -8429,6 +8494,21 @@ static CONNECTOR_REMOVING: LazyLock<Value> = LazyLock::new(|| {
     connector_in(
         "removing",
         json!({ "lastFault": { "code": "rateLimited", "occurredAt": "2026-11-30T09:03:00Z" } }),
+    )
+});
+/// 0.2: a Microsoft connector with a device authorization open (VTI-CAL-120).
+static CONNECTOR_AWAITING: LazyLock<Value> = LazyLock::new(|| {
+    connector_in(
+        "awaitingUser",
+        json!({ "provider": "microsoft", "flow": "deviceCode" }),
+    )
+});
+/// 0.2: busy time from a private iCalendar address — no coverage, no flow (VTI-CAL-123).
+static CONNECTOR_ICS: LazyLock<Value> = LazyLock::new(|| {
+    connector_in(
+        "reauthorizationRequired",
+        json!({ "provider": "icsBusy", "coverage": [], "connectorId": "cconn_Ics7xk2Lw9Ks6Pm1Tq",
+                "lastFault": { "code": "addressRejected", "occurredAt": "2026-11-30T09:03:00Z" } }),
     )
 });
 const CAL_EVENT: &str = "evt_AAAAAAAAAAAAAAAA";
