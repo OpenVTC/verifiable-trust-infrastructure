@@ -297,6 +297,47 @@ fn hcp_9_4_discovery_lists_the_seven_served_hcp_tasks() {
     assert!(KNOWN_FEATURE_GATED_URIS.contains(&uris::TASK_HCP_GRANTS_REVOKED_0_1));
 }
 
+/// hcp.md §9.4, decision 26, end to end: the agent client — holding no ACL
+/// entry, over TSP — asks `trust-task-discovery/0.4` and is told every served
+/// `hcp/*` task, and not `hcp/grants/revoked`, which the VTA sends.
+#[tokio::test]
+async fn hcp_9_4_the_agent_discovers_the_served_hcp_tasks() {
+    let vta = vta().await;
+    let ask = document(
+        &vta,
+        AGENT,
+        vta_sdk::trust_tasks::TASK_TRUST_TASK_DISCOVERY_0_4,
+        json!({}),
+        None,
+    );
+    let reply = tsp(&vta, AGENT, &ask).await;
+    assert_eq!(code(&reply), None, "answered: {reply}");
+    let listed = reply.to_string();
+    for uri in vta_sdk::trust_tasks::HCP_URIS {
+        let served = *uri != uris::TASK_HCP_GRANTS_REVOKED_0_1;
+        assert_eq!(
+            listed.contains(&format!("\"{uri}\"")),
+            served,
+            "{uri}: listed = {}",
+            !served
+        );
+    }
+    // Only what a stranger may invoke: no operator task is named to it.
+    assert!(!listed.contains(uris::TASK_ACL_LIST_0_4), "{listed}");
+
+    // An ACL holder (Keyring, the admin DID) is told every served task, as before.
+    let ask = document(
+        &vta,
+        ADMIN,
+        vta_sdk::trust_tasks::TASK_TRUST_TASK_DISCOVERY_0_4,
+        json!({}),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &ask).await;
+    assert_eq!(code(&reply), None, "answered: {reply}");
+    assert!(reply.to_string().contains(uris::TASK_ACL_LIST_0_4));
+}
+
 // ---- admission -----------------------------------------------------------------
 
 /// hcp.md §4.3: exactly the agent-sent tasks are admitted with no ACL entry —
