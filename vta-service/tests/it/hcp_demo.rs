@@ -1123,3 +1123,102 @@ async fn hcp_demo_v0_end_to_end_over_tsp() {
     demo.transcript.check();
     demo.shutdown().await;
 }
+
+/// The agent client's half of a hold, from `vta-sdk` (hcp-plan.md §3.4 H0, "held
+/// replies in `vta-sdk`"): `VtaClient::hcp_grants_request` over TSP sends the
+/// request with a `threadId`, reads the `trust-task-next-step` as a hold — never
+/// as the result — waits its `hint.retryAfter`, and resubmits as a new document
+/// on the same thread until the person's approval lets the grant through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sdk_follows_a_hold_to_the_grant() {
+    use vta_sdk::client::{HoldPolicy, VtaClient};
+    use vti_specs::hcp::grants::request::v0_1 as grants_request;
+
+    const SDK_AGENT_SEED: u8 = 0xA3;
+    let mut demo = Demo::start().await;
+    let (agent, agent_key) = did_key(SDK_AGENT_SEED);
+    demo.mock.register_mediator_account(&agent).await;
+    let client = VtaClient::connect_tsp_on(
+        &demo.hub,
+        &agent,
+        &agent_key,
+        &demo.vta_did,
+        demo.mock.mediator_did(),
+        None,
+    )
+    .await
+    .expect("the agent connects over TSP through vta-sdk");
+
+    // The demo's operation budget moves only when told to; the SDK resubmits on
+    // its own schedule, so keep it refilled while the hold is followed.
+    let clock = demo.clock.clone();
+    let refill = tokio::spawn(async move {
+        loop {
+            clock.advance(Duration::from_secs(3600));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+
+    let payload: grants_request::Payload =
+        serde_json::from_value(grant_request()).expect("a grant request payload");
+    let held = tokio::spawn(async move {
+        let outcome = client
+            .hcp_grants_request(&payload, &HoldPolicy::new(Duration::from_secs(120)))
+            .await;
+        (client, outcome)
+    });
+
+    // The hold raised a consent request for this agent; the person approves it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let request = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no task-consent/request reached Keyring for the SDK agent"
+        );
+        let Some(raw) = demo.session.receive_next(2).await.expect("Keyring's inbox") else {
+            continue;
+        };
+        let msg: Value = serde_json::from_str(&raw).unwrap();
+        if msg["body"]["type"] == CONSENT_REQUEST && msg["body"]["payload"]["requester"] == agent {
+            break msg["body"].clone();
+        }
+    };
+    let thread = request["parentThreadId"]
+        .as_str()
+        .expect("the consent request names the held thread")
+        .to_owned();
+    let decided = demo.decide(&request, "approve").await;
+    assert_eq!(decided["payload"]["status"], "granted", "{decided}");
+
+    let (client, outcome) = tokio::time::timeout(Duration::from_secs(60), held)
+        .await
+        .expect("the SDK finishes following the hold")
+        .expect("the SDK task");
+    let granted = outcome.expect("the SDK followed the hold to the grant");
+    let granted = serde_json::to_value(&granted).unwrap();
+    assert!(
+        granted["accessToken"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty()),
+        "a grant and its token"
+    );
+    assert_eq!(demo.grant_count().await, 1);
+    // One hold, one thread: the provider kept the request on the thread the SDK
+    // started, across the resubmissions.
+    let threads: Vec<String> = demo
+        .state()
+        .hcp
+        .stores
+        .holds()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|h| h.key.issuer.as_str() == agent)
+        .map(|h| h.key.thread_id)
+        .collect();
+    assert_eq!(threads, vec![thread], "one hold, kept on the SDK's thread");
+
+    refill.abort();
+    client.shutdown().await;
+    demo.shutdown().await;
+}

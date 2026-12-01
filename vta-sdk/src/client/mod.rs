@@ -438,6 +438,8 @@ pub use external::{open_external_credential, seal_external_secret};
 mod calendar;
 mod collection;
 mod findtime;
+mod hcp;
+pub use hcp::HoldPolicy;
 #[cfg(feature = "test-loopback")]
 pub mod loopback;
 mod memory;
@@ -2127,6 +2129,19 @@ impl VtaClient {
         payload: serde_json::Value,
         timeout: u64,
     ) -> Result<serde_json::Value, VtaError> {
+        self.exchange_trust_task_in(type_uri, payload, timeout, None)
+            .await
+    }
+
+    /// [`exchange_trust_task`](Self::exchange_trust_task), the request
+    /// continuing `thread` when one is given.
+    pub(crate) async fn exchange_trust_task_in(
+        &self,
+        type_uri: &str,
+        payload: serde_json::Value,
+        timeout: u64,
+        thread: Option<&str>,
+    ) -> Result<serde_json::Value, VtaError> {
         // Raise the budget to clear the VTA's own worst case when this is a
         // task it answers by calling a third party (`budget::RELAYS_ONWARD`).
         //
@@ -2149,7 +2164,7 @@ impl VtaClient {
         )]
         let timeout = crate::budget::client_budget_secs(type_uri, timeout);
 
-        let doc = self.signed_task_document(type_uri, payload).await?;
+        let doc = self.signed_task_document(type_uri, payload, thread).await?;
         match &self.transport {
             Transport::Rest {
                 client,
@@ -2521,6 +2536,19 @@ impl VtaClient {
     pub(crate) fn extract_trust_task_payload(
         doc: serde_json::Value,
     ) -> Result<serde_json::Value, VtaError> {
+        // A `trust-task-next-step` carries a `payload` too, and it is not the
+        // result: the task is still open (SPEC §8.6). Handing it back as one
+        // gives the caller a `{continuation, expects}` object to deserialise as
+        // its response, and a hold reads as a schema mismatch.
+        if crate::next_step::NextStep::is_next_step(&doc) {
+            let request = doc
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if let Some(step) = crate::next_step::NextStep::from_document(&doc, request) {
+                return Err(VtaError::NextStep(Box::new(step)));
+            }
+        }
         if let Some(payload) = doc.get("payload") {
             // A failed task still carries a `payload` — the error envelope goes
             // *inside* it (`{ code, message, retryable }`). Treating "a payload
@@ -4200,9 +4228,10 @@ impl VtaClient {
         &self,
         type_uri: &str,
         payload: serde_json::Value,
+        thread: Option<&str>,
     ) -> Result<serde_json::Value, VtaError> {
         let identity = self.identity.clone();
-        let doc = build_task_document(type_uri, payload, identity.as_deref());
+        let doc = build_task_document(type_uri, payload, identity.as_deref(), thread);
         let Some(identity) = identity else {
             // Identity-less on any transport: the document is missing an
             // in-band `recipient` (SPEC §7.2 item 5b) and a `proof` (item 7a),
@@ -4240,17 +4269,37 @@ impl VtaClient {
     }
 }
 
+/// Every document gets a fresh `id`. Its `threadId` is `thread` when the caller
+/// continues one — a resubmission after a `trust-task-next-step` is a **new
+/// document with a fresh `id` and the same `threadId`** (SPEC §8.4, §8.6), never
+/// a re-send of the old one. With no thread, an `hcp/*` request starts its own:
+/// `threadId` = its `id`. The `hcp/*` family keys a held request by
+/// (`threadId`, `issuer`) and refuses a grant request without one, so every HCP
+/// request carries it (hcp-plan.md §3.4 H0). Other families are left as they
+/// were: several read a present `threadId` as "this continues thread X".
 fn build_task_document(
     type_uri: &str,
     payload: serde_json::Value,
     identity: Option<&ClientIdentity>,
+    thread: Option<&str>,
 ) -> serde_json::Value {
+    let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+    let thread = match thread {
+        Some(t) => Some(t.to_string()),
+        None if crate::trust_tasks::is_hcp_type(type_uri) => Some(id.clone()),
+        None => None,
+    };
     let mut doc = serde_json::json!({
-        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "id": id,
         "type": type_uri,
         "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         "payload": payload,
     });
+    if let Some(thread) = thread
+        && let Some(obj) = doc.as_object_mut()
+    {
+        obj.insert("threadId".to_string(), serde_json::json!(thread));
+    }
     // `issuer` and `recipient` are envelope members every dispatched spec
     // declares REQUIRED (SPEC §7.2 item 5b). They are set here rather than at
     // each of the ~200 call sites for the same reason `issuedAt` is: a member
@@ -4289,6 +4338,7 @@ mod idempotency_document_tests {
                     trust_tasks::TASK_WEBVH_DIDS_CREATE_1_2,
                     serde_json::json!({}),
                     None,
+                    None,
                 );
                 assert_eq!(key_in(&doc).as_deref(), Some("urn:uuid:k"));
             })
@@ -4305,6 +4355,7 @@ mod idempotency_document_tests {
                     trust_tasks::TASK_VTA_DIDS_LIST_0_1,
                     serde_json::json!({}),
                     None,
+                    None,
                 );
                 assert_eq!(key_in(&doc), None);
             })
@@ -4316,6 +4367,7 @@ mod idempotency_document_tests {
         let doc = build_task_document(
             trust_tasks::TASK_WEBVH_DIDS_CREATE_1_2,
             serde_json::json!({}),
+            None,
             None,
         );
         assert_eq!(key_in(&doc), None);
@@ -4332,10 +4384,12 @@ mod idempotency_document_tests {
                     trust_tasks::TASK_KEYS_CREATE_0_1,
                     serde_json::json!({}),
                     None,
+                    None,
                 );
                 let b = build_task_document(
                     trust_tasks::TASK_KEYS_CREATE_0_1,
                     serde_json::json!({}),
+                    None,
                     None,
                 );
                 assert_eq!(key_in(&a), key_in(&b), "the retry must reuse the key");
@@ -4391,7 +4445,7 @@ mod client_identity_tests {
     async fn an_identity_less_client_refuses_to_build_a_document() {
         let client = VtaClient::new("http://vta.invalid");
         let err = client
-            .signed_task_document(TYPE, serde_json::json!({}))
+            .signed_task_document(TYPE, serde_json::json!({}), None)
             .await
             .expect_err("an identity-less client must not produce a document");
         let msg = err.to_string();
@@ -4408,7 +4462,7 @@ mod client_identity_tests {
         let id = identity();
         let client = VtaClient::new("http://vta.invalid").with_identity(id.clone());
         let doc = client
-            .signed_task_document(TYPE, serde_json::json!({}))
+            .signed_task_document(TYPE, serde_json::json!({}), None)
             .await
             .expect("a client with an identity produces a document");
 
@@ -4470,7 +4524,7 @@ mod client_identity_tests {
             saw_proof_required |= policy.is_proof_required;
 
             let doc = client
-                .signed_task_document(uri, serde_json::json!({}))
+                .signed_task_document(uri, serde_json::json!({}), None)
                 .await
                 .unwrap_or_else(|e| panic!("{uri}: building the document failed: {e}"));
             let typed: trust_tasks_rs::TrustTask<serde_json::Value> =
@@ -4528,7 +4582,7 @@ mod client_identity_tests {
     #[test]
     fn the_envelope_members_come_from_the_identity() {
         let id = identity();
-        let doc = build_task_document(TYPE, serde_json::json!({}), Some(&id));
+        let doc = build_task_document(TYPE, serde_json::json!({}), Some(&id), None);
         assert_eq!(
             doc.get("issuer").and_then(|v| v.as_str()),
             Some(id.client_did.as_str())
@@ -4538,7 +4592,7 @@ mod client_identity_tests {
             Some(id.vta_did.as_str())
         );
 
-        let without = build_task_document(TYPE, serde_json::json!({}), None);
+        let without = build_task_document(TYPE, serde_json::json!({}), None, None);
         assert!(without.get("issuer").is_none());
         assert!(without.get("recipient").is_none());
     }
