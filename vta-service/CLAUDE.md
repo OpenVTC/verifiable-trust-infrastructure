@@ -1306,7 +1306,15 @@ When adding a flow, add it here and a line to the root index.
   password (iCloud answers it to `free-busy-query`); only 401 is.
 - **Retry owner**: `calendar::sweep_loop` → `calendar_connectors::settle_all`, every minute;
   backoff to 6 h, `Retry-After` honoured.
-- **Not yet**: the Microsoft Graph adapter (`create` answers `providerUnavailable`).
+- **Remote first** (VTI-CAL-108): the connector's own calendar is found again, never made
+  twice — CalDAV by its fixed address (`vti-<id>`, recorded before MKCALENDAR, a `405` taken
+  as made), Google by `provider::calendar_marker` in its description, Microsoft by the
+  marker's tag in its name. A CalDAV `create` records the connector `provisioning` (hidden
+  from every read) before making the calendar; a failed or interrupted creation is undone by
+  the sweeper (calendar deleted, record forgotten) — keep that order. Microsoft names events
+  itself: the id it answers is kept on the written row and a create carries the entry's UID
+  as `transactionId`; its refresh tokens rotate, and the new one replaces the kept one at
+  every refresh. Microsoft has no per-grant revocation; removal only erases.
 - **Code**: `vta-service/src/operations/calendar_connectors/{mod,provider}.rs`,
   `vta-service/src/trust_tasks/{calendar_connectors,calendar_connectors_tests}.rs`,
   `vta-config` (`CalendarConnectorsConfig`), `vta-sdk/src/sealed_transfer/calendar.rs`,

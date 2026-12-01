@@ -1,6 +1,14 @@
 //! **Calendar connectors** (`vta/calendar/connectors/*`, VTI-CAL-100 – 118): the VTA writes
-//! the principal's calendar into a calendar it creates at a provider — Google Calendar or a
-//! CalDAV server (Apple iCloud, Fastmail, Nextcloud) — and reads free/busy back.
+//! the principal's calendar into a calendar it creates at a provider — Google Calendar,
+//! Microsoft 365 / Outlook.com (Graph), or a CalDAV server (Apple iCloud, Fastmail, Nextcloud)
+//! — and reads free/busy back.
+//!
+//! - **Remote first** (VTI-CAL-108): the connector's own calendar is found again rather than
+//!   made twice — a CalDAV calendar by its fixed address, a Google one by a marker in its
+//!   description, a Microsoft one by a tag in its name — and a CalDAV connector is recorded,
+//!   hidden as `provisioning`, before its calendar is made. A creation that does not finish
+//!   (refused, or the process stopped) is undone by the sweeper: the calendar deleted at the
+//!   server and the record forgotten.
 //!
 //! - **The record** (`cconn:<id>` in the calendar keyspace): settings and state, never a
 //!   credential. Backed up with the calendar.
@@ -279,6 +287,10 @@ pub struct Connector {
     /// `remove` asked to keep the provider calendar.
     #[serde(default)]
     pub keep_calendar: bool,
+    /// A CalDAV connector recorded before its calendar is made (VTI-CAL-108): answered to no
+    /// one, and undone by the sweeper if its creation does not finish.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provisioning: bool,
 }
 
 impl Connector {
@@ -437,7 +449,7 @@ pub async fn all(ks: &KeyspaceHandle) -> Result<Vec<Connector>, AppError> {
 /// (VTI-CAL-100).
 #[must_use]
 pub fn visible(auth: &AuthClaims, c: &Connector) -> bool {
-    c.contexts().iter().all(|ctx| auth.has_context_access(ctx))
+    !c.provisioning && c.contexts().iter().all(|ctx| auth.has_context_access(ctx))
 }
 
 // ─── credentials, sealed at rest ─────────────────────────────────────────
@@ -617,8 +629,14 @@ async fn begin_grant(
             &verifier,
             c.busy.enabled,
         ),
-        // Offered only once its adapter lands; `create` answers `providerUnavailable` first.
-        Provider::Microsoft | Provider::Caldav => {
+        Provider::Microsoft => provider::microsoft_authorize_url(
+            &client.client_id,
+            client.tenant.as_deref(),
+            redirect_uri,
+            &st,
+            &verifier,
+        ),
+        Provider::Caldav => {
             return Err(AppError::Internal(
                 "no OAuth grant for this provider".into(),
             ));
@@ -792,6 +810,18 @@ fn caldav_slug(id: &str) -> String {
     )
 }
 
+/// The OAuth client the operator registered for `p`, if any (VTI-CAL-107).
+fn oauth_client(
+    cfg: &vta_config::CalendarConnectorsConfig,
+    p: Provider,
+) -> Option<vta_config::OAuthClientConfig> {
+    match p {
+        Provider::Google => cfg.google.clone(),
+        Provider::Microsoft => cfg.microsoft.clone(),
+        Provider::Caldav => None,
+    }
+}
+
 async fn audit(state: &AppState, action: &str, actor: &str, c: &Connector, detail: &str) {
     vta_audit::record_with_detail_best_effort(
         &state.audit_sink,
@@ -841,12 +871,7 @@ pub async fn create(
     let redirect = str_of(p, "redirectUri");
     let caldav = p.get("caldav");
     // Which providers this VTA offers (VTI-CAL-107).
-    let client = match provider {
-        Provider::Google => cfg.google.clone(),
-        // Microsoft Graph's adapter follows; until then it is not offered.
-        Provider::Microsoft => None,
-        Provider::Caldav => None,
-    };
+    let client = oauth_client(&cfg, provider);
     if (provider.oauth() && client.is_none()) || (provider == Provider::Caldav && !cfg.caldav) {
         return Err(Refusal::ProviderUnavailable);
     }
@@ -895,6 +920,7 @@ pub async fn create(
         next_attempt_at: None,
         pending_writes: 0,
         keep_calendar: false,
+        provisioning: false,
     };
     if let (Some(client), Some(r)) = (client, redirect) {
         let a = begin_grant(state, &mut c, &client, r, now).await?;
@@ -923,20 +949,45 @@ pub async fn create(
         username: &username,
         password: &password,
     };
+    // Reading the account's calendar home changes nothing at the server.
     let home = dav.home().await.map_err(caldav_fault)?;
-    let calendar = dav
-        .create_calendar(&home, &caldav_slug(&c.connector_id))
-        .await
-        .map_err(caldav_fault)?;
+    let slug = caldav_slug(&c.connector_id);
+    let Some(calendar) = provider::Caldav::calendar_url(&home, &slug) else {
+        return Err(Refusal::EndpointInvalid);
+    };
+    // Remote first (VTI-CAL-108): the connector, its credential and the calendar's fixed
+    // address are recorded — hidden as `provisioning` — before anything is made at the server,
+    // so a creation that does not finish leaves a record the sweeper undoes, never an
+    // unrecorded calendar.
     keep_credential(state, &mut c, &password).await?;
-    c.caldav_endpoint = Some(endpoint);
-    c.caldav_username = Some(username);
-    c.caldav_home = Some(home);
+    c.caldav_endpoint = Some(endpoint.clone());
+    c.caldav_username = Some(username.clone());
+    c.caldav_home = Some(home.clone());
     c.calendar = Some(calendar);
-    c.state = ConnectorState::Active;
-    let _g = WRITE_LOCK.lock().await;
-    put(&state.calendar_ks, &c).await?;
-    drop(_g);
+    c.provisioning = true;
+    {
+        let _g = WRITE_LOCK.lock().await;
+        put(&state.calendar_ks, &c).await?;
+    }
+    if let Err(f) = dav.create_calendar(&home, &slug).await {
+        // The calendar may have been made even so (an answer lost): the sweeper deletes it
+        // at its fixed address and forgets the connector.
+        change(state, &c.connector_id, |r| {
+            r.state = ConnectorState::Removing;
+            r.keep_calendar = false;
+        })
+        .await?;
+        kick(state, &c.connector_id);
+        return Err(caldav_fault(f));
+    }
+    let Some(c) = change(state, &c.connector_id, |r| {
+        r.provisioning = false;
+        r.state = ConnectorState::Active;
+    })
+    .await?
+    else {
+        return Err(Refusal::Store("the connector record vanished".into()));
+    };
     audit(state, "calendar.connector.create", &auth.did, &c, "").await;
     kick(state, &c.connector_id);
     Ok((c, None))
@@ -998,22 +1049,37 @@ pub async fn complete(
     }
     let code = Zeroizing::new(str_of(p, "code").unwrap_or_default().to_string());
     let cfg = state.config.read().await.calendar.connectors.clone();
-    let Some(client) = (match c.provider {
-        Provider::Google => cfg.google,
-        _ => None,
-    }) else {
+    let Some(client) = oauth_client(&cfg, c.provider) else {
         return Err(Refusal::ProviderRefused);
     };
+    let oc = provider::OAuthClient {
+        client_id: &client.client_id,
+        client_secret: client.client_secret.as_deref(),
+    };
     // Item 4.
-    let tokens = match provider::google_redeem(
-        &client.client_id,
-        client.client_secret.as_deref(),
-        &grant.redirect_uri,
-        &code,
-        &grant.verifier,
-    )
-    .await
-    {
+    let redeemed = match c.provider {
+        Provider::Microsoft => {
+            provider::microsoft_redeem(
+                &oc,
+                client.tenant.as_deref(),
+                &grant.redirect_uri,
+                &code,
+                &grant.verifier,
+            )
+            .await
+        }
+        _ => {
+            provider::google_redeem(
+                oc.client_id,
+                oc.client_secret,
+                &grant.redirect_uri,
+                &code,
+                &grant.verifier,
+            )
+            .await
+        }
+    };
+    let tokens = match redeemed {
         Ok(t) => t,
         // Not accepted yet: the state stands for a retry within its lifetime.
         Err(provider::RedeemError::Unreachable) => return Err(Refusal::ProviderUnreachable),
@@ -1023,13 +1089,20 @@ pub async fn complete(
         }
     };
     erase(state, &auth_key(id)).await?;
-    let needed = provider::google_scopes(c.busy.enabled);
-    let granted_enough = needed.iter().all(|s| tokens.scopes.iter().any(|g| g == s));
+    let granted_enough = match c.provider {
+        Provider::Microsoft => provider::microsoft_scope_ok(&tokens.scopes),
+        _ => provider::google_scopes(c.busy.enabled)
+            .iter()
+            .all(|s| tokens.scopes.iter().any(|g| g == s)),
+    };
     let Some(refresh) = tokens.refresh_token.as_ref() else {
         return Err(Refusal::ProviderRefused);
     };
     if !granted_enough {
-        provider::google_revoke(refresh).await;
+        // Microsoft offers no revocation of one grant (VTI-CAL-116); nothing is kept of it.
+        if c.provider == Provider::Google {
+            provider::google_revoke(refresh).await;
+        }
         return Err(Refusal::ScopeInsufficient);
     }
     // Item 5: the refresh token kept sealed, the connector's own calendar created.
@@ -1041,10 +1114,16 @@ pub async fn complete(
     );
     c.scopes = tokens.scopes.clone();
     if c.calendar.is_none() {
-        // A provider that does not answer now leaves it to the sweeper (VTI-CAL-117).
-        c.calendar = provider::google_create_calendar(&tokens.access_token)
-            .await
-            .ok();
+        // Found again if an earlier attempt made it; a provider that does not answer now
+        // leaves it to the sweeper (VTI-CAL-117).
+        let marker = provider::calendar_marker(&c.connector_id);
+        c.calendar = match c.provider {
+            Provider::Microsoft => {
+                provider::graph_ensure_calendar(&tokens.access_token, &marker).await
+            }
+            _ => provider::google_ensure_calendar(&tokens.access_token, &marker).await,
+        }
+        .ok();
     }
     c.state = ConnectorState::Active;
     c.attempts = 0;
@@ -1117,10 +1196,7 @@ pub async fn update(
         changed.push("label");
     }
     let cfg = state.config.read().await.calendar.connectors.clone();
-    let client = match c.provider {
-        Provider::Google => cfg.google.clone(),
-        _ => None,
-    };
+    let client = oauth_client(&cfg, c.provider);
     let mut authorization = None;
     let reauthorize = p
         .pointer("/reauthorize/redirectUri")
@@ -1251,11 +1327,14 @@ pub struct Desired {
     pub written: Written,
 }
 
-/// What was written of one entry: the digest of its content.
+/// What was written of one entry: the digest of its content, and — where the provider names
+/// entries itself (Microsoft) — the identifier it answered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WrittenRow {
     digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_id: Option<String>,
 }
 
 /// The identifier of an entry at the provider: derived from the connector and the event, so
@@ -1387,6 +1466,7 @@ async fn written_rows(
 /// An open session at the provider.
 enum Session {
     Google(Zeroizing<String>),
+    Microsoft(Zeroizing<String>),
     Caldav {
         endpoint: String,
         username: String,
@@ -1406,28 +1486,49 @@ impl Session {
                 username,
                 password,
             }),
-            Self::Google(_) => None,
+            Self::Google(_) | Self::Microsoft(_) => None,
         }
     }
 
-    async fn upsert(&self, cal: &str, uid: &str, w: &Written) -> Result<(), Fault> {
+    /// Write one entry; returns the provider's identifier where it names entries itself.
+    async fn upsert(
+        &self,
+        cal: &str,
+        uid: &str,
+        known: Option<&str>,
+        w: &Written,
+    ) -> Result<Option<String>, Fault> {
         match self {
-            Self::Google(t) => provider::google_upsert(t, cal, uid, w).await,
-            _ => self.dav().expect("caldav").upsert(cal, uid, w).await,
+            Self::Google(t) => provider::google_upsert(t, cal, uid, w).await.map(|()| None),
+            Self::Microsoft(t) => provider::graph_upsert(t, cal, uid, known, w)
+                .await
+                .map(Some),
+            Self::Caldav { .. } => self
+                .dav()
+                .expect("caldav")
+                .upsert(cal, uid, w)
+                .await
+                .map(|()| None),
         }
     }
 
-    async fn delete(&self, cal: &str, uid: &str) -> Result<(), Fault> {
+    async fn delete(&self, cal: &str, uid: &str, known: Option<&str>) -> Result<(), Fault> {
         match self {
             Self::Google(t) => provider::google_delete(t, cal, uid).await,
-            _ => self.dav().expect("caldav").delete(cal, uid).await,
+            // Never written (no identifier answered): nothing to remove.
+            Self::Microsoft(t) => match known {
+                Some(id) => provider::graph_delete(t, id).await,
+                None => Ok(()),
+            },
+            Self::Caldav { .. } => self.dav().expect("caldav").delete(cal, uid).await,
         }
     }
 
     async fn delete_calendar(&self, cal: &str) -> Result<(), Fault> {
         match self {
             Self::Google(t) => provider::google_delete_calendar(t, cal).await,
-            _ => self.dav().expect("caldav").delete_calendar(cal).await,
+            Self::Microsoft(t) => provider::graph_delete_calendar(t, cal).await,
+            Self::Caldav { .. } => self.dav().expect("caldav").delete_calendar(cal).await,
         }
     }
 }
@@ -1444,29 +1545,50 @@ async fn open(state: &AppState, c: &Connector) -> Result<Option<Session>, Fault>
             username: c.caldav_username.clone().unwrap_or_default(),
             password: secret,
         })),
-        Provider::Google => {
+        Provider::Google | Provider::Microsoft => {
+            let wrap_token = |t: Zeroizing<String>| match c.provider {
+                Provider::Microsoft => Session::Microsoft(t),
+                _ => Session::Google(t),
+            };
             if let Some((t, exp)) = ACCESS.lock().await.get(&c.connector_id)
                 && *exp > Utc::now()
             {
-                return Ok(Some(Session::Google(t.clone())));
+                return Ok(Some(wrap_token(t.clone())));
             }
             let cfg = state.config.read().await.calendar.connectors.clone();
-            let Some(client) = cfg.google else {
+            let Some(client) = oauth_client(&cfg, c.provider) else {
                 return Err(Fault::of(FaultCode::ProviderRefused));
             };
-            let tokens = provider::google_refresh(
-                &client.client_id,
-                client.client_secret.as_deref(),
-                &secret,
-            )
-            .await?;
+            let oc = provider::OAuthClient {
+                client_id: &client.client_id,
+                client_secret: client.client_secret.as_deref(),
+            };
+            let tokens = match c.provider {
+                Provider::Microsoft => {
+                    provider::microsoft_refresh(&oc, client.tenant.as_deref(), &secret).await?
+                }
+                _ => provider::google_refresh(oc.client_id, oc.client_secret, &secret).await?,
+            };
+            // A rotated refresh token replaces the one kept (VTI-CAL-106: the old is erased).
+            if let Some(new) = tokens.refresh_token.as_ref()
+                && new.as_str() != secret.as_str()
+            {
+                let key = credential_key(&c.connector_id);
+                match wrap(state, &key, CREDENTIAL_TYPE, new.as_bytes()).await {
+                    Ok(seed_id) => {
+                        let _ = change(state, &c.connector_id, |r| r.seed_id = Some(seed_id)).await;
+                    }
+                    Err(e) => {
+                        tracing::warn!(connector = %c.connector_id, error = %e, "could not keep a rotated refresh token");
+                    }
+                }
+            }
             ACCESS.lock().await.insert(
                 c.connector_id.clone(),
                 (tokens.access_token.clone(), tokens.expires_at),
             );
-            Ok(Some(Session::Google(tokens.access_token)))
+            Ok(Some(wrap_token(tokens.access_token)))
         }
-        Provider::Microsoft => Err(Fault::of(FaultCode::ProviderRefused)),
     }
 }
 
@@ -1474,8 +1596,10 @@ async fn ensure_calendar(session: &Session, c: &Connector) -> Result<String, Fau
     if let Some(cal) = &c.calendar {
         return Ok(cal.clone());
     }
+    let marker = provider::calendar_marker(&c.connector_id);
     match session {
-        Session::Google(t) => provider::google_create_calendar(t).await,
+        Session::Google(t) => provider::google_ensure_calendar(t, &marker).await,
+        Session::Microsoft(t) => provider::graph_ensure_calendar(t, &marker).await,
         Session::Caldav { .. } => {
             let dav = session.dav().expect("caldav");
             let home = match &c.caldav_home {
@@ -1580,6 +1704,22 @@ pub async fn settle_one(state: &AppState, id: &str, now: DateTime<Utc>) -> Resul
         return Ok(());
     }
     match c.state {
+        // A creation still running, or one that stopped part-way: undone once it is older
+        // than any creation takes (VTI-CAL-108).
+        ConnectorState::Authorizing
+            if c.provisioning
+                && now - c.created_at > Duration::minutes(AUTHORIZATION_TTL_MINUTES) =>
+        {
+            let Some(c) = change(state, id, |r| {
+                r.state = ConnectorState::Removing;
+                r.keep_calendar = false;
+            })
+            .await?
+            else {
+                return Ok(());
+            };
+            remove_pass(state, &c, now).await
+        }
         ConnectorState::Authorizing | ConnectorState::ReauthorizationRequired => Ok(()),
         ConnectorState::Removing => remove_pass(state, &c, now).await,
         ConnectorState::Active | ConnectorState::Failing => write_pass(state, c, now).await,
@@ -1624,12 +1764,13 @@ async fn write_pass(state: &AppState, c: Connector, now: DateTime<Utc>) -> Resul
     let total = ops.len();
     let mut done = 0usize;
     for (uid, w) in ops {
+        let known = held.get(&uid).and_then(|r| r.provider_id.as_deref());
         let res = match &w {
-            Some(w) => session.upsert(&calendar, &uid, w).await,
-            None => session.delete(&calendar, &uid).await,
+            Some(w) => session.upsert(&calendar, &uid, known, w).await,
+            None => session.delete(&calendar, &uid, known).await.map(|()| None),
         };
         match res {
-            Ok(()) => {
+            Ok(provider_id) => {
                 let key = format!("{}{uid}", written_prefix(&c.connector_id));
                 match &w {
                     Some(w) => {
@@ -1637,6 +1778,7 @@ async fn write_pass(state: &AppState, c: Connector, now: DateTime<Utc>) -> Resul
                             key,
                             &WrittenRow {
                                 digest: written_digest(w),
+                                provider_id,
                             },
                         )
                         .await?;
@@ -1670,6 +1812,9 @@ async fn write_pass(state: &AppState, c: Connector, now: DateTime<Utc>) -> Resul
         let to = now + Duration::days(crate::operations::calendar::BUSY_HORIZON_DAYS);
         let res = match &session {
             Session::Google(t) => provider::google_free_busy(t, &c.busy.calendars, from, to).await,
+            Session::Microsoft(t) => {
+                provider::graph_free_busy(t, &calendar, &c.busy.calendars, from, to).await
+            }
             Session::Caldav { .. } => {
                 let dav = session.dav().expect("caldav");
                 let home = c.caldav_home.clone().unwrap_or_default();
@@ -1770,6 +1915,9 @@ async fn remove_pass(state: &AppState, c: &Connector, now: DateTime<Utc>) -> Res
     {
         return record_fault(state, c, f, now).await;
     }
+    // Google revokes a grant; Microsoft offers no revocation of one grant, so its refresh
+    // token is only erased here — the principal removes the app from their account's
+    // permissions to end it there (VTI-CAL-116).
     if c.provider == Provider::Google
         && let Ok(Some(refresh)) = credential(state, c).await
     {
@@ -1777,7 +1925,18 @@ async fn remove_pass(state: &AppState, c: &Connector, now: DateTime<Utc>) -> Res
     }
     forget(&state.external_secrets_ks, ks, &c.connector_id).await?;
     ACCESS.lock().await.remove(&c.connector_id);
-    audit(state, "calendar.connector.removed", "vta", c, "").await;
+    audit(
+        state,
+        "calendar.connector.removed",
+        "vta",
+        c,
+        if c.provisioning {
+            "a creation that did not finish"
+        } else {
+            ""
+        },
+    )
+    .await;
     Ok(())
 }
 
