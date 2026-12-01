@@ -73,7 +73,7 @@ conformance claim each milestone leaves the VTA able to make.
 |---|---|---|---|---|
 | **V0** (P0 HCP increment) | Connect by QR and a typed number; approve with the HCP 6.1.6 checklist; a temporary 4-hour grant; purposes shown by their IRIs' descriptions; add a memory; revoke with the live notice state | X0–X5, A1–A6, A8, A9 | `agent-connect-p0-hcp`: the CLI shows a QR and a number → the person approves in Keyring ("For 4 hours") → the agent answers from context → the person adds "I'm vegetarian" and the next answer uses it → revoke: "was told at <time>", the CLI prints the notice, the next query is refused | Aligned pilot |
 | **P0 rest** | C9: the HCP grant model on Keyring's base connect path (temporary by default, persistent as its own act, never pre-selected) | none | P0's exit gains two rows: the demo script passes with the flags on; with them off, P0 is unchanged | — |
-| **V1** (P1 HCP increment) | C4 "What my agent saw", C5 "Answers on", C10 memories on HCP, C11 rooms with onward sharing, C12 the two connect paths merged, C13; plugin B5, B7–B9 | A7, then H0 (A10 HTTP parity first) and H1 | `agent-connect-p1` with HCP rows: the agent is added to a room with onward sharing elected, a share is reported and shown in "What my agent saw", an "Answers on" directive is applied by the plugin, Delete memory withdraws entries, and the same operation over HTTP returns the same result | Aligned pilot |
+| **V1** (P1 HCP increment) | C4 "What my agent saw", C5 "Answers on", C10 memories on HCP, C11 rooms with onward sharing, C12 the two connect paths merged, C13; plugin B5, B7–B9 | A7, then H0 and H1 (A10 dropped) | `agent-connect-p1` with HCP rows: the agent is added to a room with onward sharing elected, a share is reported and shown in "What my agent saw", an "Answers on" directive is applied by the plugin, Delete memory withdraws entries | Aligned pilot |
 | **V2** (P2 HCP increment) | Each separable, with its own exit: C14 governance screens, C15 "Also delete what it remembered", C16; plugin B10 over the HTTP Binding | H2 | Per step: `agent-connect-p2-hcp-governance`, `agent-connect-p2-wipe`, `agent-connect-p2-first-party` (the conformance run passes and the claim is published on that instance) | **First-Party package** on one deployment |
 | **V3** (after P2) | none; Keyring's "present to a third party" can use H4 once built | H3, H4, H5, each runnable alone | Per phase (§3.4) | + profiles; Provider Interop; Agent Interop |
 
@@ -127,10 +127,12 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
 ### 3.4 After V0
 
 **V1: A7 + H0 + H1.**
-- **A10, HTTP parity, first:** `/v2/*` routes for the served operations behind
-  an `hcp-http` feature, through `REST_EXCEPTIONS` with an auth extractor,
-  OpenAPI wrappers and the snapshot committed; the per-IP limiter only on
-  unauthenticated routes. Parity test: same handler, same result.
+- **A10, HTTP parity (dropped 2026-12-01):** `/v2/*` routes for the served
+  operations behind an `hcp-http` feature. Dropped with the client team's
+  agreement: Keyring and the agent client both reach the VTA over DIDComm and
+  TSP, and no client needs plain HTTP. `hcp/*` over REST stays
+  `permissionDenied`. The full HTTP Binding (V2) is reconsidered only if a
+  client needs it.
 - **A7 (done, pulled forward):** `hcp/directives/set`, delivered with query
   results; null and empty told apart.
 - **H0, harden:** X1 filed; REST `hcp/*` with a required `issuer` proof; the
@@ -164,7 +166,7 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   reviewed; persistent grants as a separate act; a notice service on the
   agent's DID; Go-client interoperability. *The six tasks and version
   history are served over TSP and DIDComm ([hcp-tasks.md](hcp-tasks.md) H1);
-  the HTTP carriage waits on A10, and the rest of H1 (purpose IRIs,
+  there is no HTTP carriage (A10 dropped), and the rest of H1 (purpose IRIs,
   persistent grants, the notice service, Go interop) is still to do.*
 - Outside: C4, C5, C7 (its P1 part), C10–C13; B5, B7–B9; D5 (image and lab for
   rooms); X6.
@@ -219,7 +221,7 @@ until A3 and D3 are live.
   and number format (B1 with C1); the fakes for the agent client and Keyring,
   regenerated only from A9's transcript; the environment file (D3).
 
-**V1.** The critical path is the re-pin to the suite's first release → A10 →
+**V1.** The critical path is the re-pin to the suite's first release →
 H1's entries plane → C10, C11 and B8 live → the P1 lab run. A7 goes first in
 its track so C5 and B5 have a live target.
 

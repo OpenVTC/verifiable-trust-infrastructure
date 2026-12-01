@@ -234,7 +234,7 @@ by raising a count or growing an allowlist.
     revoke}.rs`, `vta-service/src/trust_tasks/{hcp,mod,conformance,
     response_record_census}.rs`, `vta-sdk/src/{trust_tasks,retry_safety}.rs`,
     `vti-mcp-common/src/guard.rs`.
-  - Not yet: the HTTP carriage (A10), purpose IRIs from the registry,
+  - Not done: the HTTP carriage (A10, dropped — no client needs it). Not yet: purpose IRIs from the registry,
     persistent grants, a notice service on the agent's DID, Go interop. The
     Management Client's `entryId` path came with management tokens (H0,
     [hcp.md](hcp.md) §4.4), not yet issuable over the wire.
@@ -312,7 +312,7 @@ by raising a count or growing an allowlist.
   - Deps: A9.
 
 - [ ] **CHECKPOINT V0** — the checks in [hcp-plan.md](hcp-plan.md) §6, "End of
-  V0", all pass. *Gate: unblocks V1, starting with A10.* Everything VTI can
+  V0", all pass. *Gate: unblocks V1.* Everything VTI can
   show is ticked below; **the remaining exit item is the tunnelled lab run
   with the client team's agent client and Keyring**, which VTI cannot run
   alone.
