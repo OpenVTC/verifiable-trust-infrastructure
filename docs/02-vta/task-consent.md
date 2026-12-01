@@ -83,6 +83,18 @@ The `task-consent/request` push goes through the VTA's durable push engine
 (`vti_common::trust_task_push`): the transport both sides speak, TSP > DIDComm >
 REST, escalated to the next one when an attempt yields no delivery evidence.
 
+- **Which transport.** The approver's DID document decides: the push uses the
+  highest-preference transport it advertises (matched on service `type`) that
+  the VTA also speaks. A `did:key` approver advertises nothing, so the VTA
+  learns from what it receives (`vti_common::tsp_reach`): if that DID sent the
+  VTA a TSP frame in the **last 5 minutes**, the push goes over TSP first, then
+  DIDComm; otherwise over DIDComm alone, through the VTA's mediator. Only an
+  inbound TSP frame counts — a REST call or a DIDComm message does not, and the
+  record is in memory, so it is empty after a restart. An approver that listens
+  only on TSP should therefore either use a DID that advertises a
+  `TSPTransport` service (then TSP is always chosen), or keep its TSP inbox
+  connected so that it re-announces itself within the window. A `did:key`
+  approver that last reached the VTA over REST will be pushed to over DIDComm.
 - **Receipts.** Every DIDComm and TSP attempt asks the approver's delivery layer
   for a `messaging/receipt/0.1` under the attempt's own outbox key (VTI-TRN-060).
   A receipt settles the attempt delivered, and only one from the approver itself
