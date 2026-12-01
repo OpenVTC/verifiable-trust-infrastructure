@@ -2386,6 +2386,58 @@ async fn hcp_token_census() {
     }
     // The request was recorded (the claim stands), by digest only.
     assert!(holds(&vta.state.accepted_ids_ks, request.id.as_bytes()).await);
+
+    // The redaction census (H0): every keyspace the VTA opens, not only the
+    // ones above, and every form a token takes — its plaintext, the octets it
+    // encodes, and its SHA-256 (raw and hex). The hash is stored in exactly one
+    // place, `hcp_tokens`, where the per-request check looks it up; it appears
+    // nowhere else: no other keyspace, no audit row, no log line.
+    let mut scanned = 0;
+    for token in &tokens {
+        let hash = vta_hcp::AccessToken::presented(token).hash();
+        let hash_hex = hash.to_hex();
+        let raw = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, token)
+            .expect("a token is base64url");
+        let forms: [(&str, &[u8]); 4] = [
+            ("token", token.as_bytes()),
+            ("token octets", &raw),
+            ("token hash", hash.as_bytes()),
+            ("token hash (hex)", hash_hex.as_bytes()),
+        ];
+        for name in vta_keyspaces::ALL {
+            let ks = vta.state.store.keyspace(name).unwrap();
+            for (form, needle) in forms {
+                let found = holds(&ks, needle).await;
+                let allowed = *name == vta_keyspaces::HCP_TOKENS && form == "token hash (hex)";
+                assert!(
+                    !found || allowed,
+                    "`{name}` holds the {form}: only `hcp_tokens` may hold a token, and only as its hash"
+                );
+            }
+            scanned += 1;
+        }
+        assert!(
+            holds(
+                &vta.state.store.keyspace(vta_keyspaces::HCP_TOKENS).unwrap(),
+                hash_hex.as_bytes()
+            )
+            .await,
+            "the scan finds the hash where it is kept: the census can see"
+        );
+        let derived: [(&str, &[u8]); 2] = [
+            ("token hash", hash.as_bytes()),
+            ("token hash (hex)", hash_hex.as_bytes()),
+        ];
+        for (form, needle) in derived {
+            assert!(!contains(&logged, needle), "a log line holds the {form}");
+            assert!(
+                rows.iter()
+                    .all(|r| !contains(format!("{r:?}").as_bytes(), needle)),
+                "an audit row holds the {form}"
+            );
+        }
+    }
+    assert_eq!(scanned, tokens.len() * vta_keyspaces::ALL.len());
 }
 
 /// A VTA whose DID is set up after boot (deferred setup, `vta_did` patched at
