@@ -220,6 +220,27 @@ where
         .map_err(hcp_to_app)
 }
 
+/// End every grant the restore brought back live
+/// ([`vta_hcp::revoke::end_restored_grants`]), so a revocation made after the
+/// backup was taken cannot come back undone. Run by the restore before its
+/// stage is dropped, so a crash re-runs it; idempotent.
+pub async fn end_grants_after_restore<F>(open: F) -> Result<usize, AppError>
+where
+    F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
+{
+    let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
+    let ended = vta_hcp::revoke::end_restored_grants(&stores, chrono::Utc::now())
+        .await
+        .map_err(hcp_to_app)?;
+    if ended > 0 {
+        tracing::info!(
+            ended,
+            "hcp: the restore ended every live grant; clients must ask again"
+        );
+    }
+    Ok(ended)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
