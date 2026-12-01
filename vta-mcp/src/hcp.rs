@@ -73,8 +73,9 @@ pub const REVOKED: &str = t::TASK_HCP_GRANTS_REVOKED_0_1;
 
 /// The DIDComm binding envelope every Trust Task rides in.
 const ENVELOPE: &str = "https://trusttasks.org/binding/didcomm/0.1/envelope";
-const NEXT_STEP: &str = "https://trusttasks.org/spec/trust-task-next-step/";
-const ERROR: &str = "https://trusttasks.org/spec/trust-task-error/";
+/// Every `trust-task-error` version; the next step is read by
+/// [`vta_sdk::next_step::NextStep`], the reader `vta-sdk`'s own clients use.
+const ERROR: &str = vta_sdk::inbound::TRUST_TASK_ERROR_PREFIX;
 /// How long one request waits for the VTA's answer.
 const REPLY_TIMEOUT_SECS: u64 = 30;
 /// `retryAfter` when a next step names none.
@@ -701,12 +702,20 @@ impl HcpClient {
             )
             .with_next("try again shortly; if it keeps failing, call vta_status.")
         })?;
-        self.read_reply(&reply)
+        self.read_reply(&reply, type_uri)
     }
 
-    /// Classify a reply: held, answered or refused. A reply from anyone but
-    /// the VTA is not one.
-    fn read_reply(&self, reply: &Value) -> Result<Reply, ToolError> {
+    /// Classify a reply to a request of `request_type`: held, answered or
+    /// refused. A reply from anyone but the VTA is not one.
+    ///
+    /// A next step is read by `vta-sdk`'s [`NextStep`](vta_sdk::next_step::NextStep):
+    /// `retryAfter` only from the `expects` entry naming this request and only
+    /// within the hint's definition (1–3600 seconds), and a next step that does
+    /// not ask for this request to be resubmitted is not a hold the model can
+    /// follow. The bridge keeps its own resubmission — on demand, when the model
+    /// asks for the status — rather than the SDK's waiting loop, so a tool call
+    /// never blocks for the hold's lifetime.
+    fn read_reply(&self, reply: &Value, request_type: &str) -> Result<Reply, ToolError> {
         if let Some(issuer) = reply.get("issuer").and_then(Value::as_str)
             && issuer != self.vta_did
         {
@@ -717,11 +726,16 @@ impl HcpClient {
         }
         let typ = reply.get("type").and_then(Value::as_str).unwrap_or("");
         let payload = reply.get("payload").cloned().unwrap_or(Value::Null);
-        if typ.starts_with(NEXT_STEP) {
-            let retry_after = payload
-                .pointer("/expects/0/hint/retryAfter")
-                .and_then(Value::as_u64)
-                .unwrap_or(DEFAULT_RETRY_AFTER_SECS);
+        if let Some(step) = vta_sdk::next_step::NextStep::from_document(reply, request_type) {
+            if !step.asks_resubmission_of(request_type) {
+                return Err(ToolError::new(
+                    "hcpUnexpectedReply",
+                    format!("the VTA answered with a next step this bridge cannot follow: {step}"),
+                ));
+            }
+            let retry_after = step
+                .retry_after
+                .map_or(DEFAULT_RETRY_AFTER_SECS, |d| d.as_secs());
             return Ok(Reply::Held { retry_after });
         }
         if typ.ends_with("#response") {
@@ -1281,6 +1295,42 @@ mod tests {
             max_entries: None,
             purpose_description: None,
         }
+    }
+
+    /// A next step is read as `vta-sdk` reads it: `retryAfter` only from the
+    /// entry naming this request, and a next step that does not ask for this
+    /// request again is not a hold the model is told to wait out.
+    #[tokio::test]
+    async fn a_next_step_is_read_by_the_sdks_reader() {
+        let vta = FakeVta::new(vec![]);
+        let vta_did = vta.did.clone();
+        let c = client(&vta);
+
+        // The hint on another task's entry is not this request's.
+        let other = reply(
+            &vta_did,
+            "https://trusttasks.org/spec/trust-task-next-step/0.1",
+            json!({
+                "continuation": "resubmit",
+                "expects": [
+                    { "typeUri": "https://trusttasks.org/spec/task-consent/decision/0.2", "hint": { "retryAfter": 3000 } },
+                    { "typeUri": format!("{REQUEST}#request"), "hint": { "retryAfter": 7 } },
+                ],
+            }),
+        );
+        match c.read_reply(&other, REQUEST).unwrap() {
+            Reply::Held { retry_after } => assert_eq!(retry_after, 7),
+            _ => panic!("a resubmit next step is a hold"),
+        }
+
+        // `proceed` does not ask for the request again.
+        let proceed = reply(
+            &vta_did,
+            "https://trusttasks.org/spec/trust-task-next-step/0.1",
+            json!({ "continuation": "proceed", "expects": [{ "typeUri": "https://trusttasks.org/spec/task-consent/decision/0.2" }] }),
+        );
+        let err = c.read_reply(&proceed, REQUEST).err().expect("not a hold");
+        assert_eq!(err.kind, "hcpUnexpectedReply");
     }
 
     /// HCP 10.5: from the first request to the query's answer, nothing the
