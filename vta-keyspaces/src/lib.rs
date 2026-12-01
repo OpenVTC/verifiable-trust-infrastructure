@@ -358,6 +358,11 @@ pub const EXTERNAL_ACCOUNTS: &str = "external_accounts";
 /// and password-protected, so a super-admin holding a backup and its password
 /// could otherwise take a provider secret away. A restored account reports
 /// `providerSetupRequired` until its secret is set again.
+///
+/// Calendar connectors keep their credentials here too, for the same reason
+/// (VTI-CAL-106): a connector's OAuth refresh token or CalDAV password under
+/// `cconn:<connectorId>` and a pending PKCE grant under `cconn-auth:<connectorId>`.
+/// A restored connector reports `reauthorizationRequired`.
 pub const EXTERNAL_SECRETS: &str = "external_secrets";
 
 /// The VTA's hidden-vetting **PCS engine** state (`vta/pcs/*`): one vetter

@@ -165,6 +165,42 @@ type_uri = "https://trusttasks.org/spec/vta/calendar/busy/share/0.1"
 digest = "sha256:a3c8ad2924bde7c11d9ff81182fb5c7118f7edd5b2c968bf50f2bfc99760e1f7"
 
 [[task]]
+slug = "vta/calendar/connectors/authorize/complete"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/calendar/connectors/authorize/complete/0.1"
+digest = "sha256:dd1fc97bb71b46d87a148ebd2d4c8fb341c9f12afe0af0bf01d69d36394dec60"
+
+[[task]]
+slug = "vta/calendar/connectors/create"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/calendar/connectors/create/0.1"
+digest = "sha256:e9c52b0dd50fbba562f3df92d3707b550dc00c685c9b020ac75c7d9885d11071"
+
+[[task]]
+slug = "vta/calendar/connectors/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/calendar/connectors/list/0.1"
+digest = "sha256:14ab50f4e3ee4de43c45dfd5edccd5c21d1dbdf96658ade3450af0a88e830c7e"
+
+[[task]]
+slug = "vta/calendar/connectors/remove"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/calendar/connectors/remove/0.1"
+digest = "sha256:b1331ce8d75cf08c1277fd0946ccd1c73493bd48137569b16a308bf6305c60e5"
+
+[[task]]
+slug = "vta/calendar/connectors/show"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/calendar/connectors/show/0.1"
+digest = "sha256:10d3a30b63bc1a491ae281d040cd2fc37f7579dccb1f1fd28e5783ab06049cf6"
+
+[[task]]
+slug = "vta/calendar/connectors/update"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/calendar/connectors/update/0.1"
+digest = "sha256:fb69c569a6275f32f3937369931bd46c23d22732d85bc12cd0cd12cb8df58b04"
+
+[[task]]
 slug = "vta/calendar/export"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/calendar/export/0.1"

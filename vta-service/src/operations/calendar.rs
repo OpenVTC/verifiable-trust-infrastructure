@@ -2403,8 +2403,24 @@ pub fn owed(
     community: &str,
     now: DateTime<Utc>,
 ) -> Option<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
+    owed_with(share, syncing, entries, &[], community, now)
+}
+
+/// [`owed`], with `elsewhere` — busy time a calendar connector read back that counts in this
+/// context (VTI-CAL-113) — counted as the principal's own.
+#[must_use]
+pub fn owed_with(
+    share: &BusyShare,
+    syncing: bool,
+    entries: &[Entry],
+    elsewhere: &[(DateTime<Utc>, DateTime<Utc>)],
+    community: &str,
+    now: DateTime<Utc>,
+) -> Option<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
     if share.enabled && syncing {
-        return Some(busy_intervals(&busy_periods(entries, community), now));
+        let mut periods = busy_periods(entries, community);
+        periods.extend_from_slice(elsewhere);
+        return Some(busy_intervals(&periods, now));
     }
     share.last_shared_at.map(|_| Vec::new())
 }
@@ -2482,6 +2498,8 @@ pub async fn supply_busy(
     }
     let syncing = settings(ks, ctx).await?.sync;
     let held = entries(ks, ctx).await?;
+    // Busy time a connector read back that counts here (VTI-CAL-113, 061).
+    let elsewhere = super::calendar_connectors::busy_counted(ks, ctx).await?;
     let members = memberships(state, ctx).await?;
     let auth = acting_as(ctx);
     let mut supplied = 0;
@@ -2489,7 +2507,8 @@ pub async fn supply_busy(
         let Some(m) = members.iter().find(|m| m.identifier == share.holder) else {
             continue;
         };
-        let Some(intervals) = owed(&share, syncing, &held, &m.community, now) else {
+        let Some(intervals) = owed_with(&share, syncing, &held, &elsewhere, &m.community, now)
+        else {
             continue;
         };
         if !send_busy(state, &auth, m, &share.page_id, &intervals).await? {
@@ -2534,6 +2553,12 @@ pub async fn sweep_loop(state: AppState) {
         // notifications (VTI-PEV-051, VTI-PEV-057).
         if let Err(e) = super::findtime::settle_all(&state).await {
             tracing::warn!(error = %e, "find-a-time pass failed; the next pass tries again");
+        }
+        // Calendar connectors: what changed is written to each provider, free/busy read back
+        // when due, removals carried out — the single retry owner of every write
+        // (VTI-CAL-108, 111, 116). A connector waiting out its backoff is skipped.
+        if let Err(e) = super::calendar_connectors::settle_all(&state).await {
+            tracing::warn!(error = %e, "calendar connector pass failed; the next pass tries again");
         }
         if passes.is_multiple_of(15) {
             match vta_support::contexts::list_contexts(&state.contexts_ks).await {

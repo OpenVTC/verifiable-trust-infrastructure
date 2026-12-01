@@ -6,9 +6,13 @@ use vta_cli_common::commands::calendar::{
 };
 use vta_sdk::client::VtaClient;
 
+use vta_cli_common::commands::calendar_connectors::{
+    self as conn, ConnectorCreate, ConnectorUpdate,
+};
+
 use crate::cli::{
-    CalendarAlertsCommands, CalendarCommands, CalendarFeedsCommands, CalendarInvitedCommands,
-    CalendarPollsCommands, CalendarSettingsCommands,
+    CalendarAlertsCommands, CalendarCommands, CalendarConnectorsCommands, CalendarFeedsCommands,
+    CalendarInvitedCommands, CalendarPollsCommands, CalendarSettingsCommands,
 };
 
 pub(crate) async fn run(
@@ -139,6 +143,86 @@ pub(crate) async fn run(
                 off: _,
                 also_count,
             } => cal::cmd_calendar_polls_set(client, &context, &community, on, &also_count).await,
+        },
+        CalendarCommands::Connectors { command } => match command {
+            CalendarConnectorsCommands::Create {
+                context,
+                provider,
+                label,
+                write,
+                read_busy,
+                busy_contexts,
+                busy_calendars,
+                redirect_uri,
+                endpoint,
+                username,
+            } => {
+                let opts = ConnectorCreate {
+                    context,
+                    provider,
+                    label,
+                    write,
+                    busy: read_busy,
+                    busy_contexts,
+                    busy_calendars,
+                    redirect_uri,
+                    endpoint,
+                    username,
+                };
+                conn::cmd_connectors_create(client, &opts).await
+            }
+            CalendarConnectorsCommands::Complete {
+                connector_id,
+                state,
+                code,
+                error,
+            } => {
+                conn::cmd_connectors_complete(
+                    client,
+                    &connector_id,
+                    &state,
+                    code.as_deref(),
+                    error.as_deref(),
+                )
+                .await
+            }
+            CalendarConnectorsCommands::List { context } => {
+                conn::cmd_connectors_list(client, context.as_deref()).await
+            }
+            CalendarConnectorsCommands::Show { connector_id } => {
+                conn::cmd_connectors_show(client, &connector_id).await
+            }
+            CalendarConnectorsCommands::Update {
+                connector_id,
+                label,
+                write,
+                read_busy,
+                busy_contexts,
+                reauthorize,
+                redirect_uri,
+                password,
+                endpoint,
+                username,
+            } => {
+                let password_for = match (password, endpoint, username) {
+                    (true, Some(e), Some(u)) => Some((e, u)),
+                    _ => None,
+                };
+                let opts = ConnectorUpdate {
+                    label,
+                    write,
+                    busy: read_busy,
+                    busy_contexts,
+                    reauthorize,
+                    redirect_uri,
+                    password_for,
+                };
+                conn::cmd_connectors_update(client, &connector_id, &opts).await
+            }
+            CalendarConnectorsCommands::Remove {
+                connector_id,
+                keep_calendar,
+            } => conn::cmd_connectors_remove(client, &connector_id, keep_calendar).await,
         },
         CalendarCommands::Export {
             contexts,

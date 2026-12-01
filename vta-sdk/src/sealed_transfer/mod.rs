@@ -12,6 +12,7 @@
 
 pub mod armor;
 pub mod bundle;
+pub mod calendar;
 pub mod chunk;
 pub mod error;
 pub mod external;
@@ -27,6 +28,7 @@ pub use bundle::{
     IssuedCredentialBundle, LabeledKey, MessagingBridgeCredentialsBundle, ProducerAssertion,
     RawPrivateKey, SealedBundle, SealedPayloadV1, SeedMnemonicBundle,
 };
+pub use calendar::{CalendarCredentialPayload, seal_calendar_credential};
 pub use chunk::{ChunkPlaintext, MAX_PAYLOAD_FRAGMENT, VERSION};
 pub use error::SealedTransferError;
 pub use external::{ExternalCredentialPayload, ExternalSecretPayload, PresignedEntry};

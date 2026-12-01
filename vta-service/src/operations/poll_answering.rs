@@ -327,17 +327,21 @@ async fn notified_polls(
     Ok(out)
 }
 
-/// The published events the principal hosts in `ctx`, as periods (VTI-CAL-025).
+/// The published events the principal hosts in `ctx`, as periods (VTI-CAL-025), and the busy
+/// time a calendar connector read back that counts in `ctx` — which counts as an entry the
+/// principal is `going` to (VTI-CAL-113).
 pub(crate) async fn hosting(
     ks: &KeyspaceHandle,
     ctx: &str,
 ) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, AppError> {
-    Ok(crate::operations::hosted_events::in_context(ks, ctx)
+    let mut out: Vec<_> = crate::operations::hosted_events::in_context(ks, ctx)
         .await?
         .into_iter()
         .filter(|ev| ev.status == "published")
         .filter_map(|ev| ev.period())
-        .collect())
+        .collect();
+    out.extend(crate::operations::calendar_connectors::busy_counted(ks, ctx).await?);
+    Ok(out)
 }
 
 /// One pass over `ctx` (module docs). Returns the polls answered. A community that does not

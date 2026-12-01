@@ -2809,6 +2809,30 @@ pub const TASK_VTA_CALENDAR_AGENDA_REMOVE_0_1: &str =
 pub const TASK_VTA_CALENDAR_AGENDA_LIST_0_1: &str =
     <vti_specs::vta::calendar::agenda::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `vta/calendar/connectors/create/0.1` — connect the principal's calendar to a provider calendar (Google, Microsoft or CalDAV), choosing what is written per community and whether free/busy is read back (VTI-CAL-100 – 118).
+pub const TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_1: &str =
+    <vti_specs::vta::calendar::connectors::create::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/connectors/authorize/complete/0.1` — relay the authorization code a provider redirected the principal's browser back with; the VTA redeems it with the PKCE verifier only it holds (VTI-CAL-101, 102).
+pub const TASK_VTA_CALENDAR_CONNECTORS_AUTHORIZE_COMPLETE_0_1: &str =
+    <vti_specs::vta::calendar::connectors::authorize::complete::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/connectors/list/0.1` — the principal's calendar connectors the caller may see; never a credential.
+pub const TASK_VTA_CALENDAR_CONNECTORS_LIST_0_1: &str =
+    <vti_specs::vta::calendar::connectors::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/connectors/show/0.1` — one calendar connector; never a credential.
+pub const TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_1: &str =
+    <vti_specs::vta::calendar::connectors::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/connectors/update/0.1` — change a connector's label, write modes or free/busy choice, ask for a new grant, or replace a CalDAV password.
+pub const TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_1: &str =
+    <vti_specs::vta::calendar::connectors::update::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/connectors/remove/0.1` — remove a connector: the VTA deletes the calendar it created at the provider, revokes the grant where it can and erases the credential (VTI-CAL-116).
+pub const TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_1: &str =
+    <vti_specs::vta::calendar::connectors::remove::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `vta/calendar/polls/settings/set/0.1` — the principal's choice to let the VTA answer one community's scheduling polls from their calendar (VTI-CAL-062).
 pub const TASK_VTA_CALENDAR_POLLS_SETTINGS_SET_0_1: &str =
     <vti_specs::vta::calendar::polls::settings::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
@@ -3407,6 +3431,12 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_CALENDAR_AGENDA_ADD_0_1,
     TASK_VTA_CALENDAR_AGENDA_REMOVE_0_1,
     TASK_VTA_CALENDAR_AGENDA_LIST_0_1,
+    TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_1,
+    TASK_VTA_CALENDAR_CONNECTORS_AUTHORIZE_COMPLETE_0_1,
+    TASK_VTA_CALENDAR_CONNECTORS_LIST_0_1,
+    TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_1,
+    TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_1,
+    TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_1,
     // Events hosted by a person (vta/events/*)
     TASK_VTA_EVENTS_CREATE_0_1,
     TASK_VTA_EVENTS_UPDATE_0_1,

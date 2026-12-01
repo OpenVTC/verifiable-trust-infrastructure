@@ -2354,6 +2354,12 @@ pub(crate) enum CalendarCommands {
         #[command(subcommand)]
         command: CalendarPollsCommands,
     },
+    /// Calendars at Google, Microsoft or a CalDAV server (iCloud, Fastmail) the VTA writes
+    /// your events into and reads busy time from. The connection is held by the VTA.
+    Connectors {
+        #[command(subcommand)]
+        command: CalendarConnectorsCommands,
+    },
     /// Write the calendar as an iCalendar file, and optionally the receipts kept.
     Export {
         /// TARGET SCOPE: only these contexts (repeatable).
@@ -2502,6 +2508,104 @@ pub(crate) enum CalendarAlertsCommands {
         /// TARGET SCOPE: the context.
         #[arg(long = "context", alias = "context-id", value_name = "ID")]
         context: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum CalendarConnectorsCommands {
+    /// Connect a calendar. For Google or Microsoft this prints the provider's address to
+    /// open in a browser and waits on a loopback port for it to redirect back; for CalDAV it
+    /// asks for an app-specific password and seals it to the VTA.
+    Create {
+        /// TARGET SCOPE: the context the connector belongs to.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        /// `google`, `microsoft` or `caldav`.
+        #[arg(long, value_parser = ["google", "microsoft", "caldav"])]
+        provider: String,
+        /// Your own name for it (never sent to the provider).
+        #[arg(long, default_value = "My calendar")]
+        label: String,
+        /// What is written for the context's events: `busy` (times only), `titles` or `off`.
+        #[arg(long, default_value = "busy", value_parser = ["busy", "titles", "off"])]
+        write: String,
+        /// Also read busy time back, so poll answers and find-a-time count it.
+        #[arg(long)]
+        read_busy: bool,
+        /// Contexts the busy time read counts in (repeatable); default the connector's own.
+        #[arg(long = "busy-context", value_name = "ID")]
+        busy_contexts: Vec<String>,
+        /// Calendars at the provider to read busy time from (repeatable); default the primary.
+        #[arg(long = "busy-calendar", value_name = "ID")]
+        busy_calendars: Vec<String>,
+        /// A redirect address your own client handles; default a loopback port here.
+        #[arg(long)]
+        redirect_uri: Option<String>,
+        /// CalDAV: the server's HTTPS address (e.g. `https://caldav.icloud.com/`).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// CalDAV: the account's user name.
+        #[arg(long)]
+        username: Option<String>,
+    },
+    /// Relay the code a provider redirected back with, for a client that caught it itself.
+    Complete {
+        /// The connector `create` printed.
+        connector_id: String,
+        /// The `state` of the authorization request.
+        #[arg(long)]
+        state: String,
+        /// The code the provider redirected back with.
+        #[arg(long, conflicts_with = "error", required_unless_present = "error")]
+        code: Option<String>,
+        /// The `error` the provider redirected back with instead.
+        #[arg(long)]
+        error: Option<String>,
+    },
+    /// The connectors you may see, never with a credential or the provider account.
+    List {
+        /// TARGET SCOPE: only this context.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: Option<String>,
+    },
+    /// One connector: its state, what it writes and reads, and its last fault.
+    Show { connector_id: String },
+    /// Change what a connector writes or reads, ask the provider again, or give a CalDAV
+    /// server a new password.
+    Update {
+        connector_id: String,
+        #[arg(long)]
+        label: Option<String>,
+        /// What is written for the connector's own context: `busy`, `titles` or `off`.
+        #[arg(long, value_parser = ["busy", "titles", "off"])]
+        write: Option<String>,
+        /// Read busy time back (`on` / `off`).
+        #[arg(long = "read-busy", value_parser = parse_on_off)]
+        read_busy: Option<bool>,
+        /// Contexts the busy time read counts in (repeatable).
+        #[arg(long = "busy-context", value_name = "ID")]
+        busy_contexts: Vec<String>,
+        /// Ask the provider for a new grant (Google, Microsoft).
+        #[arg(long)]
+        reauthorize: bool,
+        /// With `--reauthorize`: a redirect address your own client handles.
+        #[arg(long, requires = "reauthorize")]
+        redirect_uri: Option<String>,
+        /// A new app-specific password (CalDAV); give the server and account again.
+        #[arg(long, requires_all = ["endpoint", "username"])]
+        password: bool,
+        #[arg(long, requires = "password")]
+        endpoint: Option<String>,
+        #[arg(long, requires = "password")]
+        username: Option<String>,
+    },
+    /// Remove a connector: the VTA deletes its calendar at the provider (unless kept),
+    /// revokes the grant and forgets the credential.
+    Remove {
+        connector_id: String,
+        /// Leave the VTA's calendar at the provider as it stands.
+        #[arg(long)]
+        keep_calendar: bool,
     },
 }
 
