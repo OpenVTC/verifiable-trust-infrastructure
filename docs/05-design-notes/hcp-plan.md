@@ -155,7 +155,10 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   `hcp/grants/{read-own,relinquish}`, `hcp/shares/report` (`context.shared`)
   on both carriages; version history; purpose IRIs from the registry once
   reviewed; persistent grants as a separate act; a notice service on the
-  agent's DID; Go-client interoperability.
+  agent's DID; Go-client interoperability. *The six tasks and version
+  history are served over TSP and DIDComm ([hcp-tasks.md](hcp-tasks.md) H1);
+  the HTTP carriage waits on A10, and the rest of H1 (purpose IRIs,
+  persistent grants, the notice service, Go interop) is still to do.*
 - Outside: C4, C5, C7 (its P1 part), C10–C13; B5, B7–B9; D5 (image and lab for
   rooms); X6.
 

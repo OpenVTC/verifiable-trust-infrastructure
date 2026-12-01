@@ -108,14 +108,22 @@ use vti_specs::hcp::audit::read::v0_1 as audit_read;
 use vti_specs::hcp::directives::set::v0_1 as directives_set;
 use vti_specs::hcp::disclosures::summary::v0_1 as disclosures_summary;
 use vti_specs::hcp::entries::create::v0_1 as entries_create;
+use vti_specs::hcp::entries::get::v0_1 as entries_get;
 use vti_specs::hcp::entries::query::v0_1 as entries_query;
+use vti_specs::hcp::entries::revise::v0_1 as entries_revise;
+use vti_specs::hcp::entries::withdraw::v0_1 as entries_withdraw;
+use vti_specs::hcp::grants::read_own::v0_1 as grants_read_own;
+use vti_specs::hcp::grants::relinquish::v0_1 as grants_relinquish;
 use vti_specs::hcp::grants::request::v0_1 as grants_request;
 use vti_specs::hcp::grants::revoke::v0_1 as grants_revoke;
+use vti_specs::hcp::shares::report::v0_1 as shares_report;
 
 use vta_sdk::trust_tasks::{
     TASK_HCP_AUDIT_READ_0_1, TASK_HCP_DIRECTIVES_SET_0_1, TASK_HCP_DISCLOSURES_SUMMARY_0_1,
-    TASK_HCP_ENTRIES_CREATE_0_1, TASK_HCP_ENTRIES_QUERY_0_1, TASK_HCP_GRANTS_REQUEST_0_1,
-    TASK_HCP_GRANTS_REVOKE_0_1, TASK_HCP_GRANTS_REVOKED_0_1,
+    TASK_HCP_ENTRIES_CREATE_0_1, TASK_HCP_ENTRIES_GET_0_1, TASK_HCP_ENTRIES_QUERY_0_1,
+    TASK_HCP_ENTRIES_REVISE_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_1, TASK_HCP_GRANTS_READ_OWN_0_1,
+    TASK_HCP_GRANTS_RELINQUISH_0_1, TASK_HCP_GRANTS_REQUEST_0_1, TASK_HCP_GRANTS_REVOKE_0_1,
+    TASK_HCP_GRANTS_REVOKED_0_1, TASK_HCP_SHARES_REPORT_0_1,
 };
 
 use crate::auth::AuthClaims;
@@ -136,13 +144,26 @@ fn bare(type_uri: &str) -> &str {
 /// (`messaging::auth::resolve_trust_task_sender`, hcp.md §4.3, §11 decision 6).
 ///
 /// `hcp/grants/request` (authority: the person's decision on the held request),
-/// `hcp/entries/query` (authority: the grant token) and the acknowledgement of
-/// a `hcp/grants/revoked` notice (§8). Never `PUBLIC_URIS`: these mutate and
+/// the token-carrying context tasks (authority: the grant token):
+/// `hcp/entries/{query,get,revise,withdraw}`, `hcp/grants/{read-own,relinquish}`
+/// and `hcp/shares/report` (H1), and the acknowledgement of a
+/// `hcp/grants/revoked` notice (§8). Never `PUBLIC_URIS`: these mutate and
 /// require a proof. `hcp/entries/create` is not here: in V0 a create comes from
 /// Keyring, which holds an ACL entry.
 pub(crate) fn is_context_client_task(type_uri: &str) -> bool {
     let uri = bare(type_uri);
-    uri == TASK_HCP_GRANTS_REQUEST_0_1 || uri == TASK_HCP_ENTRIES_QUERY_0_1 || is_notice_answer(uri)
+    [
+        TASK_HCP_GRANTS_REQUEST_0_1,
+        TASK_HCP_ENTRIES_QUERY_0_1,
+        TASK_HCP_ENTRIES_GET_0_1,
+        TASK_HCP_ENTRIES_REVISE_0_1,
+        TASK_HCP_ENTRIES_WITHDRAW_0_1,
+        TASK_HCP_GRANTS_READ_OWN_0_1,
+        TASK_HCP_GRANTS_RELINQUISH_0_1,
+        TASK_HCP_SHARES_REPORT_0_1,
+    ]
+    .contains(&uri)
+        || is_notice_answer(uri)
 }
 
 /// Whether `type_uri` is a client's acknowledgement of a `hcp/grants/revoked`
@@ -167,6 +188,12 @@ pub(crate) fn carries_token(type_uri: &str) -> bool {
         TASK_HCP_AUDIT_READ_0_1,
         TASK_HCP_DISCLOSURES_SUMMARY_0_1,
         TASK_HCP_DIRECTIVES_SET_0_1,
+        TASK_HCP_ENTRIES_GET_0_1,
+        TASK_HCP_ENTRIES_REVISE_0_1,
+        TASK_HCP_ENTRIES_WITHDRAW_0_1,
+        TASK_HCP_GRANTS_READ_OWN_0_1,
+        TASK_HCP_GRANTS_RELINQUISH_0_1,
+        TASK_HCP_SHARES_REPORT_0_1,
     ]
     .contains(&uri)
 }
@@ -191,7 +218,7 @@ pub(crate) fn reissued_on_redelivery(type_uri: &str) -> bool {
 }
 
 /// The HCP 8.1 event a refusal of `type_uri` is recorded under, or `None` for
-/// the two governance reads, which have none.
+/// the two governance reads and `hcp/grants/read-own`, which have none.
 fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
     match bare(type_uri) {
         u if u == TASK_HCP_GRANTS_REQUEST_0_1 => Some(HcpEventKind::GrantIssued),
@@ -199,6 +226,11 @@ fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
         u if u == TASK_HCP_ENTRIES_CREATE_0_1 => Some(HcpEventKind::ContextCreated),
         u if u == TASK_HCP_GRANTS_REVOKE_0_1 => Some(HcpEventKind::GrantRevoked),
         u if u == TASK_HCP_DIRECTIVES_SET_0_1 => Some(HcpEventKind::DirectiveSet),
+        u if u == TASK_HCP_ENTRIES_GET_0_1 => Some(HcpEventKind::ContextRead),
+        u if u == TASK_HCP_ENTRIES_REVISE_0_1 => Some(HcpEventKind::ContextRevised),
+        u if u == TASK_HCP_ENTRIES_WITHDRAW_0_1 => Some(HcpEventKind::ContextWithdrawn),
+        u if u == TASK_HCP_GRANTS_RELINQUISH_0_1 => Some(HcpEventKind::GrantRevoked),
+        u if u == TASK_HCP_SHARES_REPORT_0_1 => Some(HcpEventKind::ContextShared),
         _ => None,
     }
 }
@@ -1336,3 +1368,192 @@ pub(super) async fn handle_notice_answer(
 #[cfg(all(test, any(feature = "didcomm", feature = "tsp")))]
 #[path = "hcp_tests.rs"]
 mod tests;
+
+/// `hcp/entries/get/0.1` (HCP 5.2.2): from the agent client, on a zero-authority claim. Its
+/// authority is the per-request check on its token (a read, every granted category, under the stated purpose).
+pub(super) async fn handle_entries_get(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: entries_get::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
+        return out;
+    }
+    let token = AccessToken::presented(&payload.access_token);
+    let grant =
+        match verify_grant(&ctx, &token, &Demand::read(None, payload.purpose.0.clone())).await {
+            Ok(g) => g,
+            Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+        };
+    match state.hcp.provider.get_entry(&ctx, &grant, &payload).await {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// `hcp/entries/revise/0.1` (HCP 5.2.4): from the agent client, on a zero-authority claim. Its
+/// authority is the per-request check on its token (`write`; the provider holds the entry's categories to it).
+pub(super) async fn handle_entries_revise(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: entries_revise::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
+        return out;
+    }
+    let token = AccessToken::presented(&payload.access_token);
+    let grant = match verify_grant(&ctx, &token, &Demand::write_any()).await {
+        Ok(g) => g,
+        Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+    };
+    match state
+        .hcp
+        .provider
+        .revise_entry(&ctx, &grant, &payload)
+        .await
+    {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// `hcp/entries/withdraw/0.1` (HCP 5.2.5): from the agent client, on a zero-authority claim. Its
+/// authority is the per-request check on its token (`write`; the provider holds the entry's categories to it).
+pub(super) async fn handle_entries_withdraw(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: entries_withdraw::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
+        return out;
+    }
+    let token = AccessToken::presented(&payload.access_token);
+    let grant = match verify_grant(&ctx, &token, &Demand::write_any()).await {
+        Ok(g) => g,
+        Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+    };
+    match state
+        .hcp
+        .provider
+        .withdraw_entry(&ctx, &grant, &payload)
+        .await
+    {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// `hcp/grants/read-own/0.1` (HCP 5.2.6): from the agent client, on a zero-authority claim. Its
+/// authority is the per-request check on its token (the grant alone).
+pub(super) async fn handle_grants_read_own(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: grants_read_own::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
+        return out;
+    }
+    let token = AccessToken::presented(&payload.access_token);
+    let grant = match verify_grant(&ctx, &token, &Demand::grant_only()).await {
+        Ok(g) => g,
+        Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+    };
+    match state.hcp.provider.read_own_grant(&ctx, &grant).await {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// `hcp/grants/relinquish/0.1` (HCP 5.2.7; never conditioned, `super::UNCONDITIONED_URIS`): from the agent client, on a zero-authority claim. Its
+/// authority is the per-request check on its token (the grant alone).
+pub(super) async fn handle_grants_relinquish(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: grants_relinquish::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
+        return out;
+    }
+    let token = AccessToken::presented(&payload.access_token);
+    let grant = match verify_grant(&ctx, &token, &Demand::grant_only()).await {
+        Ok(g) => g,
+        Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+    };
+    match state
+        .hcp
+        .provider
+        .relinquish_grant(&ctx, &grant, &payload)
+        .await
+    {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// `hcp/shares/report/0.1` (HCP 5.2.8): from the agent client, on a zero-authority claim. Its
+/// authority is the per-request check on its token (the grant alone; the provider decides whether it allowed the share).
+pub(super) async fn handle_shares_report(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: shares_report::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
+        return out;
+    }
+    let token = AccessToken::presented(&payload.access_token);
+    let grant = match verify_grant(&ctx, &token, &Demand::grant_only()).await {
+        Ok(g) => g,
+        Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+    };
+    match state
+        .hcp
+        .provider
+        .report_share(&ctx, &grant, &payload)
+        .await
+    {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}

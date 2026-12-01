@@ -24,6 +24,12 @@ fn looks_secret(member: &str) -> bool {
 /// Type URI prefix they appear under: `(prefix, member, why)`.
 const NOT_SECRET: &[(&str, &str, &str)] = &[
     (
+        "https://trusttasks.org/spec/hcp/grants/read-own/",
+        "code",
+        "a grant purpose's `code`, the purpose IRI (HCP 6.1.5), never a credential; the \
+         client's access token is only ever in its request",
+    ),
+    (
         "https://trusttasks.org/spec/vta/calendar/connectors/",
         "code",
         "a connector's `lastFault.code`, the class of the provider's last fault (`rateLimited`, \

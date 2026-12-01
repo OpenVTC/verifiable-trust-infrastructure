@@ -327,7 +327,7 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_DID_MANAGEMENT_REGISTRY_ADMIN_REGISTER_0_2,
     vta_sdk::trust_tasks::TASK_DID_MANAGEMENT_REGISTRY_DEREGISTER_0_1,
     // The Human Context Protocol — requires `hcp` (docs/05-design-notes/hcp.md).
-    // The seven served tasks are `dispatch_table!` entries under the feature.
+    // The served tasks are `dispatch_table!` entries under the feature.
     // `hcp/grants/revoked` is an outbound producer URI like the did-management
     // ones above: the VTA sends the notice and receives only its
     // acknowledgement (`hcp::handle_notice_answer`).
@@ -339,6 +339,12 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_HCP_AUDIT_READ_0_1,
     vta_sdk::trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
     vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_GET_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_REVISE_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_READ_OWN_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_RELINQUISH_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_SHARES_REPORT_0_1,
 ];
 
 /// URIs this dispatcher serves that the published Trust-Tasks registry does
@@ -773,7 +779,8 @@ const BEARER_RESPONSES: &[&str] = &[
 ];
 
 /// The tasks no node-side bound may limit, delay or condition: the person's
-/// revocation of an HCP grant (HCP 6.2.1, 6.2.3; hcp.md §8, decision 8).
+/// revocation of an HCP grant, and a client's relinquishment of its own, which
+/// is a revocation too (HCP 5.2.7, 6.2.1, 6.2.3; hcp.md §8, decision 8).
 ///
 /// A code-level list, never a setting: neither the operation budget
 /// ([`operation_budget::OperationBudget::charge`], for a caller with standing)
@@ -788,6 +795,11 @@ const BEARER_RESPONSES: &[&str] = &[
 pub(crate) const UNCONDITIONED_URIS: &[&str] = &[
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_REVOKE_0_1,
+    // From the agent client, which has no standing: the policy gate never
+    // conditions it, but the budget for senders without standing still
+    // applies, as it must (hcp.md §12).
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_RELINQUISH_0_1,
 ];
 
 /// Whether `type_uri` is one of [`UNCONDITIONED_URIS`].
@@ -3942,6 +3954,27 @@ dispatch_table! {
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1 => hcp::handle_directives_set
         [ Mutating Metadata false ],
+    // H1, the context plane: all from the agent client under its token, with
+    // no ACL entry (`hcp::is_context_client_task`).
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_GET_0_1 => hcp::handle_entries_get
+        [ None Metadata false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_REVISE_0_1 => hcp::handle_entries_revise
+        [ Mutating Metadata false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_1 => hcp::handle_entries_withdraw
+        [ Mutating Metadata false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_READ_OWN_0_1 => hcp::handle_grants_read_own
+        [ None Metadata false ],
+    // A revocation (HCP 5.2.7): never conditioned, as `grants/revoke`.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_RELINQUISH_0_1 => hcp::handle_grants_relinquish
+        [ Mutating None false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_SHARES_REPORT_0_1 => hcp::handle_shares_report
+        [ Mutating None false ],
 }
 
 #[cfg(test)]

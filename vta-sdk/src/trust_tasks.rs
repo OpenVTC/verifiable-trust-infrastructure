@@ -3057,7 +3057,37 @@ pub const TASK_HCP_DISCLOSURES_SUMMARY_0_1: &str =
 pub const TASK_HCP_DIRECTIVES_SET_0_1: &str =
     <vti_specs::hcp::directives::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// Every `hcp/*` URI in this module: the seven a VTA with the `hcp` feature
+/// `hcp/entries/get/0.1` — a Context Client reads one entry it was disclosed,
+/// by its `ref`, for a purpose (HCP 5.2.2).
+pub const TASK_HCP_ENTRIES_GET_0_1: &str =
+    <vti_specs::hcp::entries::get::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/entries/revise/0.1` — a Context Client writes the next version of an
+/// entry, if the version it read is still current (HCP 5.2.4).
+pub const TASK_HCP_ENTRIES_REVISE_0_1: &str =
+    <vti_specs::hcp::entries::revise::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/entries/withdraw/0.1` — a Context Client withdraws an entry; never a
+/// hard delete (HCP 5.2.5).
+pub const TASK_HCP_ENTRIES_WITHDRAW_0_1: &str =
+    <vti_specs::hcp::entries::withdraw::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/grants/read-own/0.1` — a Context Client reads the grant it acts under,
+/// with its directives (HCP 5.2.6).
+pub const TASK_HCP_GRANTS_READ_OWN_0_1: &str =
+    <vti_specs::hcp::grants::read_own::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/grants/relinquish/0.1` — a Context Client gives up its own grant: a
+/// revocation, never rate-limited or conditioned (HCP 5.2.7, 6.2.1).
+pub const TASK_HCP_GRANTS_RELINQUISH_0_1: &str =
+    <vti_specs::hcp::grants::relinquish::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/shares/report/0.1` — a Context Client reports that it shared disclosed
+/// entries onward (HCP 5.2.8).
+pub const TASK_HCP_SHARES_REPORT_0_1: &str =
+    <vti_specs::hcp::shares::report::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// Every `hcp/*` URI in this module: the thirteen a VTA with the `hcp` feature
 /// serves, and the notice it sends.
 pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_1,
@@ -3068,6 +3098,12 @@ pub const HCP_URIS: &[&str] = &[
     TASK_HCP_AUDIT_READ_0_1,
     TASK_HCP_DISCLOSURES_SUMMARY_0_1,
     TASK_HCP_DIRECTIVES_SET_0_1,
+    TASK_HCP_ENTRIES_GET_0_1,
+    TASK_HCP_ENTRIES_REVISE_0_1,
+    TASK_HCP_ENTRIES_WITHDRAW_0_1,
+    TASK_HCP_GRANTS_READ_OWN_0_1,
+    TASK_HCP_GRANTS_RELINQUISH_0_1,
+    TASK_HCP_SHARES_REPORT_0_1,
 ];
 
 /// Every URI registered in this module — handy for the dispatcher's
@@ -3540,6 +3576,12 @@ pub const ALL_URIS: &[&str] = &[
     TASK_HCP_AUDIT_READ_0_1,
     TASK_HCP_DISCLOSURES_SUMMARY_0_1,
     TASK_HCP_DIRECTIVES_SET_0_1,
+    TASK_HCP_ENTRIES_GET_0_1,
+    TASK_HCP_ENTRIES_REVISE_0_1,
+    TASK_HCP_ENTRIES_WITHDRAW_0_1,
+    TASK_HCP_GRANTS_READ_OWN_0_1,
+    TASK_HCP_GRANTS_RELINQUISH_0_1,
+    TASK_HCP_SHARES_REPORT_0_1,
 ];
 
 /// The subset of [`ALL_URIS`] **not reachable through the session-gated
@@ -3608,7 +3650,7 @@ mod tests {
     /// all pinned versions.
     #[test]
     fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
-        assert_eq!(HCP_URIS.len(), 8);
+        assert_eq!(HCP_URIS.len(), 14);
         for uri in HCP_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(

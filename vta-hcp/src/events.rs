@@ -12,10 +12,12 @@
 //! | `grant.issued` | `hcp.grant.issued` | A3, with `modality` and `acr` (HCP 6.1.6) |
 //! | `context.read` | `hcp.context.read` | A4, with what was disclosed (by `ref`) and its `useUntil` |
 //! | `context.created` | `hcp.context.created` | A4 |
-//! | `context.shared` | `hcp.context.shared` | onward sharing (not reached in V0) |
+//! | `context.revised` | `hcp.context.revised` | H1, `hcp/entries/revise`, with the new version and the `reason` |
+//! | `context.withdrawn` | `hcp.context.withdrawn` | H1, `hcp/entries/withdraw`, with the `reason` |
+//! | `context.shared` | `hcp.context.shared` | H1, `hcp/shares/report`, with `permitted` |
 //! | `grant.revoked` | `hcp.grant.revoked` | A5 |
 //! | `revocation.notified` | `hcp.revocation.notified` | A5, `delivered` or `abandoned` |
-//! | `directive.set` | `hcp.directive.set` | V1 |
+//! | `directive.set` | `hcp.directive.set` | A7 |
 //!
 //! This module is the single source: no other module names an `hcp.*` action
 //! as a literal, and [`HcpEventKind::ALL`] is the census of them.
@@ -64,6 +66,10 @@ pub enum HcpEventKind {
     ContextRead,
     /// `context.created`.
     ContextCreated,
+    /// `context.revised` (HCP 5.2.4).
+    ContextRevised,
+    /// `context.withdrawn` (HCP 5.2.5).
+    ContextWithdrawn,
     /// `context.shared`.
     ContextShared,
     /// `grant.revoked`.
@@ -76,10 +82,12 @@ pub enum HcpEventKind {
 
 impl HcpEventKind {
     /// Every kind, in HCP 8.1's order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::GrantIssued,
         Self::ContextRead,
         Self::ContextCreated,
+        Self::ContextRevised,
+        Self::ContextWithdrawn,
         Self::ContextShared,
         Self::GrantRevoked,
         Self::RevocationNotified,
@@ -93,6 +101,8 @@ impl HcpEventKind {
             Self::GrantIssued => "grant.issued",
             Self::ContextRead => "context.read",
             Self::ContextCreated => "context.created",
+            Self::ContextRevised => "context.revised",
+            Self::ContextWithdrawn => "context.withdrawn",
             Self::ContextShared => "context.shared",
             Self::GrantRevoked => "grant.revoked",
             Self::RevocationNotified => "revocation.notified",
@@ -107,6 +117,8 @@ impl HcpEventKind {
             Self::GrantIssued => "hcp.grant.issued",
             Self::ContextRead => "hcp.context.read",
             Self::ContextCreated => "hcp.context.created",
+            Self::ContextRevised => "hcp.context.revised",
+            Self::ContextWithdrawn => "hcp.context.withdrawn",
             Self::ContextShared => "hcp.context.shared",
             Self::GrantRevoked => "hcp.grant.revoked",
             Self::RevocationNotified => "hcp.revocation.notified",
@@ -222,6 +234,17 @@ pub struct HcpEvent {
     /// in [`categories`](Self::categories).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directive: Option<DirectiveFacts>,
+    /// The entry version written (`context.revised`, HCP 8.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
+    /// The `reason` the client gave (`context.revised`, `context.withdrawn`):
+    /// HCP records it in the audit log (HCP 5.2.4, 5.2.5, 8.1), the one
+    /// client-written text a row carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The share reported (`context.shared`, HCP 5.2.8, 8.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<ShareFacts>,
     /// For a denial, the typed cause (the error's `Debug`), never sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
@@ -254,6 +277,9 @@ impl HcpEvent {
             notice_id: None,
             attempts: None,
             directive: None,
+            version: None,
+            reason: None,
+            share: None,
             refusal: None,
             security_alert: false,
         }
@@ -360,6 +386,27 @@ impl HcpEvent {
         self
     }
 
+    /// With the entry version written (`context.revised`).
+    #[must_use]
+    pub fn with_version(mut self, version: u64) -> Self {
+        self.version = Some(version);
+        self
+    }
+
+    /// With the client's `reason` (`context.revised`, `context.withdrawn`).
+    #[must_use]
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
+
+    /// With the share reported (`context.shared`).
+    #[must_use]
+    pub fn with_share(mut self, share: ShareFacts) -> Self {
+        self.share = Some(share);
+        self
+    }
+
     /// How many attempts a revocation notice took (`revocation.notified`).
     #[must_use]
     pub fn with_attempts(mut self, attempts: u32) -> Self {
@@ -440,6 +487,41 @@ impl DirectiveFacts {
             effect: effect.into(),
             operators,
             set_by: set_by.into(),
+        }
+    }
+}
+
+/// What a `context.shared` event records of the share (HCP 5.2.8, 8.2): the
+/// organization told, when, and whether the grant allowed it. The entries ride
+/// on the event's `refs` and `disclosed`, the purpose on its `purpose`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ShareFacts {
+    /// The recipient organization's DNS domain.
+    pub domain: String,
+    /// The recipient's name, as the client reported it for the person.
+    pub name: String,
+    /// When the client says it shared.
+    pub shared_at: DateTime<Utc>,
+    /// Whether the grant allowed the share (HCP 5.2.8).
+    pub permitted: bool,
+}
+
+impl ShareFacts {
+    /// The facts of one reported share.
+    #[must_use]
+    pub fn new(
+        domain: impl Into<String>,
+        name: impl Into<String>,
+        shared_at: DateTime<Utc>,
+        permitted: bool,
+    ) -> Self {
+        Self {
+            domain: domain.into(),
+            name: name.into(),
+            shared_at,
+            permitted,
         }
     }
 }

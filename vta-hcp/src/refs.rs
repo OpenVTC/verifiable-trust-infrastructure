@@ -48,3 +48,48 @@ pub fn entry_id_for_write(author: &EntryAuthorRecord, document_id: &str) -> Entr
     let id = uuid::Builder::from_custom_bytes(bytes).into_uuid();
     EntryId::new(format!("urn:uuid:{id}"))
 }
+
+/// The entry `r#ref` names for `grant`'s client, if the `ref` was disclosed to
+/// it under that grant (HCP 5.2.2, 5.2.4, 5.2.5: a Context Client names only
+/// entries disclosed to it under the same grant, since it knows no other
+/// `ref`).
+///
+/// A `ref` is a keyed hash, so it is resolved by recomputing each entry's
+/// `ref` under the grant; it is then held to the HCP index, which records
+/// every `ref` given to the client under the grant (a query's or a get's
+/// `context.read`, a create's `context.created`, a revision's
+/// `context.revised`). A `ref` of another grant, or one never given, resolves
+/// to nothing, which every caller answers with the one `permissionDenied`.
+/// Whatever the entry's status: the caller decides what a withdrawn entry
+/// answers.
+pub async fn resolve_disclosed(
+    ctx: &HcpCtx<'_>,
+    grant: &GrantId,
+    client: &crate::Vid,
+    r#ref: &str,
+) -> Result<Option<crate::model::EntryRecord>, HcpError> {
+    use crate::events::{EventOutcome, HcpEventKind, index_rows};
+
+    let given = index_rows(ctx.stores()).await?.iter().any(|row| {
+        let e = &row.event;
+        e.outcome == EventOutcome::Success
+            && e.grant_id.as_ref() == Some(grant)
+            && e.client.as_ref() == Some(client)
+            && matches!(
+                e.kind,
+                HcpEventKind::ContextRead
+                    | HcpEventKind::ContextCreated
+                    | HcpEventKind::ContextRevised
+            )
+            && e.refs.iter().any(|r| r == r#ref)
+    });
+    if !given {
+        return Ok(None);
+    }
+    for entry in ctx.stores().entries().await? {
+        if disclosure_ref(ctx, grant, &entry.id).await? == r#ref {
+            return Ok(Some(entry));
+        }
+    }
+    Ok(None)
+}

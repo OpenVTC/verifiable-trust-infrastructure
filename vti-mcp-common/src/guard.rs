@@ -464,6 +464,17 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     // the invited identifier (VTI-PEV-061) — the host learns it was read. `invited/list`
     // reads only the notifications held and stays `ReadOnly`.
     ("vta/findtime/invited/show", Risk::Mutating),
+    // The Human Context Protocol's context plane (H1). No bridge carries
+    // `hcp/*` (`NEVER_BRIDGED`); each is classified for the census all the
+    // same. A client's report that it shared entries onward records an event:
+    // a write, whatever `report` reads as elsewhere.
+    ("hcp/shares/report", Risk::Mutating),
+    // A client's own grant, read.
+    ("hcp/grants/read-own", Risk::ReadOnly),
+    // A client gives up its grant for good (HCP 5.2.7).
+    ("hcp/grants/relinquish", Risk::Destructive),
+    // The next version of an entry; the prior one is kept.
+    ("hcp/entries/revise", Risk::Mutating),
 ];
 
 /// Final-segment verbs that only ever read.
@@ -1519,7 +1530,7 @@ mod tests {
         let hcp: Vec<&str> = vti_specs::schema_index::type_uris()
             .filter(|u| !u.contains('#') && u.starts_with("https://trusttasks.org/spec/hcp/"))
             .collect();
-        assert_eq!(hcp.len(), 8, "the eight pinned hcp/* tasks");
+        assert_eq!(hcp.len(), 14, "the fourteen pinned hcp/* tasks");
         for uri in hcp {
             assert!(never_bridged(uri).is_some(), "{uri}");
             assert!(

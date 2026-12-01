@@ -3,7 +3,7 @@
 //!
 //! Requirements:
 //!
-//! - HCP 5.2.1: only entries in the categories the per-request check allowed
+//! - HCP 5.2.1, 5.2.5: only `active` entries, in the categories the per-request check allowed
 //!   for this purpose ([`VerifiedGrant::categories`]); an entry whose
 //!   `permittedPurposes` (HCP 4.2.6) excludes the purpose, or whose
 //!   `validUntil` has passed, is not a candidate.
@@ -153,6 +153,10 @@ pub async fn query(
         .await?
         .into_iter()
         .filter_map(|e| {
+            // A withdrawn entry is never disclosed again (HCP 5.2.5).
+            if !e.is_active() {
+                return None;
+            }
             let within = candidate(&e, &searched, &purpose, now)?;
             Some((score(&terms, &searchable(&e)), e, within))
         })

@@ -27,10 +27,40 @@ type_uri = "https://trusttasks.org/spec/hcp/entries/create/0.1"
 digest = "sha256:4b8446154872a42071981986aadabc57dc8135e26755fda77f6ca519fafce987"
 
 [[task]]
+slug = "hcp/entries/get"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/entries/get/0.1"
+digest = "sha256:0ae00c30988392fd1c8094657bf110947f8972ee94c81dbb777261d7edafbff9"
+
+[[task]]
 slug = "hcp/entries/query"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/entries/query/0.1"
 digest = "sha256:0ab943e462141d4eea33bc0e71f887e3c389920b045af2b51b356f7648d69e00"
+
+[[task]]
+slug = "hcp/entries/revise"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/entries/revise/0.1"
+digest = "sha256:59b8657f7a37b47e3b02cfab6d46ea6ec9bf98c886e5d40e9d4dd240310f49f7"
+
+[[task]]
+slug = "hcp/entries/withdraw"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/entries/withdraw/0.1"
+digest = "sha256:3408fffd71ac00c3e3226dca422b9a69fdaff36f7ed6b0ea3db4b6766f2b3a5f"
+
+[[task]]
+slug = "hcp/grants/read-own"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/grants/read-own/0.1"
+digest = "sha256:d86c5181bb833d45491892cc6ee8df85ce631fe4fa0ff797d837c7377b85f500"
+
+[[task]]
+slug = "hcp/grants/relinquish"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/grants/relinquish/0.1"
+digest = "sha256:ca59823b9faf8bd30720808d221be03cfafdaafd6c70fdee5ac884bea79fa17c"
 
 [[task]]
 slug = "hcp/grants/request"
@@ -49,3 +79,9 @@ slug = "hcp/grants/revoked"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/grants/revoked/0.1"
 digest = "sha256:cea976657d8d0c651477e6b773d0b8cd7344f332ac761f1d96a19293eebc9fea"
+
+[[task]]
+slug = "hcp/shares/report"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/shares/report/0.1"
+digest = "sha256:1ef18865664468cabd3e94e70eab42c31e5da9b596feb1e5fc8752bcaa6505b3"

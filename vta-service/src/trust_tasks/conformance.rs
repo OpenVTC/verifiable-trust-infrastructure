@@ -6301,6 +6301,30 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
     });
     let cats = vec!["preferences".to_string()];
     let until = fixtures::use_until(now, None);
+    let grant = json!({
+        "grantId": fixtures::GRANT_ID,
+        "subject": { "id": "urn:vti:hcp:subject:00" },
+        "authorizingPrincipal": { "id": "urn:vti:hcp:subject:00" },
+        "client": {
+            "id": "did:example:agent",
+            "name": fixtures::CLIENT_NAME,
+            "operator": { "id": fixtures::OPERATOR_ID, "name": fixtures::OPERATOR_NAME },
+        },
+        "access": access,
+        "grantType": "temporary",
+        "issuedAt": TS,
+        "expiresAt": "2026-07-29T04:00:00Z",
+        "status": "active",
+    });
+    let disclosure = json!({
+        "ref": "ref-1",
+        "version": 1,
+        "content": { "profile": fixtures::TEXT_PROFILE, "value": "Vegetarian" },
+        "assertion": { "declarationType": "person-declared" },
+        "classification": { "categories": ["preferences"] },
+        "standing": { "assurance": "authenticated", "confirmed": false },
+        "useUntil": "2026-07-29T04:00:00Z",
+    });
     vec![
         (
             uris::TASK_HCP_GRANTS_REQUEST_0_1,
@@ -6313,21 +6337,7 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 json!({
                     "accessToken": TOKEN,
                     "tokenExpiresAt": "2026-07-29T04:00:00Z",
-                    "grant": {
-                        "grantId": fixtures::GRANT_ID,
-                        "subject": { "id": "urn:vti:hcp:subject:00" },
-                        "authorizingPrincipal": { "id": "urn:vti:hcp:subject:00" },
-                        "client": {
-                            "id": "did:example:agent",
-                            "name": fixtures::CLIENT_NAME,
-                            "operator": { "id": fixtures::OPERATOR_ID, "name": fixtures::OPERATOR_NAME },
-                        },
-                        "access": access,
-                        "grantType": "temporary",
-                        "issuedAt": TS,
-                        "expiresAt": "2026-07-29T04:00:00Z",
-                        "status": "active",
-                    },
+                    "grant": grant,
                 }),
                 parses::<hcp::grants::request::v0_1::Response>,
             ),
@@ -6413,6 +6423,90 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 }}),
                 parses::<hcp::directives::set::v0_1::Response>,
             ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_GET_0_1,
+            (
+                json!({ "ref": "ref-1", "purpose": PURPOSE, "accessToken": TOKEN }),
+                parses::<hcp::entries::get::v0_1::Payload>,
+                validates::<hcp::entries::get::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "entry": disclosure,
+                    "retrievalId": "urn:uuid:0e7d4c2b-9a1f-4e3d-8b6c-2a5f1e0d9c83",
+                    "minimization": { "method": "none" },
+                    "directives": [],
+                    "respondedAt": TS,
+                }),
+                parses::<hcp::entries::get::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_REVISE_0_1,
+            (
+                json!({
+                    "ref": "ref-1",
+                    "expectedVersion": 1,
+                    "content": { "profile": fixtures::TEXT_PROFILE, "value": "Vegan" },
+                    "reason": "The person corrected it.",
+                    "accessToken": TOKEN,
+                }),
+                parses::<hcp::entries::revise::v0_1::Payload>,
+                validates::<hcp::entries::revise::v0_1::Payload>,
+            ),
+            (
+                json!({ "entry": disclosure }),
+                parses::<hcp::entries::revise::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_WITHDRAW_0_1,
+            (
+                json!({ "ref": "ref-1", "reason": "Forget it.", "accessToken": TOKEN }),
+                parses::<hcp::entries::withdraw::v0_1::Payload>,
+                validates::<hcp::entries::withdraw::v0_1::Payload>,
+            ),
+            (
+                json!({ "ref": "ref-1", "status": "deleted", "hardDeleted": false, "respondedAt": TS }),
+                parses::<hcp::entries::withdraw::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_GRANTS_READ_OWN_0_1,
+            (
+                json!({ "accessToken": TOKEN }),
+                parses::<hcp::grants::read_own::v0_1::Payload>,
+                validates::<hcp::grants::read_own::v0_1::Payload>,
+            ),
+            (
+                json!({ "grant": grant, "directives": [] }),
+                parses::<hcp::grants::read_own::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_GRANTS_RELINQUISH_0_1,
+            (
+                json!({ "grantId": fixtures::GRANT_ID, "accessToken": TOKEN }),
+                parses::<hcp::grants::relinquish::v0_1::Payload>,
+                validates::<hcp::grants::relinquish::v0_1::Payload>,
+            ),
+            (json!({}), parses::<hcp::grants::relinquish::v0_1::Response>),
+        ),
+        (
+            uris::TASK_HCP_SHARES_REPORT_0_1,
+            (
+                json!({
+                    "recipient": { "domain": "restaurants.example", "name": "Example Bistro" },
+                    "refs": ["ref-1"],
+                    "purpose": PURPOSE,
+                    "sharedAt": TS,
+                    "accessToken": TOKEN,
+                }),
+                parses::<hcp::shares::report::v0_1::Payload>,
+                validates::<hcp::shares::report::v0_1::Payload>,
+            ),
+            (json!({}), parses::<hcp::shares::report::v0_1::Response>),
         ),
     ]
 }

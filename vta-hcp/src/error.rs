@@ -10,6 +10,7 @@
 //! | [`ProofRequired`](HcpError::ProofRequired) | `proofRequired` | fixed |
 //! | [`Malformed`](HcpError::Malformed) | `malformedRequest` (HCP "invalid request"; there is no `invalidRequest`) | the cause's public wording |
 //! | [`IdConflict`](HcpError::IdConflict) | `idConflict` (HCP "conflict", 9.6) | fixed |
+//! | [`VersionConflict`](HcpError::VersionConflict) | `hcp:versionConflict`, `retryable: false`, where declared | fixed |
 //! | [`CredentialInvalid`](HcpError::CredentialInvalid) | `hcp:credentialInvalid`, `retryable: false`, where declared | which check failed |
 //! | [`AuditUnavailable`](HcpError::AuditUnavailable), [`SubjectUnavailable`](HcpError::SubjectUnavailable) | `unavailable` | fixed |
 //! | [`Internal`](HcpError::Internal) | `internalError` | fixed; the cause goes to the log only |
@@ -65,6 +66,18 @@ pub enum OutsideGrantCause {
     UnknownEntry,
     /// A write about a subject other than the grant's (HCP 5.2.3).
     Subject,
+    /// A `ref` not disclosed under the presenting grant, or an entry that is
+    /// not `active` (HCP 5.2.2, 5.2.4, 5.2.5).
+    UndisclosedRef,
+    /// A version the entry does not have (`hcp/entries/get`, "Errors": its
+    /// version history is not disclosed).
+    UnknownVersion,
+    /// An entry with a category the grant does not let the caller write
+    /// (HCP 5.2.4, 5.2.5).
+    EntryCategory,
+    /// An entry whose `permittedPurposes` exclude the stated purpose
+    /// (HCP 4.2.6, 5.2.2).
+    EntryPurpose,
 }
 
 /// Why a request is not permitted, other than a grant's scope or a token's
@@ -96,6 +109,15 @@ pub enum NotPermittedCause {
     /// in V0): neither a token's binding nor the Management Client's identity
     /// can be checked (hcp.md §4.2, §11 decision 5).
     UnboundTransport,
+    /// A Context Client naming an entry by its `id` (the suite's question 6):
+    /// it knows only the `ref`s disclosed to it.
+    EntryIdFromContextClient,
+    /// A relinquishment naming a grant other than the one the token was
+    /// issued under (HCP 5.2.7).
+    OtherGrant,
+    /// A reported share the grant did not allow (HCP 5.2.8). The share is
+    /// recorded all the same, with `permitted: false`.
+    ShareNotAllowed,
 }
 
 /// A failure of an HCP operation.
@@ -139,6 +161,11 @@ pub enum HcpError {
     /// content → `idConflict` (HCP 9.6 "conflict"; SPEC §7.2 item 11).
     #[error("document id reused with different content")]
     IdConflict,
+    /// A revision whose `expectedVersion` is not the entry's current version →
+    /// `hcp:versionConflict`, where the task declares it (HCP 5.2.4, 5.5).
+    /// Nothing is changed.
+    #[error("expected version is not the current version")]
+    VersionConflict,
 
     /// An entry's content credential failed verification →
     /// `hcp:credentialInvalid`, where the task declares it. The text names
@@ -265,6 +292,17 @@ impl HcpError {
                 "this document id was used before with different content",
                 false,
             ),
+            Self::VersionConflict => {
+                let message = "the entry has changed since that version";
+                match declared(type_uri, family::VERSION_CONFLICT) {
+                    Some(code) => HcpRefusal {
+                        code: RefusalCode::Declared(code),
+                        message,
+                        security_alert: false,
+                    },
+                    None => standard(StandardCode::TaskFailed, message, false),
+                }
+            }
             Self::CredentialInvalid(why) => match declared(type_uri, family::CREDENTIAL_INVALID) {
                 Some(code) => HcpRefusal {
                     code: RefusalCode::Declared(code),
@@ -286,9 +324,11 @@ impl HcpError {
 /// task that can reach it), never by a literal.
 mod family {
     use vti_specs_hcp::hcp::entries::create::v0_1::error_codes;
+    use vti_specs_hcp::hcp::entries::revise::v0_1::error_codes as revise_codes;
 
     pub(super) const INVALID_TOKEN: &str = error_codes::INVALID_TOKEN.code;
     pub(super) const CREDENTIAL_INVALID: &str = error_codes::CREDENTIAL_INVALID.code;
+    pub(super) const VERSION_CONFLICT: &str = revise_codes::VERSION_CONFLICT.code;
 }
 
 /// `code` as the task at `type_uri` declares it, or `None` if it does not.

@@ -168,6 +168,22 @@ pub(crate) async fn event_json(
             "lastUseUntil": e.use_until.map(at),
             "noticeId": e.notice_id.as_ref().map(|n| n.as_str()),
         })),
+        // HCP 5.2.4, 5.2.5, 8.1: the revision's new version and the reason
+        // the client gave; a withdrawal's reason.
+        HcpEventKind::ContextRevised => Some(json!({
+            "version": e.version,
+            "reason": e.reason,
+        })),
+        HcpEventKind::ContextWithdrawn => Some(json!({ "reason": e.reason })),
+        // HCP 5.2.8, 8.2: the organization told, when, and whether the grant
+        // allowed it.
+        HcpEventKind::ContextShared => e.share.as_ref().map(|sh| {
+            json!({
+                "recipient": { "domain": sh.domain, "name": sh.name },
+                "sharedAt": at(sh.shared_at),
+                "permitted": sh.permitted,
+            })
+        }),
         // HCP 8.2: `directive.set` records `directiveId`, `action`, `effect`,
         // `categories`, `operators` and `setBy`; never the `text`.
         HcpEventKind::DirectiveSet => e.directive.as_ref().map(|d| {
