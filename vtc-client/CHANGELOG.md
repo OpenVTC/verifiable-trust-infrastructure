@@ -2,6 +2,40 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.53.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.52.0...vtc-client-v0.53.0) — 2026-12-01
+
+
+### Added
+
+- **vtc**: Event attachments and event boards (VTI-EVT-240 – 245, 250 – 251) ([#2872](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2872))
+
+Phase 6, first part. An event's hosts attach things to it with
+  vtc/events/attachments/{add,remove,list}/0.1:
+
+  - room: a community room bound to the event's roster. The group-binding
+    reconciler reads it as a binding of group `event:<eventId>`, covering the
+    event's active member registrants going (and maybe, with goingAndMaybe) on
+    a visible roster: offered admission, the attachment recorded as the
+    admission's source, a withdrawal owing the removal of an admission nothing
+    else covers (VTI-EVT-240 – 242, VTI-DIR-090 – 093). It stands for
+    `[events] room_retention_days` (default 90) after the event ends.
+  - optInRoom: on a hidden roster, with its disclosure (VTI-EVT-244). Nobody
+    is admitted: no task for a registrant's own request to enter is pinned.
+  - board (whose audience is the event), election (a link, VTI-EVT-245),
+    material (answered only to hosts and registrants going, VTI-EVT-243).
+
+  vtc/boards/{create,update,show,list} 0.2 are pinned and served beside 0.1:
+  a board's audience may be an event — its registrants going and its hosts,
+  read live (VTI-EVT-250). Under 0.1 such a board does not exist. An idea's
+  election on it is enfranchised by roll rule `listed`. On a hidden roster
+  authors are shown only to hosts and the author; on an anonymous one to
+  nobody, and the board takes no post (VTI-EVT-251). vtc-client and the admin
+  UI stay on boards 0.1 deliberately (allow(deprecated)).
+
+  Also fixes board_wire writing `timetable: null` into a board without one.
+
+
+
 ## [0.52.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-client-v0.51.0...vtc-client-v0.52.0) — 2026-11-28
 
 

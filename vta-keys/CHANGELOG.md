@@ -2,6 +2,50 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.51.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keys-v0.51.0...vta-keys-v0.51.1) — 2026-12-01
+
+
+### Added
+
+- **vtc**: Anonymous and persona event registration on the PCS (VTI-EVT-212 – 218, 230 – 232) ([#2865](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2865))
+
+* feat(vtc): anonymous and persona event registration on the PCS (VTI-EVT-212 – 218, 230 – 232)
+
+  Serves the rest of phase 5: class credentials, anonymous registration and persona
+  registration at the community, and the member's events engine at the VTA. Experimental:
+  the community builds it only with `vetting-pcs` and serves it only under
+  `[events] anonymous` (off by default).
+
+- **hcp**: Vta-hcp core, the per-request check and StubHcp (A2) ([#2862](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2862))
+
+* feat(hcp): vta-hcp provider trait, context, errors and VerifiedGrant (A2, surface)
+
+  The public surface of the vta-hcp core (docs/05-design-notes/hcp-tasks.md
+  A2) that A3-A6 and A8 build against, with bodies still to come:
+
+  - HcpProvider (object-safe, async-trait), one method per served hcp/* task
+    plus the consent decision and the notice answer; StubHcp and its fixtures.
+  - HcpCtx, RequestOrigin (what the spine proved, never authority),
+    ManagementAuthority (sender == proven issuer == enrolled admin DID, hcp.md
+    4.4) and HcpKeys, the key-custody port for the subject.id and ref secrets.
+  - HcpError (non_exhaustive) and HcpError::refusal: hcp:invalidToken only as
+    the answered task declares it, permissionDenied with one fixed message
+    (HCP 5.5, SPEC 8.2.1), malformedRequest for HCP invalid request; never
+    scope-denied or invalid-token on this wire.
+  - VerifiedGrant, a typestate with private fields that only
+    check::verify_grant builds; Demand.
+  - AccessToken (256-bit, Zeroizing, redacting Debug) and TokenHash (SHA-256,
+    the only stored form).
+  - The stored records and HcpStores over the hcp_* keyspaces.
+  - events: the HCP 8.1 vocabulary as hcp.* VtaOperation dotted actions, the
+    single source the tasks record through (VTI-AUD-003, VTI-AUD-005).
+
+  vta-keyspaces gains HCP_AUDIT_INDEX (hcp_audit_index), to be excluded from
+  backup as rebuilt from the audit chain; like the other HCP names it joins ALL
+  with the change that first writes it.
+
+
+
 ## [0.51.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keys-v0.50.0...vta-keys-v0.51.0) — 2026-11-28
 
 

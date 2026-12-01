@@ -2,6 +2,820 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.38.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.37.0...vtc-service-v0.38.0) — 2026-12-01
+
+
+### Added
+
+- **vtc**: The portal shows the member's held event, booking, poll, feedback and speaker notifications ([#2933](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2933))
+
+The portal reads the event, bookingHost, schedulingPoll, eventFeedback
+  and eventSpeaker notifications the member's agent holds through the
+  wallet (window.vtaWallet.notifications, vta-browser-plugin #465),
+  feature-detected: a wallet without it leaves every page as it was.
+
+  - wallet-notifications.ts keeps only the reference (a kind and an
+    identifier, VTI-NTF-003), drops anything else, and maps each kind to
+    the community page that opens it.
+  - The home page's attention list, the Events page's Invitations tab
+    (those the community's own list does not carry, polls, feedback forms,
+    requests to speak) and the Book page's invitations to host share one
+    query.
+  - An invitation to host or to speak is answered only through the
+    wallet, which decides in its own window and signs as the member, or
+    in the console; never with the portal's key (VTI-BKG-061,
+    VTI-EVT-305).
+  - #/events/feedback/<formId> reads feedback/show by formId once the
+    member opens it (VTI-NTF-076).
+
+- **vtc**: An anonymous feedback form shows its verification key (VTI-EVT-313) ([#2919](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2919))
+
+* feat(vtc): an anonymous feedback form shows its verification key (VTI-EVT-313)
+
+  feedback/show/0.2 (tt-tf #1447) shows, in an anonymous form's anonymity
+  and to every reader, the community's verification key for class
+  credentials and its deployment label - read from the same issuer
+  vtc/events/classes/show answers from - beside the form's identity, class
+  and floor. A respondent's agent then enrols for the form's class and
+  attests under it with nothing else, so a guest or a persona needs no
+  credential of the period to learn the key.
+
+  - Pin and serve feedback/show 0.2 beside 0.1; 0.1 is still answered,
+    without the key, for the console and portal that send it.
+  - The eventFeedback notification opens a form with show/0.2
+    (vta_sdk::notifications::EVENT_FEEDBACK_OPEN_WITH).
+  - Conformance witness for show 0.2; test
+    vti_evt_313_an_anonymous_form_shows_its_verification_key enrols for the
+    form's class from what 0.2 shows alone.
+
+- **vtc**: Console and portal screens for feedback forms and event programmes ([#2916](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2916))
+
+The console gains a Feedback tab (make a form with rating, text, choice
+  and yes/no questions, its mode fixed once made; its state; close it;
+  results rendered exactly as answered, withheld under hostsOnly and
+  anonymous until close — VTI-EVT-290 – 299), a Programme tab (sessions
+  within the event's span with track, place, seats and a resource
+  booking; speakers asked and shown as asked or accepted; seat counts,
+  holders on a visible roster only — VTI-EVT-300 – 310), and a Speaking
+  page for the requests to speak made to the identifier it signs as,
+  accepted under a name or declined (VTI-EVT-305).
+
+  The portal shows an event's programme (accepted speakers only), lets a
+  registrant going by membership reserve or release a seat (VTI-EVT-308),
+  and answers an identified or hosts-only feedback form (VTI-EVT-294). An
+  anonymous form and an anonymous event's seats are the member's agent's
+  (VTI-EVT-295, 309); a speaker answers from the console or their agent.
+
+  vta-sdk gains OpenAPI wrappers for the 17 tasks the screens send;
+  openapi.json and wire.ts are regenerated; every task the screens send is
+  in trust_task_manifest's SPINE_DOCUMENT_TYPES, and the two new paged
+  reads are in the list-limit census.
+
+- **vta**: The calendar reads persona registrations (VTI-CAL-011, 015, VTI-EVT-233) ([#2918](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2918))
+
+A member's registration under a persona (VTI-EVT-230) was readable by
+  nobody: the community's mine/list answered only a member, and the VTA's
+  calendar read only as the membership identifier, so a persona's event
+  never reached the calendar and its sessions could never go on the
+  agenda (VTI-CAL-081, 083 answered notGoing).
+
+  Community (VTI-EVT-233): vtc/events/mine/list/0.3 signed as a persona
+  identifier holding a persona registration (no ACL entry, never the
+  portal's key) answers that persona's persona registrations alone and
+  nothing of the member; any other non-member is refused as before.
+
+  VTA (VTI-CAL-011, 015): vta/pcs/member/attest notes a personaRegister's
+  persona for its community (calendar keyspace, pread:, purged with the
+  context). The sweeper reads each noted persona as that persona alone in
+  a pass of its own (pass 7 of 15, never the membership's pass), one
+  persona per community per pass, and forgets one the community refuses.
+  What it answers is a mine entry attributed to the persona; hold_read is
+  now the one writer of read entries and never lets a read take over an
+  entry another identity holds. agenda/add reads the session and reserves
+  a seat as the identity the event is held under.
+
+- Anonymous feedback answers and anonymous seats through the member's VTA (VTI-EVT-295, 309, VTI-CAL-083) ([#2917](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2917))
+
+* feat: anonymous seats through the member's VTA (VTI-EVT-309)
+
+  On an event whose roster is anonymous a registrant reserves and releases
+  a seat in a session by a fresh attestation whose tag the registration
+  holds, in a document signed by a key made for it alone.
+
+  - vtc-service serves vtc/events/sessions/seats/anonymous/{reserve,release}
+    0.1 (vetting-pcs, [events] anonymous): the attestation checked before
+    any registration is read, a key the community knows refused
+    signerKnown, then the same seat rules the identified task uses, now
+    one shared hold_seat. The hosts see a count, never which registration
+    holds a seat; the tag is never shown or audited (VTI-EVT-310, 311).
+  - vta-service's vta/pcs/member/attest/0.2 makes seatReserve and
+    seatRelease: the payload names the session, never the event, bound
+    to the seat operation, the document id and a one-time key.
+  - vtc-mcp names the attest 0.2 -> vtc_send_signed path for both.
+  - Census: 20 error-code witnesses and 2 conformance witnesses.
+
+- **vtc**: Console and portal screens for bookable resources ([#2913](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2913))
+
+The console and the member portal now manage and book the community's
+  resources (VTI-RES-001 – 063).
+
+  - Console, `/events/resources` (plugins/resources.tsx over
+    lib/resources.ts): a manager makes, changes and retires a resource —
+    kind, use, capacity, place, windows, buffers, lengths, step, notice,
+    horizon and tiers; sees, copies and rotates its guest link (VTI-RES-013,
+    014); reads its bookings, approving or declining those waiting
+    (VTI-RES-022) and cancelling others. On an event's Details tab its host
+    books a resource for the event and releases it (VTI-RES-020), with the
+    community's refusals shown as it words them.
+  - Member portal, `#/resources` and `#/resources/<resourceId>`
+    (members/Resources.tsx): the resources the member may book standalone,
+    free times for a chosen length, booking one (VTI-RES-023), and the
+    member's own bookings with cancelling (VTI-RES-024).
+  - vta-sdk: `Resources*` OpenAPI wrappers for the ten tasks; the VTC's
+    openapi.json and the console's wire.ts regenerated.
+  - Every task the console or portal sends is listed in
+    trust_task_manifest::SPINE_DOCUMENT_TYPES.
+
+- Event feedback forms (VTI-EVT-290 – 299) ([#2911](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2911))
+
+Feedback forms after an event, at the community (vtc/events/feedback/* 0.1,
+  VTI-EVT-290 – 299, VTI-NTF-076).
+
+  - A form's respondents are the parties with a recorded check-in for what it
+    is for (VTI-EVT-291): a member by directory entry, a persona, guest or
+    partner's member by the identifier they registered as, and on an
+    anonymous event the registration's tag. One answer each, changeable and
+    withdrawable while the form is open.
+  - The mode is fixed when the form is made (VTI-EVT-292): identified,
+    hostsOnly (the respondent held only as the answer's key, never shown or
+    audited) or anonymous; absent, anonymous where [events] anonymous is on
+    in a vetting-pcs build, else hostsOnly.
+  - A form opens when its event or occurrence ends and closes when its hosts
+    close it or at closesAt, at most 30 days later (VTI-EVT-293). Opening is
+    done only by feedback::ensure_opened, from every handler and the events
+    sweeper, which also records and is the one sender of the eventFeedback
+    notification (VTI-NTF-076): community, form id and opening task, nothing
+    else; lapsed on answer or closesAt, withdrawn on close or when the
+    check-in goes first; none on an anonymous event.
+  - Results to hosts alone, withheld under hostsOnly and anonymous until
+    closed, text answers ordered by digest, respondents only when identified
+    (VTI-EVT-297). Answers, issuance records and notices are deleted on the
+    retention schedule, counts kept (VTI-EVT-298). Audit by the form's
+    reference alone, the community as actor unless identified (VTI-EVT-299).
+  - Anonymous forms (vetting-pcs, experimental): the form's own PCS identity
+    and class feedback/<formId> (VTI-EVT-295), opened only at the floor of
+    check-ins (VTI-EVT-296); enrol issues the form's credential blind once
+    per respondent - signed as the check-in's identifier, or on an anonymous
+    event by an attestation whose tag a checked-in registration holds;
+    anonymous/answer verifies an attestation to the form's identity under
+    its class, by a key made for that document alone, held by tag.
+
+- **vtc**: A resource's guest link (VTI-RES-013, 014) ([#2910](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2910))
+
+A resource offering the `guests` tier now has a guest link, and the
+  `guests` tier is reachable.
+
+  - vtc/resources/create, update, show and list move to 0.2 (0.1 no longer
+    served; nothing sent it). `Resource` gains `link`, answered to the
+    resource's managers only.
+  - The link (an https trigger link, a 256-bit code) is issued when an
+    active resource first offers `guests`, and revoked when `guests` is
+    withdrawn or the resource is retired (`Resource::settle_link`).
+  - `update` with `rotateLink: true` issues a new link and revokes the old
+    in the same change; refused `tiersInvalid` without `guests`
+    (`Resource::rotate_link`).
+  - Only the current link's code places a guest (`Resource::link_matches`):
+    a stale or revoked code is answered as a resource the caller may not
+    book (`notFound`) in show, list, slots/list and bookings/book, and
+    `list` shows a guest the linked resource alone. Bookings made with a
+    revoked code stand.
+  - A change to the link is audited as linkIssued / linkRotated /
+    linkRevoked, never with the link.
+
+- **vtc**: Event sessions, speakers and seats (VTI-EVT-300 – 312) ([#2912](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2912))
+
+An event may now be a programme: sessions held as child records of one
+  event, the parties asked to speak at them, and the seats of a session
+  whose room is limited (community_events::sessions, the
+  vtc/events/sessions/* and vtc/events/speakers/* 0.1 tasks).
+
+  - Sessions are minute offsets from the event's start and a duration,
+    so they move with the event; vtc/events/update refuses a when that
+    leaves one past the end (sessionOutsideEvent) and making an event with
+    sessions a series (recurrenceInvalid). A series takes none; an event
+    holds at most 200. Registration, tickets, check-in and attendance stay
+    the event's (VTI-EVT-301).
+  - A session may name an accepted resource booking held for its event as
+    its room (no two overlapping sessions in one booking, never more seats
+    than the room) and the event's own attachments (VTI-EVT-304). A change
+    of time, place or access raises a published event's sequence; removing
+    a published event's session cancels it and releases its seats.
+  - Access details reach a registrant going (holding a seat where the
+    session has seats) and accepted speakers, from the event's revealAt;
+    the booking only the hosts (VTI-EVT-302).
+  - Speakers are named only after accepting by a request signed as the
+    identifier the hosts named - a membership, persona or guest DID, never
+    a host's act or the portal key. The eventSpeaker notification
+    (VTI-NTF-077) is recorded before it is sent, withdrawn when the hosts
+    end the request or the session goes, and lapses on the party's own
+    answer (sessions::notices, one sender on the events sweeper).
+  - Seats are reserved under the events write lock and released by
+    put_registration the moment a registration stops being going. Who holds
+    one follows the roster setting (VTI-EVT-310). The anonymous seat tasks
+    are not served yet: an anonymous event's seat requests answer
+    anonymousEvent.
+  - Audit by the session's reference only (VTI-EVT-311); nothing records
+    who read the programme (VTI-EVT-312).
+
+  vta-sdk gains KIND_EVENT_SPEAKER (recognised, never relayed). vtc-mcp
+  labels the families and refuses speakers/accept|decline under a portal
+  key with the signer path; the guard classifies reserve as mutating.
+
+- Find-a-time — the member's VTA answers scheduling polls (VTI-EVT-274 – 276, VTI-CAL-062 – 066) ([#2907](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2907))
+
+Phase 9's first item (design note decision 19), against dtgwg-vti-spec
+  #156 and trust-tasks-tf #1437.
+
+  Community (vtc-service):
+  - polls/answer and polls/show move to 0.2 (0.1 no longer served; the
+    console and portal were the only senders and now send 0.2).
+  - An answer carries `answeredBy` (`member` when absent), held on
+    PollAnswers::answered_by and told only to that member: `answeredBy` in
+    the answer's response, `myAnswersBy` in polls/show. Counts and the
+    `voters` setting treat both alike (VTI-EVT-275).
+  - An agent's answer replaces only the agent's earlier answers, and once
+    the member has answered themselves it is refused with `memberAnswered`
+    for good (VTI-EVT-276, polls::may_replace).
+  - community_events::poll_notices is the one sender of the new
+    `schedulingPoll` notification (VTI-EVT-274, VTI-NTF-075): a row per
+    member the audience admits while the poll takes answers, recorded
+    before it is pushed on the durable member push, withdrawn when the poll
+    closes or the member leaves its audience; a never-queued withdrawal is
+    dropped. It carries only the community, the poll's identifier and
+    polls/show/0.2 — no period, never relayed. Run by the events sweeper
+    and kicked on poll create and close.
+
+  VTA (vta-service):
+  - vta/calendar/polls/settings/set and show 0.1: the principal's choice,
+    per community, to let the VTA answer that community's polls — off until
+    made, `syncOff` without sync, `contextUnknown` for an `alsoCount`
+    context the VTA does not hold or the caller has no standing in, audited
+    (VTI-CAL-062, VTI-CAL-071).
+  - operations::poll_answering::settle, after each sync pass (the one retry
+    owner) and when the choice is turned on: learns of a poll only from a
+    held `schedulingPoll` notification addressed to the membership
+    identifier (VTI-CAL-063), reads it with polls/show/0.2 and answers with
+    polls/answer/0.2, `answeredBy: agent`, both signed as that identifier.
+    answers_for is VTI-CAL-064 (going / hosted -> no; maybe / pending /
+    waitlisted -> ifNeedBe; else yes; notified-only, cancelled and action
+    items never count); only one answer per time leaves the VTA
+    (VTI-CAL-066). A poll is given up for good on `myAnswersBy: member`,
+    `memberAnswered`, a closed poll or notFound.
+  - The context purge takes the choices and per-poll records with it.
+
+  SDK and CLI:
+  - vta_sdk::notifications::KIND_SCHEDULING_POLL (recognised, never
+    relayed), the two settings task constants, retry_safety rows,
+    VtaClient::calendar_polls_settings_{set,show}, OpenAPI wrappers moved
+    to polls 0.2.
+  - pnm calendar polls show|set.
+
+- **vtc**: Bookable resources (VTI-RES-001 – 063) ([#2908](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2908))
+
+The community's rooms, equipment and vehicles, booked by its members — for
+  an event or standalone — as the VTI Community Resources chapter requires
+  (trustoverip/dtgwg-vti-spec#157), serving the ten vtc/resources/* 0.1 tasks
+  of trustoverip/dtgwg-trust-tasks-tf#1438.
+
+  A resource is a community-owned booking page (VTI-RES-010, 011): its
+  availability, buffers, notice, horizon and the three proven tiers are read
+  with the booking pages' own code (booking::read_availability,
+  meeting_types_problem, rule_admits, needs_approval, now pub(crate) interval
+  helpers); only a booking of any length within the resource's bounds,
+  starting on its step, is its own (resources::Offer).
+
+  - Authority: Capability::ResourcesManage (vtc.resources.manage) unqualified
+    or qualified by ResourceQualifier::Resource (resource:<id>) (VTI-RES-002).
+    Managers' acts and booking for an event take the signer's own key, never
+    a member portal's (VTI-RES-063).
+  - Bookings: for an event by its host, taking the event's span or one
+    occurrence's (VTI-RES-012, 020); standalone by a booker the tiers admit. A
+    member's standalone booking is an event of its own — a booking event with
+    audience `parties`, roster hidden, unlisted, the member its only host and
+    registered going — so it reaches their calendar (VTI-RES-023). Conflicts
+    checked under the events' write lock, buffers around every live booking;
+    a pending booking holds its slot (VTI-RES-021, 022).
+  - A booking follows its event (VTI-RES-040, 041): vtc/events/update,
+    occurrences/update and series/split move or carry it, refusing
+    resourceTaken before any write when the resource is not free; cancel,
+    delete and a cancelled occurrence release it; retire releases a
+    resource's.
+  - Capacity (VTI-RES-030): publish and a published event's capacity change
+    refuse resourceCapacityExceeded; booking and approval capacityExceeded;
+    lowering a room below an event booked into it capacityBelowBooked
+    (VTI-RES-004).
+  - Disclosure (VTI-RES-050 – 052): a booking is read by the resource's
+    managers, its booker and its event's hosts, an event only by its id;
+    everyone else sees merged, buffered booked intervals and free slots.
+  - Retention (VTI-RES-061): resources::sweep, hourly in the events sweeper.
+  - Stored in the events keyspace beside the events a booking follows, under
+    the same lock (res:, rbk:, rbkr:, rbke:, rbkb:).
+
+  Pins the ten tasks and refreshes the four events bundles that gained
+  resource codes in place (update 0.4, publish 0.4, occurrences/update 0.1,
+  series/split 0.1). Every declared code is witnessed by a test in
+  tests/it/resources.rs; conformance witnesses for each task.
+
+  Not built: console and portal screens for resources, and a guest link — the
+  Resource wire carries no link, so the guests tier admits nobody yet.
+
+- **vtc**: Console and portal screens for team booking pages and host invitations ([#2903](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2903))
+
+* feat(vtc): console and portal screens for team booking pages and host invitations
+
+  Console (signed with the console key, the member's own):
+  - A new booking page may be a team page: its mode (round robin or
+    everyone together), fixed from then on, and up to seven members
+    invited to host (VTI-BKG-060).
+  - A saved team page's owner sees every host, their state and busy-time
+    supply, and invites or removes hosts with Save page (`invite`,
+    `removeHosts`).
+  - A page the operator hosts or is invited to host, but does not own,
+    opens read only with Accept, Decline or Stop hosting
+    (`pages/hosts/accept`, `pages/hosts/leave`, VTI-BKG-061, 062, 066).
+    My booking pages lists invitations to host first. Which pages are the
+    operator's is read from their own directory card.
+
+  Portal (signed with the portal key):
+  - `#/book` lists the member's invitations to host by the page's
+    identifier alone until they open it (VTI-BKG-069), from `pages/list`
+    with `mine`, and sends them to the console to answer, since accepting
+    is never signed with the portal's key (VTI-BKG-061).
+  - A booker sees a team page's mode and, on a collective page, the hosts
+    who accepted, exactly as the community answers it (VTI-BKG-064).
+
+  The portal reads the invitation from the community's own record, not a
+  held `bookingHost` notification: the member's agent passes the portal
+  only election notifications today. Recorded in docs/03-vtc/booking.md
+  and the design note's status line.
+
+- **vtc**: Team-page invitees are notified (VTI-BKG-068, VTI-NTF-069) ([#2894](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2894))
+
+A team booking page's invitee is told by a `bookingHost` notification, and no other way
+  (dtgwg-vti-spec #154, tt-tf #1435): on `pages/create` naming them and on `pages/update`
+  `invite`. It names the community (`heldBy`), the page's identifier and
+  `vtc/booking/pages/show/0.2` (`openWith`), with the invitee's membership identifier as
+  audience; it states no period, is never relayed, and carries nothing else of the page
+  (VTI-NTF-003).
+
+  It is withdrawn (a higher revision, `withdrawn`, to the same party) when the owner removes the
+  invitee before they accept (`removeHosts`), the page is deleted, or the invitee stops being an
+  active member before accepting (departure, or found not active by the sender). It lapses -
+  nothing withdrawn - on `hosts/accept` and `hosts/leave`.
+
+  Remote first, one sender: each invitation's notice is a row (`bknote:<page>:<entry>:<id>` in
+  the events keyspace) written before anything is sent; `booking::notices::settle`, run by the
+  events sweeper and kicked on each change, is the only sender, through the durable member push
+  (`notifications::push_signed`, R1.1). A withdrawal of a revision never queued is dropped:
+  nothing was told.
+
+- **vtc**: Team booking pages (VTI-BKG-060 – 067) ([#2893](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2893))
+
+A booking page can now be a team page: its owner names up to seven other
+  active members to host it with them, and a mode fixed when the page is
+  created (tt-tf #1434, dtgwg-vti-spec #152).
+
+  - A member hosts only by their own acceptance, signed as their membership
+    identifier (`vtc/booking/pages/hosts/accept/0.1`). Until then nothing is
+    offered or booked for them, no busy time is taken from their agent, and no
+    booker sees them (VTI-BKG-061). A host or invitee leaves with
+    `pages/hosts/leave/0.1`; the owner cannot, and deletes the page instead.
+  - Each accepted host is free for a slot by their own buffers, events and
+    busy time alone (VTI-BKG-062, 065). A `roundRobin` page offers a slot where
+    one host is free, and the community picks the host: fewest bookings on the
+    page not yet started, then the earliest acceptance, the owner first
+    (VTI-BKG-063). A reschedule keeps the host where they are free. A
+    `collective` page needs and books every accepted host (VTI-BKG-064).
+  - A booking's hosts are the hosts it books and the owner. Each holds a
+    `going` registration, so the booking reaches their agent, and each may
+    read and cancel it; a team page's other hosts may not (VTI-BKG-067).
+  - A host who leaves, is removed (`pages/update` `removeHosts`) or leaves the
+    community has their busy time discarded. Their round-robin bookings that
+    have not started move to another free host, keeping the event and raising
+    its `sequence`, or are cancelled; they are dropped from collective
+    bookings (VTI-BKG-066).
+  - Only the owner changes or deletes a team page (VTI-BKG-060).
+
+  `vtc/booking/pages/create`, `update`, `show` and `list` move to 0.2, and 0.1
+  is no longer served: 0.1 is deprecated upstream. The console and portal pages
+  from PR 2888, their vta-sdk OpenAPI wrappers (renamed `BookingPages*01` to
+  `*02`, with `BookingPagesHosts{Accept,Leave}01` added) and the manifest and
+  list-limit tests move with it. The booking `notFound` witnesses from PR 2889
+  follow show and update to 0.2; the team tasks' own `notFound` codes are
+  witnessed beside them.
+
+  Inviting a member sends them no notification, because no notification kind
+  carries one; the invitee finds the page with `pages/list` (`mine`).
+
+- **vtc**: Console and portal screens for booking pages and meetings ([#2888](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2888))
+
+The console gains a Meeting tab on a meeting (chair and secretary, agenda,
+  quorum, motions opened as an election in a trusted ballot box, minutes,
+  action items — VTI-EVT-255 – 268), an Attachments tab (rooms, opt-in rooms
+  on a hidden roster with what entering discloses, boards, elections,
+  materials — VTI-EVT-240 – 246), a Public page card (VTI-EVT-280 – 282),
+  Polls (make, read, close into a draft — VTI-EVT-270 – 273) and My booking
+  pages (the operator's own pages, meeting types and tiers, the guest link,
+  busy-time status, bookings — VTI-BKG-001 – 053). Each is signed with the
+  console key, as the community requires of these acts.
+
+  The member portal shows a meeting read only, lists attachments and enters
+  or leaves an opt-in room against the SHA-256 of the disclosure shown
+  (VTI-EVT-246), lists the member's own action items and changes their status
+  (VTI-EVT-266), answers a poll at #/events/polls/<id> (VTI-EVT-271), and
+  books at #/book and #/book/<pageId>: open slots, booking, rescheduling and
+  cancelling as a booker (VTI-BKG-030 – 052).
+
+  The console's event page no longer offers Cancel on a booking, which the
+  community refuses since VTI-BKG-050.
+
+  The wire types come from the generated schemas: vta-sdk's openapi wrappers
+  and the VTC's OpenAPI document now carry the booking, meeting, poll,
+  attachment and publication tasks, and wire.ts is regenerated. The list-limit
+  census covers the three new paged reads.
+
+- **vtc**: A booking's audience is its parties (VTI-BKG-050) ([#2884](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2884))
+
+A booking admits only its page's host and its booker, but an event's
+  audience could name only members, groups and roles, so a booking was
+  answered with audience `members` — untrue to anyone reading the event.
+
+  - Pin vtc/events/show and vtc/events/list 0.5 (trustoverip/dtgwg-trust-tasks-tf#1430)
+    and serve them in place of 0.4; the console and portal send 0.5.
+  - A booking's audience is stored and answered as `parties` (event_wire
+    overrides any older record), and it is listed and shown to its parties
+    alone; to anyone else show answers its declared `notFound`.
+  - An `Event` older than _shared/0.5 cannot carry `parties`, so
+    vtc/events/update, publish and cancel refuse a booking; it is
+    rescheduled and cancelled with vtc/booking/bookings/* (VTI-BKG-052).
+  - The console shows a booking as such instead of the event editor.
+
+- **vtc**: Booking pages (VTI-BKG-001 – 053, VTI-CAL-060, 061) ([#2879](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2879))
+
+* feat(vtc)!: booking pages (VTI-BKG-001 – 053)
+
+  Phase 7 of the events plan, at the community: a member's page where others
+  book time with them ("book a meeting with me"), on the eleven vtc/booking/*
+  0.1 tasks, now pinned in vti-specs-vtc.
+
+  - Pages (pages/create, update, delete, show, list): meeting types, weekly
+    availability in the host's IANA zone with dated exceptions, and per meeting
+    type a rule for each tier that may book it (VTI-BKG-001 – 004, 010, 011,
+    020, 021, 030). The events policy is asked last, with input.operation
+    bookingPageCreate / bookingPageUpdate (VTI-BKG-002, VTI-EVT-080). The page's
+    link is a trigger link whose handle is the page's link code, shown to the
+    host only (VTI-BKG-004).
+  - Tiers are proven, never asserted (VTI-BKG-031): membership; else a partner's
+    membership credential, verified before the page is read, or a relationship
+    in force; else the page's link code. Guests need approval unless the host
+    turned it off (VTI-BKG-032).
+  - Slots (slots/list): within the tier's availability and the page's, the
+    notice, horizon, daily cap and booker limit, clear of the buffers around
+    every booking on the host's pages, the host's events and the busy time
+    their agent supplied; nobody is told why a slot is not offered
+    (VTI-BKG-021, 022, 041).
+  - Bookings (bookings/book, reschedule, cancel, list): a booking is an
+    unlisted meeting in the community calendar with a hidden roster, run by the
+    page's host alone and admitted by nobody's audience; the booker is
+    registered going (or pending), and the host too, so vtc/events/mine/list
+    carries it to both agents. Booking holds the events write lock across the
+    check and the write; a second booking of a slot is slotTaken with the next
+    free slots. A reschedule moves the event and raises its sequence; a
+    cancellation cancels it (VTI-BKG-050 – 053).
+  - Busy time (busy/put): only from the host's membership identifier, merged,
+    on quarter hours, at most ninety days ahead; it replaces the last, an empty
+    supply withdraws it, and it is read only as an absence of slots
+    (VTI-BKG-040, 041, VTI-CAL-061).
+  - Deleting a page, or its host leaving the community, cancels every booking on
+    it that has not started (VTI-BKG-003).
+
+  Every declared refusal is witnessed in tests/it/booking.rs; each task has a
+  conformance witness. vti-mcp-common classifies `book` and `reschedule` as
+  mutating.
+
+- **vtc**: Entering an opt-in room and posting anonymously to an event's board (VTI-EVT-246, 252) ([#2881](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2881))
+
+Pins and serves the five tasks of trustoverip/dtgwg-trust-tasks-tf#1428, closing
+  the two Appendix F.5d rows dtgwg-vti-spec#144 recorded.
+
+  Opt-in rooms (vtc/events/attachments/{enter,leave}/0.1, VTI-EVT-244, 246): a
+  registrant going on a hidden roster enters by their own signed request, as the
+  identifier they registered by — the one they are a member by, or a persona's —
+  naming the digest of the disclosure they were shown. Each entry is kept as the
+  source of an admission the room bindings' reconciler offers to that identifier:
+  an opt-in room is read as a binding of `event:<eventId>` whose members are its
+  entries that still stand, so offers, sources and removals keep one owner. An
+  entry ends on leaving, on its registration being withdrawn, removed or no longer
+  going, or on the room being detached, and once ended it is gone for good — a
+  registrant who registers again is not readmitted without asking. A persona whose
+  entry stands lists and accepts its own offer (vtc/rooms/offers/*). Nothing about
+  an entry is answered to anyone; it is audited by attachment only.
+
+  Anonymous event boards (vtc/boards/anonymous/{propose,note,withdraw}/0.1,
+  VTI-EVT-251, 252; vetting-pcs, under `[events] anonymous`): a one-time key, a
+  fresh attestation to the event's identity bound to the document and recorded as
+  carried, and a registration going that holds its tag. The post is kept by its
+  tag, which holds the registration to the board's idea limit and note rate and
+  lets only the same tag withdraw it; every reader sees the author as `{}`, and
+  the tag is never shown. Audited by post, never by tag or member.
+
+  Every declared refusal is driven and asserted (error-code census, no baseline
+  growth); conformance witnesses for all five; `enter` and `note` classified as
+  mutating in the MCP guard.
+
+- **vtc**: Scheduling polls and public event pages (VTI-EVT-270 – 273, 280 – 282) ([#2878](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2878))
+
+Phase 6, server side completed. Pins and serves vtc/events/polls/{create,show,answer,close}/0.1
+  and vtc/events/publication/set/0.1 (tt-tf, already on trusttasks.org).
+
+  - Polls: two to thirty candidate times put to an audience, answered yes / ifNeedBe / no. Opened
+    by whoever runs the calendar (never a portal key); seen by its creator, the calendar's runners
+    and the members its audience admits; answered only by those members, a later answer replacing
+    the earlier. Who sees who answered what is `voters`, fixed at creation: visible, hostsOnly, or
+    hidden (its creator included); counts and a member's own answers always shown (VTI-EVT-271).
+  - Closing names the chosen time and, with createEvent, makes a draft of the poll's kind, in its
+    calendar, at that time, with its audience, through the same `make_draft` that
+    vtc/events/create now uses, so every create check applies (VTI-EVT-272). A closed poll's
+    answers are deleted by the events sweeper after answers_retention_days, its counts kept
+    (VTI-EVT-273).
+  - Public pages: a calendar's runners or an event's hosts set publication. Public events are
+    projected on every read to GET /v1/events/public.ics (RFC 5545) and
+    GET /v1/events/public.jsonld (schema.org Event data for the website), unauthenticated and on
+    the governed chain (per-IP limiter), listed in REST_EXCEPTIONS and GOVERNED_UNAUTH. Only
+    published or cancelled, listed events whose audience is every member with no rule; cancelled
+    shown as cancelled until it ends; never access details whatever their own `public`, never a
+    registrant or host, no count (VTI-EVT-280, 281); gone from the next read once no longer public
+    (VTI-EVT-282).
+
+- **vtc**: Meetings — agenda, chair and secretary, quorum, motions, minutes, action items (VTI-EVT-255 – 268) ([#2876](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2876))
+
+Phase 6, second part. Pins and serves the twelve vtc/events/meeting/*/0.1
+  tasks (tt-tf, already on trusttasks.org). A meeting is an event of kind
+  `meeting`; every meeting task refuses any other kind (notAMeeting).
+
+  - Agenda (agenda/update): the ordered list, replaced whole; named items keep
+    their identity. Chair, secretary or hosts; never once cancelled.
+  - Chair and secretary (roles/appoint, roles/remove): appointments, a grant on
+    the holder's entry of the new capabilities vtc.events.chair /
+    vtc.events.secretary at `event:<id>`, appointed by a host and covered by the
+    granter still hosting the meeting; reviewed in the eventGrants list with
+    hosts. Read from the appointment only, never a role's ceiling.
+  - Quorum (quorum/set, quorum/show): a count or a rounded-up percentage of the
+    registrants going or of the active members holding a role, set before the
+    meeting starts, read from the check-ins on every read (the roll call is the
+    check-ins, VTI-EVT-258); a persona, guest, partner's member or anonymous
+    registration never counts over a role (VTI-EVT-259). Counts only to hosts
+    and registrants going.
+  - Motions (motions/open): chair or host holding vtc.elections.manage, while
+    the meeting runs and quorum is met; the election goes through the
+    registrar's checks with roll rule `listed` (the members present at
+    opening), voting open now and closing by the meeting's end, binding false.
+    The motion is recorded naming its election before the election is created,
+    and dropped if creation fails. Behind `voting`; without it, templateInvalid.
+  - Minutes (minutes/record, minutes/approve): the secretary or chair records a
+    room record where the meeting has a room, the text otherwise; only the chair
+    approves, and approved minutes never change. Audited by reference only.
+  - Action items (actions/add, update, list): assignee changes only the status
+    (portal key allowed for that); the chair, secretary and hosts change
+    anything; `assignedToMe` answers a member's own items across meetings.
+
+  Depends on dtgwg-vti-spec#145, which registers vtc.events.chair and
+  vtc.events.secretary in Appendix C.3.
+
+- **vtc**: Event attachments and event boards (VTI-EVT-240 – 245, 250 – 251) ([#2872](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2872))
+
+Phase 6, first part. An event's hosts attach things to it with
+  vtc/events/attachments/{add,remove,list}/0.1:
+
+  - room: a community room bound to the event's roster. The group-binding
+    reconciler reads it as a binding of group `event:<eventId>`, covering the
+    event's active member registrants going (and maybe, with goingAndMaybe) on
+    a visible roster: offered admission, the attachment recorded as the
+    admission's source, a withdrawal owing the removal of an admission nothing
+    else covers (VTI-EVT-240 – 242, VTI-DIR-090 – 093). It stands for
+    `[events] room_retention_days` (default 90) after the event ends.
+  - optInRoom: on a hidden roster, with its disclosure (VTI-EVT-244). Nobody
+    is admitted: no task for a registrant's own request to enter is pinned.
+  - board (whose audience is the event), election (a link, VTI-EVT-245),
+    material (answered only to hosts and registrants going, VTI-EVT-243).
+
+  vtc/boards/{create,update,show,list} 0.2 are pinned and served beside 0.1:
+  a board's audience may be an event — its registrants going and its hosts,
+  read live (VTI-EVT-250). Under 0.1 such a board does not exist. An idea's
+  election on it is enfranchised by roll rule `listed`. On a hidden roster
+  authors are shown only to hosts and the author; on an anonymous one to
+  nobody, and the board takes no post (VTI-EVT-251). vtc-client and the admin
+  UI stay on boards 0.1 deliberately (allow(deprecated)).
+
+  Also fixes board_wire writing `timetable: null` into a board without one.
+
+- **vtc**: A visible roster names a persona by its identifier (VTI-EVT-230) ([#2870](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2870))
+
+`vtc/events/registrations/list` moves to 0.4 (trustoverip/dtgwg-trust-tasks-tf#1426),
+  whose roster item names a registrant by exactly one of `entryId` or `registrantDid`.
+  A registration made under a persona is now marked `persona` and, on a `visible`
+  roster, named by its persona identifier — never the member's entry — after those
+  named by `entryId`. `othersGoing` counts only partners' members and guests
+  (VTI-EVT-134, VTI-EVT-153); an anonymous registration is neither named nor counted
+  (VTI-EVT-213). 0.3 is no longer served; the console and portal send 0.4, and the
+  portal's roster shows a persona by its identifier.
+
+  The OpenAPI renderer in vta-sdk dropped an object's properties when a `oneOf`
+  stood beside them (the roster item, and three payloads before it); it now renders
+  the object and the choice together as `allOf`.
+
+  Closes the roster half of the Appendix F.5d row for VTI-EVT-230.
+
+- **vtc**: The ticket door (VTI-EVT-173) ([#2868](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2868))
+
+Door staff check tickets with the community's OpenID4VP verifier: vtc/events/checkin/ticket-session/{start,status}/0.1 (trustoverip/dtgwg-trust-tasks-tf#1418) are pinned and served. A door session asks for the event's EventTicketCredential with a nonce of its own; the wallet answers at the existing response_uri; the ticket is refused for the first reason that applies (ticketInvalid, wrongEvent, ticketRevoked, notGoing, ticketUsed) or admitted, recording a check-in with method ticket under the same lock as a used-ticket record, so a ticket admits once (once per occurrence on a series registered as a whole, VTI-EVT-195). Closes the Appendix F.5d divergence for VTI-EVT-173.
+
+- **vtc**: Anonymous and persona event registration on the PCS (VTI-EVT-212 – 218, 230 – 232) ([#2865](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2865))
+
+* feat(vtc): anonymous and persona event registration on the PCS (VTI-EVT-212 – 218, 230 – 232)
+
+  Serves the rest of phase 5: class credentials, anonymous registration and persona
+  registration at the community, and the member's events engine at the VTA. Experimental:
+  the community builds it only with `vetting-pcs` and serves it only under
+  `[events] anonymous` (off by default).
+
+- **vtc**: Recurring event series and anonymous drafting (VTI-EVT-190 – 198, 210 – 217) ([#2863](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2863))
+
+Phase 5 of community events. vtc/events create/update/publish/cancel/show/list
+  move to 0.4, registrations/* and mine/list to 0.3, checkin/* and access/show to
+  0.2; occurrences/update and series/split are new at 0.1. The superseded
+  versions are no longer served.
+
+  Series (VTI-EVT-190 – 198): one JSCalendar rule of the subset plus overrides
+  keyed by original start, expanded on read only (at most 400 days) in the
+  series' zone; one occurrence changed or cancelled without the others;
+  registration for the whole series or per occurrence, fixed at publish, with
+  capacity, waitlist, access details, door challenges, check-in and attendance
+  per occurrence; a cancelled occurrence keeps its registrations and releases,
+  admits and counts nothing; "this and following" ends the series with `until`
+  and continues it as a linked series carrying registrations and hosts; a
+  series' notification states only its next occurrence.
+
+  Anonymous (VTI-EVT-210, 211, 216, 217): experimental, behind
+  `[events] anonymous` (config file only, off by default). An audience that
+  cannot be proven anonymously is refused first (audienceNotProvable), then the
+  setting (anonymityUnavailable). Class credentials, anonymous and persona
+  registration and the VTA member engine (VTI-EVT-212 – 215, 218, 230 – 232)
+  are pinned but not served, so no member holds a class credential and
+  publishing an anonymous event is refused anonymitySetTooSmall.
+
+- **vtc**: Operation budgets on the shared Trust Task spine (VTI-TRN-029, VTI-EVT-154) ([#2860](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2860))
+
+* feat(vtc)!: operation budgets on the shared Trust Task spine (VTI-TRN-029, VTI-EVT-154)
+
+  The VTI-TRN-029 budget engine moves out of vta-service into
+  vti-trust-task-server (`budget`): three token buckets (node, per client
+  DID, signers without standing), weights in signs, a manually advanceable
+  clock for tests. Each service supplies its weights, configuration and
+  clock. The spine gains step 3a'' (`Spine::with_budget`): charged after the
+  proof and the HTTPS door's admission, before the duplicate-execution
+  record is claimed, on every transport, so a refused document is not
+  recorded and resending it is a retry (VTI-OPS-026). A messaging refusal
+  is a signed `unavailable` carrying a retry-after.
+
+  The VTA's behaviour is unchanged: its operation_budget module is now a
+  thin wrapper holding its weights and `[server]` keys, and its budget
+  tests pass as before.
+
+  The VTC now charges every proven signer: one with a live ACL entry to its
+  own share and then the node's, any other (a guest, a credential-exchange
+  counterparty) to the budget for signers without standing. New `[server]`
+  keys `operation_rate_limit_per_sec`, `_burst`, `_per_subject_per_sec`
+  (default 100) and `_unauthenticated_per_sec` (default 50) match the VTA's,
+  are config-file only (never config/patch), and cannot turn a budget off.
+  Group, badge and community-room creation weigh 10. The per-address HTTPS
+  limits stay in front. The in-memory 30/hour guest limiter
+  (`door::charge_guest`) is removed, closing the VTI-EVT-154 deviation.
+
+
+
+### Fixed
+
+- **vtc-service**: Subscribe to unprocessable-frame reports before the mediator socket opens ([#2936](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2936))
+
+The SDK reports a frame it could not unpack on a broadcast channel, which
+  reaches only the receivers that exist when it is sent. The VTC subscribed
+  after build_messaging had connected the websocket and after publishing its
+  messaging handle, so a frame reported in between was never counted in
+  unprocessable_seen. inbox_collection::an_unreadable_frame_is_deleted_by_the_sdk_and_counted
+  hit exactly that window (SDK deleted 3, VTC counted 0). build_messaging now
+  subscribes right after ATM::new and hands the receiver on.
+
+  vti-rooms' watch tests waited a fixed 400 ms for a signal sent from a
+  spawned task; on a loaded runner it had not run yet
+  (vti_watch_v2_a_request_without_live_makes_the_watch_one_shot). Tests that
+  expect a signal now wait for it (up to 10 s), then settle 400 ms so a
+  signal too many still shows.
+
+- Booking, badges, networks and webvh servers answer notFound as declared ([#2889](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2889))
+
+trustoverip/dtgwg-trust-tasks-tf#1433 declared `<task>:notFound` in place
+  in 22 task versions whose prose already required it. Each now answers that
+  code for a thing the caller may not see, not a generic `taskFailed` with
+  reason `not_found`; the `not_found` reason stays beside the code, as
+  `task_error_to_reject` keeps it, so a client that does not know the code
+  still recovers the typed variant.
+
+  - vtc/booking (bookings/cancel, bookings/reschedule, busy/put,
+    pages/delete, pages/show, pages/update) and vtc/badges (show, update,
+    promote, retire, awards/offer, mine/accept, mine/decline, mine/show,
+    mine/hide, kudos/list, kudos/give): every not-found path goes through
+    `helpers::reject_declaring_not_found`, which reads the code off the
+    pinned specification (the events module from #2886 now shares it).
+  - vtc/badges/kudos/list: a named `badgeId` that is no kudos badge is
+    `notFound`, as its specification says, not an empty list.
+  - vtc/networks/show (0.2): a network the community holds no membership
+    of answers `vtc/networks/show:notFound`.
+  - vta/webvh/servers/{domains,reconcile,retire-orphan}: a server this VTA
+    has no registration for answers the task's declared `notFound`.
+  - Re-pins those 22 bundles from trusttasks.org (payload and response
+    schemas unchanged). vtc/networks/show 0.1 is not pinned here.
+  - Witnessed: one table test per family in booking.rs and badges.rs, one
+    in networks.rs, and one dispatch test in vta-service's webvh module. No
+    baseline growth.
+
+- **vtc**: Event tasks answer notFound as their specifications declare ([#2886](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2886))
+
+Every vtc/events/* task whose specification requires `notFound` for an
+  event, calendar, registration, poll, occurrence or attachment the caller
+  may not see now answers its declared `vtc/events/<task>:notFound`
+  (trustoverip/dtgwg-trust-tasks-tf#1429), not a generic `taskFailed` with
+  reason `not_found` (VTI-EVT-023). The shared not-found path reads the
+  code off the pinned specification, so a task that declares none keeps
+  the generic answer; a store-level NotFound is mapped the same way.
+
+  - Re-pins the served vtc/events/* versions whose bundles gained the
+    code in place (registry trusttasks.org; payload and response schemas
+    unchanged).
+  - `optouts/set` now answers `notFound` for an event or calendar the
+    caller may not see; it used to record an opt-out against any
+    identifier.
+  - Witnessed: one table in community_events_not_found.rs drives 44 codes
+    (show 0.5's was witnessed by #2884); anonymous/register's in the
+    vetting-pcs test. No baseline growth.
+
+- **vtc**: A Data Integrity presentation verifies on a join wallet session ([#2873](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2873))
+
+An OpenID4VP `direct_post.jwt` response arrives with its `vp_token` already
+  parsed into the DCQL map, so each value `verify_answer` iterates is one
+  presentation. It handed that presentation to `verify_vp_token_with_anchors`,
+  which reads a JSON object as a DCQL map: a bare Data Integrity VP's own fields
+  (`@context`, `type`, `holder`, `proof`, ...) were flattened and verified as
+  presentations, and the response was refused as `presentationInvalid`. An
+  SD-JWT VC, a string, was unaffected, which is why only an `ldp_vc` answer to a
+  criterion offering one failed.
+
+  The per-presentation step is now `credentials::verify_presentation_entry`
+  (DI VP, bbs-2023 derived proof, or SD-JWT VC), which the map reader uses for
+  each entry and which the wallet session and the ticket door (#2868, which had
+  worked around it by re-wrapping its presentation in a map) both call directly.
+
+  The regression test answers a criterion that offers an SD-JWT VC or an
+  `ldp_vc` (DCQL `credential_sets`) with a signed Data Integrity presentation; it
+  fails without the fix.
+
+
+
+### Security
+
+- **auth**: Authorize each request from the stored ACL entry, not token claims ([#2950](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2950))
+
+A bearer request's role and contexts were taken from the access token's
+  claims, so a change to the subject's access control entry (removal, a
+  narrowing of its contexts, its expiresAt passing, or its device being
+  disabled or wiped) took effect only when the token expired, up to the
+  access-token lifetime later. Refresh was already refused.
+
+  `AuthState` gains `current_authority`, called on every authenticated
+  request after the token and session are verified; `AuthClaims` carries what
+  it answers, never the token's `role` / `contexts`. The VTA answers from the
+  subject's stored entry under the rule sign-in already uses (live, unexpired,
+  device not disabled or wiped), now one function for both doors
+  (`auth::backend::current_authority`). A refusal is answered `401` so the
+  client signs in again and is refused there. VTI-ACL-001, VTI-ACL-004.
+
+  The VTC keeps the token's claims, explicitly: its sessions' claims
+  authorize nothing (every administrative gate reads the live entry,
+  VTI-ACL-030, #2580) and some of its sessions belong to subjects with no
+  community entry.
+
+
+
 ## [0.37.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.36.0...vtc-service-v0.37.0) — 2026-11-28
 
 

@@ -2,6 +2,82 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.74.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.73.0...vti-common-v0.74.0) — 2026-12-01
+
+
+### Added
+
+- **hcp**: Revoke a grant and notify the client (A5) ([#2871](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2871))
+
+HCP V0 task A5 (docs/05-design-notes/hcp-tasks.md; hcp.md §8; decisions 8
+  and 21; the suite's hcp/grants/revoke 0.1 "Repeated requests" and
+  hcp/grants/revoked 0.1 "Delivery rules carried from HCP").
+
+
+
+### Fixed
+
+- **vta-hcp**: Re-queue unsent revocation notices, prune ended token hashes, name the leaked grant ([#2899](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2899))
+
+* fix(vta-hcp): re-queue unsent revocation notices, prune ended token hashes, name the leaked grant
+
+  The three findings of the HCP independent review accepted for V1
+  (docs/05-design-notes/hcp-demo-contract.md §5.2).
+
+  L5. A notice whose first attempt could not be queued (no VTA DID yet, a
+  signing failure, no transport) had no push carrying it and was never
+  retried. The push sweep's HCP hook (trust_tasks::hcp::requeue_notices) now
+  queues again, through the same push engine, every notice still pending
+  inside its 24 hours that no unsettled push carries
+  (vta_hcp::notify::unsent; vti_common::trust_task_push::unsettled_threads,
+  new), after a one-minute grace (policy::NOTICE_REQUEUE_AFTER) so the
+  revoke's own attempt is never doubled. The engine stays the one retry
+  owner; the 24 hours still run from first_attempt_at (NoticePlan gains
+  gives_up_at, non_exhaustive); acknowledgement and abandonment are
+  unchanged.
+
+  I2. hcp_tokens rows were never removed. vta_hcp::check::sweep_ended_tokens,
+  on operations::hcp::sweep_loop, forgets the hash of a token whose grant is
+  tombstoned or not active, past expiresAt (a persistent grant's token past
+  its own 24 hours), or not stored, using the check's own rules. A pruned
+  token answers hcp:invalidToken, as an unknown token does.
+
+  I1. A wrong-VID refusal's row named the presenter only. The per-request
+  check's refusal row is now built by vta_hcp::check::denied_event, which
+  adds the presented token's grant to a WrongClient row and its
+  security_alert log line. HcpError is unchanged, so the wire answer is
+  still permissionDenied with the fixed message and names no grant.
+
+  No published type changes shape: new functions, a new const, and a field
+  on the non_exhaustive NoticePlan.
+
+
+
+### Security
+
+- **auth**: Authorize each request from the stored ACL entry, not token claims ([#2950](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2950))
+
+A bearer request's role and contexts were taken from the access token's
+  claims, so a change to the subject's access control entry (removal, a
+  narrowing of its contexts, its expiresAt passing, or its device being
+  disabled or wiped) took effect only when the token expired, up to the
+  access-token lifetime later. Refresh was already refused.
+
+  `AuthState` gains `current_authority`, called on every authenticated
+  request after the token and session are verified; `AuthClaims` carries what
+  it answers, never the token's `role` / `contexts`. The VTA answers from the
+  subject's stored entry under the rule sign-in already uses (live, unexpired,
+  device not disabled or wiped), now one function for both doors
+  (`auth::backend::current_authority`). A refusal is answered `401` so the
+  client signs in again and is refused there. VTI-ACL-001, VTI-ACL-004.
+
+  The VTC keeps the token's claims, explicitly: its sessions' claims
+  authorize nothing (every administrative gate reads the live entry,
+  VTI-ACL-030, #2580) and some of its sessions belong to subjects with no
+  community entry.
+
+
+
 ## [0.73.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.72.0...vti-common-v0.73.0) — 2026-11-28
 
 

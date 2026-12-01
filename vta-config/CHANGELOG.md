@@ -2,6 +2,70 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.51.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.50.0...vta-config-v0.51.0) — 2026-12-01
+
+
+### Added
+
+- **vta**: Calendar connectors — Google and CalDAV (VTI-CAL-100 – 118) ([#2949](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2949))
+
+A principal's calendar at Google or a CalDAV server (iCloud, Fastmail,
+  Nextcloud) that the VTA writes events into and reads busy time back from,
+  over vta/calendar/connectors/{create,authorize/complete,list,show,update,remove}/0.1.
+  The connection lives in the VTA; a client only starts the grant and relays the code.
+
+  - Grant: PKCE S256, a 256-bit single-use state kept as its digest, 10 minutes;
+    the client's loopback or registered redirect (VTI-CAL-101, 102).
+  - Credentials wrapped under the imported-secret KEK in external_secrets,
+    excluded from backups; a restored connector reports reauthorizationRequired.
+    CalDAV passwords arrive only as the additive SealedPayloadV1::CalendarCredential
+    (VTI-CAL-106). Nothing answers, logs or audits a credential or the account.
+  - Writes only into a calendar the VTA created; off / busy / titles per context
+    and community; per-connector UIDs; a diff outbox driven by the calendar
+    sweeper with backoff (VTI-CAL-103, 104, 108, 109).
+  - Busy pull through Google freeBusy or CalDAV free-busy-query, falling back to
+    a calendar-query reading only times (VTI-CAL-110 - 113).
+  - Remove deletes the calendar, revokes the grant, forgets (VTI-CAL-116); limit 8
+    (VTI-CAL-115). Provider fetches use the foreign-fetch client only.
+  - pnm calendar connectors {create,complete,list,show,update,remove} with a
+    loopback redirect listener; MCP guard rows; docs with operator OAuth
+    registration and the egress allowlist.
+
+  Microsoft Graph is not yet implemented: create answers providerUnavailable
+  (VTI-CAL-105 stays open).
+
+- **hcp**: Hold hcp/grants/request for the person's consent (A3) ([#2867](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2867))
+
+HCP V0 task A3 (docs/05-design-notes/hcp-tasks.md; hcp.md §4.1, §5;
+  decisions 3, 4, 10, 18, 19, 22; the suite's hcp/grants/request 0.1,
+  "Holding while the person decides" and "After approval").
+
+
+
+### Fixed
+
+- **hcp**: Sweep ended holds and tie governance to the Management Client ([#2875](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2875))
+
+Ended holds and their consent: rows were kept in hcp_holds forever. The VTA
+  now forgets a hold once no resubmission on its thread can be answered with
+  anything but a refusal (hcp.md §5.2, §10; the suite's rule 6 and "After
+  approval"): vta_hcp::request::remembered_until is the hold's expiry, the
+  600-second window in which an approval is collected
+  (policy::APPROVAL_COLLECT_WINDOW, the single-use consent grant's life, pinned
+  by a test) and the one-hour resubmission window. sweep_ended_holds removes
+  those holds and every consent: row whose hold is gone; vta-service runs it
+  every minute (operations::hcp::sweep_loop), off the startup path.
+
+  Governance (hcp/grants/revoke, hcp/audit/read, hcp/disclosures/summary) and a
+  tokenless hcp/entries/create accepted any unrestricted admin, while a held
+  request went to the one resolved Management Client. They now accept only that
+  DID (hcp.md §4.4, "the enrolled admin DID"): another unrestricted admin is
+  permissionDenied (NotPermitted(NotManagementClient)) with an audit row, and
+  while no Management Client resolves (none configured and not exactly one
+  unrestricted admin) nobody governs.
+
+
+
 ## [0.50.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.49.0...vta-config-v0.50.0) — 2026-11-28
 
 
