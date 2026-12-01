@@ -1,0 +1,13 @@
+{
+  "id": "urn:uuid:00000000-0000-4000-8000-000000000001",
+  "issuer": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+  "recipient": "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
+  "issuedAt": "2026-12-01T00:00:00Z",
+  "threadId": "urn:uuid:00000000-0000-4000-8000-0000000000aa",
+  "type": "https://trusttasks.org/spec/hcp/entries/query/0.1",
+  "payload": {
+    "accessToken": "dGhpcyBpcyBub3QgYSByZWFsIHRva2VuIGF0IGFsbCEh",
+    "purpose": "https://registry.trustoverip.org/dtg/purpose/task-execution/1",
+    "query": "seat"
+  }
+}

@@ -49,5 +49,10 @@ cargo test -p vta-sdk --features attest-verify \
     attestation::test_quote::tests::gen_nitro_fuzz_seed -- --ignored
 ```
 
+`hcp-admission/` is written by hand: four Trust Task documents an HCP agent
+client sends with no ACL entry (a grant request, a query, a notice
+acknowledgement, a discovery request), unsigned, since the target drives the
+payload readers and not proof verification. A token in them is a placeholder.
+
 Both generators write here (`<workspace-root>/fuzz/seeds/`). The vta-sdk
 generator accepts an alternate output directory as its first argument.
