@@ -1978,6 +1978,49 @@ async fn vti_cal_120_the_vta_takes_a_device_code_grant_itself() {
     assert_eq!(fake.lock().unwrap().ms_device_polls, 3);
 }
 
+/// VTI-CAL-116, 122: removing a connector at `remove/0.2` closes its open device
+/// authorization — the device code is erased and never polled again.
+#[tokio::test]
+async fn vti_cal_116_removing_closes_an_open_device_authorization() {
+    let _g = SERIAL.lock().await;
+    let (fake, _) = start_fake().await;
+    let (state, _dir) = state().await;
+    with_microsoft_device(&state).await;
+
+    let t0 = Utc::now();
+    let (id, p) = create_device(&state).await;
+    assert_eq!(p["connector"]["state"], "awaitingUser");
+
+    let removed = ok(&handle_remove_v2(
+        &state,
+        &alice(),
+        task(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_2,
+            json!({ "connectorId": id }),
+        ),
+    )
+    .await);
+    assert_eq!(removed["connector"]["state"], "removing");
+    assert!(removed["connector"].get("deviceAuthorization").is_none());
+    assert!(
+        state
+            .external_secrets_ks
+            .get_raw(format!("secret:cconn-device:{id}"))
+            .await
+            .unwrap()
+            .is_none(),
+        "the device code is erased at once"
+    );
+
+    // The removal finishes, and the device code is never polled.
+    fake.lock().unwrap().ms_device_answers.extend(["granted"]);
+    conn::settle_one(&state, &id, t0 + Duration::seconds(30))
+        .await
+        .unwrap();
+    assert_eq!(fake.lock().unwrap().ms_device_polls, 0);
+    assert!(conn::get(&state.calendar_ks, &id).await.unwrap().is_none());
+}
+
 /// VTI-CAL-122: a refused renewal leaves the earlier grant in use; a refused or lapsed first
 /// grant needs a grant again, with the outcome's class.
 #[tokio::test]
@@ -2269,8 +2312,9 @@ async fn vti_cal_123_busy_time_from_a_private_ics_address() {
         3
     );
 
-    // Removed (through remove/0.1, the only version), with nothing left behind.
-    let removed = handle_remove(
+    // remove/0.1's connector cannot name `icsBusy`: there it is the same `notFound` as at
+    // show/0.1, and nothing is removed.
+    let at_v1 = handle_remove(
         &state,
         &alice(),
         task(
@@ -2279,7 +2323,24 @@ async fn vti_cal_123_busy_time_from_a_private_ics_address() {
         ),
     )
     .await;
+    assert_eq!(code(&at_v1), "vta/calendar/connectors/remove:notFound");
+    assert!(conn::get(&state.calendar_ks, &id).await.unwrap().is_some());
+
+    // Removed through remove/0.2, answered in the 0.2 shape, with nothing left behind.
+    let removed = handle_remove_v2(
+        &state,
+        &alice(),
+        task(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_2,
+            json!({ "connectorId": id }),
+        ),
+    )
+    .await;
     assert_eq!(body(&removed)["payload"]["connector"]["state"], "removing");
+    assert_eq!(
+        body(&removed)["payload"]["connector"]["provider"],
+        "icsBusy"
+    );
     conn::settle_one(&state, &id, Utc::now()).await.unwrap();
     assert!(conn::get(&state.calendar_ks, &id).await.unwrap().is_none());
     assert!(

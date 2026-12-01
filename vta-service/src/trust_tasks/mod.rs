@@ -3337,6 +3337,8 @@ dispatch_table! {
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_2 => calendar_connectors::handle_update_v2
         [ Mutating Metadata false ],
+    vta_sdk::trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_2 => calendar_connectors::handle_remove_v2
+        [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_1 => calendar_connectors::handle_providers_list
         [ None Metadata false ],
     // ─── Events hosted by a person (`vta/events/*`, VTI-PEV-001 – 043) ────

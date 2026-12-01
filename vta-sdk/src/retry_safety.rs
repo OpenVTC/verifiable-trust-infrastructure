@@ -680,6 +680,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
         trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_1,
         RetrySafe,
     ),
+    (
+        trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_2,
+        RetrySafe,
+    ),
     // 0.2 (VTI-CAL-119 – 126), classed as 0.1 is. A create answering a device authorization
     // is still Keyed: a repeat must not open a second, and its user code is never recorded
     // for redelivery (VTI-CAL-121) — a redelivery is absorbed with no body, never replayed.

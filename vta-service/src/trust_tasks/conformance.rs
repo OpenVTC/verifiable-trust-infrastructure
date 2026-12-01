@@ -3647,6 +3647,19 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_2,
+            checked!(
+                specs::vta::calendar::connectors::remove::v0_2::Payload,
+                specs::vta::calendar::connectors::remove::v0_2::Response,
+                json!({ "connectorId": "cconn_Ics7xk2Lw9Ks6Pm1Tq" }),
+                json!({ "connector": connector_in(
+                    "removing",
+                    json!({ "provider": "icsBusy", "coverage": [],
+                            "connectorId": "cconn_Ics7xk2Lw9Ks6Pm1Tq" }),
+                ) })
+            ),
+        ),
+        (
             uris::TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_1,
             checked!(
                 specs::vta::calendar::connectors::providers::list::v0_1::Payload,

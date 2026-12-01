@@ -446,7 +446,9 @@ pub(super) async fn handle_update_v2(
     }
 }
 
-/// `vta/calendar/connectors/remove/0.1`.
+/// `vta/calendar/connectors/remove/0.1`. Its connector cannot name `icsBusy`, so such a
+/// connector is the same `notFound` as at `show/0.1` and is removed only at 0.2.
+#[allow(deprecated)] // superseded by 0.2, still served
 pub(super) async fn handle_remove(
     state: &AppState,
     auth: &AuthClaims,
@@ -460,25 +462,33 @@ pub(super) async fn handle_remove(
         not_found: Some(t::error_codes::NOT_FOUND),
         ..Codes::default()
     };
+    if let Err(r) = v1_visible(state, auth, &doc).await {
+        return refuse(&doc, &codes, r);
+    }
     match cc::begin_remove(state, auth, &doc.payload, cc::now()).await {
-        // DIVERGENCE (VTI-CAL-116 vs `remove/0.1`'s response schema): `remove` has no 0.2,
-        // and 0.1's connector cannot name `icsBusy`, yet the principal must be able to remove
-        // one. Such a connector is removed and answered in the 0.2 connector shape, checked
-        // against that schema, until a `remove/0.2` is published (recorded in the
-        // specification's divergence register).
-        Ok(c) if c.provider == cc::Provider::IcsBusy => {
-            let body = json!({ "connector": c.to_wire() });
-            match serde_json::from_value::<spec::show::v0_2::Response>(body.clone()) {
-                Ok(_) => success_response(&doc, body),
-                Err(e) => reject_with(
-                    &doc,
-                    RejectReason::InternalError {
-                        reason: format!("connector does not match its schema: {e}"),
-                    },
-                ),
-            }
-        }
         Ok(c) => respond::<t::Response>(&doc, json!({ "connector": c.to_wire_v1() })),
+        Err(r) => refuse(&doc, &codes, r),
+    }
+}
+
+/// `vta/calendar/connectors/remove/0.2`: any connector, an `icsBusy` one included, answered
+/// in the 0.2 shape (VTI-CAL-116). Removing also closes an open device authorization
+/// (VTI-CAL-122).
+pub(super) async fn handle_remove_v2(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: Doc,
+) -> TrustTaskOutcome {
+    use spec::remove::v0_2 as t;
+    if let Err(r) = parse_payload::<t::Payload>(&doc) {
+        return r;
+    }
+    let codes = Codes {
+        not_found: Some(t::error_codes::NOT_FOUND),
+        ..Codes::default()
+    };
+    match cc::begin_remove(state, auth, &doc.payload, cc::now()).await {
+        Ok(c) => respond::<t::Response>(&doc, json!({ "connector": c.to_wire() })),
         Err(r) => refuse(&doc, &codes, r),
     }
 }
