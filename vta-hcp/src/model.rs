@@ -17,6 +17,7 @@
 //! | [`GrantRecord`] | `hcp_grants` | backed up |
 //! | [`ClientRegistration`] | `hcp_clients` | backed up |
 //! | [`TokenRecord`] | `hcp_tokens` | excluded: never restored |
+//! | [`ManagementTokenRecord`] | `hcp_tokens` | excluded: never restored |
 //! | [`Tombstone`] | `hcp_tombstones` | backed up; never removed within one store |
 //! | [`HoldRecord`] | `hcp_holds` | excluded |
 //! | [`EntryRecord`] | `hcp_entries` | backed up |
@@ -176,6 +177,26 @@ pub struct TokenRecord {
     pub grant_id: GrantId,
     /// When it was minted. It expires with its grant (hcp.md §11 decision 21).
     pub minted_at: DateTime<Utc>,
+}
+
+/// One live Management Client token, in `hcp_tokens` under
+/// `mgmt:<sha256 hex>` (hcp.md §4.4, "Management tokens"). The key is the
+/// hash; the value never holds the token. It is the credential the Management
+/// Client presents in a request's `accessToken` (HCP 3.2.3, 9.3): it names no
+/// grant, since governance and the person's own reads and writes are under
+/// none.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagementTokenRecord {
+    /// The Management Client it was minted for: the enrolled admin DID, which
+    /// must be the sender and the proven `issuer` of every request presenting
+    /// it.
+    pub management_client: Vid,
+    /// When it was minted.
+    pub minted_at: DateTime<Utc>,
+    /// When it stops being honoured
+    /// ([`crate::policy::MANAGEMENT_TOKEN_LIFETIME`] after minting).
+    pub expires_at: DateTime<Utc>,
 }
 
 /// A revoked grant, in `hcp_tombstones` under `tomb:<grantId>`. Written before

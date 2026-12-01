@@ -32,7 +32,7 @@ This crate must never depend on `vta-service`, which depends on it
 | Another `issuer` on a held thread is `permissionDenied` and leaves the hold; a changed payload is `malformedRequest` | `request::request_grant`, before any state is read for the decision |
 | Decline, timeout and an ended thread answer one `permissionDenied`; a thread never reopens | `request::request_grant` (`HoldState::Ended`, kept in `hcp_holds`) |
 | An ended thread is remembered while a resubmission on it could be answered, then forgotten with its `consent:` row (hcp.md §5.2, §10) | `request::remembered_until` (hold expiry + `policy::APPROVAL_COLLECT_WINDOW` + the resubmission window), `request::sweep_ended_holds`; run by `vta-service`'s `operations::hcp::sweep_loop` |
-| Governance answers only the enrolled admin DID, the same one a held request is put to | `ManagementAuthority::from_enrolled_admin`, given the resolved Management Client by `vta-service`'s `trust_tasks::hcp::management_authority` |
+| Governance answers only the enrolled admin DID, the same one a held request is put to, by its proof or by a Management Client token minted for it | `ManagementAuthority::from_enrolled_admin`, given the resolved Management Client by `vta-service`'s `trust_tasks::hcp::management_authority`; `management::authority` (through `trust_tasks::hcp::management_by_token`) |
 | Every change to a hold or a notice is a compare-and-set against the row read; a new hold is stored only if none exists, and withdrawn if another issuer took the thread meanwhile | `store::HcpStores::{insert_hold, replace_hold, replace_notice}`; `request::{first_submission, resubmission, issue, end}`; `notify::{attempted, end, notice_answered, expire_due}` |
 | The person's approval is spent only by a grant that is issued: a failed issue puts the hold back to pending (and the spine puts the approval back); a consent read as spent while the hold is live is held, not ended | `request::issue` (claim the hold, then audit and store, undo the claim on failure); `request::resubmission` (`ConsentStatus::Expired` before `expires_at`); `vta-service`'s `trust_tasks::hcp::handle_grants_request` |
 | The client is registered at approval, never from the request, its `issuer` VID the notice VID (question 52) | `request::record_decision`; `request::shown_client_name`, `request::operator` |
@@ -88,6 +88,24 @@ ContextWithdrawn}` changed the type of `HcpEventKind::ALL`, and
 `EntryRecord` gained `status` and `version_recorded_at`, so H1 is a breaking
 change to `vta-hcp`.
 
+Management tokens' invariants (H0, hcp.md §4.4): a Management Client token is
+minted only for a `ManagementAuthority` (`management::issue`), stored only as
+its hash under `mgmt:` in `hcp_tokens` (never restored), and honoured only by
+`management::authority` — proof, token, binding (holder == sender == proven
+issuer, before expiry, so another VID is `permissionDenied` whatever the
+token's state), expiry (`hcp:invalidToken`), then the holder still the
+enrolled Management Client; `check::sweep_ended_tokens` forgets expired ones
+too. A grant token is never found as one and the reverse, so the two
+capacities never mix (HCP 6.1.9). Only `ManagementAuthority::by_management_token`
+lets a governance request carry `accessToken` (`revoke`, `directives`). The
+Management Client's entry operations (`entry_ops::{get,revise,withdraw}_managed`)
+name entries by `entryId` only (a `ref` is `RefFromManagementClient`), see
+every state, answer the whole `Entry` and `directives: null`, author writes as
+the person, and record a get as a `context.read` with no client, so the
+disclosure summary never counts it. The `*_managed` provider methods have
+defaults; `ManagementTokenRecord` and `NotPermittedCause::RefFromManagementClient`
+are additions (the cause enum is `#[non_exhaustive]`).
+
 ## The contract other tasks build on
 
 `HcpProvider` (`src/provider.rs`), `HcpCtx` (`src/ctx.rs`), `HcpError`
@@ -109,6 +127,7 @@ method calls its task module; none delegates to `StubHcp` (`src/stub.rs`):
 | `read_audit`, `disclosures_summary` | `audit`, `disclosures`, `cursor` | A6 |
 | `set_directive` | `directives` | A7 |
 | `get_entry`, `revise_entry`, `withdraw_entry` | `entry_ops` | H1 |
+| `get_entry_managed`, `revise_entry_managed`, `withdraw_entry_managed` | `entry_ops` (with `management`) | H0, management tokens |
 | `read_own_grant`, `relinquish_grant` | `own_grant` | H1 |
 | `report_share` | `shares` | H1 |
 

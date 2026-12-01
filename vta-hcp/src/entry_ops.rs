@@ -6,10 +6,14 @@
 //!
 //! - HCP 5.2.2, 5.2.4, 5.2.5, the suite's question 6: exactly one of `ref` and
 //!   `entryId`, both or neither `malformedRequest`. Every caller here holds a
-//!   grant token, so is a Context Client (the VTA issues no Management Client
-//!   token yet, hcp.md §4.4): `entryId` is `permissionDenied`, and a `ref` must
-//!   be one disclosed to the client under the same grant
-//!   ([`crate::refs::resolve_disclosed`]).
+//!   grant token is a Context Client: `entryId` is `permissionDenied`, and a
+//!   `ref` must be one disclosed to the client under the same grant
+//!   ([`crate::refs::resolve_disclosed`]). A caller holding a Management
+//!   Client token ([`crate::management`]) is the Management Client: it names
+//!   the entry by `entryId` (a `ref` is `permissionDenied`), sees it in every
+//!   state, receives the whole `Entry` and no directives (`null`), and writes
+//!   under no grant (HCP 3.2.3, 4.2.4, 5.2.2, 9.4.2; [`get_managed`],
+//!   [`revise_managed`], [`withdraw_managed`]).
 //! - HCP 5.5, SPEC §8.2.1: an entry that does not exist, is outside the grant,
 //!   whose `ref` belongs to another grant, that is not `active`, or (get) for
 //!   which `purpose` is not approved, all answer the one `permissionDenied`, so
@@ -46,11 +50,11 @@ use std::num::NonZeroU64;
 use serde_json::{Map, Value, json};
 
 use crate::check::VerifiedGrant;
-use crate::ctx::HcpCtx;
-use crate::entries::{at, check_write, disclosure_json, use_until};
+use crate::ctx::{HcpCtx, ManagementAuthority};
+use crate::entries::{at, check_write, disclosure_json, entry_json, person_subject_id, use_until};
 use crate::error::{HcpError, NotPermittedCause, OutsideGrantCause};
 use crate::events::{self, DisclosedEntry, EventOutcome, HcpEvent, HcpEventKind};
-use crate::model::{EntryAuthorRecord, EntryRecord, EntryStatus};
+use crate::model::{EntryAuthorRecord, EntryId, EntryRecord, EntryStatus};
 use crate::refs::resolve_disclosed;
 use crate::wire::{entries_get, entries_revise, entries_withdraw};
 
@@ -399,34 +403,264 @@ pub async fn withdraw(
         .with_refs(vec![r#ref.clone()])
         .with_reason(payload.reason.as_str());
     events::record(ctx, &ev).await?;
-    let mut withdrawn = false;
-    for _ in 0..WITHDRAW_ATTEMPTS {
-        let Some(read_current) = ctx.stores().entry_for_update(&entry.id).await? else {
-            return Err(HcpError::Internal(
-                "entry vanished during a withdrawal".into(),
-            ));
-        };
-        if !read_current.record.is_active() {
-            withdrawn = true;
-            break;
-        }
-        let mut next = read_current.record.clone();
-        next.status = EntryStatus::Deleted;
-        if ctx.stores().replace_entry(&read_current, &next).await? {
-            withdrawn = true;
-            break;
-        }
-    }
-    if !withdrawn {
-        return Err(HcpError::Internal(
-            "the entry kept changing during a withdrawal".into(),
-        ));
-    }
+    mark_deleted(ctx, &entry.id).await?;
 
     read(
         "withdraw response",
         json!({
             "ref": r#ref,
+            "status": EntryStatus::Deleted.as_str(),
+            "hardDeleted": false,
+            "respondedAt": at(ctx.now()),
+        }),
+    )
+}
+
+/// Set `id` `deleted`, re-reading it while a concurrent revision changes it; a
+/// withdrawn entry stays withdrawn (question 10).
+async fn mark_deleted(ctx: &HcpCtx<'_>, id: &EntryId) -> Result<(), HcpError> {
+    for _ in 0..WITHDRAW_ATTEMPTS {
+        let Some(read_current) = ctx.stores().entry_for_update(id).await? else {
+            return Err(HcpError::Internal(
+                "entry vanished during a withdrawal".into(),
+            ));
+        };
+        if !read_current.record.is_active() {
+            return Ok(());
+        }
+        let mut next = read_current.record.clone();
+        next.status = EntryStatus::Deleted;
+        if ctx.stores().replace_entry(&read_current, &next).await? {
+            return Ok(());
+        }
+    }
+    Err(HcpError::Internal(
+        "the entry kept changing during a withdrawal".into(),
+    ))
+}
+
+// ---- the Management Client (hcp.md §4.4, "Management tokens") --------------
+
+/// The `entryId` a Management Client's request names, from its `ref` and
+/// `entryId` members: a `ref` is grant-scoped, and the Management Client holds
+/// no grant (the suite's question 6).
+fn named_id(r#ref: bool, entry_id: Option<&str>) -> Result<EntryId, HcpError> {
+    match (r#ref, entry_id) {
+        (false, Some(id)) => Ok(EntryId::new(id)),
+        (true, None) => Err(HcpError::NotPermitted(
+            NotPermittedCause::RefFromManagementClient,
+        )),
+        _ => Err(HcpError::Malformed(NAME_ONE)),
+    }
+}
+
+/// A refusal of the Management Client's act of `kind`, recorded best effort.
+async fn refused_managed<T>(
+    ctx: &HcpCtx<'_>,
+    kind: HcpEventKind,
+    entry: Option<&EntryId>,
+    err: HcpError,
+) -> Result<T, HcpError> {
+    let mut ev = HcpEvent::denied(kind, &err);
+    if let Some(id) = entry {
+        ev = ev.with_entry(id);
+    }
+    events::record_best_effort(ctx, &ev).await;
+    Err(err)
+}
+
+/// [`HcpProvider::get_entry_managed`](crate::HcpProvider::get_entry_managed):
+/// the Management Client reads an entry by its `id`, in any state, whole
+/// (HCP 4.2.4, 5.2.2, 9.4.2). Recorded as a `context.read` under no grant and
+/// for no client, so the disclosure summary, which counts disclosures to
+/// clients, never counts it.
+pub async fn get_managed(
+    ctx: &HcpCtx<'_>,
+    by: &ManagementAuthority,
+    payload: &entries_get::Payload,
+) -> Result<entries_get::Response, HcpError> {
+    let kind = HcpEventKind::ContextRead;
+    let now = ctx.now();
+    let id = match named_id(
+        payload.ref_.is_some(),
+        payload.entry_id.as_ref().map(|i| i.as_str()),
+    ) {
+        Ok(id) => id,
+        Err(e) => return refused_managed(ctx, kind, None, e).await,
+    };
+    let Some(current) = ctx.stores().entry(&id).await? else {
+        let e = HcpError::OutsideGrant(OutsideGrantCause::UnknownEntry);
+        return refused_managed(ctx, kind, Some(&id), e).await;
+    };
+    let entry = match payload.version.map(NonZeroU64::get) {
+        Some(v) if v != current.version.get() => match ctx.stores().entry_version(&id, v).await? {
+            Some(e) => e,
+            None => {
+                let e = HcpError::OutsideGrant(OutsideGrantCause::UnknownVersion);
+                return refused_managed(ctx, kind, Some(&id), e).await;
+            }
+        },
+        _ => current,
+    };
+    let whole = entry_json(ctx, &entry).await?;
+    let retrieval_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+    let person = person_subject_id(ctx, by).await?;
+
+    // Audit before answering, failing closed (VTI-AUD-003, HCP 8.1).
+    let ev = HcpEvent::new(kind, EventOutcome::Success)
+        .with_subject(person)
+        .with_entry(&entry.id)
+        .with_purpose(payload.purpose.0.clone())
+        .with_categories(entry.categories())
+        .with_version(entry.version.get())
+        .with_disclosed(
+            retrieval_id.clone(),
+            vec![DisclosedEntry::new(
+                entry.id.clone(),
+                entry.version.get(),
+                now,
+                entry.categories(),
+            )],
+        );
+    events::record(ctx, &ev).await?;
+
+    let mut response: entries_get::Response = read(
+        "managed get response",
+        json!({
+            "entry": {},
+            "retrievalId": retrieval_id,
+            "minimization": { "method": GET_METHOD },
+            "directives": Value::Null,
+            "respondedAt": at(now),
+        }),
+    )?;
+    // The `anyOf` member is set by its branch: the whole `Entry` (as
+    // `entries::respond` does for a create).
+    let mut entry_out = entries_get::ResponseEntry::default();
+    entry_out.subtype_1 = Some(read("managed get entry", whole)?);
+    response.entry = entry_out;
+    Ok(response)
+}
+
+/// [`HcpProvider::revise_entry_managed`](crate::HcpProvider::revise_entry_managed):
+/// the Management Client writes the next version of an `active` entry, named
+/// by `id`, under no grant (HCP 5.2.4). The same compare-and-set, write rules
+/// and audit as a client's revision; the version's author is the person.
+pub async fn revise_managed(
+    ctx: &HcpCtx<'_>,
+    by: &ManagementAuthority,
+    payload: &entries_revise::Payload,
+) -> Result<entries_revise::Response, HcpError> {
+    let kind = HcpEventKind::ContextRevised;
+    let now = ctx.now();
+    let id = match named_id(
+        payload.ref_.is_some(),
+        payload.entry_id.as_ref().map(|i| i.as_str()),
+    ) {
+        Ok(id) => id,
+        Err(e) => return refused_managed(ctx, kind, None, e).await,
+    };
+    let current = match ctx.stores().entry(&id).await? {
+        Some(e) if e.is_active() => e,
+        _ => {
+            let e = HcpError::OutsideGrant(OutsideGrantCause::UnknownEntry);
+            return refused_managed(ctx, kind, Some(&id), e).await;
+        }
+    };
+    if payload.expected_version != current.version {
+        return refused_managed(ctx, kind, Some(&id), HcpError::VersionConflict).await;
+    }
+    let write_json = revised_write(&current, payload)?;
+    if let Err(e) = check_write(&write_json) {
+        return refused_managed(ctx, kind, Some(&id), e).await;
+    }
+    let write = match serde_json::from_value(write_json) {
+        Ok(w) => w,
+        Err(_) => {
+            let e = HcpError::Malformed("the revision does not make a valid entry");
+            return refused_managed(ctx, kind, Some(&id), e).await;
+        }
+    };
+    let Some(read_current) = ctx.stores().entry_for_update(&id).await? else {
+        let e = HcpError::OutsideGrant(OutsideGrantCause::UnknownEntry);
+        return refused_managed(ctx, kind, Some(&id), e).await;
+    };
+    if read_current.record.version != current.version || !read_current.record.is_active() {
+        return refused_managed(ctx, kind, Some(&id), HcpError::VersionConflict).await;
+    }
+    let version = current.version.saturating_add(1);
+    let revised = EntryRecord {
+        id: current.id.clone(),
+        version,
+        write,
+        author: EntryAuthorRecord::Person {
+            admin: by.admin().clone(),
+        },
+        created_at: current.created_at,
+        version_recorded_at: Some(now),
+        status: EntryStatus::Active,
+    };
+    let person = person_subject_id(ctx, by).await?;
+
+    // Audit before the change, failing closed (VTI-AUD-003, HCP 8.1).
+    let ev = HcpEvent::new(kind, EventOutcome::Success)
+        .with_subject(person)
+        .with_entry(&current.id)
+        .with_categories(current.categories())
+        .with_version(version.get())
+        .with_reason(payload.reason.as_str());
+    events::record(ctx, &ev).await?;
+    if !ctx.stores().revise_entry(&read_current, &revised).await? {
+        return refused_managed(ctx, kind, Some(&id), HcpError::VersionConflict).await;
+    }
+
+    let mut entry_out = entries_revise::ResponseEntry::default();
+    entry_out.subtype_1 = Some(read(
+        "managed revise entry",
+        entry_json(ctx, &revised).await?,
+    )?);
+    let mut response: entries_revise::Response =
+        read("managed revise response", json!({ "entry": {} }))?;
+    response.entry = entry_out;
+    Ok(response)
+}
+
+/// [`HcpProvider::withdraw_entry_managed`](crate::HcpProvider::withdraw_entry_managed):
+/// the Management Client sets an entry, named by `id`, `deleted` (HCP 5.2.5,
+/// 9.4.5); never a hard delete, and a repeat succeeds and is audited again
+/// (question 10).
+pub async fn withdraw_managed(
+    ctx: &HcpCtx<'_>,
+    by: &ManagementAuthority,
+    payload: &entries_withdraw::Payload,
+) -> Result<entries_withdraw::Response, HcpError> {
+    let kind = HcpEventKind::ContextWithdrawn;
+    let id = match named_id(
+        payload.ref_.is_some(),
+        payload.entry_id.as_ref().map(|i| i.as_str()),
+    ) {
+        Ok(id) => id,
+        Err(e) => return refused_managed(ctx, kind, None, e).await,
+    };
+    let Some(entry) = ctx.stores().entry(&id).await? else {
+        let e = HcpError::OutsideGrant(OutsideGrantCause::UnknownEntry);
+        return refused_managed(ctx, kind, Some(&id), e).await;
+    };
+    let person = person_subject_id(ctx, by).await?;
+
+    // Audit before the change, failing closed (VTI-AUD-003, HCP 8.1).
+    let ev = HcpEvent::new(kind, EventOutcome::Success)
+        .with_subject(person)
+        .with_entry(&entry.id)
+        .with_categories(entry.categories())
+        .with_reason(payload.reason.as_str());
+    events::record(ctx, &ev).await?;
+    mark_deleted(ctx, &entry.id).await?;
+
+    read(
+        "managed withdraw response",
+        json!({
+            "entryId": entry.id.as_str(),
             "status": EntryStatus::Deleted.as_str(),
             "hardDeleted": false,
             "respondedAt": at(ctx.now()),

@@ -13,6 +13,11 @@ use crate::wire::grants_request;
 /// The longest a temporary grant may last (HCP 6.1.3).
 pub const MAX_TEMPORARY_GRANT: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How long a Management Client token is honoured after it is minted
+/// (hcp.md §4.4, "Management tokens"). Short, like the VTA's own access
+/// tokens: the Management Client mints another rather than holding one long.
+pub const MANAGEMENT_TOKEN_LIFETIME: Duration = Duration::from_secs(60 * 60);
+
 /// The most entries a query returns, whatever `maxEntries` asks (hcp.md §6).
 pub const MAX_ENTRIES_CAP: u64 = 20;
 

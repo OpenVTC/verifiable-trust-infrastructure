@@ -368,9 +368,9 @@ the HCP editors whether such a proof counts as those credentials (question 56,
 one of the three it lists as most important, cross-referring questions 22, 37
 and 53); question 37 asks whether governance may travel off HCP's HTTP Binding
 at all. HCP otherwise reserves governance to a Management Client holding an HCP
-credential (HCP 3.2.3, 5.4, 6.1.9). V1 adds dedicated opaque management tokens;
-until then the VTA relies on the suite's assumption, and the departure from
-HCP's token model is recorded (§12).
+credential (HCP 3.2.3, 5.4, 6.1.9). The VTA keeps the suite's assumption, and
+adds dedicated management tokens beside it (below); the departure from HCP's
+token model is recorded (§12).
 
 **The person's own `subject.id`.** Each party sees the Context Subject only
 through its own pseudonym (HCP 3.4), and the suite's `hcp/entries/create`
@@ -405,6 +405,48 @@ VTA's reading, pending HCP confirmation; the proposed suite question is in the
 Keyring's own governance tasks are **never held** for consent in V0: each is
 the person's own act, authenticated as above, and only `hcp/grants/request`
 from a Context Client is held (§5).
+
+**Management tokens (H0).** HCP makes the capacity "a property of the
+credentials presented, not of the software" (HCP 3.2.3), and
+`hcp/entries/{get,revise,withdraw}` REQUIRE `accessToken`: a Management Client
+names an entry there by its `id` (HCP 5.2.2, 9.4.2), which it can do only by
+presenting a Management Client's credential. So the VTA keeps a second kind of
+token (`vta_hcp::management`):
+
+- **Opaque and hashed** as a grant token is (decision 5): 256 bits, only the
+  SHA-256 kept, in `hcp_tokens` under `mgmt:` (a `ManagementTokenRecord`:
+  holder, minted, expires), excluded from backup, so never restored.
+- **Minted only for the Management Client** (`management::issue` takes a
+  `ManagementAuthority`, built only for the enrolled admin DID, proven), for
+  `MANAGEMENT_TOKEN_LIFETIME` (one hour); swept with the grant tokens
+  (`check::sweep_ended_tokens`).
+- **Checked like a grant token** (`management::authority`): proof, token,
+  binding (sender and proven `issuer` are the holder — another VID is
+  `permissionDenied` and a security alert, whatever the token's state,
+  question 49), expiry (`hcp:invalidToken`); then the holder must still be the
+  resolved Management Client, and the spine also requires the admin role through
+  `act_scope()` (`trust_tasks::hcp::management_by_token`). A grant token is
+  never found as one, so it goes on to the per-request check; a management token
+  is never found by the per-request check, so it is no Context Client's.
+- **What it opens:** `hcp/entries/{get,revise,withdraw}` by `entryId`
+  (`entry_ops::{get,revise,withdraw}_managed`): the entry in any state, the
+  whole `Entry`, `directives` null, writes authored by the person under no
+  grant, the same compare-and-set and audit as a client's (a get is a
+  `context.read` for no client, so the disclosure summary never counts it); a
+  `ref` from the Management Client is `permissionDenied`. Every governance
+  task and `hcp/entries/create` accept it as well as the proof alone; a
+  Context Client's token there is still refused (`ContextClientOnGovernance`).
+  The provider's own check is `ManagementAuthority::by_management_token`.
+- **Not yet issuable over the wire.** No suite task issues a Management
+  Client token ("no HCP operation issues a Management Client token", question
+  56), and the VTA does not invent one (§12). Until a task carries
+  `management::issue`, Keyring keeps governing by proof alone and cannot reach
+  the three entry tasks by `entryId`. Two ways to close it, both specification
+  work in dtgwg-trust-tasks-tf first: a task that issues the token to the
+  proven Management Client, or extending question 56's assumption to
+  `hcp/entries/{get,revise,withdraw}` (`accessToken` OPTIONAL for a
+  proof-authenticated enrolled Management Client), which needs no token at
+  all.
 
 ### 4.5 Configuration (`[hcp]`)
 
@@ -929,7 +971,7 @@ carries it.
 | 4 | **The hold is `trust-task-next-step`**, never an error | HCP treats a pending request as a state, not a failure |
 | 5 | **Opaque, hashed, sender-bound tokens**; `hcp/*` refused over REST until REST carries an `issuer` proof | Sender binding holds only where the transport authenticates the sender |
 | 6 | **No-ACL admission through a counterparty hook**, never `PUBLIC_URIS` | §4.3 |
-| 7 | **Management by DID-proven request** in V0: no `accessToken`, the proven `issuer` must be the enrolled admin DID; management tokens in V1 | §4.4: there is no session token on Keyring's path to reuse; `accessToken` is OPTIONAL on the 18 governance requests and `hcp/entries/create`, the suite's working assumption, pending HCP confirmation (question 56) |
+| 7 | **Management by DID-proven request** in V0: no `accessToken`, the proven `issuer` must be the enrolled admin DID; management tokens beside it from H0 (§4.4), not yet issuable over the wire | §4.4: there is no session token on Keyring's path to reuse; `accessToken` is OPTIONAL on the 18 governance requests and `hcp/entries/create`, the suite's working assumption, pending HCP confirmation (question 56) |
 | 8 | **Revocation exempt from rate limits**, as a code-level list with a census | HCP's MUST protects the person; a hidden exception would be worse than a recorded one |
 | 9 | **Purpose IRIs in the Trust Over IP DTG registry** (`trustoverip/dtgwg-vsc-registry`), at `https://registry.trustoverip.org/dtg/purpose/<name>/<n>`; the entries are drafts in the registry's review; the VTA reads them from configuration | A shared, governed vocabulary beside the registry's `/dtg/vsc/`; a rename in review is a configuration change |
 | 10 | **Register the client at the person's first approval**; operator from VTA configuration; the `issuer` VID recorded as its notice VID | The smallest reading that keeps the agent out of the ACL; no new wire specification. It departs from `hcp/grants/request`'s MUST refuse an unregistered `issuer`, a divergence the suite records as the demo's (question 52) |
@@ -980,7 +1022,7 @@ Three registers hold them:
 | A Context Client acts with no ACL entry, through a zero-authority hook | VTI-ACL-001 | Appendix F |
 | `hcp/grants/revoke` exempt from the operation budget | VTI-TRN-029 | Appendix F |
 | `hcp/grants/relinquish` is never conditioned by the policy gate, but stays bounded by the budget for senders without standing (the agent has none), so a throttled relinquishment can be refused `unavailable` | `hcp/grants/relinquish` 0.1, Errors (MUST NOT refuse it for throttling); HCP 6.2.1 | This note (H1); exempting a sender without standing from its budget would let a stranger spend it (VTI-TRN-029), so the gap stands until relinquishment has a bound of its own |
-| A Management Client's `hcp/entries/{get,revise,withdraw}` by `entryId` is not served: those tasks require `accessToken`, and the VTA issues the Management Client no token (V0's DID-proven management), so every caller is a Context Client and `entryId` is `permissionDenied` | `hcp/entries/{get,revise,withdraw}` 0.1, Request | This note (H1); closed by management tokens (H0) |
+| A Management Client's `hcp/entries/{get,revise,withdraw}` by `entryId` is served to a Management Client token (H0, §4.4), but no task issues one, so Keyring cannot reach them yet | `hcp/entries/{get,revise,withdraw}` 0.1, Request; question 56 ("no HCP operation issues a Management Client token") | This note (§4.4); needs a suite task that issues the token, or `accessToken` OPTIONAL on these three for a proof-authenticated Management Client (dtgwg-trust-tasks-tf first) |
 | Management by DID-proven request, not an HCP token (V0) | HCP 1.6, 5.4 | Appendix F; the suite's working assumption, questions 56 and 37 |
 | `hcp/*` refused over REST (V0), so the decision depends on the transport | VTI-TRN-002, VTI-OPS-092 | Appendix F |
 | A token is bound to the `issuer` VID, and every token-carrying request needs a proof | HCP 9.3, a plain Bearer token (stricter) | Suite carriage rule; questions 22 and 53 |

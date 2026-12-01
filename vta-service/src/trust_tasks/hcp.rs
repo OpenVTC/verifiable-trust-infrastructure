@@ -34,8 +34,9 @@
 //! | `hcp/entries/query` | the agent client, no ACL entry | the per-request check ([`vta_hcp::check::verify_grant`]) on its token |
 //! | the `hcp/grants/revoked` acknowledgement | the agent client, no ACL entry | none ([`is_context_client_task`]) |
 //! | `hcp/entries/create` with no `accessToken` | Keyring, the admin DID | the admin role through `act_scope()`, then [`ManagementAuthority::from_enrolled_admin`] against the resolved Management Client ([`management_client`], hcp.md §4.4) |
-//! | `hcp/entries/create` with an `accessToken` | a client under a grant | the per-request check |
-//! | `hcp/grants/revoke`, `hcp/audit/read`, `hcp/disclosures/summary`, `hcp/directives/set` | Keyring, the admin DID | the admin role, no `accessToken`, [`ManagementAuthority`] against the resolved Management Client — the DID a held request is put to, and no other admin |
+//! | `hcp/entries/create` with an `accessToken` | a client under a grant, or Keyring with a Management Client token | the per-request check, or [`management_by_token`] |
+//! | `hcp/entries/{get,revise,withdraw}` | the agent client under a grant, or Keyring with a Management Client token (by `entryId`) | the per-request check, or [`management_by_token`] |
+//! | `hcp/grants/revoke`, `hcp/audit/read`, `hcp/disclosures/summary`, `hcp/directives/set` | Keyring, the admin DID | the admin role and [`ManagementAuthority`] against the resolved Management Client — the DID a held request is put to, and no other admin — proven by the request alone, or by a Management Client token in `accessToken` ([`management_by_token`]); a Context Client's token is refused |
 //!
 //! The agent client holds no ACL entry: an entry confers authority under
 //! VTI-ACL-001, and its authority is meant to be the grant and nothing else.
@@ -443,6 +444,44 @@ async fn management_authority(
         Err(e) => return Err(e),
     };
     ManagementAuthority::from_enrolled_admin(origin, &Vid::new(enrolled))
+}
+
+/// The Management Client a presented token makes the requester, if it is a
+/// Management Client token at all (hcp.md §4.4, "Management tokens"):
+/// `Ok(None)` for any other token, which the caller treats as it always has.
+///
+/// A Management Client token is honoured only from the DID it was minted for,
+/// proven, while that DID is the resolved Management Client
+/// ([`vta_hcp::management::authority`]), and, as for the proof-only path, only
+/// with the admin role through `act_scope()`. The Management Client is
+/// resolved only for a token that is one, so a Context Client's request costs
+/// no ACL listing.
+async fn management_by_token(
+    state: &AppState,
+    auth: &AuthClaims,
+    ctx: &HcpCtx<'_>,
+    token: &AccessToken,
+) -> Result<Option<ManagementAuthority>, HcpError> {
+    if ctx
+        .stores()
+        .management_token(&token.hash())
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let enrolled = match management_client(state).await {
+        Ok(did) => Some(Vid::new(did)),
+        Err(HcpError::SubjectUnavailable) => None,
+        Err(e) => return Err(e),
+    };
+    let by = vta_hcp::management::authority(ctx, token, enrolled.as_ref()).await?;
+    if by.is_some() && !auth.is_super_admin() {
+        return Err(HcpError::NotPermitted(
+            NotPermittedCause::NotManagementClient,
+        ));
+    }
+    Ok(by)
 }
 
 /// Hex SHA-256 of the payload's canonical JSON (RFC 8785): the hold's identity
@@ -910,21 +949,28 @@ pub(super) async fn handle_entries_create(
         },
         Some(presented) => {
             let token = AccessToken::presented(presented);
-            let mut verified = None;
-            for category in &payload.classification.categories {
-                match verify_grant(&ctx, &token, &Demand::write(category.to_string())).await {
-                    Ok(g) => verified = verified.or(Some(g)),
-                    Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+            match management_by_token(state, auth, &ctx, &token).await {
+                Ok(Some(by)) => EntryAuthor::Person(by),
+                Ok(None) => {
+                    let mut verified = None;
+                    for category in &payload.classification.categories {
+                        match verify_grant(&ctx, &token, &Demand::write(category.to_string())).await
+                        {
+                            Ok(g) => verified = verified.or(Some(g)),
+                            Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+                        }
+                    }
+                    match verified {
+                        Some(g) => EntryAuthor::Grant(Box::new(g)),
+                        None => {
+                            return to_wire(
+                                &doc,
+                                &HcpError::Malformed("an entry names at least one category"),
+                            );
+                        }
+                    }
                 }
-            }
-            match verified {
-                Some(g) => EntryAuthor::Grant(Box::new(g)),
-                None => {
-                    return to_wire(
-                        &doc,
-                        &HcpError::Malformed("an entry names at least one category"),
-                    );
-                }
+                Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
             }
         }
     };
@@ -951,33 +997,39 @@ pub(super) async fn handle_entries_create(
     }
 }
 
-/// The governance tasks' common gate (hcp.md §4.4): the Management Client, with
-/// no `accessToken` (a Context Client's token is refused whatever it names:
-/// `hcp/grants/revoke`, "Authorization").
+/// The governance tasks' common gate (hcp.md §4.4): the Management Client,
+/// proven by the request alone (no `accessToken`, the suite's question 56) or
+/// presenting a Management Client token ([`management_by_token`]). A Context
+/// Client's token is refused whatever it names (HCP 6.1.9; `hcp/grants/revoke`,
+/// "Authorization").
 async fn governance(
     state: &AppState,
     auth: &AuthClaims,
     ctx: &HcpCtx<'_>,
     doc: &TrustTask<Value>,
-    carries_token: bool,
+    presented: Option<&str>,
 ) -> Result<ManagementAuthority, TrustTaskOutcome> {
     if let Some(out) = refuse_unbound(state, ctx, doc).await {
         return Err(out);
     }
-    let by = match management_authority(state, auth, ctx.origin()).await {
-        Ok(by) => by,
-        Err(e) => return Err(refuse(state, ctx, doc, e).await),
-    };
-    if carries_token {
-        return Err(refuse(
-            state,
-            ctx,
-            doc,
-            HcpError::NotPermitted(NotPermittedCause::ContextClientOnGovernance),
-        )
-        .await);
+    if let Some(presented) = presented {
+        let token = AccessToken::presented(presented);
+        return match management_by_token(state, auth, ctx, &token).await {
+            Ok(Some(by)) => Ok(by),
+            Ok(None) => Err(refuse(
+                state,
+                ctx,
+                doc,
+                HcpError::NotPermitted(NotPermittedCause::ContextClientOnGovernance),
+            )
+            .await),
+            Err(e) => Err(refuse_token(state, ctx, doc, &token, e).await),
+        };
     }
-    Ok(by)
+    match management_authority(state, auth, ctx.origin()).await {
+        Ok(by) => Ok(by),
+        Err(e) => Err(refuse(state, ctx, doc, e).await),
+    }
 }
 
 /// `hcp/grants/revoke/0.1` (HCP 6.2): the Management Client revokes a grant.
@@ -995,7 +1047,15 @@ pub(super) async fn handle_grants_revoke(
     let origin = origin_of(auth, &doc);
     let policy = live_policy(state).await;
     let ctx = ctx(state, &policy, &origin);
-    let by = match governance(state, auth, &ctx, &doc, payload.access_token.is_some()).await {
+    let by = match governance(
+        state,
+        auth,
+        &ctx,
+        &doc,
+        payload.access_token.as_ref().map(|t| t.as_str()),
+    )
+    .await
+    {
         Ok(by) => by,
         Err(out) => return out,
     };
@@ -1255,7 +1315,15 @@ pub(super) async fn handle_audit_read(
     let origin = origin_of(auth, &doc);
     let policy = live_policy(state).await;
     let ctx = ctx(state, &policy, &origin);
-    let by = match governance(state, auth, &ctx, &doc, payload.access_token.is_some()).await {
+    let by = match governance(
+        state,
+        auth,
+        &ctx,
+        &doc,
+        payload.access_token.as_ref().map(|t| t.as_str()),
+    )
+    .await
+    {
         Ok(by) => by,
         Err(out) => return out,
     };
@@ -1304,7 +1372,15 @@ pub(super) async fn handle_disclosures_summary(
     let origin = origin_of(auth, &doc);
     let policy = live_policy(state).await;
     let ctx = ctx(state, &policy, &origin);
-    let by = match governance(state, auth, &ctx, &doc, payload.access_token.is_some()).await {
+    let by = match governance(
+        state,
+        auth,
+        &ctx,
+        &doc,
+        payload.access_token.as_ref().map(|t| t.as_str()),
+    )
+    .await
+    {
         Ok(by) => by,
         Err(out) => return out,
     };
@@ -1339,7 +1415,15 @@ pub(super) async fn handle_directives_set(
     let origin = origin_of(auth, &doc);
     let policy = live_policy(state).await;
     let ctx = ctx(state, &policy, &origin);
-    let by = match governance(state, auth, &ctx, &doc, payload.access_token.is_some()).await {
+    let by = match governance(
+        state,
+        auth,
+        &ctx,
+        &doc,
+        payload.access_token.as_ref().map(|t| t.as_str()),
+    )
+    .await
+    {
         Ok(by) => by,
         Err(out) => return out,
     };
@@ -1406,6 +1490,21 @@ pub(super) async fn handle_entries_get(
         return out;
     }
     let token = AccessToken::presented(&payload.access_token);
+    match management_by_token(state, auth, &ctx, &token).await {
+        Ok(Some(by)) => {
+            return match state
+                .hcp
+                .provider
+                .get_entry_managed(&ctx, &by, &payload)
+                .await
+            {
+                Ok(response) => success_response(&doc, response),
+                Err(e) => to_wire(&doc, &e),
+            };
+        }
+        Ok(None) => {}
+        Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+    }
     let grant =
         match verify_grant(&ctx, &token, &Demand::read(None, payload.purpose.0.clone())).await {
             Ok(g) => g,
@@ -1435,6 +1534,21 @@ pub(super) async fn handle_entries_revise(
         return out;
     }
     let token = AccessToken::presented(&payload.access_token);
+    match management_by_token(state, auth, &ctx, &token).await {
+        Ok(Some(by)) => {
+            return match state
+                .hcp
+                .provider
+                .revise_entry_managed(&ctx, &by, &payload)
+                .await
+            {
+                Ok(response) => success_response(&doc, response),
+                Err(e) => to_wire(&doc, &e),
+            };
+        }
+        Ok(None) => {}
+        Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+    }
     let grant = match verify_grant(&ctx, &token, &Demand::write_any()).await {
         Ok(g) => g,
         Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
@@ -1468,6 +1582,21 @@ pub(super) async fn handle_entries_withdraw(
         return out;
     }
     let token = AccessToken::presented(&payload.access_token);
+    match management_by_token(state, auth, &ctx, &token).await {
+        Ok(Some(by)) => {
+            return match state
+                .hcp
+                .provider
+                .withdraw_entry_managed(&ctx, &by, &payload)
+                .await
+            {
+                Ok(response) => success_response(&doc, response),
+                Err(e) => to_wire(&doc, &e),
+            };
+        }
+        Ok(None) => {}
+        Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+    }
     let grant = match verify_grant(&ctx, &token, &Demand::write_any()).await {
         Ok(g) => g,
         Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,

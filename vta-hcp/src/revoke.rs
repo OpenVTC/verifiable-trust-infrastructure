@@ -108,7 +108,7 @@ pub async fn revoke_grant(
 ) -> Result<RevokeOutcome, HcpError> {
     let grant_id = GrantId::new(payload.grant_id.to_string());
     let stores = ctx.stores();
-    if payload.access_token.is_some() {
+    if payload.access_token.is_some() && !by.by_management_token() {
         return refuse(ctx, &grant_id, NotPermittedCause::ContextClientOnGovernance).await;
     }
     let Some(grant) = stores.grant(&grant_id).await? else {

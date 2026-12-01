@@ -235,8 +235,9 @@ by raising a count or growing an allowlist.
     response_record_census}.rs`, `vta-sdk/src/{trust_tasks,retry_safety}.rs`,
     `vti-mcp-common/src/guard.rs`.
   - Not yet: the HTTP carriage (A10), purpose IRIs from the registry,
-    persistent grants, a notice service on the agent's DID, Go interop, and a
-    Management Client's `entryId` path (management tokens, H0).
+    persistent grants, a notice service on the agent's DID, Go interop. The
+    Management Client's `entryId` path came with management tokens (H0,
+    [hcp.md](hcp.md) §4.4), not yet issuable over the wire.
   - Deps: A2, A4, A5, A7, A8.
 
 - [x] **A8 — Spine wiring.**

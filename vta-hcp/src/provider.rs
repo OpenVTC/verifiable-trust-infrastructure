@@ -366,6 +366,46 @@ pub trait HcpProvider: Send + Sync {
         Err(not_served("hcp/entries/withdraw"))
     }
 
+    /// `hcp/entries/get` from the Management Client (H0, management tokens):
+    /// an entry by its `id`, in any state, whole, with no directives
+    /// (HCP 4.2.4, 5.2.2, 9.4.2).
+    ///
+    /// The Management Client methods default to `internalError`, so adding
+    /// them breaks no other implementation.
+    async fn get_entry_managed(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &entries_get::Payload,
+    ) -> Result<entries_get::Response, HcpError> {
+        let _ = (ctx, by, payload);
+        Err(not_served("hcp/entries/get by entryId"))
+    }
+
+    /// `hcp/entries/revise` from the Management Client: the next version of
+    /// an entry named by `id`, under no grant (HCP 5.2.4).
+    async fn revise_entry_managed(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &entries_revise::Payload,
+    ) -> Result<entries_revise::Response, HcpError> {
+        let _ = (ctx, by, payload);
+        Err(not_served("hcp/entries/revise by entryId"))
+    }
+
+    /// `hcp/entries/withdraw` from the Management Client: the entry named by
+    /// `id` becomes `deleted` (HCP 5.2.5).
+    async fn withdraw_entry_managed(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &entries_withdraw::Payload,
+    ) -> Result<entries_withdraw::Response, HcpError> {
+        let _ = (ctx, by, payload);
+        Err(not_served("hcp/entries/withdraw by entryId"))
+    }
+
     /// `hcp/grants/read-own` (H1): the grant the client acts under, with its
     /// directives (HCP 5.2.6).
     async fn read_own_grant(

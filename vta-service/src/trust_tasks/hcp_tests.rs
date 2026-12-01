@@ -876,6 +876,148 @@ async fn hcp_4_4_a_governance_task_with_a_token_is_permission_denied() {
     );
 }
 
+// ---- Management Client tokens (H0) ------------------------------------------
+
+/// A Management Client token for the admin DID, minted through the provider
+/// (no task issues one yet: hcp.md §12).
+async fn management_token(vta: &Vta) -> String {
+    let origin = vta_hcp::RequestOrigin::new(
+        vta_hcp::Vid::new(did(ADMIN)),
+        Some(vta_hcp::Vid::new(did(ADMIN))),
+        vta_hcp::Transport::Didcomm,
+        "urn:uuid:00000000-0000-4000-8000-0000000000ad",
+        None,
+    );
+    let policy = hcp::live_policy(&vta.state).await;
+    let ctx = hcp::ctx(&vta.state, &policy, &origin);
+    let by =
+        vta_hcp::ManagementAuthority::from_enrolled_admin(&origin, &vta_hcp::Vid::new(did(ADMIN)))
+            .unwrap();
+    let issued = vta_hcp::management::issue(&ctx, &by).await.unwrap();
+    issued.token.expose().to_owned()
+}
+
+/// HCP 3.2.3, 5.2.2, 5.2.4, 5.2.5, 9.4.2 (hcp.md §4.4, "Management tokens"):
+/// Keyring, presenting a Management Client token, gets, revises and withdraws
+/// the person's entry by its `entryId` over DIDComm, and receives the whole
+/// `Entry`.
+#[tokio::test]
+async fn hcp_4_4_the_management_client_gets_revises_and_withdraws_by_entry_id() {
+    let vta = vta().await;
+    let create = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        entry(None),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &create).await;
+    let id = reply
+        .pointer("/payload/entry/id")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("created: {reply}"))
+        .to_owned();
+    let token = management_token(&vta).await;
+
+    let get = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_GET_0_1,
+        json!({ "entryId": id, "purpose": PURPOSE, "accessToken": token }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &get).await;
+    assert!(code(&reply).is_none(), "get: {reply}");
+    assert_eq!(reply["payload"]["entry"]["id"], id.as_str());
+    assert_eq!(reply["payload"]["directives"], Value::Null);
+
+    let revise = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_REVISE_0_1,
+        json!({
+            "entryId": id,
+            "expectedVersion": 1,
+            "content": { "profile": vta_hcp::stub::fixtures::TEXT_PROFILE, "value": "Vegan" },
+            "reason": "The person changed it.",
+            "accessToken": token,
+        }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &revise).await;
+    assert!(code(&reply).is_none(), "revise: {reply}");
+    assert_eq!(reply["payload"]["entry"]["content"]["value"], "Vegan");
+
+    let withdraw = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_WITHDRAW_0_1,
+        json!({ "entryId": id, "reason": "Forget it.", "accessToken": token }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &withdraw).await;
+    assert!(code(&reply).is_none(), "withdraw: {reply}");
+    assert_eq!(reply["payload"]["entryId"], id.as_str());
+    assert_eq!(reply["payload"]["status"], "deleted");
+}
+
+/// HCP 3.2.3 (question 56): the Management Client may govern with its token
+/// as well as by its proof alone.
+#[tokio::test]
+async fn hcp_4_4_the_management_client_governs_with_its_token() {
+    let vta = vta().await;
+    let (_, grant_id) = grant(&vta, "urn:uuid:thread-gov-mgmt").await;
+    let token = management_token(&vta).await;
+    for (uri, payload) in [
+        (
+            uris::TASK_HCP_AUDIT_READ_0_1,
+            json!({ "accessToken": token }),
+        ),
+        (
+            uris::TASK_HCP_GRANTS_REVOKE_0_1,
+            json!({ "grantId": grant_id, "accessToken": token }),
+        ),
+    ] {
+        let doc = document(&vta, ADMIN, uri, payload, None);
+        let reply = didcomm(&vta, ADMIN, &doc).await;
+        assert!(code(&reply).is_none(), "{uri}: {reply}");
+    }
+    assert!(
+        vta.state
+            .hcp
+            .stores
+            .tombstone(&vta_hcp::model::GrantId::new(grant_id))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// Questions 22, 49: a Management Client token presented by another VID —
+/// the agent client — is `permissionDenied` and a security alert, and its
+/// `entryId` reaches nothing.
+#[tokio::test]
+async fn hcp_question_49_a_management_token_from_the_agent_is_permission_denied() {
+    let vta = vta().await;
+    let token = management_token(&vta).await;
+    let doc = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_GET_0_1,
+        json!({
+            "entryId": "urn:uuid:00000000-0000-4000-8000-000000000001",
+            "purpose": PURPOSE,
+            "accessToken": token,
+        }),
+        None,
+    );
+    let reply = tsp(&vta, AGENT, &doc).await;
+    assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
+    let row = denied_row(&vta, HcpEventKind::ContextRead).await;
+    assert_eq!(row.event.refusal.as_deref(), Some("WrongClient"));
+    assert!(row.event.security_alert);
+}
+
 // ---- directives (A7) ------------------------------------------------------------
 
 fn directive(categories: Option<&[&str]>) -> Value {
@@ -1606,9 +1748,10 @@ async fn hcp_8_3_a_context_client_is_refused_the_audit_log_and_the_summary() {
             .find(|r| r.action == "task.refused")
             .unwrap_or_else(|| panic!("{uri}: a task.refused row: {rows:?}"));
         assert_eq!(row.resource.as_deref(), Some(uri));
+        // A Context Client's token on a governance task (HCP 6.1.9).
         assert_eq!(
             row.detail.as_deref(),
-            Some("NotPermitted(NotManagementClient)")
+            Some("NotPermitted(ContextClientOnGovernance)")
         );
     }
     assert_eq!(index(&vta).await.len(), before, "no hcp.* event for a read");

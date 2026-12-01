@@ -86,6 +86,7 @@ pub mod entries;
 pub mod entry_ops;
 pub mod error;
 pub mod events;
+pub mod management;
 pub mod model;
 pub mod notify;
 pub mod own_grant;
@@ -109,6 +110,8 @@ mod directives_tests;
 mod entries_tests;
 #[cfg(test)]
 mod entry_ops_tests;
+#[cfg(test)]
+mod management_tests;
 #[cfg(test)]
 mod own_grant_tests;
 #[cfg(test)]
