@@ -752,3 +752,24 @@ find-a-time hosted by a person across communities.
     the event's roster setting (counts only on `hidden`, the PCS tag on `anonymous`).
 24. **A speaker is named only after accepting**, by their own signed act (as team-page hosts,
     VTI-BKG-061), and may speak as a persona.
+
+## Calendar connectors: who registers the OAuth clients (changed 2026-12-01)
+
+Calendar connectors (VTI-CAL-100 – 118, `docs/02-vta/calendar.md`) were first built on the
+decision that **each operator registers its own** Google and Microsoft OAuth clients — no shared
+client identity across VTAs. The owner reversed that on 2026-12-01: the VTA now ships **built-in
+clients OpenVTC publishes**, the way a desktop calendar application ships its publisher's client,
+so a principal connects by signing in and no operator must register anything first. An operator's
+own clients still come first and override the built-ins, and `builtin_clients = false` turns them
+off.
+
+Why: per-operator registration made the feature unusable for most people — every operator had to
+create a Google Cloud project, pass Google's verification for a sensitive scope, and keep it up,
+before anyone could connect a calendar. Logging into the provider as the user from the VTA (a
+stored password, or driving the website) was rejected: providers block it, it breaks their terms,
+and it would hand the VTA the whole account. The built-in clients keep OAuth's narrow, revocable,
+per-user grant and move the one-off registration to OpenVTC
+(`docs/04-reference/openvtc-oauth-clients.md`). One limit: Google's Web client for the browser
+extension has a confidential secret, so a built-in one ships only if the maintainers accept
+publishing it; otherwise the extension uses an operator's Web client, and `pnm` the built-in
+Desktop client.

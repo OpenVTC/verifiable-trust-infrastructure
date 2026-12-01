@@ -285,6 +285,9 @@ How to operate and integrate against a VTC.
 - **[Health probes](04-reference/health-probes.md)** — `/livez`,
   `/readyz` and `/health` on the VTA and VTC: what each checks and the
   Kubernetes probe settings.
+- **[OpenVTC's OAuth clients](04-reference/openvtc-oauth-clients.md)** —
+  the maintainers' checklist for registering, verifying and shipping the
+  built-in Google and Microsoft clients calendar connectors use.
 - **[CLI style](04-reference/cli-style.md)** — conventions for
   flags, output, errors, and JSON modes across `vta`, `vtc`, `pnm`,
   `cnm`.

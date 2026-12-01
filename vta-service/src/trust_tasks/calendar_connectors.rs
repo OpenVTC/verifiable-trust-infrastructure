@@ -72,7 +72,9 @@ fn refuse(doc: &Doc, codes: &Codes, r: Refusal) -> TrustTaskOutcome {
         }
         Refusal::ProviderUnavailable => declared(
             codes.provider_unavailable,
-            "this VTA does not offer this provider: its operator registered no client for it"
+            "this VTA does not offer this provider: it ships no built-in client for it (or its \
+             operator turned them off) and its operator registered none — the operator must \
+             configure one under [calendar.connectors.<provider>]"
                 .into(),
         ),
         Refusal::ParametersInvalid(why) => declared(codes.parameters_invalid, why),

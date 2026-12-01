@@ -15,6 +15,8 @@ pub use vti_secrets::{SecretBackend, SecretsConfig};
 
 /// Typed, allowlisted tenant-config overlay for un-baked TEE (`BAKE_CONFIG=false`)
 /// deployments. See `docs/05-design-notes/tenant-config-allowlist.md`.
+pub mod builtin_oauth_clients;
+pub use builtin_oauth_clients::{BuiltinClient, BuiltinClients};
 pub mod tenant_overlay;
 pub use tenant_overlay::{
     TenantCollectionOverlay, TenantConfigOverlay, TenantKmsOverlay, TenantMessagingOverlay,
@@ -158,11 +160,14 @@ pub struct CalendarConfig {
 /// providers this VTA may write a principal's calendar into and read free/busy
 /// back from.
 ///
-/// Google and Microsoft are reached only through an OAuth client the **operator
-/// registered** with the provider for this VTA; there is no shared or default
-/// client, so a provider with no `[calendar.connectors.google]` (or
-/// `microsoft`) table is not offered (`providerUnavailable`). CalDAV needs no
-/// registration: a principal names their server, which must be HTTPS and, when
+/// Google and Microsoft are reached through an OAuth client: the **operator's
+/// own** (`[calendar.connectors.google]`, `…microsoft`) first, then the clients
+/// OpenVTC publishes and the VTA ships ([`builtin_oauth_clients`]) unless
+/// [`builtin_clients`](Self::builtin_clients) is off. A provider with neither is
+/// not offered (`providerUnavailable`); read the effective clients with
+/// [`google_clients`](Self::google_clients) / [`microsoft_clients`](Self::microsoft_clients),
+/// never the tables directly. CalDAV needs no registration: a principal names
+/// their server, which must be HTTPS and, when
 /// [`caldav_hosts`](Self::caldav_hosts) is set, one of its hosts (VTI-CAL-107).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[non_exhaustive]
@@ -183,6 +188,19 @@ pub struct CalendarConnectorsConfig {
     /// How many connectors this VTA holds in all (VTI-CAL-115). Default 8.
     #[serde(default = "default_connector_limit")]
     pub limit: usize,
+    /// Offer the clients OpenVTC publishes, after the operator's own. On by
+    /// default; `false` offers Google and Microsoft only through the operator's.
+    #[serde(default = "default_true")]
+    pub builtin_clients: bool,
+    /// The built-in table this VTA was built with — never read from or written
+    /// to the configuration file.
+    #[serde(skip)]
+    pub builtin: BuiltinClients,
+    /// The built-in client ids in use — filled only in the configuration
+    /// attestation view, so a verifier sees whether a VTA relies on OpenVTC's
+    /// clients; empty (and absent) everywhere else.
+    #[serde(skip_deserializing, default, skip_serializing_if = "Vec::is_empty")]
+    pub builtin_in_use: Vec<String>,
 }
 
 fn default_connector_limit() -> usize {
@@ -197,7 +215,78 @@ impl Default for CalendarConnectorsConfig {
             caldav: true,
             caldav_hosts: Vec::new(),
             limit: default_connector_limit(),
+            builtin_clients: true,
+            builtin: BuiltinClients::default(),
+            builtin_in_use: Vec::new(),
         }
+    }
+}
+
+impl CalendarConnectorsConfig {
+    /// Google's effective clients: the operator's, then the built-in ones
+    /// (VTI-CAL-102, 107). `None` when there are none.
+    #[must_use]
+    pub fn google_clients(&self) -> Option<OAuthProviderConfig> {
+        self.merged(self.google.as_ref(), self.builtin.google)
+    }
+
+    /// Microsoft's effective clients: the operator's, then the built-in ones.
+    #[must_use]
+    pub fn microsoft_clients(&self) -> Option<OAuthProviderConfig> {
+        self.merged(self.microsoft.as_ref(), self.builtin.microsoft)
+    }
+
+    /// Whether `client_id` is one of the built-in clients in use — a built-in id
+    /// the operator also registers counts as the operator's.
+    #[must_use]
+    pub fn is_builtin(&self, client_id: &str) -> bool {
+        let operator = [self.google.as_ref(), self.microsoft.as_ref()]
+            .into_iter()
+            .flatten()
+            .flat_map(OAuthProviderConfig::all_clients)
+            .any(|c| c.client_id == client_id);
+        !operator && self.builtin_ids().iter().any(|id| id == client_id)
+    }
+
+    /// The built-in client ids offered, in table order: none when turned off.
+    #[must_use]
+    pub fn builtin_ids(&self) -> Vec<String> {
+        if !self.builtin_clients {
+            return Vec::new();
+        }
+        self.builtin
+            .google
+            .iter()
+            .chain(self.builtin.microsoft)
+            .map(|b| b.client_id.to_string())
+            .collect()
+    }
+
+    fn merged(
+        &self,
+        operator: Option<&OAuthProviderConfig>,
+        builtin: &[BuiltinClient],
+    ) -> Option<OAuthProviderConfig> {
+        let mut clients = operator
+            .map(OAuthProviderConfig::all_clients)
+            .unwrap_or_default();
+        if self.builtin_clients {
+            for b in builtin {
+                if clients.iter().any(|c| c.client_id == b.client_id) {
+                    continue; // the operator's registration of the same id wins
+                }
+                clients.push(OAuthClientConfig {
+                    client_id: b.client_id.to_string(),
+                    client_secret: b.client_secret.map(str::to_string),
+                    redirect_uris: b.redirect_uris.iter().map(|r| (*r).to_string()).collect(),
+                    tenant: b.tenant.map(str::to_string),
+                });
+            }
+        }
+        (!clients.is_empty()).then(|| OAuthProviderConfig {
+            clients,
+            ..OAuthProviderConfig::default()
+        })
     }
 }
 
@@ -1687,6 +1776,8 @@ impl AppConfig {
         {
             provider.strip_secrets();
         }
+        // Whether this VTA relies on the clients OpenVTC publishes (their ids are public).
+        view.calendar.connectors.builtin_in_use = view.calendar.connectors.builtin_ids();
         view.effective_config_digest = None;
         view.effective_config_view = None;
         // RFC 8785 canonical JSON, not `serde_json::to_vec`: the config holds
@@ -2572,6 +2663,119 @@ mod validate_tests {
         let text = String::from_utf8(both.compute_config_attestation_view().unwrap()).unwrap();
         assert!(!text.contains("web-secret-sentinel"));
         assert!(text.contains("g-web"));
+    }
+
+    /// A table standing in for the clients OpenVTC publishes.
+    const TEST_BUILTINS: BuiltinClients = BuiltinClients::new(
+        &[
+            BuiltinClient::new("b-desk", &["http://127.0.0.1/callback"])
+                .with_secret("installed-app-sentinel"),
+            BuiltinClient::new("b-web", &["https://ext.chromiumapp.org/connectors"]),
+        ],
+        &[BuiltinClient::new("b-ms", &["http://127.0.0.1/callback"]).with_tenant("common")],
+    );
+
+    #[test]
+    fn built_in_clients_follow_the_operators_and_can_be_turned_off() {
+        // The table this VTA is built with is empty until OpenVTC registers its clients.
+        let shipped = cfg("");
+        assert!(builtin_oauth_clients::OPENVTC.google.is_empty());
+        assert!(shipped.calendar.connectors.builtin_clients);
+        assert!(shipped.calendar.connectors.google_clients().is_none());
+        assert!(shipped.calendar.connectors.microsoft_clients().is_none());
+
+        // Filled: offered with no operator configuration at all, chosen by redirect.
+        let mut only_builtin = cfg("");
+        only_builtin.calendar.connectors.builtin = TEST_BUILTINS;
+        let g = only_builtin.calendar.connectors.google_clients().unwrap();
+        assert!(g.is_offered());
+        let desk = g
+            .client_for_redirect("http://127.0.0.1:5123/callback")
+            .unwrap();
+        assert_eq!(desk.client_id, "b-desk");
+        assert_eq!(
+            desk.client_secret.as_deref(),
+            Some("installed-app-sentinel")
+        );
+        assert_eq!(
+            g.client_for_redirect("https://ext.chromiumapp.org/connectors")
+                .unwrap()
+                .client_id,
+            "b-web"
+        );
+        let m = only_builtin
+            .calendar
+            .connectors
+            .microsoft_clients()
+            .unwrap();
+        assert_eq!(m.all_clients()[0].tenant.as_deref(), Some("common"));
+        assert!(only_builtin.calendar.connectors.is_builtin("b-desk"));
+
+        // The operator's own client comes first and wins the redirect it names.
+        let mut both = cfg("[calendar.connectors.google]\nclient_id = \"op-desk\"\n\
+             redirect_uris = [\"http://127.0.0.1/callback\"]\n");
+        both.calendar.connectors.builtin = TEST_BUILTINS;
+        let g = both.calendar.connectors.google_clients().unwrap();
+        let ids: Vec<_> = g.all_clients().into_iter().map(|c| c.client_id).collect();
+        assert_eq!(ids, ["op-desk", "b-desk", "b-web"]);
+        assert_eq!(
+            g.client_for_redirect("http://127.0.0.1:5123/callback")
+                .unwrap()
+                .client_id,
+            "op-desk"
+        );
+        // …and a redirect only a built-in client admits still reaches it.
+        assert_eq!(
+            g.client_for_redirect("https://ext.chromiumapp.org/connectors")
+                .unwrap()
+                .client_id,
+            "b-web"
+        );
+        assert!(!both.calendar.connectors.is_builtin("op-desk"));
+        // A built-in id the operator registers itself counts as the operator's.
+        let mut same = cfg("[calendar.connectors.google]\nclient_id = \"b-web\"\n\
+             client_secret = \"op\"\nredirect_uris = [\"https://ext.chromiumapp.org/connectors\"]\n");
+        same.calendar.connectors.builtin = TEST_BUILTINS;
+        let g = same.calendar.connectors.google_clients().unwrap();
+        assert_eq!(
+            g.all_clients()
+                .iter()
+                .filter(|c| c.client_id == "b-web")
+                .count(),
+            1
+        );
+        assert_eq!(
+            g.client_by_id("b-web").unwrap().client_secret.as_deref(),
+            Some("op")
+        );
+        assert!(!same.calendar.connectors.is_builtin("b-web"));
+
+        // Turned off: only the operator's clients.
+        let mut off = cfg("[calendar.connectors]\nbuiltin_clients = false\n\
+             [calendar.connectors.google]\nclient_id = \"op-desk\"\n\
+             redirect_uris = [\"http://127.0.0.1/callback\"]\n");
+        off.calendar.connectors.builtin = TEST_BUILTINS;
+        let g = off.calendar.connectors.google_clients().unwrap();
+        assert_eq!(g.all_clients().len(), 1);
+        assert!(
+            g.client_for_redirect("https://ext.chromiumapp.org/connectors")
+                .is_none()
+        );
+        assert!(g.client_by_id("b-desk").is_none());
+        assert!(off.calendar.connectors.microsoft_clients().is_none());
+        assert!(!off.calendar.connectors.is_builtin("b-desk"));
+
+        // The attestation view says which built-in clients are in use, never their secrets,
+        // and the configuration file never carries the table.
+        let view = String::from_utf8(both.compute_config_attestation_view().unwrap()).unwrap();
+        assert!(view.contains("builtin_in_use"));
+        assert!(view.contains("b-desk") && view.contains("b-ms"));
+        assert!(!view.contains("installed-app-sentinel"));
+        let off_view = String::from_utf8(off.compute_config_attestation_view().unwrap()).unwrap();
+        assert!(!off_view.contains("builtin_in_use"));
+        let file = toml::to_string_pretty(&both).unwrap();
+        assert!(!file.contains("b-desk") && !file.contains("builtin_in_use"));
+        assert!(!format!("{:?}", TEST_BUILTINS).contains("installed-app-sentinel"));
     }
 
     #[test]

@@ -1225,6 +1225,79 @@ async fn vti_cal_102_a_grant_uses_the_client_its_redirect_names() {
     );
 }
 
+/// The clients OpenVTC publishes, standing in for the shipped table (empty until registered).
+const TEST_BUILTINS: vta_config::BuiltinClients = vta_config::BuiltinClients::new(
+    &[vta_config::BuiltinClient::new("builtin-desk", &[REDIRECT])],
+    &[],
+);
+
+/// VTI-CAL-102, 106, 107: with no client of the operator's, a provider is offered through the
+/// built-in client the VTA ships; the connector records that client and every refresh uses it.
+/// The operator turning built-ins off strands it (it needs connecting again through the
+/// operator's client), and with neither, `create` is `providerUnavailable`.
+#[tokio::test]
+async fn vti_cal_107_a_built_in_client_is_offered_and_kept_until_turned_off() {
+    let _g = SERIAL.lock().await;
+    let (fake, _) = start_fake().await;
+    let (state, _dir) = state().await;
+    {
+        let mut cfg = state.config.write().await;
+        cfg.calendar.connectors.google = None;
+        cfg.calendar.connectors.builtin = vta_config::BuiltinClients::NONE;
+    }
+    // Neither the operator's nor a built-in client.
+    let out = create_google_at(&state, "http://127.0.0.1:53124/callback").await;
+    assert_eq!(
+        code(&out),
+        "vta/calendar/connectors/create:providerUnavailable"
+    );
+
+    // The built-in client: offered, chosen by its loopback redirect, recorded.
+    state.config.write().await.calendar.connectors.builtin = TEST_BUILTINS;
+    let made = ok(&create_google_at(&state, "http://127.0.0.1:53124/callback").await);
+    let url = made["authorization"]["url"].as_str().unwrap();
+    assert!(url.contains("client_id=builtin-desk"), "{url}");
+    let id = made["connector"]["connectorId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let st = made["authorization"]["state"].as_str().unwrap().to_string();
+    ok(&complete(&state, &id, &st, json!({ "code": "good" })).await);
+    let c = conn::get(&state.calendar_ks, &id).await.unwrap().unwrap();
+    assert_eq!(c.client_id.as_deref(), Some("builtin-desk"));
+    assert!(c.client_builtin);
+
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    conn::forget_access(&id).await;
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    let seen = fake.lock().unwrap().token_clients.clone();
+    let refreshes: Vec<_> = seen
+        .iter()
+        .filter(|(g, _)| g == "refresh_token")
+        .map(|(_, c)| c.as_str())
+        .collect();
+    assert!(!refreshes.is_empty(), "{seen:?}");
+    assert!(refreshes.iter().all(|c| *c == "builtin-desk"), "{seen:?}");
+
+    // Turned off: the connector's client is no longer offered, so nothing is refreshed with it.
+    state
+        .config
+        .write()
+        .await
+        .calendar
+        .connectors
+        .builtin_clients = false;
+    let before = fake.lock().unwrap().token_clients.len();
+    conn::forget_access(&id).await;
+    let _ = conn::settle_one(&state, &id, Utc::now()).await;
+    assert_eq!(fake.lock().unwrap().token_clients.len(), before);
+    let out = create_google_at(&state, "http://127.0.0.1:53124/callback").await;
+    assert_eq!(
+        code(&out),
+        "vta/calendar/connectors/create:providerUnavailable"
+    );
+}
+
 // ─── Microsoft, and creation remote first ────────────────────────────────
 
 async fn with_microsoft(state: &AppState) {
