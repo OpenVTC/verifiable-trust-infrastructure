@@ -294,6 +294,41 @@ impl StoreAcceptedIds {
         self.ks.insert(k, &record).await
     }
 
+    /// Strip the recorded response from every record whose response `matches`,
+    /// keeping the record itself. A redelivery of such a document is still
+    /// absorbed — the task already happened, so it is never run again — but is
+    /// answered with no body rather than with what the first execution said.
+    ///
+    /// For a node that must stop disclosing something an earlier response
+    /// carried (an HCP hard delete erasing an entry that `get` returned, HCP
+    /// 5.4.2). Expired records are left to the sweep. Returns how many
+    /// responses were stripped.
+    pub async fn forget_responses(
+        &self,
+        matches: impl Fn(&Value) -> bool,
+    ) -> Result<usize, AppError> {
+        let mut stripped = 0;
+        for k in self.ks.prefix_keys(KEY_PREFIX.to_vec()).await? {
+            let Some(id) = k
+                .strip_prefix(KEY_PREFIX)
+                .and_then(|id| std::str::from_utf8(id).ok())
+            else {
+                continue;
+            };
+            let _guard = stripe_for(id).lock().await;
+            let Some(mut record) = self.ks.get::<Record>(k.clone()).await? else {
+                continue;
+            };
+            if !record.response.as_ref().is_some_and(&matches) {
+                continue;
+            }
+            record.response = None;
+            self.ks.insert(k, &record).await?;
+            stripped += 1;
+        }
+        Ok(stripped)
+    }
+
     /// Drop the record `id` holds, if it was taken by `digest` and its
     /// execution never completed.
     ///

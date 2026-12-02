@@ -454,3 +454,55 @@ async fn hcp_4_2_1_a_revision_keeps_the_persons_narrowing() {
     assert_eq!(current.version.get(), 2);
     assert_eq!(current.restricted_purposes, Some(Vec::new()));
 }
+
+// ---- a hard delete survives a restore (hcp.md §10, HCP 5.4.2) ----------------
+
+#[tokio::test]
+async fn hcp_5_4_2_a_restore_cannot_bring_a_hard_deleted_entry_back() {
+    let h = Harness::new();
+    let id = person_creates(&h, "Vegetarian", &["preferences"], Utc::now()).await;
+    // What a backup taken before the delete would hold.
+    let backed_up = h.stores.entry(&id).await.unwrap().unwrap();
+
+    hard_delete(&h, &id).await.unwrap();
+    // The marker is the id alone.
+    assert_eq!(h.stores.erased_ids().await.unwrap(), vec![id.clone()]);
+
+    // A restore of that backup writes the entry back.
+    assert!(h.stores.insert_entry(&backed_up).await.unwrap());
+    assert!(h.stores.entry(&id).await.unwrap().is_some());
+
+    // The restore's step erases it again, and leaves the marker.
+    let ids = h.stores.erased_ids().await.unwrap();
+    assert_eq!(h.stores.erase_restored(&ids).await.unwrap(), 1);
+    assert!(h.stores.entry(&id).await.unwrap().is_none());
+    assert!(h.stores.entry_versions(&id).await.unwrap().is_empty());
+    assert!(
+        export_all(&h).await["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(h.stores.erased_ids().await.unwrap(), vec![id.clone()]);
+
+    // Idempotent: a re-run finds nothing to drop.
+    assert_eq!(h.stores.erase_restored(&ids).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn hcp_5_4_2_a_carried_id_erases_an_entry_whose_marker_the_backup_lacks() {
+    // A backup older than the delete holds the entry and no marker: the id
+    // reaches the restore only by the carry, and that is enough.
+    let h = Harness::new();
+    let id = person_creates(&h, "Vegetarian", &["preferences"], Utc::now()).await;
+    assert!(h.stores.erased_ids().await.unwrap().is_empty());
+    assert_eq!(
+        h.stores
+            .erase_restored(std::slice::from_ref(&id))
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(h.stores.entry(&id).await.unwrap().is_none());
+    assert_eq!(h.stores.erased_ids().await.unwrap(), vec![id]);
+}

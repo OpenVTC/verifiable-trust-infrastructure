@@ -75,7 +75,12 @@ version and keeps the replaced one whole under `version:<id>\0<n>`
 (`HcpStores::revise_entry`), refuses a stale `expectedVersion` with
 `hcp:versionConflict` only after the authorization checks, and never changes
 `schema`, `subject` or `classification`; a withdrawal sets `deleted` (never a
-hard delete) and every query, get and revision skips it; `context.read`,
+hard delete) and every query, get and revision skips it. A hard delete
+(`entry_governance::hard_delete`) removes the entry and every version and, in
+the same batch, writes an `erased:<entryId>` marker (id only, never content):
+`HcpStores::erased_ids` lists them and `HcpStores::erase_restored` erases a
+restored copy again, so never remove a marker and never write entry content
+into it; `context.read`,
 `context.revised` and `context.withdrawn` are recorded before the act, failing
 closed, the latter two with the client's `reason`; read-own and relinquish and
 shares/report take `check::Demand::grant_only` (the grant itself is the

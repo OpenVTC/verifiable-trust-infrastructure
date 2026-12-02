@@ -376,3 +376,36 @@ async fn hcp_5_4_3_a_deleted_entry_is_skipped_before_it_is_checked() {
     let r = run(&h, json!({ "export": exported })).await.unwrap();
     assert_eq!(outcome_of(&r, &gone), ("skipped".to_owned(), None));
 }
+
+/// HCP 5.4.2 against 5.4.3: an export taken before a hard delete, imported
+/// after it into the same provider, never brings the erased entry back.
+/// Nothing is held under its id to collide with, so only the erasure marker
+/// stops it; the entry stays gone and its outcome says why.
+#[tokio::test]
+async fn hcp_5_4_2_an_import_never_reinstates_an_erased_entry() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let id = person_creates(&h, "Lives near the station", &["preferences"], now).await;
+    let origin = admin_origin();
+    let ctx = h.ctx(&origin, now);
+    let ex: export::Payload = serde_json::from_value(json!({})).unwrap();
+    let before = serde_json::to_value(VtaHcp.export(&ctx, &by(&origin), &ex).await.unwrap())
+        .unwrap()["export"]
+        .clone();
+
+    let erase: crate::wire::entries_hard_delete::Payload =
+        serde_json::from_value(json!({ "entryId": id.as_str() })).unwrap();
+    VtaHcp
+        .hard_delete_entry(&ctx, &by(&origin), &erase)
+        .await
+        .unwrap();
+
+    let r = run(&h, json!({ "export": before })).await.unwrap();
+    let (outcome, reason) = outcome_of(&r, id.as_str());
+    assert_eq!(outcome, "rejected");
+    assert!(reason.unwrap().contains("hard delete"));
+    assert!(
+        h.stores.entry(&id).await.unwrap().is_none(),
+        "the erased entry is not reinstated"
+    );
+}

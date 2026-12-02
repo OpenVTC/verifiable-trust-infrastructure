@@ -241,6 +241,78 @@ where
     Ok(ended)
 }
 
+/// The `bootstrap` row that carries the ids of hard-deleted HCP entries across
+/// a restore's wipe. `bootstrap` is the one keyspace a restore never wipes, so
+/// a crash after the wipe re-runs the restore with the ids still in hand.
+const ERASED_CARRY: &str = "hcp:erased-carry";
+
+/// Before a restore wipes the store: carry the ids of every entry a hard delete
+/// erased here into `bootstrap` (hcp.md §10, HCP 5.4.2), so a backup taken
+/// before the delete cannot bring the entry back. Ids only, never content; the
+/// markers' keys are never encrypted, so a store sealed under the previous
+/// storage key is read too. Merged with any carry an interrupted restore left.
+pub async fn carry_erased_across_restore<F>(
+    open: F,
+    bootstrap: &KeyspaceHandle,
+) -> Result<usize, AppError>
+where
+    F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
+{
+    let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
+    let mut ids: Vec<String> = bootstrap
+        .get::<Vec<String>>(ERASED_CARRY)
+        .await?
+        .unwrap_or_default();
+    for id in stores.erased_ids().await.map_err(hcp_to_app)? {
+        let id = id.as_str().to_owned();
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if !ids.is_empty() {
+        bootstrap.insert(ERASED_CARRY, &ids).await?;
+    }
+    Ok(ids.len())
+}
+
+/// After the restored rows are written: erase again every entry the carry or
+/// the restored markers name ([`vta_hcp::store::HcpStores::erase_restored`]).
+/// Run before the stage is dropped, so a crash re-runs it; idempotent.
+pub async fn erase_entries_after_restore<F>(
+    open: F,
+    bootstrap: &KeyspaceHandle,
+) -> Result<usize, AppError>
+where
+    F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
+{
+    let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
+    let mut ids: Vec<EntryId> = bootstrap
+        .get::<Vec<String>>(ERASED_CARRY)
+        .await?
+        .unwrap_or_default()
+        .into_iter()
+        .map(EntryId::new)
+        .collect();
+    for id in stores.erased_ids().await.map_err(hcp_to_app)? {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    let dropped = stores.erase_restored(&ids).await.map_err(hcp_to_app)?;
+    if dropped > 0 {
+        tracing::info!(
+            dropped,
+            "hcp: the restore brought back entries a hard delete had erased; erased again"
+        );
+    }
+    Ok(dropped)
+}
+
+/// Drop the carry once the restore is finished.
+pub async fn clear_erased_carry(bootstrap: &KeyspaceHandle) -> Result<(), AppError> {
+    bootstrap.remove(ERASED_CARRY).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
