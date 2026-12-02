@@ -222,6 +222,33 @@ checkpoints; the HCP 20.2 test hook on lab builds only; the conformance run;
 the First-Party claim published on one lab or fleet instance whose operator
 runs Keyring and the agent client. Outside: C14–C16, B10, D6, X7.
 
+*Where V2 stands (2026-12-02).* Every `hcp/*` task V2 names is served over the
+Trust Task carriage (`hcp/import` is the last, in review), and signed audit
+checkpoints are built (`vta_audit::checkpoint`, HCP 8.7's
+`signed-checkpoints`). The rest is not buildable as V2 was written:
+
+- **The full HTTP Binding (HCP 9.5–9.9) is dropped**, with A10, by agreement
+  with the client team (2026-12-01): Keyring and the agent client both reach
+  the VTA over DIDComm and TSP, and no client needs plain HTTP. `hcp/*` over
+  REST stays `permissionDenied`.
+- **The discovery document (HCP 19) is blocked on a binding.** HCP 19.1 has it
+  published at `/.well-known/hcp-configuration` under the HTTP Binding, or at a
+  URL an MCP server's extension names under the MCP Binding (10.2). The VTA
+  exposes neither, and a provider may not claim the Trust Task carriage in
+  `conformsTo` (suite question 1), so it cannot publish a valid document
+  (question 36, which asks whether a binding may carry it). Clients learn the
+  served tasks through `trust-task-discovery` meanwhile, and the declarations
+  the document would carry (`audit_integrity`, `minimization_method`,
+  `supported_categories`; question 58) have nowhere to go until it exists.
+- **The 20.2 test hook is blocked on the suite.** HCP 20.2 leaves the hook to
+  the conformance suite's own specification, and 20.1 says the suite is "to be
+  published"; question 48 holds our assumption (lab builds only, never where a
+  real person's context is held) until it defines the hook's form.
+- **The conformance run is blocked** on the same suite, and its binding tests
+  (20.1) need a binding the VTA does not expose.
+- **The First-Party claim** follows the conformance run, so it waits with it.
+  It also needs a discovery document to name the claim in `conformsTo`.
+
 **V3.**
 
 | Phase | Scope | Runnable demo | Conformance at the end |
