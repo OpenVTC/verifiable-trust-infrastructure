@@ -75,6 +75,12 @@ pub struct UpdateAclParams {
     /// stored entry on every request, so the narrowed set applies to the
     /// subject's next sign call even while its access token stays valid.
     pub allowed_keys: Option<Option<std::collections::BTreeSet<String>>>,
+    /// Replace the entry's room scope (`ext["org.openvtc.rooms"]`). `None` leaves
+    /// it unchanged; `Some(None)` clears it, so every room is allowed again;
+    /// `Some(Some(rooms))` sets exactly those rooms, **the empty set meaning no
+    /// room**. It is read from the stored entry on every room task, so a
+    /// narrowing binds the next request.
+    pub presentation_rooms: Option<Option<std::collections::BTreeSet<String>>>,
     /// Replace the entry's purposes wholesale (`acl/update/0.3` `purposes`).
     /// `None` leaves them unchanged. A replacement is bounded by the caller's
     /// own purposes (VTI-ACL-107); one that narrows is a privilege reduction,
@@ -98,6 +104,7 @@ impl UpdateAclParams {
             reason: None,
             capabilities: None,
             allowed_keys: None,
+            presentation_rooms: None,
             purposes: None,
         }
     }
@@ -427,6 +434,28 @@ fn validate_within_caller(
                 if !outside.is_empty() {
                     return Err(AppError::Forbidden(format!(
                         "keys {outside:?} are outside your own key filter (VTI-ACL-053)"
+                    )));
+                }
+            }
+        }
+    }
+
+    // The room scope, like the key filter, can only narrow: an entry may present
+    // in no room its granter cannot (VTI-ACL-053).
+    if let Some(mine) = &caller.presentation_rooms {
+        match &target.presentation_rooms {
+            None => {
+                return Err(AppError::Forbidden(
+                    "your entry is scoped to a set of rooms, so you cannot write an entry with no \
+                     room scope — name the rooms it may present in, within your own (VTI-ACL-053)"
+                        .into(),
+                ));
+            }
+            Some(theirs) => {
+                let outside: Vec<&String> = theirs.difference(mine).collect();
+                if !outside.is_empty() {
+                    return Err(AppError::Forbidden(format!(
+                        "rooms {outside:?} are outside your own room scope (VTI-ACL-053)"
                     )));
                 }
             }
@@ -880,6 +909,9 @@ pub struct CreateAclParams {
     /// Signing-oracle key filter. `None` = no filter; `Some(∅)` = **no keys** —
     /// opposite grants, so this stays an `Option` rather than a plain set.
     pub allowed_keys: Option<std::collections::BTreeSet<String>>,
+    /// The rooms the entry may present in as the person
+    /// ([`AclEntry::presentation_rooms`]). `None` = every room; `Some(∅)` = none.
+    pub presentation_rooms: Option<std::collections::BTreeSet<String>>,
     /// Capability narrowing, applied at creation so the entry is never briefly
     /// wider than intended. Empty = whatever the role implies; a name the role
     /// does not carry is refused, never dropped ([`capabilities_beyond_role`]).
@@ -911,6 +943,7 @@ pub async fn create_acl(
         step_up_require,
         approve_scope,
         allowed_keys,
+        presentation_rooms,
         capabilities,
         handoff,
         purposes,
@@ -962,6 +995,10 @@ pub async fn create_acl(
         .with_allowed_keys(allowed_keys)
         .with_capabilities(capabilities)
         .with_purposes(purposes);
+    let entry = AclEntry {
+        presentation_rooms,
+        ..entry
+    };
 
     // No entry the caller writes may hold more than the caller does, on any
     // axis. The checks above bound role and contexts from the token; this
@@ -1217,6 +1254,12 @@ async fn update_acl(
         // while its access token stays valid.
         validate_allowed_keys(replacement.as_ref())?;
         entry.allowed_keys = replacement;
+    }
+
+    if let Some(replacement) = params.presentation_rooms {
+        // Replacement, as for the key filter. `Some(None)` clears it (every room
+        // again); `Some(∅)` is no room at all, never a wildcard.
+        entry.presentation_rooms = replacement;
     }
 
     if let Some(scope) = params.approve_scope {
@@ -2334,6 +2377,7 @@ mod tests {
             reason: None,
             capabilities: caps,
             purposes: None,
+            presentation_rooms: None,
         };
 
         let narrowed = update_acl(
@@ -2421,6 +2465,7 @@ mod tests {
                 reason: None,
                 capabilities: Some(vec![Capability::RoomPresent]),
                 purposes: None,
+                presentation_rooms: None,
             },
             "test",
         )
@@ -2460,6 +2505,7 @@ mod tests {
             reason: None,
             capabilities: None,
             purposes: None,
+            presentation_rooms: None,
         };
 
         // Narrow: All -> a single context, without touching the entry.
@@ -2553,6 +2599,7 @@ mod tests {
             allowed_keys: replacement,
             capabilities: None,
             purposes: None,
+            presentation_rooms: None,
         };
         let stored_filter = |acl_ks: &KeyspaceHandle| {
             let acl_ks = acl_ks.clone();
@@ -2676,6 +2723,7 @@ mod tests {
                 reason: None,
                 capabilities: None,
                 purposes: None,
+                presentation_rooms: None,
             },
             "test",
         )
@@ -2702,6 +2750,7 @@ mod tests {
                 reason: None,
                 capabilities: None,
                 purposes: None,
+                presentation_rooms: None,
             },
             "test",
         )
@@ -2747,6 +2796,7 @@ mod tests {
                 reason: None,
                 capabilities: None,
                 purposes: None,
+                presentation_rooms: None,
             },
             "test",
         )
@@ -2776,6 +2826,7 @@ mod tests {
                 reason: None,
                 capabilities: None,
                 purposes: None,
+                presentation_rooms: None,
             },
             "test",
         )
@@ -2815,6 +2866,7 @@ mod tests {
                 reason: None,
                 capabilities: None,
                 purposes: None,
+                presentation_rooms: None,
             },
             "test",
         )
@@ -2858,6 +2910,7 @@ mod tests {
                 reason: None,
                 capabilities: None,
                 purposes: None,
+                presentation_rooms: None,
             },
             "test",
         )
@@ -2898,6 +2951,7 @@ mod tests {
                 reason: None,
                 capabilities: None,
                 purposes: None,
+                presentation_rooms: None,
             },
             "test",
         )
@@ -3051,6 +3105,7 @@ mod tests {
                 clear_expiry: false,
                 reason: None,
                 purposes: None,
+                presentation_rooms: None,
             },
             "test",
         )
@@ -3292,6 +3347,7 @@ mod tests {
                 reason: None,
                 capabilities: None,
                 purposes: None,
+                presentation_rooms: None,
             },
             "test",
         )
@@ -3337,6 +3393,7 @@ mod tests {
             capabilities: None,
             allowed_keys: None,
             purposes: None,
+            presentation_rooms: None,
         }
     }
 

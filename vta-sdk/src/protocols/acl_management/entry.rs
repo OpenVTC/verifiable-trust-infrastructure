@@ -72,6 +72,66 @@ pub fn handoff_into_ext(ext: Option<Value>, handoff: bool) -> Option<Value> {
     Some(Value::Object(base))
 }
 
+/// Where an entry's room scope travels: the `ext` member `org.openvtc.rooms`,
+/// the room ids its subject may present or act in as the person.
+///
+/// Absent is "every room"; an empty array is "no room", never a wildcard.
+pub const ROOMS_EXT_MEMBER: &str = "org.openvtc.rooms";
+
+/// What an `ext` object says about the entry's room scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoomsInExt {
+    /// The member is absent: leave whatever is stored alone.
+    Absent,
+    /// The member is `null`: clear the scope, so every room is allowed again.
+    Clear,
+    /// The rooms named; an empty set allows no room.
+    Only(std::collections::BTreeSet<String>),
+}
+
+/// Read a room scope out of an `ext` object. Anything but `null` or an array
+/// of strings is an error, never a guess: this member narrows what the subject
+/// may do, and a value read the wrong way would widen it.
+pub fn rooms_from_ext(ext: Option<&Value>) -> Result<RoomsInExt, String> {
+    match ext.and_then(|e| e.get(ROOMS_EXT_MEMBER)) {
+        None => Ok(RoomsInExt::Absent),
+        Some(Value::Null) => Ok(RoomsInExt::Clear),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("`{ROOMS_EXT_MEMBER}` must contain room ids, found {v}"))
+            })
+            .collect::<Result<_, _>>()
+            .map(RoomsInExt::Only),
+        Some(v) => Err(format!(
+            "`{ROOMS_EXT_MEMBER}` must be an array of room ids or null, found {v}"
+        )),
+    }
+}
+
+/// Put a room scope into an `ext` object, preserving anything else already
+/// there. `None` (every room) says nothing.
+pub fn rooms_into_ext(
+    ext: Option<Value>,
+    rooms: Option<&std::collections::BTreeSet<String>>,
+) -> Option<Value> {
+    let Some(rooms) = rooms else {
+        return ext;
+    };
+    let mut base = match ext {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    base.insert(
+        ROOMS_EXT_MEMBER.to_string(),
+        Value::Array(rooms.iter().map(|r| Value::String(r.clone())).collect()),
+    );
+    Some(Value::Object(base))
+}
+
 /// Read a capability narrowing out of an `ext` object.
 ///
 /// `None` means the member is absent — leave whatever is stored alone. An empty

@@ -170,6 +170,7 @@ pub async fn principals(
     auth: &AuthClaims,
     room_id: &str,
 ) -> Result<Vec<Principal>, AppError> {
+    crate::operations::room_member::require_room_in_scope(state, auth, room_id).await?;
     let scope = auth.act_scope();
     let stores = crate::operations::persona::PersonaStores::from_state(state);
     let now = Utc::now();

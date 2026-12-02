@@ -1139,6 +1139,24 @@ When adding a flow, add it here and a line to the root index.
   to the wallet): `tests/e2e/tests/room_key_watch.rs`.
 - **Docs**: `docs/02-vta/data-rooms.md` (*Watching instead of polling*).
 
+### Room scope on an ACL entry (`ext["org.openvtc.rooms"]`)
+- **What**: an entry may name the rooms its subject presents or acts in as the
+  person (`AclEntry::presentation_rooms`). Set by `acl/grant/0.3` /
+  `acl/update/0.3` `ext["org.openvtc.rooms"]` and `pnm acl rooms`.
+- **Invariants to preserve**: absent = every room; `Some(∅)` = no room, never a
+  wildcard — read through `AclEntry::may_present_in`, never by testing emptiness.
+  The gate is `room_member::require_room_in_scope`, reading the **stored** entry,
+  at every chokepoint that acts as a persona: `room_oracle::principals`,
+  `room_member::{acting, acting_as, member_as}`; `held_by_caller` leaves
+  out-of-scope rooms unlisted. A refusal is `AppError::Forbidden` →
+  `permissionDenied`. Bounded by the granter's own list (VTI-ACL-053,
+  `validate_within_caller`). A new path that resolves a persona for a room must
+  go through one of these.
+- **Code**: `vti-common/src/acl/mod.rs`, `vta-service/src/operations/{acl,acl_v0_3,room_member,room_oracle}.rs`,
+  `vta_sdk::protocols::acl_management::entry::{rooms_from_ext, rooms_into_ext}`,
+  `vta-cli-common/src/commands/acl.rs` (`cmd_acl_rooms`).
+- **Docs**: `docs/02-vta/data-rooms.md` (§7, *Rooms*).
+
 ### A member's read marker (`rooms/keys/read-marker/*/0.1`, `rooms/keys/list/0.3`)
 - **What**: the VTA keeps, per room and member, where the member has seen the conversation
   to (`version`, the host's `createdAt`), so every device agrees on unread (trust-tasks-tf

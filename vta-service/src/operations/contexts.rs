@@ -2967,6 +2967,7 @@ mod tests {
             step_up_require: None,
             approve_scope: Default::default(),
             allowed_keys: None,
+            presentation_rooms: None,
             handoff: None,
             purposes: Default::default(),
         };

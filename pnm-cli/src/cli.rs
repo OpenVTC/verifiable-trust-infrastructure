@@ -5173,6 +5173,27 @@ pub(crate) enum AclCommands {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// Limit, or stop limiting, the rooms an entry may present or act in as the
+    /// person (`rooms/keys/present`, `rooms/keys/act` and the member tasks).
+    ///
+    /// Exactly one of `--rooms`, `--rooms-none` or `--rooms-all`. An entry
+    /// limited to rooms is refused `permissionDenied` in any other room; the
+    /// limit is read on every request, so a narrowing binds the next one.
+    Rooms {
+        /// DID of the entry to change.
+        did: String,
+        /// Limit the entry to exactly these room ids (comma-separated).
+        #[arg(long, value_delimiter = ',', conflicts_with_all = ["rooms_none", "rooms_all"])]
+        rooms: Option<Vec<String>>,
+        /// Allow the entry no room at all. Its own flag, because an empty
+        /// `--rooms` cannot mean both "no room" and "every room".
+        #[arg(long, conflicts_with = "rooms_all")]
+        rooms_none: bool,
+        /// Remove the limit: every room the entry's persona reach allows. A
+        /// privilege increase.
+        #[arg(long)]
+        rooms_all: bool,
+    },
     /// Delete an ACL entry. Irreversible: asks first on a terminal, and
     /// without one needs `--yes`.
     #[command(visible_alias = "revoke")]

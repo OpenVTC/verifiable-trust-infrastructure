@@ -1009,6 +1009,23 @@ oracle over handing credentials across: there is a place to say no.
 
 ---
 
+### Rooms: which rooms an agent may present in
+
+An agent's ACL entry can name the rooms it may present or act in as the person.
+`pnm acl rooms <agent-did> --rooms <roomId>,<roomId>` limits it to those;
+`--rooms-none` allows no room; `--rooms-all` removes the limit. On the wire it is
+`ext["org.openvtc.rooms"]` on the entry (`acl/grant/0.3`, `acl/update/0.3`):
+absent is every room, an array is only those rooms, an empty array is no room
+(never every room), and `null` on an update clears it.
+
+The VTA reads the stored entry on every request, so a narrowing binds the agent's
+next call. `rooms/keys/present`, `rooms/keys/act`, `rooms/keys/seal` with
+`signAsPrincipal` and every member task acting as a persona refuse a room outside
+the list with `permissionDenied`, and `rooms/keys/list` leaves such rooms out. A
+granter whose own entry is limited can only grant a subset of its rooms
+(VTI-ACL-053). The member is still a persona: limit an agent to one persona by
+its contexts, and to some of that persona's rooms with this list.
+
 ### Purposes: what an agent may use what it opens for
 
 An agent's ACL entry states its purposes (`pnm acl create --purposes …`,

@@ -298,6 +298,72 @@ async fn acl_create_and_list() {
     );
 }
 
+/// The room scope travels as `ext["org.openvtc.rooms"]`: a grant sets it, the
+/// entry renders it back, an update with `null` clears it, and an empty array
+/// is kept as "no room" rather than read as "every room".
+#[tokio::test]
+async fn acl_room_scope_round_trips_through_ext() {
+    let (app, ctx) = TestApp::new().await;
+    let admin = ctx.login(SEED_ADMIN, "admin", vec![]).await;
+    let subject = "did:key:z6MkRoomScoped";
+
+    let (status, body) = app
+        .task(
+            &ctx,
+            &admin,
+            vta_sdk::trust_tasks::TASK_ACL_GRANT_0_3,
+            json!({
+                "entry": {
+                    "purposes": {"scope": "any"},
+                    "subject": subject,
+                    "role": "application",
+                    "act": {"scope": "contexts", "contexts": ["ctx1"]},
+                    "keys": {"scope": "all"},
+                    "capabilities": {"scope": "ceiling"},
+                    "ext": {"org.openvtc.rooms": ["did:key:zRoomA"]}
+                }
+            }),
+        )
+        .await;
+    assert!(status.is_success(), "grant: {body}");
+    assert_eq!(
+        body["entry"]["ext"]["org.openvtc.rooms"],
+        json!(["did:key:zRoomA"]),
+        "{body}"
+    );
+
+    let update =
+        |rooms: Value| json!({ "subject": subject, "ext": { "org.openvtc.rooms": rooms } });
+    let (status, body) = app
+        .task(
+            &ctx,
+            &admin,
+            vta_sdk::trust_tasks::TASK_ACL_UPDATE_0_3,
+            update(json!([])),
+        )
+        .await;
+    assert!(status.is_success(), "narrow to none: {body}");
+    assert_eq!(
+        body["entry"]["ext"]["org.openvtc.rooms"],
+        json!([]),
+        "{body}"
+    );
+
+    let (status, body) = app
+        .task(
+            &ctx,
+            &admin,
+            vta_sdk::trust_tasks::TASK_ACL_UPDATE_0_3,
+            update(Value::Null),
+        )
+        .await;
+    assert!(status.is_success(), "clear: {body}");
+    assert!(
+        body["entry"]["ext"].get("org.openvtc.rooms").is_none(),
+        "cleared: every room, so nothing to say: {body}"
+    );
+}
+
 /// The `direction` filter (#822): the same `scope` reads two opposite ways, so
 /// a caller sweeping a subtree to revoke it must be able to ask for the
 /// second.
