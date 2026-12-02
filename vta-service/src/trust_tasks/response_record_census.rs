@@ -197,3 +197,18 @@ fn no_recorded_response_carries_a_secret_member() {
         recorded_with_secret.join("\n  ")
     );
 }
+
+/// `hcp/export/0.1`'s *Repeated requests* section answers a re-delivered
+/// document with the original response, and a rebuilt export is not the
+/// original, so the export stays in the record (see
+/// [`super::records_response`]): encrypted, never backed up, gone with the
+/// acceptance window. Excluding it would break the specification, not harden
+/// the VTA.
+#[cfg(feature = "hcp")]
+#[test]
+fn the_export_is_kept_for_its_redelivery() {
+    assert!(
+        super::records_response(vta_sdk::trust_tasks::TASK_HCP_EXPORT_0_1),
+        "hcp/export/0.1 must answer a redelivery with its original response"
+    );
+}

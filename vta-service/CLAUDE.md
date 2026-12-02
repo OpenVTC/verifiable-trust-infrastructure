@@ -1464,7 +1464,7 @@ When adding a flow, add it here and a line to the root index.
   reaches the handler again and gets a new token for the same grant
   (`reissued_on_redelivery`), `retry_safety` never keys it, and no schema-error
   log quotes a token-carrying payload (`hcp::carries_token`) —
-  `hcp_token_census` holds all of it. `vta_call` refuses `hcp/*` whatever its
+  `hcp_token_census` holds all of it. The export, which holds no token, *is* recorded: its spec answers a redelivery with the original response, so never exclude it (`the_export_is_kept_for_its_redelivery`). `vta_call` refuses `hcp/*` whatever its
   flags (`vti_mcp_common::guard::never_bridged`). **The hold (A3)**: a held
   `grants/request` answers `trust-task-next-step` (`helpers::next_step_response`,
   `continuation: resubmit`, `hint.retryAfter`), never an error; a newly held

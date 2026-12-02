@@ -822,6 +822,16 @@ pub(crate) fn is_unconditioned(type_uri: &str) -> bool {
 /// carries personal state ([`carries_personal_state`]). The census in
 /// `trust_tasks::response_record_census` holds every dispatched response schema
 /// with a token, secret or code member to this.
+///
+/// **`hcp/export/0.1` is recorded on purpose**, though it is the person's whole
+/// context: its *Repeated requests* section requires a re-delivered document
+/// to be answered with the original response and no second export or
+/// `context.exported` event, and a rebuilt export is not the original (its
+/// `exportedAt` alone differs). The copy holds no token, sits in the encrypted
+/// `accepted_ids` keyspace, which is never backed up, and goes with the
+/// document's acceptance window. Never add it to [`carries_personal_state`]
+/// without first changing that specification;
+/// `response_record_census::the_export_is_kept_for_its_redelivery` holds it.
 fn records_response(type_uri: &str) -> bool {
     let bare = type_uri.split('#').next().unwrap_or(type_uri);
     let discloses_secret = class_for(bare)
