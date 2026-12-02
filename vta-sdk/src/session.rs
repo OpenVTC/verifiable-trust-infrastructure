@@ -47,6 +47,13 @@ struct Session {
     /// (maybe over chat/email) does not remain long-lived.
     #[serde(default)]
     needs_rotation: bool,
+    /// `createdBy` of the ACL entry the VTA answered `acl/swap-key/0.1` with
+    /// when this session's `client_did` was rotated in: the DID that granted
+    /// the entry, preserved exactly across the swap (VTI-CLT-029). `None` for
+    /// a session that never rotated, or rotated before this was recorded. Read
+    /// through [`SessionStore::granted_by`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    granted_by: Option<String>,
 }
 
 /// Written by hand so the private key and access token never reach a log: a derived `Debug` would print them.
@@ -282,6 +289,7 @@ impl SessionStore {
             access_expires_at: Some(token.access_expires_at),
             token_origin: url_origin(base_url),
             needs_rotation: false,
+            granted_by: None,
         };
         self.save_session(key, &session)?;
         debug!(keyring_key = key, "session saved");
@@ -313,6 +321,7 @@ impl SessionStore {
             access_expires_at: None,
             token_origin: None,
             needs_rotation: false,
+            granted_by: None,
         };
         self.save_session(key, &session)
     }
@@ -339,6 +348,7 @@ impl SessionStore {
             access_expires_at: None,
             token_origin: None,
             needs_rotation: true,
+            granted_by: None,
         };
         self.save_session(key, &session)
     }
@@ -379,6 +389,7 @@ impl SessionStore {
             access_expires_at: None,
             token_origin: None,
             needs_rotation: false,
+            granted_by: None,
         };
         self.save_session(key, &session)
     }
@@ -439,6 +450,24 @@ impl SessionStore {
             vta_did: s.vta_did,
             private_key_multibase: s.private_key,
         })
+    }
+
+    /// The DID that granted this session's ACL entry, as the VTA reported it
+    /// when the session's key was rotated in (`acl/swap-key/0.1`'s answer,
+    /// its entry's `createdBy`).
+    ///
+    /// This is how a client that was handed a throwaway key learns who
+    /// granted it after the automatic rotation in
+    /// [`ensure_authenticated`](Self::ensure_authenticated) /
+    /// [`connect`](Self::connect): the rotated DID is not an administrator,
+    /// so it cannot read its own entry with `acl/show`, and `whoami` does
+    /// not carry `createdBy`. A client that swaps its key itself gets the
+    /// whole entry from [`VtaClient::swap_acl`](crate::client::VtaClient::swap_acl).
+    ///
+    /// `None` when no session is stored under `key`, when the session never
+    /// rotated, or when it rotated before this was recorded.
+    pub fn granted_by(&self, key: &str) -> Option<String> {
+        self.load_session(key)?.granted_by
     }
 
     /// Get the status of a stored session.
@@ -1625,7 +1654,7 @@ async fn rotate_key_over_client(
         .unwrap_or(0);
     let presentation =
         build_swap_presentation(&new_signing, &new_did, session_vta_did, now, 300, None);
-    client
+    let swapped = client
         .swap_acl_for(
             &session.client_did,
             crate::client::SwapAclRequest::new(presentation),
@@ -1647,6 +1676,10 @@ async fn rotate_key_over_client(
         access_expires_at: None,
         token_origin: None,
         needs_rotation: false,
+        // The swap answers with the entry it moved; its `createdBy` is the
+        // granter, which the new DID cannot otherwise read (`acl/show` needs
+        // the admin or initiator role, and `whoami` does not carry it).
+        granted_by: (!swapped.created_by.is_empty()).then_some(swapped.created_by),
     })
 }
 
@@ -4077,6 +4110,7 @@ mod tests {
             access_expires_at: Some(1700000000),
             token_origin: Some("https://vta.example".into()),
             needs_rotation: false,
+            granted_by: None,
         };
         let json = serde_json::to_string(&session).unwrap();
         let restored: Session = serde_json::from_str(&json).unwrap();
@@ -4238,6 +4272,7 @@ mod tests {
             access_expires_at: None,
             token_origin: None,
             needs_rotation: false,
+            granted_by: None,
         };
         let json = serde_json::to_string(&session).unwrap();
         let restored: Session = serde_json::from_str(&json).unwrap();
@@ -4459,6 +4494,7 @@ mod tests {
             access_expires_at: None,
             token_origin: None,
             needs_rotation: false,
+            granted_by: None,
         };
         let err = require_vta_did(&pending).unwrap_err();
         assert!(err.to_string().contains("pnm setup continue"));

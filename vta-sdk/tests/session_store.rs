@@ -625,7 +625,7 @@ async fn ensure_authenticated_runs_full_rotation_flow() {
                             "label": "ops",
                             "scopes": ["primary"],
                             "createdAt": "2023-11-14T22:13:20Z",
-                            "createdBy": "did:web:vta",
+                            "createdBy": "did:key:zGranter",
                         }
                     }),
                 )
@@ -647,6 +647,21 @@ async fn ensure_authenticated_runs_full_rotation_flow() {
     let info = s.loaded_session("k").unwrap();
     assert_ne!(info.client_did, temp_did, "rotation must replace temp DID");
     assert!(info.client_did.starts_with("did:key:"));
+
+    // The granter the swap answered with is kept for the rotated session: the
+    // new DID holds no admin role, so it could not read its own entry back
+    // with `acl/show`, and pairing checks this against the DID it was told.
+    assert_eq!(s.granted_by("k").as_deref(), Some("did:key:zGranter"));
+}
+
+#[test]
+fn granted_by_is_none_for_a_session_that_never_rotated() {
+    let s = store();
+    let (did, pk) = did_key_from_seed(0x30);
+    let (vta_did, _) = did_key_from_seed(0x31);
+    s.store_direct("k", &did, &pk, &vta_did).unwrap();
+    assert_eq!(s.granted_by("k"), None);
+    assert_eq!(s.granted_by("absent"), None);
 }
 
 #[tokio::test]

@@ -6685,13 +6685,15 @@ mod response_coverage {
 
         let (state, _dir) = build_signing_test_app_state().await;
         let claims = crate::test_support::super_admin_claims();
-        crate::test_support::seed_acl_entry(
+        // Granted by someone other than the subject, so the answer's
+        // `createdBy` can only be the granter's if the swap carried it.
+        let granter = "did:key:z6MkGranterOfTheRotatedEntry";
+        crate::acl::store_acl_entry(
             &state.acl_ks,
-            &claims.did,
-            crate::acl::Role::Admin,
-            vec![],
+            &crate::acl::AclEntry::new(&claims.did, crate::acl::Role::Admin, granter),
         )
-        .await;
+        .await
+        .unwrap();
         let vta_did = state.config.read().await.vta_did.clone().expect("vta_did");
 
         // The DID being rotated *to*, and the key that proves control of it.
@@ -6705,7 +6707,7 @@ mod response_coverage {
             &new_sk, &new_did, &vta_did, now, 300, None,
         );
 
-        ok(
+        let answer = ok(
             &state,
             t::TASK_ACL_SWAP_KEY_0_1,
             json!({
@@ -6717,6 +6719,14 @@ mod response_coverage {
             }),
         )
         .await;
+
+        // The answer is the only place the rotated DID can learn who granted
+        // its entry: it holds no admin or initiator role, so `acl/show` is
+        // refused to it. The swap preserves the entry exactly (VTI-CLT-029),
+        // `createdBy` included.
+        assert_eq!(answer["entry"]["subject"], new_did.as_str(), "{answer}");
+        assert_eq!(answer["entry"]["createdBy"], granter, "{answer}");
+        assert_eq!(answer["previousSubject"], claims.did.as_str(), "{answer}");
     }
 
     /// `acl/grant` with `ext["org.openvtc"].handoffRollover` — a hand-off
