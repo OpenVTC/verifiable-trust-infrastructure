@@ -238,6 +238,18 @@ pub(crate) async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<
                 grant_id.to_string(),
             )
         }
+        EntryAuthorRecord::Imported { admin, provenance } => {
+            // The person's own entry at this provider: its subject is the
+            // person as this Management Client sees them, and its provenance
+            // is the exporting provider's record, shown as exported.
+            let person = ctx.keys().pairwise_subject_id(admin).await?;
+            return Ok(entry_doc(
+                entry,
+                &write,
+                json!({ "id": person }),
+                imported_provenance(provenance, entry),
+            ));
+        }
         #[allow(unreachable_patterns)]
         _ => return Err(HcpError::Internal("unknown entry author".into())),
     };
@@ -275,20 +287,50 @@ pub(crate) async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<
                 .collect::<Vec<_>>()
         );
     }
-    Ok(json!({
+    Ok(entry_doc(entry, &write, subject, provenance))
+}
+
+/// The HCP `Entry` for `entry`, its write, subject and provenance.
+fn entry_doc(entry: &EntryRecord, write: &Value, subject: Value, provenance: Value) -> Value {
+    json!({
         "schema": ENTRY_SCHEMA,
         "id": entry.id.as_str(),
         "type": [ENTRY_TYPE],
         "subject": subject,
         "content": write.get("content").cloned().unwrap_or(Value::Null),
         "assertion": write.get("assertion").cloned().unwrap_or(Value::Null),
-        "classification": classification_json(entry, &write),
+        "classification": classification_json(entry, write),
         "record": {
             "status": entry.status.as_str(),
             "version": entry.version.get(),
             "provenance": provenance,
         },
-    }))
+    })
+}
+
+/// An imported entry's provenance: as exported, with any confirmation record
+/// the person has made here since appended to those it arrived with (HCP 3.8).
+fn imported_provenance(exported: &Value, entry: &EntryRecord) -> Value {
+    let mut provenance = exported.clone();
+    if entry.confirmations.is_empty() {
+        return provenance;
+    }
+    let mut all = provenance
+        .get("confirmations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    all.extend(entry.confirmations.iter().map(|c| {
+        json!({
+            "disposition": c.disposition.as_str(),
+            "confirmedBy": { "id": c.confirmed_by },
+            "confirmedAt": at(c.confirmed_at),
+        })
+    }));
+    if let Some(obj) = provenance.as_object_mut() {
+        obj.insert("confirmations".into(), json!(all));
+    }
+    provenance
 }
 
 /// The entry's `classification` as stored, with the person's purpose

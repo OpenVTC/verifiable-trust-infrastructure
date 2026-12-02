@@ -140,6 +140,12 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   so Keyring can name an entry by `entryId`; `context.exported` recorded;
   one document under the task's 14 MiB bound, `hcp/export:tooLarge` beyond
   it. No delegations are held yet, so `delegations` is `[]`.
+- **`hcp/import` (done, pulled forward from V2):** its counterpart. The
+  Management Client loads an export, one outcome per entry (imported,
+  skipped, rejected; never overwritten), with its provenance as exported;
+  `categoryMap` replacements recorded as `context.recategorized`; the
+  standing rules and directives applied as the person's own;
+  `context.imported` recorded. A dry run changes nothing.
 - **Entry governance (done, pulled forward from V2):**
   `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}` for the
   Management Client: erasure of an entry and every version, the person's
@@ -205,7 +211,7 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   rooms); X6.
 
 **V2: H2.**
-`hcp/import` (`hcp/export`, `hcp/grants/list`, `hcp/directives/{list,remove}`,
+(`hcp/export`, `hcp/import`, `hcp/grants/list`, `hcp/directives/{list,remove}`,
 `hcp/rules/*` and
 `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}` were
 pulled forward to V1); the

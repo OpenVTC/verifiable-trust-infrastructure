@@ -1279,6 +1279,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // second `context.exported`, and is answered with the original response
     // (the suite's `hcp/export`, "Repeated requests"); it carries no token.
     (trust_tasks::TASK_HCP_EXPORT_0_1, Keyed),
+    (trust_tasks::TASK_HCP_IMPORT_0_1, Keyed),
     // Governance reads; neither records an event (HCP 6.1.5, 8.1).
     (trust_tasks::TASK_HCP_GRANTS_LIST_0_1, ReadOnly),
     (trust_tasks::TASK_HCP_DIRECTIVES_LIST_0_1, ReadOnly),

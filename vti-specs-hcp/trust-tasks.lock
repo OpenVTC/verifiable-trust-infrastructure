@@ -153,6 +153,12 @@ type_uri = "https://trusttasks.org/spec/hcp/grants/revoked/0.1"
 digest = "sha256:cea976657d8d0c651477e6b773d0b8cd7344f332ac761f1d96a19293eebc9fea"
 
 [[task]]
+slug = "hcp/import"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/import/0.1"
+digest = "sha256:2acf4bd3f13df87d7c695775e0377aff48a398ab6a8c89c6f1e62ee30da20f22"
+
+[[task]]
 slug = "hcp/rules/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/rules/list/0.1"

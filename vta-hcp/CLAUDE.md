@@ -183,6 +183,24 @@ of which is denied (`NotPermitted(StandingRule)`). Rules live in
 conformance claim is recorded). Adding `HcpEventKind::{RuleSet,RuleRemoved}`
 changed the type of `HcpEventKind::ALL`, so this is a breaking change.
 
+Import's invariants (`hcp/import`, HCP 5.4.3): only the Management Client
+imports (`import::import` takes a `ManagementAuthority` and refuses a Context
+Client's token itself); the export is read from the payload as received,
+never a generated type; the whole export is read before anything is written
+(a rule with neither `operators` nor `requires` is `malformedRequest`);
+nothing held is ever overwritten (an exact duplicate is `skipped`, other
+content under the `id` `rejected` with a `reason` that says only that); a
+`deleted` entry is never reinstated (`skipped`); only an entry `check_write`
+accepts, whose record renders as a valid `Entry` (`import::answerable`), is
+held; an imported entry keeps its exported provenance in
+`EntryAuthorRecord::Imported`, which `entries::entry_json` shows unchanged
+(any confirmation made here appended); `context.imported`
+(`events::ImportedEntryFacts`, ids and outcomes only), `context.recategorized`,
+`rule.set` and `directive.set` are recorded before anything is written,
+failing closed; a dry run records and writes nothing. Adding
+`HcpEventKind::ContextImported` changed the type of `HcpEventKind::ALL`, so
+this is a breaking change to `vta-hcp`; `HcpProvider::import` has a default.
+
 ## The contract other tasks build on
 
 `HcpProvider` (`src/provider.rs`), `HcpCtx` (`src/ctx.rs`), `HcpError`
@@ -208,6 +226,7 @@ method calls its task module; none delegates to `StubHcp` (`src/stub.rs`):
 | `read_own_grant`, `relinquish_grant` | `own_grant` | H1 |
 | `report_share` | `shares` | H1 |
 | `export` | `export` | export, pulled forward from V2 |
+| `import` | `import` | import, pulled forward from V2 |
 | `hard_delete_entry`, `confirm_entry`, `set_entry_categories`, `restrict_entry_purposes` | `entry_governance` | entry governance, pulled forward from V2 |
 | `list_grants`, `list_own_grant` | `grant_list`, `cursor` | grants/list, pulled forward from V2 |
 | `list_directives`, `remove_directive` | `directives` | directives/{list,remove}, pulled forward from V2 |

@@ -194,6 +194,14 @@ pub(crate) async fn event_json(
                 }
             })
         }),
+        // HCP 5.4.3, 8.2: `context.imported` lists each entry's `id` and outcome.
+        HcpEventKind::ContextImported => Some(json!({
+            "entries": e
+                .imported
+                .iter()
+                .map(|i| json!({ "id": i.id, "outcome": i.outcome }))
+                .collect::<Vec<_>>(),
+        })),
         // HCP 3.8, 8.2: the person's decision and the version it was made on.
         HcpEventKind::ContextConfirmed => Some(json!({
             "disposition": e.disposition,

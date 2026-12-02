@@ -83,6 +83,8 @@ pub enum HcpEventKind {
     DirectiveSet,
     /// `context.exported` (HCP 5.4.1, 8.1).
     ContextExported,
+    /// `context.imported` (HCP 5.4.3, 8.1).
+    ContextImported,
     /// `context.confirmed` (HCP 3.8, 8.1).
     ContextConfirmed,
     /// `context.recategorized` (HCP 4.2.1, 8.1).
@@ -101,7 +103,7 @@ pub enum HcpEventKind {
 
 impl HcpEventKind {
     /// Every kind, in HCP 8.1's order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::GrantIssued,
         Self::ContextRead,
         Self::ContextCreated,
@@ -112,6 +114,7 @@ impl HcpEventKind {
         Self::RevocationNotified,
         Self::DirectiveSet,
         Self::ContextExported,
+        Self::ContextImported,
         Self::ContextConfirmed,
         Self::ContextRecategorized,
         Self::ContextRestricted,
@@ -135,6 +138,7 @@ impl HcpEventKind {
             Self::RevocationNotified => "revocation.notified",
             Self::DirectiveSet => "directive.set",
             Self::ContextExported => "context.exported",
+            Self::ContextImported => "context.imported",
             Self::ContextConfirmed => "context.confirmed",
             Self::ContextRecategorized => "context.recategorized",
             Self::ContextRestricted => "context.restricted",
@@ -159,6 +163,7 @@ impl HcpEventKind {
             Self::RevocationNotified => "hcp.revocation.notified",
             Self::DirectiveSet => "hcp.directive.set",
             Self::ContextExported => "hcp.context.exported",
+            Self::ContextImported => "hcp.context.imported",
             Self::ContextConfirmed => "hcp.context.confirmed",
             Self::ContextRecategorized => "hcp.context.recategorized",
             Self::ContextRestricted => "hcp.context.restricted",
@@ -292,6 +297,11 @@ pub struct HcpEvent {
     /// 8.2: "recording in its `options` detail the options used").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export: Option<ExportFacts>,
+    /// Each entry an import carried and its outcome (`context.imported`,
+    /// HCP 5.4.3, 8.2: "listing each entry's `id` and outcome"). References
+    /// only, never content.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported: Vec<ImportedEntryFacts>,
     /// The person's decision (`context.confirmed`, HCP 3.8, 8.2): `confirmed`
     /// or `rejected`. The version it was made on is in
     /// [`version`](Self::version).
@@ -343,6 +353,7 @@ impl HcpEvent {
             reason: None,
             share: None,
             export: None,
+            imported: Vec::new(),
             disposition: None,
             change: None,
             rule: None,
@@ -477,6 +488,13 @@ impl HcpEvent {
     #[must_use]
     pub fn with_share(mut self, share: ShareFacts) -> Self {
         self.share = Some(share);
+        self
+    }
+
+    /// Each entry an import carried and its outcome (`context.imported`).
+    #[must_use]
+    pub fn with_imported(mut self, imported: Vec<ImportedEntryFacts>) -> Self {
+        self.imported = imported;
         self
     }
 
@@ -702,6 +720,29 @@ impl ExportFacts {
             exclude_deleted,
             include_versions,
             include_audit,
+        }
+    }
+}
+
+/// One entry of a `context.imported` event (HCP 5.4.3, 8.2): its `id` and
+/// outcome (`imported`, `converted`, `skipped` or `rejected`). Never content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ImportedEntryFacts {
+    /// The entry's `id` as the export carried it.
+    pub id: String,
+    /// Its outcome.
+    pub outcome: String,
+}
+
+impl ImportedEntryFacts {
+    /// The facts of one entry.
+    #[must_use]
+    pub fn new(id: impl Into<String>, outcome: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            outcome: outcome.into(),
         }
     }
 }

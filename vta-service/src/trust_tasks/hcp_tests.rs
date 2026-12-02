@@ -301,6 +301,7 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
         uris::TASK_HCP_GRANTS_RELINQUISH_0_1,
         uris::TASK_HCP_SHARES_REPORT_0_1,
         uris::TASK_HCP_EXPORT_0_1,
+        uris::TASK_HCP_IMPORT_0_1,
         uris::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
         uris::TASK_HCP_ENTRIES_CONFIRM_0_1,
         uris::TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
@@ -3764,6 +3765,178 @@ async fn hcp_6_3_a_rule_covering_a_grant_ends_it_and_the_agent_is_refused() {
             .await
             .iter()
             .any(|r| r.event.kind == HcpEventKind::GrantRevoked
+                && r.event.outcome == EventOutcome::Success)
+    );
+}
+
+/// HCP 5.4.3: Keyring imports an export over DIDComm, by its proof alone. A dry
+/// run changes nothing; the import loads the entry, one `context.imported`
+/// lists it, and a second import of the same export skips it.
+#[tokio::test]
+async fn hcp_5_4_3_keyring_imports_an_export() {
+    let vta = vta().await;
+    let entry_id = "urn:uuid:13462b18-de39-4fcc-b94d-56b776184381";
+    let export = json!({
+        "@context": ["https://hcp.example/contexts/v2"],
+        "type": "ContextExport",
+        "schema": "https://hcp.example/spec/export/2.0",
+        "subject": { "id": "did:web:person.example" },
+        "exportedBy": "https://other-context.provider.example",
+        "exportedAt": "2026-11-25T09:00:02Z",
+        "entries": [{
+            "@context": ["https://hcp.example/contexts/v2"],
+            "schema": "https://hcp.example/spec/entry/2.0",
+            "id": entry_id,
+            "type": ["ContextEntry"],
+            "subject": { "id": "did:web:person.example" },
+            "content": {
+                "profile": "https://hcp.example/spec/profiles/general-context/2.0",
+                "value": "Runs three mornings a week.",
+                "language": "en"
+            },
+            "assertion": { "declarationType": "person-declared" },
+            "classification": { "categories": ["preferences"] },
+            "record": {
+                "status": "active",
+                "version": 1,
+                "provenance": {
+                    "assertedBy": { "id": "did:web:person.example", "assurance": "authenticated" },
+                    "assertedAt": "2026-08-03T07:15:00Z",
+                    "source": "person-input",
+                    "submittedByClient": {
+                        "id": "wallet-app",
+                        "name": "Person Wallet",
+                        "operator": { "id": "wallet.person.example", "name": "Wallet Co" }
+                    },
+                    "authorizedUnder": "urn:uuid:7e702905-d484-487e-9c30-8f7fa67b6ac2",
+                    "recordedByProvider": "https://other-context.provider.example",
+                    "recordedAt": "2026-08-03T07:15:01Z"
+                }
+            }
+        }],
+        "rules": [{
+            "ruleId": "urn:uuid:712a4602-9af5-401f-b0bf-8f631dd82a5b",
+            "effect": "deny",
+            "operators": ["ads.example"],
+            "categories": ["health_context"],
+            "setBy": "context-subject",
+            "createdAt": "2026-09-14T18:20:00Z"
+        }]
+    });
+
+    let dry = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_IMPORT_0_1,
+        json!({ "export": export, "dryRun": true }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &dry).await;
+    assert!(code(&reply).is_none(), "dry run: {reply}");
+    assert_eq!(reply["payload"]["dryRun"], true);
+    assert_eq!(reply["payload"]["outcomes"][0]["outcome"], "imported");
+    assert!(
+        !index(&vta)
+            .await
+            .iter()
+            .any(|r| r.event.kind == HcpEventKind::ContextImported),
+        "a dry run records nothing"
+    );
+
+    let doc = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_IMPORT_0_1,
+        json!({ "export": export }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &doc).await;
+    assert!(code(&reply).is_none(), "import: {reply}");
+    assert_eq!(reply["payload"]["outcomes"][0]["id"], entry_id);
+    assert_eq!(reply["payload"]["outcomes"][0]["outcome"], "imported");
+
+    // Keyring reads it back by its id, with the provenance it was exported with.
+    let get = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_GET_0_3,
+        json!({ "entryId": entry_id }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &get).await;
+    assert!(code(&reply).is_none(), "get: {reply}");
+    assert_eq!(
+        reply["payload"]["entry"]["record"]["provenance"]["recordedByProvider"],
+        "https://other-context.provider.example"
+    );
+
+    let again = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_IMPORT_0_1,
+        json!({ "export": export }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &again).await;
+    assert_eq!(reply["payload"]["outcomes"][0]["outcome"], "skipped");
+
+    let rows: Vec<_> = index(&vta)
+        .await
+        .into_iter()
+        .filter(|r| r.event.kind == HcpEventKind::ContextImported)
+        .collect();
+    assert_eq!(rows.len(), 2, "one context.imported per import");
+    assert!(
+        index(&vta)
+            .await
+            .iter()
+            .any(|r| r.event.kind == HcpEventKind::RuleSet)
+    );
+}
+
+/// HCP 6.1.9: import is governance. A caller without the admin role, and the
+/// admin DID presenting a Context Client's token, are refused; nothing loads.
+#[tokio::test]
+async fn hcp_6_1_9_only_the_management_client_imports() {
+    let vta = vta().await;
+    let export = json!({
+        "@context": ["https://hcp.example/contexts/v2"],
+        "type": "ContextExport",
+        "schema": "https://hcp.example/spec/export/2.0",
+        "subject": { "id": "did:web:person.example" },
+        "exportedBy": "https://other-context.provider.example",
+        "exportedAt": "2026-11-25T09:00:02Z",
+        "entries": [],
+        "rules": []
+    });
+    let doc = document(
+        &vta,
+        READER,
+        uris::TASK_HCP_IMPORT_0_1,
+        json!({ "export": export }),
+        None,
+    );
+    assert_eq!(
+        code(&didcomm(&vta, READER, &doc).await),
+        Some("permissionDenied")
+    );
+    let (token, _) = grant(&vta, "urn:uuid:thread-import-token").await;
+    let doc = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_IMPORT_0_1,
+        json!({ "export": export, "accessToken": token }),
+        None,
+    );
+    assert_eq!(
+        code(&didcomm(&vta, ADMIN, &doc).await),
+        Some("permissionDenied")
+    );
+    assert!(
+        !index(&vta)
+            .await
+            .iter()
+            .any(|r| r.event.kind == HcpEventKind::ContextImported
                 && r.event.outcome == EventOutcome::Success)
     );
 }

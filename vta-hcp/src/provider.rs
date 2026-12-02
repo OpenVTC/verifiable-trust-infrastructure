@@ -56,6 +56,7 @@ use chrono::{DateTime, Utc};
 use crate::check::VerifiedGrant;
 use crate::ctx::{HcpCtx, ManagementAuthority, Vid};
 use crate::error::HcpError;
+use crate::import::ImportOutcome;
 use crate::model::{ConsentEvidence, GrantId, HoldKey, NoticeId};
 use crate::rules::RuleSetOutcome;
 use crate::token::AccessToken;
@@ -64,8 +65,8 @@ use crate::wire::{
     entries_confirm, entries_create, entries_get, entries_get_0_3, entries_hard_delete,
     entries_query, entries_restrict_purposes, entries_revise, entries_revise_0_2,
     entries_set_categories, entries_withdraw, entries_withdraw_0_2, export, grants_list,
-    grants_read_own, grants_relinquish, grants_request, grants_revoke, rules_list, rules_remove,
-    rules_set, shares_report,
+    grants_read_own, grants_relinquish, grants_request, grants_revoke, import, rules_list,
+    rules_remove, rules_set, shares_report,
 };
 
 /// The answer of a provider that does not serve an H1 task.
@@ -464,6 +465,22 @@ pub trait HcpProvider: Send + Sync {
     ) -> Result<export::Response, HcpError> {
         let _ = (ctx, by, payload);
         Err(not_served("hcp/export"))
+    }
+
+    /// `hcp/import` (HCP 5.4.3): the Management Client loads an export into
+    /// the person's instance, one outcome per entry, recording
+    /// `context.imported`. `received` is the request payload as received; the
+    /// export is read from it. Defaults to `internalError`, so adding it
+    /// breaks no other implementation.
+    async fn import(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &import::Payload,
+        received: &serde_json::Value,
+    ) -> Result<ImportOutcome, HcpError> {
+        let _ = (ctx, by, payload, received);
+        Err(not_served("hcp/import"))
     }
 
     /// `hcp/entries/hard-delete`: the Management Client erases an entry and every version, recording `context.hardDeleted` (HCP 5.4.2). A governance operation. Defaults to `internalError`, so

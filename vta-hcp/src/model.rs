@@ -302,6 +302,18 @@ pub enum EntryAuthorRecord {
         /// The grant.
         grant_id: GrantId,
     },
+    /// Loaded from another provider's export by `hcp/import` (HCP 5.4.3): the
+    /// person, through the Management Client, under no grant. The exported
+    /// `record.provenance`, confirmation records included, is kept as it
+    /// was exported and shown unchanged ("Provenance is preserved", HCP 5.4.3,
+    /// 3.11 invariant 15): assurance values stay the exporting provider's
+    /// record, which its `recordedByProvider` names.
+    Imported {
+        /// The admin DID that imported it.
+        admin: Vid,
+        /// The exported `record.provenance`, verbatim.
+        provenance: serde_json::Value,
+    },
 }
 
 /// An entry's `record.status` (HCP 4.2, 5.2.5). Absent from a row written
