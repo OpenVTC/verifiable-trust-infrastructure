@@ -3129,6 +3129,18 @@ pub const TASK_HCP_DISCLOSURES_SUMMARY_0_1: &str =
 pub const TASK_HCP_DIRECTIVES_SET_0_1: &str =
     <vti_specs::hcp::directives::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `hcp/rules/set/0.1` — the Management Client sets a standing rule (HCP 6.3).
+pub const TASK_HCP_RULES_SET_0_1: &str =
+    <vti_specs::hcp::rules::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/rules/list/0.1` — the Management Client reads the standing rules (HCP 6.3).
+pub const TASK_HCP_RULES_LIST_0_1: &str =
+    <vti_specs::hcp::rules::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/rules/remove/0.1` — the Management Client removes a standing rule (HCP 6.3).
+pub const TASK_HCP_RULES_REMOVE_0_1: &str =
+    <vti_specs::hcp::rules::remove::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `hcp/entries/get/0.1` — a Context Client reads one entry it was disclosed,
 /// by its `ref`, for a purpose (HCP 5.2.2).
 #[allow(deprecated)] // superseded by 0.2, still served
@@ -3228,7 +3240,7 @@ pub const TASK_HCP_DIRECTIVES_REMOVE_0_1: &str =
 pub const TASK_HCP_GRANTS_LIST_0_1: &str =
     <vti_specs::hcp::grants::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// Every `hcp/*` URI in this module: the twenty-five a VTA with the `hcp`
+/// Every `hcp/*` URI in this module: the twenty-eight a VTA with the `hcp`
 /// feature serves, and the notice it sends.
 pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_1,
@@ -3239,6 +3251,9 @@ pub const HCP_URIS: &[&str] = &[
     TASK_HCP_AUDIT_READ_0_1,
     TASK_HCP_DISCLOSURES_SUMMARY_0_1,
     TASK_HCP_DIRECTIVES_SET_0_1,
+    TASK_HCP_RULES_SET_0_1,
+    TASK_HCP_RULES_LIST_0_1,
+    TASK_HCP_RULES_REMOVE_0_1,
     TASK_HCP_ENTRIES_GET_0_1,
     TASK_HCP_ENTRIES_GET_0_2,
     TASK_HCP_ENTRIES_GET_0_3,
@@ -3758,6 +3773,9 @@ pub const ALL_URIS: &[&str] = &[
     TASK_HCP_AUDIT_READ_0_1,
     TASK_HCP_DISCLOSURES_SUMMARY_0_1,
     TASK_HCP_DIRECTIVES_SET_0_1,
+    TASK_HCP_RULES_SET_0_1,
+    TASK_HCP_RULES_LIST_0_1,
+    TASK_HCP_RULES_REMOVE_0_1,
     TASK_HCP_ENTRIES_GET_0_1,
     TASK_HCP_ENTRIES_GET_0_2,
     TASK_HCP_ENTRIES_GET_0_3,
@@ -3844,7 +3862,7 @@ mod tests {
     /// all pinned versions.
     #[test]
     fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
-        assert_eq!(HCP_URIS.len(), 26);
+        assert_eq!(HCP_URIS.len(), 29);
         for uri in HCP_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(

@@ -153,6 +153,24 @@ type_uri = "https://trusttasks.org/spec/hcp/grants/revoked/0.1"
 digest = "sha256:cea976657d8d0c651477e6b773d0b8cd7344f332ac761f1d96a19293eebc9fea"
 
 [[task]]
+slug = "hcp/rules/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/rules/list/0.1"
+digest = "sha256:009aebc426f2cf5a2e545b92af545fb0029b8dd359a16b7358f4039709f16b59"
+
+[[task]]
+slug = "hcp/rules/remove"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/rules/remove/0.1"
+digest = "sha256:4508eb84742106832fd86bbbc1d768552899f27af098930563c21e4805082075"
+
+[[task]]
+slug = "hcp/rules/set"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/rules/set/0.1"
+digest = "sha256:e7c20e098376ce560738734047b50095443915977d5237148f7017df3c9271d7"
+
+[[task]]
 slug = "hcp/shares/report"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/shares/report/0.1"

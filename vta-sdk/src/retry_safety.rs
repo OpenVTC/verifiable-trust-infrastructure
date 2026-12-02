@@ -1267,6 +1267,14 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // A second execution sets a second, identical directive (the suite's
     // "Repeated requests"); its response carries no token.
     (trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1, Keyed),
+    // A rule set twice makes two rules (the suite's "Repeated requests"): the
+    // document id is the key, so a retry is absorbed and a new act is a new id.
+    (trust_tasks::TASK_HCP_RULES_SET_0_1, Keyed),
+    // A read: nothing changes, nothing is recorded (HCP 8.1).
+    (trust_tasks::TASK_HCP_RULES_LIST_0_1, ReadOnly),
+    // A second removal of the same rule is `permissionDenied`, so a retry must
+    // be absorbed by the document id, not re-run.
+    (trust_tasks::TASK_HCP_RULES_REMOVE_0_1, Keyed),
     // Consequential: a re-delivered document produces no second export and no
     // second `context.exported`, and is answered with the original response
     // (the suite's `hcp/export`, "Repeated requests"); it carries no token.

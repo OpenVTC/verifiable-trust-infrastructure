@@ -139,7 +139,7 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   export of the person's context, every entry in every state with its `id`,
   so Keyring can name an entry by `entryId`; `context.exported` recorded;
   one document under the task's 14 MiB bound, `hcp/export:tooLarge` beyond
-  it. No standing rules or delegations are held yet, so both are `[]`.
+  it. No delegations are held yet, so `delegations` is `[]`.
 - **Entry governance (done, pulled forward from V2):**
   `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}` for the
   Management Client: erasure of an entry and every version, the person's
@@ -152,6 +152,10 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   It reads every directive held, and removes one, recording
   `directive.removed`; an unknown or already-removed directive is
   `permissionDenied` (question 27). Neither list records an event.
+- **Standing rules (done, pulled forward from V2):** `hcp/rules/{set,list,
+  remove}`, enforced from the moment each is set on the per-request check,
+  query, get, revise, withdraw and issuance; a grant a rule ends entirely is
+  revoked with its notice; the export carries them.
 - **H0, harden:** X1 filed; REST `hcp/*` with a required `issuer` proof; the
   full notice schedule and the abandonment alert (HCP 6.2.4); tombstones that
   survive a restore; a redaction census (no token in any retained store);
@@ -200,9 +204,10 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
 - Outside: C4, C5, C7 (its P1 part), C10–C13; B5, B7–B9; D5 (image and lab for
   rooms); X6.
 
-**V2: H2.** `hcp/rules/*`,
-`hcp/import` (`hcp/export`, `hcp/grants/list`, `hcp/directives/{list,remove}`
-and `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}` were
+**V2: H2.**
+`hcp/import` (`hcp/export`, `hcp/grants/list`, `hcp/directives/{list,remove}`,
+`hcp/rules/*` and
+`hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}` were
 pulled forward to V1); the
 full HTTP Binding (HCP 9.5–9.9); the HCP discovery document (HCP 19), bound
 to the VTA's VID as every `hcp/*` specification's "Parties" rule requires;

@@ -13,8 +13,8 @@
 //!   again here.
 //! - HCP 5.4.1: the current version of every entry the provider holds,
 //!   whatever its `record.status`, each carrying its status, unless
-//!   `excludeDeleted` leaves out the `deleted` ones; the standing rules (the
-//!   VTA holds none yet, so `[]`), directives and delegations (none: the
+//!   `excludeDeleted` leaves out the `deleted` ones; the standing rules
+//!   (HCP 6.3: part of the export), directives and delegations (none: the
 //!   Delegated Authorization Profile is V3); superseded versions and the audit
 //!   log only where asked. Hard-deleted entries are never held, so never
 //!   exported.
@@ -127,7 +127,7 @@ pub(crate) async fn export_within(
         "exportedAt": at(ctx.now()),
         "options": options,
         "entries": entries,
-        "rules": Value::Array(Vec::new()),
+        "rules": crate::rules::all_wire(ctx).await?,
         "directives": directives,
         "delegations": Value::Array(Vec::new()),
     });

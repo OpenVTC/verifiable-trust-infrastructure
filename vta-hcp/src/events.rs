@@ -19,6 +19,8 @@
 //! | `revocation.notified` | `hcp.revocation.notified` | A5, `delivered` or `abandoned` |
 //! | `directive.set` | `hcp.directive.set` | A7 |
 //! | `directive.removed` | `hcp.directive.removed` | `hcp/directives/remove` |
+//! | `rule.set` | `hcp.rule.set` | standing rules (HCP 6.3) |
+//! | `rule.removed` | `hcp.rule.removed` | standing rules (HCP 6.3) |
 //!
 //! This module is the single source: no other module names an `hcp.*` action
 //! as a literal, and [`HcpEventKind::ALL`] is the census of them.
@@ -52,7 +54,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ctx::{HcpCtx, Vid};
 use crate::error::HcpError;
-use crate::model::{DirectiveId, EntryId, GrantId, NoticeId};
+use crate::model::{DirectiveId, EntryId, GrantId, NoticeId, RuleId};
 
 /// The `hcp.` prefix every HCP action carries.
 pub const ACTION_PREFIX: &str = "hcp.";
@@ -91,11 +93,15 @@ pub enum HcpEventKind {
     ContextHardDeleted,
     /// `directive.removed` (HCP 6.4, 8.1).
     DirectiveRemoved,
+    /// `rule.set` (HCP 6.3, 8.1).
+    RuleSet,
+    /// `rule.removed` (HCP 6.3, 8.1).
+    RuleRemoved,
 }
 
 impl HcpEventKind {
     /// Every kind, in HCP 8.1's order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::GrantIssued,
         Self::ContextRead,
         Self::ContextCreated,
@@ -111,6 +117,8 @@ impl HcpEventKind {
         Self::ContextRestricted,
         Self::ContextHardDeleted,
         Self::DirectiveRemoved,
+        Self::RuleSet,
+        Self::RuleRemoved,
     ];
 
     /// The HCP 8.1 name, as `hcp/audit/read` reports it (`eventType`).
@@ -132,6 +140,8 @@ impl HcpEventKind {
             Self::ContextRestricted => "context.restricted",
             Self::ContextHardDeleted => "context.hardDeleted",
             Self::DirectiveRemoved => "directive.removed",
+            Self::RuleSet => "rule.set",
+            Self::RuleRemoved => "rule.removed",
         }
     }
 
@@ -154,6 +164,8 @@ impl HcpEventKind {
             Self::ContextRestricted => "hcp.context.restricted",
             Self::ContextHardDeleted => "hcp.context.hardDeleted",
             Self::DirectiveRemoved => "hcp.directive.removed",
+            Self::RuleSet => "hcp.rule.set",
+            Self::RuleRemoved => "hcp.rule.removed",
         }
     }
 
@@ -290,6 +302,11 @@ pub struct HcpEvent {
     /// 4.2.6, 8.2). References only, never content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<ChangeFacts>,
+    /// The standing rule concerned (`rule.set`, `rule.removed`, HCP 8.1,
+    /// 8.2): its id, `operators`, `requires` and `setBy`; its categories are
+    /// in [`categories`](Self::categories).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<RuleFacts>,
     /// For a denial, the typed cause (the error's `Debug`), never sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
@@ -328,6 +345,7 @@ impl HcpEvent {
             export: None,
             disposition: None,
             change: None,
+            rule: None,
             refusal: None,
             security_alert: false,
         }
@@ -431,6 +449,13 @@ impl HcpEvent {
     #[must_use]
     pub fn with_directive(mut self, directive: DirectiveFacts) -> Self {
         self.directive = Some(directive);
+        self
+    }
+
+    /// With the standing rule concerned (`rule.set`, `rule.removed`).
+    #[must_use]
+    pub fn with_rule(mut self, rule: RuleFacts) -> Self {
+        self.rule = Some(rule);
         self
     }
 
@@ -578,6 +603,43 @@ impl DirectiveFacts {
             action: action.into(),
             effect: effect.into(),
             operators,
+            set_by: set_by.into(),
+        }
+    }
+}
+
+/// What a `rule.set` or `rule.removed` event records of the standing rule
+/// (HCP 8.1, 8.2): `ruleId`, `operators`, `requires` and `setBy`, the
+/// categories riding on the event's own `categories`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct RuleFacts {
+    /// The rule's id.
+    pub rule_id: RuleId,
+    /// Its `operators`; empty when absent (every operator).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operators: Vec<String>,
+    /// Its `requires`; empty when absent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    /// Its `setBy`.
+    pub set_by: String,
+}
+
+impl RuleFacts {
+    /// The facts of one rule.
+    #[must_use]
+    pub fn new(
+        rule_id: RuleId,
+        operators: Vec<String>,
+        requires: Vec<String>,
+        set_by: impl Into<String>,
+    ) -> Self {
+        Self {
+            rule_id,
+            operators,
+            requires,
             set_by: set_by.into(),
         }
     }

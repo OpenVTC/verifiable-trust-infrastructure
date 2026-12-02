@@ -23,6 +23,7 @@
 //! | [`EntryRecord`] | `hcp_entries` | backed up |
 //! | [`EntryRecord`], a superseded version | `hcp_entries` | backed up |
 //! | [`DirectiveRecord`] | `hcp_directives` | backed up |
+//! | [`RuleRecord`] | `hcp_directives` | backed up |
 //! | [`NoticeRecord`] | `hcp_notices` | backed up |
 
 use std::fmt;
@@ -32,7 +33,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::ctx::Vid;
-use crate::wire::{directives_set, entries_create, grants_request};
+use crate::wire::{directives_set, entries_create, grants_request, rules_set};
 
 macro_rules! urn_id {
     ($(#[$doc:meta])* $name:ident) => {
@@ -88,6 +89,11 @@ urn_id!(
     /// A directive's `directiveId` (HCP 6.4): a URN, minted when it is set and
     /// stable for its life.
     DirectiveId
+);
+urn_id!(
+    /// A standing rule's `ruleId` (HCP 6.3): a URN, minted when it is set and
+    /// stable for its life.
+    RuleId
 );
 urn_id!(
     /// A revocation notice's `noticeId`: stable across every attempt, each a
@@ -574,5 +580,33 @@ impl DirectiveRecord {
     #[must_use]
     pub fn created_at(&self) -> DateTime<Utc> {
         self.directive.created_at.0
+    }
+}
+
+/// A standing rule the person set (HCP 6.3; `hcp/rules/set`).
+///
+/// Keeps the wire [`StandingRule`](rules_set::StandingRule) exactly as the
+/// provider answered it, beside who set it here. A rule only denies; it is
+/// enforced on every grant from the moment it is set ([`crate::rules`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleRecord {
+    /// The rule, as held and answered.
+    pub rule: rules_set::StandingRule,
+    /// The Management Client that set it (the enrolled admin DID).
+    pub set_by_client: Vid,
+}
+
+impl RuleRecord {
+    /// The rule's id.
+    #[must_use]
+    pub fn id(&self) -> RuleId {
+        RuleId::new(self.rule.rule_id.to_string())
+    }
+
+    /// When it was set.
+    #[must_use]
+    pub fn created_at(&self) -> DateTime<Utc> {
+        self.rule.created_at.0
     }
 }

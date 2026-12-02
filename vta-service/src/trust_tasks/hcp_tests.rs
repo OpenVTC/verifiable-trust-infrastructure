@@ -308,6 +308,9 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
         uris::TASK_HCP_GRANTS_LIST_0_1,
         uris::TASK_HCP_DIRECTIVES_LIST_0_1,
         uris::TASK_HCP_DIRECTIVES_REMOVE_0_1,
+        uris::TASK_HCP_RULES_SET_0_1,
+        uris::TASK_HCP_RULES_LIST_0_1,
+        uris::TASK_HCP_RULES_REMOVE_0_1,
     ];
     let mut served_sorted = served.clone();
     served_sorted.sort_unstable();
@@ -3617,5 +3620,150 @@ async fn hcp_6_4_keyring_lists_and_removes_its_directives() {
     assert_eq!(
         code(&didcomm(&vta, ADMIN, &remove()).await),
         Some("permissionDenied")
+    );
+}
+
+/// A standing rule every client lacks the claim for (this provider records no
+/// conformance claim), so it denies `preferences` to every Client Operator.
+fn rule_denying_preferences() -> Value {
+    json!({
+        "requires": ["https://hcp.example/spec/clients/directives/2.0"],
+        "categories": ["preferences"],
+    })
+}
+
+/// HCP 6.3: Keyring, the admin DID, sets, lists and removes a standing rule
+/// over DIDComm with no token; `rule.set` and `rule.removed` are recorded, and
+/// a removed rule is unknown (question 27).
+#[tokio::test]
+async fn hcp_6_3_the_admin_did_sets_lists_and_removes_a_standing_rule() {
+    let vta = vta().await;
+    let set = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_RULES_SET_0_1,
+        rule_denying_preferences(),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &set).await;
+    assert!(code(&reply).is_none(), "set: {reply}");
+    let rule = reply["payload"]["rule"].clone();
+    assert_eq!(rule["effect"], "deny");
+    assert_eq!(rule["setBy"], "context-subject");
+    let rule_id = rule["ruleId"].as_str().unwrap().to_owned();
+
+    let list = document(&vta, ADMIN, uris::TASK_HCP_RULES_LIST_0_1, json!({}), None);
+    let listed = didcomm(&vta, ADMIN, &list).await;
+    assert_eq!(
+        listed.pointer("/payload/rules"),
+        Some(&json!([rule])),
+        "{listed}"
+    );
+
+    let remove = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_RULES_REMOVE_0_1,
+        json!({ "ruleId": rule_id }),
+        None,
+    );
+    let removed = didcomm(&vta, ADMIN, &remove).await;
+    assert!(code(&removed).is_none(), "remove: {removed}");
+    assert_eq!(removed["payload"], json!({}));
+
+    let rows = index(&vta).await;
+    for kind in [HcpEventKind::RuleSet, HcpEventKind::RuleRemoved] {
+        assert!(
+            rows.iter()
+                .any(|r| r.event.kind == kind && r.event.outcome == EventOutcome::Success),
+            "{kind:?}"
+        );
+    }
+
+    let again = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_RULES_REMOVE_0_1,
+        json!({ "ruleId": rule_id }),
+        None,
+    );
+    assert_eq!(
+        code(&didcomm(&vta, ADMIN, &again).await),
+        Some("permissionDenied")
+    );
+}
+
+/// HCP 6.1.9: the rules are governance. A caller without the admin role is
+/// `permissionDenied` with a `rule.set` denial, and nothing is held.
+#[tokio::test]
+async fn hcp_6_1_9_only_the_management_client_sets_a_standing_rule() {
+    let vta = vta().await;
+    let doc = document(
+        &vta,
+        READER,
+        uris::TASK_HCP_RULES_SET_0_1,
+        rule_denying_preferences(),
+        None,
+    );
+    assert_eq!(
+        code(&didcomm(&vta, READER, &doc).await),
+        Some("permissionDenied")
+    );
+    let row = denied_row(&vta, HcpEventKind::RuleSet).await;
+    assert_eq!(
+        row.event.refusal.as_deref(),
+        Some("NotPermitted(NotManagementClient)")
+    );
+    assert!(vta.state.hcp.stores.all_rules().await.unwrap().is_empty());
+}
+
+/// HCP 6.3 "Existing grants": a rule covering every category a live grant
+/// reaches revokes it from the moment it is set, so the agent's next query over
+/// TSP answers `hcp:invalidToken`, and `grant.revoked` is recorded.
+#[tokio::test]
+async fn hcp_6_3_a_rule_covering_a_grant_ends_it_and_the_agent_is_refused() {
+    let vta = vta().await;
+    let create = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        entry(None),
+        None,
+    );
+    assert!(code(&didcomm(&vta, ADMIN, &create).await).is_none());
+    let (token, _) = grant(&vta, "urn:uuid:thread-rule").await;
+    let q = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_QUERY_0_1,
+        query(&token),
+        None,
+    );
+    let before = tsp(&vta, AGENT, &q).await;
+    assert!(code(&before).is_none(), "{before}");
+
+    let set = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_RULES_SET_0_1,
+        rule_denying_preferences(),
+        None,
+    );
+    assert!(code(&didcomm(&vta, ADMIN, &set).await).is_none());
+
+    let q = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_QUERY_0_1,
+        query(&token),
+        None,
+    );
+    assert_eq!(code(&tsp(&vta, AGENT, &q).await), Some("hcp:invalidToken"));
+    assert!(
+        index(&vta)
+            .await
+            .iter()
+            .any(|r| r.event.kind == HcpEventKind::GrantRevoked
+                && r.event.outcome == EventOutcome::Success)
     );
 }

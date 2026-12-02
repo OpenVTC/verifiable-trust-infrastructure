@@ -51,6 +51,7 @@ use std::num::NonZeroU32;
 use chrono::{DateTime, Duration, Timelike, Utc};
 use serde_json::{Map, Value, json};
 
+use crate::check::Denial;
 use crate::ctx::{HcpCtx, Vid};
 use crate::error::{HcpError, NotPermittedCause};
 use crate::events::{self, EventOutcome, HcpEvent, HcpEventKind};
@@ -369,6 +370,7 @@ pub fn effects(
 /// the default purpose where it named none.
 fn build_grant(
     policy: &HcpPolicy,
+    denial: &Denial,
     grant_id: &GrantId,
     registration: &ClientRegistration,
     subject_id: &str,
@@ -378,6 +380,16 @@ fn build_grant(
 ) -> Result<grants_request::Grant, HcpError> {
     let mut details = Vec::with_capacity(hold.payload.access.len());
     for a in &hold.payload.access {
+        // HCP 6.3: never a category a standing rule denies this operator; a
+        // detail left with none is not issued.
+        let categories: Vec<&grants_request::Category> = a
+            .categories
+            .iter()
+            .filter(|c| !denial.denies(c.as_str()))
+            .collect();
+        if categories.is_empty() {
+            continue;
+        }
         let purposes: Vec<Value> = match a.purposes.as_deref() {
             Some(ps) if !ps.is_empty() => ps
                 .iter()
@@ -395,7 +407,7 @@ fn build_grant(
         details.push(json!({
             "type": a.type_,
             "actions": a.actions,
-            "categories": a.categories,
+            "categories": categories,
             "purposes": purposes,
         }));
     }
@@ -490,17 +502,57 @@ fn held(policy: &HcpPolicy, ask: Option<ConsentAsk>) -> GrantRequestOutcome {
     GrantRequestOutcome::Held { retry_after, ask }
 }
 
-fn ask_for(
-    policy: &HcpPolicy,
+async fn ask_for(
+    ctx: &HcpCtx<'_>,
     hold: &HoldRecord,
     registration: Option<&ClientRegistration>,
 ) -> Result<ConsentAsk, HcpError> {
+    let policy = ctx.policy();
+    let operator_id = match registration {
+        Some(r) => r.operator.id.to_string(),
+        None => operator(policy, &hold.key.issuer)?.id.to_string(),
+    };
+    let denial = crate::rules::denial_for_operator(ctx, &operator_id).await?;
+    let mut effects = effects(policy, hold, registration)?;
+    mark_excluded(&mut effects, &denial);
     Ok(ConsentAsk {
         hold: hold.key.clone(),
         parent_thread_id: hold.key.thread_id.clone(),
-        effects: effects(policy, hold, registration)?,
+        effects,
         expires_at: hold.expires_at,
     })
+}
+
+/// Tell the person, on each requested category a standing rule denies this
+/// client's operator, that it is excluded and will not be granted (HCP 6.3,
+/// 6.1.6: "before the approving act, the Authorizing Principal is told which
+/// requested categories a rule excludes"). The rule is overridden only by
+/// removing it, a separate act.
+fn mark_excluded(effects: &mut [Value], denial: &Denial) {
+    if denial.is_empty() {
+        return;
+    }
+    for e in effects.iter_mut() {
+        if e.get("kind").and_then(Value::as_str) != Some("hcpCategory") {
+            continue;
+        }
+        let Some(category) = e
+            .pointer("/detail/category")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if !denial.denies(&category) {
+            continue;
+        }
+        e["detail"]["excludedByStandingRule"] = json!(true);
+        let note = " A standing rule you set excludes this category: it will not be \
+                    granted unless you remove the rule.";
+        if let Some(Value::String(text)) = e.get_mut("summary") {
+            *text = summary(format!("{text}{note}"));
+        }
+    }
 }
 
 /// [`HcpProvider::request_grant`](crate::HcpProvider::request_grant) (A3).
@@ -582,7 +634,7 @@ async fn first_submission(
         state: HoldState::Pending,
     };
     let registration = stores.client(issuer).await?;
-    let ask = ask_for(policy, &hold, registration.as_ref())?;
+    let ask = ask_for(ctx, &hold, registration.as_ref()).await?;
     if !stores.insert_hold(&hold).await? {
         return Ok(Step::Conflict);
     }
@@ -650,7 +702,7 @@ async fn resubmission(
             }
             ConsentStatus::NotRaised => {
                 let registration = stores.client(issuer).await?;
-                let ask = ask_for(policy, hold, registration.as_ref())?;
+                let ask = ask_for(ctx, hold, registration.as_ref()).await?;
                 Ok(Step::Answer(Ok(held(policy, Some(ask)))))
             }
             _ => Ok(Step::Answer(Ok(held(policy, None)))),
@@ -780,8 +832,22 @@ async fn issue(
         .min(latest_expiry(policy, hold));
     let subject_id = ctx.keys().pairwise_subject_id(&issuer).await?;
     let grant_id = GrantId::mint();
+    // HCP 6.3 "New grants": no category a standing rule denies this
+    // operator; when every requested category is denied, nothing is issued.
+    let denial =
+        crate::rules::denial_for_operator(ctx, &registration.operator.id.to_string()).await?;
+    let requested: Vec<&str> = hold
+        .payload
+        .access
+        .iter()
+        .flat_map(|a| a.categories.iter().map(|c| c.as_str()))
+        .collect();
+    if !requested.is_empty() && requested.iter().all(|c| denial.denies(c)) {
+        return end(ctx, read, HoldEnd::Closed, NotPermittedCause::StandingRule).await;
+    }
     let grant = build_grant(
         policy,
+        &denial,
         &grant_id,
         &registration,
         &subject_id,

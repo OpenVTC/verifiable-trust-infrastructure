@@ -99,6 +99,7 @@ pub mod query;
 pub mod refs;
 pub mod request;
 pub mod revoke;
+pub mod rules;
 pub mod shares;
 pub mod store;
 pub mod stub;
@@ -127,6 +128,8 @@ mod own_grant_tests;
 mod request_tests;
 #[cfg(test)]
 mod revoke_tests;
+#[cfg(test)]
+mod rules_tests;
 #[cfg(test)]
 mod tests;
 
@@ -179,5 +182,8 @@ pub mod wire {
     pub use vti_specs_hcp::hcp::grants::request::v0_1 as grants_request;
     pub use vti_specs_hcp::hcp::grants::revoke::v0_1 as grants_revoke;
     pub use vti_specs_hcp::hcp::grants::revoked::v0_1 as grants_revoked;
+    pub use vti_specs_hcp::hcp::rules::list::v0_1 as rules_list;
+    pub use vti_specs_hcp::hcp::rules::remove::v0_1 as rules_remove;
+    pub use vti_specs_hcp::hcp::rules::set::v0_1 as rules_set;
     pub use vti_specs_hcp::hcp::shares::report::v0_1 as shares_report;
 }

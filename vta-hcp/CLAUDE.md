@@ -113,7 +113,7 @@ exports (`export::export` takes a `ManagementAuthority` and refuses a
 Context Client's token itself); every entry the VTA holds, in every state,
 with its `id`, oldest first; `excludeDeleted`, superseded versions and the
 audit log only where asked, `options` always naming `includeVersions` and
-`includeAudit`; the directives, and `rules` and `delegations` `[]` (none held);
+`includeAudit`; the directives, the standing rules, and `delegations` `[]` (none held);
 one document under `export::EXPORT_BYTES`, else `HcpError::ExportTooLarge`
 (`hcp/export:tooLarge`), never truncated, recording nothing; otherwise
 `context.exported` (`events::ExportFacts`, the options only) recorded before
@@ -163,6 +163,26 @@ records `directive.removed` (`DirectiveFacts`, never the `text`) before
 defaults; adding `HcpEventKind::DirectiveRemoved` changed the type of
 `HcpEventKind::ALL`, so this is a breaking change to `vta-hcp`.
 
+Standing rules' invariants (`hcp/rules/*`, HCP 6.3): only the Management
+Client sets, lists or removes a rule (`rules::{set,list,remove}` take a
+`ManagementAuthority` and refuse a Context Client's token themselves);
+`ruleId`, `effect`, `setBy` and `createdAt` are the provider's; `rule.set` and
+`rule.removed` (`events::RuleFacts`) are recorded before the change, failing
+closed; an unknown or removed `ruleId` is `NotPermitted(UnknownRule)`. A rule
+binds from the moment it is set, through one `check::Denial` per Client
+Operator (`rules::denial_for_operator`, matching operators as directives do):
+`check::verify_grant` step 8 refuses a named denied category
+(`OutsideGrant(StandingRule)`) and drops denied ones from a query naming none;
+`VerifiedGrant::withholds` keeps an entry with any denied category out of
+query, get, revise and withdraw; `rules::end_covered_grants` revokes a live
+grant every category of which is denied and plans its notice;
+`request::{ask_for, build_grant, issue}` mark excluded categories on the
+consent checklist, never issue them, and end a hold every requested category
+of which is denied (`NotPermitted(StandingRule)`). Rules live in
+`hcp_directives` under `rule:`. `requires` applies to every client (no
+conformance claim is recorded). Adding `HcpEventKind::{RuleSet,RuleRemoved}`
+changed the type of `HcpEventKind::ALL`, so this is a breaking change.
+
 ## The contract other tasks build on
 
 `HcpProvider` (`src/provider.rs`), `HcpCtx` (`src/ctx.rs`), `HcpError`
@@ -191,6 +211,7 @@ method calls its task module; none delegates to `StubHcp` (`src/stub.rs`):
 | `hard_delete_entry`, `confirm_entry`, `set_entry_categories`, `restrict_entry_purposes` | `entry_governance` | entry governance, pulled forward from V2 |
 | `list_grants`, `list_own_grant` | `grant_list`, `cursor` | grants/list, pulled forward from V2 |
 | `list_directives`, `remove_directive` | `directives` | directives/{list,remove}, pulled forward from V2 |
+| `set_rule`, `list_rules`, `remove_rule` | `rules` | standing rules, pulled forward from V2 |
 
 `StubHcp` stays, unchanged, as the clients' fakes and for tests (its fixtures
 are validated against the pinned schemas in `src/tests.rs`); nothing installs

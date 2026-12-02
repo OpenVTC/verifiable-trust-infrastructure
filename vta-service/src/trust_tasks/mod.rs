@@ -339,6 +339,9 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_HCP_AUDIT_READ_0_1,
     vta_sdk::trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
     vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_RULES_SET_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_RULES_LIST_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_RULES_REMOVE_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_GET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_GET_0_2,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_GET_0_3,
@@ -4015,6 +4018,16 @@ dispatch_table! {
         [ None Metadata false ],
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1 => hcp::handle_directives_set
+        [ Mutating Metadata false ],
+    // Standing rules (HCP 6.3): governance, the Management Client's only.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_RULES_SET_0_1 => hcp::handle_rules_set
+        [ Mutating Metadata false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_RULES_LIST_0_1 => hcp::handle_rules_list
+        [ None Metadata false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_RULES_REMOVE_0_1 => hcp::handle_rules_remove
         [ Mutating Metadata false ],
     // A governance read (HCP 5.4.1): the person's own export, by Keyring. It
     // changes nothing but the `context.exported` row, as a query does.

@@ -7,6 +7,8 @@
 //!   for this purpose ([`VerifiedGrant::categories`]); an entry whose
 //!   `permittedPurposes` (HCP 4.2.6) excludes the purpose, or whose
 //!   `validUntil` has passed, is not a candidate.
+//! - HCP 6.3: an entry any category of which a standing rule denies the
+//!   client's Client Operator is withheld ([`VerifiedGrant::withholds`]).
 //! - HCP 7.2: at most the lesser of `maxEntries` (default 5,
 //!   [`HcpPolicy::default_max_entries`](crate::HcpPolicy)) and 20
 //!   ([`MAX_ENTRIES_CAP`]), never padded.
@@ -152,8 +154,12 @@ pub async fn query(
         .await?
         .into_iter()
         .filter_map(|e| {
-            // A withdrawn entry is never disclosed again (HCP 5.2.5).
-            if !e.is_active() {
+            // A withdrawn entry is never disclosed again (HCP 5.2.5), and
+            // one a standing rule withholds from this client's operator,
+            // through any of its categories, is never disclosed (HCP 6.3).
+            if !e.is_active()
+                || grant.withholds(e.write.classification.categories.iter().map(|c| c.as_str()))
+            {
                 return None;
             }
             let within = candidate(&e, &searched, &purpose, now)?;
