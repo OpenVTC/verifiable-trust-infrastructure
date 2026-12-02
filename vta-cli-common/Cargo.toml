@@ -2,7 +2,7 @@
 name = "vta-cli-common"
 description = "Shared CLI command handlers and rendering helpers for VTA CLIs"
 readme = "README.md"
-version = "0.72.0"
+version = "0.73.0"
 edition.workspace = true
 publish.workspace = true
 authors.workspace = true
@@ -25,7 +25,7 @@ vti-specs = { path = "../vti-specs", version = "0.22" }
 # `time` for the consent loop's bounded wait between polls; `net` and `io-util` for
 # `pnm calendar connectors`' one-shot loopback redirect listener (RFC 8252 §7.3).
 tokio = { workspace = true, features = ["time", "net", "io-util"] }
-vta-sdk = { path = "../vta-sdk", version = "0.99", features = [
+vta-sdk = { path = "../vta-sdk", version = "0.100", features = [
   "client",
   "session",
   "sealed-transfer",

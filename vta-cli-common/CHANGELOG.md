@@ -2,6 +2,36 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.73.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.72.0...vta-cli-common-v0.73.0) — 2026-12-02
+
+
+### Added
+
+- **vta**: One calendar connector for several contexts, a calendar per context, and why a way in is not offered (VTI-CAL-127 – 132) ([#2981](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2981))
+
+* feat(vta)!: one calendar connector for several contexts, a calendar per context, and why a way in is not offered (VTI-CAL-127 – 132)
+
+  Pins and serves vta/calendar/connectors/{create,list,show,update,remove}/0.3 and
+  connectors/providers/list/0.2 (trustoverip/dtgwg-trust-tasks-tf#1471), keeping 0.2 and 0.1
+  served for older clients.
+
+  VTI-CAL-127 – 130: every context a connector writes gets a calendar of its own at the
+  provider (Google, Microsoft Graph, CalDAV), named by coverage[].calendarName or
+  "VTI — <context>", found again by a per-context marker (Google description, a Graph
+  extended property, a CalDAV address fixed by connector and context). Each context's entries
+  are written only into its own calendar. The sweeper alone makes, renames and deletes them;
+  update reconciles under the lock, so its answer shows a context added `creating` and one
+  dropped `removing`. Dropping a context, or the configuring party losing standing there,
+  stops writing it at once, deletes its calendar with what was written, and stops its busy
+  time counting there (busy_counted now checks standing). remove deletes every context's
+  calendar unless keepCalendar. calendars[] (name, state; never the provider's id) is in every
+  0.3 answer. list 0.3 answers each connector once across contexts. A context without standing
+  is permissionDenied at 0.3, coverageInvalid before it. A connector made before has its single
+  calendar adopted by its home context (renamed, its rows moved) and the others made on the
+  next pass.
+
+
+
 ## [0.72.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.71.0...vta-cli-common-v0.72.0) — 2026-12-01
 
 
