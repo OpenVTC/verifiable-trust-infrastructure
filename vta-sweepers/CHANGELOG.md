@@ -2,7 +2,7 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
-## [0.48.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sweepers-v0.46.0...vta-sweepers-v0.48.0) — 2026-12-01
+## [0.49.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sweepers-v0.46.0...vta-sweepers-v0.49.0) — 2026-12-01
 
 
 ## [0.46.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sweepers-v0.44.0...vta-sweepers-v0.46.0) — 2026-11-28
