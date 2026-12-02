@@ -463,6 +463,11 @@ When adding a flow, add it here and a line to the root index.
   opener is refused it by name. Never add a provision wire member for the
   method; a spec change goes to dtgwg-trust-tasks-tf first. Tests inject the
   host through `WebsHostSource` (`provision_integration_with`).
+- **Agents sign nothing as the person**: a template of kind `ai-agent` (`ai-agent`,
+  `ai-agent-peer`) gets its administrator entry written with the admin role less
+  every `PERSONA_SIGNING_CAPABILITIES` member (`AdminGrant::WithoutPersonaSigning`,
+  `vti_common::acl::without_persona_signing`). Never store the narrowed list empty:
+  empty is the whole role. Every other kind keeps what its role implies.
 - **Code**: `vta-service/src/operations/provision_integration/` (a module directory),
   `vta-sdk/src/provision_integration/{http,didcomm}.rs`,
   `vta-service/src/trust_tasks/provision_integration.rs` (the
