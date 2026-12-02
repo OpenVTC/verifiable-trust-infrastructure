@@ -260,6 +260,10 @@ pub struct Coverage {
     pub write: Mode,
     #[serde(default)]
     pub communities: Vec<CommunityWrite>,
+    /// The name of this context's calendar at the provider; absent, `VTI — <context>`
+    /// (VTI-CAL-128).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar_name: Option<String>,
 }
 
 impl Coverage {
@@ -272,6 +276,89 @@ impl Coverage {
             .find(|c| c.community == community)
             .map_or(self.write, |c| c.write)
     }
+
+    /// Whether anything of this context is written: a calendar exists for it only then
+    /// (VTI-CAL-128).
+    #[must_use]
+    pub fn writes(&self) -> bool {
+        self.write != Mode::Off || self.communities.iter().any(|c| c.write != Mode::Off)
+    }
+
+    /// The name its calendar has, or is to have, at the provider (VTI-CAL-128): its own, else
+    /// `VTI — <context>` from the context's name (`context_label`).
+    #[must_use]
+    pub fn calendar_name(&self, context_label: &str) -> String {
+        self.calendar_name
+            .clone()
+            .unwrap_or_else(|| default_calendar_name(context_label))
+    }
+}
+
+/// The default name of a context's calendar at the provider (VTI-CAL-128).
+#[must_use]
+pub fn default_calendar_name(context_label: &str) -> String {
+    format!("VTI \u{2014} {context_label}")
+}
+
+/// Each context `c` writes, with the name its calendar is to have (VTI-CAL-127).
+async fn written_contexts(state: &AppState, c: &Connector) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for cov in c.coverage.iter().filter(|v| v.writes()) {
+        let label = context_label(state, &cov.context_id).await;
+        out.push((cov.context_id.clone(), cov.calendar_name(&label)));
+    }
+    out
+}
+
+/// What a context is called in a calendar's default name: its name, else its id.
+async fn context_label(state: &AppState, ctx: &str) -> String {
+    match crate::contexts::get_context(&state.contexts_ks, ctx).await {
+        Ok(Some(r)) if !r.name.trim().is_empty() => r.name,
+        _ => ctx.to_string(),
+    }
+}
+
+/// Where one context's calendar at the provider stands (VTI-CAL-128 – 130).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CalendarState {
+    /// Recorded before the provider made it; made by the next pass.
+    Creating,
+    Active,
+    /// Its context left the connector or lost standing: nothing more is written to it, and the
+    /// sweeper deletes it and its entries.
+    Removing,
+    /// The provider no longer has it: made again by the next pass.
+    Missing,
+}
+
+impl CalendarState {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Creating => "creating",
+            Self::Active => "active",
+            Self::Removing => "removing",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+/// One covered context's own calendar at the provider (VTI-CAL-128): each context's entries are
+/// written only into its calendar, so the provider never holds two contexts' entries together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextCalendar {
+    pub context_id: String,
+    pub name: String,
+    pub state: CalendarState,
+    /// The provider's id for it — Google's and Graph's id, CalDAV's address. Kept, never
+    /// answered (VTI-CAL-128).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    /// The name the provider was last given, so a changed `calendarName` is renamed there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named: Option<String>,
 }
 
 /// Whether, from where and into which contexts free/busy is read back (VTI-CAL-110 – 113).
@@ -349,9 +436,14 @@ pub struct Connector {
     /// The scopes the provider granted.
     #[serde(default)]
     pub scopes: Vec<String>,
-    /// The connector's own calendar at the provider: Google's id, CalDAV's address.
+    /// The single calendar a connector made before calendars were kept per context (Google's
+    /// id, Graph's id, CalDAV's address). The next pass adopts it as one context's calendar
+    /// (VTI-CAL-128) and clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calendar: Option<String>,
+    /// A calendar per written context (VTI-CAL-128 – 130).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calendars: Vec<ContextCalendar>,
     /// The seed generation the credential is wrapped under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_id: Option<u32>,
@@ -416,7 +508,32 @@ impl Connector {
     /// authorization request (VTI-CAL-106, 121, 124).
     #[must_use]
     pub fn to_wire(&self) -> Value {
-        let mut v = self.wire_common(self.state.as_str());
+        self.wire(false)
+    }
+
+    /// The connector as a `…/0.3` task answers it (`…/_shared/0.3`): also each covered
+    /// context's `calendarName` and `calendars` — each context's calendar at the provider by
+    /// its name and state, never its identifier there (VTI-CAL-127).
+    #[must_use]
+    pub fn to_wire_v3(&self) -> Value {
+        let mut v = self.wire(true);
+        if self.provider.writes() {
+            v["calendars"] = json!(
+                self.calendars
+                    .iter()
+                    .map(|x| json!({
+                        "contextId": x.context_id,
+                        "name": x.name,
+                        "state": x.state.as_str(),
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
+        v
+    }
+
+    fn wire(&self, v3: bool) -> Value {
+        let mut v = self.wire_common(self.state.as_str(), v3);
         if let Some(f) = &self.last_fault {
             v["lastFault"] = json!({ "code": f.code, "occurredAt": stamp(f.occurred_at) });
         }
@@ -435,7 +552,7 @@ impl Connector {
             ConnectorState::AwaitingUser => ConnectorState::Authorizing,
             s => s,
         };
-        let mut v = self.wire_common(state.as_str());
+        let mut v = self.wire_common(state.as_str(), false);
         if let Some(f) = &self.last_fault {
             let code = FaultCode::parse(&f.code)
                 .map_or_else(|| f.code.clone(), |c| c.as_v1_str().to_string());
@@ -444,7 +561,7 @@ impl Connector {
         v
     }
 
-    fn wire_common(&self, state: &str) -> Value {
+    fn wire_common(&self, state: &str, v3: bool) -> Value {
         let mut v = json!({
             "connectorId": self.connector_id,
             "contextId": self.context_id,
@@ -457,6 +574,9 @@ impl Connector {
                     cv["communities"] = json!(c.communities.iter().map(|w| json!({
                         "community": w.community, "write": mode_str(w.write),
                     })).collect::<Vec<_>>());
+                }
+                if let (true, Some(n)) = (v3, &c.calendar_name) {
+                    cv["calendarName"] = json!(n);
                 }
                 cv
             }).collect::<Vec<_>>(),
@@ -525,8 +645,20 @@ fn record_key(id: &str) -> String {
     format!("cconn:{id}")
 }
 
-fn written_prefix(id: &str) -> String {
+/// What a connector wrote into its single calendar before calendars were kept per context:
+/// moved to the context that adopts that calendar on the next pass.
+fn legacy_written_prefix(id: &str) -> String {
     format!("cconnw:{id}\0")
+}
+
+/// What a connector wrote into one context's calendar (VTI-CAL-127).
+fn written_prefix(id: &str, ctx: &str) -> String {
+    format!("cconnc:{id}\0{ctx}\0")
+}
+
+/// Everything a connector wrote, every context's.
+fn all_written_prefix(id: &str) -> String {
+    format!("cconnc:{id}\0")
 }
 
 fn busy_key(id: &str) -> String {
@@ -992,15 +1124,8 @@ async fn grant_device(
         id.to_string(),
         (tokens.access_token.clone(), tokens.expires_at),
     );
-    let calendar = match &c.calendar {
-        Some(cal) => Some(cal.clone()),
-        // Found again if an earlier attempt made it; otherwise left to the sweeper.
-        None => {
-            provider::graph_ensure_calendar(&tokens.access_token, &provider::calendar_marker(id))
-                .await
-                .ok()
-        }
-    };
+    // Each context's calendar is the sweeper's to make, before anything is written into it
+    // (VTI-CAL-127, 128).
     let renewal = c.device.as_ref().is_some_and(|d| d.renewal);
     let builtin = cfg.is_builtin(&client.client_id);
     let updated = change(state, id, |r| {
@@ -1011,9 +1136,6 @@ async fn grant_device(
         r.client_id = Some(client.client_id.clone());
         r.client_builtin = builtin;
         r.scopes = tokens.scopes.clone();
-        if r.calendar.is_none() {
-            r.calendar.clone_from(&calendar);
-        }
         r.flow = Some(Flow::DeviceCode);
         r.device = None;
         r.state = ConnectorState::Active;
@@ -1146,6 +1268,9 @@ pub enum Refusal {
     ParametersInvalid(String),
     RedirectInvalid,
     CoverageInvalid(String),
+    /// `coverage` or `busy.contextIds` names a context the caller has no standing in: before
+    /// 0.3 `coverageInvalid`, from 0.3 `permissionDenied` (VTI-CAL-128).
+    CoverageNoStanding(String),
     EndpointInvalid,
     SecretInvalid(String),
     CredentialRejected,
@@ -1182,8 +1307,8 @@ fn coverage_of(auth: &AuthClaims, v: &Value) -> Result<Vec<Coverage>, Refusal> {
             )));
         }
         if !auth.has_context_access(&ctx) {
-            return Err(Refusal::CoverageInvalid(
-                "coverage names a context you have no standing in".into(),
+            return Err(Refusal::CoverageNoStanding(
+                "coverage names a context you have no standing in (VTI-CAL-128)".into(),
             ));
         }
         let write = str_of(item, "write")
@@ -1209,10 +1334,15 @@ fn coverage_of(auth: &AuthClaims, v: &Value) -> Result<Vec<Coverage>, Refusal> {
                     .unwrap_or(Mode::Off),
             });
         }
+        let calendar_name = str_of(item, "calendarName")
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string);
         out.push(Coverage {
             context_id: ctx,
             write,
             communities,
+            calendar_name,
         });
     }
     Ok(out)
@@ -1237,8 +1367,8 @@ fn busy_of(auth: &AuthClaims, v: Option<&Value>) -> Result<BusyChoice, Refusal> 
         context_ids: strings("contextIds"),
     };
     if !b.context_ids.iter().all(|c| auth.has_context_access(c)) {
-        return Err(Refusal::CoverageInvalid(
-            "busy.contextIds names a context you have no standing in".into(),
+        return Err(Refusal::CoverageNoStanding(
+            "busy.contextIds names a context you have no standing in (VTI-CAL-100)".into(),
         ));
     }
     Ok(b)
@@ -1331,11 +1461,29 @@ fn caldav_fault(f: Fault) -> Refusal {
     }
 }
 
-fn caldav_slug(id: &str) -> String {
+/// The single calendar's name under a CalDAV home before calendars were kept per context.
+fn legacy_caldav_slug(id: &str) -> String {
     format!(
         "vti-{}",
         id.trim_start_matches("cconn_").to_ascii_lowercase()
     )
+}
+
+/// A context's calendar's name under a CalDAV home: fixed by the connector and the context,
+/// so its address is known — and recorded — before it is made (VTI-CAL-108, 127), and naming
+/// neither the principal nor a community (VTI-CAL-104).
+fn caldav_slug(id: &str, ctx: &str) -> String {
+    format!(
+        "{}-{}",
+        legacy_caldav_slug(id),
+        &digest(&format!("vti-cal-ctx\0{ctx}"))[..12]
+    )
+}
+
+/// The marker that finds a context's calendar again at Google or Microsoft (VTI-CAL-108).
+#[must_use]
+pub fn context_marker(id: &str, ctx: &str) -> String {
+    provider::calendar_marker(&format!("{id}\0{ctx}"))
 }
 
 /// The OAuth clients offered for `p` (VTI-CAL-107): the operator's own, then the ones OpenVTC
@@ -1506,6 +1654,7 @@ pub async fn create(
         client_builtin: false,
         scopes: Vec::new(),
         calendar: None,
+        calendars: Vec::new(),
         seed_id: None,
         auth_seed_id: None,
         created_by: auth.did.clone(),
@@ -1522,6 +1671,12 @@ pub async fn create(
         flow,
         device: None,
     };
+    if provider.oauth() {
+        // A calendar per written context, `creating` until the grant completes and the
+        // sweeper makes it (VTI-CAL-127).
+        let targets = written_contexts(state, &c).await;
+        reconcile(&mut c, &targets);
+    }
     match (flow, client, redirect) {
         (Some(Flow::AuthorizationCode), Some(client), Some(r)) => {
             let a = begin_grant(state, &mut c, &client, r, now).await?;
@@ -1584,11 +1739,25 @@ pub async fn create(
     };
     // Reading the account's calendar home changes nothing at the server.
     let home = dav.home().await.map_err(caldav_fault)?;
-    let slug = caldav_slug(&c.connector_id);
-    let Some(calendar) = provider::Caldav::calendar_url(&home, &slug) else {
-        return Err(Refusal::EndpointInvalid);
-    };
-    // Remote first (VTI-CAL-108): the connector, its credential and the calendar's fixed
+    // A calendar per written context (VTI-CAL-127), each at an address fixed by the connector
+    // and the context.
+    let mut calendars = Vec::new();
+    for cov in c.coverage.iter().filter(|cov| cov.writes()) {
+        let label = context_label(state, &cov.context_id).await;
+        let Some(url) =
+            provider::Caldav::calendar_url(&home, &caldav_slug(&c.connector_id, &cov.context_id))
+        else {
+            return Err(Refusal::EndpointInvalid);
+        };
+        calendars.push(ContextCalendar {
+            context_id: cov.context_id.clone(),
+            name: cov.calendar_name(&label),
+            state: CalendarState::Creating,
+            provider_id: Some(url),
+            named: None,
+        });
+    }
+    // Remote first (VTI-CAL-108): the connector, its credential and each calendar's fixed
     // address are recorded — hidden as `provisioning` — before anything is made at the server,
     // so a creation that does not finish leaves a record the sweeper undoes, never an
     // unrecorded calendar.
@@ -1596,26 +1765,35 @@ pub async fn create(
     c.caldav_endpoint = Some(endpoint.clone());
     c.caldav_username = Some(username.clone());
     c.caldav_home = Some(home.clone());
-    c.calendar = Some(calendar);
+    c.calendars = calendars.clone();
     c.provisioning = true;
     {
         let _g = WRITE_LOCK.lock().await;
         put(&state.calendar_ks, &c).await?;
     }
-    if let Err(f) = dav.create_calendar(&home, &slug).await {
-        // The calendar may have been made even so (an answer lost): the sweeper deletes it
-        // at its fixed address and forgets the connector.
-        change(state, &c.connector_id, |r| {
-            r.state = ConnectorState::Removing;
-            r.keep_calendar = false;
-        })
-        .await?;
-        kick(state, &c.connector_id);
-        return Err(caldav_fault(f));
+    for cal in &calendars {
+        let slug = caldav_slug(&c.connector_id, &cal.context_id);
+        if let Err(f) = dav.create_calendar(&home, &slug, &cal.name).await {
+            // A calendar may have been made even so (an answer lost): the sweeper deletes
+            // every one at its fixed address and forgets the connector.
+            change(state, &c.connector_id, |r| {
+                r.state = ConnectorState::Removing;
+                r.keep_calendar = false;
+            })
+            .await?;
+            kick(state, &c.connector_id);
+            return Err(caldav_fault(f));
+        }
     }
     let Some(c) = change(state, &c.connector_id, |r| {
         r.provisioning = false;
         r.state = ConnectorState::Active;
+        for cal in &mut r.calendars {
+            if cal.state == CalendarState::Creating {
+                cal.state = CalendarState::Active;
+                cal.named = Some(cal.name.clone());
+            }
+        }
     })
     .await?
     else {
@@ -1636,13 +1814,19 @@ fn caldav_host_allowed(cfg: &vta_config::CalendarConnectorsConfig, endpoint: &st
         .is_some_and(|h| cfg.caldav_hosts.iter().any(|a| a.eq_ignore_ascii_case(&h)))
 }
 
-/// `vta/calendar/connectors/providers/list/0.1`: which providers this VTA offers and the ways
-/// in to each, recommended first — so a client offers only what can be completed
-/// (VTI-CAL-119, 125). Never a client identifier or secret, nor anything of a connector.
+/// `vta/calendar/connectors/providers/list/0.1` and `/0.2`: which providers this VTA offers and
+/// the ways in to each, recommended first — so a client offers only what can be completed
+/// (VTI-CAL-119, 125) — and, at 0.2 (`reasons`), why what is not offered is not (VTI-CAL-132).
+/// Never a client identifier or secret, nor anything of a connector.
 ///
 /// # Errors
 /// `notFound` for a context the caller has no standing in, or a store failure.
-pub async fn providers(state: &AppState, auth: &AuthClaims, p: &Value) -> Result<Value, Refusal> {
+pub async fn providers(
+    state: &AppState,
+    auth: &AuthClaims,
+    p: &Value,
+    reasons: bool,
+) -> Result<Value, Refusal> {
     if let Some(ctx) = str_of(p, "contextId")
         && !auth.has_context_access(ctx)
     {
@@ -1656,7 +1840,7 @@ pub async fn providers(state: &AppState, auth: &AuthClaims, p: &Value) -> Result
         Provider::IcsBusy,
     ]
     .into_iter()
-    .map(|p| provider_offer(&cfg, p))
+    .map(|p| provider_offer(&cfg, p, reasons))
     .collect();
     let held = all(&state.calendar_ks).await?.len();
     Ok(json!({
@@ -1666,8 +1850,57 @@ pub async fn providers(state: &AppState, auth: &AuthClaims, p: &Value) -> Result
     }))
 }
 
-/// One provider's `VtaCalendarConnectorProviderOffer`.
-fn provider_offer(cfg: &vta_config::CalendarConnectorsConfig, p: Provider) -> Value {
+/// Why a provider or a way in to it is not offered (VTI-CAL-132): derived from the operator's
+/// configuration and the built-in table, and answered as nothing more than this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotOfferedReason {
+    NoClient,
+    BuiltinOff,
+    RedirectNotRegistered,
+    DeviceCodeDisabled,
+    DeviceCodeUnsupported,
+    DisabledByOperator,
+    Unreachable,
+}
+
+impl NotOfferedReason {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoClient => "noClient",
+            Self::BuiltinOff => "builtinOff",
+            Self::RedirectNotRegistered => "redirectNotRegistered",
+            Self::DeviceCodeDisabled => "deviceCodeDisabled",
+            Self::DeviceCodeUnsupported => "deviceCodeUnsupported",
+            Self::DisabledByOperator => "disabledByOperator",
+            Self::Unreachable => "unreachable",
+        }
+    }
+}
+
+/// Why an OAuth provider with no client in use is not offered: the software ships one the
+/// operator turned off, or there is none at all (VTI-CAL-132).
+fn no_client_reason(cfg: &vta_config::CalendarConnectorsConfig, p: Provider) -> NotOfferedReason {
+    let ships = match p {
+        Provider::Google => !cfg.builtin.google.is_empty(),
+        Provider::Microsoft => !cfg.builtin.microsoft.is_empty(),
+        Provider::Caldav | Provider::IcsBusy => false,
+    };
+    if ships && !cfg.builtin_clients {
+        NotOfferedReason::BuiltinOff
+    } else {
+        NotOfferedReason::NoClient
+    }
+}
+
+fn is_loopback(r: &str) -> bool {
+    r.starts_with("http://127.0.0.1") || r.starts_with("http://[::1]")
+}
+
+/// One provider's `VtaCalendarConnectorProviderOffer`; with `reasons`, as `providers/list/0.2`
+/// answers it (VTI-CAL-132).
+fn provider_offer(cfg: &vta_config::CalendarConnectorsConfig, p: Provider, reasons: bool) -> Value {
     let mut v = json!({
         "provider": p.as_str(),
         "available": true,
@@ -1675,11 +1908,23 @@ fn provider_offer(cfg: &vta_config::CalendarConnectorsConfig, p: Provider) -> Va
         "writes": p.writes(),
         "readsBusy": true,
     });
+    let unavailable = |v: &mut Value, why: NotOfferedReason| {
+        v["available"] = json!(false);
+        // `unavailableBecause` keeps the 0.1 vocabulary there; 0.2 also knows `builtinOff`.
+        v["unavailableBecause"] = json!(match why {
+            NotOfferedReason::DisabledByOperator => "disabledByOperator",
+            NotOfferedReason::Unreachable => "unreachable",
+            NotOfferedReason::BuiltinOff if reasons => "builtinOff",
+            _ => "notConfigured",
+        });
+        if reasons {
+            v["reason"] = json!(why.as_str());
+        }
+    };
     match p {
         Provider::Google | Provider::Microsoft => {
             let Some(pc) = oauth_provider(cfg, p) else {
-                v["available"] = json!(false);
-                v["unavailableBecause"] = json!("notConfigured");
+                unavailable(&mut v, no_client_reason(cfg, p));
                 return v;
             };
             let clients = pc.all_clients();
@@ -1702,19 +1947,25 @@ fn provider_offer(cfg: &vta_config::CalendarConnectorsConfig, p: Provider) -> Va
                 .filter(|c| !c.redirect_uris.is_empty())
                 .collect();
             let mut kinds = Vec::new();
-            if code
-                .iter()
-                .flat_map(|c| &c.redirect_uris)
-                .any(|r| r.starts_with("http://127.0.0.1") || r.starts_with("http://[::1]"))
-            {
+            let mut not_offered = Vec::new();
+            let uris = || code.iter().flat_map(|c| &c.redirect_uris);
+            if uris().any(|r| is_loopback(r)) {
                 kinds.push("loopback");
+            } else {
+                not_offered.push(json!({
+                    "flow": "authorizationCode",
+                    "redirectKind": "loopback",
+                    "reason": NotOfferedReason::RedirectNotRegistered.as_str(),
+                }));
             }
-            if code
-                .iter()
-                .flat_map(|c| &c.redirect_uris)
-                .any(|r| r.starts_with("https://"))
-            {
+            if uris().any(|r| r.starts_with("https://")) {
                 kinds.push("extension");
+            } else {
+                not_offered.push(json!({
+                    "flow": "authorizationCode",
+                    "redirectKind": "extension",
+                    "reason": NotOfferedReason::RedirectNotRegistered.as_str(),
+                }));
             }
             if !code.is_empty() {
                 flows.push(json!({
@@ -1723,16 +1974,31 @@ fn provider_offer(cfg: &vta_config::CalendarConnectorsConfig, p: Provider) -> Va
                     "builtIn": built_in(&code),
                 }));
             }
+            // Google's device flow admits no calendar scope (VTI-CAL-119); Microsoft's needs a
+            // client allowing public client flows.
+            if p == Provider::Google {
+                not_offered.push(json!({
+                    "flow": "deviceCode",
+                    "reason": NotOfferedReason::DeviceCodeUnsupported.as_str(),
+                }));
+            } else if device.is_empty() {
+                not_offered.push(json!({
+                    "flow": "deviceCode",
+                    "reason": NotOfferedReason::DeviceCodeDisabled.as_str(),
+                }));
+            }
+            // Clients exist, but none admits a redirect address or takes a device code.
             if flows.is_empty() {
-                v["available"] = json!(false);
-                v["unavailableBecause"] = json!("notConfigured");
+                unavailable(&mut v, NotOfferedReason::RedirectNotRegistered);
             }
             v["flows"] = json!(flows);
+            if reasons && !not_offered.is_empty() {
+                v["notOffered"] = json!(not_offered);
+            }
         }
         Provider::Caldav => {
             if !cfg.caldav {
-                v["available"] = json!(false);
-                v["unavailableBecause"] = json!("disabledByOperator");
+                unavailable(&mut v, NotOfferedReason::DisabledByOperator);
             } else if !cfg.caldav_hosts.is_empty() {
                 let mut hosts: Vec<String> = cfg
                     .caldav_hosts
@@ -1746,8 +2012,7 @@ fn provider_offer(cfg: &vta_config::CalendarConnectorsConfig, p: Provider) -> Va
         }
         Provider::IcsBusy => {
             if !cfg.ics_busy {
-                v["available"] = json!(false);
-                v["unavailableBecause"] = json!("disabledByOperator");
+                unavailable(&mut v, NotOfferedReason::DisabledByOperator);
             }
         }
     }
@@ -1861,7 +2126,8 @@ pub async fn complete(
         }
         return Err(Refusal::ScopeInsufficient);
     }
-    // Item 5: the refresh token kept sealed, the connector's own calendar created.
+    // Item 5: the refresh token kept sealed; each context's calendar is made by the pass this
+    // starts, before anything is written into it (VTI-CAL-127, 128).
     let renewal = c.seed_id.is_some();
     keep_credential(state, &mut c, refresh).await?;
     // The credential was issued to this client: every refresh uses it from now on.
@@ -1873,18 +2139,6 @@ pub async fn complete(
     );
     c.scopes = tokens.scopes.clone();
     c.flow = Some(Flow::AuthorizationCode);
-    if c.calendar.is_none() {
-        // Found again if an earlier attempt made it; a provider that does not answer now
-        // leaves it to the sweeper (VTI-CAL-117).
-        let marker = provider::calendar_marker(&c.connector_id);
-        c.calendar = match c.provider {
-            Provider::Microsoft => {
-                provider::graph_ensure_calendar(&tokens.access_token, &marker).await
-            }
-            _ => provider::google_ensure_calendar(&tokens.access_token, &marker).await,
-        }
-        .ok();
-    }
     c.state = ConnectorState::Active;
     c.attempts = 0;
     c.next_attempt_at = None;
@@ -2091,7 +2345,19 @@ pub async fn update(
     c.updated_at = now;
     // A change of mode is written at once rather than at the next backoff (VTI-CAL-109).
     c.next_attempt_at = None;
+    // Each context written now, with its calendar's name (VTI-CAL-127 – 129).
+    let targets = written_contexts(state, &c).await;
     let _g = WRITE_LOCK.lock().await;
+    // The calendars are the sweeper's: taken as they stand now, never as read above.
+    if let Some(fresh) = get(&state.calendar_ks, &c.connector_id).await? {
+        c.calendar = fresh.calendar;
+        c.calendars = fresh.calendars;
+    }
+    if c.provider.writes() && c.calendar.is_none() && !c.provisioning {
+        // A context added is `creating` and one dropped `removing` in this very answer; nothing
+        // more is written into a dropped one (VTI-CAL-128, 129).
+        reconcile(&mut c, &targets);
+    }
     put(&state.calendar_ks, &c).await?;
     drop(_g);
     audit(
@@ -2219,87 +2485,83 @@ async fn standing(state: &AppState, did: &str, ctx: &str, now: DateTime<Utc>) ->
     }
 }
 
-/// What `c` should hold now (VTI-CAL-103, 104, 109): each covered context's entries the
-/// configuring party still has standing in, as the context's or community's mode allows. A
-/// notified entry is at most busy time; an event cancelled, a notification withdrawn or a
-/// registration ended is not held; an action item and an agenda session are not written.
+/// What `c` should hold in `cov`'s context's calendar now (VTI-CAL-103, 104, 109, 127): the
+/// context's entries as the context's or community's mode allows. A notified entry is at most
+/// busy time; an event cancelled, a notification withdrawn or a registration ended is not
+/// held; an action item and an agenda session are not written. Standing is the caller's to
+/// check (VTI-CAL-100).
 ///
 /// # Errors
 /// A store failure.
 pub async fn desired(
     state: &AppState,
     c: &Connector,
+    cov: &Coverage,
     now: DateTime<Utc>,
 ) -> Result<Vec<Desired>, AppError> {
     let mut out: BTreeMap<String, Desired> = BTreeMap::new();
-    for cov in &c.coverage {
-        if cov.write == Mode::Off && cov.communities.iter().all(|w| w.write == Mode::Off) {
+    if !cov.writes() {
+        return Ok(Vec::new());
+    }
+    let listed = crate::operations::calendar::list(
+        state,
+        std::slice::from_ref(&cov.context_id),
+        now - Duration::days(WRITE_PAST_DAYS),
+        now + Duration::days(WRITE_AHEAD_DAYS),
+        &[],
+        true,
+        false,
+    )
+    .await?;
+    for l in listed {
+        let w = &l.wire;
+        if w.get("actionItem").is_some() || l.end <= l.start {
             continue;
         }
-        if !standing(state, &c.created_by, &cov.context_id, now).await {
+        let mode = cov.mode_for(&l.community);
+        if mode == Mode::Off {
             continue;
         }
-        let listed = crate::operations::calendar::list(
-            state,
-            std::slice::from_ref(&cov.context_id),
-            now - Duration::days(WRITE_PAST_DAYS),
-            now + Duration::days(WRITE_AHEAD_DAYS),
-            &[],
-            true,
-            false,
-        )
-        .await?;
-        for l in listed {
-            let w = &l.wire;
-            if w.get("actionItem").is_some() || l.end <= l.start {
+        let title = if l.tier == "notified" {
+            if w.get("withdrawn").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
-            let mode = cov.mode_for(&l.community);
-            if mode == Mode::Off {
+            None
+        } else {
+            if w.pointer("/event/status").and_then(Value::as_str) == Some("cancelled") {
                 continue;
             }
-            let title = if l.tier == "notified" {
-                if w.get("withdrawn").and_then(Value::as_bool) == Some(true) {
-                    continue;
-                }
-                None
-            } else {
-                if w.pointer("/event/status").and_then(Value::as_str) == Some("cancelled") {
-                    continue;
-                }
-                let hosting = w.get("hosting").and_then(Value::as_bool) == Some(true);
-                let status = w.get("registrationStatus").and_then(Value::as_str);
-                if !hosting && !matches!(status, Some("going" | "maybe" | "pending" | "waitlisted"))
-                {
-                    continue;
-                }
-                (mode == Mode::Titles)
-                    .then(|| {
-                        w.pointer("/event/title")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .flatten()
-            };
-            let uid = entry_uid(&c.connector_id, &l.community, &l.event_id);
-            out.entry(uid.clone()).or_insert(Desired {
-                uid,
-                written: Written {
-                    start: l.start,
-                    end: l.end,
-                    title,
-                },
-            });
-        }
+            let hosting = w.get("hosting").and_then(Value::as_bool) == Some(true);
+            let status = w.get("registrationStatus").and_then(Value::as_str);
+            if !hosting && !matches!(status, Some("going" | "maybe" | "pending" | "waitlisted")) {
+                continue;
+            }
+            (mode == Mode::Titles)
+                .then(|| {
+                    w.pointer("/event/title")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .flatten()
+        };
+        let uid = entry_uid(&c.connector_id, &l.community, &l.event_id);
+        out.entry(uid.clone()).or_insert(Desired {
+            uid,
+            written: Written {
+                start: l.start,
+                end: l.end,
+                title,
+            },
+        });
     }
     Ok(out.into_values().collect())
 }
 
 async fn written_rows(
     ks: &KeyspaceHandle,
-    id: &str,
+    prefix: &str,
 ) -> Result<BTreeMap<String, WrittenRow>, AppError> {
-    let prefix = written_prefix(id);
+    let prefix = prefix.to_string();
     Ok(ks
         .prefix_iter_raw(prefix.clone())
         .await?
@@ -2382,6 +2644,14 @@ impl Session {
             Self::Caldav { .. } => self.dav().expect("caldav").delete_calendar(cal).await,
         }
     }
+
+    async fn rename_calendar(&self, cal: &str, name: &str) -> Result<(), Fault> {
+        match self {
+            Self::Google(t) => provider::google_rename_calendar(t, cal, name).await,
+            Self::Microsoft(t) => provider::graph_rename_calendar(t, cal, name).await,
+            Self::Caldav { .. } => self.dav().expect("caldav").rename_calendar(cal, name).await,
+        }
+    }
 }
 
 /// A session for `c`: a fresh access token, or the CalDAV password. `None` when no credential
@@ -2446,24 +2716,138 @@ async fn open(state: &AppState, c: &Connector) -> Result<Option<Session>, Fault>
     }
 }
 
-async fn ensure_calendar(session: &Session, c: &Connector) -> Result<String, Fault> {
-    if let Some(cal) = &c.calendar {
-        return Ok(cal.clone());
+async fn caldav_home(session: &Session, c: &Connector) -> Result<String, Fault> {
+    match &c.caldav_home {
+        Some(h) => Ok(h.clone()),
+        None => session.dav().expect("caldav").home().await,
     }
-    let marker = provider::calendar_marker(&c.connector_id);
+}
+
+/// `ctx`'s calendar at the provider (VTI-CAL-127): the one already made for it — by an attempt
+/// whose answer was lost — or a new one named `name`.
+async fn ensure_calendar(
+    session: &Session,
+    c: &Connector,
+    ctx: &str,
+    name: &str,
+) -> Result<String, Fault> {
+    let marker = context_marker(&c.connector_id, ctx);
     match session {
-        Session::Google(t) => provider::google_ensure_calendar(t, &marker).await,
-        Session::Microsoft(t) => provider::graph_ensure_calendar(t, &marker).await,
+        Session::Google(t) => provider::google_ensure_calendar(t, &marker, name).await,
+        Session::Microsoft(t) => provider::graph_ensure_calendar(t, &marker, name).await,
         Session::Caldav { .. } => {
-            let dav = session.dav().expect("caldav");
-            let home = match &c.caldav_home {
-                Some(h) => h.clone(),
-                None => dav.home().await?,
-            };
-            dav.create_calendar(&home, &caldav_slug(&c.connector_id))
+            let home = caldav_home(session, c).await?;
+            session
+                .dav()
+                .expect("caldav")
+                .create_calendar(&home, &caldav_slug(&c.connector_id, ctx), name)
                 .await
         }
     }
+}
+
+/// `ctx`'s calendar, if one was made for it though its identifier was never recorded.
+async fn find_calendar(
+    session: &Session,
+    c: &Connector,
+    ctx: &str,
+) -> Result<Option<String>, Fault> {
+    let marker = context_marker(&c.connector_id, ctx);
+    match session {
+        Session::Google(t) => provider::google_find_calendar(t, &marker).await,
+        Session::Microsoft(t) => provider::graph_find_calendar(t, &marker).await,
+        // Its address is fixed: deleting one never made is done.
+        Session::Caldav { .. } => {
+            let home = caldav_home(session, c).await?;
+            Ok(provider::Caldav::calendar_url(
+                &home,
+                &caldav_slug(&c.connector_id, ctx),
+            ))
+        }
+    }
+}
+
+/// Bring `c.calendars` to `targets` — each context it writes now, with the name its calendar
+/// is to have (VTI-CAL-127 – 129): a context new to it gets a calendar `creating`; one no
+/// longer written has its calendar `removing`, never written again; a name changed is renamed
+/// by the next pass. Changes nothing at the provider.
+pub(crate) fn reconcile(c: &mut Connector, targets: &[(String, String)]) {
+    // A single calendar not yet adopted: the pass adopting it reconciles after.
+    if c.calendar.is_some() {
+        return;
+    }
+    for (ctx, name) in targets {
+        match c.calendars.iter_mut().find(|x| &x.context_id == ctx) {
+            // Being removed: made again once it is gone.
+            Some(x) if x.state == CalendarState::Removing => {}
+            Some(x) => x.name.clone_from(name),
+            None => c.calendars.push(ContextCalendar {
+                context_id: ctx.clone(),
+                name: name.clone(),
+                state: CalendarState::Creating,
+                provider_id: None,
+                named: None,
+            }),
+        }
+    }
+    for x in &mut c.calendars {
+        if !targets.iter().any(|(ctx, _)| ctx == &x.context_id) {
+            x.state = CalendarState::Removing;
+        }
+    }
+}
+
+/// The single calendar a connector made before calendars were kept per context (VTI-CAL-127):
+/// adopted as its home context's — or, where the home context is not written, the first
+/// written context's — with what was written into it, and renamed by the next pass. With no
+/// context written, it is deleted.
+async fn adopt_legacy(state: &AppState, c: &Connector) -> Result<Option<Connector>, AppError> {
+    let Some(legacy) = c.calendar.clone() else {
+        return Ok(Some(c.clone()));
+    };
+    let ks = &state.calendar_ks;
+    let writes = |ctx: &str| c.coverage.iter().any(|v| v.context_id == ctx && v.writes());
+    let to = if writes(&c.context_id) {
+        Some(c.context_id.clone())
+    } else {
+        c.coverage
+            .iter()
+            .find(|v| v.writes())
+            .map(|v| v.context_id.clone())
+    };
+    let ctx = to.clone().unwrap_or_else(|| c.context_id.clone());
+    // What was written moves first: a pass that stops part-way moves the rest next time.
+    let old = legacy_written_prefix(&c.connector_id);
+    for (uid, row) in written_rows(ks, &old).await? {
+        ks.insert(
+            format!("{}{uid}", written_prefix(&c.connector_id, &ctx)),
+            &row,
+        )
+        .await?;
+        ks.remove(format!("{old}{uid}")).await?;
+    }
+    let label = context_label(state, &ctx).await;
+    let name = c.coverage.iter().find(|v| v.context_id == ctx).map_or_else(
+        || default_calendar_name(&label),
+        |v| v.calendar_name(&label),
+    );
+    change(state, &c.connector_id, |r| {
+        r.calendar = None;
+        r.calendars.retain(|x| x.context_id != ctx);
+        r.calendars.push(ContextCalendar {
+            context_id: ctx.clone(),
+            name: name.clone(),
+            state: if to.is_some() {
+                CalendarState::Active
+            } else {
+                CalendarState::Removing
+            },
+            provider_id: Some(legacy.clone()),
+            // Named `VTI` before: renamed to its context's name.
+            named: None,
+        });
+    })
+    .await
 }
 
 /// How long to wait after `attempts` failures: doubling from a minute, capped, never less
@@ -2642,6 +3026,74 @@ async fn ics_pass(state: &AppState, c: Connector, now: DateTime<Utc>) -> Result<
     Ok(())
 }
 
+/// Delete `ctx`'s calendar at the provider with what was written into it, then forget it
+/// (VTI-CAL-129).
+async fn drop_calendar(
+    state: &AppState,
+    session: &Session,
+    c: &Connector,
+    cal: &ContextCalendar,
+) -> Result<(), Fault> {
+    let id = match &cal.provider_id {
+        Some(id) => Some(id.clone()),
+        None => find_calendar(session, c, &cal.context_id).await?,
+    };
+    if let Some(id) = id {
+        session.delete_calendar(&id).await?;
+    }
+    let ks = &state.calendar_ks;
+    let gone = async {
+        for k in ks
+            .prefix_keys(written_prefix(&c.connector_id, &cal.context_id))
+            .await?
+        {
+            ks.remove(k).await?;
+        }
+        change(state, &c.connector_id, |r| {
+            r.calendars.retain(|x| {
+                !(x.context_id == cal.context_id && x.state == CalendarState::Removing)
+            });
+        })
+        .await
+    };
+    if let Err(e) = gone.await {
+        tracing::warn!(connector = %c.connector_id, error = %e, "a removed calendar's rows were not erased; the next pass tries again");
+        return Err(Fault::of(FaultCode::ProviderUnreachable));
+    }
+    audit(
+        state,
+        "calendar.connector.calendar.removed",
+        "vta",
+        c,
+        &format!("context {}", cal.context_id),
+    )
+    .await;
+    Ok(())
+}
+
+/// Forget what was written into `ctx`'s calendar and mark it `missing`: the provider no
+/// longer has it, and the next pass makes it again and writes everything into it
+/// (VTI-CAL-103, 127).
+async fn mark_missing(state: &AppState, c: &Connector, ctx: &str) -> Result<(), AppError> {
+    let ks = &state.calendar_ks;
+    for k in ks.prefix_keys(written_prefix(&c.connector_id, ctx)).await? {
+        ks.remove(k).await?;
+    }
+    change(state, &c.connector_id, |r| {
+        if let Some(x) = r
+            .calendars
+            .iter_mut()
+            .find(|x| x.context_id == ctx && x.state != CalendarState::Removing)
+        {
+            x.state = CalendarState::Missing;
+            x.provider_id = None;
+            x.named = None;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
 async fn write_pass(state: &AppState, c: Connector, now: DateTime<Utc>) -> Result<(), AppError> {
     let ks = &state.calendar_ks;
     let session = match open(state, &c).await {
@@ -2652,42 +3104,147 @@ async fn write_pass(state: &AppState, c: Connector, now: DateTime<Utc>) -> Resul
         }
         Err(f) => return record_fault(state, &c, f, now).await,
     };
-    let calendar = match ensure_calendar(&session, &c).await {
-        Ok(cal) => cal,
-        Err(f) => return record_fault(state, &c, f, now).await,
+    let Some(c) = adopt_legacy(state, &c).await? else {
+        return Ok(());
     };
-    if c.calendar.as_deref() != Some(&calendar) {
-        change(state, &c.connector_id, |r| {
-            r.calendar = Some(calendar.clone())
-        })
-        .await?;
-    }
-    let want = desired(state, &c, now).await?;
-    let held = written_rows(ks, &c.connector_id).await?;
-    let wanted: BTreeMap<&str, &Desired> = want.iter().map(|d| (d.uid.as_str(), d)).collect();
-    let mut ops: Vec<(String, Option<Written>)> = Vec::new();
-    for d in &want {
-        let dg = written_digest(&d.written);
-        if held.get(&d.uid).is_none_or(|r| r.digest != dg) {
-            ops.push((d.uid.clone(), Some(d.written.clone())));
+    // The contexts written now: each covered context written in, where the configuring party
+    // still has standing (VTI-CAL-100, 129).
+    let mut targets = Vec::new();
+    for t in written_contexts(state, &c).await {
+        if standing(state, &c.created_by, &t.0, now).await {
+            targets.push(t);
         }
     }
-    for uid in held.keys() {
-        if !wanted.contains_key(uid.as_str()) {
-            ops.push((uid.clone(), None));
+    let Some(c) = change(state, &c.connector_id, |r| reconcile(r, &targets)).await? else {
+        return Ok(());
+    };
+    if c.state == ConnectorState::Removing {
+        return Ok(());
+    }
+    // A context no longer served: its calendar and what was written there go (VTI-CAL-129).
+    for cal in c
+        .calendars
+        .iter()
+        .filter(|x| x.state == CalendarState::Removing)
+    {
+        if let Err(f) = drop_calendar(state, &session, &c, cal).await {
+            return record_fault(state, &c, f, now).await;
+        }
+    }
+    // A context new to the connector, or whose calendar went missing: its calendar is made
+    // before anything is written into it (VTI-CAL-128).
+    for cal in c
+        .calendars
+        .iter()
+        .filter(|x| matches!(x.state, CalendarState::Creating | CalendarState::Missing))
+    {
+        let id = match ensure_calendar(&session, &c, &cal.context_id, &cal.name).await {
+            Ok(id) => id,
+            Err(f) => return record_fault(state, &c, f, now).await,
+        };
+        change(state, &c.connector_id, |r| {
+            if let Some(x) = r
+                .calendars
+                .iter_mut()
+                .find(|x| x.context_id == cal.context_id && x.state != CalendarState::Removing)
+            {
+                x.provider_id = Some(id.clone());
+                x.state = CalendarState::Active;
+                x.named = Some(cal.name.clone());
+            }
+        })
+        .await?;
+        audit(
+            state,
+            "calendar.connector.calendar.created",
+            "vta",
+            &c,
+            &format!("context {}", cal.context_id),
+        )
+        .await;
+    }
+    let Some(c) = get(ks, &c.connector_id).await? else {
+        return Ok(());
+    };
+    // A name changed: renamed at the provider (VTI-CAL-127).
+    for cal in c
+        .calendars
+        .iter()
+        .filter(|x| x.state == CalendarState::Active && x.named.as_deref() != Some(&x.name))
+    {
+        let Some(id) = &cal.provider_id else { continue };
+        match session.rename_calendar(id, &cal.name).await {
+            Ok(()) => {
+                change(state, &c.connector_id, |r| {
+                    if let Some(x) = r.calendars.iter_mut().find(|x| {
+                        x.context_id == cal.context_id && x.state == CalendarState::Active
+                    }) {
+                        x.named = Some(cal.name.clone());
+                    }
+                })
+                .await?;
+            }
+            Err(f) if f.code == FaultCode::CalendarMissing => {
+                mark_missing(state, &c, &cal.context_id).await?;
+                return record_fault(state, &c, f, now).await;
+            }
+            Err(f) => return record_fault(state, &c, f, now).await,
+        }
+    }
+    // Each context's entries, only into its own calendar (VTI-CAL-127).
+    let mut ops: Vec<(String, String, String, Option<Written>, Option<String>)> = Vec::new();
+    for cal in c
+        .calendars
+        .iter()
+        .filter(|x| x.state == CalendarState::Active)
+    {
+        let (Some(id), Some(cov)) = (
+            &cal.provider_id,
+            c.coverage.iter().find(|v| v.context_id == cal.context_id),
+        ) else {
+            continue;
+        };
+        let want = desired(state, &c, cov, now).await?;
+        let held = written_rows(ks, &written_prefix(&c.connector_id, &cal.context_id)).await?;
+        let wanted: BTreeMap<&str, &Desired> = want.iter().map(|d| (d.uid.as_str(), d)).collect();
+        for d in &want {
+            let dg = written_digest(&d.written);
+            let row = held.get(&d.uid);
+            if row.is_none_or(|r| r.digest != dg) {
+                ops.push((
+                    cal.context_id.clone(),
+                    id.clone(),
+                    d.uid.clone(),
+                    Some(d.written.clone()),
+                    row.and_then(|r| r.provider_id.clone()),
+                ));
+            }
+        }
+        for (uid, row) in &held {
+            if !wanted.contains_key(uid.as_str()) {
+                ops.push((
+                    cal.context_id.clone(),
+                    id.clone(),
+                    uid.clone(),
+                    None,
+                    row.provider_id.clone(),
+                ));
+            }
         }
     }
     let total = ops.len();
     let mut done = 0usize;
-    for (uid, w) in ops {
-        let known = held.get(&uid).and_then(|r| r.provider_id.as_deref());
+    for (ctx, calendar, uid, w, known) in ops {
         let res = match &w {
-            Some(w) => session.upsert(&calendar, &uid, known, w).await,
-            None => session.delete(&calendar, &uid, known).await.map(|()| None),
+            Some(w) => session.upsert(&calendar, &uid, known.as_deref(), w).await,
+            None => session
+                .delete(&calendar, &uid, known.as_deref())
+                .await
+                .map(|()| None),
         };
         match res {
             Ok(provider_id) => {
-                let key = format!("{}{uid}", written_prefix(&c.connector_id));
+                let key = format!("{}{uid}", written_prefix(&c.connector_id, &ctx));
                 match &w {
                     Some(w) => {
                         ks.insert(
@@ -2705,12 +3262,9 @@ async fn write_pass(state: &AppState, c: Connector, now: DateTime<Utc>) -> Resul
             }
             Err(f) => {
                 if f.code == FaultCode::CalendarMissing {
-                    // The calendar was deleted at the provider: make it again, and write
-                    // everything into it (VTI-CAL-103).
-                    for k in ks.prefix_keys(written_prefix(&c.connector_id)).await? {
-                        ks.remove(k).await?;
-                    }
-                    change(state, &c.connector_id, |r| r.calendar = None).await?;
+                    // The calendar was deleted at the provider: made again by the next pass,
+                    // and everything written into it (VTI-CAL-103).
+                    mark_missing(state, &c, &ctx).await?;
                 }
                 let left = u64::try_from(total - done).unwrap_or(u64::MAX);
                 change(state, &c.connector_id, |r| r.pending_writes = left).await?;
@@ -2718,7 +3272,13 @@ async fn write_pass(state: &AppState, c: Connector, now: DateTime<Utc>) -> Resul
             }
         }
     }
-    // Reading free/busy back, when due (VTI-CAL-110, 111).
+    // Reading free/busy back, when due (VTI-CAL-110, 111) — never from the VTA's own
+    // calendars (VTI-CAL-112).
+    let own: Vec<String> = c
+        .calendars
+        .iter()
+        .filter_map(|x| x.provider_id.clone())
+        .collect();
     let mut read_at = c.last_read_at;
     if c.busy.enabled
         && c.last_read_at
@@ -2727,14 +3287,16 @@ async fn write_pass(state: &AppState, c: Connector, now: DateTime<Utc>) -> Resul
         let from = now;
         let to = now + Duration::days(crate::operations::calendar::BUSY_HORIZON_DAYS);
         let res = match &session {
-            Session::Google(t) => provider::google_free_busy(t, &c.busy.calendars, from, to).await,
+            Session::Google(t) => {
+                provider::google_free_busy(t, &own, &c.busy.calendars, from, to).await
+            }
             Session::Microsoft(t) => {
-                provider::graph_free_busy(t, &calendar, &c.busy.calendars, from, to).await
+                provider::graph_free_busy(t, &own, &c.busy.calendars, from, to).await
             }
             Session::Caldav { .. } => {
                 let dav = session.dav().expect("caldav");
                 let home = c.caldav_home.clone().unwrap_or_default();
-                dav.free_busy(&home, &calendar, &c.busy.calendars, from, to)
+                dav.free_busy(&home, &own, &c.busy.calendars, from, to)
                     .await
             }
         };
@@ -2791,15 +3353,17 @@ struct BusyRead {
 }
 
 /// The busy time read back that counts in `ctx` (VTI-CAL-113): from every connector reading
-/// it whose principal named `ctx` (by default, the connector's own context), and which is
-/// active or retrying.
+/// it whose principal named `ctx` (by default, the connector's own context), which is active or
+/// retrying, and whose configuring party still has standing in `ctx` — losing it stops the
+/// counting at once (VTI-CAL-129).
 ///
 /// # Errors
 /// A store failure.
 pub async fn busy_counted(
-    ks: &KeyspaceHandle,
+    state: &AppState,
     ctx: &str,
 ) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, AppError> {
+    let ks = &state.calendar_ks;
     let mut out = Vec::new();
     for c in all(ks).await? {
         // A renewal awaiting the principal still holds its earlier grant (VTI-CAL-122).
@@ -2811,6 +3375,7 @@ pub async fn busy_counted(
         if !c.busy.enabled
             || !(matches!(c.state, ConnectorState::Active | ConnectorState::Failing) || renewing)
             || !c.counted_contexts().iter().any(|x| x == ctx)
+            || !standing(state, &c.created_by, ctx, now()).await
         {
             continue;
         }
@@ -2831,11 +3396,28 @@ async fn remove_pass(state: &AppState, c: &Connector, now: DateTime<Utc>) -> Res
         Err(f) if f.code.needs_reauthorization() => None,
         Err(f) => return record_fault(state, c, f, now).await,
     };
-    if let (Some(s), Some(cal), false) = (&session, &c.calendar, c.keep_calendar)
-        && let Err(f) = s.delete_calendar(cal).await
-        && !f.code.needs_reauthorization()
-    {
-        return record_fault(state, c, f, now).await;
+    // Every context's calendar, one still `removing` included, and a calendar made before
+    // calendars were kept per context (VTI-CAL-129).
+    if let (Some(s), false) = (&session, c.keep_calendar) {
+        let mut ids: Vec<String> = c.calendar.iter().cloned().collect();
+        for cal in &c.calendars {
+            match &cal.provider_id {
+                Some(id) => ids.push(id.clone()),
+                None => match find_calendar(s, c, &cal.context_id).await {
+                    Ok(Some(id)) => ids.push(id),
+                    Ok(None) => {}
+                    Err(f) if f.code.needs_reauthorization() => {}
+                    Err(f) => return record_fault(state, c, f, now).await,
+                },
+            }
+        }
+        for id in ids {
+            if let Err(f) = s.delete_calendar(&id).await
+                && !f.code.needs_reauthorization()
+            {
+                return record_fault(state, c, f, now).await;
+            }
+        }
     }
     // Google revokes a grant; Microsoft offers no revocation of one grant, so its refresh
     // token is only erased here — the principal removes the app from their account's
@@ -2868,9 +3450,7 @@ async fn forget(secrets: &KeyspaceHandle, ks: &KeyspaceHandle, id: &str) -> Resu
     vta_keys::imported::delete_secret(secrets, &credential_key(id)).await?;
     vta_keys::imported::delete_secret(secrets, &auth_key(id)).await?;
     vta_keys::imported::delete_secret(secrets, &device_key(id)).await?;
-    for k in ks.prefix_keys(written_prefix(id)).await? {
-        ks.remove(k).await?;
-    }
+    erase_written(ks, id).await?;
     ks.remove(busy_key(id)).await?;
     let _g = WRITE_LOCK.lock().await;
     ks.remove(record_key(id)).await?;
@@ -2891,8 +3471,20 @@ pub async fn settle_all(state: &AppState) -> Result<(), AppError> {
     Ok(())
 }
 
-/// A context deleted takes its connectors with it: their records, credentials and what they
-/// wrote and read. What is at the provider stays — nothing is left to reach it with.
+/// Erase what `id` wrote, every context's and any from before calendars were kept per context.
+async fn erase_written(ks: &KeyspaceHandle, id: &str) -> Result<(), AppError> {
+    for prefix in [legacy_written_prefix(id), all_written_prefix(id)] {
+        for k in ks.prefix_keys(prefix).await? {
+            ks.remove(k).await?;
+        }
+    }
+    Ok(())
+}
+
+/// A context deleted takes the connectors homed in it with it: their records, credentials and
+/// what they wrote and read — what is at the provider stays, nothing being left to reach it
+/// with. A connector homed elsewhere stops serving it: dropped from its coverage and from where
+/// its busy time counts, its calendar there `removing`, deleted by the next pass (VTI-CAL-129).
 ///
 /// # Errors
 /// A store failure.
@@ -2904,14 +3496,26 @@ pub async fn purge_context(
     let mut removed = 0;
     for c in all(ks).await? {
         if c.context_id != context {
+            if c.contexts().iter().any(|x| x == context) {
+                let _g = WRITE_LOCK.lock().await;
+                if let Some(mut r) = get(ks, &c.connector_id).await? {
+                    r.coverage.retain(|v| v.context_id != context);
+                    r.busy.context_ids.retain(|x| x != context);
+                    for x in &mut r.calendars {
+                        if x.context_id == context {
+                            x.state = CalendarState::Removing;
+                        }
+                    }
+                    r.next_attempt_at = None;
+                    put(ks, &r).await?;
+                }
+            }
             continue;
         }
         vta_keys::imported::delete_secret(secrets, &credential_key(&c.connector_id)).await?;
         vta_keys::imported::delete_secret(secrets, &auth_key(&c.connector_id)).await?;
         vta_keys::imported::delete_secret(secrets, &device_key(&c.connector_id)).await?;
-        for k in ks.prefix_keys(written_prefix(&c.connector_id)).await? {
-            ks.remove(k).await?;
-        }
+        erase_written(ks, &c.connector_id).await?;
         ks.remove(busy_key(&c.connector_id)).await?;
         ks.remove(record_key(&c.connector_id)).await?;
         ACCESS.lock().await.remove(&c.connector_id);

@@ -161,6 +161,19 @@ pub fn calendar_marker(connector_id: &str) -> String {
     format!("vti-{}", &d[..24])
 }
 
+/// Text for an XML element's content.
+fn xml_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Whether CalDAV address `u` is one of the VTA's own calendars.
+fn is_own(own: &[String], u: &str) -> bool {
+    let u = u.trim_end_matches('/');
+    own.iter().any(|o| o.trim_end_matches('/') == u)
+}
+
 #[cfg(test)]
 static TEST_ENDPOINTS: std::sync::RwLock<Option<Endpoints>> = std::sync::RwLock::new(None);
 
@@ -502,12 +515,12 @@ fn enc(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-/// The connector's own calendar (VTI-CAL-103): the one already made under `marker` — by an
-/// attempt whose answer was lost — or a new one carrying it. Returns the provider's identifier.
+/// A context's calendar made under `marker` (VTI-CAL-108, 127) — by an attempt whose answer
+/// was lost — if Google holds one.
 ///
 /// # Errors
 /// A [`Fault`].
-pub async fn google_ensure_calendar(token: &str, marker: &str) -> Result<String, Fault> {
+pub async fn google_find_calendar(token: &str, marker: &str) -> Result<Option<String>, Fault> {
     // `calendar.app.created` lists only the calendars this client made.
     let resp = send(
         client()
@@ -520,7 +533,7 @@ pub async fn google_ensure_calendar(token: &str, marker: &str) -> Result<String,
     if !resp.status().is_success() {
         return Err(fault_of(&resp, false));
     }
-    if let Some(id) = json_body(resp)
+    Ok(json_body(resp)
         .await?
         .get("items")
         .and_then(Value::as_array)
@@ -528,14 +541,27 @@ pub async fn google_ensure_calendar(token: &str, marker: &str) -> Result<String,
         .flatten()
         .find(|c| c.get("description").and_then(Value::as_str) == Some(marker))
         .and_then(|c| c.get("id").and_then(Value::as_str))
-    {
-        return Ok(id.to_string());
+        .map(str::to_string))
+}
+
+/// A context's calendar (VTI-CAL-127): the one already made under `marker`, or a new one
+/// named `name` carrying it. Returns the provider's identifier.
+///
+/// # Errors
+/// A [`Fault`].
+pub async fn google_ensure_calendar(
+    token: &str,
+    marker: &str,
+    name: &str,
+) -> Result<String, Fault> {
+    if let Some(id) = google_find_calendar(token, marker).await? {
+        return Ok(id);
     }
     let resp = send(
         client()
             .post(google_api("/calendars"))
             .bearer_auth(token)
-            .json(&json!({ "summary": "VTI", "description": marker })),
+            .json(&json!({ "summary": name, "description": marker })),
     )
     .await?;
     if !resp.status().is_success() {
@@ -547,6 +573,28 @@ pub async fn google_ensure_calendar(token: &str, marker: &str) -> Result<String,
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| Fault::of(FaultCode::ProviderRefused))
+}
+
+/// Give a context's calendar a new name (VTI-CAL-127). `calendarMissing` when it is gone.
+///
+/// # Errors
+/// A [`Fault`].
+pub async fn google_rename_calendar(token: &str, calendar: &str, name: &str) -> Result<(), Fault> {
+    let resp = send(
+        client()
+            .patch(google_api(&format!("/calendars/{}", enc(calendar))))
+            .bearer_auth(token)
+            .json(&json!({ "summary": name })),
+    )
+    .await?;
+    let s = resp.status().as_u16();
+    if resp.status().is_success() {
+        Ok(())
+    } else if s == 404 || s == 410 {
+        Err(Fault::of(FaultCode::CalendarMissing))
+    } else {
+        Err(fault_of(&resp, false))
+    }
 }
 
 /// Delete the connector's own calendar. A calendar already gone is done.
@@ -655,14 +703,21 @@ pub async fn google_delete(token: &str, calendar: &str, uid: &str) -> Result<(),
 /// A [`Fault`].
 pub async fn google_free_busy(
     token: &str,
+    own: &[String],
     calendars: &[String],
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, Fault> {
-    let ids: Vec<String> = if calendars.is_empty() {
+    // The VTA's own calendars are never read back (VTI-CAL-112).
+    let named: Vec<String> = calendars
+        .iter()
+        .filter(|c| !own.contains(c))
+        .cloned()
+        .collect();
+    let ids: Vec<String> = if named.is_empty() {
         vec!["primary".into()]
     } else {
-        calendars.to_vec()
+        named
     };
     let resp = send(
         client()
@@ -1040,39 +1095,59 @@ fn graph(path: &str) -> String {
     format!("{}{path}", endpoints().microsoft_graph)
 }
 
-/// The connector's own calendar at Microsoft (VTI-CAL-103): the one already named `VTI <tag>`
-/// for this connector — made by an attempt whose answer was lost — or a new one. Graph keeps
-/// no description beside a calendar, so the marker's tag is in its name. Returns its id.
+/// The extended property a context's calendar at Microsoft carries its marker in: Graph keeps
+/// no description beside a calendar, and the name is the principal's to choose (VTI-CAL-127).
+pub const GRAPH_MARKER_PROPERTY: &str =
+    "String {00020329-0000-0000-C000-000000000046} Name vtiCalendarMarker";
+
+/// A context's calendar at Microsoft made under `marker` (VTI-CAL-108, 127) — by an attempt
+/// whose answer was lost — if Graph holds one.
 ///
 /// # Errors
 /// A [`Fault`].
-pub async fn graph_ensure_calendar(token: &str, marker: &str) -> Result<String, Fault> {
-    let name = format!("VTI {}", &marker[marker.len().saturating_sub(6)..]);
-    let resp = send(
-        client()
-            .get(graph("/me/calendars?$select=id,name&$top=250"))
-            .bearer_auth(token),
-    )
-    .await?;
+pub async fn graph_find_calendar(token: &str, marker: &str) -> Result<Option<String>, Fault> {
+    let mut url = url::Url::parse(&graph("/me/calendars"))
+        .map_err(|_| Fault::of(FaultCode::ProviderRefused))?;
+    url.query_pairs_mut()
+        .append_pair(
+            "$filter",
+            &format!(
+                "singleValueExtendedProperties/Any(ep: ep/id eq '{GRAPH_MARKER_PROPERTY}' and ep/value eq '{marker}')"
+            ),
+        )
+        .append_pair("$select", "id");
+    let resp = send(client().get(String::from(url)).bearer_auth(token)).await?;
     if !resp.status().is_success() {
         return Err(fault_of(&resp, false));
     }
-    if let Some(id) = json_body(resp)
+    Ok(json_body(resp)
         .await?
         .get("value")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|c| c.get("name").and_then(Value::as_str) == Some(name.as_str()))
+        .and_then(|v| v.first())
         .and_then(|c| c.get("id").and_then(Value::as_str))
-    {
-        return Ok(id.to_string());
+        .map(str::to_string))
+}
+
+/// A context's calendar at Microsoft (VTI-CAL-127): the one already made under `marker`, or a
+/// new one named `name` carrying it. Returns its id.
+///
+/// # Errors
+/// A [`Fault`].
+pub async fn graph_ensure_calendar(token: &str, marker: &str, name: &str) -> Result<String, Fault> {
+    if let Some(id) = graph_find_calendar(token, marker).await? {
+        return Ok(id);
     }
     let resp = send(
         client()
             .post(graph("/me/calendars"))
             .bearer_auth(token)
-            .json(&json!({ "name": name })),
+            .json(&json!({
+                "name": name,
+                "singleValueExtendedProperties": [
+                    { "id": GRAPH_MARKER_PROPERTY, "value": marker }
+                ],
+            })),
     )
     .await?;
     if !resp.status().is_success() {
@@ -1084,6 +1159,29 @@ pub async fn graph_ensure_calendar(token: &str, marker: &str) -> Result<String, 
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| Fault::of(FaultCode::ProviderRefused))
+}
+
+/// Give a context's calendar at Microsoft a new name (VTI-CAL-127). `calendarMissing` when it
+/// is gone.
+///
+/// # Errors
+/// A [`Fault`].
+pub async fn graph_rename_calendar(token: &str, calendar: &str, name: &str) -> Result<(), Fault> {
+    let resp = send(
+        client()
+            .patch(graph(&format!("/me/calendars/{}", enc(calendar))))
+            .bearer_auth(token)
+            .json(&json!({ "name": name })),
+    )
+    .await?;
+    let s = resp.status().as_u16();
+    if resp.status().is_success() {
+        Ok(())
+    } else if s == 404 || s == 410 {
+        Err(Fault::of(FaultCode::CalendarMissing))
+    } else {
+        Err(fault_of(&resp, false))
+    }
 }
 
 /// Delete the connector's own calendar. Gone already is done.
@@ -1204,7 +1302,7 @@ const GRAPH_MAX_PAGES: usize = 20;
 /// A [`Fault`].
 pub async fn graph_free_busy(
     token: &str,
-    own: &str,
+    own: &[String],
     calendars: &[String],
     from: DateTime<Utc>,
     to: DateTime<Utc>,
@@ -1244,7 +1342,7 @@ pub async fn graph_free_busy(
     };
     let origin = endpoints().microsoft_graph;
     let mut out = Vec::new();
-    for cal in targets.iter().filter(|c| c.as_str() != own) {
+    for cal in targets.iter().filter(|c| !own.contains(c)) {
         let mut url = url::Url::parse(&graph(&format!("/me/calendars/{}/calendarView", enc(cal))))
             .map_err(|_| Fault::of(FaultCode::ProviderRefused))?;
         url.query_pairs_mut()
@@ -1444,16 +1542,24 @@ impl Caldav<'_> {
     ///
     /// # Errors
     /// A [`Fault`].
-    pub async fn create_calendar(&self, home: &str, slug: &str) -> Result<String, Fault> {
+    pub async fn create_calendar(
+        &self,
+        home: &str,
+        slug: &str,
+        name: &str,
+    ) -> Result<String, Fault> {
         let url =
             Self::calendar_url(home, slug).ok_or_else(|| Fault::of(FaultCode::ProviderRefused))?;
-        let body = r#"<?xml version="1.0" encoding="utf-8"?><c:mkcalendar xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:set><d:prop><d:displayname>VTI</d:displayname></d:prop></d:set></c:mkcalendar>"#;
+        let body = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><c:mkcalendar xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:set><d:prop><d:displayname>{}</d:displayname></d:prop></d:set></c:mkcalendar>"#,
+            xml_text(name)
+        );
         let resp = self
             .dav(
                 "MKCALENDAR",
                 &url,
                 None,
-                Some(body.into()),
+                Some(body),
                 "application/xml; charset=utf-8",
             )
             .await?;
@@ -1521,15 +1627,42 @@ impl Caldav<'_> {
         }
     }
 
+    /// Give a context's calendar a new name (VTI-CAL-127). `calendarMissing` when it is gone.
+    ///
+    /// # Errors
+    /// A [`Fault`].
+    pub async fn rename_calendar(&self, calendar: &str, name: &str) -> Result<(), Fault> {
+        let body = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><d:propertyupdate xmlns:d="DAV:"><d:set><d:prop><d:displayname>{}</d:displayname></d:prop></d:set></d:propertyupdate>"#,
+            xml_text(name)
+        );
+        let resp = self
+            .dav(
+                "PROPPATCH",
+                calendar,
+                None,
+                Some(body),
+                "application/xml; charset=utf-8",
+            )
+            .await?;
+        let s = resp.status().as_u16();
+        if resp.status().is_success() {
+            Ok(())
+        } else if s == 404 || s == 410 {
+            Err(Fault::of(FaultCode::CalendarMissing))
+        } else {
+            Err(fault_of(&resp, false))
+        }
+    }
+
     /// The calendars in `home`, but `skip` (the connector's own, VTI-CAL-112).
-    async fn calendars(&self, home: &str, skip: &str) -> Result<Vec<String>, Fault> {
+    async fn calendars(&self, home: &str, skip: &[String]) -> Result<Vec<String>, Fault> {
         let xml = self.propfind(home, "1", "<d:resourcetype/>").await?;
-        let skip = skip.trim_end_matches('/');
         Ok(elements(&xml, "response")
             .into_iter()
             .filter(|r| element(r, "resourcetype").is_some_and(|t| t.contains("calendar")))
             .filter_map(|r| element(r, "href").and_then(|h| absolute(home, h)))
-            .filter(|u| u.trim_end_matches('/') != skip)
+            .filter(|u| !is_own(skip, u))
             .collect())
     }
 
@@ -1543,16 +1676,15 @@ impl Caldav<'_> {
     pub async fn free_busy(
         &self,
         home: &str,
-        own: &str,
+        own: &[String],
         calendars: &[String],
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, Fault> {
-        let own_t = own.trim_end_matches('/');
         let named: Vec<String> = calendars
             .iter()
             .filter_map(|c| absolute(home, c))
-            .filter(|c| c.trim_end_matches('/') != own_t)
+            .filter(|c| !is_own(own, c))
             .collect();
         let targets = if named.is_empty() {
             self.calendars(home, own).await?

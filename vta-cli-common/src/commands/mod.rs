@@ -8,6 +8,7 @@ pub mod boards;
 /// The member's calendar (`vta/calendar/*`).
 pub mod calendar;
 pub mod calendar_connect;
+pub mod calendar_connector_help;
 pub mod calendar_connectors;
 pub mod collection;
 pub mod config;

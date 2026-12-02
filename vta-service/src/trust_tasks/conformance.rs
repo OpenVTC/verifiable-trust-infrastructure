@@ -3660,6 +3660,95 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_3,
+            checked!(
+                specs::vta::calendar::connectors::create::v0_3::Payload,
+                specs::vta::calendar::connectors::create::v0_3::Response,
+                json!({ "contextId": "personal", "provider": "google", "label": "Work calendar",
+                        "coverage": [{ "contextId": "personal", "write": "busy" },
+                                     { "contextId": "work", "write": "titles",
+                                       "calendarName": "Work (VTI)" }],
+                        "busy": { "enabled": true }, "redirectUri": "http://127.0.0.1:53124/callback" }),
+                json!({ "connector": connector_in("authorizing", json!({
+                            "coverage": [{ "contextId": "personal", "write": "busy" },
+                                         { "contextId": "work", "write": "titles",
+                                           "calendarName": "Work (VTI)" }],
+                            "calendars": [
+                                { "contextId": "personal", "name": "VTI \u{2014} Personal", "state": "creating" },
+                                { "contextId": "work", "name": "Work (VTI)", "state": "creating" }],
+                            "flow": "authorizationCode" })),
+                        "authorization": { "url": "https://accounts.google.com/o/oauth2/v2/auth?response_type=code",
+                                           "state": "S7q2Lw9Ks6Pm1Tq8Zr2Lw9Ks6Pm1Tq8Zr2Lw9Ks6Pm1",
+                                           "expiresAt": "2026-11-30T09:10:00Z" } })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_3,
+            checked!(
+                specs::vta::calendar::connectors::list::v0_3::Payload,
+                specs::vta::calendar::connectors::list::v0_3::Response,
+                json!({}),
+                json!({ "connectors": [CONNECTOR_SHARED.clone(), CONNECTOR_ICS.clone()] })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_3,
+            checked!(
+                specs::vta::calendar::connectors::show::v0_3::Payload,
+                specs::vta::calendar::connectors::show::v0_3::Response,
+                json!({ "connectorId": CONNECTOR_ID }),
+                json!({ "connector": CONNECTOR_SHARED.clone() })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_3,
+            checked!(
+                specs::vta::calendar::connectors::update::v0_3::Payload,
+                specs::vta::calendar::connectors::update::v0_3::Response,
+                json!({ "connectorId": CONNECTOR_ID,
+                        "coverage": [{ "contextId": "work", "write": "titles",
+                                       "calendarName": "Work (VTI)" }] }),
+                json!({ "connector": connector_in("active", json!({
+                            "coverage": [{ "contextId": "work", "write": "titles",
+                                           "calendarName": "Work (VTI)" }],
+                            "calendars": [
+                                { "contextId": "personal", "name": "VTI \u{2014} Personal", "state": "removing" },
+                                { "contextId": "work", "name": "Work (VTI)", "state": "active" }] })) })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_3,
+            checked!(
+                specs::vta::calendar::connectors::remove::v0_3::Payload,
+                specs::vta::calendar::connectors::remove::v0_3::Response,
+                json!({ "connectorId": CONNECTOR_ID }),
+                json!({ "connector": connector_in("removing", json!({
+                            "calendars": [{ "contextId": "personal", "name": "VTI \u{2014} Personal",
+                                            "state": "active" }] })) })
+            ),
+        ),
+        (
+            uris::TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_2,
+            checked!(
+                specs::vta::calendar::connectors::providers::list::v0_2::Payload,
+                specs::vta::calendar::connectors::providers::list::v0_2::Response,
+                json!({}),
+                json!({ "providers": [
+                    { "provider": "google", "available": true, "writes": true, "readsBusy": true,
+                      "flows": [{ "flow": "authorizationCode", "redirectKinds": ["loopback"], "builtIn": false }],
+                      "notOffered": [
+                        { "flow": "authorizationCode", "redirectKind": "extension", "reason": "redirectNotRegistered" },
+                        { "flow": "deviceCode", "reason": "deviceCodeUnsupported" }] },
+                    { "provider": "microsoft", "available": false, "unavailableBecause": "builtinOff",
+                      "reason": "builtinOff", "writes": true, "readsBusy": true, "flows": [] },
+                    { "provider": "caldav", "available": true, "writes": true, "readsBusy": true, "flows": [] },
+                    { "provider": "icsBusy", "available": false, "unavailableBecause": "disabledByOperator",
+                      "reason": "disabledByOperator", "writes": false, "readsBusy": true, "flows": [] }
+                  ],
+                  "connectorsHeld": 1, "connectorLimit": 8 })
+            ),
+        ),
+        (
             uris::TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_1,
             checked!(
                 specs::vta::calendar::connectors::providers::list::v0_1::Payload,
@@ -8589,6 +8678,24 @@ static CONNECTOR_AWAITING: LazyLock<Value> = LazyLock::new(|| {
     connector_in(
         "awaitingUser",
         json!({ "provider": "microsoft", "flow": "deviceCode" }),
+    )
+});
+/// 0.3: one Google connector serving two contexts, each with its own calendar — the work
+/// one written, the personal one being made (VTI-CAL-127).
+static CONNECTOR_SHARED: LazyLock<Value> = LazyLock::new(|| {
+    connector_in(
+        "active",
+        json!({
+            "coverage": [
+                { "contextId": "personal", "write": "busy" },
+                { "contextId": "work", "write": "titles", "calendarName": "Work (VTI)" }
+            ],
+            "calendars": [
+                { "contextId": "personal", "name": "VTI \u{2014} Personal", "state": "creating" },
+                { "contextId": "work", "name": "Work (VTI)", "state": "active" }
+            ],
+            "flow": "authorizationCode",
+        }),
     )
 });
 /// 0.2: busy time from a private iCalendar address — no coverage, no flow (VTI-CAL-123).

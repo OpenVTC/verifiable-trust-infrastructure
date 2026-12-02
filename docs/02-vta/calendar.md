@@ -210,14 +210,18 @@ talks someone means to go to stays with them.
 
 ## Calendar connectors: Google, Microsoft, CalDAV, a private iCal address
 
-A **connector** (`vta/calendar/connectors/*`, VTI-CAL-100 – 126) is a calendar at a
+A **connector** (`vta/calendar/connectors/*`, VTI-CAL-100 – 132) is a calendar at a
 provider the VTA writes the principal's events into, and optionally reads busy time back from —
 or, for busy time alone, a private iCalendar address the VTA reads and never writes (`icsBusy`).
 The connection lives in the VTA — the grant, the refresh token or app password, the outbox —
 never in a browser extension or a phone: a client only starts it and relays the code.
 
-`create`, `list`, `show`, `update` and `remove` are served at **0.2** (the ways in below) and still at
-**0.1**, which the browser extension sends: a 0.1 caller never sees an `icsBusy` connector (and
+`create`, `list`, `show`, `update` and `remove` are served at **0.3** (one connector for several
+contexts, below), **0.2** (the ways in below) and still at **0.1**, which the browser extension
+sends; `providers/list` at **0.2** (why a provider or way in is not offered) and **0.1**. A 0.1 or
+0.2 answer carries neither `calendars` nor `calendarName`.
+
+At 0.1: a 0.1 caller never sees an `icsBusy` connector (and
 cannot remove one — `remove/0.1` answers it `notFound`), reads
 an open device authorization as `authorizing`, and reads the new fault classes as the nearest 0.1
 has (`authorizationDenied` / `authorizationExpired` → `grantRevoked`, `addressRejected` →
@@ -231,6 +235,57 @@ has (`authorizationDenied` / `authorizationExpired` → `grantRevoked`, `address
 | `list` / `show` | Connectors the caller has standing for — never a credential, a code, the provider account's name or address, or an iCal address. 0.2 adds the `flow` a grant was taken by. |
 | `update` | Change label, coverage or busy reading; `reauthorize` asks the provider again, by either flow; `caldavPassword` replaces a CalDAV password, `icsAddress` an iCal address (each checked before the old one is dropped). |
 | `remove` | Goes `removing` and closes any open device authorization at once; the sweeper deletes the VTA's calendar at the provider (unless `keepCalendar`), revokes the grant, erases the credential and everything written or read, and forgets the connector. An `icsBusy` connector holds no calendar and no grant: removing it erases the address and the busy time read from it. |
+
+### One connector, several contexts (VTI-CAL-127 – 131)
+
+A principal signs in to a provider **once**, and that connector serves every trust context its
+`coverage` names. Each context it writes gets **a calendar of its own** in that account — named
+by the context's `calendarName`, or `VTI — <context name>` — so it can be shown, hidden or
+coloured there, and each context's entries are written only into its own calendar. Every
+answer at 0.3 carries `calendars[]`: per context its name and state — `creating` (recorded, not
+yet made), `active`, `removing` (no longer served: being deleted with what was written there)
+or `missing` (deleted at the provider: made again by the next pass). The provider's identifier
+for a calendar is never answered.
+
+- **Adding a context** (`update` with a longer `coverage`) needs the caller's standing in it —
+  `permissionDenied` at 0.3, `coverageInvalid` at 0.2 — and is answered `creating`; the next
+  pass makes the calendar before anything is written into it.
+- **Dropping a context** — taken off `coverage`, its write mode `off` everywhere, or the
+  configuring party losing standing there — stops writing it at once, deletes its calendar
+  with everything written there, and stops its busy time counting there in the same moment.
+- **Renaming**: a changed `calendarName` is renamed at the provider (Google `PATCH`, Graph
+  `PATCH`, CalDAV `PROPPATCH`).
+- **`list`** without a context answers each connector once, however many contexts it serves —
+  and nothing of one serving a context the caller has no standing in. With `contextId` at 0.3 it
+  answers those serving that context (0.2: those homed there).
+- **`remove`** deletes every context's calendar, one still `removing` included, unless
+  `keepCalendar`.
+- **Before 0.3**: a connector made by an earlier release has one calendar. Its next pass adopts
+  it as its home context's (renamed `VTI — <context>`), moves what was written into it, and makes
+  a calendar for each other context written.
+
+**What the provider sees** (VTI-CAL-131). The contexts are in **one account**: the provider can
+relate them to one another and to everything else it holds there. `pnm` says so before a context
+is added; to keep two contexts apart at the provider, connect them through separate accounts.
+
+```sh
+pnm calendar connect --provider google --context work --also-context home   # one sign-in, two calendars
+pnm calendar connectors contexts add <connector-id> --context home --write titles --calendar-name "Family"
+pnm calendar connectors contexts set <connector-id> --context home --calendar-name "Home (VTI)"
+pnm calendar connectors contexts remove <connector-id> --context home      # deletes its calendar
+pnm calendar connectors list                                                 # each once, across contexts
+```
+
+### Why a provider is not offered (VTI-CAL-132)
+
+`providers/list/0.2` answers, for a provider not offered, `reason` — `noClient` (none configured,
+none shipped), `builtinOff` (shipped, but `builtin_clients = false` and none configured),
+`disabledByOperator`, `unreachable` — and for an OAuth provider `notOffered[]`, each way in not
+offered and why: `authorizationCode` for a `redirectKind` (`loopback`, `extension`) no client
+admits (`redirectNotRegistered`), `deviceCode` where no client has `device_code = true`
+(`deviceCodeDisabled`) or always for Google (`deviceCodeUnsupported`). Nothing more of the
+configuration is answered. `pnm calendar connect --help-operator` prints, for each, the
+operator's exact fix — the Google Cloud or Entra steps and the TOML below — ready to copy.
 
 ### Connecting: `pnm calendar connect`
 
@@ -306,11 +361,13 @@ under-counted, never invented. `[calendar.connectors] ics_busy = false` turns th
 
 **Audit** (VTI-CAL-126): `calendar.connector.device.open` and `calendar.connector.device.outcome`
 (`granted`, `authorizationDenied`, `authorizationExpired`), and
-`calendar.connector.address.replace` — by connector id and provider, never a code or an address.
+`calendar.connector.address.replace` — by connector id and provider, never a code or an address;
+and (VTI-CAL-127 – 129) `calendar.connector.calendar.created` and
+`calendar.connector.calendar.removed`, by connector and context, never the provider's id.
 
-**What is written** (VTI-CAL-103, 104, 109). Only into a calendar the VTA creates for the
-connector (`VTI` at Google, `VTI <tag>` at Microsoft, `vti-<id>` on a CalDAV server), never
-the principal's own. Per
+**What is written** (VTI-CAL-103, 104, 109, 127). Only into the calendar the VTA creates for
+each context the connector writes (`VTI — <context>` unless named; on a CalDAV server at
+`vti-<id>-<context digest>`), never the principal's own. Per
 context and community the principal picks `off`, `busy` (start and end only) or `titles` (start,
 end and the event's title). Nothing else ever leaves: no description, place, attendee, link or
 community. Each entry's UID is `sha256(connector ‖ community ‖ event)` truncated, so it is stable
@@ -325,9 +382,10 @@ backs off exponentially (honouring `Retry-After`) up to 6 hours; `grantRevoked` 
 `credentialRejected` stops the connector at `reauthorizationRequired` until the principal grants
 access again. A calendar deleted at the provider is created again and rewritten.
 
-**Never made twice** (VTI-CAL-108). The VTA finds its calendar again rather than making a
-second one when an answer is lost: a CalDAV calendar by its fixed address, a Google one by a
-marker in its description, a Microsoft one by a tag in its name. A CalDAV connector is
+**Never made twice** (VTI-CAL-108). The VTA finds a context's calendar again rather than making
+a second one when an answer is lost: a CalDAV calendar by its fixed address, a Google one by a
+marker of the connector and context in its description, a Microsoft one by that marker in an
+extended property (`String {00020329-0000-0000-C000-000000000046} Name vtiCalendarMarker`). A CalDAV connector is
 recorded — answered to no one while it is being made — before its calendar is created; a
 creation that is refused or interrupted is undone by the sweeper, which deletes the calendar
 at that address and forgets the connector. Microsoft names its events itself: the VTA keeps
@@ -344,7 +402,7 @@ whole mailbox, the VTA's own calendar included); a CalDAV
 and discarded in memory. Only the intervals are kept, widened to quarter hours; never a title,
 never logged. They count as busy in the connector's own context, or in the contexts the
 principal named (`busy.contextIds`), for booking-page busy shares, poll answers and find-a-time.
-The connector's own calendar is never read back.
+None of the connector's own calendars is ever read back.
 
 **Credentials** (VTI-CAL-106). A refresh token, a CalDAV password, or a pending grant's PKCE
 verifier is wrapped under the seed-derived imported-secret KEK and kept in `external_secrets`,
@@ -479,9 +537,13 @@ instead of `calendar`.
 **Microsoft** — in Microsoft Entra ID → App registrations: a new registration (accounts in any
 organisational directory and personal Microsoft accounts, for `tenant = "common"`); a *Mobile and
 desktop applications* platform with redirect `http://localhost` (loopback ports are matched
-loosely) for `pnm`, and a *Single-page application* (or *Web*) platform with redirect
-`https://<extension-id>.chromiumapp.org/connectors` for the browser extension — one registration,
-one client id, both redirects listed in its `redirect_uris`; API permissions `Calendars.ReadWrite` and `offline_access` (delegated). Microsoft has
+loosely) for `pnm`, and — under the same *Mobile and desktop applications* platform, *Add a
+custom redirect URI* — `https://<extension-id>.chromiumapp.org/connectors` for the browser
+extension: a public client, no secret, PKCE. Not *Single-page application*: Entra lets an SPA
+code be redeemed only by a cross-origin browser request (AADSTS9002327), and the VTA redeems it
+server-side; not *Web*, which needs a client secret. One registration, one client id, both
+redirects listed in its `redirect_uris` — or, needing no redirect, sign in with a code
+(`--flow device-code`, below); API permissions `Calendars.ReadWrite` and `offline_access` (delegated). Microsoft has
 no narrower calendar permission: **`Calendars.ReadWrite` lets the VTA read and change every
 calendar in the account**, and the connect flow says so. The VTA writes only to the calendar it
 creates and reads only start, end and free/busy status. Microsoft rotates refresh tokens; the

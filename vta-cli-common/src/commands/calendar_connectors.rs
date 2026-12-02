@@ -1,8 +1,14 @@
 //! `pnm calendar connectors …` — calendars at Google, Microsoft or a CalDAV server
 //! (iCloud, Fastmail, Nextcloud) the VTA writes your events into and reads busy time from,
 //! or a private iCalendar address it reads busy time from alone
-//! (`vta/calendar/connectors/*/0.2`, VTI-CAL-100 – 126). `pnm calendar connect` is the guided
+//! (`vta/calendar/connectors/*/0.3`, VTI-CAL-100 – 132). `pnm calendar connect` is the guided
 //! way in ([`super::calendar_connect`]).
+//!
+//! A connector is the principal's, not a context's: one sign-in serves every trust context it
+//! is given, each written into a calendar of its own at the provider (VTI-CAL-127). So
+//! `connectors list` answers each once, across contexts, and `connectors contexts add|remove|set`
+//! changes which contexts one serves. Against a VTA that serves only 0.2 these fall back to it
+//! where the request means the same there.
 //!
 //! The connection lives in the VTA, never here: for an OAuth provider this command opens a
 //! one-shot listener on a loopback port (RFC 8252 §7.3), prints the provider's address to
@@ -40,8 +46,9 @@ pub(crate) fn fix_for(code: &str, id: Option<&str>) -> Option<String> {
     Some(match code {
         "providerUnavailable" => "This VTA does not offer that provider: its operator has not \
              registered an OAuth client for it, or turned it off ([calendar.connectors] in the \
-             VTA's config; docs/02-vta/calendar.md). See what it does offer:\n    \
-             pnm calendar connect\nAn iCloud calendar needs no registration:\n    \
+             VTA's config; docs/02-vta/calendar.md). What it offers, and the operator's exact \
+             fix for what it does not:\n    \
+             pnm calendar connect --help-operator\nAn iCloud calendar needs no registration:\n    \
              pnm calendar connect --provider apple --username <apple-id> --context <id>"
             .to_string(),
         "flowUnavailable" => "This VTA cannot take a grant from that provider that way: Google \
@@ -77,11 +84,53 @@ pub(crate) fn fix_for(code: &str, id: Option<&str>) -> Option<String> {
              pnm calendar connectors update {id} --password"
         ),
         "removing" => "The connector is being removed; nothing more can change on it.".to_string(),
-        "notFound" => {
-            "List the connectors you may see:\n    pnm calendar connectors list".to_string()
-        }
+        "notFound" => "List the connectors you may see — one serving several contexts needs \
+             standing in each:\n    pnm calendar connectors list"
+            .to_string(),
+        "permissionDenied" => "A context added to a connector needs your standing in it \
+             (VTI-CAL-128): see the contexts you have with\n    pnm contexts list"
+            .to_string(),
         _ => return None,
     })
+}
+
+/// Send `newest`; where the VTA does not serve it and `older` means the same request there,
+/// send that instead. Without `older`, a VTA too old for the request says so, with the fix.
+pub(crate) async fn call_newest(
+    client: &VtaClient,
+    newest: &str,
+    older: Option<&str>,
+    payload: Value,
+    id: Option<&str>,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    match client
+        .dispatch_trust_task(newest, payload.clone(), 30)
+        .await
+    {
+        Ok(v) => Ok(v),
+        Err(VtaError::UnsupportedTaskType { .. }) => match older {
+            Some(o) => call(client, o, payload, id).await,
+            None => Err(format!(
+                "this VTA does not serve `{newest}`, which a calendar per context or a calendar \
+                 name needs (VTI-CAL-127): ask its operator to upgrade it, or leave the \
+                 connector to one context."
+            )
+            .into()),
+        },
+        Err(e) => match local_code(&e).and_then(|c| fix_for(c, id)) {
+            Some(fix) => Err(format!("{e}\n  {fix}").into()),
+            None => Err(Box::new(e)),
+        },
+    }
+}
+
+/// Whether a 0.3 request means the same at 0.2: no calendar names (0.2 has none).
+pub(crate) fn same_at_v2(req: &Value) -> bool {
+    !req["coverage"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| c.get("calendarName").is_some())
 }
 
 pub(crate) async fn call(
@@ -121,6 +170,9 @@ pub struct ConnectorCreate {
     /// Microsoft: sign in with a device code the VTA polls for, rather than through a
     /// redirect to this machine (VTI-CAL-120).
     pub device_code: bool,
+    /// The name of `context`'s calendar at the provider; default `VTI — <context>`
+    /// (VTI-CAL-127).
+    pub calendar_name: Option<String>,
 }
 
 /// What `update` was asked.
@@ -344,13 +396,7 @@ pub(crate) async fn device_wait(
     }
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(every)).await;
-        let shown = call(
-            client,
-            tt::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2,
-            json!({ "connectorId": id }),
-            Some(id),
-        )
-        .await?;
+        let shown = show(client, id).await?;
         let c = &shown["connector"];
         if c["state"] != "awaitingUser" {
             return Ok(shown);
@@ -457,22 +503,75 @@ fn print_connector(c: &Value) {
         c["pendingWrites"].as_u64().unwrap_or(0),
         fault,
     );
+    let calendars = c["calendars"].as_array().cloned().unwrap_or_default();
     for cov in c["coverage"].as_array().into_iter().flatten() {
+        let ctx = cov["contextId"].as_str().unwrap_or("?");
+        // Its calendar at the provider, by name and state (VTI-CAL-127).
+        let cal = calendars
+            .iter()
+            .find(|x| x["contextId"] == ctx)
+            .map(|x| {
+                format!(
+                    " into \"{}\" ({})",
+                    x["name"].as_str().unwrap_or("?"),
+                    x["state"].as_str().unwrap_or("?")
+                )
+            })
+            .unwrap_or_default();
+        let overrides = cov["communities"].as_array().map_or(0, Vec::len);
         println!(
-            "      {DIM}writes {} for {}{RESET}",
+            "      {DIM}context {ctx}: writes {}{cal}{}{RESET}",
             cov["write"].as_str().unwrap_or("?"),
-            cov["contextId"].as_str().unwrap_or("?")
+            if overrides > 0 {
+                format!(" · {overrides} community override(s)")
+            } else {
+                String::new()
+            }
+        );
+    }
+    // A context no longer served, its calendar still being deleted (VTI-CAL-129).
+    for x in calendars.iter().filter(|x| x["state"] == "removing") {
+        println!(
+            "      {DIM}context {}: no longer served — deleting \"{}\"{RESET}",
+            x["contextId"].as_str().unwrap_or("?"),
+            x["name"].as_str().unwrap_or("?")
         );
     }
     if c["busy"]["enabled"].as_bool() == Some(true) {
+        let counted: Vec<&str> = c["busy"]["contextIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
         println!(
-            "      {DIM}reads busy time{}{RESET}",
+            "      {DIM}reads busy time, counted in {}{}{RESET}",
+            if counted.is_empty() {
+                c["contextId"].as_str().unwrap_or("?").to_string()
+            } else {
+                counted.join(", ")
+            },
             c["lastReadAt"]
                 .as_str()
                 .map(|t| format!(", last {t}"))
                 .unwrap_or_default()
         );
     }
+}
+
+/// `show` at 0.3, else 0.2.
+pub(crate) async fn show(
+    client: &VtaClient,
+    id: &str,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    call_newest(
+        client,
+        tt::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_3,
+        Some(tt::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2),
+        json!({ "connectorId": id }),
+        Some(id),
+    )
+    .await
 }
 
 pub(crate) fn done(resp: &Value) -> CmdResult {
@@ -496,7 +595,11 @@ pub async fn cmd_connectors_create(client: &VtaClient, opts: &ConnectorCreate) -
         "busy": busy_choice(opts.busy, &opts.busy_contexts, &opts.busy_calendars),
     });
     if opts.provider != "icsBusy" {
-        req["coverage"] = json!([{ "contextId": opts.context, "write": opts.write }]);
+        let mut cov = json!({ "contextId": opts.context, "write": opts.write });
+        if let Some(n) = &opts.calendar_name {
+            cov["calendarName"] = json!(n);
+        }
+        req["coverage"] = json!([cov]);
     }
     let mut listener = None;
     if opts.provider == "icsBusy" {
@@ -520,9 +623,11 @@ pub async fn cmd_connectors_create(client: &VtaClient, opts: &ConnectorCreate) -
         req["redirectUri"] = json!(l.redirect_uri);
         listener = Some(l);
     }
-    let resp = call(
+    let older = same_at_v2(&req).then_some(tt::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_2);
+    let resp = call_newest(
         client,
-        tt::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_2,
+        tt::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_3,
+        older,
         req,
         None,
     )
@@ -582,13 +687,21 @@ pub async fn cmd_connectors_complete(
     done(&resp)
 }
 
-/// `connectors list` → `vta/calendar/connectors/list/0.2`.
+/// `connectors list` → `vta/calendar/connectors/list/0.3`: every connector once, across the
+/// contexts it serves (VTI-CAL-130); with a context, those serving it.
 pub async fn cmd_connectors_list(client: &VtaClient, context: Option<&str>) -> CmdResult {
     let mut req = json!({});
     if let Some(c) = context {
         req["contextId"] = json!(c);
     }
-    let resp = call(client, tt::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_2, req, None).await?;
+    let resp = call_newest(
+        client,
+        tt::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_3,
+        Some(tt::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_2),
+        req,
+        None,
+    )
+    .await?;
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
@@ -602,35 +715,23 @@ pub async fn cmd_connectors_list(client: &VtaClient, context: Option<&str>) -> C
     Ok(())
 }
 
-/// `connectors show` → `vta/calendar/connectors/show/0.2`.
+/// `connectors show` → `vta/calendar/connectors/show/0.3`.
 pub async fn cmd_connectors_show(client: &VtaClient, id: &str) -> CmdResult {
-    let resp = call(
-        client,
-        tt::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2,
-        json!({ "connectorId": id }),
-        Some(id),
-    )
-    .await?;
+    let resp = show(client, id).await?;
     if is_json_output() {
         return Ok(print_json(&resp)?);
     }
     done(&resp)
 }
 
-/// `connectors update` → `vta/calendar/connectors/update/0.2` (and, with `--reauthorize`, the
+/// `connectors update` → `vta/calendar/connectors/update/0.3` (and, with `--reauthorize`, the
 /// grant again).
 pub async fn cmd_connectors_update(
     client: &VtaClient,
     id: &str,
     opts: &ConnectorUpdate,
 ) -> CmdResult {
-    let current = call(
-        client,
-        tt::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2,
-        json!({ "connectorId": id }),
-        Some(id),
-    )
-    .await?;
+    let current = show(client, id).await?;
     let c = &current["connector"];
     let provider = c["provider"].as_str().unwrap_or_default().to_string();
     let mut req = json!({ "connectorId": id });
@@ -638,7 +739,14 @@ pub async fn cmd_connectors_update(
         req["label"] = json!(l);
     }
     if let Some(w) = &opts.write {
-        req["coverage"] = json!([{ "contextId": c["contextId"], "write": w }]);
+        // The connector's own context's mode; every other context it serves stays as it is.
+        let home = c["contextId"].clone();
+        let mut coverage = c["coverage"].as_array().cloned().unwrap_or_default();
+        match coverage.iter_mut().find(|v| v["contextId"] == home) {
+            Some(v) => v["write"] = json!(w),
+            None => coverage.push(json!({ "contextId": home, "write": w })),
+        }
+        req["coverage"] = json!(coverage);
     }
     if let Some(on) = opts.busy {
         req["busy"] = busy_choice(on, &opts.busy_contexts, &[]);
@@ -662,9 +770,11 @@ pub async fn cmd_connectors_update(
         let address = read_secret("New private iCal address (https:// or webcal://)")?;
         req["icsAddress"] = json!(seal_ics_address(client, &address).await?);
     }
-    let resp = call(
+    let older = same_at_v2(&req).then_some(tt::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_2);
+    let resp = call_newest(
         client,
-        tt::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_2,
+        tt::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_3,
+        older,
         req,
         Some(id),
     )
@@ -686,12 +796,13 @@ pub async fn cmd_connectors_update(
     }
 }
 
-/// `connectors remove` → `vta/calendar/connectors/remove/0.2`, which removes a connector of any
-/// kind, an `icsBusy` one included.
+/// `connectors remove` → `vta/calendar/connectors/remove/0.3`, which removes a connector of any
+/// kind, an `icsBusy` one included, and every context's calendar it made (VTI-CAL-129).
 pub async fn cmd_connectors_remove(client: &VtaClient, id: &str, keep_calendar: bool) -> CmdResult {
-    let resp = call(
+    let resp = call_newest(
         client,
-        tt::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_2,
+        tt::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_3,
+        Some(tt::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_2),
         json!({ "connectorId": id, "keepCalendar": keep_calendar }),
         Some(id),
     )
@@ -712,17 +823,265 @@ pub async fn cmd_connectors_remove(client: &VtaClient, id: &str, keep_calendar: 
         "{GREEN}\u{2713}{RESET} Removing. The VTA {}, revokes its grant and forgets the \
          connector; `pnm calendar connectors list` shows it until then.",
         if keep_calendar {
-            "leaves its calendar at the provider"
+            "leaves its calendars at the provider"
         } else {
-            "deletes its calendar at the provider"
+            "deletes every calendar it made at the provider, one per context"
         }
     );
     Ok(())
 }
 
+/// What VTI-CAL-131 asks a principal to know before a context is added to a connector.
+pub const SHARED_ACCOUNT_NOTICE: &str = "The provider will hold this context's entries in the \
+     same account as the connector's other contexts — each in a calendar of its own, but in one \
+     account — so it can relate them to one another and to everything else it holds there. Use \
+     a separate connector, signed in to another account, to keep them apart.";
+
+/// A change to which contexts a connector serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ContextChange {
+    /// Serve `context`: write `write` (`busy`, `titles`) into a calendar of its own, named
+    /// `calendar_name` (default `VTI — <context>`), optionally counting busy time there.
+    Add {
+        context: String,
+        write: String,
+        calendar_name: Option<String>,
+        count_busy: bool,
+    },
+    /// Stop serving `context`: its calendar at the provider and everything written there are
+    /// deleted, and busy time stops counting there (VTI-CAL-129).
+    Remove { context: String },
+    /// Change what is written for `context`, or its calendar's name.
+    Set {
+        context: String,
+        write: Option<String>,
+        calendar_name: Option<String>,
+    },
+}
+
+/// The `coverage` and `busy` an update sends for `change`, from the connector as shown.
+///
+/// # Errors
+/// A change that does not apply to this connector, naming the fix.
+pub fn contexts_change(connector: &Value, change: &ContextChange) -> Result<Value, String> {
+    let mut coverage = connector["coverage"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut busy = connector["busy"].clone();
+    let at = |cov: &[Value], ctx: &str| cov.iter().position(|v| v["contextId"] == ctx);
+    match change {
+        ContextChange::Add {
+            context,
+            write,
+            calendar_name,
+            count_busy,
+        } => {
+            if at(&coverage, context).is_some() {
+                return Err(format!(
+                    "the connector already serves {context}; change it with\n    \
+                     pnm calendar connectors contexts set <connector-id> --context {context} \
+                     --write {write}"
+                ));
+            }
+            let mut v = json!({ "contextId": context, "write": write });
+            if let Some(n) = calendar_name {
+                v["calendarName"] = json!(n);
+            }
+            coverage.push(v);
+            if *count_busy && busy["enabled"] == true {
+                let mut ids: Vec<Value> =
+                    busy["contextIds"].as_array().cloned().unwrap_or_default();
+                if ids.is_empty() {
+                    // Counted in its own context until now: keep that, and add this one.
+                    ids.push(connector["contextId"].clone());
+                }
+                if !ids.iter().any(|i| i == context) {
+                    ids.push(json!(context));
+                }
+                busy["contextIds"] = json!(ids);
+            }
+        }
+        ContextChange::Remove { context } => {
+            let Some(i) = at(&coverage, context) else {
+                return Err(format!("the connector does not serve {context}"));
+            };
+            coverage.remove(i);
+            if let Some(ids) = busy["contextIds"].as_array_mut() {
+                ids.retain(|i| i != context);
+                if ids.is_empty() {
+                    busy.as_object_mut().map(|o| o.remove("contextIds"));
+                }
+            }
+        }
+        ContextChange::Set {
+            context,
+            write,
+            calendar_name,
+        } => {
+            let Some(i) = at(&coverage, context) else {
+                return Err(format!(
+                    "the connector does not serve {context}; add it with\n    \
+                     pnm calendar connectors contexts add <connector-id> --context {context}"
+                ));
+            };
+            if write.is_none() && calendar_name.is_none() {
+                return Err("give --write or --calendar-name".into());
+            }
+            if let Some(w) = write {
+                coverage[i]["write"] = json!(w);
+            }
+            if let Some(n) = calendar_name {
+                coverage[i]["calendarName"] = json!(n);
+            }
+        }
+    }
+    Ok(json!({ "coverage": coverage, "busy": busy }))
+}
+
+/// `connectors contexts add|remove|set` → `vta/calendar/connectors/update/0.3`. Adding tells
+/// the principal what one account holding several contexts means first (VTI-CAL-131) and asks,
+/// unless `yes`.
+pub async fn cmd_connectors_contexts(
+    client: &VtaClient,
+    id: &str,
+    change: &ContextChange,
+    yes: bool,
+) -> CmdResult {
+    let current = call(
+        client,
+        tt::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_3,
+        json!({ "connectorId": id }),
+        Some(id),
+    )
+    .await?;
+    let c = &current["connector"];
+    if c["provider"] == "icsBusy" {
+        return Err(
+            "an icsBusy connector writes nothing; choose where its busy time counts \
+                    with  pnm calendar connectors update <connector-id> --busy-context <id>"
+                .into(),
+        );
+    }
+    let body = contexts_change(c, change)?;
+    match change {
+        ContextChange::Add { .. } => {
+            if !is_json_output() {
+                println!("{YELLOW}Before you add it:{RESET} {SHARED_ACCOUNT_NOTICE}");
+            }
+            let go = yes
+                || (std::io::stdin().is_terminal()
+                    && dialoguer::Confirm::new()
+                        .with_prompt("Add this context to the connector?")
+                        .default(true)
+                        .interact()?);
+            if !go {
+                return Err("not added (give --yes to add it without asking)".into());
+            }
+        }
+        ContextChange::Remove { context } => {
+            if !is_json_output() {
+                println!(
+                    "{DIM}The VTA stops writing {context} at once, deletes its calendar at the \
+                     provider with everything written there, and stops counting its busy time \
+                     there (VTI-CAL-129).{RESET}"
+                );
+            }
+        }
+        ContextChange::Set { .. } => {}
+    }
+    let mut req = json!({ "connectorId": id, "coverage": body["coverage"] });
+    if body["busy"] != c["busy"] {
+        req["busy"] = body["busy"].clone();
+    }
+    let resp = call(
+        client,
+        tt::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_3,
+        req,
+        Some(id),
+    )
+    .await?;
+    done(&resp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vti_cal_128_contexts_add_remove_set_change_only_their_context() {
+        let c = json!({
+            "contextId": "work",
+            "coverage": [{ "contextId": "work", "write": "busy" }],
+            "busy": { "enabled": true },
+        });
+        let add = ContextChange::Add {
+            context: "home".into(),
+            write: "titles".into(),
+            calendar_name: Some("Home (VTI)".into()),
+            count_busy: true,
+        };
+        let b = contexts_change(&c, &add).unwrap();
+        assert_eq!(
+            b["coverage"],
+            json!([{ "contextId": "work", "write": "busy" },
+                   { "contextId": "home", "write": "titles", "calendarName": "Home (VTI)" }])
+        );
+        assert_eq!(b["busy"]["contextIds"], json!(["work", "home"]));
+        assert!(
+            contexts_change(
+                &c,
+                &ContextChange::Add {
+                    context: "work".into(),
+                    write: "busy".into(),
+                    calendar_name: None,
+                    count_busy: false,
+                }
+            )
+            .unwrap_err()
+            .contains("contexts set")
+        );
+
+        let two = json!({ "contextId": "work", "coverage": b["coverage"], "busy": b["busy"] });
+        let r = contexts_change(
+            &two,
+            &ContextChange::Remove {
+                context: "home".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r["coverage"],
+            json!([{ "contextId": "work", "write": "busy" }])
+        );
+        assert_eq!(r["busy"]["contextIds"], json!(["work"]));
+
+        let s = contexts_change(
+            &two,
+            &ContextChange::Set {
+                context: "work".into(),
+                write: None,
+                calendar_name: Some("Work".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(s["coverage"][0]["calendarName"], "Work");
+        assert_eq!(
+            s["coverage"][1]["write"], "titles",
+            "the other context untouched"
+        );
+    }
+
+    #[test]
+    fn a_calendar_name_is_a_0_3_request_alone() {
+        assert!(same_at_v2(
+            &json!({ "coverage": [{ "contextId": "a", "write": "busy" }] })
+        ));
+        assert!(!same_at_v2(
+            &json!({ "coverage": [{ "contextId": "a", "write": "busy", "calendarName": "A" }] })
+        ));
+    }
 
     #[test]
     fn a_redirect_query_is_percent_decoded() {

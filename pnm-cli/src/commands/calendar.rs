@@ -11,8 +11,9 @@ use vta_cli_common::commands::calendar_connectors::{
 };
 
 use crate::cli::{
-    CalendarAlertsCommands, CalendarCommands, CalendarConnectorsCommands, CalendarFeedsCommands,
-    CalendarInvitedCommands, CalendarPollsCommands, CalendarSettingsCommands,
+    CalendarAlertsCommands, CalendarCommands, CalendarConnectorContextsCommands,
+    CalendarConnectorsCommands, CalendarFeedsCommands, CalendarInvitedCommands,
+    CalendarPollsCommands, CalendarSettingsCommands,
 };
 
 pub(crate) async fn run(
@@ -154,8 +155,14 @@ pub(crate) async fn run(
             username,
             endpoint,
             non_interactive,
+            also_contexts,
+            calendar_name,
+            help_operator,
         } => {
             let mut opts = vta_cli_common::commands::calendar_connect::ConnectOptions::new();
+            opts.also_contexts = also_contexts;
+            opts.calendar_name = calendar_name;
+            opts.help_operator = help_operator;
             opts.provider = provider;
             opts.context = context;
             opts.label = label;
@@ -180,8 +187,10 @@ pub(crate) async fn run(
                 redirect_uri,
                 endpoint,
                 username,
+                calendar_name,
             } => {
                 let opts = ConnectorCreate {
+                    calendar_name,
                     context,
                     provider,
                     label,
@@ -210,6 +219,47 @@ pub(crate) async fn run(
                     error.as_deref(),
                 )
                 .await
+            }
+            CalendarConnectorsCommands::Contexts { command } => {
+                use vta_cli_common::commands::calendar_connectors::ContextChange;
+                let (id, change, yes) = match command {
+                    CalendarConnectorContextsCommands::Add {
+                        connector_id,
+                        context,
+                        write,
+                        calendar_name,
+                        no_busy,
+                        yes,
+                    } => (
+                        connector_id,
+                        ContextChange::Add {
+                            context,
+                            write,
+                            calendar_name,
+                            count_busy: !no_busy,
+                        },
+                        yes,
+                    ),
+                    CalendarConnectorContextsCommands::Remove {
+                        connector_id,
+                        context,
+                    } => (connector_id, ContextChange::Remove { context }, true),
+                    CalendarConnectorContextsCommands::Set {
+                        connector_id,
+                        context,
+                        write,
+                        calendar_name,
+                    } => (
+                        connector_id,
+                        ContextChange::Set {
+                            context,
+                            write,
+                            calendar_name,
+                        },
+                        true,
+                    ),
+                };
+                conn::cmd_connectors_contexts(client, &id, &change, yes).await
             }
             CalendarConnectorsCommands::List { context } => {
                 conn::cmd_connectors_list(client, context.as_deref()).await
