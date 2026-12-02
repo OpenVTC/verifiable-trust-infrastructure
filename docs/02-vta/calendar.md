@@ -537,9 +537,13 @@ instead of `calendar`.
 **Microsoft** — in Microsoft Entra ID → App registrations: a new registration (accounts in any
 organisational directory and personal Microsoft accounts, for `tenant = "common"`); a *Mobile and
 desktop applications* platform with redirect `http://localhost` (loopback ports are matched
-loosely) for `pnm`, and a *Single-page application* (or *Web*) platform with redirect
-`https://<extension-id>.chromiumapp.org/connectors` for the browser extension — one registration,
-one client id, both redirects listed in its `redirect_uris`; API permissions `Calendars.ReadWrite` and `offline_access` (delegated). Microsoft has
+loosely) for `pnm`, and — under the same *Mobile and desktop applications* platform, *Add a
+custom redirect URI* — `https://<extension-id>.chromiumapp.org/connectors` for the browser
+extension: a public client, no secret, PKCE. Not *Single-page application*: Entra lets an SPA
+code be redeemed only by a cross-origin browser request (AADSTS9002327), and the VTA redeems it
+server-side; not *Web*, which needs a client secret. One registration, one client id, both
+redirects listed in its `redirect_uris` — or, needing no redirect, sign in with a code
+(`--flow device-code`, below); API permissions `Calendars.ReadWrite` and `offline_access` (delegated). Microsoft has
 no narrower calendar permission: **`Calendars.ReadWrite` lets the VTA read and change every
 calendar in the account**, and the connect flow says so. The VTA writes only to the calendar it
 creates and reads only start, end and free/busy status. Microsoft rotates refresh tokens; the

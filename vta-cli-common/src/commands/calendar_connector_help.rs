@@ -71,10 +71,14 @@ const ENTRA_LOOPBACK: &str = "\
        http://127.0.0.1/callback
   (Microsoft matches a loopback address on any port).";
 
+// Not "Single-page application": Entra lets an SPA-platform code be redeemed only by a
+// cross-origin browser request (AADSTS9002327), and the VTA redeems it server-side. Not "Web":
+// that needs a client secret. A public client with PKCE is what this design is.
 const ENTRA_EXTENSION: &str = "\
-  Authentication -> Add a platform -> Single-page application -> redirect URI
+  Authentication -> Mobile and desktop applications -> Add a custom redirect URI
        https://<extension-id>.chromiumapp.org/connectors
-  (the browser extension's id, as its Chrome Web Store item shows it).";
+  (the browser extension's id, as its Chrome Web Store item shows it; a public client:
+  no secret, PKCE).";
 
 const ENTRA_DEVICE: &str = "\
   Authentication -> Advanced settings -> Allow public client flows: Yes -> Save.";
@@ -167,8 +171,9 @@ pub fn user_fix(provider: &str, reason: &str) -> Option<String> {
         ("deviceCodeDisabled", "microsoft") => "Sign in through a browser on this machine \
              instead.\n    pnm calendar connect --provider microsoft --flow authorization-code"
             .to_string(),
-        ("redirectNotRegistered", "microsoft") => "Sign in with a code instead, on any \
-             device.\n    pnm calendar connect --provider microsoft --flow device-code"
+        ("redirectNotRegistered", "microsoft") => "Or sign in with a code, which needs no \
+             redirect, on any device.\n    pnm calendar connect --provider microsoft --flow \
+             device-code"
             .to_string(),
         _ => return None,
     })
@@ -290,6 +295,21 @@ mod tests {
 
         let ext = operator_fix("google", "redirectNotRegistered", Some("extension")).unwrap();
         assert!(ext.contains("Web application") && ext.contains(EXTENSION_REDIRECT));
+        let mext = operator_fix("microsoft", "redirectNotRegistered", Some("extension")).unwrap();
+        assert!(
+            mext.contains("Mobile and desktop applications -> Add a custom redirect URI")
+                && mext.contains(EXTENSION_REDIRECT),
+            "{mext}"
+        );
+        assert!(
+            !mext.contains("Single-page") && !mext.contains("Web application"),
+            "{mext}"
+        );
+        assert!(
+            user_fix("microsoft", "redirectNotRegistered")
+                .unwrap()
+                .contains("--flow device-code")
+        );
         let lb = operator_fix("microsoft", "redirectNotRegistered", Some("loopback")).unwrap();
         assert!(lb.contains("Mobile and desktop applications"), "{lb}");
 
