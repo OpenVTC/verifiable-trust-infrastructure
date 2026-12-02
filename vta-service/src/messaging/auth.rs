@@ -1,4 +1,3 @@
-use crate::acl::check_acl_full;
 use crate::auth::AuthClaims;
 use crate::auth::session::{now_epoch, resolve_did_session};
 use crate::error::AppError;
@@ -212,10 +211,22 @@ pub(crate) async fn resolve_trust_task_sender(
 /// the document proof `trust_tasks::bind_document_to_sender` binds to the
 /// sender — the DIDComm sender alone is not proof.
 ///
-/// Routes through [`check_acl_full`] (rather than the lower-level
-/// `get_acl_entry`) so that `expires_at` is enforced identically to the
-/// REST path. A time-bounded ACL grant must stop working over every
-/// transport the moment it lapses.
+/// Routes through [`current_authority`](crate::auth::backend::current_authority),
+/// the one rule sign-in and every bearer request use: a live, unexpired entry
+/// whose device, if it has one, is neither disabled nor wiped (VTI-ACL-001,
+/// VTI-ACL-004). A time-bounded grant stops working over every transport the
+/// moment it lapses, and `device/disable` or `device/wipe` cuts a device off
+/// DIDComm and TSP exactly as it does REST — not merely hides it from
+/// `device/list`.
+///
+/// There is deliberately **no exception** for a disabled or wiped device.
+/// Nothing it could send needs its standing: no answer tells a device its own
+/// state (the `device/heartbeat` response carries none), and the tasks that
+/// check device state themselves — `device/heartbeat`'s UV-key change and
+/// `vault/sign-trust-task`'s wallet sign-in — only refuse it with a typed code,
+/// which is now the uniform `permissionDenied`. Such a sender falls to the
+/// zero-authority paths of [`resolve_trust_task_sender`], as any DID the ACL
+/// does not know does (`disabled_device_has_no_standing_over_messaging`).
 ///
 /// Resolves (get-or-creates) the caller's **canonical, DID-keyed session** via
 /// [`resolve_did_session`] and returns the session's *persisted* `acr`/`amr`
@@ -231,7 +242,8 @@ pub async fn auth_from_did(
     // Strip any fragment (e.g. did:key:z6Mk...#z6Mk... → did:key:z6Mk...)
     let base_did = did.split('#').next().unwrap_or(did);
 
-    let (role, allowed_contexts) = check_acl_full(acl_ks, base_did).await?;
+    let (role, allowed_contexts) =
+        crate::auth::backend::current_authority(acl_ks, base_did).await?;
 
     // Get-or-create the persistent session keyed on the DID. The session_id
     // *is* the DID, so the delegated step-up records this id and elevates this
@@ -279,7 +291,7 @@ mod tests {
     }
 
     /// An expired ACL entry must be rejected over DIDComm with the same
-    /// `Forbidden` outcome the REST `check_acl_full` path produces. This
+    /// `Forbidden` outcome the REST path (`current_authority`) produces. This
     /// pins the cross-transport invariant the previous direct-lookup
     /// implementation broke.
     #[tokio::test]
@@ -301,6 +313,52 @@ mod tests {
             matches!(err, AppError::Forbidden(ref m) if m.contains("expired")),
             "expected Forbidden(expired), got {err:?}"
         );
+    }
+
+    fn device_entry(did: &str, state: &str) -> AclEntry {
+        let mut binding = serde_json::json!({
+            "deviceId": "dev-1",
+            "displayName": "phone",
+            "registeredAt": "2026-01-01T00:00:00Z",
+        });
+        match state {
+            "disabled" => binding["disabledAt"] = "2026-01-02T00:00:00Z".into(),
+            "wiped" => {
+                binding["disabledAt"] = "2026-01-02T00:00:00Z".into();
+                binding["wipedAt"] = "2026-01-02T00:00:00Z".into();
+            }
+            _ => {}
+        }
+        AclEntry::new(did, Role::Application, "test")
+            .with_contexts(vec!["ctx-a".into()])
+            .with_device(Some(serde_json::from_value(binding).unwrap()))
+    }
+
+    /// `device/disable` and `device/wipe` cut a device off DIDComm and TSP
+    /// exactly as they do REST (VTI-ACL-001): the intrinsic-sender path reads
+    /// the same rule as a bearer request, with no exception for any task.
+    #[tokio::test]
+    async fn disabled_or_wiped_device_has_no_standing_over_messaging() {
+        let (_store, acl_ks, sessions_ks, _dir) = fresh_acl_ks().await;
+        for (did, state, why) in [
+            ("did:key:zDisabledDevice", "disabled", "device is disabled"),
+            ("did:key:zWipedDevice", "wiped", "device has been wiped"),
+        ] {
+            store_acl_entry(&acl_ks, &device_entry(did, state))
+                .await
+                .unwrap();
+            let err = auth_from_did(did, &acl_ks, &sessions_ks).await.unwrap_err();
+            assert!(
+                matches!(err, AppError::Forbidden(ref m) if m.contains(why)),
+                "a {state} device must be refused, got {err:?}"
+            );
+        }
+        let live = "did:key:zActiveDevice";
+        store_acl_entry(&acl_ks, &device_entry(live, "active"))
+            .await
+            .unwrap();
+        let claims = auth_from_did(live, &acl_ks, &sessions_ks).await.unwrap();
+        assert_eq!(claims.role, Role::Application);
     }
 
     /// A current (non-expired) entry resolves to the right role + contexts.
@@ -370,7 +428,7 @@ mod tests {
         let err = auth_from_did("did:key:zUnknownPeer", &acl_ks, &sessions_ks)
             .await
             .unwrap_err();
-        // No ACL entry → check_acl_full surfaces a not-found / forbidden
+        // No ACL entry → current_authority surfaces a not-found / forbidden
         // class error; the exact variant is the ACL layer's, we just pin
         // that it is an error (never silently authorized).
         assert!(

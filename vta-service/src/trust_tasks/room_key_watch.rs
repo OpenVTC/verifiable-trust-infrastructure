@@ -839,17 +839,20 @@ pub(crate) async fn sweep(state: &AppState) -> Result<usize, AppError> {
 }
 
 /// The standing `caller` holds now, read from its ACL entry as a session would carry it —
-/// `None` when it has no entry or is a delegate, which acts as no member.
+/// `None` when it has no entry, its entry has lapsed, its device is disabled or wiped
+/// ([`current_authority`](crate::auth::backend::current_authority), the rule every request
+/// uses), or it is a delegate, which acts as no member.
 #[cfg_attr(not(any(feature = "didcomm", feature = "tsp")), allow(dead_code))]
 pub(super) async fn standing_of(
     state: &AppState,
     caller: &str,
 ) -> Result<Option<AuthClaims>, AppError> {
-    let (role, allowed_contexts) = match crate::acl::check_acl_full(&state.acl_ks, caller).await {
-        Ok(found) => found,
-        Err(AppError::Forbidden(_)) | Err(AppError::NotFound(_)) => return Ok(None),
-        Err(e) => return Err(e),
-    };
+    let (role, allowed_contexts) =
+        match crate::auth::backend::current_authority(&state.acl_ks, caller).await {
+            Ok(found) => found,
+            Err(AppError::Forbidden(_)) | Err(AppError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
     let auth = AuthClaims {
         did: caller.to_string(),
         role,
