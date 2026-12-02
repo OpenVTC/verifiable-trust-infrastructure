@@ -588,6 +588,8 @@ const DESTRUCTIVE_VERBS: &[&str] = &[
     // them again, but "clear" names removal in general, so it is held to the stricter list.
     "clear",
     "delete",
+    // `hcp/entries/hard-delete`: erases an entry and every version for good (HCP 5.4.2).
+    "hard-delete",
     "purge",
     // `persona/attribute/purge-version`: destroys kept earlier values of an
     // attribute for good.
@@ -809,6 +811,12 @@ const MUTATING_VERBS: &[&str] = &[
     "admin-register",
     "enable",
     "set",
+    // `hcp/entries/set-categories`: replaces an entry's categories; which grants reach it
+    // changes at once, but nothing is erased and a later call can set them back.
+    "set-categories",
+    // `hcp/entries/restrict-purposes`: sets or clears the person's own purpose limit on an
+    // entry. Narrows or restores disclosure; reversible.
+    "restrict-purposes",
     "set-wake",
     "set-default",
     "assign",
