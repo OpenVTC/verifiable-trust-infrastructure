@@ -2,6 +2,88 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.71.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.70.0...pnm-cli-v0.71.0) — 2026-12-01
+
+
+### Added
+
+- **vta**: Connector ways in — Microsoft device code, provider discovery and busy from a private iCal address (VTI-CAL-119 – 126) ([#2972](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2972))
+
+Pins and serves vta/calendar/connectors/{create,list,show,update}/0.2 and
+  providers/list/0.1 beside the 0.1 tasks the browser extension still sends,
+  and adds `pnm calendar connect`, a guided wizard over them.
+
+  - providers/list (VTI-CAL-119, 125): each provider, whether it is available
+    and why not, its ways in in the order recommended (a Microsoft device code
+    first where a client allows it), the redirect kinds an authorization code
+    accepts, whether a built-in client stands behind a way, and CalDAV's hosts.
+    Never a client id or secret. Never a device code for Google.
+  - Microsoft device code (VTI-CAL-120 – 122): `flow: deviceCode` opens a
+    device authorization for the connector scopes alone, only for a client with
+    `device_code = true` (Entra "Allow public client flows"; vta-config
+    `OAuthClientConfig::device_code`, `BuiltinClient::with_device_code`). The
+    user code is answered once and never recorded — create/update 0.2 are in
+    BEARER_RESPONSES — and the device code is wrapped at
+    `cconn-device:<id>` in external_secrets (excluded from backups). The
+    connector shows `awaitingUser` while the VTA polls the token endpoint
+    itself, never sooner than its interval and five seconds slower after each
+    `slow_down`, from a per-connector watcher and the sweeper's minute. A
+    refused or lapsed first grant goes `reauthorizationRequired` with
+    `authorizationDenied` / `authorizationExpired`; a refused renewal restores
+    the earlier state and keeps the earlier grant.
+  - icsBusy (VTI-CAL-123, 124): busy time from a private iCalendar address,
+    writing nothing. The address arrives only sealed — new additive variant
+    `SealedPayloadV1::CalendarIcsAddress`, `seal_calendar_ics_address` — is
+    kept as the connector's credential, and is never answered, logged, audited,
+    exported or backed up. HTTPS only (webcal:// read as https://, up to three
+    redirects each checked); anything not an iCalendar object is
+    `addressRejected`. A new reader (`calendar_connectors/ics.rs`) keeps only
+    each event's times and free/cancelled marks and expands a bounded RRULE
+    subset in the event's own zone (DAILY/WEEKLY/MONTHLY/YEARLY, INTERVAL,
+    COUNT, UNTIL, BYDAY incl. monthly ordinals, BYMONTHDAY, EXDATE,
+    RECURRENCE-ID overrides); any other rule counts its first instance only.
+    `[calendar.connectors] ics_busy` (default on).
+  - Audit (VTI-CAL-126): calendar.connector.device.open,
+    calendar.connector.device.outcome and calendar.connector.address.replace,
+    by connector id and provider only.
+  - 0.1 compatibility: a 0.1 caller never sees an icsBusy connector, reads
+    `awaitingUser` as `authorizing`, and reads the new fault classes as the
+    nearest 0.1 has.
+  - Divergence: there is no remove/0.2, and remove/0.1's connector cannot name
+    `icsBusy`; such a connector is removed and answered in the 0.2 connector
+    shape (checked against show/0.2's schema) until remove/0.2 is published.
+    Recorded in the specification's divergence register.
+
+
+
+### Build & CI
+
+- Trust-tasks 0.44, trust-tasks-build 0.3.1, affinidi-messaging-sdk 0.53, mediator 0.59 ([#2975](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2975))
+
+Moves the workspace to trust-tasks-rs / -https / -didcomm / -tsp /
+  -capability-client 0.44, trust-tasks-build 0.3.1, affinidi-tdk 0.52,
+  affinidi-messaging-sdk 0.53 (affinidi-tdk-rs #1197) and the mediator 0.59
+  crates (affinidi-messaging-mediator #339: test-mediator, and the admin and
+  TUI crates pnm-cli takes). One trust-tasks-rs across the graph again.
+
+  trust-tasks-build 0.3.1 reads each branch of an anyOf of objects from its own
+  copy of the value and refuses a value no branch reads (trust-tasks-tf #1421).
+  The managed hcp/entries/get and revise answers were read from a placeholder
+  `"entry": {}` and filled in afterwards; that placeholder is now refused, so
+  each answer is read once with its Entry in place. The SDK now reads a whole
+  Entry from hcp/entries/{create,get,revise,query}.
+
+  The library's replay exclusion (#1423, Delivery::withhold_response) acts only
+  inside its own consume pipelines. The VTA's spine keeps its own
+  duplicate-execution record, and A8's wiring (response_carries_token,
+  reissued_on_redelivery) already gives it the same semantics, so that stays the
+  mechanism; hcp.rs and hcp-plan.md say so.
+
+  0.44 drops the prebuilt vtc/vta spec modules; the workspace enables only
+  trust-tasks-rs's validate feature and generates its own.
+
+
+
 ## [0.70.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.69.0...pnm-cli-v0.70.0) — 2026-12-01
 
 

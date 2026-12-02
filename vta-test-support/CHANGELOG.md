@@ -2,6 +2,34 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.10.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.9.0...vta-test-support-v0.10.0) — 2026-12-01
+
+
+### Fixed
+
+- **vta-service**: Count unreadable frames from before the mediator socket opens ([#2952](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2952))
+
+* fix(vta-service): count unreadable frames from before the mediator socket opens
+
+  The SDK reports a frame it could not unpack on a broadcast channel, which
+  reaches only the receivers that exist when it is sent. The VTA subscribed in
+  run_inbound_loop, after build_messaging had opened the mediator socket, and
+  the mediator flushes whatever waited for the listener as soon as the socket
+  goes live: those frames were deleted by the SDK and never counted in the
+  inbox health's unprocessable_seen. The VTC had the same ordering ([#2936](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2936)).
+
+  build_messaging now creates the session's InboxWatch and starts the reporter
+  right after ATM::new, before the socket opens. VtaMessaging keeps its shape.
+  The reporter ends when the channel closes with the last handle on the ATM.
+
+  vta-test-support (transport-harness) gains listener_identity, build_listener,
+  send_unreadable_frames and inbox_health. tests/inbox_unprocessable.rs queues
+  frames for a listener before it connects and asserts the listener
+  build_messaging returns counts them; it fails on the old ordering (0 counted
+  in 20 s).
+
+
+
 ## [0.9.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.8.0...vta-test-support-v0.9.0) — 2026-12-01
 
 
