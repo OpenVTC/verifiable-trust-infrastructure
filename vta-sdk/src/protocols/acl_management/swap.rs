@@ -1,4 +1,4 @@
-//! `swap-acl` — atomic self-service ACL key rotation.
+//! `acl/swap-key/0.1` — atomic self-service ACL key rotation.
 //!
 //! The caller authenticates as an existing ("old") DID and presents a
 //! **VP-JWT** proving control of a "new" DID; the VTA atomically moves the
@@ -14,26 +14,13 @@
 //! The verifier ([`AclSwapPresentation`] / [`VerifiedAclSwap`]) is gated
 //! behind `provision-integration` — like [`crate::provision_integration`]'s
 //! `BootstrapRequest::verify`, it needs `ed25519-dalek`. The plain wire bodies
-//! ([`SwapAclBody`], [`SwapAclResultBody`]) are always available so the SDK
+//! ([`SwapKeyBody`], [`SwapKeyResultBody`]) are always available so the SDK
 //! client can build a request without the verifier deps.
 
 use serde::{Deserialize, Serialize};
 
-pub use super::create::CreateAclResultBody;
-
-/// Request body for the legacy `swap-acl` DIDComm message type (FPN-private,
-/// retained for the deprecation window). The new DID is read from the
-/// *verified* presentation, not the body, so it can't be spoofed
-/// independently of the proof.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct SwapAclBody {
-    /// Compact Ed25519 JWS (VP-JWT) proving control of the new DID.
-    pub presentation: String,
-}
-
 /// Request body for the canonical `acl/swap-key/0.1` Trust Task. The
-/// `link_proof` field is the VP-JWT that previously rode in `SwapAclBody.presentation`;
+/// `link_proof` field is the VP-JWT proving control of the new DID;
 /// `current_subject` and `new_subject` are the explicit subjects the
 /// Trust Task spec requires. The verifier cross-checks `new_subject` against
 /// the holder DID extracted from `link_proof` and rejects on mismatch.
@@ -65,16 +52,10 @@ pub struct SwapKeyBody {
     pub reason: Option<String>,
 }
 
-/// The swap returns the newly-created ACL entry.
-pub type SwapAclResultBody = CreateAclResultBody;
-/// Alias for the canonical Trust Task response — same shape as the legacy result.
-pub type SwapKeyResponseBody = CreateAclResultBody;
-
 /// Response body for the canonical `acl/swap-key/0.1` Trust Task — the
 /// realized entry under `entry` (like grant/show/update) plus the canonical
 /// `previousSubject`, so an auditor reading the response alone can see which
-/// VID lost the grant. The legacy DIDComm `swap-acl` result keeps the flat
-/// [`SwapAclResultBody`]; this wrapper is the published spec's shape (#857).
+/// VID lost the grant. This wrapper is the published spec's shape (#857).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

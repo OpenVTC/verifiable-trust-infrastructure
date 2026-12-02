@@ -147,11 +147,6 @@ pub struct PresentBody {
     pub vp_token: Value,
 }
 
-/// `pending/list/0.1` request — empty. The caller's super-admin authentication
-/// scopes the result to this VTA's own deferred presentations.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PendingListBody {}
-
 /// One deferred presentation awaiting the holder's decision — the
 /// approver-facing view. The internal record additionally stores the full DCQL
 /// query for a byte-faithful re-present; that is **not** exposed here.

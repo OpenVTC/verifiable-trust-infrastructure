@@ -83,7 +83,7 @@ vta-service/src/
     jwt.rs         EdDSA JWT encode/decode, PKCS8 DER key construction
     session.rs     Session lifecycle (ChallengeSent -> Authenticated), cleanup
     credentials.rs did:key credential generation
-    extractor.rs   Axum extractors: AuthClaims, ManageAuth, AdminAuth
+    extractor.rs   Axum extractors: AuthClaims, AdminAuth, StepUpAuth
 
   acl/             Role-based ACL (Admin, Initiator, Application)
   contexts/        Application context CRUD, index allocation

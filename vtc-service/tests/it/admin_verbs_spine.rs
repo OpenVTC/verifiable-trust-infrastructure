@@ -73,7 +73,7 @@ fn failed_job() -> SyncJob {
 
 /// Every moved verb, with a payload it succeeds on against [`vtc`] (after
 /// [`prepare`]), and whether it takes an unrestricted admin: the bearer
-/// route's `SuperAdminAuth`, and the community-wide configuration writes and
+/// route's super-admin check, and the community-wide configuration writes and
 /// admin-invite management, which the bearer routes left to any admin.
 fn verbs(job_id: &str, jti: &str) -> Vec<(&'static str, Value, bool)> {
     vec![

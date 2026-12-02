@@ -169,7 +169,7 @@ pub(super) async fn handle_member_admin_remove(
 /// `vtc/members/purge/0.1` — irreversibly erase a member record.
 ///
 /// **Super-administrator only**, which is a stricter gate than the other three
-/// and must stay one: the bearer route takes `SuperAdminAuth`, so the signed
+/// and must stay one: the bearer route required a super-admin, so the signed
 /// door asks [`AuthClaims::require_super_admin`] the same question —
 /// `Role::Admin` **and** an unrestricted [`vti_common::acl::ActScope`]. Reading
 /// `allowed_contexts.is_empty()` here instead would be the exact inversion
@@ -300,7 +300,7 @@ pub(super) async fn handle_member_vmc(
 ///   Losing one silently is the risk in the whole migration, so each refusal
 ///   the REST extractors made has a test here: not an admin (`AdminAuth`), and
 ///   for `purge` a context-scoped admin who is not a super-admin
-///   (`SuperAdminAuth`). Plus the operations' own refusals — unknown member,
+///   (`require_super_admin`). Plus the operations' own refusals — unknown member,
 ///   `role: admin`.
 #[cfg(test)]
 mod members_admin_tests {
@@ -322,8 +322,8 @@ mod members_admin_tests {
         /// including `purge` is open to them.
         admin: Party,
         /// `VtcRole::Admin` **scoped to one context** — an admin, but not a
-        /// super-admin. `SuperAdminAuth` refuses this caller and `AdminAuth`
-        /// does not, which is the distinction `purge` rests on.
+        /// super-admin. `require_super_admin` refuses this caller and
+        /// `AdminAuth` does not, which is the distinction `purge` rests on.
         scoped_admin: Party,
         /// `VtcRole::Member` — authenticated, authorized for none of this.
         member: Party,

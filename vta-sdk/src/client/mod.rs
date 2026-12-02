@@ -509,7 +509,7 @@ impl VtaClient {
             let url = resp.url().to_string();
             let text = resp.text().await?;
             // For 409 Conflict, preserve the full JSON body so callers can
-            // extract structured details (e.g. EnableDidcommConflictBody).
+            // extract structured details (e.g. the active `mediator_did`).
             // Other error codes only need the `error` field string.
             if status == reqwest::StatusCode::CONFLICT {
                 return Err(VtaError::Conflict(text));

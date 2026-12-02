@@ -137,7 +137,7 @@ release-plz maintains, not by you. See [RELEASING.md](RELEASING.md).
 ## Coding Guidelines
 
 - **Error handling**: Use `?` operator and `AppError` variants. Never `unwrap()` on user input or I/O in production code paths. `expect()` is acceptable only in `main()` for unrecoverable startup failures.
-- **Auth**: Every new remote operation is a Trust Task, authorized from the caller the spine authenticated (`auth_for_trust_task_envelope` over DIDComm, the same for TSP and HTTPS) — not a new DIDComm message handler. A REST route kept as a declared exception (`deprecation::REST_EXCEPTIONS`) must use an auth extractor (`AuthClaims`, `ManageAuth`, `AdminAuth`, `SuperAdminAuth`).
+- **Auth**: Every new remote operation is a Trust Task, authorized from the caller the spine authenticated (`auth_for_trust_task_envelope` over DIDComm, the same for TSP and HTTPS) — not a new DIDComm message handler. A REST route kept as a declared exception (`deprecation::REST_EXCEPTIONS`) must use an auth extractor (`AuthClaims`, `AdminAuth`, `StepUpAuth`) or the matching `AuthClaims::require_*` check.
 - **Audit**: Security-sensitive operations (key creation, ACL changes, backup, restart) must emit an audit log entry via `crate::audit::record()`.
 - **Feature flags**: Gate platform-specific code behind features. Don't add unconditional dependencies on `tokio-vsock`, cloud SDKs, etc.
 - **Secrets**: Never log seeds, mnemonics, private keys, or passwords. Use `Zeroize` on structs holding secrets.

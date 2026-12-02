@@ -2,8 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::create::CreateAclResultBody;
-
 /// Request payload for `acl/change-role/0.3`.
 ///
 /// Role is the one ACL attribute where a lost update is a privilege
@@ -31,8 +29,3 @@ pub struct ChangeRoleBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
-
-/// Response payload — the entry as it stands after the transition.
-/// Same shape as `acl/update`'s, so a caller that already handles one
-/// handles the other.
-pub type ChangeRoleResultBody = CreateAclResultBody;

@@ -101,15 +101,6 @@ pub struct DidcommStatusResponse {
     pub websocket_status: Option<String>,
 }
 
-/// Body returned by the server on `409 Conflict` from
-/// `POST /services/didcomm/enable` when DIDComm is already active.
-#[derive(Debug, Clone, Deserialize)]
-pub struct EnableDidcommConflictBody {
-    pub error: String,
-    #[serde(default)]
-    pub mediator_did: Option<String>,
-}
-
 /// Request body for `POST /services/didcomm/disable`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DisableDidcommRequest {

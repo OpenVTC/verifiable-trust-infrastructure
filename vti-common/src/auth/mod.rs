@@ -20,10 +20,7 @@ pub use backend::{
 // does — re-exported so every call site here is unchanged, and so the
 // `verificationMethod` resolution subtlety exists exactly once.
 pub use didcomm::{AuthcryptError, bind_authcrypt_sender, verify_authcrypt_header};
-pub use extractor::{
-    AdminAuth, AuthClaims, AuthState, ManageAuth, StepUpAuth, SuperAdminAuth, WriteAuth,
-    touch_cookie_session_for,
-};
+pub use extractor::{AdminAuth, AuthClaims, AuthState, StepUpAuth, touch_cookie_session_for};
 pub use issuer_binding::check_issuer_binding;
 pub use siop::{SiopError, VerifiedSiopIdToken, parse_unverified_iss, verify_siop_id_token};
 pub use vta_sdk::trust_task_proof::TrustTaskVmResolver;

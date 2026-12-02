@@ -82,7 +82,7 @@ sealed-transfer, and protocol types shared with the VTA.
 |---|---|
 | `acl/` | Role enum + per-DID ACL entries + storage. The VTC extends the shared `vti_common::acl::Role` with VTC-specific roles (Moderator, Issuer, Member, custom). |
 | `admin_ui/` | `include_dir!`-baked admin SPA (HTML/CSS/JS at `vtc-service/admin-ui/`). |
-| `auth/` | Session machinery + JWT keys + cookie + bearer extractors (`AuthClaims`, `ManageAuth`, `AdminAuth`). |
+| `auth/` | Session machinery + JWT keys + cookie + bearer extractors (`AuthClaims`, `AdminAuth`, `StepUpAuth`). |
 | `community/` | Profile CRUD + community-level config. |
 | `config.rs` | All `AppConfig` types (server, routing, auth, registry, renewal, website, admin_ui, …). |
 | `credentials/` | VMC / role VAC / community statement (VSC) / IDVC builders + `LocalSigner` (cached signer wrapping the VTA-minted key). |

@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::acl::ApproveScope;
 
-use super::create::CreateAclResultBody;
 use super::entry::{Approve, StepUp, capabilities_from_ext};
 use serde_json::Value;
 
@@ -166,8 +165,6 @@ impl UpdateAclBody {
         capabilities_from_ext(self.ext.as_ref())
     }
 }
-
-pub type UpdateAclResultBody = CreateAclResultBody;
 
 #[cfg(test)]
 mod tests {

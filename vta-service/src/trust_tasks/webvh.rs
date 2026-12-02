@@ -10,8 +10,8 @@
 //! isn't compiled.
 //!
 //! Auth requirements per URI (enforced by the operation function or
-//! by the typed `AdminAuth` / `SuperAdminAuth` extractors used in the
-//! REST handlers — replicated here at the slice boundary since
+//! by the admin / super-admin role checks the REST handlers made —
+//! replicated here at the slice boundary since
 //! trust-task handlers take `AuthClaims` directly):
 //!
 //! | URI                                         | Auth        |
