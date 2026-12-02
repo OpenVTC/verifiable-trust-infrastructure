@@ -1148,7 +1148,9 @@ When adding a flow, add it here and a line to the root index.
   The gate is `room_member::require_room_in_scope`, reading the **stored** entry,
   at every chokepoint that acts as a persona: `room_oracle::principals`,
   `room_member::{acting, acting_as, member_as}`; `held_by_caller` leaves
-  out-of-scope rooms unlisted. A refusal is `AppError::Forbidden` →
+  out-of-scope rooms unlisted, and the background passes use the yes-or-no
+  `in_room_scope` (`room_key_watch::still_stands` ends such a watch; the read-marker
+  `moved` fan-out skips the caller) rather than an error. A refusal is `AppError::Forbidden` →
   `permissionDenied`. Bounded by the granter's own list (VTI-ACL-053,
   `validate_within_caller`). A new path that resolves a persona for a room must
   go through one of these.

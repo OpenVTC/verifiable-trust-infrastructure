@@ -877,6 +877,10 @@ async fn still_stands(state: &AppState, w: &WatchRecord) -> Result<bool, AppErro
     let Some(auth) = standing_of(state, &w.caller).await? else {
         return Ok(false);
     };
+    // A caller whose entry no longer reaches this room has lost standing here.
+    if !crate::operations::room_member::in_room_scope(state, &auth, &w.room_id).await? {
+        return Ok(false);
+    }
     let key = crate::operations::persona::persona_key_for(
         crate::operations::persona::PersonaStores::from_state(state),
         &auth,

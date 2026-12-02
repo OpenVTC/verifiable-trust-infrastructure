@@ -218,6 +218,10 @@ pub(crate) async fn moved_recipients(
         let Some(auth) = super::room_key_watch::standing_of(state, &w.caller).await? else {
             continue;
         };
+        // Out of the caller's room scope: it is told nothing about this room.
+        if !room_member::in_room_scope(state, &auth, room_id).await? {
+            continue;
+        }
         if room_member::acting_as(state, &auth, room_id, Some(member))
             .await?
             .is_none()

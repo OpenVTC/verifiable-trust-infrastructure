@@ -123,12 +123,26 @@ pub async fn require_room_in_scope(
     auth: &AuthClaims,
     room_id: &str,
 ) -> Result<(), AppError> {
-    match crate::acl::get_acl_entry(&state.acl_ks, &auth.did).await? {
-        Some(entry) if !entry.may_present_in(room_id) => Err(AppError::Forbidden(format!(
+    if in_room_scope(state, auth, room_id).await? {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden(format!(
             "this entry is not scoped to room `{room_id}`"
-        ))),
-        _ => Ok(()),
+        )))
     }
+}
+
+/// [`require_room_in_scope`] as a yes or no, for the background passes (watch standing,
+/// read-marker fan-out) where a room outside the scope means "no longer stands", not an
+/// error that would abort the pass or keep a watch alive.
+pub async fn in_room_scope(
+    state: &AppState,
+    auth: &AuthClaims,
+    room_id: &str,
+) -> Result<bool, AppError> {
+    Ok(crate::acl::get_acl_entry(&state.acl_ks, &auth.did)
+        .await?
+        .is_none_or(|entry| entry.may_present_in(room_id)))
 }
 
 /// The one member the caller acts as with group state for `room_id`, `None` if there is
