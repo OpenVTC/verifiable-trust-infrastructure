@@ -23,6 +23,7 @@ use vta_sdk::protocols::audit_management::list::AuditLogEntry;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
+pub mod checkpoint;
 pub mod event;
 pub mod sink;
 pub use event::{VtaAuditEnvelope, VtaAuditEvent, VtaAuditWriter, VtaOperationData};

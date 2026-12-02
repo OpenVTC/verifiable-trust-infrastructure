@@ -184,6 +184,9 @@ pub struct AppState {
     /// point. Retention therefore stays a property of the local keyspace, which
     /// is what the retention API is documented to govern.
     pub audit_ks: KeyspaceHandle,
+    /// Signed checkpoints over the audit log's chain
+    /// (`operations::audit_checkpoint`, `vta_audit::checkpoint`).
+    pub audit_checkpoint_ks: KeyspaceHandle,
     /// Pluggable audit sink — every audit *write* goes through this.
     /// Default impl is the `audit` keyspace ([`KeyspaceAuditSink`]);
     /// an append-only log, transparency log, or hash chain plugs in via the
@@ -629,6 +632,7 @@ pub async fn build_app_state(
     let did_templates_ks = apply_encryption(store.keyspace(crate::keyspaces::DID_TEMPLATES)?);
     let audit_ks = apply_encryption(store.keyspace(crate::keyspaces::AUDIT)?);
     let audit_key_ks = apply_encryption(store.keyspace(crate::keyspaces::AUDIT_KEY)?);
+    let audit_checkpoint_ks = apply_encryption(store.keyspace(crate::keyspaces::AUDIT_CHECKPOINT)?);
     let imported_ks = apply_encryption(store.keyspace(crate::keyspaces::IMPORTED_SECRETS)?);
     let internal_ks = apply_encryption(store.keyspace(crate::keyspaces::INTERNAL_KEYS)?);
     let vault_ks = apply_encryption(store.keyspace(crate::keyspaces::VAULT)?);
@@ -821,6 +825,7 @@ pub async fn build_app_state(
         contexts_ks,
         did_templates_ks,
         audit_ks,
+        audit_checkpoint_ks,
         audit_sink,
         imported_ks,
         internal_ks,
@@ -1610,6 +1615,21 @@ pub async fn run_with(
                 tokio::select! {
                     _ = stop.changed() => {}
                     _ = crate::operations::hcp::sweep_loop(state) => {}
+                }
+            });
+        }
+
+        // Signed audit checkpoints: a commitment to the log's head and entry
+        // count, signed with this VTA's own key, every
+        // `[audit] checkpoint_interval_secs`. Off the startup path, ended at
+        // shutdown.
+        {
+            let state = app_state.clone();
+            let mut stop = shutdown_rx.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = stop.changed() => {}
+                    _ = crate::operations::audit_checkpoint::checkpoint_loop(state) => {}
                 }
             });
         }

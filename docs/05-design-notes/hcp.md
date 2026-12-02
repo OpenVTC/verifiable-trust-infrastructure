@@ -751,9 +751,18 @@ that HCP 6.1.6 requires),
   triggers, such as a token presented by the wrong VID, also logs
   `security_alert = true`.
 - **Integrity.** The trail is hash-chained, the tamper evidence VTI-AUD-004
-  asks for. The HCP discovery document's posture declares it
-  (`audit_integrity: hash-chained`) once there is one (V2, §9.4). Signed
-  checkpoints come in V2, which matters once the operator is not the person.
+  asks for, and the chain's head is signed at intervals (`[audit]
+  checkpoint_interval_secs`, default 15 minutes): `vta_audit::checkpoint`
+  commits to the head and the number of entries behind it with the VTA's own
+  authentication key, so a log shortened or rewritten below a signed checkpoint
+  is detectable by anyone holding the VTA's DID, which an unkeyed chain alone
+  cannot give against an operator with store access. That is HCP 8.7's
+  `signed-checkpoints` level. `audit/verify` reports it under
+  `ext["org.openvtc.vta"].checkpoints` (`pnm audit verify` prints it). HCP has
+  the level declared as `audit_integrity` in its discovery document (19.3),
+  which a provider reached only over the Trust Task carriage cannot publish
+  (questions 1 and 36), so the declaration waits on that; and HCP leaves the
+  checkpoint format open (8.7), so this one is the VTI's, not a common one.
 - **Personal data** in a row is referenced, not embedded (VTI-AUD-005);
   reading the trail is itself authorized and audited (VTI-AUD-006).
 

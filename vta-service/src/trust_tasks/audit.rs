@@ -71,7 +71,11 @@ pub(super) async fn handle_verify_chain(
         return app_error_to_reject(&doc, e);
     }
     match operations::audit::verify_audit_chain(&state.audit_ks).await {
-        Ok(report) => {
+        Ok(mut report) => {
+            // The half of a verify a store-level adversary cannot satisfy: the
+            // log measured against its signed checkpoints, beside the chain.
+            let checkpoints = operations::audit_checkpoint::report(state).await;
+            operations::audit::attach_checkpoints(&mut report, checkpoints);
             crate::audit::record_best_effort(
                 &state.audit_sink,
                 "audit.verify",

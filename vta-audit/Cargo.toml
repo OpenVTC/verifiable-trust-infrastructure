@@ -24,6 +24,9 @@ vti-common = { path = "../vti-common", version = "0.76" }
 vta-sdk = { path = "../vta-sdk", version = "0.100" }
 async-trait = { workspace = true }
 chrono = { workspace = true }
+# Signed audit checkpoints (`checkpoint`): `vti_common::audit::AuditCheckpoint`
+# signs with an Ed25519 key.
+ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 # A facade, not an exporter: `record_best_effort` counts failed audit writes so
 # a deployment can alert on "the audit log stopped accepting entries". With no

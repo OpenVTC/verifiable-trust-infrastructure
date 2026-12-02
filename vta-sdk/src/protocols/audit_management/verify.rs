@@ -96,6 +96,54 @@ pub struct VtaVerifyExt {
     pub resumed_from_prune: bool,
     /// Chained entries the retention sweep has removed over the log's life.
     pub pruned_entries: usize,
+    /// Signed-checkpoint verification. **This, not `verified`, is what resists
+    /// an adversary with write access to the store**: the chain is unkeyed, so
+    /// `verified` only means nobody edited the log carelessly, while a
+    /// `consistent` checkpoint means the log still matches a commitment signed
+    /// with this VTA's own key. Absent from a VTA that predates checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoints: Option<CheckpointReport>,
+}
+
+/// How the audit log measured up against its signed checkpoints, under
+/// [`VtaVerifyExt::checkpoints`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct CheckpointReport {
+    /// `noCheckpoints`, `consistent`, `truncated` (the log holds fewer entries
+    /// than a signed checkpoint attests), `headMismatch` (an attested entry was
+    /// removed or altered), `chainBroken` (a checkpoint does not verify or
+    /// link), `unverifiable` (signed by a key this VTA no longer holds) or
+    /// `disabled`.
+    pub status: String,
+    /// Why, for every status but `consistent` and `noCheckpoints`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Checkpoints whose signatures verified.
+    pub verified_checkpoints: usize,
+    /// Entries the newest checkpoint attests to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attested_entries: Option<u64>,
+    /// Chained entries written since the newest checkpoint: covered by the
+    /// chain alone, so still truncatable without detection. The checkpoint
+    /// interval bounds how many.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unattested_entries: Option<u64>,
+    /// When the newest checkpoint was signed (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_checkpoint_at: Option<String>,
+}
+
+impl CheckpointReport {
+    /// A report with `status` and nothing else.
+    #[must_use]
+    pub fn with_status(status: impl Into<String>) -> Self {
+        Self {
+            status: status.into(),
+            ..Self::default()
+        }
+    }
 }
 
 /// The `ext` key this VTA's members live under.

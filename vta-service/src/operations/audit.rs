@@ -151,6 +151,23 @@ fn digest_multibase(digest: &[u8; 32]) -> String {
     multibase::encode(multibase::Base::Base58Btc, mh)
 }
 
+/// Put the signed-checkpoint verification under this VTA's `ext` member of a
+/// verify report. The canonical response is `additionalProperties: false` and
+/// has no checkpoint member, so `ext` is where it travels.
+pub fn attach_checkpoints(
+    report: &mut AuditChainReport,
+    checkpoints: vta_sdk::protocols::audit_management::verify::CheckpointReport,
+) {
+    let mut extra: VtaVerifyExt = report
+        .ext
+        .as_ref()
+        .and_then(|ext| ext.get(VTA_EXT_KEY))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    extra.checkpoints = Some(checkpoints);
+    report.ext = Some(serde_json::json!({ VTA_EXT_KEY: extra }));
+}
+
 /// Verify the audit log's chain, in storage order.
 ///
 /// Reads ascending by key, which is write order, because the chain is a strict
@@ -598,6 +615,30 @@ mod verify_tests {
             "the opening entry and the event"
         );
         assert!(report.head.is_some());
+    }
+
+    /// The checkpoint report rides beside the chain report's own `ext`
+    /// members, and replaces none of them.
+    #[tokio::test]
+    async fn checkpoints_are_attached_beside_the_chain_report() {
+        use vta_sdk::protocols::audit_management::verify::{CheckpointReport, VtaVerifyExt};
+
+        let (audit_ks, key_ks, _dir) = keyspaces();
+        let sink = ChainedKeyspaceAuditSink::new(audit_ks.clone(), key_ks);
+        sink.record(&entry("acl.create")).await.expect("record");
+        let mut report = verify_audit_chain(&audit_ks).await.expect("verify");
+        let before: VtaVerifyExt =
+            serde_json::from_value(report.ext.clone().unwrap()[VTA_EXT_KEY].clone()).unwrap();
+
+        let mut cp = CheckpointReport::with_status("consistent");
+        cp.verified_checkpoints = 1;
+        attach_checkpoints(&mut report, cp.clone());
+
+        let after: VtaVerifyExt =
+            serde_json::from_value(report.ext.clone().unwrap()[VTA_EXT_KEY].clone()).unwrap();
+        assert_eq!(after.checkpoints, Some(cp));
+        assert_eq!(after.pre_chain_rows, before.pre_chain_rows);
+        assert_eq!(after.resumed_from_prune, before.resumed_from_prune);
     }
 
     /// The same row after the chain has opened is a different fact. Nothing
