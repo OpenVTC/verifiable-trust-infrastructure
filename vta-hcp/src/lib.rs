@@ -146,6 +146,9 @@ pub mod wire {
     /// `hcp/entries/get/0.2`: `accessToken` optional, for the Management
     /// Client's tokenless, DID-proven request by `entryId` (question 56).
     pub use vti_specs_hcp::hcp::entries::get::v0_2 as entries_get_0_2;
+    /// `hcp/entries/get/0.3`: as 0.2, and the Management Client's tokenless
+    /// read may omit `purpose` (question 60).
+    pub use vti_specs_hcp::hcp::entries::get::v0_3 as entries_get_0_3;
     pub use vti_specs_hcp::hcp::entries::query::v0_1 as entries_query;
     pub use vti_specs_hcp::hcp::entries::revise::v0_1 as entries_revise;
     /// `hcp/entries/revise/0.2`, as `entries_get_0_2`.

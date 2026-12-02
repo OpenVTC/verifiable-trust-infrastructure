@@ -3125,8 +3125,15 @@ pub const TASK_HCP_ENTRIES_GET_0_1: &str =
 /// `hcp/entries/get/0.2` — as 0.1, and the Management Client reads an
 /// entry by `entryId` with no `accessToken`, proven by its DID (the suite's
 /// question 56).
+#[allow(deprecated)] // superseded by 0.3, still served
 pub const TASK_HCP_ENTRIES_GET_0_2: &str =
     <vti_specs::hcp::entries::get::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/entries/get/0.3` — as 0.2, and the Management Client's tokenless
+/// read may omit `purpose`; a request with a token still states it (the
+/// suite's question 60).
+pub const TASK_HCP_ENTRIES_GET_0_3: &str =
+    <vti_specs::hcp::entries::get::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `hcp/entries/revise/0.1` — a Context Client writes the next version of an
 /// entry, if the version it read is still current (HCP 5.2.4).
@@ -3172,7 +3179,7 @@ pub const TASK_HCP_SHARES_REPORT_0_1: &str =
 pub const TASK_HCP_EXPORT_0_1: &str =
     <vti_specs::hcp::export::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// Every `hcp/*` URI in this module: the seventeen a VTA with the `hcp` feature
+/// Every `hcp/*` URI in this module: the eighteen a VTA with the `hcp` feature
 /// serves, and the notice it sends.
 pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_1,
@@ -3185,6 +3192,7 @@ pub const HCP_URIS: &[&str] = &[
     TASK_HCP_DIRECTIVES_SET_0_1,
     TASK_HCP_ENTRIES_GET_0_1,
     TASK_HCP_ENTRIES_GET_0_2,
+    TASK_HCP_ENTRIES_GET_0_3,
     TASK_HCP_ENTRIES_REVISE_0_1,
     TASK_HCP_ENTRIES_REVISE_0_2,
     TASK_HCP_ENTRIES_WITHDRAW_0_1,
@@ -3694,6 +3702,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_HCP_DIRECTIVES_SET_0_1,
     TASK_HCP_ENTRIES_GET_0_1,
     TASK_HCP_ENTRIES_GET_0_2,
+    TASK_HCP_ENTRIES_GET_0_3,
     TASK_HCP_ENTRIES_REVISE_0_1,
     TASK_HCP_ENTRIES_REVISE_0_2,
     TASK_HCP_ENTRIES_WITHDRAW_0_1,
@@ -3770,7 +3779,7 @@ mod tests {
     /// all pinned versions.
     #[test]
     fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
-        assert_eq!(HCP_URIS.len(), 18);
+        assert_eq!(HCP_URIS.len(), 19);
         for uri in HCP_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(

@@ -30,13 +30,19 @@ digest = "sha256:4b8446154872a42071981986aadabc57dc8135e26755fda77f6ca519fafce98
 slug = "hcp/entries/get"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/entries/get/0.1"
-digest = "sha256:a054329be372d907bd34f87b4f4d448e0b638851f5f84da5fdfd8d4151f4eb5b"
+digest = "sha256:0f81faf0fbd323f196e3484540d7f2006daa0be25ecfd98af1d3c8f9853fad7d"
 
 [[task]]
 slug = "hcp/entries/get"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/hcp/entries/get/0.2"
-digest = "sha256:295373a2f2f990eb349cd8fe030c62b1479c8847e3a1be67b523c7b55f87ce28"
+digest = "sha256:f9f50e5a204872c0930ee9dae0dbdd6fd8942cdee2442ed3b2e52dc519640d87"
+
+[[task]]
+slug = "hcp/entries/get"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/hcp/entries/get/0.3"
+digest = "sha256:453192f4faafa9c24da020dd3580fe6acd00d784c18fbcea87522f722b43865b"
 
 [[task]]
 slug = "hcp/entries/query"

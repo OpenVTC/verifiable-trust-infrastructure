@@ -99,8 +99,9 @@ too. A grant token is never found as one and the reverse, so the two
 capacities never mix (HCP 6.1.9). Only `ManagementAuthority::by_management_token`
 lets a governance request carry `accessToken` (`revoke`, `directives`). The
 Management Client's entry operations (`entry_ops::{get,revise,withdraw}_managed`,
-on the 0.2 payloads, which a 0.1 payload always fits; the spine reaches them by
-a management token or, at 0.2, by the proof alone) name entries by `entryId` only (a `ref` is `RefFromManagementClient`), see
+on the 0.2 payloads, and `get_managed` on the 0.3 payload, which a 0.1 or 0.2
+payload always fits, `purpose` optional and only recorded; the spine reaches them
+by a management token or, at 0.2 and 0.3, by the proof alone) name entries by `entryId` only (a `ref` is `RefFromManagementClient`), see
 every state, answer the whole `Entry` and `directives: null`, author writes as
 the person, and record a get as a `context.read` with no client, so the
 disclosure summary never counts it. The `*_managed` provider methods have

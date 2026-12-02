@@ -6660,6 +6660,26 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 parses::<hcp::entries::get::v0_2::Response>,
             ),
         ),
+        // 0.3: as 0.2, and the Management Client's read names no purpose
+        // (question 60).
+        (
+            uris::TASK_HCP_ENTRIES_GET_0_3,
+            (
+                json!({ "entryId": fixtures::ENTRY_ID }),
+                parses::<hcp::entries::get::v0_3::Payload>,
+                validates::<hcp::entries::get::v0_3::Payload>,
+            ),
+            (
+                json!({
+                    "entry": disclosure,
+                    "retrievalId": "urn:uuid:0e7d4c2b-9a1f-4e3d-8b6c-2a5f1e0d9c83",
+                    "minimization": { "method": "none" },
+                    "directives": null,
+                    "respondedAt": TS,
+                }),
+                parses::<hcp::entries::get::v0_3::Response>,
+            ),
+        ),
         (
             uris::TASK_HCP_ENTRIES_REVISE_0_2,
             (

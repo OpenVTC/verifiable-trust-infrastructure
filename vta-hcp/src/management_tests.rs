@@ -19,7 +19,7 @@ use crate::model::{EntryId, EntryStatus};
 use crate::provider::HcpProvider;
 use crate::tests::{ADMIN, AGENT, Harness, OTHER, PURPOSE, agent_origin, assert_permission_denied};
 use crate::token::AccessToken;
-use crate::wire::{entries_get, entries_get_0_2, entries_revise_0_2, entries_withdraw_0_2};
+use crate::wire::{entries_get, entries_get_0_3, entries_revise_0_2, entries_withdraw_0_2};
 
 fn origin_from(vid: &str, proven: bool) -> RequestOrigin {
     RequestOrigin::new(
@@ -194,11 +194,59 @@ async fn managed(h: &Harness, now: chrono::DateTime<Utc>) -> (ManagementAuthorit
     (by, origin)
 }
 
-/// The Management Client's request names no token (0.2, question 56).
-fn get_body(name: Value) -> entries_get_0_2::Payload {
+/// The Management Client's request names no token (question 56), here with a
+/// purpose, which 0.3 lets it leave out (question 60).
+fn get_body(name: Value) -> entries_get_0_3::Payload {
     let mut body = name;
     body["purpose"] = json!(PURPOSE);
     serde_json::from_value(body).unwrap()
+}
+
+/// `hcp/entries/get/0.3`, question 60: the Management Client's read need name
+/// no purpose. Its `context.read` then carries none; a stated one is recorded,
+/// never checked against any grant.
+#[tokio::test]
+async fn question_60_the_management_client_reads_with_or_without_a_purpose() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let id = person_creates(&h, "Prefers an aisle seat", &["preferences"], now).await;
+    let (by, origin) = managed(&h, now).await;
+    let ctx = h.ctx(&origin, now);
+
+    let bare: entries_get_0_3::Payload =
+        serde_json::from_value(json!({ "entryId": id.as_str() })).unwrap();
+    let r = VtaHcp.get_entry_managed(&ctx, &by, &bare).await.unwrap();
+    assert_valid(&r);
+    let v = serde_json::to_value(&r).unwrap();
+    assert_eq!(v["entry"]["id"], id.as_str());
+    let row = h
+        .index()
+        .await
+        .into_iter()
+        .find(|r| r.event.retrieval_id.as_deref() == v["retrievalId"].as_str())
+        .expect("the get's context.read");
+    assert_eq!(row.event.kind, HcpEventKind::ContextRead);
+    assert!(
+        row.event.purpose.is_none(),
+        "no purpose stated, none recorded"
+    );
+
+    let r = VtaHcp
+        .get_entry_managed(&ctx, &by, &get_body(json!({ "entryId": id.as_str() })))
+        .await
+        .unwrap();
+    let v = serde_json::to_value(&r).unwrap();
+    let row = h
+        .index()
+        .await
+        .into_iter()
+        .find(|r| r.event.retrieval_id.as_deref() == v["retrievalId"].as_str())
+        .expect("the get's context.read");
+    assert_eq!(
+        row.event.purpose.as_deref(),
+        Some(PURPOSE),
+        "a stated purpose is recorded"
+    );
 }
 
 #[tokio::test]
