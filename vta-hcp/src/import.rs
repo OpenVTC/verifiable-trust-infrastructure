@@ -111,6 +111,10 @@ impl Outcome {
 
 /// The one `reason` an entry whose `id` is held with other content gets: it
 /// says only that (HCP 5.5).
+/// The `reason` for an entry a hard delete erased here (HCP 5.4.2). The
+/// importer is the person's own Management Client, which made the hard delete.
+const ERASED_BY_HARD_DELETE: &str = "entry not accepted: a hard delete erased it here";
+
 const HELD_WITH_OTHER_CONTENT: &str = "id held with different content";
 
 /// One entry of the export, as this provider would hold it.
@@ -403,6 +407,12 @@ async fn plan_entry(
         return Ok(skip(Outcome::Rejected(
             "entry not accepted: its record is not a complete HCP entry",
         )));
+    }
+    // Erased stays erased (HCP 5.4.2: "never returned again, by any
+    // operation"): an import of an export taken before a hard delete must not
+    // bring the entry back, though nothing is held under its id to collide with.
+    if ctx.stores().is_erased(&record.id).await? {
+        return Ok(skip(Outcome::Rejected(ERASED_BY_HARD_DELETE)));
     }
     // Nothing is overwritten (HCP 5.4.3): an exact duplicate is skipped, any
     // other entry under the id rejected.

@@ -608,6 +608,13 @@ impl HcpStores {
         Ok(self.entries.apply_batch(batch).await?.is_applied())
     }
 
+    /// Whether a hard delete erased the entry `id` in this store (its
+    /// `erased:` marker is held). An erased entry is never reinstated by any
+    /// operation, an import included (HCP 5.4.2).
+    pub async fn is_erased(&self, id: &EntryId) -> Result<bool, HcpError> {
+        Ok(self.entries.get_raw(erased_key(id)).await?.is_some())
+    }
+
     /// The ids of every entry a hard delete erased in this store, read from
     /// the markers' keys (the keys are never encrypted, so this reads a store
     /// sealed under another key too).
