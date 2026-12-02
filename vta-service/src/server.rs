@@ -695,6 +695,7 @@ pub async fn build_app_state(
         seed_store.clone(),
         config.vta_did.clone(),
         &config.hcp,
+        config.store.data_dir.join("hcp-transfers"),
     )?;
     // Watches: each record holds its address's private keys.
     let room_key_watches_ks = apply_encryption(store.keyspace(crate::keyspaces::ROOM_KEY_WATCHES)?);

@@ -1475,7 +1475,7 @@ When adding a flow, add it here and a line to the root index.
   A5's `revoke`/`notify`, A6's `audit`/`disclosures`, A7's `directives`,
   H1's `entry_ops`/`own_grant`/`shares`, `export`, `import`, `entry_governance`, `grant_list` and `rules` modules, configured
   by `[hcp]`; nothing is answered from `StubHcp`'s fixtures); `trust_tasks/hcp.rs` is the
-  spine's half: it authenticates, the provider decides. Twenty-nine task versions are served
+  spine's half: it authenticates, the provider decides. Thirty-five task versions are served
   behind the feature (`grants/request`, `entries/{query,create}`,
   `grants/revoke`, `audit/read`, `disclosures/summary`, `directives/set`,
   H1's `entries/{get,revise,withdraw}`, `grants/{read-own,relinquish}`,
@@ -1484,7 +1484,21 @@ When adding a flow, add it here and a line to the root index.
   `entries/{get,revise,withdraw}/0.2` beside their superseded 0.1, and
   `entries/get/0.3` beside its superseded 0.1 and 0.2, and the Management
   Client's `entries/{hard-delete,confirm,set-categories,restrict-purposes}`,
-  `grants/list` and `directives/{list,remove}`, pulled forward from V2);
+  `grants/list` and `directives/{list,remove}`, pulled forward from V2, and
+  the chunked `export/initiate`, `import/{initiate,finalize}` and
+  `transfer/{get-chunk,put-chunk,end}`, trust-tasks-tf #1486);
+  **chunked transfers** (`trust_tasks/hcp_transfer.rs`, `hcp::transfer`) reuse
+  `vti_common::backup_transfer::chunked` unchanged over the `hcp_transfers`
+  keyspace (never backed up) and `<data_dir>/hcp-transfers`: `export/initiate`
+  stages exactly `vta_hcp::export::export_document`'s bytes, `finalize` runs
+  exactly the provider's `import` and stages its response; a transfer answers
+  only the VID that opened it (`notFound` to everyone else, whatever the
+  cause), and is ended (`terminalState`) once that VID is no longer the
+  Management Client or the token that opened it has expired — the binding keeps
+  the token's expiry, never the token or its hash (`hcp_token_census`); a hard
+  delete ends every transfer whose bytes name the entry
+  (`transfer::end_transfers_holding`), and `get-chunk` is `Secret` so no chunk
+  sits in the duplicate-execution record; swept from `operations::hcp::sweep_holds`;
   `grants/list` answers the agent's own token with its own grant alone
   (question 19), so the agent is admitted to it beside its other tasks;
   `directives/{set,list,remove}`, `export`, `rules/*` and the four entry governance tasks are
@@ -1589,7 +1603,7 @@ When adding a flow, add it here and a line to the root index.
   (`HCP_DEMO_BLESS=1` rewrites it). Run both with `cargo test -p vta-service
   --features hcp,vta-test-support/transport-harness --lib --test it -- hcp`
   (the CI step in *Feature combos (mediator-backed)*).
-- **Code**: `vta-service/src/trust_tasks/{hcp,hcp_tests}.rs`,
+- **Code**: `vta-service/src/trust_tasks/{hcp,hcp_tests,hcp_transfer,hcp_transfer_tests}.rs`,
   `vta-service/src/messaging/auth.rs`, `vta-service/src/operations/hcp.rs`,
   `vta-hcp/`, `vta_sdk::trust_tasks::HCP_URIS`, `vta_sdk::retry_safety`.
 - **Docs**: `docs/05-design-notes/hcp.md`, `docs/05-design-notes/hcp-tasks.md`.

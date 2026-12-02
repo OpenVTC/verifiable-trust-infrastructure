@@ -309,6 +309,32 @@ by raising a count or growing an allowlist.
     new variant of a `#[non_exhaustive]` enum.
   - Deps: H1, management tokens.
 
+- [x] **Chunked export and import — trust-tasks-tf #1486.** *(V1, 2026-12-02. `trust_tasks::hcp::transfer`; tests in `vta-service/src/trust_tasks/hcp_transfer_tests.rs`.)*
+  - Acceptance: `hcp/export/initiate` stages exactly `hcp/export`'s
+    document and records `context.exported` once; an export larger than
+    one chunk round-trips through `get-chunk`, each chunk as its manifest
+    says. `hcp/import/initiate` commits the digest, size, per-chunk digests,
+    `dryRun` and `categoryMap`; `put-chunk` refuses a bad digest
+    (`digestMismatch`) and writes nothing; `finalize` runs exactly
+    `hcp/import`'s import and stages its response; a second finalize is
+    `terminalState`. Another VID is `notFound` on every task; a transfer
+    whose opening authority ended is `terminalState`; an expired one is
+    `terminalState` and swept; a hard delete ends a transfer holding the
+    entry. No token or token hash is kept in `hcp_transfers` or a chunk.
+  - Verify: `cargo nextest run -p vta-service --features
+    hcp,vta-test-support/transport-harness --lib hcp_chunked`.
+  - Files: `vti-specs-hcp` (six pins), `vta-keyspaces/src/lib.rs`
+    (`HCP_TRANSFERS`), `vti-common/src/backup_transfer/chunked.rs`
+    (`get_chunk_for`), `vta-hcp/src/export.rs` (`export_document`),
+    `vta-service/src/operations/hcp.rs` (`HcpState::{transfers,
+    transfer_dir}`, the sweep), `vta-service/src/trust_tasks/{hcp,
+    hcp_transfer,hcp_transfer_tests,hcp_tests,mod,conformance,
+    response_record_census}.rs`, `vta-sdk/src/{trust_tasks,retry_safety}.rs`,
+    `vti-mcp-common/src/guard.rs`.
+  - Breaking: `HcpState` gains two public fields and `HcpState::build` a
+    parameter (`vta-service`).
+  - Deps: export, import; trust-tasks-tf #1486 (pinned from its branch).
+
 
 - [x] **Grant and directive lists — `hcp/grants/list/0.1`,
   `hcp/directives/list/0.1`, `hcp/directives/remove/0.1`, pulled forward from

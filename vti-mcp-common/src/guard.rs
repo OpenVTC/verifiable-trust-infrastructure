@@ -480,6 +480,18 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     // The person's whole context, every entry in every state (HCP 5.4.1): the
     // most a provider releases in one document.
     ("hcp/export", Risk::Sensitive),
+    // Chunked export and import (trust-tasks-tf #1486), classified as the
+    // backup family's chunks are. Initiating an export stages that whole
+    // context; each chunk retrieved releases part of it.
+    ("hcp/export/initiate", Risk::Sensitive),
+    ("hcp/transfer/get-chunk", Risk::Sensitive),
+    // An upload `finalize` imposes on the person's context: imported entries
+    // and standing rules, which may end grants.
+    ("hcp/import/initiate", Risk::Sensitive),
+    ("hcp/transfer/put-chunk", Risk::Sensitive),
+    ("hcp/import/finalize", Risk::Sensitive),
+    // Discards a transfer: its staged bytes are gone for good.
+    ("hcp/transfer/end", Risk::Destructive),
 ];
 
 /// Final-segment verbs that only ever read.
@@ -1567,7 +1579,7 @@ mod tests {
         let hcp: Vec<&str> = vti_specs::schema_index::type_uris()
             .filter(|u| !u.contains('#') && u.starts_with("https://trusttasks.org/spec/hcp/"))
             .collect();
-        assert_eq!(hcp.len(), 30, "the thirty pinned hcp/* task versions");
+        assert_eq!(hcp.len(), 36, "the thirty-six pinned hcp/* task versions");
         for uri in hcp {
             assert!(never_bridged(uri).is_some(), "{uri}");
             assert!(

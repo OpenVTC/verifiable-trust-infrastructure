@@ -6518,6 +6518,27 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
 
     const PURPOSE: &str = "https://registry.trustoverip.org/dtg/purpose/task-execution/1";
     const TOKEN: &str = "u6Lq0n9yR3bN8h1sQ2pV4wX7zA5cD0eF3gH6jK9mP2s";
+    const BUNDLE: &str = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
+    const CHUNKED_SHA256: &str = "20111c1d10631a5d6b2e9e06f558cd5c84e841d2bc5758bfda0d3b76bb4927f0";
+    const CHUNK_2_DIGEST: &str = "zQmTcWLvAPe4Txz32vVqZe5jgX4nBPiaBsTTCp4bLXDMzTT";
+    let chunk_descriptor = || {
+        json!({
+            "bundleId": BUNDLE,
+            "algorithm": "chunkedTrustTask",
+            "chunks": {
+                "chunkSize": 262_144,
+                "chunkCount": 3,
+                "chunkDigests": [
+                    "zQmehatQCtXyeV6kFkRVXjhDifqT3qARJ24248K2GJp7iWx",
+                    "zQmaFd25Uf6hJJ8xHX349DLzp4sryKmTGuyaSZWVtwsK5rM",
+                    CHUNK_2_DIGEST
+                ]
+            },
+            "expectedSha256": CHUNKED_SHA256,
+            "expectedSizeBytes": 524_300,
+            "expiresAt": TS,
+        })
+    };
     let now = dt();
     let policy = vta_hcp::HcpPolicy::default();
     let access = json!([{
@@ -7013,6 +7034,102 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                     "permittedPurposes": [PURPOSE],
                 }), None) }),
                 parses::<hcp::entries::restrict_purposes::v0_1::Response>,
+            ),
+        ),
+        // Chunked export and import (trust-tasks-tf #1486): the backup
+        // family's `chunkedTrustTask` descriptor and chunks.
+        (
+            uris::TASK_HCP_EXPORT_INITIATE_0_1,
+            (
+                json!({ "includeVersions": true, "maxChunkSize": 262_144 }),
+                parses::<hcp::export::initiate::v0_1::Payload>,
+                validates::<hcp::export::initiate::v0_1::Payload>,
+            ),
+            (
+                json!({ "descriptor": chunk_descriptor() }),
+                parses::<hcp::export::initiate::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_IMPORT_INITIATE_0_1,
+            (
+                json!({
+                    "expectedSha256": CHUNKED_SHA256,
+                    "expectedSizeBytes": 524_300,
+                    "chunks": chunk_descriptor()["chunks"].clone(),
+                    "dryRun": true,
+                }),
+                parses::<hcp::import::initiate::v0_1::Payload>,
+                validates::<hcp::import::initiate::v0_1::Payload>,
+            ),
+            (
+                json!({ "bundleId": BUNDLE, "expiresAt": TS }),
+                parses::<hcp::import::initiate::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_TRANSFER_PUT_CHUNK_0_1,
+            (
+                json!({
+                    "bundleId": BUNDLE,
+                    "index": 2,
+                    "digestMultibase": CHUNK_2_DIGEST,
+                    "data": "YmFja3VwLXRhaWwh",
+                }),
+                parses::<hcp::transfer::put_chunk::v0_1::Payload>,
+                validates::<hcp::transfer::put_chunk::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "bundleId": BUNDLE,
+                    "index": 2,
+                    "stored": true,
+                    "remainingCount": 0,
+                    "expiresAt": TS,
+                }),
+                parses::<hcp::transfer::put_chunk::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_TRANSFER_GET_CHUNK_0_1,
+            (
+                json!({ "bundleId": BUNDLE, "index": 2 }),
+                parses::<hcp::transfer::get_chunk::v0_1::Payload>,
+                validates::<hcp::transfer::get_chunk::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "bundleId": BUNDLE,
+                    "index": 2,
+                    "digestMultibase": CHUNK_2_DIGEST,
+                    "data": "YmFja3VwLXRhaWwh",
+                    "expiresAt": TS,
+                }),
+                parses::<hcp::transfer::get_chunk::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_IMPORT_FINALIZE_0_1,
+            (
+                json!({ "bundleId": BUNDLE }),
+                parses::<hcp::import::finalize::v0_1::Payload>,
+                validates::<hcp::import::finalize::v0_1::Payload>,
+            ),
+            (
+                json!({ "result": chunk_descriptor() }),
+                parses::<hcp::import::finalize::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_TRANSFER_END_0_1,
+            (
+                json!({ "bundleId": BUNDLE }),
+                parses::<hcp::transfer::end::v0_1::Payload>,
+                validates::<hcp::transfer::end::v0_1::Payload>,
+            ),
+            (
+                json!({ "bundleId": BUNDLE, "ended": true }),
+                parses::<hcp::transfer::end::v0_1::Response>,
             ),
         ),
     ]

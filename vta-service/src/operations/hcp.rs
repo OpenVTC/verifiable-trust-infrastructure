@@ -104,28 +104,41 @@ pub struct HcpState {
     pub policy: Arc<HcpPolicy>,
     /// The custody-backed HCP secrets.
     pub keys: Arc<dyn HcpKeys>,
+    /// Chunked export and import transfers (`hcp/export/initiate`,
+    /// `hcp/import/initiate`, `hcp/transfer/*`): the bundle records, chunk
+    /// plans and each transfer's binding, in `hcp_transfers`, which is never
+    /// backed up.
+    pub transfers: KeyspaceHandle,
+    /// Where a transfer's staged bytes live (`<data_dir>/hcp-transfers`),
+    /// mode 0700, each file 0600; swept with [`Self::transfers`].
+    pub transfer_dir: std::path::PathBuf,
 }
 
 impl HcpState {
     /// Open the HCP keyspaces through `open` (which applies the VTA's at-rest
     /// encryption) and install the provider. `vta_did` is the provider's
-    /// identifier in audit participants (HCP 8.2); `config` is `[hcp]`.
+    /// identifier in audit participants (HCP 8.2); `config` is `[hcp]`;
+    /// `transfer_dir` is where chunked transfers stage their bytes.
     pub fn build<F>(
         open: F,
         keys_ks: KeyspaceHandle,
         seed_store: Arc<dyn SeedStore>,
         vta_did: Option<String>,
         config: &crate::config::HcpConfig,
+        transfer_dir: std::path::PathBuf,
     ) -> Result<Self, AppError>
     where
         F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
     {
+        let transfers = open(crate::keyspaces::HCP_TRANSFERS)?;
         let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
         Ok(Self {
             stores,
             provider: Arc::new(VtaHcp),
             policy: Arc::new(policy_from(config, vta_did)?),
             keys: Arc::new(CustodyHcpKeys::new(keys_ks, seed_store)),
+            transfers,
+            transfer_dir,
         })
     }
 }
@@ -189,6 +202,8 @@ pub async fn sweep_holds(state: &crate::server::AppState) {
         Ok(n) => tracing::debug!(tokens = n, "forgot the token hashes of ended hcp grants"),
         Err(e) => tracing::warn!(error = %e, "hcp token sweep failed; retrying next pass"),
     }
+    // Chunked transfers: expiry, retention, and the bindings of the ones gone.
+    crate::trust_tasks::hcp::transfer::sweep(state).await;
 }
 
 /// Run [`sweep_holds`] every [`HOLD_SWEEP_INTERVAL`] for the life of the

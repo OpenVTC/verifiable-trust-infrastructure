@@ -218,3 +218,15 @@ fn the_export_is_kept_for_its_redelivery() {
         "hcp/export/0.1 must answer a redelivery with its original response"
     );
 }
+
+/// A chunk of an HCP transfer is part of the person's whole context
+/// (`hcp/transfer/get-chunk`, trust-tasks-tf #1486): never kept in the
+/// duplicate-execution record, so a hard delete has no copy there to strip.
+#[cfg(feature = "hcp")]
+#[test]
+fn an_hcp_chunk_is_never_recorded() {
+    assert!(
+        !super::records_response(vta_sdk::trust_tasks::TASK_HCP_TRANSFER_GET_CHUNK_0_1),
+        "hcp/transfer/get-chunk/0.1 discloses part of the person's context"
+    );
+}

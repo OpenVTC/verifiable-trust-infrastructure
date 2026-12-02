@@ -145,10 +145,11 @@ use vta_sdk::trust_tasks::{
     TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1, TASK_HCP_ENTRIES_REVISE_0_1,
     TASK_HCP_ENTRIES_REVISE_0_2, TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
     TASK_HCP_ENTRIES_WITHDRAW_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_2, TASK_HCP_EXPORT_0_1,
-    TASK_HCP_GRANTS_LIST_0_1, TASK_HCP_GRANTS_READ_OWN_0_1, TASK_HCP_GRANTS_RELINQUISH_0_1,
-    TASK_HCP_GRANTS_REQUEST_0_1, TASK_HCP_GRANTS_REVOKE_0_1, TASK_HCP_GRANTS_REVOKED_0_1,
-    TASK_HCP_IMPORT_0_1, TASK_HCP_RULES_LIST_0_1, TASK_HCP_RULES_REMOVE_0_1,
-    TASK_HCP_RULES_SET_0_1, TASK_HCP_SHARES_REPORT_0_1,
+    TASK_HCP_EXPORT_INITIATE_0_1, TASK_HCP_GRANTS_LIST_0_1, TASK_HCP_GRANTS_READ_OWN_0_1,
+    TASK_HCP_GRANTS_RELINQUISH_0_1, TASK_HCP_GRANTS_REQUEST_0_1, TASK_HCP_GRANTS_REVOKE_0_1,
+    TASK_HCP_GRANTS_REVOKED_0_1, TASK_HCP_IMPORT_0_1, TASK_HCP_IMPORT_INITIATE_0_1,
+    TASK_HCP_RULES_LIST_0_1, TASK_HCP_RULES_REMOVE_0_1, TASK_HCP_RULES_SET_0_1,
+    TASK_HCP_SHARES_REPORT_0_1,
 };
 
 use crate::auth::AuthClaims;
@@ -260,6 +261,8 @@ pub(crate) fn carries_token(type_uri: &str) -> bool {
         TASK_HCP_RULES_SET_0_1,
         TASK_HCP_RULES_LIST_0_1,
         TASK_HCP_RULES_REMOVE_0_1,
+        TASK_HCP_EXPORT_INITIATE_0_1,
+        TASK_HCP_IMPORT_INITIATE_0_1,
     ]
     .contains(&uri)
 }
@@ -318,6 +321,9 @@ fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
         u if u == TASK_HCP_SHARES_REPORT_0_1 => Some(HcpEventKind::ContextShared),
         u if u == TASK_HCP_EXPORT_0_1 => Some(HcpEventKind::ContextExported),
         u if u == TASK_HCP_IMPORT_0_1 => Some(HcpEventKind::ContextImported),
+        // Chunked: initiating is authorized as the task it moves.
+        u if u == TASK_HCP_EXPORT_INITIATE_0_1 => Some(HcpEventKind::ContextExported),
+        u if u == TASK_HCP_IMPORT_INITIATE_0_1 => Some(HcpEventKind::ContextImported),
         u if u == TASK_HCP_ENTRIES_HARD_DELETE_0_1 => Some(HcpEventKind::ContextHardDeleted),
         u if u == TASK_HCP_ENTRIES_CONFIRM_0_1 => Some(HcpEventKind::ContextConfirmed),
         u if u == TASK_HCP_ENTRIES_SET_CATEGORIES_0_1 => Some(HcpEventKind::ContextRecategorized),
@@ -1925,6 +1931,9 @@ pub(super) async fn handle_entries_hard_delete(
     {
         Ok(response) => {
             forget_disclosures_of(state, payload.entry_id.as_str()).await;
+            // A staged export or import result naming the entry is a copy of
+            // it: the transfer ends now, not at its expiry (HCP 5.4.2).
+            transfer::end_transfers_holding(state, payload.entry_id.as_str()).await;
             success_response(&doc, response)
         }
         Err(e) => to_wire(&doc, &e),
@@ -2128,6 +2137,11 @@ pub(super) async fn handle_notice_answer(
 #[cfg(all(test, any(feature = "didcomm", feature = "tsp")))]
 #[path = "hcp_tests.rs"]
 mod tests;
+
+/// Chunked export and import (`hcp/export/initiate`, `hcp/import/initiate`,
+/// `hcp/import/finalize`, `hcp/transfer/*`).
+#[path = "hcp_transfer.rs"]
+pub(crate) mod transfer;
 
 /// `payload` read as the other version of its task. `hcp/entries/{get,revise,withdraw}`
 /// 0.1 and 0.2 differ only in 0.2's `accessToken` being optional (the suite's

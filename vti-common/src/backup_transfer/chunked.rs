@@ -592,12 +592,25 @@ pub async fn get_chunk(
     index: u64,
 ) -> Result<ServedChunk, ChunkedError> {
     auth.require_super_admin()?;
-    limiter.check(&auth.did)?;
+    get_chunk_for(bundles_ks, limiter, &auth.did, bundle_id, index).await
+}
+
+/// [`get_chunk`] for `owner`, whose authority the caller has already
+/// established — for a transfer whose task grants it to someone other than an
+/// unrestricted administrator (an HCP Management Client holding a token, say).
+pub async fn get_chunk_for(
+    bundles_ks: &KeyspaceHandle,
+    limiter: &ChunkRateLimiter,
+    owner: &str,
+    bundle_id: &str,
+    index: u64,
+) -> Result<ServedChunk, ChunkedError> {
+    limiter.check(owner)?;
     let id = parse_bundle_id(bundle_id)?;
 
     let _guard = chunk_lock(&id).lock().await;
     let (mut record, plan, mut done) =
-        load_chunked(bundles_ks, &id, &auth.did, BundleKind::Export).await?;
+        load_chunked(bundles_ks, &id, owner, BundleKind::Export).await?;
     match record.state {
         BundleState::ExportReady => {}
         BundleState::ExportAcked => return Err(ChunkedError::TerminalState("completed".into())),

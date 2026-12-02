@@ -3245,7 +3245,38 @@ pub const TASK_HCP_DIRECTIVES_REMOVE_0_1: &str =
 pub const TASK_HCP_GRANTS_LIST_0_1: &str =
     <vti_specs::hcp::grants::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// Every `hcp/*` URI in this module: the twenty-eight a VTA with the `hcp`
+/// `hcp/export/initiate/0.1` — the Management Client asks for its export staged
+/// for retrieval in chunks: the bytes `hcp/export/0.1` answers, too large for
+/// one document (trust-tasks-tf #1486).
+pub const TASK_HCP_EXPORT_INITIATE_0_1: &str =
+    <vti_specs::hcp::export::initiate::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/import/initiate/0.1` — the Management Client opens a chunked import,
+/// committing the upload's digest, size and per-chunk digests, `dryRun` and
+/// `categoryMap` before any chunk moves.
+pub const TASK_HCP_IMPORT_INITIATE_0_1: &str =
+    <vti_specs::hcp::import::initiate::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/transfer/put-chunk/0.1` — one chunk of a chunked import, checked
+/// against the committed manifest.
+pub const TASK_HCP_TRANSFER_PUT_CHUNK_0_1: &str =
+    <vti_specs::hcp::transfer::put_chunk::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/transfer/get-chunk/0.1` — one chunk of a staged export or import
+/// result, non-consuming.
+pub const TASK_HCP_TRANSFER_GET_CHUNK_0_1: &str =
+    <vti_specs::hcp::transfer::get_chunk::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/import/finalize/0.1` — assemble and verify a chunked import, run
+/// `hcp/import/0.1`'s import on it, and stage its result for retrieval.
+pub const TASK_HCP_IMPORT_FINALIZE_0_1: &str =
+    <vti_specs::hcp::import::finalize::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/transfer/end/0.1` — discard a chunked transfer now.
+pub const TASK_HCP_TRANSFER_END_0_1: &str =
+    <vti_specs::hcp::transfer::end::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// Every `hcp/*` URI in this module: the thirty-four a VTA with the `hcp`
 /// feature serves, and the notice it sends.
 pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_1,
@@ -3278,6 +3309,12 @@ pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_LIST_0_1,
     TASK_HCP_DIRECTIVES_LIST_0_1,
     TASK_HCP_DIRECTIVES_REMOVE_0_1,
+    TASK_HCP_EXPORT_INITIATE_0_1,
+    TASK_HCP_IMPORT_INITIATE_0_1,
+    TASK_HCP_TRANSFER_PUT_CHUNK_0_1,
+    TASK_HCP_TRANSFER_GET_CHUNK_0_1,
+    TASK_HCP_IMPORT_FINALIZE_0_1,
+    TASK_HCP_TRANSFER_END_0_1,
 ];
 
 /// Whether `type_uri` is an `hcp/*` **request** (no fragment, or `#request`).
@@ -3801,6 +3838,12 @@ pub const ALL_URIS: &[&str] = &[
     TASK_HCP_GRANTS_LIST_0_1,
     TASK_HCP_DIRECTIVES_LIST_0_1,
     TASK_HCP_DIRECTIVES_REMOVE_0_1,
+    TASK_HCP_EXPORT_INITIATE_0_1,
+    TASK_HCP_IMPORT_INITIATE_0_1,
+    TASK_HCP_TRANSFER_PUT_CHUNK_0_1,
+    TASK_HCP_TRANSFER_GET_CHUNK_0_1,
+    TASK_HCP_IMPORT_FINALIZE_0_1,
+    TASK_HCP_TRANSFER_END_0_1,
 ];
 
 /// The subset of [`ALL_URIS`] **not reachable through the session-gated
@@ -3869,7 +3912,7 @@ mod tests {
     /// all pinned versions.
     #[test]
     fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
-        assert_eq!(HCP_URIS.len(), 30);
+        assert_eq!(HCP_URIS.len(), 36);
         for uri in HCP_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(

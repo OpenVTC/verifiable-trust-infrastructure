@@ -354,6 +354,12 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_HCP_SHARES_REPORT_0_1,
     vta_sdk::trust_tasks::TASK_HCP_EXPORT_0_1,
     vta_sdk::trust_tasks::TASK_HCP_IMPORT_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_EXPORT_INITIATE_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_IMPORT_INITIATE_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_TRANSFER_PUT_CHUNK_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_TRANSFER_GET_CHUNK_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_IMPORT_FINALIZE_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_TRANSFER_END_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CONFIRM_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
@@ -4040,6 +4046,31 @@ dispatch_table! {
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_IMPORT_0_1 => hcp::handle_import
         [ Mutating Metadata false ],
+    // Chunked export and import (trust-tasks-tf #1486), each bound to the
+    // Management Client that opened it. Initiating an export stages a copy of
+    // the context and records `context.exported`, as `hcp/export` does.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_EXPORT_INITIATE_0_1 => hcp::transfer::handle_export_initiate
+        [ Mutating Metadata false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_IMPORT_INITIATE_0_1 => hcp::transfer::handle_import_initiate
+        [ Mutating Metadata false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_TRANSFER_PUT_CHUNK_0_1 => hcp::transfer::handle_put_chunk
+        [ Mutating None false ],
+    // `Secret`, as `vta/backup/get-chunk`: a chunk is part of the person's
+    // whole context, so its response is never kept in the duplicate-execution
+    // record (and so never outlives a hard delete there).
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_TRANSFER_GET_CHUNK_0_1 => hcp::transfer::handle_get_chunk
+        [ Mutating Secret false ],
+    // Runs exactly `hcp/import/0.1`'s import on the assembled upload.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_IMPORT_FINALIZE_0_1 => hcp::transfer::handle_import_finalize
+        [ Mutating Metadata false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_TRANSFER_END_0_1 => hcp::transfer::handle_transfer_end
+        [ Destructive None false ],
     // The Management Client's governance over one entry (HCP 5.4.2, 3.8,
     // 4.2.1, 4.2.6): Keyring, DID-proven or with a management token.
     #[cfg(feature = "hcp")]

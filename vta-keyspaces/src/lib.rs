@@ -526,6 +526,15 @@ pub const HCP_NOTICES: &str = "hcp_notices";
 /// In [`EXCLUDED_FROM_BACKUP`]: rebuilt from the audit chain
 /// (`vta_hcp::events::rebuild_index`, run after a restore).
 pub const HCP_AUDIT_INDEX: &str = "hcp_audit_index";
+/// Chunked HCP export and import transfers (`hcp/export/initiate`,
+/// `hcp/import/initiate`): the backup family's bundle records and chunk plans
+/// for each, and the binding of each transfer to the Management Client and the
+/// authority that opened it. The staged bytes are files beside it.
+///
+/// In [`EXCLUDED_FROM_BACKUP`]: a staged export is a copy of the person's whole
+/// context, which the suite forbids keeping in a backup (`hcp/export/initiate`,
+/// *Life and cleanup*), and a transfer outlives no restart worth restoring.
+pub const HCP_TRANSFERS: &str = "hcp_transfers";
 
 /// Every HCP keyspace, in the order of hcp.md §10.
 pub const HCP: &[&str] = &[
@@ -538,6 +547,7 @@ pub const HCP: &[&str] = &[
     HCP_DIRECTIVES,
     HCP_NOTICES,
     HCP_AUDIT_INDEX,
+    HCP_TRANSFERS,
 ];
 
 /// Every production keyspace. Partitioned by [`BACKED_UP`] +
@@ -597,6 +607,7 @@ pub const ALL: &[&str] = &[
     HCP_DIRECTIVES,
     HCP_NOTICES,
     HCP_AUDIT_INDEX,
+    HCP_TRANSFERS,
 ];
 
 /// Keyspaces a backup carries, **every row of each**, as a raw dump.
@@ -752,6 +763,9 @@ pub const EXCLUDED_FROM_BACKUP: &[&str] = &[
     HCP_HOLDS,
     // The HCP read index: rebuilt from the audit chain, which is carried.
     HCP_AUDIT_INDEX,
+    // Chunked HCP transfers: a staged export is the person's whole context,
+    // never kept in a backup (`hcp/export/initiate`, *Life and cleanup*).
+    HCP_TRANSFERS,
 ];
 
 /// Rows inside a [`BACKED_UP`] keyspace that belong to the **deployment**, not
@@ -851,7 +865,7 @@ mod tests {
         ] {
             assert!(BACKED_UP.contains(&ks), "{ks} must be backed up");
         }
-        for ks in [HCP_TOKENS, HCP_HOLDS, HCP_AUDIT_INDEX] {
+        for ks in [HCP_TOKENS, HCP_HOLDS, HCP_AUDIT_INDEX, HCP_TRANSFERS] {
             assert!(
                 EXCLUDED_FROM_BACKUP.contains(&ks),
                 "{ks} must never be restored"
@@ -1068,7 +1082,7 @@ pub const fn did_delete_effect(keyspace: &str) -> Option<DidDeleteEffect> {
         // `hcp/grants/revoke`, not by a DID deletion.
         b"hcp_grants" | b"hcp_clients" | b"hcp_tokens" | b"hcp_tombstones" => Unrelated,
         b"hcp_holds" | b"hcp_entries" | b"hcp_directives" | b"hcp_notices" => Unrelated,
-        b"hcp_audit_index" => Unrelated,
+        b"hcp_audit_index" | b"hcp_transfers" => Unrelated,
 
         _ => return None,
     })
@@ -1233,7 +1247,7 @@ pub const fn context_delete_effect(keyspace: &str) -> Option<ContextDeleteEffect
         // carry no context id in V0.
         b"hcp_grants" | b"hcp_clients" | b"hcp_tokens" | b"hcp_tombstones" => Unrelated,
         b"hcp_holds" | b"hcp_entries" | b"hcp_directives" | b"hcp_notices" => Unrelated,
-        b"hcp_audit_index" => Unrelated,
+        b"hcp_audit_index" | b"hcp_transfers" => Unrelated,
 
         _ => return None,
     })
