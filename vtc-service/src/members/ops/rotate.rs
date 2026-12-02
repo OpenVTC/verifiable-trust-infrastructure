@@ -78,8 +78,6 @@
 //! verification methods — the workspace's webvh templates pin
 //! `#key-0` as the assertion-method canonical id (spec §10.5).
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use affinidi_status_list::StatusPurpose;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -770,14 +768,6 @@ async fn reissue_credentials(
         .map_err(|e| AppError::Internal(format!("serialise VAC: {e}")))?;
 
     Ok((vmc_value, vec_value, Some(vmc_id), Some(vac_id)))
-}
-
-#[allow(dead_code)]
-fn epoch_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
