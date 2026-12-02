@@ -2,6 +2,122 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.3.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-hcp-v0.2.1...vti-specs-hcp-v0.3.0) — 2026-12-02
+
+
+### Added
+
+- **hcp**: Serve hcp/import for the Management Client ([#2997](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2997))
+
+* feat(hcp)!: serve hcp/import for the Management Client
+
+  The Management Client loads an HCP export into the person's instance
+  (HCP 5.4.3), the counterpart of hcp/export ([#2979](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2979)), pulled forward from V2.
+
+  - Management Client only: DID-proven with no token, or a Management Client
+    token; a Context Client's token and a caller without the admin role are
+    permissionDenied.
+  - The whole export is read first, from the payload as received: a standing
+    rule with neither operators nor requires refuses the import with
+    malformedRequest and nothing written.
+  - One outcome per entry: a deleted entry (never reinstated) and an exact
+    duplicate are skipped; an id held with other content (never overwritten),
+    or an entry this VTA does not accept (entry 2.0, person-declared, no
+    evidence or relationships, and a record that renders as a complete Entry),
+    is rejected; the rest are imported with their version, assertion and
+    exported provenance (EntryAuthorRecord::Imported).
+  - categoryMap replacements record context.recategorized; standing rules and
+    directives are applied as the person's own under their own ids (rule.set,
+    directive.set), and a rule may end a grant as hcp/rules/set does.
+  - context.imported lists each entry's id and outcome; every event is recorded
+    before anything is written, failing closed. A dry run records and writes
+    nothing.
+
+  Breaking for vta-hcp: HcpEventKind::ContextImported changes the type of
+  HcpEventKind::ALL. HcpProvider::import has a default; EntryAuthorRecord and
+  HcpEvent are #[non_exhaustive].
+
+- **hcp**: Serve hcp/rules/{set,list,remove} and enforce standing rules ([#2992](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2992))
+
+The Management Client sets, lists and removes standing rules (HCP 6.3), by
+  its proof alone or with a Management Client token; a Context Client's token
+  is permissionDenied. ruleId, effect, setBy and createdAt are the provider's;
+  rule.set and rule.removed are recorded before the change, failing closed; an
+  unknown or removed ruleId is permissionDenied (question 27).
+
+  A rule binds from the moment it is set: the per-request check refuses a named
+  category it denies the grant's Client Operator and drops denied ones from a
+  query naming none; an entry any category of which is denied is withheld from
+  query, get, revise and withdraw; a live grant every category of which is
+  denied is revoked, grant.revoked recorded and its notice pushed. A new grant
+  never reaches a denied category, the consent checklist marks each excluded
+  one (HCP 6.1.6), and a request every category of which is denied is never
+  issued. The export now carries the rules.
+
+  The VTA records no client conformance claim (HCP 18.1), so a rule with
+  requires applies to every client of its operators; it issues no detail
+  carrying onwardSharing, so no notTo to extend. Rules live in hcp_directives
+  under rule:.
+
+  Breaking for vta-hcp: HcpEventKind::{RuleSet,RuleRemoved} change the type of
+  HcpEventKind::ALL.
+
+- **hcp**: Serve hcp/grants/list and hcp/directives/{list,remove} ([#2991](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2991))
+
+Pulled forward from V2 for Keyring, the Management Client.
+
+  hcp/grants/list/0.1 (HCP 9.4.6): the Management Client, DID-proven with no
+  token or with a Management Client token, is listed the person's grants with
+  the status asked for (active when none is), each with its status now
+  (revoked once tombstoned, expired past expiresAt), paged by an opaque cursor
+  bound to the status. A Context Client presenting its own token is listed its
+  own grant alone, delegation withheld (the suite's question 19), so the agent
+  is admitted to this task beside its others. Reading a list records no event.
+
+  hcp/directives/list/0.1 and hcp/directives/remove/0.1 (HCP 6.4, 9.4.15):
+  governance, the Management Client's. The list is every directive held,
+  oldest first. A removal records directive.removed (id, action, effect,
+  categories, operators, setBy; never the text) before the directive is
+  forgotten, failing closed; an unknown or already-removed directiveId is
+  permissionDenied (question 27).
+
+  Breaking for vta-hcp: HcpEventKind::DirectiveRemoved changes the type of
+  HcpEventKind::ALL. The new HcpProvider methods have defaults and
+  NotPermittedCause (non_exhaustive) gains UnknownDirective.
+
+- **hcp**: Serve hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes} for the Management Client ([#2990](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2990))
+
+* feat(hcp)!: serve hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes} for the Management Client
+
+  Pulled forward from V2 so Keyring can govern an entry it names by entryId:
+
+  - hard-delete (HCP 5.4.2): erases the entry and every version in one
+    compare-and-set batch; nothing returns it again (get, query, export); a
+    second hard delete is the same permissionDenied as an unknown entry.
+  - confirm (HCP 3.8, 4.7.3): appends a confirmation record (the person's own
+    subject.id as confirmedBy) to the current version; rejected sets the entry
+    deleted, confirmed sets it active; a Context Client's disclosure carries the
+    standing; a revision starts with none.
+  - set-categories (HCP 4.2.1, 4.5): replaces the categories whole; the grants
+    that reach the entry follow at once.
+  - restrict-purposes (HCP 4.2.6, 9.4.10): sets or removes the person's
+    narrowing (an empty list permits nothing, null removes it), honoured with
+    the asserter's list by query and get, and kept by a revision.
+
+  None of the three makes a new version; a stale expectedVersion is
+  hcp:versionConflict after the authorization checks. Each records
+  context.hardDeleted, context.confirmed, context.recategorized or
+  context.restricted before the change, failing closed. Governance: Keyring,
+  DID-proven with no token or with a management token; a Context Client's
+  token, a caller without the admin role and the agent are permissionDenied.
+
+  Breaking for vta-hcp: four HcpEventKind variants change the type of
+  HcpEventKind::ALL, and EntryRecord gains confirmations and
+  restricted_purposes (both default when absent, so stored rows read
+  unchanged). The provider methods have defaults.
+
+
+
 ## [0.2.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-hcp-v0.2.0...vti-specs-hcp-v0.2.1) — 2026-12-02
 
 
