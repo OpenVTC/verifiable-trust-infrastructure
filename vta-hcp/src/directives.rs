@@ -244,7 +244,7 @@ fn operator_host(id: &str) -> Option<String> {
 
 /// Whether `value` is written as a DNS domain: dotted labels of letters,
 /// digits and hyphens, with no scheme or colon.
-fn is_dns_domain(value: &str) -> bool {
+pub(crate) fn is_dns_domain(value: &str) -> bool {
     value.contains('.')
         && !value.contains(':')
         && value.split('.').all(|label| {

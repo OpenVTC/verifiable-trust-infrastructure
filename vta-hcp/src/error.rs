@@ -78,6 +78,9 @@ pub enum OutsideGrantCause {
     /// An entry whose `permittedPurposes` exclude the stated purpose
     /// (HCP 4.2.6, 5.2.2).
     EntryPurpose,
+    /// A category, or an entry with a category, that a standing rule denies to
+    /// the grant's Client Operator (HCP 6.3).
+    StandingRule,
 }
 
 /// Why a request is not permitted, other than a grant's scope or a token's
@@ -127,6 +130,12 @@ pub enum NotPermittedCause {
     /// not-authorized request is, so an unknown directive and one the caller
     /// may not remove read the same.
     UnknownDirective,
+    /// A `ruleId` the provider does not hold, including one already removed
+    /// (`hcp/rules/remove`, "Repeated requests"; the suite's question 27).
+    UnknownRule,
+    /// A grant every category of which a standing rule denies the client's
+    /// operator (HCP 6.3 "New grants"): nothing is issued.
+    StandingRule,
 }
 
 /// A failure of an HCP operation.

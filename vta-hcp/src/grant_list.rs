@@ -25,8 +25,8 @@
 //!   set is exhausted, opaque, kept 15 minutes ([`crate::cursor`]), and bound
 //!   to the `status` it was issued for; a grant is never dropped to fit.
 //! - HCP 6.1.5 ("No audit event"): reading a grant list appends no event.
-//! - A grant's `onwardSharing.notTo` is as issued: the VTA holds no standing
-//!   rules yet (HCP 6.3), so there is nothing to keep it current with.
+//! - A grant's `onwardSharing.notTo` is kept current with the standing rules
+//!   (HCP 6.3, [`crate::rules::with_current_not_to`]), never stored.
 
 use serde_json::{Value, json};
 
@@ -64,10 +64,15 @@ async fn status_now(ctx: &HcpCtx<'_>, record: &GrantRecord) -> Result<&'static s
 }
 
 /// `record` as a list carries it: the grant as issued, its `status` now.
-fn grant_json(record: &GrantRecord, status: &str) -> Result<Value, HcpError> {
+fn grant_json(
+    record: &GrantRecord,
+    status: &str,
+    rules: &[crate::model::RuleRecord],
+) -> Result<Value, HcpError> {
     let mut grant = serde_json::to_value(&record.grant)
         .map_err(|e| HcpError::Internal(format!("stored grant: {e}")))?;
     grant["status"] = json!(status);
+    crate::rules::with_current_not_to(&mut grant, rules);
     Ok(grant)
 }
 
@@ -132,6 +137,7 @@ pub async fn list(
         None => None,
     };
     let size = page_size(payload.limit);
+    let rules = ctx.stores().all_rules().await?;
     let mut grants = Vec::new();
     let mut bytes = 0usize;
     let mut last: Option<String> = None;
@@ -150,7 +156,7 @@ pub async fn list(
             more = true;
             break;
         }
-        let g = grant_json(&record, &status)?;
+        let g = grant_json(&record, &status, &rules)?;
         let n = g.to_string().len() + 1;
         if !grants.is_empty() && bytes + n > PAGE_BYTES {
             more = true;
@@ -181,7 +187,8 @@ pub async fn list_own(
     if now != status {
         return response(json!({ "grants": [] }));
     }
-    let mut g = grant_json(record, now)?;
+    let rules = ctx.stores().all_rules().await?;
+    let mut g = grant_json(record, now, &rules)?;
     // Withheld from a Context Client reading its own grant (HCP 17.4).
     if let Some(principal) = g
         .get_mut("authorizingPrincipal")

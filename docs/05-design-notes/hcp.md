@@ -154,7 +154,7 @@ in more detail; `vta-service/CLAUDE.md` ("HCP provider") keeps the spine's.
 | A8 | No token in the duplicate-execution record, the idempotency cache or a log | `trust_tasks::hcp::{response_carries_token, reissued_on_redelivery, carries_token}`; `vta_sdk::retry_safety`; `hcp_token_census` |
 | A8 | Discovery lists the seven served tasks (six in V0, `directives/set` with A7) with the feature and none without; `vta_call` refuses `hcp/*` (§9.4) | `trust_tasks::hcp_tests::hcp_9_4_*`; `vti_mcp_common::guard::never_bridged` |
 | entry governance | `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}` (pulled forward from V2) from the Management Client only, by `entryId`, in any status; a hard delete erases the entry and every version, never returned again, a second one the same `permissionDenied` as an unknown entry; confirm, set-categories and restrict-purposes make no new version, `hcp:versionConflict` on a stale `expectedVersion` after the authorization checks; the person's purpose narrowing honoured with the asserter's list by query and get; each event before the change, failing closed (HCP 5.4.2, 3.8, 4.2.1, 4.2.6) | `vta_hcp::entry_governance`; `trust_tasks::hcp::handle_entries_{hard_delete,confirm,set_categories,restrict_purposes}` |
-| export | `hcp/export` (pulled forward from V2) from the Management Client only (a Context Client's token refused, the agent refused at the ACL); every entry in every state with its `id`, `excludeDeleted`, superseded versions and the audit log only where asked (`options` always says which), the directives, `rules` and `delegations` `[]` (none held); one document under 14 MiB, else `hcp/export:tooLarge` with nothing recorded; `context.exported` with the options, before the answer, failing closed (HCP 5.4.1) | `vta_hcp::export::{export, export_within}`; `trust_tasks::hcp::handle_export` |
+| export | `hcp/export` (pulled forward from V2) from the Management Client only (a Context Client's token refused, the agent refused at the ACL); every entry in every state with its `id`, `excludeDeleted`, superseded versions and the audit log only where asked (`options` always says which), the directives, the standing rules, and `delegations` `[]` (none held); one document under 14 MiB, else `hcp/export:tooLarge` with nothing recorded; `context.exported` with the options, before the answer, failing closed (HCP 5.4.1) | `vta_hcp::export::{export, export_within}`; `trust_tasks::hcp::handle_export` |
 | lists | `hcp/grants/list` (pulled forward from V2): the Management Client is listed every grant by its status now, paged by a cursor bound to the status; a Context Client's own token lists its own grant alone, delegation withheld (question 19); no event. `hcp/directives/{list,remove}`: the Management Client only; the list is every directive held; a removal records `directive.removed` first, failing closed, never the `text`; an unknown or removed directive is `permissionDenied` (question 27) | `vta_hcp::grant_list::{list, list_own}`, `vta_hcp::directives::{list, remove}`; `trust_tasks::hcp::{handle_grants_list, handle_directives_list, handle_directives_remove}` |
 | A7 | `hcp/directives/set` from the Management Client only; `directive.set` recorded first, failing closed, never the `text`; every query result carries the directives whose operators and categories apply (HCP 6.4) | `vta_hcp::directives::{set, for_client, operator_matches}`; `trust_tasks::hcp::handle_directives_set` |
 | A9 | The demo end to end over real transports, and each refusal | `vta-service/tests/it/hcp_demo.rs`, its transcript `hcp_demo.transcript.golden.txt` |
@@ -693,11 +693,23 @@ sequenceDiagram
   people" has no HCP action, so its custom action URI is on a domain the
   Keyring team controls, read from configuration like the purposes
   (decision 16); whether such a URI is an extension point is question N8.
+- **Standing rules** (HCP 6.3) are set, listed and removed with
+  `hcp/rules/*` (pulled forward from V2), by the Management Client only, and
+  bind from the moment each is set: the per-request check refuses a named
+  category a rule denies the grant's Client Operator and drops it from a query
+  naming none; an entry any category of which is denied is withheld from every
+  read and write; a live grant every category of which is denied is revoked,
+  with its notice; a new grant never reaches a denied category, and the
+  consent checklist marks each excluded one (HCP 6.1.6). Two readings, both
+  narrowings: the VTA records no client conformance claim (HCP 18.1), so a rule
+  with `requires` denies every client of its operators; and it issues no
+  access detail carrying `onwardSharing`, so there is no `notTo` for a rule to
+  extend. Removing a rule restores nothing a rule already ended.
 - **Export** (HCP 5.4.1) is served with `hcp/export`, pulled forward from V2
   so a Management Client can find every entry's `id` (an `hcp/entries/query`
   stays a Context Client's operation, HCP 5.1). It holds every entry in every
-  state, the directives, and empty `rules` and `delegations` (the VTA holds
-  neither yet); superseded versions and the audit log only where asked. The
+  state, the directives, the standing rules, and empty `delegations` (the
+  VTA holds none yet); superseded versions and the audit log only where asked. The
   export's own `context.exported` is recorded after it is built, so it is not
   in the `audit` it carries.
 - **Entry governance** (HCP 5.4.2, 3.8, 4.2.1, 4.2.6) is served with

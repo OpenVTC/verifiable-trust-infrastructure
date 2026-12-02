@@ -21,6 +21,12 @@
 //! 7. **Scope.** The [`Demand`]'s action, categories and purpose are all
 //!    within the grant's `access` → else `permissionDenied` with the one fixed
 //!    message (HCP 5.5).
+//! 8. **Standing rules** (HCP 6.3). No category a standing rule denies the
+//!    grant's Client Operator is touched: a named one is `permissionDenied`, and
+//!    for a query naming none the denied ones drop out (all of them denied →
+//!    `permissionDenied`). The [`Denial`] rides on the [`VerifiedGrant`], so an
+//!    entry any category of which is denied is withheld whichever category the
+//!    request names ([`VerifiedGrant::withholds`]).
 //!
 //! Steps 2–5 come before 6 on purpose, and match the suite: a dead token is
 //! `hcp:invalidToken` whoever presents it, so only a live token can tell its
@@ -29,6 +35,8 @@
 //! A [`VerifiedGrant`] has private fields and no public constructor, so a
 //! handler that takes one cannot be reached without the check, and the check
 //! cannot be skipped by building one by hand, in this crate or outside it.
+
+use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 
@@ -136,6 +144,51 @@ impl Demand {
     }
 }
 
+/// What the standing rules deny one Client Operator's clients (HCP 6.3):
+/// every category, or the ones named. Built by [`crate::rules`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Denial {
+    all: bool,
+    categories: BTreeSet<String>,
+}
+
+impl Denial {
+    /// Nothing denied.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Deny every category (a rule naming none, HCP 6.3).
+    pub fn deny_all(&mut self) {
+        self.all = true;
+    }
+
+    /// Deny these categories.
+    pub fn deny(&mut self, categories: impl IntoIterator<Item = String>) {
+        self.categories.extend(categories);
+    }
+
+    /// Whether `category` is denied.
+    #[must_use]
+    pub fn denies(&self, category: &str) -> bool {
+        self.all || self.categories.contains(category)
+    }
+
+    /// Whether nothing is denied.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.all && self.categories.is_empty()
+    }
+
+    /// Whether an entry in `categories` is withheld: a rule denies any one of
+    /// them (HCP 6.3, 4.5, 7.1).
+    #[must_use]
+    pub fn withholds<'a>(&self, mut categories: impl Iterator<Item = &'a str>) -> bool {
+        categories.any(|c| self.denies(c))
+    }
+}
+
 /// A grant the per-request check found live, bound to the requester, and
 /// covering the request's [`Demand`].
 ///
@@ -152,6 +205,7 @@ impl Demand {
 ///         record,
 ///         categories: Vec::new(),
 ///         purpose: None,
+///         denial: vta_hcp::check::Denial::none(),
 ///         checked_at: chrono::Utc::now(),
 ///     }
 /// }
@@ -162,6 +216,7 @@ pub struct VerifiedGrant {
     client: Vid,
     categories: Vec<String>,
     purpose: Option<String>,
+    denial: Denial,
     checked_at: DateTime<Utc>,
 }
 
@@ -202,6 +257,13 @@ impl VerifiedGrant {
     #[must_use]
     pub fn expires_at(&self) -> Option<DateTime<Utc>> {
         self.record.expires_at()
+    }
+
+    /// Whether an entry in `categories` is withheld from this grant's client: a
+    /// standing rule denies its Client Operator any one of them (HCP 6.3).
+    #[must_use]
+    pub fn withholds<'a>(&self, categories: impl Iterator<Item = &'a str>) -> bool {
+        self.denial.withholds(categories)
     }
 
     /// The instant the check ran at (the request's `now`).
@@ -263,11 +325,24 @@ pub async fn verify_grant(
     } else {
         Vec::new()
     };
+
+    // 8. Standing rules (HCP 6.3), from the moment each was set. A request
+    //    whose authority is the grant itself (read-own, relinquish, a share
+    //    report) touches no category, so no rule refuses it.
+    let denial =
+        crate::rules::denial_for_operator(ctx, &record.grant.client.operator.id.to_string())
+            .await?;
+    let categories = if demand.scoped && !denial.is_empty() {
+        allowed(categories, &demand.categories, &denial)?
+    } else {
+        categories
+    };
     Ok(VerifiedGrant {
         client: record.client.clone(),
         record,
         categories,
         purpose: demand.purpose.clone(),
+        denial,
         checked_at: now,
     })
 }
@@ -343,6 +418,32 @@ pub async fn sweep_ended_tokens(
     // Management Client tokens end on their own clock (hcp.md §4.4).
     removed += crate::management::sweep_ended(stores, now).await?;
     Ok(removed)
+}
+
+/// The scoped categories a standing rule leaves (HCP 6.3): a named category
+/// that is denied refuses the request; for a request naming none, the denied
+/// ones drop out, and none left refuses it.
+fn allowed(
+    scoped: Vec<String>,
+    demand: &CategoryDemand,
+    denial: &Denial,
+) -> Result<Vec<String>, HcpError> {
+    let refused = || HcpError::OutsideGrant(OutsideGrantCause::StandingRule);
+    match demand {
+        CategoryDemand::Named(_) => {
+            if scoped.iter().any(|c| denial.denies(c)) {
+                return Err(refused());
+            }
+            Ok(scoped)
+        }
+        CategoryDemand::AnyGranted => {
+            let left: Vec<String> = scoped.into_iter().filter(|c| !denial.denies(c)).collect();
+            if left.is_empty() {
+                return Err(refused());
+            }
+            Ok(left)
+        }
+    }
 }
 
 /// The categories `demand` may touch under `access`, or why it falls outside.

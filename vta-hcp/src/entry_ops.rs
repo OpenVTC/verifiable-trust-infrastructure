@@ -92,16 +92,28 @@ fn named_ref(r#ref: Option<&str>, entry_id: bool) -> Result<&str, HcpError> {
     }
 }
 
-/// The entry `r#ref` names under `grant`, if it is still `active`.
+/// The entry `r#ref` names under `grant`, if it is still `active` and no
+/// standing rule withholds it from the grant's client.
 async fn active_entry(
     ctx: &HcpCtx<'_>,
     grant: &VerifiedGrant,
     r#ref: &str,
 ) -> Result<EntryRecord, HcpError> {
     match resolve_disclosed(ctx, &grant.grant_id(), grant.client(), r#ref).await? {
-        Some(e) if e.is_active() => Ok(e),
+        Some(e) if e.is_active() => not_withheld(grant, e),
         _ => Err(HcpError::OutsideGrant(OutsideGrantCause::UndisclosedRef)),
     }
+}
+
+/// `entry`, unless a standing rule denies the grant's Client Operator any of
+/// its categories (HCP 6.3, 4.5, 7.1): then the one `permissionDenied`, as for
+/// an entry the client may not reach.
+fn not_withheld(grant: &VerifiedGrant, entry: EntryRecord) -> Result<EntryRecord, HcpError> {
+    let categories = entry.categories();
+    if grant.withholds(categories.iter().map(String::as_str)) {
+        return Err(HcpError::OutsideGrant(OutsideGrantCause::StandingRule));
+    }
+    Ok(entry)
 }
 
 /// Whether `grant` gives `write` on every category of `entry` (the grant was
@@ -411,7 +423,10 @@ pub async fn withdraw(
     // A withdrawn entry may be withdrawn again (question 10), so its status is
     // not a refusal here.
     let entry = match resolve_disclosed(ctx, &grant.grant_id(), grant.client(), &r#ref).await? {
-        Some(e) => e,
+        Some(e) => match not_withheld(grant, e) {
+            Ok(e) => e,
+            Err(e) => return refused(ctx, kind, grant, e).await,
+        },
         None => {
             let e = HcpError::OutsideGrant(OutsideGrantCause::UndisclosedRef);
             return refused(ctx, kind, grant, e).await;

@@ -131,6 +131,9 @@ use vti_specs::hcp::grants::read_own::v0_1 as grants_read_own;
 use vti_specs::hcp::grants::relinquish::v0_1 as grants_relinquish;
 use vti_specs::hcp::grants::request::v0_1 as grants_request;
 use vti_specs::hcp::grants::revoke::v0_1 as grants_revoke;
+use vti_specs::hcp::rules::list::v0_1 as rules_list;
+use vti_specs::hcp::rules::remove::v0_1 as rules_remove;
+use vti_specs::hcp::rules::set::v0_1 as rules_set;
 use vti_specs::hcp::shares::report::v0_1 as shares_report;
 
 use vta_sdk::trust_tasks::{
@@ -143,6 +146,7 @@ use vta_sdk::trust_tasks::{
     TASK_HCP_ENTRIES_WITHDRAW_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_2, TASK_HCP_EXPORT_0_1,
     TASK_HCP_GRANTS_LIST_0_1, TASK_HCP_GRANTS_READ_OWN_0_1, TASK_HCP_GRANTS_RELINQUISH_0_1,
     TASK_HCP_GRANTS_REQUEST_0_1, TASK_HCP_GRANTS_REVOKE_0_1, TASK_HCP_GRANTS_REVOKED_0_1,
+    TASK_HCP_RULES_LIST_0_1, TASK_HCP_RULES_REMOVE_0_1, TASK_HCP_RULES_SET_0_1,
     TASK_HCP_SHARES_REPORT_0_1,
 };
 
@@ -251,6 +255,9 @@ pub(crate) fn carries_token(type_uri: &str) -> bool {
         TASK_HCP_GRANTS_LIST_0_1,
         TASK_HCP_DIRECTIVES_LIST_0_1,
         TASK_HCP_DIRECTIVES_REMOVE_0_1,
+        TASK_HCP_RULES_SET_0_1,
+        TASK_HCP_RULES_LIST_0_1,
+        TASK_HCP_RULES_REMOVE_0_1,
     ]
     .contains(&uri)
 }
@@ -283,7 +290,9 @@ pub(crate) fn reissued_on_redelivery(type_uri: &str) -> bool {
 }
 
 /// The HCP 8.1 event a refusal of `type_uri` is recorded under, or `None` for
-/// the governance reads and `hcp/grants/read-own`, which have none.
+/// the governance reads (`hcp/audit/read`, `hcp/disclosures/summary`,
+/// `hcp/grants/list`, `hcp/directives/list`, `hcp/rules/list`) and
+/// `hcp/grants/read-own`, which have none.
 fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
     match bare(type_uri) {
         u if u == TASK_HCP_GRANTS_REQUEST_0_1 => Some(HcpEventKind::GrantIssued),
@@ -311,6 +320,8 @@ fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
         u if u == TASK_HCP_ENTRIES_SET_CATEGORIES_0_1 => Some(HcpEventKind::ContextRecategorized),
         u if u == TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1 => Some(HcpEventKind::ContextRestricted),
         u if u == TASK_HCP_DIRECTIVES_REMOVE_0_1 => Some(HcpEventKind::DirectiveRemoved),
+        u if u == TASK_HCP_RULES_SET_0_1 => Some(HcpEventKind::RuleSet),
+        u if u == TASK_HCP_RULES_REMOVE_0_1 => Some(HcpEventKind::RuleRemoved),
         _ => None,
     }
 }
@@ -1521,6 +1532,125 @@ pub(super) async fn handle_directives_set(
         Err(out) => return out,
     };
     match state.hcp.provider.set_directive(&ctx, &by, &payload).await {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// `hcp/rules/set/0.1` (HCP 6.3): the Management Client sets a standing rule.
+/// A governance task: Keyring, DID-proven with no token or with a Management
+/// Client token; a Context Client's token is refused. The provider records
+/// `rule.set` before storing the rule, failing closed; a live grant every
+/// category of which the rules now deny is revoked, and the notice each owes is
+/// pushed after the answer, never changing it (HCP 6.2.3).
+pub(super) async fn handle_rules_set(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: rules_set::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    let by = match governance(
+        state,
+        auth,
+        &ctx,
+        &doc,
+        payload.access_token.as_ref().map(|t| t.as_str()),
+    )
+    .await
+    {
+        Ok(by) => by,
+        Err(out) => return out,
+    };
+    match state.hcp.provider.set_rule(&ctx, &by, &payload).await {
+        Ok(outcome) => {
+            for plan in &outcome.notices {
+                match send_notice(state, plan).await {
+                    Ok(push) => tracing::info!(
+                        notice = %plan.notice_id,
+                        push = %push,
+                        "hcp revocation notice queued (a standing rule ended the grant)"
+                    ),
+                    Err(e) => tracing::warn!(
+                        notice = %plan.notice_id,
+                        error = %e,
+                        "hcp revocation notice not queued; the push sweep queues it again"
+                    ),
+                }
+            }
+            success_response(&doc, outcome.response)
+        }
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// `hcp/rules/list/0.1` (HCP 6.3): the Management Client reads the standing
+/// rules. A governance read with no HCP 8.1 event: a refusal is the spine's
+/// `task.refused` row.
+pub(super) async fn handle_rules_list(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: rules_list::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    let by = match governance(
+        state,
+        auth,
+        &ctx,
+        &doc,
+        payload.access_token.as_ref().map(|t| t.as_str()),
+    )
+    .await
+    {
+        Ok(by) => by,
+        Err(out) => return out,
+    };
+    match state.hcp.provider.list_rules(&ctx, &by, &payload).await {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => refuse(state, &ctx, &doc, e).await,
+    }
+}
+
+/// `hcp/rules/remove/0.1` (HCP 6.3): the Management Client removes a standing
+/// rule. The provider records `rule.removed` before removing it, failing
+/// closed; an unknown or already-removed `ruleId` is `permissionDenied`
+/// (question 27). Removing a rule restores nothing it already ended.
+pub(super) async fn handle_rules_remove(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: rules_remove::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    let by = match governance(
+        state,
+        auth,
+        &ctx,
+        &doc,
+        payload.access_token.as_ref().map(|t| t.as_str()),
+    )
+    .await
+    {
+        Ok(by) => by,
+        Err(out) => return out,
+    };
+    match state.hcp.provider.remove_rule(&ctx, &by, &payload).await {
         Ok(response) => success_response(&doc, response),
         Err(e) => to_wire(&doc, &e),
     }

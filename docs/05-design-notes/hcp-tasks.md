@@ -204,6 +204,33 @@ by raising a count or growing an allowlist.
     conformance}.rs`, `vta-sdk/src/{trust_tasks,retry_safety}.rs`.
   - Deps: A2, A4, A8.
 
+- [x] **Standing rules — `hcp/rules/{set,list,remove}/0.1`, pulled forward from V2.** *(V1, 2026-12-02. `vta_hcp::rules`; tests in `vta-hcp/src/rules_tests.rs` and the spine's `hcp_tests.rs`.)*
+  - Acceptance: the Management Client (DID-proven with no token, or with a
+    Management Client token) sets, lists and removes standing rules over
+    DIDComm; `ruleId`, `effect` (`deny`), `setBy` and `createdAt` are the
+    provider's; `rule.set` and `rule.removed` are recorded before the change,
+    failing closed; a list records nothing; an unknown or removed `ruleId` is
+    `permissionDenied` (question 27). A rule binds every grant from the moment
+    it is set (HCP 6.3): the per-request check refuses a named category it
+    denies the grant's Client Operator and drops it from a query naming none;
+    an entry any category of which is denied is withheld from query, get,
+    revise and withdraw; a live grant every category of which is denied is
+    revoked, `grant.revoked` recorded and the notice it owes pushed. A new
+    grant never reaches a denied category, the consent checklist marks each
+    excluded one, and a request every category of which is denied is never
+    issued. A rule with `requires` applies to every client of its operators
+    (the VTA records no conformance claim). The export carries the rules.
+  - Verify: `cargo nextest run -p vta-hcp rules`; `cargo test -p vta-service
+    --features hcp,vta-test-support/transport-harness --lib -- hcp`.
+  - Files: `vti-specs-hcp` (the pins), `vta-hcp/src/{rules,rules_tests,check,
+    query,entry_ops,request,export,events,audit,error,model,store,provider,
+    vta_provider,lib}.rs`, `vta-service/src/trust_tasks/{hcp,hcp_tests,mod,
+    conformance}.rs`, `vta-sdk/src/{trust_tasks,retry_safety}.rs`,
+    `vti-mcp-common/src/guard.rs`.
+  - Breaking: `HcpEventKind::{RuleSet,RuleRemoved}` change the type of
+    `HcpEventKind::ALL` (`[Self; 16]`); `VerifiedGrant` gained a field.
+  - Deps: export, management tokens, entry governance.
+
 - [x] **Entry governance — `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}/0.1`, pulled forward from V2.** *(V1, 2026-12-02. `vta_hcp::entry_governance`; tests in `vta-hcp/src/entry_governance_tests.rs` and the spine's `hcp_tests.rs`.)*
   - Acceptance: the Management Client (DID-proven with no token, or with a
     Management Client token) names an entry by `entryId`, in any status, over

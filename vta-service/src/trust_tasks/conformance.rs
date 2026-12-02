@@ -6652,6 +6652,53 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            uris::TASK_HCP_RULES_SET_0_1,
+            (
+                json!({ "operators": ["ads.example"], "categories": ["health_context"] }),
+                parses::<hcp::rules::set::v0_1::Payload>,
+                validates::<hcp::rules::set::v0_1::Payload>,
+            ),
+            (
+                json!({ "rule": json!({
+                    "ruleId": "urn:uuid:3e9b1c7d-5a2f-4d8e-9b6c-0f1a2e3d4c5b",
+                    "effect": "deny",
+                    "operators": ["ads.example"],
+                    "categories": ["health_context"],
+                    "setBy": "context-subject",
+                    "createdAt": "2026-11-25T10:00:01Z",
+                }) }),
+                parses::<hcp::rules::set::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_RULES_LIST_0_1,
+            (
+                json!({}),
+                parses::<hcp::rules::list::v0_1::Payload>,
+                validates::<hcp::rules::list::v0_1::Payload>,
+            ),
+            (
+                json!({ "rules": [json!({
+                    "ruleId": "urn:uuid:3e9b1c7d-5a2f-4d8e-9b6c-0f1a2e3d4c5b",
+                    "effect": "deny",
+                    "operators": ["ads.example"],
+                    "categories": ["health_context"],
+                    "setBy": "context-subject",
+                    "createdAt": "2026-11-25T10:00:01Z",
+                })] }),
+                parses::<hcp::rules::list::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_RULES_REMOVE_0_1,
+            (
+                json!({ "ruleId": "urn:uuid:3e9b1c7d-5a2f-4d8e-9b6c-0f1a2e3d4c5b" }),
+                parses::<hcp::rules::remove::v0_1::Payload>,
+                validates::<hcp::rules::remove::v0_1::Payload>,
+            ),
+            (json!({}), parses::<hcp::rules::remove::v0_1::Response>),
+        ),
+        (
             uris::TASK_HCP_ENTRIES_GET_0_1,
             (
                 json!({ "ref": "ref-1", "purpose": PURPOSE, "accessToken": TOKEN }),

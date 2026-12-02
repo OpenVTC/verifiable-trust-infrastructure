@@ -23,6 +23,7 @@
 //! | `hcp/audit/read` | [`ManagementAuthority`] | [`read_audit`](HcpProvider::read_audit) |
 //! | `hcp/disclosures/summary` | [`ManagementAuthority`] | [`disclosures_summary`](HcpProvider::disclosures_summary) |
 //! | `hcp/directives/set` | [`ManagementAuthority`] | [`set_directive`](HcpProvider::set_directive) |
+//! | `hcp/rules/{set,list,remove}` | [`ManagementAuthority`] | [`set_rule`](HcpProvider::set_rule), [`list_rules`](HcpProvider::list_rules), [`remove_rule`](HcpProvider::remove_rule) |
 //! | `hcp/entries/get` | `verify_grant` (read, every granted category, the purpose) | [`get_entry`](HcpProvider::get_entry) |
 //! | `hcp/entries/revise`, `hcp/entries/withdraw` | `verify_grant` (write, every granted category) | [`revise_entry`](HcpProvider::revise_entry), [`withdraw_entry`](HcpProvider::withdraw_entry) |
 //! | `hcp/grants/read-own`, `hcp/grants/relinquish`, `hcp/shares/report` | `verify_grant` (the grant alone) | [`read_own_grant`](HcpProvider::read_own_grant), [`relinquish_grant`](HcpProvider::relinquish_grant), [`report_share`](HcpProvider::report_share) |
@@ -56,13 +57,15 @@ use crate::check::VerifiedGrant;
 use crate::ctx::{HcpCtx, ManagementAuthority, Vid};
 use crate::error::HcpError;
 use crate::model::{ConsentEvidence, GrantId, HoldKey, NoticeId};
+use crate::rules::RuleSetOutcome;
 use crate::token::AccessToken;
 use crate::wire::{
     audit_read, directives_list, directives_remove, directives_set, disclosures_summary,
     entries_confirm, entries_create, entries_get, entries_get_0_3, entries_hard_delete,
     entries_query, entries_restrict_purposes, entries_revise, entries_revise_0_2,
     entries_set_categories, entries_withdraw, entries_withdraw_0_2, export, grants_list,
-    grants_read_own, grants_relinquish, grants_request, grants_revoke, shares_report,
+    grants_read_own, grants_relinquish, grants_request, grants_revoke, rules_list, rules_remove,
+    rules_set, shares_report,
 };
 
 /// The answer of a provider that does not serve an H1 task.
@@ -557,5 +560,44 @@ pub trait HcpProvider: Send + Sync {
     ) -> Result<directives_remove::Response, HcpError> {
         let _ = (ctx, by, payload);
         Err(not_served("hcp/directives/remove"))
+    }
+
+    /// `hcp/rules/set` (HCP 6.3): the Management Client sets a standing rule,
+    /// recording `rule.set`; a live grant every category of which the rules
+    /// now deny is revoked, and the notices that owes are returned for the
+    /// spine to push. Defaults to `internalError`, so adding it breaks no
+    /// other implementation.
+    async fn set_rule(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &rules_set::Payload,
+    ) -> Result<RuleSetOutcome, HcpError> {
+        let _ = (ctx, by, payload);
+        Err(not_served("hcp/rules/set"))
+    }
+
+    /// `hcp/rules/list` (HCP 6.3): every standing rule held. Records nothing.
+    /// Defaults to `internalError`.
+    async fn list_rules(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &rules_list::Payload,
+    ) -> Result<rules_list::Response, HcpError> {
+        let _ = (ctx, by, payload);
+        Err(not_served("hcp/rules/list"))
+    }
+
+    /// `hcp/rules/remove` (HCP 6.3): the Management Client removes a standing
+    /// rule, recording `rule.removed`. Defaults to `internalError`.
+    async fn remove_rule(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &rules_remove::Payload,
+    ) -> Result<rules_remove::Response, HcpError> {
+        let _ = (ctx, by, payload);
+        Err(not_served("hcp/rules/remove"))
     }
 }

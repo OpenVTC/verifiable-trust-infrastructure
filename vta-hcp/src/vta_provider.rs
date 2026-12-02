@@ -14,6 +14,7 @@
 //! | `revoke_grant`, `notice_answered` | [`crate::revoke`], [`crate::notify`] | A5 |
 //! | `query_entries`, `create_entry` | [`crate::query`], [`crate::entries`] | A4 |
 //! | `read_audit`, `disclosures_summary` | [`crate::audit`], [`crate::disclosures`] | A6 |
+//! | `set_rule`, `list_rules`, `remove_rule` | `rules` |
 //! | `set_directive` | [`crate::directives`] | A7 |
 //! | `get_entry`, `revise_entry`, `withdraw_entry` | [`crate::entry_ops`] | H1 |
 //! | `get_entry_managed`, `revise_entry_managed`, `withdraw_entry_managed` | [`crate::entry_ops`] | H0 (management tokens) |
@@ -36,12 +37,14 @@ use crate::provider::{
     ConsentDecision, EntryAuthor, GrantRequest, GrantRequestOutcome, HcpProvider, NoticeAnswer,
     RevokeOutcome,
 };
+use crate::rules::RuleSetOutcome;
 use crate::wire::{
     audit_read, directives_list, directives_remove, directives_set, disclosures_summary,
     entries_confirm, entries_create, entries_get, entries_get_0_3, entries_hard_delete,
     entries_query, entries_restrict_purposes, entries_revise, entries_revise_0_2,
     entries_set_categories, entries_withdraw, entries_withdraw_0_2, export, grants_list,
-    grants_read_own, grants_relinquish, grants_revoke, shares_report,
+    grants_read_own, grants_relinquish, grants_revoke, rules_list, rules_remove, rules_set,
+    shares_report,
 };
 
 /// The VTA's HCP provider: one task module per method group.
@@ -292,5 +295,32 @@ impl HcpProvider for VtaHcp {
         payload: &directives_remove::Payload,
     ) -> Result<directives_remove::Response, HcpError> {
         crate::directives::remove(ctx, by, payload).await
+    }
+
+    async fn set_rule(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &rules_set::Payload,
+    ) -> Result<RuleSetOutcome, HcpError> {
+        crate::rules::set(ctx, by, payload).await
+    }
+
+    async fn list_rules(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &rules_list::Payload,
+    ) -> Result<rules_list::Response, HcpError> {
+        crate::rules::list(ctx, by, payload).await
+    }
+
+    async fn remove_rule(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &rules_remove::Payload,
+    ) -> Result<rules_remove::Response, HcpError> {
+        crate::rules::remove(ctx, by, payload).await
     }
 }

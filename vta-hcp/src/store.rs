@@ -20,6 +20,7 @@
 //! | `hcp_entries` | `entry:<entryId>` | [`EntryRecord`], the current version |
 //! | `hcp_entries` | `version:<entryId>\0<version, 20 digits>` | [`EntryRecord`], a version a revision replaced |
 //! | `hcp_directives` | `directive:<directiveId>` | [`DirectiveRecord`] |
+//! | `hcp_directives` | `rule:<ruleId>` | [`RuleRecord`] |
 //! | `hcp_notices` | `notice:<noticeId>` | [`NoticeRecord`] |
 //! | `hcp_audit_index` | see [`crate::events`] | index rows |
 //!
@@ -34,7 +35,8 @@ use crate::ctx::Vid;
 use crate::error::HcpError;
 use crate::model::{
     ClientRegistration, DirectiveId, DirectiveRecord, EntryId, EntryRecord, GrantId, GrantRecord,
-    HoldKey, HoldRecord, ManagementTokenRecord, NoticeId, NoticeRecord, TokenRecord, Tombstone,
+    HoldKey, HoldRecord, ManagementTokenRecord, NoticeId, NoticeRecord, RuleId, RuleRecord,
+    TokenRecord, Tombstone,
 };
 use crate::token::TokenHash;
 
@@ -73,6 +75,10 @@ fn version_key(id: &EntryId, version: u64) -> String {
 }
 fn directive_key(id: &DirectiveId) -> String {
     format!("directive:{id}")
+}
+
+fn rule_key(id: &RuleId) -> String {
+    format!("rule:{id}")
 }
 fn notice_key(id: &NoticeId) -> String {
     format!("notice:{id}")
@@ -215,6 +221,37 @@ impl HcpStores {
     /// Every directive, oldest first.
     pub async fn all_directives(&self) -> Result<Vec<DirectiveRecord>, HcpError> {
         let mut all: Vec<DirectiveRecord> = all_under(&self.directives, "directive:").await?;
+        all.sort_by(|a, b| {
+            a.created_at()
+                .cmp(&b.created_at())
+                .then_with(|| a.id().cmp(&b.id()))
+        });
+        Ok(all)
+    }
+
+    // ---- standing rules (`hcp_directives`, `rule:`) --------------------------
+
+    /// Store a newly set standing rule; `false` if the id is taken.
+    pub async fn insert_rule(&self, rec: &RuleRecord) -> Result<bool, HcpError> {
+        Ok(self
+            .directives
+            .insert_if_absent(rule_key(&rec.id()), rec)
+            .await?)
+    }
+
+    /// A standing rule.
+    pub async fn rule(&self, id: &RuleId) -> Result<Option<RuleRecord>, HcpError> {
+        Ok(self.directives.get(rule_key(id)).await?)
+    }
+
+    /// Remove a standing rule (HCP 6.3: a removed rule is no longer held).
+    pub async fn remove_rule(&self, id: &RuleId) -> Result<(), HcpError> {
+        Ok(self.directives.remove(rule_key(id)).await?)
+    }
+
+    /// Every standing rule, oldest first.
+    pub async fn all_rules(&self) -> Result<Vec<RuleRecord>, HcpError> {
+        let mut all: Vec<RuleRecord> = all_under(&self.directives, "rule:").await?;
         all.sort_by(|a, b| {
             a.created_at()
                 .cmp(&b.created_at())

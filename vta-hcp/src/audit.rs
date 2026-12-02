@@ -205,6 +205,21 @@ pub(crate) async fn event_json(
             .change
             .as_ref()
             .map(|c| json!({ "from": c.from, "to": c.to })),
+        // HCP 8.1, 8.2: `rule.set` and `rule.removed` record `ruleId`,
+        // `operators`, `requires`, `categories` and `setBy`.
+        HcpEventKind::RuleSet | HcpEventKind::RuleRemoved => e.rule.as_ref().map(|r| {
+            let mut data = json!({ "ruleId": r.rule_id.as_str(), "setBy": r.set_by });
+            if !r.operators.is_empty() {
+                data["operators"] = json!(r.operators);
+            }
+            if !r.requires.is_empty() {
+                data["requires"] = json!(r.requires);
+            }
+            if !e.categories.is_empty() {
+                data["categories"] = json!(e.categories);
+            }
+            data
+        }),
         // HCP 8.2: `directive.set` records `directiveId`, `action`, `effect`,
         // `categories`, `operators` and `setBy`; never the `text`.
         HcpEventKind::DirectiveSet | HcpEventKind::DirectiveRemoved => {

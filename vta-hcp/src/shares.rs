@@ -9,7 +9,8 @@
 //!   authorization detail covering it (one of its categories) carries
 //!   `onwardSharing`, names `purpose` among its purposes, and admits the
 //!   recipient's `domain`: within `domains` where present (the domain itself
-//!   or a subdomain), and in none of `notTo`. Every entry must be one the
+//!   or a subdomain), and in none of `notTo`, which the standing rules keep
+//!   current (HCP 6.3, [`crate::rules::not_to`]). Every entry must be one the
 //!   grant disclosed to the client and still `active` (HCP 7.4). The provider
 //!   decides from its own state; the report is not proof.
 //! - HCP 5.2.8, 8.1: `context.shared` is recorded either way, before the
@@ -45,6 +46,7 @@ fn detail_allows(
     entry: &EntryRecord,
     purpose: &str,
     domain: &str,
+    rules: &[crate::model::RuleRecord],
 ) -> bool {
     let entry_categories = entry.categories();
     let covers = detail
@@ -63,7 +65,12 @@ fn detail_allows(
         .not_to
         .as_ref()
         .is_some_and(|ds| ds.iter().any(|d| within(domain, &d.to_string())));
-    covers && purpose_ok && domain_in && !domain_barred
+    // HCP 6.3: an operator a standing rule denies any of the detail's
+    // categories is in its `notTo` from the moment the rule is set.
+    let rule_barred = crate::rules::not_to(rules, detail.categories.iter().map(|c| c.as_str()))
+        .iter()
+        .any(|d| within(domain, d));
+    covers && purpose_ok && domain_in && !domain_barred && !rule_barred
 }
 
 /// [`HcpProvider::report_share`](crate::HcpProvider::report_share) (H1).
@@ -82,12 +89,13 @@ pub async fn report(
         entries.push(e.filter(EntryRecord::is_active));
     }
     let access = &grant.record().grant.access;
+    let rules = ctx.stores().all_rules().await?;
     let permitted = !entries.is_empty()
         && entries.iter().all(|e| {
             e.as_ref().is_some_and(|entry| {
                 access
                     .iter()
-                    .any(|d| detail_allows(d, entry, &purpose, &domain))
+                    .any(|d| detail_allows(d, entry, &purpose, &domain, &rules))
             })
         });
     let categories: BTreeSet<String> = entries

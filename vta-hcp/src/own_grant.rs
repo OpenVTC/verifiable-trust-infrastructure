@@ -43,8 +43,10 @@ pub async fn read_own(
         .flat_map(|d| d.categories.iter().map(|c| c.as_str().to_owned()))
         .collect();
     let directives = crate::directives::for_client(ctx, grant.client(), &categories).await?;
-    let grant_json = serde_json::to_value(&record.grant)
+    let mut grant_json = serde_json::to_value(&record.grant)
         .map_err(|e| HcpError::Internal(format!("stored grant: {e}")))?;
+    // HCP 6.3: `notTo` kept current with the standing rules.
+    crate::rules::with_current_not_to(&mut grant_json, &ctx.stores().all_rules().await?);
     let response: Value = json!({ "grant": grant_json, "directives": directives });
     serde_json::from_value(response)
         .map_err(|e| HcpError::Internal(format!("read-own response: {e}")))
