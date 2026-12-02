@@ -6918,6 +6918,29 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            uris::TASK_HCP_IMPORT_0_1,
+            (
+                json!({ "dryRun": true, "export": {
+                    "@context": ["https://hcp.example/contexts/v2"],
+                    "type": "ContextExport",
+                    "schema": "https://hcp.example/spec/export/2.0",
+                    "subject": { "id": "urn:x:subject" },
+                    "exportedBy": "did:key:z6MkProvider",
+                    "exportedAt": TS,
+                    "entries": [],
+                    "rules": [],
+                }}),
+                parses::<hcp::import::v0_1::Payload>,
+                validates::<hcp::import::v0_1::Payload>,
+            ),
+            (
+                json!({ "outcomes": [
+                    { "id": fixtures::ENTRY_ID, "outcome": "rejected", "reason": "id held with different content" },
+                ], "dryRun": true }),
+                parses::<hcp::import::v0_1::Response>,
+            ),
+        ),
+        (
             uris::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
             (
                 json!({ "entryId": fixtures::ENTRY_ID }),

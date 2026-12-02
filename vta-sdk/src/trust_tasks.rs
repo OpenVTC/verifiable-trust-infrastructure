@@ -3204,6 +3204,11 @@ pub const TASK_HCP_SHARES_REPORT_0_1: &str =
 pub const TASK_HCP_EXPORT_0_1: &str =
     <vti_specs::hcp::export::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `hcp/import/0.1` — the Management Client loads an HCP export into the
+/// person's instance, one outcome per entry (HCP 5.4.3).
+pub const TASK_HCP_IMPORT_0_1: &str =
+    <vti_specs::hcp::import::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `hcp/entries/hard-delete/0.1` — the Management Client erases an entry and
 /// every version (HCP 5.4.2).
 pub const TASK_HCP_ENTRIES_HARD_DELETE_0_1: &str =
@@ -3265,6 +3270,7 @@ pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_RELINQUISH_0_1,
     TASK_HCP_SHARES_REPORT_0_1,
     TASK_HCP_EXPORT_0_1,
+    TASK_HCP_IMPORT_0_1,
     TASK_HCP_ENTRIES_HARD_DELETE_0_1,
     TASK_HCP_ENTRIES_CONFIRM_0_1,
     TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
@@ -3787,6 +3793,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_HCP_GRANTS_RELINQUISH_0_1,
     TASK_HCP_SHARES_REPORT_0_1,
     TASK_HCP_EXPORT_0_1,
+    TASK_HCP_IMPORT_0_1,
     TASK_HCP_ENTRIES_HARD_DELETE_0_1,
     TASK_HCP_ENTRIES_CONFIRM_0_1,
     TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
@@ -3862,7 +3869,7 @@ mod tests {
     /// all pinned versions.
     #[test]
     fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
-        assert_eq!(HCP_URIS.len(), 29);
+        assert_eq!(HCP_URIS.len(), 30);
         for uri in HCP_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(

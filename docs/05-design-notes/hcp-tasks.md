@@ -283,6 +283,30 @@ by raising a count or growing an allowlist.
     `vta-sdk/src/{trust_tasks,retry_safety}.rs`, `vti-mcp-common/src/guard.rs`.
   - Breaking: `HcpEventKind::ContextExported` changes the type of
     `HcpEventKind::ALL` (`[Self; 10]`).
+
+- [x] **Import — `hcp/import/0.1`, pulled forward from V2.** *(V1, 2026-12-02. `vta_hcp::import`; tests in `vta-hcp/src/import_tests.rs` and the spine's `hcp_tests.rs`.)*
+  - Acceptance: the Management Client (DID-proven or with a Management
+    Client token) imports an export over DIDComm. The whole export is read
+    first; a rule with neither `operators` nor `requires` refuses it with
+    nothing written. One outcome per entry: a `deleted` entry and an exact
+    duplicate `skipped`, an `id` held with other content or an entry this VTA
+    does not accept `rejected`, the rest `imported` with their provenance as
+    exported. `categoryMap` replacements record `context.recategorized`;
+    standing rules and directives are applied as the person's own. One
+    `context.imported` lists each entry and its outcome, recorded before
+    anything is written. A dry run changes and records nothing. A Context
+    Client's token and a caller without the admin role are
+    `permissionDenied`. Export, import into a fresh VTA, export again: the
+    same entries, rules and directives.
+  - Verify: `cargo nextest run -p vta-hcp import`; `cargo nextest run -p
+    vta-service --features hcp hcp`.
+  - Files: `vti-specs-hcp` (the pin), `vta-hcp/src/{import,import_tests,
+    model,entries,refs,events,audit,rules,provider,vta_provider,lib}.rs`,
+    `vta-service/src/trust_tasks/{hcp,hcp_tests,mod,conformance}.rs`,
+    `vta-sdk/src/{trust_tasks,retry_safety}.rs`, `vti-mcp-common/src/guard.rs`.
+  - Breaking: `HcpEventKind::ContextImported` changes the type of
+    `HcpEventKind::ALL` (`[Self; 18]`); `EntryAuthorRecord::Imported` is a
+    new variant of a `#[non_exhaustive]` enum.
   - Deps: H1, management tokens.
 
 

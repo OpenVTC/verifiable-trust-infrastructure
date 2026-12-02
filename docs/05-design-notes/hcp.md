@@ -154,6 +154,7 @@ in more detail; `vta-service/CLAUDE.md` ("HCP provider") keeps the spine's.
 | A8 | No token in the duplicate-execution record, the idempotency cache or a log | `trust_tasks::hcp::{response_carries_token, reissued_on_redelivery, carries_token}`; `vta_sdk::retry_safety`; `hcp_token_census` |
 | A8 | Discovery lists the seven served tasks (six in V0, `directives/set` with A7) with the feature and none without; `vta_call` refuses `hcp/*` (§9.4) | `trust_tasks::hcp_tests::hcp_9_4_*`; `vti_mcp_common::guard::never_bridged` |
 | entry governance | `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}` (pulled forward from V2) from the Management Client only, by `entryId`, in any status; a hard delete erases the entry and every version, never returned again, a second one the same `permissionDenied` as an unknown entry; confirm, set-categories and restrict-purposes make no new version, `hcp:versionConflict` on a stale `expectedVersion` after the authorization checks; the person's purpose narrowing honoured with the asserter's list by query and get; each event before the change, failing closed (HCP 5.4.2, 3.8, 4.2.1, 4.2.6) | `vta_hcp::entry_governance`; `trust_tasks::hcp::handle_entries_{hard_delete,confirm,set_categories,restrict_purposes}` |
+| import | `hcp/import` (pulled forward from V2) from the Management Client only; the whole export read first (a rule with neither `operators` nor `requires` refuses it); one outcome per entry, never overwriting; provenance as exported; `categoryMap` replacements as `context.recategorized`; rules and directives applied as the person's own; `context.imported` and the rest before anything is written, failing closed; a dry run changes nothing (HCP 5.4.3) | `vta_hcp::import::import`; `trust_tasks::hcp::handle_import` |
 | export | `hcp/export` (pulled forward from V2) from the Management Client only (a Context Client's token refused, the agent refused at the ACL); every entry in every state with its `id`, `excludeDeleted`, superseded versions and the audit log only where asked (`options` always says which), the directives, the standing rules, and `delegations` `[]` (none held); one document under 14 MiB, else `hcp/export:tooLarge` with nothing recorded; `context.exported` with the options, before the answer, failing closed (HCP 5.4.1) | `vta_hcp::export::{export, export_within}`; `trust_tasks::hcp::handle_export` |
 | lists | `hcp/grants/list` (pulled forward from V2): the Management Client is listed every grant by its status now, paged by a cursor bound to the status; a Context Client's own token lists its own grant alone, delegation withheld (question 19); no event. `hcp/directives/{list,remove}`: the Management Client only; the list is every directive held; a removal records `directive.removed` first, failing closed, never the `text`; an unknown or removed directive is `permissionDenied` (question 27) | `vta_hcp::grant_list::{list, list_own}`, `vta_hcp::directives::{list, remove}`; `trust_tasks::hcp::{handle_grants_list, handle_directives_list, handle_directives_remove}` |
 | A7 | `hcp/directives/set` from the Management Client only; `directive.set` recorded first, failing closed, never the `text`; every query result carries the directives whose operators and categories apply (HCP 6.4) | `vta_hcp::directives::{set, for_client, operator_matches}`; `trust_tasks::hcp::handle_directives_set` |
@@ -712,6 +713,32 @@ sequenceDiagram
   VTA holds none yet); superseded versions and the audit log only where asked. The
   export's own `context.exported` is recorded after it is built, so it is not
   in the `audit` it carries.
+- **Import** (HCP 5.4.3) is served with `hcp/import`, pulled forward from V2
+  beside export, for the Management Client only. The whole export is read
+  before anything is written (a standing rule with neither `operators` nor
+  `requires` refuses it, `malformedRequest`); then one outcome per entry, in
+  the export's order: `skipped` for a `deleted` entry (omitted, never
+  reinstated) and for an exact duplicate of one held; `rejected` for an `id`
+  held with other content (never overwritten, and the `reason` says only
+  that) and for an entry this VTA does not accept (entry 2.0 only, so no v1
+  conversion and never `converted`; `person-declared` only; no evidence or
+  relationships, so a content credential is never loaded unverified; and a
+  record that would not render as a complete `Entry`); `imported` otherwise.
+  An imported entry keeps its version, assertion and exported provenance,
+  confirmation records included (`EntryAuthorRecord::Imported`); its
+  `subject` is the person as this Management Client sees them, and an
+  export's `classification.permittedPurposes` becomes the person's narrowing.
+  The VTA declares no category list, so `categoryMap` only replaces what it
+  names, each change a `context.recategorized`. Standing rules and directives
+  are applied as the person's own (`rule.set`, `directive.set`), each under
+  its own id, never over one held, and a rule may end a grant as
+  `hcp/rules/set` does; delegations are not established, and an export's
+  audit log and superseded versions are not loaded. `context.imported`,
+  listing each entry's `id` and outcome, and the other events are recorded
+  before anything is written, failing closed; a dry run records nothing.
+  The task's 16 MiB request bound is above what the VTA's transports carry
+  today (the REST body cap is 1 MB, and a mediator caps a message), so a large
+  export is refused before it reaches the provider.
 - **Entry governance** (HCP 5.4.2, 3.8, 4.2.1, 4.2.6) is served with
   `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}`,
   pulled forward from V2, for the Management Client only. A hard delete

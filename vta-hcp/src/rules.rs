@@ -196,7 +196,7 @@ async fn refuse<T>(
 }
 
 /// The facts a `rule.*` event records of `rule`.
-fn facts(rule: &rules_set::StandingRule) -> (RuleFacts, Vec<String>) {
+pub(crate) fn facts(rule: &rules_set::StandingRule) -> (RuleFacts, Vec<String>) {
     let operators = rule
         .operators
         .iter()

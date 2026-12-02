@@ -89,6 +89,7 @@ pub mod error;
 pub mod events;
 pub mod export;
 pub mod grant_list;
+pub mod import;
 pub mod management;
 pub mod model;
 pub mod notify;
@@ -120,6 +121,8 @@ mod entry_ops_tests;
 mod export_tests;
 #[cfg(test)]
 mod grant_list_tests;
+#[cfg(test)]
+mod import_tests;
 #[cfg(test)]
 mod management_tests;
 #[cfg(test)]
@@ -182,6 +185,8 @@ pub mod wire {
     pub use vti_specs_hcp::hcp::grants::request::v0_1 as grants_request;
     pub use vti_specs_hcp::hcp::grants::revoke::v0_1 as grants_revoke;
     pub use vti_specs_hcp::hcp::grants::revoked::v0_1 as grants_revoked;
+    /// `hcp/import/0.1`: the Management Client loads an HCP export.
+    pub use vti_specs_hcp::hcp::import::v0_1 as import;
     pub use vti_specs_hcp::hcp::rules::list::v0_1 as rules_list;
     pub use vti_specs_hcp::hcp::rules::remove::v0_1 as rules_remove;
     pub use vti_specs_hcp::hcp::rules::set::v0_1 as rules_set;

@@ -131,6 +131,7 @@ use vti_specs::hcp::grants::read_own::v0_1 as grants_read_own;
 use vti_specs::hcp::grants::relinquish::v0_1 as grants_relinquish;
 use vti_specs::hcp::grants::request::v0_1 as grants_request;
 use vti_specs::hcp::grants::revoke::v0_1 as grants_revoke;
+use vti_specs::hcp::import::v0_1 as import;
 use vti_specs::hcp::rules::list::v0_1 as rules_list;
 use vti_specs::hcp::rules::remove::v0_1 as rules_remove;
 use vti_specs::hcp::rules::set::v0_1 as rules_set;
@@ -146,8 +147,8 @@ use vta_sdk::trust_tasks::{
     TASK_HCP_ENTRIES_WITHDRAW_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_2, TASK_HCP_EXPORT_0_1,
     TASK_HCP_GRANTS_LIST_0_1, TASK_HCP_GRANTS_READ_OWN_0_1, TASK_HCP_GRANTS_RELINQUISH_0_1,
     TASK_HCP_GRANTS_REQUEST_0_1, TASK_HCP_GRANTS_REVOKE_0_1, TASK_HCP_GRANTS_REVOKED_0_1,
-    TASK_HCP_RULES_LIST_0_1, TASK_HCP_RULES_REMOVE_0_1, TASK_HCP_RULES_SET_0_1,
-    TASK_HCP_SHARES_REPORT_0_1,
+    TASK_HCP_IMPORT_0_1, TASK_HCP_RULES_LIST_0_1, TASK_HCP_RULES_REMOVE_0_1,
+    TASK_HCP_RULES_SET_0_1, TASK_HCP_SHARES_REPORT_0_1,
 };
 
 use crate::auth::AuthClaims;
@@ -248,6 +249,7 @@ pub(crate) fn carries_token(type_uri: &str) -> bool {
         TASK_HCP_GRANTS_RELINQUISH_0_1,
         TASK_HCP_SHARES_REPORT_0_1,
         TASK_HCP_EXPORT_0_1,
+        TASK_HCP_IMPORT_0_1,
         TASK_HCP_ENTRIES_HARD_DELETE_0_1,
         TASK_HCP_ENTRIES_CONFIRM_0_1,
         TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
@@ -315,6 +317,7 @@ fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
         u if u == TASK_HCP_GRANTS_RELINQUISH_0_1 => Some(HcpEventKind::GrantRevoked),
         u if u == TASK_HCP_SHARES_REPORT_0_1 => Some(HcpEventKind::ContextShared),
         u if u == TASK_HCP_EXPORT_0_1 => Some(HcpEventKind::ContextExported),
+        u if u == TASK_HCP_IMPORT_0_1 => Some(HcpEventKind::ContextImported),
         u if u == TASK_HCP_ENTRIES_HARD_DELETE_0_1 => Some(HcpEventKind::ContextHardDeleted),
         u if u == TASK_HCP_ENTRIES_CONFIRM_0_1 => Some(HcpEventKind::ContextConfirmed),
         u if u == TASK_HCP_ENTRIES_SET_CATEGORIES_0_1 => Some(HcpEventKind::ContextRecategorized),
@@ -1689,6 +1692,63 @@ pub(super) async fn handle_export(
     };
     match state.hcp.provider.export(&ctx, &by, &payload).await {
         Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// `hcp/import/0.1` (HCP 5.4.3): the Management Client loads an HCP export
+/// into the person's instance — by its proof alone, or a Management Client
+/// token. The provider reads the export from the payload as received (never a
+/// generated type, which would normalise what it parses); a standing rule the
+/// import applies may end a grant, whose notice is sent as `hcp/rules/set`'s
+/// is.
+pub(super) async fn handle_import(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: import::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    let by = match governance(
+        state,
+        auth,
+        &ctx,
+        &doc,
+        payload.access_token.as_ref().map(|t| t.as_str()),
+    )
+    .await
+    {
+        Ok(by) => by,
+        Err(out) => return out,
+    };
+    match state
+        .hcp
+        .provider
+        .import(&ctx, &by, &payload, &doc.payload)
+        .await
+    {
+        Ok(outcome) => {
+            for plan in &outcome.notices {
+                match send_notice(state, plan).await {
+                    Ok(push) => tracing::info!(
+                        notice = %plan.notice_id,
+                        push = %push,
+                        "hcp revocation notice queued (an imported standing rule ended the grant)"
+                    ),
+                    Err(e) => tracing::warn!(
+                        notice = %plan.notice_id,
+                        error = %e,
+                        "hcp revocation notice not queued; the push sweep queues it again"
+                    ),
+                }
+            }
+            success_response(&doc, outcome.response)
+        }
         Err(e) => to_wire(&doc, &e),
     }
 }

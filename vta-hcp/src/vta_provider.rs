@@ -21,6 +21,7 @@
 //! | `read_own_grant`, `relinquish_grant` | [`crate::own_grant`] | H1 |
 //! | `report_share` | [`crate::shares`] | H1 |
 //! | `export` | [`crate::export`] | export, pulled forward from V2 |
+//! | `import` | [`crate::import`] | import, pulled forward from V2 |
 //! | `list_grants`, `list_own_grant` | [`crate::grant_list`] | grants/list, pulled forward from V2 |
 //! | `list_directives`, `remove_directive` | [`crate::directives`] | directives/{list,remove}, pulled forward from V2 |
 //!
@@ -32,6 +33,7 @@ use async_trait::async_trait;
 use crate::check::VerifiedGrant;
 use crate::ctx::{HcpCtx, ManagementAuthority};
 use crate::error::HcpError;
+use crate::import::ImportOutcome;
 use crate::model::{HoldKey, NoticeId};
 use crate::provider::{
     ConsentDecision, EntryAuthor, GrantRequest, GrantRequestOutcome, HcpProvider, NoticeAnswer,
@@ -43,7 +45,7 @@ use crate::wire::{
     entries_confirm, entries_create, entries_get, entries_get_0_3, entries_hard_delete,
     entries_query, entries_restrict_purposes, entries_revise, entries_revise_0_2,
     entries_set_categories, entries_withdraw, entries_withdraw_0_2, export, grants_list,
-    grants_read_own, grants_relinquish, grants_revoke, rules_list, rules_remove, rules_set,
+    grants_read_own, grants_relinquish, grants_revoke, import, rules_list, rules_remove, rules_set,
     shares_report,
 };
 
@@ -223,6 +225,16 @@ impl HcpProvider for VtaHcp {
         payload: &export::Payload,
     ) -> Result<export::Response, HcpError> {
         crate::export::export(ctx, by, payload).await
+    }
+
+    async fn import(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &import::Payload,
+        received: &serde_json::Value,
+    ) -> Result<ImportOutcome, HcpError> {
+        crate::import::import(ctx, by, payload, received).await
     }
 
     async fn hard_delete_entry(
