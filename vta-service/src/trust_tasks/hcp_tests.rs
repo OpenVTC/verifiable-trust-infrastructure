@@ -305,6 +305,9 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
         uris::TASK_HCP_ENTRIES_CONFIRM_0_1,
         uris::TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
         uris::TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
+        uris::TASK_HCP_GRANTS_LIST_0_1,
+        uris::TASK_HCP_DIRECTIVES_LIST_0_1,
+        uris::TASK_HCP_DIRECTIVES_REMOVE_0_1,
     ];
     let mut served_sorted = served.clone();
     served_sorted.sort_unstable();
@@ -360,7 +363,8 @@ async fn hcp_9_4_the_agent_discovers_the_served_hcp_tasks() {
 /// hcp.md §4.3: exactly the agent-sent tasks are admitted with no ACL entry —
 /// `grants/request`, the token-carrying context tasks (`entries/query`, H1's
 /// six, and `entries/{get,revise,withdraw}/0.2`, which carry a token when the
-/// agent sends them) and the notice's acknowledgement.
+/// agent sends them), `grants/list` (its own token lists its own grant,
+/// question 19) and the notice's acknowledgement.
 #[test]
 fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
     let admitted: Vec<String> = vta_sdk::trust_tasks::HCP_URIS
@@ -384,6 +388,7 @@ fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
             uris::TASK_HCP_GRANTS_READ_OWN_0_1.to_string(),
             uris::TASK_HCP_GRANTS_RELINQUISH_0_1.to_string(),
             uris::TASK_HCP_SHARES_REPORT_0_1.to_string(),
+            uris::TASK_HCP_GRANTS_LIST_0_1.to_string(),
         ]
     );
     assert!(!is_public_task(uris::TASK_HCP_GRANTS_REQUEST_0_1));
@@ -3490,4 +3495,127 @@ fn hcp_h1_tasks_carry_tokens() {
     ] {
         assert!(hcp::carries_token(u), "{u}");
     }
+}
+
+/// HCP 9.4.6 (the suite's `hcp/grants/list`, question 19): Keyring, DID-proven
+/// with no token, is listed the person's grants over DIDComm; the agent,
+/// presenting its own token over TSP, is listed its own grant alone. Neither
+/// records an event, and no answer carries a token.
+#[tokio::test]
+async fn hcp_9_4_6_keyring_lists_every_grant_and_the_agent_only_its_own() {
+    let vta = vta().await;
+    let (token_a, grant_a) = grant(&vta, "urn:uuid:thread-list-a").await;
+    let (_, grant_b) = grant(&vta, "urn:uuid:thread-list-b").await;
+    let before = index(&vta).await.len();
+
+    let doc = document(&vta, ADMIN, uris::TASK_HCP_GRANTS_LIST_0_1, json!({}), None);
+    let reply = didcomm(&vta, ADMIN, &doc).await;
+    assert!(code(&reply).is_none(), "list: {reply}");
+    let mut got: Vec<&str> = reply["payload"]["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["grantId"].as_str().unwrap())
+        .collect();
+    got.sort_unstable();
+    let mut want = vec![grant_a.as_str(), grant_b.as_str()];
+    want.sort_unstable();
+    assert_eq!(got, want);
+
+    let doc = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_GRANTS_LIST_0_1,
+        json!({ "accessToken": token_a }),
+        None,
+    );
+    let reply = tsp(&vta, AGENT, &doc).await;
+    assert!(code(&reply).is_none(), "own list: {reply}");
+    let grants = reply["payload"]["grants"].as_array().unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0]["grantId"], grant_a.as_str());
+    assert!(!reply.to_string().contains(&token_a));
+    assert_eq!(index(&vta).await.len(), before, "a read records no event");
+}
+
+/// HCP 6.4, 9.4.15 (the suite's `hcp/directives/{list,remove}`): Keyring sets,
+/// lists and removes a directive over DIDComm; `directive.removed` is recorded;
+/// an unknown or already-removed directive, and a caller without the admin
+/// role, are `permissionDenied`.
+#[tokio::test]
+async fn hcp_6_4_keyring_lists_and_removes_its_directives() {
+    let vta = vta().await;
+    let set = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_DIRECTIVES_SET_0_1,
+        json!({ "action": "share", "effect": "deny", "text": "Never share my preferences." }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &set).await;
+    let id = reply["payload"]["directive"]["directiveId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("set: {reply}"))
+        .to_owned();
+
+    let list = || {
+        document(
+            &vta,
+            ADMIN,
+            uris::TASK_HCP_DIRECTIVES_LIST_0_1,
+            json!({}),
+            None,
+        )
+    };
+    let reply = didcomm(&vta, ADMIN, &list()).await;
+    assert!(code(&reply).is_none(), "list: {reply}");
+    assert_eq!(
+        reply["payload"]["directives"][0]["directiveId"],
+        id.as_str()
+    );
+
+    let doc = document(
+        &vta,
+        READER,
+        uris::TASK_HCP_DIRECTIVES_LIST_0_1,
+        json!({}),
+        None,
+    );
+    assert_eq!(
+        code(&didcomm(&vta, READER, &doc).await),
+        Some("permissionDenied")
+    );
+
+    let remove = || {
+        document(
+            &vta,
+            ADMIN,
+            uris::TASK_HCP_DIRECTIVES_REMOVE_0_1,
+            json!({ "directiveId": id }),
+            None,
+        )
+    };
+    let reply = didcomm(&vta, ADMIN, &remove()).await;
+    assert!(code(&reply).is_none(), "remove: {reply}");
+    assert_eq!(reply["payload"], json!({}));
+    let reply = didcomm(&vta, ADMIN, &list()).await;
+    assert!(
+        reply["payload"]["directives"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        index(&vta)
+            .await
+            .iter()
+            .any(|r| r.event.kind == HcpEventKind::DirectiveRemoved
+                && r.event.outcome == EventOutcome::Success)
+    );
+
+    // A new document naming it again: it is no longer held (question 27).
+    assert_eq!(
+        code(&didcomm(&vta, ADMIN, &remove()).await),
+        Some("permissionDenied")
+    );
 }

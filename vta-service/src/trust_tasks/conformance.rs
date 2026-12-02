@@ -6781,6 +6781,47 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            uris::TASK_HCP_GRANTS_LIST_0_1,
+            (
+                json!({ "status": "active", "limit": 50 }),
+                parses::<hcp::grants::list::v0_1::Payload>,
+                validates::<hcp::grants::list::v0_1::Payload>,
+            ),
+            (
+                json!({ "grants": [grant.clone()] }),
+                parses::<hcp::grants::list::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_DIRECTIVES_LIST_0_1,
+            (
+                json!({}),
+                parses::<hcp::directives::list::v0_1::Payload>,
+                validates::<hcp::directives::list::v0_1::Payload>,
+            ),
+            (
+                json!({ "directives": [{
+                    "directiveId": "urn:uuid:d5f7b9c1-3e2a-4d6f-8b0e-2c4a6e8f0b19",
+                    "action": "share",
+                    "effect": "deny",
+                    "text": "Never pass my health context to another agent.",
+                    "categories": ["health_context"],
+                    "setBy": "context-subject",
+                    "createdAt": "2026-11-25T12:00:01Z",
+                }]}),
+                parses::<hcp::directives::list::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_DIRECTIVES_REMOVE_0_1,
+            (
+                json!({ "directiveId": "urn:uuid:d5f7b9c1-3e2a-4d6f-8b0e-2c4a6e8f0b19" }),
+                parses::<hcp::directives::remove::v0_1::Payload>,
+                validates::<hcp::directives::remove::v0_1::Payload>,
+            ),
+            (json!({}), parses::<hcp::directives::remove::v0_1::Response>),
+        ),
+        (
             uris::TASK_HCP_GRANTS_RELINQUISH_0_1,
             (
                 json!({ "grantId": fixtures::GRANT_ID, "accessToken": TOKEN }),

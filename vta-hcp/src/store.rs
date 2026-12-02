@@ -196,6 +196,22 @@ impl HcpStores {
         Ok(self.directives.get(directive_key(id)).await?)
     }
 
+    /// Forget a directive (`hcp/directives/remove`); `false` if it was not
+    /// held, a concurrent removal having taken it first.
+    pub async fn remove_directive(&self, id: &DirectiveId) -> Result<bool, HcpError> {
+        let key = directive_key(id);
+        if self
+            .directives
+            .get::<DirectiveRecord>(key.clone())
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        self.directives.remove(key).await?;
+        Ok(true)
+    }
+
     /// Every directive, oldest first.
     pub async fn all_directives(&self) -> Result<Vec<DirectiveRecord>, HcpError> {
         let mut all: Vec<DirectiveRecord> = all_under(&self.directives, "directive:").await?;

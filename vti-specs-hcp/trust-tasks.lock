@@ -9,6 +9,18 @@ type_uri = "https://trusttasks.org/spec/hcp/audit/read/0.1"
 digest = "sha256:6fddb4cbe14275fe38a44230b2dec294581d1553cb1e8e1594e6488928cb6b51"
 
 [[task]]
+slug = "hcp/directives/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/directives/list/0.1"
+digest = "sha256:1f993e630d64c3546f8c8d669756aed7f03fb9604d692209655d9047d6441eda"
+
+[[task]]
+slug = "hcp/directives/remove"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/directives/remove/0.1"
+digest = "sha256:cddcfdf5ca0f684f5515b98a9a1bafbeaf3c9f8191b86c42548a9eb66303f055"
+
+[[task]]
 slug = "hcp/directives/set"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/directives/set/0.1"
@@ -103,6 +115,12 @@ slug = "hcp/export"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/export/0.1"
 digest = "sha256:feeb1eb8b131ca8dd8e0dd27d5158c3a8472431821028182b78499a50a7a7189"
+
+[[task]]
+slug = "hcp/grants/list"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/grants/list/0.1"
+digest = "sha256:812f6fa3dcf649f6c324f1cb03c412e28a712a2b5a48690ea85f9c33aa08b190"
 
 [[task]]
 slug = "hcp/grants/read-own"

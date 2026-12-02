@@ -18,6 +18,7 @@
 //! | `grant.revoked` | `hcp.grant.revoked` | A5 |
 //! | `revocation.notified` | `hcp.revocation.notified` | A5, `delivered` or `abandoned` |
 //! | `directive.set` | `hcp.directive.set` | A7 |
+//! | `directive.removed` | `hcp.directive.removed` | `hcp/directives/remove` |
 //!
 //! This module is the single source: no other module names an `hcp.*` action
 //! as a literal, and [`HcpEventKind::ALL`] is the census of them.
@@ -88,11 +89,13 @@ pub enum HcpEventKind {
     ContextRestricted,
     /// `context.hardDeleted` (HCP 5.4.2, 8.1).
     ContextHardDeleted,
+    /// `directive.removed` (HCP 6.4, 8.1).
+    DirectiveRemoved,
 }
 
 impl HcpEventKind {
     /// Every kind, in HCP 8.1's order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::GrantIssued,
         Self::ContextRead,
         Self::ContextCreated,
@@ -107,6 +110,7 @@ impl HcpEventKind {
         Self::ContextRecategorized,
         Self::ContextRestricted,
         Self::ContextHardDeleted,
+        Self::DirectiveRemoved,
     ];
 
     /// The HCP 8.1 name, as `hcp/audit/read` reports it (`eventType`).
@@ -127,6 +131,7 @@ impl HcpEventKind {
             Self::ContextRecategorized => "context.recategorized",
             Self::ContextRestricted => "context.restricted",
             Self::ContextHardDeleted => "context.hardDeleted",
+            Self::DirectiveRemoved => "directive.removed",
         }
     }
 
@@ -148,6 +153,7 @@ impl HcpEventKind {
             Self::ContextRecategorized => "hcp.context.recategorized",
             Self::ContextRestricted => "hcp.context.restricted",
             Self::ContextHardDeleted => "hcp.context.hardDeleted",
+            Self::DirectiveRemoved => "hcp.directive.removed",
         }
     }
 
@@ -536,7 +542,8 @@ impl DisclosedEntry {
     }
 }
 
-/// What a `directive.set` event records of the directive (HCP 8.1, 8.2):
+/// What a `directive.set` or `directive.removed` event records of the
+/// directive (HCP 8.1, 8.2):
 /// `directiveId`, `action`, `effect`, `operators` and `setBy`, the categories
 /// riding on the event's own `categories`. Never the `text`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

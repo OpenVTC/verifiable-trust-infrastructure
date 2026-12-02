@@ -41,6 +41,8 @@ pub(crate) enum Pager {
     Audit,
     /// `hcp/disclosures/summary`.
     Summary,
+    /// `hcp/grants/list`.
+    Grants,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

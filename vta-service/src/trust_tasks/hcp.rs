@@ -36,7 +36,8 @@
 //! | `hcp/entries/create` with no `accessToken` | Keyring, the admin DID | the admin role through `act_scope()`, then [`ManagementAuthority::from_enrolled_admin`] against the resolved Management Client ([`management_client`], hcp.md §4.4) |
 //! | `hcp/entries/create` with an `accessToken` | a client under a grant, or Keyring with a Management Client token | the per-request check, or [`management_by_token`] |
 //! | `hcp/entries/{get,revise,withdraw}` | the agent client under a grant, or Keyring with a Management Client token (by `entryId`) | the per-request check, or [`management_by_token`] |
-//! | `hcp/grants/revoke`, `hcp/audit/read`, `hcp/disclosures/summary`, `hcp/directives/set`, `hcp/export` | Keyring, the admin DID | the admin role and [`ManagementAuthority`] against the resolved Management Client — the DID a held request is put to, and no other admin — proven by the request alone, or by a Management Client token in `accessToken` ([`management_by_token`]); a Context Client's token is refused |
+//! | `hcp/grants/revoke`, `hcp/audit/read`, `hcp/disclosures/summary`, `hcp/directives/{set,list,remove}`, `hcp/export` | Keyring, the admin DID | the admin role and [`ManagementAuthority`] against the resolved Management Client — the DID a held request is put to, and no other admin — proven by the request alone, or by a Management Client token in `accessToken` ([`management_by_token`]); a Context Client's token is refused |
+//! | `hcp/grants/list` | Keyring, or the agent client under its own token | as the row above for Keyring; a Context Client's own token is checked as for `hcp/grants/read-own` and lists its own grant alone (the suite's question 19), so the agent is admitted beside its other tasks ([`is_context_client_task`]) |
 //!
 //! The agent client holds no ACL entry: an entry confers authority under
 //! VTI-ACL-001, and its authority is meant to be the grant and nothing else.
@@ -106,6 +107,8 @@ use vta_hcp::{
     AccessToken, HcpCtx, HcpError, ManagementAuthority, RefusalCode, RequestOrigin, Transport, Vid,
 };
 use vti_specs::hcp::audit::read::v0_1 as audit_read;
+use vti_specs::hcp::directives::list::v0_1 as directives_list;
+use vti_specs::hcp::directives::remove::v0_1 as directives_remove;
 use vti_specs::hcp::directives::set::v0_1 as directives_set;
 use vti_specs::hcp::disclosures::summary::v0_1 as disclosures_summary;
 use vti_specs::hcp::entries::confirm::v0_1 as entries_confirm;
@@ -123,6 +126,7 @@ use vti_specs::hcp::entries::set_categories::v0_1 as entries_set_categories;
 use vti_specs::hcp::entries::withdraw::v0_1 as entries_withdraw;
 use vti_specs::hcp::entries::withdraw::v0_2 as entries_withdraw_0_2;
 use vti_specs::hcp::export::v0_1 as export;
+use vti_specs::hcp::grants::list::v0_1 as grants_list;
 use vti_specs::hcp::grants::read_own::v0_1 as grants_read_own;
 use vti_specs::hcp::grants::relinquish::v0_1 as grants_relinquish;
 use vti_specs::hcp::grants::request::v0_1 as grants_request;
@@ -130,14 +134,16 @@ use vti_specs::hcp::grants::revoke::v0_1 as grants_revoke;
 use vti_specs::hcp::shares::report::v0_1 as shares_report;
 
 use vta_sdk::trust_tasks::{
-    TASK_HCP_AUDIT_READ_0_1, TASK_HCP_DIRECTIVES_SET_0_1, TASK_HCP_DISCLOSURES_SUMMARY_0_1,
-    TASK_HCP_ENTRIES_CONFIRM_0_1, TASK_HCP_ENTRIES_CREATE_0_1, TASK_HCP_ENTRIES_GET_0_1,
-    TASK_HCP_ENTRIES_GET_0_2, TASK_HCP_ENTRIES_GET_0_3, TASK_HCP_ENTRIES_HARD_DELETE_0_1,
-    TASK_HCP_ENTRIES_QUERY_0_1, TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
-    TASK_HCP_ENTRIES_REVISE_0_1, TASK_HCP_ENTRIES_REVISE_0_2, TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
+    TASK_HCP_AUDIT_READ_0_1, TASK_HCP_DIRECTIVES_LIST_0_1, TASK_HCP_DIRECTIVES_REMOVE_0_1,
+    TASK_HCP_DIRECTIVES_SET_0_1, TASK_HCP_DISCLOSURES_SUMMARY_0_1, TASK_HCP_ENTRIES_CONFIRM_0_1,
+    TASK_HCP_ENTRIES_CREATE_0_1, TASK_HCP_ENTRIES_GET_0_1, TASK_HCP_ENTRIES_GET_0_2,
+    TASK_HCP_ENTRIES_GET_0_3, TASK_HCP_ENTRIES_HARD_DELETE_0_1, TASK_HCP_ENTRIES_QUERY_0_1,
+    TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1, TASK_HCP_ENTRIES_REVISE_0_1,
+    TASK_HCP_ENTRIES_REVISE_0_2, TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
     TASK_HCP_ENTRIES_WITHDRAW_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_2, TASK_HCP_EXPORT_0_1,
-    TASK_HCP_GRANTS_READ_OWN_0_1, TASK_HCP_GRANTS_RELINQUISH_0_1, TASK_HCP_GRANTS_REQUEST_0_1,
-    TASK_HCP_GRANTS_REVOKE_0_1, TASK_HCP_GRANTS_REVOKED_0_1, TASK_HCP_SHARES_REPORT_0_1,
+    TASK_HCP_GRANTS_LIST_0_1, TASK_HCP_GRANTS_READ_OWN_0_1, TASK_HCP_GRANTS_RELINQUISH_0_1,
+    TASK_HCP_GRANTS_REQUEST_0_1, TASK_HCP_GRANTS_REVOKE_0_1, TASK_HCP_GRANTS_REVOKED_0_1,
+    TASK_HCP_SHARES_REPORT_0_1,
 };
 
 use crate::auth::AuthClaims;
@@ -160,7 +166,8 @@ fn bare(type_uri: &str) -> &str {
 /// `hcp/grants/request` (authority: the person's decision on the held request),
 /// the token-carrying context tasks (authority: the grant token):
 /// `hcp/entries/{query,get,revise,withdraw}`, `hcp/grants/{read-own,relinquish}`
-/// and `hcp/shares/report` (H1), and the acknowledgement of a
+/// and `hcp/shares/report` (H1), `hcp/grants/list` (a Context Client's own
+/// token lists its own grant, the suite's question 19), and the acknowledgement of a
 /// `hcp/grants/revoked` notice (§8). Never `PUBLIC_URIS`: these mutate and
 /// require a proof. `hcp/entries/create` is not here: in V0 a create comes from
 /// Keyring, which holds an ACL entry.
@@ -179,6 +186,7 @@ pub(crate) fn is_context_client_task(type_uri: &str) -> bool {
         TASK_HCP_GRANTS_READ_OWN_0_1,
         TASK_HCP_GRANTS_RELINQUISH_0_1,
         TASK_HCP_SHARES_REPORT_0_1,
+        TASK_HCP_GRANTS_LIST_0_1,
     ]
     .contains(&uri)
         || is_notice_answer(uri)
@@ -240,6 +248,9 @@ pub(crate) fn carries_token(type_uri: &str) -> bool {
         TASK_HCP_ENTRIES_CONFIRM_0_1,
         TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
         TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
+        TASK_HCP_GRANTS_LIST_0_1,
+        TASK_HCP_DIRECTIVES_LIST_0_1,
+        TASK_HCP_DIRECTIVES_REMOVE_0_1,
     ]
     .contains(&uri)
 }
@@ -272,7 +283,7 @@ pub(crate) fn reissued_on_redelivery(type_uri: &str) -> bool {
 }
 
 /// The HCP 8.1 event a refusal of `type_uri` is recorded under, or `None` for
-/// the two governance reads and `hcp/grants/read-own`, which have none.
+/// the governance reads and `hcp/grants/read-own`, which have none.
 fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
     match bare(type_uri) {
         u if u == TASK_HCP_GRANTS_REQUEST_0_1 => Some(HcpEventKind::GrantIssued),
@@ -299,6 +310,7 @@ fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
         u if u == TASK_HCP_ENTRIES_CONFIRM_0_1 => Some(HcpEventKind::ContextConfirmed),
         u if u == TASK_HCP_ENTRIES_SET_CATEGORIES_0_1 => Some(HcpEventKind::ContextRecategorized),
         u if u == TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1 => Some(HcpEventKind::ContextRestricted),
+        u if u == TASK_HCP_DIRECTIVES_REMOVE_0_1 => Some(HcpEventKind::DirectiveRemoved),
         _ => None,
     }
 }
@@ -1546,6 +1558,141 @@ pub(super) async fn handle_export(
         Err(out) => return out,
     };
     match state.hcp.provider.export(&ctx, &by, &payload).await {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// `hcp/grants/list/0.1` (HCP 9.4.6): the Management Client lists the person's
+/// grants by status — by its proof alone, or a Management Client token. A
+/// Context Client presenting its own token is listed its own grant, where it
+/// has the status asked for (the suite's question 19), so the agent is
+/// admitted here on a zero-authority claim beside its other tasks. Reading a
+/// grant list records no event (HCP 6.1.5).
+pub(super) async fn handle_grants_list(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: grants_list::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
+        return out;
+    }
+    if let Some(presented) = payload.access_token.as_ref() {
+        let token = AccessToken::presented(presented.as_str());
+        match management_by_token(state, auth, &ctx, &token).await {
+            Ok(Some(by)) => {
+                return match state.hcp.provider.list_grants(&ctx, &by, &payload).await {
+                    Ok(response) => success_response(&doc, response),
+                    Err(e) => to_wire(&doc, &e),
+                };
+            }
+            Ok(None) => {}
+            Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+        }
+        let grant = match verify_grant(&ctx, &token, &Demand::grant_only()).await {
+            Ok(g) => g,
+            Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+        };
+        return match state
+            .hcp
+            .provider
+            .list_own_grant(&ctx, &grant, &payload)
+            .await
+        {
+            Ok(response) => success_response(&doc, response),
+            Err(e) => to_wire(&doc, &e),
+        };
+    }
+    let by = match management_authority(state, auth, ctx.origin()).await {
+        Ok(by) => by,
+        Err(e) => return refuse(state, &ctx, &doc, e).await,
+    };
+    match state.hcp.provider.list_grants(&ctx, &by, &payload).await {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// `hcp/directives/list/0.1` (HCP 6.4, 9.4.15): the Management Client reads
+/// every directive held. A governance read: Keyring, DID-proven with no token
+/// or with a Management Client token; a Context Client's token is refused. No
+/// event (HCP 8.1 lists none).
+pub(super) async fn handle_directives_list(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: directives_list::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    let by = match governance(
+        state,
+        auth,
+        &ctx,
+        &doc,
+        payload.access_token.as_ref().map(|t| t.as_str()),
+    )
+    .await
+    {
+        Ok(by) => by,
+        Err(out) => return out,
+    };
+    match state
+        .hcp
+        .provider
+        .list_directives(&ctx, &by, &payload)
+        .await
+    {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// `hcp/directives/remove/0.1` (HCP 6.4, 9.4.15): the Management Client
+/// removes a directive. A governance task, gated as `hcp/directives/set`. An
+/// unknown or already-removed `directiveId` is `permissionDenied` (question
+/// 27); the provider records `directive.removed` before forgetting it.
+pub(super) async fn handle_directives_remove(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: directives_remove::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    let by = match governance(
+        state,
+        auth,
+        &ctx,
+        &doc,
+        payload.access_token.as_ref().map(|t| t.as_str()),
+    )
+    .await
+    {
+        Ok(by) => by,
+        Err(out) => return out,
+    };
+    match state
+        .hcp
+        .provider
+        .remove_directive(&ctx, &by, &payload)
+        .await
+    {
         Ok(response) => success_response(&doc, response),
         Err(e) => to_wire(&doc, &e),
     }
