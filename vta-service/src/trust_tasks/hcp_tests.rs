@@ -301,6 +301,10 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
         uris::TASK_HCP_GRANTS_RELINQUISH_0_1,
         uris::TASK_HCP_SHARES_REPORT_0_1,
         uris::TASK_HCP_EXPORT_0_1,
+        uris::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
+        uris::TASK_HCP_ENTRIES_CONFIRM_0_1,
+        uris::TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
+        uris::TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
     ];
     let mut served_sorted = served.clone();
     served_sorted.sort_unstable();
@@ -970,6 +974,187 @@ async fn hcp_4_4_the_management_client_gets_revises_and_withdraws_by_entry_id() 
     assert!(code(&reply).is_none(), "withdraw: {reply}");
     assert_eq!(reply["payload"]["entryId"], id.as_str());
     assert_eq!(reply["payload"]["status"], "deleted");
+}
+
+// ---- entry governance ---------------------------------------------------------
+
+/// The person's entry, created by Keyring over DIDComm; its `id`.
+async fn keyring_creates(vta: &Vta) -> String {
+    let create = document(
+        vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        entry(None),
+        None,
+    );
+    let reply = didcomm(vta, ADMIN, &create).await;
+    reply
+        .pointer("/payload/entry/id")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("created: {reply}"))
+        .to_owned()
+}
+
+/// HCP 3.8, 4.2.1, 4.2.6, 5.4.2: Keyring, DID-proven with no token, confirms,
+/// recategorizes, narrows and finally erases an entry over DIDComm, each
+/// recorded as its HCP 8.1 event; after the hard delete nothing returns it.
+#[tokio::test]
+async fn hcp_5_4_the_management_client_governs_an_entry() {
+    let vta = vta().await;
+    let id = keyring_creates(&vta).await;
+
+    let doc = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_CONFIRM_0_1,
+        json!({ "entryId": id, "disposition": "confirmed", "expectedVersion": 1 }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &doc).await;
+    assert!(code(&reply).is_none(), "confirm: {reply}");
+    assert_eq!(
+        reply["payload"]["entry"]["record"]["provenance"]["confirmations"][0]["disposition"],
+        "confirmed"
+    );
+
+    let doc = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
+        json!({ "entryId": id, "categories": ["preferences", "health"], "expectedVersion": 1 }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &doc).await;
+    assert!(code(&reply).is_none(), "set-categories: {reply}");
+    assert_eq!(
+        reply["payload"]["entry"]["classification"]["categories"],
+        json!(["preferences", "health"])
+    );
+
+    let doc = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
+        json!({ "entryId": id, "permittedPurposes": [PURPOSE], "expectedVersion": 1 }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &doc).await;
+    assert!(code(&reply).is_none(), "restrict-purposes: {reply}");
+    assert_eq!(
+        reply["payload"]["entry"]["classification"]["permittedPurposes"],
+        json!([PURPOSE])
+    );
+
+    let doc = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
+        json!({ "entryId": id }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &doc).await;
+    assert!(code(&reply).is_none(), "hard-delete: {reply}");
+    assert_eq!(reply["payload"]["hardDeleted"], true);
+
+    // Nothing returns it: export holds no entry, a get is refused.
+    let export = document(&vta, ADMIN, uris::TASK_HCP_EXPORT_0_1, json!({}), None);
+    let reply = didcomm(&vta, ADMIN, &export).await;
+    assert!(
+        reply["payload"]["export"]["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let get = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_GET_0_3,
+        json!({ "entryId": id }),
+        None,
+    );
+    assert_eq!(
+        code(&didcomm(&vta, ADMIN, &get).await),
+        Some("permissionDenied")
+    );
+
+    let kinds: Vec<HcpEventKind> = index(&vta)
+        .await
+        .iter()
+        .filter(|r| r.event.outcome == EventOutcome::Success)
+        .map(|r| r.event.kind)
+        .collect();
+    for kind in [
+        HcpEventKind::ContextConfirmed,
+        HcpEventKind::ContextRecategorized,
+        HcpEventKind::ContextRestricted,
+        HcpEventKind::ContextHardDeleted,
+    ] {
+        assert!(kinds.contains(&kind), "{kind:?} recorded");
+    }
+}
+
+/// HCP 6.1.9: the four are governance. A caller without the admin role, the
+/// admin DID presenting a Context Client's token, and the agent are refused,
+/// and the entry is untouched.
+#[tokio::test]
+async fn hcp_6_1_9_only_the_management_client_governs_an_entry() {
+    let vta = vta().await;
+    let id = keyring_creates(&vta).await;
+    let (token, _) = grant(&vta, "urn:uuid:thread-governance-token").await;
+    let tasks = [
+        (
+            uris::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
+            json!({ "entryId": id }),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_CONFIRM_0_1,
+            json!({ "entryId": id, "disposition": "rejected", "expectedVersion": 1 }),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
+            json!({ "entryId": id, "categories": ["health"], "expectedVersion": 1 }),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
+            json!({ "entryId": id, "permittedPurposes": [], "expectedVersion": 1 }),
+        ),
+    ];
+    for (uri, payload) in &tasks {
+        let doc = document(&vta, READER, uri, payload.clone(), None);
+        assert_eq!(
+            code(&didcomm(&vta, READER, &doc).await),
+            Some("permissionDenied"),
+            "{uri} from a reader"
+        );
+        let mut with_token = payload.clone();
+        with_token["accessToken"] = json!(token);
+        let doc = document(&vta, ADMIN, uri, with_token.clone(), None);
+        assert_eq!(
+            code(&didcomm(&vta, ADMIN, &doc).await),
+            Some("permissionDenied"),
+            "{uri} with a Context Client's token"
+        );
+        let doc = document(&vta, AGENT, uri, with_token, None);
+        assert_eq!(
+            code(&tsp(&vta, AGENT, &doc).await),
+            Some("permissionDenied"),
+            "{uri} from the agent"
+        );
+    }
+    let export = document(&vta, ADMIN, uris::TASK_HCP_EXPORT_0_1, json!({}), None);
+    let reply = didcomm(&vta, ADMIN, &export).await;
+    let entries = reply["payload"]["export"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "not erased");
+    assert_eq!(entries[0]["record"]["status"], "active", "not rejected");
+    assert_eq!(
+        entries[0]["classification"]["categories"],
+        json!(["preferences"])
+    );
+    assert!(
+        entries[0]["classification"]
+            .get("permittedPurposes")
+            .is_none()
+    );
 }
 
 // ---- export ------------------------------------------------------------------

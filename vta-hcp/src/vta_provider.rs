@@ -35,9 +35,10 @@ use crate::provider::{
     RevokeOutcome,
 };
 use crate::wire::{
-    audit_read, directives_set, disclosures_summary, entries_create, entries_get, entries_get_0_3,
-    entries_query, entries_revise, entries_revise_0_2, entries_withdraw, entries_withdraw_0_2,
-    export, grants_read_own, grants_relinquish, grants_revoke, shares_report,
+    audit_read, directives_set, disclosures_summary, entries_confirm, entries_create, entries_get,
+    entries_get_0_3, entries_hard_delete, entries_query, entries_restrict_purposes, entries_revise,
+    entries_revise_0_2, entries_set_categories, entries_withdraw, entries_withdraw_0_2, export,
+    grants_read_own, grants_relinquish, grants_revoke, shares_report,
 };
 
 /// The VTA's HCP provider: one task module per method group.
@@ -216,5 +217,41 @@ impl HcpProvider for VtaHcp {
         payload: &export::Payload,
     ) -> Result<export::Response, HcpError> {
         crate::export::export(ctx, by, payload).await
+    }
+
+    async fn hard_delete_entry(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &entries_hard_delete::Payload,
+    ) -> Result<entries_hard_delete::Response, HcpError> {
+        crate::entry_governance::hard_delete(ctx, by, payload).await
+    }
+
+    async fn confirm_entry(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &entries_confirm::Payload,
+    ) -> Result<entries_confirm::Response, HcpError> {
+        crate::entry_governance::confirm(ctx, by, payload).await
+    }
+
+    async fn set_entry_categories(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &entries_set_categories::Payload,
+    ) -> Result<entries_set_categories::Response, HcpError> {
+        crate::entry_governance::set_categories(ctx, by, payload).await
+    }
+
+    async fn restrict_entry_purposes(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &entries_restrict_purposes::Payload,
+    ) -> Result<entries_restrict_purposes::Response, HcpError> {
+        crate::entry_governance::restrict_purposes(ctx, by, payload).await
     }
 }

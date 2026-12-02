@@ -153,6 +153,7 @@ in more detail; `vta-service/CLAUDE.md` ("HCP provider") keeps the spine's.
 | A8 | `hcp/*` over REST is `permissionDenied`; a missing proof is refused before any HCP code (decision 5, question 53) | `trust_tasks::hcp::refuse_unbound`; the spine's specification-policy check |
 | A8 | No token in the duplicate-execution record, the idempotency cache or a log | `trust_tasks::hcp::{response_carries_token, reissued_on_redelivery, carries_token}`; `vta_sdk::retry_safety`; `hcp_token_census` |
 | A8 | Discovery lists the seven served tasks (six in V0, `directives/set` with A7) with the feature and none without; `vta_call` refuses `hcp/*` (§9.4) | `trust_tasks::hcp_tests::hcp_9_4_*`; `vti_mcp_common::guard::never_bridged` |
+| entry governance | `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}` (pulled forward from V2) from the Management Client only, by `entryId`, in any status; a hard delete erases the entry and every version, never returned again, a second one the same `permissionDenied` as an unknown entry; confirm, set-categories and restrict-purposes make no new version, `hcp:versionConflict` on a stale `expectedVersion` after the authorization checks; the person's purpose narrowing honoured with the asserter's list by query and get; each event before the change, failing closed (HCP 5.4.2, 3.8, 4.2.1, 4.2.6) | `vta_hcp::entry_governance`; `trust_tasks::hcp::handle_entries_{hard_delete,confirm,set_categories,restrict_purposes}` |
 | export | `hcp/export` (pulled forward from V2) from the Management Client only (a Context Client's token refused, the agent refused at the ACL); every entry in every state with its `id`, `excludeDeleted`, superseded versions and the audit log only where asked (`options` always says which), the directives, `rules` and `delegations` `[]` (none held); one document under 14 MiB, else `hcp/export:tooLarge` with nothing recorded; `context.exported` with the options, before the answer, failing closed (HCP 5.4.1) | `vta_hcp::export::{export, export_within}`; `trust_tasks::hcp::handle_export` |
 | A7 | `hcp/directives/set` from the Management Client only; `directive.set` recorded first, failing closed, never the `text`; every query result carries the directives whose operators and categories apply (HCP 6.4) | `vta_hcp::directives::{set, for_client, operator_matches}`; `trust_tasks::hcp::handle_directives_set` |
 | A9 | The demo end to end over real transports, and each refusal | `vta-service/tests/it/hcp_demo.rs`, its transcript `hcp_demo.transcript.golden.txt` |
@@ -698,6 +699,16 @@ sequenceDiagram
   neither yet); superseded versions and the audit log only where asked. The
   export's own `context.exported` is recorded after it is built, so it is not
   in the `audit` it carries.
+- **Entry governance** (HCP 5.4.2, 3.8, 4.2.1, 4.2.6) is served with
+  `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}`,
+  pulled forward from V2, for the Management Client only. A hard delete
+  removes the entry and every version from `hcp_entries` in one batch; no
+  other `hcp_*` row holds its content (a `ref` is derived, audit rows name it
+  by id). Confirmations are kept per version and reset by a revision; the
+  person's purpose narrowing is kept on the entry, applied with the
+  asserter's list wherever an entry is disclosed, and kept by a revision. The
+  VTA holds no conflicts (person-declared entries only, no relationships), so
+  HCP 4.7.3's other-entry transitions and `conflict.resolved` never arise.
 - **`vta/memory/*` stays beside the HCP entry store in V0**, unchanged. The
   two are separate stores: nothing is copied between them, and a Context
   Client with a grant sees only `hcp_entries`. A bridge between them, or a
@@ -1049,6 +1060,8 @@ Three registers hold them:
 | The client is registered at the person's first approval, and a request from an unregistered `issuer` is held, not refused | `hcp/grants/request` 0.1, Authorization (MUST refuse); HCP 6.1.7 leaves when to the profile | The VTA's divergence from the suite; question 52 (N9), which records it as the demo's |
 | A custom directive action URI for "answers other people", on a Keyring-controlled domain | HCP 6.4, A.3 | Question 51 (N8) |
 | A demo-only pairing (QR and number) | Keyring's agent-connect pairing | The Keyring companion plan; merged in V1 |
+| A hard delete erases the live store only: a backup taken before it still holds the entry, and restoring that backup brings it back. The VTA does not encrypt entries under per-entry keys, so it cannot destroy every copy's key instead | HCP 5.4.2 (every copy, backups included) | Appendix F (to file); until then, a restore after a hard delete needs the person to repeat it |
+| A hard delete does not reach the spine's duplicate-execution record: a re-delivery of an earlier `get`, `revise` or `create` document, inside that document's acceptance window (about ten minutes), is still answered with the response it was first given, content included | HCP 5.4.2 ("never returned again, by any operation") | Appendix F (to file); bounded by the acceptance window (question 61) |
 
 Editor questions raised by this work. Each is now in the suite's
 `QUESTIONS.md` under its own number, which is the one to cite; N1–N10 are kept

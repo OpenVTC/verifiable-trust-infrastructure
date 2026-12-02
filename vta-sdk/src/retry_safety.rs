@@ -1286,6 +1286,15 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_HCP_GRANTS_RELINQUISH_0_1, Keyed),
     // One share is recorded once: a retry resends the same document (question 26).
     (trust_tasks::TASK_HCP_SHARES_REPORT_0_1, Keyed),
+    // Consequential governance: a re-delivered document is absorbed and
+    // answered with the original response; a new document is a new act (a
+    // second hard delete is `permissionDenied`, a second confirmation appends a
+    // second record, a second change a second event; the suite's "Repeated
+    // requests", question 61).
+    (trust_tasks::TASK_HCP_ENTRIES_HARD_DELETE_0_1, Keyed),
+    (trust_tasks::TASK_HCP_ENTRIES_CONFIRM_0_1, Keyed),
+    (trust_tasks::TASK_HCP_ENTRIES_SET_CATEGORIES_0_1, Keyed),
+    (trust_tasks::TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1, Keyed),
 ];
 
 /// The retry-safety class of `uri`, or `None` if it is not a task this VTA

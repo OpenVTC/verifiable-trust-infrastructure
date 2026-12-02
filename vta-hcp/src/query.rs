@@ -117,12 +117,11 @@ fn candidate(
     if within.is_empty() {
         return None;
     }
-    let assertion = &entry.write.assertion;
-    if let Some(permitted) = &assertion.permitted_purposes
-        && !permitted.iter().any(|p| p.0 == purpose)
-    {
+    // Both the asserter's list and the person's narrowing (HCP 4.2.6).
+    if !entry.permits_purpose(purpose) {
         return None;
     }
+    let assertion = &entry.write.assertion;
     if let Some(Some(valid_until)) = assertion.valid_until
         && valid_until <= now
     {

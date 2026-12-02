@@ -350,6 +350,10 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_RELINQUISH_0_1,
     vta_sdk::trust_tasks::TASK_HCP_SHARES_REPORT_0_1,
     vta_sdk::trust_tasks::TASK_HCP_EXPORT_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CONFIRM_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
 ];
 
 /// URIs this dispatcher serves that the published Trust-Tasks registry does
@@ -4009,6 +4013,20 @@ dispatch_table! {
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_EXPORT_0_1 => hcp::handle_export
         [ None Metadata false ],
+    // The Management Client's governance over one entry (HCP 5.4.2, 3.8,
+    // 4.2.1, 4.2.6): Keyring, DID-proven or with a management token.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_HARD_DELETE_0_1 => hcp::handle_entries_hard_delete
+        [ Mutating Metadata false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CONFIRM_0_1 => hcp::handle_entries_confirm
+        [ Mutating Metadata false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_SET_CATEGORIES_0_1 => hcp::handle_entries_set_categories
+        [ Mutating Metadata false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1 => hcp::handle_entries_restrict_purposes
+        [ Mutating Metadata false ],
     // H1, the context plane: all from the agent client under its token, with
     // no ACL entry (`hcp::is_context_client_task`).
     #[cfg(feature = "hcp")]

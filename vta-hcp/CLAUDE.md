@@ -123,6 +123,30 @@ Adding `HcpEventKind::ContextExported` changed the type of
 `HcpProvider::export` has a default, `HcpEvent::export` is a new field of a
 `#[non_exhaustive]` struct.
 
+Entry governance's invariants (`hcp/entries/{hard-delete,confirm,
+set-categories,restrict-purposes}`, pulled forward from V2): only the
+Management Client acts (`entry_governance` takes a `ManagementAuthority` and
+refuses a Context Client's token itself), by `entryId`, in any status; an
+unknown entry, a hard-deleted one included, is the one `permissionDenied`; a
+stale `expectedVersion` is `hcp:versionConflict` only after that check. A hard
+delete removes `entry:<id>` and every `version:<id>\0…` row in one
+compare-and-set batch (`HcpStores::hard_delete_entry`) and nothing else holds
+the content. Confirm, set-categories and restrict-purposes make no new
+version: each is a compare-and-set of the current row (`entry_governance::apply`).
+A confirmation record names the person by their own `subject.id`, belongs to
+its version (`EntryRecord::confirmations`) and is reset by a revision
+(`EntryRecord::next_version`); `rejected` sets `deleted`, `confirmed` sets
+`active`. The person's purpose narrowing (`EntryRecord::restricted_purposes`,
+`classification.permittedPurposes`) is kept across revisions and honoured with
+the asserter's list wherever an entry is disclosed
+(`EntryRecord::permits_purpose`, used by `query` and `entry_ops::get`). Each
+records `context.hardDeleted`, `context.confirmed` (`disposition`, `version`),
+`context.recategorized` or `context.restricted` (`from`/`to`,
+`events::ChangeFacts`) before the change, failing closed. The four
+`HcpEventKind` variants change the type of `HcpEventKind::ALL`, and
+`EntryRecord` gained two fields, so this is a breaking change to `vta-hcp`;
+the provider methods have defaults.
+
 ## The contract other tasks build on
 
 `HcpProvider` (`src/provider.rs`), `HcpCtx` (`src/ctx.rs`), `HcpError`
@@ -148,6 +172,7 @@ method calls its task module; none delegates to `StubHcp` (`src/stub.rs`):
 | `read_own_grant`, `relinquish_grant` | `own_grant` | H1 |
 | `report_share` | `shares` | H1 |
 | `export` | `export` | export, pulled forward from V2 |
+| `hard_delete_entry`, `confirm_entry`, `set_entry_categories`, `restrict_entry_purposes` | `entry_governance` | entry governance, pulled forward from V2 |
 
 `StubHcp` stays, unchanged, as the clients' fakes and for tests (its fixtures
 are validated against the pinned schemas in `src/tests.rs`); nothing installs

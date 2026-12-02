@@ -182,7 +182,7 @@ pub(crate) fn disclosure_json(
 ) -> Result<Value, HcpError> {
     let write = serde_json::to_value(&entry.write)
         .map_err(|e| HcpError::Internal(format!("stored entry: {e}")))?;
-    let mut classification = write.get("classification").cloned().unwrap_or(Value::Null);
+    let mut classification = classification_json(entry, &write);
     if let (Some(within), Some(obj)) = (categories, classification.as_object_mut()) {
         obj.insert("categories".into(), json!(within));
     }
@@ -192,9 +192,9 @@ pub(crate) fn disclosure_json(
         "content": write.get("content").cloned().unwrap_or(Value::Null),
         "assertion": write.get("assertion").cloned().unwrap_or(Value::Null),
         "classification": classification,
-        // The asserter was authenticated by its proof, and no confirmation
-        // record exists in V0.
-        "standing": { "assurance": "authenticated", "confirmed": false },
+        // The asserter was authenticated by its proof; `confirmed` is this
+        // version's most recent confirmation record (HCP 3.8).
+        "standing": { "assurance": "authenticated", "confirmed": entry.is_confirmed() },
         "useUntil": at(use_until),
     }))
 }
@@ -250,6 +250,31 @@ pub(crate) async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<
         .pointer("/record/provenance/source")
         .cloned()
         .unwrap_or(Value::Null);
+    let mut provenance = json!({
+        // A person-declared entry is asserted by the Context Subject
+        // (HCP 5.2.3).
+        "assertedBy": { "id": subject_id, "assurance": "authenticated" },
+        "assertedAt": asserted_at,
+        "source": source,
+        "submittedByClient": submitted_by,
+        "authorizedUnder": authorized_under,
+        "recordedByProvider": provider_id(ctx),
+        "recordedAt": at(entry.recorded_at()),
+    });
+    // This version's confirmation records (HCP 3.8, 9.4.9), oldest first.
+    if !entry.confirmations.is_empty() {
+        provenance["confirmations"] = json!(
+            entry
+                .confirmations
+                .iter()
+                .map(|c| json!({
+                    "disposition": c.disposition.as_str(),
+                    "confirmedBy": { "id": c.confirmed_by },
+                    "confirmedAt": at(c.confirmed_at),
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
     Ok(json!({
         "schema": ENTRY_SCHEMA,
         "id": entry.id.as_str(),
@@ -257,23 +282,27 @@ pub(crate) async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<
         "subject": subject,
         "content": write.get("content").cloned().unwrap_or(Value::Null),
         "assertion": write.get("assertion").cloned().unwrap_or(Value::Null),
-        "classification": write.get("classification").cloned().unwrap_or(Value::Null),
+        "classification": classification_json(entry, &write),
         "record": {
             "status": entry.status.as_str(),
             "version": entry.version.get(),
-            "provenance": {
-                // A person-declared entry is asserted by the Context Subject
-                // (HCP 5.2.3).
-                "assertedBy": { "id": subject_id, "assurance": "authenticated" },
-                "assertedAt": asserted_at,
-                "source": source,
-                "submittedByClient": submitted_by,
-                "authorizedUnder": authorized_under,
-                "recordedByProvider": provider_id(ctx),
-                "recordedAt": at(entry.recorded_at()),
-            },
+            "provenance": provenance,
         },
     }))
+}
+
+/// The entry's `classification` as stored, with the person's purpose
+/// narrowing (HCP 4.2.6) where one is set; absent where none is, since an
+/// absent list sets no limit (`hcp/entries/restrict-purposes`, question 14).
+fn classification_json(entry: &EntryRecord, write: &Value) -> Value {
+    let mut classification = write.get("classification").cloned().unwrap_or(Value::Null);
+    if let (Some(narrowed), Some(obj)) = (
+        entry.restricted_purposes.as_ref(),
+        classification.as_object_mut(),
+    ) {
+        obj.insert("permittedPurposes".into(), json!(narrowed));
+    }
+    classification
 }
 
 /// The create response for `entry`, written by `grant`'s client (a

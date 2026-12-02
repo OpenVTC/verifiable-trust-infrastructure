@@ -108,14 +108,18 @@ use vta_hcp::{
 use vti_specs::hcp::audit::read::v0_1 as audit_read;
 use vti_specs::hcp::directives::set::v0_1 as directives_set;
 use vti_specs::hcp::disclosures::summary::v0_1 as disclosures_summary;
+use vti_specs::hcp::entries::confirm::v0_1 as entries_confirm;
 use vti_specs::hcp::entries::create::v0_1 as entries_create;
 use vti_specs::hcp::entries::get::v0_1 as entries_get;
 #[allow(deprecated)] // 0.2 is superseded by 0.3 and still served.
 use vti_specs::hcp::entries::get::v0_2 as entries_get_0_2;
 use vti_specs::hcp::entries::get::v0_3 as entries_get_0_3;
+use vti_specs::hcp::entries::hard_delete::v0_1 as entries_hard_delete;
 use vti_specs::hcp::entries::query::v0_1 as entries_query;
+use vti_specs::hcp::entries::restrict_purposes::v0_1 as entries_restrict_purposes;
 use vti_specs::hcp::entries::revise::v0_1 as entries_revise;
 use vti_specs::hcp::entries::revise::v0_2 as entries_revise_0_2;
+use vti_specs::hcp::entries::set_categories::v0_1 as entries_set_categories;
 use vti_specs::hcp::entries::withdraw::v0_1 as entries_withdraw;
 use vti_specs::hcp::entries::withdraw::v0_2 as entries_withdraw_0_2;
 use vti_specs::hcp::export::v0_1 as export;
@@ -127,12 +131,13 @@ use vti_specs::hcp::shares::report::v0_1 as shares_report;
 
 use vta_sdk::trust_tasks::{
     TASK_HCP_AUDIT_READ_0_1, TASK_HCP_DIRECTIVES_SET_0_1, TASK_HCP_DISCLOSURES_SUMMARY_0_1,
-    TASK_HCP_ENTRIES_CREATE_0_1, TASK_HCP_ENTRIES_GET_0_1, TASK_HCP_ENTRIES_GET_0_2,
-    TASK_HCP_ENTRIES_GET_0_3, TASK_HCP_ENTRIES_QUERY_0_1, TASK_HCP_ENTRIES_REVISE_0_1,
-    TASK_HCP_ENTRIES_REVISE_0_2, TASK_HCP_ENTRIES_WITHDRAW_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_2,
-    TASK_HCP_EXPORT_0_1, TASK_HCP_GRANTS_READ_OWN_0_1, TASK_HCP_GRANTS_RELINQUISH_0_1,
-    TASK_HCP_GRANTS_REQUEST_0_1, TASK_HCP_GRANTS_REVOKE_0_1, TASK_HCP_GRANTS_REVOKED_0_1,
-    TASK_HCP_SHARES_REPORT_0_1,
+    TASK_HCP_ENTRIES_CONFIRM_0_1, TASK_HCP_ENTRIES_CREATE_0_1, TASK_HCP_ENTRIES_GET_0_1,
+    TASK_HCP_ENTRIES_GET_0_2, TASK_HCP_ENTRIES_GET_0_3, TASK_HCP_ENTRIES_HARD_DELETE_0_1,
+    TASK_HCP_ENTRIES_QUERY_0_1, TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
+    TASK_HCP_ENTRIES_REVISE_0_1, TASK_HCP_ENTRIES_REVISE_0_2, TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
+    TASK_HCP_ENTRIES_WITHDRAW_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_2, TASK_HCP_EXPORT_0_1,
+    TASK_HCP_GRANTS_READ_OWN_0_1, TASK_HCP_GRANTS_RELINQUISH_0_1, TASK_HCP_GRANTS_REQUEST_0_1,
+    TASK_HCP_GRANTS_REVOKE_0_1, TASK_HCP_GRANTS_REVOKED_0_1, TASK_HCP_SHARES_REPORT_0_1,
 };
 
 use crate::auth::AuthClaims;
@@ -231,6 +236,10 @@ pub(crate) fn carries_token(type_uri: &str) -> bool {
         TASK_HCP_GRANTS_RELINQUISH_0_1,
         TASK_HCP_SHARES_REPORT_0_1,
         TASK_HCP_EXPORT_0_1,
+        TASK_HCP_ENTRIES_HARD_DELETE_0_1,
+        TASK_HCP_ENTRIES_CONFIRM_0_1,
+        TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
+        TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
     ]
     .contains(&uri)
 }
@@ -286,6 +295,10 @@ fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
         u if u == TASK_HCP_GRANTS_RELINQUISH_0_1 => Some(HcpEventKind::GrantRevoked),
         u if u == TASK_HCP_SHARES_REPORT_0_1 => Some(HcpEventKind::ContextShared),
         u if u == TASK_HCP_EXPORT_0_1 => Some(HcpEventKind::ContextExported),
+        u if u == TASK_HCP_ENTRIES_HARD_DELETE_0_1 => Some(HcpEventKind::ContextHardDeleted),
+        u if u == TASK_HCP_ENTRIES_CONFIRM_0_1 => Some(HcpEventKind::ContextConfirmed),
+        u if u == TASK_HCP_ENTRIES_SET_CATEGORIES_0_1 => Some(HcpEventKind::ContextRecategorized),
+        u if u == TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1 => Some(HcpEventKind::ContextRestricted),
         _ => None,
     }
 }
@@ -1533,6 +1546,161 @@ pub(super) async fn handle_export(
         Err(out) => return out,
     };
     match state.hcp.provider.export(&ctx, &by, &payload).await {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// `hcp/entries/hard-delete/0.1` (HCP 5.4.2): the Management Client erases an
+/// entry, in any status, with every version; nothing returns it again. A governance task: Keyring,
+/// DID-proven with no token or with a Management Client token; a Context
+/// Client's token is refused. The provider records the event before the change,
+/// failing closed, and records its own refusals.
+pub(super) async fn handle_entries_hard_delete(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: entries_hard_delete::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    let by = match governance(
+        state,
+        auth,
+        &ctx,
+        &doc,
+        payload.access_token.as_ref().map(|t| t.as_str()),
+    )
+    .await
+    {
+        Ok(by) => by,
+        Err(out) => return out,
+    };
+    match state
+        .hcp
+        .provider
+        .hard_delete_entry(&ctx, &by, &payload)
+        .await
+    {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// `hcp/entries/confirm/0.1` (HCP 3.8): the person confirms or rejects the
+/// current version of an entry. A governance task: Keyring,
+/// DID-proven with no token or with a Management Client token; a Context
+/// Client's token is refused. The provider records the event before the change,
+/// failing closed, and records its own refusals.
+pub(super) async fn handle_entries_confirm(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: entries_confirm::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    let by = match governance(
+        state,
+        auth,
+        &ctx,
+        &doc,
+        payload.access_token.as_ref().map(|t| t.as_str()),
+    )
+    .await
+    {
+        Ok(by) => by,
+        Err(out) => return out,
+    };
+    match state.hcp.provider.confirm_entry(&ctx, &by, &payload).await {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// `hcp/entries/set-categories/0.1` (HCP 4.2.1, 4.5): the person replaces an
+/// entry's categories, and with them which grants reach it. A governance task: Keyring,
+/// DID-proven with no token or with a Management Client token; a Context
+/// Client's token is refused. The provider records the event before the change,
+/// failing closed, and records its own refusals.
+pub(super) async fn handle_entries_set_categories(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: entries_set_categories::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    let by = match governance(
+        state,
+        auth,
+        &ctx,
+        &doc,
+        payload.access_token.as_ref().map(|t| t.as_str()),
+    )
+    .await
+    {
+        Ok(by) => by,
+        Err(out) => return out,
+    };
+    match state
+        .hcp
+        .provider
+        .set_entry_categories(&ctx, &by, &payload)
+        .await
+    {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// `hcp/entries/restrict-purposes/0.1` (HCP 4.2.6): the person narrows an
+/// entry's purposes, or removes the narrowing. A governance task: Keyring,
+/// DID-proven with no token or with a Management Client token; a Context
+/// Client's token is refused. The provider records the event before the change,
+/// failing closed, and records its own refusals.
+pub(super) async fn handle_entries_restrict_purposes(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: entries_restrict_purposes::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    let by = match governance(
+        state,
+        auth,
+        &ctx,
+        &doc,
+        payload.access_token.as_ref().map(|t| t.as_str()),
+    )
+    .await
+    {
+        Ok(by) => by,
+        Err(out) => return out,
+    };
+    match state
+        .hcp
+        .provider
+        .restrict_entry_purposes(&ctx, &by, &payload)
+        .await
+    {
         Ok(response) => success_response(&doc, response),
         Err(e) => to_wire(&doc, &e),
     }

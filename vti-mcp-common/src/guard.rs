@@ -588,6 +588,8 @@ const DESTRUCTIVE_VERBS: &[&str] = &[
     // them again, but "clear" names removal in general, so it is held to the stricter list.
     "clear",
     "delete",
+    // `hcp/entries/hard-delete`: erases an entry and every version for good (HCP 5.4.2).
+    "hard-delete",
     "purge",
     // `persona/attribute/purge-version`: destroys kept earlier values of an
     // attribute for good.
@@ -809,6 +811,12 @@ const MUTATING_VERBS: &[&str] = &[
     "admin-register",
     "enable",
     "set",
+    // `hcp/entries/set-categories`: replaces an entry's categories; which grants reach it
+    // changes at once, but nothing is erased and a later call can set them back.
+    "set-categories",
+    // `hcp/entries/restrict-purposes`: sets or clears the person's own purpose limit on an
+    // entry. Narrows or restores disclosure; reversible.
+    "restrict-purposes",
     "set-wake",
     "set-default",
     "assign",
@@ -1559,7 +1567,7 @@ mod tests {
         let hcp: Vec<&str> = vti_specs::schema_index::type_uris()
             .filter(|u| !u.contains('#') && u.starts_with("https://trusttasks.org/spec/hcp/"))
             .collect();
-        assert_eq!(hcp.len(), 19, "the nineteen pinned hcp/* task versions");
+        assert_eq!(hcp.len(), 23, "the twenty-three pinned hcp/* task versions");
         for uri in hcp {
             assert!(never_bridged(uri).is_some(), "{uri}");
             assert!(
