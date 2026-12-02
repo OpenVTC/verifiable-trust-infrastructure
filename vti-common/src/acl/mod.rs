@@ -1031,6 +1031,15 @@ pub struct AclEntry {
     /// node serves anything (VTI-ACL-101), so the row then says so itself.
     #[serde(default)]
     pub purposes: PurposeScope,
+    /// The rooms this entry's subject may present or act in as the person
+    /// (`rooms/keys/present`, `rooms/keys/act` and the member tasks that sign as
+    /// a persona). `None` = every room its persona reach allows (rows written
+    /// before this field existed read here). **`Some(∅)` = no room** — the
+    /// narrowest grant, never a wildcard (the `allowed_contexts` lesson). Read
+    /// through [`AclEntry::may_present_in`], never by testing emptiness. Carried
+    /// on the wire as `ext["org.openvtc.rooms"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_rooms: Option<BTreeSet<String>>,
 }
 
 /// A granter's one-time hand-off decision, recorded on the entry it marks
@@ -1095,6 +1104,17 @@ impl AclEntry {
             allowed_keys: None,
             handoff: None,
             purposes: PurposeScope::Any,
+            presentation_rooms: None,
+        }
+    }
+
+    /// Whether this entry may present or act in `room_id` as the person.
+    /// `None` = every room; `Some(set)` = only the rooms named, so an empty set
+    /// is no room at all.
+    pub fn may_present_in(&self, room_id: &str) -> bool {
+        match &self.presentation_rooms {
+            None => true,
+            Some(rooms) => rooms.contains(room_id),
         }
     }
 
@@ -1970,6 +1990,17 @@ mod tests {
             without_persona_signing(&Role::Admin, &[Capability::Sign, Capability::VaultRead]),
             Some(vec![Capability::VaultRead])
         );
+    }
+
+    #[test]
+    fn may_present_in_reads_absent_as_every_room_and_empty_as_none() {
+        let mut e = AclEntry::new("did:key:z1", Role::Application, "test");
+        assert!(e.may_present_in("did:key:zRoomA"), "absent: every room");
+        e.presentation_rooms = Some(["did:key:zRoomA".to_string()].into());
+        assert!(e.may_present_in("did:key:zRoomA"));
+        assert!(!e.may_present_in("did:key:zRoomB"));
+        e.presentation_rooms = Some(BTreeSet::new());
+        assert!(!e.may_present_in("did:key:zRoomA"), "empty: no room");
     }
 
     /// The SDK carries the role ceilings and the additive set so a client can

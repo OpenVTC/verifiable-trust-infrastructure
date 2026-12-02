@@ -910,3 +910,41 @@ mod tests {
         assert!(validate_role("").is_err());
     }
 }
+
+/// The room scope `acl rooms` sets on an entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoomScope {
+    /// Exactly these rooms; empty is no room at all.
+    Only(Vec<String>),
+    /// No limit: every room the entry's persona reach allows.
+    Every,
+}
+
+/// `pnm acl rooms`: replace an entry's room scope with `acl/update/0.3`,
+/// carrying only `subject` and `ext["org.openvtc.rooms"]` (an array, or `null`
+/// to clear it), so nothing else on the entry changes.
+pub async fn cmd_acl_rooms(
+    client: &VtaClient,
+    did: &str,
+    scope: RoomScope,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use vta_sdk::protocols::acl_management::entry::ROOMS_EXT_MEMBER;
+    let value = match &scope {
+        RoomScope::Only(rooms) => serde_json::json!(rooms),
+        RoomScope::Every => serde_json::Value::Null,
+    };
+    let mut ext = serde_json::Map::new();
+    ext.insert(ROOMS_EXT_MEMBER.to_string(), value);
+    let payload = serde_json::json!({ "subject": did, "ext": ext });
+    client
+        .dispatch_trust_task(vta_sdk::trust_tasks::TASK_ACL_UPDATE_0_3, payload, 30)
+        .await?;
+    match scope {
+        RoomScope::Only(rooms) if rooms.is_empty() => {
+            println!("{did}: may present in no room");
+        }
+        RoomScope::Only(rooms) => println!("{did}: may present only in {}", rooms.join(", ")),
+        RoomScope::Every => println!("{did}: room limit removed (every room)"),
+    }
+    Ok(())
+}

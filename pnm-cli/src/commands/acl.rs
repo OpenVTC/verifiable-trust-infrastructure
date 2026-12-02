@@ -105,6 +105,24 @@ pub(crate) async fn run(
             let did = did.or(did_flag).ok_or("a DID is required")?;
             acl::cmd_acl_change_role(client, &did, &from_role, &to_role, reason).await
         }
+        AclCommands::Rooms {
+            did,
+            rooms,
+            rooms_none,
+            rooms_all,
+        } => {
+            let scope = match (rooms, rooms_none, rooms_all) {
+                (Some(rooms), false, false) => acl::RoomScope::Only(rooms),
+                (None, true, false) => acl::RoomScope::Only(Vec::new()),
+                (None, false, true) => acl::RoomScope::Every,
+                _ => {
+                    return Err(
+                        "name exactly one of --rooms <ids>, --rooms-none or --rooms-all".into(),
+                    );
+                }
+            };
+            acl::cmd_acl_rooms(client, &did, scope).await
+        }
         AclCommands::Delete { did, reason, yes } => {
             acl::cmd_acl_delete(client, &did, reason.as_deref(), yes).await
         }

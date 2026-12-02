@@ -49,6 +49,7 @@
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::Value;
 use vta_sdk::protocols::acl_management::entry::StepUp;
+use vta_sdk::protocols::acl_management::entry::{RoomsInExt, rooms_from_ext, rooms_into_ext};
 use vta_sdk::protocols::acl_management::v0_2::{
     AclEntry as WireEntry, ApproveCapabilityScope, AuthorityScope, CapabilityGrant,
     CapabilityScope, KeyScope, ListDirection, Revocation, StepUpReplacement,
@@ -243,6 +244,7 @@ pub(crate) fn render(e: &AclEntry) -> WireEntry {
     if e.handoff.is_some() {
         out.ext = vta_sdk::protocols::acl_management::entry::handoff_into_ext(None, true);
     }
+    out.ext = rooms_into_ext(out.ext.take(), e.presentation_rooms.as_ref());
     out
 }
 
@@ -446,6 +448,8 @@ pub async fn grant(
     let approve_scope = approve_scope(entry.approve.as_ref(), entry.approve_capabilities.as_ref())?;
     let handoff = vta_sdk::protocols::acl_management::entry::handoff_from_ext(entry.ext.as_ref())
         .map_err(|r| V03Error::App(AppError::Validation(r)))?;
+    let rooms =
+        rooms_from_ext(entry.ext.as_ref()).map_err(|r| V03Error::App(AppError::Validation(r)))?;
     let step_up = entry.step_up.clone().unwrap_or_default();
     step_up_require(step_up.require.as_deref())?;
 
@@ -492,6 +496,7 @@ pub async fn grant(
             }),
             purposes: (purposes != existing.purposes).then_some(purposes),
             reason: None,
+            rooms,
         };
         return update(acl_ks, audit, contexts_ks, auth, body, channel).await;
     }
@@ -514,6 +519,10 @@ pub async fn grant(
                 .keys
                 .to_allowed_keys()
                 .map(|k| k.into_iter().collect()),
+            presentation_rooms: match rooms {
+                RoomsInExt::Only(rooms) => Some(rooms),
+                RoomsInExt::Absent | RoomsInExt::Clear => None,
+            },
             capabilities,
             handoff,
             purposes,
@@ -880,6 +889,9 @@ pub struct UpdateBody {
     /// Replace the purposes wholesale (`acl/update/0.3`).
     pub purposes: Option<PurposeScope>,
     pub reason: Option<String>,
+    /// `ext["org.openvtc.rooms"]`: the entry's room scope, if the amendment
+    /// names one.
+    pub rooms: RoomsInExt,
 }
 
 impl UpdateBody {
@@ -913,6 +925,8 @@ impl UpdateBody {
             step_up: member(p, "stepUp")?,
             purposes: member(p, "purposes")?,
             reason: member(p, "reason")?,
+            rooms: rooms_from_ext(p.get("ext"))
+                .map_err(|r| V03Error::App(AppError::Validation(r)))?,
         })
     }
 }
@@ -989,6 +1003,11 @@ pub async fn update(
             .as_ref()
             .map(|k| k.to_allowed_keys().map(|k| k.into_iter().collect())),
         purposes: body.purposes.clone(),
+        presentation_rooms: match &body.rooms {
+            RoomsInExt::Absent => None,
+            RoomsInExt::Clear => Some(None),
+            RoomsInExt::Only(rooms) => Some(Some(rooms.clone())),
+        },
     };
     let did = body.subject.clone();
     v1::update_from_params(acl_ks, audit, contexts_ks, auth, &did, params, channel).await?;

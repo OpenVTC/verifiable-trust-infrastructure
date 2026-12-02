@@ -2497,6 +2497,76 @@ mod tests {
         }
     }
 
+    /// An entry's room scope (`ext["org.openvtc.rooms"]`, `presentation_rooms`):
+    /// absent is every room, a list is only those rooms, and an empty list is no
+    /// room — never a wildcard. Read from the stored entry on each request.
+    #[tokio::test]
+    async fn an_entrys_room_scope_limits_where_it_presents() {
+        let f = fixture(&["read", "write"]).await;
+        found_group(&f, &f.alice.did).await;
+        let client = Party::new();
+        let auth = AuthClaims {
+            did: client.did.clone(),
+            role: Role::Admin,
+            allowed_contexts: vec!["alice".into()],
+            ..crate::test_support::super_admin_claims()
+        };
+        let store = |rooms: Option<Vec<&str>>| {
+            let mut row = json!({
+                "did": client.did, "role": "admin", "label": null,
+                "allowed_contexts": ["alice"], "created_at": 0, "created_by": "test",
+            });
+            if let Some(rooms) = rooms {
+                row["presentation_rooms"] = json!(rooms);
+            }
+            let entry: vti_common::acl::AclEntry = serde_json::from_value(row).unwrap();
+            let ks = f.state.acl_ks.clone();
+            async move { vti_common::acl::store_acl_entry(&ks, &entry).await.unwrap() }
+        };
+        let gate =
+            || crate::operations::room_member::require_room_in_scope(&f.state, &auth, &f.room.did);
+
+        store(None).await;
+        assert!(gate().await.is_ok(), "no list: every room");
+        store(Some(vec![f.room.did.as_str()])).await;
+        assert!(gate().await.is_ok(), "the room is listed");
+        store(Some(vec!["did:key:zSomeOtherRoom"])).await;
+        assert!(
+            matches!(gate().await, Err(AppError::Forbidden(_))),
+            "an unlisted room is refused"
+        );
+        store(Some(vec![])).await;
+        assert!(
+            matches!(gate().await, Err(AppError::Forbidden(_))),
+            "an empty list is no room, never every room"
+        );
+
+        // End to end: act and seal are refused in a room outside the scope.
+        store(Some(vec!["did:key:zSomeOtherRoom"])).await;
+        let out = act(
+            &f.state,
+            &auth,
+            unsigned(
+                vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE,
+                "did:key:zHost",
+                json!({ "roomId": f.room.did, "key": KEY }),
+            ),
+        )
+        .await;
+        assert_eq!(code(&out), "permissionDenied", "{out}");
+        let body = json!({ "roomId": f.room.did, "key": KEY, "version": 1, "author": f.alice.did });
+        let out = seal(
+            &f.state,
+            &auth,
+            json!({
+                "roomId": f.room.did, "key": KEY, "version": 1,
+                "plaintext": b64(&body), "signAsPrincipal": true,
+            }),
+        )
+        .await;
+        assert_eq!(code(&out), "permissionDenied", "{out}");
+    }
+
     /// The stored role wins over the token's: an entry narrowed from `admin` to
     /// `application` after sign-in is a delegate on its next request.
     #[tokio::test]
