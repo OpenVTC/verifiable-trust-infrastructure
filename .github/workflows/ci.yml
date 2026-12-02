@@ -102,8 +102,10 @@ jobs:
     if: needs.affects.outputs.vta_tests != 'false'
     runs-on: ubuntu-latest
     # ~13 minutes on a warm cache, 25-31 cold. At 30, a third of the runs on
-    # 2026-10-21 were cancelled (see the Feature combos budget note).
-    timeout-minutes: 45
+    # 2026-10-21 were cancelled (see the Feature combos budget note). Raised
+    # from 45 on 2026-12-02: green runs reached 40-44 minutes and two PRs were
+    # cancelled at the limit with every test passed.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1398,11 +1400,13 @@ jobs:
     # Behaviour tests that stand up a real embedded mediator, grouped because
     # they share the messaging/mediator dependency stack. ~9 min (room-host 3.2,
     # transport harness 3.5, VTC TSP receive 2.0, registry round trip 0.1).
+    # 60 minutes since 2026-12-02: a cold build plus the HCP harness was
+    # cancelled at 45.
     name: Feature combos (mediator-backed)
     needs: [clippy, affects]
     if: ${{ !cancelled() && !failure() && needs.affects.outputs.features_mediator != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
