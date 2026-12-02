@@ -18,10 +18,12 @@
 //!   (HCP 6.3), refuses the import with `malformedRequest` and changes
 //!   nothing. An entry that cannot be loaded is not such a failure: it is a
 //!   `rejected` outcome, and the rest proceeds (HCP 5.4.3).
-//! - One outcome per entry (HCP 5.4.3), in the export's order:
+//! - One outcome per entry (HCP 5.4.3), in the export's order, decided in
+//!   this order (the first that applies wins):
 //!   - `skipped`: an entry whose `record.status` is `deleted` (deleted stays
-//!     deleted; this provider omits it rather than hold it deleted), and an
-//!     exact duplicate of an entry held.
+//!     deleted; this provider omits it rather than hold it deleted, so it is
+//!     never checked: one it would not accept either is still `skipped`), and
+//!     an exact duplicate of an entry held.
 //!   - `rejected`: an `id` held with different content (never overwritten),
 //!     and an entry this provider does not accept (the entry 2.0 schema only,
 //!     so no v1 conversion; `person-declared` only; no evidence or

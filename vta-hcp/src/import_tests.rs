@@ -250,7 +250,15 @@ async fn hcp_5_4_3_nothing_is_overwritten_a_duplicate_is_skipped() {
 #[tokio::test]
 async fn hcp_5_4_3_an_entry_this_provider_does_not_accept_is_rejected_the_rest_proceed() {
     let (mut exported, kept, _) = exported_from_a_seeded_provider().await;
-    let mut inferred = exported["entries"][0].clone();
+    // The active entry, by its id: export orders entries by creation, then id,
+    // so a position would pick the withdrawn one about half the time.
+    let mut inferred = exported["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == kept.as_str())
+        .unwrap()
+        .clone();
     inferred["id"] = json!("urn:uuid:9f752f44-cf3e-469a-9def-a7253e13c969");
     inferred["assertion"]["declarationType"] = json!("model-inferred");
     exported["entries"].as_array_mut().unwrap().push(inferred);
@@ -350,4 +358,21 @@ async fn hcp_5_4_3_an_entry_whose_record_cannot_be_answered_is_rejected() {
     assert_eq!(outcome, "rejected");
     assert!(reason.unwrap().contains("not a complete HCP entry"));
     assert!(h.stores.entry(&EntryId::new(kept)).await.unwrap().is_none());
+}
+
+/// HCP 5.4.3: a `deleted` entry is never carried, so it is `skipped` before it
+/// is checked at all: one that this provider would not accept either is
+/// `skipped`, not `rejected`.
+#[tokio::test]
+async fn hcp_5_4_3_a_deleted_entry_is_skipped_before_it_is_checked() {
+    let (mut exported, _, gone) = exported_from_a_seeded_provider().await;
+    for e in exported["entries"].as_array_mut().unwrap() {
+        if e["id"] == gone.as_str() {
+            assert_eq!(e["record"]["status"], "deleted");
+            e["assertion"]["declarationType"] = json!("model-inferred");
+        }
+    }
+    let h = Harness::new();
+    let r = run(&h, json!({ "export": exported })).await.unwrap();
+    assert_eq!(outcome_of(&r, &gone), ("skipped".to_owned(), None));
 }
