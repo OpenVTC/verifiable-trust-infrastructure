@@ -270,6 +270,11 @@ pub struct HcpEvent {
     /// The consent `acr` (`grant.issued`, HCP 6.1.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acr: Option<String>,
+    /// The `threadId` of the held request the grant was approved from
+    /// (`grant.issued`): the consent request's `parentThreadId`, so the
+    /// Management Client matches an approval to its grant exactly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_thread_id: Option<String>,
     /// The notice concerned (`revocation.notified`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_id: Option<NoticeId>,
@@ -346,6 +351,7 @@ impl HcpEvent {
             retrieval_id: None,
             modality: None,
             acr: None,
+            request_thread_id: None,
             notice_id: None,
             attempts: None,
             directive: None,
@@ -446,6 +452,13 @@ impl HcpEvent {
     pub fn with_consent(mut self, modality: impl Into<String>, acr: Option<String>) -> Self {
         self.modality = Some(modality.into());
         self.acr = acr;
+        self
+    }
+
+    /// With the `threadId` of the held request a grant was approved from.
+    #[must_use]
+    pub fn with_request_thread(mut self, thread_id: impl Into<String>) -> Self {
+        self.request_thread_id = Some(thread_id.into());
         self
     }
 

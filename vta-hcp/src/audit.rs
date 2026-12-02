@@ -156,10 +156,21 @@ pub(crate) async fn event_json(
             );
             Some(json!({ "categoriesSearched": e.categories }))
         }
-        HcpEventKind::GrantIssued => e
-            .modality
-            .as_ref()
-            .map(|m| json!({ "modality": m, "acr": e.acr })),
+        // HCP 6.1.6, 8.2: the consent modality and `acr`; `requestThreadId`
+        // is ours (HCP 8.2 lets a provider add members): the held request's
+        // `threadId`, the consent request's `parentThreadId`, so the
+        // Management Client matches its approval to this grant.
+        HcpEventKind::GrantIssued => {
+            let mut data = Map::new();
+            if let Some(m) = &e.modality {
+                data.insert("modality".into(), json!(m));
+                data.insert("acr".into(), json!(e.acr));
+            }
+            if let Some(t) = &e.request_thread_id {
+                data.insert("requestThreadId".into(), json!(t));
+            }
+            (!data.is_empty()).then_some(Value::Object(data))
+        }
         // HCP 8.2, 6.2.4: `outcome`, `attempts` and `lastUseUntil` (question 59
         // reads this grant's notice outcome from here); `noticeId` is ours.
         HcpEventKind::RevocationNotified => Some(json!({

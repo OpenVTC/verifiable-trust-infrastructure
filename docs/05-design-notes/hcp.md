@@ -761,7 +761,10 @@ sequenceDiagram
 ## 7. Audit
 
 HCP 8.1 names the events: `grant.issued` (carrying the `modality` and `acr`
-that HCP 6.1.6 requires),
+that HCP 6.1.6 requires, and `requestThreadId`, ours under HCP 8.2: the held
+request's `threadId`, which is the consent request's `parentThreadId`, so the
+Management Client matches each approval to the grant it produced instead of
+guessing by client and time),
 `context.read` (with what was disclosed and its `useUntil`),
 `context.created`, `context.shared`, `grant.revoked`, `revocation.notified`,
 `directive.set`.
