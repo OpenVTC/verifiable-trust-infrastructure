@@ -2285,7 +2285,13 @@ What it does, and what it does not:
   it received it and serves as `epochFloorAuthority` on `rooms/epoch/chain/0.3`.
   Before acting on it the VTA checks that it is a prune of this room, signed by
   its issuer, whose chain from the room confers `admin` at the prune's `issuedAt`,
-  and that no credential in it is withdrawn. A floor without that — relayed on
+  and that no credential in it is withdrawn. It also refuses a prune whose
+  `beforeEpoch` is not below the room epoch it holds — the rule a host applies
+  (`notAhead`) — so an admin-signed prune a host refused cannot take the keys
+  the member reads at now; a member behind the room learns the floor again once
+  catch-up brings it current. The prune is addressed to the host and may be
+  older than the relay: neither is a reason to refuse it, since a floor only
+  rises. A floor without that — relayed on
   `rooms/keys/chain/0.2`, or served by a host that predates 0.3 — raises nothing,
   whoever sends it: any party can answer as a host, so a host's number is not the
   room's decision. Relay the floor with `rooms/keys/chain/0.3` and its authority,

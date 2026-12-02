@@ -241,7 +241,7 @@ async fn extend_chain(
         // is no evidence.
         if let Some(f) = super::room_group::verified_floor(
             state,
-            member.member.room_id(),
+            &member.member,
             reply.get("epochFloorAuthority"),
         )
         .await

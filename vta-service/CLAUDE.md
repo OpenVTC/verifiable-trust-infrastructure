@@ -1054,7 +1054,11 @@ When adding a flow, add it here and a line to the root index.
   raises its floor only through `room_group::verified_floor`: a prune of this room, its
   proof over the document as received made by its `issuer`, a chain from the room
   conferring `admin` on that issuer at its `issuedAt` (`vti_rooms_dtg::floor`), not
-  withdrawn by a held revocation list; the floor is `beforeEpoch − 1`. A bare
+  withdrawn by a held revocation list, and its `beforeEpoch` below the room epoch the key
+  holder holds (`floor_within_held_epoch`, the prune spec's `notAhead` rule: an
+  admin-signed prune a host refused must not discard the keys read at now); the floor is
+  `beforeEpoch − 1`. The embedded prune's `recipient` (the host) and its age are not
+  checked — a floor only rises, so an older authority re-applies the room's decision. A bare
   `epochFloor` — `rooms/keys/chain/0.2`, a 0.2 host's reply, a number with no authority —
   raises nothing, from the member's client or from a host the caller named: nothing maps
   a room to its host. Chain, backfill and catch-up all fetch with

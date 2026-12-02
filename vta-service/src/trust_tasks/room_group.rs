@@ -363,19 +363,29 @@ pub(super) fn named_member(doc: &TrustTask<Value>) -> Result<Option<String>, Tru
 /// 2. its own `proof`, over the document as received, made by its `issuer`;
 /// 3. its presentation's chain conferring `admin` at the room's scope on that issuer, every
 ///    link valid at its `issuedAt` ([`vti_rooms_dtg::floor::verify_admin_chain`]);
-/// 4. where this agent holds the room's revocation list, no link of it withdrawn.
+/// 4. where this agent holds the room's revocation list, no link of it withdrawn;
+/// 5. its `beforeEpoch` below the room epoch this key holder holds — the rule
+///    `rooms/epoch/prune/0.2` gives hosts (`notAhead`). A prune a host refused is still
+///    admin-signed, and one naming an epoch at or past the one held would make this key
+///    holder discard the keys it reads at now ([`floor_within_held_epoch`]). A key holder
+///    behind the room refuses a floor it cannot yet reach; catch-up brings it current and
+///    learns the floor again.
 ///
+/// The embedded prune is addressed (`recipient`) to the host, not to this key holder, and
+/// that is not checked: accepting it only lowers what is kept. Nor is its age: a floor only
+/// ever rises, so an older authority re-applies a floor the room already decided.
 /// A floor makes this key holder discard keys for good, and a number from a caller or from
 /// a host the caller named is not evidence of one: nothing maps a room to its host, so any
 /// party can answer as one. An authority that fails establishes nothing; it is not an error
 /// to the request that carried it, and it is logged with the reason.
 pub(super) async fn verified_floor(
     state: &AppState,
-    room_id: &str,
+    member: &room_groups::Member,
     authority: Option<&Value>,
 ) -> Option<u32> {
     let authority = authority?;
-    match verify_floor_authority(state, room_id, authority).await {
+    let room_id = member.room_id();
+    match verify_floor_authority(state, member, authority).await {
         Ok(floor) => (floor > 0).then_some(floor),
         Err(e) => {
             tracing::warn!(
@@ -391,10 +401,11 @@ pub(super) async fn verified_floor(
 
 async fn verify_floor_authority(
     state: &AppState,
-    room_id: &str,
+    member: &room_groups::Member,
     authority: &Value,
 ) -> Result<u32, vti_common::error::AppError> {
     use vti_common::error::AppError;
+    let room_id = member.room_id();
     let claim = vti_rooms_dtg::floor::read_prune(authority, room_id)?;
     let resolver = state.trust_task_vm_resolver();
     let signer = vti_common::auth::verify_trust_task_proof_value(authority, &resolver)
@@ -426,7 +437,37 @@ async fn verify_floor_authority(
             ));
         }
     }
+    let held = held_mls_epoch(state, member).await?;
+    if !floor_within_held_epoch(claim.floor, held) {
+        return Err(AppError::Forbidden(format!(
+            "the prune's beforeEpoch ({}) is not below the room epoch this key holder holds{}",
+            u64::from(claim.floor) + 1,
+            held.map(|e| format!(" ({})", e + 1)).unwrap_or_default()
+        )));
+    }
     Ok(claim.floor)
+}
+
+/// The MLS epoch of the group this key holder holds for `member`, `None` when it holds
+/// none. The room epoch is one above it.
+async fn held_mls_epoch(
+    state: &AppState,
+    member: &room_groups::Member,
+) -> Result<Option<u64>, vti_common::error::AppError> {
+    let Some(record) = room_groups::load(&state.room_groups_ks, member).await? else {
+        return Ok(None);
+    };
+    let group = vti_rooms::mls::RoomGroup::restore(&record.snapshot)
+        .map_err(|e| vti_common::error::AppError::Internal(format!("restore the group: {e}")))?;
+    Ok(Some(group.epoch()))
+}
+
+/// Whether a prune's floor (`beforeEpoch − 1`) leaves the room epoch this key holder holds
+/// readable: `beforeEpoch` below the held room epoch (`mls_epoch + 1`), as
+/// `rooms/epoch/prune/0.2` requires of hosts (`notAhead`). No group held, no floor.
+fn floor_within_held_epoch(floor: u32, held_mls_epoch: Option<u64>) -> bool {
+    // beforeEpoch < mls_epoch + 1  <=>  floor + 1 < mls_epoch + 1  <=>  floor < mls_epoch
+    held_mls_epoch.is_some_and(|mls| u64::from(floor) < mls)
 }
 
 /// Fetch `room_id`'s epoch chain from `host` with `rooms/epoch/chain/0.3` — the version that
@@ -601,7 +642,7 @@ async fn chain_at(
     // room this key holder holds nothing for.
     if v0_3
         && let Some(floor) =
-            verified_floor(state, &room_id, doc.payload.get("epochFloorAuthority")).await
+            verified_floor(state, &member, doc.payload.get("epochFloorAuthority")).await
     {
         let held = match room_groups::load(&state.room_groups_ks, &member).await {
             Ok(held) => held,
@@ -771,7 +812,7 @@ async fn backfill_at(
     // Item 2: the floor the host served, applied before anything is stored or answered — and
     // only on the room's authority for it, verified. The host is the caller's choice, so its
     // bare `epochFloor` is no evidence of the room's decision.
-    if let Some(floor) = verified_floor(state, &req.room_id, reply.get("epochFloorAuthority")).await
+    if let Some(floor) = verified_floor(state, &member, reply.get("epochFloorAuthority")).await
         && let Err(e) =
             room_groups::apply_epoch_floor(&state.room_groups_ks, &member, floor, now()).await
     {
@@ -3992,6 +4033,97 @@ mod per_member_tests {
             .unwrap()
             .unwrap();
         assert!(held.links.iter().all(|l| l.epoch > 1), "{:?}", held.links);
+    }
+
+    /// **Never past the epoch held** (trust-tasks-tf #1477 follow-up 1): a prune the room's
+    /// admin signed but whose `beforeEpoch` is at or above the room epoch this key holder
+    /// holds — one a host refuses as `notAhead` — raises nothing, so the key holder keeps the
+    /// keys it reads at now. Alice holds room epoch 3 (MLS epoch 2).
+    #[tokio::test]
+    async fn a_prune_past_the_held_epoch_raises_nothing() {
+        let (state, _d, alice, bob) = shared_vta().await;
+        let room = Party::new();
+        let current = alice_two_epochs_in(&state, &room, &alice, &bob).await;
+        let member = Member::new(&room.did, &alice.did).unwrap();
+        let admin = Party::new();
+
+        for before_epoch in [3, 4, u32::MAX] {
+            let authority = prune_request(
+                &room,
+                &room.did,
+                &admin,
+                &admin.did,
+                &["admin"],
+                before_epoch,
+            )
+            .await;
+            let answered = chain_v0_3(
+                &state,
+                &alice_caller(),
+                serde_json::json!({
+                    "roomId": room.did, "epochFloor": 1, "epochFloorAuthority": authority,
+                }),
+            )
+            .await;
+            assert!(
+                answered["payload"].get("epochFloor").is_none(),
+                "beforeEpoch {before_epoch}: {answered}"
+            );
+            assert_eq!(
+                room_groups::epoch_floor(&state.room_groups_ks, &member)
+                    .await
+                    .unwrap(),
+                0,
+                "beforeEpoch {before_epoch}"
+            );
+        }
+        let opened = open(&state, &alice_caller(), &room.did, &current).await;
+        assert_eq!(plaintext(&opened), b"current", "{opened}");
+    }
+
+    /// **The embedded prune is not judged as a document to this key holder**: it is addressed
+    /// to a host (`recipient` `did:key:zHost`), and the same authority relayed again — an
+    /// older copy — still verifies. A floor only rises, so a replay re-applies what the room
+    /// decided and nothing more.
+    #[tokio::test]
+    async fn a_prune_addressed_to_the_host_and_relayed_again_still_verifies() {
+        let (state, _d, alice, bob) = shared_vta().await;
+        let room = Party::new();
+        alice_two_epochs_in(&state, &room, &alice, &bob).await;
+        let member = Member::new(&room.did, &alice.did).unwrap();
+        let admin = Party::new();
+        let authority = prune_request(&room, &room.did, &admin, &admin.did, &["admin"], 2).await;
+        assert_eq!(authority["recipient"], "did:key:zHost");
+
+        for _ in 0..2 {
+            let answered = chain_v0_3(
+                &state,
+                &alice_caller(),
+                serde_json::json!({
+                    "roomId": room.did, "epochFloor": 1, "epochFloorAuthority": authority,
+                }),
+            )
+            .await;
+            assert_eq!(answered["payload"]["epochFloor"], 1, "{answered}");
+        }
+        assert_eq!(
+            room_groups::epoch_floor(&state.room_groups_ks, &member)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    /// The bound itself: `beforeEpoch` (`floor + 1`) below the held room epoch
+    /// (`mls + 1`), and no floor with no group held.
+    #[test]
+    fn a_floor_stays_below_the_held_epoch() {
+        // Room epoch 3 (MLS 2): beforeEpoch 1 and 2 pass, 3 does not.
+        assert!(floor_within_held_epoch(0, Some(2)));
+        assert!(floor_within_held_epoch(1, Some(2)));
+        assert!(!floor_within_held_epoch(2, Some(2)));
+        assert!(!floor_within_held_epoch(u32::MAX, Some(2)));
+        assert!(!floor_within_held_epoch(0, None));
     }
 
     /// **Anything short of the room's decision raises nothing**: a chain conferring less
