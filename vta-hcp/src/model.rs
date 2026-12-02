@@ -153,6 +153,25 @@ impl GrantRecord {
     pub fn expires_at(&self) -> Option<DateTime<Utc>> {
         self.grant.expires_at
     }
+
+    /// The grant as the wire carries it: the grant as issued, naming the
+    /// request it was approved from (`requestThreadId`, the held request's
+    /// `threadId`, which is the consent request's `parentThreadId`; the
+    /// suite's question 63). Taken from the stored hold, so a grant stored
+    /// before the member existed carries it too; omitted when the hold has no
+    /// thread, never written as `""`.
+    pub fn wire_grant(&self) -> Result<serde_json::Value, serde_json::Error> {
+        let mut grant = serde_json::to_value(&self.grant)?;
+        if !self.hold.thread_id.is_empty()
+            && let Some(o) = grant.as_object_mut()
+        {
+            o.insert(
+                "requestThreadId".to_owned(),
+                serde_json::Value::String(self.hold.thread_id.clone()),
+            );
+        }
+        Ok(grant)
+    }
 }
 
 /// A client registered at the person's first approval of its request

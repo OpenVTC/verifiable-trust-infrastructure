@@ -120,13 +120,13 @@ digest = "sha256:feeb1eb8b131ca8dd8e0dd27d5158c3a8472431821028182b78499a50a7a718
 slug = "hcp/grants/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/grants/list/0.1"
-digest = "sha256:812f6fa3dcf649f6c324f1cb03c412e28a712a2b5a48690ea85f9c33aa08b190"
+digest = "sha256:4d0a2009c6b41da4fff9e668bebe21e97101b0d5940b8252147798bff45a24d6"
 
 [[task]]
 slug = "hcp/grants/read-own"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/grants/read-own/0.1"
-digest = "sha256:d86c5181bb833d45491892cc6ee8df85ce631fe4fa0ff797d837c7377b85f500"
+digest = "sha256:5b59abf42b5ca23c10f6de2c98454b252f3164d65221da9f7bce2f6b25c40664"
 
 [[task]]
 slug = "hcp/grants/relinquish"
@@ -138,7 +138,7 @@ digest = "sha256:ca59823b9faf8bd30720808d221be03cfafdaafd6c70fdee5ac884bea79fa17
 slug = "hcp/grants/request"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/grants/request/0.1"
-digest = "sha256:40fd6181cfdfb4bf36fc6d506b7c785a60902f5c8a3ff0dc684be585f6f27f7d"
+digest = "sha256:f378754e71a2c57c59d960ad13139f2792a2084c89ebb780244849d025c4f91b"
 
 [[task]]
 slug = "hcp/grants/revoke"

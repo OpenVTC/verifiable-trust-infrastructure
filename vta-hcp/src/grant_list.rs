@@ -63,13 +63,15 @@ async fn status_now(ctx: &HcpCtx<'_>, record: &GrantRecord) -> Result<&'static s
     Ok("active")
 }
 
-/// `record` as a list carries it: the grant as issued, its `status` now.
+/// `record` as a list carries it: the grant as issued, naming the request it
+/// was approved from ([`GrantRecord::wire_grant`]), its `status` now.
 fn grant_json(
     record: &GrantRecord,
     status: &str,
     rules: &[crate::model::RuleRecord],
 ) -> Result<Value, HcpError> {
-    let mut grant = serde_json::to_value(&record.grant)
+    let mut grant = record
+        .wire_grant()
         .map_err(|e| HcpError::Internal(format!("stored grant: {e}")))?;
     grant["status"] = json!(status);
     crate::rules::with_current_not_to(&mut grant, rules);
