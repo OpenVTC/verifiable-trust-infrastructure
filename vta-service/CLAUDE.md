@@ -398,6 +398,12 @@ When adding a flow, add it here and a line to the root index.
   rule sign-in uses — live, unexpired, device not disabled or wiped), so a
   revoke, narrowing, expiry or `device/disable` binds the next request
   (VTI-ACL-001, VTI-ACL-004). Never build `AuthClaims` from the token's claims.
+  The intrinsic-sender path (`messaging::auth::auth_from_did`, DIDComm and TSP)
+  reads the **same** rule, and so does a watch caller's standing
+  (`room_key_watch::standing_of`): a disabled or wiped device is cut off every
+  transport. There is no task a disabled device keeps — no answer tells a
+  device its own state — so never add a per-task exception; such a sender falls
+  to the zero-authority paths like any DID the ACL does not know.
 - **Code**: `vta-service/src/routes/auth.rs`, `vti-common/src/auth/`.
 
 ### Context + context-admin bootstrap
