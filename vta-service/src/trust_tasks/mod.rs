@@ -341,6 +341,7 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_GET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_GET_0_2,
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_GET_0_3,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_REVISE_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_REVISE_0_2,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_1,
@@ -3990,6 +3991,11 @@ dispatch_table! {
     // 0.2: with no token, the Management Client by `entryId` (question 56).
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_GET_0_2 => hcp::handle_entries_get_0_2
+        [ None Metadata false ],
+    // 0.3: as 0.2, and the Management Client's read may omit `purpose`
+    // (question 60).
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_GET_0_3 => hcp::handle_entries_get_0_3
         [ None Metadata false ],
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_REVISE_0_1 => hcp::handle_entries_revise

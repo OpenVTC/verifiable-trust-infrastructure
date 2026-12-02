@@ -59,7 +59,7 @@ use crate::events::{self, DisclosedEntry, EventOutcome, HcpEvent, HcpEventKind};
 use crate::model::{EntryAuthorRecord, EntryId, EntryRecord, EntryStatus};
 use crate::refs::resolve_disclosed;
 use crate::wire::{
-    entries_get, entries_get_0_2, entries_revise, entries_revise_0_2, entries_withdraw,
+    entries_get, entries_get_0_3, entries_revise, entries_revise_0_2, entries_withdraw,
     entries_withdraw_0_2,
 };
 
@@ -70,6 +70,11 @@ pub const GET_METHOD: &str = "none";
 /// The `message` refusing a request that names its entry by both `ref` and
 /// `entryId`, or by neither (the suite's question 6).
 pub const NAME_ONE: &str = "name the entry by exactly one of ref and entryId";
+
+/// The `message` refusing an `hcp/entries/get/0.3` request that carries
+/// `accessToken` and no `purpose` (the suite's question 60): only the
+/// Management Client's tokenless read may omit it.
+pub const PURPOSE_WITH_TOKEN: &str = "a request that carries accessToken states purpose";
 
 /// How many times a withdrawal re-reads an entry a concurrent revision
 /// changed before giving up.
@@ -501,12 +506,14 @@ async fn refused_managed<T>(
 /// the Management Client reads an entry by its `id`, in any state, whole
 /// (HCP 4.2.4, 5.2.2, 9.4.2). Recorded as a `context.read` under no grant and
 /// for no client, so the disclosure summary, which counts disclosures to
-/// clients, never counts it.
+/// clients, never counts it. `purpose` is never checked: it is recorded on the
+/// event where the request states one, and where it does not the event carries
+/// no purpose (`hcp/entries/get/0.3`, question 60).
 pub async fn get_managed(
     ctx: &HcpCtx<'_>,
     by: &ManagementAuthority,
-    payload: &entries_get_0_2::Payload,
-) -> Result<entries_get_0_2::Response, HcpError> {
+    payload: &entries_get_0_3::Payload,
+) -> Result<entries_get_0_3::Response, HcpError> {
     let kind = HcpEventKind::ContextRead;
     let now = ctx.now();
     let id = match named_id(
@@ -535,10 +542,13 @@ pub async fn get_managed(
     let person = person_subject_id(ctx, by).await?;
 
     // Audit before answering, failing closed (VTI-AUD-003, HCP 8.1).
-    let ev = HcpEvent::new(kind, EventOutcome::Success)
+    let mut ev = HcpEvent::new(kind, EventOutcome::Success)
         .with_subject(person)
-        .with_entry(&entry.id)
-        .with_purpose(payload.purpose.0.clone())
+        .with_entry(&entry.id);
+    if let Some(purpose) = &payload.purpose {
+        ev = ev.with_purpose(purpose.0.clone());
+    }
+    let ev = ev
         .with_categories(entry.categories())
         .with_version(entry.version.get())
         .with_disclosed(

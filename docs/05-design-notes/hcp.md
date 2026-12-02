@@ -450,6 +450,15 @@ token (`vta_hcp::management`):
   `permissionDenied`); anyone else is `permissionDenied`. It reaches the same
   `entry_ops::{get,revise,withdraw}_managed`. With a token, 0.2 is 0.1. Both
   versions are served; 0.1 is superseded.
+- **A Management Client's read names no purpose** (`hcp/entries/get/0.3`,
+  dtgwg-trust-tasks-tf #1473, question 60): the person reads their own entry
+  under no grant, so has no grant-approved purpose to state. With no token,
+  `purpose` is optional: recorded on the `context.read` event where stated,
+  never checked; where absent the event carries none. With a token it is still
+  required — a token request without one is `malformedRequest` — and 0.3 is then
+  0.1. This departs from HCP 5.2.2, which lists `purpose` as required on every
+  get; the suite records the departure as question 60, still with the HCP
+  editors. 0.1, 0.2 and 0.3 are all served; 0.1 and 0.2 are superseded.
 
 ### 4.5 Configuration (`[hcp]`)
 

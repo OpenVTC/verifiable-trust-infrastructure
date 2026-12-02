@@ -58,7 +58,7 @@ use crate::error::HcpError;
 use crate::model::{ConsentEvidence, GrantId, HoldKey, NoticeId};
 use crate::token::AccessToken;
 use crate::wire::{
-    audit_read, directives_set, disclosures_summary, entries_create, entries_get, entries_get_0_2,
+    audit_read, directives_set, disclosures_summary, entries_create, entries_get, entries_get_0_3,
     entries_query, entries_revise, entries_revise_0_2, entries_withdraw, entries_withdraw_0_2,
     export, grants_read_own, grants_relinquish, grants_request, grants_revoke, shares_report,
 };
@@ -370,10 +370,11 @@ pub trait HcpProvider: Send + Sync {
     }
 
     /// `hcp/entries/get` from the Management Client (H0): by a management
-    /// token at 0.1, or with no token, DID-proven, at 0.2 (question 56). The
-    /// payload is the 0.2 shape, which a 0.1 payload always fits. The entry is
-    /// an entry by its `id`, in any state, whole, with no directives
-    /// (HCP 4.2.4, 5.2.2, 9.4.2).
+    /// token at 0.1, or with no token, DID-proven, at 0.2 or 0.3 (question
+    /// 56). The payload is the 0.3 shape, which a 0.1 or 0.2 payload always
+    /// fits: `purpose` optional, recorded on the `context.read` event where
+    /// present and never checked (question 60). The entry is an entry by its
+    /// `id`, in any state, whole, with no directives (HCP 4.2.4, 5.2.2, 9.4.2).
     ///
     /// The Management Client methods default to `internalError`, so adding
     /// them breaks no other implementation.
@@ -381,8 +382,8 @@ pub trait HcpProvider: Send + Sync {
         &self,
         ctx: &HcpCtx<'_>,
         by: &ManagementAuthority,
-        payload: &entries_get_0_2::Payload,
-    ) -> Result<entries_get_0_2::Response, HcpError> {
+        payload: &entries_get_0_3::Payload,
+    ) -> Result<entries_get_0_3::Response, HcpError> {
         let _ = (ctx, by, payload);
         Err(not_served("hcp/entries/get by entryId"))
     }

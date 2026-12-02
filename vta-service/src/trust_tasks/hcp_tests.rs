@@ -294,6 +294,7 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
         uris::TASK_HCP_ENTRIES_REVISE_0_1,
         uris::TASK_HCP_ENTRIES_WITHDRAW_0_1,
         uris::TASK_HCP_ENTRIES_GET_0_2,
+        uris::TASK_HCP_ENTRIES_GET_0_3,
         uris::TASK_HCP_ENTRIES_REVISE_0_2,
         uris::TASK_HCP_ENTRIES_WITHDRAW_0_2,
         uris::TASK_HCP_GRANTS_READ_OWN_0_1,
@@ -371,6 +372,7 @@ fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
             uris::TASK_HCP_ENTRIES_QUERY_0_1.to_string(),
             uris::TASK_HCP_ENTRIES_GET_0_1.to_string(),
             uris::TASK_HCP_ENTRIES_GET_0_2.to_string(),
+            uris::TASK_HCP_ENTRIES_GET_0_3.to_string(),
             uris::TASK_HCP_ENTRIES_REVISE_0_1.to_string(),
             uris::TASK_HCP_ENTRIES_REVISE_0_2.to_string(),
             uris::TASK_HCP_ENTRIES_WITHDRAW_0_1.to_string(),
@@ -1329,6 +1331,116 @@ async fn hcp_question_56_with_a_token_0_2_is_0_1() {
             .is_some_and(|t| t.starts_with(uris::TASK_HCP_ENTRIES_GET_0_2)),
         "answered as 0.2: {got}"
     );
+}
+
+/// Question 60, `hcp/entries/get/0.3`: Keyring, the enrolled Management Client,
+/// reads its entry by `entryId` with no token and no `purpose`; the
+/// `context.read` row carries no purpose. Stating one records it, unchecked.
+#[tokio::test]
+async fn hcp_question_60_keyring_gets_by_entry_id_without_a_purpose() {
+    let vta = vta().await;
+    let id = created_entry(&vta).await;
+
+    let bare = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_GET_0_3,
+        json!({ "entryId": id }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &bare).await;
+    assert!(code(&reply).is_none(), "get with no purpose: {reply}");
+    assert_eq!(reply["payload"]["entry"]["id"], id.as_str());
+    assert_eq!(reply["payload"]["directives"], Value::Null);
+    let retrieval = reply["payload"]["retrievalId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let row = index(&vta)
+        .await
+        .into_iter()
+        .find(|r| r.event.retrieval_id.as_deref() == Some(retrieval.as_str()))
+        .expect("the get's context.read");
+    assert!(row.event.client.is_none() && row.event.grant_id.is_none());
+    assert!(
+        row.event.purpose.is_none(),
+        "no purpose stated, none recorded"
+    );
+
+    let stated = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_GET_0_3,
+        json!({ "entryId": id, "purpose": PURPOSE }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &stated).await;
+    assert!(code(&reply).is_none(), "get with a purpose: {reply}");
+    let retrieval = reply["payload"]["retrievalId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let row = index(&vta)
+        .await
+        .into_iter()
+        .find(|r| r.event.retrieval_id.as_deref() == Some(retrieval.as_str()))
+        .expect("the get's context.read");
+    assert_eq!(row.event.purpose.as_deref(), Some(PURPOSE));
+}
+
+/// Question 60: with a token, 0.3 still requires `purpose` — a token request
+/// without one is `malformedRequest` — and with one it is exactly 0.1.
+#[tokio::test]
+async fn hcp_question_60_with_a_token_0_3_needs_a_purpose_and_is_then_0_1() {
+    let vta = vta().await;
+    let (token, _) = grant(&vta, "urn:uuid:thread-0-3-token").await;
+    created_entry(&vta).await;
+    let r#ref = disclosed_ref(&vta, &token).await;
+
+    let no_purpose = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_GET_0_3,
+        json!({ "ref": r#ref, "accessToken": token }),
+        None,
+    );
+    let reply = tsp(&vta, AGENT, &no_purpose).await;
+    assert_eq!(code(&reply), Some("malformedRequest"), "{reply}");
+
+    let get = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_GET_0_3,
+        json!({ "ref": r#ref, "purpose": PURPOSE, "accessToken": token }),
+        None,
+    );
+    let got = tsp(&vta, AGENT, &get).await;
+    assert!(code(&got).is_none(), "get: {got}");
+    assert_eq!(got["payload"]["entry"]["ref"], r#ref.as_str());
+    assert_eq!(got["payload"]["directives"], json!([]));
+    assert!(
+        got["type"]
+            .as_str()
+            .is_some_and(|t| t.starts_with(uris::TASK_HCP_ENTRIES_GET_0_3)),
+        "answered as 0.3: {got}"
+    );
+}
+
+/// Question 60: a tokenless 0.3 request from anyone but the enrolled
+/// Management Client is `permissionDenied`, purpose or none.
+#[tokio::test]
+async fn hcp_question_60_a_tokenless_0_3_request_from_another_did_is_permission_denied() {
+    let vta = vta().await;
+    let id = created_entry(&vta).await;
+    let doc = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_GET_0_3,
+        json!({ "entryId": id }),
+        None,
+    );
+    let reply = tsp(&vta, AGENT, &doc).await;
+    assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
 }
 
 // ---- directives (A7) ------------------------------------------------------------

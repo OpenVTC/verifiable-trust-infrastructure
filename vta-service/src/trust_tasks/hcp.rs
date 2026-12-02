@@ -110,7 +110,9 @@ use vti_specs::hcp::directives::set::v0_1 as directives_set;
 use vti_specs::hcp::disclosures::summary::v0_1 as disclosures_summary;
 use vti_specs::hcp::entries::create::v0_1 as entries_create;
 use vti_specs::hcp::entries::get::v0_1 as entries_get;
+#[allow(deprecated)] // 0.2 is superseded by 0.3 and still served.
 use vti_specs::hcp::entries::get::v0_2 as entries_get_0_2;
+use vti_specs::hcp::entries::get::v0_3 as entries_get_0_3;
 use vti_specs::hcp::entries::query::v0_1 as entries_query;
 use vti_specs::hcp::entries::revise::v0_1 as entries_revise;
 use vti_specs::hcp::entries::revise::v0_2 as entries_revise_0_2;
@@ -126,10 +128,11 @@ use vti_specs::hcp::shares::report::v0_1 as shares_report;
 use vta_sdk::trust_tasks::{
     TASK_HCP_AUDIT_READ_0_1, TASK_HCP_DIRECTIVES_SET_0_1, TASK_HCP_DISCLOSURES_SUMMARY_0_1,
     TASK_HCP_ENTRIES_CREATE_0_1, TASK_HCP_ENTRIES_GET_0_1, TASK_HCP_ENTRIES_GET_0_2,
-    TASK_HCP_ENTRIES_QUERY_0_1, TASK_HCP_ENTRIES_REVISE_0_1, TASK_HCP_ENTRIES_REVISE_0_2,
-    TASK_HCP_ENTRIES_WITHDRAW_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_2, TASK_HCP_EXPORT_0_1,
-    TASK_HCP_GRANTS_READ_OWN_0_1, TASK_HCP_GRANTS_RELINQUISH_0_1, TASK_HCP_GRANTS_REQUEST_0_1,
-    TASK_HCP_GRANTS_REVOKE_0_1, TASK_HCP_GRANTS_REVOKED_0_1, TASK_HCP_SHARES_REPORT_0_1,
+    TASK_HCP_ENTRIES_GET_0_3, TASK_HCP_ENTRIES_QUERY_0_1, TASK_HCP_ENTRIES_REVISE_0_1,
+    TASK_HCP_ENTRIES_REVISE_0_2, TASK_HCP_ENTRIES_WITHDRAW_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_2,
+    TASK_HCP_EXPORT_0_1, TASK_HCP_GRANTS_READ_OWN_0_1, TASK_HCP_GRANTS_RELINQUISH_0_1,
+    TASK_HCP_GRANTS_REQUEST_0_1, TASK_HCP_GRANTS_REVOKE_0_1, TASK_HCP_GRANTS_REVOKED_0_1,
+    TASK_HCP_SHARES_REPORT_0_1,
 };
 
 use crate::auth::AuthClaims;
@@ -163,6 +166,7 @@ pub(crate) fn is_context_client_task(type_uri: &str) -> bool {
         TASK_HCP_ENTRIES_QUERY_0_1,
         TASK_HCP_ENTRIES_GET_0_1,
         TASK_HCP_ENTRIES_GET_0_2,
+        TASK_HCP_ENTRIES_GET_0_3,
         TASK_HCP_ENTRIES_REVISE_0_1,
         TASK_HCP_ENTRIES_REVISE_0_2,
         TASK_HCP_ENTRIES_WITHDRAW_0_1,
@@ -218,6 +222,7 @@ pub(crate) fn carries_token(type_uri: &str) -> bool {
         TASK_HCP_DIRECTIVES_SET_0_1,
         TASK_HCP_ENTRIES_GET_0_1,
         TASK_HCP_ENTRIES_GET_0_2,
+        TASK_HCP_ENTRIES_GET_0_3,
         TASK_HCP_ENTRIES_REVISE_0_1,
         TASK_HCP_ENTRIES_REVISE_0_2,
         TASK_HCP_ENTRIES_WITHDRAW_0_1,
@@ -266,7 +271,10 @@ fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
         u if u == TASK_HCP_ENTRIES_CREATE_0_1 => Some(HcpEventKind::ContextCreated),
         u if u == TASK_HCP_GRANTS_REVOKE_0_1 => Some(HcpEventKind::GrantRevoked),
         u if u == TASK_HCP_DIRECTIVES_SET_0_1 => Some(HcpEventKind::DirectiveSet),
-        u if u == TASK_HCP_ENTRIES_GET_0_1 || u == TASK_HCP_ENTRIES_GET_0_2 => {
+        u if u == TASK_HCP_ENTRIES_GET_0_1
+            || u == TASK_HCP_ENTRIES_GET_0_2
+            || u == TASK_HCP_ENTRIES_GET_0_3 =>
+        {
             Some(HcpEventKind::ContextRead)
         }
         u if u == TASK_HCP_ENTRIES_REVISE_0_1 || u == TASK_HCP_ENTRIES_REVISE_0_2 => {
@@ -1617,7 +1625,8 @@ pub(super) async fn handle_entries_get(
 
 /// `hcp/entries/get/0.2`: with a token, exactly 0.1; with none, the Management
 /// Client reads the entry it names by `entryId`, in any state, whole
-/// ([`tokenless_management`]).
+/// ([`tokenless_management`]). Superseded by 0.3, still served.
+#[allow(deprecated)] // 0.2 is superseded by 0.3 and still served.
 pub(super) async fn handle_entries_get_0_2(
     state: &AppState,
     auth: &AuthClaims,
@@ -1628,6 +1637,57 @@ pub(super) async fn handle_entries_get_0_2(
         Err(resp) => return resp,
     };
     if payload.access_token.is_some() {
+        return match reread(&payload) {
+            Ok(p) => entries_get_with_token(state, auth, &doc, p).await,
+            Err(e) => to_wire(&doc, &e),
+        };
+    }
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    let by = match tokenless_management(state, auth, &ctx, &doc).await {
+        Ok(by) => by,
+        Err(out) => return out,
+    };
+    // A 0.2 payload always reads as 0.3, and the two responses are one shape.
+    let managed = match reread::<_, entries_get_0_3::Payload>(&payload) {
+        Ok(p) => p,
+        Err(e) => return to_wire(&doc, &e),
+    };
+    match state
+        .hcp
+        .provider
+        .get_entry_managed(&ctx, &by, &managed)
+        .await
+        .and_then(|r| reread::<_, entries_get_0_2::Response>(&r))
+    {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// `hcp/entries/get/0.3`: as 0.2, but `purpose` is optional (the suite's
+/// question 60). With a token it is still required — a token request without
+/// one is `malformedRequest` — and the request is then exactly 0.1; with none,
+/// the Management Client reads the entry it names by `entryId`
+/// ([`tokenless_management`]), and a stated purpose is recorded on the
+/// `context.read` event, never checked.
+pub(super) async fn handle_entries_get_0_3(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: entries_get_0_3::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if payload.access_token.is_some() {
+        if payload.purpose.is_none() {
+            return to_wire(
+                &doc,
+                &HcpError::Malformed(vta_hcp::entry_ops::PURPOSE_WITH_TOKEN),
+            );
+        }
         return match reread(&payload) {
             Ok(p) => entries_get_with_token(state, auth, &doc, p).await,
             Err(e) => to_wire(&doc, &e),
@@ -1651,7 +1711,7 @@ pub(super) async fn handle_entries_get_0_2(
     }
 }
 
-#[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
+#[allow(deprecated)] // 0.1 is superseded by 0.3 and still served.
 async fn entries_get_with_token(
     state: &AppState,
     auth: &AuthClaims,
@@ -1667,7 +1727,9 @@ async fn entries_get_with_token(
     let token = AccessToken::presented(&payload.access_token);
     match management_by_token(state, auth, &ctx, &token).await {
         Ok(Some(by)) => {
-            let managed = match reread::<_, entries_get_0_2::Payload>(&payload) {
+            // A 0.1 payload always reads as 0.3; the response, one shape at
+            // every version, is answered as the version asked.
+            let managed = match reread::<_, entries_get_0_3::Payload>(&payload) {
                 Ok(p) => p,
                 Err(e) => return to_wire(doc, &e),
             };
@@ -1676,6 +1738,7 @@ async fn entries_get_with_token(
                 .provider
                 .get_entry_managed(&ctx, &by, &managed)
                 .await
+                .and_then(|r| reread::<_, entries_get::Response>(&r))
             {
                 Ok(response) => success_response(doc, response),
                 Err(e) => to_wire(doc, &e),

@@ -280,10 +280,25 @@ by raising a count or growing an allowlist.
     `vta-sdk/src/{trust_tasks,retry_safety}.rs`, `vti-mcp-common/src/guard.rs`.
   - Deps: H1, management tokens (H0).
 
+- [x] **H0 — a Management Client's get names no purpose (0.3).** *(V1, 2026-12-02. `trust_tasks::hcp::handle_entries_get_0_3`, `vta_hcp::entry_ops::{get_managed, PURPOSE_WITH_TOKEN}`; dtgwg-trust-tasks-tf #1473, question 60.)*
+  - Acceptance: `hcp/entries/get/0.3` is served beside 0.1 and 0.2. With no
+    `accessToken` (the Management Client, by `entryId`, as 0.2), `purpose` may
+    be left out: recorded on the `context.read` event when stated, never
+    checked, and absent from the event otherwise. With a token, a request
+    without `purpose` is `malformedRequest`, and one with it is 0.1. 0.2's
+    tokenless read reaches the same `get_managed` (its payload reads as 0.3).
+  - Tests: `vta-hcp` `question_60_the_management_client_reads_with_or_without_a_purpose`;
+    spine `hcp_question_60_*` (Keyring with and without a purpose over DIDComm,
+    a token request without one, another DID tokenless).
+  - Files: `vti-specs-hcp` (the 0.3 pin; 0.1 and 0.2 re-pinned as superseded),
+    `vta-hcp/src/{lib,entry_ops,provider,vta_provider,management_tests}.rs`,
+    `vta-service/src/trust_tasks/{hcp,hcp_tests,mod,conformance}.rs`,
+    `vta-sdk/src/{trust_tasks,retry_safety}.rs`, `vti-mcp-common/src/guard.rs`.
+
 - [x] **A8 — Spine wiring.**
   - Acceptance: with the feature, discovery lists the six served `hcp/*`
     (seven since A7, thirteen since H1, fourteen with export, seventeen with the
-    three 0.2 entry tasks)
+    three 0.2 entry tasks, eighteen with `entries/get/0.3`)
     tasks, and without it none; `hcp/grants/revoked` has a `TASK_*` const and
     is not served; `hcp/*` over REST is refused; a missing proof is refused;
     the agent-sent tasks are admitted with no ACL entry only through

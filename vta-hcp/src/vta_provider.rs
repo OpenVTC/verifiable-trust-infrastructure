@@ -35,7 +35,7 @@ use crate::provider::{
     RevokeOutcome,
 };
 use crate::wire::{
-    audit_read, directives_set, disclosures_summary, entries_create, entries_get, entries_get_0_2,
+    audit_read, directives_set, disclosures_summary, entries_create, entries_get, entries_get_0_3,
     entries_query, entries_revise, entries_revise_0_2, entries_withdraw, entries_withdraw_0_2,
     export, grants_read_own, grants_relinquish, grants_revoke, shares_report,
 };
@@ -160,8 +160,8 @@ impl HcpProvider for VtaHcp {
         &self,
         ctx: &HcpCtx<'_>,
         by: &ManagementAuthority,
-        payload: &entries_get_0_2::Payload,
-    ) -> Result<entries_get_0_2::Response, HcpError> {
+        payload: &entries_get_0_3::Payload,
+    ) -> Result<entries_get_0_3::Response, HcpError> {
         crate::entry_ops::get_managed(ctx, by, payload).await
     }
 

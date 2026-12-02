@@ -1254,6 +1254,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // A read; its `context.read` row is the audit trail, not state.
     (trust_tasks::TASK_HCP_ENTRIES_GET_0_1, ReadOnly),
     (trust_tasks::TASK_HCP_ENTRIES_GET_0_2, ReadOnly),
+    (trust_tasks::TASK_HCP_ENTRIES_GET_0_3, ReadOnly),
     // A second execution of the same revision fails with a version conflict
     // (HCP 9.6), so its first answer is kept for the replay.
     (trust_tasks::TASK_HCP_ENTRIES_REVISE_0_1, Keyed),
