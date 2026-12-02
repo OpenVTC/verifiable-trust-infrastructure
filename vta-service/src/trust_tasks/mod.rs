@@ -354,6 +354,9 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CONFIRM_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_LIST_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_LIST_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_REMOVE_0_1,
 ];
 
 /// URIs this dispatcher serves that the published Trust-Tasks registry does
@@ -4031,6 +4034,20 @@ dispatch_table! {
         [ Mutating Metadata false ],
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1 => hcp::handle_entries_restrict_purposes
+        [ Mutating Metadata false ],
+    // Governance reads (HCP 9.4.6, 9.4.15): the person's grants, and their
+    // directives, by Keyring. Neither records an event; a Context Client
+    // presenting its own token is listed its own grant (question 19).
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_LIST_0_1 => hcp::handle_grants_list
+        [ None Metadata false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_LIST_0_1 => hcp::handle_directives_list
+        [ None Metadata false ],
+    // A governance write (HCP 6.4): the directive is forgotten after
+    // `directive.removed` is recorded.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_REMOVE_0_1 => hcp::handle_directives_remove
         [ Mutating Metadata false ],
     // H1, the context plane: all from the agent client under its token, with
     // no ACL entry (`hcp::is_context_client_task`).

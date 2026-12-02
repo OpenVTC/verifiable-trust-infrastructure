@@ -258,6 +258,27 @@ by raising a count or growing an allowlist.
     `HcpEventKind::ALL` (`[Self; 10]`).
   - Deps: H1, management tokens.
 
+
+- [x] **Grant and directive lists — `hcp/grants/list/0.1`,
+  `hcp/directives/list/0.1`, `hcp/directives/remove/0.1`, pulled forward from
+  V2.** *(V1, 2026-12-02. `vta_hcp::{grant_list, directives}`; tests in
+  `vta-hcp/src/{grant_list_tests,directives_tests}.rs` and the spine's
+  `hcp_tests.rs`.)*
+  - Acceptance: the Management Client (DID-proven with no token, or with a
+    Management Client token) lists the person's grants over DIDComm, each with
+    its status now, `active` when none is asked, paged by an opaque cursor
+    bound to the status; the agent, presenting its own token over TSP, is
+    listed its own grant alone, with `authorizingPrincipal.delegation`
+    withheld (question 19). The Management Client reads every directive held,
+    oldest first, and removes one: `directive.removed` (its id, action,
+    effect, categories, operators and `setBy`, never its `text`) is recorded
+    before it is forgotten, failing closed, and no result carries it after.
+    An unknown or already-removed directive is `permissionDenied` (question
+    27); a Context Client's token on either directives task is
+    `permissionDenied`. Neither list records an event (HCP 6.1.5, 8.1).
+  - Not served: delegates (HCP 17.4), so `setBy` is always
+    `context-subject` and every grant is the person's own; a grant's
+    `onwardSharing.notTo` is as issued, since no standing rules are held.
 - [x] **H1 (part) — the context plane's six tasks and version history.** *(V1, 2026-12-01. `vta_hcp::{entry_ops,own_grant,shares}`; tests in `vta-hcp/src/{entry_ops_tests,own_grant_tests}.rs` and the spine's `hcp_tests.rs`.)*
   - Acceptance: `hcp/entries/get` answers a `Disclosure` of an entry the
     client was disclosed under the same grant, named by its `ref`

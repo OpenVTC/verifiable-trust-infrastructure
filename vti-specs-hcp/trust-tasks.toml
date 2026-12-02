@@ -11,6 +11,8 @@ registry = "https://trusttasks.org"
 
 [tasks]
 "hcp/audit/read" = "0.1"
+"hcp/directives/list" = "0.1"
+"hcp/directives/remove" = "0.1"
 "hcp/directives/set" = "0.1"
 "hcp/disclosures/summary" = "0.1"
 "hcp/entries/confirm" = "0.1"
@@ -23,6 +25,7 @@ registry = "https://trusttasks.org"
 "hcp/entries/set-categories" = "0.1"
 "hcp/entries/withdraw" = ["0.1", "0.2"]
 "hcp/export" = "0.1"
+"hcp/grants/list" = "0.1"
 "hcp/grants/read-own" = "0.1"
 "hcp/grants/relinquish" = "0.1"
 "hcp/grants/request" = "0.1"

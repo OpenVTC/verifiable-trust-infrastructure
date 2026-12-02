@@ -147,6 +147,22 @@ records `context.hardDeleted`, `context.confirmed` (`disposition`, `version`),
 `EntryRecord` gained two fields, so this is a breaking change to `vta-hcp`;
 the provider methods have defaults.
 
+The lists' invariants (`hcp/grants/list`, `hcp/directives/{list,remove}`,
+pulled forward from V2): a grant is listed with its status now
+(`grant_list::status_now`: tombstoned or stored as not active is `revoked`,
+past `expiresAt` is `expired`), never the `active` it was issued with; the
+Management Client's list pages by a `cursor::Pager::Grants` cursor bound to
+the status asked; a Context Client's own token (checked by the spine with
+`Demand::grant_only`) lists its own grant alone, `nextCursor` never present
+and `authorizingPrincipal.delegation` withheld (`grant_list::list_own`,
+question 19); no list records an event. `directives::remove` refuses a
+Context Client's token itself, answers an unknown or already-removed
+`directiveId` with `NotPermittedCause::UnknownDirective` (question 27), and
+records `directive.removed` (`DirectiveFacts`, never the `text`) before
+`HcpStores::remove_directive`, failing closed. The provider methods have
+defaults; adding `HcpEventKind::DirectiveRemoved` changed the type of
+`HcpEventKind::ALL`, so this is a breaking change to `vta-hcp`.
+
 ## The contract other tasks build on
 
 `HcpProvider` (`src/provider.rs`), `HcpCtx` (`src/ctx.rs`), `HcpError`
@@ -173,6 +189,8 @@ method calls its task module; none delegates to `StubHcp` (`src/stub.rs`):
 | `report_share` | `shares` | H1 |
 | `export` | `export` | export, pulled forward from V2 |
 | `hard_delete_entry`, `confirm_entry`, `set_entry_categories`, `restrict_entry_purposes` | `entry_governance` | entry governance, pulled forward from V2 |
+| `list_grants`, `list_own_grant` | `grant_list`, `cursor` | grants/list, pulled forward from V2 |
+| `list_directives`, `remove_directive` | `directives` | directives/{list,remove}, pulled forward from V2 |
 
 `StubHcp` stays, unchanged, as the clients' fakes and for tests (its fixtures
 are validated against the pinned schemas in `src/tests.rs`); nothing installs

@@ -1,5 +1,6 @@
-//! `hcp/directives/set` and the directives a query result carries (task A7;
-//! hcp.md §6; the suite's `hcp/directives/set` 0.1, "Rules carried from HCP").
+//! `hcp/directives/{set,list,remove}` and the directives a query result
+//! carries (task A7, and `list` and `remove` pulled forward from V2; hcp.md
+//! §6; the suite's tasks of those names, 0.1, "Rules carried from HCP").
 //!
 //! Requirements:
 //!
@@ -22,6 +23,17 @@
 //! - The suite's "Repeated requests": a re-delivered document is absorbed by
 //!   the spine's duplicate-execution record (SPEC §7.2 item 11); a new
 //!   document sets a second, identical directive.
+//! - `hcp/directives/list` (HCP 6.4, 9.4.15): a governance read, the
+//!   Management Client's; every directive held, oldest first, as held; not
+//!   paginated (question 3); no audit event (HCP 8.1 lists none). A removed
+//!   directive is no longer held, so it is not listed.
+//! - `hcp/directives/remove` (HCP 6.4, 9.4.15): a governance operation, the
+//!   Management Client's. A `directiveId` the provider does not hold, removed
+//!   already included, is `permissionDenied` (question 27). `directive.removed`
+//!   records the directive's `directiveId`, `action`, `effect`, `categories`,
+//!   `operators` and `setBy` (HCP 8.1, 8.2), before the directive is
+//!   forgotten, failing closed (HCP 8.4); never its `text`. From then on no
+//!   result carries it.
 
 use std::collections::BTreeSet;
 
@@ -32,7 +44,7 @@ use crate::entries::{at, person_subject_id};
 use crate::error::{HcpError, NotPermittedCause};
 use crate::events::{self, DirectiveFacts, HcpEvent, HcpEventKind};
 use crate::model::{DirectiveId, DirectiveRecord};
-use crate::wire::directives_set;
+use crate::wire::{directives_list, directives_remove, directives_set};
 
 /// `setBy` for a directive the person set through their Management Client
 /// (HCP 6.4). A delegate's would be its `delegationId`; delegates are not
@@ -112,6 +124,96 @@ pub async fn set(
         .directive(directive)
         .try_into()
         .map_err(|e| HcpError::Internal(format!("directive response: {e}")))
+}
+
+/// A governance task that carried a Context Client's token: refused, and the
+/// refusal recorded (HCP 6.1.9).
+async fn refuse_context_token(ctx: &HcpCtx<'_>, kind: HcpEventKind) -> HcpError {
+    let err = HcpError::NotPermitted(NotPermittedCause::ContextClientOnGovernance);
+    events::record_best_effort(ctx, &HcpEvent::denied(kind, &err)).await;
+    err
+}
+
+/// [`HcpProvider::list_directives`](crate::HcpProvider::list_directives):
+/// every directive held, oldest first, as held.
+pub async fn list(
+    ctx: &HcpCtx<'_>,
+    by: &ManagementAuthority,
+    payload: &directives_list::Payload,
+) -> Result<directives_list::Response, HcpError> {
+    if payload.access_token.is_some() && !by.by_management_token() {
+        let err = HcpError::NotPermitted(NotPermittedCause::ContextClientOnGovernance);
+        return Err(err);
+    }
+    let directives: Vec<Value> = ctx
+        .stores()
+        .all_directives()
+        .await?
+        .into_iter()
+        .map(|r| {
+            serde_json::to_value(&r.directive)
+                .map_err(|e| HcpError::Internal(format!("directive: {e}")))
+        })
+        .collect::<Result<_, _>>()?;
+    serde_json::from_value(json!({ "directives": directives }))
+        .map_err(|e| HcpError::Internal(format!("directive list: {e}")))
+}
+
+/// [`HcpProvider::remove_directive`](crate::HcpProvider::remove_directive):
+/// forget one directive, recording `directive.removed` first.
+pub async fn remove(
+    ctx: &HcpCtx<'_>,
+    by: &ManagementAuthority,
+    payload: &directives_remove::Payload,
+) -> Result<directives_remove::Response, HcpError> {
+    if payload.access_token.is_some() && !by.by_management_token() {
+        return Err(refuse_context_token(ctx, HcpEventKind::DirectiveRemoved).await);
+    }
+    let id = DirectiveId::new(payload.directive_id.to_string());
+    let Some(record) = ctx.stores().directive(&id).await? else {
+        let err = HcpError::NotPermitted(NotPermittedCause::UnknownDirective);
+        events::record_best_effort(ctx, &HcpEvent::denied(HcpEventKind::DirectiveRemoved, &err))
+            .await;
+        return Err(err);
+    };
+    let d = &record.directive;
+    let categories: Vec<String> = d
+        .categories
+        .iter()
+        .flatten()
+        .map(|c| c.as_str().to_owned())
+        .collect();
+    let operators: Vec<String> = d
+        .operators
+        .iter()
+        .flatten()
+        .map(|o| o.as_str().to_owned())
+        .collect();
+
+    // Audit before the state change, failing closed (VTI-AUD-003, HCP 8.4).
+    let person = person_subject_id(ctx, by).await?;
+    events::record(
+        ctx,
+        &HcpEvent::new(
+            HcpEventKind::DirectiveRemoved,
+            events::EventOutcome::Success,
+        )
+        .with_subject(person)
+        .with_categories(categories)
+        .with_directive(DirectiveFacts::new(
+            id.clone(),
+            d.action.as_str(),
+            d.effect.to_string(),
+            operators,
+            d.set_by.as_str(),
+        )),
+    )
+    .await?;
+    // A concurrent removal that took it first leaves nothing to forget; the
+    // directive is gone either way.
+    ctx.stores().remove_directive(&id).await?;
+    serde_json::from_value(json!({}))
+        .map_err(|e| HcpError::Internal(format!("directive removal: {e}")))
 }
 
 /// The host a Client Operator identifier names: a URL's host, or a `did:web`

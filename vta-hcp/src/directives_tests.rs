@@ -14,7 +14,9 @@ use crate::error::{HcpError, NotPermittedCause};
 use crate::events::{EventOutcome, HcpEventKind};
 use crate::provider::{EntryAuthor, HcpProvider, IssuedGrant};
 use crate::tests::{ADMIN, Harness, PURPOSE, agent_origin, assert_permission_denied, issue};
-use crate::wire::{directives_set, entries_create, entries_query};
+use crate::wire::{
+    directives_list, directives_remove, directives_set, entries_create, entries_query,
+};
 
 fn assert_valid<R: serde::Serialize + trust_tasks_rs::Payload>(value: &R) {
     let uri = R::TYPE_URI;
@@ -269,4 +271,164 @@ async fn hcp_6_4_a_result_disclosing_nothing_carries_only_uncategorised_directiv
     let r = query(&h, &issued, "anything", now).await;
     assert!(r["entries"].as_array().unwrap().is_empty());
     assert_eq!(texts(&r), vec!["everywhere"]);
+}
+
+async fn list_directives(h: &Harness, now: DateTime<Utc>) -> Value {
+    let (origin, by) = admin();
+    let p: directives_list::Payload = serde_json::from_value(json!({})).unwrap();
+    let r = VtaHcp
+        .list_directives(&h.ctx(&origin, now), &by, &p)
+        .await
+        .unwrap();
+    assert_valid(&r);
+    serde_json::to_value(r).unwrap()
+}
+
+async fn remove(h: &Harness, body: Value, now: DateTime<Utc>) -> Result<(), HcpError> {
+    let (origin, by) = admin();
+    let p: directives_remove::Payload = serde_json::from_value(body).unwrap();
+    let r = VtaHcp
+        .remove_directive(&h.ctx(&origin, now), &by, &p)
+        .await?;
+    assert_valid(&r);
+    Ok(())
+}
+
+#[tokio::test]
+async fn hcp_9_4_15_the_list_carries_every_directive_held_oldest_first() {
+    let h = Harness::new();
+    let now = Utc::now();
+    assert!(texts(&list_directives(&h, now).await).is_empty());
+    set(
+        &h,
+        json!({ "action": "share", "effect": "deny", "text": "first" }),
+        now,
+    )
+    .await
+    .unwrap();
+    set(
+        &h,
+        json!({ "action": "sign", "effect": "ask-first", "text": "second" }),
+        now + chrono::Duration::seconds(1),
+    )
+    .await
+    .unwrap();
+    let r = list_directives(&h, now).await;
+    assert_eq!(texts(&r), vec!["first".to_owned(), "second".to_owned()]);
+    // A read: no event.
+    assert!(
+        h.index()
+            .await
+            .iter()
+            .all(|row| row.event.kind == HcpEventKind::DirectiveSet)
+    );
+}
+
+#[tokio::test]
+async fn hcp_6_4_a_removed_directive_is_recorded_then_no_longer_held_or_delivered() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let set_r = set(
+        &h,
+        json!({
+            "action": "share",
+            "effect": "deny",
+            "text": "Never share my preferences.",
+            "categories": ["preferences"],
+            "operators": ["operator.example"],
+        }),
+        now,
+    )
+    .await
+    .unwrap();
+    let id = set_r["directive"]["directiveId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    remove(&h, json!({ "directiveId": id }), now).await.unwrap();
+
+    assert!(texts(&list_directives(&h, now).await).is_empty());
+    let rows = h.index().await;
+    let row = rows
+        .iter()
+        .find(|r| r.event.kind == HcpEventKind::DirectiveRemoved)
+        .expect("a directive.removed row");
+    assert_eq!(row.event.outcome, EventOutcome::Success);
+    let facts = row.event.directive.as_ref().unwrap();
+    assert_eq!(facts.directive_id.as_str(), id);
+    assert_eq!(facts.action, "share");
+    assert_eq!(facts.effect, "deny");
+    assert_eq!(facts.operators, vec!["operator.example".to_owned()]);
+    assert_eq!(facts.set_by, SET_BY_CONTEXT_SUBJECT);
+    let raw = serde_json::to_string(&row.event).unwrap();
+    assert!(!raw.contains("Never share"), "the text is never audited");
+}
+
+#[tokio::test]
+async fn hcp_question_27_an_unknown_or_removed_directive_is_permission_denied() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let set_r = set(
+        &h,
+        json!({ "action": "share", "effect": "deny", "text": "x" }),
+        now,
+    )
+    .await
+    .unwrap();
+    let id = set_r["directive"]["directiveId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    remove(&h, json!({ "directiveId": id }), now).await.unwrap();
+
+    for named in [id.as_str(), "urn:uuid:00000000-0000-4000-8000-000000000000"] {
+        let err = remove(&h, json!({ "directiveId": named }), now)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HcpError::NotPermitted(NotPermittedCause::UnknownDirective)
+        ));
+        assert_permission_denied(&err);
+    }
+    let removed = h
+        .index()
+        .await
+        .iter()
+        .filter(|r| {
+            r.event.kind == HcpEventKind::DirectiveRemoved
+                && r.event.outcome == EventOutcome::Success
+        })
+        .count();
+    assert_eq!(removed, 1, "one removal recorded");
+}
+
+#[tokio::test]
+async fn hcp_6_1_9_a_context_clients_token_never_removes_a_directive() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let set_r = set(
+        &h,
+        json!({ "action": "share", "effect": "deny", "text": "x" }),
+        now,
+    )
+    .await
+    .unwrap();
+    let id = set_r["directive"]["directiveId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let err = remove(
+        &h,
+        json!({ "directiveId": id, "accessToken": "hcp_at_lifted" }),
+        now,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        HcpError::NotPermitted(NotPermittedCause::ContextClientOnGovernance)
+    ));
+    assert_eq!(texts(&list_directives(&h, now).await).len(), 1);
 }

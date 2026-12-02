@@ -1449,9 +1449,9 @@ When adding a flow, add it here and a line to the root index.
   Service (docs/05-design-notes/hcp.md). The provider is `vta-hcp`
   (`AppState.hcp`, `VtaHcp`: A3's `request`, A4's `entries`/`query`,
   A5's `revoke`/`notify`, A6's `audit`/`disclosures`, A7's `directives`,
-  H1's `entry_ops`/`own_grant`/`shares`, `export` and `entry_governance` modules, configured
+  H1's `entry_ops`/`own_grant`/`shares`, `export`, `entry_governance` and `grant_list` modules, configured
   by `[hcp]`; nothing is answered from `StubHcp`'s fixtures); `trust_tasks/hcp.rs` is the
-  spine's half: it authenticates, the provider decides. Twenty-two task versions are served
+  spine's half: it authenticates, the provider decides. Twenty-five task versions are served
   behind the feature (`grants/request`, `entries/{query,create}`,
   `grants/revoke`, `audit/read`, `disclosures/summary`, `directives/set`,
   H1's `entries/{get,revise,withdraw}`, `grants/{read-own,relinquish}`,
@@ -1459,8 +1459,10 @@ When adding a flow, add it here and a line to the root index.
   `entries/{get,revise,withdraw}/0.2` beside their superseded 0.1, and
   `entries/get/0.3` beside its superseded 0.1 and 0.2, and the Management
   Client's `entries/{hard-delete,confirm,set-categories,restrict-purposes}`,
-  pulled forward from V2);
-  `directives/set`, `export` and the four entry governance tasks are
+  `grants/list` and `directives/{list,remove}`, pulled forward from V2);
+  `grants/list` answers the agent's own token with its own grant alone
+  (question 19), so the agent is admitted to it beside its other tasks;
+  `directives/{set,list,remove}`, `export` and the four entry governance tasks are
   governance like `grants/revoke` (none is on the agent's zero-authority hook,
   and each is refused at the ACL from it), and
   every query result carries the directives that apply to its client (HCP

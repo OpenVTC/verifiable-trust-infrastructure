@@ -122,6 +122,11 @@ pub enum NotPermittedCause {
     /// A reported share the grant did not allow (HCP 5.2.8). The share is
     /// recorded all the same, with `permitted: false`.
     ShareNotAllowed,
+    /// A `directiveId` the provider does not hold, including one already
+    /// removed (`hcp/directives/remove`, question 27): refused as every
+    /// not-authorized request is, so an unknown directive and one the caller
+    /// may not remove read the same.
+    UnknownDirective,
 }
 
 /// A failure of an HCP operation.

@@ -58,9 +58,10 @@ use crate::error::HcpError;
 use crate::model::{ConsentEvidence, GrantId, HoldKey, NoticeId};
 use crate::token::AccessToken;
 use crate::wire::{
-    audit_read, directives_set, disclosures_summary, entries_confirm, entries_create, entries_get,
-    entries_get_0_3, entries_hard_delete, entries_query, entries_restrict_purposes, entries_revise,
-    entries_revise_0_2, entries_set_categories, entries_withdraw, entries_withdraw_0_2, export,
+    audit_read, directives_list, directives_remove, directives_set, disclosures_summary,
+    entries_confirm, entries_create, entries_get, entries_get_0_3, entries_hard_delete,
+    entries_query, entries_restrict_purposes, entries_revise, entries_revise_0_2,
+    entries_set_categories, entries_withdraw, entries_withdraw_0_2, export, grants_list,
     grants_read_own, grants_relinquish, grants_request, grants_revoke, shares_report,
 };
 
@@ -508,5 +509,53 @@ pub trait HcpProvider: Send + Sync {
     ) -> Result<entries_restrict_purposes::Response, HcpError> {
         let _ = (ctx, by, payload);
         Err(not_served("hcp/entries/restrict-purposes"))
+    }
+
+    /// `hcp/grants/list` (HCP 9.4.6), the Management Client's list of the
+    /// person's grants, with the status asked for. Defaults to
+    /// `internalError`, so adding it breaks no other implementation.
+    async fn list_grants(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &grants_list::Payload,
+    ) -> Result<grants_list::Response, HcpError> {
+        let _ = (ctx, by, payload);
+        Err(not_served("hcp/grants/list"))
+    }
+
+    /// `hcp/grants/list` from a Context Client presenting its own token: its
+    /// own grant alone (the suite's question 19).
+    async fn list_own_grant(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &grants_list::Payload,
+    ) -> Result<grants_list::Response, HcpError> {
+        let _ = (ctx, grant, payload);
+        Err(not_served("hcp/grants/list"))
+    }
+
+    /// `hcp/directives/list` (HCP 6.4, 9.4.15): every directive held.
+    async fn list_directives(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &directives_list::Payload,
+    ) -> Result<directives_list::Response, HcpError> {
+        let _ = (ctx, by, payload);
+        Err(not_served("hcp/directives/list"))
+    }
+
+    /// `hcp/directives/remove` (HCP 6.4, 9.4.15): forget one directive,
+    /// recording `directive.removed`.
+    async fn remove_directive(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &directives_remove::Payload,
+    ) -> Result<directives_remove::Response, HcpError> {
+        let _ = (ctx, by, payload);
+        Err(not_served("hcp/directives/remove"))
     }
 }

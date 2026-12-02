@@ -88,6 +88,7 @@ pub mod entry_ops;
 pub mod error;
 pub mod events;
 pub mod export;
+pub mod grant_list;
 pub mod management;
 pub mod model;
 pub mod notify;
@@ -117,6 +118,8 @@ mod entry_ops_tests;
 #[cfg(test)]
 mod export_tests;
 #[cfg(test)]
+mod grant_list_tests;
+#[cfg(test)]
 mod management_tests;
 #[cfg(test)]
 mod own_grant_tests;
@@ -142,6 +145,8 @@ pub use vta_provider::VtaHcp;
 /// rest of the crate names them by.
 pub mod wire {
     pub use vti_specs_hcp::hcp::audit::read::v0_1 as audit_read;
+    pub use vti_specs_hcp::hcp::directives::list::v0_1 as directives_list;
+    pub use vti_specs_hcp::hcp::directives::remove::v0_1 as directives_remove;
     pub use vti_specs_hcp::hcp::directives::set::v0_1 as directives_set;
     pub use vti_specs_hcp::hcp::disclosures::summary::v0_1 as disclosures_summary;
     /// `hcp/entries/confirm/0.1`: the person's decision on a version.
@@ -168,6 +173,7 @@ pub mod wire {
     /// `hcp/entries/withdraw/0.2`, as `entries_get_0_2`.
     pub use vti_specs_hcp::hcp::entries::withdraw::v0_2 as entries_withdraw_0_2;
     pub use vti_specs_hcp::hcp::export::v0_1 as export;
+    pub use vti_specs_hcp::hcp::grants::list::v0_1 as grants_list;
     pub use vti_specs_hcp::hcp::grants::read_own::v0_1 as grants_read_own;
     pub use vti_specs_hcp::hcp::grants::relinquish::v0_1 as grants_relinquish;
     pub use vti_specs_hcp::hcp::grants::request::v0_1 as grants_request;

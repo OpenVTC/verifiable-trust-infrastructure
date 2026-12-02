@@ -20,6 +20,8 @@
 //! | `read_own_grant`, `relinquish_grant` | [`crate::own_grant`] | H1 |
 //! | `report_share` | [`crate::shares`] | H1 |
 //! | `export` | [`crate::export`] | export, pulled forward from V2 |
+//! | `list_grants`, `list_own_grant` | [`crate::grant_list`] | grants/list, pulled forward from V2 |
+//! | `list_directives`, `remove_directive` | [`crate::directives`] | directives/{list,remove}, pulled forward from V2 |
 //!
 //! No method delegates to [`StubHcp`](crate::StubHcp) any more; the stub's
 //! fixtures stay the clients' fakes and serve tests.
@@ -35,9 +37,10 @@ use crate::provider::{
     RevokeOutcome,
 };
 use crate::wire::{
-    audit_read, directives_set, disclosures_summary, entries_confirm, entries_create, entries_get,
-    entries_get_0_3, entries_hard_delete, entries_query, entries_restrict_purposes, entries_revise,
-    entries_revise_0_2, entries_set_categories, entries_withdraw, entries_withdraw_0_2, export,
+    audit_read, directives_list, directives_remove, directives_set, disclosures_summary,
+    entries_confirm, entries_create, entries_get, entries_get_0_3, entries_hard_delete,
+    entries_query, entries_restrict_purposes, entries_revise, entries_revise_0_2,
+    entries_set_categories, entries_withdraw, entries_withdraw_0_2, export, grants_list,
     grants_read_own, grants_relinquish, grants_revoke, shares_report,
 };
 
@@ -253,5 +256,41 @@ impl HcpProvider for VtaHcp {
         payload: &entries_restrict_purposes::Payload,
     ) -> Result<entries_restrict_purposes::Response, HcpError> {
         crate::entry_governance::restrict_purposes(ctx, by, payload).await
+    }
+
+    async fn list_grants(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &grants_list::Payload,
+    ) -> Result<grants_list::Response, HcpError> {
+        crate::grant_list::list(ctx, by, payload).await
+    }
+
+    async fn list_own_grant(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &grants_list::Payload,
+    ) -> Result<grants_list::Response, HcpError> {
+        crate::grant_list::list_own(ctx, grant, payload).await
+    }
+
+    async fn list_directives(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &directives_list::Payload,
+    ) -> Result<directives_list::Response, HcpError> {
+        crate::directives::list(ctx, by, payload).await
+    }
+
+    async fn remove_directive(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &directives_remove::Payload,
+    ) -> Result<directives_remove::Response, HcpError> {
+        crate::directives::remove(ctx, by, payload).await
     }
 }

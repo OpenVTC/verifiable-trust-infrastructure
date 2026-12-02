@@ -3212,7 +3212,23 @@ pub const TASK_HCP_ENTRIES_SET_CATEGORIES_0_1: &str =
 pub const TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1: &str =
     <vti_specs::hcp::entries::restrict_purposes::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// Every `hcp/*` URI in this module: the twenty-two a VTA with the `hcp`
+/// `hcp/directives/list/0.1` — the Management Client reads every directive
+/// the person set (HCP 6.4, 9.4.15).
+pub const TASK_HCP_DIRECTIVES_LIST_0_1: &str =
+    <vti_specs::hcp::directives::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/directives/remove/0.1` — the Management Client removes a directive,
+/// which no result carries from then on (HCP 6.4, 9.4.15).
+pub const TASK_HCP_DIRECTIVES_REMOVE_0_1: &str =
+    <vti_specs::hcp::directives::remove::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/grants/list/0.1` — the Management Client lists the person's grants by
+/// status; a Context Client presenting its own token is listed its own grant
+/// (HCP 9.4.6, the suite's question 19).
+pub const TASK_HCP_GRANTS_LIST_0_1: &str =
+    <vti_specs::hcp::grants::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// Every `hcp/*` URI in this module: the twenty-five a VTA with the `hcp`
 /// feature serves, and the notice it sends.
 pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_1,
@@ -3238,6 +3254,9 @@ pub const HCP_URIS: &[&str] = &[
     TASK_HCP_ENTRIES_CONFIRM_0_1,
     TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
     TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
+    TASK_HCP_GRANTS_LIST_0_1,
+    TASK_HCP_DIRECTIVES_LIST_0_1,
+    TASK_HCP_DIRECTIVES_REMOVE_0_1,
 ];
 
 /// Whether `type_uri` is an `hcp/*` **request** (no fragment, or `#request`).
@@ -3754,6 +3773,9 @@ pub const ALL_URIS: &[&str] = &[
     TASK_HCP_ENTRIES_CONFIRM_0_1,
     TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
     TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
+    TASK_HCP_GRANTS_LIST_0_1,
+    TASK_HCP_DIRECTIVES_LIST_0_1,
+    TASK_HCP_DIRECTIVES_REMOVE_0_1,
 ];
 
 /// The subset of [`ALL_URIS`] **not reachable through the session-gated
@@ -3822,7 +3844,7 @@ mod tests {
     /// all pinned versions.
     #[test]
     fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
-        assert_eq!(HCP_URIS.len(), 23);
+        assert_eq!(HCP_URIS.len(), 26);
         for uri in HCP_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(

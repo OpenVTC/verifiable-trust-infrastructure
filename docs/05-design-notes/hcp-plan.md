@@ -145,6 +145,13 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   Management Client: erasure of an entry and every version, the person's
   confirmation records, categories replaced whole, and the person's purpose
   narrowing; each recorded as its HCP 8.1 event before the change.
+- **`hcp/grants/list` and `hcp/directives/{list,remove}` (done, pulled forward
+  from V2):** the Management Client lists the person's grants by their status
+  now (`active`, `revoked`, `expired`), paged by an opaque cursor; a Context
+  Client presenting its own token is listed its own grant alone (question 19).
+  It reads every directive held, and removes one, recording
+  `directive.removed`; an unknown or already-removed directive is
+  `permissionDenied` (question 27). Neither list records an event.
 - **H0, harden:** X1 filed; REST `hcp/*` with a required `issuer` proof; the
   full notice schedule and the abandonment alert (HCP 6.2.4); tombstones that
   survive a restore; a redaction census (no token in any retained store);
@@ -193,9 +200,9 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
 - Outside: C4, C5, C7 (its P1 part), C10–C13; B5, B7–B9; D5 (image and lab for
   rooms); X6.
 
-**V2: H2.** `hcp/grants/list`, `hcp/rules/*`, `hcp/directives/{list,remove}`,
-`hcp/import` (`hcp/export` and
-`hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}` were
+**V2: H2.** `hcp/rules/*`,
+`hcp/import` (`hcp/export`, `hcp/grants/list`, `hcp/directives/{list,remove}`
+and `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}` were
 pulled forward to V1); the
 full HTTP Binding (HCP 9.5–9.9); the HCP discovery document (HCP 19), bound
 to the VTA's VID as every `hcp/*` specification's "Parties" rule requires;

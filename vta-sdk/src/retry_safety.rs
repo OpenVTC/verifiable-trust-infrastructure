@@ -1271,6 +1271,13 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // second `context.exported`, and is answered with the original response
     // (the suite's `hcp/export`, "Repeated requests"); it carries no token.
     (trust_tasks::TASK_HCP_EXPORT_0_1, Keyed),
+    // Governance reads; neither records an event (HCP 6.1.5, 8.1).
+    (trust_tasks::TASK_HCP_GRANTS_LIST_0_1, ReadOnly),
+    (trust_tasks::TASK_HCP_DIRECTIVES_LIST_0_1, ReadOnly),
+    // A second execution of a new document finds the directive gone and is
+    // refused (question 27); a re-delivered document is answered with the
+    // original empty response (the suite's "Repeated requests").
+    (trust_tasks::TASK_HCP_DIRECTIVES_REMOVE_0_1, Keyed),
     // A read; its `context.read` row is the audit trail, not state.
     (trust_tasks::TASK_HCP_ENTRIES_GET_0_1, ReadOnly),
     (trust_tasks::TASK_HCP_ENTRIES_GET_0_2, ReadOnly),
