@@ -83,6 +83,7 @@ pub mod cursor;
 pub mod directives;
 pub mod disclosures;
 pub mod entries;
+pub mod entry_governance;
 pub mod entry_ops;
 pub mod error;
 pub mod events;
@@ -109,6 +110,8 @@ mod audit_tests;
 mod directives_tests;
 #[cfg(test)]
 mod entries_tests;
+#[cfg(test)]
+mod entry_governance_tests;
 #[cfg(test)]
 mod entry_ops_tests;
 #[cfg(test)]
@@ -141,6 +144,8 @@ pub mod wire {
     pub use vti_specs_hcp::hcp::audit::read::v0_1 as audit_read;
     pub use vti_specs_hcp::hcp::directives::set::v0_1 as directives_set;
     pub use vti_specs_hcp::hcp::disclosures::summary::v0_1 as disclosures_summary;
+    /// `hcp/entries/confirm/0.1`: the person's decision on a version.
+    pub use vti_specs_hcp::hcp::entries::confirm::v0_1 as entries_confirm;
     pub use vti_specs_hcp::hcp::entries::create::v0_1 as entries_create;
     pub use vti_specs_hcp::hcp::entries::get::v0_1 as entries_get;
     /// `hcp/entries/get/0.2`: `accessToken` optional, for the Management
@@ -149,10 +154,16 @@ pub mod wire {
     /// `hcp/entries/get/0.3`: as 0.2, and the Management Client's tokenless
     /// read may omit `purpose` (question 60).
     pub use vti_specs_hcp::hcp::entries::get::v0_3 as entries_get_0_3;
+    /// `hcp/entries/hard-delete/0.1`: the Management Client erases an entry.
+    pub use vti_specs_hcp::hcp::entries::hard_delete::v0_1 as entries_hard_delete;
     pub use vti_specs_hcp::hcp::entries::query::v0_1 as entries_query;
+    /// `hcp/entries/restrict-purposes/0.1`: the person narrows an entry's purposes.
+    pub use vti_specs_hcp::hcp::entries::restrict_purposes::v0_1 as entries_restrict_purposes;
     pub use vti_specs_hcp::hcp::entries::revise::v0_1 as entries_revise;
     /// `hcp/entries/revise/0.2`, as `entries_get_0_2`.
     pub use vti_specs_hcp::hcp::entries::revise::v0_2 as entries_revise_0_2;
+    /// `hcp/entries/set-categories/0.1`: the person replaces an entry's categories.
+    pub use vti_specs_hcp::hcp::entries::set_categories::v0_1 as entries_set_categories;
     pub use vti_specs_hcp::hcp::entries::withdraw::v0_1 as entries_withdraw;
     /// `hcp/entries/withdraw/0.2`, as `entries_get_0_2`.
     pub use vti_specs_hcp::hcp::entries::withdraw::v0_2 as entries_withdraw_0_2;

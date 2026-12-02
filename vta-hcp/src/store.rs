@@ -527,6 +527,25 @@ impl HcpStores {
         Ok(all)
     }
 
+    /// Erase the entry `read` and every version a revision replaced, in one
+    /// batch, only if the entry is unchanged since it was read (HCP 5.4.2:
+    /// unrecoverable, every version with it). `false` when another writer
+    /// changed it first: nothing is removed. No other `hcp_*` row holds an
+    /// entry's content: a `ref` is derived, never stored, and audit rows name
+    /// the entry by id only (VTI-AUD-005).
+    pub async fn hard_delete_entry(&self, read: &Read<EntryRecord>) -> Result<bool, HcpError> {
+        let id = &read.record.id;
+        let versions = self.entries.prefix_iter_raw(version_prefix(id)).await?;
+        let mut batch = Batch::new();
+        batch
+            .require_unchanged(entry_key(id), read.raw.clone())
+            .remove(entry_key(id));
+        for (key, _) in versions {
+            batch.remove(key);
+        }
+        Ok(self.entries.apply_batch(batch).await?.is_applied())
+    }
+
     /// Every entry, newest first.
     pub async fn entries(&self) -> Result<Vec<EntryRecord>, HcpError> {
         let mut all: Vec<EntryRecord> = all_under(&self.entries, "entry:").await?;

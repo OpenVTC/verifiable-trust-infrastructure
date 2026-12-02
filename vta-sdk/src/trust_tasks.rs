@@ -3179,8 +3179,28 @@ pub const TASK_HCP_SHARES_REPORT_0_1: &str =
 pub const TASK_HCP_EXPORT_0_1: &str =
     <vti_specs::hcp::export::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// Every `hcp/*` URI in this module: the eighteen a VTA with the `hcp` feature
-/// serves, and the notice it sends.
+/// `hcp/entries/hard-delete/0.1` — the Management Client erases an entry and
+/// every version (HCP 5.4.2).
+pub const TASK_HCP_ENTRIES_HARD_DELETE_0_1: &str =
+    <vti_specs::hcp::entries::hard_delete::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/entries/confirm/0.1` — the person confirms or rejects the current
+/// version of an entry (HCP 3.8).
+pub const TASK_HCP_ENTRIES_CONFIRM_0_1: &str =
+    <vti_specs::hcp::entries::confirm::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/entries/set-categories/0.1` — the person replaces an entry's
+/// categories (HCP 4.2.1, 4.5).
+pub const TASK_HCP_ENTRIES_SET_CATEGORIES_0_1: &str =
+    <vti_specs::hcp::entries::set_categories::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/entries/restrict-purposes/0.1` — the person narrows an entry's
+/// purposes, or removes the narrowing (HCP 4.2.6).
+pub const TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1: &str =
+    <vti_specs::hcp::entries::restrict_purposes::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// Every `hcp/*` URI in this module: the twenty-two a VTA with the `hcp`
+/// feature serves, and the notice it sends.
 pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_1,
     TASK_HCP_GRANTS_REVOKE_0_1,
@@ -3201,6 +3221,10 @@ pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_RELINQUISH_0_1,
     TASK_HCP_SHARES_REPORT_0_1,
     TASK_HCP_EXPORT_0_1,
+    TASK_HCP_ENTRIES_HARD_DELETE_0_1,
+    TASK_HCP_ENTRIES_CONFIRM_0_1,
+    TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
+    TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
 ];
 
 /// Whether `type_uri` is an `hcp/*` **request** (no fragment, or `#request`).
@@ -3711,6 +3735,10 @@ pub const ALL_URIS: &[&str] = &[
     TASK_HCP_GRANTS_RELINQUISH_0_1,
     TASK_HCP_SHARES_REPORT_0_1,
     TASK_HCP_EXPORT_0_1,
+    TASK_HCP_ENTRIES_HARD_DELETE_0_1,
+    TASK_HCP_ENTRIES_CONFIRM_0_1,
+    TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
+    TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
 ];
 
 /// The subset of [`ALL_URIS`] **not reachable through the session-gated
@@ -3779,7 +3807,7 @@ mod tests {
     /// all pinned versions.
     #[test]
     fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
-        assert_eq!(HCP_URIS.len(), 19);
+        assert_eq!(HCP_URIS.len(), 23);
         for uri in HCP_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(

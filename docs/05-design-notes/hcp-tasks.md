@@ -204,6 +204,38 @@ by raising a count or growing an allowlist.
     conformance}.rs`, `vta-sdk/src/{trust_tasks,retry_safety}.rs`.
   - Deps: A2, A4, A8.
 
+- [x] **Entry governance — `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}/0.1`, pulled forward from V2.** *(V1, 2026-12-02. `vta_hcp::entry_governance`; tests in `vta-hcp/src/entry_governance_tests.rs` and the spine's `hcp_tests.rs`.)*
+  - Acceptance: the Management Client (DID-proven with no token, or with a
+    Management Client token) names an entry by `entryId`, in any status, over
+    DIDComm. A hard delete removes the entry and every version; nothing
+    returns it again (get, query, export), and a second hard delete is the
+    same `permissionDenied` as an entry that never existed. A confirmation
+    appends a record (`disposition`, `confirmedBy` the person's own
+    `subject.id`, `confirmedAt`) to the current version, `rejected` sets the
+    entry `deleted`, `confirmed` sets it `active`, and a Context Client's
+    disclosure carries the standing; a revision starts with none.
+    `set-categories` replaces the categories whole, and the grants that reach
+    the entry follow at once. `restrict-purposes` sets or removes the person's
+    narrowing (an empty list permits nothing, `null` removes it), which query
+    and get honour beside the asserter's list, and which a revision keeps.
+    None of the three makes a new version; a stale `expectedVersion` is
+    `hcp:versionConflict` after the authorization checks, and nothing
+    changes. Each records `context.hardDeleted`, `context.confirmed`,
+    `context.recategorized` or `context.restricted` before the change, failing
+    closed. A Context Client's token, a caller without the admin role and the
+    agent are `permissionDenied`.
+  - Verify: `cargo nextest run -p vta-hcp entry_governance`; `cargo nextest
+    run -p vta-service --features hcp hcp`.
+  - Files: `vti-specs-hcp` (the pins), `vta-hcp/src/{entry_governance,
+    entry_governance_tests,model,entries,entry_ops,query,store,events,audit,
+    provider,vta_provider,lib}.rs`,
+    `vta-service/src/trust_tasks/{hcp,hcp_tests,mod,conformance}.rs`,
+    `vta-sdk/src/{trust_tasks,retry_safety}.rs`, `vti-mcp-common/src/guard.rs`.
+  - Breaking: four `HcpEventKind` variants change the type of
+    `HcpEventKind::ALL`, and `EntryRecord` gains `confirmations` and
+    `restricted_purposes` (both default when absent, so stored rows read
+    unchanged).
+
 - [x] **Export — `hcp/export/0.1`, pulled forward from V2.** *(V1, 2026-12-01. `vta_hcp::export`; tests in `vta-hcp/src/export_tests.rs` and the spine's `hcp_tests.rs`.)*
   - Acceptance: the Management Client (DID-proven with no token, or with a
     Management Client token) exports the person's context over DIDComm:
@@ -298,7 +330,8 @@ by raising a count or growing an allowlist.
 - [x] **A8 — Spine wiring.**
   - Acceptance: with the feature, discovery lists the six served `hcp/*`
     (seven since A7, thirteen since H1, fourteen with export, seventeen with the
-    three 0.2 entry tasks, eighteen with `entries/get/0.3`)
+    three 0.2 entry tasks, eighteen with `entries/get/0.3`, twenty-two with
+    the four entry governance tasks)
     tasks, and without it none; `hcp/grants/revoked` has a `TASK_*` const and
     is not served; `hcp/*` over REST is refused; a missing proof is refused;
     the agent-sent tasks are admitted with no ACL entry only through

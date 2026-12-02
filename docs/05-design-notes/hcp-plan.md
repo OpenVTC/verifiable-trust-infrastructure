@@ -140,6 +140,11 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   so Keyring can name an entry by `entryId`; `context.exported` recorded;
   one document under the task's 14 MiB bound, `hcp/export:tooLarge` beyond
   it. No standing rules or delegations are held yet, so both are `[]`.
+- **Entry governance (done, pulled forward from V2):**
+  `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}` for the
+  Management Client: erasure of an entry and every version, the person's
+  confirmation records, categories replaced whole, and the person's purpose
+  narrowing; each recorded as its HCP 8.1 event before the change.
 - **H0, harden:** X1 filed; REST `hcp/*` with a required `issuer` proof; the
   full notice schedule and the abandonment alert (HCP 6.2.4); tombstones that
   survive a restore; a redaction census (no token in any retained store);
@@ -189,8 +194,9 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   rooms); X6.
 
 **V2: H2.** `hcp/grants/list`, `hcp/rules/*`, `hcp/directives/{list,remove}`,
-`hcp/import` (`hcp/export` was pulled forward to V1),
-`hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}`; the
+`hcp/import` (`hcp/export` and
+`hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}` were
+pulled forward to V1); the
 full HTTP Binding (HCP 9.5–9.9); the HCP discovery document (HCP 19), bound
 to the VTA's VID as every `hcp/*` specification's "Parties" rule requires;
 signed audit

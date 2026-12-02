@@ -6770,7 +6770,107 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 parses::<hcp::export::v0_1::Response>,
             ),
         ),
+        (
+            uris::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
+            (
+                json!({ "entryId": fixtures::ENTRY_ID }),
+                parses::<hcp::entries::hard_delete::v0_1::Payload>,
+                validates::<hcp::entries::hard_delete::v0_1::Payload>,
+            ),
+            (
+                json!({ "entryId": fixtures::ENTRY_ID, "hardDeleted": true, "respondedAt": TS }),
+                parses::<hcp::entries::hard_delete::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_CONFIRM_0_1,
+            (
+                json!({ "entryId": fixtures::ENTRY_ID, "disposition": "confirmed", "expectedVersion": 1 }),
+                parses::<hcp::entries::confirm::v0_1::Payload>,
+                validates::<hcp::entries::confirm::v0_1::Payload>,
+            ),
+            (
+                json!({ "entry": whole_entry(&json!({
+                    "categories": ["preferences"],
+                }), Some(json!([{
+                    "disposition": "confirmed",
+                    "confirmedBy": { "id": "urn:x:subject" },
+                    "confirmedAt": TS,
+                }]))) }),
+                parses::<hcp::entries::confirm::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
+            (
+                json!({
+                    "entryId": fixtures::ENTRY_ID,
+                    "categories": ["preferences", "health"],
+                    "expectedVersion": 1,
+                }),
+                parses::<hcp::entries::set_categories::v0_1::Payload>,
+                validates::<hcp::entries::set_categories::v0_1::Payload>,
+            ),
+            (
+                json!({ "entry": whole_entry(&json!({
+                    "categories": ["preferences", "health"],
+                }), None) }),
+                parses::<hcp::entries::set_categories::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
+            (
+                json!({
+                    "entryId": fixtures::ENTRY_ID,
+                    "permittedPurposes": [PURPOSE],
+                    "expectedVersion": 1,
+                }),
+                parses::<hcp::entries::restrict_purposes::v0_1::Payload>,
+                validates::<hcp::entries::restrict_purposes::v0_1::Payload>,
+            ),
+            (
+                json!({ "entry": whole_entry(&json!({
+                    "categories": ["preferences"],
+                    "permittedPurposes": [PURPOSE],
+                }), None) }),
+                parses::<hcp::entries::restrict_purposes::v0_1::Response>,
+            ),
+        ),
     ]
+}
+
+/// A whole HCP `Entry` (HCP 4.2) as the Management Client receives it, with
+/// `classification` and, where given, the current version's confirmations.
+#[cfg(feature = "hcp")]
+fn whole_entry(classification: &Value, confirmations: Option<Value>) -> Value {
+    use vta_hcp::stub::fixtures;
+    let mut provenance = json!({
+        "assertedBy": { "id": "urn:x:subject", "assurance": "authenticated" },
+        "assertedAt": TS,
+        "source": "person-input",
+        "submittedByClient": {
+            "id": "did:example:keyring",
+            "name": "Management Client",
+            "operator": { "id": "urn:x:subject", "name": "Authorizing Principal" },
+        },
+        "authorizedUnder": "did:example:keyring",
+        "recordedByProvider": "did:key:z6MkProvider",
+        "recordedAt": TS,
+    });
+    if let Some(c) = confirmations {
+        provenance["confirmations"] = c;
+    }
+    json!({
+        "schema": "https://hcp.example/spec/entry/2.0",
+        "id": fixtures::ENTRY_ID,
+        "type": ["ContextEntry"],
+        "subject": { "id": "urn:x:subject" },
+        "content": { "profile": fixtures::TEXT_PROFILE, "value": "Vegetarian" },
+        "assertion": { "declarationType": "person-declared" },
+        "classification": classification,
+        "record": { "status": "active", "version": 1, "provenance": provenance },
+    })
 }
 
 /// `vta/webs/dids/*/0.1` and `create/0.2` — the did:webs lifecycle.

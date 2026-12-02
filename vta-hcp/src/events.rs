@@ -80,11 +80,19 @@ pub enum HcpEventKind {
     DirectiveSet,
     /// `context.exported` (HCP 5.4.1, 8.1).
     ContextExported,
+    /// `context.confirmed` (HCP 3.8, 8.1).
+    ContextConfirmed,
+    /// `context.recategorized` (HCP 4.2.1, 8.1).
+    ContextRecategorized,
+    /// `context.restricted` (HCP 4.2.6, 8.1).
+    ContextRestricted,
+    /// `context.hardDeleted` (HCP 5.4.2, 8.1).
+    ContextHardDeleted,
 }
 
 impl HcpEventKind {
     /// Every kind, in HCP 8.1's order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 14] = [
         Self::GrantIssued,
         Self::ContextRead,
         Self::ContextCreated,
@@ -95,6 +103,10 @@ impl HcpEventKind {
         Self::RevocationNotified,
         Self::DirectiveSet,
         Self::ContextExported,
+        Self::ContextConfirmed,
+        Self::ContextRecategorized,
+        Self::ContextRestricted,
+        Self::ContextHardDeleted,
     ];
 
     /// The HCP 8.1 name, as `hcp/audit/read` reports it (`eventType`).
@@ -111,6 +123,10 @@ impl HcpEventKind {
             Self::RevocationNotified => "revocation.notified",
             Self::DirectiveSet => "directive.set",
             Self::ContextExported => "context.exported",
+            Self::ContextConfirmed => "context.confirmed",
+            Self::ContextRecategorized => "context.recategorized",
+            Self::ContextRestricted => "context.restricted",
+            Self::ContextHardDeleted => "context.hardDeleted",
         }
     }
 
@@ -128,6 +144,10 @@ impl HcpEventKind {
             Self::RevocationNotified => "hcp.revocation.notified",
             Self::DirectiveSet => "hcp.directive.set",
             Self::ContextExported => "hcp.context.exported",
+            Self::ContextConfirmed => "hcp.context.confirmed",
+            Self::ContextRecategorized => "hcp.context.recategorized",
+            Self::ContextRestricted => "hcp.context.restricted",
+            Self::ContextHardDeleted => "hcp.context.hardDeleted",
         }
     }
 
@@ -254,6 +274,16 @@ pub struct HcpEvent {
     /// 8.2: "recording in its `options` detail the options used").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export: Option<ExportFacts>,
+    /// The person's decision (`context.confirmed`, HCP 3.8, 8.2): `confirmed`
+    /// or `rejected`. The version it was made on is in
+    /// [`version`](Self::version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<String>,
+    /// What a governance change moved from and to (`context.recategorized`:
+    /// category lists; `context.restricted`: purpose lists or none, HCP 4.2.1,
+    /// 4.2.6, 8.2). References only, never content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<ChangeFacts>,
     /// For a denial, the typed cause (the error's `Debug`), never sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
@@ -290,6 +320,8 @@ impl HcpEvent {
             reason: None,
             share: None,
             export: None,
+            disposition: None,
+            change: None,
             refusal: None,
             security_alert: false,
         }
@@ -424,11 +456,47 @@ impl HcpEvent {
         self
     }
 
+    /// With the person's decision (`context.confirmed`).
+    #[must_use]
+    pub fn with_disposition(mut self, disposition: impl Into<String>) -> Self {
+        self.disposition = Some(disposition.into());
+        self
+    }
+
+    /// With what a governance change moved from and to
+    /// (`context.recategorized`, `context.restricted`).
+    #[must_use]
+    pub fn with_change(mut self, change: ChangeFacts) -> Self {
+        self.change = Some(change);
+        self
+    }
+
     /// How many attempts a revocation notice took (`revocation.notified`).
     #[must_use]
     pub fn with_attempts(mut self, attempts: u32) -> Self {
         self.attempts = Some(attempts);
         self
+    }
+}
+
+/// What a governance change moved from and to (HCP 8.2's `from` and `to`):
+/// lists of categories (`context.recategorized`) or of purpose codes, `None`
+/// where there was or is no narrowing (`context.restricted`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ChangeFacts {
+    /// Before.
+    pub from: Option<Vec<String>>,
+    /// After.
+    pub to: Option<Vec<String>>,
+}
+
+impl ChangeFacts {
+    /// A change from `from` to `to`.
+    #[must_use]
+    pub fn new(from: Option<Vec<String>>, to: Option<Vec<String>>) -> Self {
+        Self { from, to }
     }
 }
 

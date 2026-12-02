@@ -323,10 +323,48 @@ impl EntryStatus {
     }
 }
 
+/// The person's decision on one version of an entry (HCP 3.8;
+/// `hcp/entries/confirm`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum Disposition {
+    /// The person endorsed the version.
+    Confirmed,
+    /// The person rejected the version.
+    Rejected,
+}
+
+impl Disposition {
+    /// The HCP `disposition` value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// A confirmation record (HCP 3.8, 9.4.9): appended to the version it was
+/// made on, never carried to a later one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmationRecord {
+    /// The person's decision.
+    pub disposition: Disposition,
+    /// Who decided: the person's own `subject.id` as the Management Client
+    /// sees it (HCP 3.4), never the admin DID.
+    pub confirmed_by: String,
+    /// When.
+    pub confirmed_at: DateTime<Utc>,
+}
+
 /// An entry, in `hcp_entries` under `entry:<entryId>`: its current version.
 /// Each version a revision replaces is kept, whole, under
 /// `version:<entryId>\0<version>` (HCP 5.1, 5.2.4: "the prior version is never
-/// deleted; it is versioned").
+/// deleted; it is versioned"), until a hard delete removes the entry and every
+/// version (HCP 5.4.2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntryRecord {
@@ -350,6 +388,18 @@ pub struct EntryRecord {
     /// The entry's status (HCP 5.2.5).
     #[serde(default)]
     pub status: EntryStatus,
+    /// The person's confirmation records on this version, oldest first
+    /// (HCP 3.8; `hcp/entries/confirm`). A revision starts with none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmations: Vec<ConfirmationRecord>,
+    /// The person's narrowing of the entry's purposes,
+    /// `classification.permittedPurposes` (HCP 4.2.6;
+    /// `hcp/entries/restrict-purposes`): `None` sets no limit; a list, empty
+    /// included, permits only the purposes it names. Set only by that
+    /// governance operation, never by a write, and kept across revisions,
+    /// which never change `classification` (HCP 4.2.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restricted_purposes: Option<Vec<String>>,
 }
 
 impl EntryRecord {
@@ -371,7 +421,61 @@ impl EntryRecord {
             created_at: now,
             version_recorded_at: None,
             status: EntryStatus::Active,
+            confirmations: Vec::new(),
+            restricted_purposes: None,
         }
+    }
+
+    /// The next version of this entry, written from `write` by `author` at
+    /// `now`: `active`, with no confirmation records (a revision never inherits
+    /// the person's endorsement of earlier wording, HCP 3.8) and the person's
+    /// purpose narrowing kept (`classification` never changes with a version,
+    /// HCP 4.2.1).
+    #[must_use]
+    pub fn next_version(
+        &self,
+        write: entries_create::Payload,
+        author: EntryAuthorRecord,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id: self.id.clone(),
+            version: self.version.saturating_add(1),
+            write,
+            author,
+            created_at: self.created_at,
+            version_recorded_at: Some(now),
+            status: EntryStatus::Active,
+            confirmations: Vec::new(),
+            restricted_purposes: self.restricted_purposes.clone(),
+        }
+    }
+
+    /// Whether the entry may be disclosed for `purpose` (HCP 4.2.6): only
+    /// where each list present, the asserter's and the person's, includes it;
+    /// an absent list sets no limit.
+    #[must_use]
+    pub fn permits_purpose(&self, purpose: &str) -> bool {
+        let asserter = self
+            .write
+            .assertion
+            .permitted_purposes
+            .as_ref()
+            .is_none_or(|p| p.iter().any(|q| q.0 == purpose));
+        let person = self
+            .restricted_purposes
+            .as_ref()
+            .is_none_or(|p| p.iter().any(|q| q == purpose));
+        asserter && person
+    }
+
+    /// Whether this version's most recent confirmation record is `confirmed`
+    /// (HCP 3.8: standing).
+    #[must_use]
+    pub fn is_confirmed(&self) -> bool {
+        self.confirmations
+            .last()
+            .is_some_and(|c| c.disposition == Disposition::Confirmed)
     }
 
     /// When this version was recorded.

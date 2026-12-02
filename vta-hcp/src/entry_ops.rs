@@ -179,9 +179,8 @@ pub async fn get(
         let e = HcpError::OutsideGrant(OutsideGrantCause::Category);
         return refused(ctx, kind, grant, e).await;
     }
-    if let Some(permitted) = &entry.write.assertion.permitted_purposes
-        && !permitted.iter().any(|p| p.0 == purpose)
-    {
+    // Both the asserter's list and the person's narrowing (HCP 4.2.6).
+    if !entry.permits_purpose(&purpose) {
         let e = HcpError::OutsideGrant(OutsideGrantCause::EntryPurpose);
         return refused(ctx, kind, grant, e).await;
     }
@@ -360,19 +359,15 @@ pub async fn revise(
     if read_current.record.version != current.version || !read_current.record.is_active() {
         return refused(ctx, kind, grant, HcpError::VersionConflict).await;
     }
-    let version = current.version.saturating_add(1);
-    let revised = EntryRecord {
-        id: current.id.clone(),
-        version,
+    let revised = current.next_version(
         write,
-        author: EntryAuthorRecord::Client {
+        EntryAuthorRecord::Client {
             client: grant.client().clone(),
             grant_id: grant.grant_id(),
         },
-        created_at: current.created_at,
-        version_recorded_at: Some(now),
-        status: EntryStatus::Active,
-    };
+        now,
+    );
+    let version = revised.version;
     let until = use_until(now, grant.expires_at());
 
     // Audit before the change, failing closed (VTI-AUD-003, HCP 8.1).
@@ -623,18 +618,14 @@ pub async fn revise_managed(
     if read_current.record.version != current.version || !read_current.record.is_active() {
         return refused_managed(ctx, kind, Some(&id), HcpError::VersionConflict).await;
     }
-    let version = current.version.saturating_add(1);
-    let revised = EntryRecord {
-        id: current.id.clone(),
-        version,
+    let revised = current.next_version(
         write,
-        author: EntryAuthorRecord::Person {
+        EntryAuthorRecord::Person {
             admin: by.admin().clone(),
         },
-        created_at: current.created_at,
-        version_recorded_at: Some(now),
-        status: EntryStatus::Active,
-    };
+        now,
+    );
+    let version = revised.version;
     let person = person_subject_id(ctx, by).await?;
 
     // Audit before the change, failing closed (VTI-AUD-003, HCP 8.1).

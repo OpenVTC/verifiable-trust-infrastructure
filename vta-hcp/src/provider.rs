@@ -58,9 +58,10 @@ use crate::error::HcpError;
 use crate::model::{ConsentEvidence, GrantId, HoldKey, NoticeId};
 use crate::token::AccessToken;
 use crate::wire::{
-    audit_read, directives_set, disclosures_summary, entries_create, entries_get, entries_get_0_3,
-    entries_query, entries_revise, entries_revise_0_2, entries_withdraw, entries_withdraw_0_2,
-    export, grants_read_own, grants_relinquish, grants_request, grants_revoke, shares_report,
+    audit_read, directives_set, disclosures_summary, entries_confirm, entries_create, entries_get,
+    entries_get_0_3, entries_hard_delete, entries_query, entries_restrict_purposes, entries_revise,
+    entries_revise_0_2, entries_set_categories, entries_withdraw, entries_withdraw_0_2, export,
+    grants_read_own, grants_relinquish, grants_request, grants_revoke, shares_report,
 };
 
 /// The answer of a provider that does not serve an H1 task.
@@ -459,5 +460,53 @@ pub trait HcpProvider: Send + Sync {
     ) -> Result<export::Response, HcpError> {
         let _ = (ctx, by, payload);
         Err(not_served("hcp/export"))
+    }
+
+    /// `hcp/entries/hard-delete`: the Management Client erases an entry and every version, recording `context.hardDeleted` (HCP 5.4.2). A governance operation. Defaults to `internalError`, so
+    /// adding it breaks no other implementation.
+    async fn hard_delete_entry(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &entries_hard_delete::Payload,
+    ) -> Result<entries_hard_delete::Response, HcpError> {
+        let _ = (ctx, by, payload);
+        Err(not_served("hcp/entries/hard-delete"))
+    }
+
+    /// `hcp/entries/confirm`: the person's decision on the current version, recording `context.confirmed` (HCP 3.8). A governance operation. Defaults to `internalError`, so
+    /// adding it breaks no other implementation.
+    async fn confirm_entry(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &entries_confirm::Payload,
+    ) -> Result<entries_confirm::Response, HcpError> {
+        let _ = (ctx, by, payload);
+        Err(not_served("hcp/entries/confirm"))
+    }
+
+    /// `hcp/entries/set-categories`: the person replaces an entry's categories, recording `context.recategorized` (HCP 4.2.1). A governance operation. Defaults to `internalError`, so
+    /// adding it breaks no other implementation.
+    async fn set_entry_categories(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &entries_set_categories::Payload,
+    ) -> Result<entries_set_categories::Response, HcpError> {
+        let _ = (ctx, by, payload);
+        Err(not_served("hcp/entries/set-categories"))
+    }
+
+    /// `hcp/entries/restrict-purposes`: the person narrows an entry's purposes or removes the narrowing, recording `context.restricted` (HCP 4.2.6). A governance operation. Defaults to `internalError`, so
+    /// adding it breaks no other implementation.
+    async fn restrict_entry_purposes(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &entries_restrict_purposes::Payload,
+    ) -> Result<entries_restrict_purposes::Response, HcpError> {
+        let _ = (ctx, by, payload);
+        Err(not_served("hcp/entries/restrict-purposes"))
     }
 }

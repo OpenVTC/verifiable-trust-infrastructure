@@ -194,6 +194,17 @@ pub(crate) async fn event_json(
                 }
             })
         }),
+        // HCP 3.8, 8.2: the person's decision and the version it was made on.
+        HcpEventKind::ContextConfirmed => Some(json!({
+            "disposition": e.disposition,
+            "version": e.version,
+        })),
+        // HCP 4.2.1, 4.2.6, 8.2: `from` and `to`, each a list of categories,
+        // or of purpose codes, null where there was or is no narrowing.
+        HcpEventKind::ContextRecategorized | HcpEventKind::ContextRestricted => e
+            .change
+            .as_ref()
+            .map(|c| json!({ "from": c.from, "to": c.to })),
         // HCP 8.2: `directive.set` records `directiveId`, `action`, `effect`,
         // `categories`, `operators` and `setBy`; never the `text`.
         HcpEventKind::DirectiveSet => e.directive.as_ref().map(|d| {
