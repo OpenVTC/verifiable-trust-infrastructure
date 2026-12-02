@@ -332,6 +332,11 @@ Others:
   entry), the shared local guard, and VTC knowledge shipped as MCP resources
   and prompts for groups, boards, elections, data rooms, admission and
   administration.
+- **[Change-notification relay](05-design-notes/change-notification-relay.md)** —
+  proposal: a host service that gives VTAs a public address for provider
+  change pings (Google push, Graph subscriptions) and forwards them over TSP
+  until acknowledged. It holds no tokens and sees no content, and replaces the
+  earlier sign-in broker idea.
 - **[TSP Rev 3 migration](05-design-notes/tsp-rev3-migration.md)** — the
   inventory of what this repository has to change for Trust Spanning Protocol
   Rev 3, which is a flag day rather than a migration: nothing a Rev 2 peer packs
