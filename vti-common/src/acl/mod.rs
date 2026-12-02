@@ -524,6 +524,37 @@ pub fn capabilities_beyond_role(role: &Role, requested: &[Capability]) -> Vec<Ca
         .collect()
 }
 
+/// The capabilities that sign with a key the VTA holds — the generic oracle and
+/// every narrow signing grant. An agent provisioned for a person is granted none
+/// of them ([`without_persona_signing`]): its keys are its own, and a delegate
+/// must not sign as the person whose personas its scope reaches.
+pub const PERSONA_SIGNING_CAPABILITIES: [Capability; 6] = [
+    Capability::Sign,
+    Capability::SignSshsig,
+    Capability::SignJws,
+    Capability::SignCsr,
+    Capability::SignDocument,
+    Capability::SignTrustTask,
+];
+
+/// `explicit`, a stored capability narrowing for `role`, with every
+/// [`PERSONA_SIGNING_CAPABILITIES`] member removed. An empty `explicit` means the
+/// role's whole ceiling, so it starts from that. `None` when nothing would be
+/// left: an empty list is the role's ceiling, never "no capabilities", so the
+/// caller must refuse rather than store it.
+pub fn without_persona_signing(role: &Role, explicit: &[Capability]) -> Option<Vec<Capability>> {
+    let from: Vec<Capability> = if explicit.is_empty() {
+        derived_capabilities_for_role(role)
+    } else {
+        explicit.to_vec()
+    };
+    let kept: Vec<Capability> = from
+        .into_iter()
+        .filter(|c| !PERSONA_SIGNING_CAPABILITIES.contains(c))
+        .collect();
+    (!kept.is_empty()).then_some(kept)
+}
+
 /// Default capability set inferred from a role for entries that pre-date
 /// the explicit `capabilities` field. Keeps existing behaviour byte-identical
 /// — a pre-Phase-3 Admin still has every capability without any data
@@ -1910,6 +1941,37 @@ mod delegated_any_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn without_persona_signing_drops_every_signing_capability_and_keeps_the_rest() {
+        let kept = without_persona_signing(&Role::Application, &[]).expect("non-empty");
+        for c in PERSONA_SIGNING_CAPABILITIES {
+            assert!(!kept.contains(&c), "{c:?} kept");
+        }
+        assert!(kept.contains(&Capability::MemoryRead));
+        assert!(kept.contains(&Capability::RoomPresent));
+        // The role default itself is unchanged: an ordinary application entry
+        // still signs (openvtc devices and the browser plugin rely on it).
+        assert!(derived_capabilities_for_role(&Role::Application).contains(&Capability::Sign));
+        assert!(
+            derived_capabilities_for_role(&Role::Application).contains(&Capability::SignDocument)
+        );
+    }
+
+    #[test]
+    fn without_persona_signing_never_turns_a_signing_only_list_into_the_whole_role() {
+        // An empty capability list means the role's ceiling, so a list that
+        // held only signing capabilities must not become empty (and so wider).
+        assert_eq!(
+            without_persona_signing(&Role::Admin, &[Capability::Sign, Capability::SignJws]),
+            None
+        );
+        assert_eq!(
+            without_persona_signing(&Role::Admin, &[Capability::Sign, Capability::VaultRead]),
+            Some(vec![Capability::VaultRead])
+        );
+    }
+
     /// The SDK carries the role ceilings and the additive set so a client can
     /// spell AclEntry 0.2's "ceiling plus an additive grant"; the copies must
     /// not drift from the ones this crate enforces.

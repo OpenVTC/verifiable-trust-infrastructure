@@ -110,6 +110,16 @@ above adds it. Set its role/context scope:
 pnm acl create --did <agent-did> --role member --contexts <ctx-id> --expires 30d
 ```
 
+**An agent provisioned from the `ai-agent` or `ai-agent-peer` template holds no
+signing capability.** Provision-integration writes its administrator entry with
+an explicit capability list: the admin role less `sign`, `sign-sshsig`,
+`sign-jws`, `sign-csr`, `sign-document` and `sign-trust-task`. The agent signs
+with the keys minted into its own bundle, never as the person through the VTA's
+signing oracle. Grant a signing capability back only for an agent that must
+(`pnm acl update <agent-did> --capabilities …`). A plain `application` entry
+keeps its signing capabilities: openvtc devices and the browser plugin sign as
+personas under that role.
+
 **Capabilities narrow what a role allows**, and both `pnm acl create` and
 `pnm acl update` set them. They can only narrow: every name must be one the role
 already carries, and one that is not is refused rather than dropped. Grant the

@@ -68,7 +68,9 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
-use crate::acl::{Capability, Role, delete_acl_entry, get_acl_entry, store_acl_entry};
+use crate::acl::{
+    Capability, Role, delete_acl_entry, get_acl_entry, store_acl_entry, without_persona_signing,
+};
 use crate::audit::{self, audit};
 use crate::auth::AuthClaims;
 use crate::config::AppConfig;
@@ -864,6 +866,11 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
     // rollover. The ephemeral `client_did` is never written to the
     // ACL when rollover is in effect — its only role is opening the
     // bundle.
+    let template_kind =
+        templates::resolve_template_kind(&state.did_templates_ks, &template_name, &context)
+            .await
+            .unwrap_or_else(|_| "integration".to_string());
+
     register_admin(
         state,
         auth,
@@ -872,6 +879,7 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
         request.label().map(str::to_string),
         allowed_contexts_for(admin_scope, &context),
         &context,
+        AdminGrant::for_template_kind(&template_kind),
     )
     .await?;
 
@@ -896,11 +904,6 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
         .ok_or_else(|| AppError::Internal("VTA DID not configured".into()))?
         .clone();
     drop(config);
-
-    let template_kind =
-        templates::resolve_template_kind(&state.did_templates_ks, &template_name, &context)
-            .await
-            .unwrap_or_else(|_| "integration".to_string());
 
     let claim = VtaAuthorizationClaim {
         // Subject is the long-term admin DID — `client_did` when no
@@ -1076,6 +1079,53 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
 
 use vta_sdk::hex::lower as hex_lower;
 
+/// What the integration's administrator is granted beyond its role and scope.
+///
+/// An `ai-agent` integration (the `ai-agent` and `ai-agent-peer` templates) is
+/// a delegate acting for the person: it holds its own keys, minted into its
+/// bundle, and must not sign as the person through the VTA's signing oracle.
+/// Its entry is written with an explicit capability list that leaves out every
+/// [`crate::acl::PERSONA_SIGNING_CAPABILITIES`] member (VTI-SEC-016 follow-up). Every other
+/// kind keeps what its role implies, unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdminGrant {
+    /// What the role implies (or, on a hand-off, what the ephemeral held).
+    AsRole,
+    /// The role's ceiling (or the ephemeral's list) without persona signing.
+    WithoutPersonaSigning,
+}
+
+impl AdminGrant {
+    /// The template kind an agent template declares.
+    const AGENT_KIND: &'static str = "ai-agent";
+
+    fn for_template_kind(kind: &str) -> Self {
+        if kind == Self::AGENT_KIND {
+            Self::WithoutPersonaSigning
+        } else {
+            Self::AsRole
+        }
+    }
+
+    /// The capability list to store for an admin entry, from `held` (the
+    /// ephemeral's on a hand-off, else empty). Refuses rather than store an
+    /// empty list, which would mean the whole role.
+    fn narrow(self, held: Vec<Capability>) -> Result<Vec<Capability>, AppError> {
+        match self {
+            Self::AsRole => Ok(held),
+            Self::WithoutPersonaSigning => {
+                without_persona_signing(&Role::Admin, &held).ok_or_else(|| {
+                    AppError::Validation(
+                        "an ai-agent integration's administrator would hold no capability once \
+                         persona signing is removed; grant it a capability besides signing"
+                            .into(),
+                    )
+                })
+            }
+        }
+    }
+}
+
 /// Write the long-term admin's ACL row.
 ///
 /// Two ways, chosen by who is asking:
@@ -1099,6 +1149,7 @@ async fn register_admin(
     label: Option<String>,
     allowed_contexts: Vec<String>,
     context: &str,
+    grant: AdminGrant,
 ) -> Result<(), AppError> {
     let rolling_over_itself = admin_did != client_did && auth.did == client_did;
     if rolling_over_itself && super::acl::holds_handoff(&state.acl_ks, client_did).await? {
@@ -1106,6 +1157,7 @@ async fn register_admin(
             .await?
             .map(|e| e.capabilities)
             .unwrap_or_default();
+        let capabilities = grant.narrow(capabilities)?;
         super::acl::exercise_handoff(
             &state.acl_ks,
             &state.audit,
@@ -1145,6 +1197,7 @@ async fn register_admin(
             label,
             allowed_contexts,
             purposes,
+            capabilities: grant.narrow(Vec::new())?,
             ..Default::default()
         },
         "provision-integration",
@@ -1436,6 +1489,9 @@ async fn provision_admin_rotation(
         request.label().map(str::to_string),
         allowed_contexts_for(admin_scope, context),
         context,
+        // An admin rotation names no integration template, so its kind is not
+        // known here; a hand-off still carries the ephemeral's narrowing.
+        AdminGrant::AsRole,
     )
     .await?;
 
@@ -2624,6 +2680,60 @@ mod tests {
         assert_eq!(ctx_after.did.as_deref(), Some(integration_did));
     }
 
+    /// VTI-SEC-016 follow-up: an `ai-agent` integration's administrator is a
+    /// delegate holding its own keys, so its entry is written without any
+    /// persona-signing capability — the signing oracle's gates (`keys/sign`,
+    /// `keys/sign-document`, …) refuse it — while keeping the rest of its role.
+    #[tokio::test]
+    async fn an_ai_agent_integration_admin_cannot_sign_as_a_persona() {
+        let ts = open_test_store().await;
+        let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+        crate::contexts::create_context(&ts.contexts_ks, "agents", "Agents")
+            .await
+            .expect("create context");
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "MEDIATOR_DID".into(),
+            Value::String(
+                "did:peer:2.Ez6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM8m1jhSw9UZTQY.Vz6MkqRYqQ".into(),
+            ),
+        );
+        let request = signed_request_with_vars("ai-agent-peer", "agents", vars).await;
+        let client_did = request.holder().to_string();
+        provision_integration(
+            &deps,
+            &super_admin_claims(),
+            ProvisionIntegrationParams {
+                request,
+                context: "agents".into(),
+                admin_scope: AdminScope::Context,
+                assertion_mode: AssertionMode::PinnedOnly,
+                vc_validity: None,
+            },
+        )
+        .await
+        .expect("provision the agent");
+
+        let entry = get_acl_entry(&ts.acl_ks, &client_did)
+            .await
+            .unwrap()
+            .expect("the agent's admin entry");
+        assert_eq!(entry.role, Role::Admin);
+        assert!(
+            !entry.capabilities.is_empty(),
+            "an agent's entry names its capabilities; empty would be the whole role"
+        );
+        let effective = crate::acl::effective_capabilities(&entry.role, &entry.capabilities);
+        for signing in crate::acl::PERSONA_SIGNING_CAPABILITIES {
+            assert!(
+                !effective.contains(&signing),
+                "{signing:?} must not reach an ai-agent integration's administrator"
+            );
+        }
+        // The rest of the admin role is kept.
+        assert!(effective.contains(&Capability::KeyMint));
+        assert!(effective.contains(&Capability::VaultRead));
+    }
     #[tokio::test]
     async fn provision_integration_did_peer_rejects_webvh_vars() {
         // A did:peer template must reject WEBVH_SERVER / URL — a did:peer
