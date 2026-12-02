@@ -20,13 +20,14 @@
 //!
 //! # Where the authority comes from
 //!
-//! The bearer routes these replaced took the caller's session: `AdminAuth`,
-//! `SuperAdminAuth`, `ManageAuth`. A document has no session, so each arm reads
-//! the **verified signer's** ACL row at execution time
-//! ([`super::admin_signer`], which also honours a console-key delegation) and
-//! asks the same question the extractor asked. Where a route read a session's
-//! step-up (the admin invite that writes an unrestricted entry), the gesture is
-//! instead bound to this one document ([`crate::acl::bound_step_up`]).
+//! The bearer routes these replaced took the caller's session and gated it on
+//! its role: admin, super-admin (admin with no context scope), or admin-or-
+//! initiator. A document has no session, so each arm reads the **verified
+//! signer's** ACL row at execution time ([`super::admin_signer`], which also
+//! honours a console-key delegation) and asks the same role question the
+//! route asked. Where a route read a session's step-up (the admin invite that
+//! writes an unrestricted entry), the gesture is instead bound to this one
+//! document ([`crate::acl::bound_step_up`]).
 
 use super::routing::{Routes, on};
 use serde_json::Value;

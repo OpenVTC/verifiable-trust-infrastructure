@@ -595,33 +595,6 @@ impl AuthClaims {
     }
 }
 
-/// Extractor that requires the caller to have Admin or Initiator role.
-///
-/// Use on endpoints that manage ACL entries and other management tasks:
-/// ```ignore
-/// async fn handler(auth: ManageAuth, ...) { }
-/// ```
-#[derive(Debug, Clone)]
-pub struct ManageAuth(pub AuthClaims);
-
-impl<S: AuthState> FromRequestParts<S> for ManageAuth {
-    type Rejection = AppError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let claims = AuthClaims::from_request_parts(parts, state).await?;
-
-        match claims.role {
-            Role::Admin | Role::Initiator => Ok(ManageAuth(claims)),
-            _ => {
-                warn!(did = %claims.did, role = %claims.role, "auth rejected: admin or initiator role required");
-                Err(AppError::Forbidden(
-                    "admin or initiator role required".into(),
-                ))
-            }
-        }
-    }
-}
-
 /// Extractor that requires the caller to have Admin role.
 ///
 /// Use on endpoints that modify configuration, create/delete keys, etc.:
@@ -724,61 +697,6 @@ fn check_fresh_step_up(claims: &AuthClaims, session: &Session) -> Result<(), App
         ));
     }
     Ok(())
-}
-
-/// Extractor that requires the caller to be a super admin (Admin role with
-/// empty `allowed_contexts`).
-///
-/// Use on endpoints that only unrestricted administrators should access,
-/// such as creating/deleting contexts or modifying global configuration:
-/// ```ignore
-/// async fn handler(auth: SuperAdminAuth, ...) { }
-/// ```
-#[derive(Debug, Clone)]
-pub struct SuperAdminAuth(pub AuthClaims);
-
-impl<S: AuthState> FromRequestParts<S> for SuperAdminAuth {
-    type Rejection = AppError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let claims = AuthClaims::from_request_parts(parts, state).await?;
-
-        if !claims.is_super_admin() {
-            warn!(did = %claims.did, "auth rejected: super admin required");
-            return Err(AppError::Forbidden("super admin required".into()));
-        }
-
-        Ok(SuperAdminAuth(claims))
-    }
-}
-
-/// Extractor that requires the caller to have at least Application role
-/// (Admin, Initiator, or Application).
-///
-/// Use on endpoints that perform write operations — signing, cache writes,
-/// and other actions that produce artifacts or modify state:
-/// ```ignore
-/// async fn handler(auth: WriteAuth, ...) { }
-/// ```
-#[derive(Debug, Clone)]
-pub struct WriteAuth(pub AuthClaims);
-
-impl<S: AuthState> FromRequestParts<S> for WriteAuth {
-    type Rejection = AppError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let claims = AuthClaims::from_request_parts(parts, state).await?;
-
-        match claims.role {
-            Role::Admin | Role::Initiator | Role::Application => Ok(WriteAuth(claims)),
-            _ => {
-                warn!(did = %claims.did, role = %claims.role, "auth rejected: application role or higher required");
-                Err(AppError::Forbidden(
-                    "application role or higher required".into(),
-                ))
-            }
-        }
-    }
 }
 
 /// Pull a named cookie value off the request `Cookie` headers.

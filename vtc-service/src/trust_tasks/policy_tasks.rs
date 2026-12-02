@@ -11,8 +11,9 @@
 //! | `vtc/policies/test/0.1` | `Admin` |
 //! | `did-management/did/register/0.1` | `Admin`, no context scope |
 //!
-//! Each is the question its bearer route asked: `AdminAuth` for the policy
-//! verbs, `SuperAdminAuth` for installing the community's DID log. Every one
+//! Each is the question its bearer route asked: an admin for the policy
+//! verbs, a super-admin (admin with no context scope) for installing the
+//! community's DID log. Every one
 //! arrives here the same way over TSP, DIDComm or HTTPS.
 //!
 //! `policy/upsert` and `did/register` carry documents larger than the 64 KiB
@@ -412,7 +413,7 @@ async fn handle_test(
     }
 }
 
-/// `did-management/did/register/0.1` — the route's `SuperAdminAuth`: an
+/// `did-management/did/register/0.1` — the route's super-admin check: an
 /// administrator with no context scope.
 async fn handle_did_register(
     state: &AppState,

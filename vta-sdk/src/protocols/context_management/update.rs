@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-use super::create::CreateContextResultBody;
 use crate::context_policy::ContextPolicy;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,5 +22,3 @@ pub struct UpdateContextBody {
     )]
     pub context_policy: Option<ContextPolicy>,
 }
-
-pub type UpdateContextResultBody = CreateContextResultBody;

@@ -77,7 +77,7 @@ src/
 ├── lib.rs              Module declarations
 ├── acl/mod.rs          ACL types, CRUD, validation
 ├── auth/
-│   ├── extractor.rs    AuthClaims, ManageAuth, AdminAuth, SuperAdminAuth
+│   ├── extractor.rs    AuthClaims, AdminAuth, StepUpAuth
 │   ├── jwt.rs          JWT encode/decode
 │   ├── mod.rs          Re-exports
 │   └── session.rs      Session state, cleanup

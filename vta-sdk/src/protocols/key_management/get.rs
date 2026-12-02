@@ -10,8 +10,6 @@ pub struct GetKeyBody {
     pub key_id: String,
 }
 
-pub type GetKeyResultBody = KeyRecord;
-
 /// `keys/show/0.1` response — the record under `key`, or `null` where the
 /// maintainer holds none for that identifier.
 ///

@@ -374,8 +374,8 @@ pub(super) async fn handle_endorsement_type_delete(
 
 /// `vtc/backup/export/0.1` — an encrypted full-state backup.
 ///
-/// **Super-admin only**, like `members/purge`: the bearer route demanded
-/// `SuperAdminAuth`, so the signer's ACL entry must be an unrestricted admin
+/// **Super-admin only**, like `members/purge`: the bearer route demanded a
+/// super-admin session, so the signer's ACL entry must be an unrestricted admin
 /// (`require_super_admin`), not merely an admin — a context-scoped admin is
 /// refused here exactly as there. The audit row names the signer.
 ///
@@ -1229,7 +1229,7 @@ mod endorsement_type_tests {
 ///
 /// What these tests hold beyond the earlier batches':
 ///
-/// - **The super-admin bar.** The bearer route took `SuperAdminAuth`, so a
+/// - **The super-admin bar.** The bearer route required a super-admin, so a
 ///   context-scoped admin — admitted by every earlier batch's verbs — is
 ///   refused here, as `members/purge` refuses one.
 /// - **A redelivery answers with the same envelope.** The spine records the
@@ -1335,8 +1335,8 @@ mod backup_export_tests {
         assert_conforms::<backup_export::Response>(&out);
     }
 
-    /// The super-admin bar holds: a context-scoped admin is refused, as
-    /// `SuperAdminAuth` refused them on the bearer route, and so is a member.
+    /// The super-admin bar holds: a context-scoped admin is refused, as the
+    /// bearer route's super-admin check refused them, and so is a member.
     #[tokio::test]
     async fn only_a_super_admin_may_export() {
         let fix = fixture().await;
