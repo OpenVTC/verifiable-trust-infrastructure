@@ -668,6 +668,25 @@ pub(crate) async fn epoch_prune<P>(
         return refused(doc, refusal);
     }
 
+    // The room's authority for the floor this prune sets: the request itself, exactly as
+    // received (`rooms/epoch/chain/0.3`: a host keeps it for every prune and serves the one
+    // that set its current floor). Kept before the floor moves, so a floor a member's key
+    // holder can act on is never served without it; a floor raised with no document to keep
+    // forgets the earlier one, which names a lower floor than the room now holds.
+    let held_floor = room.epoch_floor.unwrap_or(0);
+    let sets = req.before_epoch.saturating_sub(1);
+    if sets > held_floor {
+        let kept = match ctx.received.as_deref() {
+            Some(received) => {
+                storage::keep_floor_authority(host.epoch_links(), &req.room_id, received).await
+            }
+            None => storage::forget_floor_authority(host.epoch_links(), &req.room_id).await,
+        };
+        if let Err(e) = kept {
+            return app_error_to_reject(doc, &e);
+        }
+    }
+
     let (pruned, earliest_rung, floor) = match storage::prune_chain_to_floor(
         host.rooms(),
         host.epoch_links(),
@@ -774,6 +793,26 @@ pub(crate) async fn epoch_chain<P>(
     ctx: &RoomCtx,
     req: &ChainBody,
 ) -> TrustTaskOutcome {
+    epoch_chain_at(doc, ctx, req, false).await
+}
+
+/// [`epoch_chain`] as `rooms/epoch/chain/0.3`: with the floor, the room's authority for it
+/// (`EpochFloorAuthority`) — the prune request that set it, as this host received it. A
+/// floor raised before this host kept prune requests is served without one.
+pub(crate) async fn epoch_chain_with_authority<P>(
+    doc: &TrustTask<P>,
+    ctx: &RoomCtx,
+    req: &ChainBody,
+) -> TrustTaskOutcome {
+    epoch_chain_at(doc, ctx, req, true).await
+}
+
+async fn epoch_chain_at<P>(
+    doc: &TrustTask<P>,
+    ctx: &RoomCtx,
+    req: &ChainBody,
+    with_authority: bool,
+) -> TrustTaskOutcome {
     let host = &ctx.host;
     let room = match storage::get_room(host.rooms(), &req.room_id).await {
         Ok(r) => r,
@@ -817,9 +856,19 @@ pub(crate) async fn epoch_chain<P>(
         room_id: req.room_id.clone(),
         links,
     };
+    if !with_authority {
+        return render(
+            doc,
+            vti_rooms::record_tasks::epoch_chain_v2_response(response, &room),
+        );
+    }
+    let authority = match storage::floor_authority(host.epoch_links(), &room).await {
+        Ok(a) => a,
+        Err(e) => return app_error_to_reject(doc, &e),
+    };
     render(
         doc,
-        vti_rooms::record_tasks::epoch_chain_v2_response(response, &room),
+        vti_rooms::record_tasks::epoch_chain_v3_response(response, &room, authority),
     )
 }
 

@@ -1546,7 +1546,8 @@ async fn a_batch_repairs_once_and_opens_every_record() {
         keys.push(format!("rec-{i}"));
     }
     let commits_before = s.host.received(vti_rooms::wire::ROOMS_EPOCH_COMMITS_TYPE);
-    let chain_before = s.host.received(vti_rooms::wire::ROOMS_EPOCH_CHAIN_V2_TYPE);
+    // Catch-up reads the chain at 0.3, the version that serves the floor's authority.
+    let chain_before = s.host.received(vti_rooms::wire::ROOMS_EPOCH_CHAIN_V3_TYPE);
 
     let got = read_v0_2(&a, &s.room.did, &s.host.did, json!({ "keys": keys })).await;
     let results = got["payload"]["results"].as_array().unwrap().clone();
@@ -1568,7 +1569,7 @@ async fn a_batch_repairs_once_and_opens_every_record() {
         "one catch-up for the batch"
     );
     assert_eq!(
-        s.host.received(vti_rooms::wire::ROOMS_EPOCH_CHAIN_V2_TYPE) - chain_before,
+        s.host.received(vti_rooms::wire::ROOMS_EPOCH_CHAIN_V3_TYPE) - chain_before,
         1,
         "one chain extension for the batch"
     );

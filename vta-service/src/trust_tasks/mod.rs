@@ -3523,6 +3523,11 @@ dispatch_table! {
     // only how far back the agent can now read.
     vta_sdk::trust_tasks::TASK_ROOMS_KEYS_BACKFILL_0_2 => room_group::handle_backfill_v0_2
         [ Mutating Metadata true ],
+    // 0.3: the floor raised only on the room admin's prune request, verified.
+    vta_sdk::trust_tasks::TASK_ROOMS_KEYS_CHAIN_0_3 => room_group::handle_chain_v0_3
+        [ Mutating None false ],
+    vta_sdk::trust_tasks::TASK_ROOMS_KEYS_BACKFILL_0_3 => room_group::handle_backfill_v0_3
+        [ Mutating Metadata true ],
     // Returns a record's plaintext — on a sealed tier, material the room
     // withholds from its own host — after presenting the principal's
     // credentials to a party the caller names.

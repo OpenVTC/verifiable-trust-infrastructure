@@ -973,6 +973,19 @@ pub const TASK_ROOMS_KEYS_CHAIN_0_2: &str = "https://trusttasks.org/spec/rooms/k
 pub const TASK_ROOMS_KEYS_BACKFILL_0_2: &str =
     "https://trusttasks.org/spec/rooms/keys/backfill/0.2";
 
+/// `spec/rooms/keys/chain/0.3` — `rooms/keys/chain/0.2`, with the floor's authority: the
+/// room admin's signed `rooms/epoch/prune` request relayed exactly as the host served it.
+/// This VTA raises its floor only on an authority that verifies (`EpochFloorAuthority`,
+/// trust-tasks-tf #1477); a bare `epochFloor`, at any version, raises nothing. Auth:
+/// `roomOpen` capability, from the principal's own client.
+pub const TASK_ROOMS_KEYS_CHAIN_0_3: &str = "https://trusttasks.org/spec/rooms/keys/chain/0.3";
+
+/// `spec/rooms/keys/backfill/0.3` — `rooms/keys/backfill/0.2`, fetched with
+/// `rooms/epoch/chain/0.3` so the floor the host serves comes with the room's authority
+/// for it, which this VTA verifies before raising its floor (trust-tasks-tf #1477).
+pub const TASK_ROOMS_KEYS_BACKFILL_0_3: &str =
+    "https://trusttasks.org/spec/rooms/keys/backfill/0.3";
+
 /// `spec/rooms/owner/anchor/0.1` — write the room's current state into the
 /// room's own witnessed log.
 ///
@@ -3470,6 +3483,8 @@ pub const ALL_URIS: &[&str] = &[
     TASK_ROOMS_KEYS_COMMIT_0_1,
     TASK_ROOMS_KEYS_CHAIN_0_2,
     TASK_ROOMS_KEYS_BACKFILL_0_2,
+    TASK_ROOMS_KEYS_CHAIN_0_3,
+    TASK_ROOMS_KEYS_BACKFILL_0_3,
     TASK_ROOMS_KEYS_READ_0_1,
     TASK_ROOMS_KEYS_READ_0_2,
     TASK_ROOMS_KEYS_READ_0_3,

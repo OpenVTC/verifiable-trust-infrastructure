@@ -740,6 +740,7 @@ async fn held_epoch(client: &VtaClient, room_id: &str) -> Result<u64, Box<dyn st
 
 /// `rooms keys backfill` — have this VTA fetch the room's epoch key chain from the host,
 /// walking down until it reads the whole retained history or the host has no more.
+#[allow(deprecated)] // The 0.2 response is 0.3's; the SDK sends 0.2, still served.
 pub async fn cmd_rooms_keys_backfill(
     client: &VtaClient,
     room_id: &str,

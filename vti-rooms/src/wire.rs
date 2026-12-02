@@ -68,8 +68,13 @@ pub const ROOMS_RECORDS_PUT_V5_TYPE: &str =
     <vti_specs_rooms::rooms::records::put::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 /// `rooms/epoch/chain/0.2`: every response carries the room's epoch floor once it has been
 /// pruned, and no rung at or below it (trust-tasks-tf #869).
+#[allow(deprecated)] // Superseded by 0.3, and still served and sent to hosts without it.
 pub const ROOMS_EPOCH_CHAIN_V2_TYPE: &str =
     <vti_specs_rooms::rooms::epoch::chain::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+/// `rooms/epoch/chain/0.3`: the floor served with the room's authority for it, the
+/// `rooms/epoch/prune` request that set it (`EpochFloorAuthority`, trust-tasks-tf #1477).
+pub const ROOMS_EPOCH_CHAIN_V3_TYPE: &str =
+    <vti_specs_rooms::rooms::epoch::chain::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 /// `rooms/epoch/prune/0.2`: the host keeps the room's epoch floor and returns it.
 pub const ROOMS_EPOCH_PRUNE_V2_TYPE: &str =
     <vti_specs_rooms::rooms::epoch::prune::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
@@ -190,6 +195,8 @@ pub const ROOMS_DISPATCHED_URIS: &[&str] = &[
     // The epoch floor (trust-tasks-tf #869).
     ROOMS_EPOCH_CHAIN_V2_TYPE,
     ROOMS_EPOCH_PRUNE_V2_TYPE,
+    // The floor's authority (trust-tasks-tf #1477).
+    ROOMS_EPOCH_CHAIN_V3_TYPE,
     ROOMS_BLOBS_CHUNK_TYPE,
     ROOMS_USAGE_TYPE,
     // Direct-to-storage transfer (`rooms/blobs/*` 0.2).

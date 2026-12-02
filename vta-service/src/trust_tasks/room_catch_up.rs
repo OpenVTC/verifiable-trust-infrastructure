@@ -33,7 +33,7 @@ use crate::operations::room_groups::{self, OpenError, PriorCommit, RepairTarget}
 use crate::server::AppState;
 use vti_common::auth::AuthClaims;
 
-use super::room_group::{PresentingMember, send_as_member, send_as_member_typed};
+use super::room_group::{PresentingMember, send_as_member};
 
 /// The most pages one repair asks for. A host serving a page that moves nothing is
 /// stopped by the progress check; this bounds a host that keeps moving one step at a time.
@@ -228,32 +228,36 @@ async fn extend_chain(
     // would move nothing and read as a gap.
     for _ in 0..MAX_PAGES {
         let payload = serde_json::json!({ "roomId": room_id, "fromEpoch": reach });
-        // `rooms/epoch/chain/0.2` carries the room's epoch floor, which a key holder catching
-        // up SHOULD learn (`EpochFloor`). A host that does not serve 0.2 is not read from.
-        let reply = send_as_member_typed(
+        // `rooms/epoch/chain/0.3` serves the room's epoch floor with its authority, which a key
+        // holder catching up SHOULD learn (`EpochFloor`); a host without 0.3 is read at 0.2,
+        // whose floor raises nothing.
+        let reply =
+            super::room_group::fetch_epoch_chain(state, auth, member, resolver, host, payload)
+                .await
+                .map_err(|e| format!("fetching the room's epoch links: {}", e.into_app_error()))?;
+        // The floor before the rungs, and only on the room's authority for it: nothing at or
+        // below the floor held is kept, and a repair never restores what lies below it
+        // (`rooms/keys/read/0.1`). The host is whichever the caller named, so its bare number
+        // is no evidence.
+        if let Some(f) = super::room_group::verified_floor(
             state,
-            auth,
-            member,
-            resolver,
-            host,
-            vti_rooms::wire::ROOMS_EPOCH_CHAIN_V2_TYPE,
-            payload,
+            member.member.room_id(),
+            reply.get("epochFloorAuthority"),
         )
         .await
-        .map_err(|e| format!("fetching the room's epoch links: {}", e.into_app_error()))?;
-        // The floor before the rungs: nothing at or below it is kept, and a repair never
-        // restores what lies below it (`rooms/keys/read/0.1`).
-        let floor = match reply.get("epochFloor").and_then(serde_json::Value::as_u64) {
-            Some(f) => room_groups::apply_epoch_floor(
+        {
+            room_groups::apply_epoch_floor(
                 &state.room_groups_ks,
                 &member.member,
-                u32::try_from(f).unwrap_or(u32::MAX),
+                f,
                 super::room_group::now(),
             )
             .await
-            .map_err(|e| e.to_string())?,
-            None => 0,
-        };
+            .map_err(|e| e.to_string())?;
+        }
+        let floor = room_groups::epoch_floor(&state.room_groups_ks, &member.member)
+            .await
+            .map_err(|e| e.to_string())?;
         if target < floor {
             return Err(format!(
                 "room epoch {target} is below the room's epoch floor {floor}: the room has \

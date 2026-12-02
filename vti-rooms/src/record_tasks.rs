@@ -609,7 +609,27 @@ pub fn epoch_chain_v2_response(response: impl serde::Serialize, room: &Room) -> 
     if let Some(floor) = room.epoch_floor {
         body["epochFloor"] = json!(floor);
     }
+    #[allow(deprecated)] // 0.2 is superseded by 0.3 and still served.
     checked::<vti_specs_rooms::rooms::epoch::chain::v0_2::Response>(body)
+}
+
+/// A `rooms/epoch/chain` response answered as 0.3: the 0.2 response, and beside the floor
+/// the room's authority for it (`EpochFloorAuthority`), exactly as the host kept it. A floor
+/// with no authority kept is served without one.
+pub fn epoch_chain_v3_response(
+    response: impl serde::Serialize,
+    room: &Room,
+    authority: Option<serde_json::Value>,
+) -> TaskResult {
+    let mut body =
+        serde_json::to_value(response).map_err(|e| Refusal::App(AppError::Serialization(e)))?;
+    if let Some(floor) = room.epoch_floor {
+        body["epochFloor"] = json!(floor);
+        if let Some(authority) = authority {
+            body["epochFloorAuthority"] = authority;
+        }
+    }
+    checked::<vti_specs_rooms::rooms::epoch::chain::v0_3::Response>(body)
 }
 
 /// The 0.1 members of a `rooms/epoch/prune` response, answered as 0.2: and the room's epoch floor after the

@@ -4716,6 +4716,65 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_KEYS_CHAIN_0_3,
+            checked!(
+                specs::rooms::keys::chain::v0_3::Payload,
+                specs::rooms::keys::chain::v0_3::Response,
+                // A floor relayed on its own, with its authority — the spec's own example.
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "epochFloor": 3,
+                    "epochFloorAuthority": {
+                        "id": "urn:uuid:00000000-0000-4000-8000-0000000000a1",
+                        "type": "https://trusttasks.org/spec/rooms/epoch/prune/0.2#request",
+                        "issuer": "did:example:owner",
+                        "recipient": "did:example:host",
+                        "issuedAt": "2026-01-01T12:00:00Z",
+                        "payload": {
+                            "roomId": "did:webvh:example.com:rooms:northwind",
+                            "beforeEpoch": 4,
+                            "presentation": {
+                                "membership": "eyJhbGciOiJFZERTQSJ9.owner-vmc",
+                                "authority": ["eyJhbGciOiJFZERTQSJ9.admin-vac"]
+                            }
+                        },
+                        "proof": {
+                            "type": "DataIntegrityProof",
+                            "cryptosuite": "eddsa-jcs-2022",
+                            "created": "2026-01-01T12:00:00Z",
+                            "verificationMethod": "did:example:owner#key-1",
+                            "proofPurpose": "authentication",
+                            "proofValue": "z3FXQjecWufY46yg5abdVZsXqLhxhueuSoZgNSARiKBk"
+                        }
+                    }
+                }),
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "earliestReadableEpoch": 3,
+                    "stored": 0,
+                    "epochFloor": 3
+                })
+            ),
+        ),
+        (
+            uris::TASK_ROOMS_KEYS_BACKFILL_0_3,
+            checked!(
+                specs::rooms::keys::backfill::v0_3::Payload,
+                specs::rooms::keys::backfill::v0_3::Response,
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "host": "did:webvh:example.com:northwind-community"
+                }),
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "earliestReadableEpoch": 3,
+                    "fetched": 3,
+                    "stored": 0,
+                    "epochFloor": 3
+                })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_KEYS_BACKFILL_0_2,
             checked!(
                 specs::rooms::keys::backfill::v0_2::Payload,

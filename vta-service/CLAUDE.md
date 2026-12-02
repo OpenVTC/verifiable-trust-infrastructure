@@ -1046,11 +1046,20 @@ When adding a flow, add it here and a line to the root index.
   serves a rung at or below it. A member's VTA keeps the floor in its own
   `room-epoch-floor` row, discards rungs at or below it before answering, applies it in
   every chain walk (`SealedRoom::apply_epoch_floor`), and never takes such a rung back.
-  A floor relayed on `rooms/keys/chain/0.2` is the caller's bare assertion: accept it
-  only from the member's own client (`room_act::require_not_delegate`) and apply it only
-  up to `relayed_floor_bound` (one below the held room epoch) — never let a caller's
-  number discard the keys a member reads at; the host's floor comes through catch-up and
-  backfill, unbounded.
+  **A floor rises only on the room's own decision** (`EpochFloorAuthority`,
+  trust-tasks-tf #1477): the room admin's signed `rooms/epoch/prune` request, which a host
+  keeps exactly as received (`vti_rooms::storage::keep_floor_authority`, written before
+  the floor moves; `vti_rooms_host::dispatch_received` — both hosts pass the document as
+  received) and serves as `epochFloorAuthority` on `rooms/epoch/chain/0.3`. The key holder
+  raises its floor only through `room_group::verified_floor`: a prune of this room, its
+  proof over the document as received made by its `issuer`, a chain from the room
+  conferring `admin` on that issuer at its `issuedAt` (`vti_rooms_dtg::floor`), not
+  withdrawn by a held revocation list; the floor is `beforeEpoch − 1`. A bare
+  `epochFloor` — `rooms/keys/chain/0.2`, a 0.2 host's reply, a number with no authority —
+  raises nothing, from the member's client or from a host the caller named: nothing maps
+  a room to its host. Chain, backfill and catch-up all fetch with
+  `room_group::fetch_epoch_chain` (0.3, falling back to 0.2 at a host without it) and
+  apply only a verified floor. Never reintroduce a cap or a bare-floor path.
   Hosts never prune on their own. **Newest first** (`rooms/records/list/0.7`,
   `rooms/keys/browse/0.5`; #1088): a cursor is bound to its order (`v<N>` / `n<N>`) and
   refused `invalidCursor` under the other; `sinceVersion` stays a lower bound; browse 0.5

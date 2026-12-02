@@ -91,7 +91,7 @@ knowing which half you are standing on saves an afternoon.
 | **Read mirrors** (T3) | **`room-host --mirror-config`** — a host serves a read-only copy fed by `sinceVersion` pulls and refuses every write, naming the primary. A mirror pulls **as a member**, presenting a room-issued `read` chain |
 | **Reading across a membership change** | **Works, including for a member who has just joined.** Records are sealed per epoch, and the *epoch key chain* carries a member back across every advance. The owner hands each rung to the host on `rooms/epoch/mint`; a joiner fetches the chain with `rooms/epoch/chain` and reads everything the room retains. Rungs are ciphertext — the key that opens one is a storage key no host holds |
 | **An agent reading history through its VTA** | **Works.** `rooms/keys/open` resolves from the chain the VTA holds, which it accrues from every commit it applies — and a member who *joined* fills the rest with `rooms/keys/chain/0.2`, handing their own VTA the rungs they fetched from the host. The response says how far back it can now read, which is the only number worth having: a rung extends reach only if every rung above it is present too |
-| **Cryptographic deletion** | **At the host, and at members' key holders as far as they conform.** `rooms/epoch/prune/0.2` (`admin`) erases the epoch key chain below an epoch at a host, and the host keeps the room's **epoch floor** (`beforeEpoch − 1`), which `rooms/epoch/chain/0.2` serves. A member's VTA that learns it — `rooms/keys/backfill/0.2`, `rooms/keys/chain/0.2`, a read's catch-up — discards every rung at or below it, refuses to derive below it (`beyondChain`), and never stores such a rung again from any source (trust-tasks-tf #869). Both hosts serve it (audited `room.epoch.prune`, `notAhead` for a floor at the current epoch); `pnm rooms prune` sends 0.2, warns, and asks first (§10.4). Nothing already read is recalled |
+| **Cryptographic deletion** | **At the host, and at members' key holders as far as they conform.** `rooms/epoch/prune/0.2` (`admin`) erases the epoch key chain below an epoch at a host, and the host keeps the room's **epoch floor** (`beforeEpoch − 1`), which `rooms/epoch/chain/0.2` serves. A member's VTA that learns it on the room's own authority — the admin's prune request `rooms/epoch/chain/0.3` serves with it, verified, through `rooms/keys/backfill`, `rooms/keys/chain/0.3` or a read's catch-up (trust-tasks-tf #1477) — discards every rung at or below it, refuses to derive below it (`beyondChain`), and never stores such a rung again from any source (trust-tasks-tf #869). Both hosts serve it (audited `room.epoch.prune`, `notAhead` for a floor at the current epoch); `pnm rooms prune` sends 0.2, warns, and asks first (§10.4). Nothing already read is recalled |
 | **Record retention and pruning records** | **Work, on both hosts.** A room states how long it keeps tombstones and records (`rooms/create/0.2` – `0.3`, `rooms/records/retention/set/0.1`, served by `rooms/info/0.3` – `0.4`), and an administrator removes what that makes eligible (`rooms/records/prune/0.2`), leaving a `lastPrune` mark that `rooms/records/list/0.5` and `rooms/keys/browse/0.3` carry. `pnm rooms records {prune,retention}` (§10.5) |
 | **Record provenance and expiry** | **Work.** `basis`, `confidence`, `evidence`, `validFor`, `validUntil` inside a sealed body, or in an open room's cleartext at `rooms/records/put/0.3`; readers hide an expired record by default (§9) |
 | **Record kinds, replies and the host's record times** | **On both hosts.** An open room's cleartext may carry `kind`, `inReplyTo`, `writtenAt` and `editedAt` at `rooms/records/put/0.5`, held to their schema and stored as received; a sealed room carries them inside the body. Every put records `bodyStoredAt`, and a record's first version `createdAt` and (on `open` and `attributed`) `createdBy`, kept across edits and curation; `rooms/records/list/0.6` serves them with an open record's `kind`, `rooms/records/get/0.3` serves them uncommitted. A record stored before this carries none and serves none. On an `open` room the host refuses a new version of a `message` or `reaction` from anyone but its original author (`permissionDenied`, put/0.5 Host item 15) — on by default; `room-host --allow-rewrites-by-others` or the VTC's `[rooms] refuse_rewrites_by_others = false` turns it off |
@@ -2280,12 +2280,16 @@ What it does, and what it does not:
   derive below it (`beyondChain` with an earliest epoch at or above it), and never
   takes such a rung back — not from a mirror that was not pruned, not from its
   principal. It keeps the floor in its own row, for as long as it holds the room.
-  A floor *relayed* by `rooms/keys/chain/0.2` is a bare number from the caller, so
-  the VTA takes it only from the member's own client (never a delegate) and
-  applies it only up to one below the room epoch its group is at — a prune never
-  makes the epoch a member reads at unreadable. Anything higher, which arises only
-  when the VTA lags the room, comes from the host itself through catch-up and
-  backfill.
+  **The VTA raises its floor only on the room's own decision** (trust-tasks-tf
+  #1477): the room admin's signed prune request, which the host keeps exactly as
+  it received it and serves as `epochFloorAuthority` on `rooms/epoch/chain/0.3`.
+  Before acting on it the VTA checks that it is a prune of this room, signed by
+  its issuer, whose chain from the room confers `admin` at the prune's `issuedAt`,
+  and that no credential in it is withdrawn. A floor without that — relayed on
+  `rooms/keys/chain/0.2`, or served by a host that predates 0.3 — raises nothing,
+  whoever sends it: any party can answer as a host, so a host's number is not the
+  room's decision. Relay the floor with `rooms/keys/chain/0.3` and its authority,
+  or let backfill and catch-up fetch it.
   It is not a recall: anything already read, decrypted or exported stays, and a
   key holder that does not conform keeps what it held. A browser member
   (`vti-rooms-wasm`) applies it with `applyEpochFloor` and keeps it in its
@@ -2521,8 +2525,9 @@ and `vtc-service` — the same tasks and versions on both:
 | `rooms/keys/profile/write/0.1` | `roomOpen` capability; refused to a delegate. The persona's `write` and `curate` or `admin` (`noAuthority` before the host); clearing takes `curate` |
 | `rooms/keys/browse/0.3`, `0.4`, `0.5`, `0.6` | `roomOpen` capability; passes the host's `lastPrune` through. 0.4 lists with `rooms/records/list/0.6` (else 0.5) and passes its `RecordMetadataV3` rows through as served: `createdAt`, `bodyStoredAt`, `createdBy` (`open`, `attributed`), `kind` (`open`). 0.5 lists with list/0.7, passing `order` through, stops at `maxPages`, and answers `nextCursor` exactly when `complete` is false; `newestFirst` at a host without list/0.7 is `hostRefused`. 0.6 lists with list/0.8 (else 0.7), passing `beforeVersion` through; `beforeVersion` at a host without list/0.8 is `hostRefused`, and a listing bounded by it is never compared |
 | `rooms/keys/read/0.1`, `0.2` | `roomOpen` capability. 0.2 fetches with `rooms/records/get/0.3` (else 0.2) and passes `createdAt`, `createdBy` and `bodyStoredAt` through; `keys` reads up to 32 records, each answered on its own in `results` (`notAttempted` past 512 KiB of answers or 15 s), repairing once per batch |
-| `rooms/keys/chain/0.2` | `roomOpen` capability, the member's own client only (a delegate is `permissionDenied`); applies a relayed `epochFloor` (alone or with rungs) up to one below the held room epoch, and reports the floor held |
-| `rooms/keys/backfill/0.2` | `roomOpen` capability; fetches with `rooms/epoch/chain/0.2`, applies and reports the floor |
+| `rooms/keys/chain/0.2` | `roomOpen` capability, the member's own client only (a delegate is `permissionDenied`); keeps rungs, raises no floor (a 0.2 `epochFloor` carries no authority), and reports the floor held |
+| `rooms/keys/chain/0.3` | as 0.2; raises the floor only on a verified `epochFloorAuthority` (the room admin's prune request) |
+| `rooms/keys/backfill/0.2`, `0.3` | `roomOpen` capability; fetches with `rooms/epoch/chain/0.3` (0.2 at a host without it), raises the floor only on a verified authority, and reports the floor held |
 | `rooms/keys/present/0.2` | `roomPresent` capability + acting in the persona's context |
 | `rooms/changed/0.1` | none — a host's one-way signal to a watch's address, from a sender with no ACL entry. At a `rooms/keys/watch` address, passed on once as `rooms/keys/changed/0.1` when the transport proved the watch's host and it names the watch's room; anything else, and anything at the VTA's own DID, dropped and answered with nothing |
 

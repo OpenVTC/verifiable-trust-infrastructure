@@ -186,6 +186,10 @@ pub trait RoomHost: Send + Sync + 'static {
 pub struct RoomCtx {
     host: Arc<dyn RoomHost>,
     presenter: String,
+    /// The document exactly as the host's spine received it, proof included, where the
+    /// spine handed it over ([`dispatch_received`]). A `rooms/epoch/prune` keeps it as the
+    /// authority for the floor it sets (`EpochFloorAuthority`): never a re-serialised copy.
+    received: Option<Arc<Value>>,
 }
 
 /// The registered handlers, and which of them only read.
@@ -246,6 +250,7 @@ static ROOMS: std::sync::LazyLock<Rooms> = std::sync::LazyLock::new(|| {
     .read(f::handle_list_records_v8)
     .write(f::handle_records_prune)
     .read(f::handle_epoch_chain_v2)
+    .read(f::handle_epoch_chain_v3)
     .write(f::handle_epoch_prune_v2)
     .read(f::handle_get_record_v2)
     .read(f::handle_get_record_v3)
@@ -324,10 +329,24 @@ pub async fn dispatch(
     doc: TrustTask<Value>,
     presenter: &str,
 ) -> TrustTaskOutcome {
+    dispatch_received(host, doc, None, presenter).await
+}
+
+/// [`dispatch`], with the document exactly as the spine received it. A host should call
+/// this: a `rooms/epoch/prune` dispatched without it raises the room's floor with no
+/// authority kept for it, and `rooms/epoch/chain/0.3` then serves that floor without one,
+/// which no member's key holder will act on (`EpochFloorAuthority`).
+pub async fn dispatch_received(
+    host: Arc<dyn RoomHost>,
+    doc: TrustTask<Value>,
+    received: Option<Arc<Value>>,
+    presenter: &str,
+) -> TrustTaskOutcome {
     let moved_room = doc.payload["roomId"].as_str().map(str::to_string);
     let ctx = RoomCtx {
         host: Arc::clone(&host),
         presenter: presenter.to_string(),
+        received,
     };
     let outcome = dispatch_task(doc, ctx).await;
     if outcome.status.is_success()
@@ -396,6 +415,7 @@ mod tests {
             .collect();
         for uri in [
             vti_rooms::wire::ROOMS_EPOCH_CHAIN_V2_TYPE,
+            vti_rooms::wire::ROOMS_EPOCH_CHAIN_V3_TYPE,
             vti_rooms::wire::ROOMS_EPOCH_COMMITS_TYPE,
             vti_rooms::blob_tasks::BLOB_GET_V2_TYPE,
             vti_rooms::blob_tasks::DOWNLOAD_CHUNK_TYPE,
@@ -414,7 +434,7 @@ mod tests {
         ] {
             assert!(reads.contains(&uri), "{uri} is a read");
         }
-        assert_eq!(reads.len(), 16, "no other task is a read: {reads:?}");
+        assert_eq!(reads.len(), 17, "no other task is a read: {reads:?}");
         for uri in AS_RECEIVED_URIS {
             assert!(is_consequential(uri), "{uri} changes room state");
         }
