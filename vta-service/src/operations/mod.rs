@@ -11,6 +11,7 @@ pub mod app_state;
 #[cfg(feature = "tee")]
 pub mod attestation;
 pub mod audit;
+pub mod audit_checkpoint;
 /// Backup/restore export/import operations, extracted to the `vta-backup`
 /// crate and re-exported so every `crate::operations::backup::…` path is
 /// unchanged. The `AppState`-borrowing constructor stays here (see

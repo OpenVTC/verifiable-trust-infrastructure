@@ -618,16 +618,30 @@ pub struct AuditConfig {
     /// Number of days to retain audit logs (default 28).
     #[serde(default = "default_audit_retention_days")]
     pub retention_days: u32,
+    /// Seconds between signed audit checkpoints (`vta_audit::checkpoint`):
+    /// commitments to the log's head and entry count, signed with the node's
+    /// own key, that make a shortened or rewritten log detectable. Default 900
+    /// (15 minutes); the interval is the window in which new entries are
+    /// covered by the unkeyed hash chain alone. `0` disables checkpoints, which
+    /// leaves the log only hash-chained. Anything below 60 is raised to 60: each
+    /// checkpoint walks the whole log.
+    #[serde(default = "default_checkpoint_interval_secs")]
+    pub checkpoint_interval_secs: u64,
 }
 
 fn default_audit_retention_days() -> u32 {
     28
 }
 
+fn default_checkpoint_interval_secs() -> u64 {
+    900
+}
+
 impl Default for AuditConfig {
     fn default() -> Self {
         Self {
             retention_days: default_audit_retention_days(),
+            checkpoint_interval_secs: default_checkpoint_interval_secs(),
         }
     }
 }

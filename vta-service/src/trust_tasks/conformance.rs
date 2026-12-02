@@ -1785,6 +1785,14 @@ fn table() -> Vec<(&'static str, Conformance)> {
                             unchained_after_open: 1,
                             resumed_from_prune: true,
                             pruned_entries: 4,
+                            checkpoints: Some({
+                                let mut c = vta_sdk::protocols::audit_management::verify::CheckpointReport::with_status("consistent");
+                                c.verified_checkpoints = 2;
+                                c.attested_entries = Some(40);
+                                c.unattested_entries = Some(3);
+                                c.newest_checkpoint_at = Some("2026-12-02T10:00:00+00:00".into());
+                                c
+                            }),
                         }
                     })),
                 })

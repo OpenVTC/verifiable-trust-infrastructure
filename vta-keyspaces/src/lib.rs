@@ -100,6 +100,12 @@ pub const AUDIT: &str = "audit";
 /// that references it or those entries stop being checkable against a
 /// candidate identifier.
 pub const AUDIT_KEY: &str = "audit_key";
+/// Signed checkpoints over the audit log's hash chain
+/// (`vta_audit::checkpoint`): a periodic commitment to its head and the number
+/// of entries behind it, signed with this VTA's own authentication key, so a
+/// log shortened below a signed count is detectable. Never pruned: a
+/// checkpoint is what a sweep or a truncation is measured against.
+pub const AUDIT_CHECKPOINT: &str = "audit_checkpoint";
 /// Imported secret material (KEK-wrapped). Named `imported_secrets`, **not**
 /// `imported` — the latter was a long-standing test-only typo that operated on
 /// an empty keyspace disjoint from production. Always reference this const.
@@ -547,6 +553,7 @@ pub const ALL: &[&str] = &[
     DID_TEMPLATES,
     AUDIT,
     AUDIT_KEY,
+    AUDIT_CHECKPOINT,
     IMPORTED_SECRETS,
     VAULT,
     SERVICE_STATE,
@@ -617,6 +624,10 @@ pub const BACKED_UP: &[&str] = &[
     // candidate identifier again — the commitments become opaque. The key is
     // generated rather than derived, so nothing else reproduces it.
     AUDIT_KEY,
+    // The checkpoints travel with the log they attest: a restored log is
+    // measured against them, and a restore without them would start a log with
+    // no signed history at all.
+    AUDIT_CHECKPOINT,
     IMPORTED_SECRETS,
     // The holder's secrets and credentials. The reason a person keeps a VTA.
     VAULT,
@@ -1042,7 +1053,7 @@ pub const fn did_delete_effect(keyspace: &str) -> Option<DidDeleteEffect> {
         // ---- Not keyed to a DID ------------------------------------------
         // The audit log is deliberately here: it is append-only, and the record
         // that a DID was deleted is the one thing that must survive deleting it.
-        b"audit" | b"audit_key" => Unrelated,
+        b"audit" | b"audit_key" | b"audit_checkpoint" => Unrelated,
         b"did_templates" | b"sealed_nonces" | b"backup_bundles" => Unrelated,
         b"drains" | b"bootstrap" | b"idempotency" => Unrelated,
         // Keyed by Trust Task document `id`, and gone within the document's
@@ -1189,7 +1200,7 @@ pub const fn context_delete_effect(keyspace: &str) -> Option<ContextDeleteEffect
 
         // ---- Kept on purpose --------------------------------------------
         // Append-only; the record that a context was deleted must survive it.
-        b"audit" | b"audit_key" => Retained,
+        b"audit" | b"audit_key" | b"audit_checkpoint" => Retained,
         // Credentials the VTA issued: third parties hold copies, so the record
         // is what revokes them. The context's DIDs are deleted through the DID
         // cascade, which revokes what was issued to them.

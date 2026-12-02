@@ -1531,6 +1531,7 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
             store.keyspace(crate::keyspaces::AUDIT).unwrap(),
             store.keyspace(crate::keyspaces::AUDIT_KEY).unwrap(),
         ),
+        audit_checkpoint_ks: store.keyspace(crate::keyspaces::AUDIT_CHECKPOINT).unwrap(),
         internal_ks: store.keyspace(crate::keyspaces::INTERNAL_KEYS).unwrap(),
         readiness: vti_common::health::ReadinessProbe::new(
             store.keyspace(crate::keyspaces::KEYS).unwrap(),

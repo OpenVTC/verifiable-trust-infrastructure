@@ -11766,6 +11766,7 @@ version = "0.48.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "ed25519-dalek 3.0.0",
  "hex",
  "metrics",
  "serde",
