@@ -354,15 +354,120 @@ pub(super) fn named_member(doc: &TrustTask<Value>) -> Result<Option<String>, Tru
     room_member::named_member(&doc.payload).map_err(super::helpers::malformed_request_response)
 }
 
-/// The highest floor `rooms/keys/chain/0.2` applies from its caller, for a group at MLS
-/// epoch `mls_epoch`: one below the room epoch the group is at (`mls_epoch + 1`).
+/// The floor `authority` establishes for `room_id` — `payload.beforeEpoch − 1` of the room
+/// admin's `rooms/epoch/prune` request — once it verifies as `EpochFloorAuthority` requires,
+/// else `None` (trust-tasks-tf #1477):
 ///
-/// Never the room epoch itself or above: a floor `F` discards every key for an epoch below
-/// `F`, so a relayed floor above this would destroy the keys the member reads the room with
-/// now — a bare number from the caller is not evidence enough for that. The host's own
-/// floor, applied through catch-up and backfill, is not bounded here.
-fn relayed_floor_bound(mls_epoch: u64) -> u32 {
-    u32::try_from(mls_epoch).unwrap_or(u32::MAX)
+/// 1. a `rooms/epoch/prune` request whose `payload.roomId` is this room
+///    ([`vti_rooms_dtg::floor::read_prune`]);
+/// 2. its own `proof`, over the document as received, made by its `issuer`;
+/// 3. its presentation's chain conferring `admin` at the room's scope on that issuer, every
+///    link valid at its `issuedAt` ([`vti_rooms_dtg::floor::verify_admin_chain`]);
+/// 4. where this agent holds the room's revocation list, no link of it withdrawn.
+///
+/// A floor makes this key holder discard keys for good, and a number from a caller or from
+/// a host the caller named is not evidence of one: nothing maps a room to its host, so any
+/// party can answer as one. An authority that fails establishes nothing; it is not an error
+/// to the request that carried it, and it is logged with the reason.
+pub(super) async fn verified_floor(
+    state: &AppState,
+    room_id: &str,
+    authority: Option<&Value>,
+) -> Option<u32> {
+    let authority = authority?;
+    match verify_floor_authority(state, room_id, authority).await {
+        Ok(floor) => (floor > 0).then_some(floor),
+        Err(e) => {
+            tracing::warn!(
+                room_id = %room_id,
+                error = %e,
+                security_alert = true,
+                "an epoch floor's authority did not verify; the floor is not raised",
+            );
+            None
+        }
+    }
+}
+
+async fn verify_floor_authority(
+    state: &AppState,
+    room_id: &str,
+    authority: &Value,
+) -> Result<u32, vti_common::error::AppError> {
+    use vti_common::error::AppError;
+    let claim = vti_rooms_dtg::floor::read_prune(authority, room_id)?;
+    let resolver = state.trust_task_vm_resolver();
+    let signer = vti_common::auth::verify_trust_task_proof_value(authority, &resolver)
+        .await
+        .map_err(|e| AppError::Forbidden(format!("the prune request's proof: {e}")))?;
+    if signer.split('#').next() != Some(claim.issuer.as_str()) {
+        return Err(AppError::Forbidden(format!(
+            "the prune request is signed by `{signer}`, not its issuer `{}`",
+            claim.issuer
+        )));
+    }
+    let keys = vti_rooms_dtg::DataIntegrityKeys(resolver);
+    let chain = vti_rooms_dtg::floor::verify_admin_chain(&claim, room_id, &keys).await?;
+    if let Some(list) =
+        crate::operations::room_revocation::held(&state.room_groups_ks, room_id).await?
+    {
+        let visibility =
+            match crate::operations::room_revocation::known_tier(&state.room_groups_ks, room_id)
+                .await?
+                .as_deref()
+            {
+                Some("private") => vti_rooms::Visibility::Private,
+                Some("open") => vti_rooms::Visibility::Open,
+                _ => vti_rooms::Visibility::Attributed,
+            };
+        if list.withdraws(visibility, &chain.presented, claim.issued_at) {
+            return Err(AppError::Forbidden(
+                "the room's revocation list withdraws a credential the prune presented".into(),
+            ));
+        }
+    }
+    Ok(claim.floor)
+}
+
+/// Fetch `room_id`'s epoch chain from `host` with `rooms/epoch/chain/0.3` — the version that
+/// serves the floor with its authority — falling back to 0.2 at a host that does not serve
+/// 0.3 (`rooms/keys/backfill/0.3` item 1). A 0.2 reply's floor raises nothing.
+pub(super) async fn fetch_epoch_chain(
+    state: &AppState,
+    auth: &AuthClaims,
+    member: &PresentingMember,
+    resolver: &affinidi_did_resolver_cache_sdk::DIDCacheClient,
+    host: &str,
+    payload: Value,
+) -> Result<Value, MemberSendError> {
+    use crate::operations::room_host::RoomTaskError;
+    match send_as_member_typed(
+        state,
+        auth,
+        member,
+        resolver,
+        host,
+        vti_rooms::wire::ROOMS_EPOCH_CHAIN_V3_TYPE,
+        payload.clone(),
+    )
+    .await
+    {
+        Err(MemberSendError::Host(RoomTaskError::Refused { code, .. }))
+            if code == "unsupportedType" || code == "unsupportedVersion" =>
+        {
+            send_as_member_typed(
+                state,
+                auth,
+                member,
+                resolver,
+                host,
+                vti_rooms::wire::ROOMS_EPOCH_CHAIN_V2_TYPE,
+                payload,
+            )
+            .await
+        }
+        other => other,
+    }
 }
 
 /// The rungs a `rooms/keys/chain` request carries, as this crate's type. Converted rather
@@ -414,6 +519,26 @@ pub(super) async fn handle_chain_v0_2(
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
+    chain_at(state, auth, doc, false).await
+}
+
+/// `rooms/keys/chain/0.3`: 0.2, with `epochFloorAuthority` — the room admin's prune request
+/// the host served with the floor, relayed exactly as received. The floor rises only to what
+/// a verified authority establishes ([`verified_floor`]); a bare `epochFloor` raises nothing.
+pub(super) async fn handle_chain_v0_3(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    chain_at(state, auth, doc, true).await
+}
+
+async fn chain_at(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+    v0_3: bool,
+) -> TrustTaskOutcome {
     if let Err(r) = super::helpers::require_capability(
         state,
         auth,
@@ -429,10 +554,17 @@ pub(super) async fn handle_chain_v0_2(
         return r;
     }
 
-    if let Err(e) = vta_sdk::schema_cache::check_payload::<
-        vti_specs::rooms::keys::chain::v0_2::Payload,
-    >(&doc.payload)
-    {
+    #[allow(deprecated)] // 0.2 is superseded by 0.3 and still served.
+    let checked = if v0_3 {
+        vta_sdk::schema_cache::check_payload::<vti_specs::rooms::keys::chain::v0_3::Payload>(
+            &doc.payload,
+        )
+    } else {
+        vta_sdk::schema_cache::check_payload::<vti_specs::rooms::keys::chain::v0_2::Payload>(
+            &doc.payload,
+        )
+    };
+    if let Err(e) = checked {
         return super::helpers::malformed_request_response(format!(
             "payload refused by its schema: {}",
             e.messages().join("; ")
@@ -442,11 +574,6 @@ pub(super) async fn handle_chain_v0_2(
         .as_str()
         .unwrap_or_default()
         .to_string();
-    let relayed_floor = doc
-        .payload
-        .get("epochFloor")
-        .and_then(Value::as_u64)
-        .map(|f| u32::try_from(f).unwrap_or(u32::MAX));
     // Converted rather than clamped: an epoch outside `u32` is a malformed rung, and
     // saturating it to `u32::MAX` would store one under an epoch nobody will ever ask for —
     // a delivery that reports success and extends nothing.
@@ -466,41 +593,25 @@ pub(super) async fn handle_chain_v0_2(
         Ok(m) => m,
         Err(e) => return app_error_to_reject(&doc, e),
     };
-    // The floor first (item 2: before answering, and before any rung is stored). With no
-    // group, `store_links` refuses as before: never keep a floor for a room this key
-    // holder holds nothing for.
-    if let Some(relayed) = relayed_floor {
+    // The floor first (item 2: before answering, and before any rung is stored), and only on
+    // the room's authority for it: 0.3's `epochFloorAuthority`, verified. A bare `epochFloor`
+    // — every 0.2 request's, and a 0.3 request's without its authority — raises nothing
+    // (`rooms/keys/chain/0.3`: a recipient implementing 0.3 MUST NOT raise its floor on a 0.2
+    // `epochFloor`). With no group, `store_links` refuses as before: never keep a floor for a
+    // room this key holder holds nothing for.
+    if v0_3
+        && let Some(floor) =
+            verified_floor(state, &room_id, doc.payload.get("epochFloorAuthority")).await
+    {
         let held = match room_groups::load(&state.room_groups_ks, &member).await {
             Ok(held) => held,
             Err(e) => return app_error_to_reject(&doc, e),
         };
-        if let Some(record) = held {
-            let bound = match vti_rooms::mls::RoomGroup::restore(&record.snapshot) {
-                Ok(group) => relayed_floor_bound(group.epoch()),
-                Err(e) => {
-                    return app_error_to_reject(
-                        &doc,
-                        vti_common::error::AppError::Internal(format!("restore the group: {e}")),
-                    );
-                }
-            };
-            let floor = relayed.min(bound);
-            if floor < relayed {
-                tracing::warn!(
-                    room_id = %room_id,
-                    relayed,
-                    applied = floor,
-                    "a relayed epoch floor is above the epoch this key holder is at; \
-                     applying it only up to that bound",
-                );
-            }
-            if floor > 0
-                && let Err(e) =
-                    room_groups::apply_epoch_floor(&state.room_groups_ks, &member, floor, now())
-                        .await
-            {
-                return app_error_to_reject(&doc, e);
-            }
+        if held.is_some()
+            && let Err(e) =
+                room_groups::apply_epoch_floor(&state.room_groups_ks, &member, floor, now()).await
+        {
+            return app_error_to_reject(&doc, e);
         }
     }
     let (earliest, stored) =
@@ -565,6 +676,25 @@ pub(super) async fn handle_backfill_v0_2(
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
+    backfill_at(state, auth, doc).await
+}
+
+/// `rooms/keys/backfill/0.3`: 0.2, its floor raised only on the authority the host serves with
+/// it, verified ([`verified_floor`]). Both versions fetch the same way, so both follow the
+/// rule: a floor raises this key holder's own only with an authority that verifies.
+pub(super) async fn handle_backfill_v0_3(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    backfill_at(state, auth, doc).await
+}
+
+async fn backfill_at(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
     if let Err(r) = super::helpers::require_capability(
         state,
         auth,
@@ -577,7 +707,9 @@ pub(super) async fn handle_backfill_v0_2(
         return r;
     }
 
-    let req: vti_specs::rooms::keys::backfill::v0_2::Payload = match parse_payload(&doc) {
+    // 0.3's request is 0.2's — only what the key holder does with the floor changed — so
+    // both are read as 0.3's type.
+    let req: vti_specs::rooms::keys::backfill::v0_3::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -618,21 +750,13 @@ pub(super) async fn handle_backfill_v0_2(
         payload["limit"] = serde_json::json!(u64::from(limit));
     }
 
-    // Item 1: fetch with `rooms/epoch/chain/0.2` — the version carrying the floor.
-    let fetched = send_as_member_typed(
-        state,
-        auth,
-        &member,
-        &resolver,
-        &req.host,
-        vti_rooms::wire::ROOMS_EPOCH_CHAIN_V2_TYPE,
-        payload,
-    )
-    .await;
+    // Item 1: fetch with `rooms/epoch/chain/0.3` — the version carrying the floor's
+    // authority — or 0.2 at a host without it, whose floor then raises nothing.
+    let fetched = fetch_epoch_chain(state, auth, &member, &resolver, &req.host, payload).await;
     let reply = match fetched {
         Ok(v) => v,
         Err(e) => {
-            use vti_specs::rooms::keys::backfill::v0_2::error_codes as codes;
+            use vti_specs::rooms::keys::backfill::v0_3::error_codes as codes;
             return host_failure(
                 &doc,
                 e,
@@ -644,15 +768,12 @@ pub(super) async fn handle_backfill_v0_2(
     };
     let member = member.member;
 
-    // Item 2: a floor the host served, applied before anything is stored or answered.
-    if let Some(floor) = reply.get("epochFloor").and_then(Value::as_u64)
-        && let Err(e) = room_groups::apply_epoch_floor(
-            &state.room_groups_ks,
-            &member,
-            u32::try_from(floor).unwrap_or(u32::MAX),
-            now(),
-        )
-        .await
+    // Item 2: the floor the host served, applied before anything is stored or answered — and
+    // only on the room's authority for it, verified. The host is the caller's choice, so its
+    // bare `epochFloor` is no evidence of the room's decision.
+    if let Some(floor) = verified_floor(state, &req.room_id, reply.get("epochFloorAuthority")).await
+        && let Err(e) =
+            room_groups::apply_epoch_floor(&state.room_groups_ks, &member, floor, now()).await
     {
         return app_error_to_reject(&doc, e);
     }
@@ -3746,75 +3867,187 @@ mod per_member_tests {
         .unwrap()
     }
 
-    /// **A relayed floor never reaches the epoch the member reads at.** A floor is a bare
-    /// number the caller asserts, and applying it discards key material for good — so
-    /// `rooms/keys/chain/0.2` applies one only up to one below the room epoch the group is
-    /// at. `u32::MAX` leaves the member reading the room as before, and the floor reported is
-    /// the one held.
+    async fn chain_v0_3(state: &AppState, caller: &AuthClaims, payload: Value) -> Value {
+        body(
+            handle_chain_v0_3(
+                state,
+                caller,
+                request(vta_sdk::trust_tasks::TASK_ROOMS_KEYS_CHAIN_0_3, payload),
+            )
+            .await,
+        )
+    }
+
+    /// A `rooms/epoch/prune/0.2` request for `room_id`, `before_epoch`, signed by `pruner`
+    /// and presenting a chain the room `room` issued to `granted_to` conferring `actions` —
+    /// what a host keeps and serves as `epochFloorAuthority`.
+    async fn prune_request(
+        room: &Party,
+        room_id: &str,
+        pruner: &Party,
+        granted_to: &str,
+        actions: &[&str],
+        before_epoch: u32,
+    ) -> Value {
+        let now = Utc::now();
+        let mut vac = DTGCredential::new_vac(
+            room.did.clone(),
+            dtg_credentials::IssuerScope::Public,
+            granted_to.to_string(),
+            room.did.clone(),
+            actions.iter().map(|a| a.to_string()).collect(),
+            now - Span::minutes(1),
+            now + Span::days(30),
+        )
+        .unwrap()
+        .with_id(format!("urn:example:vac:{granted_to}"));
+        vac.sign(&room.secret, None).await.unwrap();
+        let payload = serde_json::json!({
+            "roomId": room_id,
+            "beforeEpoch": before_epoch,
+            "presentation": {
+                "membership": "a membership credential the floor's authority does not need",
+                "authority": [serde_json::to_string(&vac).unwrap()],
+            },
+        });
+        let signed = vta_sdk::trust_task_sign::build_signed(
+            vti_rooms::wire::ROOMS_EPOCH_PRUNE_V2_TYPE,
+            payload,
+            &pruner.did,
+            &pruner.secret_multibase,
+            "did:key:zHost",
+        )
+        .await
+        .unwrap();
+        serde_json::from_str(&signed).unwrap()
+    }
+
+    /// **A bare floor raises nothing** (trust-tasks-tf #1477): `rooms/keys/chain/0.2` carries
+    /// no authority, so a recipient implementing 0.3 does not raise its floor on it — not to
+    /// `u32::MAX`, and not to a floor an honest relay would carry. The member reads on.
     #[tokio::test]
-    async fn a_relayed_floor_is_bounded_by_the_held_epoch() {
+    async fn a_bare_relayed_floor_raises_nothing() {
         let (state, _d, alice, bob) = shared_vta().await;
         let room = Party::new();
         let current = alice_two_epochs_in(&state, &room, &alice, &bob).await;
         let member = Member::new(&room.did, &alice.did).unwrap();
-        let room_epoch = {
-            let held = room_groups::load(&state.room_groups_ks, &member)
-                .await
-                .unwrap()
-                .unwrap();
-            RoomGroup::restore(&held.snapshot).unwrap().epoch() + 1
-        };
 
-        let answered = chain_v0_2(
-            &state,
-            &alice_caller(),
-            serde_json::json!({ "roomId": room.did, "epochFloor": u32::MAX }),
-        )
-        .await;
-        let held_floor = answered["payload"]["epochFloor"]
-            .as_u64()
-            .unwrap_or_else(|| panic!("{answered}"));
-        assert_eq!(held_floor, room_epoch - 1, "{answered}");
-        assert_eq!(
-            u64::from(
-                room_groups::epoch_floor(&state.room_groups_ks, &member)
-                    .await
-                    .unwrap()
-            ),
-            room_epoch - 1
-        );
-
-        let opened = open(&state, &alice_caller(), &room.did, &current).await;
-        assert_eq!(plaintext(&opened), b"current", "{opened}");
-    }
-
-    /// **An honest relay is applied whole.** A floor below the bound — what a host serves
-    /// after a prune — is kept as relayed, and rungs at or below it go.
-    #[tokio::test]
-    async fn a_relayed_floor_below_the_held_epoch_is_applied() {
-        let (state, _d, alice, bob) = shared_vta().await;
-        let room = Party::new();
-        alice_two_epochs_in(&state, &room, &alice, &bob).await;
-        let member = Member::new(&room.did, &alice.did).unwrap();
-
-        let answered = chain_v0_2(
+        for floor in [u32::MAX, 1] {
+            let answered = chain_v0_2(
+                &state,
+                &alice_caller(),
+                serde_json::json!({ "roomId": room.did, "epochFloor": floor }),
+            )
+            .await;
+            assert!(
+                answered["payload"].get("epochFloor").is_none(),
+                "{answered}"
+            );
+        }
+        // Nor 0.3 with a floor and no authority for it.
+        let answered = chain_v0_3(
             &state,
             &alice_caller(),
             serde_json::json!({ "roomId": room.did, "epochFloor": 1 }),
         )
         .await;
-        assert_eq!(answered["payload"]["epochFloor"], 1, "{answered}");
+        assert!(
+            answered["payload"].get("epochFloor").is_none(),
+            "{answered}"
+        );
         assert_eq!(
             room_groups::epoch_floor(&state.room_groups_ks, &member)
                 .await
                 .unwrap(),
-            1
+            0
         );
+        let opened = open(&state, &alice_caller(), &room.did, &current).await;
+        assert_eq!(plaintext(&opened), b"current", "{opened}");
+    }
+
+    /// **The room admin's prune raises the floor.** `rooms/keys/chain/0.3` relaying the
+    /// prune request a host served: signed by its issuer, whose chain from the room confers
+    /// `admin`. The floor is the one it establishes — `beforeEpoch − 1` — whatever
+    /// `epochFloor` says, and rungs at or below it go.
+    #[tokio::test]
+    async fn a_verified_prune_authority_raises_the_floor() {
+        let (state, _d, alice, bob) = shared_vta().await;
+        let room = Party::new();
+        alice_two_epochs_in(&state, &room, &alice, &bob).await;
+        let member = Member::new(&room.did, &alice.did).unwrap();
+        let admin = Party::new();
+        let authority = prune_request(&room, &room.did, &admin, &admin.did, &["admin"], 2).await;
+
+        let answered = chain_v0_3(
+            &state,
+            &alice_caller(),
+            serde_json::json!({
+                "roomId": room.did, "epochFloor": 7, "epochFloorAuthority": authority,
+            }),
+        )
+        .await;
+        assert_eq!(answered["payload"]["epochFloor"], 1, "{answered}");
         let held = room_groups::load(&state.room_groups_ks, &member)
             .await
             .unwrap()
             .unwrap();
         assert!(held.links.iter().all(|l| l.epoch > 1), "{:?}", held.links);
+    }
+
+    /// **Anything short of the room's decision raises nothing**: a chain conferring less
+    /// than `admin`, a request signed by somebody other than its issuer, another room's
+    /// prune, and a chain from another room.
+    #[tokio::test]
+    async fn an_authority_that_does_not_verify_raises_nothing() {
+        let (state, _d, alice, bob) = shared_vta().await;
+        let room = Party::new();
+        alice_two_epochs_in(&state, &room, &alice, &bob).await;
+        let member = Member::new(&room.did, &alice.did).unwrap();
+        let admin = Party::new();
+        let other_room = Party::new();
+        let forger = Party::new();
+
+        let mut forged = prune_request(&room, &room.did, &admin, &admin.did, &["admin"], 2).await;
+        // Re-attributed to the admin after the forger signed it.
+        let by_forger = prune_request(&room, &room.did, &forger, &admin.did, &["admin"], 2).await;
+        forged["proof"] = by_forger["proof"].clone();
+        forged["id"] = by_forger["id"].clone();
+
+        for (why, authority) in [
+            (
+                "write, not admin",
+                prune_request(&room, &room.did, &admin, &admin.did, &["read", "write"], 2).await,
+            ),
+            ("signed by another party", forged),
+            (
+                "another room's prune",
+                prune_request(&room, &other_room.did, &admin, &admin.did, &["admin"], 2).await,
+            ),
+            (
+                "a chain from another room",
+                prune_request(&other_room, &room.did, &admin, &admin.did, &["admin"], 2).await,
+            ),
+        ] {
+            let answered = chain_v0_3(
+                &state,
+                &alice_caller(),
+                serde_json::json!({
+                    "roomId": room.did, "epochFloor": 1, "epochFloorAuthority": authority,
+                }),
+            )
+            .await;
+            assert!(
+                answered["payload"].get("epochFloor").is_none(),
+                "{why}: {answered}"
+            );
+            assert_eq!(
+                room_groups::epoch_floor(&state.room_groups_ks, &member)
+                    .await
+                    .unwrap(),
+                0,
+                "{why}"
+            );
+        }
     }
 
     /// **A delegate is refused**, as at every custody task in this family: the

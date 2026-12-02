@@ -823,7 +823,11 @@ impl VtaClient {
     /// before answering — it forgets every rung and key below it and never stores them
     /// again — and reports the floor it now holds (`epochFloor`). `earliestReadableEpoch`
     /// equal to it is the room's whole remaining history: the rest was pruned, by a
-    /// decision, rather than withheld (trust-tasks-tf #869).
+    /// decision, rather than withheld (trust-tasks-tf #869). The VTA raises its floor only on
+    /// the room's authority for it, the admin's prune request the host serves with
+    /// `rooms/epoch/chain/0.3`, verified (trust-tasks-tf #1477); 0.2 and 0.3 of this task
+    /// behave alike, and this sends 0.2.
+    #[allow(deprecated)] // 0.2 is superseded by 0.3 and still served; the request is the same.
     pub async fn room_backfill(
         &self,
         room_id: &str,
@@ -851,7 +855,12 @@ impl VtaClient {
     /// room's epoch floor exactly as the host served it with them (`epoch_floor`; relaying
     /// it is a MUST when the host served one). With no `links` it relays the floor alone —
     /// how a member who has just learnt a higher floor tells a key holder that never reads
-    /// the chain itself. The VTA forgets what it holds below the floor before answering.
+    /// the chain itself.
+    ///
+    /// The VTA no longer raises its floor on a 0.2 `epochFloor`, which carries no authority
+    /// (`rooms/keys/chain/0.3`, trust-tasks-tf #1477): relay the floor with
+    /// [`room_chain_v0_3`](Self::room_chain_v0_3). Rungs are still kept.
+    #[allow(deprecated)] // 0.2 is superseded by 0.3 and still served.
     pub async fn room_chain_v0_2(
         &self,
         room_id: &str,
@@ -873,6 +882,43 @@ impl VtaClient {
         let value = self
             .dispatch_trust_task(
                 trust_tasks::TASK_ROOMS_KEYS_CHAIN_0_2,
+                payload,
+                ROOM_TT_TIMEOUT,
+            )
+            .await?;
+        parse_response(value, "rooms/keys/chain")
+    }
+
+    /// `rooms/keys/chain/0.3` — [`room_chain_v0_2`](Self::room_chain_v0_2), with the room's
+    /// authority for the floor: the `epochFloorAuthority` the host served with
+    /// `rooms/epoch/chain/0.3`, relayed exactly as received. The VTA verifies it — the room
+    /// admin's signed prune of this room — before raising its floor; a floor without it
+    /// raises nothing (trust-tasks-tf #1477).
+    pub async fn room_chain_v0_3(
+        &self,
+        room_id: &str,
+        links: &[serde_json::Value],
+        epoch_floor: Option<u32>,
+        epoch_floor_authority: Option<&serde_json::Value>,
+    ) -> Result<vti_specs::rooms::keys::chain::v0_3::Response, VtaError> {
+        let mut payload = json!({ "roomId": room_id });
+        if !links.is_empty() {
+            payload["links"] = json!(links);
+        }
+        if let Some(floor) = epoch_floor {
+            payload["epochFloor"] = json!(floor);
+        }
+        if let Some(authority) = epoch_floor_authority {
+            payload["epochFloorAuthority"] = authority.clone();
+        }
+        if links.is_empty() && epoch_floor.is_none() {
+            return Err(VtaError::Validation(
+                "rooms/keys/chain/0.3 carries rungs, a floor, or both".into(),
+            ));
+        }
+        let value = self
+            .dispatch_trust_task(
+                trust_tasks::TASK_ROOMS_KEYS_CHAIN_0_3,
                 payload,
                 ROOM_TT_TIMEOUT,
             )

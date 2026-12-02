@@ -32,9 +32,9 @@ use vti_specs_rooms::rooms::usage::v0_1 as rooms_usage;
 use vti_specs_rooms::rooms::watch::v0_1 as watch_v1;
 use vti_specs_rooms::rooms::watch::v0_2 as watch_v2;
 use vti_specs_rooms::rooms::{
-    epoch::chain::v0_2 as epoch_chain_v2, epoch::prune::v0_2 as epoch_prune_v2,
-    info::v0_3 as info_v3, info::v0_4 as info_v4, info::v0_5 as info_v5,
-    records::list::v0_5 as list_v5, records::prune::v0_2 as records_prune,
+    epoch::chain::v0_2 as epoch_chain_v2, epoch::chain::v0_3 as epoch_chain_v3,
+    epoch::prune::v0_2 as epoch_prune_v2, info::v0_3 as info_v3, info::v0_4 as info_v4,
+    info::v0_5 as info_v5, records::list::v0_5 as list_v5, records::prune::v0_2 as records_prune,
 };
 use vti_trust_task_server::TrustTaskOutcome;
 use vti_trust_task_server::reject::success_response;
@@ -415,6 +415,7 @@ pub(crate) async fn handle_signal_delay_set(
 }
 
 /// `rooms/epoch/chain/0.2`: the 0.1 chain, and the room's epoch floor on every response.
+#[allow(deprecated)] // 0.2 is superseded by 0.3 and still served.
 pub(crate) async fn handle_epoch_chain_v2(
     doc: TrustTask<epoch_chain_v2::Payload>,
     ctx: RoomCtx,
@@ -424,6 +425,19 @@ pub(crate) async fn handle_epoch_chain_v2(
         Err(o) => return o,
     };
     records::epoch_chain(&doc, &ctx, &req).await
+}
+
+/// `rooms/epoch/chain/0.3`: the 0.2 chain, and with the floor the room's authority for it —
+/// the `rooms/epoch/prune` request that set it, as this host received it.
+pub(crate) async fn handle_epoch_chain_v3(
+    doc: TrustTask<epoch_chain_v3::Payload>,
+    ctx: RoomCtx,
+) -> TrustTaskOutcome {
+    let req: vti_rooms::wire::ChainBody = match payload_json(&doc).and_then(|p| as_v0_1(&doc, p)) {
+        Ok(r) => r,
+        Err(o) => return o,
+    };
+    records::epoch_chain_with_authority(&doc, &ctx, &req).await
 }
 
 /// `rooms/epoch/prune/0.2`: the 0.1 prune, and the room's epoch floor it leaves.

@@ -58,6 +58,10 @@ const RECORDS_PREFIX: &str = "room_records/v2:";
 const EPOCH_LINKS_PREFIX: &str = "room_epoch_links/v2:";
 /// `room-commit/v2:<len>:<roomId>:<epoch>`, in the epoch-links keyspace.
 const COMMITS_PREFIX: &str = "room-commit/v2:";
+/// `room-floor-authority/v1:<len>:<roomId>:` — the `rooms/epoch/prune` request that set the
+/// room's current epoch floor, kept exactly as received (`EpochFloorAuthority`). In the
+/// epoch-links keyspace, beside the chain it governs, so a purge takes it with the chain.
+const FLOOR_AUTHORITY_PREFIX: &str = "room-floor-authority/v1:";
 
 /// The earlier layouts, `<prefix><roomId>:<…>`, which [`migrate_room_keys`] moves. Nothing
 /// else reads them: their keys are ambiguous (module docs).
@@ -248,6 +252,58 @@ pub async fn prune_chain_to_floor(
     rooms.insert(room_key(room_id), &room).await?;
     let (pruned, earliest) = prune_chain(links, room_id, before_epoch).await?;
     Ok((pruned, earliest, floor))
+}
+
+/// Keep `document` — the `rooms/epoch/prune` request a host performed, exactly as it
+/// received it, proof included — as the authority for the floor that prune set
+/// (`rooms/epoch/chain/0.3`: a host keeps the request for every prune it performs and serves
+/// the one that set its current floor). Replaces any earlier one: a floor only rises, so the
+/// newest prune that raised it is the one that set it.
+pub async fn keep_floor_authority(
+    epoch_links: &KeyspaceHandle,
+    room_id: &str,
+    document: &serde_json::Value,
+) -> Result<(), AppError> {
+    let bytes = serde_json::to_vec(document).map_err(AppError::Serialization)?;
+    epoch_links
+        .insert_raw(room_scope(FLOOR_AUTHORITY_PREFIX, room_id), bytes)
+        .await
+}
+
+/// Forget the authority kept for `room_id`'s floor: the floor rose on a prune whose request
+/// was not kept, so the one held names a lower floor than the room's.
+pub async fn forget_floor_authority(
+    epoch_links: &KeyspaceHandle,
+    room_id: &str,
+) -> Result<(), AppError> {
+    epoch_links
+        .remove(room_scope(FLOOR_AUTHORITY_PREFIX, room_id))
+        .await
+}
+
+/// The authority kept for `room`'s current floor, if the host kept one and it is the
+/// request that set that floor (`beforeEpoch − 1` equal to it). A floor raised before a host
+/// kept prune requests has none, and is served without one.
+pub async fn floor_authority(
+    epoch_links: &KeyspaceHandle,
+    room: &Room,
+) -> Result<Option<serde_json::Value>, AppError> {
+    let Some(floor) = room.epoch_floor else {
+        return Ok(None);
+    };
+    let Some(bytes) = epoch_links
+        .get_raw(room_scope(FLOOR_AUTHORITY_PREFIX, &room.room_id))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let document: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(AppError::Serialization)?;
+    let sets = document["payload"]["beforeEpoch"]
+        .as_u64()
+        .and_then(|b| u32::try_from(b).ok())
+        .map(|b| b.saturating_sub(1));
+    Ok((sets == Some(floor)).then_some(document))
 }
 
 /// The rungs a host may serve for `room`: every one it holds numbered **above** the room's
@@ -699,6 +755,10 @@ pub async fn purge_room_rows(
         epoch_links.remove(k).await?;
         out.commits += 1;
     }
+
+    epoch_links
+        .remove(room_scope(FLOOR_AUTHORITY_PREFIX, room_id))
+        .await?;
 
     // By key rather than by `held`, so a list this host can no longer decode is still
     // discarded rather than stalling the purge for ever.

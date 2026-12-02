@@ -616,7 +616,7 @@ impl vti_trust_task_server::Dispatcher for RoomDispatcher {
         ctx: &'a ArrivalCtx,
         doc: TrustTask<Value>,
         type_uri: &'a str,
-        _received: Arc<Value>,
+        received: Arc<Value>,
     ) -> vti_trust_task_server::BoxFuture<'a, vti_trust_task_server::TrustTaskOutcome> {
         Box::pin(async move {
             if !vti_rooms_host::serves(type_uri) {
@@ -640,7 +640,9 @@ impl vti_trust_task_server::Dispatcher for RoomDispatcher {
                 );
             };
             let host: Arc<dyn vti_rooms_host::RoomHost> = self.0.clone();
-            vti_rooms_host::dispatch(host, doc, presenter).await
+            // The document as received: a prune keeps it as the authority for the floor it
+            // sets (`EpochFloorAuthority`), never a re-serialised copy.
+            vti_rooms_host::dispatch_received(host, doc, Some(received), presenter).await
         })
     }
 
@@ -2708,6 +2710,81 @@ mod tests {
         )
         .await;
         assert!(refused.is_err());
+    }
+
+    /// `rooms/epoch/chain/0.3` (trust-tasks-tf #1477): the host keeps the prune request that
+    /// set the floor exactly as it received it — proof included — and serves it as
+    /// `epochFloorAuthority` beside the floor; a lower prune leaves the authority for the
+    /// floor in force; before any prune, neither is served.
+    #[tokio::test]
+    async fn the_host_serves_the_prune_that_set_the_floor_as_its_authority() {
+        let (_d, st) = state();
+        let app = router(st.clone());
+        let f = RoomFixture::new(Visibility::Open).await;
+        register(&app, &f).await;
+        for epoch in 2..=5u32 {
+            let (status, out) = call(
+                &app,
+                ROOMS_EPOCH_MINT_TYPE,
+                serde_json::json!({
+                    "roomId": f.room.room_id, "epoch": epoch, "presentation": f.as_owner(),
+                    "link": { "epoch": epoch, "wrapped": format!("d3JhcHBlZA{epoch}"), "nonce": "bm9uY2U" },
+                }),
+                &f.owner,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{out}");
+        }
+        let chain_v3 =
+            serde_json::json!({ "roomId": f.room.room_id, "presentation": f.as_owner() });
+        let chain_uri = "https://trusttasks.org/spec/rooms/epoch/chain/0.3";
+        let (_, out) = call(&app, chain_uri, chain_v3.clone(), &f.owner).await;
+        assert!(out.get("epochFloor").is_none(), "{out}");
+        assert!(out.get("epochFloorAuthority").is_none(), "{out}");
+
+        let prune = |before: u32| {
+            serde_json::json!({
+                "roomId": f.room.room_id, "beforeEpoch": before,
+                "presentation": f.as_owner(), "reason": "the agreed window",
+            })
+        };
+        let prune_uri = "https://trusttasks.org/spec/rooms/epoch/prune/0.2";
+        let (status, out) = call(&app, prune_uri, prune(4), &f.owner).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+
+        let (_, out) = call(&app, chain_uri, chain_v3.clone(), &f.owner).await;
+        assert_eq!(out["epochFloor"], 3, "{out}");
+        let authority = &out["epochFloorAuthority"];
+        assert_eq!(authority["type"], prune_uri, "{out}");
+        assert_eq!(authority["issuer"], f.owner.did.as_str());
+        assert_eq!(authority["payload"]["beforeEpoch"], 4);
+        assert!(
+            authority.get("proof").is_some(),
+            "kept whole, proof included"
+        );
+        // What a key holder does with it: the floor it establishes is the room's.
+        let claim = vti_rooms_dtg::floor::read_prune(authority, &f.room.room_id).unwrap();
+        assert_eq!(claim.floor, 3);
+
+        // A lower prune changes neither the floor nor its authority.
+        let (_, out) = call(&app, prune_uri, prune(2), &f.owner).await;
+        assert_eq!(out["epochFloor"], 3, "{out}");
+        let (_, out) = call(&app, chain_uri, chain_v3, &f.owner).await;
+        assert_eq!(
+            out["epochFloorAuthority"]["payload"]["beforeEpoch"], 4,
+            "{out}"
+        );
+
+        // 0.2 still serves the floor, and no authority — it has no member for one.
+        let (_, out) = call(
+            &app,
+            "https://trusttasks.org/spec/rooms/epoch/chain/0.2",
+            serde_json::json!({ "roomId": f.room.room_id, "presentation": f.as_owner() }),
+            &f.owner,
+        )
+        .await;
+        assert_eq!(out["epochFloor"], 3, "{out}");
+        assert!(out.get("epochFloorAuthority").is_none(), "{out}");
     }
 
     /// A room that does not chain refuses a rung, rather than storing one it said it would

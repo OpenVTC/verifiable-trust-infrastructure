@@ -871,6 +871,9 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // after the first succeeded stores nothing and reports the same reach. The floor the
     // host serves only rises — idempotent as the rungs are.
     (trust_tasks::TASK_ROOMS_KEYS_BACKFILL_0_2, RetrySafe),
+    // As 0.2: a verified floor only rises, so a redelivery discards nothing more.
+    (trust_tasks::TASK_ROOMS_KEYS_CHAIN_0_3, RetrySafe),
+    (trust_tasks::TASK_ROOMS_KEYS_BACKFILL_0_3, RetrySafe),
     // A read changes nothing at the host: it serves the same record, and this
     // agent opens it again. What it may change here is the agent's own epoch
     // state — before refusing, it applies relayed commits and keeps epoch links

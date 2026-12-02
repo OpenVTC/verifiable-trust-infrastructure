@@ -583,6 +583,7 @@ impl VtcClient {
     /// (`epochFloor`). A caller keeping rungs or keys applies it — discards what it holds
     /// below it — and one relaying rungs to a key holder relays the floor with them
     /// (`rooms/keys/chain/0.2`).
+    #[allow(deprecated)] // 0.2 is superseded by 0.3 and still served by both hosts.
     pub async fn epoch_chain_v2(
         &self,
         session: &RoomSession,

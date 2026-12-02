@@ -980,6 +980,10 @@ fn every_dispatched_uri_is_the_published_one() {
             <rooms::epoch::chain::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI,
         ),
         (
+            ROOMS_EPOCH_CHAIN_V3_TYPE,
+            <rooms::epoch::chain::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+        ),
+        (
             ROOMS_OWNER_TRANSFER_TYPE,
             <rooms::owner::transfer::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI,
         ),

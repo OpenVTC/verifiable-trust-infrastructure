@@ -54,7 +54,10 @@ pub(crate) async fn dispatch(
     presenter: &str,
 ) -> TrustTaskOutcome {
     let host: Arc<dyn RoomHost> = Arc::new(VtcRoomHost(state.clone()));
-    vti_rooms_host::dispatch(host, doc, presenter).await
+    // The document as the spine received it, which travels with every dispatch: a prune
+    // keeps it as the authority for the floor it sets (`EpochFloorAuthority`).
+    let received = crate::admin_actions::received_document();
+    vti_rooms_host::dispatch_received(host, doc, received, presenter).await
 }
 
 /// This community, as the host the shared `rooms/*` handlers run against.

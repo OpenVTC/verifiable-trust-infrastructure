@@ -57,6 +57,7 @@ use vti_rooms::revocation::{CredentialFacts, Presented};
 use vti_rooms::wire::AuthorityPresentation;
 use vti_rooms::{Room, Visibility};
 
+pub mod floor;
 pub mod nomination;
 pub mod profile;
 
