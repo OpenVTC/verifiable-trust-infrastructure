@@ -2834,22 +2834,27 @@ pub const TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_1: &str =
     <vti_specs::vta::calendar::connectors::update::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/calendar/connectors/create/0.2` — connect the principal's calendar: Google, Microsoft (an authorization code or a device code), CalDAV, or busy read from a private iCalendar address (VTI-CAL-100 – 126).
+#[allow(deprecated)] // superseded by 0.3, still served
 pub const TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_2: &str =
     <vti_specs::vta::calendar::connectors::create::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/calendar/connectors/list/0.2` — the principal's calendar connectors the caller may see, with the way each was signed in; never a credential.
+#[allow(deprecated)] // superseded by 0.3, still served
 pub const TASK_VTA_CALENDAR_CONNECTORS_LIST_0_2: &str =
     <vti_specs::vta::calendar::connectors::list::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/calendar/connectors/show/0.2` — one calendar connector; never a credential.
+#[allow(deprecated)] // superseded by 0.3, still served
 pub const TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2: &str =
     <vti_specs::vta::calendar::connectors::show::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/calendar/connectors/update/0.2` — change a connector, ask for a new grant by either flow, or replace a CalDAV password or an iCalendar address.
+#[allow(deprecated)] // superseded by 0.3, still served
 pub const TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_2: &str =
     <vti_specs::vta::calendar::connectors::update::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/calendar/connectors/providers/list/0.1` — the providers this VTA offers and the ways in to each, so a client offers only what can be completed (VTI-CAL-119, 125); never a client id or secret.
+#[allow(deprecated)] // superseded by 0.2, still served
 pub const TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_1: &str =
     <vti_specs::vta::calendar::connectors::providers::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
@@ -2859,8 +2864,33 @@ pub const TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_1: &str =
     <vti_specs::vta::calendar::connectors::remove::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/calendar/connectors/remove/0.2` — remove a connector of any kind, an `icsBusy` one included, answered in the 0.2 connector shape; also closes an open device authorization (VTI-CAL-116, 122).
+#[allow(deprecated)] // superseded by 0.3, still served
 pub const TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_2: &str =
     <vti_specs::vta::calendar::connectors::remove::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/connectors/create/0.3` — connect the principal's calendar once for several trust contexts: a calendar of its own at the provider for each context written (VTI-CAL-127 – 131).
+pub const TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_3: &str =
+    <vti_specs::vta::calendar::connectors::create::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/connectors/list/0.3` — the principal's calendar connectors the caller may see, each once however many contexts it serves, with each context's calendar (VTI-CAL-130).
+pub const TASK_VTA_CALENDAR_CONNECTORS_LIST_0_3: &str =
+    <vti_specs::vta::calendar::connectors::list::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/connectors/show/0.3` — one calendar connector with each context's calendar; never a credential.
+pub const TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_3: &str =
+    <vti_specs::vta::calendar::connectors::show::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/connectors/update/0.3` — change a connector, a context added getting its own calendar and one dropped having its calendar deleted (VTI-CAL-127 – 129).
+pub const TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_3: &str =
+    <vti_specs::vta::calendar::connectors::update::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/connectors/remove/0.3` — remove a connector and every context's calendar it made, unless kept (VTI-CAL-116, 129).
+pub const TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_3: &str =
+    <vti_specs::vta::calendar::connectors::remove::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `vta/calendar/connectors/providers/list/0.2` — the providers this VTA offers, and for what it does not offer the precise reason (VTI-CAL-125, 132); never a client id or secret.
+pub const TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_2: &str =
+    <vti_specs::vta::calendar::connectors::providers::list::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vta/calendar/polls/settings/set/0.1` — the principal's choice to let the VTA answer one community's scheduling polls from their calendar (VTI-CAL-062).
 pub const TASK_VTA_CALENDAR_POLLS_SETTINGS_SET_0_1: &str =
@@ -3535,6 +3565,12 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_2,
     TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_2,
     TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_1,
+    TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_3,
+    TASK_VTA_CALENDAR_CONNECTORS_LIST_0_3,
+    TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_3,
+    TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_3,
+    TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_3,
+    TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_2,
     // Events hosted by a person (vta/events/*)
     TASK_VTA_EVENTS_CREATE_0_1,
     TASK_VTA_EVENTS_UPDATE_0_1,

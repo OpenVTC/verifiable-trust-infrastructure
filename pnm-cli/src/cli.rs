@@ -2387,6 +2387,18 @@ pub(crate) enum CalendarCommands {
         /// Ask nothing; fail with the missing flag instead. The default without a terminal.
         #[arg(long)]
         non_interactive: bool,
+        /// More trust contexts the same sign-in serves (repeatable), each written into a
+        /// calendar of its own at the provider. The provider can relate them: they are in one
+        /// account.
+        #[arg(long = "also-context", value_name = "ID")]
+        also_contexts: Vec<String>,
+        /// The name of the context's calendar at the provider; default `VTI — <context>`.
+        #[arg(long)]
+        calendar_name: Option<String>,
+        /// Print what this VTA does not offer and the operator's exact fix for each (Google
+        /// Cloud / Microsoft Entra steps and the config to add), ready to copy; connect nothing.
+        #[arg(long)]
+        help_operator: bool,
     },
     /// Calendars at Google, Microsoft or a CalDAV server (iCloud, Fastmail) the VTA writes
     /// your events into and reads busy time from. The connection is held by the VTA.
@@ -2588,6 +2600,15 @@ pub(crate) enum CalendarConnectorsCommands {
         /// CalDAV: the account's user name.
         #[arg(long)]
         username: Option<String>,
+        /// The name of the context's calendar at the provider; default `VTI — <context>`.
+        #[arg(long)]
+        calendar_name: Option<String>,
+    },
+    /// Which trust contexts a connector serves: each written into a calendar of its own at the
+    /// provider, under the one sign-in.
+    Contexts {
+        #[command(subcommand)]
+        command: CalendarConnectorContextsCommands,
     },
     /// Relay the code a provider redirected back with, for a client that caught it itself.
     Complete {
@@ -2603,9 +2624,10 @@ pub(crate) enum CalendarConnectorsCommands {
         #[arg(long)]
         error: Option<String>,
     },
-    /// The connectors you may see, never with a credential or the provider account.
+    /// The connectors you may see, each once across every context it serves, never with a
+    /// credential or the provider account.
     List {
-        /// TARGET SCOPE: only this context.
+        /// TARGET SCOPE: only those serving this context.
         #[arg(long = "context", alias = "context-id", value_name = "ID")]
         context: Option<String>,
     },
@@ -2653,6 +2675,49 @@ pub(crate) enum CalendarConnectorsCommands {
         /// Leave the VTA's calendar at the provider as it stands.
         #[arg(long)]
         keep_calendar: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum CalendarConnectorContextsCommands {
+    /// Serve another context: the VTA makes its calendar at the provider before writing into
+    /// it. Asks first, unless `--yes`: the provider holds it in the same account as the others.
+    Add {
+        connector_id: String,
+        /// TARGET SCOPE: the context to add; you need standing in it.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        /// What is written for it: `busy` (times only) or `titles`.
+        #[arg(long, default_value = "busy", value_parser = ["busy", "titles"])]
+        write: String,
+        /// Its calendar's name at the provider; default `VTI — <context>`.
+        #[arg(long)]
+        calendar_name: Option<String>,
+        /// Do not count busy time read back in it.
+        #[arg(long)]
+        no_busy: bool,
+        /// Add it without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Stop serving a context: its calendar at the provider and everything written there are
+    /// deleted, and its busy time stops counting there.
+    Remove {
+        connector_id: String,
+        /// TARGET SCOPE: the context to stop serving.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+    },
+    /// Change what is written for a context, or rename its calendar at the provider.
+    Set {
+        connector_id: String,
+        /// TARGET SCOPE: the context.
+        #[arg(long = "context", alias = "context-id", value_name = "ID")]
+        context: String,
+        #[arg(long, value_parser = ["busy", "titles", "off"])]
+        write: Option<String>,
+        #[arg(long)]
+        calendar_name: Option<String>,
     },
 }
 

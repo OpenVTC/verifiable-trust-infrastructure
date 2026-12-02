@@ -1296,17 +1296,34 @@ When adding a flow, add it here and a line to the root index.
 ### Calendar connectors (`vta/calendar/connectors/*`)
 - **What**: calendars at Google, Microsoft or a CalDAV server the VTA writes the principal's
   events into and reads busy time from, or a private iCal address read for busy time alone
-  (`icsBusy`) (VTI-CAL-100 – 126): `providers/list`, `create`, `authorize/complete`, `list`,
-  `show`, `update`, `remove`. `create`/`list`/`show`/`update`/`remove` served at 0.2 and 0.1 (the
-  browser extension's; `to_wire_v1` hides `icsBusy` and maps `awaitingUser` and the new faults).
+  (`icsBusy`) (VTI-CAL-100 – 132): `providers/list`, `create`, `authorize/complete`, `list`,
+  `show`, `update`, `remove`. `create`/`list`/`show`/`update`/`remove` served at 0.3, 0.2 and 0.1
+  (the browser extension's; `to_wire_v1` hides `icsBusy` and maps `awaitingUser` and the new
+  faults); `providers/list` at 0.2 and 0.1.
   `remove/0.1` refuses an `icsBusy` connector as `notFound`, as `show/0.1` does — it is removed
   only at `remove/0.2`, which also closes an open device authorization (VTI-CAL-116, 122).
   `pnm calendar connect` (guided) and `pnm calendar connectors …`.
+- **One connector, several contexts** (VTI-CAL-127 – 131): every written context in `coverage`
+  gets a calendar of its own (`Connector::calendars`, `ContextCalendar` — the provider's id kept,
+  never answered; `to_wire_v3` answers name and state). The sweeper alone makes and deletes them
+  (`reconcile` → `drop_calendar` / `ensure_calendar` / rename → per-context writes); `update`
+  reconciles under the lock so its answer shows `creating`/`removing`, never touching the
+  provider. Written rows are per context (`cconnc:<id>\0<ctx>\0<uid>`); a connector from before
+  has its single `calendar` adopted by its home context and its `cconnw:` rows moved
+  (`adopt_legacy`) — `reconcile` waits while one is unadopted. Found again by a per-context
+  marker (`context_marker`: Google description, a Graph extended property
+  `GRAPH_MARKER_PROPERTY`; CalDAV `caldav_slug(id, ctx)`). Losing standing stops writing and
+  `busy_counted` at once (it checks `standing`). A context without standing is
+  `permissionDenied` at 0.3 (`Refusal::CoverageNoStanding`), `coverageInvalid` before. VTI-CAL-131
+  is not on the wire: `pnm` (and the plugin) say it before a context is added.
+- **Why not offered** (VTI-CAL-132): `providers/list/0.2` answers `reason` and `notOffered[]`
+  (`NotOfferedReason`), from the config and the built-in table alone; `pnm calendar connect
+  --help-operator` turns each into the operator's fix (`calendar_connector_help`).
 - **Ways in** (VTI-CAL-119 – 125): `providers/list` answers only what can be completed — never a
   device code for Google; a Microsoft device code only for a client with `device_code = true`
   (Entra "Allow public client flows"). The VTA polls the token endpoint itself (`poll_device`,
   from `watch_device` and the sweeper, under `pass_lock`, never sooner than `next_poll_at`); the
-  user code is answered once and never stored (create/update 0.2 are in `BEARER_RESPONSES`); the
+  user code is answered once and never stored (create/update 0.2 and 0.3 are in `BEARER_RESPONSES`); the
   device code is wrapped at `cconn-device:<id>`. A refused or lapsed **renewal** restores the
   earlier state and keeps the earlier grant (VTI-CAL-122). An `icsBusy` address arrives only as
   `SealedPayloadV1::CalendarIcsAddress`, is kept as the credential, never answered or audited,
@@ -1326,10 +1343,10 @@ When adding a flow, add it here and a line to the root index.
   password (iCloud answers it to `free-busy-query`); only 401 is.
 - **Retry owner**: `calendar::sweep_loop` → `calendar_connectors::settle_all`, every minute;
   backoff to 6 h, `Retry-After` honoured.
-- **Remote first** (VTI-CAL-108): the connector's own calendar is found again, never made
-  twice — CalDAV by its fixed address (`vti-<id>`, recorded before MKCALENDAR, a `405` taken
-  as made), Google by `provider::calendar_marker` in its description, Microsoft by the
-  marker's tag in its name. A CalDAV `create` records the connector `provisioning` (hidden
+- **Remote first** (VTI-CAL-108): each context's calendar is found again, never made
+  twice — CalDAV by its fixed address (`vti-<id>-<ctx digest>`, recorded before MKCALENDAR, a
+  `405` taken as made), Google by `context_marker` in its description, Microsoft by it in an
+  extended property. A CalDAV `create` records the connector `provisioning` (hidden
   from every read) before making the calendar; a failed or interrupted creation is undone by
   the sweeper (calendar deleted, record forgotten) — keep that order. Microsoft names events
   itself: the id it answers is kept on the written row and a create carries the entry's UID
@@ -1338,7 +1355,7 @@ When adding a flow, add it here and a line to the root index.
 - **Code**: `vta-service/src/operations/calendar_connectors/{mod,provider}.rs`,
   `vta-service/src/trust_tasks/{calendar_connectors,calendar_connectors_tests}.rs`,
   `vta-config` (`CalendarConnectorsConfig`), `vta-sdk/src/sealed_transfer/calendar.rs`,
-  `vta-cli-common/src/commands/calendar_connectors.rs`.
+  `vta-cli-common/src/commands/{calendar_connect,calendar_connectors,calendar_connector_help}.rs`.
 - **Docs**: `docs/02-vta/calendar.md` (operator OAuth registration, egress allowlist).
 
 ### Events hosted by a person (`vta/events/*/0.1`)

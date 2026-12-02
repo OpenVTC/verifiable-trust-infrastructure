@@ -699,6 +699,23 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
         trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_1,
         ReadOnly,
     ),
+    // 0.3 (VTI-CAL-127 – 132), classed as 0.2 is: a create is the third class, an update
+    // and a remove the second, and the reasons of providers/list 0.2 are a read.
+    (trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_3, ReadOnly),
+    (trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_3, ReadOnly),
+    (trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_3, Keyed),
+    (
+        trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_3,
+        RetrySafe,
+    ),
+    (
+        trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_3,
+        RetrySafe,
+    ),
+    (
+        trust_tasks::TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_2,
+        ReadOnly,
+    ),
     // ── Events hosted by a person (`vta/events/*`, VTI-PEV-001 – 043) ─────
     // Reads of what the VTA holds.
     (trust_tasks::TASK_VTA_EVENTS_LIST_0_1, ReadOnly),

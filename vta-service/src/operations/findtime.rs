@@ -1175,7 +1175,7 @@ pub async fn settle_invitee(
         counted.dedup();
         for c in &counted {
             held_entries.extend(cal::entries(ks, c).await?);
-            hosted.extend(super::poll_answering::hosting(ks, c).await?);
+            hosted.extend(super::poll_answering::hosting(state, c).await?);
         }
         let answers = super::poll_answering::answers_for(&slots, &held_entries, &hosted);
         if answers.is_empty() {

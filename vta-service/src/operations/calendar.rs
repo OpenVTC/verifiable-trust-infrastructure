@@ -2499,7 +2499,7 @@ pub async fn supply_busy(
     let syncing = settings(ks, ctx).await?.sync;
     let held = entries(ks, ctx).await?;
     // Busy time a connector read back that counts here (VTI-CAL-113, 061).
-    let elsewhere = super::calendar_connectors::busy_counted(ks, ctx).await?;
+    let elsewhere = super::calendar_connectors::busy_counted(state, ctx).await?;
     let members = memberships(state, ctx).await?;
     let auth = acting_as(ctx);
     let mut supplied = 0;

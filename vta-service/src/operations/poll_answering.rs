@@ -331,16 +331,16 @@ async fn notified_polls(
 /// time a calendar connector read back that counts in `ctx` — which counts as an entry the
 /// principal is `going` to (VTI-CAL-113).
 pub(crate) async fn hosting(
-    ks: &KeyspaceHandle,
+    state: &AppState,
     ctx: &str,
 ) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, AppError> {
-    let mut out: Vec<_> = crate::operations::hosted_events::in_context(ks, ctx)
+    let mut out: Vec<_> = crate::operations::hosted_events::in_context(&state.calendar_ks, ctx)
         .await?
         .into_iter()
         .filter(|ev| ev.status == "published")
         .filter_map(|ev| ev.period())
         .collect();
-    out.extend(crate::operations::calendar_connectors::busy_counted(ks, ctx).await?);
+    out.extend(crate::operations::calendar_connectors::busy_counted(state, ctx).await?);
     Ok(out)
 }
 
@@ -441,7 +441,7 @@ pub async fn settle(state: &AppState, ctx: &str, now: DateTime<Utc>) -> Result<u
         counted.dedup();
         for c in &counted {
             held.extend(cal::entries(ks, c).await?);
-            hosted.extend(hosting(ks, c).await?);
+            hosted.extend(hosting(state, c).await?);
         }
         let answers = answers_for(&slots, &held, &hosted);
         if answers.is_empty() {

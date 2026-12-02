@@ -54,6 +54,17 @@ struct Fake {
     /// Microsoft calendars (id → name), events (id → (calendar, event)), transaction ids
     /// seen (→ event id), and each refresh token presented, in order.
     ms_calendars: BTreeMap<String, String>,
+    /// The marker each Microsoft calendar carries in its extended property.
+    ms_markers: BTreeMap<String, String>,
+    ms_cal_next: usize,
+    /// Each Microsoft calendar rename asked for, as (id, name).
+    ms_renamed: Vec<(String, String)>,
+    /// Each Google calendar rename asked for, as (id, name), and each calendar's name.
+    google_renamed: Vec<(String, String)>,
+    google_names: BTreeMap<String, String>,
+    /// Each CalDAV calendar made, as (path, displayname), and each PROPPATCH.
+    dav_made: Vec<(String, String)>,
+    dav_renamed: Vec<(String, String)>,
     ms_events: BTreeMap<String, (String, Value)>,
     ms_tx: BTreeMap<String, String>,
     ms_refreshes: Vec<String>,
@@ -139,6 +150,9 @@ async fn fake(
             if let Some(d) = v["description"].as_str() {
                 f.google_desc.insert(id.clone(), d.to_string());
             }
+            if let Some(n) = v["summary"].as_str() {
+                f.google_names.insert(id.clone(), n.to_string());
+            }
             f.google_created += 1;
             return Json(json!({ "id": id })).into_response();
         }
@@ -173,6 +187,16 @@ async fn fake(
                 f.google.remove(&cal);
                 f.calendars_deleted.push(cal);
                 return StatusCode::NO_CONTENT.into_response();
+            }
+            (Method::PATCH, ["calendars", _]) => {
+                if !f.google.contains_key(&cal) {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                let name = v["summary"].as_str().unwrap_or_default().to_string();
+                f.google_names.insert(cal.clone(), name.clone());
+                f.google_renamed.push((cal, name));
+                return Json(json!({})).into_response();
             }
             (Method::PUT, ["calendars", _, "events", id]) => {
                 let Some(events) = f.google.get_mut(&cal) else {
@@ -318,14 +342,51 @@ async fn fake(
         let parts: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
         let day = (Utc::now() + Duration::days(1)).format("%Y-%m-%d");
         return match (method.as_str(), parts.as_slice()) {
-            ("GET", ["calendars"]) => Json(json!({ "value": f.ms_calendars.iter()
-                .map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>() }))
-            .into_response(),
+            ("GET", ["calendars"]) => {
+                // `$filter` on the marker's extended property (VTI-CAL-108): only the calendar
+                // carrying it.
+                let q = urlencoding_decode(uri.query().unwrap_or_default());
+                let value: Vec<Value> = f
+                    .ms_calendars
+                    .iter()
+                    .filter(|(id, _)| {
+                        !q.contains("singleValueExtendedProperties")
+                            || f.ms_markers
+                                .get(*id)
+                                .is_some_and(|m| q.contains(&format!("ep/value eq '{m}'")))
+                    })
+                    .map(|(id, name)| json!({ "id": id, "name": name }))
+                    .collect();
+                Json(json!({ "value": value })).into_response()
+            }
             ("POST", ["calendars"]) => {
                 let v: Value = serde_json::from_slice(&body).unwrap();
-                let id = format!("mscal-{}", f.ms_calendars.len() + 1);
+                f.ms_cal_next += 1;
+                let id = format!("mscal-{}", f.ms_cal_next);
                 f.ms_calendars
                     .insert(id.clone(), v["name"].as_str().unwrap().to_string());
+                if let Some(m) = v
+                    .pointer("/singleValueExtendedProperties/0/value")
+                    .and_then(Value::as_str)
+                {
+                    assert_eq!(
+                        v.pointer("/singleValueExtendedProperties/0/id")
+                            .and_then(Value::as_str),
+                        Some(provider::GRAPH_MARKER_PROPERTY)
+                    );
+                    f.ms_markers.insert(id.clone(), m.to_string());
+                }
+                Json(json!({ "id": id })).into_response()
+            }
+            ("PATCH", ["calendars", id]) => {
+                let id = urlencoding_decode(id);
+                if !f.ms_calendars.contains_key(&id) {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                let name = v["name"].as_str().unwrap_or_default().to_string();
+                f.ms_calendars.insert(id.clone(), name.clone());
+                f.ms_renamed.push((id.clone(), name));
                 Json(json!({ "id": id })).into_response()
             }
             ("DELETE", ["calendars", id]) => {
@@ -411,6 +472,13 @@ async fn fake(
             )),
             ("MKCALENDAR", p) => {
                 f.dav.insert(format!("/dav{p}"), String::new());
+                let name = text
+                    .split("<d:displayname>")
+                    .nth(1)
+                    .and_then(|t| t.split("</d:displayname>").next())
+                    .unwrap_or_default()
+                    .to_string();
+                f.dav_made.push((format!("/dav{p}"), name));
                 if f.mkcalendar_lost {
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
@@ -419,6 +487,20 @@ async fn fake(
             ("PUT", p) => {
                 f.dav.insert(format!("/dav{p}"), text);
                 StatusCode::CREATED.into_response()
+            }
+            ("PROPPATCH", p) => {
+                let full = format!("/dav{p}");
+                if !f.dav.contains_key(&full) {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                let name = text
+                    .split("<d:displayname>")
+                    .nth(1)
+                    .and_then(|t| t.split("</d:displayname>").next())
+                    .unwrap_or_default()
+                    .to_string();
+                f.dav_renamed.push((full, name));
+                ms(r#"<d:multistatus xmlns:d="DAV:"/>"#.into())
             }
             ("DELETE", p) => {
                 let full = format!("/dav{p}");
@@ -541,12 +623,24 @@ fn code(out: &TrustTaskOutcome) -> String {
 /// An entry a sync of `CTX` would have left, starting `days` from now, `status` its
 /// registration's.
 async fn put_entry(state: &AppState, event_id: &str, title: &str, days: i64, status: &str) {
+    put_entry_in(state, CTX, event_id, title, days, status).await;
+}
+
+/// An entry a sync of `ctx` would have left.
+async fn put_entry_in(
+    state: &AppState,
+    ctx: &str,
+    event_id: &str,
+    title: &str,
+    days: i64,
+    status: &str,
+) {
     let start = (Utc::now() + Duration::days(days))
         .naive_utc()
         .format("%Y-%m-%dT%H:00:00")
         .to_string();
     let e = Entry {
-        context_id: CTX.into(),
+        context_id: ctx.into(),
         community: did_for_seed(51).0,
         identifier: "did:key:z6Mkalicemember".into(),
         event_id: event_id.into(),
@@ -584,13 +678,23 @@ async fn create_google(state: &AppState, write: &str, busy: bool) -> (String, St
 }
 
 async fn complete(state: &AppState, id: &str, st: &str, extra: Value) -> TrustTaskOutcome {
+    complete_as(state, &alice(), id, st, extra).await
+}
+
+async fn complete_as(
+    state: &AppState,
+    who: &crate::auth::AuthClaims,
+    id: &str,
+    st: &str,
+    extra: Value,
+) -> TrustTaskOutcome {
     let mut p = json!({ "connectorId": id, "state": st });
     for (k, v) in extra.as_object().unwrap() {
         p[k] = v.clone();
     }
     handle_authorize_complete(
         state,
-        &alice(),
+        who,
         task(uris::TASK_VTA_CALENDAR_CONNECTORS_AUTHORIZE_COMPLETE_0_1, p),
     )
     .await
@@ -717,7 +821,7 @@ async fn vti_cal_101_a_google_connector_grants_writes_and_reads_back() {
     );
 
     // Free/busy read back counts in the connector's context (VTI-CAL-110, 113).
-    let counted = conn::busy_counted(&state.calendar_ks, CTX).await.unwrap();
+    let counted = conn::busy_counted(&state, CTX).await.unwrap();
     assert_eq!(counted.len(), 1);
     assert_eq!(
         counted[0].0.format("%M").to_string(),
@@ -726,13 +830,10 @@ async fn vti_cal_101_a_google_connector_grants_writes_and_reads_back() {
     );
     assert_eq!(counted[0].1.format("%M").to_string(), "00");
     assert!(
-        conn::busy_counted(&state.calendar_ks, OTHER)
-            .await
-            .unwrap()
-            .is_empty(),
+        conn::busy_counted(&state, OTHER).await.unwrap().is_empty(),
         "nowhere else"
     );
-    let hosting = crate::operations::poll_answering::hosting(&state.calendar_ks, CTX)
+    let hosting = crate::operations::poll_answering::hosting(&state, CTX)
         .await
         .unwrap();
     assert_eq!(
@@ -775,12 +876,7 @@ async fn vti_cal_101_a_google_connector_grants_writes_and_reads_back() {
         ),
     )
     .await);
-    assert!(
-        conn::busy_counted(&state.calendar_ks, CTX)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(conn::busy_counted(&state, CTX).await.unwrap().is_empty());
 
     // Removed: the calendar deleted, the grant revoked, the connector forgotten (VTI-CAL-116).
     let removing = ok(&handle_remove(
@@ -1038,7 +1134,7 @@ async fn vti_cal_106_a_caldav_connector_takes_its_password_sealed() {
     assert_eq!(ics.len(), 1);
     assert!(ics[0].contains("SUMMARY:Soldering night"));
     assert!(!ics[0].contains("LOCATION") && !ics[0].contains("ATTENDEE"));
-    let counted = conn::busy_counted(&state.calendar_ks, CTX).await.unwrap();
+    let counted = conn::busy_counted(&state, CTX).await.unwrap();
     assert_eq!(
         counted.len(),
         1,
@@ -1468,6 +1564,8 @@ async fn vti_cal_105_a_microsoft_connector_grants_writes_and_reads_back() {
     fake.lock().unwrap().ms_expires_in = 0;
     let active = ok(&complete(&state, &id, &st, json!({ "code": "good" })).await);
     assert_eq!(active["connector"]["state"], "active");
+    // Its calendar is made by the pass, before anything is written into it (VTI-CAL-128).
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
     let own: Vec<String> = fake
         .lock()
         .unwrap()
@@ -1506,7 +1604,7 @@ async fn vti_cal_105_a_microsoft_connector_grants_writes_and_reads_back() {
     assert_eq!(e[0]["subject"], "Soldering night");
 
     // Busy time from the work calendar, never the VTA's own, free time not at all.
-    let counted = conn::busy_counted(&state.calendar_ks, CTX).await.unwrap();
+    let counted = conn::busy_counted(&state, CTX).await.unwrap();
     assert_eq!(counted.len(), 1, "{counted:?}");
     assert_eq!(counted[0].0.format("%H:%M").to_string(), "09:00");
     assert_eq!(counted[0].1.format("%H:%M").to_string(), "10:00");
@@ -1566,12 +1664,15 @@ async fn vti_cal_108_a_google_calendar_is_found_again_not_made_twice() {
         let mut f = fake.lock().unwrap();
         f.google.insert("made-before".into(), BTreeMap::new());
         f.google_desc
-            .insert("made-before".into(), provider::calendar_marker(&id));
+            .insert("made-before".into(), conn::context_marker(&id, CTX));
     }
     ok(&complete(&state, &id, &st, json!({ "code": "good" })).await);
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
     assert_eq!(fake.lock().unwrap().google_created, 0, "none made");
     let rec = conn::get(&state.calendar_ks, &id).await.unwrap().unwrap();
-    assert_eq!(rec.calendar.as_deref(), Some("made-before"));
+    assert_eq!(rec.calendars.len(), 1);
+    assert_eq!(rec.calendars[0].provider_id.as_deref(), Some("made-before"));
+    assert_eq!(rec.calendars[0].state, conn::CalendarState::Active);
 }
 
 /// VTI-CAL-108: a CalDAV connector is recorded before its calendar is made, so a creation
@@ -2216,7 +2317,7 @@ async fn vti_cal_123_busy_time_from_a_private_ics_address() {
 
     // Read for times alone: the series (one moved), not the free or cancelled events.
     conn::settle_one(&state, &id, Utc::now()).await.unwrap();
-    let counted = conn::busy_counted(&state.calendar_ks, CTX).await.unwrap();
+    let counted = conn::busy_counted(&state, CTX).await.unwrap();
     let hours: Vec<String> = counted
         .iter()
         .map(|(s, _)| s.format("%H:%M").to_string())
@@ -2293,24 +2394,13 @@ async fn vti_cal_123_busy_time_from_a_private_ics_address() {
     let shown = show_v2(&state, &id).await;
     assert_eq!(shown["state"], "reauthorizationRequired");
     assert_eq!(shown["lastFault"]["code"], "addressRejected");
-    assert!(
-        conn::busy_counted(&state.calendar_ks, CTX)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(conn::busy_counted(&state, CTX).await.unwrap().is_empty());
     fake.lock().unwrap().ics_gone = false;
     let fresh = sealed_address(&state, &address).await;
     let replaced = ok(&up(json!({ "connectorId": id, "icsAddress": fresh })).await);
     assert_eq!(replaced["connector"]["state"], "active");
     conn::settle_one(&state, &id, Utc::now()).await.unwrap();
-    assert_eq!(
-        conn::busy_counted(&state.calendar_ks, CTX)
-            .await
-            .unwrap()
-            .len(),
-        3
-    );
+    assert_eq!(conn::busy_counted(&state, CTX).await.unwrap().len(), 3);
 
     // remove/0.1's connector cannot name `icsBusy`: there it is the same `notFound` as at
     // show/0.1, and nothing is removed.
@@ -2352,4 +2442,816 @@ async fn vti_cal_123_busy_time_from_a_private_ics_address() {
             .is_none(),
         "the address is erased"
     );
+}
+
+// ─── 0.3: one connector, several contexts (VTI-CAL-127 – 132) ────────────
+
+/// The configuring party, with standing in both contexts.
+fn both() -> crate::auth::AuthClaims {
+    crate::auth::AuthClaims {
+        allowed_contexts: vec![CTX.to_string(), OTHER.to_string()],
+        ..alice()
+    }
+}
+
+/// Give the configuring party standing in `contexts` (VTI-CAL-100).
+async fn standing_in(state: &AppState, contexts: &[&str]) {
+    let mut entry = crate::acl::AclEntry::new(&alice().did, crate::acl::Role::Admin, "t");
+    entry.allowed_contexts = contexts.iter().map(|c| (*c).to_string()).collect();
+    crate::acl::store_acl_entry(&state.acl_ks, &entry)
+        .await
+        .unwrap();
+}
+
+fn v3(uri: &str, p: Value) -> TrustTask<Value> {
+    task(uri, p)
+}
+
+/// The Google calendars the VTA made, by name, each with its events.
+fn google_by_name(fake: &Shared) -> BTreeMap<String, (String, Vec<Value>)> {
+    let f = fake.lock().unwrap();
+    f.google
+        .iter()
+        .filter_map(|(id, events)| {
+            f.google_names
+                .get(id)
+                .map(|n| (n.clone(), (id.clone(), events.values().cloned().collect())))
+        })
+        .collect()
+}
+
+async fn show_v3(state: &AppState, who: &crate::auth::AuthClaims, id: &str) -> TrustTaskOutcome {
+    handle_show_v3(
+        state,
+        who,
+        v3(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_3,
+            json!({ "connectorId": id }),
+        ),
+    )
+    .await
+}
+
+fn calendars_of(c: &Value) -> Vec<(String, String, String)> {
+    c["calendars"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| {
+            (
+                x["contextId"].as_str().unwrap().to_string(),
+                x["name"].as_str().unwrap().to_string(),
+                x["state"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// A Google connector created at 0.3 for both contexts, granted: its id.
+async fn create_shared_google(state: &AppState, coverage: Value) -> (String, Value) {
+    let made = ok(&handle_create_v3(
+        state,
+        &both(),
+        v3(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_3,
+            json!({ "contextId": CTX, "provider": "google", "label": "Google",
+                    "coverage": coverage, "busy": { "enabled": false },
+                    "redirectUri": "http://127.0.0.1:53124/callback" }),
+        ),
+    )
+    .await);
+    let id = made["connector"]["connectorId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let st = made["authorization"]["state"].as_str().unwrap().to_string();
+    ok(&complete_as(state, &both(), &id, &st, json!({ "code": "good" })).await);
+    // The pass the grant started, done before the test drives its own.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    (id, made)
+}
+
+/// VTI-CAL-127, 128, 130: one grant serves two contexts, each written only into a calendar of
+/// its own, named as the principal chose or from the context; the provider's identifier for a
+/// calendar is never answered; listed once across contexts, and not at all to a party without
+/// standing in each.
+#[tokio::test]
+async fn vti_cal_127_one_grant_writes_each_context_into_its_own_calendar() {
+    let _g = SERIAL.lock().await;
+    let (fake, _) = start_fake().await;
+    let (state, _dir) = state().await;
+    standing_in(&state, &[CTX, OTHER]).await;
+    put_entry_in(
+        &state,
+        CTX,
+        "evt_AAAAAAAAAAAAAAAA",
+        "Soldering night",
+        3,
+        "going",
+    )
+    .await;
+    put_entry_in(
+        &state,
+        OTHER,
+        "evt_BBBBBBBBBBBBBBBB",
+        "Board meeting",
+        4,
+        "going",
+    )
+    .await;
+
+    let (id, made) = create_shared_google(
+        &state,
+        json!([{ "contextId": CTX, "write": "busy" },
+               { "contextId": OTHER, "write": "titles", "calendarName": "Bob's events" }]),
+    )
+    .await;
+    // Answered `creating` until the grant completes and the pass makes them (VTI-CAL-127).
+    assert_eq!(
+        calendars_of(&made["connector"]),
+        vec![
+            (CTX.into(), "VTI \u{2014} Alice".into(), "creating".into()),
+            (OTHER.into(), "Bob's events".into(), "creating".into()),
+        ]
+    );
+    assert_eq!(
+        made["connector"]["coverage"][1]["calendarName"],
+        "Bob's events"
+    );
+
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    let cals = google_by_name(&fake);
+    assert_eq!(cals.len(), 2, "{cals:#?}");
+    let (alice_cal, alice_events) = &cals["VTI \u{2014} Alice"];
+    let (bob_cal, bob_events) = &cals["Bob's events"];
+    assert_eq!(alice_events.len(), 1, "{alice_events:#?}");
+    assert!(alice_events[0].get("summary").is_none(), "busy in Alice's");
+    assert_eq!(bob_events.len(), 1, "{bob_events:#?}");
+    assert_eq!(bob_events[0]["summary"], "Board meeting", "titles in Bob's");
+    // Each found again by a marker of the connector and the context alone (VTI-CAL-104, 108).
+    let desc = fake.lock().unwrap().google_desc.clone();
+    assert_eq!(desc[alice_cal], conn::context_marker(&id, CTX));
+    assert_eq!(desc[bob_cal], conn::context_marker(&id, OTHER));
+
+    let shown = ok(&show_v3(&state, &both(), &id).await);
+    assert_eq!(
+        calendars_of(&shown["connector"]),
+        vec![
+            (CTX.into(), "VTI \u{2014} Alice".into(), "active".into()),
+            (OTHER.into(), "Bob's events".into(), "active".into()),
+        ]
+    );
+    let text = shown.to_string();
+    for never in [alice_cal.as_str(), bob_cal.as_str(), "vti-cal-"] {
+        assert!(!text.contains(never), "{never}: never the provider's id");
+    }
+    // 0.2 answers neither calendars nor names: its shape has neither.
+    let v2 = ok(&handle_show_v2(
+        &state,
+        &both(),
+        task(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2,
+            json!({ "connectorId": id }),
+        ),
+    )
+    .await)["connector"]
+        .clone();
+    assert!(v2.get("calendars").is_none());
+    assert!(v2["coverage"][1].get("calendarName").is_none());
+
+    // Listed once, however many contexts it serves (VTI-CAL-130).
+    let list = |who: crate::auth::AuthClaims, p: Value| {
+        let state = state.clone();
+        async move {
+            ok(&handle_list_v3(
+                &state,
+                &who,
+                v3(uris::TASK_VTA_CALENDAR_CONNECTORS_LIST_0_3, p),
+            )
+            .await)
+        }
+    };
+    assert_eq!(
+        list(both(), json!({})).await["connectors"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        list(both(), json!({ "contextId": OTHER })).await["connectors"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "0.3 lists a connector serving the context, wherever it is homed"
+    );
+    // Standing in one of its contexts is not enough to learn anything of it.
+    assert_eq!(list(alice(), json!({})).await["connectors"], json!([]));
+    assert_eq!(
+        code(&show_v3(&state, &alice(), &id).await),
+        "vta/calendar/connectors/show:notFound"
+    );
+}
+
+/// VTI-CAL-127 – 129: a context added gets its calendar before anything is written into it;
+/// one dropped stops being written at once, is answered `removing`, and has its calendar and
+/// what was written there deleted; a changed `calendarName` is renamed at the provider; adding
+/// a context without standing is `permissionDenied` at 0.3 and `coverageInvalid` before it.
+#[tokio::test]
+async fn vti_cal_128_a_context_added_dropped_or_renamed() {
+    let _g = SERIAL.lock().await;
+    let (fake, _) = start_fake().await;
+    let (state, _dir) = state().await;
+    standing_in(&state, &[CTX, OTHER]).await;
+    put_entry_in(
+        &state,
+        CTX,
+        "evt_AAAAAAAAAAAAAAAA",
+        "Soldering night",
+        3,
+        "going",
+    )
+    .await;
+    put_entry_in(
+        &state,
+        OTHER,
+        "evt_BBBBBBBBBBBBBBBB",
+        "Board meeting",
+        4,
+        "going",
+    )
+    .await;
+    let (id, _) =
+        create_shared_google(&state, json!([{ "contextId": CTX, "write": "busy" }])).await;
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    assert_eq!(google_by_name(&fake).len(), 1);
+
+    let update = |who: crate::auth::AuthClaims, p: Value| {
+        let state = state.clone();
+        async move {
+            handle_update_v3(
+                &state,
+                &who,
+                v3(uris::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_3, p),
+            )
+            .await
+        }
+    };
+
+    // Without standing in the context added.
+    let out = update(
+        alice(),
+        json!({ "connectorId": id, "coverage": [{ "contextId": CTX, "write": "busy" },
+                                                { "contextId": OTHER, "write": "busy" }] }),
+    )
+    .await;
+    assert_eq!(code(&out), "permissionDenied");
+    let out = handle_update_v2(
+        &state,
+        &alice(),
+        update_v2(
+            json!({ "connectorId": id, "coverage": [{ "contextId": OTHER, "write": "busy" }] }),
+        ),
+    )
+    .await;
+    assert_eq!(code(&out), "vta/calendar/connectors/update:coverageInvalid");
+
+    // Added: `creating` in this answer, made before it is written into.
+    let added = ok(&update(
+        both(),
+        json!({ "connectorId": id, "coverage": [{ "contextId": CTX, "write": "busy" },
+                                                { "contextId": OTHER, "write": "titles" }] }),
+    )
+    .await);
+    assert_eq!(
+        calendars_of(&added["connector"])[1],
+        (OTHER.into(), "VTI \u{2014} Bob".into(), "creating".into())
+    );
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    let cals = google_by_name(&fake);
+    assert_eq!(cals["VTI \u{2014} Bob"].1.len(), 1);
+    assert_eq!(cals["VTI \u{2014} Alice"].1.len(), 1);
+
+    // Renamed at the provider (VTI-CAL-127).
+    ok(&update(
+        both(),
+        json!({ "connectorId": id, "coverage": [
+            { "contextId": CTX, "write": "busy" },
+            { "contextId": OTHER, "write": "titles", "calendarName": "Board (VTI)" }] }),
+    )
+    .await);
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    let bob_cal = cals["VTI \u{2014} Bob"].0.clone();
+    assert_eq!(
+        fake.lock().unwrap().google_renamed,
+        vec![(bob_cal.clone(), "Board (VTI)".to_string())]
+    );
+
+    // Dropped: `removing` in this very answer, then gone with what was written into it.
+    let dropped = ok(&update(
+        both(),
+        json!({ "connectorId": id, "coverage": [{ "contextId": CTX, "write": "busy" }] }),
+    )
+    .await);
+    assert_eq!(
+        calendars_of(&dropped["connector"])[1],
+        (OTHER.into(), "Board (VTI)".into(), "removing".into())
+    );
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    assert!(fake.lock().unwrap().calendars_deleted.contains(&bob_cal));
+    let shown = ok(&show_v3(&state, &both(), &id).await);
+    assert_eq!(
+        calendars_of(&shown["connector"]),
+        vec![(CTX.into(), "VTI \u{2014} Alice".into(), "active".into())]
+    );
+    assert!(
+        state
+            .calendar_ks
+            .prefix_keys(format!("cconnc:{id}\0{OTHER}\0"))
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing kept of what was written there"
+    );
+    assert_eq!(google_by_name(&fake)["VTI \u{2014} Alice"].1.len(), 1);
+}
+
+/// VTI-CAL-129: the configuring party losing standing in a context stops the connector writing
+/// it, deletes its calendar, and stops its busy time counting there at once.
+#[tokio::test]
+async fn vti_cal_129_standing_lost_stops_a_context() {
+    let _g = SERIAL.lock().await;
+    let (fake, _) = start_fake().await;
+    let (state, _dir) = state().await;
+    standing_in(&state, &[CTX, OTHER]).await;
+    put_entry_in(
+        &state,
+        OTHER,
+        "evt_BBBBBBBBBBBBBBBB",
+        "Board meeting",
+        4,
+        "going",
+    )
+    .await;
+    let made = ok(&handle_create_v3(
+        &state,
+        &both(),
+        v3(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_3,
+            json!({ "contextId": CTX, "provider": "google", "label": "Google",
+                    "coverage": [{ "contextId": CTX, "write": "busy" },
+                                 { "contextId": OTHER, "write": "busy" }],
+                    "busy": { "enabled": true, "contextIds": [CTX, OTHER] },
+                    "redirectUri": "http://127.0.0.1:53124/callback" }),
+        ),
+    )
+    .await);
+    let id = made["connector"]["connectorId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let st = made["authorization"]["state"].as_str().unwrap().to_string();
+    ok(&complete_as(&state, &both(), &id, &st, json!({ "code": "good" })).await);
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    assert_eq!(google_by_name(&fake).len(), 2);
+    assert_eq!(conn::busy_counted(&state, OTHER).await.unwrap().len(), 1);
+
+    standing_in(&state, &[CTX]).await;
+    assert!(
+        conn::busy_counted(&state, OTHER).await.unwrap().is_empty(),
+        "busy time stops counting at once"
+    );
+    assert_eq!(conn::busy_counted(&state, CTX).await.unwrap().len(), 1);
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    let left = google_by_name(&fake);
+    assert_eq!(left.len(), 1, "{left:#?}");
+    assert!(left.contains_key("VTI \u{2014} Alice"));
+}
+
+/// VTI-CAL-129: removing a connector deletes every context's calendar, one still `removing`
+/// included; with `keepCalendar`, none.
+#[tokio::test]
+async fn vti_cal_129_remove_deletes_every_calendar_unless_kept() {
+    let _g = SERIAL.lock().await;
+    let (fake, _) = start_fake().await;
+    let (state, _dir) = state().await;
+    standing_in(&state, &[CTX, OTHER]).await;
+    let coverage = json!([{ "contextId": CTX, "write": "busy" },
+                          { "contextId": OTHER, "write": "busy" }]);
+    let remove = |id: String, keep: bool| {
+        let state = state.clone();
+        async move {
+            ok(&handle_remove_v3(
+                &state,
+                &both(),
+                v3(
+                    uris::TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_3,
+                    json!({ "connectorId": id, "keepCalendar": keep }),
+                ),
+            )
+            .await)
+        }
+    };
+
+    let (id, _) = create_shared_google(&state, coverage.clone()).await;
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    // One context dropped, its calendar not yet deleted (no pass has run since).
+    let mut rec = conn::get(&state.calendar_ks, &id).await.unwrap().unwrap();
+    rec.coverage.retain(|v| v.context_id == CTX);
+    for x in &mut rec.calendars {
+        if x.context_id == OTHER {
+            x.state = conn::CalendarState::Removing;
+        }
+    }
+    conn::put(&state.calendar_ks, &rec).await.unwrap();
+    let removing = remove(id.clone(), false).await;
+    assert_eq!(removing["connector"]["state"], "removing");
+    assert_eq!(
+        calendars_of(&removing["connector"])[1],
+        (OTHER.into(), "VTI \u{2014} Bob".into(), "removing".into())
+    );
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    assert_eq!(fake.lock().unwrap().calendars_deleted.len(), 2);
+    assert!(google_by_name(&fake).is_empty());
+    assert!(conn::get(&state.calendar_ks, &id).await.unwrap().is_none());
+
+    let (id, _) = create_shared_google(&state, coverage).await;
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    remove(id.clone(), true).await;
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    assert_eq!(fake.lock().unwrap().calendars_deleted.len(), 2, "kept");
+    assert_eq!(google_by_name(&fake).len(), 2);
+    assert!(conn::get(&state.calendar_ks, &id).await.unwrap().is_none());
+}
+
+/// VTI-CAL-127: a connector made before calendars were kept per context — one calendar, its
+/// rows under the old prefix — has that calendar adopted as its home context's (renamed to its
+/// context's name, nothing written twice) and a calendar made for each other context written.
+#[tokio::test]
+async fn vti_cal_127_a_single_calendar_connector_is_migrated() {
+    let _g = SERIAL.lock().await;
+    let (fake, _) = start_fake().await;
+    let (state, _dir) = state().await;
+    standing_in(&state, &[CTX, OTHER]).await;
+    put_entry_in(
+        &state,
+        CTX,
+        "evt_AAAAAAAAAAAAAAAA",
+        "Soldering night",
+        3,
+        "going",
+    )
+    .await;
+    put_entry_in(
+        &state,
+        OTHER,
+        "evt_BBBBBBBBBBBBBBBB",
+        "Board meeting",
+        4,
+        "going",
+    )
+    .await;
+    let (id, _) =
+        create_shared_google(&state, json!([{ "contextId": CTX, "write": "busy" }])).await;
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    let ks = &state.calendar_ks;
+
+    // As the earlier release left it: one calendar, its rows under `cconnw:`, coverage of two
+    // contexts written into it.
+    let mut rec = conn::get(ks, &id).await.unwrap().unwrap();
+    let legacy = rec.calendars[0].provider_id.clone().unwrap();
+    rec.calendar = Some(legacy.clone());
+    rec.calendars.clear();
+    rec.coverage.push(conn::Coverage {
+        context_id: OTHER.into(),
+        write: conn::Mode::Titles,
+        communities: Vec::new(),
+        calendar_name: None,
+    });
+    conn::put(ks, &rec).await.unwrap();
+    let new_prefix = format!("cconnc:{id}\0{CTX}\0");
+    for (k, v) in ks.prefix_iter_raw(new_prefix.clone()).await.unwrap() {
+        let uid = String::from_utf8(k.clone()).unwrap()[new_prefix.len()..].to_string();
+        ks.insert_raw(format!("cconnw:{id}\0{uid}"), v)
+            .await
+            .unwrap();
+        ks.remove(k).await.unwrap();
+    }
+    fake.lock()
+        .unwrap()
+        .google_names
+        .insert(legacy.clone(), "VTI".into());
+    let created_before = fake.lock().unwrap().google_created;
+    let events_before = fake.lock().unwrap().google[&legacy].len();
+    assert_eq!(events_before, 1);
+
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    let rec = conn::get(ks, &id).await.unwrap().unwrap();
+    assert!(rec.calendar.is_none(), "adopted");
+    let home = rec.calendars.iter().find(|x| x.context_id == CTX).unwrap();
+    assert_eq!(home.provider_id.as_deref(), Some(legacy.as_str()));
+    assert_eq!(home.state, conn::CalendarState::Active);
+    assert_eq!(
+        fake.lock().unwrap().google_renamed,
+        vec![(legacy.clone(), "VTI \u{2014} Alice".to_string())]
+    );
+    assert_eq!(
+        fake.lock().unwrap().google_created,
+        created_before + 1,
+        "one more, for the other context"
+    );
+    let cals = google_by_name(&fake);
+    assert_eq!(
+        cals["VTI \u{2014} Alice"].1.len(),
+        1,
+        "nothing written twice"
+    );
+    assert_eq!(cals["VTI \u{2014} Bob"].1.len(), 1);
+    assert!(
+        ks.prefix_keys(format!("cconnw:{id}\0"))
+            .await
+            .unwrap()
+            .is_empty(),
+        "the old rows moved"
+    );
+}
+
+/// VTI-CAL-108, 127: at Microsoft a context's calendar carries its marker in an extended
+/// property — named as the principal chose — and is found again by it, never made twice;
+/// a name changed is renamed there.
+#[tokio::test]
+async fn vti_cal_127_a_microsoft_calendar_per_context_found_again() {
+    let _g = SERIAL.lock().await;
+    let (fake, _) = start_fake().await;
+    let (state, _dir) = state().await;
+    standing_in(&state, &[CTX, OTHER]).await;
+    with_microsoft(&state).await;
+    let made = ok(&handle_create_v3(
+        &state,
+        &both(),
+        v3(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_3,
+            json!({ "contextId": CTX, "provider": "microsoft", "label": "Outlook",
+                    "coverage": [{ "contextId": CTX, "write": "busy" },
+                                 { "contextId": OTHER, "write": "busy", "calendarName": "Bob & co" }],
+                    "busy": { "enabled": false },
+                    "redirectUri": "http://127.0.0.1:53124/callback" }),
+        ),
+    )
+    .await);
+    let id = made["connector"]["connectorId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let st = made["authorization"]["state"].as_str().unwrap().to_string();
+    // An attempt whose answer was lost already made Bob's.
+    {
+        let mut f = fake.lock().unwrap();
+        f.ms_calendars
+            .insert("mscal-lost".into(), "Bob & co".into());
+        f.ms_markers
+            .insert("mscal-lost".into(), conn::context_marker(&id, OTHER));
+    }
+    ok(&complete_as(&state, &both(), &id, &st, json!({ "code": "good" })).await);
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    let names: Vec<String> = fake
+        .lock()
+        .unwrap()
+        .ms_calendars
+        .values()
+        .cloned()
+        .collect();
+    assert_eq!(
+        names.iter().filter(|n| n.as_str() == "Bob & co").count(),
+        1,
+        "found again, not made twice: {names:?}"
+    );
+    assert!(names.iter().any(|n| n.as_str() == "VTI \u{2014} Alice"));
+    let rec = conn::get(&state.calendar_ks, &id).await.unwrap().unwrap();
+    let bob = rec
+        .calendars
+        .iter()
+        .find(|x| x.context_id == OTHER)
+        .unwrap();
+    assert_eq!(bob.provider_id.as_deref(), Some("mscal-lost"));
+
+    ok(&handle_update_v3(
+        &state,
+        &both(),
+        v3(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_3,
+            json!({ "connectorId": id, "coverage": [
+                { "contextId": CTX, "write": "busy", "calendarName": "Alice <VTI>" },
+                { "contextId": OTHER, "write": "busy", "calendarName": "Bob & co" }] }),
+        ),
+    )
+    .await);
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    let renamed = fake.lock().unwrap().ms_renamed.clone();
+    assert_eq!(renamed.len(), 1, "{renamed:?}");
+    assert_eq!(renamed[0].1, "Alice <VTI>");
+}
+
+/// VTI-CAL-127, 108: a CalDAV connector makes a calendar per written context at an address
+/// fixed by the connector and the context — named by the principal, escaped — recorded before
+/// it is made; a context added later is made by the pass.
+#[tokio::test]
+async fn vti_cal_127_a_caldav_calendar_per_context() {
+    let _g = SERIAL.lock().await;
+    let (fake, base) = start_fake().await;
+    let (state, _dir) = state().await;
+    standing_in(&state, &[CTX, OTHER]).await;
+    put_entry_in(
+        &state,
+        OTHER,
+        "evt_BBBBBBBBBBBBBBBB",
+        "Board meeting",
+        4,
+        "going",
+    )
+    .await;
+    let endpoint = format!("{base}/dav/");
+    let sealed = sealed_password(&state, &endpoint, "ada", PASSWORD).await;
+    let made = ok(&handle_create_v3(
+        &state,
+        &both(),
+        v3(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_3,
+            json!({ "contextId": CTX, "provider": "caldav", "label": "iCloud",
+                    "coverage": [{ "contextId": CTX, "write": "busy", "calendarName": "A & B" }],
+                    "busy": { "enabled": false },
+                    "caldav": { "endpoint": endpoint, "username": "ada", "sealedPassword": sealed } }),
+        ),
+    )
+    .await);
+    let id = made["connector"]["connectorId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(made["connector"]["state"], "active");
+    assert_eq!(
+        calendars_of(&made["connector"]),
+        vec![(CTX.into(), "A & B".into(), "active".into())]
+    );
+    let made_dav = fake.lock().unwrap().dav_made.clone();
+    assert_eq!(made_dav.len(), 1);
+    assert_eq!(made_dav[0].1, "A &amp; B", "escaped in the XML");
+    let slug_tail = id.trim_start_matches("cconn_").to_ascii_lowercase();
+    assert!(
+        made_dav[0].0.contains(&format!("vti-{slug_tail}-")),
+        "{made_dav:?}"
+    );
+
+    ok(&handle_update_v3(
+        &state,
+        &both(),
+        v3(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_3,
+            json!({ "connectorId": id, "coverage": [
+                { "contextId": CTX, "write": "busy", "calendarName": "A & B" },
+                { "contextId": OTHER, "write": "titles" }] }),
+        ),
+    )
+    .await);
+    conn::settle_one(&state, &id, Utc::now()).await.unwrap();
+    let f = fake.lock().unwrap();
+    assert_eq!(f.dav_made.len(), 2);
+    let bob_cal = f.dav_made[1].0.clone();
+    assert_ne!(bob_cal, f.dav_made[0].0, "an address of its own");
+    assert_eq!(f.dav_made[1].1, "VTI \u{2014} Bob");
+    assert!(
+        f.dav
+            .iter()
+            .any(|(k, v)| k.starts_with(&bob_cal) && v.contains("SUMMARY:Board meeting")),
+        "Bob's entry in Bob's calendar"
+    );
+    assert!(
+        !f.dav
+            .iter()
+            .any(|(k, _)| k.starts_with(&f.dav_made[0].0) && k.ends_with(".ics")),
+        "nothing of Bob's in Alice's"
+    );
+}
+
+/// A Microsoft client the software ships, standing in for the shipped table.
+const TEST_MS_BUILTINS: vta_config::BuiltinClients = vta_config::BuiltinClients::new(
+    &[],
+    &[vta_config::BuiltinClient::new("builtin-ms", &[REDIRECT])],
+);
+
+/// VTI-CAL-132: for what is not offered, the precise reason — computed from the operator's
+/// configuration and the built-in table, and nothing more of either.
+#[tokio::test]
+async fn vti_cal_132_providers_list_answers_why_not() {
+    let _g = SERIAL.lock().await;
+    let (_fake, _) = start_fake().await;
+    let (state, _dir) = state().await;
+    let list = || {
+        let state = state.clone();
+        async move {
+            ok(&handle_providers_list_v2(
+                &state,
+                &alice(),
+                task(
+                    uris::TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_2,
+                    json!({}),
+                ),
+            )
+            .await)
+        }
+    };
+    let by = |v: &Value, p: &str| -> Value {
+        v["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["provider"] == p)
+            .cloned()
+            .unwrap()
+    };
+
+    // Google by a loopback client only; Microsoft with no client at all, none shipped.
+    {
+        let mut cfg = state.config.write().await;
+        cfg.calendar.connectors.builtin = vta_config::BuiltinClients::NONE;
+    }
+    let v = list().await;
+    let google = by(&v, "google");
+    assert_eq!(google["available"], true);
+    assert!(google.get("reason").is_none());
+    assert_eq!(
+        google["notOffered"],
+        json!([{ "flow": "authorizationCode", "redirectKind": "extension",
+                 "reason": "redirectNotRegistered" },
+               { "flow": "deviceCode", "reason": "deviceCodeUnsupported" }])
+    );
+    let ms = by(&v, "microsoft");
+    assert_eq!(ms["available"], false);
+    assert_eq!(ms["reason"], "noClient");
+    assert_eq!(ms["unavailableBecause"], "notConfigured");
+
+    // Built-ins shipped, but the operator turned them off and configured none.
+    {
+        let mut cfg = state.config.write().await;
+        cfg.calendar.connectors.builtin = TEST_MS_BUILTINS;
+        cfg.calendar.connectors.builtin_clients = false;
+    }
+    let ms = by(&list().await, "microsoft");
+    assert_eq!(ms["reason"], "builtinOff");
+    assert_eq!(ms["unavailableBecause"], "builtinOff");
+    // 0.1 keeps its own vocabulary.
+    let v1 = ok(&handle_providers_list(
+        &state,
+        &alice(),
+        task(
+            uris::TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_1,
+            json!({}),
+        ),
+    )
+    .await);
+    assert_eq!(by(&v1, "microsoft")["unavailableBecause"], "notConfigured");
+    assert!(by(&v1, "microsoft").get("reason").is_none());
+    assert!(by(&v1, "google").get("notOffered").is_none());
+
+    // Microsoft by an extension redirect, no device code enabled.
+    {
+        let mut cfg = state.config.write().await;
+        cfg.calendar.connectors.microsoft = Some(
+            vta_config::OAuthClientConfig::new(
+                "ms-web",
+                vec!["https://abcdefghijklmnop.chromiumapp.org/connectors".into()],
+            )
+            .into(),
+        );
+    }
+    let ms = by(&list().await, "microsoft");
+    assert_eq!(ms["available"], true);
+    assert_eq!(
+        ms["notOffered"],
+        json!([{ "flow": "authorizationCode", "redirectKind": "loopback",
+                 "reason": "redirectNotRegistered" },
+               { "flow": "deviceCode", "reason": "deviceCodeDisabled" }])
+    );
+
+    // The operator turned CalDAV and iCalendar addresses off.
+    {
+        let mut cfg = state.config.write().await;
+        cfg.calendar.connectors.caldav = false;
+        cfg.calendar.connectors.ics_busy = false;
+    }
+    let v = list().await;
+    for p in ["caldav", "icsBusy"] {
+        assert_eq!(by(&v, p)["reason"], "disabledByOperator");
+    }
+    let text = v.to_string();
+    for never in [
+        "ms-web",
+        "client-1",
+        "chromiumapp",
+        "builtin-ms",
+        "127.0.0.1",
+    ] {
+        assert!(!text.contains(never), "{never} is never answered");
+    }
 }
