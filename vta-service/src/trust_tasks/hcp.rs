@@ -1923,8 +1923,55 @@ pub(super) async fn handle_entries_hard_delete(
         .hard_delete_entry(&ctx, &by, &payload)
         .await
     {
-        Ok(response) => success_response(&doc, response),
+        Ok(response) => {
+            forget_disclosures_of(state, payload.entry_id.as_str()).await;
+            success_response(&doc, response)
+        }
         Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// After a hard delete: strip from the duplicate-execution record every stored
+/// `hcp/*` response that may carry the erased entry, so a redelivery inside the
+/// acceptance window is absorbed with no body rather than answered with the
+/// content (HCP 5.4.2: "never returned again, by any operation"). The record
+/// itself stays, so nothing runs twice.
+///
+/// Matched: any stored `hcp/*` response naming the entry's id (get, revise,
+/// create, withdraw, the governance answers, `hcp/export`), and every stored
+/// `hcp/entries/query` response, which names entries by a grant-scoped `ref`
+/// and so cannot be matched by id. `hcp/export` answers a redelivery with its
+/// original response (hcp/export/0.1, *Repeated requests*); after a hard
+/// delete erasure wins, and that copy is answered with no body (hcp.md §12).
+///
+/// The entry is already erased when this runs, so a failure here cannot undo
+/// the delete or be retried by the caller: it is logged as a security alert and
+/// the delete still answers success.
+async fn forget_disclosures_of(state: &AppState, entry_id: &str) {
+    let quoted = format!("\"{entry_id}\"");
+    let matches = |response: &Value| {
+        let Some(ty) = response.get("type").and_then(Value::as_str) else {
+            return false;
+        };
+        let bare = ty.split('#').next().unwrap_or(ty);
+        if !bare.starts_with("https://trusttasks.org/spec/hcp/") {
+            return false;
+        }
+        bare.starts_with("https://trusttasks.org/spec/hcp/entries/query/")
+            || response.to_string().contains(&quoted)
+    };
+    match state.accepted_ids().forget_responses(matches).await {
+        Ok(0) => {}
+        Ok(stripped) => tracing::info!(
+            stripped,
+            "hcp: a hard delete stripped stored responses that could disclose the entry"
+        ),
+        Err(e) => tracing::error!(
+            security_alert = true,
+            error = %e,
+            "hcp: a hard delete could not strip stored responses; a redelivery inside \
+             the acceptance window may still disclose the erased entry"
+        ),
     }
 }
 

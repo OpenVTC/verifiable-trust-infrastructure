@@ -1489,7 +1489,14 @@ When adding a flow, add it here and a line to the root index.
   (question 19), so the agent is admitted to it beside its other tasks;
   `directives/{set,list,remove}`, `export`, `rules/*` and the four entry governance tasks are
   governance like `grants/revoke` (none is on the agent's zero-authority hook,
-  and each is refused at the ACL from it), and
+  and each is refused at the ACL from it); a hard delete stays made (HCP 5.4.2):
+  the restore carries every `erased:` marker id across its wipe in
+  `bootstrap` (`operations::hcp::carry_erased_across_restore`) and erases the
+  restored copies before the store is read (`erase_entries_after_restore`), and
+  the delete strips every stored `hcp/*` response that could disclose the entry
+  from the duplicate-execution record (`hcp::forget_disclosures_of`, the record
+  kept so nothing runs twice; `hcp/export` included, erasure winning over its
+  answer-the-original rule), and
   every query result carries the directives that apply to its client (HCP
   6.4); H1's six come from the agent under its token (`Demand::read` for get,
   `Demand::write_any` for revise and withdraw, `Demand::grant_only` for the

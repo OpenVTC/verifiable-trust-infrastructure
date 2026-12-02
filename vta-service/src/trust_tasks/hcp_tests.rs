@@ -3940,3 +3940,76 @@ async fn hcp_6_1_9_only_the_management_client_imports() {
                 && r.event.outcome == EventOutcome::Success)
     );
 }
+
+/// HCP 5.4.2 ("never returned again, by any operation") against the
+/// duplicate-execution record: a get and a create Keyring sent before a hard
+/// delete, re-delivered inside their acceptance window after it, are absorbed
+/// with no body rather than answered with the erased content. Before the delete
+/// the same redelivery is answered with the original, as SPEC §7.2 has it.
+#[tokio::test]
+async fn hcp_5_4_2_a_redelivery_after_a_hard_delete_returns_no_content() {
+    let vta = vta().await;
+    let create = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        entry(None),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &create).await;
+    let id = reply
+        .pointer("/payload/entry/id")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("created: {reply}"))
+        .to_owned();
+
+    let get = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_GET_0_3,
+        json!({ "entryId": id }),
+        None,
+    );
+    let first = didcomm(&vta, ADMIN, &get).await;
+    assert!(first.to_string().contains("Vegetarian"), "get: {first}");
+    let again = didcomm(&vta, ADMIN, &get).await;
+    assert_eq!(
+        again, first,
+        "before the delete a redelivery gets the original"
+    );
+
+    let erase = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
+        json!({ "entryId": id }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &erase).await;
+    assert_eq!(
+        reply["payload"]["hardDeleted"], true,
+        "hard-delete: {reply}"
+    );
+
+    for (what, doc) in [("get", &get), ("create", &create)] {
+        let replayed = didcomm(&vta, ADMIN, doc).await;
+        assert!(
+            !replayed.to_string().contains("Vegetarian"),
+            "a redelivered {what} disclosed the erased entry: {replayed}"
+        );
+        assert!(
+            code(&replayed).is_none(),
+            "a redelivered {what} is absorbed, never refused: {replayed}"
+        );
+    }
+    // Absorbed, not run again: still nothing to read.
+    assert!(
+        vta.state
+            .hcp
+            .stores
+            .entry(&vta_hcp::model::EntryId::new(id.as_str()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

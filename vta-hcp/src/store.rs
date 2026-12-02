@@ -19,6 +19,7 @@
 //! | `hcp_holds` | `consent:<task-consent digest>` | the [`HoldKey`] that consent decides |
 //! | `hcp_entries` | `entry:<entryId>` | [`EntryRecord`], the current version |
 //! | `hcp_entries` | `version:<entryId>\0<version, 20 digits>` | [`EntryRecord`], a version a revision replaced |
+//! | `hcp_entries` | `erased:<entryId>` | when a hard delete erased it (HCP 5.4.2); no content |
 //! | `hcp_directives` | `directive:<directiveId>` | [`DirectiveRecord`] |
 //! | `hcp_directives` | `rule:<ruleId>` | [`RuleRecord`] |
 //! | `hcp_notices` | `notice:<noticeId>` | [`NoticeRecord`] |
@@ -69,6 +70,12 @@ fn entry_key(id: &EntryId) -> String {
 }
 fn version_prefix(id: &EntryId) -> String {
     format!("version:{id}\0")
+}
+/// The marker a hard delete leaves (HCP 5.4.2). The id alone, never content:
+/// it is what lets a restore drop the entry again ([`HcpStores::erase_restored`]).
+pub const ERASED_PREFIX: &str = "erased:";
+fn erased_key(id: &EntryId) -> String {
+    format!("{ERASED_PREFIX}{id}")
 }
 fn version_key(id: &EntryId, version: u64) -> String {
     format!("{}{version:020}", version_prefix(id))
@@ -596,7 +603,52 @@ impl HcpStores {
         for (key, _) in versions {
             batch.remove(key);
         }
+        // In the same batch: an entry is never gone without its marker.
+        batch.insert(erased_key(id), &chrono::Utc::now())?;
         Ok(self.entries.apply_batch(batch).await?.is_applied())
+    }
+
+    /// The ids of every entry a hard delete erased in this store, read from
+    /// the markers' keys (the keys are never encrypted, so this reads a store
+    /// sealed under another key too).
+    pub async fn erased_ids(&self) -> Result<Vec<EntryId>, HcpError> {
+        Ok(self
+            .entries
+            .prefix_keys(ERASED_PREFIX)
+            .await?
+            .into_iter()
+            .filter_map(|k| {
+                std::str::from_utf8(&k)
+                    .ok()
+                    .and_then(|k| k.strip_prefix(ERASED_PREFIX))
+                    .map(EntryId::new)
+            })
+            .collect())
+    }
+
+    /// After a restore (hcp.md §10): erase again every entry in `ids`, every
+    /// version, and leave its marker, so a hard delete made after the backup
+    /// was taken survives restoring it (HCP 5.4.2). Idempotent; returns how
+    /// many entries a restore had brought back.
+    pub async fn erase_restored(&self, ids: &[EntryId]) -> Result<usize, HcpError> {
+        let mut dropped = 0;
+        for id in ids {
+            let versions = self.entries.prefix_iter_raw(version_prefix(id)).await?;
+            let held = self.entries.get_raw(entry_key(id)).await?.is_some();
+            let mut batch = Batch::new();
+            batch.remove(entry_key(id));
+            for (key, _) in &versions {
+                batch.remove(key.clone());
+            }
+            if self.entries.get_raw(erased_key(id)).await?.is_none() {
+                batch.insert(erased_key(id), &chrono::Utc::now())?;
+            }
+            self.entries.apply_batch(batch).await?;
+            if held || !versions.is_empty() {
+                dropped += 1;
+            }
+        }
+        Ok(dropped)
     }
 
     /// Every entry, newest first.

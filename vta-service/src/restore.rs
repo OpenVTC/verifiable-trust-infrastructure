@@ -74,6 +74,14 @@ pub async fn apply_pending_restore(
         PendingRestore::None | PendingRestore::Discarded { .. } => return Ok(None),
         PendingRestore::Ready(ready) => ready,
     };
+    // Hard-deleted HCP entries: carry their ids across the wipe, so a backup
+    // taken before a hard delete cannot bring the entry back (HCP 5.4.2).
+    #[cfg(feature = "hcp")]
+    crate::operations::hcp::carry_erased_across_restore(
+        |name| target.keyspace(name),
+        &target.bootstrap()?,
+    )
+    .await?;
     let applied = ready.apply(&target, config).await?;
     // Derived indexes, rebuilt before the stage is dropped: a crash here must
     // re-run the restore rather than leave the indexes empty for good.
@@ -91,7 +99,16 @@ pub async fn apply_pending_restore(
     // the backup was taken survives the restore (hcp.md §10).
     #[cfg(feature = "hcp")]
     crate::operations::hcp::end_grants_after_restore(|name| target.keyspace(name)).await?;
+    // A hard delete made after the backup was taken stays made.
+    #[cfg(feature = "hcp")]
+    crate::operations::hcp::erase_entries_after_restore(
+        |name| target.keyspace(name),
+        &target.bootstrap()?,
+    )
+    .await?;
     ready.finish(&target).await?;
+    #[cfg(feature = "hcp")]
+    crate::operations::hcp::clear_erased_carry(&target.bootstrap()?).await?;
     info!(
         restore_id = %applied.provenance.restore_id,
         source_did = applied.provenance.source_did.as_deref().unwrap_or("unknown"),
@@ -655,6 +672,100 @@ mod tests {
         assert_eq!(
             vta_backup::restore::HARDENED_JWT_KEY,
             crate::hardened_bootstrap::HARDENED_JWT_KEY
+        );
+    }
+
+    /// HCP 5.4.2 through a real restore: an entry erased after the backup was
+    /// taken stays erased once that backup is restored, and the carry the
+    /// restore keeps in `bootstrap` is gone afterwards.
+    #[cfg(feature = "hcp")]
+    #[tokio::test]
+    async fn a_restore_does_not_bring_back_an_entry_erased_after_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().into(),
+        })
+        .unwrap();
+        let seed = [0x33u8; 32];
+        let target = BackupTarget {
+            store: &store,
+            storage_key: None,
+            environment: BackupEnvironment::Plain,
+        };
+        let entries = store.keyspace(crate::keyspaces::HCP_ENTRIES).unwrap();
+        entries
+            .insert("entry:e-erased", &serde_json::json!({ "held": "before" }))
+            .await
+            .unwrap();
+        entries
+            .insert("entry:e-kept", &serde_json::json!({ "held": "before" }))
+            .await
+            .unwrap();
+
+        // The backup holds both entries and no marker.
+        let mut config: AppConfig = toml::from_str("").unwrap();
+        config.vta_did = Some("did:example:same".into());
+        let seed_store = vta_backup_test_seed(&seed);
+        let envelope = vta_backup::ops::export_backup(
+            &target,
+            &seed_store,
+            &config,
+            &crate::test_support::super_admin_claims(),
+            "restore-glue-password",
+            false,
+        )
+        .await
+        .unwrap();
+        let payload = vta_backup::ops::decrypt_backup(&envelope, "restore-glue-password").unwrap();
+
+        // After the backup: a hard delete leaves no row and its marker.
+        entries.remove("entry:e-erased").await.unwrap();
+        entries
+            .insert("erased:e-erased", &chrono::Utc::now())
+            .await
+            .unwrap();
+
+        config.config_path = dir.path().join("config.toml");
+        let config_lock = tokio::sync::RwLock::new(config);
+        vta_backup::ops::stage_import(
+            payload,
+            vta_backup::ops::StageRequest {
+                target: &target,
+                config: &config_lock,
+                committer: &SeedStoreCommitter {
+                    seed_store: &seed_store,
+                },
+                auth: &crate::test_support::super_admin_claims(),
+                replace_identity: false,
+                move_identity: false,
+            },
+        )
+        .await
+        .unwrap();
+        let mut config = config_lock.into_inner();
+        apply_pending_restore(&store, None, BackupEnvironment::Plain, &seed, &mut config)
+            .await
+            .unwrap()
+            .expect("a committed restore is applied");
+
+        assert!(
+            entries.get_raw("entry:e-erased").await.unwrap().is_none(),
+            "the backup's copy of the erased entry was dropped again"
+        );
+        assert!(entries.get_raw("erased:e-erased").await.unwrap().is_some());
+        assert!(
+            entries.get_raw("entry:e-kept").await.unwrap().is_some(),
+            "an entry nobody erased is restored as it was"
+        );
+        assert!(
+            target
+                .bootstrap()
+                .unwrap()
+                .get_raw("hcp:erased-carry")
+                .await
+                .unwrap()
+                .is_none(),
+            "the carry goes with the finished restore"
         );
     }
 }
