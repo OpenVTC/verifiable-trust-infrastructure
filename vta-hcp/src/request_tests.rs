@@ -972,3 +972,113 @@ async fn hcp_10_the_latest_collected_grant_is_answered_until_its_hour_ends_insid
         .unwrap();
     assert_eq!(swept.holds, 0);
 }
+
+/// A Management Client matches each approval to the grant it produced: the
+/// consent request's `parentThreadId` is the held request's `threadId`, and
+/// `grant.issued` (and so `hcp/audit/read`) carries that thread, so two
+/// overlapping approvals for one client are told apart without a time window.
+#[tokio::test]
+async fn hcp_5_1_each_grant_names_the_request_it_was_approved_from() {
+    use crate::ctx::ManagementAuthority;
+    use crate::tests::ADMIN;
+    use crate::wire::audit_read;
+
+    let h = Harness::new();
+    let now = Utc::now();
+    // Two holds for the same client, open at once, approved in turn.
+    let (_, ask_a) = held(
+        submit(&h, "t-overlap-a", ConsentStatus::NotRaised, now)
+            .await
+            .unwrap(),
+    );
+    let (_, ask_b) = held(
+        submit(&h, "t-overlap-b", ConsentStatus::NotRaised, now)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(ask_a.unwrap().parent_thread_id, "t-overlap-a");
+    assert_eq!(ask_b.unwrap().parent_thread_id, "t-overlap-b");
+    approve(&h, "t-overlap-a", now + Duration::seconds(5)).await;
+    approve(&h, "t-overlap-b", now + Duration::seconds(5)).await;
+    let collected = now + Duration::seconds(10);
+    let a = issued(
+        submit(
+            &h,
+            "t-overlap-a",
+            ConsentStatus::Approved(evidence(now + Duration::seconds(5))),
+            collected,
+        )
+        .await
+        .unwrap(),
+    );
+    let b = issued(
+        submit(
+            &h,
+            "t-overlap-b",
+            ConsentStatus::Approved(evidence(now + Duration::seconds(5))),
+            collected,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_ne!(a.grant.grant_id, b.grant.grant_id);
+
+    // `grant.issued` names its request's thread.
+    let thread_of = |id: String, rows: &[IndexRow]| {
+        rows.iter()
+            .find(|r| {
+                r.event.kind == HcpEventKind::GrantIssued
+                    && r.event.outcome == EventOutcome::Success
+                    && r.event.grant_id.as_ref().map(|g| g.to_string()) == Some(id.clone())
+            })
+            .and_then(|r| r.event.request_thread_id.clone())
+    };
+    let rows = h.index().await;
+    assert_eq!(
+        thread_of(a.grant.grant_id.to_string(), &rows).as_deref(),
+        Some("t-overlap-a")
+    );
+    assert_eq!(
+        thread_of(b.grant.grant_id.to_string(), &rows).as_deref(),
+        Some("t-overlap-b")
+    );
+
+    let origin = RequestOrigin::new(
+        Vid::new(ADMIN),
+        Some(Vid::new(ADMIN)),
+        Transport::Didcomm,
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        None,
+    );
+    let by = ManagementAuthority::from_enrolled_admin(&origin, &Vid::new(ADMIN)).unwrap();
+
+    // `hcp/audit/read` renders it in the event's `data`, and still validates.
+    let p: audit_read::Payload = serde_json::from_value(json!({})).unwrap();
+    let page = VtaHcp
+        .read_audit(&h.ctx(&origin, collected), &by, &p)
+        .await
+        .unwrap();
+    let page = serde_json::to_value(&page).unwrap();
+    let schema = vti_specs_hcp::schema_index::schema_for(
+        <audit_read::Response as trust_tasks_rs::Payload>::TYPE_URI,
+    )
+    .unwrap();
+    trust_tasks_rs::validate::against_schema(schema, &page).unwrap();
+    let issued_threads: Vec<(String, String)> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["eventType"] == "grant.issued")
+        .map(|e| {
+            (
+                e["grantId"].as_str().unwrap_or_default().to_owned(),
+                e["data"]["requestThreadId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        })
+        .collect();
+    assert!(issued_threads.contains(&(a.grant.grant_id.to_string(), "t-overlap-a".into())));
+    assert!(issued_threads.contains(&(b.grant.grant_id.to_string(), "t-overlap-b".into())));
+}

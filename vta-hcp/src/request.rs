@@ -875,7 +875,8 @@ async fn issue(
             &HcpEvent::new(HcpEventKind::GrantIssued, EventOutcome::Success)
                 .with_grant(&grant_id)
                 .with_client(&issuer)
-                .with_consent(evidence.modality.clone(), evidence.acr.clone()),
+                .with_consent(evidence.modality.clone(), evidence.acr.clone())
+                .with_request_thread(hold.key.thread_id.clone()),
         )
         .await?;
         if !stores.insert_grant(&record).await? {

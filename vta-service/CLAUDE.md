@@ -1543,7 +1543,7 @@ When adding a flow, add it here and a line to the root index.
   `hcp::HCP_APPROVER_SET`, the approver the `[hcp] management_client` or the
   one unrestricted admin, else `unavailable`), keyed by (`threadId`, `issuer`,
   payload digest), with `parentThreadId` = the held `threadId` and the six §5.1
-  effects. `hcp::consent_status` consumes the single-use consent grant (so two
+  effects. `grant.issued` names that thread (`requestThreadId`), so Keyring matches an approval to its grant. `hcp::consent_status` consumes the single-use consent grant (so two
   racing resubmissions get one grant); the decision handler hands the decision
   to the provider (`hcp::consent_decided` → `record_decision`, which registers
   the client) — never answer a hold from the policy gate's
