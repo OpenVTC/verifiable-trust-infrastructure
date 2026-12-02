@@ -2,7 +2,7 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
-## [0.49.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.48.0...vta-keyspaces-v0.49.0) — 2026-12-01
+## [0.50.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.48.0...vta-keyspaces-v0.50.0) — 2026-12-01
 
 
 ### Added

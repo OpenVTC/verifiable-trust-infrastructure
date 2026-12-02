@@ -2,6 +2,34 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.4.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-v0.3.0...vta-hcp-v0.4.0) — 2026-12-02
+
+
+### Added
+
+- **hcp**: Serve hcp/entries/get/0.3, purpose optional for the Management Client ([#2982](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2982))
+
+Pins hcp/entries/get 0.3 (dtgwg-trust-tasks-tf #1473) beside 0.1 and 0.2,
+  which the re-pin marks superseded, and serves it behind `hcp`.
+
+  - With no accessToken (the enrolled Management Client, DID-proven, by
+    entryId, through `tokenless_management`), `purpose` may be left out: it is
+    recorded on the context.read event when stated and never checked; absent,
+    the event carries no purpose (the suite's question 60).
+  - With a token, `purpose` is still required: a token request without one is
+    malformedRequest (`entry_ops::PURPOSE_WITH_TOKEN`); with one, 0.3 is 0.1.
+  - `HcpProvider::get_entry_managed` and `entry_ops::get_managed` take the 0.3
+    payload (purpose optional); 0.1 (by a management token) and 0.2 payloads
+    read as 0.3 and are answered in their own version's shape. These methods are
+    unreleased since #2969, so no `!`.
+  - Wiring: TASK_HCP_ENTRIES_GET_0_3, dispatch, KNOWN_FEATURE_GATED_URIS,
+    agent admission, event mapping, RETRY_SAFETY (ReadOnly), a conformance
+    witness, HCP_URIS and the guard's pinned count (19).
+  - Docs: hcp.md (the question-60 departure from HCP 5.2.2), hcp-plan.md,
+    hcp-tasks.md, the three CLAUDE.md files.
+
+
+
 ## [0.3.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-v0.2.0...vta-hcp-v0.3.0) — 2026-12-01
 
 
