@@ -55,7 +55,7 @@ use serde_json::{Map, Value, json};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
-use super::model::{CredentialPurpose, StoredCredential};
+use super::model::StoredCredential;
 use super::receive;
 
 /// Inputs to [`mint_sd_jwt_vc`].
@@ -242,35 +242,9 @@ fn ed25519_did_key_to_cnf_jwk(subject_did: &str) -> Result<Value, AppError> {
     Ok(Value::Object(jwk))
 }
 
-/// Best-effort mapping of a credential type tag onto the indexed
-/// [`CredentialPurpose`] taxonomy, used only by callers that want to classify
-/// a freshly minted credential. Mirrors the receive-side inference but is
-/// exposed here so a mint caller can label what it just issued.
-///
-/// (Kept private; the canonical store path is [`mint_and_store_sd_jwt_vc`],
-/// which reuses receive's own inference. This helper exists for the unit tests
-/// and any future mint-with-explicit-purpose path.)
-#[allow(dead_code)]
-fn purpose_for_vct(vct: &str) -> Option<CredentialPurpose> {
-    let lower = vct.to_ascii_lowercase();
-    if lower.contains("invitation") || lower.contains("invite") {
-        Some(CredentialPurpose::Invite)
-    } else if lower.contains("membership") {
-        Some(CredentialPurpose::Membership)
-    } else if lower.contains("role") {
-        Some(CredentialPurpose::Role)
-    } else if lower.contains("endorsement") {
-        Some(CredentialPurpose::Endorsement)
-    } else if lower.contains("personhood") {
-        Some(CredentialPurpose::Personhood)
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::model::{CredentialFormat, CredentialStatus};
+    use super::super::model::{CredentialFormat, CredentialPurpose, CredentialStatus};
     use super::super::storage;
     use super::*;
     use affinidi_sd_jwt::SdJwt;
@@ -637,18 +611,5 @@ mod tests {
         .unwrap();
         assert_eq!(by_type.len(), 1);
         assert_eq!(by_type[0].id, "minted-1");
-    }
-
-    #[test]
-    fn purpose_for_vct_maps_catalog() {
-        assert_eq!(
-            purpose_for_vct("InvitationCredential"),
-            Some(CredentialPurpose::Invite)
-        );
-        assert_eq!(
-            purpose_for_vct("x/RoleCredential"),
-            Some(CredentialPurpose::Role)
-        );
-        assert_eq!(purpose_for_vct("Mystery"), None);
     }
 }

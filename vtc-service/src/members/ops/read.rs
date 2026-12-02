@@ -13,7 +13,7 @@ use serde_json::Value as JsonValue;
 
 use vti_common::pagination::{Cursor, MAX_LIMIT, Paginated};
 
-use crate::acl::{VtcAclEntry, VtcRole, get_acl_entry, list_acl_entries};
+use crate::acl::{VtcAclEntry, VtcRole, get_acl_entry};
 use crate::error::{AppError, TaskError};
 use crate::members::{Disposition, Member, get_member};
 use crate::server::AppState;
@@ -379,20 +379,6 @@ pub(crate) async fn show_member(state: &AppState, did: &str) -> Result<MemberEnv
     Ok(MemberEnvelope {
         member: MemberResponse::from_pair(acl, member),
     })
-}
-
-/// Unused-listing helper kept to ensure `list_acl_entries` stays
-/// linked when the foundation PR's pruning passes try to flag it
-/// dead. Will be the production filter path once "list ACL
-/// without member metadata" arrives in Phase 2+.
-#[allow(dead_code)]
-pub(crate) async fn list_admin_dids(state: &AppState) -> Result<Vec<String>, AppError> {
-    let entries = list_acl_entries(&state.acl_ks).await?;
-    Ok(entries
-        .into_iter()
-        .filter(|e| e.admin.is_administrator())
-        .map(|e| e.did)
-        .collect())
 }
 
 /// `{ member: … }` — the shape `vtc/members/show/0.1` publishes. The row was

@@ -14,7 +14,6 @@
 //!   `success_response`, `error_response`).
 //! - Wire-shape error helpers used by the dispatcher itself
 //!   (`body_parse_error_response`, `method_not_found`).
-//! - `not_implemented_yet` placeholder for Phase 3 slice stubs.
 //!
 //! The answer-building helpers are thin wrappers over
 //! `vti_trust_task_server::reject` (#2571), shared with the VTC: only the
@@ -375,21 +374,6 @@ pub(super) fn silence() -> TrustTaskOutcome {
         body: Vec::new(),
         restart: false,
     }
-}
-
-/// Build a routed `task_failed` rejection for a URI we know about but
-/// haven't implemented yet. Kept available for Phase 3+ slices that
-/// land their match arms before the handler body — each new slice can
-/// stub via this helper, then replace with a real handler.
-#[allow(dead_code)]
-pub(super) fn not_implemented_yet(doc: TrustTask<Value>, reason: &str) -> TrustTaskOutcome {
-    reject_with(
-        &doc,
-        RejectReason::TaskFailed {
-            reason: reason.to_string(),
-            details: None,
-        },
-    )
 }
 
 /// Build an `unsupported_type` rejection for a type URI this VTA has never
