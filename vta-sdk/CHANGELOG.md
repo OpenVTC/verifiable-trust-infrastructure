@@ -2,6 +2,212 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.101.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.100.0...vta-sdk-v0.101.0) — 2026-12-02
+
+
+### Added
+
+- **vta**: Sign checkpoints over the audit log's hash chain ([#3001](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3001))
+
+The VTA's audit log is a hash chain, and an unkeyed one: anyone who can
+  write the store can restamp it after an edit, or cut its tail and leave a
+  shorter chain that still verifies. The VTC already signs checkpoints over its
+  log ([#708](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/708)); the VTA did not. Every HCP event is a row of this log, so the HCP
+  audit log stood at HCP 8.7's `hash-chained` level.
+
+- **hcp**: Serve hcp/import for the Management Client ([#2997](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2997))
+
+* feat(hcp)!: serve hcp/import for the Management Client
+
+  The Management Client loads an HCP export into the person's instance
+  (HCP 5.4.3), the counterpart of hcp/export ([#2979](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2979)), pulled forward from V2.
+
+  - Management Client only: DID-proven with no token, or a Management Client
+    token; a Context Client's token and a caller without the admin role are
+    permissionDenied.
+  - The whole export is read first, from the payload as received: a standing
+    rule with neither operators nor requires refuses the import with
+    malformedRequest and nothing written.
+  - One outcome per entry: a deleted entry (never reinstated) and an exact
+    duplicate are skipped; an id held with other content (never overwritten),
+    or an entry this VTA does not accept (entry 2.0, person-declared, no
+    evidence or relationships, and a record that renders as a complete Entry),
+    is rejected; the rest are imported with their version, assertion and
+    exported provenance (EntryAuthorRecord::Imported).
+  - categoryMap replacements record context.recategorized; standing rules and
+    directives are applied as the person's own under their own ids (rule.set,
+    directive.set), and a rule may end a grant as hcp/rules/set does.
+  - context.imported lists each entry's id and outcome; every event is recorded
+    before anything is written, failing closed. A dry run records and writes
+    nothing.
+
+  Breaking for vta-hcp: HcpEventKind::ContextImported changes the type of
+  HcpEventKind::ALL. HcpProvider::import has a default; EntryAuthorRecord and
+  HcpEvent are #[non_exhaustive].
+
+- **hcp**: Serve hcp/rules/{set,list,remove} and enforce standing rules ([#2992](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2992))
+
+The Management Client sets, lists and removes standing rules (HCP 6.3), by
+  its proof alone or with a Management Client token; a Context Client's token
+  is permissionDenied. ruleId, effect, setBy and createdAt are the provider's;
+  rule.set and rule.removed are recorded before the change, failing closed; an
+  unknown or removed ruleId is permissionDenied (question 27).
+
+  A rule binds from the moment it is set: the per-request check refuses a named
+  category it denies the grant's Client Operator and drops denied ones from a
+  query naming none; an entry any category of which is denied is withheld from
+  query, get, revise and withdraw; a live grant every category of which is
+  denied is revoked, grant.revoked recorded and its notice pushed. A new grant
+  never reaches a denied category, the consent checklist marks each excluded
+  one (HCP 6.1.6), and a request every category of which is denied is never
+  issued. The export now carries the rules.
+
+  The VTA records no client conformance claim (HCP 18.1), so a rule with
+  requires applies to every client of its operators; it issues no detail
+  carrying onwardSharing, so no notTo to extend. Rules live in hcp_directives
+  under rule:.
+
+  Breaking for vta-hcp: HcpEventKind::{RuleSet,RuleRemoved} change the type of
+  HcpEventKind::ALL.
+
+- **hcp**: Serve hcp/grants/list and hcp/directives/{list,remove} ([#2991](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2991))
+
+Pulled forward from V2 for Keyring, the Management Client.
+
+  hcp/grants/list/0.1 (HCP 9.4.6): the Management Client, DID-proven with no
+  token or with a Management Client token, is listed the person's grants with
+  the status asked for (active when none is), each with its status now
+  (revoked once tombstoned, expired past expiresAt), paged by an opaque cursor
+  bound to the status. A Context Client presenting its own token is listed its
+  own grant alone, delegation withheld (the suite's question 19), so the agent
+  is admitted to this task beside its others. Reading a list records no event.
+
+  hcp/directives/list/0.1 and hcp/directives/remove/0.1 (HCP 6.4, 9.4.15):
+  governance, the Management Client's. The list is every directive held,
+  oldest first. A removal records directive.removed (id, action, effect,
+  categories, operators, setBy; never the text) before the directive is
+  forgotten, failing closed; an unknown or already-removed directiveId is
+  permissionDenied (question 27).
+
+  Breaking for vta-hcp: HcpEventKind::DirectiveRemoved changes the type of
+  HcpEventKind::ALL. The new HcpProvider methods have defaults and
+  NotPermittedCause (non_exhaustive) gains UnknownDirective.
+
+- **hcp**: Serve hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes} for the Management Client ([#2990](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2990))
+
+* feat(hcp)!: serve hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes} for the Management Client
+
+  Pulled forward from V2 so Keyring can govern an entry it names by entryId:
+
+  - hard-delete (HCP 5.4.2): erases the entry and every version in one
+    compare-and-set batch; nothing returns it again (get, query, export); a
+    second hard delete is the same permissionDenied as an unknown entry.
+  - confirm (HCP 3.8, 4.7.3): appends a confirmation record (the person's own
+    subject.id as confirmedBy) to the current version; rejected sets the entry
+    deleted, confirmed sets it active; a Context Client's disclosure carries the
+    standing; a revision starts with none.
+  - set-categories (HCP 4.2.1, 4.5): replaces the categories whole; the grants
+    that reach the entry follow at once.
+  - restrict-purposes (HCP 4.2.6, 9.4.10): sets or removes the person's
+    narrowing (an empty list permits nothing, null removes it), honoured with
+    the asserter's list by query and get, and kept by a revision.
+
+  None of the three makes a new version; a stale expectedVersion is
+  hcp:versionConflict after the authorization checks. Each records
+  context.hardDeleted, context.confirmed, context.recategorized or
+  context.restricted before the change, failing closed. Governance: Keyring,
+  DID-proven with no token or with a management token; a Context Client's
+  token, a caller without the admin role and the agent are permissionDenied.
+
+  Breaking for vta-hcp: four HcpEventKind variants change the type of
+  HcpEventKind::ALL, and EntryRecord gains confirmations and
+  restricted_purposes (both default when absent, so stored rows read
+  unchanged). The provider methods have defaults.
+
+- **vta-sdk**: Keep the granter a key swap answers with, as SessionStore::granted_by ([#2985](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2985))
+
+A client handed a throwaway key is rotated onto its own key by
+  ensure_authenticated / connect (acl/swap-key/0.1). The swap answers with the
+  entry it moved, createdBy included and preserved exactly (VTI-CLT-029), but
+  rotate_key_over_client discarded it. The rotated DID cannot read its entry
+  back: it holds no admin or initiator role, so acl/show is refused, and whoami
+  does not carry createdBy. An agent that must check who granted its pairing
+  therefore had no way to learn it.
+
+  The session now records the answer's createdBy, and
+  SessionStore::granted_by(key) returns it. Session is private and the field is
+  serde-defaulted, so stored sessions read unchanged; nothing public changes
+  shape. A client that swaps its key itself already gets the whole entry from
+  VtaClient::swap_acl / swap_acl_for.
+
+
+
+### Security
+
+- **vta**: An ACL entry can limit which rooms it presents in ([#2993](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2993))
+
+* security(vta)!: an ACL entry can limit which rooms it presents in
+
+  An entry may name the rooms its subject presents or acts in as the person,
+  AclEntry::presentation_rooms, carried on the wire as
+  ext["org.openvtc.rooms"] on acl/grant/0.3 and acl/update/0.3. Absent is
+  every room, an array is only those rooms, and an empty array is no room,
+  never a wildcard; null on an update clears it.
+
+  The gate, room_member::require_room_in_scope, reads the stored entry on
+  every request and sits at each chokepoint that acts as a persona:
+  room_oracle::principals (rooms/keys/present, act) and room_member's
+  acting, acting_as and member_as (seal with signAsPrincipal and the member
+  tasks). rooms/keys/list leaves out-of-scope rooms out. A granter limited
+  to rooms can grant only a subset (VTI-ACL-053). pnm acl rooms sets it.
+
+- **rooms**: Raise an epoch floor only on the room admin's prune ([#2994](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2994))
+
+A floor makes a member's key holder discard keys for good, and until now it
+  was raised on a bare number: relayed by the member's client on
+  rooms/keys/chain/0.2, or served by whichever host the caller named on backfill
+  and catch-up. Nothing maps a room to its host, so a host's number is not the
+  room's decision (trust-tasks-tf #1477, EpochFloorAuthority).
+
+  Hosts keep each prune request exactly as received and serve it as
+  epochFloorAuthority on rooms/epoch/chain/0.3 (vti_rooms_host::dispatch_received).
+  The VTA raises its floor only on a verified authority: a prune of this room,
+  its proof made by its issuer, a chain from the room conferring admin at its
+  issuedAt, not withdrawn (vti_rooms_dtg::floor, room_group::verified_floor).
+  rooms/keys/chain/0.3 and rooms/keys/backfill/0.3 are served; 0.2 keeps rungs
+  and raises no floor; #2947's cap is removed; backfill and catch-up fetch with
+  epoch/chain 0.3, falling back to 0.2.
+
+
+
+### Chore
+
+- **vta-sdk,vti-common**: Remove dead legacy DIDComm protocol API ([#2987](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2987))
+
+Management moved to Trust Tasks, but vta-sdk still exported the
+  `firstperson.network/protocols/*/1.0` message-type constants and request
+  and result bodies of the old raw-DIDComm management protocols. Nothing
+  sends or routes them. A search of every local consumer (cierge, the
+  mediator, webvh service, trust registry, ENM, VGI, VTN, push gateway, the
+  browser plugin and the other Rust and JS/TS repos) found no references.
+
+  Removed from vta-sdk:
+  - the `protocols::protocol_management` module (40 services-management and
+    mediator-management constants)
+  - the 110 `firstperson.network` constants in `acl_management`,
+    `audit_management`, `context_management`, `did_management`,
+    `did_template_management`, `key_management`, `seed_management` and
+    `vta_management` (including `PROTOCOL_BASE` in each)
+  - the modules `acl_management::{get,list,delete}` and
+    `context_management::update_did`, which held only unused bodies
+  - `SwapAclBody`, `SwapAclResultBody`, `SwapKeyResponseBody`,
+    `UpdateAclResultBody`, `ChangeRoleResultBody`, `GetKeyResultBody`,
+    `GetContextResultBody`, `UpdateContextResultBody`, `ListDidsWebvhBody`,
+    `credential_exchange::PendingListBody` and
+    `protocol::EnableDidcommConflictBody`
+
+
+
 ## [0.100.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.99.0...vta-sdk-v0.100.0) — 2026-12-02
 
 

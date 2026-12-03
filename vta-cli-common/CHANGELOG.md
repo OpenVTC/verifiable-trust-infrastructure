@@ -2,6 +2,59 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.74.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.73.0...vta-cli-common-v0.74.0) — 2026-12-02
+
+
+### Added
+
+- **vta**: Sign checkpoints over the audit log's hash chain ([#3001](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3001))
+
+The VTA's audit log is a hash chain, and an unkeyed one: anyone who can
+  write the store can restamp it after an edit, or cut its tail and leave a
+  shorter chain that still verifies. The VTC already signs checkpoints over its
+  log ([#708](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/708)); the VTA did not. Every HCP event is a row of this log, so the HCP
+  audit log stood at HCP 8.7's `hash-chained` level.
+
+
+
+### Security
+
+- **vta**: An ACL entry can limit which rooms it presents in ([#2993](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2993))
+
+* security(vta)!: an ACL entry can limit which rooms it presents in
+
+  An entry may name the rooms its subject presents or acts in as the person,
+  AclEntry::presentation_rooms, carried on the wire as
+  ext["org.openvtc.rooms"] on acl/grant/0.3 and acl/update/0.3. Absent is
+  every room, an array is only those rooms, and an empty array is no room,
+  never a wildcard; null on an update clears it.
+
+  The gate, room_member::require_room_in_scope, reads the stored entry on
+  every request and sits at each chokepoint that acts as a persona:
+  room_oracle::principals (rooms/keys/present, act) and room_member's
+  acting, acting_as and member_as (seal with signAsPrincipal and the member
+  tasks). rooms/keys/list leaves out-of-scope rooms out. A granter limited
+  to rooms can grant only a subset (VTI-ACL-053). pnm acl rooms sets it.
+
+- **rooms**: Raise an epoch floor only on the room admin's prune ([#2994](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2994))
+
+A floor makes a member's key holder discard keys for good, and until now it
+  was raised on a bare number: relayed by the member's client on
+  rooms/keys/chain/0.2, or served by whichever host the caller named on backfill
+  and catch-up. Nothing maps a room to its host, so a host's number is not the
+  room's decision (trust-tasks-tf #1477, EpochFloorAuthority).
+
+  Hosts keep each prune request exactly as received and serve it as
+  epochFloorAuthority on rooms/epoch/chain/0.3 (vti_rooms_host::dispatch_received).
+  The VTA raises its floor only on a verified authority: a prune of this room,
+  its proof made by its issuer, a chain from the room conferring admin at its
+  issuedAt, not withdrawn (vti_rooms_dtg::floor, room_group::verified_floor).
+  rooms/keys/chain/0.3 and rooms/keys/backfill/0.3 are served; 0.2 keeps rungs
+  and raises no floor; #2947's cap is removed; backfill and catch-up fetch with
+  epoch/chain 0.3, falling back to 0.2.
+
+
+
 ## [0.73.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.72.0...vta-cli-common-v0.73.0) — 2026-12-02
 
 

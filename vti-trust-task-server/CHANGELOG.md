@@ -2,6 +2,36 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.23.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-trust-task-server-v0.22.0...vti-trust-task-server-v0.23.0) — 2026-12-02
+
+
+### Fixed
+
+- **hcp**: A hard delete survives a restore and a redelivery ([#2996](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2996))
+
+* fix(hcp): a hard delete survives a restore and a redelivery
+
+  HCP 5.4.2: a hard delete is permanent and the entry is never returned again,
+  by any operation. Two ways it came back, both recorded as divergences in
+  hcp.md §12 by #2990:
+
+  - A restore of a backup taken before the delete brought the entry back. The
+    delete now writes an `erased:<entryId>` marker (id only) in the same batch as
+    the erasure. A restore carries every marker id across its wipe in
+    `bootstrap` (the one keyspace it never wipes, so a crash after the wipe
+    re-runs with the ids in hand) and erases each restored copy again before the
+    store is read; the carry is dropped once the restore finishes.
+  - The duplicate-execution record kept, for the acceptance window, responses
+    that carried the entry. The delete now strips every stored hcp/* response
+    that names the entry, and every stored hcp/entries/query response (which
+    names entries only by a grant-scoped ref), keeping the record so nothing runs
+    twice: a redelivery is absorbed with no body. hcp/export is included;
+    erasure wins over its answer-the-original rule, recorded in §12.
+
+  vti-trust-task-server gains StoreAcceptedIds::forget_responses.
+
+
+
 ## [0.22.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-trust-task-server-v0.21.0...vti-trust-task-server-v0.22.0) — 2026-12-02
 
 

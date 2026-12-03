@@ -2,6 +2,80 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.77.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.76.0...vti-common-v0.77.0) — 2026-12-02
+
+
+### Added
+
+- **vta**: Sign checkpoints over the audit log's hash chain ([#3001](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3001))
+
+The VTA's audit log is a hash chain, and an unkeyed one: anyone who can
+  write the store can restamp it after an edit, or cut its tail and leave a
+  shorter chain that still verifies. The VTC already signs checkpoints over its
+  log ([#708](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/708)); the VTA did not. Every HCP event is a row of this log, so the HCP
+  audit log stood at HCP 8.7's `hash-chained` level.
+
+
+
+### Security
+
+- **vta**: An ACL entry can limit which rooms it presents in ([#2993](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2993))
+
+* security(vta)!: an ACL entry can limit which rooms it presents in
+
+  An entry may name the rooms its subject presents or acts in as the person,
+  AclEntry::presentation_rooms, carried on the wire as
+  ext["org.openvtc.rooms"] on acl/grant/0.3 and acl/update/0.3. Absent is
+  every room, an array is only those rooms, and an empty array is no room,
+  never a wildcard; null on an update clears it.
+
+  The gate, room_member::require_room_in_scope, reads the stored entry on
+  every request and sits at each chokepoint that acts as a persona:
+  room_oracle::principals (rooms/keys/present, act) and room_member's
+  acting, acting_as and member_as (seal with signAsPrincipal and the member
+  tasks). rooms/keys/list leaves out-of-scope rooms out. A granter limited
+  to rooms can grant only a subset (VTI-ACL-053). pnm acl rooms sets it.
+
+- **vta**: Provision agents without persona signing ([#2988](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2988))
+
+A template of kind ai-agent (ai-agent, ai-agent-peer) is a delegate acting
+  for the person: it signs with the keys minted into its own bundle. Its
+  administrator entry is now written with an explicit capability list, the
+  admin role less every persona-signing capability (sign, sign-sshsig,
+  sign-jws, sign-csr, sign-document, sign-trust-task), so the VTA's signing
+  oracle refuses it. Every other template kind keeps what its role implies,
+  and the application role's default is unchanged.
+
+
+
+### Chore
+
+- **vta-sdk,vti-common**: Remove dead legacy DIDComm protocol API ([#2987](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2987))
+
+Management moved to Trust Tasks, but vta-sdk still exported the
+  `firstperson.network/protocols/*/1.0` message-type constants and request
+  and result bodies of the old raw-DIDComm management protocols. Nothing
+  sends or routes them. A search of every local consumer (cierge, the
+  mediator, webvh service, trust registry, ENM, VGI, VTN, push gateway, the
+  browser plugin and the other Rust and JS/TS repos) found no references.
+
+  Removed from vta-sdk:
+  - the `protocols::protocol_management` module (40 services-management and
+    mediator-management constants)
+  - the 110 `firstperson.network` constants in `acl_management`,
+    `audit_management`, `context_management`, `did_management`,
+    `did_template_management`, `key_management`, `seed_management` and
+    `vta_management` (including `PROTOCOL_BASE` in each)
+  - the modules `acl_management::{get,list,delete}` and
+    `context_management::update_did`, which held only unused bodies
+  - `SwapAclBody`, `SwapAclResultBody`, `SwapKeyResponseBody`,
+    `UpdateAclResultBody`, `ChangeRoleResultBody`, `GetKeyResultBody`,
+    `GetContextResultBody`, `UpdateContextResultBody`, `ListDidsWebvhBody`,
+    `credential_exchange::PendingListBody` and
+    `protocol::EnableDidcommConflictBody`
+
+
+
 ## [0.76.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.75.0...vti-common-v0.76.0) — 2026-12-02
 
 
