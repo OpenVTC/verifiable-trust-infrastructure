@@ -437,36 +437,55 @@ impl HcpConfig {
         let failed = |e: Box<dyn std::error::Error>| {
             VtaError::DidcommTransport(format!("connecting the HCP client to {mediator}: {e}"))
         };
+        // The HCP client is long-running: a revocation notice or a held
+        // request's answer queued while it was away is delivered, not flushed
+        // unread (HCP 6.2.3).
+        let keep = vta_sdk::didcomm_session::ConnectOptions::keep_inbox();
         let session = match (&self.client, &self.hub) {
             (ClientSecrets::DidKey { did, key_multibase }, None) => {
-                DIDCommSession::connect(did, key_multibase, &self.vta_did, &mediator)
-                    .await
-                    .map_err(failed)?
+                DIDCommSession::connect_with_options(
+                    did,
+                    key_multibase,
+                    &self.vta_did,
+                    &mediator,
+                    keep,
+                )
+                .await
+                .map_err(failed)?
             }
             (ClientSecrets::DidKey { did, key_multibase }, Some(hub)) => {
-                DIDCommSession::connect_on(hub, did, key_multibase, &self.vta_did, &mediator)
-                    .await
-                    .map_err(failed)?
+                DIDCommSession::connect_on_with_options(
+                    hub,
+                    did,
+                    key_multibase,
+                    &self.vta_did,
+                    &mediator,
+                    keep,
+                )
+                .await
+                .map_err(failed)?
             }
             (ClientSecrets::Bundle(bundle), hub) => {
                 let secrets = vta_sdk::did_key::secrets_from_bundle(bundle).map_err(|e| {
                     VtaError::Validation(format!("the HCP client's secrets bundle: {e}"))
                 })?;
                 match hub {
-                    None => DIDCommSession::connect_with_secrets(
+                    None => DIDCommSession::connect_with_secrets_options(
                         &bundle.did,
                         secrets,
                         &self.vta_did,
                         &mediator,
+                        keep,
                     )
                     .await
                     .map_err(failed)?,
-                    Some(hub) => DIDCommSession::connect_with_secrets_on(
+                    Some(hub) => DIDCommSession::connect_with_secrets_on_options(
                         hub,
                         &bundle.did,
                         secrets,
                         &self.vta_did,
                         &mediator,
+                        keep,
                     )
                     .await
                     .map_err(failed)?,
