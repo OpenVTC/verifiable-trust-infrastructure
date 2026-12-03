@@ -263,6 +263,11 @@ checkpoints are built (`vta_audit::checkpoint`, HCP 8.7's
 
 **V3.**
 
+Before H4 or H5 starts, read [hcp-mcp-binding.md](hcp-mcp-binding.md): HCP 18.3
+requires Provider Interop (HTTP Binding + OAuth) of any provider accepting clients
+another operator runs, so MCP alone does not give today's VTA an honest claim. It
+sets out the three routes to a discovery document and the decisions they need.
+
 | Phase | Scope | Runnable demo | Conformance at the end |
 |---|---|---|---|
 | H3, profiles | Delegated Authorization (an HCP capability, not an ACL entry); VC Evidence (`eddsa-rdfc-2022`, pinned contexts, W3C vectors, status); Memory Manager (the VTA then accepts `model-inferred`) | A guardian and a child; credentials as evidence; agent-inferred memories | + the three profiles |
