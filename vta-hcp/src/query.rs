@@ -30,6 +30,8 @@
 //!   disclosed, failing closed, with each entry's id, version and `useUntil`
 //!   and the `ref`s given; never the query text (HCP 8.2).
 
+#![allow(deprecated)] // an entry's write is create 0.1's shape, which 0.2 adds only request metadata to.
+
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};

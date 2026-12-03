@@ -30,6 +30,8 @@
 //! The token a grant answers with is the client's to keep out of logs and model
 //! context (HCP 10.5); nothing here logs a payload or a response.
 
+#![allow(deprecated)] // the client sends create 0.1, still served, until it moves to 0.2.
+
 use std::time::Duration;
 
 use serde::Serialize;

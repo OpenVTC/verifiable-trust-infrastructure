@@ -425,11 +425,37 @@ by raising a count or growing an allowlist.
     `vta-service/src/trust_tasks/{hcp,hcp_tests,mod,conformance}.rs`,
     `vta-sdk/src/{trust_tasks,retry_safety}.rs`, `vti-mcp-common/src/guard.rs`.
 
+- [x] **H0 — a write states its purpose; completion-only answers (HCP 324c4ee).** *(V1, 2026-12-02. `vta_hcp::entries::{create_0_2, withheld, completion}`, `vta_hcp::entry_ops::{revise_0_3, withdraw_0_3, revise_managed_0_3, withdraw_managed_0_3}`, `check::Demand::{write_for, write_any_for}`, `trust_tasks::hcp::{handle_entries_create_0_2, handle_entries_revise_0_3, handle_entries_withdraw_0_3, handle_import_0_2, completion_on_replay}`; dtgwg-trust-tasks-tf #1492, questions 70 and 71.)*
+  - Acceptance: `entries/create/0.2`, `entries/{revise,withdraw}/0.3` and
+    `import/0.2` are served beside their superseded predecessors, which answer
+    as before. `purpose` is required on the three writes and recorded on their
+    `context.*` event; a client's write is checked under it
+    (`permissionDenied` outside the grant), the Management Client's is not
+    (question 70). A committed write whose result may not be released — the
+    grant ended by the commit, or no `read` on the entry's categories — is
+    answered by the completion-only result (HCP 5.6); a re-delivered create
+    0.2 or revise 0.3 at or after its disclosure's `useUntil` is too, whether
+    create's own redelivery path or the spine's duplicate-execution record
+    answers it (question 71). Import 0.2 is 0.1 read both ways; chunked
+    finalize stages a valid 0.2 result.
+  - Tests: `vta-hcp` `hcp_324c4ee_tests` (purpose required, checked, recorded;
+    question 70; completion for a write-only grant, a revocation, revise and
+    withdraw as the grant ends, and question 71 at and after `useUntil`; the
+    completion result valid for every new version; create 0.1 unchanged);
+    spine `hcp_question_70_*`, `hcp_question_71_*`, `hcp_6_1_5_2_*`,
+    `hcp_import_0_2_*`, `the_superseded_create_0_1_is_unchanged`.
+  - Files: `vti-specs-hcp` (the four pins; #1492's in-place changes to the
+    earlier bundles), `vta-hcp/src/{lib,check,entries,entry_ops,provider,
+    vta_provider,hcp_324c4ee_tests}.rs`,
+    `vta-service/src/trust_tasks/{hcp,hcp_transfer,hcp_tests,mod,conformance}.rs`,
+    `vta-sdk/src/{trust_tasks,retry_safety}.rs`, `vti-mcp-common/src/guard.rs`.
+
 - [x] **A8 — Spine wiring.**
   - Acceptance: with the feature, discovery lists the six served `hcp/*`
     (seven since A7, thirteen since H1, fourteen with export, seventeen with the
     three 0.2 entry tasks, eighteen with `entries/get/0.3`, twenty-two with
-    the four entry governance tasks)
+    the four entry governance tasks, and four more with HCP 324c4ee's
+    `entries/create/0.2`, `entries/{revise,withdraw}/0.3` and `import/0.2`)
     tasks, and without it none; `hcp/grants/revoked` has a `TASK_*` const and
     is not served; `hcp/*` over REST is refused; a missing proof is refused;
     the agent-sent tasks are admitted with no ACL entry only through

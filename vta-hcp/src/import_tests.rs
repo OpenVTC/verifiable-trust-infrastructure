@@ -1,6 +1,8 @@
 //! `hcp/import` (HCP 5.4.3): the Management Client loads an export. Every
 //! response is validated against its pinned schema.
 
+#![allow(deprecated)] // the superseded versions are still served and still tested.
+
 use chrono::Utc;
 use serde_json::{Value, json};
 

@@ -4,6 +4,8 @@
 //! validated against its pinned schema; every refusal asserts the wire code
 //! and the typed error (the spine records the row, `hcp_tests.rs`).
 
+#![allow(deprecated)] // the superseded versions are still served and still tested.
+
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use trust_tasks_rs::StandardCode;

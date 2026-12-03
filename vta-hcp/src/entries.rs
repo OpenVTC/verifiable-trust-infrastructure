@@ -52,6 +52,8 @@
 //! Context Client (HCP 7.4), and the whole `Entry`, with the provider-assigned
 //! members, for the Management Client (HCP 5.2.3).
 
+#![allow(deprecated)] // create 0.1 is superseded by 0.2 and still served; 0.2 runs through it.
+
 use chrono::{DateTime, Duration, Timelike, Utc};
 use serde_json::{Value, json};
 
@@ -63,7 +65,7 @@ use crate::model::{EntryAuthorRecord, EntryRecord, GrantId};
 use crate::policy::NO_ENDPOINT_USE_UNTIL;
 use crate::provider::EntryAuthor;
 use crate::refs::{disclosure_ref, entry_id_for_write};
-use crate::wire::entries_create;
+use crate::wire::{entries_create, entries_create_0_2};
 
 /// The one `schema` an HCP 2.0-draft-3 create takes (HCP 4.2, 4.3).
 pub const ENTRY_SCHEMA: &str = "https://hcp.example/spec/entry/2.0";
@@ -382,6 +384,133 @@ pub async fn create(
     author: EntryAuthor,
     payload: entries_create::Payload,
 ) -> Result<entries_create::Response, HcpError> {
+    let created = create_at(ctx, author, payload, None).await?;
+    respond(ctx, &created.record, created.grant.as_ref()).await
+}
+
+/// [`HcpProvider::create_entry_0_2`](crate::HcpProvider::create_entry_0_2):
+/// `hcp/entries/create/0.2` (HCP 2.0-draft-3 at 324c4ee). As 0.1, and:
+/// `purpose` is request metadata, never stored, recorded on
+/// `context.created` (HCP 8.1, 8.2), checked against the grant by the spine
+/// (`Demand::write_for`, HCP 6.1.5.2) and, from the Management Client,
+/// recorded but not checked (the suite's question 70); and the answer is
+/// HCP's completion-only result where the create committed but its ordinary
+/// result can no longer be released ([`withheld`], HCP 5.6; question 71).
+pub async fn create_0_2(
+    ctx: &HcpCtx<'_>,
+    author: EntryAuthor,
+    payload: entries_create_0_2::Payload,
+) -> Result<entries_create_0_2::Response, HcpError> {
+    let purpose = payload.purpose.0.clone();
+    let earlier: entries_create::Payload = without_purpose(&payload)?;
+    let created = create_at(ctx, author, earlier, Some(purpose)).await?;
+    if let Some(g) = &created.grant {
+        let until = use_until(created.record.created_at, g.expires_at());
+        if withheld(
+            ctx,
+            g,
+            &created.record.categories(),
+            created.redelivered,
+            until,
+        )
+        .await?
+        {
+            return completion();
+        }
+    }
+    let response = respond(ctx, &created.record, created.grant.as_ref()).await?;
+    reread(&response, "create 0.2 response")
+}
+
+/// The completion-only result (HCP 5.6): `{ "completion": { "outcome":
+/// "committed", "representation": "not-included" } }`, alone. It says only
+/// that the operation committed: no identifier, version, timestamp or content.
+pub(crate) fn completion<T: serde::de::DeserializeOwned>() -> Result<T, HcpError> {
+    reread(
+        &json!({ "completion": { "outcome": "committed", "representation": "not-included" } }),
+        "completion-only result",
+    )
+}
+
+/// `value` read as `T` (a later version of a task whose members it fits).
+pub(crate) fn reread<T: serde::de::DeserializeOwned>(
+    value: &impl serde::Serialize,
+    what: &str,
+) -> Result<T, HcpError> {
+    serde_json::to_value(value)
+        .and_then(serde_json::from_value)
+        .map_err(|e| HcpError::Internal(format!("{what}: {e}")))
+}
+
+/// A later version's payload, less its request-only `purpose`, read as the
+/// earlier version's: the two differ only in it (HCP at 324c4ee), and
+/// `purpose` is never stored as an entry member.
+pub(crate) fn without_purpose<T: serde::de::DeserializeOwned>(
+    payload: &impl serde::Serialize,
+) -> Result<T, HcpError> {
+    let mut v =
+        serde_json::to_value(payload).map_err(|e| HcpError::Internal(format!("payload: {e}")))?;
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("purpose");
+    }
+    serde_json::from_value(v).map_err(|e| HcpError::Internal(format!("earlier payload: {e}")))
+}
+
+/// Whether a committed write's ordinary result can no longer be released to
+/// `grant`'s client under current authority (HCP 5.6), so it is answered with
+/// the completion-only result instead:
+///
+/// - a re-delivered document at or after the original disclosure's
+///   `useUntil` (`until`; HCP 7.6, 9.6, the suite's question 71);
+/// - the grant revoked or expired since the per-request check;
+/// - the client never had read authority over the entry: no detail of the
+///   grant gives `read` on any of its `categories` (HCP 5.6, "or the client
+///   never had read authority").
+///
+/// The Management Client is never withheld its own write: it reads every
+/// entry in every state (HCP 4.2.4).
+pub(crate) async fn withheld(
+    ctx: &HcpCtx<'_>,
+    grant: &VerifiedGrant,
+    categories: &[String],
+    redelivered: bool,
+    until: DateTime<Utc>,
+) -> Result<bool, HcpError> {
+    let now = ctx.now();
+    if redelivered && now >= until {
+        return Ok(true);
+    }
+    if ctx.stores().tombstone(&grant.grant_id()).await?.is_some()
+        || grant.expires_at().is_some_and(|e| now >= e)
+    {
+        return Ok(true);
+    }
+    let reads = grant.record().grant.access.iter().any(|d| {
+        d.actions.iter().any(|a| a.to_string() == "read")
+            && d.categories
+                .iter()
+                .any(|c| categories.iter().any(|x| x == c.as_str()))
+    });
+    Ok(!reads)
+}
+
+/// A create, committed (or found already committed by a re-delivery),
+/// before it is answered in either version's shape.
+struct Created {
+    record: EntryRecord,
+    grant: Option<VerifiedGrant>,
+    /// The document was already executed: this is a re-delivery.
+    redelivered: bool,
+}
+
+/// The create both versions share; `purpose` (0.2) is recorded on
+/// `context.created`, never stored.
+async fn create_at(
+    ctx: &HcpCtx<'_>,
+    author: EntryAuthor,
+    payload: entries_create::Payload,
+    purpose: Option<String>,
+) -> Result<Created, HcpError> {
     let (author_rec, grant, person) = match author {
         EntryAuthor::Grant(g) => (
             EntryAuthorRecord::Client {
@@ -415,6 +544,9 @@ pub async fn create(
         let mut ev = HcpEvent::denied(HcpEventKind::ContextCreated, &err)
             .with_client(ctx.origin().sender())
             .with_categories(categories.clone());
+        if let Some(p) = &purpose {
+            ev = ev.with_purpose(p.clone());
+        }
         if let Some(g) = &grant_id {
             ev = ev.with_grant(g);
         }
@@ -458,7 +590,11 @@ pub async fn create(
         if !same {
             return refuse(HcpError::IdConflict).await;
         }
-        return respond(ctx, &existing, grant.as_ref()).await;
+        return Ok(Created {
+            record: existing,
+            grant,
+            redelivered: true,
+        });
     }
 
     // Audit before the state change, failing closed (VTI-AUD-003).
@@ -475,6 +611,9 @@ pub async fn create(
     if let Some(p) = &person {
         ev = ev.with_subject(p);
     }
+    if let Some(p) = &purpose {
+        ev = ev.with_purpose(p.clone());
+    }
     events::record(ctx, &ev).await?;
     let record = EntryRecord::new(id.clone(), write, author_rec, ctx.now());
     if !ctx.stores().insert_entry(&record).await? {
@@ -484,7 +623,15 @@ pub async fn create(
             .entry(&id)
             .await?
             .ok_or_else(|| HcpError::Internal("entry vanished after a collision".into()))?;
-        return respond(ctx, &existing, grant.as_ref()).await;
+        return Ok(Created {
+            record: existing,
+            grant,
+            redelivered: true,
+        });
     }
-    respond(ctx, &record, grant.as_ref()).await
+    Ok(Created {
+        record,
+        grant,
+        redelivered: false,
+    })
 }

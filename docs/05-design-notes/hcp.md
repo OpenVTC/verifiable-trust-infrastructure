@@ -463,6 +463,36 @@ token (`vta_hcp::management`):
   0.1. This departs from HCP 5.2.2, which lists `purpose` as required on every
   get; the suite records the departure as question 60, still with the HCP
   editors. 0.1, 0.2 and 0.3 are all served; 0.1 and 0.2 are superseded.
+- **A write states its purpose; a committed write may be answered by
+  completion alone** (HCP 324c4ee, dtgwg-trust-tasks-tf #1492:
+  `hcp/entries/create/0.2`, `hcp/entries/{revise,withdraw}/0.3`,
+  `hcp/import/0.2`, served beside their superseded predecessors, which are
+  unchanged). `purpose` is required on create, revise and withdraw and is
+  recorded on `context.created`, `context.revised` and `context.withdrawn`. A
+  Context Client's write is checked under it, as a read is (HCP 6.1.5.2:
+  `check::Demand::write_for` on every category a create writes,
+  `Demand::write_any_for` for a revise or withdraw; a purpose the grant does
+  not approve is `permissionDenied`). The Management Client's — tokenless, or
+  by a Management Client token — is recorded and not checked: it acts under
+  no grant (question 70). Where the write committed but its ordinary result
+  may no longer be released, the answer is the completion-only result
+  (`{"completion":{"outcome":"committed","representation":"not-included"}}`,
+  HCP 5.6, `entries::withheld`): the grant was revoked or expired by the
+  commit, or the client holds no `read` on the entry's categories (a
+  write-only grant); a withdrawal, which discloses nothing, is withheld only
+  for the ended grant. Question 71: a re-delivered create 0.2 or revise 0.3
+  whose saved response discloses the entry is never replayed at or after that
+  disclosure's `useUntil` — create's own redelivery path
+  (`entries::create_0_2`) and the spine's duplicate-execution record
+  (`hcp::completion_on_replay`, consulted before a recorded response is
+  replayed) both answer completion instead. A response with no `useUntil`
+  (the Management Client's whole entry) is replayed as saved. An import is
+  only the Management Client's, so import 0.2 is 0.1 read both ways; a
+  chunked `hcp/import/finalize`, which now runs "exactly as" import 0.2,
+  stages 0.1's `outcomes`, which is a valid 0.2 result. The provider methods
+  (`create_entry_0_2`, `revise_entry_0_3`, `withdraw_entry_0_3` and their
+  `_managed_0_3` forms) default to `internalError`, so no other implementation
+  breaks.
 
 ### 4.5 Configuration (`[hcp]`)
 

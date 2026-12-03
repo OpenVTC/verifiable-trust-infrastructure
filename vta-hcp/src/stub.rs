@@ -35,6 +35,8 @@
 //! Every fixture validates against its task's pinned response schema
 //! (`stub_fixtures_validate_against_their_pinned_schemas`).
 
+#![allow(deprecated)] // the stub serves the superseded versions, still served.
+
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Timelike, Utc};
 

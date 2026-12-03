@@ -6511,7 +6511,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
 /// handlers answer with until A3–A6), the grant response a raw grant with the
 /// token the handler copies out.
 #[cfg(feature = "hcp")]
-#[allow(deprecated)] // entries/{get,revise,withdraw}/0.1: superseded by 0.2, still served
+#[allow(deprecated)] // entries/{get,revise,withdraw}/0.1 and 0.2, create/0.1 and import/0.1: superseded, still served
 fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
     use specs::hcp;
     use vta_hcp::stub::fixtures;
@@ -6613,13 +6613,31 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
         (
             uris::TASK_HCP_ENTRIES_CREATE_0_1,
             (
-                entry,
+                entry.clone(),
                 parses::<hcp::entries::create::v0_1::Payload>,
                 validates::<hcp::entries::create::v0_1::Payload>,
             ),
             (
                 to_v(fixtures::create_response("ref-1", &cats, until).expect("create fixture")),
                 parses::<hcp::entries::create::v0_1::Response>,
+            ),
+        ),
+        // 0.2 (HCP 324c4ee): `purpose` required; the answer may be the
+        // completion-only result (HCP 5.6).
+        (
+            uris::TASK_HCP_ENTRIES_CREATE_0_2,
+            (
+                {
+                    let mut e = entry;
+                    e["purpose"] = json!(PURPOSE);
+                    e
+                },
+                parses::<hcp::entries::create::v0_2::Payload>,
+                validates::<hcp::entries::create::v0_2::Payload>,
+            ),
+            (
+                to_v(fixtures::create_response("ref-1", &cats, until).expect("create fixture")),
+                parses::<hcp::entries::create::v0_2::Response>,
             ),
         ),
         (
@@ -6844,6 +6862,39 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 parses::<hcp::entries::withdraw::v0_2::Response>,
             ),
         ),
+        // 0.3 (HCP 324c4ee): `purpose` required, recorded for the Management
+        // Client and not checked (question 70); the answer may be the
+        // completion-only result (HCP 5.6).
+        (
+            uris::TASK_HCP_ENTRIES_REVISE_0_3,
+            (
+                json!({
+                    "entryId": fixtures::ENTRY_ID,
+                    "expectedVersion": 1,
+                    "content": { "profile": fixtures::TEXT_PROFILE, "value": "Vegan" },
+                    "reason": "The person corrected it.",
+                    "purpose": PURPOSE,
+                }),
+                parses::<hcp::entries::revise::v0_3::Payload>,
+                validates::<hcp::entries::revise::v0_3::Payload>,
+            ),
+            (
+                json!({ "entry": disclosure }),
+                parses::<hcp::entries::revise::v0_3::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_ENTRIES_WITHDRAW_0_3,
+            (
+                json!({ "entryId": fixtures::ENTRY_ID, "reason": "Forget it.", "purpose": PURPOSE }),
+                parses::<hcp::entries::withdraw::v0_3::Payload>,
+                validates::<hcp::entries::withdraw::v0_3::Payload>,
+            ),
+            (
+                json!({ "completion": { "outcome": "committed", "representation": "not-included" } }),
+                parses::<hcp::entries::withdraw::v0_3::Response>,
+            ),
+        ),
         (
             uris::TASK_HCP_GRANTS_READ_OWN_0_1,
             (
@@ -6967,6 +7018,31 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                     { "id": fixtures::ENTRY_ID, "outcome": "rejected", "reason": "id held with different content" },
                 ], "dryRun": true }),
                 parses::<hcp::import::v0_1::Response>,
+            ),
+        ),
+        // 0.2 (HCP 324c4ee): 0.1's request; a non-dry-run result may be the
+        // completion-only one (HCP 5.6).
+        (
+            uris::TASK_HCP_IMPORT_0_2,
+            (
+                json!({ "dryRun": true, "export": {
+                    "@context": ["https://hcp.example/contexts/v2"],
+                    "type": "ContextExport",
+                    "schema": "https://hcp.example/spec/export/2.0",
+                    "subject": { "id": "urn:x:subject" },
+                    "exportedBy": "did:key:z6MkProvider",
+                    "exportedAt": TS,
+                    "entries": [],
+                    "rules": [],
+                }}),
+                parses::<hcp::import::v0_2::Payload>,
+                validates::<hcp::import::v0_2::Payload>,
+            ),
+            (
+                json!({ "outcomes": [
+                    { "id": fixtures::ENTRY_ID, "outcome": "rejected", "reason": "id held with different content" },
+                ], "dryRun": true }),
+                parses::<hcp::import::v0_2::Response>,
             ),
         ),
         (

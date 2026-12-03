@@ -42,11 +42,11 @@ use crate::provider::{
 use crate::rules::RuleSetOutcome;
 use crate::wire::{
     audit_read, directives_list, directives_remove, directives_set, disclosures_summary,
-    entries_confirm, entries_create, entries_get, entries_get_0_3, entries_hard_delete,
-    entries_query, entries_restrict_purposes, entries_revise, entries_revise_0_2,
-    entries_set_categories, entries_withdraw, entries_withdraw_0_2, export, grants_list,
-    grants_read_own, grants_relinquish, grants_revoke, import, rules_list, rules_remove, rules_set,
-    shares_report,
+    entries_confirm, entries_create, entries_create_0_2, entries_get, entries_get_0_3,
+    entries_hard_delete, entries_query, entries_restrict_purposes, entries_revise,
+    entries_revise_0_2, entries_revise_0_3, entries_set_categories, entries_withdraw,
+    entries_withdraw_0_2, entries_withdraw_0_3, export, grants_list, grants_read_own,
+    grants_relinquish, grants_revoke, import, rules_list, rules_remove, rules_set, shares_report,
 };
 
 /// The VTA's HCP provider: one task module per method group.
@@ -81,6 +81,7 @@ impl HcpProvider for VtaHcp {
         crate::query::query(ctx, grant, payload).await
     }
 
+    #[allow(deprecated)] // the superseded version, still served beside its successor.
     async fn create_entry(
         &self,
         ctx: &HcpCtx<'_>,
@@ -174,6 +175,7 @@ impl HcpProvider for VtaHcp {
         crate::entry_ops::get_managed(ctx, by, payload).await
     }
 
+    #[allow(deprecated)] // the superseded version, still served beside its successor.
     async fn revise_entry_managed(
         &self,
         ctx: &HcpCtx<'_>,
@@ -183,6 +185,7 @@ impl HcpProvider for VtaHcp {
         crate::entry_ops::revise_managed(ctx, by, payload).await
     }
 
+    #[allow(deprecated)] // the superseded version, still served beside its successor.
     async fn withdraw_entry_managed(
         &self,
         ctx: &HcpCtx<'_>,
@@ -190,6 +193,51 @@ impl HcpProvider for VtaHcp {
         payload: &entries_withdraw_0_2::Payload,
     ) -> Result<entries_withdraw_0_2::Response, HcpError> {
         crate::entry_ops::withdraw_managed(ctx, by, payload).await
+    }
+
+    async fn create_entry_0_2(
+        &self,
+        ctx: &HcpCtx<'_>,
+        author: EntryAuthor,
+        payload: entries_create_0_2::Payload,
+    ) -> Result<entries_create_0_2::Response, HcpError> {
+        crate::entries::create_0_2(ctx, author, payload).await
+    }
+
+    async fn revise_entry_0_3(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &entries_revise_0_3::Payload,
+    ) -> Result<entries_revise_0_3::Response, HcpError> {
+        crate::entry_ops::revise_0_3(ctx, grant, payload).await
+    }
+
+    async fn withdraw_entry_0_3(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &entries_withdraw_0_3::Payload,
+    ) -> Result<entries_withdraw_0_3::Response, HcpError> {
+        crate::entry_ops::withdraw_0_3(ctx, grant, payload).await
+    }
+
+    async fn revise_entry_managed_0_3(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &entries_revise_0_3::Payload,
+    ) -> Result<entries_revise_0_3::Response, HcpError> {
+        crate::entry_ops::revise_managed_0_3(ctx, by, payload).await
+    }
+
+    async fn withdraw_entry_managed_0_3(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &entries_withdraw_0_3::Payload,
+    ) -> Result<entries_withdraw_0_3::Response, HcpError> {
+        crate::entry_ops::withdraw_managed_0_3(ctx, by, payload).await
     }
 
     async fn read_own_grant(
@@ -227,6 +275,7 @@ impl HcpProvider for VtaHcp {
         crate::export::export(ctx, by, payload).await
     }
 
+    #[allow(deprecated)] // the superseded version, still served beside its successor.
     async fn import(
         &self,
         ctx: &HcpCtx<'_>,

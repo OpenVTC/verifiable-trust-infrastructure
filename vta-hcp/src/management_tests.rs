@@ -4,6 +4,8 @@
 //! `hcp/entries/{get,revise,withdraw}` by `entryId`. Every response is
 //! validated against its pinned schema.
 
+#![allow(deprecated)] // the superseded versions are still served and still tested.
+
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 
