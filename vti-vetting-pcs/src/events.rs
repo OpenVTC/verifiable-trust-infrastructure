@@ -47,7 +47,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     ProtoError,
-    scheme::{Base, E, Id, Hvk, Open, dec, enc, key_text, point_from_text, point_text},
+    scheme::{Base, E, Hvk, Id, Open, dec, enc, key_text, point_from_text, point_text},
 };
 
 /// The suite an event attestation is made under: the same primitives as hidden vetting.

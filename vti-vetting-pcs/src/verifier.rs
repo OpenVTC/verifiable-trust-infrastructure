@@ -35,7 +35,7 @@ use vta_sdk::{
 use crate::{
     ProtoError,
     meta::{ProofContext, StatementMeta, id_binding},
-    scheme::{Bk, CheckedHvk, Fr, Id, Hvk, Pcreds, pcreds, point_text, scalar_text},
+    scheme::{Bk, CheckedHvk, Fr, Hvk, Id, Pcreds, pcreds, point_text, scalar_text},
     token::{SpendOutcome, TokenSpend, TokenVerifier},
 };
 

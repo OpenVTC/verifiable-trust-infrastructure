@@ -14,7 +14,7 @@ use predicate_credential_system::pcreds::{AttestationStatement, Backend};
 use crate::{
     VotingError,
     election::Election,
-    scheme::{Bk, CheckedHvk, Fr, Open, VotingParams},
+    scheme::{Bk, CastPoint, CheckedHvk, Open, VotingParams},
     voter::Cast,
 };
 
@@ -113,7 +113,7 @@ pub struct BallotBox<S> {
     hvk: CheckedHvk,
     election: Election,
     /// `x_E`, the point every cast of this election attests at.
-    point: Fr,
+    point: CastPoint,
     revote: Revote,
     store: S,
 }

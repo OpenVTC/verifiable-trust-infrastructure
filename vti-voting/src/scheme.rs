@@ -37,6 +37,9 @@ pub fn open(community: &str) -> Result<Pcreds, VotingError> {
     Ok(Pcreds::setup(&deployment_label(community))?)
 }
 
+/// `x_E`, the point a cast's tag is taken at ([`VotingParams::cast_point`]).
+pub type CastPoint = <Bk as predicate_credential_system::pcreds::Backend>::Point;
+
 /// The registrar's policy: no request ever meets it, so every ticket is a root admission.
 pub(crate) fn policy() -> Policy {
     Policy::threshold(usize::MAX).expect("a nonzero threshold")
@@ -105,7 +108,9 @@ impl VotingParams {
     ///
     /// # Errors
     /// [`VotingError::Pcs`] if a point cannot be derived.
-    pub fn cast_point(&self, election: &Election) -> Result<Fr, VotingError> {
-        Ok(self.open.recipient_point(self.hvk.vk(), &election.point()?)?)
+    pub fn cast_point(&self, election: &Election) -> Result<CastPoint, VotingError> {
+        Ok(self
+            .open
+            .recipient_point(self.hvk.vk(), &election.point()?)?)
     }
 }

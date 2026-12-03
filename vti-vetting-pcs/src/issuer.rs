@@ -43,7 +43,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ProtoError,
-    scheme::{Bk, Id, Hvk, Pcreds, Tvk, enc, enrolment_ssid, keys_text, pcreds, period_of, point_text},
+    scheme::{
+        Bk, Hvk, Id, Pcreds, Tvk, enc, enrolment_ssid, keys_text, pcreds, period_of, point_text,
+    },
     token::{TokenIssuer, TokenRequest, TokenVerifier},
 };
 
