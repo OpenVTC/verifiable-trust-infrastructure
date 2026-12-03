@@ -103,8 +103,9 @@ function PasskeyHint({
       {!signedInWithPasskey && !canUseWallet && (
         <>
           {" "}
-          If you signed in with your wallet and have no passkey to hand, open the
-          console in a browser that has the VTA wallet extension and approve there.
+          If you signed in with your wallet and your step-up approver is in your
+          wallet app, the confirmation shows a code to scan with it instead. Or open
+          the console in a browser that has the VTA wallet extension and approve there.
         </>
       )}
     </p>

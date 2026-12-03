@@ -812,7 +812,9 @@ When adding a flow, add it here and a line to the root index.
   beside the inline request — a 16-byte handle naming the pending step-up, the
   inline request and the operation **as received** (`handoff:<handle>` in
   `step_up_marks`, its expiry the pending mark's). The party refused (a
-  delegated key, `vtc-mcp`) shows the subject a `step-up` link; their wallet
+  delegated key, `vtc-mcp`, or the console when it holds no factor the request
+  accepts — `signed-act.ts`'s `handOffToWallet`, the link built byte for byte as
+  `vtc_client::step_up::link`) shows the subject a `step-up` link; their wallet
   reads it with a fresh `did:key` and gets the request as a document this
   community signs to the subject, plus the operation. Keep: the read takes the
   row atomically, is answered at most once, and every unanswerable handle
@@ -823,7 +825,9 @@ When adding a flow, add it here and a line to the root index.
 - **Code**: `vtc-service/src/acl/{bound_step_up,approver}.rs`,
   `vtc-service/src/step_up_approver.rs`,
   `vtc-service/src/trust_tasks/{step_up_approver_tasks,step_up_handoff_tasks}.rs`,
-  `vtc-client/src/step_up.rs` (the link a refused party builds).
+  `vtc-client/src/step_up.rs` (the link a refused party builds),
+  `admin-ui/src/lib/{bound-step-up,signed-act}.ts` and
+  `admin-ui/src/components/StepUpHandoff.tsx` (the console's).
 - **Docs**: `docs/03-vtc/admin-access.md` §3.1,
   `docs/05-design-notes/vtc-approver-step-up.md`.
 
