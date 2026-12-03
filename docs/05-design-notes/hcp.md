@@ -155,6 +155,7 @@ in more detail; `vta-service/CLAUDE.md` ("HCP provider") keeps the spine's.
 | A8 | Discovery lists the seven served tasks (six in V0, `directives/set` with A7) with the feature and none without; `vta_call` refuses `hcp/*` (§9.4) | `trust_tasks::hcp_tests::hcp_9_4_*`; `vti_mcp_common::guard::never_bridged` |
 | entry governance | `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}` (pulled forward from V2) from the Management Client only, by `entryId`, in any status; a hard delete erases the entry and every version, never returned again, a second one the same `permissionDenied` as an unknown entry; confirm, set-categories and restrict-purposes make no new version, `hcp:versionConflict` on a stale `expectedVersion` after the authorization checks; the person's purpose narrowing honoured with the asserter's list by query and get; each event before the change, failing closed (HCP 5.4.2, 3.8, 4.2.1, 4.2.6) | `vta_hcp::entry_governance`; `trust_tasks::hcp::handle_entries_{hard_delete,confirm,set_categories,restrict_purposes}` |
 | import | `hcp/import` (pulled forward from V2) from the Management Client only; the whole export read first (a rule with neither `operators` nor `requires` refuses it); one outcome per entry, never overwriting; provenance as exported; `categoryMap` replacements as `context.recategorized`; rules and directives applied as the person's own; `context.imported` and the rest before anything is written, failing closed; a dry run changes nothing (HCP 5.4.3) | `vta_hcp::import::import`; `trust_tasks::hcp::handle_import` |
+| chunked export and import | `hcp/export/initiate`, `hcp/import/initiate`, `hcp/transfer/{get-chunk,put-chunk,end}`, `hcp/import/finalize` (trust-tasks-tf #1486): the backup family's chunks; the export's document and the import's run exactly those of `hcp/export` and `hcp/import`; bound to the opening VID and its authority (`notFound` to anyone else, `terminalState` once the authority ends); never backed up; ended by a hard delete of an entry its bytes name | `vti_common::backup_transfer::chunked`; `vta_hcp::export::export_document`; `trust_tasks::hcp::transfer` |
 | export | `hcp/export` (pulled forward from V2) from the Management Client only (a Context Client's token refused, the agent refused at the ACL); every entry in every state with its `id`, `excludeDeleted`, superseded versions and the audit log only where asked (`options` always says which), the directives, the standing rules, and `delegations` `[]` (none held); one document under 14 MiB, else `hcp/export:tooLarge` with nothing recorded; `context.exported` with the options, before the answer, failing closed (HCP 5.4.1) | `vta_hcp::export::{export, export_within}`; `trust_tasks::hcp::handle_export` |
 | lists | `hcp/grants/list` (pulled forward from V2): the Management Client is listed every grant by its status now, paged by a cursor bound to the status; a Context Client's own token lists its own grant alone, delegation withheld (question 19); no event. `hcp/directives/{list,remove}`: the Management Client only; the list is every directive held; a removal records `directive.removed` first, failing closed, never the `text`; an unknown or removed directive is `permissionDenied` (question 27) | `vta_hcp::grant_list::{list, list_own}`, `vta_hcp::directives::{list, remove}`; `trust_tasks::hcp::{handle_grants_list, handle_directives_list, handle_directives_remove}` |
 | A7 | `hcp/directives/set` from the Management Client only; `directive.set` recorded first, failing closed, never the `text`; every query result carries the directives whose operators and categories apply (HCP 6.4) | `vta_hcp::directives::{set, for_client, operator_matches}`; `trust_tasks::hcp::handle_directives_set` |
@@ -738,7 +739,36 @@ sequenceDiagram
   before anything is written, failing closed; a dry run records nothing.
   The task's 16 MiB request bound is above what the VTA's transports carry
   today (the REST body cap is 1 MB, and a mediator caps a message), so a large
-  export is refused before it reaches the provider.
+  export is refused before it reaches the provider; it goes by the chunked
+  import below instead.
+- **Chunked export and import** (trust-tasks-tf #1486) move an export or an
+  import too large for one document: `hcp/export/initiate`,
+  `hcp/import/initiate`, `hcp/transfer/{get-chunk,put-chunk,end}` and
+  `hcp/import/finalize`, all 0.1, the backup family's `chunkedTrustTask`
+  algorithm unchanged (`vti_common::backup_transfer::chunked`: the manifest,
+  262144-byte chunks at most and 16384 at least, 4096 chunks, a sliding
+  expiry under a one-hour ceiling, the digest checks). `export/initiate` is
+  authorized as `hcp/export` and stages exactly the document `hcp/export`
+  answers as `export` (`vta_hcp::export::export_document`), recording one
+  `context.exported` before anything is staged; an export over the
+  transfer's 64 MiB bound is `tooLarge` and records nothing.
+  `import/initiate` is authorized as `hcp/import` and commits the upload's
+  digest, size and per-chunk digests, with `dryRun` and `categoryMap`, before
+  any chunk moves; `finalize` assembles and verifies the upload, runs
+  exactly `hcp/import`'s import on it (all or nothing, its outcomes and
+  events, an erased entry never reinstated), discards the upload, and stages
+  that task's response as a result transfer; a second finalize is
+  `terminalState`. A transfer belongs to the VID that opened it: every other
+  caller, and a transfer of the wrong kind for the task, is the task's
+  `notFound`. The opener's authority is held for the transfer's life — still
+  the enrolled Management Client, proven on every request, and a management
+  token's expiry where one opened it — and once it ends the transfer is
+  ended and answered `terminalState`. No token or token hash is kept: the
+  binding records the token's expiry. A hard delete ends every export or
+  result transfer whose bytes name the erased entry
+  (`trust_tasks::hcp::transfer::end_transfers_holding`); a chunk is never
+  kept in the duplicate-execution record (`get-chunk` is classified
+  `Secret`).
 - **Entry governance** (HCP 5.4.2, 3.8, 4.2.1, 4.2.6) is served with
   `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}`,
   pulled forward from V2, for the Management Client only. A hard delete
@@ -1031,6 +1061,7 @@ purge declared. No bare keyspace literals.
 | `hcp_directives` | Directives (A7) | Backed up |
 | `hcp_notices` | The notice schedule per `noticeId` | Backed up |
 | `hcp_audit_index` | The HCP read index over the `hcp.*` audit rows (§7) | Excluded: rebuilt from the audit chain after a restore |
+| `hcp_transfers` | Chunked export and import transfers (§6): bundle records, chunk plans and each transfer's binding (owner, the opening token's expiry, the import options, the entry ids its bytes name); the bytes themselves in `<data_dir>/hcp-transfers`. Swept by `operations::hcp::sweep_loop` with the backup family's sweeper | Excluded: a staged export is a copy of the whole context, and a transfer outlives no restart of its authority |
 
 HCP is one instance per VTA and its records carry no context id, so a context
 deletion leaves every HCP keyspace as it is; its rows name client VIDs, never a

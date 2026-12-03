@@ -312,6 +312,12 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
         uris::TASK_HCP_RULES_SET_0_1,
         uris::TASK_HCP_RULES_LIST_0_1,
         uris::TASK_HCP_RULES_REMOVE_0_1,
+        uris::TASK_HCP_EXPORT_INITIATE_0_1,
+        uris::TASK_HCP_IMPORT_INITIATE_0_1,
+        uris::TASK_HCP_TRANSFER_PUT_CHUNK_0_1,
+        uris::TASK_HCP_TRANSFER_GET_CHUNK_0_1,
+        uris::TASK_HCP_IMPORT_FINALIZE_0_1,
+        uris::TASK_HCP_TRANSFER_END_0_1,
     ];
     let mut served_sorted = served.clone();
     served_sorted.sort_unstable();
@@ -3075,7 +3081,19 @@ async fn hcp_token_census() {
         .into_iter()
         .filter(|u| u.starts_with("https://trusttasks.org/spec/hcp/"))
     {
-        assert!(carries_token(uri), "{uri} carries a token");
+        // Every task whose request or response has an `accessToken` member
+        // is kept out of the schema-error log; the chunked transfer tasks
+        // after initiation carry none (a transfer holds its authority, never a
+        // token).
+        let has_token = |suffix: &str| {
+            vti_specs::schema_index::schema_for(&format!("{uri}{suffix}"))
+                .is_some_and(|s| s.contains("\"accessToken\""))
+        };
+        assert_eq!(
+            carries_token(uri),
+            has_token("") || has_token("#response"),
+            "{uri}: carries_token disagrees with its schema"
+        );
         let response_token = vti_specs::schema_index::schema_for(&format!("{uri}#response"))
             .is_some_and(|s| s.contains("\"accessToken\""));
         if response_token {
@@ -4013,3 +4031,7 @@ async fn hcp_5_4_2_a_redelivery_after_a_hard_delete_returns_no_content() {
             .is_none()
     );
 }
+
+/// Chunked export and import (trust-tasks-tf #1486).
+#[path = "hcp_transfer_tests.rs"]
+mod transfer;

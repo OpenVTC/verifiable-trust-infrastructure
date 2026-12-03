@@ -1280,6 +1280,21 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // (the suite's `hcp/export`, "Repeated requests"); it carries no token.
     (trust_tasks::TASK_HCP_EXPORT_0_1, Keyed),
     (trust_tasks::TASK_HCP_IMPORT_0_1, Keyed),
+    // Chunked export and import (trust-tasks-tf #1486). Initiating stages a
+    // new transfer (an export records `context.exported`), so a retry must be
+    // absorbed by the document id, not open a second one.
+    (trust_tasks::TASK_HCP_EXPORT_INITIATE_0_1, Keyed),
+    (trust_tasks::TASK_HCP_IMPORT_INITIATE_0_1, Keyed),
+    // A chunk already held is never rewritten (`stored: false`), and serving
+    // one is non-consuming (it records the index served and slides the
+    // expiry): both are safe to repeat, as the backup family's are.
+    (trust_tasks::TASK_HCP_TRANSFER_PUT_CHUNK_0_1, RetrySafe),
+    (trust_tasks::TASK_HCP_TRANSFER_GET_CHUNK_0_1, RetrySafe),
+    // Runs the import once; a second finalize is `terminalState`, so a retry
+    // is absorbed by the document id and answered with the first response.
+    (trust_tasks::TASK_HCP_IMPORT_FINALIZE_0_1, Keyed),
+    // Ending an ended transfer succeeds while it is remembered.
+    (trust_tasks::TASK_HCP_TRANSFER_END_0_1, RetrySafe),
     // Governance reads; neither records an event (HCP 6.1.5, 8.1).
     (trust_tasks::TASK_HCP_GRANTS_LIST_0_1, ReadOnly),
     (trust_tasks::TASK_HCP_DIRECTIVES_LIST_0_1, ReadOnly),

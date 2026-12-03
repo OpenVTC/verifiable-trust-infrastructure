@@ -1569,6 +1569,7 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
             seed_store.clone(),
             config.read().await.vta_did.clone(),
             &config.read().await.hcp,
+            config.read().await.store.data_dir.join("hcp-transfers"),
         )
         .unwrap(),
         operation_budget: std::sync::Arc::new(

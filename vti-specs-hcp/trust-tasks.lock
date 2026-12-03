@@ -114,7 +114,13 @@ digest = "sha256:06958d8b6f15bd28223d2bb31c8f297803b55b4efef24914d1364858aedcdf7
 slug = "hcp/export"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/export/0.1"
-digest = "sha256:feeb1eb8b131ca8dd8e0dd27d5158c3a8472431821028182b78499a50a7a7189"
+digest = "sha256:74908c2891b3b1c4b2e9f36a354d372fa4564bbe5e2c05381eca1ed0a94f7a6a"
+
+[[task]]
+slug = "hcp/export/initiate"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/export/initiate/0.1"
+digest = "sha256:9451ccdab14472113862dfc586729a4157a41025efddcf733d73061ef4fb2b6a"
 
 [[task]]
 slug = "hcp/grants/list"
@@ -159,6 +165,18 @@ type_uri = "https://trusttasks.org/spec/hcp/import/0.1"
 digest = "sha256:2acf4bd3f13df87d7c695775e0377aff48a398ab6a8c89c6f1e62ee30da20f22"
 
 [[task]]
+slug = "hcp/import/finalize"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/import/finalize/0.1"
+digest = "sha256:859fecef12725984ffaa073e09b5bfdd5028d27300099a96f0acbfec922b9f62"
+
+[[task]]
+slug = "hcp/import/initiate"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/import/initiate/0.1"
+digest = "sha256:6f66696e40606da54dcad3a13de350c12bb9750cc9d2dd1bb6d77da09fdbc986"
+
+[[task]]
 slug = "hcp/rules/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/rules/list/0.1"
@@ -181,3 +199,21 @@ slug = "hcp/shares/report"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/shares/report/0.1"
 digest = "sha256:1ef18865664468cabd3e94e70eab42c31e5da9b596feb1e5fc8752bcaa6505b3"
+
+[[task]]
+slug = "hcp/transfer/end"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/transfer/end/0.1"
+digest = "sha256:6e7177f3d285a4ae1d87f56e843db288039267d071e489379b447ec55f7a47e9"
+
+[[task]]
+slug = "hcp/transfer/get-chunk"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/transfer/get-chunk/0.1"
+digest = "sha256:6b46c81fd5d9ff8e6fda154909ddbe58a8b52c754ce08b81e018461438fec344"
+
+[[task]]
+slug = "hcp/transfer/put-chunk"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/transfer/put-chunk/0.1"
+digest = "sha256:0f97a801b6f19042a596a4f4f7373a0577bc0023f61a8aa1cedacb59abdf3d07"

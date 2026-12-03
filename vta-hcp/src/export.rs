@@ -60,6 +60,27 @@ pub async fn export(
     export_within(ctx, by, payload, EXPORT_BYTES).await
 }
 
+/// The export document alone — the value [`export`] answers as `export` —
+/// for a chunked transfer (`hcp/export/initiate`), whose bytes are the
+/// document, bounded at `max_bytes` of it rather than at one response.
+///
+/// Everything else is [`export`]'s: the same authority check, the same
+/// document, and `context.exported` recorded before it is returned, failing
+/// closed. An export over `max_bytes` is [`HcpError::ExportTooLarge`] and
+/// records nothing, so the caller stages nothing either.
+pub async fn export_document(
+    ctx: &HcpCtx<'_>,
+    by: &ManagementAuthority,
+    payload: &export::Payload,
+    max_bytes: usize,
+) -> Result<Value, HcpError> {
+    // `export_within` bounds `{"export": …}`; the document is that less its
+    // eleven-byte wrapper and closing brace.
+    let response = export_within(ctx, by, payload, max_bytes.saturating_add(12)).await?;
+    serde_json::to_value(response.export)
+        .map_err(|e| HcpError::Internal(format!("export document: {e}")))
+}
+
 /// [`export`], bounded at `limit` serialized bytes.
 pub(crate) async fn export_within(
     ctx: &HcpCtx<'_>,

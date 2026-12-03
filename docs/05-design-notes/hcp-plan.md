@@ -146,6 +146,12 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   `categoryMap` replacements recorded as `context.recategorized`; the
   standing rules and directives applied as the person's own;
   `context.imported` recorded. A dry run changes nothing.
+- **Chunked export and import (done, ahead of trust-tasks-tf #1486
+  merging):** `hcp/export/initiate`, `hcp/import/initiate`,
+  `hcp/transfer/{get-chunk,put-chunk,end}` and `hcp/import/finalize`, so an
+  export or import too large for one document moves in the backup family's
+  chunks. Pinned from the PR branch; re-pin from trusttasks.org once it
+  publishes.
 - **Entry governance (done, pulled forward from V2):**
   `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}` for the
   Management Client: erasure of an entry and every version, the person's

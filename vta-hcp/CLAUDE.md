@@ -127,7 +127,10 @@ the answer, failing closed, so the export's own event is not in its `audit`.
 Adding `HcpEventKind::ContextExported` changed the type of
 `HcpEventKind::ALL`, so this is a breaking change to `vta-hcp`;
 `HcpProvider::export` has a default, `HcpEvent::export` is a new field of a
-`#[non_exhaustive]` struct.
+`#[non_exhaustive]` struct. `export::export_document` is the same export
+bounded at a chunked transfer's size rather than one response: the spine's
+`hcp/export/initiate` stages exactly its bytes (trust-tasks-tf #1486). Keep
+the two one code path — never build a second export document for transfers.
 
 Entry governance's invariants (`hcp/entries/{hard-delete,confirm,
 set-categories,restrict-purposes}`, pulled forward from V2): only the
