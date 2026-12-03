@@ -20,15 +20,26 @@
 //! - HCP 7.4: each entry is a `Disclosure` under a grant-scoped `ref`
 //!   ([`crate::refs::disclosure_ref`]), never its `id`.
 //! - HCP 7.6: `useUntil` is the lesser of the retrieval time plus an hour and
-//!   the grant's `expiresAt` ([`crate::entries::use_until`]).
+//!   the grant's `expiresAt`, and of the entry's own `validUntil`, which
+//!   applies first ([`crate::entries::disclosure_use_until`]). Each entry
+//!   carries its own.
+//! - HCP 7.2's "relevance criteria": this provider's criteria are the
+//!   grant's categories, the purpose and the entry's validity; every entry
+//!   meeting them is relevant, and lexical overlap only orders them. A
+//!   lexical score of zero says the query and the entry share no word, not
+//!   that the entry is irrelevant ("seat" never matches "aisle"), so it does
+//!   not drop the entry (#2897 item 11).
 //! - HCP 6.4, question 42: `directives` is a list for a Context Client: every
 //!   directive whose operators match the client's Client Operator and whose
 //!   categories include a category of an entry disclosed, either absent
 //!   meaning every ([`crate::directives::for_client`], A7). A token's holder
 //!   is always a Context Client.
 //! - HCP 8.1, VTI-AUD-003: `context.read` is recorded before anything is
-//!   disclosed, failing closed, with each entry's id, version and `useUntil`
-//!   and the `ref`s given; never the query text (HCP 8.2).
+//!   disclosed, failing closed, with each entry's id, version and `useUntil`,
+//!   the `ref`s given, the `maxEntries` asked for and the `directiveId` of
+//!   each directive carried; never the query text (HCP 8.2). The response is
+//!   built before the event is recorded, so the log holds no disclosure that
+//!   could not be sent.
 
 #![allow(deprecated)] // an entry's write is create 0.1's shape, which 0.2 adds only request metadata to.
 
@@ -38,7 +49,7 @@ use serde_json::{Value, json};
 
 use crate::check::VerifiedGrant;
 use crate::ctx::HcpCtx;
-use crate::entries::{at, disclosure_json, use_until};
+use crate::entries::{at, disclosure_json, disclosure_use_until};
 use crate::error::HcpError;
 use crate::events::{self, DisclosedEntry, EventOutcome, HcpEvent, HcpEventKind};
 use crate::model::EntryRecord;
@@ -171,12 +182,16 @@ pub async fn query(
     ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
     ranked.truncate(cap);
 
-    let use_until = use_until(now, grant.expires_at());
     let grant_id = grant.grant_id();
     let mut entries = Vec::with_capacity(ranked.len());
     let mut refs = Vec::with_capacity(ranked.len());
     let mut disclosed = Vec::with_capacity(ranked.len());
+    let mut latest_use: Option<chrono::DateTime<chrono::Utc>> = None;
     for (_, entry, within) in &ranked {
+        // Each entry's own `useUntil`: its `validUntil` applies first
+        // (HCP 7.6 item 1).
+        let use_until = disclosure_use_until(now, grant.expires_at(), entry);
+        latest_use = Some(latest_use.map_or(use_until, |l| l.max(use_until)));
         let r#ref = disclosure_ref(ctx, &grant_id, &entry.id).await?;
         entries.push(disclosure_json(entry, &r#ref, Some(within), use_until)?);
         disclosed.push(DisclosedEntry::new(
@@ -195,20 +210,9 @@ pub async fn query(
     let directives =
         crate::directives::for_client(ctx, grant.client(), &disclosed_categories).await?;
 
-    // Audit before disclosing, failing closed (VTI-AUD-003, HCP 8.1). A
-    // retrieval that disclosed nothing is recorded too, with no `useUntil`.
-    let mut ev = HcpEvent::new(HcpEventKind::ContextRead, EventOutcome::Success)
-        .with_grant(&grant_id)
-        .with_client(grant.client())
-        .with_purpose(purpose)
-        .with_categories(searched.clone())
-        .with_refs(refs);
-    if !disclosed.is_empty() {
-        ev = ev.with_use_until(use_until);
-    }
-    events::record(ctx, &ev.with_disclosed(retrieval_id.clone(), disclosed)).await?;
-
-    serde_json::from_value(json!({
+    // The answer is built first, so a response that cannot be built leaves
+    // no disclosure in the log that was never sent.
+    let response: entries_query::Response = serde_json::from_value(json!({
         "entries": entries,
         "retrievalId": retrieval_id,
         "minimization": { "method": METHOD },
@@ -216,5 +220,24 @@ pub async fn query(
         "directives": directives,
         "respondedAt": at(now),
     }))
-    .map_err(|e| HcpError::Internal(format!("query response: {e}")))
+    .map_err(|e| HcpError::Internal(format!("query response: {e}")))?;
+
+    // Audit before disclosing, failing closed (VTI-AUD-003, HCP 8.1), with
+    // HCP 8.2's `maxEntries` (as asked) and the directives the result carried.
+    // A retrieval that disclosed nothing is recorded too, with no `useUntil`.
+    let mut ev = HcpEvent::new(HcpEventKind::ContextRead, EventOutcome::Success)
+        .with_grant(&grant_id)
+        .with_client(grant.client())
+        .with_purpose(purpose)
+        .with_categories(searched)
+        .with_refs(refs)
+        .with_directives(&directives);
+    if let Some(asked) = payload.max_entries {
+        ev = ev.with_max_entries(asked.get());
+    }
+    if let Some(latest) = latest_use {
+        ev = ev.with_use_until(latest);
+    }
+    events::record(ctx, &ev.with_disclosed(retrieval_id, disclosed)).await?;
+    Ok(response)
 }

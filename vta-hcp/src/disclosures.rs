@@ -12,9 +12,17 @@
 //!   else: `grants` (each with its status from the stores: `revoked` for a
 //!   tombstone, `expired` past `expiresAt`, else `active`), `categories` and
 //!   `purposes` disclosed, `entries` (distinct entry ids), `retrievals`,
-//!   `firstAt`/`lastAt`, and `usableUntil`, the latest `useUntil` disclosed
-//!   or, where the client's last revocation notice was delivered, the time of
-//!   delivery if earlier (HCP 6.2.4).
+//!   `firstAt`/`lastAt`, and `usableUntil`.
+//! - HCP 8.6, 6.2.4, 7.6: `usableUntil` is worked out per grant, since a
+//!   delivered revocation notice ends the copies "disclosed under that grant"
+//!   and no other: for each grant, the latest `useUntil` of the copies
+//!   disclosed under it (each `context.read`'s entries, and the copy a
+//!   client's own create or revise is answered with, as `lastUseUntil`
+//!   counts them, [`crate::revoke::last_use_until`]), cut to the delivery of
+//!   that grant's own latest notice where one was delivered. The client's
+//!   `usableUntil` is the latest over its grants.
+//! - A retrieval that disclosed nothing is not context received: it counts
+//!   toward no member (#2897 item 7).
 //! - HCP 6.2.4, question 59: `notification` is the state of the client's
 //!   most recent notice ([`NoticeRecord::state`]): `delivered`, `abandoned`,
 //!   and `none` for a notice still being retried as for no notice at all.
@@ -50,7 +58,14 @@ struct Tally {
     retrievals: u64,
     first_at: Option<DateTime<Utc>>,
     last_at: Option<DateTime<Utc>>,
-    usable_until: Option<DateTime<Utc>>,
+    /// The latest `useUntil` of the copies disclosed under each grant.
+    usable_by_grant: BTreeMap<GrantId, DateTime<Utc>>,
+}
+
+/// Raise `grant`'s latest `useUntil` in `map` to `until`.
+fn copy_until(map: &mut BTreeMap<GrantId, DateTime<Utc>>, grant: &GrantId, until: DateTime<Utc>) {
+    let slot = map.entry(grant.clone()).or_insert(until);
+    *slot = (*slot).max(until);
 }
 
 fn filters(payload: &disclosures_summary::Payload) -> String {
@@ -79,9 +94,12 @@ async fn tallies(
 ) -> Result<BTreeMap<Vid, Tally>, HcpError> {
     let category = payload.category.as_ref().map(|c| c.as_str().to_owned());
     let mut by_client: BTreeMap<Vid, Tally> = BTreeMap::new();
+    // The copies a client's own creates and revisions were answered with,
+    // per client and grant, folded in once the reads are tallied.
+    let mut written: BTreeMap<Vid, BTreeMap<GrantId, DateTime<Utc>>> = BTreeMap::new();
     for row in events::index_rows(ctx.stores()).await? {
         let e = &row.event;
-        if e.kind != HcpEventKind::ContextRead || e.outcome != EventOutcome::Success {
+        if e.outcome != EventOutcome::Success {
             continue;
         }
         let (Some(client), Some(at)) = (&e.client, e.at) else {
@@ -96,6 +114,22 @@ async fn tallies(
         {
             continue;
         }
+        if matches!(
+            e.kind,
+            HcpEventKind::ContextCreated | HcpEventKind::ContextRevised
+        ) {
+            if let (Some(g), Some(until)) = (&e.grant_id, e.use_until)
+                && category
+                    .as_ref()
+                    .is_none_or(|c| e.categories.iter().any(|x| x == c))
+            {
+                copy_until(written.entry(client.clone()).or_default(), g, until);
+            }
+            continue;
+        }
+        if e.kind != HcpEventKind::ContextRead {
+            continue;
+        }
         let disclosed: Vec<_> = e
             .disclosed
             .iter()
@@ -105,7 +139,7 @@ async fn tallies(
                     .is_none_or(|c| d.categories.iter().any(|x| x == c))
             })
             .collect();
-        if category.is_some() && disclosed.is_empty() {
+        if disclosed.is_empty() {
             continue;
         }
         let t = by_client.entry(client.clone()).or_default();
@@ -118,7 +152,9 @@ async fn tallies(
         }
         for d in disclosed {
             t.entries.insert(d.entry_id.to_string());
-            t.usable_until = Some(latest(t.usable_until, d.use_until));
+            if let Some(g) = &e.grant_id {
+                copy_until(&mut t.usable_by_grant, g, d.use_until);
+            }
             for c in &d.categories {
                 if category.as_ref().is_none_or(|f| f == c) {
                     t.categories.insert(c.clone());
@@ -128,8 +164,15 @@ async fn tallies(
         t.first_at = Some(t.first_at.map_or(at, |f| f.min(at)));
         t.last_at = Some(latest(t.last_at, at));
     }
-    // A client "has received context" when something was disclosed to it.
-    by_client.retain(|_, t| !t.entries.is_empty());
+    // A client "has received context" when a retrieval disclosed something
+    // to it; its own writes' copies count toward `usableUntil` only then.
+    for (client, grants) in written {
+        if let Some(t) = by_client.get_mut(&client) {
+            for (g, until) in grants {
+                copy_until(&mut t.usable_by_grant, &g, until);
+            }
+        }
+    }
     Ok(by_client)
 }
 
@@ -160,17 +203,31 @@ async fn summary_json(ctx: &HcpCtx<'_>, client: &Vid, t: &Tally) -> Result<Value
         };
         grants.push(json!({ "grantId": g.as_str(), "status": status }));
     }
-    let last_notice = stores
+    let notices: Vec<NoticeRecord> = stores
         .notices()
         .await?
         .into_iter()
         .filter(|n| &n.client == client)
-        .max_by_key(|n| n.first_attempt_at);
-    let (notification, delivered_at) = notification(last_notice.as_ref());
-    let usable_until = match (t.usable_until, delivered_at) {
-        (Some(u), Some(d)) => Some(u.min(d)),
-        (u, _) => u,
-    };
+        .collect();
+    // `notification` is the client's most recent notice, whichever grant it
+    // was for (question 59).
+    let (notification, _) = notification(notices.iter().max_by_key(|n| n.first_attempt_at));
+    // `usableUntil` per grant: a delivered notice ends that grant's copies
+    // only (HCP 6.2.4, 7.6).
+    let usable_until = t
+        .usable_by_grant
+        .iter()
+        .map(|(g, until)| {
+            let own = notices
+                .iter()
+                .filter(|n| &n.grant_id == g)
+                .max_by_key(|n| n.first_attempt_at);
+            match self::notification(own) {
+                (_, Some(delivered)) => (*until).min(delivered),
+                _ => *until,
+            }
+        })
+        .max();
     let first = t.first_at.unwrap_or_else(|| ctx.now());
     Ok(json!({
         "client": description,

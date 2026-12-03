@@ -84,8 +84,14 @@ pub async fn report(
     let refs: Vec<String> = payload.refs.iter().map(|r| r.to_string()).collect();
 
     let mut entries: Vec<Option<EntryRecord>> = Vec::with_capacity(refs.len());
+    // Every entry the report names that the grant disclosed, active or not,
+    // by `id` for the person's log (HCP 8.2).
+    let mut shared = Vec::with_capacity(refs.len());
     for r in &refs {
         let e = resolve_disclosed(ctx, &grant.grant_id(), grant.client(), r).await?;
+        if let Some(found) = &e {
+            shared.push(found.id.clone());
+        }
         entries.push(e.filter(EntryRecord::is_active));
     }
     let access = &grant.record().grant.access;
@@ -111,12 +117,15 @@ pub async fn report(
         .with_purpose(purpose)
         .with_categories(categories.into_iter().collect())
         .with_refs(refs)
-        .with_share(ShareFacts::new(
-            domain,
-            payload.recipient.name.to_string(),
-            payload.shared_at.0,
-            permitted,
-        ));
+        .with_share(
+            ShareFacts::new(
+                domain,
+                payload.recipient.name.to_string(),
+                payload.shared_at.0,
+                permitted,
+            )
+            .with_entries(shared),
+        );
     events::record(ctx, &ev).await?;
     if !permitted {
         return Err(HcpError::NotPermitted(NotPermittedCause::ShareNotAllowed));

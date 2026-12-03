@@ -108,6 +108,8 @@ pub mod token;
 pub mod vta_provider;
 
 #[cfg(test)]
+mod audit_members_tests;
+#[cfg(test)]
 mod audit_tests;
 #[cfg(test)]
 mod directives_tests;

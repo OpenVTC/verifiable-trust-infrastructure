@@ -55,8 +55,8 @@ use serde_json::{Map, Value, json};
 use crate::check::VerifiedGrant;
 use crate::ctx::{HcpCtx, ManagementAuthority};
 use crate::entries::{
-    at, check_write, completion, disclosure_json, entry_json, person_subject_id, reread, use_until,
-    withheld, without_purpose,
+    at, check_write, completion, disclosure_json, disclosure_use_until, entry_json,
+    person_subject_id, reread, withheld, without_purpose,
 };
 use crate::error::{HcpError, NotPermittedCause, OutsideGrantCause};
 use crate::events::{self, DisclosedEntry, EventOutcome, HcpEvent, HcpEventKind};
@@ -201,13 +201,26 @@ pub async fn get(
         return refused(ctx, kind, grant, e).await;
     }
 
-    let until = use_until(now, grant.expires_at());
+    // The entry's `validUntil` applies first (HCP 7.6 item 1).
+    let until = disclosure_use_until(now, grant.expires_at(), &entry);
     let disclosed = disclosure_json(&entry, &r#ref, Some(&within), until)?;
     let retrieval_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     let categories: BTreeSet<String> = within.iter().cloned().collect();
     let directives = crate::directives::for_client(ctx, grant.client(), &categories).await?;
+    // Built first, so the log holds no disclosure that could not be sent.
+    let response = read(
+        "get response",
+        json!({
+            "entry": disclosed,
+            "retrievalId": retrieval_id,
+            "minimization": { "method": GET_METHOD },
+            "directives": directives,
+            "respondedAt": at(now),
+        }),
+    )?;
 
-    // Audit before disclosing, failing closed (VTI-AUD-003, HCP 5.2.2, 8.1).
+    // Audit before disclosing, failing closed (VTI-AUD-003, HCP 5.2.2, 8.1),
+    // with the `directiveId` of each directive the result carried (HCP 8.2).
     let ev = HcpEvent::new(kind, EventOutcome::Success)
         .with_grant(&grant.grant_id())
         .with_client(grant.client())
@@ -215,6 +228,7 @@ pub async fn get(
         .with_categories(within.clone())
         .with_refs(vec![r#ref])
         .with_use_until(until)
+        .with_directives(&directives)
         .with_disclosed(
             retrieval_id.clone(),
             vec![DisclosedEntry::new(
@@ -225,17 +239,7 @@ pub async fn get(
             )],
         );
     events::record(ctx, &ev).await?;
-
-    read(
-        "get response",
-        json!({
-            "entry": disclosed,
-            "retrievalId": retrieval_id,
-            "minimization": { "method": GET_METHOD },
-            "directives": directives,
-            "respondedAt": at(now),
-        }),
-    )
+    Ok(response)
 }
 
 /// `base` with every member of `over` set over it (one level).
@@ -423,7 +427,8 @@ async fn revise_at(
         now,
     );
     let version = revised.version;
-    let until = use_until(now, grant.expires_at());
+    // The revised version's `validUntil` applies first (HCP 7.6 item 1).
+    let until = disclosure_use_until(now, grant.expires_at(), &revised);
 
     // Audit before the change, failing closed (VTI-AUD-003, HCP 8.1).
     let mut ev = HcpEvent::new(kind, EventOutcome::Success)
