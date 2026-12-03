@@ -17,7 +17,7 @@
 use predicate_credential_system::pcreds::Policy;
 
 pub use vti_vetting_pcs::scheme::{
-    Base, Bk, CheckedHvk, E, Fr, G1, Hvk, Open, Pcreds, Tag, Usk, key_text, point_text,
+    Base, Bk, CheckedHvk, E, Fr, G1, Hvk, Id, Open, Pcreds, Tag, Usk, key_text, point_text,
 };
 
 use crate::{

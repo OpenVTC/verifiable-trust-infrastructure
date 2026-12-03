@@ -16,7 +16,7 @@ use crate::{
     VotingError,
     election::Election,
     registrar::PreTicket,
-    scheme::{Bk, G1, Usk, VotingParams, point_text, ticket_ssid},
+    scheme::{Bk, Id, Usk, VotingParams, point_text, ticket_ssid},
 };
 
 /// The blinded request a voter sends the registrar for a ticket: a `pcreds` credential request
@@ -135,7 +135,7 @@ impl Voter {
     ///
     /// # Errors
     /// [`VotingError::Pcs`] if the tag is undefined.
-    pub fn id(&self, params: &VotingParams) -> Result<G1, VotingError> {
+    pub fn id(&self, params: &VotingParams) -> Result<Id, VotingError> {
         Ok(*self.user(params)?.id())
     }
 

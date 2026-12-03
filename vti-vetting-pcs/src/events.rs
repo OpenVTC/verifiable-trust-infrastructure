@@ -47,7 +47,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     ProtoError,
-    scheme::{Base, E, G1, Hvk, Open, dec, enc, key_text, point_from_text, point_text},
+    scheme::{Base, E, Id, Hvk, Open, dec, enc, key_text, point_from_text, point_text},
 };
 
 /// The suite an event attestation is made under: the same primitives as hidden vetting.
@@ -318,7 +318,7 @@ impl ClassIssuer {
         if !label_issuable(label) {
             return Err(ProtoError::LabelNotLive(label.to_string()));
         }
-        let id: G1 = point_from_text(member_id)?;
+        let id: Id = point_from_text(member_id)?;
         let request: RootRequest<E, Base> = dec(request)?;
         let _guard = self.lock.lock().expect("class signing lock");
         let pre = self.open.issue_root(
@@ -357,7 +357,7 @@ impl ClassIssuer {
         }
         let parsed: predicate_credential_system::pcs::Attestation<E, Base> =
             dec(&att.attestation).map_err(|_| invalid("the attestation cannot be read"))?;
-        let tag: G1 = point_from_text(&att.tag).map_err(|_| invalid("the tag cannot be read"))?;
+        let tag: Id = point_from_text(&att.tag).map_err(|_| invalid("the tag cannot be read"))?;
         if parsed.tag != tag {
             return Err(invalid("the tag is not the attestation's"));
         }
@@ -368,7 +368,7 @@ impl ClassIssuer {
         if parsed.phi != phi {
             return Err(invalid("the attestation was not made under its class"));
         }
-        let id: G1 = point_from_text(&binding.event_identity)
+        let id: Id = point_from_text(&binding.event_identity)
             .map_err(|_| invalid("the event identity cannot be read"))?;
         let app = binding
             .context_bytes()
@@ -443,7 +443,7 @@ pub type ClassBlinding = IssuanceState<E, Base>;
 pub struct MemberEngine {
     open: Open,
     usk: UserSecretKey<E>,
-    id: G1,
+    id: Id,
 }
 
 impl MemberEngine {
@@ -525,7 +525,7 @@ impl MemberEngine {
     ) -> Result<EventAttestation, ProtoError> {
         let hvk: Hvk = dec(verification_key)?;
         let cred: Credential<E, Base> = dec(credential)?;
-        let id: G1 = point_from_text(&binding.event_identity)?;
+        let id: Id = point_from_text(&binding.event_identity)?;
         let att = self.open.attest_in_context(
             &hvk,
             &self.usk,

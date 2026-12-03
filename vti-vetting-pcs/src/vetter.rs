@@ -30,7 +30,7 @@ use crate::{
     },
     meta::StatementMeta,
     scheme::{
-        Bk, Fr, G1, Member, Usk, enrolment_ssid, member, period_of, point_text, scalar_text,
+        Bk, Fr, Id, Member, Usk, enrolment_ssid, member, period_of, point_text, scalar_text,
         vetter_label,
     },
     snapshot::VetterSnapshot,
@@ -59,7 +59,7 @@ pub struct HiddenAttestation {
 #[derive(Debug, Clone)]
 pub(crate) struct Logged {
     pub label: String,
-    pub applicant: G1,
+    pub applicant: Id,
     pub meta: StatementMeta,
 }
 
@@ -148,7 +148,7 @@ impl VetterEngine {
     ///
     /// # Errors
     /// [`ProtoError::PeriodNotLive`] if the label is not live.
-    pub fn id(&self, params: &CommunityParams, label: &str) -> Result<G1, ProtoError> {
+    pub fn id(&self, params: &CommunityParams, label: &str) -> Result<Id, ProtoError> {
         Ok(*self.user(params, label)?.id())
     }
 
@@ -542,7 +542,7 @@ impl VetterEngine {
     pub fn refresh<R: RngCore + CryptoRng>(
         &mut self,
         params: &CommunityParams,
-        previous: &G1,
+        previous: &Id,
         applicant: &ApplicantRef,
         rng: &mut R,
     ) -> Result<HiddenAttestation, ProtoError> {
@@ -579,9 +579,9 @@ impl VetterEngine {
         &self,
         params: &CommunityParams,
         label: &str,
-        applicant_id: &G1,
+        applicant_id: &Id,
         rng: &mut R,
-    ) -> Result<(G1, FSProof<Fr>), ProtoError> {
+    ) -> Result<(Id, FSProof<Fr>), ProtoError> {
         let hvk = params.hvk(label)?;
         let pp = params.pcreds().params();
         let xq = params.pcreds().recipient_point(hvk.vk(), applicant_id)?;

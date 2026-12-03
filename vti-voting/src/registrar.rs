@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     VotingError,
     election::{Election, check_community},
-    scheme::{Bk, G1, Hvk, Pcreds, VotingParams, key_text, open, policy, ticket_ssid},
+    scheme::{Bk, Hvk, Id, Pcreds, VotingParams, key_text, open, policy, ticket_ssid},
     voter::TicketRequest,
 };
 
@@ -144,7 +144,7 @@ impl Registrar {
     pub fn issue_ticket<R: RngCore + CryptoRng>(
         &self,
         election: &Election,
-        id: &G1,
+        id: &Id,
         request: &TicketRequest,
         rng: &mut R,
     ) -> Result<PreTicket, VotingError> {

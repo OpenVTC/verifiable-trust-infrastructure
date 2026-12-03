@@ -20,10 +20,10 @@ use std::{
     sync::Mutex,
 };
 
-use ark_ec::PrimeGroup;
-use ark_ff::{UniformRand, Zero};
+use group::Group;
 use predicate_credential_system::{
     Error as PcsError,
+    curve::{ScalarField, WireElement},
     pcreds::pairing::{Base as PairingBase, G1Request, PSPair, PSSigningKey},
     serialization::to_bytes,
     sigma::{FSProof, GroupRelation, LinearEquation, fiat_shamir},
@@ -95,7 +95,7 @@ fn opening_context(
         member.as_bytes().to_vec(),
         tick.to_le_bytes().to_vec(),
         (index as u64).to_le_bytes().to_vec(),
-        to_bytes(c)?,
+        to_bytes(&WireElement(*c))?,
     ] {
         ctx.extend((part.len() as u64).to_le_bytes());
         ctx.extend(part);
@@ -106,8 +106,8 @@ fn opening_context(
 /// A uniform nonzero scalar.
 fn nonzero_scalar<R: RngCore + CryptoRng>(rng: &mut R) -> Fr {
     loop {
-        let r = Fr::rand(rng);
-        if !r.is_zero() {
+        let r = Fr::uniform(rng);
+        if r != Fr::from(0u64) {
             return r;
         }
     }
@@ -428,14 +428,17 @@ impl HeldToken {
     ) -> Result<Self, ProtoError> {
         Ok(Self {
             label: label.to_string(),
-            serial: enc(serial)?,
+            serial: crate::scheme::enc_scalar(serial)?,
             minted_tick,
             credential: enc(cred)?,
         })
     }
 
     pub fn parts(&self) -> Result<(Fr, PSPair<E>), ProtoError> {
-        Ok((dec::<Fr>(&self.serial)?, dec::<PSPair<E>>(&self.credential)?))
+        Ok((
+            crate::scheme::dec_scalar(&self.serial)?,
+            dec::<PSPair<E>>(&self.credential)?,
+        ))
     }
 }
 
@@ -475,7 +478,7 @@ impl TokenWallet {
         self.forget(label, tick);
         let mut out = Vec::with_capacity(r);
         for i in 0..r {
-            let (serial, rho) = (Fr::rand(rng), Fr::rand(rng));
+            let (serial, rho) = (Fr::uniform(rng), Fr::uniform(rng));
             let c = <Base as PairingBase<E>>::prepare_issue(&(), tvk, &serial, &rho)
                 .ok_or(ProtoError::Pcs(PcsError::InvalidIssuanceEncoding))?
                 .0;
@@ -570,8 +573,8 @@ impl TokenWallet {
                 Ok(PendingToken {
                     label: p.label.clone(),
                     tick: p.tick,
-                    serial: enc(&p.serial)?,
-                    rho: enc(&p.rho)?,
+                    serial: crate::scheme::enc_scalar(&p.serial)?,
+                    rho: crate::scheme::enc_scalar(&p.rho)?,
                 })
             })
             .collect()
@@ -584,8 +587,8 @@ impl TokenWallet {
             self.pending.push(Pending {
                 label: p.label.clone(),
                 tick: p.tick,
-                serial: dec::<Fr>(&p.serial)?,
-                rho: dec::<Fr>(&p.rho)?,
+                serial: crate::scheme::dec_scalar(&p.serial)?,
+                rho: crate::scheme::dec_scalar(&p.rho)?,
             });
         }
         Ok(())

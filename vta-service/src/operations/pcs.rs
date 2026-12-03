@@ -968,7 +968,7 @@ async fn vetter_elsewhere(
     state: &AppState,
     context_id: &str,
     community: &str,
-    id: &vti_vetting_pcs::scheme::G1,
+    id: &vti_vetting_pcs::scheme::Id,
     may_act_in: &impl Fn(&str) -> bool,
 ) -> Result<Option<String>> {
     for (_, raw) in state.pcs_engine_ks.prefix_iter_raw("vetter:").await? {

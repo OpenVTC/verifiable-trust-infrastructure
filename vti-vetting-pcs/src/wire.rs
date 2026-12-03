@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ProtoError,
     meta::StatementMeta,
-    scheme::{Bk, Fr, labelled_from_text, labelled_text, point_text},
+    scheme::{Bk, labelled_from_text, labelled_text, point_text},
     token::TokenSpend,
     verifier::Submission,
 };
@@ -78,7 +78,7 @@ impl TokenWire {
     pub fn from_spend(spend: &TokenSpend) -> Result<Self, ProtoError> {
         Ok(Self {
             label: spend.label.clone(),
-            serial: to_multibase(&to_bytes(&spend.serial)?),
+            serial: crate::scheme::scalar_text(&spend.serial)?,
             shown: to_multibase(&to_bytes(&spend.shown)?),
         })
     }
@@ -86,7 +86,7 @@ impl TokenWire {
     pub fn to_spend(&self) -> Result<TokenSpend, ProtoError> {
         Ok(TokenSpend {
             label: self.label.clone(),
-            serial: from_bytes::<Fr>(&from_multibase(&self.serial)?)?,
+            serial: crate::scheme::dec_scalar(&self.serial)?,
             shown: from_bytes(&from_multibase(&self.shown)?)?,
         })
     }

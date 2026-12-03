@@ -32,7 +32,7 @@ use crate::{
     ProtoError,
     community::CommunityParams,
     meta::{ProofContext, StatementMeta, id_binding},
-    scheme::{Bk, G1, Member, Usk, labelled_from_text, labelled_text, member, point_text, scalar_text},
+    scheme::{Bk, Id, Member, Usk, labelled_from_text, labelled_text, member, point_text, scalar_text},
     snapshot::{ApplicantSnapshot, HeldAttestation},
     verifier::Submission,
     vetter::HiddenAttestation,
@@ -49,7 +49,7 @@ pub struct ApplicantRef {
 
 impl ApplicantRef {
     /// The applicant's PCS identifier `id_Q`.
-    pub fn id(&self) -> &G1 {
+    pub fn id(&self) -> &Id {
         &self.request.id
     }
 
@@ -77,7 +77,7 @@ impl ApplicantRef {
 }
 
 /// The session of an application's attestation request: fixed by its identifier.
-fn request_ssid(id: &G1) -> Result<Vec<u8>, ProtoError> {
+fn request_ssid(id: &Id) -> Result<Vec<u8>, ProtoError> {
     let mut h = Sha256::new();
     h.update(b"openvtc/hidden-vetting/request/0.1\0");
     h.update(predicate_credential_system::serialization::to_bytes(id)?);
@@ -136,7 +136,7 @@ impl ApplicantEngine {
         })
     }
 
-    pub fn id(&self) -> &G1 {
+    pub fn id(&self) -> &Id {
         self.user.id()
     }
 

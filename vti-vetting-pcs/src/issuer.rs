@@ -43,7 +43,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ProtoError,
-    scheme::{Bk, G1, Hvk, Pcreds, Tvk, enc, enrolment_ssid, keys_text, pcreds, period_of, point_text},
+    scheme::{Bk, Id, Hvk, Pcreds, Tvk, enc, enrolment_ssid, keys_text, pcreds, period_of, point_text},
     token::{TokenIssuer, TokenRequest, TokenVerifier},
 };
 
@@ -334,7 +334,7 @@ impl RootRequestWire {
     ///
     /// # Errors
     /// [`ProtoError::Serialization`] if the request does not decode or names another identifier.
-    pub fn parse(&self) -> Result<(G1, CredentialRequest<Bk>), ProtoError> {
+    pub fn parse(&self) -> Result<(Id, CredentialRequest<Bk>), ProtoError> {
         let request = request_from_value(&self.request)?;
         if point_text(&request.id)? != self.id {
             return Err(ProtoError::Serialization(
@@ -367,7 +367,7 @@ impl TokenRequestWire {
     /// [`ProtoError::Serialization`] if a value cannot be encoded.
     pub fn of(request: &TokenRequest) -> Result<Self, ProtoError> {
         Ok(Self {
-            commitment: crate::scheme::enc(&request.commitment)?,
+            commitment: crate::scheme::enc_g1(&request.commitment)?,
             opening_proof: crate::scheme::enc(&request.opening_proof)?,
         })
     }
@@ -376,7 +376,7 @@ impl TokenRequestWire {
     /// [`ProtoError::Serialization`] if a value cannot be decoded.
     pub fn to_request(&self) -> Result<TokenRequest, ProtoError> {
         Ok(TokenRequest {
-            commitment: crate::scheme::dec(&self.commitment)?,
+            commitment: crate::scheme::dec_g1(&self.commitment)?,
             opening_proof: crate::scheme::dec(&self.opening_proof)?,
         })
     }

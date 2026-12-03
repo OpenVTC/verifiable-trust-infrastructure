@@ -20,9 +20,9 @@
 //! `vetterLabels` and `tokenLabels` respectively ([`keys_text`], [`keys_from_text`]). The shape
 //! of the configuration is unchanged; the meaning of the two strings is.
 
-use ark_bls12_381::{Bls12_381, G1Projective};
 pub use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use predicate_credential_system::{
+    curve::{Bls12_381, G1Projective, Scalar, WireElement, WireScalar},
     hash::bls12_381::G1Hasher,
     kiprf::DDH,
     pcreds::{
@@ -35,8 +35,9 @@ use predicate_credential_system::{
 use crate::ProtoError;
 
 pub type E = Bls12_381;
+/// A point of `G_1`, for the arithmetic of the tokens ([`crate::token`]).
 pub type G1 = G1Projective;
-pub type Fr = ark_bls12_381::Fr;
+pub type Fr = Scalar;
 /// `Tag_DDH` over `G_1`: identifiers and attestation tags.
 pub type Tag = DDH<G1, G1Hasher>;
 /// `Σ-PS`: the credential base of the main pairing instantiation, which the tokens reuse.
@@ -55,6 +56,9 @@ pub type Tvk = PSVerificationKey<E>;
 pub type Usk = <Bk as Backend>::UserKey;
 /// A checked helper key, with its identifier point.
 pub type CheckedHvk = HelperKey<Bk>;
+/// An identifier or an attestation tag of [`Bk`]: a point of `G_1` in the backend's wire
+/// encoding (`Tag(usk, x)`).
+pub type Id = <Bk as Backend>::Tag;
 /// A user registered under one helper key.
 pub type Member = User<Bk>;
 
@@ -101,7 +105,7 @@ pub fn enrolment_ssid(community: &str, member: &str, period: &str) -> Vec<u8> {
 }
 
 /// Multibase text of a group element (identifiers, tags).
-pub fn point_text(p: &G1) -> Result<String, ProtoError> {
+pub fn point_text(p: &Id) -> Result<String, ProtoError> {
     Ok(to_multibase(&to_bytes(p)?))
 }
 
@@ -210,13 +214,45 @@ pub fn labelled_from_text<T: CanonicalDeserialize>(text: &str) -> Result<(String
 /// # Errors
 /// [`ProtoError::Pcs`] if the text is not multibase base58btc, or the bytes are not a point in
 /// the prime-order subgroup (decoding is validated).
-pub fn point_from_text(text: &str) -> Result<G1, ProtoError> {
+pub fn point_from_text(text: &str) -> Result<Id, ProtoError> {
     Ok(from_bytes(&from_multibase(text)?)?)
 }
 
 /// Multibase text of a scalar (serials).
 pub fn scalar_text(s: &Fr) -> Result<String, ProtoError> {
-    Ok(to_multibase(&to_bytes(s)?))
+    Ok(to_multibase(&to_bytes(&WireScalar(*s))?))
+}
+
+/// The inverse of [`scalar_text`] (and of [`enc_scalar`]).
+///
+/// # Errors
+/// [`ProtoError::Pcs`] if the text is not the canonical encoding of a scalar.
+pub fn dec_scalar(text: &str) -> Result<Fr, ProtoError> {
+    Ok(dec::<WireScalar<Fr>>(text)?.0)
+}
+
+/// Multibase text of a scalar in PCS's wire encoding: the same bytes as [`scalar_text`].
+///
+/// # Errors
+/// [`ProtoError::Pcs`] if the scalar cannot be encoded.
+pub fn enc_scalar(s: &Fr) -> Result<String, ProtoError> {
+    scalar_text(s)
+}
+
+/// Multibase text of a point of `G_1` in PCS's wire encoding (compressed).
+///
+/// # Errors
+/// [`ProtoError::Pcs`] if the point cannot be encoded.
+pub fn enc_g1(p: &G1) -> Result<String, ProtoError> {
+    enc(&WireElement(*p))
+}
+
+/// The inverse of [`enc_g1`], with validated decoding.
+///
+/// # Errors
+/// [`ProtoError::Pcs`] if the text is not the encoding of a point of the subgroup.
+pub fn dec_g1(text: &str) -> Result<G1, ProtoError> {
+    Ok(dec::<WireElement<G1>>(text)?.0)
 }
 
 /// A deterministic stream for deriving a member's PCS key from a 32-byte seed.
@@ -261,7 +297,7 @@ pub fn member(pcreds: &Pcreds, hvk: &CheckedHvk, usk: &Usk) -> Result<Member, Pr
 ///
 /// # Errors
 /// As [`member`].
-pub fn member_id(pcreds: &Pcreds, hvk: &CheckedHvk, usk: &Usk) -> Result<G1, ProtoError> {
+pub fn member_id(pcreds: &Pcreds, hvk: &CheckedHvk, usk: &Usk) -> Result<Id, ProtoError> {
     Ok(*member(pcreds, hvk, usk)?.id())
 }
 
@@ -275,7 +311,7 @@ pub fn member_id(pcreds: &Pcreds, hvk: &CheckedHvk, usk: &Usk) -> Result<G1, Pro
 pub struct BindingRef {
     pub label: String,
     pub hvk: Hvk,
-    pub id: G1,
+    pub id: Id,
 }
 
 impl BindingRef {
@@ -292,7 +328,7 @@ impl BindingRef {
     /// # Errors
     /// [`ProtoError::Pcs`] or [`ProtoError::Serialization`] if the text does not decode.
     pub fn from_text(text: &str) -> Result<Self, ProtoError> {
-        let (label, (hvk, id)) = labelled_from_text::<(Hvk, G1)>(text)?;
+        let (label, (hvk, id)) = labelled_from_text::<(Hvk, Id)>(text)?;
         Ok(Self { label, hvk, id })
     }
 }
@@ -325,7 +361,7 @@ impl MemberIds {
     ///
     /// # Errors
     /// [`ProtoError::Pcs`] if the tag is undefined.
-    pub fn id_from_seed(&self, seed: &[u8; 32]) -> Result<G1, ProtoError> {
+    pub fn id_from_seed(&self, seed: &[u8; 32]) -> Result<Id, ProtoError> {
         let usk = <Bk as Backend>::tag_keygen(self.pcreds.params(), &mut seeded_rng(seed));
         member_id(&self.pcreds, &self.hvk, &usk)
     }

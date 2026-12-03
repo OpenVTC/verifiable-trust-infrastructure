@@ -35,7 +35,7 @@ use vta_sdk::{
 use crate::{
     ProtoError,
     meta::{ProofContext, StatementMeta, id_binding},
-    scheme::{Bk, CheckedHvk, Fr, G1, Hvk, Pcreds, pcreds, point_text, scalar_text},
+    scheme::{Bk, CheckedHvk, Fr, Id, Hvk, Pcreds, pcreds, point_text, scalar_text},
     token::{SpendOutcome, TokenSpend, TokenVerifier},
 };
 
@@ -61,7 +61,7 @@ pub struct Submission {
 
 impl Submission {
     /// The applicant's PCS identifier.
-    pub fn id(&self) -> &G1 {
+    pub fn id(&self) -> &Id {
         &self.request.id
     }
 }
@@ -120,7 +120,7 @@ pub fn evaluate(
     ssid: &[u8],
     att_apps: &[&[u8]],
     app: &[u8],
-) -> Result<Vec<G1>, ProtoError> {
+) -> Result<Vec<Id>, ProtoError> {
     if att_apps.len() != request.attestations.len() {
         return Err(ProtoError::CountMismatch {
             statements: att_apps.len(),
@@ -421,8 +421,8 @@ impl Verifier {
     pub fn withdraw(
         &mut self,
         label: &str,
-        id: &G1,
-        tag: &G1,
+        id: &Id,
+        tag: &Id,
         proof: &FSProof<Fr>,
     ) -> Result<bool, ProtoError> {
         let hvk = self.hvk(label)?;

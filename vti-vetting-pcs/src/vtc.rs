@@ -17,7 +17,7 @@ use crate::{
     community::CommunityParams,
     issuer::{DripOrder, Issuer, PreCredential},
     scheme::{
-        Bk, Fr, G1, Hvk, Pcreds, Tvk, event_token_label, monthly_token_label, period_of,
+        Bk, Fr, Id, Hvk, Pcreds, Tvk, event_token_label, monthly_token_label, period_of,
         point_text, vetter_label,
     },
     token::{TokenRequest, TokenVerifier},
@@ -400,8 +400,8 @@ impl Vtc {
     pub fn withdraw(
         &mut self,
         label: &str,
-        id: &G1,
-        tag: &G1,
+        id: &Id,
+        tag: &Id,
         proof: &FSProof<Fr>,
     ) -> Result<bool, ProtoError> {
         self.verifier.withdraw(label, id, tag, proof)

@@ -23,7 +23,7 @@ pub use crate::token::{HeldToken, PendingToken};
 use crate::{
     ProtoError,
     meta::StatementMeta,
-    scheme::{Bk, E, Fr, G1, Usk, dec, enc, labelled_from_text, labelled_text},
+    scheme::{Bk, E, Id, Usk, dec, enc, labelled_from_text, labelled_text},
     token::TokenSpend,
     vetter::{HiddenAttestation, Logged},
 };
@@ -46,7 +46,7 @@ impl HeldAttestation {
             attestation: labelled_text(&att.label, &att.attestation)?,
             meta: att.meta.clone(),
             token_label: att.token.label.clone(),
-            token_serial: enc(&att.token.serial)?,
+            token_serial: crate::scheme::enc_scalar(&att.token.serial)?,
             token_shown: enc(&att.token.shown)?,
         })
     }
@@ -59,7 +59,7 @@ impl HeldAttestation {
             meta: self.meta.clone(),
             token: TokenSpend {
                 label: self.token_label.clone(),
-                serial: dec::<Fr>(&self.token_serial)?,
+                serial: crate::scheme::dec_scalar(&self.token_serial)?,
                 shown: dec::<predicate_credential_system::pcreds::pairing::PSPair<E>>(
                     &self.token_shown,
                 )?,
@@ -83,7 +83,7 @@ pub struct ApplicantSnapshot {
 }
 
 impl ApplicantSnapshot {
-    pub fn new(usk: &Usk, label: &str, id: &G1, join_did: &str) -> Result<Self, ProtoError> {
+    pub fn new(usk: &Usk, label: &str, id: &Id, join_did: &str) -> Result<Self, ProtoError> {
         Ok(Self {
             usk: enc(usk)?,
             label: label.to_string(),
@@ -95,16 +95,16 @@ impl ApplicantSnapshot {
 
     pub(crate) fn parts(
         &self,
-    ) -> Result<(Usk, String, G1, Vec<HiddenAttestation>), ProtoError> {
+    ) -> Result<(Usk, String, Id, Vec<HiddenAttestation>), ProtoError> {
         let held = self
             .held
             .iter()
             .map(HeldAttestation::restore)
             .collect::<Result<Vec<_>, _>>()?;
         Ok((
-            dec::<Fr>(&self.usk)?,
+            dec::<Usk>(&self.usk)?,
             self.label.clone(),
-            dec::<G1>(&self.id)?,
+            dec::<Id>(&self.id)?,
             held,
         ))
     }
@@ -188,7 +188,7 @@ impl VetterSnapshot {
     }
 
     pub(crate) fn key(&self) -> Result<Usk, ProtoError> {
-        dec::<Fr>(&self.usk)
+        dec::<Usk>(&self.usk)
     }
 
     pub(crate) fn credential(&self, label: &str) -> Result<Option<Credential<Bk>>, ProtoError> {
@@ -222,7 +222,7 @@ impl VetterSnapshot {
             .map(|l| {
                 Ok(Logged {
                     label: l.label.clone(),
-                    applicant: dec::<G1>(&l.applicant)?,
+                    applicant: dec::<Id>(&l.applicant)?,
                     meta: l.meta.clone(),
                 })
             })
