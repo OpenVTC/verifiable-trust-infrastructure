@@ -36,8 +36,9 @@
 //!   verified with `vti-webauthn`;
 //! - **VTA-checked PIN** (browser plugin without a PRF passkey): the
 //!   decision's proof is by the device's transport key, with no evidence, and
-//!   the consent carries `pinProof`, an HMAC by the PIN-derived key over
-//!   `org.openvtc.uv-pin/v1|<digest>`, counted against a persisted, escalating
+//!   the consent carries `pinProof`, an Ed25519 signature by the PIN-derived
+//!   seed over `org.openvtc.uv-pin/v2|<digest>`, checked with the enrolled
+//!   public verifier and counted against a persisted, escalating
 //!   guess limit ([`crate::operations::uv_pin`]);
 //! - **remote approver** (approve on the member's phone): the consent is
 //!   `{ "remote": true }` and carries no decision. The VTA raises a

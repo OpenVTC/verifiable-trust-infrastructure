@@ -1,10 +1,15 @@
 //! The guess limit behind a `vtaPin` UV key.
 //!
-//! A `vtaPin` device proves its PIN with `HMAC-SHA256(K, message)`, where `K`
-//! is the PBKDF2 output the browser enrolled as the key's `verifier`. The
-//! PBKDF2 cost alone does not protect a six-digit PIN from a copied browser
-//! profile — a million guesses is an afternoon offline — so the only defence is
-//! that every guess has to come **here**, and here it is counted:
+//! A `vtaPin` device proves its PIN with an Ed25519 signature over the message,
+//! by a seed derived from `K` (the PBKDF2 output) with HKDF; the key's
+//! `verifier` is that seed's public key ([`pin_signing_key`]). The VTA holds
+//! no secret: a copy of the stored verifier cannot make a proof, where v1's
+//! stored `K` could make one for any grant without the PIN.
+//!
+//! The PBKDF2 cost alone does not protect a six-digit PIN from a copied browser
+//! profile, or a copied verifier — a million guesses is an afternoon offline —
+//! so the online defence is that every guess has to come **here**, and here it
+//! is counted:
 //!
 //! - five consecutive wrong proofs lock the PIN for 15 minutes;
 //! - each wrong proof after a lock has expired locks it again for twice as
@@ -20,11 +25,14 @@
 //!
 //! Nothing here logs, audits or returns the verifier or a proof.
 
-use hmac::{Hmac, KeyInit, Mac};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use vta_sdk::protocols::device_management::{UV_PIN_CHANGE_PREFIX, UvKeyMaterial};
+use vta_sdk::protocols::device_management::{
+    UV_PIN_CHANGE_PREFIX, UV_PIN_SEED_INFO, UvKeyMaterial,
+};
 use vti_common::acl::UvKey;
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
@@ -128,8 +136,8 @@ pub enum PinRefusal {
         failed_attempts: u32,
         locked_until: Option<i64>,
     },
-    /// The proof is not a 32-byte base64url HMAC. Not counted: it says nothing
-    /// about the PIN.
+    /// The proof is not a 64-byte base64url Ed25519 signature. Not counted: it
+    /// says nothing about the PIN.
     Malformed,
     /// The key is not a `vtaPin` key, or its stored verifier is unreadable.
     NotAPin,
@@ -140,6 +148,21 @@ impl From<AppError> for PinRefusal {
     fn from(e: AppError) -> Self {
         PinRefusal::App(e)
     }
+}
+
+/// The Ed25519 key a PIN proves with: the seed is HKDF-SHA256 over `K` (the
+/// PBKDF2 output), salt empty, `info` [`UV_PIN_SEED_INFO`]. The browser derives
+/// it; the VTA needs only its public half, the enrolled verifier. Public so a
+/// Rust client, and the tests, prove a PIN exactly as the browser does.
+#[must_use]
+pub fn pin_signing_key(k: &[u8; 32]) -> SigningKey {
+    let mut seed = [0u8; 32];
+    Hkdf::<Sha256>::new(None, k)
+        .expand(UV_PIN_SEED_INFO.as_bytes(), &mut seed)
+        .expect("32 bytes is a valid HKDF-SHA256 output length");
+    let key = SigningKey::from_bytes(&seed);
+    seed.fill(0);
+    key
 }
 
 /// The message a PIN change proof covers: [`UV_PIN_CHANGE_PREFIX`] and the
@@ -196,9 +219,9 @@ pub async fn status(acl_ks: &KeyspaceHandle, device_did: &str, key: &UvKey, now:
     }
 }
 
-/// Check `proof_b64` — `HMAC-SHA256(K, message)` — against the device's
-/// `vtaPin` key, counting it against the guess limit. Locked: refused
-/// unchecked. Correct: the count resets.
+/// Check `proof_b64` — an Ed25519 signature over `message` — against the
+/// device's `vtaPin` verifier, counting it against the guess limit. Locked:
+/// refused unchecked. Correct: the count resets.
 pub async fn check(
     acl_ks: &KeyspaceHandle,
     device_did: &str,
@@ -210,7 +233,10 @@ pub async fn check(
     let UvKeyMaterial::VtaPin { verifier, .. } = &key.enrolment.key else {
         return Err(PinRefusal::NotAPin);
     };
-    let k = verifier.key_bytes().ok_or(PinRefusal::NotAPin)?;
+    let verifying = verifier
+        .key_bytes()
+        .and_then(|b| VerifyingKey::from_bytes(&b).ok())
+        .ok_or(PinRefusal::NotAPin)?;
 
     for _ in 0..WRITE_ATTEMPTS {
         let (raw, guard) = read(acl_ks, device_did, &key.enrolled_at).await?;
@@ -223,13 +249,11 @@ pub async fn check(
         let proof = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(proof_b64.trim_end_matches('='))
             .ok()
-            .filter(|p| p.len() == 32)
+            .and_then(|p| <[u8; 64]>::try_from(p.as_slice()).ok())
+            .map(|p| Signature::from_bytes(&p))
             .ok_or(PinRefusal::Malformed)?;
-        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&k)
-            .map_err(|e| AppError::Internal(format!("hmac key: {e}")))?;
-        mac.update(message.as_bytes());
-        // Constant time.
-        if mac.verify_slice(&proof).is_ok() {
+        // Strict: no malleable or small-order signatures.
+        if verifying.verify_strict(message.as_bytes(), &proof).is_ok() {
             let clean = PinGuard::fresh(&key.enrolled_at);
             if guard == clean {
                 // Nothing to reset (an absent or stale row already reads clean).
@@ -317,6 +341,25 @@ pub async fn audit_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::Signer;
+
+    /// The vector the browser plugin pins too (`packages/core/tests/vault.uv-pin.mjs`):
+    /// both sides must derive the same verifier and signature from one `K`.
+    #[test]
+    fn pin_key_matches_the_browser() {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let key = pin_signing_key(&[3u8; 32]);
+        assert_eq!(
+            b64.encode(key.verifying_key().to_bytes()),
+            "Bo7ay7uYjg122JZpcucIbdsUX9JljoLcFihVoMpyCpc"
+        );
+        let sig = key.sign(b"org.openvtc.uv-pin/v2|zQmTestDigest");
+        assert_eq!(
+            b64.encode(sig.to_bytes()),
+            "_IgJ8YBskrJwpO3pwntn1Y1fQ6TNVWZzn8GztTmCm1t7IQ9jbwqgOJga4Pzj3TM7Nn3-1SFAeVEiwVM22RPaAg"
+        );
+    }
 
     #[test]
     fn locks_double_from_fifteen_minutes_to_a_day() {
