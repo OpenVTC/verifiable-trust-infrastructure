@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use vta_sdk::didcomm_session::DIDCommSession;
+use vta_sdk::didcomm_session::{ConnectOptions, DIDCommSession};
 
 use crate::error::FfiError;
 
@@ -42,6 +42,10 @@ pub struct MediatorSession {
 impl MediatorSession {
     /// Connect to `mediator_did` as the holder and open live delivery.
     ///
+    /// What was queued for the holder before it connected (the step-up or
+    /// consent request a push wake is for) is delivered through
+    /// `receive_next`, never deleted at connect.
+    ///
     /// - `holder_did`: the holder's `did:key`.
     /// - `holder_signing_private_ed25519`: the holder's 32-byte Ed25519 seed
     ///   (the key behind its `did:key`). It stays in the engine; only derived
@@ -57,11 +61,20 @@ impl MediatorSession {
     ) -> Result<Arc<Self>, FfiError> {
         let private_key_mb =
             multibase::encode(multibase::Base::Base58Btc, &holder_signing_private_ed25519);
-        let inner = DIDCommSession::connect(&holder_did, &private_key_mb, &vta_did, &mediator_did)
-            .await
-            .map_err(|e| FfiError::Transport {
-                reason: e.to_string(),
-            })?;
+        // Keep the inbox: a push wake connects precisely to drain what was
+        // queued (a step-up, a consent request), which a flush would delete
+        // unread.
+        let inner = DIDCommSession::connect_with_options(
+            &holder_did,
+            &private_key_mb,
+            &vta_did,
+            &mediator_did,
+            ConnectOptions::keep_inbox(),
+        )
+        .await
+        .map_err(|e| FfiError::Transport {
+            reason: e.to_string(),
+        })?;
         Ok(Arc::new(Self {
             inner,
             holder_did,
@@ -90,12 +103,17 @@ impl MediatorSession {
         mediator_did: String,
     ) -> Result<Arc<Self>, FfiError> {
         let secrets = crate::holder_secrets::holder_secrets(&holder_did, secrets).await?;
-        let inner =
-            DIDCommSession::connect_with_secrets(&holder_did, secrets, &peer_did, &mediator_did)
-                .await
-                .map_err(|e| FfiError::Transport {
-                    reason: e.to_string(),
-                })?;
+        let inner = DIDCommSession::connect_with_secrets_options(
+            &holder_did,
+            secrets,
+            &peer_did,
+            &mediator_did,
+            ConnectOptions::keep_inbox(),
+        )
+        .await
+        .map_err(|e| FfiError::Transport {
+            reason: e.to_string(),
+        })?;
         Ok(Arc::new(Self {
             inner,
             holder_did,

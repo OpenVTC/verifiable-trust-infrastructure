@@ -667,8 +667,9 @@ fn agent_connect_from(args: &Args) -> AgentConnect {
         service_name: Some(args.service_name.clone()),
         sessions_dir: args.sessions_dir.clone(),
         transport: TransportChoice::Auto,
-        // Today's connect: the inbox is flushed.
-        connect_options: Default::default(),
+        // A long-running bridge: what was queued for the agent while it was
+        // away is delivered, not flushed unread.
+        connect_options: vta_sdk::didcomm_session::ConnectOptions::keep_inbox(),
     }
 }
 

@@ -228,7 +228,8 @@ pub struct AgentConnect {
     /// construction and token mode is REST by construction, so this only
     /// applies to the session rung. Defaults to [`TransportChoice::Auto`].
     pub transport: TransportChoice,
-    /// How the DIDComm rungs connect. The default flushes the mediator inbox
+    /// How the DIDComm connects connect, the session rung's included. The
+    /// default flushes the mediator inbox
     /// on connect, as a CLI wants; a long-running bridge (an agent's `serve`)
     /// sets [`keep_inbox`](Self::keep_inbox), so messages queued while it was
     /// away are delivered rather than deleted.
@@ -439,6 +440,7 @@ impl AgentConnect {
                     None => pnm_profile_dir()?,
                 };
                 SessionStore::new(&service, dir)
+                    .with_connect_options(self.connect_options)
                     .connect_with_transport(&key, self.url.as_deref(), None, self.transport)
                     .await
                     // `SessionStore::connect` predates the typed error surface and

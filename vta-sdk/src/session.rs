@@ -206,6 +206,9 @@ use backends::default_backend;
 /// provide their own backend via [`SessionStore::with_backend`].
 pub struct SessionStore {
     backend: Box<dyn SessionBackend>,
+    /// How every DIDComm connect this store makes connects
+    /// ([`with_connect_options`](Self::with_connect_options)).
+    connect_options: crate::didcomm_session::ConnectOptions,
 }
 
 impl SessionStore {
@@ -219,6 +222,7 @@ impl SessionStore {
     pub fn new(service_name: &str, sessions_dir: PathBuf) -> Self {
         Self {
             backend: default_backend(service_name, sessions_dir),
+            connect_options: Default::default(),
         }
     }
 
@@ -227,7 +231,20 @@ impl SessionStore {
     /// Use this to integrate with your application's existing secrets
     /// storage (e.g., AWS Secrets Manager, GCP Secret Manager, etc.).
     pub fn with_backend(backend: Box<dyn SessionBackend>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            connect_options: Default::default(),
+        }
+    }
+
+    /// Connect with `options` wherever this store opens a DIDComm session: a
+    /// long-running caller passes
+    /// [`ConnectOptions::keep_inbox`](crate::didcomm_session::ConnectOptions::keep_inbox)
+    /// so what was queued while it was away is delivered, not deleted.
+    #[must_use]
+    pub fn with_connect_options(mut self, options: crate::didcomm_session::ConnectOptions) -> Self {
+        self.connect_options = options;
+        self
     }
 
     // ── Internal session serialization ───────────────────────────────
@@ -715,6 +732,7 @@ impl SessionStore {
         // mediator from "errors in 30s naming `--transport rest`" back into an
         // indefinite hang for exactly the operators least able to diagnose it.
         let client = connect_didcomm_bounded(
+            self.connect_options,
             &session.client_did,
             &session.private_key,
             &vta_did,
@@ -790,6 +808,7 @@ impl SessionStore {
         match via {
             RotationTransport::Didcomm => {
                 connect_didcomm_bounded(
+                    self.connect_options,
                     &rotated.client_did,
                     &rotated.private_key,
                     vta_did,
@@ -968,6 +987,7 @@ impl SessionStore {
                     let temp = match via {
                         RotationTransport::Didcomm => {
                             connect_didcomm_bounded(
+                                self.connect_options,
                                 &session.client_did,
                                 &session.private_key,
                                 &vta_did,
@@ -1015,6 +1035,7 @@ impl SessionStore {
         {
             debug!(mediator_did, "connecting via DIDComm (config mediator_did)");
             let client = connect_didcomm_bounded(
+                self.connect_options,
                 &session.client_did,
                 &session.private_key,
                 &session_vta_did,
@@ -1049,6 +1070,7 @@ impl SessionStore {
                     };
                     debug!("connecting via DIDComm (forced --transport didcomm)");
                     let client = connect_didcomm_bounded(
+                        self.connect_options,
                         &session.client_did,
                         &session.private_key,
                         &vta_did,
@@ -1071,6 +1093,7 @@ impl SessionStore {
                     && transport != TransportChoice::Tsp
                 {
                     match connect_didcomm_bounded(
+                        self.connect_options,
                         &session.client_did,
                         &session.private_key,
                         &vta_did,
@@ -1156,6 +1179,7 @@ impl SessionStore {
                 if let Some(didcomm_mediator_did) = didcomm_mediator_did {
                     debug!("connecting via DIDComm (fallback from TSP)");
                     let client = connect_didcomm_bounded(
+                        self.connect_options,
                         &session.client_did,
                         &session.private_key,
                         &vta_did,
@@ -1187,6 +1211,7 @@ impl SessionStore {
                 }
                 debug!("connecting via DIDComm");
                 let client = connect_didcomm_bounded(
+                    self.connect_options,
                     &session.client_did,
                     &session.private_key,
                     &vta_did,
@@ -1247,6 +1272,7 @@ impl SessionStore {
             if let Some(mediator_did) = discover_mediator_via_status(&rest_client).await {
                 debug!(mediator_did = %mediator_did, "connecting via DIDComm (REST discovery)");
                 let client = connect_didcomm_bounded(
+                    self.connect_options,
                     &session.client_did,
                     &session.private_key,
                     &session_vta_did,
@@ -1929,6 +1955,7 @@ fn parse_connect_timeout(raw: Option<String>, default: Duration) -> Duration {
 /// mediator surfaces as an error naming the recovery flag rather than as an
 /// indefinite hang. See [`DIDCOMM_CONNECT_TIMEOUT_DEFAULT`].
 async fn connect_didcomm_bounded(
+    options: crate::didcomm_session::ConnectOptions,
     client_did: &str,
     private_key: &str,
     vta_did: &str,
@@ -1938,12 +1965,13 @@ async fn connect_didcomm_bounded(
     let timeout = didcomm_connect_timeout();
     match tokio::time::timeout(
         timeout,
-        crate::client::VtaClient::connect_didcomm(
+        crate::client::VtaClient::connect_didcomm_with_options(
             client_did,
             private_key,
             vta_did,
             mediator_did,
             rest_url,
+            options,
         ),
     )
     .await
@@ -4916,6 +4944,30 @@ mod tests {
             propagate < saved,
             "persist the rotated session before reconnecting on it"
         );
+    }
+
+    #[test]
+    fn every_didcomm_connect_takes_the_stores_connect_options() {
+        // `with_connect_options` is how a long-running caller keeps its inbox
+        // (`AgentConnect::keep_inbox` on the session rung). A connect that
+        // skipped it would flush that inbox unread again.
+        let after_each: Vec<&str> = src()
+            .split("connect_didcomm_bounded(\n")
+            .skip(1)
+            .map(str::trim_start)
+            .collect();
+        // One of them is the definition, whose first parameter is `options`.
+        let calls: Vec<&&str> = after_each
+            .iter()
+            .filter(|rest| !rest.starts_with("options:"))
+            .collect();
+        assert!(!calls.is_empty());
+        for rest in calls {
+            assert!(
+                rest.starts_with("self.connect_options,"),
+                "a `connect_didcomm_bounded` call does not pass `self.connect_options`"
+            );
+        }
     }
 
     #[test]

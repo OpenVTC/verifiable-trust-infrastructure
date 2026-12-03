@@ -261,12 +261,15 @@ impl AgentSession {
     /// binding is reused (re-registration would otherwise conflict). On any
     /// other failure the half-open session is shut down before returning.
     pub async fn enroll(config: AgentConfig) -> Result<Self, VtaError> {
-        let client = VtaClient::connect_didcomm(
+        // An agent runtime is long-running: what was queued for it while it was
+        // away (a wake, a step-up) is delivered, never flushed unread.
+        let client = VtaClient::connect_didcomm_with_options(
             &config.client_did,
             &config.private_key_multibase,
             &config.vta_did,
             &config.mediator_did,
             config.rest_url.clone(),
+            crate::didcomm_session::ConnectOptions::keep_inbox(),
         )
         .await?;
 

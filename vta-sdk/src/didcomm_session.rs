@@ -221,7 +221,10 @@ pub struct ConnectOptions {
     /// `false`, nothing is deleted at connect: turning live delivery on makes
     /// the mediator deliver what is queued, so the session's dispatcher
     /// receives it through the same stream as everything after it, and
-    /// deletes each message once, as it does any other.
+    /// deletes each message once, as it does any other. A reply to a request
+    /// an earlier run made, which no waiter on this session expects, then
+    /// arrives as unsolicited inbound (`receive_next`): a receive loop
+    /// dispatches by message type and ignores replies it is not waiting for.
     pub flush_inbox: bool,
 }
 
