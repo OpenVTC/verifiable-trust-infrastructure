@@ -180,10 +180,7 @@ dtg-credentials = { workspace = true }
 # rather than a simulator. Everything `tests/carrier.rs` covers is packing,
 # routing, threading and acking — a simulator would be a second opinion about
 # exactly the parts that were wrong.
-# TEMP(tdk-0.53 cycle): off until affinidi-messaging-test-mediator releases on the TDK 0.53
-# generation; it is still on 0.52, and its copy of the TDK would split the graph.
-# affinidi-messaging-test-mediator = { workspace = true }
-# (TEMP(tdk-0.53 cycle): `tests/carrier.rs` is gated off with it.)
+affinidi-messaging-test-mediator = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 vti-rooms-dtg = { path = "../vti-rooms-dtg", features = ["test-support"] }
@@ -219,8 +216,6 @@ tikv-jemallocator = { workspace = true, optional = true }
 [lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
 unsafe_code = "deny"
-# TEMP(tdk-0.53 cycle): the root `[workspace.lints.rust]` says why.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("transport-harness", "hcp-e2e"))', 'cfg(tdk_cycle_mediator)'] }
 
 [lints.clippy]
 needless_pass_by_value = "allow"

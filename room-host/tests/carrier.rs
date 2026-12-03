@@ -20,10 +20,7 @@
 //! So this asserts that a host **refuses to come up** rather than coming up unreachable. That
 //! is the whole of what it can be: the failure is minting an identity nobody can resolve, and
 //! a host that has refused to mint one has nothing left to round-trip.
-// TEMP(tdk-0.53 cycle): `tdk_cycle_mediator` is never set, so this test is off
-// until `affinidi-messaging-test-mediator` releases on the TDK 0.53 generation.
-// Restore `#![cfg(feature = "didcomm")]` (and the dev-dependency) then.
-#![cfg(all(feature = "didcomm", tdk_cycle_mediator))]
+#![cfg(feature = "didcomm")]
 
 use affinidi_messaging_test_mediator::{TestMediator, acl};
 

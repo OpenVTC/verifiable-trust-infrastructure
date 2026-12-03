@@ -38,8 +38,6 @@ use crate::cli::{
 use vta_cli_common::exit::exit_code_for;
 
 /// This process's log output; see the `tracing_subscriber` setup in `main`.
-// TEMP(tdk-0.53 cycle): with the mediator console (`commands::messaging`).
-#[cfg(tdk_cycle_mediator)]
 pub(crate) static LOGS: std::sync::LazyLock<affinidi_messaging_mediator_tui::LogCapture> =
     std::sync::LazyLock::new(affinidi_messaging_mediator_tui::LogCapture::new);
 
@@ -115,16 +113,12 @@ async fn main() {
     // Through the console's capture: stderr as before, except while
     // `pnm messaging console` has the terminal, when log lines would draw
     // over its screen and are kept for its log view instead.
-    let logs = tracing_subscriber::fmt()
+    tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
-        .without_time();
-    #[cfg(tdk_cycle_mediator)]
-    logs.with_writer(LOGS.make_writer()).init();
-    // TEMP(tdk-0.53 cycle): the console's capture is out of the build with the
-    // console; stderr is where it wrote whenever the console was not running.
-    #[cfg(not(tdk_cycle_mediator))]
-    logs.with_writer(std::io::stderr).init();
+        .without_time()
+        .with_writer(LOGS.make_writer())
+        .init();
 
     // PNM's session — the admin DID and its private key — lives in the OS
     // credential store. If that store cannot be opened, `SessionStore` reads
