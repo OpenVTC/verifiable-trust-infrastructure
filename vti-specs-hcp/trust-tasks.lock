@@ -114,7 +114,7 @@ digest = "sha256:06958d8b6f15bd28223d2bb31c8f297803b55b4efef24914d1364858aedcdf7
 slug = "hcp/export"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/export/0.1"
-digest = "sha256:feeb1eb8b131ca8dd8e0dd27d5158c3a8472431821028182b78499a50a7a7189"
+digest = "sha256:74908c2891b3b1c4b2e9f36a354d372fa4564bbe5e2c05381eca1ed0a94f7a6a"
 
 [[task]]
 slug = "hcp/export/initiate"
