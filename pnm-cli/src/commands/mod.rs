@@ -31,7 +31,37 @@ pub(crate) mod findtime;
 pub(crate) mod health;
 pub(crate) mod keys;
 pub(crate) mod memory;
+// TEMP(tdk-0.53 cycle): `pnm messaging` drives the mediator console
+// (`affinidi-messaging-mediator-admin` / `-tui`), whose 0.59 releases are still
+// on the TDK 0.52 generation. `tdk_cycle_mediator` is never set, so until the
+// mediator releases on 0.53 the command is the stub below, which says so.
+#[cfg(tdk_cycle_mediator)]
 pub(crate) mod messaging;
+#[cfg(not(tdk_cycle_mediator))]
+pub(crate) mod messaging {
+    //! `pnm messaging`, while the mediator console is out of the build.
+
+    use vta_sdk::client::VtaClient;
+
+    use crate::cli::MessagingCommands;
+
+    /// Refuses every `pnm messaging` command: the mediator console is not in
+    /// this build (TEMP(tdk-0.53 cycle)).
+    pub(crate) async fn run(
+        _client: &VtaClient,
+        _keyring_key: &str,
+        _mediator_hint: Option<&str>,
+        _command: MessagingCommands,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Err(
+            "`pnm messaging` is not available in this build of pnm: the mediator \
+             console it drives has not yet been released on the TDK 0.53 \
+             generation this release is built on. Use an earlier pnm release, \
+             or the mediator's own console, until it returns."
+                .into(),
+        )
+    }
+}
 pub(crate) mod mnemonic;
 pub(crate) mod notifications;
 pub(crate) mod persona;

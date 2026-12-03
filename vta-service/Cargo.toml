@@ -158,13 +158,15 @@ test-support = ["webvh", "dep:tempfile", "vti-common/test-support"]
 # without the explicit edge this harness would build with no DIDComm dispatcher
 # behind the DIDComm half of its own fixture.
 # Test-only — never in a production build.
-transport-harness = [
-    "test-support",
-    "tsp",
-    "didcomm",
-    "rest",
-    "dep:affinidi-messaging-test-mediator",
-]
+# TEMP(tdk-0.53 cycle): off until affinidi-messaging-test-mediator releases on the TDK 0.53
+# generation; it is still on 0.52, and its copy of the TDK would split the graph.
+# transport-harness = [
+#     "test-support",
+#     "tsp",
+#     "didcomm",
+#     "rest",
+#     "dep:affinidi-messaging-test-mediator",
+# ]
 
 [lib]
 name = "vta_service"
@@ -347,7 +349,7 @@ async-trait = { workspace = true }
 # the release built against that resolver, so a floor below it can resolve a
 # second, pre-host-policy resolver-cache copy into the graph through
 # `TDKSharedState`.
-affinidi-tdk-common = "0.8"
+affinidi-tdk-common = "0.9"
 affinidi-did-resolver-cache-sdk = { workspace = true }
 # A `did:peer` persona's document, derived from the identifier with no I/O
 # (`operations::persona`) — the shape of a pairwise relationship DID.
@@ -421,7 +423,9 @@ tempfile = { workspace = true, optional = true }
 # A real dependency rather than a dev-dependency: `test-support` exists to serve
 # *external* consumers, and a dev-dependency would not be available to them.
 # `tsp` so the mediator routes raw-TSP frames, not just DIDComm.
-affinidi-messaging-test-mediator = { workspace = true, optional = true }
+# TEMP(tdk-0.53 cycle): off until affinidi-messaging-test-mediator releases on the TDK 0.53
+# generation; it is still on 0.52, and its copy of the TDK would split the graph.
+# affinidi-messaging-test-mediator = { workspace = true, optional = true }
 zeroize = { workspace = true, features = ["derive"] }
 tower = { workspace = true, features = ["limit"] }
 # Per-IP rate limiting for unauthenticated endpoints (`/bootstrap/request`,
@@ -529,6 +533,8 @@ tikv-jemallocator = { workspace = true, optional = true }
 [lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
 unsafe_code = "deny"
+# TEMP(tdk-0.53 cycle): the root `[workspace.lints.rust]` says why.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("transport-harness", "hcp-e2e"))', 'cfg(tdk_cycle_mediator)'] }
 
 [lints.clippy]
 needless_pass_by_value = "allow"

@@ -184,15 +184,18 @@ uniffi = "0.32"
 # the SDK boundary again.
 # 0.52 goes with `affinidi-messaging-sdk` 0.53 and `trust-tasks-rs` 0.44
 # (affinidi-tdk-rs #1197).
-affinidi-tdk = "0.52"
+# 0.53 is the coordinated breaking release that removed deprecated and dead
+# API (affinidi-tdk-rs #1204), with `affinidi-messaging-sdk` 0.54, crypto 0.5,
+# did-common 0.6, secrets-resolver 0.7 and data-integrity 0.10.
+affinidi-tdk = "0.53"
 # Raw crypto primitives (ed25519↔x25519 conversion, did:key helpers). Pulled
 # directly so sealed-transfer can use `affinidi_crypto::did_key::*` without
 # going through the higher-level Secret wrapper in secrets-resolver.
-affinidi-crypto = "0.4"
+affinidi-crypto = "0.5"
 # W3C VC Data Model 2.0 + Data Integrity proofs. Used by the
 # provision-integration flow (VP-framed bootstrap request, VC-issued
 # admin authorization). See CLAUDE.md "Authorization claims" principle.
-affinidi-vc = "0.3.3"
+affinidi-vc = "0.3.4"
 # `ml-dsa` compiles the ML-DSA-44 cryptosuites (mldsa44-jcs-2024 /
 # -rdfc-2024). Without it `CryptoSuite::default_for_key_type` has no arm for
 # an ML-DSA key, returns `None`, and the signer falls back to Ed25519 — so a
@@ -202,8 +205,8 @@ affinidi-vc = "0.3.3"
 # 0.8 carries `affinidi-bbs` 0.4 in its public API, so the two move together
 # (the `=0.7.13` pin that held 0.7.14's patch-level bbs bump off is gone).
 # 0.8.7: its public `KeyType` is affinidi-crypto 0.3's.
-affinidi-data-integrity = { version = "0.9.2", features = ["ml-dsa"] }
-affinidi-status-list = "0.2.1"
+affinidi-data-integrity = { version = "0.10", features = ["ml-dsa"] }
+affinidi-status-list = "0.3"
 
 # Credential formats for the credential-centric VTI architecture
 # (docs/05-design-notes/vti-credential-architecture.md). All published on
@@ -228,13 +231,13 @@ affinidi-status-list = "0.2.1"
 # BBS proof path is wired. If you path-override these to the local TDK for an
 # unreleased change (e.g. DCQL), override the whole interdependent set together
 # to avoid a duplicate-version split.
-affinidi-sd-jwt = "0.2"
+affinidi-sd-jwt = "0.2.3"
 affinidi-bbs = "0.5"
-affinidi-openid4vp = "0.1.5"
+affinidi-openid4vp = "0.2"
 # The JOSE core under openid4vp: ECDH-ES response decryption (`jwe`) for the
 # VTC's OpenID4VP verifier (#1988).
-affinidi-oid4vc-core = { version = "0.1.11", default-features = false }
-affinidi-mdoc = { version = "0.6", default-features = false, features = ["es256"] }
+affinidi-oid4vc-core = { version = "0.2", default-features = false }
+affinidi-mdoc = { version = "0.6.4", default-features = false, features = ["es256"] }
 # Both already enter the graph through `affinidi-mdoc`; declared here because
 # the mdoc receive path names their types directly (`coset` for the COSE_Sign1
 # `alg` header, `time` for the `validityInfo` window) and depending on a
@@ -255,8 +258,8 @@ time = "0.3"
 # dependency (it replaced `rsa` for KMS CMS unwrap in 0.5). Same crypto, no new
 # production tree.
 x509-parser = { version = "0.18", features = ["verify-aws"] }
-affinidi-openid4vci = "0.2"
-affinidi-secrets-resolver = { version = "0.6.0", features = ["ml-dsa"] }
+affinidi-openid4vci = "0.3"
+affinidi-secrets-resolver = { version = "0.7", features = ["ml-dsa"] }
 # Reliable messaging delivery layer (durable outbox + drain + §5a confirmation)
 # over the MessageTransport contract — the D1 delivery layer the VTI cut-over
 # (D2) wires in. `VtiOutboxStore` (vti-common) backs its OutboxStore with fjall.
@@ -270,7 +273,7 @@ affinidi-secrets-resolver = { version = "0.6.0", features = ["ml-dsa"] }
 # `Relayed`), a relayed entry with no receipt settles `NoEvidencePath`, and the
 # receipt packer (`AtmReceiptPacker`) emits receipts on request (#2553,
 # VTI-TRN-060 - 064).
-affinidi-messaging-delivery = "0.3.4"
+affinidi-messaging-delivery = "0.3.5"
 # Transport-agnostic messaging contract (`MessageTransport`, `Inbound`,
 # `ReceivedMessage`, `MessagingError`) the delivery layer builds on. Referenced
 # directly by services that demux `MessagingService::subscribe()` inbound.
@@ -351,14 +354,15 @@ affinidi-messaging-core = "0.1.12"
 # 0.47.2 is the release mediator 0.52 is built on.
 # 0.51 is on `trust-tasks-rs` 0.41, the workspace's copy (affinidi-tdk-rs #1189).
 # 0.53 is on `trust-tasks-rs` 0.44 (affinidi-tdk-rs #1197).
-affinidi-messaging-sdk = { version = "0.53.0", default-features = false }
+# 0.54 is the TDK 0.53 generation (affinidi-tdk-rs #1204).
+affinidi-messaging-sdk = { version = "0.54", default-features = false }
 # Async `Stream` combinators (`StreamExt`, `BoxStream`) for draining the
 # delivery layer's `subscribe()` inbound. Matches the `= "0.3"` pin the
 # services already use directly.
 futures-util = "0.3"
 
 # Decentralized Trust Graph Credentials
-dtg-credentials = "0.16"
+dtg-credentials = "0.17"
 
 # JSON Schema validation (issue-time credentialSchema checks).
 #
@@ -445,7 +449,7 @@ pgp = { version = "0.21", default-features = false }
 # it moves with `affinidi-did-resolver-cache-sdk` 0.8.41, which resolves on it.
 # 0.8.1: `convert_scid_id_to_webvh_id` and `did_web::to_scid_did_document`, the
 # did:scid form of a log (VTI-KEY-160, VTI-KEY-161).
-didwebvh-rs = "0.8.3"
+didwebvh-rs = "0.8.5"
 
 # URL parsing
 url = "2"
@@ -843,7 +847,7 @@ trust-tasks-capability-client = "0.44"
 # 0.3.1: an anyOf of objects reads each branch from its own copy of the value
 # (trust-tasks-tf #1421) — the hcp/entries/* Disclosure-or-Entry members.
 trust-tasks-build = "0.3.1"
-trust-tasks-https = { version = "0.44", default-features = false, features = ["server", "client", "jwt"] }
+trust-tasks-https = { version = "0.45", default-features = false, features = ["server", "client", "jwt"] }
 # The DIDComm binding. Carries `ENVELOPE_TYPE` — the one `type` every
 # Trust-Task DIDComm message must use, with the `TrustTask<P>` as its body —
 # and the `pack_trust_task`/`unpack_trust_task` pair that enforce it.
@@ -854,7 +858,7 @@ trust-tasks-https = { version = "0.44", default-features = false, features = ["s
 # A conformant peer rejects that, silently, because "not an envelope" is
 # indistinguishable from "not addressed to me". One constant, from the crate
 # that defines it.
-trust-tasks-didcomm = { version = "0.44", default-features = false }
+trust-tasks-didcomm = { version = "0.46", default-features = false }
 # The TSP binding. Carries `ENVELOPE_TYPE` — the payload wrapper every
 # Trust-Task TSP frame must use: `{"type": …, "document": …}`.
 #
@@ -873,7 +877,7 @@ trust-tasks-didcomm = { version = "0.44", default-features = false }
 # keys in that shape; it signs through `operations::keys::sign_payload`, where
 # the context gates live. Using the crate's sealing API needs a signer seam
 # upstream, of the shape `affinidi_data_integrity::Signer` already provides.
-trust-tasks-tsp = { version = "0.44", default-features = false }
+trust-tasks-tsp = { version = "0.45", default-features = false }
 
 # Axum extras (typed headers for Bearer auth)
 axum-extra = { version = "0.12", features = ["typed-header"] }
@@ -1002,16 +1006,16 @@ k8s-openapi = { version = "0.29", features = ["latest"] }
 # designation, a revocation, a delegation) stops counting as the identifier's.
 # 0.8.52 resolves with did-webs 0.13; did-webs 0.13.3 resolves a deactivated
 # identifier without keys and bounds verification work per stream.
-affinidi-did-resolver-cache-sdk = { version = "0.9.0", features = ["network", "did-webs"] }
+affinidi-did-resolver-cache-sdk = { version = "0.10", features = ["network", "did-webs"] }
 # The local-only resolvers, for methods that carry their keys in the identifier. Not a
 # second resolver: the cache SDK already depends on this and uses the same types, but does
 # not re-export them, and a verifier promising "no I/O" needs to reach them directly.
-affinidi-did-resolver-traits = { version = "0.2" }
+affinidi-did-resolver-traits = { version = "0.3" }
 # Creating and continuing a did:webs (docs/05-design-notes/did-webs-in-the-vta.md):
 # the controller side of affinidi-did-webs, the same release the resolver above
 # reads with. `create` pulls `affinidi-keri` without its LMDB store (did-webs
 # 0.13.1, affinidi-keri 0.8.1): the controller keeps the log in `keri.cesr`.
-affinidi-did-webs = { version = "0.14.0", features = ["create"] }
+affinidi-did-webs = { version = "0.15", features = ["create"] }
 affinidi-keri = { version = "0.8.1", default-features = false }
 affinidi-keri-core = "0.8"
 affinidi-keri-crypto = "0.8"
@@ -1024,12 +1028,12 @@ affinidi-keri-crypto = "0.8"
 # yet, so today this resolves nothing — it is wired so that minting names
 # (a separate piece of work, in `affinidi-webvh-service`) lights up every
 # operator surface without touching a display site.
-agent-names = "0.2.0"
+agent-names = "0.3"
 # The `Document` type `agent-names` and the resolver cache both speak. Only
 # needed where we hand a resolved document to `extract_agent_names`.
 # 0.4.4: the `scid` module, and lookups that match a did:scid key reference
 # by DID and fragment (VTI-KEY-163).
-affinidi-did-common = "0.5.0"
+affinidi-did-common = "0.6"
 
 # WebAuthn / passkey infrastructure. Used by vti-common's `passkey` feature
 # for shared enrolment + login ceremonies — both VTA (admin auth, later) and
@@ -1096,9 +1100,11 @@ webauthn-rs-proto = "0.5"
 affinidi-rate-limit = "0.1.4"
 # Pinned to the patch every DIDComm decrypt path in the workspace was built
 # against (ECDH-ES+A256KW + A256CBC-HS512 JWEs from `vta-sdk`'s light client).
-affinidi-messaging-didcomm = "0.16.0"
+affinidi-messaging-didcomm = "0.17"
 # The in-process mediator for end-to-end tests; always with its TSP arm.
-affinidi-messaging-test-mediator = { version = "0.59", features = ["tsp"] }
+# TEMP(tdk-0.53 cycle): off until affinidi-messaging-test-mediator releases on the TDK 0.53
+# generation; it is still on 0.52, and its copy of the TDK would split the graph.
+# affinidi-messaging-test-mediator = { version = "0.59", features = ["tsp"] }
 openmls_rust_crypto = "0.6"
 # Hidden vetting and community voting (`vti-vetting-pcs`, `vti-voting`, and
 # their hosts).
@@ -1169,6 +1175,13 @@ unsafe_op_in_unsafe_fn = "warn"
 # the one item that needs it. `scripts/check-workspace-lints.py` holds those
 # tables to this one in every other respect and keeps their list short.
 unsafe_code = "forbid"
+# TEMP(tdk-0.53 cycle): the mediator-backed test harnesses are switched off until the
+# mediator releases on the TDK 0.53 generation. Their `cfg`s stay in the code,
+# so the names are declared here to keep `unexpected_cfgs` quiet:
+# `transport-harness` and `hcp-e2e` are the features commented out of the
+# manifests, and `tdk_cycle_mediator` (never set) gates code that has no
+# feature of its own. Remove this entry when they come back.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("transport-harness", "hcp-e2e"))', 'cfg(tdk_cycle_mediator)'] }
 
 [workspace.lints.clippy]
 # Style/escape-hatch fences. Crates that want the broader clippy::all

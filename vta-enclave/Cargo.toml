@@ -71,6 +71,8 @@ tikv-jemallocator = { workspace = true, optional = true }
 [lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
 unsafe_code = "deny"
+# TEMP(tdk-0.53 cycle): the root `[workspace.lints.rust]` says why.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("transport-harness", "hcp-e2e"))', 'cfg(tdk_cycle_mediator)'] }
 
 [lints.clippy]
 needless_pass_by_value = "allow"

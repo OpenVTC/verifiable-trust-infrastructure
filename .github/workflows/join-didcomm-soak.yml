@@ -58,6 +58,9 @@ permissions:
 jobs:
   soak:
     name: Soak join_didcomm VMC delivery
+    # TEMP(tdk-0.53 cycle): off until affinidi-messaging-test-mediator releases on the TDK
+    # 0.53 generation; the feature it needs is commented out of the manifests.
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

@@ -111,11 +111,13 @@ test-support = ["dep:tempfile", "vti-common/test-support"]
 # credential-delivery push so an issued VMC lands back over DIDComm. Pulls the
 # test mediator + the SDK's `vp` helper (for the worked manifest -> VP leg).
 # Implies `test-support`. Test-only — never in a production build.
-transport-harness = [
-  "test-support",
-  "dep:affinidi-messaging-test-mediator",
-  "vta-sdk/vp",
-]
+# TEMP(tdk-0.53 cycle): off until affinidi-messaging-test-mediator releases on the TDK 0.53
+# generation; it is still on 0.52, and its copy of the TDK would split the graph.
+# transport-harness = [
+#   "test-support",
+#   "dep:affinidi-messaging-test-mediator",
+#   "vta-sdk/vp",
+# ]
 setup = ["dep:dialoguer", "dep:url"]
 # BBS+ (`bbs-2023`) verifier support — lets the join verifier accept
 # selectively-disclosed bbs-2023 presentations. Pulls in the BLS12-381 curve
@@ -358,7 +360,9 @@ affinidi-messaging-didcomm = { workspace = true }
 # mediator-side twin of the client-side failure this crate's TSP work is about.
 # Always on (not conditioned on this crate's `tsp`): the harness is test-only,
 # and a mediator that can route TSP is harmless to the DIDComm suite.
-affinidi-messaging-test-mediator = { workspace = true, optional = true }
+# TEMP(tdk-0.53 cycle): off until affinidi-messaging-test-mediator releases on the TDK 0.53
+# generation; it is still on 0.52, and its copy of the TDK would split the graph.
+# affinidi-messaging-test-mediator = { workspace = true, optional = true }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 base64 = { workspace = true }
 axum = { workspace = true }
@@ -456,7 +460,8 @@ k256 = {workspace = true, features = ["ecdsa"]}# Signed room fixtures. Cargo uni
 vti-rooms-dtg = { path = "../vti-rooms-dtg", version = "0.50", features = ["test-support"] }
 # Self-dep with `test-support` enabled so integration tests under
 # `tests/` can import `vtc_service::test_support` (`TestVtc`, `MockVtc`).
-vtc-service = { path = ".", features = ["test-support", "transport-harness"] }
+# TEMP(tdk-0.53 cycle): was `features = ["test-support", "transport-harness"]`.
+vtc-service = { path = ".", features = ["test-support"] }
 # The VTC's own client SDK, driven against `MockVtc` in
 # `tests/vtc_client_live.rs`. Testing it here (rather than in `vtc-client`,
 # which cannot see `MockVtc`) is what makes client/server drift a build
@@ -513,6 +518,8 @@ tikv-jemallocator = { workspace = true, optional = true }
 [lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
 unsafe_code = "deny"
+# TEMP(tdk-0.53 cycle): the root `[workspace.lints.rust]` says why.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("transport-harness", "hcp-e2e"))', 'cfg(tdk_cycle_mediator)'] }
 
 [lints.clippy]
 needless_pass_by_value = "allow"

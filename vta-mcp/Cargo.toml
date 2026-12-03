@@ -24,17 +24,18 @@ config-session = ["vta-sdk/config-session"]
 # The HCP client end to end against a real VTA and an embedded mediator
 # (`src/hcp_e2e.rs`): heavy (it builds the VTA), so off by default and run by
 # CI's mediator-backed job.
-hcp-e2e = [
-  "dep:vta-test-support",
-  "vta-test-support/transport-harness",
-  "dep:vta-service",
-  "vta-service/hcp",
-  "dep:vta-hcp",
-  "dep:affinidi-tdk",
-  "dep:ed25519-dalek",
-  "dep:x25519-dalek",
-  "dep:multibase",
-]
+# TEMP(tdk-0.53 cycle): off with `vta-test-support/transport-harness`, which it needs.
+# hcp-e2e = [
+#   "dep:vta-test-support",
+#   "vta-test-support/transport-harness",
+#   "dep:vta-service",
+#   "vta-service/hcp",
+#   "dep:vta-hcp",
+#   "dep:affinidi-tdk",
+#   "dep:ed25519-dalek",
+#   "dep:x25519-dalek",
+#   "dep:multibase",
+# ]
 
 [dependencies]
 # `acl-setup` makes `DIDCommSession::connect` set this client's mediator ACL to
