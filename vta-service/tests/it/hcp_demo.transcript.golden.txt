@@ -281,6 +281,7 @@
       "grantId": "urn:uuid:id-9",
       "grantType": "temporary",
       "issuedAt": "<time>",
+      "requestThreadId": "urn:uuid:id-2",
       "status": "active",
       "subject": {
         "id": "urn:vti:hcp:subject:<hex-1>"

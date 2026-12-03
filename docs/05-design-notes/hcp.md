@@ -764,7 +764,11 @@ HCP 8.1 names the events: `grant.issued` (carrying the `modality` and `acr`
 that HCP 6.1.6 requires, and `requestThreadId`, ours under HCP 8.2: the held
 request's `threadId`, which is the consent request's `parentThreadId`, so the
 Management Client matches each approval to the grant it produced instead of
-guessing by client and time),
+guessing by client and time; the grant itself carries the same thread as the
+shared `Grant`'s optional `requestThreadId`, so `hcp/grants/list`,
+`hcp/grants/read-own` and the `hcp/grants/request` response name it too, taken
+from the stored hold so grants issued before the member existed carry it;
+suite question 63, trust-tasks-tf #1487),
 `context.read` (with what was disclosed and its `useUntil`),
 `context.created`, `context.shared`, `grant.revoked`, `revocation.notified`,
 `directive.set`.

@@ -90,8 +90,12 @@ async fn issue(ctx: &HcpCtx<'_>, record: &GrantRecord) -> Result<IssuedGrant, Hc
     let token_expires_at = record
         .expires_at()
         .ok_or_else(|| HcpError::Internal("stub grants are temporary".into()))?;
+    let grant = record
+        .wire_grant()
+        .and_then(serde_json::from_value)
+        .map_err(|e| HcpError::Internal(format!("stub grant: {e}")))?;
     Ok(IssuedGrant {
-        grant: record.grant.clone(),
+        grant,
         token,
         token_expires_at,
     })

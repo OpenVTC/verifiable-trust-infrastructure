@@ -1081,4 +1081,36 @@ async fn hcp_5_1_each_grant_names_the_request_it_was_approved_from() {
         .collect();
     assert!(issued_threads.contains(&(a.grant.grant_id.to_string(), "t-overlap-a".into())));
     assert!(issued_threads.contains(&(b.grant.grant_id.to_string(), "t-overlap-b".into())));
+
+    // The issued grant itself names its request (the shared `Grant`'s
+    // `requestThreadId`, question 63)...
+    let wire = |g: &crate::wire::grants_request::Grant| serde_json::to_value(g).unwrap();
+    assert_eq!(wire(&a.grant)["requestThreadId"], "t-overlap-a");
+    assert_eq!(wire(&b.grant)["requestThreadId"], "t-overlap-b");
+
+    // ...and so does each grant `hcp/grants/list` returns, schema-valid.
+    let lp: crate::wire::grants_list::Payload = serde_json::from_value(json!({})).unwrap();
+    let listed = VtaHcp
+        .list_grants(&h.ctx(&origin, collected), &by, &lp)
+        .await
+        .unwrap();
+    let listed = serde_json::to_value(&listed).unwrap();
+    let list_schema = vti_specs_hcp::schema_index::schema_for(
+        <crate::wire::grants_list::Response as trust_tasks_rs::Payload>::TYPE_URI,
+    )
+    .unwrap();
+    trust_tasks_rs::validate::against_schema(list_schema, &listed).unwrap();
+    let listed_threads: Vec<(String, String)> = listed["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            (
+                g["grantId"].as_str().unwrap_or_default().to_owned(),
+                g["requestThreadId"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert!(listed_threads.contains(&(a.grant.grant_id.to_string(), "t-overlap-a".into())));
+    assert!(listed_threads.contains(&(b.grant.grant_id.to_string(), "t-overlap-b".into())));
 }

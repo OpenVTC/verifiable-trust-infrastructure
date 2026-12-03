@@ -448,8 +448,12 @@ pub(crate) async fn mint(ctx: &HcpCtx<'_>, record: &GrantRecord) -> Result<Issue
             },
         )
         .await?;
+    let grant = record
+        .wire_grant()
+        .and_then(serde_json::from_value)
+        .map_err(|e| HcpError::Internal(format!("issued grant: {e}")))?;
     Ok(IssuedGrant {
-        grant: record.grant.clone(),
+        grant,
         token,
         token_expires_at,
     })
