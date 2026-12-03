@@ -55,6 +55,7 @@ use vta_sdk::protocols::passkey_login::{
 use crate::operations::passkey_login::{
     VtaVmResolver, enumerate_passkey_vms, verify_passkey_login,
 };
+use vti_webauthn::VmResolver as _;
 
 /// POST /auth/passkey-login/start — issue a passkey-bound challenge. Auth: unauthenticated.
 #[utoipa::path(
@@ -195,6 +196,19 @@ pub async fn passkey_login_finish(
         AppError::Authentication("authentication failed".into())
     };
 
+    // Resolve the claimed verification method before anything can tell an
+    // enrolled subject's session from a missing one. Verifying an enrolled
+    // subject's assertion resolves its DID; a missing session (an unenrolled
+    // subject, `passkey_login_start`) would otherwise fail without that
+    // round trip, and the difference, a network fetch for a DID not in the
+    // cache, is a timing answer to the question VTI-SES-007 withholds. Done
+    // first and unconditionally, so every path (missing, replayed or expired
+    // session, malformed assertion) pays it alike; the verification below
+    // then reads the DID from the resolver's cache. The outcome is not used
+    // here: a failure surfaces, as the one refusal, from the verification.
+    let resolver = VtaVmResolver::new(did_resolver);
+    let _ = resolver.resolve_vm(&req.verification_method).await;
+
     // 1. Look up pending session.
     let session = get_session(&state.sessions_ks, &req.session_id)
         .await?
@@ -242,7 +256,6 @@ pub async fn passkey_login_finish(
     }
 
     // 5. Verify the assertion.
-    let resolver = VtaVmResolver::new(did_resolver);
     let _verified =
         verify_passkey_login(&assertion, session.challenge.as_bytes(), &resolver, &config)
             .await
@@ -314,6 +327,42 @@ mod tests {
         let status = resp.status();
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         (status, serde_json::from_slice(&body).expect("JSON body"))
+    }
+
+    /// The claimed verification method is resolved before the session is
+    /// looked up, so a missing session (an unenrolled subject) pays the same
+    /// resolution an enrolled subject's verification does, and the time
+    /// `finish` takes does not tell the two apart (VTI-SES-007).
+    #[tokio::test]
+    async fn vti_ses_007_finish_resolves_before_it_looks_up_the_session() {
+        let (app, ctx) = build_test_app().await;
+        {
+            let mut cfg = ctx.state.config.write().await;
+            cfg.services.webauthn = true;
+            cfg.public_url = Some("https://vta.test".into());
+        }
+        let resolver = ctx.state.did_resolver.clone().expect("resolver configured");
+        let (did, _) = did_for_seed(43);
+        resolver.remove(&did).await;
+
+        let (status, body) = post(
+            &app,
+            "/auth/passkey-login/finish",
+            json!({
+                "sessionId": "00000000-0000-4000-8000-000000000000",
+                "credentialId": "AA",
+                "authenticatorData": "AA",
+                "clientDataJSON": "AA",
+                "signature": "AA",
+                "verificationMethod": format!("{did}#passkey-x"),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert!(
+            resolver.remove(&did).await.is_some(),
+            "the claimed DID was resolved although no session exists"
+        );
     }
 
     /// An enrolled DID and a stranger, each holding a valid passkey: neither
