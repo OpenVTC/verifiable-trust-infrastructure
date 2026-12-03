@@ -34,6 +34,24 @@ describe("setting up signing", () => {
     expect(vi.mocked(enrolThisBrowser).mock.calls[0]![0]).toBe(suggestedLabel());
   });
 
+  it("says the passkey is an existing one, possibly on another device", () => {
+    renderWithProviders(<SetupSigning whoami={WHOAMI} status={{ state: "no-key" }} />);
+    expect(screen.getByText(/does not create a new one/i)).toBeTruthy();
+    expect(screen.getByText(/scan it with that device/i)).toBeTruthy();
+    // Not signed in by passkey and no wallet in this browser: point at the wallet.
+    expect(screen.getByText(/VTA wallet extension/i)).toBeTruthy();
+  });
+
+  it("leaves out the wallet pointer for a passkey sign-in", () => {
+    const passkeyWhoami = {
+      ...WHOAMI,
+      session: { ...WHOAMI.session, amr: ["passkey"] },
+    } as WhoamiResponse;
+    renderWithProviders(<SetupSigning whoami={passkeyWhoami} status={{ state: "no-key" }} />);
+    expect(screen.getByText(/does not create a new one/i)).toBeTruthy();
+    expect(screen.queryByText(/VTA wallet extension/i)).toBeNull();
+  });
+
   it("says what to do when the identity is at its key limit", async () => {
     vi.mocked(enrolThisBrowser).mockRejectedValue({
       status: 422,

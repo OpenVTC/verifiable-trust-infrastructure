@@ -79,6 +79,38 @@ function whyLine(status: SigningStatus): string {
   }
 }
 
+/**
+ * What the passkey confirmation asks for. It is an assertion with a passkey
+ * already registered for this administrator (`navigator.credentials.get` with
+ * their credentials in `allowCredentials`), never a new one. When that passkey
+ * is not on this device, the browser offers only a phone (QR code) or a
+ * security key, and without this line that dialog reads as "set up a passkey".
+ */
+function PasskeyHint({
+  signedInWithPasskey,
+  canUseWallet,
+}: {
+  signedInWithPasskey: boolean;
+  canUseWallet: boolean;
+}) {
+  return (
+    <p className="muted">
+      Use the passkey you already registered as an administrator of this community
+      — this does not create a new one. If that passkey is on another device or in
+      another browser, your browser shows a QR code: scan it with that device. If
+      none of your devices has it, ask another administrator to help you enrol a
+      new factor.
+      {!signedInWithPasskey && !canUseWallet && (
+        <>
+          {" "}
+          If you signed in with your wallet and have no passkey to hand, open the
+          console in a browser that has the VTA wallet extension and approve there.
+        </>
+      )}
+    </p>
+  );
+}
+
 export function SetupSigning({
   whoami,
   status,
@@ -146,6 +178,12 @@ export function SetupSigning({
           , and lasts up to 30 days — the console reminds you to renew before then.
         </p>
         <p className="lead">{whyLine(status)}</p>
+        {evidence === "passkey" && (
+          <PasskeyHint
+            signedInWithPasskey={whoami.session.amr?.includes("passkey") ?? false}
+            canUseWallet={canUseWallet}
+          />
+        )}
         <p className="login-did">
           <span className="muted">Signed in as</span>
           <code title={whoami.session.subject}>{whoami.session.subject}</code>
