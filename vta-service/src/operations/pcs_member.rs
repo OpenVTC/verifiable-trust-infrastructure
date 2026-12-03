@@ -370,8 +370,8 @@ fn anonymous_form(form: &Value) -> Result<AnonymousForm> {
 ///
 /// The verification key is `parameters.verificationKey`: the form's `anonymity` as
 /// `feedback/show/0.2` shows it (VTI-EVT-313), passed as the parameters — `form` itself is
-/// typed at `feedback/_shared/0.1`, whose `anonymity` carries no key. Absent, the one this
-/// engine's period credentials were issued under.
+/// typed at `feedback/_shared/0.1`, whose `anonymity` carries no key. A form is its own class
+/// with its own key, which the membership's key list never covers, so there is no fallback.
 #[allow(clippy::too_many_arguments)]
 pub async fn enrol_request_form(
     state: &AppState,
@@ -416,12 +416,10 @@ pub async fn enrol_request_form(
         .get("verificationKey")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .or_else(|| st.verification_key.clone())
         .ok_or_else(|| {
             PcsError::ParametersInvalid(
-                "no verification key: read the form with vtc/events/feedback/show/0.2, pass \
-                 vtc/events/classes/show's verificationKey in parameters, or enrol for this \
-                 period's classes first"
+                "no verification key: read the form with vtc/events/feedback/show/0.2 and pass \
+                 its anonymity as parameters; the form's class has its own key"
                     .into(),
             )
         })?;

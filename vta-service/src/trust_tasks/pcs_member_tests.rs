@@ -789,9 +789,16 @@ fn feedback_answer(issuer: &ClassIssuer, mode: &str) -> TrustTask<Value> {
 }
 
 fn form_enrol(issuer: &ClassIssuer, member: &str, extra: Value) -> TrustTask<Value> {
+    // `parameters` as `feedback/show/0.2` shows the form's anonymity: with the form's own class
+    // key, which the membership's key never covers.
+    let mut parameters = form(issuer, "anonymous")["anonymity"].clone();
+    parameters["verificationKey"] = json!(
+        issuer
+            .verification_key(&[vti_vetting_pcs::events::feedback_class(FORM)])
+            .unwrap()
+    );
     let mut p = json!({ "contextId": "member", "community": COMMUNITY, "memberDid": member,
-                        "parameters": form(issuer, "anonymous")["anonymity"].clone(),
-                        "form": form(issuer, "anonymous") });
+                        "parameters": parameters, "form": form(issuer, "anonymous") });
     for (k, v) in extra.as_object().into_iter().flatten() {
         p[k] = v.clone();
     }
