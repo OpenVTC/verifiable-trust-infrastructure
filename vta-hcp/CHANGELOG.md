@@ -2,6 +2,23 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.6.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-v0.6.0...vta-hcp-v0.6.1) — 2026-12-03
+
+
+### Added
+
+- **hcp**: Serve HCP 324c4ee's create 0.2, revise and withdraw 0.3, import 0.2 ([#3008](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3008))
+
+The VTA side of dtgwg-trust-tasks-tf #1492. A required write purpose,
+  checked against a client's grant (HCP 6.1.5.2) and recorded for the
+  Management Client (question 70); the completion-only result (HCP 5.6),
+  including a redelivered create or revise at or after its useUntil, at
+  create's own redelivery path and the spine's duplicate-execution record
+  (question 71). Import 0.2 is 0.1 read both ways; chunked finalize stages a
+  valid 0.2 result. The superseded versions are served unchanged.
+
+
+
 ## [0.6.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-v0.5.0...vta-hcp-v0.6.0) — 2026-12-03
 
 

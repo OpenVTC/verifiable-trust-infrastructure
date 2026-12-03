@@ -2,6 +2,23 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.36.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-vetting-pcs-v0.35.0...vti-vetting-pcs-v0.36.0) — 2026-12-03
+
+
+### Added
+
+- Hidden vetting, voting and events on PCS 0.2 (pcreds) ([#3007](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3007))
+
+* feat!: port hidden vetting and voting to the pcreds API of PCS
+
+  Upstreams the VTI port from OpenVTC/openvti-pcs-mono-repo commit 13998c5
+  ("vti: port vetting, voting, VTA and VTC to the pcreds API of pcs/"),
+  code changes only (the snapshot's CHANGELOG/CLAUDE.md deletions are not
+  carried over). It targets the pcreds API as it stood before PCS 0.2's
+  curve swap; the next commit moves it to PCS 0.2.
+
+
+
 ## [0.35.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-vetting-pcs-v0.34.0...vti-vetting-pcs-v0.35.0) — 2026-12-03
 
 

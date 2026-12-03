@@ -2,7 +2,7 @@
 name = "vta-hcp"
 description = "The VTA's Human Context Protocol provider: grants, tokens, holds, entries and notices, behind vta-service's hcp feature"
 readme = "README.md"
-version = "0.6.0"
+version = "0.6.1"
 edition.workspace = true
 # Published, because `vta-service` is and depends on it (optionally, behind its
 # `hcp` feature) — and a crate cannot go to crates.io without its whole

@@ -1,7 +1,7 @@
 [package]
 name = "vta-service"
 description = "Service for Verifiable Trust Agents operating in Verifiable Trust Communities"
-version = "0.94.0"
+version = "0.95.0"
 edition.workspace = true
 # Published for one reason: `openvtc-core` dev-depends on it for
 # `test_support::MockVta`, the in-process VTA its end-to-end tests run against.
@@ -227,10 +227,10 @@ vta-external = { path = "../vta-external", version = "0.39" }
 # The hidden-vetting PCS engine (`vta/pcs/*`): the member-side vetter and
 # applicant engines this VTA runs for its principal. Always compiled — a hosted
 # VTA is what serves a wallet that cannot run PCS itself.
-vti-vetting-pcs = { path = "../vti-vetting-pcs", version = "0.35" }
+vti-vetting-pcs = { path = "../vti-vetting-pcs", version = "0.36" }
 # The voter role of the PCS engine (`vta/pcs/voter/*`, `vta/pcs/vote`): tickets,
 # casts and the receipt checks, over the same PCS instance.
-vti-voting = { path = "../vti-voting", version = "0.31" }
+vti-voting = { path = "../vti-voting", version = "0.32" }
 # The PCS crate itself, for the multibase codec of the blinding state an
 # enrolment in flight is stored as. Pinned with `vti-vetting-pcs`.
 predicate-credential-system = { workspace = true, features = ["serde"] }
@@ -451,7 +451,7 @@ rcgen = { workspace = true, features = ["default", "x509-parser"] }
 vti-rooms-dtg = { path = "../vti-rooms-dtg", version = "0.51", features = ["test-support"] }
 # An in-process community (`vtc::Vtc`) for driving the PCS engine end to end:
 # enrolment, the drip, attestation, the proof and the community's decision.
-vti-vetting-pcs = { path = "../vti-vetting-pcs", version = "0.35", features = ["harness"] }
+vti-vetting-pcs = { path = "../vti-vetting-pcs", version = "0.36", features = ["harness"] }
 # A real room host, dispatched in process, for the end-to-end check that a record a
 # member's own client writes through `rooms/keys/act` is recorded as the persona's.
 # Path-only (no version): `room-host` is `publish = false`, and a dev-dependency
