@@ -1425,7 +1425,25 @@
     "events": [
       {
         "data": {
+          "access": [
+            {
+              "actions": [
+                "read"
+              ],
+              "categories": [
+                "preferences"
+              ],
+              "purposes": [
+                {
+                  "code": "https://registry.trustoverip.org/dtg/purpose/task-execution/1"
+                }
+              ],
+              "type": "https://hcp.example/spec/authorization/context-access"
+            }
+          ],
           "acr": null,
+          "expiresAt": "<time>",
+          "grantType": "temporary",
           "modality": "task-consent",
           "requestThreadId": "urn:uuid:id-2"
         },
@@ -1434,6 +1452,9 @@
         "eventType": "grant.issued",
         "grantId": "urn:uuid:id-9",
         "participants": {
+          "authorizingPrincipal": {
+            "id": "urn:vti:hcp:subject:<hex-1>"
+          },
           "clientOperator": {
             "id": "<agent>"
           },
@@ -1443,6 +1464,9 @@
           },
           "provider": {
             "id": "<vta>"
+          },
+          "requestingParty": {
+            "id": "urn:vti:hcp:subject:<hex-1>"
           }
         },
         "purpose": null,
@@ -1454,6 +1478,9 @@
         "categories": [
           "preferences"
         ],
+        "data": {
+          "version": 1
+        },
         "entryId": "urn:uuid:id-13",
         "eventId": "urn:uuid:id-53",
         "eventType": "context.created",
@@ -1482,7 +1509,8 @@
         "data": {
           "categoriesSearched": [
             "preferences"
-          ]
+          ],
+          "directives": []
         },
         "disclosed": [
           {
@@ -1496,6 +1524,9 @@
         "eventType": "context.read",
         "grantId": "urn:uuid:id-9",
         "participants": {
+          "authorizingPrincipal": {
+            "id": "urn:vti:hcp:subject:<hex-1>"
+          },
           "clientOperator": {
             "id": "<agent>"
           },
@@ -1505,6 +1536,9 @@
           },
           "provider": {
             "id": "<vta>"
+          },
+          "requestingParty": {
+            "id": "urn:vti:hcp:subject:<hex-1>"
           },
           "retrievalId": "urn:uuid:id-16"
         },
@@ -1519,6 +1553,9 @@
         "eventType": "grant.revoked",
         "grantId": "urn:uuid:id-9",
         "participants": {
+          "authorizingPrincipal": {
+            "id": "urn:vti:hcp:subject:<hex-1>"
+          },
           "clientOperator": {
             "id": "<agent>"
           },
@@ -1528,6 +1565,9 @@
           },
           "provider": {
             "id": "<vta>"
+          },
+          "requestingParty": {
+            "id": "urn:vti:hcp:subject:<hex-1>"
           }
         },
         "purpose": null,
@@ -1547,6 +1587,9 @@
         "eventType": "revocation.notified",
         "grantId": "urn:uuid:id-9",
         "participants": {
+          "authorizingPrincipal": {
+            "id": "urn:vti:hcp:subject:<hex-1>"
+          },
           "clientOperator": {
             "id": "<agent>"
           },
@@ -1556,6 +1599,9 @@
           },
           "provider": {
             "id": "<vta>"
+          },
+          "requestingParty": {
+            "id": "urn:vti:hcp:subject:<hex-1>"
           }
         },
         "purpose": null,
