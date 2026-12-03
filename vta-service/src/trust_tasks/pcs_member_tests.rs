@@ -58,7 +58,7 @@ fn period() -> String {
 fn params(issuer: &ClassIssuer) -> Value {
     json!({
         "suite": "ps-ddh-bls12381",
-        "verificationKey": issuer.verification_key().unwrap(),
+        "verificationKey": issuer.verification_key(&[format!("member/{}", period())]).unwrap(),
         "deployment": format!("{COMMUNITY}#events-pcs"),
         "period": period(),
         "periodEndsAt": (chrono::Utc::now() + chrono::Duration::days(20))
@@ -992,7 +992,11 @@ async fn vti_evt_313_the_forms_own_key_is_enough_to_enrol() {
 
     // At 0.2 the form's own anonymity is enough.
     let mut shown = form(&issuer, "anonymous")["anonymity"].clone();
-    shown["verificationKey"] = json!(issuer.verification_key().unwrap());
+    shown["verificationKey"] = json!(
+        issuer
+            .verification_key(std::slice::from_ref(&label))
+            .unwrap()
+    );
     shown["deployment"] = json!(format!("vtc-events:{COMMUNITY}"));
     let mut at_0_2 = form_enrol(&issuer, &member, json!({}));
     at_0_2.payload["parameters"] = shown;
@@ -1021,7 +1025,11 @@ async fn vti_evt_295_an_anonymous_events_form_needs_a_class_credential() {
     let member = persona(&state, "membership-key").await;
     let issuer = ClassIssuer::derive(COMMUNITY, &[7; 32]).unwrap();
     let mut p = form_enrol(&issuer, &member, json!({ "event": event(&issuer) }));
-    p.payload["parameters"]["verificationKey"] = json!(issuer.verification_key().unwrap());
+    p.payload["parameters"]["verificationKey"] = json!(
+        issuer
+            .verification_key(&[vti_vetting_pcs::events::feedback_class(FORM)])
+            .unwrap()
+    );
     let out = handle_member_enrol_request_v0_2(&state, &auth, p).await;
     assert_eq!(code(&out), "vta/pcs/member/enrol-request:noCredential");
 }

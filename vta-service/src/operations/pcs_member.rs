@@ -740,7 +740,7 @@ pub async fn enrol_accept(
         );
         let blinding = ClassBlinding::from_bytes(&bytes).map_err(proto)?;
         let cred = engine
-            .accept(&hold.verification_key, label, pre, &blinding)
+            .accept(&hold.verification_key, label, pre, blinding)
             .map_err(|e| PcsError::PreCredentialInvalid(e.to_string()))?;
         hold.blinding = None;
         hold.credential = Some(cred);
@@ -789,7 +789,7 @@ pub async fn enrol_accept(
         );
         let blinding = ClassBlinding::from_bytes(&bytes).map_err(proto)?;
         let cred = engine
-            .accept(&key, label, pre, &blinding)
+            .accept(&key, label, pre, blinding)
             .map_err(|e| PcsError::PreCredentialInvalid(e.to_string()))?;
         made.push((label.clone(), cred));
     }

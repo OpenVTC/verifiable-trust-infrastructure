@@ -1165,7 +1165,7 @@ async fn vti_cal_083_an_anonymous_events_seat_is_returned_for_the_client_to_send
     let auth = admin_claims_for_context(CTX);
     let params = json!({
         "suite": vti_vetting_pcs::events::SUITE,
-        "verificationKey": issuer.verification_key().unwrap(),
+        "verificationKey": issuer.verification_key(std::slice::from_ref(&label)).unwrap(),
         "deployment": format!("{community}#events-pcs"),
         "period": period,
         "periodEndsAt": (Utc::now() + Duration::days(20))
