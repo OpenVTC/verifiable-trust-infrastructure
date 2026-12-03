@@ -14,27 +14,12 @@ publish = false
 # `tests/` integration-test binaries below. Shared helpers live in
 # `tests/common/mod.rs`, included by each test binary.
 autobins = false
-# TEMP(tdk-0.53 cycle): every test here but the two below drives the embedded mediator
-# (`affinidi-messaging-test-mediator`, through `tests/common`), which is still
-# on the TDK 0.52 generation. Until it releases on 0.53 only the two that do not
-# are built; drop `autotests = false` and the two `[[test]]` tables to restore
-# the suite.
-autotests = false
-
-[[test]]
-name = "dockerfile_members_census"
-path = "tests/dockerfile_members_census.rs"
-
-[[test]]
-name = "voting_trustees"
-path = "tests/voting_trustees.rs"
 
 [dependencies]
 
 [dev-dependencies]
 # Embedded mediator fixture from affinidi-tdk-rs.
-# TEMP(tdk-0.53 cycle): off until it releases on the TDK 0.53 generation (above).
-# affinidi-messaging-test-mediator = { workspace = true }
+affinidi-messaging-test-mediator = { workspace = true }
 
 # VTA: enable the `test-support` feature so we can stand up complete VTA
 # state (in-memory keyspaces, default `AppConfig`, bootstrap helpers)
@@ -42,10 +27,9 @@ path = "tests/voting_trustees.rs"
 # `transport-harness` brings the embedded mediator behind
 # `MockVta::start_with_transports` — a whole VTA on a real mediator socket,
 # which is what `tsp_vta_trust_task` drives a Trust Task through.
-# TEMP(tdk-0.53 cycle): `transport-harness` dropped from both features lists below.
-vta-service = { path = "../../vta-service", features = ["test-support", "didcomm", "tsp", "webvh", "rest"] }
+vta-service = { path = "../../vta-service", features = ["test-support", "transport-harness", "didcomm", "tsp", "webvh", "rest"] }
 # `MockVta` (#2570 moved it out of `vta_service::test_support`).
-vta-test-support = { path = "../../vta-test-support" }
+vta-test-support = { path = "../../vta-test-support", features = ["transport-harness"] }
 vta-sdk = { path = "../../vta-sdk", features = ["client", "didcomm", "session", "tsp", "sealed-transfer", "provision-integration", "provision-client"] }
 vti-common = { path = "../../vti-common" }
 # Community voting: the voting service and its core, and the `pnm elections trustee` code,

@@ -44,8 +44,6 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
-// TEMP(tdk-0.53 cycle): only the `transport-harness` tests use this.
-#[cfg(feature = "transport-harness")]
 use vta_sdk::protocols::credential_exchange::{ISSUE as CREDENTIAL_ISSUE_TYPE, IssueBody};
 use vta_sdk::protocols::join_requests::JOIN_REQUEST_MANIFEST_TYPE;
 use vta_sdk::protocols::vetting::session::v0_1::VettingCardClaim;
@@ -64,11 +62,7 @@ use vta_sdk::vetting::requirements::requirements_digest;
 use vta_sdk::vetting::statement::{IssuerScope, StatementDraft, sign_statement, verify_statement};
 use vta_sdk::vetting::status::{StatusCheck, check_credential_status};
 use vtc_service::acl::{VtcAclEntry, VtcRole, store_acl_entry};
-use vtc_service::test_support::TestVtc;
-// TEMP(tdk-0.53 cycle): needs `transport-harness` (the embedded mediator), off
-// until the mediator releases on the TDK 0.53 generation.
-#[cfg(feature = "transport-harness")]
-use vtc_service::test_support::{MockVtcTransport, TestJoinClient};
+use vtc_service::test_support::{MockVtcTransport, TestJoinClient, TestVtc};
 
 const JOIN_VETTING_SHOW_TASK: &str =
     "https://trusttasks.org/spec/vtc/join-requests/vetting/show/0.1";
@@ -91,8 +85,6 @@ const ADMIN_SEED: [u8; 32] = [0xAD; 32];
 
 const SUBMIT_TASK: &str = "https://trusttasks.org/spec/vtc/join-requests/submit/0.3";
 const GRANT_TASK: &str = "https://trusttasks.org/spec/vtc/vetting/vetters/grant/0.1";
-// TEMP(tdk-0.53 cycle): only the `transport-harness` tests use this.
-#[cfg(feature = "transport-harness")]
 const RESEND_0_2_TASK: &str = "https://trusttasks.org/spec/vtc/vetting/vetters/resend/0.2";
 const ENDORSEMENT_REVOKE_TASK: &str = "https://trusttasks.org/spec/vtc/endorsements/revoke/0.1";
 const ENDORSEMENT_TYPE_REGISTER_TASK: &str =
@@ -524,9 +516,6 @@ async fn a_community_vets_applicants_through_members_it_names_vetters() {
 ///
 /// Delivery needs the community's messaging running, so this runs on the
 /// in-process mediator harness; the vetter is a connected DIDComm peer.
-// TEMP(tdk-0.53 cycle): needs `transport-harness` (the embedded mediator), off
-// until the mediator releases on the TDK 0.53 generation.
-#[cfg(feature = "transport-harness")]
 #[tokio::test]
 async fn a_resend_delivers_the_live_grant_credential_again() {
     let mock = MockVtcTransport::start().await;
@@ -632,9 +621,6 @@ async fn a_resend_delivers_the_live_grant_credential_again() {
 /// vetter a credential whose status no holder can check, so openvtc refused
 /// every resend. The resend re-signs it under the served URL instead — same
 /// id, slot and validity window — and keeps that one from then on.
-// TEMP(tdk-0.53 cycle): needs `transport-harness` (the embedded mediator), off
-// until the mediator releases on the TDK 0.53 generation.
-#[cfg(feature = "transport-harness")]
 #[tokio::test]
 async fn a_resend_reissues_a_grant_that_names_a_retired_status_list_url() {
     let mock = MockVtcTransport::start().await;
@@ -1159,8 +1145,6 @@ async fn seed_member_row(vtc: &TestVtc, did: &str, days_ago: i64) {
     .expect("store acl");
 }
 
-// TEMP(tdk-0.53 cycle): only the `transport-harness` tests use this.
-#[cfg(feature = "transport-harness")]
 /// Sign `typ`/`payload` as `admin_did` (from `seed`) and post it to
 /// `vtc_did`'s single Trust Task document endpoint — the free-function twin of
 /// [`Community::post_document`] for a test that only has a bare `TestVtc`, not
@@ -1207,9 +1191,6 @@ async fn read(res: axum::response::Response) -> (StatusCode, Value) {
     )
 }
 
-// TEMP(tdk-0.53 cycle): needs `transport-harness` (the embedded mediator), off
-// until the mediator releases on the TDK 0.53 generation.
-#[cfg(feature = "transport-harness")]
 /// The next `credential-exchange/issue` pushed to `peer`, unwrapped.
 async fn next_issued_credential(peer: &TestJoinClient) -> Value {
     let (typ, body) = peer

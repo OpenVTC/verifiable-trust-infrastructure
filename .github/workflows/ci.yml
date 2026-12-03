@@ -1430,9 +1430,6 @@ jobs:
       # runs a real embedded mediator and a real websocket handshake, so it is
       # a behaviour test, not a compile check — run it, don't just build it.
       - name: vta-service mediator-backed transport harness
-      # TEMP(tdk-0.53 cycle): off until affinidi-messaging-test-mediator releases on the TDK
-      # 0.53 generation; the feature it needs is commented out of the manifests.
-        if: ${{ vars.TDK_CYCLE_MEDIATOR == 'on' }}  # TEMP(tdk-0.53 cycle): unset, so off; delete this line to re-enable
         run: cargo test -p vta-service --features transport-harness --no-fail-fast transport_harness_tests
 
       # The Human Context Protocol provider's tests (`hcp`, off by default, so
@@ -1442,27 +1439,19 @@ jobs:
       # here because a feature cannot reach a path-only dev-dependency. The
       # demo compares its transcript with `tests/it/hcp_demo.transcript.golden.txt`.
       - name: vta-service hcp (the spine's tests and the V0 demo over a real mediator)
-      # TEMP(tdk-0.53 cycle): was `--features hcp,vta-test-support/transport-harness`; the
-      # V0 demo (`hcp_demo`) is off with the harness, the spine's own tests run.
-        run: cargo test -p vta-service --features hcp --no-fail-fast --lib --test it -- hcp
+        run: cargo test -p vta-service --features hcp,vta-test-support/transport-harness --no-fail-fast --lib --test it -- hcp
 
       # `vta-mcp`'s HCP client end to end (`src/hcp_e2e.rs`): over TSP and over
       # DIDComm against a real VTA with `hcp` and the embedded mediator, the
       # revocation notice received and acknowledged. Feature `hcp-e2e` builds
       # the VTA, so no other step compiles it.
       - name: vta-mcp HCP client over a real mediator
-      # TEMP(tdk-0.53 cycle): off until affinidi-messaging-test-mediator releases on the TDK
-      # 0.53 generation; the feature it needs is commented out of the manifests.
-        if: ${{ vars.TDK_CYCLE_MEDIATOR == 'on' }}  # TEMP(tdk-0.53 cycle): unset, so off; delete this line to re-enable
         run: cargo test -p vta-mcp --features hcp-e2e --no-fail-fast -- hcp_e2e
 
       # `vta-test-support`'s own harness tests (`vault_release_didcomm`,
       # `inbox_unprocessable`): `transport-harness` is not a default feature, so
       # no other step builds them.
       - name: vta-test-support tests over a real mediator
-      # TEMP(tdk-0.53 cycle): off until affinidi-messaging-test-mediator releases on the TDK
-      # 0.53 generation; the feature it needs is commented out of the manifests.
-        if: ${{ vars.TDK_CYCLE_MEDIATOR == 'on' }}  # TEMP(tdk-0.53 cycle): unset, so off; delete this line to re-enable
         run: cargo test -p vta-test-support --features transport-harness --no-fail-fast --tests
 
       # The VTC's TSP **receive** path. `transport-harness` is not a default
@@ -1475,9 +1464,6 @@ jobs:
       # real CESR frame, and asserts the join lands in the dispatcher: a
       # behaviour test, not a compile check.
       - name: vtc-service TSP receive path over a real mediator
-      # TEMP(tdk-0.53 cycle): off until affinidi-messaging-test-mediator releases on the TDK
-      # 0.53 generation; the feature it needs is commented out of the manifests.
-        if: ${{ vars.TDK_CYCLE_MEDIATOR == 'on' }}  # TEMP(tdk-0.53 cycle): unset, so off; delete this line to re-enable
         run: 'cargo test -p vtc-service --features transport-harness --no-fail-fast --test it -- join_tsp::'
         env:
           # The admin-UI npm build is irrelevant to the messaging path and adds
@@ -1494,9 +1480,6 @@ jobs:
       # as the join tests: `transport-harness` is not a default feature, so
       # `cargo test --workspace` never builds this.
       - name: vtc-service trust-registry round trip over a real mediator
-      # TEMP(tdk-0.53 cycle): off until affinidi-messaging-test-mediator releases on the TDK
-      # 0.53 generation; the feature it needs is commented out of the manifests.
-        if: ${{ vars.TDK_CYCLE_MEDIATOR == 'on' }}  # TEMP(tdk-0.53 cycle): unset, so off; delete this line to re-enable
         run: 'cargo test -p vtc-service --features transport-harness --no-fail-fast --test it -- registry_didcomm::'
         env:
           VTC_SKIP_ADMIN_UI_BUILD: "1"
@@ -1508,9 +1491,6 @@ jobs:
       # compiled this target, so this costs a no-op build; the name check
       # catches the test itself being renamed or moved.
       - name: join_didcomm soak target still builds
-      # TEMP(tdk-0.53 cycle): off until affinidi-messaging-test-mediator releases on the TDK
-      # 0.53 generation; the feature it needs is commented out of the manifests.
-        if: ${{ vars.TDK_CYCLE_MEDIATOR == 'on' }}  # TEMP(tdk-0.53 cycle): unset, so off; delete this line to re-enable
         run: |
           cargo test -p vtc-service --features transport-harness --test it --no-run
           bin=$(cargo test -p vtc-service --features transport-harness --test it --no-run \

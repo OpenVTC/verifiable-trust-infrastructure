@@ -1102,9 +1102,8 @@ affinidi-rate-limit = "0.1.4"
 # against (ECDH-ES+A256KW + A256CBC-HS512 JWEs from `vta-sdk`'s light client).
 affinidi-messaging-didcomm = "0.17"
 # The in-process mediator for end-to-end tests; always with its TSP arm.
-# TEMP(tdk-0.53 cycle): off until affinidi-messaging-test-mediator releases on the TDK 0.53
-# generation; it is still on 0.52, and its copy of the TDK would split the graph.
-# affinidi-messaging-test-mediator = { version = "0.59", features = ["tsp"] }
+# 0.60 is the first release on the TDK 0.53 generation.
+affinidi-messaging-test-mediator = { version = "0.60", features = ["tsp"] }
 openmls_rust_crypto = "0.6"
 # Hidden vetting and community voting (`vti-vetting-pcs`, `vti-voting`, and
 # their hosts).
@@ -1175,13 +1174,6 @@ unsafe_op_in_unsafe_fn = "warn"
 # the one item that needs it. `scripts/check-workspace-lints.py` holds those
 # tables to this one in every other respect and keeps their list short.
 unsafe_code = "forbid"
-# TEMP(tdk-0.53 cycle): the mediator-backed test harnesses are switched off until the
-# mediator releases on the TDK 0.53 generation. Their `cfg`s stay in the code,
-# so the names are declared here to keep `unexpected_cfgs` quiet:
-# `transport-harness` and `hcp-e2e` are the features commented out of the
-# manifests, and `tdk_cycle_mediator` (never set) gates code that has no
-# feature of its own. Remove this entry when they come back.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("transport-harness", "hcp-e2e"))', 'cfg(tdk_cycle_mediator)'] }
 
 [workspace.lints.clippy]
 # Style/escape-hatch fences. Crates that want the broader clippy::all
