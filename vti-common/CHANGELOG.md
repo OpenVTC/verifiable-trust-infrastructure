@@ -2,6 +2,74 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.78.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.77.0...vti-common-v0.78.0) — 2026-12-03
+
+
+### Added
+
+- **hcp**: Chunked HCP export and import ([#3004](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3004))
+
+* feat(hcp)!: chunked HCP export and import
+
+  Serves the six tasks of trust-tasks-tf #1486, all 0.1, behind the `hcp`
+  feature: `hcp/export/initiate`, `hcp/import/initiate`,
+  `hcp/transfer/put-chunk`, `hcp/transfer/get-chunk`, `hcp/import/finalize`
+  and `hcp/transfer/end`. An export or import too large for one Trust Task
+  document moves in the backup family's `chunkedTrustTask` chunks, reusing
+  `vti_common::backup_transfer::chunked` unchanged (staging, the manifest,
+  digest checks, sliding expiry, the sweeper).
+
+  - export/initiate is authorized as `hcp/export` and stages exactly the
+    document `hcp/export/0.1` answers (`vta_hcp::export::export_document`),
+    recording one `context.exported` before anything is staged; an export
+    over the transfer's 64 MiB bound is `tooLarge` and records nothing.
+  - import/initiate is authorized as `hcp/import` and commits the digest,
+    size and per-chunk digests, `dryRun` and `categoryMap`; finalize
+    assembles and verifies the upload, runs exactly `hcp/import`'s import
+    (all or nothing, its outcomes and events, an erased entry never
+    reinstated), discards the upload and stages the result; never twice.
+  - A transfer belongs to the VID that opened it: anyone else gets the
+    task's `notFound`. The opener's authority (still the enrolled
+    Management Client, proven each request; the opening management token's
+    expiry) is held for its life, and when it ends the transfer is ended
+    (`terminalState`). The binding keeps the token's expiry, never the
+    token or its hash.
+  - Staged bytes live in the new `hcp_transfers` keyspace (excluded from
+    backup) and `<data_dir>/hcp-transfers`; a hard delete ends every
+    transfer whose bytes name the erased entry; `get-chunk` is classified
+    `Secret`, so no chunk is kept in the duplicate-execution record.
+  - `vti_common::backup_transfer::chunked::get_chunk_for` serves a chunk to
+    an owner whose authority the caller established (additive).
+
+  Breaking (vta-service): `HcpState` gains `transfers` and `transfer_dir`,
+  and `HcpState::build` takes the transfer directory.
+
+  The six pins come from a registry built from the #1486 branch, with the
+  lock's registry reset to https://trusttasks.org; they must be refreshed
+  from trusttasks.org once #1486 merges and publishes.
+
+
+
+### Build & CI
+
+- **deps**: Move to the affinidi TDK 0.53 generation ([#3005](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3005))
+
+* build(deps)!: move to the affinidi TDK 0.53 generation
+
+  The workspace moves to the coordinated breaking TDK release that removed
+  deprecated and dead API (affinidi-tdk-rs #1204): affinidi-tdk 0.53,
+  affinidi-tdk-common 0.9, affinidi-messaging-sdk 0.54,
+  affinidi-messaging-didcomm 0.17, affinidi-crypto 0.5, affinidi-did-common 0.6,
+  affinidi-secrets-resolver 0.7, affinidi-data-integrity 0.10,
+  affinidi-did-resolver-cache-sdk 0.10, affinidi-did-resolver-traits 0.3,
+  affinidi-did-webs 0.15, agent-names 0.3, affinidi-oid4vc-core 0.2,
+  affinidi-openid4vci 0.3, affinidi-openid4vp 0.2, affinidi-status-list 0.3,
+  affinidi-messaging-delivery 0.3.5, affinidi-vc 0.3.4, affinidi-sd-jwt 0.2.3,
+  affinidi-mdoc 0.6.4, with trust-tasks-didcomm 0.46, trust-tasks-https 0.45,
+  trust-tasks-tsp 0.45, didwebvh-rs 0.8.5 and dtg-credentials 0.17.
+
+
+
 ## [0.77.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.76.0...vti-common-v0.77.0) — 2026-12-02
 
 
