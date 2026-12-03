@@ -2577,7 +2577,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "cnm-cli"
-version = "0.68.1"
+version = "0.69.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "base64 0.23.1",
@@ -11997,7 +11997,7 @@ dependencies = [
 
 [[package]]
 name = "vta-test-support"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-core",
