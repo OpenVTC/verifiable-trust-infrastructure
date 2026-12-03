@@ -1120,6 +1120,18 @@ async fn hcp_demo_v0_end_to_end_over_tsp() {
         assert_eq!(code(&refused), Some("permissionDenied"), "{uri}: {refused}");
     }
 
+    // A6's acceptance: `audit/verify` still passes over a chain that now holds
+    // the `hcp.*` rows and the `audit.read` rows the person's reads left
+    // (VTI-AUD-005, VTI-AUD-006; #2897's test gap).
+    let report = vta_service::operations::audit::verify_audit_chain(&demo.state().audit_ks)
+        .await
+        .expect("the chain is read");
+    assert!(
+        report.verified && report.chain_break.is_none(),
+        "the audit chain verifies with the HCP rows in it: {report:?}"
+    );
+    assert!(report.entries_verified > 0, "{report:?}");
+
     demo.transcript.check();
     demo.shutdown().await;
 }

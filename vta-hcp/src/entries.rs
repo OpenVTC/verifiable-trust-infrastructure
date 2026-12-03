@@ -108,6 +108,51 @@ pub fn use_until(now: DateTime<Utc>, grant_expires: Option<DateTime<Utc>>) -> Da
     grant_expires.map_or(cap, |e| e.min(cap))
 }
 
+/// The `useUntil` of `entry` disclosed at `now` under a grant ending at
+/// `grant_expires` (HCP 7.6): [`use_until`], lowered to the entry's own
+/// `assertion.validUntil` where that is earlier. HCP 7.6 item 1: an explicit
+/// time applies first, even below the hour's floor, since content that no
+/// longer holds is not usable for an hour. Whole seconds, rounded down.
+#[must_use]
+pub fn disclosure_use_until(
+    now: DateTime<Utc>,
+    grant_expires: Option<DateTime<Utc>>,
+    entry: &EntryRecord,
+) -> DateTime<Utc> {
+    let until = use_until(now, grant_expires);
+    match entry.write.assertion.valid_until {
+        Some(Some(valid)) => until.min(valid.with_nanosecond(0).unwrap_or(valid)),
+        _ => until,
+    }
+}
+
+/// The assurance an entry's current version is recorded with (HCP 3.6, 3.7):
+/// `authenticated` for the person's own write, through the Management
+/// Client; `unverified` for a Context Client's `person-declared` write, since
+/// no Authorization Service here obtains the person's confirmation of a
+/// statement when it is written (HCP 3.7); and, for an imported entry, the
+/// exporting provider's record, unchanged (HCP 5.4.3, 3.11 invariant 15),
+/// `unverified` where that record names none.
+#[must_use]
+pub fn assurance(entry: &EntryRecord) -> String {
+    match &entry.author {
+        EntryAuthorRecord::Person { .. } => ASSURANCE_AUTHENTICATED.to_owned(),
+        EntryAuthorRecord::Imported { provenance, .. } => provenance
+            .pointer("/assertedBy/assurance")
+            .and_then(Value::as_str)
+            .unwrap_or(ASSURANCE_UNVERIFIED)
+            .to_owned(),
+        _ => ASSURANCE_UNVERIFIED.to_owned(),
+    }
+}
+
+/// The assurance of the person's own statement (HCP 3.6, 3.7).
+pub const ASSURANCE_AUTHENTICATED: &str = "authenticated";
+
+/// The assurance of a statement attributed to the person that they have not
+/// been shown to have made (HCP 3.7).
+pub const ASSURANCE_UNVERIFIED: &str = "unverified";
+
 /// `t` in RFC 3339, whole seconds.
 pub(crate) fn at(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -194,9 +239,10 @@ pub(crate) fn disclosure_json(
         "content": write.get("content").cloned().unwrap_or(Value::Null),
         "assertion": write.get("assertion").cloned().unwrap_or(Value::Null),
         "classification": classification,
-        // The asserter was authenticated by its proof; `confirmed` is this
-        // version's most recent confirmation record (HCP 3.8).
-        "standing": { "assurance": "authenticated", "confirmed": entry.is_confirmed() },
+        // The assurance this version was recorded with ([`assurance`],
+        // HCP 3.7); `confirmed` is its most recent confirmation record
+        // (HCP 3.8).
+        "standing": { "assurance": assurance(entry), "confirmed": entry.is_confirmed() },
         "useUntil": at(use_until),
     }))
 }
@@ -266,8 +312,8 @@ pub(crate) async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<
         .unwrap_or(Value::Null);
     let mut provenance = json!({
         // A person-declared entry is asserted by the Context Subject
-        // (HCP 5.2.3).
-        "assertedBy": { "id": subject_id, "assurance": "authenticated" },
+        // (HCP 5.2.3), with the assurance its writer earns it (HCP 3.7).
+        "assertedBy": { "id": subject_id, "assurance": assurance(entry) },
         "assertedAt": asserted_at,
         "source": source,
         "submittedByClient": submitted_by,
@@ -366,7 +412,7 @@ async fn respond(
                 entry,
                 &r#ref,
                 None,
-                use_until(entry.created_at, g.expires_at()),
+                disclosure_use_until(entry.created_at, g.expires_at(), entry),
             )?;
             entry_out.subtype_0 = Some(read("create disclosure", value)?);
         }
@@ -405,7 +451,8 @@ pub async fn create_0_2(
     let earlier: entries_create::Payload = without_purpose(&payload)?;
     let created = create_at(ctx, author, earlier, Some(purpose)).await?;
     if let Some(g) = &created.grant {
-        let until = use_until(created.record.created_at, g.expires_at());
+        let until =
+            disclosure_use_until(created.record.created_at, g.expires_at(), &created.record);
         if withheld(
             ctx,
             g,
@@ -598,15 +645,25 @@ async fn create_at(
     }
 
     // Audit before the state change, failing closed (VTI-AUD-003).
+    let record = EntryRecord::new(id.clone(), write, author_rec, ctx.now());
     let mut ev = HcpEvent::new(HcpEventKind::ContextCreated, EventOutcome::Success)
         .with_entry(&id)
-        .with_categories(categories);
+        .with_categories(categories)
+        .with_version(record.version.get());
     if let Some(g) = &grant {
         let r#ref = disclosure_ref(ctx, &g.grant_id(), &id).await?;
+        // The client's answer is a copy of what it wrote, with a `useUntil`
+        // (HCP 7.6): recorded, so `lastUseUntil` (HCP 6.2.4) and the
+        // disclosure summary (HCP 8.6) count it.
         ev = ev
             .with_grant(&g.grant_id())
             .with_client(g.client())
-            .with_refs(vec![r#ref]);
+            .with_refs(vec![r#ref])
+            .with_use_until(disclosure_use_until(
+                record.created_at,
+                g.expires_at(),
+                &record,
+            ));
     }
     if let Some(p) = &person {
         ev = ev.with_subject(p);
@@ -615,7 +672,6 @@ async fn create_at(
         ev = ev.with_purpose(p.clone());
     }
     events::record(ctx, &ev).await?;
-    let record = EntryRecord::new(id.clone(), write, author_rec, ctx.now());
     if !ctx.stores().insert_entry(&record).await? {
         // A concurrent delivery of the same document stored it first.
         let existing = ctx

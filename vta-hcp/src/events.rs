@@ -51,6 +51,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::ctx::{HcpCtx, Vid};
 use crate::error::HcpError;
@@ -264,6 +265,14 @@ pub struct HcpEvent {
     /// The retrieval's `retrievalId` (`context.read`, HCP 8.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retrieval_id: Option<String>,
+    /// The `maxEntries` a query asked for, as asked (`context.read`, HCP 8.2);
+    /// absent for a get, and where the query named none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_entries: Option<u64>,
+    /// The `directiveId` of each directive the result carried (`context.read`,
+    /// HCP 6.4, 8.2). Ids only, never a directive's `text` (VTI-AUD-005).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directive_ids: Vec<String>,
     /// The consent modality (`grant.issued`, HCP 6.1.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modality: Option<String>,
@@ -322,6 +331,11 @@ pub struct HcpEvent {
     /// in [`categories`](Self::categories).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<RuleFacts>,
+    /// The client gave up its own grant (`grant.revoked` from
+    /// `hcp/grants/relinquish`): the initiator is that Context Client, which
+    /// the row's actor says until a redaction erases it (HCP 3.9, 8.2).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relinquished: bool,
     /// For a denial, the typed cause (the error's `Debug`), never sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
@@ -349,6 +363,8 @@ impl HcpEvent {
             entry_id: None,
             disclosed: Vec::new(),
             retrieval_id: None,
+            max_entries: None,
+            directive_ids: Vec::new(),
             modality: None,
             acr: None,
             request_thread_id: None,
@@ -363,6 +379,7 @@ impl HcpEvent {
             disposition: None,
             change: None,
             rule: None,
+            relinquished: false,
             refusal: None,
             security_alert: false,
         }
@@ -533,6 +550,33 @@ impl HcpEvent {
         self
     }
 
+    /// Marked as the client giving up its own grant (`grant.revoked`).
+    #[must_use]
+    pub fn relinquished(mut self) -> Self {
+        self.relinquished = true;
+        self
+    }
+
+    /// With the `maxEntries` a query asked for (`context.read`).
+    #[must_use]
+    pub fn with_max_entries(mut self, max_entries: u64) -> Self {
+        self.max_entries = Some(max_entries);
+        self
+    }
+
+    /// With the `directiveId` of each directive a result carried
+    /// (`context.read`): read from the directives as answered, so the log
+    /// names exactly what the client received.
+    #[must_use]
+    pub fn with_directives(mut self, directives: &[Value]) -> Self {
+        self.directive_ids = directives
+            .iter()
+            .filter_map(|d| d.get("directiveId").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect();
+        self
+    }
+
     /// How many attempts a revocation notice took (`revocation.notified`).
     #[must_use]
     pub fn with_attempts(mut self, attempts: u32) -> Self {
@@ -677,8 +721,9 @@ impl RuleFacts {
 }
 
 /// What a `context.shared` event records of the share (HCP 5.2.8, 8.2): the
-/// organization told, when, and whether the grant allowed it. The entries ride
-/// on the event's `refs` and `disclosed`, the purpose on its `purpose`.
+/// organization told, when, whether the grant allowed it, and the entries
+/// shared, by their stable `id` (the log never names an entry by a client's
+/// `ref`, HCP 8.2). The purpose rides on the event's `purpose`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -691,6 +736,10 @@ pub struct ShareFacts {
     pub shared_at: DateTime<Utc>,
     /// Whether the grant allowed the share (HCP 5.2.8).
     pub permitted: bool,
+    /// The entries the report named that this grant disclosed to the client,
+    /// by `id`; a `ref` naming none is left out (HCP 8.2's `entries`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<EntryId>,
 }
 
 impl ShareFacts {
@@ -707,7 +756,15 @@ impl ShareFacts {
             name: name.into(),
             shared_at,
             permitted,
+            entries: Vec::new(),
         }
+    }
+
+    /// With the entries shared, by `id`.
+    #[must_use]
+    pub fn with_entries(mut self, entries: Vec<EntryId>) -> Self {
+        self.entries = entries;
+        self
     }
 }
 

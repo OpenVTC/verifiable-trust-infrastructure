@@ -83,15 +83,76 @@ fn matches(row: &IndexRow, payload: &audit_read::Payload) -> bool {
         || payload.to.as_ref().is_some_and(|t| at > t.0))
 }
 
+/// The `initiator.id` of an event whose actor a redaction erased.
+pub const REDACTED_INITIATOR: &str = "redacted";
+
 /// The HCP 8.2 role of a row's actor: the Management Client, the provider, or
 /// (anyone else who acted here) a Context Client.
+///
+/// A row whose actor a redaction erased (an RTBF redaction of the chain,
+/// `vti_common::audit::envelope`, re-projected by
+/// [`events::rebuild_index`]) keeps its role, read from the event, and names
+/// its initiator [`REDACTED_INITIATOR`]: HCP 3.9 and 8.2 name the provider as
+/// initiator only where no client initiated the event, so an erased client
+/// or person is never shown as the provider's own act (#2897 item 3).
 fn initiator(row: &IndexRow, by: &ManagementAuthority, provider: &str) -> Value {
-    if row.actor.is_empty() || row.actor == provider {
+    if row.actor.is_empty() {
+        let e = &row.event;
+        let role = match e.kind {
+            HcpEventKind::RevocationNotified => "hcp-provider",
+            HcpEventKind::ContextRead | HcpEventKind::ContextShared => "context-client",
+            HcpEventKind::ContextCreated
+            | HcpEventKind::ContextRevised
+            | HcpEventKind::ContextWithdrawn
+                if e.grant_id.is_some() =>
+            {
+                "context-client"
+            }
+            HcpEventKind::GrantRevoked if e.relinquished => "context-client",
+            _ => "management-client",
+        };
+        let id = if role == "hcp-provider" {
+            provider
+        } else {
+            REDACTED_INITIATOR
+        };
+        json!({ "role": role, "id": id })
+    } else if row.actor == provider {
         json!({ "role": "hcp-provider", "id": provider })
     } else if row.actor == by.admin().as_str() {
         json!({ "role": "management-client", "id": row.actor })
     } else {
         json!({ "role": "context-client", "id": row.actor })
+    }
+}
+
+/// A grant's `access`, each purpose reduced to its `code`.
+fn access_by_reference(access: &Value) -> Value {
+    let mut access = access.clone();
+    if let Some(details) = access.as_array_mut() {
+        for d in details {
+            if let Some(purposes) = d.get_mut("purposes").and_then(Value::as_array_mut) {
+                for p in purposes {
+                    if let Some(obj) = p.as_object_mut() {
+                        obj.retain(|k, _| k == "code");
+                    }
+                }
+            }
+        }
+    }
+    access
+}
+
+/// The grant an event concerns, as issued, where the provider still holds it.
+async fn grant_doc(ctx: &HcpCtx<'_>, e: &events::HcpEvent) -> Result<Option<Value>, HcpError> {
+    let Some(g) = &e.grant_id else {
+        return Ok(None);
+    };
+    match ctx.stores().grant(g).await? {
+        Some(record) => serde_json::to_value(&record.grant)
+            .map(Some)
+            .map_err(|e| HcpError::Internal(format!("grant: {e}"))),
+        None => Ok(None),
     }
 }
 
@@ -103,6 +164,7 @@ pub(crate) async fn event_json(
 ) -> Result<Value, HcpError> {
     let e = &row.event;
     let provider = provider_id(ctx);
+    let grant = grant_doc(ctx, e).await?;
     let mut participants = Map::new();
     participants.insert("initiator".into(), initiator(row, by, &provider));
     participants.insert("provider".into(), json!({ "id": provider }));
@@ -110,6 +172,32 @@ pub(crate) async fn event_json(
     // their own `subject.id`, never the admin DID (HCP 3.4, 8.2).
     if let Some(person) = &e.subject {
         participants.insert("authorizingPrincipal".into(), json!({ "id": person }));
+    }
+    // HCP 3.9: `authorizingPrincipal` and `requestingParty` are present
+    // wherever the event concerns a grant or a disclosure, as the grant
+    // binds them (HCP 3.4); an omitted requesting party is the Context
+    // Subject. Where the grant is no longer held, the person's own id as
+    // this Management Client sees it stands for both.
+    if e.grant_id.is_some() {
+        let principal = match grant
+            .as_ref()
+            .and_then(|g| g.pointer("/authorizingPrincipal/id"))
+        {
+            Some(id) => id.clone(),
+            None => json!(crate::entries::person_subject_id(ctx, by).await?),
+        };
+        let party = grant
+            .as_ref()
+            .and_then(|g| {
+                g.pointer("/requestingParty/id")
+                    .or_else(|| g.pointer("/subject/id"))
+            })
+            .cloned()
+            .unwrap_or_else(|| principal.clone());
+        participants
+            .entry("authorizingPrincipal")
+            .or_insert_with(|| json!({ "id": principal }));
+        participants.insert("requestingParty".into(), json!({ "id": party }));
     }
     if let Some(client) = &e.client
         && let Some(reg) = ctx.stores().client(client).await?
@@ -154,14 +242,41 @@ pub(crate) async fn event_json(
                         .collect::<Vec<_>>()
                 ),
             );
-            Some(json!({ "categoriesSearched": e.categories }))
+            // HCP 8.2: `maxEntries` (a query, as asked), `categoriesSearched`,
+            // and `directives`, the `directiveId` of each directive the
+            // result carried.
+            let mut data = json!({
+                "categoriesSearched": e.categories,
+                "directives": e.directive_ids,
+            });
+            if let Some(m) = e.max_entries {
+                data["maxEntries"] = json!(m);
+            }
+            Some(data)
         }
+        // HCP 8.2: `version`; a create writes version 1 (HCP 5.2.4), which a
+        // row recorded before the version was kept also means.
+        HcpEventKind::ContextCreated => Some(json!({ "version": e.version.unwrap_or(1) })),
         // HCP 6.1.6, 8.2: the consent modality and `acr`; `requestThreadId`
         // is ours (HCP 8.2 lets a provider add members): the held request's
         // `threadId`, the consent request's `parentThreadId`, so the
         // Management Client matches its approval to this grant.
         HcpEventKind::GrantIssued => {
             let mut data = Map::new();
+            // HCP 8.2: `access`, `grantType` and `expiresAt`, from the grant
+            // as issued. Each purpose is named by its code alone: its
+            // `description` can be a client's free text, which the log never
+            // records (VTI-AUD-005); the grant itself carries it.
+            if let Some(g) = &grant {
+                if let Some(access) = g.get("access") {
+                    data.insert("access".into(), access_by_reference(access));
+                }
+                for member in ["grantType", "expiresAt"] {
+                    if let Some(v) = g.get(member) {
+                        data.insert(member.into(), v.clone());
+                    }
+                }
+            }
             if let Some(m) = &e.modality {
                 data.insert("modality".into(), json!(m));
                 data.insert("acr".into(), json!(e.acr));
@@ -188,9 +303,17 @@ pub(crate) async fn event_json(
         HcpEventKind::ContextWithdrawn => Some(json!({ "reason": e.reason })),
         // HCP 5.2.8, 8.2: the organization told, when, and whether the grant
         // allowed it.
+        // HCP 5.2.8, 8.2: `recipient`, `entries` (each `id`), `purpose`,
+        // `sharedAt` and `permitted`.
         HcpEventKind::ContextShared => e.share.as_ref().map(|sh| {
             json!({
                 "recipient": { "domain": sh.domain, "name": sh.name },
+                "entries": sh
+                    .entries
+                    .iter()
+                    .map(|id| json!({ "id": id.as_str() }))
+                    .collect::<Vec<_>>(),
+                "purpose": e.purpose,
                 "sharedAt": at(sh.shared_at),
                 "permitted": sh.permitted,
             })
@@ -205,14 +328,18 @@ pub(crate) async fn event_json(
                 }
             })
         }),
-        // HCP 5.4.3, 8.2: `context.imported` lists each entry's `id` and outcome.
-        HcpEventKind::ContextImported => Some(json!({
-            "entries": e
+        // HCP 5.4.3, 8.2: `context.imported` records `outcomes`, each entry's
+        // `id` and outcome. `entries` carries the same list, as this
+        // provider answered it before 0.7 (HCP 8.2 lets a provider add
+        // members); read `outcomes`.
+        HcpEventKind::ContextImported => {
+            let outcomes: Vec<Value> = e
                 .imported
                 .iter()
                 .map(|i| json!({ "id": i.id, "outcome": i.outcome }))
-                .collect::<Vec<_>>(),
-        })),
+                .collect();
+            Some(json!({ "outcomes": outcomes, "entries": outcomes }))
+        }
         // HCP 3.8, 8.2: the person's decision and the version it was made on.
         HcpEventKind::ContextConfirmed => Some(json!({
             "disposition": e.disposition,

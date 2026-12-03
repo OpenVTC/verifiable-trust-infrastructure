@@ -88,7 +88,8 @@ pub async fn relinquish(
             ctx,
             &HcpEvent::new(HcpEventKind::GrantRevoked, EventOutcome::Success)
                 .with_grant(&own)
-                .with_client(grant.client()),
+                .with_client(grant.client())
+                .relinquished(),
         )
         .await;
     }

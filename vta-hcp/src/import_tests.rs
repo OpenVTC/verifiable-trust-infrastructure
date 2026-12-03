@@ -187,6 +187,18 @@ async fn hcp_5_4_3_an_export_round_trips_through_an_import() {
     assert_eq!(imported.len(), 1);
     assert_eq!(imported[0].event.outcome, EventOutcome::Success);
     assert_eq!(imported[0].event.imported.len(), 2);
+    // HCP 8.2: `data.outcomes`, each entry's `id` and outcome.
+    let origin = admin_origin();
+    let ev = crate::audit::event_json(&h.ctx(&origin, Utc::now()), &by(&origin), imported[0])
+        .await
+        .unwrap();
+    let logged = ev["data"]["outcomes"].as_array().unwrap();
+    assert_eq!(logged.len(), 2);
+    assert!(
+        logged
+            .iter()
+            .any(|o| o["id"] == kept.as_str() && o["outcome"] == "imported")
+    );
     assert!(index.iter().any(|r| r.event.kind == HcpEventKind::RuleSet));
     assert!(
         index

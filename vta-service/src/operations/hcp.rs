@@ -169,6 +169,16 @@ pub fn policy_from(
                 .map_err(|e| AppError::Config(format!("[hcp] client_operator: {e}")))
         })
         .transpose()?;
+    if policy.client_operator.is_none() {
+        // HCP 3.2.8: the person must be shown an operator they can
+        // recognise. Without one configured, every grant names the client's
+        // own DID as "Client Operator not configured" (#2897 item 10).
+        tracing::warn!(
+            "[hcp] client_operator is not set: grants will show the person \
+             \"Client Operator not configured\" instead of an organization they can \
+             recognise (HCP 3.2.8); set [hcp.client_operator] id and name"
+        );
+    }
     Ok(policy)
 }
 

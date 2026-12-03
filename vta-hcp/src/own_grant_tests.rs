@@ -188,7 +188,7 @@ fn sharing_access(domains: Value) -> Value {
 async fn hcp_5_2_8_an_allowed_share_is_recorded_and_answered() {
     let h = Harness::new();
     let now = Utc::now();
-    person_creates(&h, "Prefers a window seat", &["preferences"], now).await;
+    let entry = person_creates(&h, "Prefers a window seat", &["preferences"], now).await;
     let issued = issue_with(
         &h,
         "t-1",
@@ -206,6 +206,21 @@ async fn hcp_5_2_8_an_allowed_share_is_recorded_and_answered() {
     assert!(share.permitted);
     assert_eq!(share.domain, "bistro.restaurants.example");
     assert_eq!(shared[0].event.refs, refs);
+    assert_eq!(share.entries, vec![entry.clone()]);
+
+    // HCP 8.2: the person's log names the entries shared by `id`, and the
+    // purpose, in `data`.
+    let origin = crate::tests::admin_origin();
+    let by = crate::ManagementAuthority::from_enrolled_admin(
+        &origin,
+        &crate::Vid::new(crate::tests::ADMIN),
+    )
+    .unwrap();
+    let ev = crate::audit::event_json(&h.ctx(&origin, now), &by, &shared[0])
+        .await
+        .unwrap();
+    assert_eq!(ev["data"]["entries"], json!([{ "id": entry.as_str() }]));
+    assert_eq!(ev["data"]["purpose"], PURPOSE);
 }
 
 #[tokio::test]

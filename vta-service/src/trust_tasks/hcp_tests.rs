@@ -55,8 +55,15 @@ struct Vta {
 }
 
 async fn vta() -> Vta {
+    vta_with(false).await
+}
+
+/// A VTA whose audit rows go to its own hash chain (`chained`), as a running
+/// VTA's do, rather than to the recording sink, which then stays empty.
+async fn vta_with(chained: bool) -> Vta {
     let audit = Arc::new(Recording::default());
-    let (state, dir) = build_signing_test_app_state_with_sink(Some(audit.clone())).await;
+    let sink: Option<vta_audit::SharedAuditSink> = if chained { None } else { Some(audit.clone()) };
+    let (state, dir) = build_signing_test_app_state_with_sink(sink).await;
     seed_acl_entry(
         &state.acl_ks,
         &did_for_seed(READER).0,
@@ -657,6 +664,66 @@ async fn hcp_4_4_the_admin_did_creates_and_governs_with_no_token() {
         let reply = didcomm(&vta, ADMIN, &doc).await;
         assert!(code(&reply).is_none(), "{uri}: {reply}");
     }
+}
+
+/// A6's acceptance (hcp-tasks.md; #2897's test gap): `audit/verify` still
+/// passes over a chain holding the `hcp.*` rows and the `audit.read` rows the
+/// person's reads leave (VTI-AUD-005, VTI-AUD-006).
+#[tokio::test]
+async fn vti_aud_005_the_chain_verifies_with_the_hcp_rows_in_it() {
+    let vta = vta_with(true).await;
+    let (token, grant_id) = grant(&vta, "urn:uuid:thread-chain").await;
+    let create = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        entry(None),
+        None,
+    );
+    assert!(code(&didcomm(&vta, ADMIN, &create).await).is_none());
+    let q = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_QUERY_0_1,
+        query(&token),
+        None,
+    );
+    assert!(code(&tsp(&vta, AGENT, &q).await).is_none());
+    for (uri, payload) in [
+        (uris::TASK_HCP_AUDIT_READ_0_1, json!({})),
+        (uris::TASK_HCP_DISCLOSURES_SUMMARY_0_1, json!({})),
+        (
+            uris::TASK_HCP_GRANTS_REVOKE_0_1,
+            json!({ "grantId": grant_id }),
+        ),
+    ] {
+        let doc = document(&vta, ADMIN, uri, payload, None);
+        assert!(code(&didcomm(&vta, ADMIN, &doc).await).is_none(), "{uri}");
+    }
+
+    let report = crate::operations::audit::verify_audit_chain(&vta.state.audit_ks)
+        .await
+        .unwrap();
+    assert!(
+        report.verified && report.chain_break.is_none(),
+        "the chain verifies: {report:?}"
+    );
+    // The chain holds the HCP events and the person's reads of them.
+    let rows = vta.state.audit_ks.prefix_iter_raw("log:").await.unwrap();
+    let text: String = rows
+        .iter()
+        .map(|(_, raw)| String::from_utf8_lossy(raw).into_owned())
+        .collect();
+    for action in [
+        "hcp.grant.issued",
+        "hcp.context.created",
+        "hcp.context.read",
+        "hcp.grant.revoked",
+        "audit.read",
+    ] {
+        assert!(text.contains(action), "the chain holds {action}");
+    }
+    assert!(report.entries_verified >= 5, "{report:?}");
 }
 
 /// hcp.md §4.4: an issuer that is not the enrolled admin DID — here an ACL entry
