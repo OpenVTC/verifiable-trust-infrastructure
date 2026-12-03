@@ -2577,7 +2577,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "cnm-cli"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "base64 0.23.1",
@@ -7820,7 +7820,7 @@ dependencies = [
 
 [[package]]
 name = "pnm-cli"
-version = "0.74.0"
+version = "0.74.1"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-resolver-cache-sdk",
@@ -11544,7 +11544,7 @@ dependencies = [
 
 [[package]]
 name = "vta-hcp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -11714,7 +11714,7 @@ dependencies = [
 
 [[package]]
 name = "vta-sdk"
-version = "0.102.0"
+version = "0.102.1"
 dependencies = [
  "affinidi-bbs",
  "affinidi-crypto",
@@ -11785,7 +11785,7 @@ dependencies = [
 
 [[package]]
 name = "vta-service"
-version = "0.94.0"
+version = "0.95.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-bbs",
@@ -11997,7 +11997,7 @@ dependencies = [
 
 [[package]]
 name = "vta-test-support"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-core",
@@ -12139,7 +12139,7 @@ dependencies = [
 
 [[package]]
 name = "vtc-service"
-version = "0.42.0"
+version = "0.43.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-bbs",
@@ -12552,7 +12552,7 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-hcp"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
@@ -12618,7 +12618,7 @@ dependencies = [
 
 [[package]]
 name = "vti-vetting-pcs"
-version = "0.35.0"
+version = "0.36.0"
 dependencies = [
  "ark-serialize",
  "chrono",
@@ -12639,7 +12639,7 @@ dependencies = [
 
 [[package]]
 name = "vti-voting"
-version = "0.31.0"
+version = "0.32.0"
 dependencies = [
  "ark-serialize",
  "chacha20poly1305 0.11.0",
