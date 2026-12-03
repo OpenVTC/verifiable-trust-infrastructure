@@ -80,6 +80,8 @@ const BOX: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
 const AUDITOR: &str = "did:key:z6MkjchhfUsD6mmvni8mCdXHw216Xrm9bQe2mBH1P5RDjVJG";
 const SPEC: &str = "https://trusttasks.org/spec/";
 
+// TEMP(tdk-0.53 cycle): only the `transport-harness` tests use this.
+#[cfg(feature = "transport-harness")]
 /// A ballot box's duplicate-id record (VTI-OPS-025 … 029), in a store of its own as the
 /// voting service opens one under its data directory. Hold the directory and the store for
 /// as long as the ballot box runs.
@@ -1462,6 +1464,9 @@ async fn a_sealed_election_is_created_decrypted_by_its_trustees_and_certified() 
 /// mediator. Created and registered, a member takes a ticket and casts over the ballot box's
 /// HTTPS door, the community closes early, and certifies the board it reads back over the
 /// mediator. Nothing here is in-process between the community and the ballot box.
+// TEMP(tdk-0.53 cycle): needs `transport-harness` (the embedded mediator), off
+// until the mediator releases on the TDK 0.53 generation.
+#[cfg(feature = "transport-harness")]
 #[tokio::test]
 async fn an_open_election_runs_against_a_real_ballot_box_over_a_mediator() {
     use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
@@ -1647,6 +1652,9 @@ async fn an_open_election_runs_against_a_real_ballot_box_over_a_mediator() {
 ///
 /// Certification then re-verifies the board from the community's own key: the member's vote is
 /// on it, counted once, and the community never saw it.
+// TEMP(tdk-0.53 cycle): needs `transport-harness` (the embedded mediator), off
+// until the mediator releases on the TDK 0.53 generation.
+#[cfg(feature = "transport-harness")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_votes_from_pnm_through_their_own_vta() {
     use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
@@ -1873,6 +1881,8 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
     h.shutdown().await;
 }
 
+// TEMP(tdk-0.53 cycle): only the `transport-harness` tests use this.
+#[cfg(feature = "transport-harness")]
 /// `did` as an active member of `tv`: an ACL row and a member record.
 async fn seed_member(tv: &TestVtc, did: &str) {
     crate::common::signed::seed_role(tv, did, VtcRole::Member, &[]).await;

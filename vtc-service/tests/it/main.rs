@@ -95,6 +95,9 @@ mod install_claim;
 mod install_claim_v0_3;
 mod install_flow;
 mod invitations;
+// TEMP(tdk-0.53 cycle): needs `transport-harness` (the embedded mediator), off
+// until the mediator releases on the TDK 0.53 generation.
+#[cfg(feature = "transport-harness")]
 mod join_didcomm;
 mod join_requests;
 mod join_tsp;

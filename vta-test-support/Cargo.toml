@@ -16,11 +16,13 @@ readme = "README.md"
 [features]
 # DIDComm and TSP through an embedded `affinidi-messaging-test-mediator` into
 # the production inbound loop (`MockVta::start_with_transports`).
-transport-harness = [
-    "vta-service/transport-harness",
-    "dep:affinidi-messaging-test-mediator",
-    "dep:affinidi-messaging-sdk",
-]
+# TEMP(tdk-0.53 cycle): off until affinidi-messaging-test-mediator releases on the TDK 0.53
+# generation; it is still on 0.52, and its copy of the TDK would split the graph.
+# transport-harness = [
+#     "vta-service/transport-harness",
+#     "dep:affinidi-messaging-test-mediator",
+#     "dep:affinidi-messaging-sdk",
+# ]
 
 [dependencies]
 # The VTA itself, with its in-crate fixtures (`test_support`) on.
@@ -35,7 +37,9 @@ vti-specs = { path = "../vti-specs", version = "0.24" }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 affinidi-messaging-core = { workspace = true }
 affinidi-messaging-sdk = { workspace = true, optional = true }
-affinidi-messaging-test-mediator = { workspace = true, optional = true }
+# TEMP(tdk-0.53 cycle): off until affinidi-messaging-test-mediator releases on the TDK 0.53
+# generation; it is still on 0.52, and its copy of the TDK would split the graph.
+# affinidi-messaging-test-mediator = { workspace = true, optional = true }
 affinidi-tdk = { workspace = true }
 axum = { workspace = true }
 chrono = { workspace = true }
