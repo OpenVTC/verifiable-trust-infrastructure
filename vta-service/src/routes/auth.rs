@@ -20,8 +20,10 @@ use uuid::Uuid;
 
 use vta_sdk::protocols::auth::AuthenticateResponse;
 
-use crate::acl::check_acl;
+use vti_common::auth::{AuthBackend, AuthError};
+
 use crate::audit::audit;
+use crate::auth::VtaAuthBackend;
 use crate::auth::session::{Session, SessionState, get_session, now_epoch, store_session};
 use crate::error::AppError;
 use crate::server::AppState;
@@ -53,6 +55,7 @@ use vta_sdk::protocols::passkey_login::{
 use crate::operations::passkey_login::{
     VtaVmResolver, enumerate_passkey_vms, verify_passkey_login,
 };
+use vti_webauthn::VmResolver as _;
 
 /// POST /auth/passkey-login/start — issue a passkey-bound challenge. Auth: unauthenticated.
 #[utoipa::path(
@@ -60,7 +63,7 @@ use crate::operations::passkey_login::{
     request_body = PasskeyLoginStartRequest,
     responses(
         (status = 200, description = "Passkey login challenge", body = PasskeyLoginStartResponse),
-        (status = 403, description = "WebAuthn service disabled or DID not in ACL"),
+        (status = 403, description = "WebAuthn service disabled or DID method not allowed"),
     ),
 )]
 pub async fn passkey_login_start(
@@ -77,8 +80,12 @@ pub async fn passkey_login_start(
         ));
     }
 
-    // ACL gate — same as pre-session auth.
-    check_acl(&state.acl_ks, &req.did).await?;
+    // The DID-method and enrolment hooks of `auth/challenge`. Enrolment decides
+    // only whether the session is stored, never the reply, so the route cannot
+    // be used to probe the ACL (VTI-SES-007).
+    let backend = VtaAuthBackend::from_state(&state).await?;
+    backend.validate_did(&req.did).await?;
+    let enrolled = backend.has_effective_entry(&req.did).await;
 
     // Mint challenge.
     let session_id = Uuid::new_v4().to_string();
@@ -86,9 +93,8 @@ pub async fn passkey_login_start(
     rand::fill(&mut challenge_bytes);
     let challenge = hex::encode(challenge_bytes);
 
-    // Persist pending session — same shape as the legacy auth challenge
-    // so existing JWT-mint plumbing in `passkey_login_finish` can
-    // consume it.
+    // Pending session — same shape as the legacy auth challenge so existing
+    // JWT-mint plumbing in `passkey_login_finish` can consume it.
     let session = Session {
         session_id: session_id.clone(),
         did: req.did.clone(),
@@ -109,10 +115,26 @@ pub async fn passkey_login_start(
         session_pubkey_b58btc: None,
         not_after: None,
     };
-    store_session(&state.sessions_ks, &session).await?;
+    if enrolled {
+        store_session(&state.sessions_ks, &session).await?;
+        info!(did = %req.did, session_id = %session_id, "passkey login challenge issued");
+        audit!(
+            "auth.passkey_login_start",
+            actor = &req.did,
+            resource = &session_id,
+            outcome = "success"
+        );
+    } else {
+        warn!(
+            did = %req.did,
+            "passkey login challenge requested for a subject with no effective ACL entry — \
+             answered with an unusable challenge, nothing persisted"
+        );
+    }
 
     // Enumerate the DID's passkey VMs to populate allowCredentials.
     // v0.1 returns empty; browsers fall back to discoverable credentials.
+    // The list is part of the reply, so it must not depend on `enrolled`.
     let allow_credentials = match state.did_resolver.clone() {
         Some(resolver) => {
             let vta_resolver = VtaVmResolver::new(resolver);
@@ -125,14 +147,6 @@ pub async fn passkey_login_start(
         }
         None => Vec::new(),
     };
-
-    info!(did = %req.did, session_id = %session_id, "passkey login challenge issued");
-    audit!(
-        "auth.passkey_login_start",
-        actor = &req.did,
-        resource = &session_id,
-        outcome = "success"
-    );
 
     Ok(Json(PasskeyLoginStartResponse {
         session_id,
@@ -147,7 +161,7 @@ pub async fn passkey_login_start(
     request_body = PasskeyLoginFinishRequest,
     responses(
         (status = 200, description = "Access + refresh tokens", body = AuthenticateResponse),
-        (status = 401, description = "Assertion verification failed, challenge expired, or replay"),
+        (status = 401, description = "Authentication failed"),
         (status = 403, description = "WebAuthn service disabled"),
     ),
 )]
@@ -167,23 +181,49 @@ pub async fn passkey_login_finish(
         .clone()
         .ok_or_else(|| AppError::Authentication("DID resolver not configured".into()))?;
 
+    // Read before the session lookup, so a misconfiguration answers every
+    // caller alike.
+    let public_url = state.config.read().await.public_url.clone();
+    let public_url =
+        public_url.ok_or_else(|| AppError::Config("public_url not configured".into()))?;
+    let config = vti_webauthn::VerifierConfig::from_public_url(&public_url, true)
+        .map_err(|e| AppError::Config(format!("invalid public_url: {e}")))?;
+
+    // One reply for every failure reachable without the passkey, so this step
+    // does not disclose what `passkey_login_start` withholds (VTI-SES-007).
+    let refuse = |reason: &str| {
+        warn!(session_id = %req.session_id, reason, "passkey login rejected");
+        AppError::Authentication("authentication failed".into())
+    };
+
+    // Resolve the claimed verification method before anything can tell an
+    // enrolled subject's session from a missing one. Verifying an enrolled
+    // subject's assertion resolves its DID; a missing session (an unenrolled
+    // subject, `passkey_login_start`) would otherwise fail without that
+    // round trip, and the difference, a network fetch for a DID not in the
+    // cache, is a timing answer to the question VTI-SES-007 withholds. Done
+    // first and unconditionally, so every path (missing, replayed or expired
+    // session, malformed assertion) pays it alike; the verification below
+    // then reads the DID from the resolver's cache. The outcome is not used
+    // here: a failure surfaces, as the one refusal, from the verification.
+    let resolver = VtaVmResolver::new(did_resolver);
+    let _ = resolver.resolve_vm(&req.verification_method).await;
+
     // 1. Look up pending session.
     let session = get_session(&state.sessions_ks, &req.session_id)
         .await?
-        .ok_or_else(|| AppError::Authentication("session not found".into()))?;
+        // Any caller can provoke this one, so it is logged at debug by the
+        // shared mapping, which also supplies the message `refuse` matches.
+        .ok_or(AuthError::SessionNotFound)?;
     if session.state != SessionState::ChallengeSent {
-        warn!(session_id = %req.session_id, "passkey login rejected: session replay");
-        return Err(AppError::Authentication(
-            "session already authenticated (replay)".into(),
-        ));
+        return Err(refuse("session replay"));
     }
 
     // 2. Challenge TTL — gate early so we don't burn a crypto verify on an
     //    expired challenge. (The canonical handler re-checks it too.)
     let challenge_ttl = state.config.read().await.auth.challenge_ttl;
     if now_epoch().saturating_sub(session.created_at) > challenge_ttl {
-        warn!(session_id = %req.session_id, "passkey login rejected: challenge expired");
-        return Err(AppError::Authentication("challenge expired".into()));
+        return Err(refuse("challenge expired"));
     }
 
     // 3. Build AssertionPayload.
@@ -191,7 +231,7 @@ pub async fn passkey_login_finish(
         general_purpose::URL_SAFE_NO_PAD
             .decode(s.as_bytes())
             .or_else(|_| general_purpose::URL_SAFE.decode(s.as_bytes()))
-            .map_err(|_| AppError::Authentication(format!("{what} is not valid base64url")))
+            .map_err(|_| refuse(&format!("{what} is not valid base64url")))
     };
     let assertion = vti_webauthn::AssertionPayload {
         credential_id: decode(&req.credential_id, "credential_id")?,
@@ -209,35 +249,25 @@ pub async fn passkey_login_finish(
         .map(|(did, _frag)| did)
         .unwrap_or(&req.verification_method);
     if claimed_did != session.did {
-        warn!(
-            session_did = %session.did,
-            assertion_did = %claimed_did,
-            "passkey login rejected: DID mismatch"
-        );
-        return Err(AppError::Authentication(
-            "verification_method DID does not match session DID".into(),
-        ));
+        return Err(refuse(&format!(
+            "verification_method DID {claimed_did:?} does not match session DID {}",
+            session.did
+        )));
     }
 
     // 5. Verify the assertion.
-    let public_url = state.config.read().await.public_url.clone();
-    let public_url =
-        public_url.ok_or_else(|| AppError::Config("public_url not configured".into()))?;
-    let config = vti_webauthn::VerifierConfig::from_public_url(&public_url, true)
-        .map_err(|e| AppError::Config(format!("invalid public_url: {e}")))?;
-    let resolver = VtaVmResolver::new(did_resolver);
     let _verified =
         verify_passkey_login(&assertion, session.challenge.as_bytes(), &resolver, &config)
             .await
-            .map_err(|e| AppError::Authentication(format!("assertion verification failed: {e}")))?;
+            .map_err(|e| refuse(&format!("assertion verification failed: {e}")))?;
 
     // 6. Mint tokens through the single canonical authenticate path
     //    (`handle_authenticate_with_aal`) rather than re-deriving the
     //    session/JWT/refresh-token logic here (P1.4). The one factor proven
     //    here is the passkey: `passkey_login_start` takes a bare `did` and
-    //    checks only that it is in the ACL — no DID-key signature is asked for
-    //    on this path — and this WebAuthn assertion proves possession of a
-    //    passkey VM of that DID, with user verification required. So we issue
+    //    stores a session only if it is in the ACL — no DID-key signature is
+    //    asked for on this path — and this WebAuthn assertion proves possession
+    //    of a passkey VM of that DID, with user verification required. So we issue
     //    `amr=["passkey"]` (#2620): `amr` names the methods actually
     //    exercised, and a policy reading it must not see a DID-key proof that
     //    never happened. `acr="aal2"` stands on the user-verified passkey
@@ -246,7 +276,7 @@ pub async fn passkey_login_finish(
     //    own challenge for the handler's constant-time match. Routing through
     //    the handler also applies the acr-correct (shortened) aal2 access-token
     //    TTL, which the bespoke mint here did not.
-    let backend = crate::auth::VtaAuthBackend::from_state(&state).await?;
+    let backend = VtaAuthBackend::from_state(&state).await?;
     let resp = vti_common::auth::handlers::handle_authenticate_with_aal(
         &backend,
         vti_common::auth::AuthenticateInput {
@@ -271,4 +301,159 @@ pub async fn passkey_login_finish(
     );
 
     Ok(Json(resp))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use crate::auth::session::get_session;
+    use crate::test_support::{SoftAuthenticator, build_test_app, did_for_seed};
+
+    async fn post(app: &axum::Router, path: &str, body: Value) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .uri(path)
+            .method("POST")
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", "192.0.2.1")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&body).expect("JSON body"))
+    }
+
+    /// The claimed verification method is resolved before the session is
+    /// looked up, so a missing session (an unenrolled subject) pays the same
+    /// resolution an enrolled subject's verification does, and the time
+    /// `finish` takes does not tell the two apart (VTI-SES-007).
+    #[tokio::test]
+    async fn vti_ses_007_finish_resolves_before_it_looks_up_the_session() {
+        let (app, ctx) = build_test_app().await;
+        {
+            let mut cfg = ctx.state.config.write().await;
+            cfg.services.webauthn = true;
+            cfg.public_url = Some("https://vta.test".into());
+        }
+        let resolver = ctx.state.did_resolver.clone().expect("resolver configured");
+        let (did, _) = did_for_seed(43);
+        resolver.remove(&did).await;
+
+        let (status, body) = post(
+            &app,
+            "/auth/passkey-login/finish",
+            json!({
+                "sessionId": "00000000-0000-4000-8000-000000000000",
+                "credentialId": "AA",
+                "authenticatorData": "AA",
+                "clientDataJSON": "AA",
+                "signature": "AA",
+                "verificationMethod": format!("{did}#passkey-x"),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert!(
+            resolver.remove(&did).await.is_some(),
+            "the claimed DID was resolved although no session exists"
+        );
+    }
+
+    /// An enrolled DID and a stranger, each holding a valid passkey: neither
+    /// step tells them apart without the passkey, and only the enrolled one
+    /// signs in with it.
+    #[tokio::test]
+    async fn vti_ses_007_passkey_login_does_not_disclose_enrolment() {
+        const RP_ID: &str = "vta.test";
+        const ORIGIN: &str = "https://vta.test";
+
+        let (app, ctx) = build_test_app().await;
+        {
+            let mut cfg = ctx.state.config.write().await;
+            cfg.services.webauthn = true;
+            cfg.public_url = Some(ORIGIN.into());
+        }
+        let (enrolled, _) = did_for_seed(41);
+        let (stranger, _) = did_for_seed(42);
+        ctx.ensure_acl_entry(&enrolled, "admin", vec![]).await;
+        let mut resolver = ctx.state.did_resolver.clone().expect("resolver configured");
+
+        let mut seen = Vec::new();
+        for (seed, did, is_enrolled) in [(0x71, &enrolled, true), (0x72, &stranger, false)] {
+            let authenticator = SoftAuthenticator::new(seed);
+            let vm = format!("{did}#passkey-x");
+            let doc = json!({
+                "@context": ["https://www.w3.org/ns/did/v1"],
+                "id": did,
+                "verificationMethod": [{
+                    "id": vm,
+                    "type": "Multikey",
+                    "controller": did,
+                    "publicKeyMultibase":
+                        authenticator.register(RP_ID, ORIGIN, "unused").public_key_multibase,
+                }],
+                "authentication": [vm],
+            });
+            resolver
+                .add_did_document(did, serde_json::from_value(doc).unwrap())
+                .await;
+
+            let (status, started) =
+                post(&app, "/auth/passkey-login/start", json!({ "subject": did })).await;
+            assert_eq!(status, StatusCode::OK, "{did}: {started}");
+            let session_id = started["sessionId"].as_str().unwrap();
+            let challenge = started["challenge"].as_str().unwrap();
+            let stored = get_session(&ctx.sessions_ks, session_id).await.unwrap();
+            assert_eq!(stored.is_some(), is_enrolled, "{did}");
+
+            let finish = |assertion: crate::test_support::SoftAssertion| {
+                post(
+                    &app,
+                    "/auth/passkey-login/finish",
+                    json!({
+                        "sessionId": session_id,
+                        "credentialId": assertion.credential_id,
+                        "authenticatorData": assertion.authenticator_data,
+                        "clientDataJSON": assertion.client_data_json,
+                        "signature": assertion.signature,
+                        "verificationMethod": vm,
+                    }),
+                )
+            };
+            // Signed over the wrong challenge: what a caller without the
+            // passkey for this challenge can send.
+            let refused = finish(authenticator.assert(RP_ID, ORIGIN, "AA", true)).await;
+            assert_eq!(refused.0, StatusCode::UNAUTHORIZED, "{did}: {}", refused.1);
+
+            let mut keys: Vec<&String> = started.as_object().unwrap().keys().collect();
+            keys.sort();
+            seen.push((
+                format!("{keys:?}"),
+                challenge.len(),
+                started["allowCredentials"].clone(),
+                refused,
+            ));
+
+            let (status, finished) = finish(authenticator.assert(
+                RP_ID,
+                ORIGIN,
+                &URL_SAFE_NO_PAD.encode(challenge),
+                true,
+            ))
+            .await;
+            assert_eq!(status == StatusCode::OK, is_enrolled, "{did}: {finished}");
+            assert_eq!(
+                finished["tokens"]["accessToken"].is_string(),
+                is_enrolled,
+                "{did}: {finished}"
+            );
+        }
+        assert_eq!(seen[0], seen[1]);
+    }
 }
