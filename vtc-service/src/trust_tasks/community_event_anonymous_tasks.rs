@@ -199,16 +199,17 @@ async fn handle_classes_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> T
     }
     let entry = tri!(&doc, own_entry(state, &who).await);
     let issuer = tri!(&doc, anon::issuer(state).await);
-    let key = tri!(
-        &doc,
-        issuer
-            .verification_key()
-            .map_err(|e| AppError::Internal(format!("encode the class key: {e}")))
-    );
     let (period, ends) = anon::period(Utc::now());
     let classes = tri!(
         &doc,
         anon::classes_of(state, &entry, who.active_member, &period).await
+    );
+    // One key per class, published as a list naming each key's class.
+    let key = tri!(
+        &doc,
+        issuer
+            .verification_key(&classes)
+            .map_err(|e| AppError::Internal(format!("encode the class keys: {e}")))
     );
     let floor = state.config.read().await.events.floor();
     success_response(

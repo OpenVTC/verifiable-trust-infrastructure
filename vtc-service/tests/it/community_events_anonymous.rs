@@ -257,7 +257,7 @@ async fn holder(tv: &TestVtc, seed: u8) -> Holder {
         .as_str()
         .unwrap()
         .to_string();
-    let credential = engine.accept(&key, &label, &pre, &blinding).unwrap();
+    let credential = engine.accept(&key, &label, &pre, blinding).unwrap();
     Holder {
         party,
         engine,
@@ -521,7 +521,7 @@ async fn vti_evt_212_classes_are_issued_once_per_class_and_period() {
     let pre = payload(&doc)["preCredentials"][0]["preCredential"]
         .as_str()
         .unwrap();
-    engine.accept(&key, &label, pre, &blinding).unwrap();
+    engine.accept(&key, &label, pre, blinding).unwrap();
 
     // Once per class and period.
     let (again, _) = engine.enrol_request(&key, &label, &mut rng).unwrap();

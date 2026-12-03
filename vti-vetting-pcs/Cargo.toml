@@ -21,10 +21,9 @@ harness = []
 
 [dependencies]
 predicate-credential-system = { workspace = true, features = ["serde"] }
-ark-bls12-381 = { version = "0.6.0", default-features = false, features = ["curve", "std"] }
-ark-ec = { version = "0.6.0", default-features = false, features = ["std"] }
-ark-ff = { version = "0.6.0", default-features = false, features = ["std"] }
 ark-serialize = { workspace = true }
+# The group traits of PCS's curve types (`G1Projective::generator`), the version PCS 0.2 uses.
+group = { version = "0.14", default-features = false }
 # MUST stay 0.8, whatever the workspace pins: `ark_std::rand` re-exports rand 0.8
 # and the randomized algorithms take its traits.
 rand = { version = "0.8", features = ["std", "std_rng", "getrandom"] }

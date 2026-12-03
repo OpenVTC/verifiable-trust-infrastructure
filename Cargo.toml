@@ -1108,7 +1108,7 @@ affinidi-messaging-didcomm = "0.17"
 openmls_rust_crypto = "0.6"
 # Hidden vetting and community voting (`vti-vetting-pcs`, `vti-voting`, and
 # their hosts).
-predicate-credential-system = "0.1"
+predicate-credential-system = "0.2"
 ark-serialize = { version = "0.6.0", default-features = false, features = ["std"] }
 # Stays on the rand 0.8 line with `rand` 0.8 in those crates (dependabot.yml
 # says why).

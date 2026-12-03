@@ -182,13 +182,16 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
         "textReleaseThreshold": 10,
     });
     let digest = manifest_digest(&manifest).unwrap();
+    // Each election has its own registrar key (`pcreds`): the key it registers is this one's.
+    let election =
+        Election::new(&community.did, ElectionId::new(ELECTION).unwrap(), digest).unwrap();
     let register = signed(
         "election/register",
         &box_did,
         &community,
         json!({ "community": community.did, "manifest": manifest,
                 "manifestDigest": digest_multibase(&digest),
-                "parameters": { "suite": "ps-ddh-bls12381", "votingKey": reg.public_text().unwrap() } }),
+                "parameters": { "suite": "ps-ddh-bls12381", "votingKey": reg.public_text(&election).unwrap() } }),
     )
     .await;
     let (status, answer) = post(&url, &register).await;
@@ -253,15 +256,13 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
     // 2. Once voting opens, a voter casts a sealed ballot under the key the trustees formed.
     let opens = now + Duration::seconds(26);
     tokio::time::sleep((opens - Utc::now()).to_std().unwrap_or_default()).await;
-    let election =
-        Election::new(&community.did, ElectionId::new(ELECTION).unwrap(), digest).unwrap();
-    let params = reg.params();
+    let params = reg.params(&election);
     let voter = Voter::generate(&params, &mut rng).unwrap();
     let (req, st) = voter.ticket_request(&params, &election, &mut rng).unwrap();
     let pre = reg
-        .issue_ticket(&election, voter.id(), &req, &mut rng)
+        .issue_ticket(&election, &voter.id(&params).unwrap(), &req, &mut rng)
         .unwrap();
-    let ticket = voter.accept_ticket(&params, &election, &pre, &st).unwrap();
+    let ticket = voter.accept_ticket(&params, &election, &pre, st).unwrap();
     let ek = wire::election_key(
         &status_now(Utc::now())["electionKey"],
         Threshold::new(2, 3).unwrap(),
@@ -329,9 +330,10 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
             .ok()
     })
     .await;
-    let closing = vti_voting::audit::decryption(&manifest, &reg.params(), &entries, &proven)
-        .unwrap()
-        .expect("the board has closed");
+    let closing =
+        vti_voting::audit::decryption(&manifest, &reg.params(&election), &entries, &proven)
+            .unwrap()
+            .expect("the board has closed");
     let size = closing.index as usize + 1;
     let mut board = vti_voting::board::Board::new();
     for e in &entries[..size] {

@@ -400,20 +400,23 @@ async fn form_identity(
 
 // ─── show ────────────────────────────────────────────────────────────────
 
-/// The community's verification key for class credentials and its deployment label
-/// (VTI-EVT-313), as `vtc/events/classes/show` answers them.
-async fn class_key(state: &AppState) -> Result<(String, String), vti_common::error::AppError> {
+/// The verification key of an anonymous form's class (its own key, published as a one-entry
+/// class-key list) and the deployment label (VTI-EVT-313).
+async fn class_key(
+    state: &AppState,
+    label: &str,
+) -> Result<(String, String), vti_common::error::AppError> {
     #[cfg(feature = "vetting-pcs")]
     {
         let issuer = ce::anonymity::issuer(state).await?;
-        let key = issuer.verification_key().map_err(|e| {
+        let key = issuer.verification_key(&[label.to_string()]).map_err(|e| {
             vti_common::error::AppError::Internal(format!("encode the class key: {e}"))
         })?;
         Ok((key, ce::anonymity::deployment(issuer.community())))
     }
     #[cfg(not(feature = "vetting-pcs"))]
     {
-        let _ = state;
+        let _ = (state, label);
         Err(vti_common::error::AppError::Internal(
             "anonymous forms need the predicate credential system".into(),
         ))
@@ -442,15 +445,11 @@ async fn handle_show(
     if let Err(r) = parsed {
         return r;
     }
-    // Read once, and only for 0.2 and an anonymous form.
-    let mut key: Option<(String, String)> = None;
+    // Only for 0.2 and an anonymous form: each form's class has its own key.
     macro_rules! key_for {
         ($form:expr) => {
             if v0_2 && $form.mode == Mode::Anonymous {
-                if key.is_none() {
-                    key = Some(tri!(&doc, class_key(state).await));
-                }
-                key.clone()
+                Some(tri!(&doc, class_key(state, &$form.class_label()).await))
             } else {
                 None
             }

@@ -75,6 +75,23 @@ async fn class_key(tv: &TestVtc, who: &Party) -> (String, String) {
     )
 }
 
+/// An `anonymous` form's own class key (`feedback/<formId>`), as `feedback/show/0.2` answers it
+/// to a member: each form is its own class, so its key is not the membership's.
+async fn form_key(tv: &TestVtc, who: &Party, form_id: &str) -> String {
+    let (status, doc) = call(
+        tv,
+        who,
+        "https://trusttasks.org/spec/vtc/events/feedback/show/0.2",
+        json!({ "formId": form_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    payload(&doc)["forms"][0]["anonymity"]["verificationKey"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{doc}"))
+        .to_string()
+}
+
 /// A form `host` makes for `event` in `mode`; the form as answered.
 async fn form(tv: &TestVtc, host: &Party, event: &str, mode: &str) -> Value {
     let (status, doc) = call(
@@ -200,7 +217,16 @@ async fn vti_evt_313_an_anonymous_form_shows_its_verification_key() {
     let (status, doc) = call(&tv, &people[0], show_02, json!({ "formId": form_id })).await;
     assert_eq!(status, StatusCode::OK, "{doc}");
     let shown = payload(&doc)["forms"][0]["anonymity"].clone();
+    // The form is its own class: its key list holds its label alone, never the membership's.
+    let shown_keys =
+        vti_vetting_pcs::events::ClassKeys::from_text(shown["verificationKey"].as_str().unwrap())
+            .unwrap();
     assert_eq!(
+        shown_keys.labels().collect::<Vec<_>>(),
+        vec![format!("feedback/{form_id}").as_str()],
+        "{doc}"
+    );
+    assert_ne!(
         shown["verificationKey"], classes["verificationKey"],
         "{doc}"
     );
@@ -214,8 +240,8 @@ async fn vti_evt_313_an_anonymous_form_shows_its_verification_key() {
             assert!(f.get("anonymity").is_none(), "{f}");
         } else {
             assert_eq!(
-                f["anonymity"]["verificationKey"],
-                classes["verificationKey"]
+                f["anonymity"]["verificationKey"], shown["verificationKey"],
+                "{f}"
             );
         }
     }
@@ -240,7 +266,7 @@ async fn vti_evt_313_an_anonymous_form_shows_its_verification_key() {
         .as_str()
         .unwrap_or_else(|| panic!("{doc}"))
         .to_string();
-    engine.accept(key, label, &pre, &blinding).unwrap();
+    engine.accept(key, label, &pre, blinding).unwrap();
 }
 
 /// VTI-EVT-295, 296: an `anonymous` form opens only at the floor; a respondent enrols once,
@@ -287,7 +313,7 @@ async fn vti_evt_295_anonymous_feedback_end_to_end() {
     assert_eq!(below["state"], "belowFloor", "{below}");
 
     let community = community_did(&tv).await;
-    let (key, _) = class_key(&tv, &people[0]).await;
+    let key = form_key(&tv, &people[0], &form_id).await;
     let mut rng = vti_vetting_pcs::rand::thread_rng();
     let ada = MemberEngine::from_seed(&community, &[41; 32]).unwrap();
     let (request, blinding) = ada.enrol_request(&key, &label, &mut rng).unwrap();
@@ -333,7 +359,7 @@ async fn vti_evt_295_anonymous_feedback_end_to_end() {
         .unwrap_or_else(|| panic!("{doc}"))
         .to_string();
     assert_eq!(payload(&doc)["classLabel"], label.as_str(), "{doc}");
-    let credential = ada.accept(&key, &label, &pre, &blinding).unwrap();
+    let credential = ada.accept(&key, &label, &pre, blinding).unwrap();
     let doc = enrol(&tv, &people[0], &form_id, &ada, &request).await;
     assert_eq!(tt_error_code(&doc), FB_ENROL_ERR_ALREADY_ISSUED, "{doc}");
     let r = Respondent {
@@ -475,7 +501,7 @@ async fn anonymous_event_enrolment(tv: &TestVtc, host: &Party, holder: &Party) {
         .as_str()
         .unwrap()
         .to_string();
-    let member_cred = engine.accept(&key, &member_label, &pre, &blinding).unwrap();
+    let member_cred = engine.accept(&key, &member_label, &pre, blinding).unwrap();
 
     // An event whose roster is `anonymous`, ended, with ten check-ins held by tag — this
     // holder's among them. Stored directly: publishing one needs the audience's holders at the
@@ -541,7 +567,8 @@ async fn anonymous_event_enrolment(tv: &TestVtc, host: &Party, holder: &Party) {
     assert_eq!(form["state"], "open", "{form}");
     let form_id = form["formId"].as_str().unwrap().to_string();
     let label = format!("feedback/{form_id}");
-    let (form_request, form_blinding) = engine.enrol_request(&key, &label, &mut rng).unwrap();
+    let fkey = form_key(tv, holder, &form_id).await;
+    let (form_request, form_blinding) = engine.enrol_request(&fkey, &label, &mut rng).unwrap();
     let enrol_doc = |signer: &Party, request: &str, other: bool| {
         let mut doc = vta_sdk::trust_task_sign::build_unsigned(
             &uri("enrol"),
@@ -594,5 +621,5 @@ async fn anonymous_event_enrolment(tv: &TestVtc, host: &Party, holder: &Party) {
         .as_str()
         .unwrap_or_else(|| panic!("{reply}"))
         .to_string();
-    engine.accept(&key, &label, &pre, &form_blinding).unwrap();
+    engine.accept(&fkey, &label, &pre, form_blinding).unwrap();
 }

@@ -8,10 +8,7 @@
 
 use predicate_credential_system::hash::{HashToGroup, bls12_381::G1Hasher};
 
-use crate::{
-    VotingError,
-    scheme::{G1, voter_predicate},
-};
+use crate::{VotingError, scheme::Id};
 
 /// Domain of the election point oracle. A new derivation is a new domain, never a parameter.
 pub const ELECTION_POINT_DOMAIN: &[u8] = b"vti/vote/election-point/v1";
@@ -88,23 +85,20 @@ impl Election {
         &self.manifest_digest
     }
 
-    /// The voter class of this election.
-    pub fn predicate(&self) -> predicate_credential_system::pcs::Predicate {
-        voter_predicate(&self.id)
-    }
-
     /// `id_E`: the public point every cast in this election attests for. A hash to the curve, so
     /// nobody knows its discrete logarithm; the scheme hashes it again before deriving a tag.
     ///
     /// # Errors
     /// [`VotingError::Pcs`] if the hash-to-curve suite cannot be instantiated.
-    pub fn point(&self) -> Result<G1, VotingError> {
+    pub fn point(&self) -> Result<Id, VotingError> {
         let hasher = G1Hasher::new(ELECTION_POINT_DOMAIN)?;
         let mut msg = Vec::new();
         frame(&mut msg, self.community.as_bytes());
         frame(&mut msg, self.id.as_str().as_bytes());
         frame(&mut msg, &self.manifest_digest);
-        Ok(hasher.hash(b"election", &msg))
+        Ok(predicate_credential_system::curve::WireElement(
+            hasher.hash(b"election", &msg),
+        ))
     }
 
     /// The application context a cast is made under: this election and the ballot's exact bytes.
