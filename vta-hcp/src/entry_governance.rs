@@ -44,6 +44,8 @@
 //!   acceptance window it applies (the suite's "Repeated requests", question
 //!   61); a new document is a new act.
 
+#![allow(deprecated)] // an entry's write is create 0.1's shape, which 0.2 adds only request metadata to.
+
 use serde_json::{Value, json};
 
 use crate::ctx::{HcpCtx, ManagementAuthority};

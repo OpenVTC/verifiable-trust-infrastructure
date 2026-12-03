@@ -1482,7 +1482,9 @@ When adding a flow, add it here and a line to the root index.
   `shares/report`, `export`, `import` and `rules/{set,list,remove}`, pulled
   forward from V2, and
   `entries/{get,revise,withdraw}/0.2` beside their superseded 0.1, and
-  `entries/get/0.3` beside its superseded 0.1 and 0.2, and the Management
+  `entries/get/0.3` beside its superseded 0.1 and 0.2, and HCP 324c4ee's
+  `entries/create/0.2`, `entries/{revise,withdraw}/0.3` and `import/0.2`
+  beside their superseded predecessors, and the Management
   Client's `entries/{hard-delete,confirm,set-categories,restrict-purposes}`,
   `grants/list` and `directives/{list,remove}`, pulled forward from V2, and
   the chunked `export/initiate`, `import/{initiate,finalize}` and
@@ -1542,7 +1544,14 @@ When adding a flow, add it here and a line to the root index.
   governance task, by `entryId` only; with a token, 0.2 is handled as 0.1. `entries/get/0.3` (question 60) lets the
   tokenless read omit `purpose` — recorded on `context.read` when stated, never
   checked; with a token it is still required (`malformedRequest`, never
-  `permissionDenied`) and 0.3 is then 0.1. `hcp/*` over
+  `permissionDenied`) and 0.3 is then 0.1. HCP 324c4ee's writes
+  (`entries/create/0.2`, `entries/{revise,withdraw}/0.3`) require `purpose`:
+  checked against a client's grant (`Demand::write_for`/`write_any_for`),
+  recorded and never checked for the Management Client (question 70). Their
+  answer may be the completion-only result (HCP 5.6), and a duplicate whose
+  recorded response discloses an entry is answered by it at or after that
+  `useUntil` (question 71, `hcp::completion_on_replay`, consulted in the
+  `Acceptance::Duplicate` arm before a recorded response is replayed). `hcp/*` over
   REST is `permissionDenied` (`UnboundTransport`). A token-carrying request runs
   `verify_grant` before the provider. An `HcpError` reaches the wire only
   through `HcpError::refusal`: a declared code with its declared `retryable`

@@ -336,6 +336,7 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_REVOKED_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_QUERY_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CREATE_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CREATE_0_2,
     vta_sdk::trust_tasks::TASK_HCP_AUDIT_READ_0_1,
     vta_sdk::trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
     vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1,
@@ -347,13 +348,16 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_GET_0_3,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_REVISE_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_REVISE_0_2,
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_REVISE_0_3,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_2,
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_3,
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_READ_OWN_0_1,
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_RELINQUISH_0_1,
     vta_sdk::trust_tasks::TASK_HCP_SHARES_REPORT_0_1,
     vta_sdk::trust_tasks::TASK_HCP_EXPORT_0_1,
     vta_sdk::trust_tasks::TASK_HCP_IMPORT_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_IMPORT_0_2,
     vta_sdk::trust_tasks::TASK_HCP_EXPORT_INITIATE_0_1,
     vta_sdk::trust_tasks::TASK_HCP_IMPORT_INITIATE_0_1,
     vta_sdk::trust_tasks::TASK_HCP_TRANSFER_PUT_CHUNK_0_1,
@@ -873,6 +877,25 @@ fn response_carries_token(type_uri: &str) -> bool {
     {
         let _ = type_uri;
         false
+    }
+}
+
+/// The completion-only result a duplicate of `type_uri` is answered with in
+/// place of its recorded response ([`hcp::completion_on_replay`], HCP 5.6 and
+/// the suite's question 71); never with the `hcp` feature off.
+fn completion_on_replay(
+    type_uri: &str,
+    prior: &Value,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Value> {
+    #[cfg(feature = "hcp")]
+    {
+        hcp::completion_on_replay(type_uri, prior, now)
+    }
+    #[cfg(not(feature = "hcp"))]
+    {
+        let _ = (type_uri, prior, now);
+        None
     }
 }
 
@@ -2231,6 +2254,16 @@ async fn dispatch_trust_task_validated(
             // reported as `taskFailed`; the task did not fail, it already
             // happened." This service used to answer one with exactly that.
             return match prior_response {
+                // HCP 5.6, the suite's question 71: a saved response that
+                // discloses an entry is never replayed at or after its
+                // `useUntil`; the copy is answered with the completion-only
+                // result.
+                Some(v)
+                    if let Some(completion) =
+                        completion_on_replay(&doc.type_uri.for_routing().to_string(), &v, now) =>
+                {
+                    helpers::success_response(&doc, completion)
+                }
                 Some(v) => match serde_json::to_vec(&v) {
                     Ok(body) => TrustTaskOutcome {
                         status: axum::http::StatusCode::OK,
@@ -4012,6 +4045,12 @@ dispatch_table! {
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CREATE_0_1 => hcp::handle_entries_create
         [ Mutating Metadata false ],
+    // 0.2 (HCP 324c4ee): `purpose` required, checked against a client's
+    // grant and recorded for the Management Client (question 70); the answer
+    // may be the completion-only result (HCP 5.6, question 71).
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CREATE_0_2 => hcp::handle_entries_create_0_2
+        [ Mutating Metadata false ],
     // Never conditioned or limited (HCP 6.2.1, 6.2.3), so not `Destructive`:
     // the class must not invite a rule a person's revocation would wait on.
     #[cfg(feature = "hcp")]
@@ -4045,6 +4084,10 @@ dispatch_table! {
     // rules applied, nothing held overwritten.
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_IMPORT_0_1 => hcp::handle_import
+        [ Mutating Metadata false ],
+    // 0.2 (HCP 324c4ee): 0.1, its result able to be the completion-only one.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_IMPORT_0_2 => hcp::handle_import_0_2
         [ Mutating Metadata false ],
     // Chunked export and import (trust-tasks-tf #1486), each bound to the
     // Management Client that opened it. Initiating an export stages a copy of
@@ -4120,12 +4163,22 @@ dispatch_table! {
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_REVISE_0_2 => hcp::handle_entries_revise_0_2
         [ Mutating Metadata false ],
+    // 0.3 (HCP 324c4ee): `purpose` required (question 70), and the
+    // completion-only result (HCP 5.6, question 71).
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_REVISE_0_3 => hcp::handle_entries_revise_0_3
+        [ Mutating Metadata false ],
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_1 => hcp::handle_entries_withdraw
         [ Mutating Metadata false ],
     // 0.2: with no token, the Management Client by `entryId` (question 56).
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_2 => hcp::handle_entries_withdraw_0_2
+        [ Mutating Metadata false ],
+    // 0.3 (HCP 324c4ee): `purpose` required (question 70), and the
+    // completion-only result (HCP 5.6).
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_3 => hcp::handle_entries_withdraw_0_3
         [ Mutating Metadata false ],
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_READ_OWN_0_1 => hcp::handle_grants_read_own

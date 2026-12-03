@@ -132,6 +132,19 @@ bounded at a chunked transfer's size rather than one response: the spine's
 `hcp/export/initiate` stages exactly its bytes (trust-tasks-tf #1486). Keep
 the two one code path — never build a second export document for transfers.
 
+HCP 324c4ee's writes (`entries::create_0_2`, `entry_ops::{revise,withdraw}_0_3`
+and their `_managed_0_3` forms) run the earlier version's one code path
+(`create_at`, `revise_at`, `withdraw_at` and the managed `_at`s), the payload
+read down with `entries::without_purpose` and `purpose` passed in to be
+recorded on the event — never a second write path per version. Whether the
+ordinary result is released is `entries::withheld` alone: the grant ended
+(tombstone or expiry), no `read` on the entry's categories, or a re-delivered
+copy at or after its `useUntil` (question 71). The Management Client is never
+withheld. `purpose` is checked against a grant only by the caller's
+`Demand::write_for`/`write_any_for` (HCP 6.1.5.2), never here, so the
+Management Client's stays unchecked (question 70). The new provider methods
+default to `internalError` — adding them broke no implementation.
+
 Entry governance's invariants (`hcp/entries/{hard-delete,confirm,
 set-categories,restrict-purposes}`, pulled forward from V2): only the
 Management Client acts (`entry_governance` takes a `ManagementAuthority` and

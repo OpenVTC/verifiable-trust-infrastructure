@@ -59,6 +59,8 @@
 //!   `rule.set` and `directive.set` events, all durable before anything is
 //!   written, failing closed. A dry run records nothing and changes nothing.
 
+#![allow(deprecated)] // import 0.1 is superseded by 0.2 and still served; 0.2 and a chunked finalize run through it, and an export's writes are create 0.1's shape.
+
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
 

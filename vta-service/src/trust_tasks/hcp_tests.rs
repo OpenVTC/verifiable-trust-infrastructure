@@ -297,6 +297,10 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
         uris::TASK_HCP_ENTRIES_GET_0_3,
         uris::TASK_HCP_ENTRIES_REVISE_0_2,
         uris::TASK_HCP_ENTRIES_WITHDRAW_0_2,
+        uris::TASK_HCP_ENTRIES_CREATE_0_2,
+        uris::TASK_HCP_ENTRIES_REVISE_0_3,
+        uris::TASK_HCP_ENTRIES_WITHDRAW_0_3,
+        uris::TASK_HCP_IMPORT_0_2,
         uris::TASK_HCP_GRANTS_READ_OWN_0_1,
         uris::TASK_HCP_GRANTS_RELINQUISH_0_1,
         uris::TASK_HCP_SHARES_REPORT_0_1,
@@ -393,8 +397,10 @@ fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
             uris::TASK_HCP_ENTRIES_GET_0_3.to_string(),
             uris::TASK_HCP_ENTRIES_REVISE_0_1.to_string(),
             uris::TASK_HCP_ENTRIES_REVISE_0_2.to_string(),
+            uris::TASK_HCP_ENTRIES_REVISE_0_3.to_string(),
             uris::TASK_HCP_ENTRIES_WITHDRAW_0_1.to_string(),
             uris::TASK_HCP_ENTRIES_WITHDRAW_0_2.to_string(),
+            uris::TASK_HCP_ENTRIES_WITHDRAW_0_3.to_string(),
             uris::TASK_HCP_GRANTS_READ_OWN_0_1.to_string(),
             uris::TASK_HCP_GRANTS_RELINQUISH_0_1.to_string(),
             uris::TASK_HCP_SHARES_REPORT_0_1.to_string(),
@@ -4035,3 +4041,223 @@ async fn hcp_5_4_2_a_redelivery_after_a_hard_delete_returns_no_content() {
 /// Chunked export and import (trust-tasks-tf #1486).
 #[path = "hcp_transfer_tests.rs"]
 mod transfer;
+
+// ---- HCP 324c4ee (trust-tasks-tf #1492) ---------------------------------------------
+
+/// A purpose no test grant approves.
+const OFF_GRANT: &str = "https://registry.trustoverip.org/dtg/purpose/marketing/1";
+
+fn completion_only() -> Value {
+    json!({ "completion": { "outcome": "committed", "representation": "not-included" } })
+}
+
+/// The suite's question 70: Keyring, the Management Client, creates at 0.2 and
+/// revises and withdraws at 0.3 under a purpose no grant approves — it holds
+/// none — and each `context.*` row records that purpose, unchecked.
+#[tokio::test]
+async fn hcp_question_70_keyrings_purpose_is_recorded_and_not_checked() {
+    let vta = vta().await;
+    let mut body = entry(None);
+    body["purpose"] = json!(OFF_GRANT);
+    let create = document(&vta, ADMIN, uris::TASK_HCP_ENTRIES_CREATE_0_2, body, None);
+    let reply = didcomm(&vta, ADMIN, &create).await;
+    assert!(code(&reply).is_none(), "create 0.2: {reply}");
+    let id = reply["payload"]["entry"]["id"].as_str().unwrap().to_owned();
+
+    let revise = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_REVISE_0_3,
+        json!({
+            "entryId": id,
+            "expectedVersion": 1,
+            "content": { "profile": vta_hcp::stub::fixtures::TEXT_PROFILE, "value": "Vegan" },
+            "reason": "The person changed it.",
+            "purpose": OFF_GRANT,
+        }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &revise).await;
+    assert!(code(&reply).is_none(), "revise 0.3: {reply}");
+    assert_eq!(reply["payload"]["entry"]["record"]["version"], 2);
+
+    let withdraw = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_WITHDRAW_0_3,
+        json!({ "entryId": id, "reason": "Forget it.", "purpose": OFF_GRANT }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &withdraw).await;
+    assert!(code(&reply).is_none(), "withdraw 0.3: {reply}");
+    assert_eq!(reply["payload"]["status"], "deleted");
+
+    let rows = index(&vta).await;
+    for kind in [
+        HcpEventKind::ContextCreated,
+        HcpEventKind::ContextRevised,
+        HcpEventKind::ContextWithdrawn,
+    ] {
+        let row = rows
+            .iter()
+            .rev()
+            .find(|r| r.event.kind == kind && r.event.outcome == EventOutcome::Success)
+            .unwrap_or_else(|| panic!("a {kind:?} row"));
+        assert_eq!(row.event.purpose.as_deref(), Some(OFF_GRANT), "{kind:?}");
+        assert!(row.event.grant_id.is_none(), "{kind:?} is under no grant");
+    }
+}
+
+/// HCP 6.1.5.2: the agent's revise and withdraw at 0.3 are checked under their
+/// purpose. A purpose the grant does not approve is `permissionDenied` and
+/// changes nothing; the grant's own is served and recorded.
+#[tokio::test]
+async fn hcp_6_1_5_2_the_agents_0_3_write_is_checked_under_its_purpose() {
+    let vta = vta().await;
+    let (token, _) = grant(&vta, "urn:uuid:thread-324c4ee-purpose").await;
+    created_entry(&vta).await;
+    let r#ref = disclosed_ref(&vta, &token).await;
+    let revise = |purpose: &str| {
+        json!({
+            "ref": r#ref,
+            "expectedVersion": 1,
+            "content": { "profile": vta_hcp::stub::fixtures::TEXT_PROFILE, "value": "Vegan" },
+            "reason": "The person corrected it.",
+            "purpose": purpose,
+            "accessToken": token,
+        })
+    };
+    for (uri, payload) in [
+        (uris::TASK_HCP_ENTRIES_REVISE_0_3, revise(OFF_GRANT)),
+        (
+            uris::TASK_HCP_ENTRIES_WITHDRAW_0_3,
+            json!({ "ref": r#ref, "reason": "Forget it.", "purpose": OFF_GRANT, "accessToken": token }),
+        ),
+    ] {
+        let doc = document(&vta, AGENT, uri, payload, None);
+        let reply = tsp(&vta, AGENT, &doc).await;
+        assert_eq!(code(&reply), Some("permissionDenied"), "{uri}: {reply}");
+    }
+
+    let doc = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_REVISE_0_3,
+        revise(PURPOSE),
+        None,
+    );
+    let reply = tsp(&vta, AGENT, &doc).await;
+    assert!(code(&reply).is_none(), "revise 0.3: {reply}");
+    assert_eq!(reply["payload"]["entry"]["ref"], r#ref.as_str());
+    assert_eq!(reply["payload"]["entry"]["content"]["value"], "Vegan");
+    assert!(
+        reply["type"]
+            .as_str()
+            .is_some_and(|t| t.starts_with(uris::TASK_HCP_ENTRIES_REVISE_0_3)),
+        "answered as 0.3: {reply}"
+    );
+    let revised = index(&vta)
+        .await
+        .into_iter()
+        .rev()
+        .find(|r| {
+            r.event.kind == HcpEventKind::ContextRevised && r.event.outcome == EventOutcome::Success
+        })
+        .expect("context.revised");
+    assert_eq!(revised.event.purpose.as_deref(), Some(PURPOSE));
+
+    // A re-delivered copy before `useUntil` is the saved answer, not a conflict.
+    let again = tsp(&vta, AGENT, &doc).await;
+    assert_eq!(again, reply, "the duplicate-execution record replays it");
+}
+
+/// The suite's question 71, at the spine's duplicate-execution record: a
+/// saved create 0.2 or revise 0.3 response that discloses an entry is answered
+/// as the completion-only result at or after its `useUntil`, and replayed
+/// before it; no other version's, and no response without a `useUntil`.
+#[test]
+fn hcp_question_71_a_saved_disclosure_is_not_replayed_at_or_after_use_until() {
+    let now = chrono::Utc::now();
+    let saved = |until: chrono::DateTime<chrono::Utc>| {
+        json!({ "payload": { "entry": {
+            "ref": "hcp-ref-1",
+            "useUntil": until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        }}})
+    };
+    let past = saved(now - chrono::Duration::seconds(1));
+    let at = saved(chrono::SubsecRound::trunc_subsecs(now, 0));
+    let future = saved(now + chrono::Duration::minutes(10));
+    for uri in [
+        uris::TASK_HCP_ENTRIES_CREATE_0_2,
+        uris::TASK_HCP_ENTRIES_REVISE_0_3,
+    ] {
+        assert_eq!(
+            hcp::completion_on_replay(uri, &past, now),
+            Some(completion_only())
+        );
+        assert_eq!(
+            hcp::completion_on_replay(uri, &at, now),
+            Some(completion_only())
+        );
+        assert_eq!(hcp::completion_on_replay(uri, &future, now), None);
+        let request = format!("{uri}#request");
+        assert!(hcp::completion_on_replay(&request, &past, now).is_some());
+    }
+    // The Management Client's own entry has no `useUntil`.
+    let whole = json!({ "payload": { "entry": { "id": "urn:uuid:x" } } });
+    assert_eq!(
+        hcp::completion_on_replay(uris::TASK_HCP_ENTRIES_CREATE_0_2, &whole, now),
+        None
+    );
+    // Earlier versions are replayed as saved.
+    for uri in [
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        uris::TASK_HCP_ENTRIES_REVISE_0_1,
+        uris::TASK_HCP_ENTRIES_REVISE_0_2,
+        uris::TASK_HCP_ENTRIES_WITHDRAW_0_3,
+    ] {
+        assert_eq!(hcp::completion_on_replay(uri, &past, now), None, "{uri}");
+    }
+}
+
+/// `hcp/import/0.2`: Keyring's dry run is served as 0.1's, answered as 0.2.
+#[tokio::test]
+async fn hcp_import_0_2_is_served_and_answered_as_0_2() {
+    let vta = vta().await;
+    let export = document(&vta, ADMIN, uris::TASK_HCP_EXPORT_0_1, json!({}), None);
+    let exported = didcomm(&vta, ADMIN, &export).await;
+    assert!(code(&exported).is_none(), "export: {exported}");
+    let import = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_IMPORT_0_2,
+        json!({ "export": exported["payload"]["export"], "dryRun": true }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &import).await;
+    assert!(code(&reply).is_none(), "import 0.2: {reply}");
+    assert_eq!(reply["payload"]["dryRun"], true);
+    assert!(reply["payload"]["outcomes"].is_array(), "{reply}");
+    assert!(
+        reply["type"]
+            .as_str()
+            .is_some_and(|t| t.starts_with(uris::TASK_HCP_IMPORT_0_2)),
+        "answered as 0.2: {reply}"
+    );
+}
+
+/// The superseded versions are served as before: a create 0.1 with no
+/// `purpose`, recorded with none.
+#[tokio::test]
+async fn the_superseded_create_0_1_is_unchanged() {
+    let vta = vta().await;
+    person_writes(&vta).await;
+    let created = index(&vta)
+        .await
+        .into_iter()
+        .find(|r| {
+            r.event.kind == HcpEventKind::ContextCreated && r.event.outcome == EventOutcome::Success
+        })
+        .expect("context.created");
+    assert!(created.event.purpose.is_none());
+}

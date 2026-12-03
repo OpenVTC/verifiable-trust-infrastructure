@@ -112,7 +112,9 @@ use vti_specs::hcp::directives::remove::v0_1 as directives_remove;
 use vti_specs::hcp::directives::set::v0_1 as directives_set;
 use vti_specs::hcp::disclosures::summary::v0_1 as disclosures_summary;
 use vti_specs::hcp::entries::confirm::v0_1 as entries_confirm;
+#[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
 use vti_specs::hcp::entries::create::v0_1 as entries_create;
+use vti_specs::hcp::entries::create::v0_2 as entries_create_0_2;
 use vti_specs::hcp::entries::get::v0_1 as entries_get;
 #[allow(deprecated)] // 0.2 is superseded by 0.3 and still served.
 use vti_specs::hcp::entries::get::v0_2 as entries_get_0_2;
@@ -122,16 +124,20 @@ use vti_specs::hcp::entries::query::v0_1 as entries_query;
 use vti_specs::hcp::entries::restrict_purposes::v0_1 as entries_restrict_purposes;
 use vti_specs::hcp::entries::revise::v0_1 as entries_revise;
 use vti_specs::hcp::entries::revise::v0_2 as entries_revise_0_2;
+use vti_specs::hcp::entries::revise::v0_3 as entries_revise_0_3;
 use vti_specs::hcp::entries::set_categories::v0_1 as entries_set_categories;
 use vti_specs::hcp::entries::withdraw::v0_1 as entries_withdraw;
 use vti_specs::hcp::entries::withdraw::v0_2 as entries_withdraw_0_2;
+use vti_specs::hcp::entries::withdraw::v0_3 as entries_withdraw_0_3;
 use vti_specs::hcp::export::v0_1 as export;
 use vti_specs::hcp::grants::list::v0_1 as grants_list;
 use vti_specs::hcp::grants::read_own::v0_1 as grants_read_own;
 use vti_specs::hcp::grants::relinquish::v0_1 as grants_relinquish;
 use vti_specs::hcp::grants::request::v0_1 as grants_request;
 use vti_specs::hcp::grants::revoke::v0_1 as grants_revoke;
+#[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
 use vti_specs::hcp::import::v0_1 as import;
+use vti_specs::hcp::import::v0_2 as import_0_2;
 use vti_specs::hcp::rules::list::v0_1 as rules_list;
 use vti_specs::hcp::rules::remove::v0_1 as rules_remove;
 use vti_specs::hcp::rules::set::v0_1 as rules_set;
@@ -140,16 +146,17 @@ use vti_specs::hcp::shares::report::v0_1 as shares_report;
 use vta_sdk::trust_tasks::{
     TASK_HCP_AUDIT_READ_0_1, TASK_HCP_DIRECTIVES_LIST_0_1, TASK_HCP_DIRECTIVES_REMOVE_0_1,
     TASK_HCP_DIRECTIVES_SET_0_1, TASK_HCP_DISCLOSURES_SUMMARY_0_1, TASK_HCP_ENTRIES_CONFIRM_0_1,
-    TASK_HCP_ENTRIES_CREATE_0_1, TASK_HCP_ENTRIES_GET_0_1, TASK_HCP_ENTRIES_GET_0_2,
-    TASK_HCP_ENTRIES_GET_0_3, TASK_HCP_ENTRIES_HARD_DELETE_0_1, TASK_HCP_ENTRIES_QUERY_0_1,
-    TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1, TASK_HCP_ENTRIES_REVISE_0_1,
-    TASK_HCP_ENTRIES_REVISE_0_2, TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
-    TASK_HCP_ENTRIES_WITHDRAW_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_2, TASK_HCP_EXPORT_0_1,
+    TASK_HCP_ENTRIES_CREATE_0_1, TASK_HCP_ENTRIES_CREATE_0_2, TASK_HCP_ENTRIES_GET_0_1,
+    TASK_HCP_ENTRIES_GET_0_2, TASK_HCP_ENTRIES_GET_0_3, TASK_HCP_ENTRIES_HARD_DELETE_0_1,
+    TASK_HCP_ENTRIES_QUERY_0_1, TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
+    TASK_HCP_ENTRIES_REVISE_0_1, TASK_HCP_ENTRIES_REVISE_0_2, TASK_HCP_ENTRIES_REVISE_0_3,
+    TASK_HCP_ENTRIES_SET_CATEGORIES_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_1,
+    TASK_HCP_ENTRIES_WITHDRAW_0_2, TASK_HCP_ENTRIES_WITHDRAW_0_3, TASK_HCP_EXPORT_0_1,
     TASK_HCP_EXPORT_INITIATE_0_1, TASK_HCP_GRANTS_LIST_0_1, TASK_HCP_GRANTS_READ_OWN_0_1,
     TASK_HCP_GRANTS_RELINQUISH_0_1, TASK_HCP_GRANTS_REQUEST_0_1, TASK_HCP_GRANTS_REVOKE_0_1,
-    TASK_HCP_GRANTS_REVOKED_0_1, TASK_HCP_IMPORT_0_1, TASK_HCP_IMPORT_INITIATE_0_1,
-    TASK_HCP_RULES_LIST_0_1, TASK_HCP_RULES_REMOVE_0_1, TASK_HCP_RULES_SET_0_1,
-    TASK_HCP_SHARES_REPORT_0_1,
+    TASK_HCP_GRANTS_REVOKED_0_1, TASK_HCP_IMPORT_0_1, TASK_HCP_IMPORT_0_2,
+    TASK_HCP_IMPORT_INITIATE_0_1, TASK_HCP_RULES_LIST_0_1, TASK_HCP_RULES_REMOVE_0_1,
+    TASK_HCP_RULES_SET_0_1, TASK_HCP_SHARES_REPORT_0_1,
 };
 
 use crate::auth::AuthClaims;
@@ -187,8 +194,10 @@ pub(crate) fn is_context_client_task(type_uri: &str) -> bool {
         TASK_HCP_ENTRIES_GET_0_3,
         TASK_HCP_ENTRIES_REVISE_0_1,
         TASK_HCP_ENTRIES_REVISE_0_2,
+        TASK_HCP_ENTRIES_REVISE_0_3,
         TASK_HCP_ENTRIES_WITHDRAW_0_1,
         TASK_HCP_ENTRIES_WITHDRAW_0_2,
+        TASK_HCP_ENTRIES_WITHDRAW_0_3,
         TASK_HCP_GRANTS_READ_OWN_0_1,
         TASK_HCP_GRANTS_RELINQUISH_0_1,
         TASK_HCP_SHARES_REPORT_0_1,
@@ -236,6 +245,7 @@ pub(crate) fn carries_token(type_uri: &str) -> bool {
         TASK_HCP_GRANTS_REVOKE_0_1,
         TASK_HCP_ENTRIES_QUERY_0_1,
         TASK_HCP_ENTRIES_CREATE_0_1,
+        TASK_HCP_ENTRIES_CREATE_0_2,
         TASK_HCP_AUDIT_READ_0_1,
         TASK_HCP_DISCLOSURES_SUMMARY_0_1,
         TASK_HCP_DIRECTIVES_SET_0_1,
@@ -244,13 +254,16 @@ pub(crate) fn carries_token(type_uri: &str) -> bool {
         TASK_HCP_ENTRIES_GET_0_3,
         TASK_HCP_ENTRIES_REVISE_0_1,
         TASK_HCP_ENTRIES_REVISE_0_2,
+        TASK_HCP_ENTRIES_REVISE_0_3,
         TASK_HCP_ENTRIES_WITHDRAW_0_1,
         TASK_HCP_ENTRIES_WITHDRAW_0_2,
+        TASK_HCP_ENTRIES_WITHDRAW_0_3,
         TASK_HCP_GRANTS_READ_OWN_0_1,
         TASK_HCP_GRANTS_RELINQUISH_0_1,
         TASK_HCP_SHARES_REPORT_0_1,
         TASK_HCP_EXPORT_0_1,
         TASK_HCP_IMPORT_0_1,
+        TASK_HCP_IMPORT_0_2,
         TASK_HCP_ENTRIES_HARD_DELETE_0_1,
         TASK_HCP_ENTRIES_CONFIRM_0_1,
         TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
@@ -294,6 +307,34 @@ pub(crate) fn reissued_on_redelivery(type_uri: &str) -> bool {
     response_carries_token(type_uri)
 }
 
+/// The completion-only result to answer a duplicate of `type_uri` with in
+/// place of its recorded response `prior` (the stored response document), or
+/// `None` to replay `prior` as recorded. HCP 5.6 and the suite's question 71: a
+/// re-delivered `hcp/entries/create/0.2` or `hcp/entries/revise/0.3` whose
+/// saved response discloses the entry is never replayed at or after that
+/// disclosure's `useUntil`; the write committed, and the copy is told only
+/// that. A response with no `useUntil` (the Management Client's own entry) and
+/// every earlier version's are replayed unchanged.
+pub(crate) fn completion_on_replay(
+    type_uri: &str,
+    prior: &Value,
+    now: chrono::DateTime<Utc>,
+) -> Option<Value> {
+    let uri = type_uri.split('#').next().unwrap_or(type_uri);
+    if ![TASK_HCP_ENTRIES_CREATE_0_2, TASK_HCP_ENTRIES_REVISE_0_3].contains(&uri) {
+        return None;
+    }
+    let until = prior
+        .pointer("/payload/entry/useUntil")
+        .and_then(Value::as_str)
+        .and_then(|u| chrono::DateTime::parse_from_rfc3339(u).ok())?;
+    (now >= until).then(|| {
+        serde_json::json!({
+            "completion": { "outcome": "committed", "representation": "not-included" }
+        })
+    })
+}
+
 /// The HCP 8.1 event a refusal of `type_uri` is recorded under, or `None` for
 /// the governance reads (`hcp/audit/read`, `hcp/disclosures/summary`,
 /// `hcp/grants/list`, `hcp/directives/list`, `hcp/rules/list`) and
@@ -302,7 +343,9 @@ fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
     match bare(type_uri) {
         u if u == TASK_HCP_GRANTS_REQUEST_0_1 => Some(HcpEventKind::GrantIssued),
         u if u == TASK_HCP_ENTRIES_QUERY_0_1 => Some(HcpEventKind::ContextRead),
-        u if u == TASK_HCP_ENTRIES_CREATE_0_1 => Some(HcpEventKind::ContextCreated),
+        u if u == TASK_HCP_ENTRIES_CREATE_0_1 || u == TASK_HCP_ENTRIES_CREATE_0_2 => {
+            Some(HcpEventKind::ContextCreated)
+        }
         u if u == TASK_HCP_GRANTS_REVOKE_0_1 => Some(HcpEventKind::GrantRevoked),
         u if u == TASK_HCP_DIRECTIVES_SET_0_1 => Some(HcpEventKind::DirectiveSet),
         u if u == TASK_HCP_ENTRIES_GET_0_1
@@ -311,16 +354,24 @@ fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
         {
             Some(HcpEventKind::ContextRead)
         }
-        u if u == TASK_HCP_ENTRIES_REVISE_0_1 || u == TASK_HCP_ENTRIES_REVISE_0_2 => {
+        u if u == TASK_HCP_ENTRIES_REVISE_0_1
+            || u == TASK_HCP_ENTRIES_REVISE_0_2
+            || u == TASK_HCP_ENTRIES_REVISE_0_3 =>
+        {
             Some(HcpEventKind::ContextRevised)
         }
-        u if u == TASK_HCP_ENTRIES_WITHDRAW_0_1 || u == TASK_HCP_ENTRIES_WITHDRAW_0_2 => {
+        u if u == TASK_HCP_ENTRIES_WITHDRAW_0_1
+            || u == TASK_HCP_ENTRIES_WITHDRAW_0_2
+            || u == TASK_HCP_ENTRIES_WITHDRAW_0_3 =>
+        {
             Some(HcpEventKind::ContextWithdrawn)
         }
         u if u == TASK_HCP_GRANTS_RELINQUISH_0_1 => Some(HcpEventKind::GrantRevoked),
         u if u == TASK_HCP_SHARES_REPORT_0_1 => Some(HcpEventKind::ContextShared),
         u if u == TASK_HCP_EXPORT_0_1 => Some(HcpEventKind::ContextExported),
-        u if u == TASK_HCP_IMPORT_0_1 => Some(HcpEventKind::ContextImported),
+        u if u == TASK_HCP_IMPORT_0_1 || u == TASK_HCP_IMPORT_0_2 => {
+            Some(HcpEventKind::ContextImported)
+        }
         // Chunked: initiating is authorized as the task it moves.
         u if u == TASK_HCP_EXPORT_INITIATE_0_1 => Some(HcpEventKind::ContextExported),
         u if u == TASK_HCP_IMPORT_INITIATE_0_1 => Some(HcpEventKind::ContextImported),
@@ -1007,6 +1058,7 @@ pub(super) async fn handle_entries_query(
 /// write through the Management Client (hcp.md §4.4; the suite's question 56):
 /// the admin role and the enrolled admin DID. With one, a client's write under
 /// its grant, through the per-request check on every category it writes.
+#[allow(deprecated)] // the superseded version, still served beside its successor.
 pub(super) async fn handle_entries_create(
     state: &AppState,
     auth: &AuthClaims,
@@ -1022,59 +1074,161 @@ pub(super) async fn handle_entries_create(
     if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
         return out;
     }
-    let author = match payload.access_token.as_ref() {
-        None => match management_authority(state, auth, &origin).await {
-            Ok(by) => EntryAuthor::Person(by),
-            Err(e) => return refuse(state, &ctx, &doc, e).await,
-        },
-        Some(presented) => {
-            let token = AccessToken::presented(presented);
-            match management_by_token(state, auth, &ctx, &token).await {
-                Ok(Some(by)) => EntryAuthor::Person(by),
-                Ok(None) => {
-                    let mut verified = None;
-                    for category in &payload.classification.categories {
-                        match verify_grant(&ctx, &token, &Demand::write(category.to_string())).await
-                        {
-                            Ok(g) => verified = verified.or(Some(g)),
-                            Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
-                        }
-                    }
-                    match verified {
-                        Some(g) => EntryAuthor::Grant(Box::new(g)),
-                        None => {
-                            return to_wire(
-                                &doc,
-                                &HcpError::Malformed("an entry names at least one category"),
-                            );
-                        }
-                    }
-                }
-                Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
-            }
-        }
-    };
-    // Only the Authorizing Principal sets `permittedPurposes`, by a governance
-    // operation (HCP 4.2.1, 4.2.6; the suite's question 7). The generated
-    // payload type keeps only declared members, so the document as received is
-    // the one place it can be seen.
-    if doc
-        .payload
-        .pointer("/classification/permittedPurposes")
-        .is_some()
+    let categories: Vec<String> = payload
+        .classification
+        .categories
+        .iter()
+        .map(|c| c.to_string())
+        .collect();
+    let author = match create_author(
+        state,
+        auth,
+        &ctx,
+        &doc,
+        payload.access_token.as_ref().map(|t| t.as_str()),
+        &categories,
+        None,
+    )
+    .await
     {
-        return refuse(
-            state,
-            &ctx,
-            &doc,
-            HcpError::Malformed(vta_hcp::entries::PERMITTED_PURPOSES_REFUSED),
-        )
-        .await;
+        Ok(author) => author,
+        Err(out) => return out,
+    };
+    if let Some(out) = refuse_permitted_purposes(state, &ctx, &doc).await {
+        return out;
     }
     match state.hcp.provider.create_entry(&ctx, author, payload).await {
         Ok(response) => success_response(&doc, response),
         Err(e) => to_wire(&doc, &e),
     }
+}
+
+/// `hcp/entries/create/0.2` (HCP 324c4ee): 0.1 with a required `purpose`. A
+/// client's write is checked under that purpose on every category it writes
+/// (`Demand::write_for`, HCP 6.1.5.2); the Management Client's is not, and its
+/// purpose is recorded only (the suite's question 70). The provider answers the
+/// completion-only result where the entry committed but its ordinary result
+/// may not be released (HCP 5.6; question 71 for a re-delivered copy).
+pub(super) async fn handle_entries_create_0_2(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: entries_create_0_2::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
+        return out;
+    }
+    let categories: Vec<String> = payload
+        .classification
+        .categories
+        .iter()
+        .map(|c| c.to_string())
+        .collect();
+    let author = match create_author(
+        state,
+        auth,
+        &ctx,
+        &doc,
+        payload.access_token.as_ref().map(|t| t.as_str()),
+        &categories,
+        Some(payload.purpose.0.as_str()),
+    )
+    .await
+    {
+        Ok(author) => author,
+        Err(out) => return out,
+    };
+    if let Some(out) = refuse_permitted_purposes(state, &ctx, &doc).await {
+        return out;
+    }
+    match state
+        .hcp
+        .provider
+        .create_entry_0_2(&ctx, author, payload)
+        .await
+    {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// Who writes a created entry. With no `accessToken`, the person through the
+/// Management Client (the admin role and the enrolled admin DID). With one, a
+/// Management Client token, or a client's grant through the per-request check
+/// on every category it writes — under `purpose` where the version states one
+/// (create 0.2, HCP 6.1.5.2).
+async fn create_author(
+    state: &AppState,
+    auth: &AuthClaims,
+    ctx: &HcpCtx<'_>,
+    doc: &TrustTask<Value>,
+    presented: Option<&str>,
+    categories: &[String],
+    purpose: Option<&str>,
+) -> Result<EntryAuthor, TrustTaskOutcome> {
+    let Some(presented) = presented else {
+        return match management_authority(state, auth, ctx.origin()).await {
+            Ok(by) => Ok(EntryAuthor::Person(by)),
+            Err(e) => Err(refuse(state, ctx, doc, e).await),
+        };
+    };
+    let token = AccessToken::presented(presented);
+    match management_by_token(state, auth, ctx, &token).await {
+        Ok(Some(by)) => return Ok(EntryAuthor::Person(by)),
+        Ok(None) => {}
+        Err(e) => return Err(refuse_token(state, ctx, doc, &token, e).await),
+    }
+    let mut verified = None;
+    for category in categories {
+        let demand = match purpose {
+            Some(p) => Demand::write_for(category.clone(), p),
+            None => Demand::write(category.clone()),
+        };
+        match verify_grant(ctx, &token, &demand).await {
+            Ok(g) => verified = verified.or(Some(g)),
+            Err(e) => return Err(refuse_token(state, ctx, doc, &token, e).await),
+        }
+    }
+    match verified {
+        Some(g) => Ok(EntryAuthor::Grant(Box::new(g))),
+        None => Err(to_wire(
+            doc,
+            &HcpError::Malformed("an entry names at least one category"),
+        )),
+    }
+}
+
+/// Only the Authorizing Principal sets `permittedPurposes`, by a governance
+/// operation (HCP 4.2.1, 4.2.6; the suite's question 7). The generated payload
+/// type keeps only declared members, so the document as received is the one
+/// place it can be seen.
+async fn refuse_permitted_purposes(
+    state: &AppState,
+    ctx: &HcpCtx<'_>,
+    doc: &TrustTask<Value>,
+) -> Option<TrustTaskOutcome> {
+    if doc
+        .payload
+        .pointer("/classification/permittedPurposes")
+        .is_some()
+    {
+        return Some(
+            refuse(
+                state,
+                ctx,
+                doc,
+                HcpError::Malformed(vta_hcp::entries::PERMITTED_PURPOSES_REFUSED),
+            )
+            .await,
+        );
+    }
+    None
 }
 
 /// The governance tasks' common gate (hcp.md §4.4): the Management Client,
@@ -1713,6 +1867,23 @@ pub(super) async fn handle_import(
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
+    import_as(state, auth, doc, |response| {
+        serde_json::to_value(response)
+            .map_err(|e| HcpError::Internal(format!("write the import response: {e}")))
+    })
+    .await
+}
+
+/// [`handle_import`] and [`handle_import_0_2`]: the request read as 0.1 (0.2
+/// adds nothing to it), the 0.1 result answered in the received version's
+/// shape by `answer`.
+#[allow(deprecated)] // import 0.1 is superseded by 0.2 and still served; 0.2 runs through it.
+async fn import_as(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+    answer: impl FnOnce(import::Response) -> Result<Value, HcpError>,
+) -> TrustTaskOutcome {
     let payload: import::Payload = match parse_payload(&doc) {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -1753,10 +1924,34 @@ pub(super) async fn handle_import(
                     ),
                 }
             }
-            success_response(&doc, outcome.response)
+            match answer(outcome.response) {
+                Ok(response) => success_response(&doc, response),
+                Err(e) => to_wire(&doc, &e),
+            }
         }
         Err(e) => to_wire(&doc, &e),
     }
+}
+
+/// `hcp/import/0.2` (HCP 324c4ee): 0.1's import, its result able to be the
+/// completion-only answer instead (HCP 5.6). An import is only ever the
+/// Management Client's, which reads every entry and holds no grant to end, so
+/// its ordinary result is always released and this is 0.1 read both ways.
+pub(super) async fn handle_import_0_2(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    if let Err(resp) = parse_payload::<import_0_2::Payload>(&doc) {
+        return resp;
+    }
+    import_as(state, auth, doc, |response| {
+        reread::<_, import_0_2::Response>(&response).and_then(|r| {
+            serde_json::to_value(r)
+                .map_err(|e| HcpError::Internal(format!("write the import 0.2 response: {e}")))
+        })
+    })
+    .await
 }
 
 /// `hcp/grants/list/0.1` (HCP 9.4.6): the Management Client lists the person's
@@ -2343,6 +2538,7 @@ pub(super) async fn handle_entries_revise(
 /// `hcp/entries/revise/0.2`: with a token, exactly 0.1; with none, the
 /// Management Client writes the next version of the entry it names by
 /// `entryId`, as the person's write under no grant ([`tokenless_management`]).
+#[allow(deprecated)] // the superseded version, still served beside its successor.
 pub(super) async fn handle_entries_revise_0_2(
     state: &AppState,
     auth: &AuthClaims,
@@ -2424,6 +2620,74 @@ async fn entries_revise_with_token(
     }
 }
 
+/// `hcp/entries/revise/0.3` (HCP 324c4ee): 0.2 with a required `purpose`. With a
+/// client's token the write is checked under that purpose
+/// (`Demand::write_any_for`, HCP 6.1.5.2) and the completion-only result answers a revision committed but no longer releasable (HCP 5.6); the Management
+/// Client's write — tokenless by `entryId`, or by a Management Client token —
+/// records its purpose and is not checked against a grant (the suite's
+/// question 70).
+pub(super) async fn handle_entries_revise_0_3(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: entries_revise_0_3::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    let Some(presented) = payload.access_token.as_ref() else {
+        let by = match tokenless_management(state, auth, &ctx, &doc).await {
+            Ok(by) => by,
+            Err(out) => return out,
+        };
+        return match state
+            .hcp
+            .provider
+            .revise_entry_managed_0_3(&ctx, &by, &payload)
+            .await
+        {
+            Ok(response) => success_response(&doc, response),
+            Err(e) => to_wire(&doc, &e),
+        };
+    };
+    if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
+        return out;
+    }
+    let token = AccessToken::presented(presented.as_str());
+    match management_by_token(state, auth, &ctx, &token).await {
+        Ok(Some(by)) => {
+            return match state
+                .hcp
+                .provider
+                .revise_entry_managed_0_3(&ctx, &by, &payload)
+                .await
+            {
+                Ok(response) => success_response(&doc, response),
+                Err(e) => to_wire(&doc, &e),
+            };
+        }
+        Ok(None) => {}
+        Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+    }
+    let demand = Demand::write_any_for(payload.purpose.0.as_str());
+    let grant = match verify_grant(&ctx, &token, &demand).await {
+        Ok(g) => g,
+        Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+    };
+    match state
+        .hcp
+        .provider
+        .revise_entry_0_3(&ctx, &grant, &payload)
+        .await
+    {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
+    }
+}
+
 /// `hcp/entries/withdraw/0.1` (HCP 5.2.5): from the agent client, on a zero-authority claim. Its
 /// authority is the per-request check on its token (`write`; the provider holds the entry's
 /// categories to it), or a Management Client token.
@@ -2443,6 +2707,7 @@ pub(super) async fn handle_entries_withdraw(
 /// `hcp/entries/withdraw/0.2`: with a token, exactly 0.1; with none, the
 /// Management Client sets the entry it names by `entryId` `deleted`, never a
 /// hard delete ([`tokenless_management`]).
+#[allow(deprecated)] // the superseded version, still served beside its successor.
 pub(super) async fn handle_entries_withdraw_0_2(
     state: &AppState,
     auth: &AuthClaims,
@@ -2521,6 +2786,74 @@ async fn entries_withdraw_with_token(
     {
         Ok(response) => success_response(doc, response),
         Err(e) => to_wire(doc, &e),
+    }
+}
+
+/// `hcp/entries/withdraw/0.3` (HCP 324c4ee): 0.2 with a required `purpose`. With a
+/// client's token the write is checked under that purpose
+/// (`Demand::write_any_for`, HCP 6.1.5.2) and the completion-only result answers a withdrawal committed after the grant ended (HCP 5.6); the Management
+/// Client's write — tokenless by `entryId`, or by a Management Client token —
+/// records its purpose and is not checked against a grant (the suite's
+/// question 70).
+pub(super) async fn handle_entries_withdraw_0_3(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: entries_withdraw_0_3::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    let Some(presented) = payload.access_token.as_ref() else {
+        let by = match tokenless_management(state, auth, &ctx, &doc).await {
+            Ok(by) => by,
+            Err(out) => return out,
+        };
+        return match state
+            .hcp
+            .provider
+            .withdraw_entry_managed_0_3(&ctx, &by, &payload)
+            .await
+        {
+            Ok(response) => success_response(&doc, response),
+            Err(e) => to_wire(&doc, &e),
+        };
+    };
+    if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
+        return out;
+    }
+    let token = AccessToken::presented(presented.as_str());
+    match management_by_token(state, auth, &ctx, &token).await {
+        Ok(Some(by)) => {
+            return match state
+                .hcp
+                .provider
+                .withdraw_entry_managed_0_3(&ctx, &by, &payload)
+                .await
+            {
+                Ok(response) => success_response(&doc, response),
+                Err(e) => to_wire(&doc, &e),
+            };
+        }
+        Ok(None) => {}
+        Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+    }
+    let demand = Demand::write_any_for(payload.purpose.0.as_str());
+    let grant = match verify_grant(&ctx, &token, &demand).await {
+        Ok(g) => g,
+        Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
+    };
+    match state
+        .hcp
+        .provider
+        .withdraw_entry_0_3(&ctx, &grant, &payload)
+        .await
+    {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &e),
     }
 }
 

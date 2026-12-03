@@ -181,7 +181,13 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   Management Client's DID-proven `hcp/entries/{get,revise,withdraw}/0.2`
   (`accessToken` optional, question 56; dtgwg-trust-tasks-tf #1468), served
   beside 0.1 (done), and `hcp/entries/get/0.3`, whose tokenless read may omit
-  `purpose` (question 60; #1473), served beside 0.1 and 0.2 (done); the suite's first release and the Rust presence fix (both
+  `purpose` (question 60; #1473), served beside 0.1 and 0.2 (done), and HCP
+  324c4ee's `entries/create/0.2`, `entries/{revise,withdraw}/0.3` and
+  `import/0.2` — a required write `purpose`, checked for a client and recorded
+  for the Management Client (question 70), and the completion-only result,
+  never a replayed disclosure past its `useUntil` (question 71) — served
+  beside their predecessors (done, pinned from trust-tasks-tf #1492's branch;
+  re-pin from trusttasks.org once it merges); the suite's first release and the Rust presence fix (both
   first in `trust-tasks-rs` 0.42.0 and `trust-tasks-build` 0.3.0) are already
   adopted: VTI pins the 0.43 stack and `trust-tasks-build` 0.3.0 (#2849), with
   `trust-tasks-tsp` 0.43 refusing a TSP draft (`tsp/0.3`); the 0.44 adoption

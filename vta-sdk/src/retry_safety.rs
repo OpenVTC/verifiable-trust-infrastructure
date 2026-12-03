@@ -1262,6 +1262,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_HCP_ENTRIES_QUERY_0_1, ReadOnly),
     // A second execution stores a second entry.
     (trust_tasks::TASK_HCP_ENTRIES_CREATE_0_1, Keyed),
+    (trust_tasks::TASK_HCP_ENTRIES_CREATE_0_2, Keyed),
     (trust_tasks::TASK_HCP_AUDIT_READ_0_1, ReadOnly),
     (trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_1, ReadOnly),
     // A second execution sets a second, identical directive (the suite's
@@ -1280,6 +1281,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // (the suite's `hcp/export`, "Repeated requests"); it carries no token.
     (trust_tasks::TASK_HCP_EXPORT_0_1, Keyed),
     (trust_tasks::TASK_HCP_IMPORT_0_1, Keyed),
+    (trust_tasks::TASK_HCP_IMPORT_0_2, Keyed),
     // Chunked export and import (trust-tasks-tf #1486). Initiating stages a
     // new transfer (an export records `context.exported`), so a retry must be
     // absorbed by the document id, not open a second one.
@@ -1310,10 +1312,12 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // (HCP 9.6), so its first answer is kept for the replay.
     (trust_tasks::TASK_HCP_ENTRIES_REVISE_0_1, Keyed),
     (trust_tasks::TASK_HCP_ENTRIES_REVISE_0_2, Keyed),
+    (trust_tasks::TASK_HCP_ENTRIES_REVISE_0_3, Keyed),
     // Withdrawing a withdrawn entry succeeds with the same result (HCP 9.6,
     // question 10).
     (trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_1, RetrySafe),
     (trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_2, RetrySafe),
+    (trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_3, RetrySafe),
     (trust_tasks::TASK_HCP_GRANTS_READ_OWN_0_1, ReadOnly),
     // Once relinquished, the grant has ended; a retry with a new document is
     // `hcp:invalidToken`, so the same document is the retry (question 2).

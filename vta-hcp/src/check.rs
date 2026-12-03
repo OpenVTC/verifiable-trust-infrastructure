@@ -110,6 +110,34 @@ impl Demand {
         }
     }
 
+    /// A write into `category` under `purpose` (`hcp/entries/create/0.2`,
+    /// HCP 6.1.5.2 at 324c4ee): for the category, a detail granting `write`
+    /// must approve the purpose; one that does not is outside the grant
+    /// (`permissionDenied`, HCP 5.5).
+    #[must_use]
+    pub fn write_for(category: impl Into<String>, purpose: impl Into<String>) -> Self {
+        Self {
+            action: grants_request::GrantAction::Write,
+            categories: CategoryDemand::Named(vec![category.into()]),
+            purpose: Some(purpose.into()),
+            scoped: true,
+        }
+    }
+
+    /// [`Demand::write_any`] under `purpose`
+    /// (`hcp/entries/{revise,withdraw}/0.3`): [`VerifiedGrant::categories`]
+    /// is every category the grant gives `write` on under that purpose, which
+    /// the provider holds the entry's categories to.
+    #[must_use]
+    pub fn write_any_for(purpose: impl Into<String>) -> Self {
+        Self {
+            action: grants_request::GrantAction::Write,
+            categories: CategoryDemand::AnyGranted,
+            purpose: Some(purpose.into()),
+            scoped: true,
+        }
+    }
+
     /// A request whose authority is the grant itself
     /// (`hcp/grants/{read-own,relinquish}`, `hcp/shares/report`, HCP 5.2.6 –
     /// 5.2.8): the token, its binding, the tombstone and the expiry are

@@ -3,6 +3,8 @@
 //! harness in `tests.rs`. Every response is validated against its pinned
 //! schema; every refusal asserts the wire code, the typed error and the row.
 
+#![allow(deprecated)] // the superseded versions are still served and still tested.
+
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 

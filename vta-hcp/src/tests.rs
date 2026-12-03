@@ -3,6 +3,8 @@
 //! its fixtures, and the audit trail. Every refusal test asserts the wire
 //! code, the typed error and the audit row.
 
+#![allow(deprecated)] // the superseded versions are still served and still tested.
+
 use std::sync::Arc;
 
 use async_trait::async_trait;

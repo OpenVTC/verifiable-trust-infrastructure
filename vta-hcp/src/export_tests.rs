@@ -1,6 +1,8 @@
 //! `hcp/export` (HCP 5.4.1): the Management Client's export of the person's
 //! context. Every response is validated against its pinned schema.
 
+#![allow(deprecated)] // the superseded versions are still served and still tested.
+
 use chrono::Utc;
 use serde_json::{Value, json};
 

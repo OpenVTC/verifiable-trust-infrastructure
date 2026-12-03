@@ -663,9 +663,13 @@ pub(in crate::trust_tasks) async fn handle_put_chunk(
 }
 
 /// `hcp/import/finalize/0.1`: assemble and verify the upload, run exactly
-/// `hcp/import/0.1`'s import on it with the options fixed at initiation, and
-/// stage that task's response as a result transfer. The upload's bytes are
-/// discarded at once; the import never runs twice.
+/// `hcp/import/0.2`'s import on it with the options fixed at initiation (HCP
+/// 324c4ee; the import is 0.1's, which 0.2 changes only by allowing the
+/// completion-only result, never owed the Management Client, who alone imports),
+/// and stage that task's response as a result transfer. The staged `outcomes`
+/// object is a valid 0.2 response. The upload's bytes are discarded at once;
+/// the import never runs twice.
+#[allow(deprecated)] // import 0.1 is superseded by 0.2; 0.2's import runs through it.
 pub(in crate::trust_tasks) async fn handle_import_finalize(
     state: &AppState,
     auth: &AuthClaims,

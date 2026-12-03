@@ -49,18 +49,22 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
+use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 
 use crate::check::VerifiedGrant;
 use crate::ctx::{HcpCtx, ManagementAuthority};
-use crate::entries::{at, check_write, disclosure_json, entry_json, person_subject_id, use_until};
+use crate::entries::{
+    at, check_write, completion, disclosure_json, entry_json, person_subject_id, reread, use_until,
+    withheld, without_purpose,
+};
 use crate::error::{HcpError, NotPermittedCause, OutsideGrantCause};
 use crate::events::{self, DisclosedEntry, EventOutcome, HcpEvent, HcpEventKind};
 use crate::model::{EntryAuthorRecord, EntryId, EntryRecord, EntryStatus};
 use crate::refs::resolve_disclosed;
 use crate::wire::{
-    entries_get, entries_get_0_3, entries_revise, entries_revise_0_2, entries_withdraw,
-    entries_withdraw_0_2,
+    entries_get, entries_get_0_3, entries_revise, entries_revise_0_2, entries_revise_0_3,
+    entries_withdraw, entries_withdraw_0_2, entries_withdraw_0_3,
 };
 
 /// The `minimization.method` of a get: none, since the caller names one entry
@@ -332,6 +336,45 @@ pub async fn revise(
     grant: &VerifiedGrant,
     payload: &entries_revise::Payload,
 ) -> Result<entries_revise::Response, HcpError> {
+    revise_at(ctx, grant, payload, None)
+        .await
+        .map(|r| r.response)
+}
+
+/// [`HcpProvider::revise_entry_0_3`](crate::HcpProvider::revise_entry_0_3):
+/// `hcp/entries/revise/0.3` under a token. As 0.1, with `purpose` recorded
+/// on `context.revised` (the spine checked it against the grant,
+/// `Demand::write_any_for`, HCP 6.1.5.2) and the completion-only answer where
+/// the revision committed but its ordinary result can no longer be released
+/// ([`crate::entries::withheld`], HCP 5.6).
+pub async fn revise_0_3(
+    ctx: &HcpCtx<'_>,
+    grant: &VerifiedGrant,
+    payload: &entries_revise_0_3::Payload,
+) -> Result<entries_revise_0_3::Response, HcpError> {
+    let earlier: entries_revise::Payload = without_purpose(payload)?;
+    let done = revise_at(ctx, grant, &earlier, Some(payload.purpose.0.as_str())).await?;
+    if withheld(ctx, grant, &done.categories, false, done.until).await? {
+        return completion();
+    }
+    reread(&done.response, "revise 0.3 response")
+}
+
+/// A committed write under a token, before it is answered in either
+/// version's shape: the entry's categories and the disclosure's `useUntil`
+/// decide whether it is released ([`crate::entries::withheld`]).
+struct Written<R> {
+    response: R,
+    categories: Vec<String>,
+    until: DateTime<Utc>,
+}
+
+async fn revise_at(
+    ctx: &HcpCtx<'_>,
+    grant: &VerifiedGrant,
+    payload: &entries_revise::Payload,
+    purpose: Option<&str>,
+) -> Result<Written<entries_revise::Response>, HcpError> {
     let kind = HcpEventKind::ContextRevised;
     let now = ctx.now();
     let r#ref = match named_ref(
@@ -383,7 +426,7 @@ pub async fn revise(
     let until = use_until(now, grant.expires_at());
 
     // Audit before the change, failing closed (VTI-AUD-003, HCP 8.1).
-    let ev = HcpEvent::new(kind, EventOutcome::Success)
+    let mut ev = HcpEvent::new(kind, EventOutcome::Success)
         .with_grant(&grant.grant_id())
         .with_client(grant.client())
         .with_entry(&current.id)
@@ -392,6 +435,9 @@ pub async fn revise(
         .with_use_until(until)
         .with_version(version.get())
         .with_reason(payload.reason.as_str());
+    if let Some(p) = purpose {
+        ev = ev.with_purpose(p);
+    }
     events::record(ctx, &ev).await?;
     if !ctx.stores().revise_entry(&read_current, &revised).await? {
         // Another revision or a withdrawal landed between the read and the
@@ -401,7 +447,11 @@ pub async fn revise(
     }
 
     let disclosed = disclosure_json(&revised, &r#ref, None, until)?;
-    read("revise response", json!({ "entry": disclosed }))
+    Ok(Written {
+        response: read("revise response", json!({ "entry": disclosed }))?,
+        categories: current.categories(),
+        until,
+    })
 }
 
 /// [`HcpProvider::withdraw_entry`](crate::HcpProvider::withdraw_entry) (H1).
@@ -411,6 +461,37 @@ pub async fn withdraw(
     ctx: &HcpCtx<'_>,
     grant: &VerifiedGrant,
     payload: &entries_withdraw::Payload,
+) -> Result<entries_withdraw::Response, HcpError> {
+    withdraw_at(ctx, grant, payload, None).await
+}
+
+/// [`HcpProvider::withdraw_entry_0_3`](crate::HcpProvider::withdraw_entry_0_3):
+/// `hcp/entries/withdraw/0.3` under a token. As 0.1, with `purpose` recorded
+/// on `context.withdrawn` (checked by the spine, HCP 6.1.5.2) and the
+/// completion-only answer where the grant was revoked or expired after the
+/// withdrawal committed (HCP 5.6). The acknowledgement discloses no content,
+/// so read authority and `useUntil` do not withhold it.
+pub async fn withdraw_0_3(
+    ctx: &HcpCtx<'_>,
+    grant: &VerifiedGrant,
+    payload: &entries_withdraw_0_3::Payload,
+) -> Result<entries_withdraw_0_3::Response, HcpError> {
+    let earlier: entries_withdraw::Payload = without_purpose(payload)?;
+    let response = withdraw_at(ctx, grant, &earlier, Some(payload.purpose.0.as_str())).await?;
+    let now = ctx.now();
+    if ctx.stores().tombstone(&grant.grant_id()).await?.is_some()
+        || grant.expires_at().is_some_and(|e| now >= e)
+    {
+        return completion();
+    }
+    reread(&response, "withdraw 0.3 response")
+}
+
+async fn withdraw_at(
+    ctx: &HcpCtx<'_>,
+    grant: &VerifiedGrant,
+    payload: &entries_withdraw::Payload,
+    purpose: Option<&str>,
 ) -> Result<entries_withdraw::Response, HcpError> {
     let kind = HcpEventKind::ContextWithdrawn;
     let r#ref = match named_ref(
@@ -438,13 +519,16 @@ pub async fn withdraw(
 
     // Audit before the change, failing closed (VTI-AUD-003, HCP 8.1); a repeat
     // is audited again (question 10).
-    let ev = HcpEvent::new(kind, EventOutcome::Success)
+    let mut ev = HcpEvent::new(kind, EventOutcome::Success)
         .with_grant(&grant.grant_id())
         .with_client(grant.client())
         .with_entry(&entry.id)
         .with_categories(entry.categories())
         .with_refs(vec![r#ref.clone()])
         .with_reason(payload.reason.as_str());
+    if let Some(p) = purpose {
+        ev = ev.with_purpose(p);
+    }
     events::record(ctx, &ev).await?;
     mark_deleted(ctx, &entry.id).await?;
 
@@ -596,6 +680,30 @@ pub async fn revise_managed(
     by: &ManagementAuthority,
     payload: &entries_revise_0_2::Payload,
 ) -> Result<entries_revise_0_2::Response, HcpError> {
+    revise_managed_at(ctx, by, payload, None).await
+}
+
+/// [`HcpProvider::revise_entry_managed_0_3`](crate::HcpProvider::revise_entry_managed_0_3):
+/// the Management Client's revision at 0.3. As at 0.2; its `purpose` is
+/// recorded on `context.revised` and, as no grant covers it, not checked
+/// (the suite's question 70). The Management Client reads every entry, so
+/// its ordinary result is always released.
+pub async fn revise_managed_0_3(
+    ctx: &HcpCtx<'_>,
+    by: &ManagementAuthority,
+    payload: &entries_revise_0_3::Payload,
+) -> Result<entries_revise_0_3::Response, HcpError> {
+    let earlier: entries_revise_0_2::Payload = without_purpose(payload)?;
+    let response = revise_managed_at(ctx, by, &earlier, Some(payload.purpose.0.as_str())).await?;
+    reread(&response, "managed revise 0.3 response")
+}
+
+async fn revise_managed_at(
+    ctx: &HcpCtx<'_>,
+    by: &ManagementAuthority,
+    payload: &entries_revise_0_2::Payload,
+    purpose: Option<&str>,
+) -> Result<entries_revise_0_2::Response, HcpError> {
     let kind = HcpEventKind::ContextRevised;
     let now = ctx.now();
     let id = match named_id(
@@ -644,12 +752,15 @@ pub async fn revise_managed(
     let person = person_subject_id(ctx, by).await?;
 
     // Audit before the change, failing closed (VTI-AUD-003, HCP 8.1).
-    let ev = HcpEvent::new(kind, EventOutcome::Success)
+    let mut ev = HcpEvent::new(kind, EventOutcome::Success)
         .with_subject(person)
         .with_entry(&current.id)
         .with_categories(current.categories())
         .with_version(version.get())
         .with_reason(payload.reason.as_str());
+    if let Some(p) = purpose {
+        ev = ev.with_purpose(p);
+    }
     events::record(ctx, &ev).await?;
     if !ctx.stores().revise_entry(&read_current, &revised).await? {
         return refused_managed(ctx, kind, Some(&id), HcpError::VersionConflict).await;
@@ -670,6 +781,28 @@ pub async fn withdraw_managed(
     by: &ManagementAuthority,
     payload: &entries_withdraw_0_2::Payload,
 ) -> Result<entries_withdraw_0_2::Response, HcpError> {
+    withdraw_managed_at(ctx, by, payload, None).await
+}
+
+/// [`HcpProvider::withdraw_entry_managed_0_3`](crate::HcpProvider::withdraw_entry_managed_0_3):
+/// the Management Client's withdrawal at 0.3; its `purpose` is recorded on
+/// `context.withdrawn`, not checked (the suite's question 70).
+pub async fn withdraw_managed_0_3(
+    ctx: &HcpCtx<'_>,
+    by: &ManagementAuthority,
+    payload: &entries_withdraw_0_3::Payload,
+) -> Result<entries_withdraw_0_3::Response, HcpError> {
+    let earlier: entries_withdraw_0_2::Payload = without_purpose(payload)?;
+    let response = withdraw_managed_at(ctx, by, &earlier, Some(payload.purpose.0.as_str())).await?;
+    reread(&response, "managed withdraw 0.3 response")
+}
+
+async fn withdraw_managed_at(
+    ctx: &HcpCtx<'_>,
+    by: &ManagementAuthority,
+    payload: &entries_withdraw_0_2::Payload,
+    purpose: Option<&str>,
+) -> Result<entries_withdraw_0_2::Response, HcpError> {
     let kind = HcpEventKind::ContextWithdrawn;
     let id = match named_id(
         payload.ref_.is_some(),
@@ -685,11 +818,14 @@ pub async fn withdraw_managed(
     let person = person_subject_id(ctx, by).await?;
 
     // Audit before the change, failing closed (VTI-AUD-003, HCP 8.1).
-    let ev = HcpEvent::new(kind, EventOutcome::Success)
+    let mut ev = HcpEvent::new(kind, EventOutcome::Success)
         .with_subject(person)
         .with_entry(&entry.id)
         .with_categories(entry.categories())
         .with_reason(payload.reason.as_str());
+    if let Some(p) = purpose {
+        ev = ev.with_purpose(p);
+    }
     events::record(ctx, &ev).await?;
     mark_deleted(ctx, &entry.id).await?;
 

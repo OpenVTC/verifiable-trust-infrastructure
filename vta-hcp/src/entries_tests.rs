@@ -3,6 +3,8 @@
 //! `tests.rs`. Every refusal test asserts the wire code, the typed error and
 //! the audit row; every response is validated against its pinned schema.
 
+#![allow(deprecated)] // the superseded versions are still served and still tested.
+
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};

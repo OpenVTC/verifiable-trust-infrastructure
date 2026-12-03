@@ -62,11 +62,12 @@ use crate::rules::RuleSetOutcome;
 use crate::token::AccessToken;
 use crate::wire::{
     audit_read, directives_list, directives_remove, directives_set, disclosures_summary,
-    entries_confirm, entries_create, entries_get, entries_get_0_3, entries_hard_delete,
-    entries_query, entries_restrict_purposes, entries_revise, entries_revise_0_2,
-    entries_set_categories, entries_withdraw, entries_withdraw_0_2, export, grants_list,
-    grants_read_own, grants_relinquish, grants_request, grants_revoke, import, rules_list,
-    rules_remove, rules_set, shares_report,
+    entries_confirm, entries_create, entries_create_0_2, entries_get, entries_get_0_3,
+    entries_hard_delete, entries_query, entries_restrict_purposes, entries_revise,
+    entries_revise_0_2, entries_revise_0_3, entries_set_categories, entries_withdraw,
+    entries_withdraw_0_2, entries_withdraw_0_3, export, grants_list, grants_read_own,
+    grants_relinquish, grants_request, grants_revoke, import, rules_list, rules_remove, rules_set,
+    shares_report,
 };
 
 /// The answer of a provider that does not serve an H1 task.
@@ -276,6 +277,7 @@ pub trait HcpProvider: Send + Sync {
     ) -> Result<entries_query::Response, HcpError>;
 
     /// `hcp/entries/create` (A4). `person-declared` only (§11 decision 11).
+    #[allow(deprecated)] // the superseded version, still served beside its successor.
     async fn create_entry(
         &self,
         ctx: &HcpCtx<'_>,
@@ -396,6 +398,7 @@ pub trait HcpProvider: Send + Sync {
 
     /// `hcp/entries/revise` from the Management Client: the next version of
     /// an entry named by `id`, under no grant (HCP 5.2.4).
+    #[allow(deprecated)] // the superseded version, still served beside its successor.
     async fn revise_entry_managed(
         &self,
         ctx: &HcpCtx<'_>,
@@ -408,6 +411,7 @@ pub trait HcpProvider: Send + Sync {
 
     /// `hcp/entries/withdraw` from the Management Client: the entry named by
     /// `id` becomes `deleted` (HCP 5.2.5).
+    #[allow(deprecated)] // the superseded version, still served beside its successor.
     async fn withdraw_entry_managed(
         &self,
         ctx: &HcpCtx<'_>,
@@ -416,6 +420,75 @@ pub trait HcpProvider: Send + Sync {
     ) -> Result<entries_withdraw_0_2::Response, HcpError> {
         let _ = (ctx, by, payload);
         Err(not_served("hcp/entries/withdraw by entryId"))
+    }
+
+    /// `hcp/entries/create/0.2` (HCP 324c4ee): as 0.1, with the required
+    /// `purpose` recorded on `context.created` (for an agent the spine checked
+    /// it against the grant, HCP 6.1.5.2; for the Management Client it is
+    /// recorded and not checked, the suite's question 70), and the
+    /// completion-only answer where the entry was committed but its ordinary
+    /// result may not be released (HCP 5.6, question 71).
+    ///
+    /// The 324c4ee methods default to `internalError`, so adding them breaks
+    /// no other implementation.
+    async fn create_entry_0_2(
+        &self,
+        ctx: &HcpCtx<'_>,
+        author: EntryAuthor,
+        payload: entries_create_0_2::Payload,
+    ) -> Result<entries_create_0_2::Response, HcpError> {
+        let _ = (ctx, author, payload);
+        Err(not_served("hcp/entries/create/0.2"))
+    }
+
+    /// `hcp/entries/revise/0.3` under a token: 0.1's revision, `purpose`
+    /// recorded, the completion-only answer where the result is withheld.
+    async fn revise_entry_0_3(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &entries_revise_0_3::Payload,
+    ) -> Result<entries_revise_0_3::Response, HcpError> {
+        let _ = (ctx, grant, payload);
+        Err(not_served("hcp/entries/revise/0.3"))
+    }
+
+    /// `hcp/entries/withdraw/0.3` under a token: 0.1's withdrawal, `purpose`
+    /// recorded, the completion-only answer where the grant ended after the
+    /// commit.
+    async fn withdraw_entry_0_3(
+        &self,
+        ctx: &HcpCtx<'_>,
+        grant: &VerifiedGrant,
+        payload: &entries_withdraw_0_3::Payload,
+    ) -> Result<entries_withdraw_0_3::Response, HcpError> {
+        let _ = (ctx, grant, payload);
+        Err(not_served("hcp/entries/withdraw/0.3"))
+    }
+
+    /// `hcp/entries/revise/0.3` from the Management Client: 0.2's revision
+    /// by `entryId`, `purpose` recorded and not checked (question 70).
+    async fn revise_entry_managed_0_3(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &entries_revise_0_3::Payload,
+    ) -> Result<entries_revise_0_3::Response, HcpError> {
+        let _ = (ctx, by, payload);
+        Err(not_served("hcp/entries/revise/0.3 by entryId"))
+    }
+
+    /// `hcp/entries/withdraw/0.3` from the Management Client: 0.2's
+    /// withdrawal by `entryId`, `purpose` recorded and not checked
+    /// (question 70).
+    async fn withdraw_entry_managed_0_3(
+        &self,
+        ctx: &HcpCtx<'_>,
+        by: &ManagementAuthority,
+        payload: &entries_withdraw_0_3::Payload,
+    ) -> Result<entries_withdraw_0_3::Response, HcpError> {
+        let _ = (ctx, by, payload);
+        Err(not_served("hcp/entries/withdraw/0.3 by entryId"))
     }
 
     /// `hcp/grants/read-own` (H1): the grant the client acts under, with its
@@ -472,6 +545,7 @@ pub trait HcpProvider: Send + Sync {
     /// `context.imported`. `received` is the request payload as received; the
     /// export is read from it. Defaults to `internalError`, so adding it
     /// breaks no other implementation.
+    #[allow(deprecated)] // the superseded version, still served beside its successor.
     async fn import(
         &self,
         ctx: &HcpCtx<'_>,

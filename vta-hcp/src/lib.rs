@@ -122,6 +122,8 @@ mod export_tests;
 #[cfg(test)]
 mod grant_list_tests;
 #[cfg(test)]
+mod hcp_324c4ee_tests;
+#[cfg(test)]
 mod import_tests;
 #[cfg(test)]
 mod management_tests;
@@ -158,6 +160,9 @@ pub mod wire {
     /// `hcp/entries/confirm/0.1`: the person's decision on a version.
     pub use vti_specs_hcp::hcp::entries::confirm::v0_1 as entries_confirm;
     pub use vti_specs_hcp::hcp::entries::create::v0_1 as entries_create;
+    /// `hcp/entries/create/0.2` (HCP at 324c4ee): `purpose` required, and the
+    /// completion-only answer (HCP 5.6).
+    pub use vti_specs_hcp::hcp::entries::create::v0_2 as entries_create_0_2;
     pub use vti_specs_hcp::hcp::entries::get::v0_1 as entries_get;
     /// `hcp/entries/get/0.2`: `accessToken` optional, for the Management
     /// Client's tokenless, DID-proven request by `entryId` (question 56).
@@ -173,11 +178,15 @@ pub mod wire {
     pub use vti_specs_hcp::hcp::entries::revise::v0_1 as entries_revise;
     /// `hcp/entries/revise/0.2`, as `entries_get_0_2`.
     pub use vti_specs_hcp::hcp::entries::revise::v0_2 as entries_revise_0_2;
+    /// `hcp/entries/revise/0.3`, as `entries_create_0_2`.
+    pub use vti_specs_hcp::hcp::entries::revise::v0_3 as entries_revise_0_3;
     /// `hcp/entries/set-categories/0.1`: the person replaces an entry's categories.
     pub use vti_specs_hcp::hcp::entries::set_categories::v0_1 as entries_set_categories;
     pub use vti_specs_hcp::hcp::entries::withdraw::v0_1 as entries_withdraw;
     /// `hcp/entries/withdraw/0.2`, as `entries_get_0_2`.
     pub use vti_specs_hcp::hcp::entries::withdraw::v0_2 as entries_withdraw_0_2;
+    /// `hcp/entries/withdraw/0.3`, as `entries_create_0_2`.
+    pub use vti_specs_hcp::hcp::entries::withdraw::v0_3 as entries_withdraw_0_3;
     pub use vti_specs_hcp::hcp::export::v0_1 as export;
     pub use vti_specs_hcp::hcp::grants::list::v0_1 as grants_list;
     pub use vti_specs_hcp::hcp::grants::read_own::v0_1 as grants_read_own;
@@ -187,6 +196,8 @@ pub mod wire {
     pub use vti_specs_hcp::hcp::grants::revoked::v0_1 as grants_revoked;
     /// `hcp/import/0.1`: the Management Client loads an HCP export.
     pub use vti_specs_hcp::hcp::import::v0_1 as import;
+    /// `hcp/import/0.2`: as 0.1, with the completion-only answer (HCP 5.6).
+    pub use vti_specs_hcp::hcp::import::v0_2 as import_0_2;
     pub use vti_specs_hcp::hcp::rules::list::v0_1 as rules_list;
     pub use vti_specs_hcp::hcp::rules::remove::v0_1 as rules_remove;
     pub use vti_specs_hcp::hcp::rules::set::v0_1 as rules_set;

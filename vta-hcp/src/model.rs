@@ -26,6 +26,8 @@
 //! | [`RuleRecord`] | `hcp_directives` | backed up |
 //! | [`NoticeRecord`] | `hcp_notices` | backed up |
 
+#![allow(deprecated)] // a held write is create 0.1's shape, which 0.2 adds only request metadata to.
+
 use std::fmt;
 use std::num::NonZeroU64;
 
