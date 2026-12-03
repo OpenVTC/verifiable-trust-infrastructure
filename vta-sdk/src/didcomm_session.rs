@@ -202,6 +202,51 @@ enum TspPump {
 #[cfg(feature = "tsp")]
 const TSP_PUMP_SLICE: Duration = Duration::from_millis(250);
 
+/// How a [`DIDCommSession`] connects.
+///
+/// The default is what every connect has always done. Build another with
+/// [`ConnectOptions::keep_inbox`] or the setters; the type is
+/// `#[non_exhaustive]`, so options can be added without breaking callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ConnectOptions {
+    /// Delete every message already queued in the client's mediator inbox
+    /// before the session starts (default `true`).
+    ///
+    /// Right for a CLI that connects per command: what is queued is replies
+    /// to an earlier run nobody is waiting for. Wrong for a long-running
+    /// session (an agent's `serve`): its inbox legitimately holds messages
+    /// sent while it was away (an introduction, a credential grant, a chat, a
+    /// room offer) and anything that arrives while it reconnects. With
+    /// `false`, nothing is deleted at connect: turning live delivery on makes
+    /// the mediator deliver what is queued, so the session's dispatcher
+    /// receives it through the same stream as everything after it, and
+    /// deletes each message once, as it does any other.
+    pub flush_inbox: bool,
+}
+
+impl Default for ConnectOptions {
+    fn default() -> Self {
+        Self { flush_inbox: true }
+    }
+}
+
+impl ConnectOptions {
+    /// Keep the inbox: deliver what is queued rather than deleting it. For a
+    /// long-running session.
+    #[must_use]
+    pub fn keep_inbox() -> Self {
+        Self { flush_inbox: false }
+    }
+
+    /// Set [`flush_inbox`](Self::flush_inbox).
+    #[must_use]
+    pub fn with_flush_inbox(mut self, flush: bool) -> Self {
+        self.flush_inbox = flush;
+        self
+    }
+}
+
 impl DIDCommSession {
     /// The session's local DID — the one used as the authcrypt
     /// sender on outbound messages. Surfaced so SDK helpers can
@@ -240,17 +285,37 @@ impl DIDCommSession {
         vta_did: &str,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::connect_with_options(
+            client_did,
+            private_key_multibase,
+            vta_did,
+            mediator_did,
+            ConnectOptions::default(),
+        )
+        .await
+    }
+
+    /// [`connect`](Self::connect) with [`ConnectOptions`]: for a long-running
+    /// session, [`ConnectOptions::keep_inbox`].
+    pub async fn connect_with_options(
+        client_did: &str,
+        private_key_multibase: &str,
+        vta_did: &str,
+        mediator_did: &str,
+        options: ConnectOptions,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         // Decode private key and build DIDComm secrets for a `did:key`
         // (Ed25519 signing + X25519 key-agreement derived from it).
         let seed = crate::did_key::decode_private_key_multibase(private_key_multibase)?;
         let secrets = crate::did_key::secrets_from_did_key(client_did, &seed)?;
 
         // Delegate to the secrets-driven path (signing first, then KA).
-        Self::connect_with_secrets(
+        Self::connect_with_secrets_options(
             client_did,
             vec![secrets.signing, secrets.key_agreement],
             vta_did,
             mediator_did,
+            options,
         )
         .await
     }
@@ -278,15 +343,36 @@ impl DIDCommSession {
         vta_did: &str,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::connect_on_with_options(
+            hub,
+            client_did,
+            private_key_multibase,
+            vta_did,
+            mediator_did,
+            ConnectOptions::default(),
+        )
+        .await
+    }
+
+    /// [`connect_on`](Self::connect_on) with [`ConnectOptions`].
+    pub async fn connect_on_with_options(
+        hub: &Arc<SessionHub>,
+        client_did: &str,
+        private_key_multibase: &str,
+        vta_did: &str,
+        mediator_did: &str,
+        options: ConnectOptions,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let seed = crate::did_key::decode_private_key_multibase(private_key_multibase)?;
         let secrets = crate::did_key::secrets_from_did_key(client_did, &seed)?;
 
-        Self::connect_with_secrets_on(
+        Self::connect_with_secrets_on_options(
             hub,
             client_did,
             vec![secrets.signing, secrets.key_agreement],
             vta_did,
             mediator_did,
+            options,
         )
         .await
     }
@@ -315,6 +401,25 @@ impl DIDCommSession {
         vta_did: &str,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::connect_with_secrets_options(
+            client_did,
+            secrets,
+            vta_did,
+            mediator_did,
+            ConnectOptions::default(),
+        )
+        .await
+    }
+
+    /// [`connect_with_secrets`](Self::connect_with_secrets) with
+    /// [`ConnectOptions`].
+    pub async fn connect_with_secrets_options(
+        client_did: &str,
+        secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
+        vta_did: &str,
+        mediator_did: &str,
+        options: ConnectOptions,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         // A private hub for this one identity — the shape this constructor has
         // always had, now expressed in terms of the shared machinery. Its
         // `shutdown()` tears the whole hub down, because nothing else uses it.
@@ -329,6 +434,7 @@ impl DIDCommSession {
             secrets,
             vta_did,
             mediator_did,
+            options,
         )
         .await
         .map_err(|e| e.to_string());
@@ -358,6 +464,27 @@ impl DIDCommSession {
         vta_did: &str,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::connect_with_secrets_on_options(
+            hub,
+            client_did,
+            secrets,
+            vta_did,
+            mediator_did,
+            ConnectOptions::default(),
+        )
+        .await
+    }
+
+    /// [`connect_with_secrets_on`](Self::connect_with_secrets_on) with
+    /// [`ConnectOptions`].
+    pub async fn connect_with_secrets_on_options(
+        hub: &Arc<SessionHub>,
+        client_did: &str,
+        secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
+        vta_did: &str,
+        mediator_did: &str,
+        options: ConnectOptions,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         Self::attach(
             hub,
             HubOwnership::Shared,
@@ -365,6 +492,7 @@ impl DIDCommSession {
             secrets,
             vta_did,
             mediator_did,
+            options,
         )
         .await
     }
@@ -392,10 +520,11 @@ impl DIDCommSession {
         secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
         vta_did: &str,
         mediator_did: &str,
+        options: ConnectOptions,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let identity = Arc::new(hub.attach(client_did, secrets, mediator_did).await?);
 
-        let outcome = Self::finish_connect(hub, &identity, ownership, vta_did)
+        let outcome = Self::finish_connect(hub, &identity, ownership, vta_did, options)
             .await
             .map_err(|e| e.to_string());
 
@@ -416,6 +545,7 @@ impl DIDCommSession {
         identity: &Arc<AttachedIdentity>,
         ownership: HubOwnership,
         vta_did: &str,
+        options: ConnectOptions,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let atm = hub.atm();
         let profile = &identity.profile;
@@ -426,8 +556,10 @@ impl DIDCommSession {
             .map_err(|e| format!("attached profile has no mediator: {e}"))?;
         let mediator_did = mediator_did.as_str();
 
-        // Flush stale messages from the inbox (accumulated between CLI runs)
-        {
+        // Flush stale messages from the inbox (accumulated between CLI runs),
+        // unless the caller keeps them (`ConnectOptions::flush_inbox`): a
+        // long-running session receives them on the live stream instead.
+        if options.flush_inbox {
             use affinidi_tdk::messaging::messages::Folder;
             match tokio::time::timeout(
                 MEDIATOR_OP_TIMEOUT,
@@ -1386,6 +1518,20 @@ impl DIDCommSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_connect_flushes_the_inbox() {
+        assert!(ConnectOptions::default().flush_inbox);
+    }
+
+    #[test]
+    fn keep_inbox_turns_the_flush_off() {
+        assert!(!ConnectOptions::keep_inbox().flush_inbox);
+        assert_eq!(
+            ConnectOptions::default().with_flush_inbox(false),
+            ConnectOptions::keep_inbox()
+        );
+    }
 
     fn guard(shutdown: &Arc<AtomicBool>) -> LeakGuard {
         LeakGuard {

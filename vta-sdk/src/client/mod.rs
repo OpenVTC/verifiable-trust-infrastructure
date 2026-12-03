@@ -673,11 +673,38 @@ impl VtaClient {
         mediator_did: &str,
         rest_url: Option<String>,
     ) -> Result<Self, VtaError> {
-        let session = crate::didcomm_session::DIDCommSession::connect(
+        Self::connect_didcomm_with_options(
             client_did,
             private_key_multibase,
             vta_did,
             mediator_did,
+            rest_url,
+            crate::didcomm_session::ConnectOptions::default(),
+        )
+        .await
+    }
+
+    /// [`connect_didcomm`](Self::connect_didcomm) with
+    /// [`ConnectOptions`](crate::didcomm_session::ConnectOptions): a
+    /// long-running session passes
+    /// [`ConnectOptions::keep_inbox`](crate::didcomm_session::ConnectOptions::keep_inbox)
+    /// so what was queued while it was away is delivered, not deleted. The same
+    /// [`shutdown`](Self::shutdown) contract applies.
+    #[cfg(feature = "session")]
+    pub async fn connect_didcomm_with_options(
+        client_did: &str,
+        private_key_multibase: &str,
+        vta_did: &str,
+        mediator_did: &str,
+        rest_url: Option<String>,
+        options: crate::didcomm_session::ConnectOptions,
+    ) -> Result<Self, VtaError> {
+        let session = crate::didcomm_session::DIDCommSession::connect_with_options(
+            client_did,
+            private_key_multibase,
+            vta_did,
+            mediator_did,
+            options,
         )
         .await
         .map_err(|e| VtaError::DidcommTransport(e.to_string()))?;
@@ -770,12 +797,37 @@ impl VtaClient {
         mediator_did: &str,
         rest_url: Option<String>,
     ) -> Result<Self, VtaError> {
-        let session = crate::didcomm_session::DIDCommSession::connect_on(
+        Self::connect_didcomm_on_with_options(
             hub,
             client_did,
             private_key_multibase,
             vta_did,
             mediator_did,
+            rest_url,
+            crate::didcomm_session::ConnectOptions::default(),
+        )
+        .await
+    }
+
+    /// [`connect_didcomm_on`](Self::connect_didcomm_on) with
+    /// [`ConnectOptions`](crate::didcomm_session::ConnectOptions).
+    #[cfg(feature = "session")]
+    pub async fn connect_didcomm_on_with_options(
+        hub: &std::sync::Arc<crate::session_hub::SessionHub>,
+        client_did: &str,
+        private_key_multibase: &str,
+        vta_did: &str,
+        mediator_did: &str,
+        rest_url: Option<String>,
+        options: crate::didcomm_session::ConnectOptions,
+    ) -> Result<Self, VtaError> {
+        let session = crate::didcomm_session::DIDCommSession::connect_on_with_options(
+            hub,
+            client_did,
+            private_key_multibase,
+            vta_did,
+            mediator_did,
+            options,
         )
         .await
         .map_err(|e| VtaError::DidcommTransport(e.to_string()))?;
@@ -819,14 +871,35 @@ impl VtaClient {
         mediator_did: &str,
         rest_url: Option<String>,
     ) -> Result<Self, VtaError> {
+        Self::connect_didcomm_bundle_with_options(
+            bundle,
+            vta_did,
+            mediator_did,
+            rest_url,
+            crate::didcomm_session::ConnectOptions::default(),
+        )
+        .await
+    }
+
+    /// [`connect_didcomm_bundle`](Self::connect_didcomm_bundle) with
+    /// [`ConnectOptions`](crate::didcomm_session::ConnectOptions).
+    #[cfg(feature = "session")]
+    pub async fn connect_didcomm_bundle_with_options(
+        bundle: &crate::did_secrets::DidSecretsBundle,
+        vta_did: &str,
+        mediator_did: &str,
+        rest_url: Option<String>,
+        options: crate::didcomm_session::ConnectOptions,
+    ) -> Result<Self, VtaError> {
         let secrets = crate::did_key::secrets_from_bundle(bundle)
             .map_err(|e| VtaError::DidcommTransport(e.to_string()))?;
 
-        let session = crate::didcomm_session::DIDCommSession::connect_with_secrets(
+        let session = crate::didcomm_session::DIDCommSession::connect_with_secrets_options(
             &bundle.did,
             secrets,
             vta_did,
             mediator_did,
+            options,
         )
         .await
         .map_err(|e| VtaError::DidcommTransport(e.to_string()))?;
@@ -852,15 +925,38 @@ impl VtaClient {
         mediator_did: &str,
         rest_url: Option<String>,
     ) -> Result<Self, VtaError> {
+        Self::connect_didcomm_bundle_on_with_options(
+            hub,
+            bundle,
+            vta_did,
+            mediator_did,
+            rest_url,
+            crate::didcomm_session::ConnectOptions::default(),
+        )
+        .await
+    }
+
+    /// [`connect_didcomm_bundle_on`](Self::connect_didcomm_bundle_on) with
+    /// [`ConnectOptions`](crate::didcomm_session::ConnectOptions).
+    #[cfg(feature = "session")]
+    pub async fn connect_didcomm_bundle_on_with_options(
+        hub: &std::sync::Arc<crate::session_hub::SessionHub>,
+        bundle: &crate::did_secrets::DidSecretsBundle,
+        vta_did: &str,
+        mediator_did: &str,
+        rest_url: Option<String>,
+        options: crate::didcomm_session::ConnectOptions,
+    ) -> Result<Self, VtaError> {
         let secrets = crate::did_key::secrets_from_bundle(bundle)
             .map_err(|e| VtaError::DidcommTransport(e.to_string()))?;
 
-        let session = crate::didcomm_session::DIDCommSession::connect_with_secrets_on(
+        let session = crate::didcomm_session::DIDCommSession::connect_with_secrets_on_options(
             hub,
             &bundle.did,
             secrets,
             vta_did,
             mediator_did,
+            options,
         )
         .await
         .map_err(|e| VtaError::DidcommTransport(e.to_string()))?;

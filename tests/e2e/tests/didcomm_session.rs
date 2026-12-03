@@ -17,7 +17,7 @@ use affinidi_messaging_test_mediator::TestMediator;
 use ed25519_dalek::SigningKey;
 use serde_json::json;
 use vta_sdk::did_key::ed25519_multibase_pubkey;
-use vta_sdk::didcomm_session::DIDCommSession;
+use vta_sdk::didcomm_session::{ConnectOptions, DIDCommSession};
 use vta_sdk::error::VtaError;
 
 mod common;
@@ -325,4 +325,99 @@ async fn connect_fails_with_invalid_private_key() {
         result.is_err(),
         "invalid private key must surface as an error"
     );
+}
+
+/// Send one message from a session for `sender` to `recipient`, while the
+/// recipient is not connected, so the mediator queues it in its inbox.
+async fn queue_for(
+    mediator: &TestMediator,
+    sender: &(String, String),
+    recipient: &str,
+    msg_type: &str,
+) {
+    let session = DIDCommSession::connect(&sender.0, &sender.1, recipient, mediator.did())
+        .await
+        .expect("the sender connects");
+    session
+        .send_one_way(recipient, msg_type, json!({ "queued": true }))
+        .await
+        .expect("the mediator accepts the message");
+    session.shutdown().await;
+    // Let the mediator store it before the recipient connects.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+/// `ConnectOptions::keep_inbox`: a long-running session receives what was
+/// queued for it before it connected, through the live stream (turning live
+/// delivery on delivers the queue), instead of the connect deleting it unread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keep_inbox_delivers_what_was_queued_before_connect() {
+    common::init_tracing();
+    let sender = did_key_from_seed(0x51);
+    let (recipient_did, recipient_priv) = did_key_from_seed(0x52);
+    let mediator = TestMediator::builder()
+        .local_did(sender.0.clone())
+        .local_did(recipient_did.clone())
+        .spawn()
+        .await
+        .expect("spawn test mediator");
+    const QUEUED: &str = "https://example.org/test/queued-while-away";
+    queue_for(&mediator, &sender, &recipient_did, QUEUED).await;
+
+    let session = DIDCommSession::connect_with_options(
+        &recipient_did,
+        &recipient_priv,
+        &sender.0,
+        mediator.did(),
+        ConnectOptions::keep_inbox(),
+    )
+    .await
+    .expect("the recipient connects");
+    let got = session
+        .receive_next(10)
+        .await
+        .expect("receive")
+        .expect("the queued message is delivered");
+    let msg: serde_json::Value = serde_json::from_str(&got).unwrap();
+    assert_eq!(msg["type"], QUEUED);
+    assert_eq!(msg["body"]["queued"], true);
+    session.shutdown().await;
+
+    mediator.shutdown();
+    mediator.join().await.expect("mediator joins cleanly");
+}
+
+/// The default connect still flushes the inbox, as a per-command CLI wants:
+/// what was queued before it connected is deleted, never delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_connect_still_flushes_the_inbox() {
+    common::init_tracing();
+    let sender = did_key_from_seed(0x53);
+    let (recipient_did, recipient_priv) = did_key_from_seed(0x54);
+    let mediator = TestMediator::builder()
+        .local_did(sender.0.clone())
+        .local_did(recipient_did.clone())
+        .spawn()
+        .await
+        .expect("spawn test mediator");
+    queue_for(
+        &mediator,
+        &sender,
+        &recipient_did,
+        "https://example.org/test/stale",
+    )
+    .await;
+
+    let session =
+        DIDCommSession::connect(&recipient_did, &recipient_priv, &sender.0, mediator.did())
+            .await
+            .expect("the recipient connects");
+    assert!(
+        session.receive_next(3).await.expect("receive").is_none(),
+        "the stale message was flushed, not delivered"
+    );
+    session.shutdown().await;
+
+    mediator.shutdown();
+    mediator.join().await.expect("mediator joins cleanly");
 }

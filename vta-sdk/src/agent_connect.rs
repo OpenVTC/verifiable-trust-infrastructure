@@ -228,6 +228,11 @@ pub struct AgentConnect {
     /// construction and token mode is REST by construction, so this only
     /// applies to the session rung. Defaults to [`TransportChoice::Auto`].
     pub transport: TransportChoice,
+    /// How the DIDComm rungs connect. The default flushes the mediator inbox
+    /// on connect, as a CLI wants; a long-running bridge (an agent's `serve`)
+    /// sets [`keep_inbox`](Self::keep_inbox), so messages queued while it was
+    /// away are delivered rather than deleted.
+    pub connect_options: crate::didcomm_session::ConnectOptions,
 }
 
 /// Written by hand so the agent private key and bearer token never reach a log: a derived `Debug` would print them.
@@ -248,6 +253,7 @@ impl std::fmt::Debug for AgentConnect {
             .field("service_name", &self.service_name)
             .field("sessions_dir", &self.sessions_dir)
             .field("transport", &self.transport)
+            .field("connect_options", &self.connect_options)
             .finish()
     }
 }
@@ -291,6 +297,20 @@ impl AgentConnect {
     /// Set the transport choice used by **session mode**.
     pub fn transport(mut self, transport: TransportChoice) -> Self {
         self.transport = transport;
+        self
+    }
+
+    /// Keep the mediator inbox on connect (the DIDComm rungs): messages queued
+    /// while the bridge was away are delivered to it rather than deleted. For
+    /// a long-running bridge; a CLI keeps the default flush.
+    pub fn keep_inbox(mut self) -> Self {
+        self.connect_options = crate::didcomm_session::ConnectOptions::keep_inbox();
+        self
+    }
+
+    /// Set how the DIDComm rungs connect.
+    pub fn connect_options(mut self, options: crate::didcomm_session::ConnectOptions) -> Self {
+        self.connect_options = options;
         self
     }
 
@@ -384,21 +404,23 @@ impl AgentConnect {
                 let bundle = load_bundle(raw)?;
                 let (vta_did, mediator_did) =
                     self.require_didcomm_targets("did:webvh (agent_secrets)")?;
-                VtaClient::connect_didcomm_bundle(
+                VtaClient::connect_didcomm_bundle_with_options(
                     &bundle,
                     &vta_did,
                     &mediator_did,
                     self.url.clone(),
+                    self.connect_options,
                 )
                 .await
             }
             ConnectMode::DidKey { .. } => {
-                VtaClient::connect_didcomm(
+                VtaClient::connect_didcomm_with_options(
                     self.agent_did.as_deref().expect("mode checked"),
                     self.agent_key.as_deref().expect("mode checked"),
                     self.vta_did.as_deref().expect("mode checked"),
                     self.mediator_did.as_deref().expect("mode checked"),
                     self.url.clone(),
+                    self.connect_options,
                 )
                 .await
             }
@@ -497,6 +519,17 @@ fn default_sessions_dir() -> Result<PathBuf, VtaError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bridge_flushes_by_default_and_keeps_the_inbox_when_asked() {
+        assert!(AgentConnect::default().connect_options.flush_inbox);
+        assert!(
+            !AgentConnect::default()
+                .keep_inbox()
+                .connect_options
+                .flush_inbox
+        );
+    }
 
     fn didkey() -> AgentConnect {
         AgentConnect::default()
