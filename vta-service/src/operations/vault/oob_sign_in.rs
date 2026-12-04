@@ -49,7 +49,26 @@
 //!
 //! The same grant `id` is never signed twice.
 //!
-//! # Both documents
+//! # `auth/signing-key/authorize/0.1` — only on the device's UV approval
+//!
+//! "Let this key sign as me at this community." The VTC enrols the key it
+//! names as a console key of the identity for up to 30 days, with no other
+//! evidence (`auth/signing-key/enroll/0.2` item 13), so it carries at least a
+//! grant's authority. Its producer MUST obtain the identity holder's agreement
+//! before signing (`authorize/0.1` producer item 3), and the VTA holds it to
+//! that as it holds a grant: a UV decision over the digest of exactly this
+//! unsigned document, by the same UV key and with the same kinds, and one
+//! signature per document `id`. Its payload is exactly the schema's, its
+//! `identityDid` is the persona, and the key it names is an Ed25519 `did:key`
+//! other than the persona's own.
+//!
+//! # The other signing door
+//!
+//! `keys/sign-document` signs any document whose `issuer` is the signer's DID,
+//! so it would sign these three documents with none of the checks above. It
+//! refuses them ([`gated_document_slug`]); a persona signs them here only.
+//!
+//! # Every gated document
 //!
 //! The caller is an enrolled, active device; `issuer` is the vault entry's
 //! principal (the persona's DID) and `recipient` is a DID the vault entry
@@ -99,6 +118,9 @@ use crate::store::KeyspaceHandle;
 pub const IDENTIFY_SLUG: &str = "auth/oob/identify";
 /// Registry slug of the document that lets a browser key act as the member.
 pub const GRANT_SLUG: &str = "auth/oob/grant";
+/// Registry slug of the document that lets a key enrol as a console key of the
+/// identity (`auth/signing-key/authorize/0.1`).
+pub const KEY_AUTHORIZE_SLUG: &str = "auth/signing-key/authorize";
 /// The `auth/oob` family. A persona signs only `identify` and `grant`; every
 /// other document of the family is the wallet's throwaway key's or the
 /// service's, and the vault refuses to sign one as a persona.
@@ -111,7 +133,7 @@ const DECISION_SLUG: &str = "task-consent/decision";
 /// the vault will sign is.
 pub const MAX_SKEW_SECS: i64 = 300;
 
-/// The framework members an `identify` or `grant` envelope may carry. No
+/// The framework members a gated envelope may carry. No
 /// `ext`, no `ceremony`, nothing a relying party would have to ignore.
 const ENVELOPE_MEMBERS: &[&str] = &[
     "id",
@@ -129,6 +151,21 @@ const ENVELOPE_MEMBERS: &[&str] = &[
 /// has been signed. Distinct from that keyspace's `pending:`, `grant:` and
 /// `wire:` rows.
 const GRANT_REPLAY_PREFIX: &str = "oob-grant:";
+
+/// Key prefix of the record that a key authorization `id` has been signed.
+const KEY_AUTHORIZATION_REPLAY_PREFIX: &str = "signing-key-authorization:";
+
+/// The members an `auth/signing-key/authorize/0.1` payload may carry
+/// (`additionalProperties: false`).
+const KEY_AUTHORIZATION_MEMBERS: &[&str] = &[
+    "signingKeyDid",
+    "identityDid",
+    "scope",
+    "deviceLabel",
+    "expiresAt",
+    "replaces",
+    "ext",
+];
 
 // ─── Wire types ─────────────────────────────────────────────────────────────
 
@@ -189,11 +226,13 @@ fn not_after_instant(not_after: u64) -> Option<chrono::DateTime<chrono::Utc>> {
 
 // ─── Outcome types ──────────────────────────────────────────────────────────
 
-/// Which of the two documents is being signed.
+/// Which gated document is being signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OobDocument {
     Identify,
     Grant,
+    /// `auth/signing-key/authorize/0.1`.
+    KeyAuthorization,
 }
 
 impl OobDocument {
@@ -201,6 +240,7 @@ impl OobDocument {
         match self {
             OobDocument::Identify => "vault.sign-trust-task.oob-identify",
             OobDocument::Grant => "vault.sign-trust-task.oob-grant",
+            OobDocument::KeyAuthorization => "vault.sign-trust-task.signing-key-authorize",
         }
     }
 }
@@ -229,6 +269,8 @@ pub struct UvApproval {
 pub struct OobAuthorization {
     pub document: OobDocument,
     pub envelope_id: String,
+    /// The sign-in's `requestId`; for a key authorization, the key it
+    /// authorizes (`signingKeyDid`).
     pub request_id: String,
     pub persona: String,
     pub recipient: String,
@@ -237,14 +279,16 @@ pub struct OobAuthorization {
     pub uv: Option<UvApproval>,
 }
 
-/// Why the vault refuses to sign an `identify` or a `grant`. Each maps onto a
+/// Why the vault refuses to sign an `identify`, a `grant` or a key
+/// authorization. Each maps onto a
 /// `vault/sign-trust-task:<code>` reject; the text names the rule, never key
 /// material. Non-exhaustive: the sign-in policy will gain refusals, and a
 /// caller must already carry a `_ =>` arm for the ones it does not know.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum OobError {
-    /// An `auth/oob/*` document other than `identify/0.1` and `grant/0.3`.
+    /// An `auth/oob/*` document other than `identify/0.1` and `grant/0.3`, or
+    /// an `auth/signing-key/authorize` other than 0.1.
     UnsupportedType,
     /// The envelope or payload is not exactly the schema's shape.
     DocumentInvalid(String),
@@ -261,7 +305,7 @@ pub enum OobError {
     /// Registering again cannot fix it (`device/register` refuses a second
     /// binding); an administrator re-provisions the device.
     DeviceDisabled,
-    /// A grant arrived without a UV decision.
+    /// A grant or key authorization arrived without a UV decision.
     UvRequired,
     /// The device has no UV key, so it cannot approve grants.
     NoUvKey,
@@ -281,7 +325,7 @@ pub enum OobError {
     UvDeclined,
     /// The phone was asked and did not answer in time.
     UvExpired,
-    /// This grant `id` has been signed before.
+    /// This grant or key authorization `id` has been signed before.
     Replayed,
     /// The persona's DID document does not authorise the signing key for
     /// `assertionMethod`, so the service could not accept the grant.
@@ -302,7 +346,9 @@ impl OobError {
         match self {
             OobError::UnsupportedType => (
                 "oobUnsupportedType",
-                "a persona signs only auth/oob/identify/0.1 and auth/oob/grant/0.3".into(),
+                "a persona signs only auth/oob/identify/0.1, auth/oob/grant/0.3 and \
+                 auth/signing-key/authorize/0.1 of these families"
+                    .into(),
             ),
             OobError::DocumentInvalid(why) => ("oobDocumentInvalid", why.clone()),
             OobError::IssuerNotPrincipal => (
@@ -332,7 +378,8 @@ impl OobError {
             OobError::UvRequired => (
                 "oobUvRequired",
                 format!(
-                    "a grant is signed only with the device's UV approval under ext.{EXT_UV_CONSENT}"
+                    "a grant or key authorization is signed only with the device's UV approval \
+                     under ext.{EXT_UV_CONSENT}"
                 ),
             ),
             OobError::NoUvKey => (
@@ -368,7 +415,7 @@ impl OobError {
             ),
             OobError::Replayed => (
                 "oobGrantReplayed",
-                "this grant id has already been signed; build a new grant".into(),
+                "this document id has already been signed; build a new document".into(),
             ),
             OobError::AssertionMethodMissing => (
                 "oobAssertionMethodMissing",
@@ -430,14 +477,19 @@ pub trait RemoteApproval: Send + Sync {
 /// What the phone is told about the sign-in it is asked to approve.
 #[derive(Debug, Clone)]
 pub struct RemoteAsk {
-    /// The grant's `origin`: the community's site.
+    /// The grant's `origin`: the community's site. For a key authorization,
+    /// the community's DID.
     pub origin: String,
     /// The browser device's display name.
     pub device_name: String,
     /// The persona signing in.
     pub persona: String,
-    /// The grant's `sessionEndsAt` (unix seconds).
+    /// The grant's `sessionEndsAt` (unix seconds); for a key authorization,
+    /// the end of the key's enrolment as asked.
     pub not_after: u64,
+    /// `Some` for a key authorization: the key it lets sign as the persona.
+    /// `origin` is then the community the authorization is addressed to.
+    pub authorized_did: Option<String>,
 }
 
 /// What [`authorize`] reads.
@@ -480,6 +532,14 @@ pub fn classify(envelope: &Value) -> Result<Option<OobDocument>, OobError> {
     let grant = TypeUri::canonical(GRANT_SLUG, 0, 3).ok();
     let on_registry = TypeUri::canonical(type_uri.slug(), type_uri.major(), type_uri.minor())
         .is_ok_and(|c| c == type_uri.bare());
+    if on_registry && type_uri.slug() == KEY_AUTHORIZE_SLUG {
+        let authorize = TypeUri::canonical(KEY_AUTHORIZE_SLUG, 0, 1).ok();
+        return if authorize.as_ref() == Some(&type_uri) {
+            Ok(Some(OobDocument::KeyAuthorization))
+        } else {
+            Err(OobError::UnsupportedType)
+        };
+    }
     if !on_registry || !type_uri.slug().starts_with(FAMILY_PREFIX) {
         return Ok(None);
     }
@@ -490,6 +550,24 @@ pub fn classify(envelope: &Value) -> Result<Option<OobDocument>, OobError> {
     } else {
         Err(OobError::UnsupportedType)
     }
+}
+
+/// The slug of a document `keys/sign-document` must not sign, when `document`
+/// is one: an `auth/oob/identify`, an `auth/oob/grant` or an
+/// `auth/signing-key/authorize`, of any version and under any registry host.
+///
+/// Each carries the member's authority, and a persona signs one only through
+/// `vault/sign-trust-task`, where [`authorize`] holds it to the member's
+/// approval. Matched by slug, not by exact Type URI, so that no spelling of
+/// one reaches the general signer.
+pub fn gated_document_slug(document: &Value) -> Option<&'static str> {
+    let type_uri = document
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(|t| t.parse::<TypeUri>().ok())?;
+    [IDENTIFY_SLUG, GRANT_SLUG, KEY_AUTHORIZE_SLUG]
+        .into_iter()
+        .find(|slug| type_uri.slug() == *slug)
 }
 
 /// The digest a UV decision must approve: SHA-256 over the RFC 8785 (JCS)
@@ -598,10 +676,11 @@ pub async fn authorize(
             let p = GrantFields::read(payload)?;
             check_grant(&p, now)?;
             let grant_ctx = GrantContext {
-                envelope_id: &envelope_id,
+                replay_key: grant_replay_key(&envelope_id),
                 persona: &principal,
                 origin: &p.origin,
                 not_after: p.not_after,
+                authorized_did: None,
             };
             let uv = verify_uv_decision(
                 deps,
@@ -614,19 +693,7 @@ pub async fn authorize(
             )
             .await?;
             check_assertion_method(deps, &principal, secret).await?;
-            // Spend the phone's approval only now that nothing else refuses:
-            // single use, and never burnt by a refusal above.
-            if let Some((type_uri, digest)) = &uv.remote_grant {
-                let now_s = u64::try_from(now.timestamp()).unwrap_or(0);
-                if consent::consume_grant(deps.task_consent_ks, device_did, type_uri, digest, now_s)
-                    .await?
-                    .is_none()
-                {
-                    return Err(OobError::UvInvalid(
-                        "this phone approval has already been used".into(),
-                    ));
-                }
-            }
+            spend_remote_approval(deps, device_did, &uv, now).await?;
             // Last, so a refusal above never burns the id. One signature per
             // grant id, ever (base design §11 item 3).
             let marker = json!({
@@ -642,6 +709,37 @@ pub async fn authorize(
                 return Err(OobError::Replayed);
             }
             (p.request_id.to_string(), Some(uv))
+        }
+        OobDocument::KeyAuthorization => {
+            let terms = check_key_authorization(&payload, &principal, now)?;
+            let ctx = GrantContext {
+                replay_key: key_authorization_replay_key(&envelope_id),
+                persona: &principal,
+                origin: recipient,
+                not_after: terms.not_after(obj, now),
+                authorized_did: Some(&terms.signing_key_did),
+            };
+            let uv =
+                verify_uv_decision(deps, device_did, binding, envelope, payload_ext, &ctx, now)
+                    .await?;
+            spend_remote_approval(deps, device_did, &uv, now).await?;
+            // Last, so a refusal above never burns the id. One signature per
+            // authorization id, ever.
+            let marker = json!({
+                "authorizationId": envelope_id,
+                "signingKeyDid": terms.signing_key_did,
+                "digest": uv.digest,
+                "device": device_did,
+                "signedAt": now.to_rfc3339(),
+            });
+            if !deps
+                .task_consent_ks
+                .insert_if_absent(ctx.replay_key, &marker)
+                .await?
+            {
+                return Err(OobError::Replayed);
+            }
+            (terms.signing_key_did, Some(uv))
         }
     };
 
@@ -665,12 +763,140 @@ fn grant_replay_key(envelope_id: &str) -> String {
     )
 }
 
-/// What the UV check needs to know about the grant beyond its digest.
+/// Spend the phone's approval, where `uv` is one, only once nothing else
+/// refuses: single use, and never burnt by a refusal before it.
+async fn spend_remote_approval(
+    deps: &OobDeps<'_>,
+    device_did: &str,
+    uv: &UvApproval,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), OobError> {
+    if let Some((type_uri, digest)) = &uv.remote_grant {
+        let now_s = u64::try_from(now.timestamp()).unwrap_or(0);
+        if consent::consume_grant(deps.task_consent_ks, device_did, type_uri, digest, now_s)
+            .await?
+            .is_none()
+        {
+            return Err(OobError::UvInvalid(
+                "this phone approval has already been used".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The replay marker's key for key authorization `id`.
+fn key_authorization_replay_key(envelope_id: &str) -> String {
+    format!(
+        "{KEY_AUTHORIZATION_REPLAY_PREFIX}{}",
+        hex::encode(Sha256::digest(envelope_id.as_bytes()))
+    )
+}
+
+/// What the UV check needs to know about the document beyond its digest.
 struct GrantContext<'a> {
-    envelope_id: &'a str,
+    /// The replay marker this document's `id` would leave once signed.
+    replay_key: String,
     persona: &'a str,
+    /// A grant's `origin`; for a key authorization, the community it is
+    /// addressed to.
     origin: &'a str,
+    /// Until when the approval asked of a phone may be answered, and what it
+    /// shows: a grant's `sessionEndsAt`, or a key authorization's end.
     not_after: u64,
+    /// For a key authorization, the key it lets sign as the persona.
+    authorized_did: Option<&'a str>,
+}
+
+/// The terms of an `auth/signing-key/authorize/0.1` the vault will sign.
+struct KeyAuthorizationTerms {
+    signing_key_did: String,
+    /// `payload.expiresAt`, the enrolment's requested end, as epoch seconds.
+    key_expires_at: Option<u64>,
+}
+
+impl KeyAuthorizationTerms {
+    /// What a phone is shown as the end: the enrolment's requested end, else
+    /// the document's own `expiresAt`, else the remote approval window.
+    fn not_after(
+        &self,
+        envelope: &serde_json::Map<String, Value>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> u64 {
+        let now_s = u64::try_from(now.timestamp()).unwrap_or(0);
+        self.key_expires_at
+            .or_else(|| {
+                envelope
+                    .get("expiresAt")
+                    .and_then(Value::as_str)
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .and_then(|t| u64::try_from(t.timestamp()).ok())
+            })
+            .unwrap_or(now_s + REMOTE_WINDOW_SECS)
+    }
+}
+
+/// `auth/signing-key/authorize/0.1`'s payload, exactly: the schema's members
+/// only, `identityDid` the persona (producer item 1), an Ed25519 `did:key` to
+/// enrol that is not the persona itself, a scope, and an `expiresAt` that has
+/// not passed.
+fn check_key_authorization(
+    payload: &Value,
+    principal: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<KeyAuthorizationTerms, OobError> {
+    let invalid = |why: &str| OobError::DocumentInvalid(why.to_string());
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| invalid("authorize payload must be an object"))?;
+    if let Some(extra) = obj
+        .keys()
+        .find(|k| !KEY_AUTHORIZATION_MEMBERS.contains(&k.as_str()))
+    {
+        return Err(OobError::DocumentInvalid(format!(
+            "authorize payload member '{extra}' is not allowed"
+        )));
+    }
+    let str_member = |k: &str| obj.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+    if str_member("identityDid") != Some(principal) {
+        return Err(invalid("identityDid must equal the envelope's issuer"));
+    }
+    let signing_key_did = str_member("signingKeyDid")
+        .filter(|k| is_ed25519_did_key(k))
+        .ok_or_else(|| invalid("signingKeyDid must be an Ed25519 did:key"))?;
+    if signing_key_did == principal {
+        return Err(invalid("a key cannot be authorized to act as itself"));
+    }
+    if str_member("scope").is_none() {
+        return Err(invalid("scope must be a non-empty string"));
+    }
+    for member in ["deviceLabel", "replaces"] {
+        if obj.get(member).is_some_and(|v| !v.is_string()) {
+            return Err(OobError::DocumentInvalid(format!(
+                "{member} must be a string"
+            )));
+        }
+    }
+    if obj.get("ext").is_some_and(|v| !v.is_object()) {
+        return Err(invalid("ext must be an object"));
+    }
+    let key_expires_at = match obj.get("expiresAt") {
+        None => None,
+        Some(v) => {
+            let t = v
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .ok_or_else(|| invalid("expiresAt must be an RFC 3339 timestamp"))?;
+            if t.with_timezone(&chrono::Utc) <= now {
+                return Err(invalid("expiresAt is in the past"));
+            }
+            u64::try_from(t.timestamp()).ok()
+        }
+    };
+    Ok(KeyAuthorizationTerms {
+        signing_key_did: signing_key_did.to_string(),
+        key_expires_at,
+    })
 }
 
 /// The entry's device binding, if it is enrolled and active.
@@ -1101,10 +1327,7 @@ async fn remote_approval(
         consent::discard_grant(ks, device_did, &internal).await?;
     }
 
-    let replayed = ks
-        .get_raw(grant_replay_key(grant.envelope_id))
-        .await?
-        .is_some();
+    let replayed = ks.get_raw(grant.replay_key.clone()).await?.is_some();
     if let Some(mark) = consent::get_bound_mark(ks, device_did, &internal).await? {
         if mark.denied {
             return Err(OobError::UvDeclined);
@@ -1161,6 +1384,7 @@ async fn remote_approval(
         device_name: binding.display_name.clone(),
         persona: grant.persona.to_string(),
         not_after: grant.not_after,
+        authorized_did: grant.authorized_did.map(str::to_string),
     };
     if let Err(e) = port.ask(&pending, &ask).await {
         // Nobody was asked: withdraw the question so the next poll raises it
@@ -1336,8 +1560,9 @@ pub fn check_document_assertion_method(
 
 // ─── Audit ──────────────────────────────────────────────────────────────────
 
-/// Record the signature: the device, the persona, the `requestId` and, for a
-/// grant, the UV decision (base design §11 item 7). A write that fails is
+/// Record the signature: the device, the persona, the `requestId` (for a key
+/// authorization, the `signingKeyDid`) and, for a grant or a key
+/// authorization, the UV decision (base design §11 item 7). A write that fails is
 /// returned, and the caller withholds the signature: a sign-in the audit trail
 /// cannot show did not happen.
 pub async fn record_signature(
@@ -1347,9 +1572,12 @@ pub async fn record_signature(
     channel: &str,
     auth: &OobAuthorization,
 ) -> Result<(), AppError> {
-    let detail = json!({
+    let subject = match auth.document {
+        OobDocument::KeyAuthorization => "signingKeyDid",
+        OobDocument::Identify | OobDocument::Grant => "requestId",
+    };
+    let mut detail = json!({
         "envelopeId": auth.envelope_id,
-        "requestId": auth.request_id,
         "persona": auth.persona,
         "recipient": auth.recipient,
         "device": auth.device_did,
@@ -1361,8 +1589,9 @@ pub async fn record_signature(
             "decisionId": uv.decision_id,
             "digest": uv.digest,
         })),
-    })
-    .to_string();
+    });
+    detail[subject] = json!(auth.request_id);
+    let detail = detail.to_string();
     crate::audit::record_with_detail(
         audit,
         auth.document.audit_action(),

@@ -15,6 +15,25 @@ grant digest `D` is SHA-256 over the RFC 8785 form of the unsigned grant, as a
 multibase multihash (`grant_digest`); a decision approves it with
 `payloadDigest == challenge == D`.
 
+## The console-key authorization
+
+`auth/signing-key/authorize/0.1` ("let this key sign as me at this community")
+enrols a console key of the identity for up to 30 days, so the vault holds it
+to the grant's rule: the same UV decision over the digest of exactly that
+unsigned document (any of the five kinds), one signature per document `id`,
+and a payload that is exactly the schema's, with `identityDid` the persona and
+an Ed25519 `did:key` other than the persona to enrol. A `remoteApprover` phone
+is shown the key's fingerprint, the community and the end of the enrolment.
+Its refusals use the sign-in codes (`oobUvRequired`, `oobUvPending`,
+`oobGrantReplayed`, …), so a wallet handles both the same way.
+
+## No other door
+
+`keys/sign-document` signs any document whose `issuer` is the signer's DID, so
+it refuses these three documents in every version and registry spelling
+(`permissionDenied`), as does `keys/derive-and-sign-document`. A persona signs
+them through `vault/sign-trust-task` only.
+
 ## The five kinds
 
 | Kind | Who holds it | Approval (`org.openvtc.uv-consent`) | What makes it user verification |

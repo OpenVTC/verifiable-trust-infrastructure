@@ -43,6 +43,8 @@ const HEARTBEAT: &str = "https://trusttasks.org/spec/device/heartbeat/0.3";
 const IDENTIFY: &str = "https://trusttasks.org/spec/auth/oob/identify/0.1";
 const GRANT: &str = "https://trusttasks.org/spec/auth/oob/grant/0.3";
 const DECISION: &str = "https://trusttasks.org/spec/task-consent/decision/0.2";
+const AUTHORIZE: &str = "https://trusttasks.org/spec/auth/signing-key/authorize/0.1";
+const SIGN_DOCUMENT: &str = "https://trusttasks.org/spec/keys/sign-document/0.1";
 const REQUEST_ID: &str = "q1w2e3r4t5y6u7i8o9p0aA";
 const RP_ID: &str = "abcdefghijklmnopabcdefghijklmnop";
 const ORIGIN: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
@@ -63,6 +65,8 @@ struct App {
     router: axum::Router,
     token: String,
     principal: String,
+    /// The persona's signing key.
+    key_id: String,
     vta_did: String,
     ctx: TestAppContext,
 }
@@ -118,6 +122,7 @@ async fn app(uv_key: Option<Value>) -> App {
         router,
         token,
         principal: String::new(),
+        key_id: String::new(),
         vta_did: ctx.vta_did.clone(),
         ctx,
     };
@@ -166,10 +171,11 @@ async fn app(uv_key: Option<Value>) -> App {
         },
         secret: VaultSecret::DidSelfIssued {
             did: principal.clone(),
-            signing_key_id: key_id,
+            signing_key_id: key_id.clone(),
             secure_notes: None,
         },
     };
+    app.key_id = key_id;
     put_stored_vault_entry(&app.ctx.vault_ks, &entry)
         .await
         .expect("seed the persona entry");
@@ -1829,4 +1835,126 @@ async fn only_the_named_phone_approving_this_grant_counts() {
         }
     }
     assert_eq!(signed, 1, "exactly the approved grant is signed");
+}
+
+// ─── auth/signing-key/authorize ─────────────────────────────────────────────
+
+/// An `auth/signing-key/authorize/0.1` enrolling `k_b()` as a console key of
+/// the persona at the VTC.
+fn key_authorization(app: &App) -> Value {
+    json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": AUTHORIZE,
+        "issuer": app.principal,
+        "recipient": VTC,
+        "issuedAt": now(),
+        "expiresAt": (chrono::Utc::now() + chrono::TimeDelta::minutes(5))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "payload": {
+            "signingKeyDid": k_b(),
+            "identityDid": app.principal,
+            "scope": "console",
+            "deviceLabel": "Work laptop",
+            "expiresAt": (chrono::Utc::now() + chrono::TimeDelta::days(14))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        },
+    })
+}
+
+/// The authorization that enrols a console key carries at least a grant's
+/// authority, so the vault holds it to the same rule: never signed without
+/// the device's UV approval of exactly this document.
+#[tokio::test]
+async fn a_key_authorization_needs_a_uv_decision() {
+    let app = app(Some(Value::Null)).await;
+    let (s, b) = sign(&app, &key_authorization(&app), None).await;
+    assert_refused(s, &b, "oobNoUvKey");
+
+    let uv = hardware_key(0x61);
+    let app = app_with_hardware(&uv).await;
+    let (s, b) = sign(&app, &key_authorization(&app), None).await;
+    assert_refused(s, &b, "oobUvRequired");
+
+    // An approval of another document does not carry over.
+    let other = key_authorization(&app);
+    let d = hardware_decision(&app, &uv, &other).await;
+    let (s, b) = sign(&app, &key_authorization(&app), Some(d)).await;
+    assert_refused(s, &b, "oobUvInvalid");
+}
+
+#[tokio::test]
+async fn a_key_authorization_approved_by_the_uv_key_is_signed_once() {
+    let uv = hardware_key(0x62);
+    let app = app_with_hardware(&uv).await;
+    let a = key_authorization(&app);
+    let d = hardware_decision(&app, &uv, &a).await;
+    let (s, b) = sign(&app, &a, Some(d)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b["payload"]["signedEnvelope"]["proof"].is_object(), "{b}");
+
+    let d2 = hardware_decision(&app, &uv, &a).await;
+    let (s, b) = sign(&app, &a, Some(d2)).await;
+    assert_refused(s, &b, "oobGrantReplayed");
+}
+
+#[tokio::test]
+async fn a_key_authorization_must_be_exactly_the_schemas_and_the_personas() {
+    let uv = hardware_key(0x63);
+    let app = app_with_hardware(&uv).await;
+    let approved = |doc: Value| {
+        let app = &app;
+        let uv = &uv;
+        async move {
+            let d = hardware_decision(app, uv, &doc).await;
+            sign(app, &doc, Some(d)).await
+        }
+    };
+
+    let mut extra = key_authorization(&app);
+    extra["payload"]["role"] = json!("admin");
+    let (s, b) = approved(extra).await;
+    assert_refused(s, &b, "oobDocumentInvalid");
+
+    let mut another = key_authorization(&app);
+    another["payload"]["identityDid"] = json!(k_a());
+    let (s, b) = approved(another).await;
+    assert_refused(s, &b, "oobDocumentInvalid");
+
+    let mut itself = key_authorization(&app);
+    itself["payload"]["signingKeyDid"] = json!(app.principal);
+    let (s, b) = approved(itself).await;
+    assert_refused(s, &b, "oobDocumentInvalid");
+
+    let mut later = key_authorization(&app);
+    later["type"] = json!("https://trusttasks.org/spec/auth/signing-key/authorize/0.2");
+    let (s, b) = approved(later).await;
+    assert_refused(s, &b, "oobUnsupportedType");
+
+    let mut elsewhere = key_authorization(&app);
+    elsewhere["recipient"] = json!("did:web:other.example");
+    let (s, b) = approved(elsewhere).await;
+    assert_refused(s, &b, "oobRecipientNotTarget");
+}
+
+/// The general document signer is not a way around the approval: it refuses
+/// a grant and a key authorization the persona could sign there by `issuer`.
+#[tokio::test]
+async fn keys_sign_document_does_not_sign_a_grant_or_a_key_authorization() {
+    let uv = hardware_key(0x64);
+    let app = app_with_hardware(&uv).await;
+    let key_id = app.key_id.clone();
+    for document in [grant(&app), key_authorization(&app)] {
+        let (s, b) = call(
+            &app,
+            SIGN_DOCUMENT,
+            json!({ "keyId": key_id, "document": document }),
+        )
+        .await;
+        let text = b.to_string();
+        assert!(
+            s != StatusCode::OK || !text.contains("\"proof\""),
+            "signed: {text}"
+        );
+        assert!(text.contains("permissionDenied"), "{text}");
+    }
 }
