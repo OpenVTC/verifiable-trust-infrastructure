@@ -2,6 +2,17 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.25.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-v0.25.0...vti-specs-v0.25.1) — 2026-12-04
+
+
+### Fixed
+
+- **specs**: Require vti-specs-rooms 0.13.1, which the rooms chain 0.3 types first ship in ([#3021](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3021))
+
+vti-specs 0.25 re-exports vti_specs_rooms::rooms, and vta-sdk 0.102 names rooms::keys::chain::v0_3 through it; vti-rooms names rooms::epoch::chain::v0_3 directly. Both modules first shipped in vti-specs-rooms 0.13.1 ([#2994](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2994)), but both crates required ^0.13, so a lock holding 0.13.0 satisfied the requirement and failed to compile (unresolved import chain::v0_3). Seen adopting vta-sdk 0.102 in the mediator, where the fix was a manual cargo update -p vti-specs-rooms. The workspace lock is already on 0.13.1 and does not change.
+
+
+
 ## [0.25.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-v0.24.0...vti-specs-v0.25.0) — 2026-12-03
 
 
