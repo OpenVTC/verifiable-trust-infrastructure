@@ -9,30 +9,66 @@
 // operation, and sends the **identical** signed document again (the gesture is
 // bound to it; a freshly signed one would be a second act). See
 // `lib/bound-step-up.ts`.
+//
+// When nothing here can answer — no passkey, no wallet plugin — but the
+// refusal carries a hand-off, the confirmation shows the subject a `step-up`
+// link for their phone's wallet instead (VTI-LNK-125 – 131), and its button
+// sends the identical document again once they have approved there.
+
+import { createElement, type ReactNode } from "react";
+
+import { StepUpHandoffMessage } from "@/components/StepUpHandoff";
 
 import { postSignedDocument, postSignedTrustTask, type ApiError } from "./api";
 import {
+  answerableAtAll,
   answerStepUp,
   approverAnswerableHere,
   operationOf,
+  stepUpLinkOf,
   stepUpRequestOf,
+  type StepUpLink,
   type StepUpRequest,
 } from "./bound-step-up";
-import type { ConsoleSigningKey } from "./console-key";
+import type { ConsoleSigningKey, SignedTrustTaskDocument } from "./console-key";
 
-/** Ask the operator to confirm the gesture `req` asks for. */
-export type ConfirmGesture = (req: StepUpRequest) => Promise<boolean>;
+/** The phone hand-off a confirmation shows instead of asking for a gesture
+ *  here: the `step-up` link, and whether a re-send already found nothing
+ *  approved. */
+export interface HandoffPrompt {
+  link: StepUpLink;
+  again: boolean;
+}
+
+/** Ask the operator to confirm the gesture `req` asks for — or, with
+ *  `handoff`, to approve it in their wallet and then continue. */
+export type ConfirmGesture = (req: StepUpRequest, handoff?: HandoffPrompt) => Promise<boolean>;
 
 /**
  * A [`ConfirmGesture`] from the console's confirm dialog (`useConfirm`). Its
  * button is the click the passkey ceremony runs in.
  */
 export function gestureFromConfirm(
-  confirm: (options: { title: string; message?: string; confirmLabel?: string }) => Promise<boolean>,
+  confirm: (options: {
+    title: string;
+    message?: ReactNode;
+    confirmLabel?: string;
+    cancelLabel?: string;
+  }) => Promise<boolean>,
 ): ConfirmGesture {
-  return (req) =>
+  return (req, handoff) =>
     confirm(
-      approverAnswerableHere(req)
+      handoff
+        ? {
+            title: "Approve in your wallet",
+            message: createElement(StepUpHandoffMessage, {
+              reason: req.reason,
+              link: handoff.link,
+              again: handoff.again,
+            }),
+            confirmLabel: "I've approved it — continue",
+          }
+        : approverAnswerableHere(req)
         ? {
             title: "Confirm with your step-up approver",
             message: req.reason,
@@ -68,11 +104,43 @@ export async function postSignedWithStepUp<T>(
     const req = stepUpRequestOf(e);
     const document = (e as ApiError | null)?.document;
     if (!req || !document) throw e;
+    if (!answerableAtAll(req, operationOf(document))) {
+      const link = await stepUpLinkOf(e);
+      if (link) return handOffToWallet<T>(document, req, link, confirmGesture);
+    }
     if (!(await confirmGesture(req))) throw new GestureDeclinedError();
     // The operation travels with the answer so a step-up approver can
     // recompute `boundTo` from the bytes the VTC will execute.
     await answerStepUp(req, undefined, operationOf(document));
     return postSignedDocument<T>(document);
+  }
+}
+
+/**
+ * The subject approves on their phone: show the `step-up` link, and on
+ * "continue" send the **identical** document again. Until the wallet has
+ * answered, the VTC refuses that re-send with a fresh step-up and hand-off
+ * (the old one stays answerable until it expires, VTI-LNK-125); show the new
+ * link and wait again. Anything else the re-send raises — a parked action, a
+ * refusal of the act itself — is the caller's, as from the passkey path.
+ */
+async function handOffToWallet<T>(
+  document: SignedTrustTaskDocument,
+  req: StepUpRequest,
+  link: StepUpLink,
+  confirmGesture: ConfirmGesture,
+): Promise<T> {
+  let current = { req, prompt: { link, again: false } };
+  for (;;) {
+    if (!(await confirmGesture(current.req, current.prompt))) throw new GestureDeclinedError();
+    try {
+      return await postSignedDocument<T>(document);
+    } catch (e) {
+      const next = stepUpRequestOf(e);
+      const nextLink = next ? await stepUpLinkOf(e) : null;
+      if (!next || !nextLink) throw e;
+      current = { req: next, prompt: { link: nextLink, again: true } };
+    }
   }
 }
 

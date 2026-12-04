@@ -781,6 +781,15 @@ const SIGNED_DOCUMENT_TYPES: &[&str] = &[
 const SIOP_BODY_DISCRIMINATOR_TYPES: &[&str] =
     &["https://trusttasks.org/spec/auth/authenticate/0.3"];
 
+/// Named by the console but never sent by it: the task a step-up hand-off
+/// names (`details.stepUpHandoff.show`, VTI-LNK-125 – 131). The console checks
+/// a refusal's hand-off against it before showing the `step-up` link
+/// (`admin-ui/src/lib/bound-step-up.ts`), and the subject's **wallet** is what
+/// sends it, to the spine. So it is dispatched there, and the console only
+/// compares against it.
+const HANDOFF_NAMED_TYPES: &[&str] =
+    &["https://trusttasks.org/spec/auth/step-up/requests/show/0.1"];
+
 /// Document types the console builds only to embed in another document, never
 /// to send on their own: the wallet-signed `auth/signing-key/authorize/0.1`
 /// carried as `enroll/0.2`'s `authorization`. Neither a route nor the spine
@@ -1411,12 +1420,25 @@ fn every_admin_ui_task_is_enforced_by_a_route() {
              builds it — remove it from EMBEDDED_DOCUMENT_TYPES"
         );
     }
+    for uri in HANDOFF_NAMED_TYPES {
+        assert!(
+            dispatched.contains(uri),
+            "the console names `{uri}` as the task a step-up hand-off points a wallet at, but \
+             the spine does not dispatch it — the wallet would read a hand-off nobody answers"
+        );
+        assert!(
+            sent.contains(*uri),
+            "`{uri}` is allowlisted as a hand-off task the console names but it no longer \
+             does — remove it from HANDOFF_NAMED_TYPES"
+        );
+    }
     let documents: BTreeSet<String> = SIGNED_DOCUMENT_TYPES
         .iter()
         .chain(SPINE_DOCUMENT_TYPES)
         .chain(FEATURE_GATED_DOCUMENT_TYPES.iter().map(|(uri, _)| uri))
         .chain(EMBEDDED_DOCUMENT_TYPES)
         .chain(SIOP_BODY_DISCRIMINATOR_TYPES)
+        .chain(HANDOFF_NAMED_TYPES)
         .map(|u| u.to_string())
         .collect();
 

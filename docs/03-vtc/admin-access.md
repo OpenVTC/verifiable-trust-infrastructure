@@ -479,6 +479,17 @@ must come from the actor's **own additional factor**, one of:
   wallet administrator, who has no passkey at this VTC, steps up
   (VTI-APV-015).
 
+  When the approver is in a wallet **app on the administrator's phone**
+  rather than the browser plugin, the refusal also carries a hand-off
+  (`details.stepUpHandoff`, VTI-LNK-125 – 131). The console shows a
+  `step-up` code in the confirmation; the wallet scans it, reads the step-up
+  and the operation from the community (`auth/step-up/requests/show/0.1`),
+  shows the administrator what will be done and answers as them. The
+  administrator then chooses **I've approved it — continue**, and the console
+  sends the identical document again. If nothing has been approved yet, the
+  VTC refuses that again with a fresh hand-off and the console shows the new
+  code. A code works for at most 300 seconds.
+
 The refusal says which the VTC will take (`accepts`). Once an administrator
 holds a dedicated step-up factor — an approver or a step-up passkey — their
 ordinary session passkeys stop counting for step-up. An administrator who
