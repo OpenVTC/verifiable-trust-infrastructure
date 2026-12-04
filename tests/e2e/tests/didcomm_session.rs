@@ -13,7 +13,7 @@
 
 use std::time::Duration;
 
-use affinidi_messaging_test_mediator::TestMediator;
+use affinidi_messaging_test_mediator::{TestMediator, TestMediatorHandle};
 use ed25519_dalek::SigningKey;
 use serde_json::json;
 use vta_sdk::did_key::ed25519_multibase_pubkey;
@@ -330,7 +330,7 @@ async fn connect_fails_with_invalid_private_key() {
 /// Send one message from a session for `sender` to `recipient`, while the
 /// recipient is not connected, so the mediator queues it in its inbox.
 async fn queue_for(
-    mediator: &TestMediator,
+    mediator: &TestMediatorHandle,
     sender: &(String, String),
     recipient: &str,
     msg_type: &str,
@@ -400,22 +400,22 @@ async fn the_default_connect_still_flushes_the_inbox() {
         .spawn()
         .await
         .expect("spawn test mediator");
-    queue_for(
-        &mediator,
-        &sender,
-        &recipient_did,
-        "https://example.org/test/stale",
-    )
-    .await;
+    const STALE: &str = "https://example.org/test/stale";
+    queue_for(&mediator, &sender, &recipient_did, STALE).await;
 
     let session =
         DIDCommSession::connect(&recipient_did, &recipient_priv, &sender.0, mediator.did())
             .await
             .expect("the recipient connects");
-    assert!(
-        session.receive_next(3).await.expect("receive").is_none(),
-        "the stale message was flushed, not delivered"
-    );
+    // Only the stale message counts. Mediator 0.60 answers the live-delivery
+    // switch with a `messagepickup/3.0/status` frame (`message_count: 0` — the
+    // flush emptied the inbox), and that is not the message being flushed.
+    while let Some(frame) = session.receive_next(3).await.expect("receive") {
+        assert!(
+            !frame.contains(STALE),
+            "the stale message was flushed, not delivered: {frame}"
+        );
+    }
     session.shutdown().await;
 
     mediator.shutdown();

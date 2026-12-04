@@ -48,14 +48,27 @@ security key, password managers that offer passkeys without PRF).
 ```
 
 The browser derives `K = PBKDF2-HMAC-SHA256(utf8(NFC(pin)), salt, iterations,
-32)` and sends `verifier = K`. The VTA refuses `iterations` outside
-600 000..10 000 000, a salt outside 16..64 bytes, a verifier that is not 32
-bytes, and either claim set to `true`. The VTA performs no PBKDF2 itself: it
-keeps `K` and checks HMACs keyed by it.
+32)`, then the Ed25519 seed `HKDF-SHA256(ikm = K, salt = empty, info =
+"org.openvtc.uv-pin/v2/ed25519", 32)`, and sends `verifier` = that seed's
+public key. The VTA refuses `iterations` outside 600 000..10 000 000, a salt
+outside 16..64 bytes, a verifier that is not 32 bytes, and either claim set to
+`true`. The VTA performs no PBKDF2 itself and holds **no secret**: it keeps the
+public key and verifies signatures with it.
 
-**Approval.** `pinProof = base64url(HMAC-SHA256(K, utf8("org.openvtc.uv-pin/v1|" + D)))`,
-beside a decision approving `D` signed by the device's transport key with no
-`evidence`. The proof is compared in constant time.
+Why a signature (v2) and not v1's `HMAC-SHA256(K, …)` with `verifier = K`:
+checking an HMAC needs its key, so v1 stored `K`, and anyone who could read
+that row — a backup, a replica, a log that slipped — could make a valid proof
+for any grant without the PIN and without meeting the guess limit. A public
+key cannot sign. What a copied verifier still allows is offline guessing
+against the PBKDF2 cost, which no verifier can prevent; it stays redacted for
+that reason. v1 is not accepted: the plugin and the VTA cut over together, and
+a v1 enrolment must be re-made.
+
+**Approval.** `pinProof = base64url(Ed25519-Sign(seed, utf8("org.openvtc.uv-pin/v2|" + D)))`
+(64 bytes), beside a decision approving `D` signed by the device's transport
+key with no `evidence`. Verified strictly (`verify_strict`) against the
+enrolled verifier. `vta_service::operations::uv_pin::pin_signing_key` derives
+the seed from `K` exactly as the browser does.
 
 **The guess limit** (`vta-service/src/operations/uv_pin.rs`):
 
@@ -69,7 +82,7 @@ The state lives in the ACL keyspace beside the device's row (`uv-pin:<did>`,
 outside the `acl:` prefix), keyed to the PIN's enrolment instant, and every
 update is a conditional write against the row as read, so two guesses racing
 each other both count and the count survives a restart. A malformed proof (not
-32 bytes of base64url) is refused as `oobUvInvalid` and not counted: it says
+64 bytes of base64url) is refused as `oobUvInvalid` and not counted: it says
 nothing about the PIN.
 
 | Refusal (`details.code`) | `details` |
@@ -89,7 +102,7 @@ serialises a summary or an audit row reads it.
 any new key must carry
 
 ```json
-"org.openvtc.uv-key-change": { "pinProof": "<HMAC-SHA256(K_old, utf8('org.openvtc.uv-pin/v1|change|' + sha256hex(JCS(new enrolment))))>" }
+"org.openvtc.uv-key-change": { "pinProof": "<Ed25519-Sign(seed_old, utf8('org.openvtc.uv-pin/v2|change|' + sha256hex(JCS(new enrolment))))>" }
 ```
 
 where the new enrolment is the `org.openvtc.uv-key` value exactly as sent. It

@@ -22,6 +22,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use vta_service::operations::uv_pin::pin_signing_key;
 use vta_service::operations::vault::oob_sign_in::grant_digest;
 use vta_service::test_support::{
     SoftAuthenticator, TestAppContext, build_test_app, did_for_seed, sign_as,
@@ -1123,9 +1124,10 @@ async fn a_device_enrolled_before_this_change_keeps_signing_in() {
 
 // ─── vtaPin: a PIN the VTA checks, with a guess limit ───────────────────────
 //
-// For a browser with no PRF passkey. The browser enrols `K` (its PBKDF2 output)
-// as the verifier and approves a grant with a decision signed by its transport
-// key plus `pinProof = HMAC-SHA256(K, "org.openvtc.uv-pin/v1|" + D)`.
+// For a browser with no PRF passkey. The browser enrols the public key of the
+// Ed25519 seed HKDF'd from `K` (its PBKDF2 output) as the verifier, and
+// approves a grant with a decision signed by its transport key plus
+// `pinProof` = that seed's signature over "org.openvtc.uv-pin/v2|" + D.
 
 const PIN_K: [u8; 32] = [0x4b; 32];
 const OTHER_K: [u8; 32] = [0x4c; 32];
@@ -1134,11 +1136,10 @@ fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn hmac(k: &[u8; 32], message: &str) -> String {
-    use hmac::{Hmac, KeyInit, Mac};
-    let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(k).unwrap();
-    mac.update(message.as_bytes());
-    b64(&mac.finalize().into_bytes())
+/// A PIN proof over `message`, as the browser makes it from `K`.
+fn prove(k: &[u8; 32], message: &str) -> String {
+    use ed25519_dalek::Signer as _;
+    b64(&pin_signing_key(k).sign(message.as_bytes()).to_bytes())
 }
 
 fn pin_enrolment(k: &[u8; 32]) -> Value {
@@ -1146,21 +1147,21 @@ fn pin_enrolment(k: &[u8; 32]) -> Value {
         "kind": "vtaPin",
         "salt": b64(&[0x5a; 16]),
         "iterations": 600_000,
-        "verifier": b64(k),
+        "verifier": b64(&pin_signing_key(k).verifying_key().to_bytes()),
         "hardwareBacked": false,
         "biometricGated": false,
     })
 }
 
 /// The device's PIN approval of `grant`: a decision by its transport key, and
-/// the HMAC under `k` over the grant digest.
+/// the PIN proof by `k` over the grant digest.
 async fn pin_consent(app: &App, grant: &Value, k: &[u8; 32]) -> Value {
     let digest = grant_digest(grant).unwrap();
     let (device, _) = did_for_seed(DEVICE_SEED);
     let d = decision(app, &device, &transport_secret(DEVICE_SEED), &digest, None).await;
     json!({
         "decision": d,
-        "pinProof": hmac(k, &format!("org.openvtc.uv-pin/v1|{digest}")),
+        "pinProof": prove(k, &format!("org.openvtc.uv-pin/v2|{digest}")),
     })
 }
 
@@ -1238,7 +1239,7 @@ async fn a_pin_decision_must_be_the_devices_own_and_carry_a_proof() {
 
     // A proof over another grant's digest is a wrong PIN, counted.
     let mut c = pin_consent(&app, &g, &PIN_K).await;
-    c["pinProof"] = json!(hmac(&PIN_K, "org.openvtc.uv-pin/v1|zSomethingElse"));
+    c["pinProof"] = json!(prove(&PIN_K, "org.openvtc.uv-pin/v2|zSomethingElse"));
     let (s, b) = sign_with_consent(&app, &g, c).await;
     assert_refused(s, &b, "oobUvPinWrong");
 
@@ -1408,7 +1409,7 @@ async fn replacing_a_pin_needs_the_current_pin() {
     let change = |k: &[u8; 32]| {
         let canonical = serde_json_canonicalizer::to_string(&new_key).unwrap();
         let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(canonical.as_bytes()));
-        hmac(k, &format!("org.openvtc.uv-pin/v1|change|{digest}"))
+        prove(k, &format!("org.openvtc.uv-pin/v2|change|{digest}"))
     };
 
     // No proof.
@@ -1504,7 +1505,7 @@ async fn a_locked_pin_cannot_be_replaced() {
         json!({ "ext": {
             "org.openvtc.uv-key": new_key,
             "org.openvtc.uv-key-change": {
-                "pinProof": hmac(&PIN_K, &format!("org.openvtc.uv-pin/v1|change|{digest}")),
+                "pinProof": prove(&PIN_K, &format!("org.openvtc.uv-pin/v2|change|{digest}")),
             },
         } }),
     )

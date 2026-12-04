@@ -119,8 +119,8 @@ pub const EXT_UV_KEY: &str = "org.openvtc.uv-key";
 ///
 /// - `{ "decision": <signed task-consent/decision/0.2 document> }` for
 ///   `hardwareKey`, `prfSealedKey` and `webauthn`;
-/// - `{ "decision": …, "pinProof": "<base64url HMAC>" }` for `vtaPin` (see
-///   [`uv_pin_grant_message`]);
+/// - `{ "decision": …, "pinProof": "<base64url Ed25519 signature>" }` for
+///   `vtaPin` (see [`uv_pin_grant_message`]);
 /// - `{ "remote": true }` for `remoteApprover`: the VTA asks the approver's
 ///   phone and answers `oobUvPending` until it has.
 ///
@@ -130,7 +130,7 @@ pub const EXT_UV_KEY: &str = "org.openvtc.uv-key";
 pub const EXT_UV_CONSENT: &str = "org.openvtc.uv-consent";
 
 /// Extension member of a `device/heartbeat` payload that authorises replacing a
-/// [`UvKeyMaterial::VtaPin`] UV key: `{ "pinProof": "<base64url HMAC>" }` over
+/// [`UvKeyMaterial::VtaPin`] UV key: `{ "pinProof": "<base64url signature>" }` over
 /// [`uv_pin_change_message`] of the new enrolment, made with the **current**
 /// PIN. Counted against the same guess limit as a sign-in approval.
 pub const EXT_UV_KEY_CHANGE: &str = "org.openvtc.uv-key-change";
@@ -141,21 +141,25 @@ pub const EXT_UV_KEY_CHANGE: &str = "org.openvtc.uv-key-change";
 /// `{ "approvers": [{ "did", "displayName"?, "formFactor"? }] }`.
 pub const EXT_UV_APPROVERS: &str = "org.openvtc.uv-approvers";
 
-/// Domain prefix of every message a `vtaPin` proof is an HMAC over.
-pub const UV_PIN_DOMAIN: &str = "org.openvtc.uv-pin/v1|";
+/// Domain prefix of every message a `vtaPin` proof signs.
+pub const UV_PIN_DOMAIN: &str = "org.openvtc.uv-pin/v2|";
 
-/// The message a `vtaPin` approval of grant digest `digest` is an HMAC-SHA256
-/// over, keyed by the PIN-derived key: `org.openvtc.uv-pin/v1|<digest>`.
+/// HKDF-SHA256 `info` that turns the PIN-derived key `K` into the Ed25519 seed
+/// a `vtaPin` proof is signed with (salt empty, 32 bytes out).
+pub const UV_PIN_SEED_INFO: &str = "org.openvtc.uv-pin/v2/ed25519";
+
+/// The message a `vtaPin` approval of grant digest `digest` is an Ed25519
+/// signature over, by the PIN's seed: `org.openvtc.uv-pin/v2|<digest>`.
 #[must_use]
 pub fn uv_pin_grant_message(digest: &str) -> String {
     format!("{UV_PIN_DOMAIN}{digest}")
 }
 
-/// Prefix of the message a PIN change proof is an HMAC-SHA256 over, keyed by
-/// the **current** PIN-derived key. The full message is this followed by the
+/// Prefix of the message a PIN change proof is an Ed25519 signature over, by
+/// the **current** PIN's seed. The full message is this followed by the
 /// lowercase hex SHA-256 of the RFC 8785 (JCS) form of the new uv-key
 /// enrolment, exactly as sent under [`EXT_UV_KEY`].
-pub const UV_PIN_CHANGE_PREFIX: &str = "org.openvtc.uv-pin/v1|change|";
+pub const UV_PIN_CHANGE_PREFIX: &str = "org.openvtc.uv-pin/v2|change|";
 
 /// Lowest PBKDF2 iteration count a `vtaPin` enrolment may name (OWASP's
 /// PBKDF2-HMAC-SHA256 floor).
@@ -234,8 +238,13 @@ pub enum UvKeyMaterial {
     },
     /// A PIN the **VTA** checks (the browser plugin, where no PRF passkey is
     /// usable). The browser derives `K = PBKDF2-HMAC-SHA256(NFC(pin), salt,
-    /// iterations, 32)` and enrols `verifier = K`; an approval carries
-    /// `HMAC-SHA256(K, uv_pin_grant_message(D))`. The VTA enforces a persisted,
+    /// iterations, 32)`, then the Ed25519 seed `HKDF-SHA256(K,
+    /// UV_PIN_SEED_INFO)`, and enrols its public key as `verifier`; an
+    /// approval carries the seed's signature over `uv_pin_grant_message(D)`.
+    /// The VTA holds only the public key, so a copy of the stored verifier
+    /// cannot make a proof (v1 stored `K` and checked an HMAC keyed by it,
+    /// which anyone reading the row could also compute); what it still allows
+    /// is offline guessing against the PBKDF2 cost. The VTA enforces a persisted,
     /// escalating guess limit, which is what makes a short PIN safe against a
     /// copied browser profile. Malware in the browser can capture the PIN, so
     /// it is recorded as its own kind: policy and the audit trail can tell it
@@ -246,8 +255,10 @@ pub enum UvKeyMaterial {
         salt: String,
         /// PBKDF2 iteration count.
         iterations: u32,
-        /// `K` itself, base64url, exactly 32 bytes. Password-equivalent: never
-        /// returned, audited or logged ([`PinVerifier`]'s `Debug` redacts it).
+        /// The Ed25519 public key of the PIN's seed, base64url, exactly 32
+        /// bytes. Not password-equivalent, but a PIN can be guessed against it
+        /// offline, so it is still never returned, audited or logged
+        /// ([`PinVerifier`]'s `Debug` redacts it).
         verifier: PinVerifier,
     },
     /// Approval on another of the member's devices — their phone — through
@@ -261,8 +272,9 @@ pub enum UvKeyMaterial {
     },
 }
 
-/// The `vtaPin` verifier (`K`). A newtype so that no `Debug` of a binding, an
-/// ACL entry or an enrolment can print it.
+/// The `vtaPin` verifier: the Ed25519 public key a PIN proof is checked with.
+/// A newtype so that no `Debug` of a binding, an ACL entry or an enrolment can
+/// print it — it is what an offline PIN guess is tested against.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PinVerifier(pub String);
@@ -769,8 +781,8 @@ mod tests {
 
     #[test]
     fn the_pin_messages_are_the_contracts() {
-        assert_eq!(uv_pin_grant_message("zAbc"), "org.openvtc.uv-pin/v1|zAbc");
-        assert_eq!(UV_PIN_CHANGE_PREFIX, "org.openvtc.uv-pin/v1|change|");
+        assert_eq!(uv_pin_grant_message("zAbc"), "org.openvtc.uv-pin/v2|zAbc");
+        assert_eq!(UV_PIN_CHANGE_PREFIX, "org.openvtc.uv-pin/v2|change|");
     }
 
     #[test]
