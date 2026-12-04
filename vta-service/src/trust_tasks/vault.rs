@@ -1887,12 +1887,30 @@ struct VaultSignTrustTaskResponseBody {
 /// The sentence the phone shows: where, from which browser, until when. At
 /// most 500 characters, the schema's bound on an effect's `summary`.
 fn sign_in_summary(ask: &crate::operations::vault::oob_sign_in::RemoteAsk, until: &str) -> String {
-    let text = format!(
-        "Sign in to {} from your browser \"{}\". That browser can then act as you on {} \
-         until {until}.",
-        ask.origin, ask.device_name, ask.origin
-    );
+    let text = match &ask.signing_key {
+        Some(key) => format!(
+            "Let the key ending {} sign as you at {}, asked for from \"{}\". It can then act \
+             as you there until {until}.",
+            key_fingerprint(key),
+            ask.origin,
+            ask.device_name
+        ),
+        None => format!(
+            "Sign in to {} from your browser \"{}\". That browser can then act as you on {} \
+             until {until}.",
+            ask.origin, ask.device_name, ask.origin
+        ),
+    };
     text.chars().take(500).collect()
+}
+
+/// The last eight characters of a `did:key`'s multibase, in two groups of
+/// four: the form wallets show a key in.
+fn key_fingerprint(did_key: &str) -> String {
+    let tail: Vec<char> = did_key.chars().rev().take(8).collect::<Vec<_>>();
+    let tail: String = tail.into_iter().rev().collect();
+    let (a, b) = tail.split_at(tail.len().min(4));
+    format!("{a} {b}")
 }
 
 struct StateRemoteApproval<'a> {
@@ -1938,9 +1956,15 @@ impl crate::operations::vault::oob_sign_in::RemoteApproval for StateRemoteApprov
         detail.insert("origin".into(), serde_json::json!(ask.origin));
         detail.insert("device".into(), serde_json::json!(ask.device_name));
         detail.insert("notAfter".into(), serde_json::json!(ask.not_after));
+        let kind = match &ask.signing_key {
+            Some(key) => {
+                detail.insert("signingKeyDid".into(), serde_json::json!(key));
+                "authorizeSigningKey"
+            }
+            None => "signIn",
+        };
         let effects = vec![
-            crate::policy::effects::Effect::new("signIn", sign_in_summary(ask, &until))
-                .detail(detail),
+            crate::policy::effects::Effect::new(kind, sign_in_summary(ask, &until)).detail(detail),
         ];
         let requests = super::consent_request::mint_signed_requests(
             self.state,
@@ -2028,13 +2052,15 @@ pub(super) async fn handle_sign_trust_task(
         return reject;
     }
 
-    // Step-up (vault/sign-trust-task floor) is enforced centrally by the PDP gate.
+    // A step-up applies here only where the operator's policy rules ask for
+    // one (the PDP gate, before dispatch); no floor applies by default.
 
-    // Wallet sign-in documents (`auth/oob/identify`, `auth/oob/grant`) carry
-    // the default policy of the key-grant sign-in design: an exact schema, an
-    // enrolled device, the entry's own principal and target, and for a grant
-    // the device's UV approval and a never-reused id. Every other envelope
-    // passes through unchanged (`Ok(None)`).
+    // Documents that carry the member's authority (`auth/oob/identify`,
+    // `auth/oob/grant`, `auth/signing-key/authorize`) carry the default policy
+    // of the key-grant sign-in design: an exact schema, an enrolled device,
+    // the entry's own principal and target, and for a grant or a key
+    // authorization the device's UV approval and a never-reused id. Every
+    // other envelope passes through unchanged (`Ok(None)`).
     use crate::operations::vault::oob_sign_in;
     let oob = {
         let vta_did = state.config.read().await.vta_did.clone();
@@ -2541,6 +2567,7 @@ mod remote_approval_tests {
             device_name: "Chromium on Linux".into(),
             persona: "did:key:zPersona".into(),
             not_after: now + 3600,
+            signing_key: None,
         };
         StateRemoteApproval { state: &state }
             .ask(&pending, &ask)
@@ -2572,6 +2599,27 @@ mod remote_approval_tests {
         assert!(summary.contains("https://portal.vtc.example"), "{summary}");
         assert!(summary.contains("Chromium on Linux"), "{summary}");
         assert!(summary.starts_with("Sign in"), "{summary}");
+    }
+
+    /// A key authorization asks the phone about the key, not a sign-in: the
+    /// key's fingerprint, the community, the device that asked, and the end.
+    #[test]
+    fn a_key_authorization_is_shown_as_the_key_it_enrols() {
+        let ask = RemoteAsk {
+            origin: "did:web:vtc.example".into(),
+            device_name: "Chromium on Linux".into(),
+            persona: "did:key:zPersona".into(),
+            not_after: 0,
+            signing_key: Some("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into()),
+        };
+        let summary = super::sign_in_summary(&ask, "2026-12-17 00:00 UTC");
+        assert!(
+            summary.starts_with("Let the key ending EGta 2doK"),
+            "{summary}"
+        );
+        assert!(summary.contains("did:web:vtc.example"), "{summary}");
+        assert!(summary.contains("Chromium on Linux"), "{summary}");
+        assert!(summary.contains("2026-12-17 00:00 UTC"), "{summary}");
     }
 }
 

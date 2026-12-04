@@ -560,3 +560,53 @@ async fn an_update_key_still_signs_as_the_did_webvh_it_serves() {
         format!("{}#key-1", persona.did)
     );
 }
+
+/// A document that carries the member's authority is never signed here, only
+/// through `vault/sign-trust-task`, which holds it to the member's approval: a
+/// wallet sign-in's `identify` and `grant`, and the authorization that enrols a
+/// console key, in any version or registry spelling. A Trust Task of another
+/// family, issued by the same persona, is still signed.
+#[tokio::test]
+async fn documents_carrying_the_members_authority_are_refused() {
+    let f = Fixture::new().await;
+    let gated = [
+        "https://trusttasks.org/spec/auth/oob/grant/0.3",
+        "https://trusttasks.org/spec/auth/oob/grant/0.2",
+        "https://trusttasks.org/spec/auth/oob/identify/0.1",
+        "https://trusttasks.org/spec/auth/signing-key/authorize/0.1",
+        "https://registry.example/spec/auth/signing-key/authorize/0.1",
+    ];
+    for type_uri in gated {
+        let document = serde_json::json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": type_uri,
+            "issuer": f.did,
+            "recipient": "did:web:vtc.example",
+            "issuedAt": "2026-12-03T00:00:00Z",
+            "payload": {
+                "signingKeyDid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                "identityDid": f.did,
+                "scope": "console",
+            },
+        });
+        let out = f.sign_document(document).await;
+        let b = body(&out);
+        assert!(!out.status.is_success(), "{type_uri} was signed: {b:#}");
+        assert!(b.pointer("/payload/document").is_none(), "{b:#}");
+        assert!(
+            code(&out).ends_with("permissionDenied"),
+            "{type_uri}: {b:#}"
+        );
+    }
+
+    let other = serde_json::json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": "https://trusttasks.org/spec/vtc/directory/card/publish/0.1",
+        "issuer": f.did,
+        "recipient": "did:web:vtc.example",
+        "issuedAt": "2026-12-03T00:00:00Z",
+        "payload": {},
+    });
+    let out = f.sign_document(other).await;
+    assert!(out.status.is_success(), "{:#}", body(&out));
+}

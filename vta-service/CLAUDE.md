@@ -627,7 +627,14 @@ When adding a flow, add it here and a line to the root index.
   minted from its own log (`persona::own_document`), else resolved. The VTA
   builds the proof configuration and the 64 bytes of hash data
   (`sign_formats`), signed as `ProtocolDefined`. Gated on `sign-document`
-  **only**; never sign a document that names no signer or already has a proof.
+  **only**; never sign a document that names no signer or already has a proof,
+  nor one that carries the member's authority — `auth/oob/{identify,grant}` or
+  `auth/signing-key/authorize`, any version or host
+  (`oob_sign_in::gated_document_slug`, also applied by
+  `keys/derive-and-sign-document`). Those are signed only through
+  `vault/sign-trust-task`, where `oob_sign_in::authorize` holds a grant and a
+  key authorization to the device's UV decision and one signature per `id`.
+  Never add another path that signs a persona's Trust Task without that gate.
 - **Delegated identities**: `keys/derive-and-sign*` signs as a path without a
   key record. Super-admin only, confined to `m/26'/9'`, audited with a digest
   of what was signed.
