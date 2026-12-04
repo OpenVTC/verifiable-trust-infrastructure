@@ -2,6 +2,53 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.103.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.102.1...vta-sdk-v0.103.0) — 2026-12-04
+
+
+### Added
+
+- **vta-sdk**: An opt-in connect that keeps the mediator inbox ([#3015](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3015))
+
+* feat(vta-sdk)!: an opt-in connect that keeps the mediator inbox
+
+  `DIDCommSession`'s connect deletes every message queued in the client's
+  mediator inbox. Right for a CLI that connects per command; wrong for a
+  long-running session such as an agent's `serve`, whose inbox holds what was
+  sent while it was away (an introduction, a credential grant, a chat, a
+  room offer) and what arrives while it reconnects. Those were deleted
+  unread.
+
+  `ConnectOptions` (`#[non_exhaustive]`) carries `flush_inbox`, default
+  `true`, so every existing caller connects as before.
+  `ConnectOptions::keep_inbox()` turns the flush off: turning live delivery
+  on makes the mediator deliver what is queued, so the session's dispatcher
+  receives it through the live stream and deletes each message once, as it
+  does any other.
+
+  The options reach every connect: `DIDCommSession::{connect_with_options,
+  connect_on_with_options, connect_with_secrets_options,
+  connect_with_secrets_on_options}`, `VtaClient::{connect_didcomm,
+  connect_didcomm_on, connect_didcomm_bundle,
+  connect_didcomm_bundle_on}_with_options`, and `AgentConnect`'s new
+  `connect_options` field with the `keep_inbox()` and `connect_options()`
+  setters. The existing constructors delegate with the default.
+
+
+
+### Security
+
+- **vta-service**: A vtaPin verifier that cannot make a proof ([#3018](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3018))
+
+* security(vta-service)!: a vtaPin verifier that cannot make a proof
+
+  A vtaPin UV key enrolled K (the browser's PBKDF2 output) as its verifier and
+  proved a PIN with HMAC-SHA256(K, message). Checking an HMAC needs its key, so
+  the VTA stored K: anyone who could read that ACL-keyspace row (a backup, a
+  replica, a log) could make a valid pinProof for any grant without the PIN and
+  without meeting the guess limit.
+
+
+
 ## [0.102.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.102.0...vta-sdk-v0.102.1) — 2026-12-03
 
 

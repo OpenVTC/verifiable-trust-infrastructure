@@ -2,6 +2,142 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.96.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.95.0...vta-service-v0.96.0) — 2026-12-04
+
+
+### Build & CI
+
+- **deps**: Re-enable the mediator-backed harnesses on mediator 0.60 ([#3014](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3014))
+
+* build(deps): re-enable the mediator-backed harnesses on mediator 0.60
+
+  affinidi-messaging-mediator 0.60.0 is the first release on the TDK 0.53
+  generation (on vta-sdk 0.102), which closes the mediator <-> VTI cycle
+  #3005 had to break. Everything it switched off under TEMP(tdk-0.53 cycle)
+  comes back:
+
+  - affinidi-messaging-test-mediator 0.60 as a workspace dependency, and the
+    `transport-harness` features of vta-service, vta-test-support and
+    vtc-service, and vta-mcp's `hcp-e2e`;
+  - the full tests/e2e suite, room-host's carrier test, and the vtc-service
+    join_didcomm, election and vetting tests gated on the harness;
+  - `pnm messaging`, on mediator-admin and mediator-tui 0.60;
+  - the mediator-backed CI steps and the join_didcomm soak workflow;
+  - the `unexpected_cfgs` declarations that only existed for the gates.
+
+  No TEMP(tdk-0.53 cycle) marker is left.
+
+
+
+### Fixed
+
+- **hcp**: The client team's A4/A6 review against HCP 324c4ee ([#2897](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2897)) ([#3012](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3012))
+
+Every item of the client team's review of A4 and A6, checked against
+  HCP 2.0-draft-3 at 324c4ee:
+
+  - usableUntil is worked out per grant (HCP 6.2.4, 7.6, 8.6): a delivered
+    notice ends only the copies disclosed under its own grant, and an
+    abandoned notice no longer revives copies a delivered one ended.
+  - A Context Client's person-declared write is recorded `unverified`
+    (HCP 3.7), in `standing` and `assertedBy`; the person's own stays
+    `authenticated`, an import keeps the exporting provider's assurance.
+  - A row whose actor a redaction erased keeps its initiator's role and is
+    named `redacted`, never shown as the provider's own act (HCP 3.9, 8.2);
+    a client's relinquishment is marked so it is told apart from a revoke.
+  - Every event concerning a grant names `authorizingPrincipal` and
+    `requestingParty` from the grant (HCP 3.9, 3.4).
+  - `data` carries HCP 8.2's members: context.created `version`,
+    context.read `maxEntries` and `directives` (directive ids),
+    grant.issued `access` (purposes by code only, VTI-AUD-005), `grantType`
+    and `expiresAt`, context.shared `entries` (by id) and `purpose`,
+    context.imported `outcomes` (`entries` kept as an alias).
+  - An entry's `assertion.validUntil` applies first to its `useUntil`
+    (HCP 7.6 item 1), per entry, on query, get, create and revise.
+  - A retrieval that disclosed nothing counts toward no summary member.
+  - The query and get responses are built before `context.read` is
+    recorded, so the log holds no disclosure that could not be sent.
+  - A client's create records its copy's `useUntil` on context.created, so
+    `lastUseUntil` and the summary count it (found while fixing item 1).
+  - The VTA warns at startup when `[hcp.client_operator]` is unset
+    (HCP 3.2.8).
+  - `audit/verify` is run over a chain holding the hcp.* and audit.read
+    rows (VTI-AUD-005, VTI-AUD-006).
+
+  Item 9 was fixed by #2905. Item 11 is kept as designed and documented:
+  the provider's relevance criteria are the grant's categories, the purpose
+  and validity; a zero lexical score means no shared word, not irrelevance.
+
+
+
+### Security
+
+- **vta-service**: Hold a console-key authorization to the member's UV decision ([#3020](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3020))
+
+* security(vta-service)!: hold a console-key authorization to the member's UV decision
+
+  A persona's `auth/signing-key/authorize/0.1` enrols a console key of the
+  identity at a community for up to 30 days, but `vault/sign-trust-task` signed
+  it with no user verification, and `keys/sign-document` signed it, and a wallet
+  sign-in's grant, with none of the sign-in checks.
+
+  - `vault/sign-trust-task` gates `auth/signing-key/authorize/0.1` as it gates
+    `auth/oob/grant/0.3`: the device's UV decision over the digest of exactly the
+    unsigned document (every UV kind, the phone shown the key's fingerprint), one
+    signature per document id, and a payload that is exactly the schema's, with
+    `identityDid` the persona. Other versions are refused.
+  - `keys/sign-document` and `keys/derive-and-sign-document` refuse
+    `auth/oob/identify`, `auth/oob/grant` and `auth/signing-key/authorize` in
+    every version and registry spelling (`permissionDenied`).
+  - The stale "step-up floor" comment on `vault/sign-trust-task` is corrected:
+    no step-up applies there unless a policy rule asks for one.
+
+- **vta-service**: A vtaPin verifier that cannot make a proof ([#3018](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3018))
+
+* security(vta-service)!: a vtaPin verifier that cannot make a proof
+
+  A vtaPin UV key enrolled K (the browser's PBKDF2 output) as its verifier and
+  proved a PIN with HMAC-SHA256(K, message). Checking an HMAC needs its key, so
+  the VTA stored K: anyone who could read that ACL-keyspace row (a backup, a
+  replica, a log) could make a valid pinProof for any grant without the PIN and
+  without meeting the guess limit.
+
+- **vta-service**: Stop passkey login disclosing enrolment (VTI-SES-007) ([#3016](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3016))
+
+* security(vta-service): stop passkey login disclosing enrolment (VTI-SES-007)
+
+  `POST /auth/passkey-login/start` answered 403 "DID not in ACL" for a subject
+  with no ACL entry and 200 for one with an entry, so an unauthenticated caller
+  could test whether a DID is enrolled. #1405 closed this on the challenge
+  operation; the passkey route kept the old gate.
+
+  Start now answers every DID with a challenge and stores a session only for an
+  enrolled subject, through the same `validate_did` and `has_effective_entry`
+  hooks the challenge operation uses. A challenge issued to anyone else cannot be
+  redeemed.
+
+  Finish gave a distinct 401 message per cause ("session not found", "challenge
+  expired", "assertion verification failed: ..."), which told the two apart one
+  request later. Every failure reachable before the assertion verifies now
+  answers "authentication failed"; the cause goes to the log. Its configuration
+  is read before the session lookup, so a VTA without `public_url` answers every
+  caller alike.
+
+  What a caller sees differently:
+  - an unenrolled DID gets 200 at start and 401 at finish, not 403 at start;
+  - finish gives one message for every refusal;
+  - start refuses a DID method outside `allowed_did_methods` on TEE builds, and
+    fails when no JWT keys are configured.
+
+  Not changed here: this route has no per-DID cap on outstanding challenges
+  (VTI-SES-005). The branch is a copy of `handle_challenge`'s, not a call to it,
+  because that handler also attests the challenge and marks the session
+  `tee_attested`, which this route has never done.
+
+  Refs FTL-30737.
+
+
+
 ## [0.95.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.94.0...vta-service-v0.95.0) — 2026-12-03
 
 

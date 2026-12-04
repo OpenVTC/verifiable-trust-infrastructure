@@ -2,6 +2,81 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.44.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.43.0...vtc-service-v0.44.0) — 2026-12-04
+
+
+### Added
+
+- **vtc-service**: Console shows the step-up hand-off for a phone wallet ([#3017](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3017))
+
+* feat(vtc-service): console shows the step-up hand-off for a phone wallet
+
+  A refusal for a subject who holds a step-up approver carries a hand-off
+  (details.stepUpHandoff, VTI-LNK-125 - 131), but the console never read it.
+  An administrator whose approver lives in a wallet app on their phone, with
+  no passkey and no wallet plugin in the browser, was told to open the
+  console where the plugin is, and could not set up signing or take any
+  other act behind a bound step-up.
+
+  postSignedWithStepUp now acts as the link's producer (VTI-LNK-127) when
+  nothing in the browser can answer the request but the refusal carries a
+  hand-off. The confirmation shows the step-up link as a QR code, built
+  byte for byte as vtc_client::step_up::link does (expiring with the
+  hand-off and within 300 seconds, VTI-LNK-125). On "continue" the identical
+  document is sent again. If the wallet has not answered yet, the VTC
+  refuses with a fresh hand-off and the console shows the new code. The
+  approval itself is the wallet's: the console never answers the step-up on
+  this path.
+
+  The git-namespace and step-up passkey screens run their own step-up flows
+  and do not show the hand-off yet. Enrolling a phone approver still needs
+  the wallet to redeem the invitation itself.
+
+
+
+### Build & CI
+
+- **deps**: Re-enable the mediator-backed harnesses on mediator 0.60 ([#3014](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3014))
+
+* build(deps): re-enable the mediator-backed harnesses on mediator 0.60
+
+  affinidi-messaging-mediator 0.60.0 is the first release on the TDK 0.53
+  generation (on vta-sdk 0.102), which closes the mediator <-> VTI cycle
+  #3005 had to break. Everything it switched off under TEMP(tdk-0.53 cycle)
+  comes back:
+
+  - affinidi-messaging-test-mediator 0.60 as a workspace dependency, and the
+    `transport-harness` features of vta-service, vta-test-support and
+    vtc-service, and vta-mcp's `hcp-e2e`;
+  - the full tests/e2e suite, room-host's carrier test, and the vtc-service
+    join_didcomm, election and vetting tests gated on the harness;
+  - `pnm messaging`, on mediator-admin and mediator-tui 0.60;
+  - the mediator-backed CI steps and the join_didcomm soak workflow;
+  - the `unexpected_cfgs` declarations that only existed for the gates.
+
+  No TEMP(tdk-0.53 cycle) marker is left.
+
+
+
+### Fixed
+
+- **vtc-service**: Say the setup-signing passkey is an existing one ([#3013](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3013))
+
+Setting up a console key takes a bound step-up, which the console answers
+  with navigator.credentials.get over the administrator's registered
+  passkeys. When none of them is on this device, the browser offers only a
+  phone (QR code) or a security key, which reads as "set up a passkey" and
+  leaves the administrator looking for a passkey they were never asked to
+  create.
+
+  The page now says the confirmation uses the passkey already registered
+  for this community, that a QR code means it is on another device or
+  browser, and to ask another administrator when none has it. A wallet
+  sign-in in a browser without the wallet extension is also pointed at a
+  browser that has it.
+
+
+
 ## [0.43.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.42.0...vtc-service-v0.43.0) — 2026-12-03
 
 
