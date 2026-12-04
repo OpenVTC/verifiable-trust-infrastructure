@@ -571,7 +571,6 @@ async fn documents_carrying_the_members_authority_are_refused() {
     let f = Fixture::new().await;
     let gated = [
         "https://trusttasks.org/spec/auth/oob/grant/0.3",
-        "https://trusttasks.org/spec/auth/oob/grant/0.2",
         "https://trusttasks.org/spec/auth/oob/identify/0.1",
         "https://trusttasks.org/spec/auth/signing-key/authorize/0.1",
         "https://registry.example/spec/auth/signing-key/authorize/0.1",

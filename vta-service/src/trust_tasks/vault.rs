@@ -1887,7 +1887,7 @@ struct VaultSignTrustTaskResponseBody {
 /// The sentence the phone shows: where, from which browser, until when. At
 /// most 500 characters, the schema's bound on an effect's `summary`.
 fn sign_in_summary(ask: &crate::operations::vault::oob_sign_in::RemoteAsk, until: &str) -> String {
-    let text = match &ask.signing_key {
+    let text = match &ask.authorized_did {
         Some(key) => format!(
             "Let the key ending {} sign as you at {}, asked for from \"{}\". It can then act \
              as you there until {until}.",
@@ -1956,7 +1956,7 @@ impl crate::operations::vault::oob_sign_in::RemoteApproval for StateRemoteApprov
         detail.insert("origin".into(), serde_json::json!(ask.origin));
         detail.insert("device".into(), serde_json::json!(ask.device_name));
         detail.insert("notAfter".into(), serde_json::json!(ask.not_after));
-        let kind = match &ask.signing_key {
+        let kind = match &ask.authorized_did {
             Some(key) => {
                 detail.insert("signingKeyDid".into(), serde_json::json!(key));
                 "authorizeSigningKey"
@@ -2567,7 +2567,7 @@ mod remote_approval_tests {
             device_name: "Chromium on Linux".into(),
             persona: "did:key:zPersona".into(),
             not_after: now + 3600,
-            signing_key: None,
+            authorized_did: None,
         };
         StateRemoteApproval { state: &state }
             .ask(&pending, &ask)
@@ -2610,7 +2610,7 @@ mod remote_approval_tests {
             device_name: "Chromium on Linux".into(),
             persona: "did:key:zPersona".into(),
             not_after: 0,
-            signing_key: Some("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into()),
+            authorized_did: Some("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into()),
         };
         let summary = super::sign_in_summary(&ask, "2026-12-17 00:00 UTC");
         assert!(

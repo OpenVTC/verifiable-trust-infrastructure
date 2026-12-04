@@ -489,7 +489,7 @@ pub struct RemoteAsk {
     pub not_after: u64,
     /// `Some` for a key authorization: the key it lets sign as the persona.
     /// `origin` is then the community the authorization is addressed to.
-    pub signing_key: Option<String>,
+    pub authorized_did: Option<String>,
 }
 
 /// What [`authorize`] reads.
@@ -680,7 +680,7 @@ pub async fn authorize(
                 persona: &principal,
                 origin: &p.origin,
                 not_after: p.not_after,
-                signing_key: None,
+                authorized_did: None,
             };
             let uv = verify_uv_decision(
                 deps,
@@ -717,7 +717,7 @@ pub async fn authorize(
                 persona: &principal,
                 origin: recipient,
                 not_after: terms.not_after(obj, now),
-                signing_key: Some(&terms.signing_key_did),
+                authorized_did: Some(&terms.signing_key_did),
             };
             let uv =
                 verify_uv_decision(deps, device_did, binding, envelope, payload_ext, &ctx, now)
@@ -805,7 +805,7 @@ struct GrantContext<'a> {
     /// shows: a grant's `sessionEndsAt`, or a key authorization's end.
     not_after: u64,
     /// For a key authorization, the key it lets sign as the persona.
-    signing_key: Option<&'a str>,
+    authorized_did: Option<&'a str>,
 }
 
 /// The terms of an `auth/signing-key/authorize/0.1` the vault will sign.
@@ -1384,7 +1384,7 @@ async fn remote_approval(
         device_name: binding.display_name.clone(),
         persona: grant.persona.to_string(),
         not_after: grant.not_after,
-        signing_key: grant.signing_key.map(str::to_string),
+        authorized_did: grant.authorized_did.map(str::to_string),
     };
     if let Err(e) = port.ask(&pending, &ask).await {
         // Nobody was asked: withdraw the question so the next poll raises it
