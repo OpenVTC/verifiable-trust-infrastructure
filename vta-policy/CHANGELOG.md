@@ -2,7 +2,7 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
-## [0.51.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.51.0...vta-policy-v0.51.1) — 2026-12-04
+## [0.52.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.51.0...vta-policy-v0.52.0) — 2026-12-04
 
 
 ## [0.51.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-policy-v0.50.0...vta-policy-v0.51.0) — 2026-12-03

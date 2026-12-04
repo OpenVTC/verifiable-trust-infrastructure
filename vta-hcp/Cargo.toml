@@ -2,7 +2,7 @@
 name = "vta-hcp"
 description = "The VTA's Human Context Protocol provider: grants, tokens, holds, entries and notices, behind vta-service's hcp feature"
 readme = "README.md"
-version = "0.6.2"
+version = "0.7.0"
 edition.workspace = true
 # Published, because `vta-service` is and depends on it (optionally, behind its
 # `hcp` feature) — and a crate cannot go to crates.io without its whole
@@ -26,11 +26,11 @@ vti-specs-hcp = { path = "../vti-specs-hcp", version = "0.4" }
 # maps onto; the spine sends them.
 trust-tasks-rs = { workspace = true }
 # `KeyspaceHandle`, `Store` and `AppError`.
-vti-common = { path = "../vti-common", version = "0.78" }
+vti-common = { path = "../vti-common", version = "0.79" }
 # The keyspace names (`HCP_*`), so no keyspace is named by a literal here.
-vta-keyspaces = { path = "../vta-keyspaces", version = "0.52" }
+vta-keyspaces = { path = "../vta-keyspaces", version = "0.53" }
 # The chained audit sink the `hcp.*` events are written to (hcp.md §7).
-vta-audit = { path = "../vta-audit", version = "0.50" }
+vta-audit = { path = "../vta-audit", version = "0.51" }
 # `AuditLogEntry`, the flat audit row `events::rebuild_index` also reads.
 vta-sdk = { path = "../vta-sdk", version = "0.103" }
 async-trait = { workspace = true }
@@ -51,7 +51,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 # `store::test_fixture`, which opens a test store from a template.
-vti-common = { path = "../vti-common", version = "0.78", features = ["test-support"] }
+vti-common = { path = "../vti-common", version = "0.79", features = ["test-support"] }
 tempfile = { workspace = true }
 # Captures the abandonment counter in-process for the notice tests; matches the
 # `metrics 0.24` the crate records through.
