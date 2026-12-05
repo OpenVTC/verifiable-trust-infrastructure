@@ -359,10 +359,10 @@ mod tests {
     use vti_passkey::store::{
         PasskeyUser, get_all_passkeys, store_credential_mapping, store_passkey_user,
     };
-    use vti_rooms_dtg::test_support::Party;
-    use webauthn_rs::prelude::{
+    use vti_passkey::webauthn::{
         CreationChallengeResponse, PublicKeyCredential, RequestChallengeResponse,
     };
+    use vti_rooms_dtg::test_support::Party;
 
     use super::super::soft_authenticator::SoftEd25519Authenticator;
     use super::super::{
@@ -508,7 +508,7 @@ mod tests {
         );
     }
 
-    /// A webauthn-rs result as the published `AttestationResponse` /
+    /// A relying-party result as the published `AttestationResponse` /
     /// `AssertionResponse` — what a browser's `navigator.credentials` result
     /// serialises to.
     fn published(v: impl serde::Serialize) -> Value {

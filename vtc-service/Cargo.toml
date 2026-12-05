@@ -309,8 +309,8 @@ vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.25" }
 # store, clocks, long poll and check order. Shared with the VTN service.
 vti-oob-server = { path = "../vti-oob-server", version = "0.23" }
 # Passkey ceremonies and storage (install, admin and member sign-in, step-up),
-# shared with the VTA. Its own crate, not a vti-common feature, so no CLI
-# compiles webauthn-rs (OpenSSL).
+# shared with the VTA; the relying party underneath is `vti_webauthn::rp`
+# (aws-lc-rs, no OpenSSL).
 vti-passkey = { path = "../vti-passkey", version = "0.1" }
 # JSON Schema validation of issued credentials against their credentialSchema.
 jsonschema = { workspace = true }
@@ -427,13 +427,6 @@ argon2 = { workspace = true }
 aes-gcm = { workspace = true }
 # Hostname capture for the `EmergencyBootstrapInvoked` audit event.
 gethostname = "1"
-# WebAuthn — used by `crate::webauthn` for Ed25519-only registration
-# wrappers (M0.5.1). The protocol crate is a direct dep so we can
-# reference `PubKeyCredParams` and `COSEAlgorithm` without funnelling
-# them through `webauthn-rs::prelude` (which re-exports them but
-# also surfaces ~300 unrelated symbols).
-webauthn-rs = { workspace = true }
-webauthn-rs-proto = { workspace = true }
 # `async_trait` is the dyn-compatibility helper for the
 # `emergency::VtaRecoveryProver` trait so production code +
 # integration tests can swap in their own provers.
@@ -494,9 +487,7 @@ http-body-util = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 # CBOR encoding for the soft Ed25519 authenticator harness
 # (`tests/common/webauthn_harness.rs`). Produces the CTAP attestation
-# object + COSE public key on the same wire shape `webauthn-rs-core`
-# parses (it uses `serde_cbor_2` internally — `ciborium` is canonical
-# enough for both to agree).
+# object + COSE public key the relying party (`vti_webauthn::rp`) parses.
 ciborium = { workspace = true }
 # Local HTTP server for the foreign-fetch hardening tests (P0.4): drives the
 # shared client's redirect-none / timeout / body-cap behaviour against a real

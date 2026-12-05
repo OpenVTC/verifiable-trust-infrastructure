@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use vti_passkey::build_webauthn;
 use vti_passkey::store::{PasskeyUser, store_credential_mapping, store_passkey_user};
+use vti_passkey::webauthn::{PublicKeyCredential, RequestChallengeResponse};
 use vti_rooms_dtg::test_support::Party;
-use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse};
 
 use vtc_service::test_support::TestVtc;
 

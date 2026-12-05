@@ -16,12 +16,12 @@
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use vti_passkey::webauthn::{CreationChallengeResponse, RequestChallengeResponse};
 use vti_specs::auth::passkey::enroll::invite::v0_3 as invite;
 use vti_specs::auth::passkey::enroll::redeem::finish::v0_1 as redeem_finish;
 use vti_specs::auth::passkey::enroll::redeem::start::v0_1 as redeem_start;
 use vti_specs::auth::passkey::revoke::finish::v0_2 as revoke_finish;
 use vti_specs::auth::passkey::revoke::start::v0_2 as revoke_start;
-use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse};
 
 use vtc_service::acl::{VtcAclEntry, VtcRole, store_acl_entry};
 use vtc_service::step_up_passkey;
@@ -57,7 +57,7 @@ async fn seed(mock: &MockVtcTransport, did: &str, role: VtcRole) {
     .expect("seed ACL row");
 }
 
-/// A webauthn-rs result as the browser's published JSON.
+/// A relying-party result as the browser's published JSON.
 fn published(v: impl serde::Serialize) -> Value {
     fn strip_nulls(v: &mut Value) {
         if let Value::Object(map) = v {

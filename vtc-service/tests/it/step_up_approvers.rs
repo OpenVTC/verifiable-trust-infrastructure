@@ -514,7 +514,7 @@ async fn a_dedicated_factor_supersedes_the_subjects_session_passkeys() {
     assert!(request.get("webauthn").is_none());
 
     // A passkey assertion over this challenge is not a gate it offered.
-    let options: webauthn_rs::prelude::RequestChallengeResponse = serde_json::from_value(json!({
+    let options: vti_passkey::webauthn::RequestChallengeResponse = serde_json::from_value(json!({
         "publicKey": {
             "challenge": request["challenge"],
             "rpId": "vtc.example.com",

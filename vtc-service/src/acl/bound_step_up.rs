@@ -81,11 +81,11 @@ use vtc_audit::{AuditEvent, OperationStepUpApprovedData, OperationStepUpData};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 use vti_passkey::store::{get_passkey_user_by_cred, get_passkey_user_by_did, store_passkey_user};
+use vti_passkey::webauthn::{Passkey, PasskeyAuthentication, PublicKeyCredential};
 use vti_specs::auth::step_up::approve_request::v0_5 as approve_request;
 use vti_specs::auth::step_up::approve_response::v0_7 as approve_response;
 use vti_specs::auth::step_up::approver::attest::v0_1 as attest;
 use vti_specs::auth::step_up::requests::show::v0_1 as requests_show;
-use webauthn_rs::prelude::{Passkey, PasskeyAuthentication, PublicKeyCredential};
 
 use crate::auth::session::now_epoch;
 use crate::server::AppState;
@@ -239,7 +239,7 @@ struct PendingMark {
     /// [`wire_digest`] — what the approver was shown, echoed as `boundTo`.
     bound_to: String,
     type_uri: String,
-    /// webauthn-rs's own ceremony state. Its challenge *is* the step-up
+    /// the relying party's own ceremony state. Its challenge *is* the step-up
     /// challenge, so the assertion binds the nonce this record is keyed by.
     /// Absent when the request did not accept `webauthn` — the subject holds
     /// only step-up approvers, or this community has no relying party.
@@ -886,7 +886,7 @@ fn approve_request_payload(
     }
     if let Some(options) = options {
         // The WebAuthn options narrowed to the members the published
-        // `CredentialRequestOptions` carries. webauthn-rs adds members of its
+        // `CredentialRequestOptions` carries. The relying party adds members of its
         // own (`hints`, an empty `extensions`) that the component does not
         // define.
         let allow_credentials: Vec<Value> = options["allowCredentials"]
@@ -1083,7 +1083,7 @@ pub async fn approve(
         return Err(ApproveError::AssertionInvalid("userNotVerified"));
     }
 
-    // The ceremony only offered the admin's own credentials, and webauthn-rs
+    // The ceremony only offered the admin's own credentials, and the relying party
     // refuses one it did not offer — but the offer is state this service wrote,
     // and "whose passkey answered" is the question the gate turns on, so it is
     // answered from the registration record rather than inferred.
@@ -1122,7 +1122,7 @@ pub async fn approve(
     }
     // Belt and suspenders on the factor-union rule `factors_of` already
     // enforces by never offering a session passkey once a dedicated factor
-    // exists (so webauthn-rs itself would refuse an assertion over one): if the
+    // exists (so the relying party itself would refuse an assertion over one): if the
     // subject now holds a step-up passkey or a step-up approver, a session
     // passkey may not have answered. Unreachable through this door alone, but
     // the record is this service's own and worth trusting rather than assuming.
@@ -1286,13 +1286,13 @@ pub async fn approve_with_statement(
     })
 }
 
-/// approve-response 0.7's `assertionInvalid` `details.reason` for a webauthn-rs
+/// approve-response 0.7's `assertionInvalid` `details.reason` for a relying-party
 /// verification failure. The enum is closed, so a failure with no reason of
 /// its own is reported as the signature not verifying.
-fn assertion_reason(e: &webauthn_rs::prelude::WebauthnError) -> &'static str {
-    use webauthn_rs::prelude::WebauthnError as E;
+fn assertion_reason(e: &vti_passkey::webauthn::WebauthnError) -> &'static str {
+    use vti_passkey::webauthn::WebauthnError as E;
     match e {
-        E::MismatchedChallenge | E::ChallengeNotFound => "challengeMismatch",
+        E::MismatchedChallenge => "challengeMismatch",
         E::InvalidRPOrigin | E::CredentialCrossOrigin => "originMismatch",
         E::InvalidRPIDHash => "rpIdMismatch",
         E::UserNotVerified => "userNotVerified",
@@ -1302,7 +1302,7 @@ fn assertion_reason(e: &webauthn_rs::prelude::WebauthnError) -> &'static str {
     }
 }
 
-/// The published `AssertionResponse` as webauthn-rs's `PublicKeyCredential`.
+/// The published `AssertionResponse` as the relying party's `PublicKeyCredential`.
 ///
 /// The two describe the same `navigator.credentials.get` result; they differ
 /// only in naming the client extension outputs, which a passkey assertion does
@@ -1322,7 +1322,7 @@ fn public_key_credential(
     // `rawId` is the credential id's bytes, and `id` is the same bytes in
     // base64url. Taking `rawId` from the published member rather than
     // re-deriving it means a producer that sent two different values is caught
-    // by webauthn-rs rather than papered over here.
+    // by the relying party rather than papered over here.
     let value = json!({
         "id": assertion.id,
         "rawId": assertion.raw_id,
@@ -1337,7 +1337,7 @@ fn public_key_credential(
 }
 
 /// Verify a WebAuthn assertion whose challenge is `challenge` — bytes this
-/// service chose and handed out, not ones webauthn-rs minted — against `did`'s
+/// service chose and handed out, not ones the relying party minted — against `did`'s
 /// own registered passkeys (session passkeys, and step-up passkeys),
 /// user verification required. The credential id (hex) on success; a short
 /// machine-readable hint on failure.
@@ -1345,18 +1345,16 @@ fn public_key_credential(
 /// For `task-consent/decision/0.2`'s `webauthn` evidence, whose challenge the
 /// specification fixes as the UTF-8 bytes of the decision's `challenge`
 /// (VTI-APV-015's gesture, offered by an approver as an additional factor on
-/// top of their own proof). webauthn-rs only verifies against a state it
-/// started, so a state is started over exactly these credentials and its
-/// challenge replaced with the one the approver was given; every check
-/// webauthn-rs makes — origin, RP id hash, signature, user verification,
-/// credential offered — still runs.
+/// top of their own proof). A state is started over exactly these credentials
+/// with the challenge the approver was given; every check the relying party
+/// makes — origin, RP id hash, signature, user verification, credential
+/// offered — runs.
 pub(crate) async fn verify_assertion_over_challenge(
     state: &AppState,
     did: &str,
     challenge: &[u8],
     assertion: &Value,
 ) -> Result<String, &'static str> {
-    use base64::Engine as _;
     let webauthn = state.webauthn.as_ref().ok_or("noRelyingParty")?;
     let mut passkeys = crate::step_up_passkey::credentials_of(state, did)
         .await
@@ -1371,14 +1369,8 @@ pub(crate) async fn verify_assertion_over_challenge(
     if passkeys.is_empty() {
         return Err("noPasskey");
     }
-    let (_, auth_state) = webauthn
-        .start_passkey_authentication(&passkeys)
-        .map_err(|_| "internal")?;
-    let mut state_json = serde_json::to_value(&auth_state).map_err(|_| "internal")?;
-    let slot = state_json.pointer_mut("/ast/challenge").ok_or("internal")?;
-    *slot = Value::String(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge));
-    let auth_state: PasskeyAuthentication =
-        serde_json::from_value(state_json).map_err(|_| "internal")?;
+    let (_, auth_state) =
+        webauthn.start_passkey_authentication_with_challenge(&passkeys, challenge);
 
     let r = &assertion["response"];
     let mut response = json!({

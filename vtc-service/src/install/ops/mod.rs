@@ -56,7 +56,7 @@ use vti_passkey::store::{
     PasskeyUser, delete_registration_user, get_registration_user, store_credential_mapping,
     store_passkey_user, store_registration_state, store_registration_user, take_registration_state,
 };
-use webauthn_rs::prelude::{RegisterPublicKeyCredential, Webauthn, WebauthnError};
+use vti_passkey::{RegisterPublicKeyCredential, RelyingParty, WebauthnError};
 
 use crate::acl::admin::{AdminEntry, RegisteredPasskey, get_admin_entry, store_admin_entry};
 use crate::acl::{VtcAclEntry, VtcRole, get_acl_entry, list_acl_entries, store_acl_entry};
@@ -342,8 +342,8 @@ pub(crate) async fn claim_start(
     let mut request_options = json!({
         "rpId": ccr.public_key.rp.id,
         "challenge": challenge_b64,
-        // webauthn-rs verifies a passkey assertion with user verification
-        // required, as it registered the credential.
+        // The relying party verifies a passkey assertion with user
+        // verification required, as it registered the credential.
         "userVerification": "required",
     });
     if let Some(timeout) = ccr.public_key.timeout {
@@ -443,11 +443,13 @@ pub(crate) async fn claim_finish(
     };
 
     // Items 3 and 4: the registration, as WebAuthn §7.1 verifies one. The
-    // ceremony state admits EdDSA and ES256 alone, so webauthn-rs answers any
-    // other algorithm with `CredentialAlteredAlgFromRequest`.
+    // ceremony state admits EdDSA and ES256 alone, so the relying party
+    // answers any other algorithm with `AlgorithmNotAllowed` (one it offered
+    // nowhere, such as RS256) or `UnsupportedAlgorithm` (one it cannot
+    // verify at all, such as Ed448 or ES384).
     let passkey = match webauthn.finish_passkey_registration(&req.webauthn_response, &reg_state) {
         Ok(p) => p,
-        Err(WebauthnError::CredentialAlteredAlgFromRequest) => {
+        Err(WebauthnError::AlgorithmNotAllowed | WebauthnError::UnsupportedAlgorithm) => {
             let owner = jti.to_string();
             store_registration_state(&state.passkey_ks, &owner, Some(&owner), &reg_state).await?;
             return Err(declared(
@@ -697,7 +699,7 @@ fn require_install_signer(state: &AppState) -> Result<&Arc<InstallTokenSigner>, 
         })
 }
 
-fn require_webauthn(state: &AppState) -> Result<&Webauthn, AppError> {
+fn require_webauthn(state: &AppState) -> Result<&RelyingParty, AppError> {
     state
         .webauthn
         .as_deref()

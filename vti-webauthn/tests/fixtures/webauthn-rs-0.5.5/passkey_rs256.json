@@ -1,0 +1,35 @@
+{
+  "cred": {
+    "attestation": {
+      "data": "None",
+      "metadata": "None"
+    },
+    "attestation_format": "none",
+    "backup_eligible": false,
+    "backup_state": false,
+    "counter": 0,
+    "cred": {
+      "key": {
+        "RSA": {
+          "e": [
+            1,
+            0,
+            1
+          ],
+          "n": "522WlhvsUcS8bgJ_qkXD6AWH1hIo2JAptOYHpnZ-qeYGr9s1GJddzjTaHKAoNYy71lEEfBORkm93m1YT5xc7H74aHiQ-xFTYqGYP6vPjWlbzzF0ehno3bnGtjI3k4dD9aquOX3vivKHxR1jfmrAuE021-2blwfyQErGMHvohxaIOp0VbdvpJ6sdcL8CKV65Prv_5ZBEGgFU4VWCMLXJerAyxbPTIonKFmeNzf6Msiu3gPZv7fQMFi48xSxf6ZR6d5aHlN6JbSNoa4wzrDbz6j2r7Cg5EWkPMbgvKprFYQk-FcyzqUHJHK04IwVIqOdPu0wwg6jCyRQYN-Yaluq_wYw"
+        }
+      },
+      "type_": "RS256"
+    },
+    "cred_id": "4-Pj4-Pj4-Pj4-Pj4-Pj4w",
+    "extensions": {
+      "appid": "NotRequested",
+      "cred_props": "Ignored",
+      "cred_protect": "Ignored",
+      "hmac_create_secret": "NotRequested"
+    },
+    "registration_policy": "required",
+    "transports": null,
+    "user_verified": true
+  }
+}

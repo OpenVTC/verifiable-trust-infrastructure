@@ -14,13 +14,13 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use vtc_audit::{AuditEnvelope, AuditEvent};
 use vtc_service::acl::{AdminAuthority, VtcAclEntry, VtcRole, store_acl_entry};
+use vti_passkey::RelyingParty;
+use vti_passkey::webauthn::{CreationChallengeResponse, RequestChallengeResponse};
 use vti_passkey::{
     build_webauthn,
     store::{PasskeyUser, store_credential_mapping, store_passkey_user},
 };
 use vti_rooms_dtg::test_support::Party;
-use webauthn_rs::Webauthn;
-use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse};
 
 use vtc_service::acl::admin::{AdminEntry, RegisteredPasskey, get_admin_entry, store_admin_entry};
 use vtc_service::test_support::TestVtc;
@@ -30,18 +30,18 @@ use crate::common::signed::{
 };
 use crate::common::webauthn_harness::SoftEd25519Authenticator;
 
-/// Re-wrap the inner WebAuthn options as webauthn-rs's `{publicKey: …}`.
+/// Re-wrap the inner WebAuthn options as the relying party's `{publicKey: …}`.
 ///
 /// `enroll/start/0.2` and its siblings send the *inner* options — the value a
 /// browser passes as `create({ publicKey: … })` — because that is what the
 /// canonical `CredentialCreationOptions` describes. The soft-authenticator
-/// harness deserialises webauthn-rs's wrapper type, so the test does the same
+/// harness deserialises the relying party's wrapper type, so the test does the same
 /// re-wrap a real client does, one line before calling the authenticator.
 fn wrap_options<T: serde::de::DeserializeOwned>(inner: &Value) -> T {
     serde_json::from_value(json!({ "publicKey": inner })).expect("options re-wrap")
 }
 
-/// A webauthn-rs result as the browser's published JSON — what the console's
+/// A relying-party result as the browser's published JSON — what the console's
 /// `serializeRegistration` / `serializeAssertion` send.
 fn published(v: impl serde::Serialize) -> Value {
     fn strip_nulls(v: &mut Value) {
@@ -90,7 +90,7 @@ async fn build_fixture(with_audit: bool) -> Fixture {
     // the AppState's webauthn so the persisted PasskeyUser has a real
     // `Passkey` that subsequent UV-assertion flows can exercise. Mirrors
     // the post-bootstrap state M0.6.2 leaves the system in.
-    let webauthn: Webauthn = build_webauthn(RP_ORIGIN).expect("webauthn builder");
+    let webauthn: RelyingParty = build_webauthn(RP_ORIGIN).expect("webauthn builder");
     let mut authenticator = SoftEd25519Authenticator::new();
     let user_uuid = Uuid::new_v4();
     let (ccr, reg_state) = vtc_service::webauthn::start_passkey_registration(

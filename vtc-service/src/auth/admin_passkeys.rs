@@ -47,11 +47,13 @@ use vti_passkey::store::{
     store_passkey_user, store_pending, store_registration_state, take_auth_state,
     take_registration_state,
 };
+use vti_passkey::webauthn::{
+    Passkey, PublicKeyCredential, RegisterPublicKeyCredential, RelyingParty,
+};
 use vti_specs::auth::passkey::{
     enroll::finish::v0_2 as enroll_finish, enroll::start::v0_2 as enroll_start,
     revoke::finish::v0_2 as revoke_finish, revoke::start::v0_2 as revoke_start,
 };
-use webauthn_rs::prelude::{Passkey, PublicKeyCredential, RegisterPublicKeyCredential, Webauthn};
 
 use crate::acl::admin::{AdminEntry, RegisteredPasskey, get_admin_entry, store_admin_entry};
 use crate::error::TaskError;
@@ -138,7 +140,7 @@ pub struct RegisterStartResponse {
     pub enrollment_id: String,
     /// The value for `navigator.credentials.create({ publicKey: … })`.
     ///
-    /// The **inner** options, not webauthn-rs's `{publicKey: …}` wrapper.
+    /// The **inner** options, not the relying party's `{publicKey: …}` wrapper.
     /// `CredentialCreationOptions` in the published schema describes itself as
     /// "server-issued options for `navigator.credentials.create({ publicKey:
     /// ... })`" — the value that goes *inside* the key, not the object
@@ -390,7 +392,7 @@ pub(crate) async fn register_finish(
     store_credential_mapping(&state.passkey_ks, &new_cred_id_hex, pk_user.user_uuid).await?;
 
     // Mirror into the AdminEntry sister record so the list can serve
-    // operator-friendly metadata without walking the `webauthn-rs`
+    // operator-friendly metadata without walking the relying party's
     // credential blob.
     let mut admin_entry = get_admin_entry(&state.passkey_ks, did)
         .await?
@@ -594,7 +596,7 @@ pub(crate) async fn revoke_finish(
     store_admin_entry(&state.passkey_ks, &admin_entry).await?;
 
     // Mirror the removal into the PasskeyUser used by login. The
-    // credential id on `webauthn-rs`'s `Passkey` is the raw byte
+    // credential id on the relying party's `Passkey` is the raw byte
     // form; compare hex-encoded.
     let mut pk_user = get_passkey_user_by_did(&state.passkey_ks, did)
         .await?
@@ -661,7 +663,7 @@ pub(crate) async fn owns_revocation(
     )
 }
 
-fn require_webauthn(state: &AppState) -> Result<&Webauthn, AppError> {
+fn require_webauthn(state: &AppState) -> Result<&RelyingParty, AppError> {
     state
         .webauthn
         .as_deref()

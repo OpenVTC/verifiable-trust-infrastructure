@@ -189,8 +189,8 @@ path = "tests/it/main.rs"
 
 [dependencies]
 vti-common = { path = "../vti-common", version = "0.79", features = ["encryption", "openapi", "rate-limit"] }
-# Passkey ceremonies and storage (passkey VMs), shared with the VTC. Its own
-# crate, not a vti-common feature, so no CLI compiles webauthn-rs (OpenSSL).
+# Passkey ceremonies and storage (passkey VMs), shared with the VTC; the
+# relying party underneath is `vti_webauthn::rp` (aws-lc-rs, no OpenSSL).
 vti-passkey = { path = "../vti-passkey", version = "0.1" }
 # Seed-store backends + `create_seed_store` factory + `SecretsConfig` (lifted
 # from this crate into a shared crate so external integrations can reuse them).
@@ -274,11 +274,10 @@ vta-policy = { path = "../vta-policy", version = "0.52" }
 # crate::webvh_store behind this crate's `webvh` feature.
 vta-webvh = { path = "../vta-webvh", version = "0.53", optional = true }
 vta-sdk = { path = "../vta-sdk", version = "0.103", features = ["didcomm", "sealed-transfer", "provision-integration", "openapi", "crypto-provider", "acl-setup", "x509-issuers"] }
-# DID-VM-resolved WebAuthn assertion verifier — drives the new
-# `vta/auth/passkey-login-{start,finish}/1.0` trust-task handlers.
-# Distinct from `webauthn-rs` (which drives the passkey *enrolment*
-# ceremony in `operations::passkey_vms`); this crate handles the
-# *assertion* (login) path against DID-document VMs.
+# DID-VM-resolved WebAuthn assertion verifier — drives the
+# `vta/auth/passkey-login-{start,finish}/1.0` trust-task handlers against
+# DID-document VMs. Its relying party (`rp`, through `vti-passkey`) drives the
+# passkey *enrolment* ceremony in `operations::passkey_vms`.
 vti-webauthn = { path = "../vti-webauthn", version = "0.3" }
 # Trust-Tasks framework — wire-envelope for the trust-task migration.
 # `trust-tasks-rs` provides TrustTask<P>, Proof, dispatcher types.
@@ -409,10 +408,6 @@ p256 = { workspace = true }
 # DER writer for the `keys/sign-csr` certificate request the VTA builds and
 # signs itself (`operations::sign_formats`). The version rcgen 0.14 uses.
 yasna = "0.6"
-# WebAuthn — used by `operations::passkey_vms` to drive the
-# registration ceremony for passkey-as-verificationMethod enrolment.
-webauthn-rs = { workspace = true }
-webauthn-rs-proto = { workspace = true }
 # CBOR decoder for parsing the WebAuthn attestationObject's authData
 # so the VTA can re-derive the COSE public key and reject any
 # tampered browser-supplied multikey.

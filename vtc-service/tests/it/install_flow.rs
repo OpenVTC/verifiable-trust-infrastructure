@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 use vtc_audit::{AuditEnvelope, AuditEvent};
-use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse};
+use vti_passkey::webauthn::{CreationChallengeResponse, RequestChallengeResponse};
 
 use vtc_service::install::{
     InstallTokenSigner, InstallTokenStore, InvitedAuthority, mint_passkey_install_token,
@@ -37,12 +37,12 @@ use vtc_service::test_support::TestVtc;
 use crate::common::signed::call;
 use crate::common::webauthn_harness::SoftEd25519Authenticator;
 
-/// Re-wrap the inner WebAuthn options as webauthn-rs's `{publicKey: …}`.
+/// Re-wrap the inner WebAuthn options as the relying party's `{publicKey: …}`.
 ///
 /// The `auth/passkey/*/start` tasks send the *inner* options — the value a
 /// browser passes as `get({ publicKey: … })` — because that is what the
 /// canonical `CredentialRequestOptions` component describes. The
-/// soft-authenticator harness deserialises webauthn-rs's wrapper type, so the
+/// soft-authenticator harness deserialises the relying party's wrapper type, so the
 /// test does the same re-wrap a real client does.
 fn wrap_options<T: serde::de::DeserializeOwned>(inner: &serde_json::Value) -> T {
     serde_json::from_value(serde_json::json!({ "publicKey": inner })).expect("options re-wrap")
@@ -171,7 +171,7 @@ async fn mint_install(fix: &Fixture) -> String {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// A webauthn-rs result as the browser's published JSON — what the console's
+/// A relying-party result as the browser's published JSON — what the console's
 /// `serializeRegistration` / `serializeAssertion` send.
 fn published(v: impl serde::Serialize) -> Value {
     fn strip_nulls(v: &mut Value) {

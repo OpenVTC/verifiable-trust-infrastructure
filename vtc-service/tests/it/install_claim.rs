@@ -32,7 +32,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
-use webauthn_rs::prelude::CreationChallengeResponse;
+use vti_passkey::webauthn::CreationChallengeResponse;
 
 use vtc_service::install::{
     InstallTokenSigner, InstallTokenState, InstallTokenStore, InvitedAuthority, mint_install_token,

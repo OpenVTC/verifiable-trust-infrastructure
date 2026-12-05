@@ -73,16 +73,16 @@ use vti_passkey::store::{
     PasskeyUser, get_passkey_user_by_cred, get_passkey_user_by_did, store_credential_mapping,
     store_passkey_user,
 };
+use vti_passkey::webauthn::{
+    Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
+    RegisterPublicKeyCredential, RelyingParty,
+};
 use vti_specs::auth::passkey::admin_list::v0_1 as admin_list;
 use vti_specs::auth::passkey::enroll::invite::v0_3 as invite;
 use vti_specs::auth::passkey::enroll::redeem::finish::v0_1 as redeem_finish;
 use vti_specs::auth::passkey::enroll::redeem::start::v0_1 as redeem_start;
 use vti_specs::auth::passkey::revoke::finish::v0_2 as revoke_finish;
 use vti_specs::auth::passkey::revoke::start::v0_2 as revoke_start;
-use webauthn_rs::prelude::{
-    Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
-    RegisterPublicKeyCredential, Webauthn,
-};
 
 use crate::auth::session::now_epoch;
 use crate::error::TaskError;
@@ -207,7 +207,7 @@ fn epoch_to_utc(t: u64) -> DateTime<Utc> {
     DateTime::<Utc>::from_timestamp(t as i64, 0).unwrap_or_default()
 }
 
-fn require_webauthn(state: &AppState) -> Result<&Webauthn, AppError> {
+fn require_webauthn(state: &AppState) -> Result<&RelyingParty, AppError> {
     state
         .webauthn
         .as_deref()
@@ -224,7 +224,7 @@ fn as_response<T: serde::de::DeserializeOwned>(what: &str, value: Value) -> Resu
         .map_err(|e| AppError::Internal(format!("{what} response does not fit its schema: {e}")))
 }
 
-/// webauthn-rs options as the published `CredentialCreationOptions` /
+/// the relying party's options as the published `CredentialCreationOptions` /
 /// `CredentialRequestOptions`, which carry only what WebAuthn Level 2 names.
 pub(crate) fn webauthn_options(options: &impl Serialize) -> Result<Value, AppError> {
     let mut v = serde_json::to_value(options)
@@ -242,9 +242,9 @@ pub(crate) fn webauthn_options(options: &impl Serialize) -> Result<Value, AppErr
 }
 
 /// A published WebAuthn result (`AttestationResponse`, `AssertionResponse`)
-/// as the webauthn-rs type that verifies it. The two describe the same
-/// browser object; webauthn-rs requires `extensions` where the published
-/// shape calls it `clientExtensionResults`.
+/// as the relying-party type that verifies it. The two describe the same
+/// browser object; the published shape names the extension outputs
+/// `clientExtensionResults`, which the relying party reads as `extensions`.
 pub(crate) fn webauthn_result<T: serde::de::DeserializeOwned>(
     published: &impl Serialize,
 ) -> Option<T> {
@@ -289,7 +289,7 @@ pub async fn credentials_of(state: &AppState, did: &str) -> Result<Vec<Passkey>,
 pub async fn record_use(
     ks: &KeyspaceHandle,
     mut user: PasskeyUser,
-    result: &webauthn_rs::prelude::AuthenticationResult,
+    result: &vti_passkey::webauthn::AuthenticationResult,
 ) -> Result<(), AppError> {
     for cred in &mut user.credentials {
         cred.update_credential(result);
@@ -411,18 +411,12 @@ pub async fn admin_list(
     }
 
     let ks = &state.step_up_passkeys_ks;
-    // The counter lives on the credential, which webauthn-rs keeps opaque; its
-    // serialised form carries it as `cred.counter`.
     let counters: std::collections::HashMap<String, u32> = get_passkey_user_by_did(ks, subject)
         .await?
         .map(|u| u.credentials)
         .unwrap_or_default()
         .iter()
-        .filter_map(|p| {
-            let v = serde_json::to_value(p).ok()?;
-            let n = u32::try_from(v.pointer("/cred/counter")?.as_u64()?).ok()?;
-            Some((cred_hex(p), n))
-        })
+        .map(|p| (cred_hex(p), p.counter()))
         .collect();
     let mut metas = Vec::new();
     for (_, v) in ks.prefix_iter_raw(b"meta:".to_vec()).await? {

@@ -5,14 +5,14 @@
 //!
 //! 1. [`start_enrollment`] — caller (admin on the DID's context)
 //!    posts `{did}`; the VTA mints a WebAuthn `CreationChallengeResponse`
-//!    via `webauthn-rs`, persists a [`CeremonyState`] keyed by an
+//!    via `vti_passkey` (the `vti_webauthn::rp` relying party), persists a [`CeremonyState`] keyed by an
 //!    opaque ceremony id, and projects the challenge to the wallet's
 //!    flat schema ([`EnrollPasskeyChallengeResponse`]).
 //! 2. [`finish_enrollment`] — wallet returns the WebAuthn
 //!    registration response + the ceremony id. The VTA:
 //!    - looks up + consumes the ceremony state,
 //!    - validates the DID matches,
-//!    - calls `webauthn-rs`'s `finish_passkey_registration` to verify
+//!    - calls the relying party's `finish_passkey_registration` to verify
 //!      the attestation against the stored challenge,
 //!    - re-parses the `authenticatorData` to extract the COSE
 //!      public key and re-derives the Multikey **independently** so
@@ -44,17 +44,19 @@
 use base64::Engine;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use webauthn_rs::prelude::{Base64UrlSafeData, PasskeyRegistration, RegisterPublicKeyCredential};
-use webauthn_rs_proto::{AuthenticatorAttestationResponseRaw, RegistrationExtensionsClientOutputs};
 
 use vta_sdk::protocols::did_management::passkey_vms::{
     EnrollPasskeyChallengeResponse, EnrollPasskeySubmitBody, EnrollPasskeySubmitResponse,
     ListPasskeyVmsResponse, PasskeyVerificationMethod as ApiVerificationMethod,
 };
-use vti_passkey::{AuthenticatorName, build_webauthn, start_passkey_registration};
+use vti_passkey::webauthn::{AuthenticatorAttestationResponseRaw, PUBLIC_KEY};
+use vti_passkey::{
+    AuthenticatorName, PasskeyRegistration, RegisterPublicKeyCredential, build_webauthn,
+    start_passkey_registration,
+};
 
 use crate::auth::AuthClaims;
 use crate::operations::did_webvh::{UpdateDidWebvhOptions, update_did_webvh};
@@ -108,17 +110,22 @@ async fn take_ceremony(
     ks: &KeyspaceHandle,
     id: &str,
 ) -> Result<Option<CeremonyState>, PasskeyVmError> {
-    let key = ceremony_key(id);
-    let value: Option<CeremonyState> = ks
-        .get(key.as_str())
+    // One read-and-delete, so of two concurrent finishes exactly one gets
+    // the ceremony: its challenge is single-use.
+    let Some(raw) = ks
+        .take_raw(ceremony_key(id))
         .await
-        .map_err(|e| PasskeyVmError::Persistence(format!("get ceremony: {e}")))?;
-    if value.is_some() {
-        ks.remove(key.as_str())
-            .await
-            .map_err(|e| PasskeyVmError::Persistence(format!("remove ceremony: {e}")))?;
+        .map_err(|e| PasskeyVmError::Persistence(format!("take ceremony: {e}")))?
+    else {
+        return Ok(None);
+    };
+    match serde_json::from_slice(&raw) {
+        Ok(state) => Ok(Some(state)),
+        Err(e) => {
+            tracing::warn!(error = %e, "discarding an unreadable passkey-VM ceremony");
+            Ok(None)
+        }
     }
-    Ok(value)
 }
 
 fn now_seconds() -> u64 {
@@ -271,7 +278,7 @@ pub async fn finish_enrollment(
     let effective_label = body.label.clone().or_else(|| state.label.clone());
 
     // 2. Reconstruct the WebAuthn `RegisterPublicKeyCredential` from
-    //    the wallet's flat fields, then drive webauthn-rs's finish.
+    //    the wallet's flat fields, then drive the relying party's finish.
     let cred = build_register_public_key_credential(&body)?;
     let _passkey = webauthn
         .finish_passkey_registration(&cred, &state.registration)
@@ -390,27 +397,19 @@ fn build_register_public_key_credential(
     let attestation = b64u_decode(&body.attestation_object)?;
     let client_data = b64u_decode(&body.client_data_json)?;
 
-    let transports = body
-        .transports
-        .iter()
-        .filter_map(|t| serde_json::from_value(json!(t)).ok())
-        .collect::<Vec<_>>();
-    let transports = if transports.is_empty() {
-        None
-    } else {
-        Some(transports)
-    };
+    // Informational only (the stored VM carries the wallet's own list).
+    let transports = (!body.transports.is_empty()).then(|| body.transports.clone());
 
     Ok(RegisterPublicKeyCredential {
         id: body.credential_id.clone(),
-        raw_id: Base64UrlSafeData::from(raw_id),
+        raw_id: raw_id.into(),
         response: AuthenticatorAttestationResponseRaw {
-            attestation_object: Base64UrlSafeData::from(attestation),
-            client_data_json: Base64UrlSafeData::from(client_data),
+            attestation_object: attestation.into(),
+            client_data_json: client_data.into(),
             transports,
         },
-        type_: "public-key".into(),
-        extensions: RegistrationExtensionsClientOutputs::default(),
+        type_: PUBLIC_KEY.into(),
+        extensions: None,
     })
 }
 
@@ -688,6 +687,7 @@ fn remove_vm_from_document(current: &Value, vm_id: &str) -> Result<Value, Passke
 mod tests {
     use super::*;
     use crate::store::Store;
+    use serde_json::json;
     use vti_common::config::StoreConfig;
 
     fn temp_webvh_ks() -> (Store, KeyspaceHandle, tempfile::TempDir) {

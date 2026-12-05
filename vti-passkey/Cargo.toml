@@ -1,6 +1,6 @@
 [package]
 name = "vti-passkey"
-description = "Shared WebAuthn passkey ceremonies and storage for the VTA and VTC, kept out of vti-common so no CLI links webauthn-rs"
+description = "Shared WebAuthn passkey ceremonies and storage for the VTA and VTC"
 readme = "README.md"
 version = "0.1.0"
 edition.workspace = true
@@ -14,20 +14,22 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
-# Why a crate of its own (it was vti-common's `passkey` feature): webauthn-rs
-# 0.5 links OpenSSL, and cargo unifies a package's features across every
-# member a build selects. As a vti-common feature, a whole-workspace build
-# turned it on for every crate depending on vti-common, the CLIs included, and
-# `pnm` linked the host's libssl. A separate crate is in the graph only of what
-# names it. `scripts/check-cli-no-openssl.sh` keeps it that way.
+# Why a crate of its own (it was vti-common's `passkey` feature): the relying
+# party it wraps was webauthn-rs 0.5, which links OpenSSL, and cargo unifies a
+# package's features across every member a build selects — as a vti-common
+# feature it reached the CLIs. The relying party is now `vti_webauthn::rp`
+# (aws-lc-rs, no OpenSSL), but the crate stays separate: ceremony storage and
+# the `PasskeyState` trait belong to the services that run ceremonies, not to
+# everything that depends on vti-common.
 #
-# Only `vta-service` and `vtc-service` may depend on it. Never a CLI, and never
-# a crate a CLI depends on (vti-common, vta-sdk, vta-cli-common, vtc-client).
+# Only `vta-service` and `vtc-service` depend on it
+# (`scripts/check-cli-no-openssl.sh` keeps OpenSSL out of every binary).
 [dependencies]
 # `AppError`, `KeyspaceHandle` / `Batch`, and the `AuthState` trait
 # `PasskeyState` extends.
 vti-common = { path = "../vti-common", version = "0.79" }
-webauthn-rs = { workspace = true }
+# The relying party: ceremonies, options, the credential record.
+vti-webauthn = { path = "../vti-webauthn", version = "0.3" }
 url = { workspace = true }
 # `AppError::RateLimited`'s status.
 axum = { workspace = true }
