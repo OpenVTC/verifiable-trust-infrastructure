@@ -240,7 +240,7 @@ Client                          VTA (in enclave)
   │                                  │ ← Validate session state
   │                                  │ ← Verify challenge match
   │                                  │ ← Check challenge TTL
-  │                                  │ ← Issue JWT (EdDSA signed)
+  │                                  │ ← Issue JWT (HS384 MAC)
   │  {accessToken, refreshToken}     │
   │ ◄─────────────────────────────   │
   │                                  │
