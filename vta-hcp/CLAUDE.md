@@ -261,9 +261,10 @@ categoryNotAccepted), with `excludedPrefix`/`excludedBy` on an exclusion,
 for byte and applies `PROVIDER_EXCLUDED_PREFIXES` (`credential/`) first,
 failing closed, whatever the setting; no provider exclusion is `hcp/` or a
 prefix of it (a test holds it), and `created_key` never yields a key under
-one; `provenance` treats only the Management Client in effect as the person
-(an unknown writer, an agent, another admin key and an earlier Management
-Client are model-inferred). The setting is one `ctxsrc:setting` row in
+one; `provenance` judges a version by the Management Client key history at
+its write time: a listed key's write, not after a compromise mark reaching
+back to it, is the person's (an unknown writer, an agent, an admin never
+listed and a key after it left are model-inferred). The setting is one `ctxsrc:setting` row in
 `hcp_directives` (`HcpStores::{context_sources,put_context_sources}`). The
 four `HcpError` variants are additions to a `#[non_exhaustive]` enum.
 
