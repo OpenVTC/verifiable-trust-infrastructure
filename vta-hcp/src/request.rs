@@ -52,22 +52,23 @@ use chrono::{DateTime, Duration, Timelike, Utc};
 use serde_json::{Map, Value, json};
 
 use crate::check::Denial;
-use crate::ctx::{HcpCtx, Vid};
+use crate::ctx::{HcpCtx, ManagementAuthority, Vid};
 use crate::error::{HcpError, NotPermittedCause};
 use crate::events::{self, EventOutcome, HcpEvent, HcpEventKind};
 use crate::model::{
-    ClientRegistration, ConsentEvidence, GrantId, GrantRecord, HoldEnd, HoldKey, HoldRecord,
-    HoldState, TokenRecord,
+    ClientRegistration, ConsentEvidence, ElectionOutcome, ElectionRecord, GrantId, GrantRecord,
+    HoldEnd, HoldKey, HoldRecord, HoldState, TokenRecord,
 };
 use crate::policy::{
     APPROVAL_COLLECT_WINDOW, HcpPolicy, MAX_TEMPORARY_GRANT, NO_ENDPOINT_USE_UNTIL,
 };
 use crate::provider::{
-    ConsentAsk, ConsentDecision, ConsentStatus, GrantRequest, GrantRequestOutcome, IssuedGrant,
+    ConsentAsk, ConsentDecision, ConsentStatus, ElectedGrant, GrantRequest, GrantRequestOutcome,
+    IssuedGrant,
 };
 use crate::store::{HcpStores, Read};
 use crate::token::AccessToken;
-use crate::wire::grants_request;
+use crate::wire::{grants_elect, grants_request};
 
 /// The consent modality V0 records on `grant.issued` (HCP 6.1.6): Keyring's
 /// signed `task-consent/decision`.
@@ -95,7 +96,7 @@ fn std_to_chrono(d: std::time::Duration) -> Duration {
     Duration::from_std(d).unwrap_or(Duration::MAX)
 }
 
-fn whole_seconds(t: DateTime<Utc>) -> DateTime<Utc> {
+pub(crate) fn whole_seconds(t: DateTime<Utc>) -> DateTime<Utc> {
     t.with_nanosecond(0).unwrap_or(t)
 }
 
@@ -184,11 +185,19 @@ fn lifetime(policy: &HcpPolicy, payload: &grants_request::Payload) -> std::time:
         .min(MAX_TEMPORARY_GRANT)
 }
 
-/// The latest the grant a hold produces can expire: a hold approved at the
-/// last moment, plus its lifetime. The person is shown it, and an issued grant
-/// never outlasts it.
+/// The latest a hold's grant can be issued: its expiry, or for a request that
+/// asked for persistence, its `electBy` (a grant waits on the election until
+/// then).
+fn latest_issue(hold: &HoldRecord) -> DateTime<Utc> {
+    hold.elect_by
+        .map_or(hold.expires_at, |e| e.max(hold.expires_at))
+}
+
+/// The latest the grant a hold produces can expire, if issued temporary: a
+/// grant issued at the last moment, plus its lifetime. The person is shown it,
+/// and an issued temporary grant never outlasts it.
 fn latest_expiry(policy: &HcpPolicy, hold: &HoldRecord) -> DateTime<Utc> {
-    whole_seconds(hold.expires_at + std_to_chrono(lifetime(policy, &hold.payload)))
+    whole_seconds(latest_issue(hold) + std_to_chrono(lifetime(policy, &hold.payload)))
 }
 
 /// The checks the suite makes before the person is asked (HCP 6.1.5,
@@ -345,17 +354,19 @@ pub fn effects(
         "Temporary: lasts {span} from your approval, ending by {} at the latest.",
         at(expires)
     );
-    if matches!(
-        payload.grant_type,
-        Some(grants_request::PayloadGrantType::Persistent)
-    ) {
-        term.push_str(" The agent asked for persistent access; this grant is temporary.");
+    let mut term_detail = json!({ "persistence": "temporary", "expiresAt": at(expires) });
+    // HCP 6.1.4: persistence is a separate act after this approval, never
+    // part of it; the person is told it will be offered, not that it is.
+    if let Some(elect_by) = hold.elect_by.filter(|_| hold.asks_persistence()) {
+        term.push_str(
+            " The agent asked for persistent access. Approving gives temporary access; \
+             you will be asked separately whether to make it persistent, and if you \
+             do not choose by then, it stays temporary.",
+        );
+        term_detail["persistenceOffered"] = json!(true);
+        term_detail["electBy"] = json!(at(elect_by));
     }
-    out.push(effect(
-        "hcpGrantTerm",
-        term,
-        detail(json!({ "persistence": "temporary", "expiresAt": at(expires) })),
-    ));
+    out.push(effect("hcpGrantTerm", term, detail(term_detail)));
 
     out.push(effect(
         "hcpDirectives",
@@ -376,7 +387,7 @@ fn build_grant(
     subject_id: &str,
     hold: &HoldRecord,
     issued_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
+    expires_at: Option<DateTime<Utc>>,
 ) -> Result<grants_request::Grant, HcpError> {
     let mut details = Vec::with_capacity(hold.payload.access.len());
     for a in &hold.payload.access {
@@ -421,9 +432,10 @@ fn build_grant(
             "operator": registration.operator,
         },
         "access": details,
-        "grantType": "temporary",
+        // HCP 6.1.4: persistent only by the person's election, with no expiry.
+        "grantType": if expires_at.is_some() { "temporary" } else { "persistent" },
         "issuedAt": at(issued_at),
-        "expiresAt": at(expires_at),
+        "expiresAt": expires_at.map(at),
         "status": "active",
     });
     if let Some(party) = &hold.payload.requesting_party {
@@ -434,20 +446,18 @@ fn build_grant(
 }
 
 /// Mint a token under `record`, store only its hash, and wrap the response.
+///
+/// The token ends with a temporary grant, or for a persistent grant 24 hours
+/// after minting (HCP 13.4), where the check ends it too
+/// (`check::token_ends_at`).
 pub(crate) async fn mint(ctx: &HcpCtx<'_>, record: &GrantRecord) -> Result<IssuedGrant, HcpError> {
-    let token_expires_at = record
-        .expires_at()
-        .ok_or_else(|| HcpError::Internal("V0 issues temporary grants only".into()))?;
     let token = AccessToken::mint();
-    ctx.stores()
-        .insert_token(
-            &token.hash(),
-            &TokenRecord {
-                grant_id: record.grant_id(),
-                minted_at: ctx.now(),
-            },
-        )
-        .await?;
+    let row = TokenRecord {
+        grant_id: record.grant_id(),
+        minted_at: whole_seconds(ctx.now()),
+    };
+    let token_expires_at = crate::check::token_ends_at(record, &row);
+    ctx.stores().insert_token(&token.hash(), &row).await?;
     let grant = record
         .wire_grant()
         .and_then(serde_json::from_value)
@@ -456,6 +466,7 @@ pub(crate) async fn mint(ctx: &HcpCtx<'_>, record: &GrantRecord) -> Result<Issue
         grant,
         token,
         token_expires_at,
+        election: record.election.as_ref().map(|e| e.outcome),
     })
 }
 
@@ -524,6 +535,7 @@ async fn ask_for(
         parent_thread_id: hold.key.thread_id.clone(),
         effects,
         expires_at: hold.expires_at,
+        elect_by: hold.elect_by,
     })
 }
 
@@ -629,14 +641,23 @@ async fn first_submission(
         return Ok(Step::Answer(refuse(ctx, issuer, e).await));
     }
     let now = ctx.now();
-    let hold = HoldRecord {
+    let expires_at = whole_seconds(now + std_to_chrono(policy.hold_lifetime));
+    let mut hold = HoldRecord {
         key: key.clone(),
         payload_digest: request.payload_digest.to_owned(),
         payload: request.payload.clone(),
         received_at: now,
-        expires_at: whole_seconds(now + std_to_chrono(policy.hold_lifetime)),
+        expires_at,
         state: HoldState::Pending,
+        elect_by: None,
     };
+    // The suite's `hcp/grants/elect`, "The election", rule 2: fixed now, after
+    // the latest approval, with a few minutes to decide.
+    if hold.asks_persistence() {
+        hold.elect_by = Some(whole_seconds(
+            expires_at + std_to_chrono(policy.election_window),
+        ));
+    }
     let registration = stores.client(issuer).await?;
     let ask = ask_for(ctx, &hold, registration.as_ref()).await?;
     if !stores.insert_hold(&hold).await? {
@@ -687,7 +708,10 @@ async fn resubmission(
 
     match hold.state.clone() {
         HoldState::Pending => match &request.consent {
-            ConsentStatus::Approved(evidence) => issue(ctx, read, evidence.clone()).await,
+            ConsentStatus::Approved(evidence) if hold.asks_persistence() => {
+                await_election(ctx, read, evidence.clone()).await
+            }
+            ConsentStatus::Approved(evidence) => issue(ctx, read, evidence.clone(), None).await,
             ConsentStatus::Declined => {
                 end(ctx, read, HoldEnd::Declined, NotPermittedCause::Declined).await
             }
@@ -711,14 +735,24 @@ async fn resubmission(
             }
             _ => Ok(Step::Answer(Ok(held(policy, None)))),
         },
+        // The suite's `hcp/grants/request` 0.2, rule 7: held until the
+        // person elects or `electBy` passes, when it is issued temporary.
+        HoldState::AwaitingElection { evidence } => {
+            if hold.elect_by.is_none_or(|e| ctx.now() >= e) {
+                issue(ctx, read, evidence, Some(no_election())).await
+            } else {
+                Ok(Step::Answer(Ok(held(policy, None))))
+            }
+        }
         HoldState::Approved { grant_id } => {
             let Some(record) = stores.grant(&grant_id).await? else {
                 return end(ctx, read, HoldEnd::Closed, NotPermittedCause::ThreadEnded).await;
             };
             let window_end = record.first_response_at + std_to_chrono(policy.resubmit_window);
+            // A persistent grant has no `expiresAt`, and is not ended by it.
             let ended = stores.tombstone(&grant_id).await?.is_some()
                 || ctx.now() >= window_end
-                || record.expires_at().is_none_or(|e| ctx.now() >= e);
+                || record.expires_at().is_some_and(|e| ctx.now() >= e);
             if ended {
                 return end(ctx, read, HoldEnd::Closed, NotPermittedCause::ThreadEnded).await;
             }
@@ -747,7 +781,7 @@ async fn resubmission(
 /// answered with anything but a refusal, and the resubmission window after it.
 ///
 /// A resubmission is answered with a grant or a token only while the hold is
-/// pending (until `expires_at`), while an approval written before then is
+/// pending (until `expires_at`, or awaiting election until `elect_by`), while an approval written before then is
 /// collected (at most [`APPROVAL_COLLECT_WINDOW`] later, so the grant's first
 /// response is no later than that), and for `resubmit_window` after the first
 /// response. Past this instant every resubmission on the thread is refused,
@@ -755,7 +789,9 @@ async fn resubmission(
 /// after that is a new request, and is put to the person again.
 #[must_use]
 pub fn remembered_until(policy: &HcpPolicy, hold: &HoldRecord) -> DateTime<Utc> {
-    hold.expires_at + std_to_chrono(APPROVAL_COLLECT_WINDOW) + std_to_chrono(policy.resubmit_window)
+    latest_issue(hold)
+        + std_to_chrono(APPROVAL_COLLECT_WINDOW)
+        + std_to_chrono(policy.resubmit_window)
 }
 
 /// What one [`sweep_ended_holds`] pass removed.
@@ -812,7 +848,40 @@ async fn issue(
     ctx: &HcpCtx<'_>,
     read: &Read<HoldRecord>,
     evidence: ConsentEvidence,
+    election: Option<ElectionRecord>,
 ) -> Result<Step, HcpError> {
+    match issue_grant(ctx, read, evidence, election).await? {
+        Issue::Issued(record) => Ok(Step::Answer(Ok(GrantRequestOutcome::Issued(Box::new(
+            mint(ctx, &record).await?,
+        ))))),
+        Issue::Not(step) => Ok(step),
+    }
+}
+
+/// What [`issue_grant`] came to: the grant stored, or another step (the hold
+/// ended, or changed since it was read).
+enum Issue {
+    Issued(Box<GrantRecord>),
+    Not(Step),
+}
+
+/// The election recorded where none arrived by `electBy` (HCP 6.1.4: the
+/// grant is temporary).
+fn no_election() -> ElectionRecord {
+    ElectionRecord {
+        outcome: ElectionOutcome::None,
+        modality: None,
+    }
+}
+
+/// [`issue`] without the token: the grant, issued persistent only where
+/// `election` says the person elected it.
+async fn issue_grant(
+    ctx: &HcpCtx<'_>,
+    read: &Read<HoldRecord>,
+    evidence: ConsentEvidence,
+    election: Option<ElectionRecord>,
+) -> Result<Issue, HcpError> {
     let stores = ctx.stores();
     let policy = ctx.policy();
     let hold = &read.record;
@@ -832,8 +901,13 @@ async fn issue(
             .await?
         }
     };
-    let expires_at = whole_seconds(now + std_to_chrono(lifetime(policy, &hold.payload)))
-        .min(latest_expiry(policy, hold));
+    let persistent = election
+        .as_ref()
+        .is_some_and(|e| e.outcome == ElectionOutcome::Persistent);
+    let expires_at = (!persistent).then(|| {
+        whole_seconds(now + std_to_chrono(lifetime(policy, &hold.payload)))
+            .min(latest_expiry(policy, hold))
+    });
     let subject_id = ctx.keys().pairwise_subject_id(&issuer).await?;
     let grant_id = GrantId::mint();
     // HCP 6.3 "New grants": no category a standing rule denies this
@@ -847,7 +921,9 @@ async fn issue(
         .flat_map(|a| a.categories.iter().map(|c| c.as_str()))
         .collect();
     if !requested.is_empty() && requested.iter().all(|c| denial.denies(c)) {
-        return end(ctx, read, HoldEnd::Closed, NotPermittedCause::StandingRule).await;
+        return Ok(Issue::Not(
+            end(ctx, read, HoldEnd::Closed, NotPermittedCause::StandingRule).await?,
+        ));
     }
     let grant = build_grant(
         policy,
@@ -865,24 +941,25 @@ async fn issue(
         hold: hold.key.clone(),
         consent: evidence.clone(),
         first_response_at: now,
+        election: election.clone(),
     };
     let mut approved = hold.clone();
     approved.state = HoldState::Approved {
         grant_id: grant_id.clone(),
     };
     if !stores.replace_hold(read, &approved).await? {
-        return Ok(Step::Conflict);
+        return Ok(Issue::Not(Step::Conflict));
     }
     let stored = async {
-        events::record(
-            ctx,
-            &HcpEvent::new(HcpEventKind::GrantIssued, EventOutcome::Success)
-                .with_grant(&grant_id)
-                .with_client(&issuer)
-                .with_consent(evidence.modality.clone(), evidence.acr.clone())
-                .with_request_thread(hold.key.thread_id.clone()),
-        )
-        .await?;
+        let mut event = HcpEvent::new(HcpEventKind::GrantIssued, EventOutcome::Success)
+            .with_grant(&grant_id)
+            .with_client(&issuer)
+            .with_consent(evidence.modality.clone(), evidence.acr.clone())
+            .with_request_thread(hold.key.thread_id.clone());
+        if let Some(e) = election {
+            event = event.with_election(e);
+        }
+        events::record(ctx, &event).await?;
         if !stores.insert_grant(&record).await? {
             return Err(HcpError::Internal("grant id collision".into()));
         }
@@ -899,9 +976,27 @@ async fn issue(
         }
         return Err(e);
     }
-    Ok(Step::Answer(Ok(GrantRequestOutcome::Issued(Box::new(
-        mint(ctx, &record).await?,
-    )))))
+    Ok(Issue::Issued(Box::new(record)))
+}
+
+/// The person approved a request that asked for persistence: nothing is
+/// issued yet (the suite's `hcp/grants/elect`, "The election", rule 2). The
+/// approval is kept in the hold, so it is spent only by the grant; past
+/// `electBy` the grant is issued temporary at once.
+async fn await_election(
+    ctx: &HcpCtx<'_>,
+    read: &Read<HoldRecord>,
+    evidence: ConsentEvidence,
+) -> Result<Step, HcpError> {
+    if read.record.elect_by.is_none_or(|e| ctx.now() >= e) {
+        return issue(ctx, read, evidence, Some(no_election())).await;
+    }
+    let mut awaiting = read.record.clone();
+    awaiting.state = HoldState::AwaitingElection { evidence };
+    if !ctx.stores().replace_hold(read, &awaiting).await? {
+        return Ok(Step::Conflict);
+    }
+    Ok(Step::Answer(Ok(held(ctx.policy(), None))))
 }
 
 /// Register the client of `hold` (the first registration stands).
@@ -948,6 +1043,24 @@ pub async fn record_decision(
             confirmed_name,
         } => {
             register(ctx, hold, &confirmed_name, evidence.decided_at).await?;
+            // A request that asked for persistence now awaits the person's
+            // election, so `hcp/grants/elect` can arrive before the client
+            // resubmits.
+            for _ in 0..CAS_ATTEMPTS {
+                let Some(read) = stores.hold_for_update(hold).await? else {
+                    break;
+                };
+                if read.record.state != HoldState::Pending || !read.record.asks_persistence() {
+                    break;
+                }
+                let mut awaiting = read.record.clone();
+                awaiting.state = HoldState::AwaitingElection {
+                    evidence: evidence.clone(),
+                };
+                if stores.replace_hold(&read, &awaiting).await? {
+                    break;
+                }
+            }
         }
         ConsentDecision::Declined => {
             for _ in 0..CAS_ATTEMPTS {
@@ -970,4 +1083,103 @@ pub async fn record_decision(
         _ => return Err(HcpError::Internal("unknown consent decision".into())),
     }
     Ok(())
+}
+
+/// [`HcpProvider::elect_grant`](crate::HcpProvider::elect_grant) (C9; the
+/// suite's `hcp/grants/elect`): the person's election of persistence for a
+/// request they approved, from their Management Client. Issues the grant with
+/// the type elected, once; past `electBy`, issues it temporary and refuses
+/// with `electionClosed`; a second election is `alreadyElected`. The grant's
+/// token is collected by the client's next resubmission.
+pub async fn elect(
+    ctx: &HcpCtx<'_>,
+    authority: &ManagementAuthority,
+    payload: &grants_elect::Payload,
+) -> Result<ElectedGrant, HcpError> {
+    // The spine resolved the Management Client; an election is the person's
+    // own act over their own requests (HCP 6.1).
+    let _ = authority;
+    let stores = ctx.stores();
+    // Rule 3 of `hcp/grants/request` keeps one issuer per thread.
+    let holds = stores
+        .holds_on_thread(payload.request_thread_id.as_str())
+        .await?;
+    let [hold] = holds.as_slice() else {
+        return Err(HcpError::ElectNotAwaiting);
+    };
+    let key = hold.key.clone();
+    let elected = match payload.grant_type {
+        grants_elect::PayloadGrantType::Persistent => ElectionOutcome::Persistent,
+        _ => ElectionOutcome::Declined,
+    };
+    for _ in 0..CAS_ATTEMPTS {
+        let Some(read) = stores.hold_for_update(&key).await? else {
+            return Err(HcpError::ElectNotAwaiting);
+        };
+        if !read.record.asks_persistence() {
+            return Err(HcpError::ElectNotAwaiting);
+        }
+        match read.record.state.clone() {
+            HoldState::AwaitingElection { evidence } => {
+                let closed = read.record.elect_by.is_none_or(|e| ctx.now() >= e);
+                let election = if closed {
+                    no_election()
+                } else {
+                    ElectionRecord {
+                        outcome: elected,
+                        // Absent, the approval's modality (the suite's
+                        // `modality`).
+                        modality: Some(
+                            payload
+                                .modality
+                                .as_ref()
+                                .map_or_else(|| evidence.modality.clone(), |m| m.to_string()),
+                        ),
+                    }
+                };
+                match issue_grant(ctx, &read, evidence, Some(election)).await? {
+                    Issue::Issued(record) if closed => {
+                        return Err(HcpError::ElectionClosed {
+                            grant_id: record.grant_id(),
+                        });
+                    }
+                    Issue::Issued(record) => {
+                        return Ok(ElectedGrant {
+                            grant_id: record.grant_id(),
+                            persistent: record.expires_at().is_none(),
+                            expires_at: record.expires_at(),
+                        });
+                    }
+                    Issue::Not(Step::Conflict) => {}
+                    Issue::Not(Step::Answer(Err(e))) => return Err(e),
+                    Issue::Not(Step::Answer(Ok(_))) => {
+                        return Err(HcpError::Internal(
+                            "an election answered a grant request".into(),
+                        ));
+                    }
+                }
+            }
+            HoldState::Approved { grant_id } => {
+                let record = stores
+                    .grant(&grant_id)
+                    .await?
+                    .ok_or(HcpError::ElectNotAwaiting)?;
+                return Err(match record.election.map(|e| e.outcome) {
+                    Some(ElectionOutcome::Persistent) => HcpError::AlreadyElected {
+                        grant_id,
+                        persistent: true,
+                    },
+                    Some(ElectionOutcome::Declined) => HcpError::AlreadyElected {
+                        grant_id,
+                        persistent: false,
+                    },
+                    _ => HcpError::ElectionClosed { grant_id },
+                });
+            }
+            _ => return Err(HcpError::ElectNotAwaiting),
+        }
+    }
+    Err(HcpError::Internal(
+        "the hold kept changing under concurrent elections".into(),
+    ))
 }

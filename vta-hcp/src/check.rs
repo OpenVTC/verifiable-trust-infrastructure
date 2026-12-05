@@ -412,12 +412,15 @@ async fn revoked(stores: &crate::HcpStores, record: &GrantRecord) -> Result<bool
 }
 
 /// When a token minted under `record` stops being honoured: the grant's
-/// `expiresAt` (decision 21). A persistent grant (none in V0) has no
-/// `expiresAt`; its token still ends within 24 hours of minting (HCP 13.4).
-fn token_ends_at(record: &GrantRecord, row: &TokenRecord) -> DateTime<Utc> {
-    record
-        .expires_at()
-        .unwrap_or_else(|| row.minted_at + chrono::Duration::hours(24))
+/// `expiresAt` (decision 21). A persistent grant has no `expiresAt`; its token
+/// ends [`PERSISTENT_TOKEN_LIFETIME`] after minting (HCP 13.4), and the client
+/// renews it (`hcp/grants/renew`).
+pub(crate) fn token_ends_at(record: &GrantRecord, row: &TokenRecord) -> DateTime<Utc> {
+    record.expires_at().unwrap_or_else(|| {
+        row.minted_at
+            + chrono::Duration::from_std(crate::policy::PERSISTENT_TOKEN_LIFETIME)
+                .unwrap_or(chrono::Duration::MAX)
+    })
 }
 
 /// Forget every token hash the check answers `hcp:invalidToken` for whatever

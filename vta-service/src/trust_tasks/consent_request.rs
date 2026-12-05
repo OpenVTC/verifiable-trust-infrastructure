@@ -61,6 +61,11 @@ pub(super) const TASK_CONSENT_GRANTED_0_1: &str =
 /// request's `threadId`, which the approver checks against the thread it was
 /// shown (hcp.md §5.2, decision 19). It is an envelope member, under the
 /// signature.
+///
+/// `ext` is the payload's `ext` (SPEC §4.5.1), under the signature: a held
+/// `hcp/grants/request` that asked for persistence carries
+/// `vnd.trusttasks.hcp-carriage.electBy` there (the suite's `hcp/grants/elect`,
+/// "The election", rule 2).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn mint_signed_requests(
     state: &AppState,
@@ -71,6 +76,7 @@ pub(super) async fn mint_signed_requests(
     subject: Option<&str>,
     origin: Option<&str>,
     parent_thread_id: Option<&str>,
+    ext: Option<&Value>,
 ) -> Result<Vec<Value>, AppError> {
     let vta_did =
         state.config.read().await.vta_did.clone().ok_or_else(|| {
@@ -114,6 +120,9 @@ pub(super) async fn mint_signed_requests(
         if let Some(pin) = &pending.state_pin {
             payload["statePin"] = serde_json::to_value(pin)
                 .map_err(|e| AppError::Internal(format!("serialize state pin: {e}")))?;
+        }
+        if let Some(ext) = ext {
+            payload["ext"] = ext.clone();
         }
 
         let mut unsigned = json!({

@@ -55,7 +55,7 @@ use serde_json::Value;
 
 use crate::ctx::{HcpCtx, Vid};
 use crate::error::HcpError;
-use crate::model::{DirectiveId, EntryId, GrantId, NoticeId, RuleId};
+use crate::model::{DirectiveId, ElectionRecord, EntryId, GrantId, NoticeId, RuleId};
 
 /// The `hcp.` prefix every HCP action carries.
 pub const ACTION_PREFIX: &str = "hcp.";
@@ -284,6 +284,11 @@ pub struct HcpEvent {
     /// Management Client matches an approval to its grant exactly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_thread_id: Option<String>,
+    /// How the person's election of persistence ended, and its modality
+    /// (`grant.issued`, HCP 6.1.4), for a grant whose request asked for
+    /// persistence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub election: Option<ElectionRecord>,
     /// The notice concerned (`revocation.notified`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_id: Option<NoticeId>,
@@ -368,6 +373,7 @@ impl HcpEvent {
             modality: None,
             acr: None,
             request_thread_id: None,
+            election: None,
             notice_id: None,
             attempts: None,
             directive: None,
@@ -476,6 +482,13 @@ impl HcpEvent {
     #[must_use]
     pub fn with_request_thread(mut self, thread_id: impl Into<String>) -> Self {
         self.request_thread_id = Some(thread_id.into());
+        self
+    }
+
+    /// With the person's election of persistence (`grant.issued`).
+    #[must_use]
+    pub fn with_election(mut self, election: ElectionRecord) -> Self {
+        self.election = Some(election);
         self
     }
 

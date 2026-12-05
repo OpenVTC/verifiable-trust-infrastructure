@@ -1529,6 +1529,17 @@ When adding a flow, add it here and a line to the root index.
   `grants/revoked` is
   sent, never served, and its acknowledgement (`#response`) is dispatched to
   `notice_answered` rather than dropped as a reply nobody waits on.
+  **C9** adds `grants/request/0.2` (one hold with 0.1, `RequestVersion` picks
+  the response), `grants/elect/0.1` (governance, the Management Client) and
+  `grants/renew/0.1` (the agent, admitted beside `grants/request`; no token,
+  so the provider checks the proven issuer against the grant). A held
+  persistent request's consent request carries
+  `payload.ext["vnd.trusttasks.hcp-carriage"].electBy`
+  (`consent_request::mint_signed_requests`' `ext`). `renew`'s and both
+  `request` versions' responses carry a token: never recorded
+  (`response_carries_token`), re-delivered copies reach the handler again.
+  Elect refusals carry `details` (`HcpError::refusal_details`,
+  `helpers::reject_declared_with_details`).
 - **Invariants to preserve**: the agent client holds **no ACL entry** and is
   admitted only through `hcp::is_context_client_task` (grants/request,
   entries/query, the notice acknowledgement), after the ACL refused it, on a

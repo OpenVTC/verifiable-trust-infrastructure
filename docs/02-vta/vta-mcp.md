@@ -97,8 +97,9 @@ request carries an **access token**, a bearer secret, and HCP 10.5 keeps it out
 of the model's context and out of every tool result. So `vta_call` refuses
 `hcp/*` whatever the flags, and four dedicated tools do the work instead:
 
-1. `hcp_request_access` with the `hcp/grants/request/0.1` payload (`access`:
-   the categories, actions and purposes asked for). The person decides on their
+1. `hcp_request_access` with the `hcp/grants/request/0.2` payload (`access`:
+   the categories, actions and purposes asked for; `grantType: persistent` to
+   ask for a grant the person elects to keep). The person decides on their
    own device, so the answer is usually `pending` with `retryAfterSeconds` and a
    **grant handle** (`hcp-…`).
 2. `hcp_access_status` with the handle, once `retryAfterSeconds` have passed:
@@ -106,7 +107,10 @@ of the model's context and out of every tool result. So `vta_call` refuses
    matches on) and answers `pending`, `granted` (the grant's scope and expiry),
    or `ended` (declined or refused). It never re-asks before `retryAfter`.
 3. `hcp_query` with the handle, the question and a purpose the grant names: the
-   disclosed entries, each with `useUntil`, and the person's directives.
+   disclosed entries, each with `useUntil`, and the person's directives. Under a
+   persistent grant whose token has under a minute left, the bridge first
+   renews it (`hcp/grants/renew/0.1`, signed by the client's key, no token
+   presented); a refused renewal ends the handle.
 
 The token lives only in the bridge process. A grant response is stored without
 it, every reply is scrubbed of it before it is returned, the recorder sees only

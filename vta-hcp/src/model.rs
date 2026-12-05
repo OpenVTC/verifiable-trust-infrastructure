@@ -139,7 +139,12 @@ pub struct GrantRecord {
     pub consent: ConsentEvidence,
     /// When the first response for the grant was sent; a resubmission is
     /// answered with a new token for the same grant until an hour after it.
+    /// For a grant issued by an election, when the election issued it.
     pub first_response_at: DateTime<Utc>,
+    /// The person's election, for a grant whose request asked for
+    /// persistence; `None` for one that did not ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub election: Option<ElectionRecord>,
 }
 
 impl GrantRecord {
@@ -149,8 +154,7 @@ impl GrantRecord {
         GrantId::new(self.grant.grant_id.to_string())
     }
 
-    /// The grant's `expiresAt`, or `None` for a persistent grant (not issued in
-    /// V0).
+    /// The grant's `expiresAt`, or `None` for a persistent grant.
     #[must_use]
     pub fn expires_at(&self) -> Option<DateTime<Utc>> {
         self.grant.expires_at
@@ -278,6 +282,14 @@ pub enum HoldState {
         /// The grant.
         grant_id: GrantId,
     },
+    /// Approved, for a request that asked for persistence: the grant waits on
+    /// the person's separate election (HCP 6.1.4; the suite's
+    /// `hcp/grants/elect`), until [`HoldRecord::elect_by`]. Nothing is issued
+    /// yet; the approval is kept here, so it is never spent without a grant.
+    AwaitingElection {
+        /// The person's approval.
+        evidence: ConsentEvidence,
+    },
     /// Ended; kept for as long as a resubmission on the thread would be
     /// accepted.
     Ended {
@@ -304,6 +316,62 @@ pub struct HoldRecord {
     pub expires_at: DateTime<Utc>,
     /// Where it stands.
     pub state: HoldState,
+    /// For a request that asked for persistence, the instant until which the
+    /// person's election is accepted (the suite's `hcp/grants/request` 0.2,
+    /// rule 7): fixed when the request is put to the person, after the latest
+    /// approval. `None` for a request that did not ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elect_by: Option<DateTime<Utc>>,
+}
+
+impl HoldRecord {
+    /// Whether the held request asked for `grantType: persistent`.
+    #[must_use]
+    pub fn asks_persistence(&self) -> bool {
+        matches!(
+            self.payload.grant_type,
+            Some(grants_request::PayloadGrantType::Persistent)
+        )
+    }
+}
+
+/// How the person's election of persistence ended (HCP 6.1.4; the suite's
+/// `hcp/grants/request` 0.2 `election`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum ElectionOutcome {
+    /// The person elected persistence.
+    Persistent,
+    /// The person kept the grant temporary.
+    Declined,
+    /// No election arrived by `electBy`: temporary, HCP's default.
+    None,
+}
+
+impl ElectionOutcome {
+    /// The wire value (`persistent`, `declined`, `none`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Persistent => "persistent",
+            Self::Declined => "declined",
+            Self::None => "none",
+        }
+    }
+}
+
+/// The election a grant was issued under, for a request that asked for
+/// persistence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElectionRecord {
+    /// How it ended.
+    pub outcome: ElectionOutcome,
+    /// The modality the election was made through, as the Management Client
+    /// reported it; `None` where none was made, or none was reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality: Option<String>,
 }
 
 /// Who wrote an entry.

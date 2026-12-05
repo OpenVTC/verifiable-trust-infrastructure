@@ -266,6 +266,7 @@ fn hcp_4_2_a_token_is_256_bits_and_its_debug_is_redacted() {
         .unwrap(),
         token: t,
         token_expires_at: Utc::now(),
+        election: None,
     };
     let shown = format!("{issued:?}");
     assert!(!shown.contains(issued.token.expose()));

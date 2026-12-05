@@ -28,6 +28,8 @@
 use trust_tasks_rs::{DeclaredErrorCode, StandardCode, TrustTaskCode};
 use vti_common::error::AppError;
 
+use crate::model::GrantId;
+
 /// The one `message` of every `permissionDenied` (HCP 5.5; SPEC §8.2.1; the
 /// suite's `hcp/grants/request` "Errors": "Every `permissionDenied` carries
 /// the same fixed `message`, whatever the reason").
@@ -208,6 +210,47 @@ pub enum HcpError {
     #[error("subject unavailable")]
     SubjectUnavailable,
 
+    /// No request of the person is awaiting an election under the thread named
+    /// → `hcp/grants/elect:notAwaiting` (the suite's `hcp/grants/elect`): no
+    /// such hold, not yet approved, declined or ended, or one that asked for no
+    /// persistence. One answer for every such cause.
+    #[error("no request is awaiting an election there")]
+    ElectNotAwaiting,
+
+    /// The request's `electBy` passed before the election arrived, and the
+    /// grant was issued temporary → `hcp/grants/elect:electionClosed`, with
+    /// `details.grantId`.
+    #[error("the election closed; the grant was issued temporary")]
+    ElectionClosed {
+        /// The grant issued.
+        grant_id: GrantId,
+    },
+
+    /// An election was already made for the request →
+    /// `hcp/grants/elect:alreadyElected`, with `details.grantId` and
+    /// `details.grantType`.
+    #[error("an election was already made")]
+    AlreadyElected {
+        /// The grant issued.
+        grant_id: GrantId,
+        /// Whether it was issued persistent.
+        persistent: bool,
+    },
+
+    /// The grant was revoked or relinquished → `hcp/grants/renew:grantRevoked`.
+    /// Told only to the grant's own client.
+    #[error("the grant was revoked")]
+    GrantRevoked,
+
+    /// The temporary grant has expired → `hcp/grants/renew:grantExpired`.
+    #[error("the grant has expired")]
+    GrantExpired,
+
+    /// The persistent grant's renewal horizon has passed →
+    /// `hcp/grants/renew:renewalLapsed`.
+    #[error("the grant's renewal horizon has passed")]
+    RenewalLapsed,
+
     /// A store, custody or encoding failure → `internalError`. The text is for
     /// the log, never the wire.
     #[error("internal: {0}")]
@@ -348,12 +391,88 @@ impl HcpError {
                     None => standard(StandardCode::TaskFailed, message, false),
                 }
             }
+            Self::ElectNotAwaiting => task_code(
+                type_uri,
+                task::NOT_AWAITING,
+                "no request of this person is awaiting an election there",
+            ),
+            Self::ElectionClosed { .. } => task_code(
+                type_uri,
+                task::ELECTION_CLOSED,
+                "the time for the election passed; the grant was issued temporary",
+            ),
+            Self::AlreadyElected { .. } => task_code(
+                type_uri,
+                task::ALREADY_ELECTED,
+                "an election was already made for this request",
+            ),
+            Self::GrantRevoked => task_code(type_uri, task::GRANT_REVOKED, "the grant was revoked"),
+            Self::GrantExpired => task_code(type_uri, task::GRANT_EXPIRED, "the grant has expired"),
+            Self::RenewalLapsed => task_code(
+                type_uri,
+                task::RENEWAL_LAPSED,
+                "the grant was not renewed in time; ask for a new grant",
+            ),
             Self::AuditUnavailable | Self::SubjectUnavailable => {
                 standard(StandardCode::Unavailable, "temporarily unavailable", false)
             }
             Self::Internal(_) => standard(StandardCode::InternalError, "internal error", false),
         }
     }
+}
+
+impl HcpError {
+    /// The refusal's `details`, for the errors whose code declares them: the
+    /// grant an election refusal concerns (the suite's `hcp/grants/elect`,
+    /// Errors). Never anything about another person's request.
+    #[must_use]
+    pub fn refusal_details(&self) -> Option<serde_json::Value> {
+        match self {
+            Self::ElectionClosed { grant_id } => Some(serde_json::json!({
+                "grantId": grant_id.as_str(),
+                "grantType": "temporary",
+            })),
+            Self::AlreadyElected {
+                grant_id,
+                persistent,
+            } => Some(serde_json::json!({
+                "grantId": grant_id.as_str(),
+                "grantType": if *persistent { "persistent" } else { "temporary" },
+            })),
+            _ => None,
+        }
+    }
+}
+
+/// A code only one task declares, as that task declares it; `taskFailed` with
+/// the same message where the answered task does not declare it.
+fn task_code(type_uri: &str, code: &str, message: &'static str) -> HcpRefusal {
+    match declared(type_uri, code) {
+        Some(code) => HcpRefusal {
+            code: RefusalCode::Declared(code),
+            message,
+            security_alert: false,
+        },
+        None => HcpRefusal {
+            code: RefusalCode::Standard(StandardCode::TaskFailed),
+            message,
+            security_alert: false,
+        },
+    }
+}
+
+/// The codes `hcp/grants/elect` and `hcp/grants/renew` declare, by their
+/// generated constants, never by a literal.
+mod task {
+    use vti_specs_hcp::hcp::grants::elect::v0_1::error_codes as elect;
+    use vti_specs_hcp::hcp::grants::renew::v0_1::error_codes as renew;
+
+    pub(super) const NOT_AWAITING: &str = elect::NOT_AWAITING.code;
+    pub(super) const ELECTION_CLOSED: &str = elect::ELECTION_CLOSED.code;
+    pub(super) const ALREADY_ELECTED: &str = elect::ALREADY_ELECTED.code;
+    pub(super) const GRANT_REVOKED: &str = renew::GRANT_REVOKED.code;
+    pub(super) const GRANT_EXPIRED: &str = renew::GRANT_EXPIRED.code;
+    pub(super) const RENEWAL_LAPSED: &str = renew::RENEWAL_LAPSED.code;
 }
 
 /// The family codes of the suite's `CONVENTIONS.md` §1, named by one

@@ -284,6 +284,15 @@ pub(crate) async fn event_json(
             if let Some(t) = &e.request_thread_id {
                 data.insert("requestThreadId".into(), json!(t));
             }
+            // HCP 6.1.4: the elected type is `grantType`; how the election
+            // ended (`none`: no election arrived, so the grant is temporary)
+            // and the modality it was made through are ours.
+            if let Some(el) = &e.election {
+                data.insert("election".into(), json!(el.outcome.as_str()));
+                if let Some(m) = &el.modality {
+                    data.insert("electionModality".into(), json!(m));
+                }
+            }
             (!data.is_empty()).then_some(Value::Object(data))
         }
         // HCP 8.2, 6.2.4: `outcome`, `attempts` and `lastUseUntil` (question 59

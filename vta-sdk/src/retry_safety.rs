@@ -1253,6 +1253,13 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // carries a plaintext access token, which no retained copy may hold
     // (docs/05-design-notes/hcp.md §3, "Retained copies").
     (trust_tasks::TASK_HCP_GRANTS_REQUEST_0_1, RetrySafe),
+    (trust_tasks::TASK_HCP_GRANTS_REQUEST_0_2, RetrySafe),
+    // An election is made once per request: a second, fresh document is
+    // `alreadyElected`, and a re-delivered one is answered from the record.
+    (trust_tasks::TASK_HCP_GRANTS_ELECT_0_1, Keyed),
+    // A renewal is safe to repeat (its "Repeated requests"), and its response
+    // carries a token, so it is never keyed.
+    (trust_tasks::TASK_HCP_GRANTS_RENEW_0_1, RetrySafe),
     // Revoking a revoked grant succeeds with no second event or notice.
     (trust_tasks::TASK_HCP_GRANTS_REVOKE_0_1, RetrySafe),
     // The VTA's notice: a fresh document per attempt under one `noticeId`, which

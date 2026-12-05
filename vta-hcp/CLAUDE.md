@@ -225,6 +225,30 @@ failing closed; a dry run records and writes nothing. Adding
 `HcpEventKind::ContextImported` changed the type of `HcpEventKind::ALL`, so
 this is a breaking change to `vta-hcp`; `HcpProvider::import` has a default.
 
+C9's invariants (persistent grants; the suite's `hcp/grants/elect` 0.1,
+`hcp/grants/renew` 0.1 and `hcp/grants/request` 0.2): persistence is only
+ever the person's separate election (HCP 6.1.4). A request asking for it gets
+`HoldRecord::elect_by` when first held (hold expiry + `election_window`),
+told to the spine as `ConsentAsk::elect_by`. An approval moves the hold to
+`HoldState::AwaitingElection`, keeping the approval, and issues nothing
+(`request::await_election`, and `record_decision` by compare-and-set); a
+resubmission is held until `electBy`, then the grant is issued temporary with
+`ElectionOutcome::None`. `request::elect` issues the grant once with the type
+elected (`issue_grant`, the one issue path, `election` on the `GrantRecord`
+and on `grant.issued`); a late election issues temporary and refuses
+`ElectionClosed`, a second `AlreadyElected`, anything else `ElectNotAwaiting`.
+A persistent grant has `expiresAt: null`, its tokens end 24 hours after minting
+(`check::token_ends_at`, the one rule `mint` and the check share), and the
+Approved resubmission branch never treats a missing expiry as ended.
+`renew::renew` checks the proven issuer against `grant.client` before
+anything else (unknown and foreign are the one `permissionDenied`), then
+revoked, expired, lapsed, in that order; the last renewal is
+`issued:<grantId>` in `hcp_grants` (backed up, outside the `grant:` prefix),
+recorded before the token is minted. `GrantRecord::election`,
+`HoldRecord::elect_by`, `IssuedGrant::election`, `HcpPolicy`'s two fields and
+the new `HcpError`/`HoldState` variants make C9 a breaking change; the
+provider methods have defaults.
+
 ## The contract other tasks build on
 
 `HcpProvider` (`src/provider.rs`), `HcpCtx` (`src/ctx.rs`), `HcpError`
@@ -255,6 +279,8 @@ method calls its task module; none delegates to `StubHcp` (`src/stub.rs`):
 | `list_grants`, `list_own_grant` | `grant_list`, `cursor` | grants/list, pulled forward from V2 |
 | `list_directives`, `remove_directive` | `directives` | directives/{list,remove}, pulled forward from V2 |
 | `set_rule`, `list_rules`, `remove_rule` | `rules` | standing rules, pulled forward from V2 |
+| `elect_grant` | `request` (`elect`) | C9 persistent grants |
+| `renew_grant` | `renew` | C9 persistent grants |
 
 `StubHcp` stays, unchanged, as the clients' fakes and for tests (its fixtures
 are validated against the pinned schemas in `src/tests.rs`); nothing installs
