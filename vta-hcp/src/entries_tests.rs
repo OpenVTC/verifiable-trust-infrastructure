@@ -13,7 +13,7 @@ use trust_tasks_rs::StandardCode;
 
 use crate::check::{Demand, verify_grant};
 use crate::ctx::{ManagementAuthority, RequestOrigin, Transport, Vid};
-use crate::entries::{MODEL_INFERRED_REFUSED, PERSON_DECLARED_ONLY, use_until};
+use crate::entries::{MODEL_INFERRED_REFUSED, use_until};
 use crate::error::{HcpError, OutsideGrantCause, RefusalCode};
 use crate::events::{EventOutcome, HcpEventKind, IndexRow};
 use crate::model::{EntryId, GrantId};
@@ -224,7 +224,7 @@ async fn hcp_5_2_3_a_write_breaking_a_create_rule_is_malformed_request() {
     let cases: Vec<(Value, &str)> = vec![
         (
             json!({ "declarationType": "issuer-attested" }),
-            PERSON_DECLARED_ONLY,
+            crate::vc_evidence::ISSUER_ATTESTED_NEEDS_CREDENTIAL,
         ),
         (
             json!({ "declarationType": "person-declared", "confidence": "high" }),

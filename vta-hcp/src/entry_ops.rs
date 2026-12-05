@@ -31,8 +31,10 @@
 //!   authorization checks, nothing changed), keeps the replaced version whole
 //!   ([`crate::HcpStores::revise_entry`]), and never changes `schema`,
 //!   `subject` or `classification`. The VTA's write rules for create hold for
-//!   the revised version too: `person-declared` only, no `evidence`, no
-//!   relationships ([`crate::entries::check_write`]).
+//!   the revised version too, the VC Evidence rules included: a revision
+//!   replaces `evidence` whole, omitted meaning none (HCP 5.2.4), and a
+//!   content credential is re-verified and accepted only from its issuer
+//!   ([`crate::vc_evidence`]); no relationships.
 //! - HCP 5.2.5, question 10: a withdrawal sets the entry `deleted`, never
 //!   hard-deletes, answers `hardDeleted: false`; withdrawing a withdrawn entry
 //!   succeeds again and is audited again.
@@ -55,13 +57,14 @@ use serde_json::{Map, Value, json};
 use crate::check::VerifiedGrant;
 use crate::ctx::{HcpCtx, ManagementAuthority};
 use crate::entries::{
-    at, check_write, completion, disclosure_json, disclosure_use_until, entry_json,
+    at, check_write_with_evidence, completion, disclosure_json, disclosure_use_until, entry_json,
     person_subject_id, reread, withheld, without_purpose,
 };
 use crate::error::{HcpError, NotPermittedCause, OutsideGrantCause};
 use crate::events::{self, DisclosedEntry, EventOutcome, HcpEvent, HcpEventKind};
 use crate::model::{EntryAuthorRecord, EntryId, EntryRecord, EntryStatus};
 use crate::refs::resolve_disclosed;
+use crate::vc_evidence;
 use crate::wire::{
     entries_get, entries_get_0_3, entries_revise, entries_revise_0_2, entries_revise_0_3,
     entries_withdraw, entries_withdraw_0_2, entries_withdraw_0_3,
@@ -308,6 +311,9 @@ fn revised_write(prior: &EntryRecord, payload: &impl Revision) -> Result<Value, 
         .as_object_mut()
         .ok_or_else(|| HcpError::Internal("stored entry".into()))?;
     obj.insert("content".into(), enc("revised content", payload.content())?);
+    // A revision's evidence replaces the prior version's whole; omitted
+    // means none (HCP 5.2.4).
+    obj.remove("evidence");
     if let Some(evidence) = payload.evidence() {
         obj.insert("evidence".into(), enc("revised evidence", evidence)?);
     }
@@ -338,6 +344,17 @@ fn revised_write(prior: &EntryRecord, payload: &impl Revision) -> Result<Value, 
         obj.insert("record".into(), Value::Object(merged));
     }
     Ok(write)
+}
+
+/// The VC Evidence rules on a revised version (HCP 14.6, 14.8): its shape,
+/// then each credential verified and its outcome recorded.
+async fn vet_evidence(
+    ctx: &HcpCtx<'_>,
+    write: &mut Value,
+    writer: vc_evidence::Writer<'_>,
+) -> Result<(), HcpError> {
+    let shape = vc_evidence::shape(write)?;
+    vc_evidence::verify_evidence(ctx, write, &shape, writer).await
 }
 
 /// [`HcpProvider::revise_entry`](crate::HcpProvider::revise_entry) (H1).
@@ -408,8 +425,17 @@ async fn revise_at(
     if payload.expected_version != current.version {
         return refused(ctx, kind, grant, HcpError::VersionConflict).await;
     }
-    let write_json = revised_write(&current, payload)?;
-    if let Err(e) = check_write(&write_json) {
+    let mut write_json = revised_write(&current, payload)?;
+    if let Err(e) = check_write_with_evidence(&write_json) {
+        return refused(ctx, kind, grant, e).await;
+    }
+    if let Err(e) = vet_evidence(
+        ctx,
+        &mut write_json,
+        vc_evidence::Writer::Client(grant.client()),
+    )
+    .await
+    {
         return refused(ctx, kind, grant, e).await;
     }
     let write = match serde_json::from_value(write_json) {
@@ -736,8 +762,11 @@ async fn revise_managed_at(
     if payload.expected_version != current.version {
         return refused_managed(ctx, kind, Some(&id), HcpError::VersionConflict).await;
     }
-    let write_json = revised_write(&current, payload)?;
-    if let Err(e) = check_write(&write_json) {
+    let mut write_json = revised_write(&current, payload)?;
+    if let Err(e) = check_write_with_evidence(&write_json) {
+        return refused_managed(ctx, kind, Some(&id), e).await;
+    }
+    if let Err(e) = vet_evidence(ctx, &mut write_json, vc_evidence::Writer::Person).await {
         return refused_managed(ctx, kind, Some(&id), e).await;
     }
     let write = match serde_json::from_value(write_json) {

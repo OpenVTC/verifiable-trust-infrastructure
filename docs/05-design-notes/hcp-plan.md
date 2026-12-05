@@ -274,6 +274,20 @@ sets out the three routes to a discovery document and the decisions they need.
 | Phase | Scope | Runnable demo | Conformance at the end |
 |---|---|---|---|
 | H3, profiles | Delegated Authorization (an HCP capability, not an ACL entry); VC Evidence (`eddsa-rdfc-2022`, pinned contexts, W3C vectors, status); Memory Manager (the VTA then accepts `model-inferred`) | A guardian and a child; credentials as evidence; agent-inferred memories | + the three profiles |
+
+**H3 status, VC Evidence.** Ingest is built (`vta_hcp::vc_evidence`,
+[hcp.md](hcp.md) §6): create and revise accept `evidence`; a content
+credential is accepted only from its issuer and only once verified
+(`eddsa-rdfc-2022`, pinned contexts, DID resolution, validity, Bitstring
+Status List), else `hcp:credentialInvalid`; supporting credentials are
+verified and kept; outcomes are recorded as `verification` and the entry as
+`cryptographically-verified`; evidence is disclosed under the grant. Tested
+with the W3C vc-di-eddsa B.1 vector. Remaining before the profile can be
+claimed: status before each disclosure from a cached list
+(`credential_status_interval`), the `revoked`/`suspended` resting states and
+`context.credentialStatus` (HCP 14.7), `expired` on get, import's
+re-verification, attestation authorizations (HCP 14.10), and `vc_securing`
+in a discovery document.
 | H4, Provider Interop | The OAuth sidecar ([hcp.md](hcp.md) §9): authorize with PKCE, PAR and RAR, token, metadata, registration, device flow, RFC 7009; the VTA's internal API; a separate image and deployment variant; external security review | Another organisation's agent connects through OAuth | Provider Interop; First-Party dropped |
 | H5, Agent Interop | MCP over Streamable HTTP from `vta-mcp`, MCP authorization onto HCP 13.5 | Any MCP host, without the plugin | Agent Interop |
 

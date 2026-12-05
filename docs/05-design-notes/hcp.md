@@ -910,10 +910,59 @@ the provider, not a site.
   client has one, the VID recorded at registration (§5.2). The response may be
   up to 12 MiB under the task's `maxDocumentBytes`, but a mediator may cap a
   message lower, so V0's entries are kept small.
-- **`hcp/entries/create`** accepts `person-declared` entries only. Accepting
-  `model-inferred` ones obliges the provider to claim the Memory Manager
-  Profile (HCP 4.7, 15.1), so the VTA refuses them until that profile lands
-  (V3).
+- **`hcp/entries/create`** accepts `person-declared` entries and, under the
+  VC Evidence Profile (H3, below), `issuer-attested` ones whose content is a
+  verified credential. Accepting `model-inferred` ones obliges the provider to
+  claim the Memory Manager Profile (HCP 4.7, 15.1), so the VTA refuses them
+  until that profile lands (V3).
+- **VC Evidence** (HCP 14, H3; `vta_hcp::vc_evidence`). `hcp/entries/create`
+  and `hcp/entries/revise` accept `evidence`. A credential that is the
+  entry's content (`content.profile` the VC Evidence Profile, naming its
+  item) makes the entry `issuer-attested`, and is accepted only from a
+  Context Client whose authenticated VID is the credential's `issuer`
+  (HCP 3.7, 14.6; the person's Management Client is not the issuer, so it is
+  refused `permissionDenied`); attestation authorizations (HCP 14.10) are
+  not built. The credential must verify, else `hcp:credentialInvalid`
+  naming the check (credential form, credential context, securing
+  mechanism, proof, verification method, validity period, status) and
+  nothing is stored: an embedded `DataIntegrityProof`, cryptosuite
+  `eddsa-rdfc-2022` only (HCP 14.5's MUST; JCS, `ecdsa-sd-2023`, proof sets
+  and enveloped credentials are mechanisms this VTA does not verify), purpose
+  `assertionMethod`, by a key under the issuer DID that the VTA's DID
+  resolver finds authorized for `assertionMethod` (VTI-KEY-022), Ed25519;
+  JSON-LD contexts pinned to VC Data Model 2.0 and Data Integrity 2.0, both
+  bundled in `affinidi-rdf-encoding`, safe-mode expansion, never a context
+  fetched; `validFrom`/`validUntil` holding; a `credentialStatus`, where
+  present, a Bitstring Status List entry (`revocation` or `suspension`),
+  the list fetched whole through the vault's status-list resolver (the
+  hardened foreign-fetch client: HTTPS, public addresses, no redirects, a
+  finite timeout, a capped body), its own proof verified and its issuer the
+  credential's, and the bit clear. `credentialSubject.id` must be the entry's
+  `subject.id` (HCP 14.2), `assertedBy.id`, if given, the issuer (it is set
+  from the issuer otherwise, HCP 14.6), and `assertion.validUntil` no later
+  than the credential's, each else `malformedRequest`. A `supports`
+  credential is verified the same way and kept whatever the outcome
+  (HCP 14.8). The provider sets each item's `verification`
+  (`result`, `at`, `by: provider`) and never takes one from a request
+  (HCP 4.2.2); a verified content credential records the entry
+  `cryptographically-verified` (HCP 3.6, 14.6), shown as `standing.assurance`
+  and `assertedBy.assurance`, and the Management Client sees the issuer as
+  `assertedBy.id`. `evidence` is disclosed as stored, `verification`
+  included, to the Management Client and to a Context Client the grant lets
+  read the entry (HCP 7.4, 14.5, 14.9: an `eddsa-rdfc-2022` credential is
+  disclosed whole). An entry is not a query result after its credential's
+  `validUntil`, and its `useUntil` never passes it (HCP 14.6). A revision
+  replaces `evidence` whole, omitted meaning none (HCP 5.2.4), and re-verifies.
+  Import still refuses evidence. Not yet built, and so the profile is not
+  claimed: status re-established before each disclosure from a cached list
+  within a declared `credential_status_interval`, and the `revoked`/
+  `suspended` resting states with `context.credentialStatus` (HCP 14.7);
+  `expired` as an entry status and its exclusion from `hcp/entries/get`;
+  import's re-verification (HCP 5.4.3); attestation authorizations (HCP
+  14.10); `vc_securing` in a discovery document (HCP 14.5, 19), which the
+  VTA does not publish (§9.4). A credential needing any other JSON-LD context
+  (Open Badges 3.0, for one) is refused until that context is bundled
+  upstream.
 - **Directives** (HCP 6.4) are set with `hcp/directives/set` (A7, pulled
   forward from V1) and delivered with every query result they apply to; the
   client applies them in code, never in a model's context. "Answers other
@@ -947,7 +996,8 @@ the provider, not a site.
   reinstated) and for an exact duplicate of one held; `rejected` for an `id`
   held with other content (never overwritten, and the `reason` says only
   that) and for an entry this VTA does not accept (entry 2.0 only, so no v1
-  conversion and never `converted`; `person-declared` only; no evidence or
+  conversion and never `converted`; `person-declared` only (import does not
+  yet re-verify a credential, HCP 5.4.3); no evidence or
   relationships, so a content credential is never loaded unverified; and a
   record that would not render as a complete `Entry`); `imported` otherwise.
   An imported entry keeps its version, assertion and exported provenance,
@@ -1447,7 +1497,7 @@ surface infers it (§8).
 |---|---|---|---|
 | Aligned pilot | `vta-hcp` behind the Trust Task carriage | None | V0, V1 |
 | **First-Party package** (HCP 18.2) | Core, General Context (HCP 11), the whole HTTP Binding (HCP 9.5–9.9), discovery (HCP 19), First-Party Authorization (HCP 12), the HCP 20.2 test hook on lab builds only | Listed on one deployment whose operator also runs Keyring and the agent client (HCP 12.1) | V2 |
-| Add-ons | Delegated Authorization (HCP 17), VC Evidence (HCP 14), Memory Manager (HCP 15) | Each, once built | V3 (H3) |
+| Add-ons | Delegated Authorization (HCP 17), VC Evidence (HCP 14; ingest verification built, §6, disclosure-time status not yet), Memory Manager (HCP 15) | Each, once built | V3 (H3) |
 | **Provider Interop** | OAuth Interop (HCP 13) through the sidecar; First-Party dropped, since the two exclude each other (HCP 12.2) | Required once another organisation's clients connect (HCP 18.3) | V3 (H4) |
 | **Agent Interop** | MCP over Streamable HTTP from `vta-mcp`, MCP authorization onto HCP 13.5 | | V3 (H5) |
 

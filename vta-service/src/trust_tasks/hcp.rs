@@ -480,6 +480,12 @@ fn ctx<'a>(
         origin,
         Utc::now(),
     )
+    // VC Evidence (HCP 14): credentials are verified through the VTA's own
+    // DID resolver and status-list resolver.
+    .with_credentials(crate::operations::hcp::credential_sources(
+        state.trust_task_vm_resolver(),
+        state.status_list_resolver.clone(),
+    ))
 }
 
 /// `err` on the wire, answering `doc`: through [`HcpError::refusal`], a declared

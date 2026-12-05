@@ -34,6 +34,7 @@ use crate::error::{HcpError, NotPermittedCause};
 use crate::model::{EntryId, GrantId};
 use crate::policy::HcpPolicy;
 use crate::store::HcpStores;
+use crate::vc_evidence::CredentialSources;
 
 /// A verifiable identifier (a DID) as the VTA compares it: exactly, octet for
 /// octet. A client's VID is its `client.id` (the suite's question 23).
@@ -296,6 +297,7 @@ pub struct HcpCtx<'a> {
     policy: &'a HcpPolicy,
     origin: &'a RequestOrigin,
     now: DateTime<Utc>,
+    credentials: Option<CredentialSources>,
 }
 
 impl<'a> HcpCtx<'a> {
@@ -317,7 +319,24 @@ impl<'a> HcpCtx<'a> {
             policy,
             origin,
             now,
+            credentials: None,
         }
+    }
+
+    /// The same context, verifying VC Evidence credentials (HCP 14) with
+    /// `sources`. Without them a credential fails its verification method,
+    /// so a content credential is refused (fail closed).
+    #[must_use]
+    pub fn with_credentials(mut self, sources: CredentialSources) -> Self {
+        self.credentials = Some(sources);
+        self
+    }
+
+    /// What VC Evidence credentials are verified with, where the spine
+    /// supplied it.
+    #[must_use]
+    pub fn credentials(&self) -> Option<&CredentialSources> {
+        self.credentials.as_ref()
     }
 
     /// The HCP keyspaces.

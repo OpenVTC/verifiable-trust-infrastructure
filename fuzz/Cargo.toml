@@ -100,6 +100,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "fuzz_hcp_vc_evidence"
+path = "fuzz_targets/fuzz_hcp_vc_evidence.rs"
+test = false
+doc = false
+bench = false
+
 # Nested workspace: keep this crate out of the root workspace graph.
 [workspace]
 

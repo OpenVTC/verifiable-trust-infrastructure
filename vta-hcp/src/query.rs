@@ -136,10 +136,8 @@ fn candidate(
     if !entry.permits_purpose(purpose) {
         return None;
     }
-    let assertion = &entry.write.assertion;
-    if let Some(Some(valid_until)) = assertion.valid_until
-        && valid_until <= now
-    {
+    // Its `validUntil`, or its content credential's (HCP 14.6: expired).
+    if crate::entries::effective_valid_until(entry).is_some_and(|v| v <= now) {
         return None;
     }
     Some(within)
