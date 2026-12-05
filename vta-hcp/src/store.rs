@@ -851,18 +851,4 @@ impl HcpStores {
                 .await?),
         }
     }
-
-    /// Drop the stored Management Client if it is still as `read` left it:
-    /// one that is no longer a candidate is not used, and is dropped so it
-    /// does not return if the DID is made an admin again.
-    pub async fn clear_management_client(
-        &self,
-        read: &Read<ManagementClientRecord>,
-    ) -> Result<bool, HcpError> {
-        let mut batch = Batch::new();
-        batch
-            .require_unchanged(MANAGEMENT_CLIENT_KEY.to_owned(), read.raw.clone())
-            .remove(MANAGEMENT_CLIENT_KEY.to_owned());
-        Ok(self.settings.apply_batch(batch).await?.is_applied())
-    }
 }

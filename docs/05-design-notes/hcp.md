@@ -149,7 +149,7 @@ in more detail; `vta-service/CLAUDE.md` ("HCP provider") keeps the spine's.
 | A5 | A revoke takes effect at once and is never charged, rate-limited or gated (decision 8, HCP 6.2.1); a repeat succeeds quietly, an unknown grant is `permissionDenied` | `vta_hcp::revoke::revoke_grant`; `trust_tasks::UNCONDITIONED_URIS` (`hcp_decision_8_unconditioned_census`) |
 | A5 | A notice goes only to a client holding a disclosed entry, at its registered VID; a fresh document per attempt, one `noticeId`, one retry owner; delivered means acknowledged by that VID; nothing after 24 hours (§8) | `vta_hcp::revoke::holds_disclosed_entries`, `vta_hcp::notify`; `trust_tasks::hcp::{send_notice, requeue_notices, notice_still_owed, handle_notice_answer, notice_error, expire_notices}`; `messaging::push::push_trust_task_until_answered` |
 | A8 | The agent client has no ACL entry and is admitted only to `grants/request`, `entries/query` and the notice acknowledgement, after the ACL refused it, on a zero-authority claim (§4.3, decision 6) | `trust_tasks::hcp::is_context_client_task`; `messaging/auth.rs` |
-| A8 | Governance and a tokenless `entries/create` answer only the enrolled admin DID, the Management Client a held request is put to (§4.4, decision 7) | `trust_tasks::hcp::{management_authority, management_client}`; `ManagementAuthority::from_enrolled_admin` |
+| A8 | Governance and a tokenless `entries/create` answer only a key on the Management Client list; a held request is put to its primary (§4.4, decision 7) | `trust_tasks::hcp::{management_authority, enrolled, management_client}`; `ManagementAuthority::from_listed_key` |
 | A8 | `hcp/*` over REST is `permissionDenied`; a missing proof is refused before any HCP code (decision 5, question 53) | `trust_tasks::hcp::refuse_unbound`; the spine's specification-policy check |
 | A8 | No token in the duplicate-execution record, the idempotency cache or a log | `trust_tasks::hcp::{response_carries_token, reissued_on_redelivery, carries_token}`; `vta_sdk::retry_safety`; `hcp_token_census` |
 | A8 | Discovery lists the seven served tasks (six in V0, `directives/set` with A7) with the feature and none without; `vta_call` refuses `hcp/*` (§9.4) | `trust_tasks::hcp_tests::hcp_9_4_*`; `vti_mcp_common::guard::never_bridged` |
@@ -405,45 +405,122 @@ adds dedicated management tokens beside it (below); the departure from HCP's
 token model is recorded (§12).
 
 **Choosing and naming the Management Client** (`hcp/management-client/{get,set}/0.1`,
-dtgwg-trust-tasks-tf #1501, the suite's question 74;
-`vta_hcp::management_client`). The candidates are the admins unrestricted in
-scope (through `act_scope()`) and unexpired. The Management Client in effect
-is, in order:
+dtgwg-trust-tasks-tf #1501 and #1505, the suite's questions 74 and 82;
+`vta_hcp::management_client`). The Management Client is an **ordered list of
+the person's keys**, one per device, at most `maxKeys` (8), one of them the
+**primary**. Wherever a specification requires "the Management Client in
+effect", any listed key qualifies: governance, a tokenless create, a
+Management Client token, `hcp/grants/fetch-request`, and the
+`task-consent/decision` on a held request. What the provider *puts* to the
+Management Client (a held grant request's consent, the `tsp_reach` readiness
+`get` reports) goes to the primary. The candidates are the admins
+unrestricted in scope (through `act_scope()`) and unexpired. The list in
+effect is, in order:
 
-1. `config`: `[hcp] management_client` (§4.5), whatever was set;
-2. `store`: the DID last set through `hcp/management-client/set`, kept in the
-   `hcp_settings` keyspace with its signed request, while it is still a
-   candidate;
+1. `config`: `[hcp] management_client` (§4.5), whatever was set, as a fixed
+   one-key list;
+2. `store`: the list kept in the `hcp_settings` keyspace through
+   `hcp/management-client/set`, with the signed request of its last change,
+   holding the keys still candidates; the primary is the stored one, else the
+   first key kept;
 3. `soleAdmin`: otherwise the only candidate;
 4. `none`: no candidate, or several and none set. Never a pick among several.
 
-A stored DID that is no longer a candidate is not in effect. The mutating
-paths (a grant request, governance) drop it, so it cannot return if the DID is
-made an admin again; `get` leaves it in place.
+A stored key that is no longer a candidate is not in effect. The mutating
+paths (a grant request, governance) drop it, closing its period with no
+remover, so it cannot return if the DID is made an admin again; `get` leaves
+it in place. A record from before #1505 (one stored DID) is read as a one-key
+list (`ManagementClientRecordWire`).
+
+**The key history** (`ManagementClientRecord::history`, never deleted, not
+even when the list empties) holds one period per time a key was on the list:
+`from`, `until` (open while listed), `addedBy`, `removedBy` (null when it left
+by replacement or by losing candidacy) and `compromisedSince`. It decides
+provenance (question 82): a write by key K at time t is the person's while a
+period of K covers t and that period is not marked compromised from at or
+before t. A write that no longer is (an entry whose current version a
+compromised key made, as the person or as an import) is **withheld from
+Context Clients**, by query and by get, as `permissionDenied`, until the
+person confirms it (`hcp/entries/confirm`) from a key that was listed and not
+compromised when it confirmed (`ConfirmationRecord::confirmed_with`). It is
+never deleted (`vta_hcp::management_client::withheld_by_compromise`). The
+Management Client's own reads still return it.
 
 - **`get`** is open to any admin, in any scope, with the issuer proven, over
-  TSP or DIDComm. It answers the DID, its `source`, `hcpServed` (always true
+  TSP or DIDComm. It answers the primary as `managementClient`, `keys` (each
+  with `addedAt`/`addedBy`, null where the list is not stored), `maxKeys`,
+  `removalDelaySeconds`, `maxPendingRemovals`, `pendingRemovals` (soonest
+  first, each with `requestedBy`/`requestedAt`/`effectiveAt` and any mark),
+  `formerKeys` (the closed periods, newest first, at most 64, with
+  `compromised`/`compromisedSince`), its `source`, `hcpServed` (always true
   where it is answered) and `reachable`: one sighting per transport the VTA
   received an authenticated document on (`vti_common::tsp_reach::sightings`,
   30-day horizon), most recent first, truncated to the second so never later
   than the real one. `readiness` is `ready`, `notSeen` (in effect, not seen:
   still `ready: true`), `noCandidate` or `ambiguous`.
-- **`set`** needs an admin unrestricted in scope, proven and the sender. Its
-  rules, in order: a configured value → `fixedByProvider` with
-  `details.current`, nothing recorded; a DID that is not a candidate →
-  `notEligible`; the DID already in effect from the store → answered as is,
-  `replace` ignored; another DID in effect → `alreadySet` with
-  `details.current`, unless the request carries `replace: true` and its
-  issuer is that Management Client; otherwise the value is recorded by
-  compare-and-set, after a `management_client.set` audit row
-  (`set`/`replaced`) that must land (VTI-AUD-003).
+- **`set`** needs an admin unrestricted in scope, proven and the sender, and
+  takes an `action` (default `set`). A member that does not belong to the
+  action (`replace` without `set`, `compromised` without `remove`,
+  `compromisedSince` without `compromised: true` or later than `issuedAt`) is
+  `malformedRequest`. Then, in order: a configured value →
+  `fixedByProvider` with `details.current`, nothing recorded; for `set`/`add`
+  a DID that is not a candidate → `notEligible`; every change to a list in
+  effect must come from a listed key, else `alreadySet` with
+  `details.current` the primary. Then the action:
+  - `set` with no list sets `[did]`; the same `[did]` is unchanged
+    (`changed: false`); anything else needs `replace: true`, and the old
+    keys' periods close with `removedBy` null (`previous`, `removed`);
+  - `add` with no list is a first set; an already listed key is unchanged; a
+    full list → `tooManyKeys` with `details.maxKeys`; otherwise appended,
+    not primary; `set` with `replace: true` while any key other than the
+    issuer is listed → `otherKeysListed` (a replacement may not take other
+    keys off past the delay), and a replacement clears every pending removal;
+  - `remove` (trust-tasks-tf #1506): a key not listed → `notListed`, unless
+    `compromised` and the key has history, which becomes a pending mark;
+    leaving no key once every pending removal applied → `lastKey`; a removal
+    already pending for the target → `removalPending` with
+    `details.effectiveAt`; more than `maxPendingRemovals` (8) →
+    `tooManyPendingRemovals` with `details.maxPendingRemovals`. A key
+    **removing itself** leaves at once (`removedBy` itself, any mark applied
+    now) and the removals it asked for lapse. Removing **another** key is a
+    pending removal effective after the removal delay (`[hcp]
+    management_client_removal_delay_secs`, default 86400, 3600..604800, else
+    the config is refused at boot); the target stays listed and governs fully
+    until then. At most one pending removal per target (the spec's rule).
+    `compromised` marks the period from `compromisedSince` (default: when the
+    period began), only ever earlier, never removed, applied when its removal
+    is;
+  - `cancelRemoval`: any listed key, the target included; nothing pending for
+    the DID → `noPendingRemoval`;
+  - `primary`: a key not listed → `notListed`; already primary → unchanged;
+    immediate.
+
+  A change is recorded by compare-and-set after a `management_client.set`
+  audit row (`set`, `replaced`, `added`, `removed`, `primary`, `compromised`,
+  `removalRequested`, `removalCancelled`) that must land (VTI-AUD-003).
+  **Due removals** are applied by `operations::hcp::sweep_holds` (every
+  minute) through `management_client::apply_due`: one compare-and-set per
+  pass, bounded retries, an audit row per removal (`removalApplied` with the
+  requester as actor, or `removalLapsed`) written first, and a failure only
+  logged, never ending the sweep. A due removal lapses when its requester is
+  no longer listed (with no stored list, unless it is the sole candidate) or
+  applying it would empty the list; otherwise the key leaves at
+  `effectiveAt` with `removedBy` the requester and any mark applies from
+  `compromisedSince`. A pending removal whose target leaves first ends unless
+  it carries a mark, which then waits as a mark on the former key. Under
+  contention a sweep pass may write a removal's audit row twice. **Gap**: no
+  notice reaches the listed keys or the target when a removal is requested,
+  applied or lapses (there is no notice channel to admin keys); the sweep
+  logs it and they see it in `get`.
 - **No Management Client** refuses a grant request at 0.3 with
   `hcp/grants/request:managementClientNotConfigured`, `details.reason`
   `none` or `ambiguous` and `details.setWith` naming the set task's request
   URI; it is checked before a first submission is held, never on a
   resubmission to an existing hold. 0.1 and 0.2 still answer `unavailable`
   (HCP 5.5 `subject-unavailable`). The operator runs
-  `pnm hcp management-client set <did>`.
+  `pnm hcp management-client set <did>`, then `add`, `remove [--compromised
+  [--since]]` (pending for another key), `cancel-removal` and `primary` for
+  further keys.
 
 **The person's own `subject.id`.** Each party sees the Context Subject only
 through its own pseudonym (HCP 3.4), and the suite's `hcp/entries/create`
@@ -451,9 +528,11 @@ says a client-supplied `subject.id` "is the per-client pseudonym from its
 grant". The Management Client holds no grant, so the VTA gives it the same
 pairwise construction every client gets: the person's provider-side
 `subject.id`, as the Management Client sees it, is
-`HcpKeys::pairwise_subject_id` of the resolved Management Client's DID
-(`vta_hcp::entries::person_subject_id`). It is stable across restores (custody
-rule 8) and equal to no client's. On a tokenless `hcp/entries/create`:
+`HcpKeys::pairwise_subject_id` of the person's anchor, the first key ever
+stored (`ManagementClientRecord::person`; with no stored list, the key in
+effect) (`vta_hcp::entries::person_subject_id`). So it is one id whichever
+listed key acts, and an entry any of the person's keys wrote shows it. It is
+stable across restores (custody rule 8) and equal to no client's. On a tokenless `hcp/entries/create`:
 
 - the entry is stored under that id, and `assertedBy` (the entry is
   `person-declared`) and the Management Client's `operator` are that id, never
@@ -579,11 +658,15 @@ purposes = [
 ]
 # The admin DID a held hcp/grants/request is put to (Keyring), and the only
 # one governance and a tokenless hcp/entries/create are accepted from (§4.4).
-# Set here, it wins over hcp/management-client/set, which then answers
-# `fixedByProvider`. Unset: the DID named with `pnm hcp management-client set`,
+# Set here, it is a fixed one-key list and wins over hcp/management-client/set,
+# which then answers `fixedByProvider`. Unset: the keys listed with
+# `pnm hcp management-client set|add|remove|primary`,
 # else the one unrestricted admin ACL entry; with none, a request is refused
 # and governance answers `permissionDenied`.
 management_client = "did:key:z6Mk..."
+# How long removing another Management Client key waits, during which any
+# listed key may cancel it (trust-tasks-tf #1506). 3600..604800; default 86400.
+# management_client_removal_delay_secs = 86400
 
 # The Client Operator recorded at registration (§5.2). Unset: the client's own
 # VID, named as unconfigured.
@@ -1202,7 +1285,7 @@ purge declared. No bare keyspace literals.
 | `hcp_entries` | Entries, with linear versions | Backed up |
 | `hcp_directives` | Directives (A7) | Backed up |
 | `hcp_notices` | The notice schedule per `noticeId`, with its delivery (attempts, the last attempt's time and settled evidence) for `hcp/disclosures/summary` 0.2 | Backed up |
-| `hcp_settings` | The Management Client named through `hcp/management-client/set` (§4.4): the DID, who set it, when, and the signed request | Backed up: a restored value is used only while it is still a candidate |
+| `hcp_settings` | The Management Client list kept through `hcp/management-client/set` (§4.4): the keys with who added each and when, the primary, the person's anchor, the key history with compromise marks (never deleted), the pending removals, and the signed request of the last change | Backed up: a restored value is used only while it is still a candidate |
 | `hcp_audit_index` | The HCP read index over the `hcp.*` audit rows (§7) | Excluded: rebuilt from the audit chain after a restore |
 | `hcp_transfers` | Chunked export and import transfers (§6): bundle records, chunk plans and each transfer's binding (owner, the opening token's expiry, the import options, the entry ids its bytes name); the bytes themselves in `<data_dir>/hcp-transfers`. Swept by `operations::hcp::sweep_loop` with the backup family's sweeper | Excluded: a staged export is a copy of the whole context, and a transfer outlives no restart of its authority |
 

@@ -96,13 +96,32 @@ pub struct HcpPolicy {
     /// (`hcp/grants/renew`): HCP 13.4's refresh-token lifetime, 30 days by
     /// default, never more than [`MAX_RENEWAL_HORIZON`].
     pub renewal_horizon: Duration,
+    /// How long a removal of another Management Client key, or a compromise
+    /// mark on a former key, waits before it takes effect
+    /// (`removalDelaySeconds`, trust-tasks-tf #1506): 24 hours by default,
+    /// within [`MIN_REMOVAL_DELAY`]..=[`MAX_REMOVAL_DELAY`].
+    pub removal_delay: Duration,
 }
+
+/// The shortest removal delay a provider may set (one hour).
+pub const MIN_REMOVAL_DELAY: Duration = Duration::from_secs(3600);
+/// The longest removal delay a provider may set (seven days).
+pub const MAX_REMOVAL_DELAY: Duration = Duration::from_secs(604_800);
+/// The removal delay unless configured otherwise (24 hours).
+pub const DEFAULT_REMOVAL_DELAY: Duration = Duration::from_secs(86_400);
 
 impl HcpPolicy {
     /// The renewal horizon, capped at [`MAX_RENEWAL_HORIZON`].
     #[must_use]
     pub fn renewal_horizon(&self) -> Duration {
         self.renewal_horizon.min(MAX_RENEWAL_HORIZON)
+    }
+
+    /// The removal delay, held within its bounds.
+    #[must_use]
+    pub fn removal_delay(&self) -> Duration {
+        self.removal_delay
+            .clamp(MIN_REMOVAL_DELAY, MAX_REMOVAL_DELAY)
     }
 }
 
@@ -119,6 +138,7 @@ impl Default for HcpPolicy {
             provider_id: None,
             election_window: Duration::from_secs(5 * 60),
             renewal_horizon: Duration::from_secs(30 * 24 * 60 * 60),
+            removal_delay: DEFAULT_REMOVAL_DELAY,
         }
     }
 }

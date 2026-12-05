@@ -246,6 +246,7 @@ pub async fn confirm(
         disposition,
         confirmed_by: person.clone(),
         confirmed_at: now,
+        confirmed_with: Some(by.admin().clone()),
     };
 
     // Durable before the change (HCP 8.4), failing closed.

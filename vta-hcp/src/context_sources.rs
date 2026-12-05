@@ -27,9 +27,11 @@
 //!   first row mapped to its first category, else [`FALLBACK_KEY_PREFIX`]:
 //!   [`created_key`].
 //! - Who stated an item decides whether it may be disclosed before the Memory
-//!   Manager profile (design §5): only a version written by the Management
-//!   Client in effect is `person-declared`; any other writer, and an unknown
-//!   one, is `model-inferred` and withheld ([`provenance`]).
+//!   Manager profile (design §5): only a version one of the person's
+//!   Management Client keys wrote while listed, and not after a compromise
+//!   mark reaching back to it, is `person-declared` (the key history,
+//!   trust-tasks-tf #1505); any other writer, and an unknown one, is
+//!   `model-inferred` and withheld ([`provenance`]).
 
 use std::collections::BTreeSet;
 
@@ -37,7 +39,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::ctx::Vid;
 use crate::error::HcpError;
+use crate::management_client;
+use crate::model::KeyPeriod;
 
 /// The most sources this provider accepts in one setting (every 0.1 provider
 /// accepts one).
@@ -334,7 +339,8 @@ pub fn created_key(source: &ContextSource, first_category: &str, entry_id: &str)
 /// §5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provenance {
-    /// Written by the Management Client in effect: the person.
+    /// Written by one of the person's Management Client keys while it was
+    /// listed and not marked compromised: the person.
     PersonDeclared,
     /// Written by any other identity (an agent, the plugin, another admin),
     /// or by an unknown writer: withheld from HCP until the Memory Manager
@@ -342,15 +348,34 @@ pub enum Provenance {
     ModelInferred,
 }
 
-/// The provenance of a version written by `writer` (`None`: unknown), against
-/// the Management Client in effect (`None`: none is). Only an exact match is
-/// the person: a second admin key of the same person is not, and an earlier
-/// Management Client is not either (design §10).
+/// The provenance of a version `writer` (`None`: unknown) wrote at
+/// `written_at` (`None`: unknown), judged by the Management Client key
+/// history (trust-tasks-tf #1505, "Provenance"; design §10). The person wrote
+/// it when a period of `writer` on the list covers the write and is not
+/// marked compromised from at or before it. `unstored` is the key in effect
+/// when no list is stored (`config` or `soleAdmin`), which has no period: its
+/// writes are the person's unless a mark on an earlier period covers them.
+/// Any other writer (an agent, the plugin, an admin that was never listed, a
+/// key after it left) is not the person.
 #[must_use]
-pub fn provenance(writer: Option<&str>, management_client: Option<&str>) -> Provenance {
-    match (writer, management_client) {
-        (Some(w), Some(mc)) if w == mc => Provenance::PersonDeclared,
-        _ => Provenance::ModelInferred,
+pub fn provenance(
+    writer: Option<&str>,
+    written_at: Option<DateTime<Utc>>,
+    history: &[KeyPeriod],
+    unstored: Option<&str>,
+) -> Provenance {
+    let Some(writer) = writer else {
+        return Provenance::ModelInferred;
+    };
+    let key = Vid::new(writer);
+    let sound = |at: DateTime<Utc>| !management_client::compromised_at(history, &key, at);
+    let listed = written_at
+        .is_some_and(|at| history.iter().any(|p| p.did == key && p.covers(at)) && sound(at));
+    let in_effect = unstored == Some(writer) && written_at.is_none_or(sound);
+    if listed || in_effect {
+        Provenance::PersonDeclared
+    } else {
+        Provenance::ModelInferred
     }
 }
 
@@ -552,21 +577,65 @@ mod tests {
 
     #[test]
     fn only_the_management_client_in_effect_declares_for_the_person() {
+        let none: &[KeyPeriod] = &[];
         assert_eq!(
-            provenance(Some("did:key:mc"), Some("did:key:mc")),
+            provenance(Some("did:key:mc"), None, none, Some("did:key:mc")),
             Provenance::PersonDeclared
         );
         assert_eq!(
-            provenance(Some("did:key:agent"), Some("did:key:mc")),
+            provenance(Some("did:key:agent"), None, none, Some("did:key:mc")),
             Provenance::ModelInferred
         );
         assert_eq!(
-            provenance(None, Some("did:key:mc")),
+            provenance(None, None, none, Some("did:key:mc")),
             Provenance::ModelInferred
         );
         assert_eq!(
-            provenance(Some("did:key:mc"), None),
+            provenance(Some("did:key:mc"), None, none, None),
             Provenance::ModelInferred
+        );
+    }
+
+    /// A listed key's write is the person's while its period covers the
+    /// write and no compromise mark reaches back to it; after the key leaves,
+    /// or before it was added, it is not.
+    #[test]
+    fn the_key_history_decides_who_wrote_for_the_person() {
+        let t = |h: u32| chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 1, h, 0, 0).unwrap();
+        let mut phone = KeyPeriod::open(Vid::new("did:key:phone"), t(2), Vid::new("did:key:mc"));
+        phone.until = Some(t(8));
+        let laptop = KeyPeriod::open(Vid::new("did:key:mc"), t(1), Vid::new("did:key:mc"));
+        let history = vec![laptop, phone.clone()];
+        let p = |w: &str, h: u32, hist: &[KeyPeriod]| provenance(Some(w), Some(t(h)), hist, None);
+        assert_eq!(p("did:key:phone", 3, &history), Provenance::PersonDeclared);
+        assert_eq!(p("did:key:mc", 9, &history), Provenance::PersonDeclared);
+        assert_eq!(
+            p("did:key:phone", 1, &history),
+            Provenance::ModelInferred,
+            "before added"
+        );
+        assert_eq!(
+            p("did:key:phone", 9, &history),
+            Provenance::ModelInferred,
+            "after it left"
+        );
+        assert_eq!(p("did:key:agent", 3, &history), Provenance::ModelInferred);
+        assert_eq!(
+            provenance(Some("did:key:phone"), None, &history, None),
+            Provenance::ModelInferred,
+            "no write time, no period to match"
+        );
+        phone.mark_compromised(Some(t(5)));
+        let marked = vec![history[0].clone(), phone];
+        assert_eq!(
+            p("did:key:phone", 4, &marked),
+            Provenance::PersonDeclared,
+            "before the mark"
+        );
+        assert_eq!(
+            p("did:key:phone", 6, &marked),
+            Provenance::ModelInferred,
+            "after the mark"
         );
     }
 

@@ -287,10 +287,12 @@ impl VtaClient {
             .await
     }
 
-    /// `hcp/management-client/get/0.1` — an administrator reads which
-    /// Management Client grant requests are put to, where the choice comes
-    /// from (`config`, `store`, `soleAdmin` or `none`), when it was last seen
-    /// on each transport, and whether a request could reach it now.
+    /// `hcp/management-client/get/0.1` — an administrator reads the
+    /// Management Client keys, the primary grant requests are put to, the
+    /// keys that left (`formerKeys`, with any compromise mark), where the
+    /// choice comes from (`config`, `store`, `soleAdmin` or `none`), when the
+    /// primary was last seen on each transport, and whether a request could
+    /// reach it now.
     pub async fn hcp_management_client_get(
         &self,
     ) -> Result<management_client_get::Response, VtaError> {
@@ -302,8 +304,9 @@ impl VtaClient {
     }
 
     /// `hcp/management-client/set/0.1` — an administrator unrestricted in
-    /// scope names `did` the Management Client. `replace` asks to replace a
-    /// different one, which only that Management Client may do.
+    /// scope names `did` the whole Management Client list and its primary
+    /// (`action: set`). `replace` asks to replace a different list, which
+    /// only a key on it may do.
     ///
     /// The refusals are [`VtaError::Rejected`] with the task's own codes:
     /// `notEligible` (not an unrestricted admin), `alreadySet` and
@@ -317,6 +320,65 @@ impl VtaClient {
         if replace {
             payload["replace"] = Value::Bool(true);
         }
+        self.hcp_call(trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1, &payload)
+            .await
+    }
+
+    /// `hcp/management-client/set/0.1`, `action: add` — a key on the list
+    /// appends `did` (another device's key, an unrestricted admin). With no
+    /// list set, a first set. Refusals as for a set, and `tooManyKeys`
+    /// (`details.maxKeys`).
+    pub async fn hcp_management_client_add(
+        &self,
+        did: &str,
+    ) -> Result<management_client_set::Response, VtaError> {
+        let payload = serde_json::json!({ "action": "add", "did": did });
+        self.hcp_call(trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1, &payload)
+            .await
+    }
+
+    /// `hcp/management-client/set/0.1`, `action: remove` — a key on the list
+    /// takes `did` off. `compromised` (`Some`) marks it compromised, from
+    /// the instant given or, `Some(None)`, from when it joined, so its writes
+    /// since stop counting as the person's; it may name a key removed
+    /// earlier. Refusals: `notListed`, `lastKey`, `alreadySet`.
+    pub async fn hcp_management_client_remove(
+        &self,
+        did: &str,
+        compromised: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    ) -> Result<management_client_set::Response, VtaError> {
+        let mut payload = serde_json::json!({ "action": "remove", "did": did });
+        if let Some(since) = compromised {
+            payload["compromised"] = Value::Bool(true);
+            if let Some(since) = since {
+                payload["compromisedSince"] =
+                    Value::String(since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            }
+        }
+        self.hcp_call(trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1, &payload)
+            .await
+    }
+
+    /// `hcp/management-client/set/0.1`, `action: primary` — a key on the
+    /// list makes `did`, already on it, the primary that grant requests are
+    /// put to. Refusals: `notListed`, `alreadySet`.
+    pub async fn hcp_management_client_primary(
+        &self,
+        did: &str,
+    ) -> Result<management_client_set::Response, VtaError> {
+        let payload = serde_json::json!({ "action": "primary", "did": did });
+        self.hcp_call(trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1, &payload)
+            .await
+    }
+
+    /// `hcp/management-client/set/0.1`, `action: cancelRemoval` — any key on
+    /// the list, the target included, cancels the pending removal of `did`
+    /// (trust-tasks-tf #1506). Refusals: `noPendingRemoval`, `alreadySet`.
+    pub async fn hcp_management_client_cancel_removal(
+        &self,
+        did: &str,
+    ) -> Result<management_client_set::Response, VtaError> {
+        let payload = serde_json::json!({ "action": "cancelRemoval", "did": did });
         self.hcp_call(trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1, &payload)
             .await
     }

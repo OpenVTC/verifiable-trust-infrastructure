@@ -570,6 +570,12 @@ pub struct ConfirmationRecord {
     pub confirmed_by: String,
     /// When.
     pub confirmed_at: DateTime<Utc>,
+    /// The Management Client key that confirmed (question 82): a
+    /// confirmation settles a write withheld by a compromise mark only where
+    /// this key was not itself compromised then. `None` on a record made
+    /// before keys were recorded, which settles nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_with: Option<crate::ctx::Vid>,
 }
 
 /// An entry, in `hcp_entries` under `entry:<entryId>`: its current version.
@@ -814,36 +820,227 @@ impl DeliveryEvidence {
     }
 }
 
-/// The Management Client set through `hcp/management-client/set`, in
-/// `hcp_settings` under `management-client` (the suite's
-/// `hcp/management-client/set`, "Choosing the Management Client", rule 2).
+/// The person's Management Client list set through
+/// `hcp/management-client/set`, in `hcp_settings` under `management-client`
+/// (the suite's `hcp/management-client/set`, "Choosing the Management
+/// Client", rule 2; question 82): an ordered list of the person's keys, one
+/// of them the primary, and the key history that decides a write's
+/// provenance.
 ///
-/// Used only while `did` is still an unrestricted admin; the configured
-/// `[hcp] management_client` wins over it.
+/// Used only for the keys still unrestricted admins; the configured `[hcp]
+/// management_client` wins over it. The list may be empty (every key dropped
+/// as no longer a candidate) while the history is kept: a record is never
+/// removed while a write may depend on it.
+///
+/// Reads the single-DID record the first `hcp/management-client/set` stored
+/// (`did`, `setBy`, `setAt`, `request`) as a one-key list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", try_from = "ManagementClientRecordWire")]
 #[non_exhaustive]
 pub struct ManagementClientRecord {
-    /// The Management Client.
-    pub did: Vid,
-    /// The administrator whose signed request set it.
-    pub set_by: Vid,
+    /// The keys on the list, in order.
+    pub keys: Vec<ManagementClientKeyRecord>,
+    /// The primary, one of `keys`; `None` only while `keys` is empty.
+    pub primary: Option<Vid>,
+    /// The DID the person's own `subject.id` is derived from (HCP 3.4,
+    /// hcp.md §4.4): the first key ever set, kept whatever the list becomes,
+    /// so each key sees the person under one pseudonym.
+    pub person: Vid,
+    /// Every period a key was on the list, oldest first; open while it is.
+    pub history: Vec<KeyPeriod>,
+    /// The issuer of the last change.
+    pub changed_by: Vid,
     /// When.
-    pub set_at: DateTime<Utc>,
-    /// The signed request that set it, kept as the record of who named the
-    /// Management Client (the task's retention). It carries no token.
+    pub changed_at: DateTime<Utc>,
+    /// The signed request behind the last change, kept as the record of who
+    /// changed the list (the task's retention). It carries no token.
     pub request: serde_json::Value,
+    /// The removals waiting out the removal delay (trust-tasks-tf #1506), at
+    /// most one per target, in the order requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<PendingRemovalRecord>,
+}
+
+/// A removal of a key, or a compromise mark on a former key, waiting out the
+/// removal delay. Until `effective_at` the target stays as it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct PendingRemovalRecord {
+    /// The key to remove, or the former key to mark.
+    pub did: Vid,
+    /// The listed key that asked; it lapses if that key is not listed when
+    /// it falls due.
+    pub requested_by: Vid,
+    /// When the provider received the request.
+    pub requested_at: DateTime<Utc>,
+    /// `requested_at` plus the removal delay.
+    pub effective_at: DateTime<Utc>,
+    /// Whether it marks the key compromised when it takes effect.
+    pub compromised: bool,
+    /// From when, where given; absent, from the period's `from`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compromised_since: Option<DateTime<Utc>>,
+}
+
+/// One key on the Management Client list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ManagementClientKeyRecord {
+    /// The key's DID.
+    pub did: Vid,
+    /// When it joined the list.
+    pub added_at: DateTime<Utc>,
+    /// The issuer that put it there.
+    pub added_by: Vid,
+}
+
+/// One period a key was on the list (the suite's key history).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct KeyPeriod {
+    /// The key's DID.
+    pub did: Vid,
+    /// When it joined.
+    pub from: DateTime<Utc>,
+    /// When it left; `None` while it is on the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime<Utc>>,
+    /// Who added it.
+    pub added_by: Vid,
+    /// The key that removed it; `None` while listed, or where the provider
+    /// dropped it (no longer a candidate) or a replacement took it off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_by: Option<Vid>,
+    /// From when its writes stop counting as the person's, where a key on
+    /// the list marked it compromised. Never earlier than `from`; never
+    /// cleared, only moved earlier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compromised_since: Option<DateTime<Utc>>,
+}
+
+impl KeyPeriod {
+    /// An open period for `did`, from `from`, added by `added_by`.
+    #[must_use]
+    pub fn open(did: Vid, from: DateTime<Utc>, added_by: Vid) -> Self {
+        Self {
+            did,
+            from,
+            until: None,
+            added_by,
+            removed_by: None,
+            compromised_since: None,
+        }
+    }
+
+    /// Whether the period covers `at`: `from` ≤ `at` < `until`.
+    #[must_use]
+    pub fn covers(&self, at: DateTime<Utc>) -> bool {
+        self.from <= at && self.until.is_none_or(|u| at < u)
+    }
+
+    /// Mark the key compromised from `since` (raised to `from`); a later mark
+    /// moves it earlier, never later.
+    pub fn mark_compromised(&mut self, since: Option<DateTime<Utc>>) {
+        let since = since.map_or(self.from, |s| s.max(self.from));
+        self.compromised_since = Some(match self.compromised_since {
+            Some(existing) => existing.min(since),
+            None => since,
+        });
+    }
 }
 
 impl ManagementClientRecord {
-    /// A record of `did`, set by `set_by` at `set_at` through `request`.
+    /// A first list `[did]`, set by `set_by` at `at` through `request`.
     #[must_use]
-    pub fn new(did: Vid, set_by: Vid, set_at: DateTime<Utc>, request: serde_json::Value) -> Self {
+    pub fn first(did: Vid, set_by: Vid, at: DateTime<Utc>, request: serde_json::Value) -> Self {
         Self {
-            did,
-            set_by,
-            set_at,
+            keys: vec![ManagementClientKeyRecord {
+                did: did.clone(),
+                added_at: at,
+                added_by: set_by.clone(),
+            }],
+            primary: Some(did.clone()),
+            person: did.clone(),
+            history: vec![KeyPeriod::open(did, at, set_by.clone())],
+            changed_by: set_by,
+            changed_at: at,
             request,
+            pending: Vec::new(),
+        }
+    }
+
+    /// The pending removal of `did`, if any.
+    #[must_use]
+    pub fn pending_for(&self, did: &Vid) -> Option<&PendingRemovalRecord> {
+        self.pending.iter().find(|p| &p.did == did)
+    }
+
+    /// Whether `did` is on the list.
+    #[must_use]
+    pub fn lists(&self, did: &Vid) -> bool {
+        self.keys.iter().any(|k| &k.did == did)
+    }
+}
+
+/// The stored shape, current or as the first set stored it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManagementClientRecordWire {
+    #[serde(default)]
+    keys: Option<Vec<ManagementClientKeyRecord>>,
+    #[serde(default)]
+    primary: Option<Vid>,
+    #[serde(default)]
+    person: Option<Vid>,
+    #[serde(default)]
+    history: Vec<KeyPeriod>,
+    #[serde(default)]
+    changed_by: Option<Vid>,
+    #[serde(default)]
+    changed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    request: serde_json::Value,
+    #[serde(default)]
+    pending: Vec<PendingRemovalRecord>,
+    // The single-DID record.
+    #[serde(default)]
+    did: Option<Vid>,
+    #[serde(default)]
+    set_by: Option<Vid>,
+    #[serde(default)]
+    set_at: Option<DateTime<Utc>>,
+}
+
+impl TryFrom<ManagementClientRecordWire> for ManagementClientRecord {
+    type Error = String;
+
+    fn try_from(w: ManagementClientRecordWire) -> Result<Self, String> {
+        if let Some(keys) = w.keys {
+            return Ok(Self {
+                keys,
+                primary: w.primary,
+                person: w
+                    .person
+                    .ok_or("a Management Client list names its person")?,
+                history: w.history,
+                changed_by: w
+                    .changed_by
+                    .ok_or("a Management Client list names its changer")?,
+                changed_at: w
+                    .changed_at
+                    .ok_or("a Management Client list names its time")?,
+                request: w.request,
+                pending: w.pending,
+            });
+        }
+        match (w.did, w.set_by, w.set_at) {
+            (Some(did), Some(set_by), Some(set_at)) => {
+                Ok(Self::first(did, set_by, set_at, w.request))
+            }
+            _ => Err("neither a Management Client list nor a single DID".into()),
         }
     }
 }

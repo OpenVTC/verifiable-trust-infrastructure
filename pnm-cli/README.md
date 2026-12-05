@@ -346,8 +346,12 @@ For a VTA built with the `hcp` feature: the admin DID that the person's
 
 | Command | Description |
 | ------- | ----------- |
-| `hcp management-client get` | Show the Management Client in effect, where the choice comes from (`config`, `store`, `soleAdmin`, `none`), when it was last seen on each transport, and whether a grant request could reach it now. Any admin |
-| `hcp management-client set <did> [--replace]` | Name the Management Client: an admin unrestricted in scope. Replacing a different one needs `--replace`, sent by that Management Client. Needs an admin unrestricted in scope |
+| `hcp management-client get` | Show the Management Client keys (up to 8, one primary), the keys that left and any compromise mark, where the choice comes from (`config`, `store`, `soleAdmin`, `none`), when the primary was last seen on each transport, and whether a grant request could reach it now. Any admin |
+| `hcp management-client set <did> [--replace]` | Name the Management Client as the one key `<did>`: an admin unrestricted in scope. Replacing a list in effect needs `--replace`, sent by a listed key. Needs an admin unrestricted in scope |
+| `hcp management-client add <did>` | Add a key (another device) to the list, not as primary. Sent by a listed key |
+| `hcp management-client remove <did> [--compromised [--since <rfc3339>]]` | Remove a key. A key removing itself leaves at once; removing another key is pending for the VTA's removal delay (24 hours by default, `[hcp] management_client_removal_delay_secs`), and the command prints when it takes effect. The list is never left empty, counting pending removals. `--compromised` also marks its writes from `--since` (default: since it was added) as no longer the person's until confirmed, and works on a key already removed; the mark waits with the removal. Sent by a listed key |
+| `hcp management-client cancel-removal <did>` | Cancel a pending removal (and its mark). Sent by any listed key, the target included |
+| `hcp management-client primary <did>` | Make a listed key the primary, the one grant requests are put to. Sent by a listed key |
 
 With several admins unrestricted in scope and none named, a 0.3 grant request
 is refused (`managementClientNotConfigured`) until one is set. If the VTA's
