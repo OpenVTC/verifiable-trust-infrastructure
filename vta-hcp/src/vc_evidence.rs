@@ -16,7 +16,18 @@
 //!   and nothing is fetched. A credential naming any other context, or an
 //!   inline one, is refused before the proof is checked, so an issuer cannot
 //!   make the provider dereference a URL, and a substituted context version
-//!   cannot change what the proof covers (HCP 14.2).
+//!   cannot change what the proof covers (HCP 14.2). `@context` appears only
+//!   at the top and in the proof: a nested one (inside `credentialSubject`,
+//!   say) is refused too.
+//! - What the checks read is what the proof covers ([`check_terms`]): the
+//!   proof is over the RDF dataset, the checks over JSON members, and a
+//!   member written under its absolute IRI (`https://www.w3.org/2018/
+//!   credentials#validUntil`) or a compact IRI canonicalizes the same as the
+//!   term while hiding it from a JSON read. So every key at every depth is a
+//!   plain term or one of `@id`, `@type`, `@value`; no value is `null` and no
+//!   array is empty (both dropped from the signed dataset). A key that could
+//!   hide `credentialStatus` fails as `status`, one that could hide the
+//!   validity period as `validity period`, any other as `credential form`.
 //! - HCP 14.6: the issuer is a DID, resolved through the VTA's DID resolver to
 //!   the verification method the proof names, which must be under the issuer
 //!   DID and authorized by its DID document for `assertionMethod`
@@ -36,8 +47,15 @@
 //! - HCP 4.2.2: the provider sets `verification` itself, never from a request
 //!   ([`shape`] strips it), and only on a credential it verified.
 //! - Bounded input: at most [`MAX_EVIDENCE_ITEMS`] items, each credential at
-//!   most [`MAX_CREDENTIAL_BYTES`] serialized, a status list at most
-//!   [`MAX_STATUS_LIST_BITS`] entries.
+//!   most [`MAX_CREDENTIAL_BYTES`] serialized and [`MAX_DEPTH`] deep, a status
+//!   list at most [`MAX_STATUS_LIST_BITS`] entries.
+//! - Bounded work per write ([`Budget`]): the outbound fetches one write can
+//!   cause go to hosts its credentials name, so a write gets at most
+//!   [`MAX_STATUS_FETCHES_PER_WRITE`] status-list fetches (each URL fetched
+//!   once per write), [`MAX_RESOLUTIONS_PER_WRITE`] distinct verification
+//!   methods resolved, and [`WRITE_VERIFICATION_DEADLINE`] in all. The content
+//!   credential is verified first; whatever is over budget fails (a
+//!   supporting credential is kept as `failed`).
 //!
 //! Every failure fails closed. Nothing about a credential, its proof or its
 //! status list is logged above `debug`, and no key material is logged at all.
@@ -189,6 +207,169 @@ impl Failure {
     }
 }
 
+/// How deep a credential's JSON may nest.
+pub const MAX_DEPTH: usize = 32;
+
+/// The JSON-LD keywords a credential may use as keys besides `@context`
+/// (which [`check_terms`] admits only at the top and in the proof).
+const ALLOWED_KEYWORDS: &[&str] = &["@id", "@type", "@value"];
+
+/// Whether `key` is a plain JSON-LD term: no IRI, compact IRI or keyword.
+fn plain_term(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+/// The failure for a key that is not a plain term, named for the member it
+/// could hide from the checks.
+fn hidden_member(key: &str) -> Failure {
+    match key.rsplit(['#', '/', ':']).next().unwrap_or(key) {
+        "credentialStatus" => Failure::Status,
+        "validFrom" | "validUntil" => Failure::Validity,
+        _ => Failure::Form,
+    }
+}
+
+/// Hold the JSON the checks read to the dataset the proof covers: every key
+/// a plain term or an allowed keyword, `@context` only where `context_allowed`
+/// (the top, and the proof), no `null`, no empty array, at most
+/// [`MAX_DEPTH`] deep.
+fn check_terms(value: &Value, depth: usize, context_allowed: bool) -> Result<(), Failure> {
+    if depth > MAX_DEPTH {
+        return Err(Failure::Form);
+    }
+    match value {
+        Value::Null => Err(Failure::Form),
+        Value::Array(a) if a.is_empty() => Err(Failure::Form),
+        Value::Array(a) => a
+            .iter()
+            .try_for_each(|v| check_terms(v, depth + 1, context_allowed)),
+        Value::Object(o) => {
+            for (key, v) in o {
+                if key == "@context" {
+                    if !context_allowed {
+                        return Err(Failure::Context);
+                    }
+                    // Its members are checked against the pins.
+                    continue;
+                }
+                let allowed = if key.starts_with('@') {
+                    ALLOWED_KEYWORDS.contains(&key.as_str())
+                } else {
+                    plain_term(key)
+                };
+                if !allowed {
+                    return Err(hidden_member(key));
+                }
+                check_terms(v, depth + 1, depth == 0 && key == "proof")?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The longest one write's verification may take, in all.
+pub const WRITE_VERIFICATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+/// The most status lists one write may cause to be fetched.
+pub const MAX_STATUS_FETCHES_PER_WRITE: usize = 4;
+/// The most distinct verification methods one write may cause to be resolved.
+pub const MAX_RESOLUTIONS_PER_WRITE: usize = 4;
+
+/// What one write's verification may still spend on outbound work: a
+/// deadline, status-list fetches (each URL once, its answer kept for the
+/// write) and verification-method resolutions.
+pub struct Budget {
+    deadline: tokio::time::Instant,
+    lists: std::collections::HashMap<(String, String), Option<Arc<StatusListDoc>>>,
+    resolved: Vec<String>,
+}
+
+impl Budget {
+    /// A fresh budget, ending [`WRITE_VERIFICATION_DEADLINE`] from now.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::until(tokio::time::Instant::now() + WRITE_VERIFICATION_DEADLINE)
+    }
+
+    /// A fresh budget ending at `deadline`.
+    #[must_use]
+    pub fn until(deadline: tokio::time::Instant) -> Self {
+        Self {
+            deadline,
+            lists: std::collections::HashMap::new(),
+            resolved: Vec::new(),
+        }
+    }
+
+    /// How many status lists this budget has fetched.
+    #[must_use]
+    pub fn fetches(&self) -> usize {
+        self.lists.len()
+    }
+
+    /// Whether the deadline has passed (a ready future still completes
+    /// under `timeout_at`, so this is asked before starting one).
+    fn spent(&self) -> bool {
+        tokio::time::Instant::now() >= self.deadline
+    }
+
+    /// May `vm` be resolved: before the deadline, one already resolved or a
+    /// new one within [`MAX_RESOLUTIONS_PER_WRITE`].
+    fn resolve(&mut self, vm: &str) -> bool {
+        if self.spent() {
+            return false;
+        }
+        if self.resolved.iter().any(|r| r == vm) {
+            return true;
+        }
+        if self.resolved.len() >= MAX_RESOLUTIONS_PER_WRITE {
+            return false;
+        }
+        self.resolved.push(vm.to_owned());
+        true
+    }
+
+    /// The list at `url` for `issuer`: as fetched earlier in this write, or
+    /// fetched now within the budget; `None` where it cannot be had.
+    async fn list(
+        &mut self,
+        status: &dyn StatusLists,
+        url: &str,
+        issuer: &str,
+    ) -> Option<Arc<StatusListDoc>> {
+        let key = (url.to_owned(), issuer.to_owned());
+        if let Some(known) = self.lists.get(&key) {
+            return known.clone();
+        }
+        if self.lists.len() >= MAX_STATUS_FETCHES_PER_WRITE || self.spent() {
+            return None;
+        }
+        let got = match tokio::time::timeout_at(self.deadline, status.fetch(url, issuer)).await {
+            Ok(Ok(doc)) => Some(Arc::new(doc)),
+            Ok(Err(e)) => {
+                tracing::debug!(error = %e, "credential status list not obtained");
+                None
+            }
+            Err(_) => {
+                tracing::debug!("credential status list not obtained within the write's deadline");
+                None
+            }
+        };
+        self.lists.insert(key, got.clone());
+        got
+    }
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// What a verified credential establishes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedCredential {
@@ -255,6 +436,7 @@ fn check_form(credential: &Value, now: DateTime<Utc>) -> Result<String, Failure>
     if names.first() != Some(&VCDM_2) || names.iter().any(|c| !PINNED_CONTEXTS.contains(c)) {
         return Err(Failure::Context);
     }
+    check_terms(credential, 0, true)?;
     let types = obj.get("type").and_then(strings).ok_or(Failure::Form)?;
     if types.contains(&"EnvelopedVerifiableCredential") {
         return Err(Failure::Mechanism);
@@ -297,6 +479,16 @@ pub async fn verify_proof(
     vm: &dyn PurposeVmResolver,
     now: DateTime<Utc>,
 ) -> Result<(), Failure> {
+    verify_proof_within(credential, issuer, vm, now, &mut Budget::new()).await
+}
+
+async fn verify_proof_within(
+    credential: &Value,
+    issuer: &str,
+    vm: &dyn PurposeVmResolver,
+    now: DateTime<Utc>,
+    budget: &mut Budget,
+) -> Result<(), Failure> {
     let obj = credential.as_object().ok_or(Failure::Form)?;
     // A proof set or chain is a mechanism this provider does not verify.
     let proof_value = obj.get("proof").ok_or(Failure::Mechanism)?;
@@ -332,13 +524,19 @@ pub async fn verify_proof(
     if vm_did != issuer || fragment.is_empty() {
         return Err(Failure::VerificationMethod);
     }
-    let key = vm
-        .resolve_vm_for_purpose(&proof.verification_method, ProofPurpose::AssertionMethod)
-        .await
-        .map_err(|e| {
-            tracing::debug!(error = %e, "credential verification method not resolved");
-            Failure::VerificationMethod
-        })?;
+    if !budget.resolve(&proof.verification_method) {
+        return Err(Failure::VerificationMethod);
+    }
+    let key = tokio::time::timeout_at(
+        budget.deadline,
+        vm.resolve_vm_for_purpose(&proof.verification_method, ProofPurpose::AssertionMethod),
+    )
+    .await
+    .map_err(|_| Failure::VerificationMethod)?
+    .map_err(|e| {
+        tracing::debug!(error = %e, "credential verification method not resolved");
+        Failure::VerificationMethod
+    })?;
     if key.key_type != affinidi_secrets_resolver::secrets::KeyType::Ed25519 {
         return Err(Failure::VerificationMethod);
     }
@@ -415,6 +613,7 @@ async fn check_status(
     credential: &Value,
     issuer: &str,
     status: Option<&dyn StatusLists>,
+    budget: &mut Budget,
 ) -> Result<(), Failure> {
     let Some(value) = credential.get("credentialStatus") else {
         return Ok(());
@@ -422,10 +621,10 @@ async fn check_status(
     let entries = status_entries(value)?;
     let status = status.ok_or(Failure::Status)?;
     for entry in entries {
-        let list = status.fetch(entry.url, issuer).await.map_err(|e| {
-            tracing::debug!(error = %e, "credential status list not obtained");
-            Failure::Status
-        })?;
+        let list = budget
+            .list(status, entry.url, issuer)
+            .await
+            .ok_or(Failure::Status)?;
         if list.purpose != entry.purpose
             || list.size == 0
             || list.size > MAX_STATUS_LIST_BITS
@@ -458,10 +657,21 @@ pub async fn verify_credential(
     sources: Option<&CredentialSources>,
     now: DateTime<Utc>,
 ) -> Result<VerifiedCredential, Failure> {
+    verify_credential_within(credential, sources, now, &mut Budget::new()).await
+}
+
+/// [`verify_credential`], spending from `budget`, which one write's
+/// credentials share.
+pub async fn verify_credential_within(
+    credential: &Value,
+    sources: Option<&CredentialSources>,
+    now: DateTime<Utc>,
+    budget: &mut Budget,
+) -> Result<VerifiedCredential, Failure> {
     let issuer = check_form(credential, now)?;
     let sources = sources.ok_or(Failure::VerificationMethod)?;
-    verify_proof(credential, &issuer, &*sources.vm, now).await?;
-    check_status(credential, &issuer, sources.status.as_deref()).await?;
+    verify_proof_within(credential, &issuer, &*sources.vm, now, budget).await?;
+    check_status(credential, &issuer, sources.status.as_deref(), budget).await?;
     Ok(VerifiedCredential {
         subject_id: credential
             .pointer("/credentialSubject/id")
@@ -658,6 +868,41 @@ pub(crate) fn shape(write: &mut Value) -> Result<Shape, HcpError> {
     Ok(shape)
 }
 
+/// The issuer an `issuer-attested` entry's current version rests on, where
+/// it rests on a content credential: only that issuer revises it (HCP 3.7,
+/// 4.2.6: "Only an issuer revises an `issuer-attested` entry").
+pub(crate) fn recorded_issuer(entry: &crate::model::EntryRecord) -> Option<String> {
+    let write = serde_json::to_value(&entry.write).ok()?;
+    let attested = write
+        .pointer("/assertion/declarationType")
+        .and_then(Value::as_str)
+        == Some(ISSUER_ATTESTED);
+    let issuer = content_credential(&write)
+        .and_then(credential_issuer)
+        .map(str::to_owned);
+    match (attested, issuer) {
+        (_, Some(i)) => Some(i),
+        // Attested with no credential cannot be stored here; held to no one.
+        (true, None) => Some(String::new()),
+        (false, None) => None,
+    }
+}
+
+/// Refuse a revision of `entry` by `writer` unless it is not
+/// `issuer-attested` or `writer` is its recorded issuer (HCP 3.7, 4.2.6).
+/// The person withdraws such an entry; they do not rewrite the issuer's
+/// statement.
+pub(crate) fn check_reviser(
+    entry: &crate::model::EntryRecord,
+    writer: Writer<'_>,
+) -> Result<(), HcpError> {
+    match (recorded_issuer(entry), writer) {
+        (None, _) => Ok(()),
+        (Some(issuer), Writer::Client(vid)) if vid.as_str() == issuer => Ok(()),
+        _ => Err(HcpError::NotPermitted(NotPermittedCause::NotIssuer)),
+    }
+}
+
 /// Verify the credentials [`shape`] found in `write` and record each outcome
 /// as the item's `verification` (HCP 4.2.2, 14.6, 14.8):
 ///
@@ -678,6 +923,7 @@ pub(crate) async fn verify_evidence(
 ) -> Result<(), HcpError> {
     let now = ctx.now();
     let sources = ctx.credentials();
+    let mut budget = Budget::new();
     let stamp =
         |result: &str| json!({ "result": result, "at": crate::entries::at(now), "by": "provider" });
     if let Some((i, issuer)) = &shape.content {
@@ -686,7 +932,7 @@ pub(crate) async fn verify_evidence(
             _ => return Err(HcpError::NotPermitted(NotPermittedCause::NotIssuer)),
         }
         let credential = write["evidence"][*i]["credential"].clone();
-        let verified = verify_credential(&credential, sources, now)
+        let verified = verify_credential_within(&credential, sources, now, &mut budget)
             .await
             .map_err(|f| HcpError::CredentialInvalid(f.detail()))?;
         let subject = write.pointer("/subject/id").and_then(Value::as_str);
@@ -713,7 +959,7 @@ pub(crate) async fn verify_evidence(
             .get("credential")
             .cloned()
             .unwrap_or(Value::Null);
-        let result = match verify_credential(&credential, sources, now).await {
+        let result = match verify_credential_within(&credential, sources, now, &mut budget).await {
             Ok(_) => "verified",
             Err(f) => {
                 tracing::debug!(

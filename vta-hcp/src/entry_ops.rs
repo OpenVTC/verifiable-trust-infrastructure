@@ -420,6 +420,12 @@ async fn revise_at(
     if let Err(e) = writable(grant, &current) {
         return refused(ctx, kind, grant, e).await;
     }
+    // Only its issuer revises an issuer-attested entry (HCP 3.7, 4.2.6).
+    if let Err(e) =
+        vc_evidence::check_reviser(&current, vc_evidence::Writer::Client(grant.client()))
+    {
+        return refused(ctx, kind, grant, e).await;
+    }
     // After the authorization checks, so a caller that may not see the entry
     // never learns its version (`hcp/entries/revise`, "Errors").
     if payload.expected_version != current.version {
@@ -759,6 +765,11 @@ async fn revise_managed_at(
             return refused_managed(ctx, kind, Some(&id), e).await;
         }
     };
+    // Only its issuer revises an issuer-attested entry (HCP 3.7, 4.2.6): the
+    // person withdraws it instead.
+    if let Err(e) = vc_evidence::check_reviser(&current, vc_evidence::Writer::Person) {
+        return refused_managed(ctx, kind, Some(&id), e).await;
+    }
     if payload.expected_version != current.version {
         return refused_managed(ctx, kind, Some(&id), HcpError::VersionConflict).await;
     }

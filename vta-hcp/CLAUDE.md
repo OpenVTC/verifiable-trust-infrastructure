@@ -281,7 +281,16 @@ without adding it to the discovery declaration HCP 14.5 requires; never take
 `verification` from a request; never let a `supports` credential raise
 assurance; a failure's detail is `Failure::detail`, never a status-list URL or
 index. Input is bounded (`MAX_EVIDENCE_ITEMS`, `MAX_CREDENTIAL_BYTES`,
-`MAX_STATUS_LIST_BITS`). `NotPermittedCause::NotIssuer` is an addition to a
+`MAX_DEPTH`, `MAX_STATUS_LIST_BITS`), and so is one write's outbound work
+(`Budget`: `WRITE_VERIFICATION_DEADLINE`, `MAX_STATUS_FETCHES_PER_WRITE`,
+`MAX_RESOLUTIONS_PER_WRITE`): never verify a write's credentials outside
+one shared `Budget`. The proof covers the RDF dataset and the checks read
+JSON members, so `check_terms` refuses any key that is not a plain term or
+`@id`/`@type`/`@value` (an IRI key would hide `validUntil` or
+`credentialStatus`), any `null`, any empty array and any nested `@context`:
+never loosen it without reading the members from the canonical dataset
+instead. Only the recorded issuer revises an `issuer-attested` entry
+(`check_reviser`, HCP 3.7, 4.2.6). `NotPermittedCause::NotIssuer` is an addition to a
 `#[non_exhaustive]` enum and `HcpCtx::with_credentials` a new method over a
 private field, so the profile is not a breaking change.
 

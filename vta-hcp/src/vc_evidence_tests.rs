@@ -23,10 +23,10 @@ use crate::check::{Demand, verify_grant};
 use crate::ctx::{ManagementAuthority, RequestOrigin, Transport, Vid};
 use crate::error::{HcpError, NotPermittedCause, RefusalCode};
 use crate::provider::{EntryAuthor, HcpProvider};
-use crate::tests::{ADMIN, AGENT, Harness, agent_origin, issue};
+use crate::tests::{ADMIN, AGENT, Harness, OTHER, PURPOSE, agent_origin, issue};
 use crate::vc_evidence::{
-    CredentialSources, Failure, StatusListDoc, StatusLists, VC_EVIDENCE_PROFILE, verify_credential,
-    verify_proof,
+    Budget, CredentialSources, Failure, StatusListDoc, StatusLists, VC_EVIDENCE_PROFILE,
+    verify_credential, verify_credential_within, verify_proof,
 };
 use crate::wire::entries_create;
 use crate::{VtaHcp, entries};
@@ -847,4 +847,325 @@ async fn hcp_5_2_4_a_revision_re_verifies_the_new_credential() {
         r["entry"]["standing"]["assurance"],
         entries::ASSURANCE_CRYPTOGRAPHICALLY_VERIFIED
     );
+}
+
+// ---- security review regressions -----------------------------------------
+
+/// `credential` with the member `term` moved under its absolute IRI, as an
+/// expanded value where `typed`: the same RDF dataset, so the same proof,
+/// but hidden from a JSON read of `term`.
+fn rekeyed(mut credential: Value, term: &str, typed: bool) -> Value {
+    let o = credential.as_object_mut().unwrap();
+    let v = o.remove(term).unwrap();
+    let v = if typed {
+        json!({ "@value": v, "@type": "http://www.w3.org/2001/XMLSchema#dateTime" })
+    } else {
+        v
+    };
+    o.insert(format!("https://www.w3.org/2018/credentials#{term}"), v);
+    credential
+}
+
+/// Review finding 1: a revoked credential whose `credentialStatus` is
+/// re-keyed under its IRI must still fail its status, never verify.
+#[tokio::test]
+async fn hcp_14_7_a_status_hidden_under_its_iri_fails_as_status() {
+    let now = Utc::now();
+    let cred = signed(with_status(now, "7", "revocation"), now).await;
+    let hidden = rekeyed(cred, "credentialStatus", false);
+    let revoked = sources(Some(Lists {
+        revoked: Some(7),
+        purpose: "revocation",
+    }));
+    assert_eq!(
+        verify_credential(&hidden, Some(&revoked), now).await,
+        Err(Failure::Status)
+    );
+    // A compact IRI is refused the same way.
+    let mut compact = signed(with_status(now, "7", "revocation"), now).await;
+    let v = compact
+        .as_object_mut()
+        .unwrap()
+        .remove("credentialStatus")
+        .unwrap();
+    compact["cred:credentialStatus"] = v;
+    assert_eq!(
+        verify_credential(&compact, Some(&revoked), now).await,
+        Err(Failure::Status)
+    );
+}
+
+/// Review finding 1: an expired credential whose `validUntil` is re-keyed
+/// under its IRI, as a typed value, fails its validity period, and
+/// `credential_valid_until` never reads it as unbounded for a stored one.
+#[tokio::test]
+async fn hcp_14_6_a_validity_hidden_under_its_iri_fails_as_validity() {
+    let now = Utc::now();
+    let mut cred = credential("urn:x:subject", now);
+    cred["validFrom"] = json!(ts(now - Duration::days(10)));
+    cred["validUntil"] = json!(ts(now - Duration::days(1)));
+    let cred = signed(cred, now - Duration::days(2)).await;
+    let hidden = rekeyed(cred, "validUntil", true);
+    assert_eq!(
+        verify_credential(&hidden, Some(&sources(None)), now).await,
+        Err(Failure::Validity)
+    );
+    let hidden_from = rekeyed(credential("urn:x:subject", now), "validFrom", true);
+    assert_eq!(
+        verify_credential(&hidden_from, Some(&sources(None)), now).await,
+        Err(Failure::Validity)
+    );
+}
+
+/// Review findings 1 and 4: nulls and empty arrays (dropped from the signed
+/// dataset), keywords other than `@id`/`@type`/`@value`, other IRI keys, and
+/// a nested `@context` are refused before the proof is checked.
+#[tokio::test]
+async fn hcp_14_2_what_the_checks_read_is_what_the_proof_covers() {
+    let now = Utc::now();
+    let src = sources(None);
+    let base = signed(credential("urn:x:subject", now), now).await;
+    let with = |pointer: &str, key: &str, v: Value| {
+        let mut c = base.clone();
+        c.pointer_mut(pointer).unwrap()[key] = v;
+        c
+    };
+    let cases = [
+        (with("", "validUntil", Value::Null), Failure::Form),
+        (
+            with("/credentialSubject", "nickname", Value::Null),
+            Failure::Form,
+        ),
+        (with("/credentialSubject", "tags", json!([])), Failure::Form),
+        (with("", "@graph", json!({})), Failure::Form),
+        (with("", "@included", json!({})), Failure::Form),
+        (
+            with("/credentialSubject", "https://example.org/x", json!("y")),
+            Failure::Form,
+        ),
+        (
+            with(
+                "/credentialSubject",
+                "@context",
+                json!({ "@vocab": "https://evil.example/" }),
+            ),
+            Failure::Context,
+        ),
+    ];
+    for (c, want) in cases {
+        assert_eq!(
+            verify_credential(&c, Some(&src), now).await.map(|_| ()),
+            Err(want),
+            "{c:#}"
+        );
+    }
+    // Too deep.
+    let mut deep = json!("leaf");
+    for _ in 0..40 {
+        deep = json!({ "n": deep });
+    }
+    assert_eq!(
+        verify_credential(&with("/credentialSubject", "d", deep), Some(&src), now)
+            .await
+            .map(|_| ()),
+        Err(Failure::Form)
+    );
+    // The W3C B.1 form (`@id`/`@type` aliases, the proof's own context) passes.
+    verify_credential(&base, Some(&src), now).await.unwrap();
+}
+
+/// Lists for any URL, counting the fetches, each list clear.
+struct Counting {
+    fetched: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl StatusLists for Counting {
+    async fn fetch(&self, url: &str, issuer: &str) -> Result<StatusListDoc, String> {
+        self.fetched.lock().unwrap().push(url.to_owned());
+        let mut doc = Lists {
+            revoked: None,
+            purpose: "revocation",
+        }
+        .fetch(STATUS_URL, issuer)
+        .await?;
+        doc.purpose = "revocation".into();
+        Ok(doc)
+    }
+}
+
+/// A signed credential whose status entries name `urls`.
+async fn with_lists(urls: &[String], now: DateTime<Utc>) -> Value {
+    let mut c = credential("urn:x:subject", now);
+    c["credentialStatus"] = json!(
+        urls.iter()
+            .map(|u| json!({
+                "id": format!("{u}#3"),
+                "type": "BitstringStatusListEntry",
+                "statusPurpose": "revocation",
+                "statusListIndex": "3",
+                "statusListCredential": u,
+            }))
+            .collect::<Vec<_>>()
+    );
+    signed(c, now).await
+}
+
+/// Review finding 2: one write's verification fetches each status list once,
+/// at most `MAX_STATUS_FETCHES_PER_WRITE` in all, and nothing past its
+/// deadline; over budget, a credential fails its status.
+#[tokio::test]
+async fn hcp_14_7_a_write_fetches_within_its_budget() {
+    let now = Utc::now();
+    let counting = Arc::new(Counting {
+        fetched: std::sync::Mutex::new(Vec::new()),
+    });
+    let src = CredentialSources::new(
+        Arc::new(IssuerKeys),
+        Some(counting.clone() as Arc<dyn StatusLists>),
+    );
+    let url = |i: usize| format!("https://issuer{i}.example/status");
+    let mut budget = Budget::new();
+
+    // The same list named by three credentials: fetched once.
+    let same = with_lists(&[url(0)], now).await;
+    for _ in 0..3 {
+        verify_credential_within(&same, Some(&src), now, &mut budget)
+            .await
+            .unwrap();
+    }
+    assert_eq!(counting.fetched.lock().unwrap().len(), 1);
+
+    // Three more distinct lists reach the cap; a fifth is over it.
+    let three = with_lists(&[url(1), url(2), url(3)], now).await;
+    verify_credential_within(&three, Some(&src), now, &mut budget)
+        .await
+        .unwrap();
+    let over = with_lists(&[url(4)], now).await;
+    assert_eq!(
+        verify_credential_within(&over, Some(&src), now, &mut budget)
+            .await
+            .map(|_| ()),
+        Err(Failure::Status)
+    );
+    assert_eq!(
+        budget.fetches(),
+        crate::vc_evidence::MAX_STATUS_FETCHES_PER_WRITE
+    );
+    assert_eq!(counting.fetched.lock().unwrap().len(), 4);
+
+    // Past the deadline nothing is fetched or resolved.
+    let mut spent = Budget::until(tokio::time::Instant::now());
+    assert!(
+        verify_credential_within(&over, Some(&src), now, &mut spent)
+            .await
+            .is_err()
+    );
+    assert_eq!(counting.fetched.lock().unwrap().len(), 4);
+}
+
+/// Review finding 3: only its issuer revises an `issuer-attested` entry
+/// (HCP 3.7, 4.2.6): another Context Client with `write` on the category,
+/// and the person, are refused, and the entry is unchanged.
+#[tokio::test]
+async fn hcp_4_2_6_only_the_issuer_revises_an_issuer_attested_entry() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let issued = issue(&h, "t-own", now).await;
+    let subject = issued.grant.subject.id.as_str().to_owned();
+    let origin = agent_origin("t-own");
+    let ctx = h.ctx(&origin, now).with_credentials(sources(None));
+    let grant = verify_grant(&ctx, &issued.token, &Demand::write("preferences"))
+        .await
+        .unwrap();
+    let cred = signed(credential(&subject, now), now).await;
+    let doc = entry_body(&subject, issued.token.expose(), json!([content_item(cred)]));
+    VtaHcp
+        .create_entry(
+            &ctx,
+            EntryAuthor::Grant(Box::new(grant)),
+            serde_json::from_value(doc).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Another client, granted read and write on the category, finds it.
+    let other = RequestOrigin::new(
+        Vid::new(OTHER),
+        Some(Vid::new(OTHER)),
+        Transport::Tsp,
+        "urn:uuid:00000000-0000-4000-8000-0000000000dd",
+        Some("t-other".to_owned()),
+    );
+    let payload = crate::tests::request_payload();
+    let out = crate::stub::StubHcp
+        .request_grant(
+            &h.ctx(&other, now),
+            crate::provider::GrantRequest {
+                payload: &payload,
+                payload_digest: "digest-other",
+                consent: crate::provider::ConsentStatus::NotRaised,
+            },
+        )
+        .await
+        .unwrap();
+    let crate::provider::GrantRequestOutcome::Issued(theirs) = out else {
+        panic!("the stub approves at once");
+    };
+    let octx = h.ctx(&other, now).with_credentials(sources(None));
+    let read = verify_grant(&octx, &theirs.token, &Demand::read(None, PURPOSE))
+        .await
+        .unwrap();
+    let q: crate::wire::entries_query::Payload = serde_json::from_value(json!({
+        "accessToken": theirs.token.expose(), "purpose": PURPOSE, "query": "member",
+    }))
+    .unwrap();
+    let found =
+        serde_json::to_value(VtaHcp.query_entries(&octx, &read, &q).await.unwrap()).unwrap();
+    let r#ref = found["entries"][0]["ref"].clone();
+    assert!(r#ref.is_string(), "{found:#}");
+
+    // It may not strip the issuer's credential to rewrite the statement.
+    let write = verify_grant(&octx, &theirs.token, &Demand::write_any())
+        .await
+        .unwrap();
+    let revise: crate::wire::entries_revise::Payload = serde_json::from_value(json!({
+        "accessToken": theirs.token.expose(),
+        "ref": r#ref,
+        "expectedVersion": 1,
+        "reason": "overwrite",
+        "content": { "profile": crate::stub::fixtures::TEXT_PROFILE, "value": "Not a member" },
+        "assertion": { "declarationType": "person-declared" },
+    }))
+    .unwrap();
+    let err = VtaHcp
+        .revise_entry(&octx, &write, &revise)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, HcpError::NotPermitted(NotPermittedCause::NotIssuer)),
+        "{err:?}"
+    );
+
+    // Nor may the person, who withdraws it instead.
+    let admin = crate::tests::admin_origin();
+    let by = ManagementAuthority::from_enrolled_admin(&admin, &Vid::new(ADMIN)).unwrap();
+    let id = h.stores.entries().await.unwrap()[0].id.clone();
+    let managed: crate::wire::entries_revise_0_2::Payload = serde_json::from_value(json!({
+        "entryId": id.as_str(),
+        "expectedVersion": 1,
+        "reason": "overwrite",
+        "content": { "profile": crate::stub::fixtures::TEXT_PROFILE, "value": "Not a member" },
+        "assertion": { "declarationType": "person-declared" },
+    }))
+    .unwrap();
+    let err = VtaHcp
+        .revise_entry_managed(&h.ctx(&admin, now), &by, &managed)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, HcpError::NotPermitted(NotPermittedCause::NotIssuer)),
+        "{err:?}"
+    );
+    assert_eq!(h.stores.entries().await.unwrap()[0].version.get(), 1);
 }

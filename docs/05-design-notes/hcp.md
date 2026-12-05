@@ -932,7 +932,13 @@ the provider, not a site.
   resolver finds authorized for `assertionMethod` (VTI-KEY-022), Ed25519;
   JSON-LD contexts pinned to VC Data Model 2.0 and Data Integrity 2.0, both
   bundled in `affinidi-rdf-encoding`, safe-mode expansion, never a context
-  fetched; `validFrom`/`validUntil` holding; a `credentialStatus`, where
+  fetched, and `@context` only at the top and in the proof (a nested one,
+  inside `credentialSubject` say, is refused); what the checks read held to
+  what the proof covers: every key at every depth a plain term or `@id`,
+  `@type`, `@value`, never an absolute or compact IRI, another keyword, a
+  `null` or an empty array (an IRI key canonicalizes like its term, so it
+  would hide `validUntil` or `credentialStatus` from a JSON read while the
+  proof still verified); `validFrom`/`validUntil` holding; a `credentialStatus`, where
   present, a Bitstring Status List entry (`revocation` or `suspension`),
   the list fetched whole through the vault's status-list resolver (the
   hardened foreign-fetch client: HTTPS, public addresses, no redirects, a
@@ -942,7 +948,15 @@ the provider, not a site.
   from the issuer otherwise, HCP 14.6), and `assertion.validUntil` no later
   than the credential's, each else `malformedRequest`. A `supports`
   credential is verified the same way and kept whatever the outcome
-  (HCP 14.8). The provider sets each item's `verification`
+  (HCP 14.8). One write's verification is bounded (`vc_evidence::Budget`):
+  15 seconds in all, at most 4 status-list fetches (each URL once) and 4
+  distinct verification methods resolved, the content credential first;
+  whatever is over budget fails, a supporting credential kept as `failed`.
+  Only its issuer revises an `issuer-attested` entry (HCP 3.7, 4.2.6):
+  another Context Client, or the person, is refused `permissionDenied`
+  (`NotIssuer`); the person withdraws it instead. A revision replaces
+  `evidence` whole (HCP 5.2.4: omitted means none), so a client that
+  revises without resending its `supports` items drops them. The provider sets each item's `verification`
   (`result`, `at`, `by: provider`) and never takes one from a request
   (HCP 4.2.2); a verified content credential records the entry
   `cryptographically-verified` (HCP 3.6, 14.6), shown as `standing.assurance`
