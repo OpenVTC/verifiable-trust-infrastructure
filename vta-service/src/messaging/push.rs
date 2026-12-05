@@ -31,6 +31,10 @@ use crate::server::AppState;
 /// How long the durable-push sweep waits between passes.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
+/// The least time between two passes, when a TSP frame from a watched
+/// recipient wakes the sweep early (`TspReachability::watched_seen`).
+const MIN_WOKEN_GAP: Duration = Duration::from_secs(2);
+
 /// How often a named push transport's drain loop looks for due entries.
 const DRAIN_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -137,11 +141,37 @@ pub async fn sweep_loop(state: AppState) {
         Err(e) => warn!(error = %e, "could not restore transport sightings"),
     }
     let mut tick = tokio::time::interval(SWEEP_INTERVAL);
+    let mut last = tokio::time::Instant::now();
     loop {
-        tick.tick().await;
+        // A TSP frame from the recipient of an unsettled TSP attempt wakes the
+        // pass early, so an attempt lost with a dropped session is sent again
+        // at once (`trust_task_push::RESEND_AFTER_RECONNECT`). Woken passes
+        // are at least `MIN_WOKEN_GAP` apart, so a chatty peer cannot spin it.
+        tokio::select! {
+            _ = tick.tick() => {}
+            () = woken(&state) => {
+                let due = last + MIN_WOKEN_GAP;
+                if tokio::time::Instant::now() < due {
+                    tokio::time::sleep_until(due).await;
+                }
+            }
+        }
+        last = tokio::time::Instant::now();
         if let Err(e) = sweep(&state).await {
             warn!(error = %e, "trust-task push sweep failed; retrying next tick");
         }
+    }
+}
+
+/// Resolves when a TSP frame arrives from the recipient of an unsettled TSP
+/// attempt; never, in a build without TSP.
+async fn woken(state: &AppState) {
+    #[cfg(feature = "tsp")]
+    state.tsp_reach.watched_seen().await;
+    #[cfg(not(feature = "tsp"))]
+    {
+        let _ = state;
+        std::future::pending::<()>().await;
     }
 }
 

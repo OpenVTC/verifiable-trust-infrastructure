@@ -384,6 +384,14 @@ pub const MIN_ATTEMPT_WINDOW: Duration = Duration::from_secs(30);
 /// every few seconds then moves an attempt once a minute at most.
 pub const REPLAN_AFTER: Duration = Duration::from_secs(60);
 
+/// How long after a TSP attempt at a push made with
+/// [`push_trust_task_until_answered`] was queued a TSP frame from its
+/// recipient counts as the recipient back on a new session, so the attempt,
+/// handed off and still unsettled, is sent again at once
+/// ([`resend_on_reconnect`]). A frame sooner than this is taken as the session
+/// the attempt went out on.
+pub const RESEND_AFTER_RECONNECT: Duration = Duration::from_secs(5);
+
 /// The [`PushOutcome::evidence`] of a push made with
 /// [`push_trust_task_until_answered`] that the node stopped owing: the
 /// recipient answered it, or refused it for good.
@@ -441,6 +449,10 @@ struct PushRecord {
     /// When the attempt in flight was queued, epoch milliseconds.
     #[serde(default)]
     queued_at_ms: u64,
+    /// The attempt sent again because its recipient came back on TSP
+    /// ([`resend_on_reconnect`]): that attempt is never sent again so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resent_on_reconnect: Option<u32>,
     #[serde(default)]
     outcome: Option<PushOutcome>,
     /// Present for a push made with [`push_trust_task_until_answered`]: it is
@@ -1052,6 +1064,7 @@ async fn push(
         rest_base: reach.rest_base,
         deadline_ms: now_ms().saturating_add(deliver_by.as_millis() as u64),
         queued_at_ms: 0,
+        resent_on_reconnect: None,
         outcome: None,
         reissues: 0,
         until_answered: until_answered.then(|| UntilAnswered::round(1, now_ms())),
@@ -1144,6 +1157,12 @@ async fn queue_attempt(
     let window = Duration::from_millis(window_ms);
     record.attempt_key = format!("{}:{}:{}", record.id, record.attempt, record.current);
     record.queued_at_ms = now;
+    if record.current == Protocol::Tsp
+        && record.until_answered.is_some()
+        && let Some(seen) = ctx.learned_tsp
+    {
+        seen.watch(&record.recipient);
+    }
     // The record is written before the attempt is queued, so a transport that
     // drains the entry at once finds what it has to send.
     store_record(ctx, record).await?;
@@ -1278,6 +1297,8 @@ pub async fn sweep(ctx: &PushContext<'_>) -> Result<(), AppError> {
         warn!(error = %e, "could not persist transport sightings; retrying next pass");
     }
     let now = now_ms();
+    // The recipients a TSP frame from which should wake the next pass.
+    let mut watched = std::collections::HashSet::new();
     for (_, bytes) in ctx
         .records
         .prefix_iter_raw(RECORD_PREFIX.as_bytes().to_vec())
@@ -1320,6 +1341,26 @@ pub async fn sweep(ctx: &PushContext<'_>) -> Result<(), AppError> {
         };
         let entry_state = entry.map(|e| e.state);
         let clock = Utc::now();
+        if !expired && resend_on_reconnect(ctx, &record, entry_state, now) {
+            if resend(ctx, &mut record, window_end_ms).await? {
+                continue;
+            }
+        } else if !expired
+            && awaits_reconnect(
+                ctx,
+                &record,
+                entry_state.map(|s| {
+                    if s == OutboxState::Queued {
+                        OutboxState::Sent
+                    } else {
+                        s
+                    }
+                }),
+            )
+        {
+            // Queued too: the drain hands it off before the next pass.
+            watched.insert(record.recipient.clone());
+        }
         if !expired
             && replan_on_sighting(ctx, &record, entry_state, now)
             && move_to_tsp(ctx, &outbox, &mut record).await?
@@ -1442,6 +1483,9 @@ pub async fn sweep(ctx: &PushContext<'_>) -> Result<(), AppError> {
             Some(_) => {}
         }
     }
+    if let Some(seen) = ctx.learned_tsp {
+        seen.set_watched(watched);
+    }
     Ok(())
 }
 
@@ -1541,6 +1585,73 @@ async fn move_to(
         return finish(ctx, record, false, "none").await;
     }
     Ok(())
+}
+
+/// Whether the attempt in flight waits on its recipient coming back on TSP: an
+/// attempt at a push made with [`push_trust_task_until_answered`], over TSP,
+/// handed off with no evidence yet, and not itself a resend.
+fn awaits_reconnect(
+    ctx: &PushContext<'_>,
+    record: &PushRecord,
+    state: Option<OutboxState>,
+) -> bool {
+    ctx.learned_tsp.is_some()
+        && record.until_answered.is_some()
+        && record.current == Protocol::Tsp
+        && state == Some(OutboxState::Sent)
+        && record.resent_on_reconnect != Some(record.attempt)
+}
+
+/// Whether the attempt in flight should be sent again now, on TSP: it
+/// [awaits a reconnect](awaits_reconnect), and its recipient has sent this
+/// node a TSP frame at least [`RESEND_AFTER_RECONNECT`] after it was queued.
+/// The recipient's own session to its mediator is not visible to this node;
+/// a proven TSP frame from it after the send is the first sign of a session
+/// newer than the one the attempt may have been lost on. A copy handed off
+/// to a session that then dropped is otherwise only replaced by the next
+/// round, a minute or more later.
+fn resend_on_reconnect(
+    ctx: &PushContext<'_>,
+    record: &PushRecord,
+    state: Option<OutboxState>,
+    now: u64,
+) -> bool {
+    let Some(seen) = ctx.learned_tsp else {
+        return false;
+    };
+    let after = record
+        .queued_at_ms
+        .saturating_add(RESEND_AFTER_RECONNECT.as_millis() as u64);
+    awaits_reconnect(ctx, record, state)
+        && now >= after
+        && seen.tsp_seen_after(&record.recipient, after)
+}
+
+/// Send the attempt in flight again on TSP, as a new document (a fresh `id`,
+/// `issuedAt` and proof, on the same thread, as every attempt at such a push
+/// is), inside the window the attempt was given. The copy already handed off
+/// stays with the mediator. `false` when no new document can be signed, so
+/// the ordinary pass judges the attempt.
+async fn resend(
+    ctx: &PushContext<'_>,
+    record: &mut PushRecord,
+    window_end_ms: Option<u64>,
+) -> Result<bool, AppError> {
+    if !reissue_with(ctx, record, false).await {
+        return Ok(false);
+    }
+    record.attempt += 1;
+    record.resent_on_reconnect = Some(record.attempt);
+    info!(
+        push = %record.id,
+        recipient = %record.recipient,
+        "push recipient back on TSP since its attempt was handed off; sending it again"
+    );
+    if let Err(e) = queue_attempt(ctx, record, window_end_ms).await {
+        warn!(push = %record.id, error = %e, "could not queue the resend");
+        escalate(ctx, record).await?;
+    }
+    Ok(true)
 }
 
 /// Whether the attempt in flight should move to TSP now: it is over DIDComm,
@@ -2516,6 +2627,7 @@ mod tests {
                 rest_base: None,
                 deadline_ms: u64::MAX,
                 queued_at_ms: 0,
+                resent_on_reconnect: None,
                 outcome: ended.then(|| PushOutcome {
                     delivered: false,
                     via: Protocol::Didcomm,
@@ -2561,6 +2673,7 @@ mod tests {
             rest_base: Some("http://127.0.0.1:9".into()),
             deadline_ms: u64::MAX,
             queued_at_ms: 0,
+            resent_on_reconnect: None,
             outcome: None,
         };
         ks.insert(record_key(&record.id), &record).await.unwrap();
@@ -2750,6 +2863,7 @@ mod receipt_tests {
                 rest_base: None,
                 deadline_ms: now_ms() + 3_600_000,
                 queued_at_ms: now_ms(),
+                resent_on_reconnect: None,
                 outcome: None,
                 until_answered: None,
             };
@@ -3275,6 +3389,7 @@ mod receipt_tests {
             rest_base: None,
             deadline_ms: now + 86_400_000,
             queued_at_ms: now,
+            resent_on_reconnect: None,
             outcome: None,
             until_answered: Some(UntilAnswered::round(sent, now)),
         }
@@ -3377,6 +3492,189 @@ mod receipt_tests {
         assert!(!replan_on_sighting(&ctx, &on_tsp, sent, now));
         let no_tsp = PushContext { tsp: false, ..ctx };
         assert!(!replan_on_sighting(&no_tsp, &record, sent, now));
+    }
+
+    /// A push to `ALICE` that repeats until answered, its one TSP attempt
+    /// queued `queued_ago_ms` ago and handed off (`Sent`), unanswered, with no
+    /// receipt.
+    async fn tsp_attempt(f: &Fixture, current: Protocol, queued_ago_ms: u64) {
+        f.service
+            .add_transport(TSP_TRANSPORT_ID.into(), f.transport.clone());
+        let now = now_ms();
+        let key = format!("p1:0:{current}");
+        let record = PushRecord {
+            id: "p1".into(),
+            recipient: ALICE.into(),
+            document: json!({
+                "id": "urn:uuid:attempt-1",
+                "type": "https://trusttasks.org/spec/hcp/grants/revoked/0.1",
+                "threadId": "urn:uuid:notice",
+                "issuedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+                "payload": { "noticeId": "urn:uuid:notice" },
+                "proof": { "proofValue": "old" },
+            }),
+            reissues: 0,
+            remaining: Vec::new(),
+            current,
+            attempt_key: key.clone(),
+            attempt: 0,
+            peer_tsp_mediator: None,
+            rest_base: None,
+            deadline_ms: now + 86_400_000,
+            queued_at_ms: now - queued_ago_ms,
+            resent_on_reconnect: None,
+            outcome: None,
+            until_answered: Some(UntilAnswered::round(1, now - queued_ago_ms)),
+        };
+        f.records.insert(record_key("p1"), &record).await.unwrap();
+        let mut entry = OutboxEntry::new(&key, ALICE, b"p1".to_vec(), now, now + 600_000)
+            .with_scope(DeliveryScope::Relayed);
+        entry.state = OutboxState::Sent;
+        f.outbox.put(entry).await.unwrap();
+    }
+
+    /// One sweep with TSP, `seen` and a node that signs new attempts.
+    async fn sweep_seeing(f: &Fixture, seen: &TspReachability) {
+        let node = Recorder(Default::default());
+        sweep(&PushContext {
+            tsp: true,
+            learned_tsp: Some(seen),
+            reissuer: Some(&node),
+            ..f.ctx()
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The observed loss: a notice handed off over TSP to a recipient whose
+    /// session then dropped. A TSP frame from the recipient after the send
+    /// (here 10 s after it) sends the attempt again at once, on TSP, as a new
+    /// document on the same thread, inside the window it was given — once.
+    #[tokio::test]
+    async fn a_tsp_attempt_is_sent_again_when_its_recipient_comes_back_on_tsp() {
+        let f = fixture(HashMap::new()).await;
+        tsp_attempt(&f, Protocol::Tsp, 20_000).await;
+        let seen = TspReachability::new();
+        seen.note_at(ALICE, SeenOn::Tsp, now_ms() - 10_000);
+        sweep_seeing(&f, &seen).await;
+
+        let record = f.record().await;
+        assert_eq!(record.attempt, 1, "sent again");
+        assert_eq!(record.resent_on_reconnect, Some(1));
+        assert_eq!(record.current, Protocol::Tsp);
+        assert_ne!(
+            record.document["id"], "urn:uuid:attempt-1",
+            "a new document"
+        );
+        assert_eq!(record.document["threadId"], "urn:uuid:notice");
+        assert_eq!(record.document["proof"]["proofValue"], "fresh", "re-signed");
+        assert_eq!(record.until_answered.unwrap().sent, 1, "the same round");
+        let resent = f
+            .outbox
+            .get(&record.attempt_key)
+            .await
+            .unwrap()
+            .expect("the resend is queued");
+        let first = f.outbox.get("p1:0:tsp").await.unwrap().unwrap();
+        // The same window end, to the millisecond it is recomputed in.
+        assert!(
+            resent.deliver_by_ms.abs_diff(first.deliver_by_ms) < 1_000,
+            "inside its window"
+        );
+        assert!(record.outcome.is_none());
+
+        // At most once per attempt: a later frame, after the resend was handed
+        // off, sends nothing more.
+        let mut entry = resent;
+        entry.state = OutboxState::Sent;
+        f.outbox.put(entry).await.unwrap();
+        let mut aged = f.record().await;
+        aged.queued_at_ms -= 20_000;
+        f.records.insert(record_key("p1"), &aged).await.unwrap();
+        seen.note_at(ALICE, SeenOn::Tsp, now_ms());
+        sweep_seeing(&f, &seen).await;
+        assert_eq!(f.record().await.attempt, 1, "not sent a third time");
+        assert!(!seen.is_watched(ALICE), "the resend waits on nothing");
+    }
+
+    /// With no TSP frame since the send, or one only from the session the
+    /// attempt went out on (sooner than [`RESEND_AFTER_RECONNECT`] after it),
+    /// nothing is sent again; the recipient stays watched.
+    #[tokio::test]
+    async fn no_resend_without_a_tsp_frame_after_the_minimum_delay() {
+        let f = fixture(HashMap::new()).await;
+        tsp_attempt(&f, Protocol::Tsp, 20_000).await;
+        let seen = TspReachability::new();
+        seen.note_at(ALICE, SeenOn::Tsp, now_ms() - 60_000);
+        sweep_seeing(&f, &seen).await;
+        assert_eq!(f.record().await.attempt, 0, "a frame before the send");
+        assert!(seen.is_watched(ALICE));
+
+        let queued = f.record().await.queued_at_ms;
+        seen.note_at(ALICE, SeenOn::Tsp, queued + 2_000);
+        sweep_seeing(&f, &seen).await;
+        assert_eq!(f.record().await.attempt, 0, "not before the minimum delay");
+
+        let mut record = f.record().await;
+        assert!(
+            !resend_on_reconnect(
+                &PushContext {
+                    learned_tsp: Some(&seen),
+                    ..f.ctx()
+                },
+                &record,
+                Some(OutboxState::Delivered),
+                now_ms()
+            ),
+            "a receipted attempt is never sent again"
+        );
+        record.until_answered = None;
+        seen.note_at(ALICE, SeenOn::Tsp, now_ms());
+        assert!(
+            !resend_on_reconnect(
+                &PushContext {
+                    learned_tsp: Some(&seen),
+                    ..f.ctx()
+                },
+                &record,
+                Some(OutboxState::Sent),
+                now_ms()
+            ),
+            "a plain push is left to its window"
+        );
+    }
+
+    /// An attempt over DIDComm is not sent again on a TSP frame: it moves to
+    /// TSP only by [`replan_on_sighting`], after [`REPLAN_AFTER`], as before.
+    #[tokio::test]
+    async fn a_didcomm_attempt_is_not_resent_on_a_tsp_frame() {
+        let f = fixture(HashMap::new()).await;
+        tsp_attempt(&f, Protocol::Didcomm, 20_000).await;
+        let seen = TspReachability::new();
+        seen.note_at(ALICE, SeenOn::Tsp, now_ms() - 1_000);
+        sweep_seeing(&f, &seen).await;
+        let record = f.record().await;
+        assert_eq!(record.attempt, 0);
+        assert_eq!(record.current, Protocol::Didcomm);
+        assert_eq!(record.resent_on_reconnect, None);
+        assert!(!seen.is_watched(ALICE));
+    }
+
+    /// A TSP frame from a watched recipient wakes the sweep loop; one from
+    /// anyone else does not.
+    #[tokio::test]
+    async fn a_tsp_frame_from_a_watched_recipient_wakes_the_sweep() {
+        let seen = TspReachability::new();
+        seen.watch(ALICE);
+        seen.record("did:key:zSomeoneElse");
+        let woke = tokio::time::timeout(Duration::from_millis(50), seen.watched_seen()).await;
+        assert!(woke.is_err(), "not for another DID");
+        seen.record(ALICE);
+        tokio::time::timeout(Duration::from_secs(1), seen.watched_seen())
+            .await
+            .expect("woken");
+        seen.set_watched(std::collections::HashSet::new());
+        assert!(!seen.is_watched(ALICE));
     }
 
     /// The sweep persists what was learned, so a restart keeps it.
