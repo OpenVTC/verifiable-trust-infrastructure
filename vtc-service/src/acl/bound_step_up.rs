@@ -69,6 +69,10 @@
 //! Both marks live [`MARK_TTL_SECS`]: a mark authorizes one known act, so there
 //! is no reason for it to outlast the moment it was made for.
 
+// approve-request 0.5 is what approvers accept (vta-mobile-core matches it exactly);
+// 0.6 differs only in its framework version, and moves with the approvers.
+#![allow(deprecated)]
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

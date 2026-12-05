@@ -21,6 +21,10 @@
 //! no part of an approval (item 5): the step-up is still recorded only from an
 //! approve-response meeting that task's own checks.
 
+// approve-request 0.5 is what approvers accept (vta-mobile-core matches it exactly);
+// 0.6 differs only in its framework version, and moves with the approvers.
+#![allow(deprecated)]
+
 use super::routing::{Routes, on};
 use serde_json::{Value, json};
 use trust_tasks_rs::{RejectReason, TrustTask};

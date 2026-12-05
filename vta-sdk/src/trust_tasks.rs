@@ -1166,6 +1166,7 @@ pub const TASK_ROOMS_KEYS_FILE_KEY_0_3: &str =
 /// reads: one entry per room **and member** (each names its `member`), for the members
 /// the caller may act as; `includePersonal` adds each entry's personal label
 /// (`rooms/keys/label/0.1`). Auth: `roomOpen` capability.
+#[allow(deprecated)] // superseded by 0.3, still served for older clients.
 pub const TASK_ROOMS_KEYS_LIST_0_2: &str =
     <vti_specs::rooms::keys::list::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 

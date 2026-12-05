@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use vta_sdk::client::VtaClient;
 use vta_sdk::client::loopback::LoopbackSink;
 use vta_sdk::error::VtaError;
-use vta_sdk::trust_tasks::{TASK_ROOMS_KEYS_LIST_0_2, TASK_ROOMS_KEYS_PROFILE_READ_0_1};
+use vta_sdk::trust_tasks::{TASK_ROOMS_KEYS_LIST_0_3, TASK_ROOMS_KEYS_PROFILE_READ_0_1};
 
 const ROOM: &str = "did:webvh:Qm:example.com:rooms:northwind";
 const HOST: &str = "did:web:host.example";
@@ -36,7 +36,7 @@ impl Vta {
 impl LoopbackSink for Vta {
     fn dispatch(&self, type_uri: &str, _payload: &Value) -> Result<Value, VtaError> {
         self.seen.lock().unwrap().push(type_uri.to_string());
-        if type_uri == TASK_ROOMS_KEYS_LIST_0_2 {
+        if type_uri == TASK_ROOMS_KEYS_LIST_0_3 {
             let epoch = *self.epoch.lock().unwrap();
             return Ok(json!({ "rooms": [{
                 "roomId": ROOM, "member": MEMBER, "epoch": epoch, "earliestReadableEpoch": 1,

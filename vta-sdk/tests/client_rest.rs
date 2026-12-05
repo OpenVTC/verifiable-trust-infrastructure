@@ -2461,6 +2461,43 @@ async fn mount_unsupported(
         .await
 }
 
+/// A VTA that does not serve `rooms/keys/list/0.3` is asked at 0.2, with the same request,
+/// and its answer read as 0.3's without `readMarker`.
+#[tokio::test]
+async fn room_list_falls_back_to_0_2_at_a_vta_without_0_3() {
+    let server = MockServer::start().await;
+    let _v3 = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/rooms/keys/list/0.3",
+        1,
+    )
+    .await;
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = asked.clone();
+    let _v2 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type("https://trusttasks.org/spec/rooms/keys/list/0.2"))
+        .and(move |req: &wiremock::Request| {
+            if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
+                seen.lock().unwrap().push(v["payload"].clone());
+            }
+            true
+        })
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(signed_response(json!({ "rooms": [] })).await),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let listed = c.room_list(true).await.unwrap();
+    assert!(listed.rooms.is_empty());
+    assert_eq!(
+        asked.lock().unwrap().clone(),
+        vec![json!({ "includePersonal": true })]
+    );
+}
+
 /// `rooms/keys/act/0.10` only: answered there, and never asked at an older version.
 #[tokio::test]
 #[allow(deprecated)] // the SDK sends act 0.10 until it moves to 0.11
@@ -2698,7 +2735,8 @@ async fn room_owner_register_never_falls_back_to_0_1() {
 
 // ── rooms/keys/list 0.2 ──────────────────────────────────────────────
 
-/// `include_personal` is the request's `includePersonal`, and only when asked.
+/// `include_personal` is the request's `includePersonal`, and only when asked; the list
+/// is asked at 0.3.
 #[tokio::test]
 async fn room_list_asks_for_labels_only_when_told() {
     let server = MockServer::start().await;
@@ -2706,7 +2744,7 @@ async fn room_list_asks_for_labels_only_when_told() {
     let seen = asked.clone();
     Mock::given(method("POST"))
         .and(path("/trust-tasks"))
-        .and(task_type("https://trusttasks.org/spec/rooms/keys/list/0.2"))
+        .and(task_type("https://trusttasks.org/spec/rooms/keys/list/0.3"))
         .and(move |req: &wiremock::Request| {
             if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
                 seen.lock().unwrap().push(v["payload"].clone());

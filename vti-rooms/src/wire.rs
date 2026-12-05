@@ -64,6 +64,7 @@ pub const ROOMS_RECORDS_PUT_V4_TYPE: &str =
     <vti_specs_rooms::rooms::records::put::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 /// `rooms/records/put/0.5`: an `open` room's record may say what kind it is, what it
 /// answers, and when it was written and edited (trust-tasks-tf #1027).
+#[allow(deprecated)] // 0.6 changes no member, only the document size a host must accept; 0.5 is what hosts serve
 pub const ROOMS_RECORDS_PUT_V5_TYPE: &str =
     <vti_specs_rooms::rooms::records::put::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 /// `rooms/epoch/chain/0.2`: every response carries the room's epoch floor once it has been
