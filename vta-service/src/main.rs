@@ -1758,6 +1758,15 @@ async fn main() {
     // backend auto-detection when both backends are compiled in.
     vta_sdk::crypto_init::install_default_crypto_provider();
 
+    // Before any secret is loaded: no core dumps, and on Linux no same-user
+    // ptrace or /proc/<pid>/mem (VTI-OPR-010). Logged properly once tracing is
+    // up; a weakened result is also said on stderr now, for the CLI commands
+    // that never start tracing.
+    let hardening = vti_common::process_hardening::harden_process();
+    if let Some(warning) = hardening.weakened_summary() {
+        eprintln!("warning: {warning}");
+    }
+
     let cli = Cli::parse();
 
     // Not fatal here, unlike the CLIs. The VTA's secrets live in whichever
@@ -2530,6 +2539,7 @@ async fn main() {
             };
 
             init_tracing(&config);
+            hardening.log("vta");
 
             let store = store::Store::open_with(&config.store, &config.fjall)
                 .expect("failed to open store");

@@ -17,6 +17,9 @@
 // on this crate) can install the rustls aws-lc-rs CryptoProvider at startup
 // without taking a direct `vta-sdk` dependency.
 pub use vta_sdk::crypto_init;
+/// Process-level protection for secret material in memory, re-exported so a
+/// front-end such as `vta-enclave` applies it without its own `vti-common` dep.
+pub use vti_common::process_hardening;
 
 pub mod acl;
 /// Structured audit logging (the `audit!` tracing macro + audit-keyspace

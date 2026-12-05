@@ -117,6 +117,10 @@ async fn main() {
     // compiled in.
     vta_service::crypto_init::install_default_crypto_provider();
 
+    // Before any secret is loaded (VTI-OPR-010): see
+    // `vta_service::process_hardening`. Logged once tracing is up.
+    let hardening = vta_service::process_hardening::harden_process();
+
     eprintln!("VTA enclave binary starting...");
 
     let cli = Cli::parse();
@@ -176,6 +180,7 @@ async fn main() {
         vta_service::init_tracing(&config);
     }
     eprintln!("Tracing initialized.");
+    hardening.log("vta-enclave");
     print_banner();
 
     // Are we on real Nitro hardware? Drives every un-baked-config security floor
