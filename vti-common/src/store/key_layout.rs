@@ -56,6 +56,7 @@ pub const KEY_INDEX_INFO: &[u8] = b"vti-store-key-index/v1";
 
 /// Where a segment ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum End {
     /// At the next occurrence of this byte, which is consumed with it.
     Byte(u8),
@@ -65,6 +66,7 @@ pub enum End {
 
 /// What becomes of a segment on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Kind {
     /// Replaced by a [`TOKEN_LEN`]-byte token.
     Hidden,
@@ -141,6 +143,7 @@ pub struct KeyspaceLayout {
 
 /// Why a key or prefix could not be tokenised, or a layout is malformed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum LayoutError {
     #[error("scan prefix ends inside a segment of family `{family}` in keyspace `{keyspace}`")]
     MidSegmentPrefix {
