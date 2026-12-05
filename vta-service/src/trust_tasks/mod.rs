@@ -103,6 +103,8 @@ mod cred_vault;
 pub(crate) mod credential_exchange;
 mod credentials;
 mod device;
+mod did_resolve;
+pub use did_resolve::ResolveRateLimiter;
 mod did_templates;
 mod dids;
 mod discovery;
@@ -3976,6 +3978,12 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_VTA_DIDS_GET_0_1 => dids::handle_get
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_DIDS_METHODS_LIST_0_1 => dids::handle_methods_list
+        [ None Metadata false ],
+    // Any DID, not one the VTA holds: fetched under the egress policy for a
+    // holder whose client cannot vet DNS answers (did_resolve.rs). A read
+    // with no state change; discloses public DID material (the spec's
+    // `exposure.discloses: metadata`).
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1 => did_resolve::handle_resolve
         [ None Metadata false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_CREATE_1_2 => webvh::handle_dids_create

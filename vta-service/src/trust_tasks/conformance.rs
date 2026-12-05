@@ -8858,6 +8858,31 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            uris::TASK_VTA_DIDS_RESOLVE_0_1,
+            (
+                json!({
+                    "did": "did:webvh:QmBobScid:bob.example",
+                    "versionTime": "2026-11-01T00:00:00Z",
+                }),
+                parses::<vti_specs::vta::dids::resolve::v0_1::Payload>,
+                validates::<vti_specs::vta::dids::resolve::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "didDocument": {
+                        "id": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    },
+                    "didDocumentMetadata": {
+                        "created": "2026-10-02T09:12:00Z",
+                        "versionId": "2-QmBobEntryHash",
+                        "deactivated": false,
+                    },
+                    "didResolutionMetadata": { "contentType": "application/did+json" },
+                }),
+                parses::<vti_specs::vta::dids::resolve::v0_1::Response>,
+            ),
+        ),
+        (
             uris::TASK_WEBVH_DIDS_GET_1_0,
             (
                 json!({ "did": did }),
