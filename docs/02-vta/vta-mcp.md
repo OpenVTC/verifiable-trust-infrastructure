@@ -41,6 +41,12 @@ conveniences with typed schemas:
 | `hcp_access_status` | Where a request stands, by handle; re-asks a held one once `retryAfter` has passed | mutating |
 | `hcp_query` | Query the person's context under a grant, by handle (`hcp/entries/query`) | read-only |
 | `hcp_list_grants` | The grant handles this bridge holds and their state (local) | read-only |
+| `hcp_get_entry` | Read one entry under a grant, by handle (`hcp/entries/get/0.3`) | read-only |
+| `hcp_revise_entry` | Write an entry's next version under a grant (`hcp/entries/revise/0.3`) | mutating |
+| `hcp_withdraw_entry` | Withdraw an entry under a grant (`hcp/entries/withdraw/0.3`) | destructive |
+| `hcp_report_share` | Report an onward share of entries under a grant (`hcp/shares/report/0.1`) | mutating |
+| `hcp_read_grant` | The grant a handle stands for, as the VTA holds it, and its directives (`hcp/grants/read-own/0.1`) | read-only |
+| `hcp_relinquish` | Give up the grant a handle stands for; the handle ends (`hcp/grants/relinquish/0.1`) | destructive |
 
 Three read-only **resources** are published alongside them, so a host can read
 the bridge's own state without spending a tool call:
@@ -95,7 +101,7 @@ The Human Context Protocol (`hcp/*`, the VTA's `hcp` feature,
 of their personal context and query it under the grant they give. Every HCP
 request carries an **access token**, a bearer secret, and HCP 10.5 keeps it out
 of the model's context and out of every tool result. So `vta_call` refuses
-`hcp/*` whatever the flags, and four dedicated tools do the work instead:
+`hcp/*` whatever the flags, and dedicated tools do the work instead:
 
 1. `hcp_request_access` with the `hcp/grants/request/0.2` payload (`access`:
    the categories, actions and purposes asked for; `grantType: persistent` to
@@ -111,11 +117,21 @@ of the model's context and out of every tool result. So `vta_call` refuses
    persistent grant whose token has under a minute left, the bridge first
    renews it (`hcp/grants/renew/0.1`, signed by the client's key, no token
    presented); a refused renewal ends the handle.
+4. The rest of the context plane, each by handle with the task's own payload
+   in `request`, **without** `accessToken` (the bridge adds the grant's, and
+   refuses a request that names one): `hcp_get_entry` (`entryId` or `ref`,
+   `purpose`), `hcp_revise_entry` (`expectedVersion`, `content`, `reason`,
+   `purpose`), `hcp_withdraw_entry` (`reason`, `purpose`), `hcp_report_share`
+   (`recipient`, `refs`, `purpose`, `sharedAt`). `hcp_read_grant` and
+   `hcp_relinquish` take the handle alone; relinquishing ends the handle and
+   forgets its token. Each request is checked against the pinned schema before
+   it is sent. There is no create tool: the VTA admits the agent client only
+   for the tasks a grant carries, and `hcp/entries/create` is not among them.
 
 The token lives only in the bridge process. A grant response is stored without
 it, every reply is scrubbed of it before it is returned, the recorder sees only
-the handle and the question, and the only document that carries it is the
-`hcp/entries/query` the bridge signs and sends to the VTA.
+the handle and the request, and the only documents that carry it are the
+`hcp/*` requests the bridge signs and sends to the VTA.
 
 **The HCP client has its own identity.** The agent client is a third party to
 the VTA and holds **no ACL entry** (an entry confers authority, VTI-ACL-001;

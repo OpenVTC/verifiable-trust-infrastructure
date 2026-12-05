@@ -46,8 +46,10 @@ hand-written description. What `vta_call` produces for a community
 
 ## The HCP tools
 
-`hcp_request_access`, `hcp_access_status`, `hcp_query` and `hcp_list_grants`
-(`src/hcp.rs`) are the HCP Context Client: they build, sign and send their own
+`hcp_request_access`, `hcp_access_status`, `hcp_query`, `hcp_list_grants`,
+and the context-plane tools `hcp_get_entry`, `hcp_revise_entry`,
+`hcp_withdraw_entry`, `hcp_report_share`, `hcp_read_grant` and
+`hcp_relinquish` (`src/hcp.rs`) are the HCP Context Client: they build, sign and send their own
 `hcp/*` documents so the access token never leaves this process (HCP 10.5,
 `docs/05-design-notes/hcp.md` §9.4). Rules: never return, log or record the
 token (`Token` has no printing `Debug`; every reply goes through `scrub`; the
@@ -66,7 +68,14 @@ verified as the VTA's, purges the grant, and is acknowledged on every attempt.
 Requests are `hcp/grants/request/0.2`: a persistent grant's token is renewed
 (`hcp/grants/renew/0.1`, signed by the client key, no token presented) by
 `hcp_query` once it has under a minute left, and a refused renewal ends the
-handle — never retried, since every renewal refusal is final.
+handle — never retried, since every renewal refusal is final. The
+context-plane tools take the task's payload without a token, refuse one that
+names `accessToken`, and go through `HcpClient::under_grant`: the token added
+there (renewed first as for a query), the payload checked against the pinned
+schema before anything is sent, the answer scrubbed. Relinquishing ends the
+handle. `hcp/entries/create` has no tool: the VTA admits the agent client (no
+ACL entry) only for the tasks `is_context_client_task` lists, and create is not
+one of them.
 End to end over both transports against a real VTA and mediator:
 `cargo test -p vta-mcp --features hcp-e2e -- hcp_e2e` (`src/hcp_e2e.rs`).
 Docs: `docs/02-vta/vta-mcp.md` §1.2.

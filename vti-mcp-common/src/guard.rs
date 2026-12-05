@@ -1243,8 +1243,8 @@ const NEVER_BRIDGED: &[(&str, &str)] = &[(
     "hcp/",
     "the Human Context Protocol (hcp/*) is never carried by a generic bridge: its access \
      token must stay out of the model's context (HCP 10.5). Use the bridge's dedicated HCP \
-     tools (vta-mcp's hcp_request_access, hcp_access_status and hcp_query), which hold the \
-     token themselves",
+     tools (vta-mcp's hcp_* tools: request access, then query, read, revise, withdraw, report \
+     a share, read or relinquish the grant by its handle), which hold the token themselves",
 )];
 
 /// Why `uri` is never bridged, or `None` when the risk rules decide it.

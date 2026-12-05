@@ -438,6 +438,15 @@ pub struct HcpHandleParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct HcpUnderGrantParams {
+    /// The grant handle `hcp_request_access` returned (`hcp-…`).
+    pub handle: String,
+    /// The task's payload as its specification defines it, without
+    /// `accessToken` (the bridge adds the grant's own).
+    pub request: Value,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct HcpQueryParams {
     /// The grant handle `hcp_request_access` returned (`hcp-…`).
     pub handle: String,
@@ -1582,6 +1591,230 @@ impl VtaMcp {
     }
 
     #[tool(
+        description = "Read one entry of the person's context under a grant (Human Context \
+                       Protocol, hcp/entries/get/0.3), by its grant handle. `request` is the \
+                       task's payload without a token: `entryId` or `ref`, `purpose` (one the \
+                       grant names), optionally `version` and `purposeDescription`. Use what it \
+                       returns only for that purpose. Never shows the access token.",
+        annotations(
+            title = "Read one context entry",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_get_entry(
+        &self,
+        Parameters(p): Parameters<HcpUnderGrantParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self
+            .begin_dedicated(
+                "hcp_get_entry",
+                crate::hcp::ENTRIES_GET,
+                json!({ "handle": p.handle, "payload": p.request }),
+                &peer,
+            )
+            .await
+        {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => hcp.get_entry(&p.handle, p.request).await,
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
+        description = "Write the next version of an entry of the person's context under a grant \
+                       (hcp/entries/revise/0.3), by its grant handle. `request` is the task's \
+                       payload without a token: `entryId` or `ref`, `expectedVersion` (the \
+                       current version), `content`, `reason`, `purpose`, optionally `assertion` \
+                       and `evidence`. A stale version is refused versionConflict. Never shows \
+                       the access token.",
+        annotations(
+            title = "Revise a context entry",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_revise_entry(
+        &self,
+        Parameters(p): Parameters<HcpUnderGrantParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self
+            .begin_dedicated(
+                "hcp_revise_entry",
+                crate::hcp::ENTRIES_REVISE,
+                json!({ "handle": p.handle, "payload": p.request }),
+                &peer,
+            )
+            .await
+        {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => hcp.revise_entry(&p.handle, p.request).await,
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
+        description = "Withdraw an entry of the person's context under a grant \
+                       (hcp/entries/withdraw/0.3), by its grant handle. `request` is the task's \
+                       payload without a token: `entryId` or `ref`, `reason`, `purpose`. A \
+                       repeat withdrawal answers the same. Never shows the access token.",
+        annotations(
+            title = "Withdraw a context entry",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_withdraw_entry(
+        &self,
+        Parameters(p): Parameters<HcpUnderGrantParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self
+            .begin_dedicated(
+                "hcp_withdraw_entry",
+                crate::hcp::ENTRIES_WITHDRAW,
+                json!({ "handle": p.handle, "payload": p.request }),
+                &peer,
+            )
+            .await
+        {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => hcp.withdraw_entry(&p.handle, p.request).await,
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
+        description = "Report that you told an organization what entries of the person's context \
+                       said (hcp/shares/report/0.1), under the grant you read them with. \
+                       `request` is the task's payload without a token: `recipient` { domain, \
+                       name }, `refs` (each entry's `ref`), `purpose`, `sharedAt` (RFC 3339). \
+                       Report every onward share the grant permits. Never shows the access token.",
+        annotations(
+            title = "Report an onward share",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_report_share(
+        &self,
+        Parameters(p): Parameters<HcpUnderGrantParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self
+            .begin_dedicated(
+                "hcp_report_share",
+                crate::hcp::SHARES_REPORT,
+                json!({ "handle": p.handle, "payload": p.request }),
+                &peer,
+            )
+            .await
+        {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => hcp.report_share(&p.handle, p.request).await,
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
+        description = "Read the grant a handle stands for as the person's VTA holds it now, and \
+                       the directives the person set for it (hcp/grants/read-own/0.1). Never \
+                       shows the access token.",
+        annotations(
+            title = "Read a context grant",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_read_grant(
+        &self,
+        Parameters(p): Parameters<HcpHandleParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self
+            .begin_dedicated(
+                "hcp_read_grant",
+                crate::hcp::GRANTS_READ_OWN,
+                json!({ "handle": p.handle }),
+                &peer,
+            )
+            .await
+        {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => hcp.read_grant(&p.handle).await,
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
+        description = "Give up the grant a handle stands for, for good \
+                       (hcp/grants/relinquish/0.1): the bridge forgets its token and the handle \
+                       ends. Use it when the task the grant was for is done.",
+        annotations(
+            title = "Relinquish a context grant",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn hcp_relinquish(
+        &self,
+        Parameters(p): Parameters<HcpHandleParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self
+            .begin_dedicated(
+                "hcp_relinquish",
+                crate::hcp::GRANTS_RELINQUISH,
+                json!({ "handle": p.handle }),
+                &peer,
+            )
+            .await
+        {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        let result = match self.hcp_client() {
+            Ok(hcp) => hcp.relinquish(&p.handle).await,
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+
+    #[tool(
         description = "List the grant handles this bridge holds for the person's context and \
                        the state of each. Local: asks the VTA nothing, and never shows a token.",
         annotations(
@@ -1811,6 +2044,12 @@ mod tests {
             "hcp_access_status",
             "hcp_query",
             "hcp_list_grants",
+            "hcp_get_entry",
+            "hcp_revise_entry",
+            "hcp_withdraw_entry",
+            "hcp_report_share",
+            "hcp_read_grant",
+            "hcp_relinquish",
         ];
         let have: Vec<String> = router
             .list_all()
@@ -1844,6 +2083,12 @@ mod tests {
         ("hcp_access_status", Some(crate::hcp::REQUEST)),
         ("hcp_query", Some(crate::hcp::QUERY)),
         ("hcp_list_grants", None),
+        ("hcp_get_entry", Some(crate::hcp::ENTRIES_GET)),
+        ("hcp_revise_entry", Some(crate::hcp::ENTRIES_REVISE)),
+        ("hcp_withdraw_entry", Some(crate::hcp::ENTRIES_WITHDRAW)),
+        ("hcp_report_share", Some(crate::hcp::SHARES_REPORT)),
+        ("hcp_read_grant", Some(crate::hcp::GRANTS_READ_OWN)),
+        ("hcp_relinquish", Some(crate::hcp::GRANTS_RELINQUISH)),
     ];
 
     /// Hosts render `readOnlyHint` and some gate on it, so a mutating tool
