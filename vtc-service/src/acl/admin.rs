@@ -26,7 +26,7 @@ use vti_common::store::KeyspaceHandle;
 
 /// One device's worth of registered passkey metadata. Lives inside
 /// [`AdminEntry::passkeys`]; the actual credential bytes that
-/// `webauthn-rs` needs for re-authentication live in the
+/// the relying party needs for re-authentication live in the
 /// `pk_user:<uuid>` records this passkey was already written to at
 /// `claim/finish` time.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

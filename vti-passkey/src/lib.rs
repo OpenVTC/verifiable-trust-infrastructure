@@ -15,8 +15,10 @@
 //!
 //! - [`PasskeyState`] trait, defining what state services must expose.
 //! - [`build_webauthn`] helper that turns a `public_url` config into a
-//!   [`webauthn_rs::Webauthn`] instance using the URL's domain as the
-//!   relying-party ID and the full URL as the origin.
+//!   [`RelyingParty`] using the URL's domain as the relying-party ID and
+//!   the URL's origin as the origin.
+//! - [`webauthn`]: the relying party (`vti_webauthn::rp`) re-exported, so
+//!   the services name its types through this crate.
 //! - The persistence layer (see [`store`] sub-module) — enrolment
 //!   tokens, passkey users, credential mappings, registration /
 //!   authentication ceremony state.
@@ -28,20 +30,26 @@
 //!
 //! ## Why a crate of its own
 //!
-//! This was `vti-common`'s `passkey` feature. `webauthn-rs` 0.5 links
-//! OpenSSL, and cargo unifies a package's features across every member a
-//! build selects, so a whole-workspace build turned the feature on for every
-//! crate depending on `vti-common` — the CLIs included — and a release `pnm`
-//! linked the host's libssl. As its own crate it is in the graph only of
-//! `vta-service` and `vtc-service`. Nothing a CLI depends on may depend on it
-//! (`scripts/check-cli-no-openssl.sh`).
+//! This was `vti-common`'s `passkey` feature, when the relying party was
+//! `webauthn-rs` 0.5 and linked OpenSSL: as a feature it reached every crate
+//! depending on `vti-common`, the CLIs included. The relying party is now
+//! [`vti_webauthn::rp`] (aws-lc-rs); the crate stays separate because its
+//! storage and [`PasskeyState`] belong to the two services that run
+//! ceremonies.
 
 pub mod store;
 
 use std::sync::Arc;
 
 use url::Url;
-use webauthn_rs::prelude::*;
+use uuid::Uuid;
+
+pub use vti_webauthn::rp as webauthn;
+pub use vti_webauthn::rp::{
+    AuthenticationResult, CoseAlgorithm, CreationChallengeResponse, CredentialId, Passkey,
+    PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
+    RelyingParty, RequestChallengeResponse, WebauthnError,
+};
 
 use vti_common::auth::extractor::AuthState;
 use vti_common::error::AppError;
@@ -65,7 +73,7 @@ pub trait PasskeyState: AuthState {
     /// Returns the WebAuthn relying-party handle if configured. `None`
     /// means the service didn't supply a `public_url` at startup —
     /// passkey routes should 503 in that case.
-    fn webauthn(&self) -> Option<&Arc<Webauthn>>;
+    fn webauthn(&self) -> Option<&Arc<RelyingParty>>;
 
     /// ACL keyspace. Used to confirm the enrolling DID has a matching
     /// ACL entry and to issue the post-ceremony session with the
@@ -87,16 +95,16 @@ pub trait PasskeyState: AuthState {
     fn enrollment_ttl(&self) -> u64;
 }
 
-/// Build a [`Webauthn`] instance from the service's `public_url`.
+/// Build the [`RelyingParty`] for the service's `public_url`.
 ///
 /// - **Relying-party ID** = the URL's domain (e.g. `example.com`).
-/// - **Origin** = the parsed URL (e.g. `https://example.com`).
+/// - **Origin** = the URL's origin (e.g. `https://example.com`).
 ///
 /// Single-source derivation matches the workspace's spec decision
 /// (see `docs/05-design-notes/vtc-mvp.md` §4.2 + the M0.1.6 plan
 /// entry under D7). Operators who migrate to a different base domain
 /// re-register every passkey — documented in the operator runbook.
-pub fn build_webauthn(public_url: &str) -> Result<Webauthn, AppError> {
+pub fn build_webauthn(public_url: &str) -> Result<RelyingParty, AppError> {
     let url = Url::parse(public_url)
         .map_err(|e| AppError::Config(format!("invalid public_url '{public_url}': {e}")))?;
 
@@ -105,15 +113,8 @@ pub fn build_webauthn(public_url: &str) -> Result<Webauthn, AppError> {
         .ok_or_else(|| AppError::Config("public_url has no domain".into()))?
         .to_string();
 
-    let builder = WebauthnBuilder::new(&rp_id, &url)
-        .map_err(|e| AppError::Config(format!("failed to build WebauthnBuilder: {e}")))?;
-
-    let webauthn = builder
-        .rp_name("Verifiable Trust Infrastructure")
-        .build()
-        .map_err(|e| AppError::Config(format!("failed to build Webauthn: {e}")))?;
-
-    Ok(webauthn)
+    RelyingParty::new(&rp_id, &url, "Verifiable Trust Infrastructure")
+        .map_err(|e| AppError::Config(format!("failed to build the relying party: {e}")))
 }
 
 /// Longest WebAuthn `user.name` / `user.displayName`, in **bytes**, that we
@@ -206,15 +207,33 @@ impl std::fmt::Display for AuthenticatorName {
 /// wrapper adds its algorithm choices on top), so the
 /// [`MAX_AUTHENTICATOR_NAME_BYTES`] bound holds in one place.
 pub fn start_passkey_registration(
-    webauthn: &Webauthn,
+    webauthn: &RelyingParty,
     user_unique_id: Uuid,
     name: &AuthenticatorName,
-    exclude_credentials: Option<Vec<CredentialID>>,
+    exclude_credentials: Option<Vec<CredentialId>>,
 ) -> Result<(CreationChallengeResponse, PasskeyRegistration), WebauthnError> {
     webauthn.start_passkey_registration(
         user_unique_id,
         name.as_str(),
         name.as_str(),
+        exclude_credentials,
+    )
+}
+
+/// [`start_passkey_registration`], offering `algorithms` (in that order)
+/// rather than the default ES256 and RS256.
+pub fn start_passkey_registration_with(
+    webauthn: &RelyingParty,
+    user_unique_id: Uuid,
+    name: &AuthenticatorName,
+    algorithms: &[CoseAlgorithm],
+    exclude_credentials: Option<Vec<CredentialId>>,
+) -> Result<(CreationChallengeResponse, PasskeyRegistration), WebauthnError> {
+    webauthn.start_registration(
+        user_unique_id,
+        name.as_str(),
+        name.as_str(),
+        algorithms,
         exclude_credentials,
     )
 }
@@ -396,12 +415,9 @@ mod tests {
 
     #[test]
     fn build_webauthn_happy_path() {
-        let w = build_webauthn("https://vtc.example.com").expect("ok");
-        // Sanity: the builder constructed something usable. The
-        // webauthn-rs API doesn't expose its `rp_id` directly, but if
-        // we got this far the URL parsing + builder both worked.
-        // Subsequent ceremony-level tests cover the actual binding.
-        drop(w);
+        let w = build_webauthn("https://vtc.example.com:8443/base").expect("ok");
+        assert_eq!(w.rp_id(), "vtc.example.com");
+        assert_eq!(w.origin().serialize(), "https://vtc.example.com:8443");
     }
 
     #[test]

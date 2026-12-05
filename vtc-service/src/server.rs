@@ -30,8 +30,8 @@ use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{debug, error, info, warn};
 use vtc_audit::{AuditKeyStore, AuditWriter};
+use vti_passkey::RelyingParty;
 use vti_passkey::{PasskeyState, build_webauthn};
-use webauthn_rs::Webauthn;
 
 /// Default enrolment-invite TTL surfaced by `PasskeyState::enrollment_ttl`.
 /// Admin-invite enrolment lands in M0.6; until then this constant is the
@@ -289,7 +289,7 @@ pub struct AppState {
     /// WebAuthn relying-party handle. `None` when `config.public_url`
     /// is unset at startup — the install + admin-passkey routes 503
     /// in that case (per `PasskeyState` contract).
-    pub webauthn: Option<Arc<Webauthn>>,
+    pub webauthn: Option<Arc<RelyingParty>>,
     /// Cached `public_url` snapshot for `PasskeyState::public_url`.
     /// Held alongside the `Webauthn` so the trait impl doesn't need
     /// to take an async read-lock on the config every request.
@@ -448,7 +448,7 @@ impl AuthState for AppState {
 }
 
 impl PasskeyState for AppState {
-    fn webauthn(&self) -> Option<&Arc<Webauthn>> {
+    fn webauthn(&self) -> Option<&Arc<RelyingParty>> {
         self.webauthn.as_ref()
     }
 

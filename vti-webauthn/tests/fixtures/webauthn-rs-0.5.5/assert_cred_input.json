@@ -1,0 +1,10 @@
+{
+  "id": "4eHh4eHh4eHh4eHh4eHh4Q",
+  "rawId": "4eHh4eHh4eHh4eHh4eHh4Q",
+  "response": {
+    "authenticatorData": "VduyfkyGrjhV4Fi0rr9tv9CeKc5GRQxGYYQgM1-gP3QFAAAAAQ",
+    "clientDataJSON": "eyJjaGFsbGVuZ2UiOiJnWGcwazM3MHc4c0tESTlwYVpzMDJZUTlwSWNXMU1BREtVMVpScUZXNUdzIiwiY3Jvc3NPcmlnaW4iOmZhbHNlLCJvcmlnaW4iOiJodHRwczovL3Z0Yy5leGFtcGxlLmNvbSIsInR5cGUiOiJ3ZWJhdXRobi5nZXQifQ",
+    "signature": "g_qYkJ8UIA4HNQ0bW1yxd6pFl0nn1WiwJiT-17VUlO4WXN3hXuFXEYK_b8Hg-4MO9CfmtbBpUvNB-KQ_oPpQAQ"
+  },
+  "type": "public-key"
+}

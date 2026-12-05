@@ -597,10 +597,10 @@ pub struct PasskeyLoginStartResponse {
     pub auth_id: String,
     #[schema(value_type = Object)]
     /// The value for `navigator.credentials.get({ publicKey: … })` — the
-    /// inner options, not webauthn-rs's `{publicKey: …}` wrapper. See
+    /// inner options, not the relying party's `{publicKey: …}` wrapper. See
     /// `admin::passkeys::RegisterStartResponse::options` for why the wrapper
     /// went.
-    pub options: webauthn_rs_proto::PublicKeyCredentialRequestOptions,
+    pub options: vti_passkey::webauthn::PublicKeyCredentialRequestOptions,
 }
 
 /// Request body for `passkey-login/start`, per
@@ -759,7 +759,7 @@ pub async fn passkey_login_start(
 pub struct PasskeyLoginFinishRequest {
     pub auth_id: String,
     #[schema(value_type = Object)]
-    pub credential: webauthn_rs::prelude::PublicKeyCredential,
+    pub credential: vti_passkey::webauthn::PublicKeyCredential,
     /// Extension members. `ext["org.openvtc"].sessionKey` is the browser key
     /// (an Ed25519 `did:key`) a console login binds to the session it mints,
     /// so the console can later sign `auth/whoami/0.1` for that session
@@ -1010,7 +1010,7 @@ pub(crate) async fn mint_admin_cookie_session(
 async fn credentials_for(
     state: &AppState,
     did: &str,
-) -> Result<Vec<webauthn_rs::prelude::Passkey>, AppError> {
+) -> Result<Vec<vti_passkey::webauthn::Passkey>, AppError> {
     vti_common::identifier::validate_did("subject", did)?;
     vti_passkey::store::get_passkey_user_by_did(&state.passkey_ks, did)
         .await?
@@ -1032,7 +1032,7 @@ async fn credentials_for(
 async fn login_credentials_for(
     state: &AppState,
     did: &str,
-) -> Result<Vec<webauthn_rs::prelude::Passkey>, AppError> {
+) -> Result<Vec<vti_passkey::webauthn::Passkey>, AppError> {
     vti_common::identifier::validate_did("subject", did)?;
     let own = vti_passkey::store::get_passkey_user_by_did(&state.passkey_ks, did)
         .await?
@@ -1083,7 +1083,7 @@ async fn decoy_key(ks: &KeyspaceHandle) -> Result<[u8; 32], AppError> {
 fn decoy_passkeys(
     key: &[u8; 32],
     did: &str,
-) -> Result<Vec<webauthn_rs::prelude::Passkey>, AppError> {
+) -> Result<Vec<vti_passkey::webauthn::Passkey>, AppError> {
     use base64::Engine as _;
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
@@ -1197,7 +1197,7 @@ async fn step_up_finish(
     binding: &vti_passkey::store::StepUpBinding,
     auth: Option<&AuthClaims>,
     asserted_did: &str,
-    auth_result: &webauthn_rs::prelude::AuthenticationResult,
+    auth_result: &vti_passkey::webauthn::AuthenticationResult,
 ) -> Result<axum::response::Response, AppError> {
     // 1. The caller must still hold the session this ceremony was minted for.
     //    Checking the DID as well as the id means a recycled session id cannot
@@ -2242,7 +2242,7 @@ pub(crate) async fn revoke_sessions_for_did(
 mod stand_in_credential_tests {
     use super::*;
 
-    fn ids(passkeys: &[webauthn_rs::prelude::Passkey]) -> Vec<Vec<u8>> {
+    fn ids(passkeys: &[vti_passkey::webauthn::Passkey]) -> Vec<Vec<u8>> {
         passkeys
             .iter()
             .map(|p| <_ as AsRef<[u8]>>::as_ref(p.cred_id()).to_vec())
@@ -2275,7 +2275,7 @@ mod stand_in_credential_tests {
         let passkeys = decoy_passkeys(&[7u8; 32], "did:key:z6MkA").unwrap();
         let (rcr, _state) = webauthn
             .start_passkey_authentication(&passkeys)
-            .expect("webauthn-rs accepts the stand-in credentials");
+            .expect("the relying party accepts the stand-in credentials");
         let options = serde_json::to_value(&rcr.public_key).unwrap();
         let allowed = options["allowCredentials"].as_array().unwrap();
         assert_eq!(allowed.len(), passkeys.len());

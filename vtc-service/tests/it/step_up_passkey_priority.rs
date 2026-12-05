@@ -10,10 +10,10 @@
 //! by `signed_step_up.rs`, so nothing here needs a signed envelope.
 
 use serde_json::{Value, json};
-use vti_rooms_dtg::test_support::Party;
-use webauthn_rs::prelude::{
+use vti_passkey::webauthn::{
     CreationChallengeResponse, PublicKeyCredential, RequestChallengeResponse,
 };
+use vti_rooms_dtg::test_support::Party;
 
 use vti_specs::auth::passkey::enroll::invite::v0_3 as invite_spec;
 use vti_specs::auth::passkey::enroll::redeem::finish::v0_1 as redeem_finish_spec;
@@ -65,7 +65,7 @@ fn admin_row(did: &str) -> VtcAclEntry {
     }
 }
 
-/// A webauthn-rs result as the published, base64url-encoded wire shape the
+/// A relying-party result as the published, base64url-encoded wire shape the
 /// spec's payloads carry — matching `step_up_passkeys.rs`'s convention.
 fn published(v: impl serde::Serialize) -> Value {
     fn strip_nulls(v: &mut Value) {
@@ -176,7 +176,7 @@ async fn request_for(vtc: &TestVtc, did: &str, payload: &Value) -> Value {
     }
 }
 
-/// The WebAuthn options as webauthn-rs's `{publicKey: …}` wrapper, which the
+/// The WebAuthn options as the relying party's `{publicKey: …}` wrapper, which the
 /// soft authenticator reads — matching `signed_step_up.rs::options`.
 fn options(request: &Value) -> RequestChallengeResponse {
     let mut inner = request["webauthn"].clone();

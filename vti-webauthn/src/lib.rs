@@ -1,7 +1,8 @@
 //! # vti-webauthn
 //!
-//! DID-VM-resolved WebAuthn assertion verifier for the Verifiable Trust
-//! Infrastructure.
+//! WebAuthn for the Verifiable Trust Infrastructure: a DID-VM-resolved
+//! assertion verifier (the `webauthn-vti-v1` cryptosuite) and a passkey
+//! relying party ([`rp`]).
 //!
 //! See `docs/05-design-notes/vti-webauthn-crate-design.md` in the parent
 //! workspace for the design rationale and the verification algorithm.
@@ -23,7 +24,14 @@
 //! - Counter persistence ([`VerifiedAssertion::sign_count`] is exposed for
 //!   the caller to apply its own policy).
 //! - Trust-task envelope semantics (caller wraps/unwraps).
-//! - Enrolment / registration (this crate only verifies assertions).
+//!
+//! ## Relying party
+//!
+//! [`rp`] is a WebAuthn relying party in its own right — passkey
+//! registration and authentication ceremonies, the options sent to a
+//! browser, and the stored credential record — used through `vti-passkey`
+//! by the VTA and the VTC. Its crypto is aws-lc-rs and its CBOR is
+//! `ciborium`; nothing links OpenSSL.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -37,6 +45,7 @@ pub mod error;
 pub mod multikey;
 pub mod payload;
 pub mod resolver;
+pub mod rp;
 pub mod verify;
 
 pub use config::{ConfigError, VerifierConfig};

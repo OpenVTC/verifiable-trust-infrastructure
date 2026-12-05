@@ -39,6 +39,10 @@ vtc-service = { path = "../vtc-service", default-features = false, features = ["
 # presented token's hash. The spine's routing predicates around them are
 # string comparisons in vta-service and are not driven here.
 vta-hcp = { path = "../vta-hcp" }
+# The WebAuthn relying party (`vti_webauthn::rp`): passkey registration and
+# assertion responses, parsed and verified before anything is authenticated.
+vti-webauthn = { path = "../vti-webauthn" }
+url = "2"
 
 [[bin]]
 name = "fuzz_nitro_quote"
@@ -98,3 +102,10 @@ bench = false
 
 # Nested workspace: keep this crate out of the root workspace graph.
 [workspace]
+
+[[bin]]
+name = "fuzz_webauthn_rp"
+path = "fuzz_targets/fuzz_webauthn_rp.rs"
+test = false
+doc = false
+bench = false

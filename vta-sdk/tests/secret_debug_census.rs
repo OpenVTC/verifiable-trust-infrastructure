@@ -171,10 +171,17 @@ const NOT_SECRET: &[(&str, &str, &str, &str)] = &[
         "a spent token's re-randomised signature — public by design, verified by the community \
          under its published token key",
     ),
+    (
+        "vti-webauthn/src/rp/wire.rs",
+        "AuthenticatorSelectionCriteria",
+        "resident_key",
+        "WebAuthn's `residentKey` requirement sent to browsers — the word `\"discouraged\"`, \
+         not key material",
+    ),
 ];
 
 /// The size of [`NOT_SECRET`], asserted so the list cannot grow quietly.
-const NOT_SECRET_COUNT: usize = 20;
+const NOT_SECRET_COUNT: usize = 21;
 
 /// Field names that are exactly one of these are record or index keys, not
 /// key material.

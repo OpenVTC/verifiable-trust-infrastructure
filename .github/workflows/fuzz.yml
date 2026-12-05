@@ -29,6 +29,7 @@ on:
       - "fuzz/**"
       - "vta-sdk/**"
       - "vta-hcp/**"
+      - "vti-webauthn/**"
       - "vtc-service/src/credentials/exchange/**"
       - ".github/workflows/fuzz.yml"
   push:
@@ -37,6 +38,7 @@ on:
       - "fuzz/**"
       - "vta-sdk/**"
       - "vta-hcp/**"
+      - "vti-webauthn/**"
       - "vtc-service/src/credentials/exchange/**"
       - ".github/workflows/fuzz.yml"
   schedule:
@@ -173,7 +175,8 @@ jobs:
             fuzz_sd_jwt_presentation:sd-jwt-presentation \
             fuzz_vp_token:vp-token \
             fuzz_oid4vci_proof:oid4vci-proof \
-            fuzz_hcp_admission:hcp-admission; do
+            fuzz_hcp_admission:hcp-admission \
+            fuzz_webauthn_rp:webauthn-rp; do
             target=${pair%%:*}
             seeds=${pair#*:}
             echo "::group::$target ($SECONDS_PER_TARGET s over seeds/$seeds)"

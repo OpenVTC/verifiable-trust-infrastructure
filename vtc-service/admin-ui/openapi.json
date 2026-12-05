@@ -564,7 +564,7 @@
           },
           "options": {
             "type": "object",
-            "description": "The value for `navigator.credentials.get({ publicKey: … })` — the\ninner options, not webauthn-rs's `{publicKey: …}` wrapper. See\n`admin::passkeys::RegisterStartResponse::options` for why the wrapper\nwent."
+            "description": "The value for `navigator.credentials.get({ publicKey: … })` — the\ninner options, not the relying party's `{publicKey: …}` wrapper. See\n`admin::passkeys::RegisterStartResponse::options` for why the wrapper\nwent."
           }
         }
       },
@@ -4820,7 +4820,7 @@
           },
           "options": {
             "type": "object",
-            "description": "The value for `navigator.credentials.create({ publicKey: … })`.\n\nThe **inner** options, not webauthn-rs's `{publicKey: …}` wrapper.\n`CredentialCreationOptions` in the published schema describes itself as\n\"server-issued options for `navigator.credentials.create({ publicKey:\n... })`\" — the value that goes *inside* the key, not the object\ncontaining it."
+            "description": "The value for `navigator.credentials.create({ publicKey: … })`.\n\nThe **inner** options, not the relying party's `{publicKey: …}` wrapper.\n`CredentialCreationOptions` in the published schema describes itself as\n\"server-issued options for `navigator.credentials.create({ publicKey:\n... })`\" — the value that goes *inside* the key, not the object\ncontaining it."
           },
           "uvOptions": {
             "type": "object",

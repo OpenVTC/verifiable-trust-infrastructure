@@ -16,7 +16,7 @@ repository.workspace = true
 # run against. See `vta-service/Cargo.toml` for what unpublishing it actually
 # broke. See RELEASING.md ("What gets published").
 publish.workspace = true
-description = "DID-VM-resolved WebAuthn assertion verifier for the Verifiable Trust Infrastructure."
+description = "WebAuthn for the Verifiable Trust Infrastructure: a passkey relying party and a DID-VM-resolved assertion verifier."
 readme = "README.md"
 
 [dependencies]
@@ -25,12 +25,16 @@ async-trait = { workspace = true }
 
 # Workspace-hoisted deps.
 base64 = { workspace = true }
+# CBOR of attestation objects, authenticator data and COSE keys (`rp`).
+ciborium = { workspace = true }
 multibase = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 url = { workspace = true }
+# The WebAuthn user handle of a registration (`rp`).
+uuid = { workspace = true }
 
 # Crate-local deps.
 aws-lc-rs = { workspace = true }                # ECDSA verification — workspace crypto policy.

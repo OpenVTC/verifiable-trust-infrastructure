@@ -1,0 +1,145 @@
+{
+  "assertion": {
+    "id": "oqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqI",
+    "rawId": "oqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqI",
+    "response": {
+      "authenticatorData": "VduyfkyGrjhV4Fi0rr9tv9CeKc5GRQxGYYQgM1-gP3QdAAAABw",
+      "clientDataJSON": "eyJjaGFsbGVuZ2UiOiJMM2RKdWpVbGh2elVvbUUxa25uamZIajAwb21WZUVydnFSd1lvSU1FWEtJIiwiY3Jvc3NPcmlnaW4iOmZhbHNlLCJvcmlnaW4iOiJodHRwczovL3Z0Yy5leGFtcGxlLmNvbSIsInR5cGUiOiJ3ZWJhdXRobi5nZXQifQ",
+      "signature": "MEQCICnlIYlxLmh2VV1YebyjtTkhpRCZx09lQ2bid2VRHHaxAiAajk0UUmAs8147GYN3zoTVW6YNfUyeMetC5Y0tG5FZuQ"
+    },
+    "type": "public-key"
+  },
+  "creationOptions": {
+    "publicKey": {
+      "attestation": "none",
+      "authenticatorSelection": {
+        "requireResidentKey": false,
+        "residentKey": "discouraged",
+        "userVerification": "required"
+      },
+      "challenge": "feLfyK-tsnwzVq5jhanvyzCU61w7QSK0VYqmk8I_K9c",
+      "extensions": {
+        "credProps": true,
+        "credentialProtectionPolicy": "userVerificationRequired",
+        "enforceCredentialProtectionPolicy": false,
+        "uvm": true
+      },
+      "pubKeyCredParams": [
+        {
+          "alg": -7,
+          "type": "public-key"
+        },
+        {
+          "alg": -257,
+          "type": "public-key"
+        }
+      ],
+      "rp": {
+        "id": "vtc.example.com",
+        "name": "Verifiable Trust Infrastructure"
+      },
+      "timeout": 300000,
+      "user": {
+        "displayName": "Golden",
+        "id": "AQIDBAUGBwgJCgsMDQ4PEA",
+        "name": "golden"
+      }
+    }
+  },
+  "origin": "https://vtc.example.com",
+  "passkey": {
+    "cred": {
+      "attestation": {
+        "data": "None",
+        "metadata": "None"
+      },
+      "attestation_format": "none",
+      "backup_eligible": true,
+      "backup_state": true,
+      "counter": 0,
+      "cred": {
+        "key": {
+          "EC_EC2": {
+            "curve": "SECP256R1",
+            "x": "8pASnujeGuZWlptIweOD6TzUV_JGkc7aR81MZ4DEMpI",
+            "y": "u5jA4beLxV9wPW3ncjiYdVUpv2yJUY4JDaHTDJ07S0s"
+          }
+        },
+        "type_": "ES256"
+      },
+      "cred_id": "oqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqI",
+      "extensions": {
+        "appid": "NotRequested",
+        "cred_props": "Ignored",
+        "cred_protect": "Ignored",
+        "hmac_create_secret": "NotRequested"
+      },
+      "registration_policy": "required",
+      "transports": null,
+      "user_verified": true
+    }
+  },
+  "passkeyAfter": {
+    "cred": {
+      "attestation": {
+        "data": "None",
+        "metadata": "None"
+      },
+      "attestation_format": "none",
+      "backup_eligible": true,
+      "backup_state": true,
+      "counter": 7,
+      "cred": {
+        "key": {
+          "EC_EC2": {
+            "curve": "SECP256R1",
+            "x": "8pASnujeGuZWlptIweOD6TzUV_JGkc7aR81MZ4DEMpI",
+            "y": "u5jA4beLxV9wPW3ncjiYdVUpv2yJUY4JDaHTDJ07S0s"
+          }
+        },
+        "type_": "ES256"
+      },
+      "cred_id": "oqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqI",
+      "extensions": {
+        "appid": "NotRequested",
+        "cred_props": "Ignored",
+        "cred_protect": "Ignored",
+        "hmac_create_secret": "NotRequested"
+      },
+      "registration_policy": "required",
+      "transports": null,
+      "user_verified": true
+    }
+  },
+  "registrationResponse": {
+    "id": "oqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqI",
+    "rawId": "oqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqI",
+    "response": {
+      "attestationObject": "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YVikVduyfkyGrjhV4Fi0rr9tv9CeKc5GRQxGYYQgM1-gP3RdAAAAAAAAAAAAAAAAAAAAAAAAAAAAIKKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKipQECAyYgASFYIPKQEp7o3hrmVpabSMHjg-k81FfyRpHO2kfNTGeAxDKSIlggu5jA4beLxV9wPW3ncjiYdVUpv2yJUY4JDaHTDJ07S0s",
+      "clientDataJSON": "eyJjaGFsbGVuZ2UiOiJmZUxmeUstdHNud3pWcTVqaGFudnl6Q1U2MXc3UVNLMFZZcW1rOElfSzljIiwiY3Jvc3NPcmlnaW4iOmZhbHNlLCJvcmlnaW4iOiJodHRwczovL3Z0Yy5leGFtcGxlLmNvbSIsInR5cGUiOiJ3ZWJhdXRobi5jcmVhdGUifQ"
+    },
+    "type": "public-key"
+  },
+  "requestOptions": {
+    "publicKey": {
+      "allowCredentials": [
+        {
+          "id": "oqKioqKioqKioqKioqKioqKioqKioqKioqKioqKioqI",
+          "type": "public-key"
+        }
+      ],
+      "challenge": "L3dJujUlhvzUomE1knnjfHj00omVeErvqRwYoIMEXKI",
+      "rpId": "vtc.example.com",
+      "timeout": 300000,
+      "userVerification": "required"
+    }
+  },
+  "result": {
+    "backupEligible": true,
+    "backupState": true,
+    "counter": 7,
+    "needsUpdate": true,
+    "userVerified": true
+  },
+  "rpId": "vtc.example.com"
+}

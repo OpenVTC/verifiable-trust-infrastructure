@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# No CLI binary may reach OpenSSL, in any build of this workspace.
+# No CLI binary, and neither service, may reach OpenSSL, in any build of this
+# workspace.
 #
 # The incident: a plain `cargo build --release` at the workspace root produced a
 # macOS `pnm` dynamically linked to Homebrew's libssl, so it aborted on any Mac
@@ -10,11 +11,12 @@
 # feature on turned it on for every crate depending on vti-common, the CLIs
 # included. A per-crate `cargo build -p pnm-cli` never showed it.
 #
-# The passkey code now lives in `vti-passkey`, which only vta-service and
-# vtc-service depend on. This check keeps it that way: it inverts the resolved
-# dependency graph from each OpenSSL crate and fails if a CLI is among the
-# packages that reach it. Moving webauthn-rs to a release without OpenSSL is
-# the real fix; see the root Cargo.toml (`webauthn-rs`) for why that is blocked.
+# The passkey code moved to `vti-passkey`, which only vta-service and
+# vtc-service depend on, and then webauthn-rs was replaced by our own relying
+# party (`vti_webauthn::rp`, aws-lc-rs), so the services no longer link OpenSSL
+# either. This check keeps it that way: it inverts the resolved dependency
+# graph from each OpenSSL crate and fails if a CLI or a service is among the
+# packages that reach it.
 #
 # How the graph is taken, deliberately:
 #   --workspace     every member resolved together, which is how a root build
@@ -34,7 +36,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-CLIS=(pnm-cli cnm-cli)
+CLIS=(pnm-cli cnm-cli vta-service vtc-service)
 OPENSSL_CRATES=(openssl-sys openssl native-tls)
 
 failed=0
@@ -64,11 +66,10 @@ for crate in "${OPENSSL_CRATES[@]}"; do
     echo "Every package that reaches $crate (cargo tree -i, all features, normal + build edges):"
     sed 's/ (\*)$//' <<<"$out" | sort -u | sed 's/^/  /'
     echo
-    echo "A CLI must not depend, even transitively, on a crate that pulls webauthn-rs"
-    echo "(vti-passkey) or any other OpenSSL user. Put the dependency behind a crate"
-    echo "only the services use, as vti-passkey does."
+    echo "Neither a CLI nor a service may depend, even transitively, on an OpenSSL"
+    echo "user. Use rustls / aws-lc-rs (the workspace policy; deny.toml bans openssl)."
   else
-    echo "ok: $crate is in the graph, but no CLI reaches it"
+    echo "ok: $crate is in the graph, but no CLI or service reaches it"
   fi
 done
 

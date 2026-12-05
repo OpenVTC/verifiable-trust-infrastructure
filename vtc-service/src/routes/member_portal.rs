@@ -429,7 +429,7 @@ async fn load_meta(state: &AppState, did: &str) -> Result<PasskeyMeta, AppError>
         .unwrap_or_default())
 }
 
-fn require_webauthn(state: &AppState) -> Result<&webauthn_rs::prelude::Webauthn, AppError> {
+fn require_webauthn(state: &AppState) -> Result<&vti_passkey::RelyingParty, AppError> {
     state
         .webauthn
         .as_deref()
@@ -475,7 +475,7 @@ pub async fn list_passkeys(
 pub struct RegisterStartResponse {
     pub registration_id: String,
     /// For `navigator.credentials.create({ publicKey: … })`.
-    pub options: webauthn_rs_proto::PublicKeyCredentialCreationOptions,
+    pub options: vti_passkey::webauthn::PublicKeyCredentialCreationOptions,
 }
 
 /// `POST /v1/member/passkeys/register/start` — wallet-proven sessions only
@@ -523,7 +523,7 @@ pub async fn register_start(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RegisterFinishRequest {
     pub registration_id: String,
-    pub credential: webauthn_rs::prelude::RegisterPublicKeyCredential,
+    pub credential: vti_passkey::webauthn::RegisterPublicKeyCredential,
     #[serde(default)]
     pub label: Option<String>,
 }
@@ -626,7 +626,7 @@ pub async fn remove_passkey(
 pub struct PasskeyLoginStartResponse {
     pub auth_id: String,
     /// For `navigator.credentials.get({ publicKey: … })`.
-    pub options: webauthn_rs_proto::PublicKeyCredentialRequestOptions,
+    pub options: vti_passkey::webauthn::PublicKeyCredentialRequestOptions,
 }
 
 /// `POST /v1/member/passkey-login/start` — a discoverable challenge across
@@ -656,7 +656,7 @@ pub async fn passkey_login_start(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PasskeyLoginFinishRequest {
     pub auth_id: String,
-    pub credential: webauthn_rs::prelude::PublicKeyCredential,
+    pub credential: vti_passkey::webauthn::PublicKeyCredential,
 }
 
 /// `POST /v1/member/passkey-login/finish` — verify, re-check active

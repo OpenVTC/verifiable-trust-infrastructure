@@ -1,0 +1,39 @@
+{
+  "cred": {
+    "attestation": {
+      "data": {
+        "Basic": [
+          "MIIB9TCCAZugAwIBAgIUbd6nCt9zC-OrLbQPMSCQ7pZ9UPowCgYIKoZIzj0EAwIwYTELMAkGA1UEBgwCVVMxEDAOBgNVBAoMB0V4YW1wbGUxIjAgBgNVBAsMGUF1dGhlbnRpY2F0b3IgQXR0ZXN0YXRpb24xHDAaBgNVBAMME0V4YW1wbGUgQXR0ZXN0YXRpb24wIBcNNzUwMTAxMDAwMDAwWhgPNDA5NjAxMDEwMDAwMDBaMGExCzAJBgNVBAYMAlVTMRAwDgYDVQQKDAdFeGFtcGxlMSIwIAYDVQQLDBlBdXRoZW50aWNhdG9yIEF0dGVzdGF0aW9uMRwwGgYDVQQDDBNFeGFtcGxlIEF0dGVzdGF0aW9uMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEboLwJIFSh1bSzlftHa06UoIueWpJzerO_J4c-lktIoQuC2r1YtPdaT6H2D0SLcyKNfbF4uuBe3qcXKV98Y29taMvMC0wHQYDVR0OBBYEFFn4595NTzr080mbKLa1cXZB2yumMAwGA1UdEwEB_wQCMAAwCgYIKoZIzj0EAwIDSAAwRQIhAKkwayrDToE75Roofe6DDUm_SzDNzwdUN7LvF02A6iWSAiAyeQqiqqWHk5KnTx2EtN6W9qEfq-Olp0nP9yikCyuvrA"
+        ]
+      },
+      "metadata": {
+        "Packed": {
+          "aaguid": "03030303-0303-0303-0303-030303030303"
+        }
+      }
+    },
+    "attestation_format": "packed",
+    "backup_eligible": false,
+    "backup_state": false,
+    "counter": 0,
+    "cred": {
+      "key": {
+        "EC_OKP": {
+          "curve": "ED25519",
+          "x": "_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg"
+        }
+      },
+      "type_": "EDDSA"
+    },
+    "cred_id": "4eHh4eHh4eHh4eHh4eHh4Q",
+    "extensions": {
+      "appid": "NotRequested",
+      "cred_props": "Ignored",
+      "cred_protect": "Ignored",
+      "hmac_create_secret": "NotRequested"
+    },
+    "registration_policy": "required",
+    "transports": null,
+    "user_verified": true
+  }
+}

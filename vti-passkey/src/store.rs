@@ -9,7 +9,7 @@
 //! webvh-common's storage relies on an atomic `take` (get + delete in
 //! one step) for race protection: a second concurrent finish-ceremony
 //! call must see `None` after the first has consumed the state. The
-//! helpers [`take`] / [`take_raw`] here are [`KeyspaceHandle::take_raw`],
+//! helpers `take` / `take_raw` here are [`KeyspaceHandle::take_raw`],
 //! which reads and deletes under the keyspace's write lock (the vsock
 //! store holds the key's lock across both), so of two racing calls
 //! exactly one sees `Some(_)`.
@@ -41,7 +41,8 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use webauthn_rs::prelude::*;
+
+use crate::webauthn::{Passkey, PasskeyAuthentication, PasskeyRegistration};
 
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
@@ -1134,5 +1135,89 @@ mod tests {
         let b = owner_index_key(Some("did:web:a.example:x"), "pk_auth:1");
         assert!(!b.starts_with(&a));
         assert_ne!(owner_prefix(None), owner_prefix(Some("anon")));
+    }
+
+    // ── Compatibility with rows written before `vti_webauthn::rp` ──────
+
+    /// A `pk_user:` row as `webauthn-rs` 0.5.5 wrote it (captured from that
+    /// code; see `vti-webauthn/tests/fixtures/webauthn-rs-0.5.5/`), and an
+    /// assertion it accepted against that credential.
+    const LEGACY_USER_ROW: &str = r#"{"user_uuid":"6f1e9b0e-4c7a-4f8e-9a51-1f3a2b4c5d6e","did":"did:key:z6MkLegacy","display_name":"did:key:z6MkLegacy","credentials":[{"cred":{"cred_id":"oaGhoaGhoaGhoaGhoaGhoQ","cred":{"type_":"EDDSA","key":{"EC_OKP":{"curve":"ED25519","x":"1UIH2hlJd9z0atv-wrwudbUtWopCGE_t_cAAJPDj6No"}}},"counter":0,"transports":null,"user_verified":true,"backup_eligible":false,"backup_state":false,"registration_policy":"required","extensions":{"cred_protect":"Ignored","hmac_create_secret":"NotRequested","appid":"NotRequested","cred_props":"Ignored"},"attestation":{"data":"None","metadata":"None"},"attestation_format":"none"}}]}"#;
+    const LEGACY_CHALLENGE: &str = "FSdh-jNnrQ96nBkjPqjQEHjyCm2JiJS58nk7mvdjLEc";
+    const LEGACY_ASSERTION: &str = r#"{"id":"oaGhoaGhoaGhoaGhoaGhoQ","rawId":"oaGhoaGhoaGhoaGhoaGhoQ","response":{"authenticatorData":"VduyfkyGrjhV4Fi0rr9tv9CeKc5GRQxGYYQgM1-gP3QFAAAABw","clientDataJSON":"eyJjaGFsbGVuZ2UiOiJGU2RoLWpObnJROTZuQmtqUHFqUUVIanlDbTJKaUpTNThuazdtdmRqTEVjIiwiY3Jvc3NPcmlnaW4iOmZhbHNlLCJvcmlnaW4iOiJodHRwczovL3Z0Yy5leGFtcGxlLmNvbSIsInR5cGUiOiJ3ZWJhdXRobi5nZXQifQ","signature":"lgfK3bp0lynbwwgQJlkQGALo-uQQ5YjFK66P4no2FmEyye0hejM6lyVnEtQTs9TV3UEWdtC1O4dJFekwQ6DGBg"},"type":"public-key"}"#;
+
+    /// A passkey user stored before the upgrade loads through every lookup,
+    /// its credential still verifies, and the record written back after the
+    /// sign-in keeps the stored shape.
+    #[tokio::test]
+    async fn a_user_stored_before_the_upgrade_still_signs_in() {
+        use crate::webauthn::{Base64UrlData, PublicKeyCredential};
+        let (ks, _dir) = temp_ks();
+        let uuid = Uuid::parse_str("6f1e9b0e-4c7a-4f8e-9a51-1f3a2b4c5d6e").unwrap();
+        ks.insert_raw(passkey_user_key(&uuid), LEGACY_USER_ROW.as_bytes().to_vec())
+            .await
+            .unwrap();
+        store_credential_mapping(&ks, "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", uuid)
+            .await
+            .unwrap();
+
+        let mut user = get_passkey_user_by_cred(&ks, "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")
+            .await
+            .unwrap()
+            .expect("legacy row loads");
+        assert_eq!(user.did, "did:key:z6MkLegacy");
+        assert!(
+            get_passkey_user_by_did(&ks, "did:key:z6MkLegacy")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let all = get_all_passkeys(&ks).await.unwrap();
+        assert_eq!(all.len(), 1);
+
+        let rp = crate::build_webauthn("https://vtc.example.com").unwrap();
+        let challenge: Base64UrlData =
+            serde_json::from_value(serde_json::json!(LEGACY_CHALLENGE)).unwrap();
+        let (_, state) = rp.start_passkey_authentication_with_challenge(&all, &challenge);
+        let cred: PublicKeyCredential = serde_json::from_str(LEGACY_ASSERTION).unwrap();
+        let result = rp
+            .finish_passkey_authentication(&cred, &state)
+            .expect("verifies");
+        assert_eq!(result.counter(), 7);
+        for c in &mut user.credentials {
+            c.update_credential(&result);
+        }
+        store_passkey_user(&ks, &user).await.unwrap();
+
+        let raw = ks.get_raw(passkey_user_key(&uuid)).await.unwrap().unwrap();
+        let mut want: serde_json::Value = serde_json::from_str(LEGACY_USER_ROW).unwrap();
+        want["credentials"][0]["cred"]["counter"] = serde_json::json!(7);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&raw).unwrap(),
+            want
+        );
+    }
+
+    /// A ceremony state written before the upgrade is still taken and read.
+    #[tokio::test]
+    async fn a_ceremony_state_from_before_the_upgrade_is_read() {
+        let (ks, _dir) = temp_ks();
+        let legacy = serde_json::json!({ "rs": {
+            "allow_synchronised_authenticators": true, "authenticator_attachment": null,
+            "challenge": "kVv6fFn-UydxlGAKWwuasjUewHp1wHteQ93q13fNBtU",
+            "credential_algorithms": ["ES256", "RS256", "EDDSA"], "exclude_credentials": [],
+            "extensions": {}, "policy": "required", "require_resident_key": false } });
+        let row = serde_json::json!({ "expiresAt": now_secs() + 60, "value": legacy });
+        ks.insert_raw(
+            registration_state_key("r1"),
+            serde_json::to_vec(&row).unwrap(),
+        )
+        .await
+        .unwrap();
+        let st = take_registration_state(&ks, "r1")
+            .await
+            .unwrap()
+            .expect("read");
+        assert_eq!(st.algorithms().len(), 3);
     }
 }

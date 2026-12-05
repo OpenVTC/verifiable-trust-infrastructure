@@ -1,0 +1,22 @@
+[package]
+name = "capture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# [workspace]
+
+[dependencies]
+webauthn-rs = { version = "=0.5.5", features = ["danger-allow-state-serialisation"] }
+webauthn-rs-proto = "=0.5.5"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+ed25519-dalek = "2"
+p256 = { version = "0.13", features = ["ecdsa"] }
+ciborium = "0.2"
+sha2 = "0.10"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4", "serde"] }
+url = "2"
+aws-lc-rs = "1.19"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
