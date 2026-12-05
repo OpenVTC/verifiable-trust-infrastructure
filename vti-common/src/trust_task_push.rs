@@ -184,7 +184,7 @@ use crate::capability_client::TRUST_TASK_ENVELOPE_TYPE;
 use crate::error::AppError;
 use crate::store::KeyspaceHandle;
 use crate::trust_task::acceptance::{EXPIRY_HORIZON, VTI_ACCEPTANCE_WINDOW};
-use crate::tsp_reach::TspReachability;
+use crate::tsp_reach::{SeenOn, TspReachability};
 
 /// What a node lends the push engine: the stores and handles that are its own.
 #[derive(Clone, Copy)]
@@ -202,9 +202,13 @@ pub struct PushContext<'a> {
     pub messaging: Option<PushMessaging<'a>>,
     /// Whether this build and configuration can send over TSP.
     pub tsp: bool,
-    /// Which peers were recently seen sending to this node over TSP. A
+    /// Which transport each peer was last seen sending to this node on. A
     /// recipient whose document advertises no transport at all is reached
-    /// over TSP first when it is fresh here. `None` learns nothing.
+    /// over TSP first when it is fresh here; a push that repeats until answered
+    /// also plans by the transport it last spoke; and an attempt in flight
+    /// over DIDComm moves to TSP when the recipient is seen on TSP after it
+    /// was queued. The sweep persists the sightings in [`Self::records`].
+    /// `None` learns nothing.
     pub learned_tsp: Option<&'a TspReachability>,
     /// Signs the new attempts the engine issues when a push outlives its
     /// document's acceptance window (see the module docs). `None` never
@@ -311,6 +315,19 @@ pub const ANSWER_FIRST_BACKOFF: Duration = Duration::from_secs(60);
 /// [`push_trust_task_until_answered`].
 pub const ANSWER_MAX_BACKOFF: Duration = Duration::from_secs(4 * 60 * 60);
 
+/// The shortest round a push made with [`push_trust_task_until_answered`]
+/// gives its attempts: each round lasts its [`answer_backoff`], never less.
+pub const MIN_ANSWER_ROUND: Duration = ANSWER_FIRST_BACKOFF;
+
+/// The shortest window any attempt is given: a sweep pass is thirty seconds
+/// apart, so a shorter window could not be judged before it closed.
+pub const MIN_ATTEMPT_WINDOW: Duration = Duration::from_secs(30);
+
+/// How long an attempt over DIDComm must have been queued before a TSP
+/// sighting of its recipient moves it to TSP. A peer that announces on TSP
+/// every few seconds then moves an attempt once a minute at most.
+pub const REPLAN_AFTER: Duration = Duration::from_secs(60);
+
 /// The [`PushOutcome::evidence`] of a push made with
 /// [`push_trust_task_until_answered`] that the node stopped owing: the
 /// recipient answered it, or refused it for good.
@@ -386,6 +403,24 @@ struct UntilAnswered {
     /// attempt is in flight.
     #[serde(default)]
     next_at_ms: Option<u64>,
+    /// When the round in flight ends, epoch milliseconds: its first attempt's
+    /// queuing plus [`answer_backoff`]. Every attempt of the round fits inside
+    /// it, and the next round starts at it at the earliest. `None` on a record
+    /// written before rounds were bounded: its attempts get the old windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    round_ends_ms: Option<u64>,
+}
+
+impl UntilAnswered {
+    /// A round of attempt `sent` starting at `now_ms`.
+    fn round(sent: u32, now_ms: u64) -> Self {
+        let length = answer_backoff(sent).max(MIN_ANSWER_ROUND);
+        Self {
+            sent,
+            next_at_ms: None,
+            round_ends_ms: Some(now_ms.saturating_add(length.as_millis() as u64)),
+        }
+    }
 }
 
 /// How a push ended.
@@ -746,11 +781,23 @@ fn ours(ctx: &PushContext<'_>) -> Ours {
 /// reached over DIDComm through the node's own mediator. One that advertises
 /// transports this node cannot use is refused: never a silent downgrade past
 /// what the peer said it speaks.
-async fn plan(ctx: &PushContext<'_>, recipient: &str) -> Result<(Vec<Protocol>, Reach), AppError> {
+///
+/// `until_answered` plans a push that repeats until answered by what the
+/// recipient last spoke ([`Learned::for_answered`]); any other push by
+/// freshness alone.
+async fn plan(
+    ctx: &PushContext<'_>,
+    recipient: &str,
+    until_answered: bool,
+) -> Result<(Vec<Protocol>, Reach), AppError> {
     let reach = resolve_reach(ctx, recipient).await;
     let ours = ours(ctx);
-    let learned_tsp = ctx.learned_tsp.is_some_and(|seen| seen.fresh(recipient));
-    let plan = choose(&reach, &ours, learned_tsp);
+    let learned = match ctx.learned_tsp {
+        Some(seen) if until_answered => Learned::for_answered(seen, recipient),
+        Some(seen) => Learned::fresh_only(seen, recipient),
+        None => Learned::default(),
+    };
+    let plan = choose(&reach, &ours, learned);
     if plan.is_empty() {
         return Err(AppError::Validation(format!(
             "no matching protocol for {recipient}: it advertises {} and this node can \
@@ -762,14 +809,48 @@ async fn plan(ctx: &PushContext<'_>, recipient: &str) -> Result<(Vec<Protocol>, 
     Ok((plan, reach))
 }
 
+/// What this node has learned about a recipient whose document advertises
+/// nothing, as it bears on the plan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Learned {
+    /// Try TSP first, DIDComm behind it.
+    tsp_first: bool,
+    /// Try TSP after DIDComm.
+    tsp_behind: bool,
+}
+
+impl Learned {
+    /// Any push: TSP first only on a fresh sighting, so a phone that toggled
+    /// back to DIDComm is never held on a silent TSP attempt for long.
+    fn fresh_only(seen: &TspReachability, did: &str) -> Self {
+        Self {
+            tsp_first: seen.fresh(did),
+            tsp_behind: false,
+        }
+    }
+
+    /// A push that repeats until answered: by the transport the recipient last
+    /// spoke, however long ago (within the sighting horizon) and across
+    /// restarts — TSP first when that was TSP, and behind DIDComm when it has
+    /// spoken TSP at all. Its rounds are short, so a stale guess costs one
+    /// round, not the deadline.
+    fn for_answered(seen: &TspReachability, did: &str) -> Self {
+        let tsp_first = seen.fresh(did) || seen.last_seen(did) == Some(SeenOn::Tsp);
+        Self {
+            tsp_first,
+            tsp_behind: !tsp_first && seen.ever_tsp(did),
+        }
+    }
+}
+
 /// The transports both sides speak, TSP > DIDComm > REST.
 ///
 /// A recipient that advertises nothing is reached over DIDComm through this
-/// node's mediator — and over TSP first when it was recently seen sending
-/// here over TSP (`learned_tsp`). DIDComm stays behind TSP in that plan,
-/// because a peer that switched back to DIDComm since gives no error on TSP,
-/// only silence, and escalation is what recovers from silence.
-fn choose(reach: &Reach, ours: &Ours, learned_tsp: bool) -> Vec<Protocol> {
+/// node's mediator — over TSP first when [`Learned`] says so, and over TSP
+/// after DIDComm when it says that. DIDComm stays behind TSP in the first
+/// plan, because a peer that switched back to DIDComm since gives no error on
+/// TSP, only silence, and escalation is what recovers from silence.
+fn choose(reach: &Reach, ours: &Ours, learned: Learned) -> Vec<Protocol> {
     let mut plan = Vec::new();
     for p in Protocol::PREFERENCE_ORDER {
         let both = match p {
@@ -782,11 +863,14 @@ fn choose(reach: &Reach, ours: &Ours, learned_tsp: bool) -> Vec<Protocol> {
         }
     }
     if plan.is_empty() && !reach.advertises_anything() {
-        if ours.tsp && learned_tsp {
+        if ours.tsp && learned.tsp_first {
             plan.push(Protocol::Tsp);
         }
         if ours.didcomm {
             plan.push(Protocol::Didcomm);
+        }
+        if ours.tsp && learned.tsp_behind && !learned.tsp_first {
+            plan.push(Protocol::Tsp);
         }
     }
     plan
@@ -896,7 +980,7 @@ async fn push(
     deliver_by: Duration,
     until_answered: bool,
 ) -> Result<String, AppError> {
-    let (plan, reach) = plan(ctx, recipient).await?;
+    let (plan, reach) = plan(ctx, recipient, until_answered).await?;
     let id = uuid::Uuid::new_v4().to_string();
     let mut remaining = plan;
     let current = remaining.remove(0);
@@ -914,10 +998,7 @@ async fn push(
         queued_at_ms: 0,
         outcome: None,
         reissues: 0,
-        until_answered: until_answered.then_some(UntilAnswered {
-            sent: 1,
-            next_at_ms: None,
-        }),
+        until_answered: until_answered.then(|| UntilAnswered::round(1, now_ms())),
     };
     // An attempt that cannot even be queued moves straight on; only when no
     // transport will take it is the push refused.
@@ -1003,20 +1084,7 @@ async fn queue_attempt(
     }
     let messaging = ctx.messaging;
     let now = now_ms();
-    let remaining_ms = record.deadline_ms.saturating_sub(now).max(1_000);
-    // The last attempt gets whatever is left. Every other one gets its share
-    // of it, capped at `ATTEMPT_WINDOW`, so a short deadline still leaves room
-    // to escalate: a 15-minute consent request tries each of three transports
-    // for five minutes, where taking the whole deadline first would never
-    // reach the second.
-    let window_ms = if let Some(end) = window_end_ms {
-        end.saturating_sub(now).max(1_000)
-    } else if record.remaining.is_empty() {
-        remaining_ms
-    } else {
-        let share = remaining_ms / (record.remaining.len() as u64 + 1);
-        share.min(ATTEMPT_WINDOW.as_millis() as u64).max(1_000)
-    };
+    let window_ms = attempt_window_ms(record, now, window_end_ms);
     let window = Duration::from_millis(window_ms);
     record.attempt_key = format!("{}:{}:{}", record.id, record.attempt, record.current);
     record.queued_at_ms = now;
@@ -1089,6 +1157,47 @@ async fn queue_attempt(
     Ok(())
 }
 
+/// How long the attempt `record.current`, queued at `now`, waits for evidence.
+///
+/// `window_end_ms` pins it for an attempt superseding one on the same
+/// transport. Otherwise the last transport gets whatever is left, and every
+/// other one its share of it, capped at [`ATTEMPT_WINDOW`], so a short deadline
+/// still leaves room to escalate: a 15-minute consent request tries each of
+/// three transports for five minutes, where taking the whole deadline first
+/// would never reach the second. For a push that repeats until answered,
+/// "what is left" is what is left of its round, so the next round comes on
+/// its schedule however long the deadline: a silent attempt never holds the
+/// rounds back (HCP 9.9); its attempts get at least [`MIN_ATTEMPT_WINDOW`]
+/// unless the deadline is nearer.
+fn attempt_window_ms(record: &PushRecord, now: u64, window_end_ms: Option<u64>) -> u64 {
+    if let Some(end) = window_end_ms {
+        return end.saturating_sub(now).max(1_000);
+    }
+    let deadline_left = record.deadline_ms.saturating_sub(now).max(1_000);
+    // Never past the deadline. A push that repeats until answered also gives
+    // each attempt long enough to be judged, since its round, not its
+    // deadline, bounds the windows; a plain push keeps its shares as they were.
+    let floor = if record.until_answered.is_some() {
+        (MIN_ATTEMPT_WINDOW.as_millis() as u64).min(deadline_left)
+    } else {
+        1_000
+    };
+    let budget_end_ms = record
+        .until_answered
+        .and_then(|u| u.round_ends_ms)
+        .map_or(record.deadline_ms, |end| end.min(record.deadline_ms));
+    let remaining_ms = budget_end_ms.saturating_sub(now).max(floor);
+    if record.remaining.is_empty() {
+        remaining_ms
+    } else {
+        let share = remaining_ms / (record.remaining.len() as u64 + 1);
+        share
+            .min(ATTEMPT_WINDOW.as_millis() as u64)
+            .max(floor)
+            .min(remaining_ms)
+    }
+}
+
 async fn store_record(ctx: &PushContext<'_>, record: &PushRecord) -> Result<(), AppError> {
     ctx.records.insert(record_key(&record.id), record).await
 }
@@ -1107,6 +1216,11 @@ pub async fn sweep(ctx: &PushContext<'_>) -> Result<(), AppError> {
     };
     let outbox = crate::outbox_store::VtiOutboxStore::new(ctx.outbox.clone());
     let receipt_reach = messaging.service.receipt_reach();
+    if let Some(seen) = ctx.learned_tsp
+        && let Err(e) = seen.persist(ctx.records).await
+    {
+        warn!(error = %e, "could not persist transport sightings; retrying next pass");
+    }
     let now = now_ms();
     for (_, bytes) in ctx
         .records
@@ -1141,6 +1255,12 @@ pub async fn sweep(ctx: &PushContext<'_>) -> Result<(), AppError> {
             .is_some_and(|e| no_evidence_path(e, &receipt_reach, now));
         let entry_state = entry.map(|e| e.state);
         let clock = Utc::now();
+        if !expired
+            && replan_on_sighting(ctx, &record, entry_state, now)
+            && move_to_tsp(ctx, &outbox, &mut record).await?
+        {
+            continue;
+        }
         match entry_state {
             // The transport keeps refusing the hand-off. That is a definitive
             // answer, not silence, so the push moves on now rather than at the
@@ -1329,7 +1449,9 @@ async fn escalate_after_failures(
 /// again, since "a dead mediator is not a dead peer" — still offers it, and
 /// never the transport of the attempt in flight. With what it resolved to.
 async fn next_transports(ctx: &PushContext<'_>, record: &PushRecord) -> (Vec<Protocol>, Reach) {
-    let (fresh, reach) = plan(ctx, &record.recipient).await.unwrap_or_default();
+    let (fresh, reach) = plan(ctx, &record.recipient, record.until_answered.is_some())
+        .await
+        .unwrap_or_default();
     let tried = record.current;
     let next = record
         .remaining
@@ -1354,6 +1476,58 @@ async fn move_to(
         return finish(ctx, record, false, "none").await;
     }
     Ok(())
+}
+
+/// Whether the attempt in flight should move to TSP now: it is over DIDComm,
+/// not yet collected, queued at least [`REPLAN_AFTER`] ago, and its recipient
+/// has sent this node a TSP frame since it was queued — proof, newer than the
+/// plan, that it is listening on TSP (VTI-TRN-042: a transport that yields no
+/// evidence is left for one the recipient offers).
+fn replan_on_sighting(
+    ctx: &PushContext<'_>,
+    record: &PushRecord,
+    state: Option<OutboxState>,
+    now: u64,
+) -> bool {
+    let Some(seen) = ctx.learned_tsp else {
+        return false;
+    };
+    ours(ctx).tsp
+        && record.current == Protocol::Didcomm
+        && record.peer_tsp_mediator.is_none()
+        && matches!(state, Some(OutboxState::Queued | OutboxState::Sent))
+        && now.saturating_sub(record.queued_at_ms) >= REPLAN_AFTER.as_millis() as u64
+        && seen.tsp_seen_after(&record.recipient, record.queued_at_ms)
+}
+
+/// Move the attempt in flight to TSP, keeping DIDComm behind it. `false` when
+/// the recipient, resolved again, no longer leaves TSP to try (it now
+/// advertises transports of its own), so the ordinary pass judges the attempt.
+///
+/// The DIDComm copy already handed off stays with the mediator; the recipient
+/// deduplicates by document id (VTI-TRN-043).
+async fn move_to_tsp(
+    ctx: &PushContext<'_>,
+    outbox: &crate::outbox_store::VtiOutboxStore,
+    record: &mut PushRecord,
+) -> Result<bool, AppError> {
+    let Ok((fresh, reach)) = plan(ctx, &record.recipient, record.until_answered.is_some()).await
+    else {
+        return Ok(false);
+    };
+    if fresh.first() != Some(&Protocol::Tsp) {
+        return Ok(false);
+    }
+    abandon_attempt(outbox, &record.attempt_key).await;
+    record.peer_tsp_mediator = reach.tsp_mediator;
+    record.rest_base = reach.rest_base;
+    info!(
+        push = %record.id,
+        recipient = %record.recipient,
+        "push recipient seen on TSP since its DIDComm attempt was queued; moving it to TSP"
+    );
+    move_to(ctx, record, fresh).await?;
+    Ok(true)
 }
 
 /// Settle an attempt the push has moved on from, so the delivery layer stops
@@ -1460,7 +1634,7 @@ async fn answer_pass(
         // No signature, no attempt; try again on the next pass.
         return Ok(false);
     }
-    if let Ok((fresh, reach)) = plan(ctx, &record.recipient).await
+    if let Ok((fresh, reach)) = plan(ctx, &record.recipient, true).await
         && !fresh.is_empty()
     {
         let mut fresh = fresh;
@@ -1470,10 +1644,10 @@ async fn answer_pass(
         record.rest_base = reach.rest_base;
     }
     record.attempt += 1;
-    record.until_answered = Some(UntilAnswered {
-        sent: schedule.sent.saturating_add(1),
-        next_at_ms: None,
-    });
+    record.until_answered = Some(UntilAnswered::round(
+        schedule.sent.saturating_add(1),
+        now_ms(),
+    ));
     if let Err(e) = queue_attempt(ctx, record, None).await {
         warn!(push = %record.id, error = %e, "could not queue the next attempt; rescheduling");
         schedule_next(ctx, record).await?;
@@ -1488,13 +1662,19 @@ async fn schedule_next(ctx: &PushContext<'_>, record: &mut PushRecord) -> Result
     let Some(schedule) = record.until_answered else {
         return Ok(());
     };
-    let next_at = now_ms().saturating_add(answer_backoff(schedule.sent).as_millis() as u64);
+    // The next round starts when this one ends — or, for a record written
+    // before rounds were bounded, a backoff after this attempt settled.
+    let now = now_ms();
+    let next_at = schedule.round_ends_ms.map_or_else(
+        || now.saturating_add(answer_backoff(schedule.sent).as_millis() as u64),
+        |end| end.max(now),
+    );
     if next_at >= record.deadline_ms {
         return settle(ctx, record, false, UNANSWERED).await;
     }
     record.until_answered = Some(UntilAnswered {
-        sent: schedule.sent,
         next_at_ms: Some(next_at),
+        ..schedule
     });
     debug!(
         push = %record.id,
@@ -1914,7 +2094,7 @@ mod tests {
         assert_eq!(r.rest_base.as_deref(), Some("http://127.0.0.1:8100/"));
     }
 
-    fn ours_all() -> Ours {
+    pub(super) fn ours_all() -> Ours {
         Ours {
             tsp: true,
             didcomm: true,
@@ -1928,10 +2108,20 @@ mod tests {
     fn a_silent_peer_seen_on_tsp_is_tried_over_tsp_then_didcomm() {
         let silent = Reach::default();
         assert_eq!(
-            choose(&silent, &ours_all(), true),
+            choose(
+                &silent,
+                &ours_all(),
+                Learned {
+                    tsp_first: true,
+                    tsp_behind: false
+                }
+            ),
             vec![Protocol::Tsp, Protocol::Didcomm]
         );
-        assert_eq!(choose(&silent, &ours_all(), false), vec![Protocol::Didcomm]);
+        assert_eq!(
+            choose(&silent, &ours_all(), Learned::default()),
+            vec![Protocol::Didcomm]
+        );
     }
 
     /// What a peer advertises wins over what was learned: learning only fills
@@ -1943,7 +2133,14 @@ mod tests {
             ..Reach::default()
         };
         assert_eq!(
-            choose(&didcomm_only, &ours_all(), true),
+            choose(
+                &didcomm_only,
+                &ours_all(),
+                Learned {
+                    tsp_first: true,
+                    tsp_behind: false
+                }
+            ),
             vec![Protocol::Didcomm]
         );
     }
@@ -1955,7 +2152,14 @@ mod tests {
             ..ours_all()
         };
         assert_eq!(
-            choose(&Reach::default(), &ours, true),
+            choose(
+                &Reach::default(),
+                &ours,
+                Learned {
+                    tsp_first: true,
+                    tsp_behind: false
+                }
+            ),
             vec![Protocol::Didcomm]
         );
     }
@@ -2224,6 +2428,7 @@ mod tests {
                 until_answered: Some(UntilAnswered {
                     sent: 1,
                     next_at_ms: None,
+                    round_ends_ms: None,
                 }),
                 remaining: Vec::new(),
                 current: Protocol::Didcomm,
@@ -2490,7 +2695,11 @@ mod receipt_tests {
         /// the next due at `next_at_ms`, ending at `deadline_ms`.
         async fn until_answered(&self, sent: u32, next_at_ms: Option<u64>, deadline_ms: u64) {
             let mut record = load_record(&self.records, "p1").await.unwrap().unwrap();
-            record.until_answered = Some(UntilAnswered { sent, next_at_ms });
+            record.until_answered = Some(UntilAnswered {
+                sent,
+                next_at_ms,
+                round_ends_ms: None,
+            });
             record.deadline_ms = deadline_ms;
             record.document = json!({
                 "id": "urn:uuid:attempt-1",
@@ -2837,5 +3046,178 @@ mod receipt_tests {
             Some((false, UNANSWERED.to_string()))
         );
         assert_eq!(f.record().await.document["id"], "urn:uuid:attempt-1");
+    }
+
+    // ---- learned reach and bounded rounds (notice delivery) ----
+
+    /// A push that repeats until answered plans by what its recipient last
+    /// spoke, across restarts: TSP first when that was TSP, however stale for
+    /// freshness; behind DIDComm when it has spoken TSP but DIDComm since; and
+    /// DIDComm alone when it never spoke TSP. A plain push plans by freshness.
+    #[test]
+    fn an_answered_push_plans_by_the_transport_last_seen() {
+        let seen = TspReachability::with_ttl(Duration::from_millis(1));
+        let now = now_ms();
+        seen.note_at("did:key:zAgent", SeenOn::Tsp, now - 3_600_000);
+        seen.note_at("did:key:zPhone", SeenOn::Tsp, now - 7_200_000);
+        seen.note_at("did:key:zPhone", SeenOn::Didcomm, now - 3_600_000);
+        let silent = Reach::default();
+        let plan = |did: &str, answered: bool| {
+            let learned = if answered {
+                Learned::for_answered(&seen, did)
+            } else {
+                Learned::fresh_only(&seen, did)
+            };
+            choose(&silent, &super::tests::ours_all(), learned)
+        };
+        assert_eq!(
+            plan("did:key:zAgent", true),
+            vec![Protocol::Tsp, Protocol::Didcomm]
+        );
+        assert_eq!(
+            plan("did:key:zPhone", true),
+            vec![Protocol::Didcomm, Protocol::Tsp]
+        );
+        assert_eq!(plan("did:key:zNobody", true), vec![Protocol::Didcomm]);
+        // A plain push is unchanged: a stale sighting is no sighting.
+        assert_eq!(plan("did:key:zAgent", false), vec![Protocol::Didcomm]);
+        assert_eq!(plan("did:key:zPhone", false), vec![Protocol::Didcomm]);
+    }
+
+    fn answered_record(remaining: Vec<Protocol>, sent: u32, now: u64) -> PushRecord {
+        PushRecord {
+            id: "p".into(),
+            recipient: ALICE.into(),
+            document: json!({}),
+            reissues: 0,
+            remaining,
+            current: Protocol::Tsp,
+            attempt_key: String::new(),
+            attempt: 0,
+            peer_tsp_mediator: None,
+            rest_base: None,
+            deadline_ms: now + 86_400_000,
+            queued_at_ms: now,
+            outcome: None,
+            until_answered: Some(UntilAnswered::round(sent, now)),
+        }
+    }
+
+    /// The last transport of a push that repeats until answered no longer
+    /// takes the whole 24-hour deadline: its attempts share the round, so the
+    /// next round comes on the 1, 3, 7, 15-minute schedule (HCP 9.9).
+    #[test]
+    fn hcp_9_9_an_answered_push_never_spends_more_than_its_round() {
+        let now = now_ms();
+        let first = answered_record(vec![Protocol::Didcomm], 1, now);
+        assert_eq!(attempt_window_ms(&first, now, None), 30_000);
+        let last = answered_record(Vec::new(), 1, now);
+        assert_eq!(attempt_window_ms(&last, now, None), 60_000);
+        let fourth = answered_record(Vec::new(), 4, now);
+        assert_eq!(
+            attempt_window_ms(&fourth, now, None),
+            answer_backoff(4).as_millis() as u64
+        );
+        // An escalation late in its round still gets a window it can be
+        // judged in.
+        let late = answered_record(Vec::new(), 1, now - 59_000);
+        assert_eq!(attempt_window_ms(&late, now, None), 30_000);
+        // A plain push keeps the whole deadline for its last transport.
+        let mut plain = answered_record(Vec::new(), 1, now);
+        plain.until_answered = None;
+        assert_eq!(attempt_window_ms(&plain, now, None), 86_400_000);
+        // Never past the deadline.
+        let mut ending = answered_record(Vec::new(), 1, now);
+        ending.deadline_ms = now + 5_000;
+        assert_eq!(attempt_window_ms(&ending, now, None), 5_000);
+    }
+
+    /// A settled attempt schedules the next round at the end of its own,
+    /// not a further backoff after it settled.
+    #[tokio::test]
+    async fn hcp_9_9_the_next_round_starts_when_this_one_ends() {
+        let f = fixture(HashMap::new()).await;
+        f.sent_push(DeliveryScope::Relayed, false).await;
+        f.until_answered(3, None, now_ms() + 86_400_000).await;
+        let mut record = f.record().await;
+        let round_end = now_ms() + 10_000;
+        record.until_answered = Some(UntilAnswered {
+            sent: 3,
+            next_at_ms: None,
+            round_ends_ms: Some(round_end),
+        });
+        f.records.insert(record_key("p1"), &record).await.unwrap();
+        f.receipt_from(ALICE, "p1:0:didcomm");
+        settle().await;
+        sweep(&PushContext {
+            reissuer: Some(&Node { owed: true }),
+            ..f.ctx()
+        })
+        .await
+        .unwrap();
+        let next = f.record().await.until_answered.unwrap().next_at_ms;
+        assert_eq!(next, Some(round_end), "not a 4-minute backoff after it");
+    }
+
+    /// An attempt over DIDComm moves to TSP once its recipient is seen on TSP
+    /// after it was queued — and only then, only after [`REPLAN_AFTER`], and
+    /// only from DIDComm.
+    #[tokio::test]
+    async fn a_tsp_sighting_after_the_attempt_was_queued_moves_it_to_tsp() {
+        let f = fixture(HashMap::new()).await;
+        let seen = TspReachability::new();
+        let ctx = PushContext {
+            tsp: true,
+            learned_tsp: Some(&seen),
+            ..f.ctx()
+        };
+        let now = now_ms();
+        let mut record = answered_record(vec![Protocol::Tsp], 1, now);
+        record.current = Protocol::Didcomm;
+        record.queued_at_ms = now - 120_000;
+        let sent = Some(OutboxState::Sent);
+
+        assert!(!replan_on_sighting(&ctx, &record, sent, now), "no sighting");
+        seen.note_at(ALICE, SeenOn::Tsp, now - 180_000);
+        assert!(
+            !replan_on_sighting(&ctx, &record, sent, now),
+            "a sighting older than the attempt proves nothing new"
+        );
+        seen.note_at(ALICE, SeenOn::Tsp, now - 1_000);
+        assert!(replan_on_sighting(&ctx, &record, sent, now));
+        assert!(
+            !replan_on_sighting(&ctx, &record, Some(OutboxState::Delivered), now),
+            "a collected attempt is not moved"
+        );
+        let mut young = record.clone();
+        young.queued_at_ms = now - 10_000;
+        assert!(
+            !replan_on_sighting(&ctx, &young, sent, now),
+            "not before REPLAN_AFTER"
+        );
+        let mut on_tsp = record.clone();
+        on_tsp.current = Protocol::Tsp;
+        assert!(!replan_on_sighting(&ctx, &on_tsp, sent, now));
+        let no_tsp = PushContext { tsp: false, ..ctx };
+        assert!(!replan_on_sighting(&no_tsp, &record, sent, now));
+    }
+
+    /// The sweep persists what was learned, so a restart keeps it.
+    #[tokio::test]
+    async fn the_sweep_persists_transport_sightings() {
+        let f = fixture(HashMap::new()).await;
+        let seen = TspReachability::new();
+        seen.record("did:key:zAgent");
+        sweep(&PushContext {
+            learned_tsp: Some(&seen),
+            ..f.ctx()
+        })
+        .await
+        .unwrap();
+        let restarted = TspReachability::new();
+        assert_eq!(restarted.restore(&f.records).await.unwrap(), 1);
+        assert_eq!(restarted.last_seen("did:key:zAgent"), Some(SeenOn::Tsp));
+        // The push records beside them are untouched by the sightings.
+        assert!(unsettled_threads(&f.records).await.unwrap().is_empty());
     }
 }

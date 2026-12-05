@@ -42,6 +42,20 @@ by both `vta-service` (VTA) and `vtc-service` (VTC).
   `PushReissuer::still_owed` turns false or the deadline passes.
   `unsettled_threads` lists the `threadId`s the engine still owns, so a node
   re-pushing a thread whose first push was never queued never doubles one.
+  Such a push runs in **rounds** of `answer_backoff` (1, 2, 4 … minutes, at
+  least `MIN_ANSWER_ROUND`): every attempt of a round, escalations included,
+  fits inside it, and the next round starts when it ends, so a silent last
+  transport never holds the schedule for the whole deadline (HCP 9.9).
+- **Transport sightings** (`tsp_reach`) — which transport each peer last sent
+  on, TSP (proven by unpack) or DIDComm (proven by authcrypt). *Fresh* (a TSP
+  frame within 300 s) puts TSP first for any push to a peer advertising
+  nothing; *last seen* (within 30 days) does so only for a push that repeats
+  until answered, and puts TSP behind DIDComm when the peer spoke TSP before
+  but DIDComm since. A DIDComm attempt moves to TSP when its recipient is seen
+  on TSP after it was queued (`REPLAN_AFTER`). The sweep persists sightings in
+  the push-records keyspace under a digest of the DID (`restore` at startup);
+  freshness is never restored, so a plain push after a restart still waits for
+  the device to re-announce. Bounded at `MAX_SIGHTINGS`.
 - **Cryptographic primitives with no service-specific policy** — the HMAC
   pagination tokens, the audit-checkpoint signatures, and `slip10` (SLIP-0010
   Ed25519 derivation). See the note below on where the line falls.
