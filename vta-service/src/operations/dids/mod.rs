@@ -695,7 +695,11 @@ impl DidEngine for WebsEngine {
 /// id is the DID's own `did:key:<mb>#<mb>` (`vta_keys::derive_and_store_did_key`).
 pub struct KeyEngine;
 
-const DID_KEY_RECORDS: &str = "key:did:key:";
+/// The key records' family. Scanned whole and filtered by [`KeyEngine::did_of`]
+/// rather than by a `key:did:key:` prefix: that prefix ends inside a key id,
+/// which a store that hides its keys segment by segment cannot scan
+/// (post-quantum-vta design note, §5.1.1).
+const KEY_RECORDS: &str = "key:";
 
 impl KeyEngine {
     /// The DID a key record is, if it is a `did:key`'s own key, active.
@@ -734,7 +738,12 @@ impl KeyEngine {
         keys_ks: &KeyspaceHandle,
     ) -> Result<Vec<(vta_sdk::keys::KeyRecord, String)>, AppError> {
         let mut out = Vec::new();
-        for (_, value) in keys_ks.prefix_iter_raw(DID_KEY_RECORDS).await? {
+        for (key, value) in keys_ks.prefix_iter_raw(KEY_RECORDS).await? {
+            // Filter on the logical key before parsing, so a record of
+            // another kind is neither decoded nor able to fail the listing.
+            if !key.starts_with(b"key:did:key:") {
+                continue;
+            }
             let record: vta_sdk::keys::KeyRecord = serde_json::from_slice(&value)?;
             if let Some(did) = Self::did_of(&record) {
                 out.push((record, did));
