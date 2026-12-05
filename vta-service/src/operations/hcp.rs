@@ -338,6 +338,103 @@ pub async fn clear_erased_carry(bootstrap: &KeyspaceHandle) -> Result<(), AppErr
     bootstrap.remove(ERASED_CARRY).await
 }
 
+/// A live memory item of the person's HCP context, as HCP will see it
+/// (`docs/05-design-notes/hcp-memory-one-store.md` §4.2, §5): its category
+/// from the person's prefix map and who stated it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextItem {
+    /// The source context.
+    pub context_id: String,
+    /// The memory key.
+    pub key: String,
+    /// The memory version.
+    pub version: u64,
+    /// The category the prefix map gives it.
+    pub category: String,
+    /// The recorded writer of this version, `None` when unknown.
+    pub writer: Option<String>,
+    /// Who stated it, judged against the Management Client in effect.
+    pub provenance: vta_hcp::context_sources::Provenance,
+}
+
+impl ContextItem {
+    /// Whether HCP may disclose it before the Memory Manager profile (H3):
+    /// only what the person stated (design §5); every other writer's, and an
+    /// unknown writer's, is withheld.
+    #[must_use]
+    pub fn disclosable(&self) -> bool {
+        self.provenance == vta_hcp::context_sources::Provenance::PersonDeclared
+    }
+}
+
+/// Every live memory item that is an HCP entry under the setting in effect,
+/// classified (longest prefix; excluded and provider-excluded prefixes, such
+/// as `credential/`, left out) and attributed to its recorded writer. Nothing
+/// is read from a context that is not a source, so a context that left the
+/// setting is invisible here and back as it was once set again.
+///
+/// This is the classification step of the one store (design §9 phase 2);
+/// the sidecar that records a category at creation, and HCP's query, get and
+/// export reading from items, build on it.
+pub async fn context_items(
+    memory_ks: &KeyspaceHandle,
+    stores: &HcpStores,
+    management_client: Option<&str>,
+) -> Result<Vec<ContextItem>, HcpError> {
+    use vta_hcp::context_sources::{classify, provenance};
+    let Some(setting) = stores.context_sources().await? else {
+        return Ok(Vec::new());
+    };
+    let internal =
+        |e: crate::operations::app_state::AppStateError| HcpError::Internal(format!("memory: {e}"));
+    let mut out = Vec::new();
+    for source in &setting.sources {
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = crate::operations::memory::list(
+                memory_ks,
+                &source.context_id,
+                None,
+                None,
+                false,
+                Some(false),
+                Some(500),
+                cursor.as_deref(),
+                None,
+            )
+            .await
+            .map_err(internal)?;
+            let entries: Vec<_> = page
+                .records
+                .iter()
+                .filter_map(|r| {
+                    classify(&setting.sources, &source.context_id, &r.key)
+                        .map(|c| (r.key.as_str(), r.version, c.to_owned()))
+                })
+                .collect();
+            let asked: Vec<(&str, u64)> = entries.iter().map(|(k, v, _)| (*k, *v)).collect();
+            let writers = crate::operations::memory::writers(memory_ks, &source.context_id, &asked)
+                .await
+                .map_err(internal)?;
+            for ((key, version, category), writer) in entries.into_iter().zip(writers) {
+                out.push(ContextItem {
+                    context_id: source.context_id.clone(),
+                    key: key.to_owned(),
+                    version,
+                    category,
+                    provenance: provenance(writer.as_deref(), management_client),
+                    writer,
+                });
+            }
+            match page.cursor {
+                Some(next) if page.truncated => cursor = Some(next),
+                _ => break,
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

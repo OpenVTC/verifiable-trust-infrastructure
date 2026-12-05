@@ -11851,6 +11851,7 @@ dependencies = [
  "tokio",
  "tracing",
  "trust-tasks-rs",
+ "url",
  "uuid",
  "vta-audit",
  "vta-keyspaces",

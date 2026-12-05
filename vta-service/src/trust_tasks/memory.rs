@@ -262,6 +262,30 @@ fn memory_record(r: &AppStateRecord) -> Value {
     m
 }
 
+/// `records` as `MemoryRecord`s, with each one's `writer` when `with_writer`
+/// (`vta/_shared/0.10/memory-record`): the DID the VTA recorded for the write
+/// that produced that version, from the store and never from any request, or
+/// null where it holds none (`list/0.4`, "The writer").
+async fn records_json(
+    state: &AppState,
+    context_id: &str,
+    records: &[AppStateRecord],
+    with_writer: bool,
+) -> Result<Vec<Value>, AppStateError> {
+    let mut items: Vec<Value> = records.iter().map(memory_record).collect();
+    if with_writer {
+        let asked: Vec<(&str, u64)> = records
+            .iter()
+            .map(|r| (r.key.as_str(), r.version))
+            .collect();
+        let writers = memory::writers(&state.memory_ks, context_id, &asked).await?;
+        for (item, writer) in items.iter_mut().zip(writers) {
+            item["writer"] = json!(writer);
+        }
+    }
+    Ok(items)
+}
+
 /// The tombstone retention this VTA reports to change-feed callers, `None`
 /// when reaping is disabled (0 days).
 async fn retention_seconds(state: &AppState) -> Option<u64> {
@@ -608,11 +632,12 @@ pub(super) async fn handle_list_v0_2(
         forbidden: t::error_codes::CONTEXT_FORBIDDEN,
         purpose: None,
     };
-    list_v0_2(state, auth, doc, codes, None).await
+    list_v0_2(state, auth, doc, codes, None, false).await
 }
 
 /// Handler for `spec/vta/memory/list/0.3`: 0.2's, purpose-bound when it
 /// returns values.
+#[allow(deprecated)] // superseded by 0.4, and still served: the plugin and pnm send 0.3
 pub(super) async fn handle_list_v0_3(
     state: &AppState,
     auth: &AuthClaims,
@@ -627,19 +652,39 @@ pub(super) async fn handle_list_v0_3(
         purpose: Some(t::error_codes::PURPOSE_NOT_GRANTED),
     };
     let requested = requested_purpose(&doc);
-    list_v0_2(state, auth, without_purpose(&doc), codes, requested).await
+    list_v0_2(state, auth, without_purpose(&doc), codes, requested, false).await
 }
 
-/// `list` 0.2 and 0.3. A listing with values is purpose-bound; one without
-/// (`includeValues: false`) shows keys and versions only and is not
-/// (`list/0.3` item 9).
-#[allow(deprecated)] // the 0.2 payload type reads 0.3's too (`extends`)
+/// Handler for `spec/vta/memory/list/0.4`: 0.3's, each item naming its
+/// `writer` (read-only; the stored writer DID, or null where none is known).
+pub(super) async fn handle_list_v0_4(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use spec::list::v0_4 as t;
+    if let Err(resp) = parse_payload::<t::Payload>(&doc) {
+        return resp;
+    }
+    let codes = Codes {
+        forbidden: t::error_codes::CONTEXT_FORBIDDEN,
+        purpose: Some(t::error_codes::PURPOSE_NOT_GRANTED),
+    };
+    let requested = requested_purpose(&doc);
+    list_v0_2(state, auth, without_purpose(&doc), codes, requested, true).await
+}
+
+/// `list` 0.2, 0.3 and 0.4. A listing with values is purpose-bound; one
+/// without (`includeValues: false`) shows keys and versions only and is not
+/// (`list/0.3` item 9). `with_writer` (0.4) adds each item's `writer`.
+#[allow(deprecated)] // the 0.2 payload type reads 0.3's and 0.4's too (`extends`)
 async fn list_v0_2(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
     codes: Codes,
     requested: Option<String>,
+    with_writer: bool,
 ) -> TrustTaskOutcome {
     use spec::list::v0_2 as t;
     let req = match parse_payload::<t::Payload>(&doc) {
@@ -709,7 +754,10 @@ async fn list_v0_2(
         decision.as_ref(),
     )
     .await;
-    let items: Vec<Value> = page.records.iter().map(memory_record).collect();
+    let items = match records_json(state, &context_id, &page.records, with_writer).await {
+        Ok(items) => items,
+        Err(e) => return memory_reject(state, auth, &doc, e).await,
+    };
     let mut body = json!({
         "items": items,
         // Always present: the namespace is fixed, so there is always one
@@ -725,7 +773,11 @@ async fn list_v0_2(
     if let Some(r) = page.tombstone_retention_seconds {
         o.insert("tombstoneRetentionSeconds".into(), json!(r));
     }
-    respond::<t::Response>(&doc, body)
+    if with_writer {
+        respond::<spec::list::v0_4::Response>(&doc, body)
+    } else {
+        respond::<t::Response>(&doc, body)
+    }
 }
 
 /// Handler for `spec/vta/memory/get/0.1`: named items, each answered once.
@@ -740,11 +792,12 @@ pub(super) async fn handle_get_v0_1(
         forbidden: t::error_codes::CONTEXT_FORBIDDEN,
         purpose: None,
     };
-    get_v0_1(state, auth, doc, codes, None).await
+    get_v0_1(state, auth, doc, codes, None, false).await
 }
 
 /// Handler for `spec/vta/memory/get/0.2`: 0.1's, for a purpose the caller's
 /// entry grants.
+#[allow(deprecated)] // superseded by 0.3, and still served: the plugin and pnm send 0.2
 pub(super) async fn handle_get_v0_2(
     state: &AppState,
     auth: &AuthClaims,
@@ -759,17 +812,38 @@ pub(super) async fn handle_get_v0_2(
         purpose: Some(t::error_codes::PURPOSE_NOT_GRANTED),
     };
     let requested = requested_purpose(&doc);
-    get_v0_1(state, auth, without_purpose(&doc), codes, requested).await
+    get_v0_1(state, auth, without_purpose(&doc), codes, requested, false).await
 }
 
-/// `get` 0.1 and 0.2: every recall is purpose-bound.
-#[allow(deprecated)] // the 0.1 payload type reads 0.2's too (`extends`)
+/// Handler for `spec/vta/memory/get/0.3`: 0.2's, each item naming its
+/// `writer`, as [`handle_list_v0_4`].
+pub(super) async fn handle_get_v0_3(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use spec::get::v0_3 as t;
+    if let Err(resp) = parse_payload::<t::Payload>(&doc) {
+        return resp;
+    }
+    let codes = Codes {
+        forbidden: t::error_codes::CONTEXT_FORBIDDEN,
+        purpose: Some(t::error_codes::PURPOSE_NOT_GRANTED),
+    };
+    let requested = requested_purpose(&doc);
+    get_v0_1(state, auth, without_purpose(&doc), codes, requested, true).await
+}
+
+/// `get` 0.1, 0.2 and 0.3: every recall is purpose-bound. `with_writer`
+/// (0.3) adds each item's `writer`.
+#[allow(deprecated)] // the 0.1 payload type reads 0.2's and 0.3's too (`extends`)
 async fn get_v0_1(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
     codes: Codes,
     requested: Option<String>,
+    with_writer: bool,
 ) -> TrustTaskOutcome {
     use spec::get::v0_1 as t;
     let req = match parse_payload::<t::Payload>(&doc) {
@@ -829,14 +903,21 @@ async fn get_v0_1(
         Some(&decision),
     )
     .await;
-    let items: Vec<Value> = found.iter().map(memory_record).collect();
+    let items = match records_json(state, &context_id, &found, with_writer).await {
+        Ok(items) => items,
+        Err(e) => return memory_reject(state, auth, &doc, e).await,
+    };
     let mut body = json!({ "items": items, "missing": missing });
     if !deferred.is_empty() {
         body.as_object_mut()
             .expect("just built an object")
             .insert("deferred".into(), json!(deferred));
     }
-    respond::<t::Response>(&doc, body)
+    if with_writer {
+        respond::<spec::get::v0_3::Response>(&doc, body)
+    } else {
+        respond::<t::Response>(&doc, body)
+    }
 }
 
 // ─── Audit ────────────────────────────────────────────────────────────────
@@ -2204,6 +2285,176 @@ mod tests {
         assert_eq!(
             stored_writer(&state, "acme", "k").await,
             Some(Some(other.did.clone()))
+        );
+    }
+
+    // ─── The writer (list 0.4, get 0.3) ─────────────────────────────────
+
+    use vta_sdk::trust_tasks::{TASK_VTA_MEMORY_GET_0_3, TASK_VTA_MEMORY_LIST_0_4};
+
+    /// `list/0.4` and `get/0.3`, "The writer": each item names the DID
+    /// authenticated as the caller of the write that produced it — a delete's
+    /// on a tombstone — or null where none is recorded; older versions carry
+    /// no `writer`.
+    #[tokio::test]
+    async fn list_0_4_and_get_0_3_name_the_writer_and_older_versions_do_not() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        let auth = seeded(&state, admin_of("acme")).await;
+        put2(
+            &state,
+            &auth,
+            json!({"contextId": "acme", "key": "mine", "value": "v"}),
+        )
+        .await;
+        put2(
+            &state,
+            &auth,
+            json!({"contextId": "acme", "key": "gone", "value": "v"}),
+        )
+        .await;
+        handle_delete_v0_2(
+            &state,
+            &auth,
+            doc(
+                TASK_VTA_MEMORY_DELETE_0_2,
+                json!({"contextId": "acme", "key": "gone"}),
+            ),
+        )
+        .await;
+        // Written before writers were recorded.
+        memory::put(
+            &state.memory_ks,
+            &state.memory_locks,
+            "acme",
+            "old",
+            "v",
+            None,
+        )
+        .await
+        .unwrap();
+
+        let out = handle_list_v0_4(
+            &state,
+            &auth,
+            doc(
+                TASK_VTA_MEMORY_LIST_0_4,
+                json!({"contextId": "acme", "sinceVersion": 0}),
+            ),
+        )
+        .await;
+        assert!(
+            out.status.is_success(),
+            "{}",
+            String::from_utf8_lossy(&out.body)
+        );
+        let items = response_payload(&out)["items"].as_array().unwrap().clone();
+        let writer = |k: &str| {
+            items
+                .iter()
+                .find(|i| i["key"] == k)
+                .map(|i| i["writer"].clone())
+                .unwrap_or_else(|| panic!("{k} not listed"))
+        };
+        assert_eq!(writer("mine"), json!(auth.did));
+        assert_eq!(writer("gone"), json!(auth.did), "the delete's caller");
+        assert_eq!(writer("old"), Value::Null);
+
+        let out = handle_get_v0_3(
+            &state,
+            &auth,
+            doc(
+                TASK_VTA_MEMORY_GET_0_3,
+                json!({"contextId": "acme", "keys": ["mine", "old"]}),
+            ),
+        )
+        .await;
+        assert!(
+            out.status.is_success(),
+            "{}",
+            String::from_utf8_lossy(&out.body)
+        );
+        let items = response_payload(&out)["items"].clone();
+        assert_eq!(items[0]["writer"], json!(auth.did));
+        assert_eq!(items[1]["writer"], Value::Null);
+
+        for out in [
+            handle_list_v0_3(
+                &state,
+                &auth,
+                doc(TASK_VTA_MEMORY_LIST_0_3, json!({"contextId": "acme"})),
+            )
+            .await,
+            handle_get_v0_2(
+                &state,
+                &auth,
+                doc(
+                    TASK_VTA_MEMORY_GET_0_2,
+                    json!({"contextId": "acme", "keys": ["mine"]}),
+                ),
+            )
+            .await,
+        ] {
+            let items = response_payload(&out)["items"].as_array().unwrap().clone();
+            assert!(!items.is_empty());
+            assert!(items.iter().all(|i| i.get("writer").is_none()), "{items:?}");
+        }
+    }
+
+    /// `list/0.4`, "The writer": a put carrying `writer` fails the closed put
+    /// schema and is `malformedRequest`, writing nothing; a `writer` in `ext`
+    /// is ignored, and the item names the authenticated caller.
+    #[tokio::test]
+    async fn a_forged_writer_is_refused_and_one_in_ext_is_ignored() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        let auth = seeded(&state, admin_of("acme")).await;
+        let forged = json!({
+            "contextId": "acme", "key": "k", "value": "v", "writer": "did:key:zPerson"
+        });
+        for out in [
+            put2(&state, &auth, forged.clone()).await,
+            handle_put_v0_3(&state, &auth, doc(TASK_VTA_MEMORY_PUT_0_3, forged.clone())).await,
+        ] {
+            assert_eq!(
+                code(&out),
+                "malformedRequest",
+                "{}",
+                String::from_utf8_lossy(&out.body)
+            );
+        }
+        let (found, _, _) = memory::get_many(&state.memory_ks, "acme", &["k".to_string()], true)
+            .await
+            .unwrap();
+        assert!(found.is_empty(), "nothing was written");
+
+        let out = handle_put_v0_3(
+            &state,
+            &auth,
+            doc(
+                TASK_VTA_MEMORY_PUT_0_3,
+                json!({
+                    "contextId": "acme", "key": "k", "value": "v",
+                    "ext": { "org.example.writer": "did:key:zPerson" }
+                }),
+            ),
+        )
+        .await;
+        assert!(
+            out.status.is_success(),
+            "{}",
+            String::from_utf8_lossy(&out.body)
+        );
+        let out = handle_get_v0_3(
+            &state,
+            &auth,
+            doc(
+                TASK_VTA_MEMORY_GET_0_3,
+                json!({"contextId": "acme", "keys": ["k"]}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            response_payload(&out)["items"][0]["writer"],
+            json!(auth.did)
         );
     }
 }

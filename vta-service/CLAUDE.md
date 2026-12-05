@@ -1587,7 +1587,18 @@ When adding a flow, add it here and a line to the root index.
   (`helpers::reject_declared_as_declared`), a standard code through the
   standard path. The spine records its own refusals through `vta_hcp::events`
   (the governance reads, which have no HCP 8.1 event, as `task.refused`); the
-  provider records its own — never both. **No token is retained**: the
+  provider records its own — never both. **Context sources**
+  (`hcp/context-sources/{set,get}/0.1`, trust-tasks-tf #1503, #1504;
+  `hcp::handle_context_sources_{set,get}`): set only by the Management Client
+  in effect (`governance`, proof alone), get by it or any proven admin in any
+  scope; the checks are `vta_hcp::context_sources::check_sources`, in the
+  spec's order; a changed setting writes a `context_sources.set` audit row
+  first, failing closed, then one `ctxsrc:setting` row; nothing is deleted when
+  a context leaves. `get` always reports the provider exclusions
+  (`PROVIDER_EXCLUDED_PREFIXES`, `credential/`). `operations::hcp::context_items`
+  is the classified, writer-attributed view of the source contexts; HCP's
+  query/get/export do not read it yet (design `hcp-memory-one-store.md` §9
+  phase 2). **No token is retained**: the
   grants/request response is never in the duplicate-execution record
   (`hcp::response_carries_token` → `records_response`), a re-delivered copy
   reaches the handler again and gets a new token for the same grant

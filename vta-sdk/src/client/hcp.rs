@@ -41,6 +41,8 @@ use crate::error::VtaError;
 use crate::next_step::NextStep;
 use crate::trust_tasks;
 use vti_specs::hcp::audit::read::v0_1 as audit_read;
+use vti_specs::hcp::context_sources::get::v0_1 as context_sources_get;
+use vti_specs::hcp::context_sources::set::v0_1 as context_sources_set;
 use vti_specs::hcp::directives::set::v0_1 as directives_set;
 use vti_specs::hcp::disclosures::summary::v0_2 as disclosures_summary;
 use vti_specs::hcp::entries::create::v0_2 as entries_create;
@@ -329,6 +331,31 @@ impl VtaClient {
         payload: &directives_set::Payload,
     ) -> Result<directives_set::Response, VtaError> {
         self.hcp_call(trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1, payload)
+            .await
+    }
+
+    /// `hcp/context-sources/set/0.1` — the Management Client names which VTA
+    /// context is the person's HCP context and how its keys map to HCP
+    /// categories, replacing the setting whole. Nothing is deleted when a
+    /// context leaves it; setting it back restores that context's entries.
+    ///
+    /// A keyed task: wrap it in [`idempotent`](Self::idempotent) to have a lost
+    /// reply retried.
+    pub async fn hcp_context_sources_set(
+        &self,
+        payload: &context_sources_set::Payload,
+    ) -> Result<context_sources_set::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_CONTEXT_SOURCES_SET_0_1, payload)
+            .await
+    }
+
+    /// `hcp/context-sources/get/0.1` — the Management Client, or an
+    /// administrator, reads the person's HCP context sources.
+    pub async fn hcp_context_sources_get(
+        &self,
+        payload: &context_sources_get::Payload,
+    ) -> Result<context_sources_get::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_CONTEXT_SOURCES_GET_0_1, payload)
             .await
     }
 

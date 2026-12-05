@@ -493,6 +493,8 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_MEMORY_DELETE_0_3, RetrySafe),
     (trust_tasks::TASK_VTA_MEMORY_LIST_0_3, ReadOnly),
     (trust_tasks::TASK_VTA_MEMORY_GET_0_2, ReadOnly),
+    (trust_tasks::TASK_VTA_MEMORY_LIST_0_4, ReadOnly),
+    (trust_tasks::TASK_VTA_MEMORY_GET_0_3, ReadOnly),
     // ── Hidden-vetting PCS engine (`vta/pcs/*`) ─────────────────────────
     // A second create is a second application with a second key.
     (trust_tasks::TASK_VTA_PCS_APPLICATIONS_CREATE_0_1, Keyed),
@@ -1318,6 +1320,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_HCP_IMPORT_FINALIZE_0_1, Keyed),
     // Ending an ended transfer succeeds while it is remembered.
     (trust_tasks::TASK_HCP_TRANSFER_END_0_1, RetrySafe),
+    // Replaces the setting whole. A blind re-run could put back a setting the
+    // person has since replaced, so a retry is absorbed by the document id.
+    (trust_tasks::TASK_HCP_CONTEXT_SOURCES_SET_0_1, Keyed),
+    (trust_tasks::TASK_HCP_CONTEXT_SOURCES_GET_0_1, ReadOnly),
     // Governance reads; neither records an event (HCP 6.1.5, 8.1).
     (trust_tasks::TASK_HCP_GRANTS_LIST_0_1, ReadOnly),
     (trust_tasks::TASK_HCP_DIRECTIVES_LIST_0_1, ReadOnly),

@@ -252,6 +252,7 @@ async fn list_items(
 }
 
 /// One named item, or `None` when the key holds nothing.
+#[allow(deprecated)] // get 0.2 is superseded by 0.3; pnm still sends 0.2 so older VTAs answer
 async fn get_item(
     client: &VtaClient,
     context: &str,
@@ -266,6 +267,7 @@ async fn get_item(
 /// Typed decode of one `vta/memory/list/0.3` page: its live items and the
 /// cursor for the next. Factored out so the "malformed → error" contract is
 /// unit-testable without a live VTA.
+#[allow(deprecated)] // list 0.3 is superseded by 0.4; pnm still sends 0.3 so older VTAs answer
 fn decode_page(resp: serde_json::Value) -> Result<(Vec<Item>, Option<String>), serde_json::Error> {
     let page: list_spec::Response = serde_json::from_value(resp)?;
     Ok((

@@ -22,6 +22,7 @@
 //! | `hcp_entries` | `erased:<entryId>` | when a hard delete erased it (HCP 5.4.2); no content |
 //! | `hcp_directives` | `directive:<directiveId>` | [`DirectiveRecord`] |
 //! | `hcp_directives` | `rule:<ruleId>` | [`RuleRecord`] |
+//! | `hcp_directives` | `ctxsrc:setting` | [`ContextSourcesRecord`], the person's HCP context sources |
 //! | `hcp_notices` | `notice:<noticeId>` | [`NoticeRecord`] |
 //! | `hcp_audit_index` | see [`crate::events`] | index rows |
 //! | `hcp_settings` | `management-client` | [`ManagementClientRecord`] |
@@ -33,6 +34,7 @@
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle, Store};
 
+use crate::context_sources::ContextSourcesRecord;
 use crate::ctx::Vid;
 use crate::error::HcpError;
 use crate::model::{
@@ -42,6 +44,9 @@ use crate::model::{
 };
 use crate::token::TokenHash;
 use chrono::{DateTime, Utc};
+
+/// The one row holding the person's context sources.
+const CONTEXT_SOURCES_KEY: &str = "ctxsrc:setting";
 
 fn grant_key(id: &GrantId) -> String {
     format!("grant:{id}")
@@ -279,6 +284,21 @@ impl HcpStores {
                 .then_with(|| a.id().cmp(&b.id()))
         });
         Ok(all)
+    }
+
+    // ---- context sources (`hcp_directives`, `ctxsrc:`) ----------------------
+
+    /// The person's HCP context sources in effect, `None` when never set.
+    pub async fn context_sources(&self) -> Result<Option<ContextSourcesRecord>, HcpError> {
+        Ok(self.directives.get(CONTEXT_SOURCES_KEY).await?)
+    }
+
+    /// Replace the setting whole, in one row write, so no reader sees part of
+    /// the old setting and part of the new (`hcp/context-sources/set`,
+    /// "Changing the setting"). Nothing else is touched: no item or entry is
+    /// deleted when a context leaves.
+    pub async fn put_context_sources(&self, rec: &ContextSourcesRecord) -> Result<(), HcpError> {
+        Ok(self.directives.insert(CONTEXT_SOURCES_KEY, rec).await?)
     }
 
     /// `hcp_audit_index`, for [`crate::events`].

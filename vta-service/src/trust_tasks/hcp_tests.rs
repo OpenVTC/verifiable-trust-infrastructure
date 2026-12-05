@@ -337,6 +337,8 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
         uris::TASK_HCP_TRANSFER_GET_CHUNK_0_1,
         uris::TASK_HCP_IMPORT_FINALIZE_0_1,
         uris::TASK_HCP_TRANSFER_END_0_1,
+        uris::TASK_HCP_CONTEXT_SOURCES_SET_0_1,
+        uris::TASK_HCP_CONTEXT_SOURCES_GET_0_1,
     ];
     let mut served_sorted = served.clone();
     served_sorted.sort_unstable();
@@ -4992,3 +4994,346 @@ async fn hcp_summary_0_2_says_not_owed_for_a_relinquished_grant() {
 
 #[path = "hcp_fetch_tests.rs"]
 mod fetch_tests;
+
+// ---- context sources (trust-tasks-tf #1503) -----------------------------------
+
+fn source(context_id: &str) -> Value {
+    json!({
+        "contextId": context_id,
+        "prefixes": [
+            { "prefix": "user/", "category": "general_preferences" },
+            { "prefix": "user/health/", "category": "health_context" },
+            { "prefix": "project/", "category": "goals_and_constraints" },
+        ],
+        "excludedPrefixes": ["archive/"],
+        "defaultCategory": "general_preferences",
+    })
+}
+
+async fn with_contexts(vta: &Vta, ids: &[&str]) {
+    for id in ids {
+        crate::contexts::create_context(&vta.state.contexts_ks, id, id)
+            .await
+            .unwrap();
+    }
+}
+
+async fn set_sources(vta: &Vta, seed: u8, sources: Value) -> Value {
+    let doc = document(
+        vta,
+        seed,
+        uris::TASK_HCP_CONTEXT_SOURCES_SET_0_1,
+        json!({ "sources": sources }),
+        None,
+    );
+    didcomm(vta, seed, &doc).await
+}
+
+async fn get_sources(vta: &Vta, seed: u8) -> Value {
+    let doc = document(
+        vta,
+        seed,
+        uris::TASK_HCP_CONTEXT_SOURCES_GET_0_1,
+        json!({}),
+        None,
+    );
+    didcomm(vta, seed, &doc).await
+}
+
+/// `hcp/context-sources/set`, "Changing the setting": the Management Client
+/// sets a source, a repeat changes nothing, moving to another context names
+/// the one that left and deletes nothing, and moving back restores it.
+#[tokio::test]
+async fn hcp_context_sources_set_switch_and_restore_deletes_nothing() {
+    let vta = vta().await;
+    with_contexts(&vta, &["general", "work"]).await;
+    crate::operations::memory::put_by(
+        &vta.state.memory_ks,
+        &vta.state.memory_locks,
+        "general",
+        "user/tz",
+        "Europe/Paris",
+        None,
+        &did(ADMIN),
+    )
+    .await
+    .unwrap();
+
+    let reply = set_sources(&vta, ADMIN, json!([source("general")])).await;
+    assert!(code(&reply).is_none(), "{reply}");
+    assert_eq!(reply["payload"]["changed"], true);
+    assert!(reply["payload"].get("previous").is_none());
+    assert!(
+        vta.audit
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.action == "context_sources.set" && r.actor == did(ADMIN))
+    );
+
+    let again = set_sources(&vta, ADMIN, json!([source("general")])).await;
+    assert_eq!(again["payload"]["changed"], false, "{again}");
+
+    let moved = set_sources(&vta, ADMIN, json!([source("work")])).await;
+    assert_eq!(moved["payload"]["changed"], true);
+    assert_eq!(moved["payload"]["previous"], json!(["general"]));
+    let items = crate::operations::hcp::context_items(
+        &vta.state.memory_ks,
+        &vta.state.hcp.stores,
+        Some(&did(ADMIN)),
+    )
+    .await
+    .unwrap();
+    assert!(items.is_empty(), "general left the setting: {items:?}");
+    // The item is still a memory item.
+    let (found, _, _) = crate::operations::memory::get_many(
+        &vta.state.memory_ks,
+        "general",
+        &["user/tz".to_string()],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(found.len(), 1);
+
+    let back = set_sources(&vta, ADMIN, json!([source("general")])).await;
+    assert_eq!(back["payload"]["previous"], json!(["work"]));
+    let items = crate::operations::hcp::context_items(
+        &vta.state.memory_ks,
+        &vta.state.hcp.stores,
+        Some(&did(ADMIN)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].key, "user/tz");
+    assert!(items[0].disclosable());
+
+    let got = get_sources(&vta, ADMIN).await;
+    assert_eq!(got["payload"]["sources"], json!([source("general")]));
+    assert_eq!(got["payload"]["maxSources"], 1);
+    assert_eq!(
+        got["payload"]["providerExcludedPrefixes"],
+        json!(["credential/"])
+    );
+
+    let cleared = set_sources(&vta, ADMIN, json!([])).await;
+    assert_eq!(cleared["payload"]["previous"], json!(["general"]));
+    assert_eq!(
+        get_sources(&vta, ADMIN).await["payload"]["sources"],
+        json!([])
+    );
+}
+
+/// `hcp/context-sources/set`, "Checks": each refusal carries its declared code
+/// and details, and nothing is stored.
+#[tokio::test]
+async fn hcp_context_sources_set_refusals_change_nothing() {
+    let vta = vta().await;
+    with_contexts(&vta, &["general"]).await;
+    let mut dup = source("general");
+    dup["prefixes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "prefix": "user/", "category": "contacts" }));
+    let mut under = source("general");
+    under["excludedPrefixes"] = json!(["user/"]);
+    let mut fallback = source("general");
+    fallback["excludedPrefixes"] = json!(["hc"]);
+    let mut provider = source("general");
+    provider["prefixes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "prefix": "credential/github/", "category": "contacts" }));
+    let mut both = provider.clone();
+    both["excludedPrefixes"] = json!(["credential/"]);
+    let mut category = source("general");
+    category["defaultCategory"] = json!("https://[bad");
+    let cases = [
+        (
+            json!([source("general"), source("general")]),
+            "hcp/context-sources/set:tooManySources",
+            json!({ "maxSources": 1 }),
+        ),
+        (
+            json!([source("nope")]),
+            "hcp/context-sources/set:unknownContext",
+            json!({ "contextId": "nope" }),
+        ),
+        (
+            json!([dup]),
+            "hcp/context-sources/set:invalidMap",
+            json!({ "contextId": "general", "reason": "duplicatePrefix", "prefix": "user/" }),
+        ),
+        (
+            json!([under]),
+            "hcp/context-sources/set:invalidMap",
+            json!({
+                "contextId": "general", "reason": "prefixExcluded", "prefix": "user/",
+                "excludedPrefix": "user/", "excludedBy": "source"
+            }),
+        ),
+        (
+            json!([provider]),
+            "hcp/context-sources/set:invalidMap",
+            json!({
+                "contextId": "general", "reason": "prefixExcluded", "prefix": "credential/github/",
+                "excludedPrefix": "credential/", "excludedBy": "provider"
+            }),
+        ),
+        (
+            json!([both]),
+            "hcp/context-sources/set:invalidMap",
+            json!({
+                "contextId": "general", "reason": "prefixExcluded", "prefix": "credential/github/",
+                "excludedPrefix": "credential/", "excludedBy": "provider"
+            }),
+        ),
+        (
+            json!([fallback]),
+            "hcp/context-sources/set:invalidMap",
+            json!({
+                "contextId": "general", "reason": "fallbackExcluded", "prefix": "hcp/",
+                "excludedPrefix": "hc", "excludedBy": "source"
+            }),
+        ),
+        (
+            json!([category]),
+            "hcp/context-sources/set:categoryNotAccepted",
+            json!({ "category": "https://[bad" }),
+        ),
+    ];
+    let mut seen = Vec::new();
+    for (sources, want, details) in cases {
+        seen.push(want);
+        let reply = set_sources(&vta, ADMIN, sources).await;
+        assert_eq!(code(&reply), Some(want), "{reply}");
+        assert_eq!(reply.pointer("/payload/details"), Some(&details), "{reply}");
+        assert_eq!(reply["payload"]["retryable"], false, "{reply}");
+    }
+    // Every code the task declares is driven above.
+    assert!(seen.contains(&"hcp/context-sources/set:tooManySources"));
+    assert!(seen.contains(&"hcp/context-sources/set:unknownContext"));
+    assert!(seen.contains(&"hcp/context-sources/set:invalidMap"));
+    assert!(seen.contains(&"hcp/context-sources/set:categoryNotAccepted"));
+    assert!(
+        vta.state
+            .hcp
+            .stores
+            .context_sources()
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// `hcp/context-sources/set` and `get`, "Authorization": only the Management
+/// Client in effect sets; another admin (a second key of the same person
+/// included) is `permissionDenied` but may read; a non-admin is refused both.
+#[tokio::test]
+async fn hcp_context_sources_only_the_management_client_sets() {
+    let vta = vta().await;
+    with_contexts(&vta, &["general"]).await;
+    const OTHER_ADMIN: u8 = 0xC3;
+    seed_acl_entry(
+        &vta.state.acl_ks,
+        &did(OTHER_ADMIN),
+        crate::acl::Role::Admin,
+        Vec::new(),
+    )
+    .await;
+    vta.state.config.write().await.hcp.management_client = Some(did(ADMIN));
+
+    let reply = set_sources(&vta, OTHER_ADMIN, json!([source("general")])).await;
+    assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
+    let reply = set_sources(&vta, READER, json!([source("general")])).await;
+    assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
+    let refused = vta
+        .audit
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|r| r.action == "task.refused")
+        .cloned()
+        .expect("a task.refused row");
+    assert_eq!(
+        refused.resource.as_deref(),
+        Some(uris::TASK_HCP_CONTEXT_SOURCES_SET_0_1)
+    );
+    assert!(
+        vta.state
+            .hcp
+            .stores
+            .context_sources()
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    assert!(code(&set_sources(&vta, ADMIN, json!([source("general")])).await).is_none());
+    let read = get_sources(&vta, OTHER_ADMIN).await;
+    assert!(code(&read).is_none(), "{read}");
+    assert_eq!(read["payload"]["sources"], json!([source("general")]));
+    assert_eq!(
+        code(&get_sources(&vta, READER).await),
+        Some("permissionDenied")
+    );
+}
+
+/// A memory put in `general`, recorded as written by `writer` (unknown when
+/// `None`).
+async fn put_as(vta: &Vta, key: &str, writer: Option<String>) {
+    let (ks, locks) = (&vta.state.memory_ks, &vta.state.memory_locks);
+    match writer {
+        Some(w) => {
+            crate::operations::memory::put_by(ks, locks, "general", key, "v", None, &w).await
+        }
+        None => crate::operations::memory::put(ks, locks, "general", key, "v", None).await,
+    }
+    .unwrap();
+}
+
+/// Design §4.2, §5: classification by the longest prefix, `credential/` never
+/// an entry whatever the setting says (a provider exclusion, trust-tasks-tf
+/// #1504), excluded prefixes left out, and only the
+/// Management Client's writes disclosable (an agent's, and an unknown
+/// writer's, withheld as model-inferred).
+#[tokio::test]
+async fn hcp_context_items_classify_and_withhold() {
+    let vta = vta().await;
+    with_contexts(&vta, &["general"]).await;
+    vta.state.config.write().await.hcp.management_client = Some(did(ADMIN));
+    // No exclusion of `credential/` in the setting: the provider's applies.
+    assert!(code(&set_sources(&vta, ADMIN, json!([source("general")])).await).is_none());
+    put_as(&vta, "user/health/allergy", Some(did(ADMIN))).await;
+    put_as(&vta, "user/tz", Some(did(AGENT))).await;
+    put_as(&vta, "project/move", None).await;
+    put_as(&vta, "credential/github", Some(did(ADMIN))).await;
+    put_as(&vta, "archive/old", Some(did(ADMIN))).await;
+    put_as(&vta, "misc", Some(did(ADMIN))).await;
+
+    let items = crate::operations::hcp::context_items(
+        &vta.state.memory_ks,
+        &vta.state.hcp.stores,
+        Some(&did(ADMIN)),
+    )
+    .await
+    .unwrap();
+    let by_key = |k: &str| items.iter().find(|i| i.key == k);
+    assert!(by_key("credential/github").is_none());
+    assert!(by_key("archive/old").is_none());
+    let allergy = by_key("user/health/allergy").unwrap();
+    assert_eq!(allergy.category, "health_context");
+    assert!(allergy.disclosable());
+    let tz = by_key("user/tz").unwrap();
+    assert_eq!(tz.category, "general_preferences");
+    assert!(!tz.disclosable(), "an agent's write is withheld");
+    let project = by_key("project/move").unwrap();
+    assert_eq!(project.category, "goals_and_constraints");
+    assert!(!project.disclosable(), "an unknown writer is withheld");
+    assert_eq!(by_key("misc").unwrap().category, "general_preferences");
+    assert_eq!(items.len(), 4);
+}

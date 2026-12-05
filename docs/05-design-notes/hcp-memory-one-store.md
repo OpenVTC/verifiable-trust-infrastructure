@@ -1,6 +1,9 @@
 # HCP over agent memory: one store
 
-**Status:** accepted 2026-12-05; nothing here is built yet. It reverses
+**Status:** accepted 2026-12-05. Phase 1 (writer records) and the setting
+of phase 2 (`hcp/context-sources/{set,get}/0.1`, with classification and the
+provider exclusions) are built; the sidecar, the one write path and HCP reads
+from items are not. It reverses
 [hcp.md](hcp.md) decision 24 ("`vta/memory/*` stays beside HCP in V0; a bridge
 is deferred") and settles the item [hcp-plan.md](hcp-plan.md) §8 left open. The
 questions in §10 are still open, several of them Keyring's to answer.
@@ -173,8 +176,19 @@ map, supplied by Keyring and stored with the HCP context, settles both:
 preference/  -> general_preferences
 contact/     -> contacts
 health/      -> health
+archive/     (excluded by the person)
+credential/  (always excluded by the VTA)
 (default)    -> general_preferences
 ```
+
+`archive/` is an exclusion the person sets. `credential/` is a **provider
+exclusion**: the VTA keeps it out of HCP whatever the setting says, because
+agents keep credential material there that is not the person's context to
+share. It is a constant in the VTA
+(`vta_hcp::context_sources::PROVIDER_EXCLUDED_PREFIXES`), applied first when an
+item is classified, failing closed. `hcp/context-sources/get` reports it as
+`providerExcludedPrefixes`, and a set mapping a prefix under it is refused
+`prefixExcluded` with `excludedBy: provider` (trust-tasks-tf #1504).
 
 - **A plain `vta/memory/put`** takes the category of the longest matching key
   prefix, or the default. It is recorded in the sidecar at creation. A later
@@ -185,6 +199,10 @@ health/      -> health
 
 **Keyring supplies:** the map and the default category. The categories must be
 ones the VTA's HCP policy accepts.
+
+The setting is `hcp/context-sources/set/0.1` (trust-tasks-tf #1503, #1504),
+from the Management Client in effect only, stored in `hcp_directives`
+(`ctxsrc:setting`, backed up) with the signed request.
 
 ## 5. Provenance: the condition
 
@@ -346,3 +364,17 @@ Each surface keeps its own gate, and neither widens the other.
 7. **Writer records on items written before phase 1**: treated as
    model-inferred (§5) unless the person adopts them. Should Keyring offer a
    one-time "adopt all" for items it can show the person wrote?
+8. **Excluded prefixes** (decided): the person's own (`archive/` in the
+   examples) and the VTA's provider exclusions (`credential/`, always), which
+   no setting can lower.
+9. **Who counts as the person.** Today only the single Management Client DID
+   does. A second admin key of the same person does **not**: its writes are
+   model-inferred and withheld, like an agent's. Proposed, awaiting Keyring's
+   confirmation: a **Management Client key list**, each new device's key added
+   by the current Management Client, so that writes made by an earlier key of
+   the person stay person-declared after a phone change.
+10. **Current versus historic Management Client.** Provenance is judged
+    against the Management Client in effect *now*, not the one in effect when
+    the version was written. So a phone change (a new Management Client DID)
+    demotes every earlier person-declared write to model-inferred, withheld
+    until re-adopted, until the key list in question 9 exists.

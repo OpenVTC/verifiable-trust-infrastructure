@@ -218,6 +218,24 @@ pub async fn get_many(
     app_state::get_many(ks, context_id, NAMESPACE, keys, include_deleted).await
 }
 
+/// The recorded writer of each `(key, version)` in `context_id`, in order:
+/// the DID authenticated as the caller of the write that produced that
+/// version, or `None` where none was recorded (written before writers were
+/// recorded, restored from an older backup, or rewritten since it was read).
+/// What `vta/memory/list` 0.4 and `get` 0.3 return as `writer`.
+pub async fn writers(
+    ks: &KeyspaceHandle,
+    context_id: &str,
+    items: &[(&str, u64)],
+) -> Result<Vec<Option<String>>, AppStateError> {
+    check_context(context_id)?;
+    let mut out = Vec::with_capacity(items.len());
+    for (key, version) in items {
+        out.push(app_state::stored_writer_at(ks, context_id, NAMESPACE, key, *version).await?);
+    }
+    Ok(out)
+}
+
 /// Every live item in `context_id`, in key order — what `vta/memory/list/0.1`
 /// returns, which has no paging.
 pub async fn list_all_live(

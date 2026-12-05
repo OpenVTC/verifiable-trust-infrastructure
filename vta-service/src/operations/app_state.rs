@@ -475,6 +475,23 @@ async fn read_record(
     }
 }
 
+/// The stored writer of `(context_id, namespace, key)` when its current
+/// version or tombstone is still `version`: `None` when there is no record, it
+/// has been rewritten since, or its writer is unknown. A reader that listed a
+/// version never attributes it to a later version's writer.
+pub(crate) async fn stored_writer_at(
+    ks: &KeyspaceHandle,
+    context_id: &str,
+    namespace: &str,
+    key: &str,
+    version: u64,
+) -> Result<Option<String>, AppStateError> {
+    Ok(read_record(ks, context_id, namespace, key)
+        .await?
+        .filter(|r| r.version == version)
+        .and_then(|r| r.writer))
+}
+
 /// The stored writer of `(context_id, namespace, key)`'s current version or
 /// tombstone: `None` when there is no record, `Some(None)` when it was written
 /// by an unknown writer.
