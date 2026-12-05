@@ -10,7 +10,8 @@
 //!   grant — a raw hardware key (phone) or a WebAuthn passkey with UV (browser
 //!   plugin) — and never twice for one grant `id`.
 //! - A UV key is enrolled on `device/register` and replaced on
-//!   `device/heartbeat`, both by the device's transport key.
+//!   `device/heartbeat`, both by the device's transport key; a replacement
+//!   also needs the current UV key's approval of the new one.
 
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
 use affinidi_secrets_resolver::secrets::Secret;
@@ -22,6 +23,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use vta_service::operations::device::uv_key_change_digest;
 use vta_service::operations::uv_pin::pin_signing_key;
 use vta_service::operations::vault::oob_sign_in::grant_digest;
 use vta_service::test_support::{
@@ -334,6 +336,19 @@ async fn passkey_decision_by(
     user_verified: bool,
 ) -> Value {
     let digest = grant_digest(grant).unwrap();
+    passkey_decision_over(app, device, auth, &digest, user_verified).await
+}
+
+/// A passkey decision over `digest`, issued and signed by the transport key of
+/// `device`, carrying `auth`'s assertion.
+async fn passkey_decision_over(
+    app: &App,
+    device: u8,
+    auth: &SoftAuthenticator,
+    digest: &str,
+    user_verified: bool,
+) -> Value {
+    let digest = digest.to_string();
     // Chrome signs an extension's assertion over SHA-256 of its origin
     // (`chrome-extension://<id>`), not of the bare id it passed as `rpId`.
     let a = auth.assert(
@@ -363,6 +378,40 @@ async fn passkey_decision_by(
         Some(evidence),
     )
     .await
+}
+
+/// A decision by which `signer` (the current UV key, or for a passkey the
+/// transport key) approves replacing the UV key with `new_key`.
+async fn change_decision(
+    app: &App,
+    issuer: &str,
+    signer: &Secret,
+    new_key: &Value,
+    evidence: Option<Value>,
+) -> Value {
+    let digest = uv_key_change_digest(new_key).unwrap();
+    decision(app, issuer, signer, &digest, evidence).await
+}
+
+/// A heartbeat payload replacing the UV key with `new_key`, approved by
+/// `decision`.
+fn replace_uv_key(new_key: &Value, decision: Value) -> Value {
+    json!({ "ext": {
+        "org.openvtc.uv-key": new_key,
+        "org.openvtc.uv-key-change": { "decision": decision },
+    } })
+}
+
+async fn audit_text(app: &App) -> String {
+    app.ctx
+        .state
+        .audit_ks
+        .prefix_iter_raw(Vec::new())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(_, v)| String::from_utf8_lossy(&v).into_owned())
+        .collect()
 }
 
 async fn sign(app: &App, envelope: &Value, decision: Option<Value>) -> (StatusCode, Value) {
@@ -660,14 +709,61 @@ async fn the_device_replaces_its_uv_key_on_heartbeat() {
     let old = hardware_key(0x58);
     let new = hardware_key(0x59);
     let app = app_with_hardware(&old).await;
+    let new_key = hardware_enrolment(&new.0);
 
-    let (status, body) = call(
+    // The transport key alone cannot replace the second factor: a copied
+    // profile holds it.
+    let (_, b) = call(
         &app,
         HEARTBEAT,
-        json!({ "ext": { "org.openvtc.uv-key": hardware_enrolment(&new.0) } }),
+        json!({ "ext": { "org.openvtc.uv-key": new_key } }),
     )
     .await;
+    assert!(b.to_string().contains("uvKeyChangeProofRequired"), "{b}");
+    // Nor a decision by the new key, by the transport key, or by the old key
+    // for another new key.
+    for d in [
+        change_decision(&app, &new.0, &new.1, &new_key, None).await,
+        change_decision(
+            &app,
+            &did_for_seed(DEVICE_SEED).0,
+            &transport_secret(DEVICE_SEED),
+            &new_key,
+            None,
+        )
+        .await,
+        change_decision(
+            &app,
+            &old.0,
+            &old.1,
+            &hardware_enrolment(&hardware_key(0x5a).0),
+            None,
+        )
+        .await,
+    ] {
+        let (_, b) = call(&app, HEARTBEAT, replace_uv_key(&new_key, d)).await;
+        assert!(b.to_string().contains("uvKeyChangeProofInvalid"), "{b}");
+    }
+    // A decision for a grant is not a decision for a key change.
+    let g = grant(&app);
+    let d = hardware_decision(&app, &old, &g).await;
+    let (_, b) = call(&app, HEARTBEAT, replace_uv_key(&new_key, d)).await;
+    assert!(b.to_string().contains("uvKeyChangeProofInvalid"), "{b}");
+    // The old key still approves: nothing was replaced.
+    let d = hardware_decision(&app, &old, &g).await;
+    let (s, b) = sign(&app, &g, Some(d)).await;
+    assert_signed(s, &b, "assertionMethod");
+
+    // The current key's approval replaces it.
+    let d = change_decision(&app, &old.0, &old.1, &new_key, None).await;
+    let (status, body) = call(&app, HEARTBEAT, replace_uv_key(&new_key, d)).await;
     assert_eq!(status, StatusCode::OK, "heartbeat: {body}");
+    let audit = audit_text(&app).await;
+    assert!(
+        audit.contains("device.uv-key.replace"),
+        "replacement audited"
+    );
+    assert!(audit.contains("denied"), "refused replacements audited");
 
     let g = grant(&app);
     let d = hardware_decision(&app, &old, &g).await;
@@ -931,15 +1027,21 @@ async fn each_devices_uv_key_approves_grants_for_that_device_only() {
     let (s, b) = sign_as_device(app, &m.browser_b, &g, Some(d)).await;
     assert_signed(s, &b, "assertionMethod");
 
-    // Replacing B's UV key on heartbeat leaves A's and the phone's alone.
+    // Replacing B's UV key on heartbeat leaves A's and the phone's alone. The
+    // replacement is approved by B's current passkey, with UV — and only that:
+    // A's passkey, or B's without UV, approves nothing.
     let auth_b2 = SoftAuthenticator::new(0x94);
-    let (s, b) = call_as(
-        app,
-        &m.browser_b,
-        HEARTBEAT,
-        json!({ "ext": { "org.openvtc.uv-key": passkey_enrolment(&auth_b2) } }),
-    )
-    .await;
+    let new_key = passkey_enrolment(&auth_b2);
+    let digest = uv_key_change_digest(&new_key).unwrap();
+    for d in [
+        passkey_decision_over(app, BROWSER_B, &m.auth_a, &digest, true).await,
+        passkey_decision_over(app, BROWSER_B, &m.auth_b, &digest, false).await,
+    ] {
+        let (_, b) = call_as(app, &m.browser_b, HEARTBEAT, replace_uv_key(&new_key, d)).await;
+        assert!(b.to_string().contains("uvKeyChangeProofInvalid"), "{b}");
+    }
+    let d = passkey_decision_over(app, BROWSER_B, &m.auth_b, &digest, true).await;
+    let (s, b) = call_as(app, &m.browser_b, HEARTBEAT, replace_uv_key(&new_key, d)).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_device_signs_in(&m, &m.browser_a).await;
     assert_device_signs_in(&m, &m.phone).await;
@@ -1485,13 +1587,19 @@ async fn replacing_a_pin_needs_the_current_pin() {
     let (s, b) = sign(&app, &g, Some(d)).await;
     assert_signed(s, &b, "assertionMethod");
 
-    // Replacing a key of another kind needs nothing extra, as before.
-    let (s, b) = call(
+    // Replacing a key of another kind needs that key's own approval too: the
+    // transport key alone no longer swaps a second factor (the copied-profile
+    // attack this kind exists to withstand).
+    let pin_key = pin_enrolment(&OTHER_K);
+    let (_, b) = call(
         &app,
         HEARTBEAT,
-        json!({ "ext": { "org.openvtc.uv-key": pin_enrolment(&OTHER_K) } }),
+        json!({ "ext": { "org.openvtc.uv-key": pin_key } }),
     )
     .await;
+    assert!(b.to_string().contains("uvKeyChangeProofRequired"), "{b}");
+    let d = change_decision(&app, &uv.0, &uv.1, &pin_key, None).await;
+    let (s, b) = call(&app, HEARTBEAT, replace_uv_key(&pin_key, d)).await;
     assert_eq!(s, StatusCode::OK, "{b}");
 }
 
@@ -1661,6 +1769,36 @@ async fn a_remote_approver_must_be_a_phone_the_operator_named() {
     let own = find(&b, "org.openvtc.uv-key").expect("summary");
     assert_eq!(own["kind"], "remoteApprover", "{b}");
     assert_eq!(own["approver"], phone.did(), "{b}");
+}
+
+/// A `remoteApprover` key is replaced only with the phone's approval: the
+/// browser cannot drop the phone and approve its own sign-ins.
+#[tokio::test]
+async fn a_remote_approver_is_replaced_only_with_the_phones_approval() {
+    let (app, phone) = browser_and_phone().await;
+    let (s, b) = enrol_remote(&app, &phone.did()).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    let own = prf_sealed_key(0x6a);
+    let new_key = prf_sealed_enrolment(&own.0);
+    let (_, b) = call(
+        &app,
+        HEARTBEAT,
+        json!({ "ext": { "org.openvtc.uv-key": new_key } }),
+    )
+    .await;
+    assert!(b.to_string().contains("uvKeyChangeProofRequired"), "{b}");
+    for (issuer, signer) in [
+        (own.0.clone(), own.1.clone()),
+        (did_for_seed(DEVICE_SEED).0, transport_secret(DEVICE_SEED)),
+    ] {
+        let d = change_decision(&app, &issuer, &signer, &new_key, None).await;
+        let (_, b) = call(&app, HEARTBEAT, replace_uv_key(&new_key, d)).await;
+        assert!(b.to_string().contains("uvKeyChangeProofInvalid"), "{b}");
+    }
+    let d = change_decision(&app, &phone.did(), &transport_secret(PHONE), &new_key, None).await;
+    let (s, b) = call(&app, HEARTBEAT, replace_uv_key(&new_key, d)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
 }
 
 #[tokio::test]
@@ -1957,4 +2095,323 @@ async fn keys_sign_document_does_not_sign_a_grant_or_a_key_authorization() {
         );
         assert!(text.contains("permissionDenied"), "{text}");
     }
+}
+
+// ─── Remote UV key change: the phone approves replacing itself ──────────────
+
+/// A heartbeat asking to replace a `remoteApprover` key with `new_key` by the
+/// phone's remotely-asked approval.
+async fn remote_change(app: &App, new_key: &Value) -> (StatusCode, Value) {
+    call(
+        app,
+        HEARTBEAT,
+        json!({ "ext": {
+            "org.openvtc.uv-key": new_key,
+            "org.openvtc.uv-key-change": { "remote": true },
+        } }),
+    )
+    .await
+}
+
+/// The key-change requests the VTA raised.
+async fn key_changes_raised(app: &App) -> Vec<vti_common::task_consent::PendingTaskConsent> {
+    raised(app)
+        .await
+        .into_iter()
+        .filter(|p| p.approver_set == "org.openvtc.uv-key-change")
+        .collect()
+}
+
+/// The phone's decision over `digest` (as the iOS app builds it: challenge
+/// and payloadDigest both the key-change digest), signed and addressed to the
+/// VTA. Returned whole so a test can send it again.
+fn phone_change_decision(app: &App, digest: &str, answer: &str) -> Value {
+    signed_doc(
+        PHONE,
+        DECISION,
+        json!({ "challenge": digest, "payloadDigest": digest, "decision": answer }),
+        &app.vta_did,
+    )
+}
+
+/// The kind of the browser's UV key as stored.
+async fn uv_kind(app: &App) -> String {
+    let row = acl_row(app, &did_for_seed(DEVICE_SEED).0).await;
+    let key = row.device.and_then(|d| d.uv_key).expect("a UV key");
+    serde_json::to_value(&key.enrolment).unwrap()["kind"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// A browser enrolled with the phone as its `remoteApprover`.
+async fn remote_browser() -> (App, Device) {
+    let (app, phone) = browser_and_phone().await;
+    let (s, b) = enrol_remote(&app, &phone.did()).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    (app, phone)
+}
+
+#[tokio::test]
+async fn a_remote_approver_is_replaced_after_the_phone_approves_remotely() {
+    let (app, phone) = remote_browser().await;
+    let own = prf_sealed_key(0x6b);
+    let new_key = prf_sealed_enrolment(&own.0);
+    let digest = uv_key_change_digest(&new_key).unwrap();
+
+    // Asked once; a poll re-reads the same request.
+    let (s, b) = remote_change(&app, &new_key).await;
+    assert_ne!(s, StatusCode::OK, "{b}");
+    assert!(b.to_string().contains("device:uvKeyChangePending"), "{b}");
+    let code = find(&b, "matchCode")
+        .and_then(Value::as_str)
+        .expect("code")
+        .to_string();
+    assert_eq!(
+        code,
+        vta_sdk::task_consent::match_code(&digest).unwrap(),
+        "{b}"
+    );
+    let (_, b) = remote_change(&app, &new_key).await;
+    assert_eq!(find(&b, "matchCode"), Some(&json!(code)), "{b}");
+    let pending = key_changes_raised(&app).await;
+    assert_eq!(pending.len(), 1);
+    let p = &pending[0];
+    assert_eq!(
+        p.challenge, digest,
+        "challenge is the unsalted key-change digest"
+    );
+    assert_eq!(
+        p.wire_digest, digest,
+        "payloadDigest is the unsalted key-change digest"
+    );
+    assert_eq!(p.bound_approver.as_deref(), Some(phone.did().as_str()));
+    // Still the old key until the phone answers.
+    assert_eq!(uv_kind(&app).await, "remoteApprover");
+
+    let d = phone_change_decision(&app, &digest, "approve");
+    let (s, b) = post(&app, &phone.token, &d).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(find(&b, "status"), Some(&json!("granted")), "{b}");
+    assert!(key_changes_raised(&app).await.is_empty());
+
+    let (s, b) = remote_change(&app, &new_key).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let own_summary = find(&b, "org.openvtc.uv-key").expect("summary");
+    assert_eq!(own_summary["kind"], "prfSealedKey", "{b}");
+    let audit = audit_text(&app).await;
+    assert!(
+        audit.contains("device.uv-key.replace"),
+        "the replacement is audited"
+    );
+}
+
+#[tokio::test]
+async fn a_declined_remote_key_change_stays_declined() {
+    let (app, phone) = remote_browser().await;
+    let new_key = prf_sealed_enrolment(&prf_sealed_key(0x6c).0);
+    let digest = uv_key_change_digest(&new_key).unwrap();
+    let (_, b) = remote_change(&app, &new_key).await;
+    assert!(b.to_string().contains("uvKeyChangePending"), "{b}");
+    let (s, b) = post(
+        &app,
+        &phone.token,
+        &phone_change_decision(&app, &digest, "deny"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    for _ in 0..2 {
+        let (s, b) = remote_change(&app, &new_key).await;
+        assert_ne!(s, StatusCode::OK, "{b}");
+        assert!(b.to_string().contains("device:uvKeyChangeDeclined"), "{b}");
+    }
+    assert!(
+        key_changes_raised(&app).await.is_empty(),
+        "a decline does not re-ask"
+    );
+    assert_eq!(uv_kind(&app).await, "remoteApprover");
+}
+
+#[tokio::test]
+async fn a_remote_key_change_decision_is_spent_once() {
+    let (app, phone) = remote_browser().await;
+    // Re-enrolling the same phone keeps it the approver, so the same
+    // decision would verify again if it were not spent.
+    let same = remote_enrolment(&phone.did());
+    let digest = uv_key_change_digest(&same).unwrap();
+    let (_, b) = remote_change(&app, &same).await;
+    assert!(b.to_string().contains("uvKeyChangePending"), "{b}");
+    let d = phone_change_decision(&app, &digest, "approve");
+    let (s, b) = post(&app, &phone.token, &d).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = remote_change(&app, &same).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    // The same signed decision, inline: already used.
+    let (s, b) = call(&app, HEARTBEAT, replace_uv_key(&same, d.clone())).await;
+    assert_ne!(s, StatusCode::OK, "{b}");
+    assert!(b.to_string().contains("uvKeyChangeProofInvalid"), "{b}");
+    // …or sent to the decision handler again: the spine's duplicate-id
+    // record answers it without running it, so nothing is stored to spend.
+    let _ = post(&app, &phone.token, &d).await;
+    assert!(
+        app.ctx
+            .state
+            .task_consent_ks
+            .prefix_iter_raw("bdecision:")
+            .await
+            .unwrap()
+            .is_empty(),
+        "a re-sent decision leaves nothing to present"
+    );
+    // …and the remote poll finds nothing left to spend.
+    let (s, b) = remote_change(&app, &same).await;
+    assert_ne!(s, StatusCode::OK, "{b}");
+    assert!(b.to_string().contains("uvKeyChangeExpired"), "{b}");
+}
+
+#[tokio::test]
+async fn a_remote_approval_applies_only_to_the_enrolment_it_names() {
+    let (app, phone) = remote_browser().await;
+    let key_a = prf_sealed_enrolment(&prf_sealed_key(0x6d).0);
+    let key_b = prf_sealed_enrolment(&prf_sealed_key(0x6e).0);
+    let digest_a = uv_key_change_digest(&key_a).unwrap();
+    let digest_b = uv_key_change_digest(&key_b).unwrap();
+    let (_, b) = remote_change(&app, &key_a).await;
+    assert!(b.to_string().contains("uvKeyChangePending"), "{b}");
+
+    // A decision over another key's digest names no request.
+    let (s, b) = post(
+        &app,
+        &phone.token,
+        &phone_change_decision(&app, &digest_b, "approve"),
+    )
+    .await;
+    assert!(
+        s != StatusCode::OK && b.to_string().contains("noPending"),
+        "{s} {b}"
+    );
+    // A decision whose challenge and digest disagree is refused.
+    let crossed = signed_doc(
+        PHONE,
+        DECISION,
+        json!({ "challenge": digest_b, "payloadDigest": digest_a, "decision": "approve" }),
+        &app.vta_did,
+    );
+    let (s, b) = post(&app, &phone.token, &crossed).await;
+    assert_ne!(s, StatusCode::OK, "{b}");
+
+    // The phone approves A; the browser presents B: B is only asked for.
+    let (s, b) = post(
+        &app,
+        &phone.token,
+        &phone_change_decision(&app, &digest_a, "approve"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = remote_change(&app, &key_b).await;
+    assert_ne!(s, StatusCode::OK, "{b}");
+    assert!(b.to_string().contains("uvKeyChangePending"), "{b}");
+    // A applies.
+    let (s, b) = remote_change(&app, &key_a).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        find(&b, "org.openvtc.uv-key").unwrap()["kind"],
+        "prfSealedKey",
+        "{b}"
+    );
+}
+
+#[tokio::test]
+async fn only_the_enrolled_phone_answers_a_remote_key_change() {
+    let (app, _phone) = remote_browser().await;
+    let new_key = prf_sealed_enrolment(&prf_sealed_key(0x6f).0);
+    let digest = uv_key_change_digest(&new_key).unwrap();
+    let (_, b) = remote_change(&app, &new_key).await;
+    assert!(b.to_string().contains("uvKeyChangePending"), "{b}");
+    let intruder = device(&app, BROWSER_A, Some("browser"), "Other browser", None).await;
+    let d = signed_doc(
+        BROWSER_A,
+        DECISION,
+        json!({ "challenge": digest, "payloadDigest": digest, "decision": "approve" }),
+        &app.vta_did,
+    );
+    let (s, b) = post(&app, &intruder.token, &d).await;
+    assert!(
+        s != StatusCode::OK && b.to_string().contains("not a member"),
+        "{s} {b}"
+    );
+    let (s, b) = remote_change(&app, &new_key).await;
+    assert_ne!(s, StatusCode::OK, "{b}");
+    assert!(b.to_string().contains("uvKeyChangePending"), "{b}");
+}
+
+#[tokio::test]
+async fn an_unanswered_or_uncollected_remote_key_change_expires() {
+    let (app, phone) = remote_browser().await;
+    let new_key = prf_sealed_enrolment(&prf_sealed_key(0x70).0);
+    let digest = uv_key_change_digest(&new_key).unwrap();
+    let (_, b) = remote_change(&app, &new_key).await;
+    assert!(b.to_string().contains("uvKeyChangePending"), "{b}");
+    let mut p = key_changes_raised(&app).await.remove(0);
+    p.expires_at = now_secs() as u64 - 1;
+    app.ctx
+        .state
+        .task_consent_ks
+        .insert(format!("pending:{}", p.digest), &p)
+        .await
+        .unwrap();
+    let (s, b) = remote_change(&app, &new_key).await;
+    assert_ne!(s, StatusCode::OK, "{b}");
+    assert!(b.to_string().contains("device:uvKeyChangeExpired"), "{b}");
+    let (s, b) = post(
+        &app,
+        &phone.token,
+        &phone_change_decision(&app, &digest, "approve"),
+    )
+    .await;
+    assert!(
+        s != StatusCode::OK && b.to_string().contains("noPending"),
+        "{s} {b}"
+    );
+
+    // A decision the browser never collected lapses too.
+    let other = prf_sealed_enrolment(&prf_sealed_key(0x71).0);
+    let other_digest = uv_key_change_digest(&other).unwrap();
+    let (_, b) = remote_change(&app, &other).await;
+    assert!(b.to_string().contains("uvKeyChangePending"), "{b}");
+    let (s, b) = post(
+        &app,
+        &phone.token,
+        &phone_change_decision(&app, &other_digest, "approve"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let ks = &app.ctx.state.task_consent_ks;
+    for (key, value) in ks.prefix_iter_raw("bdecision:").await.unwrap() {
+        let mut d: vti_common::task_consent::BoundDecision =
+            serde_json::from_slice(&value).unwrap();
+        d.keep_until = now_secs() as u64 - 1;
+        ks.insert(key, &d).await.unwrap();
+    }
+    let (s, b) = remote_change(&app, &other).await;
+    assert_ne!(s, StatusCode::OK, "{b}");
+    assert!(b.to_string().contains("device:uvKeyChangeExpired"), "{b}");
+    assert_eq!(uv_kind(&app).await, "remoteApprover");
+}
+
+#[tokio::test]
+async fn a_device_has_a_bounded_number_of_remote_key_changes_in_flight() {
+    let (app, _phone) = remote_browser().await;
+    for (i, seed) in [0x72u8, 0x73, 0x74].into_iter().enumerate() {
+        let key = prf_sealed_enrolment(&prf_sealed_key(seed).0);
+        let (_, b) = remote_change(&app, &key).await;
+        let want = if i < 2 {
+            "uvKeyChangePending"
+        } else {
+            "uvKeyChangeTooMany"
+        };
+        assert!(b.to_string().contains(want), "#{i}: {b}");
+    }
+    assert_eq!(key_changes_raised(&app).await.len(), 2);
 }

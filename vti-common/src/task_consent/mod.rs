@@ -22,6 +22,11 @@
 //! - [`TaskConsentGrant`] (`grant:<digest>:<requester>`) — a completed
 //!   authorization the re-submitting requester consumes single-use.
 //!
+//! A request bound to one approver also leaves a [`BoundRequestMark`]
+//! (`bound:<digest>:<requester>`) and, when its approval is the approver's own
+//! document rather than a grant, a [`BoundDecision`]
+//! (`bdecision:<digest>:<requester>`), taken single-use.
+//!
 //! This mirrors the step-up "reject → approve → re-submit" loop, but the
 //! authorization is bound to the payload digest rather than the session.
 //!
@@ -44,6 +49,7 @@ const PENDING_PREFIX: &[u8] = b"pending:";
 const GRANT_PREFIX: &[u8] = b"grant:";
 const WIRE_INDEX_PREFIX: &[u8] = b"wire:";
 const BOUND_MARK_PREFIX: &[u8] = b"bound:";
+const BOUND_DECISION_PREFIX: &[u8] = b"bdecision:";
 
 /// Domain-separation tag: keeps these digests from colliding with any other
 /// SHA-256 over a canonical payload elsewhere in the system.
@@ -311,6 +317,16 @@ fn bound_mark_key(requester_did: &str, digest: &str) -> Vec<u8> {
     .concat()
 }
 
+fn bound_decision_key(requester_did: &str, digest: &str) -> Vec<u8> {
+    [
+        BOUND_DECISION_PREFIX,
+        digest.as_bytes(),
+        b":",
+        requester_did.as_bytes(),
+    ]
+    .concat()
+}
+
 fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, AppError> {
     serde_json::from_slice(bytes)
         .map_err(|e| AppError::Internal(format!("task-consent decode: {e}")))
@@ -519,6 +535,22 @@ pub async fn sweep_expired(ks: &KeyspaceHandle, now: u64) -> Result<usize, AppEr
         }
     }
 
+    for (key, value) in ks.prefix_iter_raw("bdecision:").await? {
+        match serde_json::from_slice::<BoundDecision>(&value) {
+            Ok(d) if d.keep_until <= now => {
+                let mut batch = Batch::new();
+                batch.require_unchanged(key.clone(), value).remove(key);
+                if ks.apply_batch(batch).await?.is_applied() {
+                    pruned += 1;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(error = %e, "task-consent sweeper: unreadable bound decision")
+            }
+        }
+    }
+
     for (key, value) in ks.prefix_iter_raw("grant:").await? {
         match serde_json::from_slice::<TaskConsentGrant>(&value) {
             Ok(g) if g.expires_at <= now => {
@@ -602,9 +634,15 @@ pub async fn store_bound_pending(
     };
     let mark_key = bound_mark_key(&p.requester_did, &p.digest);
     let mut batch = Batch::new();
+    // The wire index must be free too. A bound request's wire digest is not
+    // always salted (a UV key change binds the approver's decision to the
+    // digest of the new key itself), so two requesters could otherwise raise
+    // requests under one wire digest, and a decision meant for one would
+    // resolve to the other's request.
     batch
         .require_absent(mark_key.clone())
         .require_absent(pending_key(&p.digest))
+        .require_absent(wire_index_key(&p.wire_digest))
         .insert(mark_key, &mark)?
         .insert(pending_key(&p.digest), p)?;
     batch.insert_raw(wire_index_key(&p.wire_digest), p.digest.as_bytes().to_vec());
@@ -657,6 +695,134 @@ pub async fn discard_bound_pending(
         .remove(bound_mark_key(&p.requester_did, &p.digest));
     ks.apply_batch(batch).await?;
     Ok(())
+}
+
+/// Clear the mark of a bound request that lapsed unanswered, so it may be
+/// raised again: only while the mark is still the one read, not denied, and
+/// its request expired at or before `lapsed_before` — and only while no
+/// pending is stored for it. Returns whether the mark was cleared.
+///
+/// For a requester that may reasonably ask the same question again after a
+/// lapse (a UV key change, whose digest is fixed by the new key). A denied
+/// mark is never cleared here: a decline holds until the sweeper removes it.
+pub async fn clear_lapsed_bound_mark(
+    ks: &KeyspaceHandle,
+    requester_did: &str,
+    digest: &str,
+    lapsed_before: u64,
+) -> Result<bool, AppError> {
+    let key = bound_mark_key(requester_did, digest);
+    let Some(raw) = ks.get_raw(key.clone()).await? else {
+        return Ok(false);
+    };
+    let mark: BoundRequestMark = decode(&raw)?;
+    if mark.denied || mark.expires_at > lapsed_before {
+        return Ok(false);
+    }
+    let mut batch = Batch::new();
+    batch
+        .require_unchanged(key.clone(), raw)
+        .require_absent(pending_key(digest))
+        .remove(key);
+    Ok(ks.apply_batch(batch).await?.is_applied())
+}
+
+/// How many live requests bound to an approver `requester_did` has open under
+/// `approver_set` — for a node that bounds how many questions one requester
+/// may have in flight at once.
+pub async fn live_bound_pendings(
+    ks: &KeyspaceHandle,
+    requester_did: &str,
+    approver_set: &str,
+    now: u64,
+) -> Result<usize, AppError> {
+    let mut n = 0usize;
+    for (_, value) in ks.prefix_iter_raw("pending:").await? {
+        let Ok(p) = serde_json::from_slice::<PendingTaskConsent>(&value) else {
+            continue;
+        };
+        if p.expires_at > now
+            && p.bound_approver.is_some()
+            && p.requester_did == requester_did
+            && p.approver_set == approver_set
+        {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+// ── Bound decisions ────────────────────────────────────────────────────────
+
+/// A bound approver's whole signed decision, kept for its requester to
+/// present: for a request whose approval is not a grant the node mints but
+/// the approver's own document, verified again where it is used (a UV key
+/// change: the phone's decision is the proof the heartbeat checks).
+///
+/// Keyed by `(requester, digest)`; taken single-use by
+/// [`take_bound_decision`] and swept after `keep_until`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BoundDecision {
+    /// Internal digest of the request it answers.
+    pub digest: String,
+    pub requester_did: String,
+    /// The proven signer: the request's bound approver.
+    pub approver: String,
+    /// The decision document as received, proof included.
+    pub decision: serde_json::Value,
+    /// When it stops being presentable (unix seconds).
+    pub keep_until: u64,
+}
+
+/// Record the bound approver's approval of `p` as its decision document:
+/// remove the pending and its wire index and store `decision`, as one store
+/// batch that applies only while the pending is still stored. `false` means a
+/// concurrent decision resolved it first, as for [`deny_bound_pending`].
+pub async fn approve_bound_pending_with_decision(
+    ks: &KeyspaceHandle,
+    p: &PendingTaskConsent,
+    approver: &str,
+    decision: serde_json::Value,
+    keep_until: u64,
+) -> Result<bool, AppError> {
+    let record = BoundDecision {
+        digest: p.digest.clone(),
+        requester_did: p.requester_did.clone(),
+        approver: approver.to_string(),
+        decision,
+        keep_until,
+    };
+    let mut batch = Batch::new();
+    batch
+        .require_present(pending_key(&p.digest))
+        .remove(pending_key(&p.digest))
+        .remove(wire_index_key(&p.wire_digest))
+        .insert(bound_decision_key(&p.requester_did, &p.digest), &record)?;
+    Ok(ks.apply_batch(batch).await?.is_applied())
+}
+
+/// Take the decision stored for `(requester, digest)` — single-use: the read
+/// and the removal are one atomic take, so of two callers racing on one
+/// decision exactly one receives it. An expired one is removed and reads as
+/// absent.
+pub async fn take_bound_decision(
+    ks: &KeyspaceHandle,
+    requester_did: &str,
+    digest: &str,
+    now: u64,
+) -> Result<Option<BoundDecision>, AppError> {
+    let Some(bytes) = ks
+        .take_raw(bound_decision_key(requester_did, digest))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let d: BoundDecision = decode(&bytes)?;
+    if d.keep_until <= now || d.requester_did != requester_did || d.digest != digest {
+        return Ok(None);
+    }
+    Ok(Some(d))
 }
 
 // ── Grant ──────────────────────────────────────────────────────────────────
@@ -933,6 +1099,114 @@ mod tests {
             store_bound_pending(&ks, &pending("b2", 1), 2000)
                 .await
                 .is_err()
+        );
+    }
+
+    /// Two requesters cannot raise bound requests under one wire digest: an
+    /// unsalted digest (a UV key change) would otherwise let one requester's
+    /// approval resolve to the other's request.
+    #[tokio::test]
+    async fn a_bound_request_needs_its_wire_digest_free() {
+        let (ks, _d) = temp_ks().await;
+        let mut a = bound("w1");
+        a.wire_digest = "zShared".into();
+        assert!(store_bound_pending(&ks, &a, 2000).await.unwrap());
+        let mut b = bound("w2");
+        b.wire_digest = "zShared".into();
+        b.requester_did = "did:key:zOther".into();
+        assert!(!store_bound_pending(&ks, &b, 2000).await.unwrap());
+        assert_eq!(
+            pending_by_wire_digest(&ks, "zShared", 200)
+                .await
+                .unwrap()
+                .unwrap()
+                .digest,
+            "w1"
+        );
+    }
+
+    /// The approver's decision is kept whole for its requester, taken once,
+    /// and swept when it lapses.
+    #[tokio::test]
+    async fn a_bound_decision_is_taken_once() {
+        let (ks, _d) = temp_ks().await;
+        let p = bound("d1");
+        store_bound_pending(&ks, &p, 2000).await.unwrap();
+        let doc = serde_json::json!({ "id": "urn:uuid:1" });
+        assert!(
+            approve_bound_pending_with_decision(&ks, &p, "did:key:zPhone", doc.clone(), 500)
+                .await
+                .unwrap()
+        );
+        assert!(get_pending(&ks, "d1", 200).await.unwrap().is_none());
+        // A second approval finds nothing to approve.
+        assert!(
+            !approve_bound_pending_with_decision(&ks, &p, "did:key:zPhone", doc.clone(), 500)
+                .await
+                .unwrap()
+        );
+        assert!(
+            take_bound_decision(&ks, "did:key:zOther", "d1", 200)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let got = take_bound_decision(&ks, "did:key:zReq", "d1", 200)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.decision, doc);
+        assert!(
+            take_bound_decision(&ks, "did:key:zReq", "d1", 200)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // An uncollected one lapses.
+        let p = bound("d2");
+        store_bound_pending(&ks, &p, 2000).await.unwrap();
+        approve_bound_pending_with_decision(&ks, &p, "did:key:zPhone", doc, 500)
+            .await
+            .unwrap();
+        assert!(
+            take_bound_decision(&ks, "did:key:zReq", "d2", 500)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A lapsed, undenied mark may be cleared so the request can be raised
+    /// again; a denied one may not.
+    #[tokio::test]
+    async fn only_a_lapsed_undenied_mark_is_cleared() {
+        let (ks, _d) = temp_ks().await;
+        let p = bound("m1");
+        store_bound_pending(&ks, &p, 2000).await.unwrap();
+        // Still pending: not cleared.
+        assert!(
+            !clear_lapsed_bound_mark(&ks, "did:key:zReq", "m1", p.expires_at)
+                .await
+                .unwrap()
+        );
+        delete_pending(&ks, &p).await.unwrap();
+        assert!(
+            !clear_lapsed_bound_mark(&ks, "did:key:zReq", "m1", p.expires_at - 1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            clear_lapsed_bound_mark(&ks, "did:key:zReq", "m1", p.expires_at)
+                .await
+                .unwrap()
+        );
+        assert!(store_bound_pending(&ks, &p, 2000).await.unwrap());
+        assert!(deny_bound_pending(&ks, &p).await.unwrap());
+        assert!(
+            !clear_lapsed_bound_mark(&ks, "did:key:zReq", "m1", u64::MAX)
+                .await
+                .unwrap()
         );
     }
 

@@ -146,12 +146,16 @@ pub(super) async fn handle_heartbeat(
         return app_error_to_reject(&doc, e);
     }
 
-    let mut body = match operations::device::heartbeat_device_checked(
+    let vta_did = state.config.read().await.vta_did.clone();
+    let remote = StateRemoteKeyChange { state };
+    let mut body = match operations::device::heartbeat_device_with_remote(
         &state.acl_ks,
         &state.audit_sink,
         auth,
         payload.platform.clone(),
         payload.ext.as_ref(),
+        vta_did.as_deref(),
+        Some(&remote),
         chrono::Utc::now().timestamp(),
     )
     .await
@@ -191,6 +195,93 @@ pub(super) async fn handle_heartbeat(
         body["ext"][EXT_UV_APPROVERS] = serde_json::json!({ "approvers": approvers });
     }
     success_response(&doc, body)
+}
+
+/// The service's side of a remote UV key change
+/// (`operations::uv_key_change`): who may approve, and how the phone is asked.
+struct StateRemoteKeyChange<'a> {
+    state: &'a AppState,
+}
+
+#[async_trait::async_trait]
+impl operations::uv_key_change::RemoteKeyChange for StateRemoteKeyChange<'_> {
+    fn task_consent_ks(&self) -> &crate::store::KeyspaceHandle {
+        &self.state.task_consent_ks
+    }
+
+    async fn approver_permitted(
+        &self,
+        device_did: &str,
+        approver: &str,
+    ) -> Result<bool, crate::error::AppError> {
+        let named = super::policy_gate::all_named_approvers(self.state).await?;
+        operations::device::uv_approver_permitted(
+            &self.state.acl_ks,
+            device_did,
+            approver,
+            &named,
+            now_unix(),
+        )
+        .await
+    }
+
+    async fn ask(
+        &self,
+        pending: &crate::policy::consent::PendingTaskConsent,
+        ask: &operations::uv_key_change::KeyChangeAsk,
+    ) -> Result<(), crate::error::AppError> {
+        use crate::policy::types::{Discloses, SideEffectLevel, TaskClass};
+        let Some(approver) = pending.bound_approver.clone() else {
+            return Err(crate::error::AppError::Internal(
+                "a UV key change request names no approver".into(),
+            ));
+        };
+        // Exactly one effect: the phone recognises a key change by it, and
+        // recomputes the digest it signs from `after`, the new key as sent.
+        let effects = vec![
+            crate::policy::effects::Effect::new(
+                operations::uv_key_change::UV_KEY_CHANGE_EFFECT,
+                uv_key_change_summary(&ask.device_name, &ask.after),
+            )
+            .at(vta_sdk::protocols::device_management::EXT_UV_KEY)
+            .before(ask.before.clone())
+            .after(ask.after.clone()),
+        ];
+        let requests = super::consent_request::mint_signed_requests(
+            self.state,
+            pending,
+            &[approver],
+            TaskClass::new(SideEffectLevel::Mutating, Discloses::None, false),
+            &effects,
+            Some(&ask.device_name),
+            None,
+            None,
+            None,
+        )
+        .await?;
+        super::consent_request::push_signed_requests(self.state, &requests).await;
+        Ok(())
+    }
+}
+
+/// The sentence the phone shows for a key change (at most 500 characters).
+fn uv_key_change_summary(device_name: &str, after: &Value) -> String {
+    let new_kind = match after.get("kind").and_then(Value::as_str) {
+        Some("hardwareKey") => "a hardware key on another device",
+        Some("prfSealedKey") => "a key sealed by a passkey in the browser",
+        Some("webauthn") => "a passkey",
+        Some("vtaPin") => "a PIN the VTA checks",
+        Some("remoteApprover") => "approval on a phone",
+        _ => "another method",
+    };
+    let name: String = device_name.chars().take(128).collect();
+    format!(
+        "Replace how your browser \"{name}\" approves sign-ins: this phone will no longer \
+         approve for it, and {new_kind} will."
+    )
+    .chars()
+    .take(500)
+    .collect()
 }
 
 /// `device/list/0.3` — list the maintainer's registered devices (filtered,
