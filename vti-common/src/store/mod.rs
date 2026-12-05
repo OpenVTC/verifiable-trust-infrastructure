@@ -12,10 +12,12 @@ use tracing::info;
 pub mod counter;
 pub mod expiry_index;
 pub mod flusher;
+pub mod key_layout;
 
 #[cfg(feature = "encryption")]
 pub(crate) mod encryption;
 
+mod codec;
 pub(crate) mod generation;
 #[cfg(any(feature = "vsock-store", test))]
 mod key_locks;
@@ -492,6 +494,43 @@ impl KeyspaceHandle {
             KeyspaceHandle::Local(h) => KeyspaceHandle::Local(h.with_encryption(key)),
             #[cfg(feature = "vsock-store")]
             KeyspaceHandle::Vsock(h) => KeyspaceHandle::Vsock(h.with_encryption(key)),
+        }
+    }
+
+    /// Attach this keyspace's declared key layout (the census, and what key
+    /// hiding tokenises by). See [`LocalKeyspaceHandle::with_layout`]. A
+    /// vsock handle ignores it: hiding a TEE store's keys is deferred
+    /// (post-quantum-vta design note, D10).
+    pub fn with_layout(self, layout: &'static key_layout::KeyspaceLayout) -> Self {
+        match self {
+            KeyspaceHandle::Local(h) => KeyspaceHandle::Local(h.with_layout(layout)),
+            #[cfg(feature = "vsock-store")]
+            KeyspaceHandle::Vsock(h) => KeyspaceHandle::Vsock(h),
+        }
+    }
+
+    /// Tokenise this keyspace's keys. See
+    /// [`LocalKeyspaceHandle::with_key_hiding`]; refused on a vsock handle.
+    #[cfg(feature = "encryption")]
+    pub fn with_key_hiding(
+        self,
+        k_idx: std::sync::Arc<key_layout::KeyIndexKey>,
+    ) -> Result<Self, AppError> {
+        match self {
+            KeyspaceHandle::Local(h) => Ok(KeyspaceHandle::Local(h.with_key_hiding(k_idx)?)),
+            #[cfg(feature = "vsock-store")]
+            KeyspaceHandle::Vsock(_) => Err(AppError::Internal(
+                "key hiding is not supported on a vsock (TEE) store".into(),
+            )),
+        }
+    }
+
+    /// Whether this handle tokenises its keys.
+    pub fn hides_keys(&self) -> bool {
+        match self {
+            KeyspaceHandle::Local(h) => h.hides_keys(),
+            #[cfg(feature = "vsock-store")]
+            KeyspaceHandle::Vsock(_) => false,
         }
     }
 
@@ -1128,18 +1167,10 @@ pub struct LocalStore {
 #[derive(Clone)]
 pub struct LocalKeyspaceHandle {
     keyspace: fjall::Keyspace,
-    /// Keyspace name, bound into the AES-GCM associated data so a value
-    /// cannot be relocated to another keyspace (which shares the storage
-    /// key) and still authenticate. See [`encryption`].
-    ///
-    /// Gated with the feature it serves, like `encryption_key` below: every
-    /// read of it is an AAD construction, so a build without `encryption` has
-    /// nothing to read it and the compiler says so (`field is never read`,
-    /// which is what `pnm-cli` and every other default-feature consumer sees).
-    /// Carrying it regardless would leave a security-relevant field looking
-    /// like it might be doing something in builds where it cannot.
-    #[cfg(feature = "encryption")]
-    name: String,
+    /// How keys and values map to disk: the keyspace name bound into every
+    /// value's AES-GCM associated data, the storage key, the declared key
+    /// layout and, when keys are hidden, the key-index key. See [`codec`].
+    codec: codec::Codec,
     /// The owning database, kept so the handle can fsync the shared
     /// journal ([`LocalKeyspaceHandle::persist`]) — fjall only exposes
     /// persistence at the database level.
@@ -1153,8 +1184,6 @@ pub struct LocalKeyspaceHandle {
     /// begins one before its blocking closure and ends it inside, after the
     /// write — see [`generation`].
     writes: std::sync::Arc<generation::KeyspaceWrites>,
-    #[cfg(feature = "encryption")]
-    encryption_key: Option<std::sync::Arc<zeroize::Zeroizing<[u8; 32]>>>,
     /// See [`LocalStore`]'s field of the same name.
     _flusher: std::sync::Arc<flusher::Flusher>,
     /// See `LocalStore`'s `keep_alive`. Only held, never read.
@@ -1286,14 +1315,11 @@ impl LocalStore {
             .clone();
         Ok(LocalKeyspaceHandle {
             keyspace,
-            #[cfg(feature = "encryption")]
-            name: name.to_string(),
+            codec: codec::Codec::new(name),
             db: self.db.clone(),
             data_dir: self.data_dir.clone(),
             write_lock,
             writes: self.writes.for_keyspace(name),
-            #[cfg(feature = "encryption")]
-            encryption_key: None,
             _flusher: self._flusher.clone(),
             #[cfg(any(test, feature = "test-support"))]
             _keep_alive: self.keep_alive.clone(),
@@ -1330,19 +1356,38 @@ impl LocalKeyspaceHandle {
 
     #[cfg(feature = "encryption")]
     pub fn with_encryption(mut self, key: [u8; 32]) -> Self {
-        self.encryption_key = Some(std::sync::Arc::new(zeroize::Zeroizing::new(key)));
+        self.codec.set_encryption(key);
         self
     }
 
     pub fn is_encrypted(&self) -> bool {
-        #[cfg(feature = "encryption")]
-        {
-            self.encryption_key.is_some()
-        }
-        #[cfg(not(feature = "encryption"))]
-        {
-            false
-        }
+        self.codec.is_encrypted()
+    }
+
+    /// Attach this keyspace's declared key layout. In builds with debug
+    /// assertions every key written and every scan prefix is then checked
+    /// against it (the census, [`codec`]); hiding keys needs it.
+    pub fn with_layout(mut self, layout: &'static key_layout::KeyspaceLayout) -> Self {
+        self.codec.set_layout(layout);
+        self
+    }
+
+    /// Tokenise this keyspace's keys under `k_idx` and write `VAE2` values
+    /// ([`key_layout`]). Needs [`Self::with_encryption`] and
+    /// [`Self::with_layout`] first. Only for a keyspace whose rows are all
+    /// already in that form — a store is migrated to it, never mixed.
+    #[cfg(feature = "encryption")]
+    pub fn with_key_hiding(
+        mut self,
+        k_idx: std::sync::Arc<key_layout::KeyIndexKey>,
+    ) -> Result<Self, AppError> {
+        self.codec.set_key_hiding(k_idx)?;
+        Ok(self)
+    }
+
+    /// Whether this handle tokenises its keys.
+    pub fn hides_keys(&self) -> bool {
+        self.codec.hides_keys()
     }
 
     /// Fsync the owning database's journal — see
@@ -1357,9 +1402,10 @@ impl LocalKeyspaceHandle {
         key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<(), AppError> {
-        let key = checked_key(key)?;
+        let logical = checked_key(key)?;
+        let key = self.codec.disk_key(&logical);
         let bytes = serde_json::to_vec(value)?;
-        let bytes = self.maybe_encrypt(&key, bytes)?;
+        let bytes = self.codec.seal(&key, &logical, bytes)?;
         self.locked_write(move |ks| Ok(ks.insert(key, bytes)?))
             .await
     }
@@ -1368,23 +1414,14 @@ impl LocalKeyspaceHandle {
         &self,
         key: impl Into<Vec<u8>>,
     ) -> Result<Option<V>, AppError> {
-        let key = checked_key(key)?;
+        let key = self.codec.disk_key(&checked_key(key)?);
         let ks = self.keyspace.clone();
-        #[cfg(feature = "encryption")]
-        let enc_key = self.encryption_key.clone();
-        #[cfg(feature = "encryption")]
-        let name = self.name.clone();
+        let codec = self.codec.clone();
         let db = self.db.clone();
         // A snapshot read, never a half-applied batch — see `read_snapshot`.
         blocking_with_timeout(move || match read_snapshot(&db).get(&ks, &key)? {
             Some(bytes) => {
-                #[cfg(feature = "encryption")]
-                let bytes = {
-                    let k = enc_key.as_ref().map(|arc| &***arc);
-                    encryption::maybe_decrypt_bytes(k, &name, &key, &bytes)?
-                };
-                #[cfg(not(feature = "encryption"))]
-                let bytes = bytes.to_vec();
+                let bytes = codec.open_value(&key, &bytes)?;
                 Ok(Some(serde_json::from_slice(&bytes)?))
             }
             None => Ok(None),
@@ -1393,7 +1430,7 @@ impl LocalKeyspaceHandle {
     }
 
     pub async fn remove(&self, key: impl Into<Vec<u8>>) -> Result<(), AppError> {
-        let key = checked_key(key)?;
+        let key = self.codec.disk_key(&checked_key(key)?);
         self.locked_write(move |ks| Ok(ks.remove(key)?)).await
     }
 
@@ -1434,14 +1471,11 @@ impl LocalKeyspaceHandle {
     /// close the rotation TOCTOU: a leaked refresh token can be
     /// presented exactly once even under concurrent retries.
     pub async fn take_raw(&self, key: impl Into<Vec<u8>>) -> Result<Option<Vec<u8>>, AppError> {
-        let key = checked_key(key)?;
+        let key = self.codec.disk_key(&checked_key(key)?);
         let ks = self.keyspace.clone();
         let lock = self.write_lock.clone();
         let write = self.writes.begin().known_on_drop();
-        #[cfg(feature = "encryption")]
-        let enc_key = self.encryption_key.clone();
-        #[cfg(feature = "encryption")]
-        let name = self.name.clone();
+        let codec = self.codec.clone();
         blocking_with_timeout(move || {
             let _guard = lock_writes(&lock);
             // Ends the write on every exit path, after anything written here.
@@ -1449,13 +1483,7 @@ impl LocalKeyspaceHandle {
             match ks.get(&key)? {
                 Some(bytes) => {
                     ks.remove(&key)?;
-                    #[cfg(feature = "encryption")]
-                    let bytes = {
-                        let k = enc_key.as_ref().map(|arc| &***arc);
-                        encryption::maybe_decrypt_bytes(k, &name, &key, &bytes)?
-                    };
-                    #[cfg(not(feature = "encryption"))]
-                    let bytes = bytes.to_vec();
+                    let bytes = codec.open_value(&key, &bytes)?;
                     Ok(Some(bytes))
                 }
                 None => Ok(None),
@@ -1469,30 +1497,22 @@ impl LocalKeyspaceHandle {
         key: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
     ) -> Result<(), AppError> {
-        let key = checked_key(key)?;
-        let value = self.maybe_encrypt(&key, value.into())?;
+        let logical = checked_key(key)?;
+        let key = self.codec.disk_key(&logical);
+        let value = self.codec.seal(&key, &logical, value.into())?;
         self.locked_write(move |ks| Ok(ks.insert(key, value)?))
             .await
     }
 
     pub async fn get_raw(&self, key: impl Into<Vec<u8>>) -> Result<Option<Vec<u8>>, AppError> {
-        let key = checked_key(key)?;
+        let key = self.codec.disk_key(&checked_key(key)?);
         let ks = self.keyspace.clone();
-        #[cfg(feature = "encryption")]
-        let enc_key = self.encryption_key.clone();
-        #[cfg(feature = "encryption")]
-        let name = self.name.clone();
+        let codec = self.codec.clone();
         let db = self.db.clone();
         // A snapshot read, never a half-applied batch — see `read_snapshot`.
         blocking_with_timeout(move || match read_snapshot(&db).get(&ks, &key)? {
             Some(bytes) => {
-                #[cfg(feature = "encryption")]
-                let bytes = {
-                    let k = enc_key.as_ref().map(|arc| &***arc);
-                    encryption::maybe_decrypt_bytes(k, &name, &key, &bytes)?
-                };
-                #[cfg(not(feature = "encryption"))]
-                let bytes = bytes.to_vec();
+                let bytes = codec.open_value(&key, &bytes)?;
                 Ok(Some(bytes))
             }
             None => Ok(None),
@@ -1504,25 +1524,15 @@ impl LocalKeyspaceHandle {
         &self,
         prefix: impl Into<Vec<u8>>,
     ) -> Result<Vec<RawKvPair>, AppError> {
-        let prefix = prefix.into();
+        let prefix = self.codec.disk_prefix(&prefix.into())?;
         let ks = self.keyspace.clone();
         let db = self.db.clone();
-        #[cfg(feature = "encryption")]
-        let enc_key = self.encryption_key.clone();
-        #[cfg(feature = "encryption")]
-        let name = self.name.clone();
+        let codec = self.codec.clone();
         blocking_with_timeout(move || {
             let mut results = Vec::new();
             for guard in read_snapshot(&db).prefix(&ks, &prefix) {
                 let (key, value) = guard.into_inner()?;
-                #[cfg(feature = "encryption")]
-                let value = {
-                    let k = enc_key.as_ref().map(|arc| &***arc);
-                    encryption::maybe_decrypt_bytes(k, &name, &key, &value)?
-                };
-                #[cfg(not(feature = "encryption"))]
-                let value = value.to_vec();
-                results.push((key.to_vec(), value));
+                results.push(codec.open(&key, &value)?);
             }
             Ok(results)
         })
@@ -1535,40 +1545,38 @@ impl LocalKeyspaceHandle {
         &self,
         from: impl Into<Vec<u8>>,
     ) -> Result<Vec<RawKvPair>, AppError> {
-        let from = from.into();
+        let from = self.codec.disk_after(&from.into());
         let ks = self.keyspace.clone();
         let db = self.db.clone();
-        #[cfg(feature = "encryption")]
-        let enc_key = self.encryption_key.clone();
-        #[cfg(feature = "encryption")]
-        let name = self.name.clone();
+        let codec = self.codec.clone();
         blocking_with_timeout(move || {
             let mut results = Vec::new();
             for guard in read_snapshot(&db).range(&ks, from..) {
                 let (key, value) = guard.into_inner()?;
-                #[cfg(feature = "encryption")]
-                let value = {
-                    let k = enc_key.as_ref().map(|arc| &***arc);
-                    encryption::maybe_decrypt_bytes(k, &name, &key, &value)?
-                };
-                #[cfg(not(feature = "encryption"))]
-                let value = value.to_vec();
-                results.push((key.to_vec(), value));
+                results.push(codec.open(&key, &value)?);
             }
             Ok(results)
         })
         .await
     }
 
+    /// Keys alone under `prefix`. When keys are hidden the logical key lives
+    /// in the value, so each value is opened to read it — dearer than a plain
+    /// key scan (post-quantum-vta design note, §5.1.1).
     pub async fn prefix_keys(&self, prefix: impl Into<Vec<u8>>) -> Result<Vec<Vec<u8>>, AppError> {
-        let prefix = prefix.into();
+        let prefix = self.codec.disk_prefix(&prefix.into())?;
         let ks = self.keyspace.clone();
         let db = self.db.clone();
+        let codec = self.codec.clone();
         blocking_with_timeout(move || {
             let mut results = Vec::new();
             for guard in read_snapshot(&db).prefix(&ks, &prefix) {
-                let (key, _value) = guard.into_inner()?;
-                results.push(key.to_vec());
+                let (key, value) = guard.into_inner()?;
+                if codec.hides_keys() {
+                    results.push(codec.open(&key, &value)?.0);
+                } else {
+                    results.push(key.to_vec());
+                }
             }
             Ok(results)
         })
@@ -1583,13 +1591,12 @@ impl LocalKeyspaceHandle {
     /// a plain `range` can observe a write batch half-applied, and a page of
     /// audit rows torn across a batch is exactly the inconsistency a chain
     /// verifier would report as tampering.
-    pub async fn scan_raw(&self, opts: ScanOpts) -> Result<Vec<RawKvPair>, AppError> {
+    pub async fn scan_raw(&self, mut opts: ScanOpts) -> Result<Vec<RawKvPair>, AppError> {
+        opts.prefix = self.codec.disk_prefix(&opts.prefix)?;
+        opts.after = opts.after.map(|after| self.codec.disk_after(&after));
         let ks = self.keyspace.clone();
         let db = self.db.clone();
-        #[cfg(feature = "encryption")]
-        let enc_key = self.encryption_key.clone();
-        #[cfg(feature = "encryption")]
-        let name = self.name.clone();
+        let codec = self.codec.clone();
         blocking_with_timeout(move || {
             let mut results = Vec::with_capacity(opts.limit.min(1024));
             if opts.limit == 0 {
@@ -1604,14 +1611,7 @@ impl LocalKeyspaceHandle {
             };
             for guard in guards.take(opts.limit) {
                 let (key, value) = guard.into_inner()?;
-                #[cfg(feature = "encryption")]
-                let value = {
-                    let k = enc_key.as_ref().map(|arc| &***arc);
-                    encryption::maybe_decrypt_bytes(k, &name, &key, &value)?
-                };
-                #[cfg(not(feature = "encryption"))]
-                let value = value.to_vec();
-                results.push((key.to_vec(), value));
+                results.push(codec.open(&key, &value)?);
             }
             Ok(results)
         })
@@ -1629,11 +1629,12 @@ impl LocalKeyspaceHandle {
         new_key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<bool, AppError> {
-        let old_key = checked_key(old_key)?;
-        let new_key = checked_key(new_key)?;
+        let old_key = self.codec.disk_key(&checked_key(old_key)?);
+        let new_logical = checked_key(new_key)?;
+        let new_key = self.codec.disk_key(&new_logical);
         let bytes = serde_json::to_vec(value)?;
         // The value lands at `new_key`, so bind the AAD to `new_key`.
-        let bytes = self.maybe_encrypt(&new_key, bytes)?;
+        let bytes = self.codec.seal(&new_key, &new_logical, bytes)?;
         let db = self.db.clone();
         let ks = self.keyspace.clone();
         let lock = self.write_lock.clone();
@@ -1664,18 +1665,16 @@ impl LocalKeyspaceHandle {
         new_key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<MoveOutcome, AppError> {
-        let old_key = checked_key(old_key)?;
-        let new_key = checked_key(new_key)?;
+        let old_key = self.codec.disk_key(&checked_key(old_key)?);
+        let new_logical = checked_key(new_key)?;
+        let new_key = self.codec.disk_key(&new_logical);
         let bytes = serde_json::to_vec(value)?;
-        let bytes = self.maybe_encrypt(&new_key, bytes)?;
+        let bytes = self.codec.seal(&new_key, &new_logical, bytes)?;
         let db = self.db.clone();
         let ks = self.keyspace.clone();
         let lock = self.write_lock.clone();
         let write = self.writes.begin().known_on_drop();
-        #[cfg(feature = "encryption")]
-        let enc_key = self.encryption_key.clone();
-        #[cfg(feature = "encryption")]
-        let name = self.name.clone();
+        let codec = self.codec.clone();
         blocking_with_timeout(move || {
             let _guard = lock_writes(&lock);
             // Ends the write on every exit path, after anything written here.
@@ -1683,13 +1682,7 @@ impl LocalKeyspaceHandle {
             let Some(current) = ks.get(&old_key)? else {
                 return Ok(MoveOutcome::SourceMissing);
             };
-            #[cfg(feature = "encryption")]
-            let current = {
-                let k = enc_key.as_ref().map(|arc| &***arc);
-                encryption::maybe_decrypt_bytes(k, &name, &old_key, &current)?
-            };
-            #[cfg(not(feature = "encryption"))]
-            let current = current.to_vec();
+            let current = codec.open_value(&old_key, &current)?;
             if current != expected {
                 return Ok(MoveOutcome::SourceChanged);
             }
@@ -1729,8 +1722,13 @@ impl LocalKeyspaceHandle {
     /// Shared body: check and insert run under the per-keyspace write
     /// lock (see [`WriteLocks`]), so exactly one of two racing callers
     /// observes `true`.
-    async fn insert_bytes_if_absent(&self, key: Vec<u8>, bytes: Vec<u8>) -> Result<bool, AppError> {
-        let bytes = self.maybe_encrypt(&key, bytes)?;
+    async fn insert_bytes_if_absent(
+        &self,
+        logical: Vec<u8>,
+        bytes: Vec<u8>,
+    ) -> Result<bool, AppError> {
+        let key = self.codec.disk_key(&logical);
+        let bytes = self.codec.seal(&key, &logical, bytes)?;
         let ks = self.keyspace.clone();
         let lock = self.write_lock.clone();
         let write = self.writes.begin().known_on_drop();
@@ -1753,24 +1751,30 @@ impl LocalKeyspaceHandle {
     pub async fn apply_batch(&self, batch: Batch) -> Result<BatchOutcome, AppError> {
         batch.validate()?;
         let Batch { checks, writes } = batch;
+        let checks: Vec<Check> = checks
+            .into_iter()
+            .map(|c| match c {
+                Check::Absent(k) => Check::Absent(self.codec.disk_key(&k)),
+                Check::Present(k) => Check::Present(self.codec.disk_key(&k)),
+                Check::Unchanged(k, v) => Check::Unchanged(self.codec.disk_key(&k), v),
+            })
+            .collect();
         let writes = writes
             .into_iter()
             .map(|w| match w {
-                Write::Put(k, v) => {
-                    let v = self.maybe_encrypt(&k, v)?;
+                Write::Put(logical, v) => {
+                    let k = self.codec.disk_key(&logical);
+                    let v = self.codec.seal(&k, &logical, v)?;
                     Ok(Write::Put(k, v))
                 }
-                d => Ok(d),
+                Write::Delete(k) => Ok(Write::Delete(self.codec.disk_key(&k))),
             })
             .collect::<Result<Vec<_>, AppError>>()?;
         let db = self.db.clone();
         let ks = self.keyspace.clone();
         let lock = self.write_lock.clone();
         let write = self.writes.begin().known_on_drop();
-        #[cfg(feature = "encryption")]
-        let enc_key = self.encryption_key.clone();
-        #[cfg(feature = "encryption")]
-        let name = self.name.clone();
+        let codec = self.codec.clone();
         blocking_with_timeout(move || {
             let _guard = lock_writes(&lock);
             // Ends the write on every exit path, after anything written here.
@@ -1782,13 +1786,7 @@ impl LocalKeyspaceHandle {
                     Check::Unchanged(k, expected) => match ks.get(k)? {
                         None => false,
                         Some(stored) => {
-                            #[cfg(feature = "encryption")]
-                            let current = {
-                                let key = enc_key.as_ref().map(|arc| &***arc);
-                                encryption::maybe_decrypt_bytes(key, &name, k, &stored)?
-                            };
-                            #[cfg(not(feature = "encryption"))]
-                            let current = stored.to_vec();
+                            let current = codec.open_value(k, &stored)?;
                             current == *expected
                         }
                     },
@@ -1811,21 +1809,6 @@ impl LocalKeyspaceHandle {
             Ok(BatchOutcome::Applied)
         })
         .await
-    }
-
-    fn maybe_encrypt(&self, store_key: &[u8], plaintext: Vec<u8>) -> Result<Vec<u8>, AppError> {
-        #[cfg(feature = "encryption")]
-        {
-            match self.encryption_key.as_ref().map(|arc| &***arc) {
-                Some(key) => encryption::encrypt_value(key, &self.name, store_key, &plaintext),
-                None => Ok(plaintext),
-            }
-        }
-        #[cfg(not(feature = "encryption"))]
-        {
-            let _ = store_key;
-            Ok(plaintext)
-        }
     }
 }
 
@@ -2661,6 +2644,198 @@ mod tests {
         ks.insert("json:test", &"encrypted value").await.unwrap();
         let got: String = ks.get("json:test").await.unwrap().unwrap();
         assert_eq!(got, "encrypted value");
+    }
+
+    // ── Key hiding (post-quantum-vta design note, §5.1.1) ───────────
+
+    #[cfg(feature = "encryption")]
+    mod hiding {
+        use super::*;
+        use crate::store::key_layout::{Family, KeyIndexKey, KeyspaceLayout, Segment};
+
+        static LAYOUT: KeyspaceLayout = KeyspaceLayout {
+            keyspace: "acl",
+            families: &[
+                Family {
+                    name: "acl",
+                    head: b"acl:",
+                    segments: &[Segment::hidden_rest()],
+                },
+                Family {
+                    name: "log",
+                    head: b"log:",
+                    segments: &[Segment::hidden(b':'), Segment::order_rest()],
+                },
+            ],
+        };
+
+        const DID: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+
+        fn hiding(store: &Store) -> KeyspaceHandle {
+            store
+                .keyspace("acl")
+                .unwrap()
+                .with_encryption([0x55; 32])
+                .with_layout(&LAYOUT)
+                .with_key_hiding(std::sync::Arc::new(KeyIndexKey::derive(&[0x55; 32])))
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn keys_round_trip_and_never_reach_the_disk() {
+            let (store, _dir) = temp_store();
+            let ks = hiding(&store);
+            assert!(ks.hides_keys());
+            ks.insert(format!("acl:{DID}"), &"admin").await.unwrap();
+            assert_eq!(
+                ks.get::<String>(format!("acl:{DID}"))
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("admin")
+            );
+
+            let rows = ks.prefix_iter_raw("acl:").await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0, format!("acl:{DID}").into_bytes());
+            assert_eq!(
+                ks.prefix_keys("acl:").await.unwrap(),
+                vec![format!("acl:{DID}").into_bytes()]
+            );
+
+            // On disk: neither the DID nor the value in clear.
+            let bare = store.keyspace("acl").unwrap();
+            for (k, v) in bare.prefix_iter_raw(Vec::<u8>::new()).await.unwrap() {
+                assert!(!k.windows(8).any(|w| w == b"did:key:"), "{k:?}");
+                assert!(!v.windows(8).any(|w| w == b"did:key:"));
+                assert!(v.starts_with(b"VAE2"));
+            }
+
+            ks.remove(format!("acl:{DID}")).await.unwrap();
+            assert!(ks.prefix_iter_raw("acl:").await.unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn order_segments_keep_scans_ordered_and_resumable() {
+            let (store, _dir) = temp_store();
+            let ks = hiding(&store);
+            for i in [3u32, 1, 4, 2, 5] {
+                ks.insert(format!("log:ctx:{i:08}"), &i).await.unwrap();
+            }
+            ks.insert("log:other:00000001", &99u32).await.unwrap();
+
+            let mut pages = ks.scan_pager(ScanOpts::new("log:ctx:", 2));
+            let mut seen = Vec::new();
+            loop {
+                let page = pages.next_page().await.unwrap();
+                if page.is_empty() {
+                    break;
+                }
+                seen.extend(page.into_iter().map(|(k, _)| String::from_utf8(k).unwrap()));
+            }
+            let want: Vec<String> = (1..=5).map(|i| format!("log:ctx:{i:08}")).collect();
+            assert_eq!(seen, want);
+
+            let newest = ks
+                .scan_raw(ScanOpts::newest_first("log:ctx:", 1))
+                .await
+                .unwrap();
+            assert_eq!(newest[0].0, b"log:ctx:00000005");
+        }
+
+        #[tokio::test]
+        async fn a_mid_segment_prefix_is_refused() {
+            let (store, _dir) = temp_store();
+            let ks = hiding(&store);
+            assert!(ks.prefix_iter_raw("acl:did:key:").await.is_err());
+            assert!(ks.prefix_iter_raw("log:ct").await.is_err());
+        }
+
+        #[tokio::test]
+        async fn a_value_moved_to_another_token_fails_to_open() {
+            let (store, _dir) = temp_store();
+            let ks = hiding(&store);
+            ks.insert("acl:did:key:zVictim", &"admin").await.unwrap();
+            ks.insert("acl:did:key:zAttacker", &"reader").await.unwrap();
+            let bare = store.keyspace("acl").unwrap();
+            let rows = bare.prefix_iter_raw(Vec::<u8>::new()).await.unwrap();
+            assert_eq!(rows.len(), 2);
+            // Paste each row's ciphertext over the other's token.
+            bare.insert_raw(rows[0].0.clone(), rows[1].1.clone())
+                .await
+                .unwrap();
+            bare.insert_raw(rows[1].0.clone(), rows[0].1.clone())
+                .await
+                .unwrap();
+            assert!(ks.get::<String>("acl:did:key:zVictim").await.is_err());
+            assert!(ks.get::<String>("acl:did:key:zAttacker").await.is_err());
+        }
+
+        #[tokio::test]
+        async fn compound_writes_address_logical_keys() {
+            let (store, _dir) = temp_store();
+            let ks = hiding(&store);
+            assert!(ks.insert_if_absent("acl:did:a", &1u8).await.unwrap());
+            assert!(!ks.insert_if_absent("acl:did:a", &2u8).await.unwrap());
+            assert!(ks.swap("acl:did:a", "acl:did:b", &3u8).await.unwrap());
+            assert_eq!(ks.get::<u8>("acl:did:a").await.unwrap(), None);
+            assert_eq!(ks.get::<u8>("acl:did:b").await.unwrap(), Some(3));
+
+            let expected = serde_json::to_vec(&3u8).unwrap();
+            let moved = ks
+                .move_if_unchanged("acl:did:b", expected.clone(), "acl:did:c", &4u8)
+                .await
+                .unwrap();
+            assert!(matches!(moved, MoveOutcome::Moved));
+
+            let mut batch = Batch::new();
+            batch
+                .require_present("acl:did:c")
+                .require_absent("acl:did:d")
+                .insert("acl:did:d", &5u8)
+                .unwrap()
+                .remove("acl:did:c");
+            assert!(ks.apply_batch(batch).await.unwrap().is_applied());
+            assert_eq!(ks.get::<u8>("acl:did:d").await.unwrap(), Some(5));
+            assert_eq!(
+                ks.take_raw("acl:did:d").await.unwrap(),
+                Some(serde_json::to_vec(&5u8).unwrap())
+            );
+            assert!(ks.prefix_keys("acl:").await.unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn hiding_needs_encryption_and_a_layout() {
+            let (store, _dir) = temp_store();
+            let k = || std::sync::Arc::new(KeyIndexKey::derive(&[1; 32]));
+            assert!(store.keyspace("acl").unwrap().with_key_hiding(k()).is_err());
+            assert!(
+                store
+                    .keyspace("acl")
+                    .unwrap()
+                    .with_encryption([1; 32])
+                    .with_key_hiding(k())
+                    .is_err()
+            );
+        }
+
+        #[tokio::test]
+        #[should_panic(expected = "store key census")]
+        #[cfg(debug_assertions)]
+        async fn the_census_refuses_an_undeclared_key_family() {
+            let (store, _dir) = temp_store();
+            let ks = store.keyspace("acl").unwrap().with_layout(&LAYOUT);
+            ks.insert("session:abc", &1u8).await.unwrap();
+        }
+
+        #[tokio::test]
+        #[should_panic(expected = "store key census")]
+        #[cfg(debug_assertions)]
+        async fn the_census_refuses_a_mid_segment_prefix() {
+            let (store, _dir) = temp_store();
+            let ks = store.keyspace("acl").unwrap().with_layout(&LAYOUT);
+            let _ = ks.prefix_iter_raw("acl:did:key:").await;
+        }
     }
 
     /// End-to-end AAD enforcement through the real handle (P0.1): a
