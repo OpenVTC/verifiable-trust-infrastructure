@@ -32,7 +32,7 @@ vti-common = { path = "../vti-common", version = "0.80" }
 vti-specs-core = { path = "../vti-specs-core", version = "0.10" }
 # The reject/response helpers, `TrustTaskOutcome`, the accepted-id record and
 # the freshness policy carried documents are held to.
-vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.25" }
+vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.26" }
 
 [dev-dependencies]
 ed25519-dalek = { workspace = true }
