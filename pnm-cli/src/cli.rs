@@ -367,6 +367,19 @@ pub(crate) enum Commands {
         command: FindtimeCommands,
     },
 
+    /// The person's HCP Management Client: the admin DID this VTA puts grant
+    /// requests to.
+    ///
+    /// Backed by the `hcp/management-client/{get,set}/0.1` Trust Tasks (hcp.md §4.4).
+    /// `get` is open to any admin; `set` to an admin unrestricted in scope. A Management
+    /// Client named in the VTA's configuration (`[hcp] management_client`) wins, and `set`
+    /// then changes nothing.
+    #[command(name = "hcp")]
+    Hcp {
+        #[command(subcommand)]
+        command: HcpCommands,
+    },
+
     /// The notifications this VTA holds for you — an election you were told of, and who
     /// passed it on.
     ///
@@ -2879,6 +2892,34 @@ pub(crate) enum FindtimeAutoCommands {
         /// Other contexts whose events count as busy too (repeatable).
         #[arg(long = "also-count", value_name = "ID")]
         also_count: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum HcpCommands {
+    /// Which Management Client grant requests are put to.
+    #[command(name = "management-client")]
+    ManagementClient {
+        #[command(subcommand)]
+        command: HcpManagementClientCommands,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum HcpManagementClientCommands {
+    /// Show the Management Client in effect, where the choice comes from, when it was last
+    /// seen on each transport, and whether a grant request could reach it now.
+    Get,
+    /// Name the Management Client: an admin of this VTA unrestricted in scope.
+    ///
+    /// Replacing a different one needs `--replace`, and only that Management Client may
+    /// replace itself.
+    Set {
+        /// The admin DID to put grant requests to.
+        did: String,
+        /// Replace the Management Client in effect (sent as that Management Client).
+        #[arg(long)]
+        replace: bool,
     },
 }
 

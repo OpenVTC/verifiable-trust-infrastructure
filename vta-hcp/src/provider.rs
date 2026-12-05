@@ -66,8 +66,8 @@ use crate::wire::{
     entries_hard_delete, entries_query, entries_restrict_purposes, entries_revise,
     entries_revise_0_2, entries_revise_0_3, entries_set_categories, entries_withdraw,
     entries_withdraw_0_2, entries_withdraw_0_3, export, grants_elect, grants_list, grants_read_own,
-    grants_relinquish, grants_renew, grants_request, grants_request_0_1, grants_revoke, import,
-    rules_list, rules_remove, rules_set, shares_report,
+    grants_relinquish, grants_renew, grants_request, grants_request_0_1, grants_request_0_2,
+    grants_revoke, import, rules_list, rules_remove, rules_set, shares_report,
 };
 
 /// The answer of a provider that does not serve an H1 task.
@@ -162,9 +162,21 @@ impl IssuedGrant {
     /// the spine must keep the result out of every retained copy (hcp.md §3,
     /// "Retained copies").
     ///
-    /// The `hcp/grants/request/0.2` response, with `election` where the
+    /// The `hcp/grants/request/0.3` response, with `election` where the
     /// request asked for persistence.
     pub fn into_response(self) -> Result<grants_request::Response, HcpError> {
+        serde_json::from_value(self.response_json())
+            .map_err(|e| HcpError::Internal(format!("grant response: {e}")))
+    }
+
+    /// The superseded `hcp/grants/request/0.2` response: the same members.
+    #[allow(deprecated)] // 0.2 is superseded by 0.3 and still served.
+    pub fn into_response_0_2(self) -> Result<grants_request_0_2::Response, HcpError> {
+        serde_json::from_value(self.response_json())
+            .map_err(|e| HcpError::Internal(format!("grant response: {e}")))
+    }
+
+    fn response_json(self) -> serde_json::Value {
         let mut response = serde_json::json!({
             "accessToken": self.token.expose(),
             "tokenExpiresAt": self
@@ -175,8 +187,7 @@ impl IssuedGrant {
         if let Some(outcome) = self.election {
             response["election"] = serde_json::json!(outcome.as_str());
         }
-        serde_json::from_value(response)
-            .map_err(|e| HcpError::Internal(format!("grant response: {e}")))
+        response
     }
 
     /// The superseded `hcp/grants/request/0.1` response: the same, without
@@ -232,6 +243,11 @@ pub enum GrantRequestOutcome {
     Held {
         /// `hint.retryAfter`, whole seconds, 1 to 3600.
         retry_after: NonZeroU32,
+        /// For a hold awaiting the person's election (the person approved a
+        /// request asking for persistence), its `electBy`: the 0.3 hint's
+        /// `electBy` (the suite's rule 7). `None` before approval, and for a
+        /// request that asked for no persistence.
+        elect_by: Option<DateTime<Utc>>,
         /// The consent to raise, `Some` only when this request newly raised
         /// the hold, so a resubmission never re-rings the phone.
         ask: Option<ConsentAsk>,

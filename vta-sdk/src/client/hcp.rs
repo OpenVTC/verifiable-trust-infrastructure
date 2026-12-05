@@ -42,13 +42,15 @@ use crate::next_step::NextStep;
 use crate::trust_tasks;
 use vti_specs::hcp::audit::read::v0_1 as audit_read;
 use vti_specs::hcp::directives::set::v0_1 as directives_set;
-use vti_specs::hcp::disclosures::summary::v0_1 as disclosures_summary;
+use vti_specs::hcp::disclosures::summary::v0_2 as disclosures_summary;
 use vti_specs::hcp::entries::create::v0_2 as entries_create;
 use vti_specs::hcp::entries::query::v0_1 as entries_query;
 use vti_specs::hcp::grants::elect::v0_1 as grants_elect;
 use vti_specs::hcp::grants::renew::v0_1 as grants_renew;
-use vti_specs::hcp::grants::request::v0_2 as grants_request;
+use vti_specs::hcp::grants::request::v0_3 as grants_request;
 use vti_specs::hcp::grants::revoke::v0_1 as grants_revoke;
+use vti_specs::hcp::management_client::get::v0_1 as management_client_get;
+use vti_specs::hcp::management_client::set::v0_1 as management_client_set;
 
 /// Round-trip timeout (seconds) for one `hcp/*` exchange.
 const HCP_TT_TIMEOUT: u64 = 30;
@@ -148,6 +150,11 @@ impl VtaClient {
     /// it, or the election window closes (HCP 6.1.4); the response's `election`
     /// says which. Its token is short-lived: renew it with
     /// [`hcp_grants_renew`](Self::hcp_grants_renew).
+    ///
+    /// Sent as 0.3: a provider that cannot choose the person's Management
+    /// Client refuses at once with `hcp/grants/request:managementClientNotConfigured`
+    /// ([`VtaError::Rejected`], `details.reason` `none` or `ambiguous`), rather
+    /// than holding a request no one can be asked about.
     pub async fn hcp_grants_request(
         &self,
         payload: &grants_request::Payload,
@@ -155,13 +162,13 @@ impl VtaClient {
     ) -> Result<grants_request::Response, VtaError> {
         let value = self
             .dispatch_trust_task_held(
-                trust_tasks::TASK_HCP_GRANTS_REQUEST_0_2,
+                trust_tasks::TASK_HCP_GRANTS_REQUEST_0_3,
                 to_value(payload)?,
                 HCP_TT_TIMEOUT,
                 hold,
             )
             .await?;
-        from_value(trust_tasks::TASK_HCP_GRANTS_REQUEST_0_2, value)
+        from_value(trust_tasks::TASK_HCP_GRANTS_REQUEST_0_3, value)
     }
 
     /// `hcp/entries/query/0.1` — the Context Client reads the person's context
@@ -235,13 +242,48 @@ impl VtaClient {
             .await
     }
 
-    /// `hcp/disclosures/summary/0.1` — the Management Client reads what each
-    /// grant disclosed, and the state of any revocation notice it owes.
+    /// `hcp/disclosures/summary/0.2` — the Management Client reads what each
+    /// grant disclosed, the state of the most recent revocation notice, and
+    /// for each revoked grant how its notice is being delivered (`notice`).
     pub async fn hcp_disclosures_summary(
         &self,
         payload: &disclosures_summary::Payload,
     ) -> Result<disclosures_summary::Response, VtaError> {
-        self.hcp_call(trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_1, payload)
+        self.hcp_call(trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_2, payload)
+            .await
+    }
+
+    /// `hcp/management-client/get/0.1` — an administrator reads which
+    /// Management Client grant requests are put to, where the choice comes
+    /// from (`config`, `store`, `soleAdmin` or `none`), when it was last seen
+    /// on each transport, and whether a request could reach it now.
+    pub async fn hcp_management_client_get(
+        &self,
+    ) -> Result<management_client_get::Response, VtaError> {
+        self.hcp_call(
+            trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
+            &management_client_get::Payload::default(),
+        )
+        .await
+    }
+
+    /// `hcp/management-client/set/0.1` — an administrator unrestricted in
+    /// scope names `did` the Management Client. `replace` asks to replace a
+    /// different one, which only that Management Client may do.
+    ///
+    /// The refusals are [`VtaError::Rejected`] with the task's own codes:
+    /// `notEligible` (not an unrestricted admin), `alreadySet` and
+    /// `fixedByProvider` (each with `details.current`).
+    pub async fn hcp_management_client_set(
+        &self,
+        did: &str,
+        replace: bool,
+    ) -> Result<management_client_set::Response, VtaError> {
+        let mut payload = serde_json::json!({ "did": did });
+        if replace {
+            payload["replace"] = Value::Bool(true);
+        }
+        self.hcp_call(trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1, &payload)
             .await
     }
 
@@ -323,7 +365,7 @@ mod tests {
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
-    const REQ: &str = trust_tasks::TASK_HCP_GRANTS_REQUEST_0_2;
+    const REQ: &str = trust_tasks::TASK_HCP_GRANTS_REQUEST_0_3;
 
     fn next_step(continuation: &str, expects: &str, hint: Value) -> Value {
         json!({

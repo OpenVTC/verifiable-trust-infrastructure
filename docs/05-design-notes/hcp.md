@@ -381,11 +381,10 @@ checks that the
 request's proven `issuer` is the **admin DID** the person enrolled as the
 Management Client: authcrypt sender, a required document proof by that DID,
 and the ACL admin role through `act_scope()` and `require_capability`. The
-enrolled admin DID is the one a held request is put to (§4.5): `[hcp]
-management_client`, else the VTA's one unrestricted admin ACL entry. Any other
+enrolled admin DID is the Management Client in effect, the one a held request
+is put to (below, "Choosing and naming the Management Client"). Any other
 issuer, another unrestricted admin included, is refused `permissionDenied`
-with an audit row, and while no Management Client can be resolved (none
-configured and not exactly one unrestricted admin) every issuer is. This is what every Keyring task
+with an audit row, and while there is none every issuer is. This is what every Keyring task
 already does, it needs no token store, and the ACL can revoke it.
 
 The suite states this rule in each of those specifications' "Authorization"
@@ -404,6 +403,47 @@ at all. HCP otherwise reserves governance to a Management Client holding an HCP
 credential (HCP 3.2.3, 5.4, 6.1.9). The VTA keeps the suite's assumption, and
 adds dedicated management tokens beside it (below); the departure from HCP's
 token model is recorded (§12).
+
+**Choosing and naming the Management Client** (`hcp/management-client/{get,set}/0.1`,
+dtgwg-trust-tasks-tf #1501, the suite's question 74;
+`vta_hcp::management_client`). The candidates are the admins unrestricted in
+scope (through `act_scope()`) and unexpired. The Management Client in effect
+is, in order:
+
+1. `config`: `[hcp] management_client` (§4.5), whatever was set;
+2. `store`: the DID last set through `hcp/management-client/set`, kept in the
+   `hcp_settings` keyspace with its signed request, while it is still a
+   candidate;
+3. `soleAdmin`: otherwise the only candidate;
+4. `none`: no candidate, or several and none set. Never a pick among several.
+
+A stored DID that is no longer a candidate is not in effect. The mutating
+paths (a grant request, governance) drop it, so it cannot return if the DID is
+made an admin again; `get` leaves it in place.
+
+- **`get`** is open to any admin, in any scope, with the issuer proven, over
+  TSP or DIDComm. It answers the DID, its `source`, `hcpServed` (always true
+  where it is answered) and `reachable`: one sighting per transport the VTA
+  received an authenticated document on (`vti_common::tsp_reach::sightings`,
+  30-day horizon), most recent first, truncated to the second so never later
+  than the real one. `readiness` is `ready`, `notSeen` (in effect, not seen:
+  still `ready: true`), `noCandidate` or `ambiguous`.
+- **`set`** needs an admin unrestricted in scope, proven and the sender. Its
+  rules, in order: a configured value → `fixedByProvider` with
+  `details.current`, nothing recorded; a DID that is not a candidate →
+  `notEligible`; the DID already in effect from the store → answered as is,
+  `replace` ignored; another DID in effect → `alreadySet` with
+  `details.current`, unless the request carries `replace: true` and its
+  issuer is that Management Client; otherwise the value is recorded by
+  compare-and-set, after a `management_client.set` audit row
+  (`set`/`replaced`) that must land (VTI-AUD-003).
+- **No Management Client** refuses a grant request at 0.3 with
+  `hcp/grants/request:managementClientNotConfigured`, `details.reason`
+  `none` or `ambiguous` and `details.setWith` naming the set task's request
+  URI; it is checked before a first submission is held, never on a
+  resubmission to an existing hold. 0.1 and 0.2 still answer `unavailable`
+  (HCP 5.5 `subject-unavailable`). The operator runs
+  `pnm hcp management-client set <did>`.
 
 **The person's own `subject.id`.** Each party sees the Context Subject only
 through its own pseudonym (HCP 3.4), and the suite's `hcp/entries/create`
@@ -539,8 +579,10 @@ purposes = [
 ]
 # The admin DID a held hcp/grants/request is put to (Keyring), and the only
 # one governance and a tokenless hcp/entries/create are accepted from (§4.4).
-# Unset: the one unrestricted admin ACL entry; with none or several, a request
-# answers `unavailable` and governance `permissionDenied` until this is set.
+# Set here, it wins over hcp/management-client/set, which then answers
+# `fixedByProvider`. Unset: the DID named with `pnm hcp management-client set`,
+# else the one unrestricted admin ACL entry; with none, a request is refused
+# and governance answers `permissionDenied`.
 management_client = "did:key:z6Mk..."
 
 # The Client Operator recorded at registration (§5.2). Unset: the client's own
@@ -968,7 +1010,15 @@ notice (HCP 6.2.2, 6.2.3).
   told at <time>" on `delivered`, or that the client was not told and when the
   last copy stops being usable on `abandoned`. HCP's values have no "in
   progress" state, so "Telling…" is Keyring's reading of `none` after its own
-  revoke; see §12.
+  revoke; see §12. At 0.2 (dtgwg-trust-tasks-tf #1501, question 76) each
+  revoked grant also carries `notice`: `status` (`pending`, `acknowledged`,
+  `abandoned`, or `notOwed` where no notice was planned), `attempts`,
+  `lastAttemptAt` and `lastOutcome`. The push engine reports each settled
+  attempt of the notice (`PushReissuer::attempt_settled`): a receipt from the
+  agent's delivery layer or a REST reply is `delivered`, collection from the
+  VTA's mediator `collected`, a relay with no evidence path `unconfirmable`,
+  and an attempt that settled with nothing, or is still in flight, `none`.
+  0.1 is served unchanged, without `notice`.
 - **The operator is told too** (HCP 6.2.4). A notice that ends abandoned —
   refused by the client, or unanswered for 24 hours — raises one alert, from
   whichever end reached it first (`vta_hcp::notify`): a `warn!` with
@@ -1120,7 +1170,8 @@ purge declared. No bare keyspace literals.
 | `hcp_holds` | Held `grants/request` by (`threadId`, `issuer`), and ended threads for as long as a resubmission on them would be accepted (§5.2): until the hold's 300 seconds, the approval's 600-second collection window and the one-hour resubmission window have passed (`vta_hcp::request::remembered_until`), when the VTA's sweep forgets the hold and its `consent:` row (`operations::hcp::sweep_loop`); a request on the thread after that is a new request | Excluded |
 | `hcp_entries` | Entries, with linear versions | Backed up |
 | `hcp_directives` | Directives (A7) | Backed up |
-| `hcp_notices` | The notice schedule per `noticeId` | Backed up |
+| `hcp_notices` | The notice schedule per `noticeId`, with its delivery (attempts, the last attempt's time and settled evidence) for `hcp/disclosures/summary` 0.2 | Backed up |
+| `hcp_settings` | The Management Client named through `hcp/management-client/set` (§4.4): the DID, who set it, when, and the signed request | Backed up: a restored value is used only while it is still a candidate |
 | `hcp_audit_index` | The HCP read index over the `hcp.*` audit rows (§7) | Excluded: rebuilt from the audit chain after a restore |
 | `hcp_transfers` | Chunked export and import transfers (§6): bundle records, chunk plans and each transfer's binding (owner, the opening token's expiry, the import options, the entry ids its bytes name); the bytes themselves in `<data_dir>/hcp-transfers`. Swept by `operations::hcp::sweep_loop` with the backup family's sweeper | Excluded: a staged export is a copy of the whole context, and a transfer outlives no restart of its authority |
 

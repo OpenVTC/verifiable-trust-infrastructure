@@ -1144,7 +1144,7 @@ async fn hcp_demo_v0_end_to_end_over_tsp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_sdk_follows_a_hold_to_the_grant() {
     use vta_sdk::client::{HoldPolicy, VtaClient};
-    use vti_specs::hcp::grants::request::v0_2 as grants_request;
+    use vti_specs::hcp::grants::request::v0_3 as grants_request;
 
     const SDK_AGENT_SEED: u8 = 0xA3;
     let mut demo = Demo::start().await;

@@ -339,6 +339,21 @@ The QR code holds the bare DID and nothing else, so it is safe to show on a
 shared screen. It is always drawn dark on white, whatever the terminal's
 theme, because many phone cameras refuse an inverted code.
 
+### HCP Management Client
+
+For a VTA built with the `hcp` feature: the admin DID that the person's
+`hcp/grants/request`s are put to ([hcp.md §4.4](../docs/05-design-notes/hcp.md#44-the-management-client)).
+
+| Command | Description |
+| ------- | ----------- |
+| `hcp management-client get` | Show the Management Client in effect, where the choice comes from (`config`, `store`, `soleAdmin`, `none`), when it was last seen on each transport, and whether a grant request could reach it now. Any admin |
+| `hcp management-client set <did> [--replace]` | Name the Management Client: an admin unrestricted in scope. Replacing a different one needs `--replace`, sent by that Management Client. Needs an admin unrestricted in scope |
+
+With several admins unrestricted in scope and none named, a 0.3 grant request
+is refused (`managementClientNotConfigured`) until one is set. If the VTA's
+configuration names one (`[hcp] management_client`), `set` changes nothing
+and says to remove that key.
+
 ### Messaging
 
 | Command | Description |

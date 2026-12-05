@@ -25,6 +25,7 @@
 //! | [`DirectiveRecord`] | `hcp_directives` | backed up |
 //! | [`RuleRecord`] | `hcp_directives` | backed up |
 //! | [`NoticeRecord`] | `hcp_notices` | backed up |
+//! | [`ManagementClientRecord`] | `hcp_settings` | backed up |
 
 #![allow(deprecated)] // a held write is create 0.1's shape, which 0.2 adds only request metadata to.
 
@@ -652,6 +653,95 @@ pub struct NoticeRecord {
     pub first_attempt_at: DateTime<Utc>,
     /// Where it stands.
     pub state: NoticeState,
+    /// How its delivery has gone so far, for `hcp/disclosures/summary` 0.2's
+    /// per-grant `notice`. Absent from a record written before 0.2: read as
+    /// no attempt recorded.
+    #[serde(default)]
+    pub delivery: NoticeDelivery,
+}
+
+/// What the provider knows of a revocation notice's delivery, short of an
+/// acknowledgement (`hcp/disclosures/summary` 0.2, "Notice delivery per
+/// grant"; HCP 9.9). Kept after the notice ends, so an acknowledged or
+/// abandoned notice still says how many attempts it took.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct NoticeDelivery {
+    /// Attempts made: each fresh, re-signed notice is one, whatever number
+    /// of transports it was tried over.
+    pub attempts: u32,
+    /// When the latest attempt was signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at: Option<DateTime<Utc>>,
+    /// What the push engine learnt of the latest attempt once it settled;
+    /// `None` while it has not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<DeliveryEvidence>,
+}
+
+/// The evidence one attempt at a notice settled with, as the push engine
+/// reports it (VTI-TRN-041).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum DeliveryEvidence {
+    /// The client's own agent confirmed receipt: a delivery receipt from it,
+    /// or its server's 2xx.
+    Delivered,
+    /// A relay reported that the client collected it.
+    Collected,
+    /// Handed to a relay that reports nothing back.
+    Unconfirmable,
+    /// The attempt settled with no evidence at all.
+    None,
+}
+
+impl DeliveryEvidence {
+    /// The summary's `lastOutcome` value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::Collected => "collected",
+            Self::Unconfirmable => "unconfirmable",
+            Self::None => "none",
+        }
+    }
+}
+
+/// The Management Client set through `hcp/management-client/set`, in
+/// `hcp_settings` under `management-client` (the suite's
+/// `hcp/management-client/set`, "Choosing the Management Client", rule 2).
+///
+/// Used only while `did` is still an unrestricted admin; the configured
+/// `[hcp] management_client` wins over it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ManagementClientRecord {
+    /// The Management Client.
+    pub did: Vid,
+    /// The administrator whose signed request set it.
+    pub set_by: Vid,
+    /// When.
+    pub set_at: DateTime<Utc>,
+    /// The signed request that set it, kept as the record of who named the
+    /// Management Client (the task's retention). It carries no token.
+    pub request: serde_json::Value,
+}
+
+impl ManagementClientRecord {
+    /// A record of `did`, set by `set_by` at `set_at` through `request`.
+    #[must_use]
+    pub fn new(did: Vid, set_by: Vid, set_at: DateTime<Utc>, request: serde_json::Value) -> Self {
+        Self {
+            did,
+            set_by,
+            set_at,
+            request,
+        }
+    }
 }
 
 /// A directive the person set (HCP 6.4; `hcp/directives/set`, A7).

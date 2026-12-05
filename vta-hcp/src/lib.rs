@@ -91,6 +91,7 @@ pub mod export;
 pub mod grant_list;
 pub mod import;
 pub mod management;
+pub mod management_client;
 pub mod model;
 pub mod notify;
 pub mod own_grant;
@@ -131,6 +132,8 @@ mod hcp_324c4ee_tests;
 #[cfg(test)]
 mod import_tests;
 #[cfg(test)]
+mod management_client_tests;
+#[cfg(test)]
 mod management_tests;
 #[cfg(test)]
 mod own_grant_tests;
@@ -161,7 +164,12 @@ pub mod wire {
     pub use vti_specs_hcp::hcp::directives::list::v0_1 as directives_list;
     pub use vti_specs_hcp::hcp::directives::remove::v0_1 as directives_remove;
     pub use vti_specs_hcp::hcp::directives::set::v0_1 as directives_set;
-    pub use vti_specs_hcp::hcp::disclosures::summary::v0_1 as disclosures_summary;
+    /// `hcp/disclosures/summary/0.1`, superseded by 0.2 and still served:
+    /// only its response differs (no `notice`).
+    pub use vti_specs_hcp::hcp::disclosures::summary::v0_1 as disclosures_summary_0_1;
+    /// `hcp/disclosures/summary/0.2`: 0.1's summary, each revoked grant with
+    /// its notice's delivery (`notice`).
+    pub use vti_specs_hcp::hcp::disclosures::summary::v0_2 as disclosures_summary;
     /// `hcp/entries/confirm/0.1`: the person's decision on a version.
     pub use vti_specs_hcp::hcp::entries::confirm::v0_1 as entries_confirm;
     pub use vti_specs_hcp::hcp::entries::create::v0_1 as entries_create;
@@ -203,16 +211,23 @@ pub mod wire {
     /// `hcp/grants/request/0.1`, superseded by 0.2 and still served: only its
     /// response differs (no `election`).
     pub use vti_specs_hcp::hcp::grants::request::v0_1 as grants_request_0_1;
-    /// `hcp/grants/request/0.2`: the grant, the payload and the 0.2 response,
+    /// `hcp/grants/request/0.2`, superseded by 0.3 and still served: only its
+    /// refusal with no Management Client (`unavailable`) and its hint differ.
+    pub use vti_specs_hcp::hcp::grants::request::v0_2 as grants_request_0_2;
+    /// `hcp/grants/request/0.3`: the grant, the payload and the response,
     /// which says how a persistence election ended. Its request payload and
     /// grant are 0.1's; the crate stores and speaks them through this alias.
-    pub use vti_specs_hcp::hcp::grants::request::v0_2 as grants_request;
+    pub use vti_specs_hcp::hcp::grants::request::v0_3 as grants_request;
     pub use vti_specs_hcp::hcp::grants::revoke::v0_1 as grants_revoke;
     pub use vti_specs_hcp::hcp::grants::revoked::v0_1 as grants_revoked;
     /// `hcp/import/0.1`: the Management Client loads an HCP export.
     pub use vti_specs_hcp::hcp::import::v0_1 as import;
     /// `hcp/import/0.2`: as 0.1, with the completion-only answer (HCP 5.6).
     pub use vti_specs_hcp::hcp::import::v0_2 as import_0_2;
+    /// `hcp/management-client/get/0.1`: which Management Client is asked.
+    pub use vti_specs_hcp::hcp::management_client::get::v0_1 as management_client_get;
+    /// `hcp/management-client/set/0.1`: name the Management Client.
+    pub use vti_specs_hcp::hcp::management_client::set::v0_1 as management_client_set;
     pub use vti_specs_hcp::hcp::rules::list::v0_1 as rules_list;
     pub use vti_specs_hcp::hcp::rules::remove::v0_1 as rules_remove;
     pub use vti_specs_hcp::hcp::rules::set::v0_1 as rules_set;

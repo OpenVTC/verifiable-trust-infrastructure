@@ -3090,16 +3090,37 @@ pub const TASK_VTA_COLLECTION_SETTINGS_SET_0_1: &str =
 /// `hcp/grants/request/0.1` — a Context Client asks the person for a grant;
 /// answered with the grant and an access token once the person approves
 /// (HCP 6.1). Sent by the agent client, which holds no ACL entry.
-/// Superseded by [`TASK_HCP_GRANTS_REQUEST_0_2`] and still served.
-#[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
+/// Superseded by [`TASK_HCP_GRANTS_REQUEST_0_3`] and still served.
+#[allow(deprecated)] // 0.1 is superseded and still served.
 pub const TASK_HCP_GRANTS_REQUEST_0_1: &str =
     <vti_specs::hcp::grants::request::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `hcp/grants/request/0.2` — 0.1's request, whose response also says how
 /// the person's election of persistence ended (`election`, HCP 6.1.4). Sent
-/// by the agent client, which holds no ACL entry.
+/// by the agent client, which holds no ACL entry. Superseded by
+/// [`TASK_HCP_GRANTS_REQUEST_0_3`] and still served.
+#[allow(deprecated)] // 0.2 is superseded by 0.3 and still served.
 pub const TASK_HCP_GRANTS_REQUEST_0_2: &str =
     <vti_specs::hcp::grants::request::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/grants/request/0.3` — 0.2's request, refused at once with
+/// `managementClientNotConfigured` when the provider cannot choose a
+/// Management Client to ask, and whose next step names `electBy` while the
+/// person's persistence election is pending (the suite's question 74, 75).
+pub const TASK_HCP_GRANTS_REQUEST_0_3: &str =
+    <vti_specs::hcp::grants::request::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/management-client/get/0.1` — an administrator reads which Management
+/// Client grant requests are put to, where that choice comes from, when it was
+/// last seen on each transport, and whether a request could reach it now.
+pub const TASK_HCP_MANAGEMENT_CLIENT_GET_0_1: &str =
+    <vti_specs::hcp::management_client::get::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/management-client/set/0.1` — an administrator unrestricted in scope
+/// names the Management Client grant requests are put to; replacing a
+/// different one needs that Management Client's own act.
+pub const TASK_HCP_MANAGEMENT_CLIENT_SET_0_1: &str =
+    <vti_specs::hcp::management_client::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `hcp/grants/elect/0.1` — the person's Management Client sends their
 /// election of persistence for a request they approved (HCP 6.1.4).
@@ -3148,8 +3169,16 @@ pub const TASK_HCP_AUDIT_READ_0_1: &str =
 
 /// `hcp/disclosures/summary/0.1` — the person reads what each client received,
 /// with the notice state of the most recent revocation (HCP 6.2.4).
+/// Superseded by [`TASK_HCP_DISCLOSURES_SUMMARY_0_2`] and still served.
+#[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
 pub const TASK_HCP_DISCLOSURES_SUMMARY_0_1: &str =
     <vti_specs::hcp::disclosures::summary::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/disclosures/summary/0.2` — 0.1's summary, each revoked grant with how
+/// its revocation notice is being delivered (`notice`, the suite's question
+/// 76).
+pub const TASK_HCP_DISCLOSURES_SUMMARY_0_2: &str =
+    <vti_specs::hcp::disclosures::summary::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `hcp/directives/set/0.1` — the person sets a directive, delivered with every
 /// query result it applies to (HCP 6.4).
@@ -3326,6 +3355,9 @@ pub const TASK_HCP_TRANSFER_END_0_1: &str =
 pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_1,
     TASK_HCP_GRANTS_REQUEST_0_2,
+    TASK_HCP_GRANTS_REQUEST_0_3,
+    TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
+    TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
     TASK_HCP_GRANTS_ELECT_0_1,
     TASK_HCP_GRANTS_RENEW_0_1,
     TASK_HCP_GRANTS_REVOKE_0_1,
@@ -3335,6 +3367,7 @@ pub const HCP_URIS: &[&str] = &[
     TASK_HCP_ENTRIES_CREATE_0_2,
     TASK_HCP_AUDIT_READ_0_1,
     TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+    TASK_HCP_DISCLOSURES_SUMMARY_0_2,
     TASK_HCP_DIRECTIVES_SET_0_1,
     TASK_HCP_RULES_SET_0_1,
     TASK_HCP_RULES_LIST_0_1,
@@ -3862,6 +3895,9 @@ pub const ALL_URIS: &[&str] = &[
     // `hcp` feature; `hcp/grants/revoked` is sent, not served.
     TASK_HCP_GRANTS_REQUEST_0_1,
     TASK_HCP_GRANTS_REQUEST_0_2,
+    TASK_HCP_GRANTS_REQUEST_0_3,
+    TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
+    TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
     TASK_HCP_GRANTS_ELECT_0_1,
     TASK_HCP_GRANTS_RENEW_0_1,
     TASK_HCP_GRANTS_REVOKE_0_1,
@@ -3871,6 +3907,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_HCP_ENTRIES_CREATE_0_2,
     TASK_HCP_AUDIT_READ_0_1,
     TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+    TASK_HCP_DISCLOSURES_SUMMARY_0_2,
     TASK_HCP_DIRECTIVES_SET_0_1,
     TASK_HCP_RULES_SET_0_1,
     TASK_HCP_RULES_LIST_0_1,
@@ -3971,7 +4008,7 @@ mod tests {
     /// all pinned versions.
     #[test]
     fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
-        assert_eq!(HCP_URIS.len(), 43);
+        assert_eq!(HCP_URIS.len(), 47);
         for uri in HCP_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(

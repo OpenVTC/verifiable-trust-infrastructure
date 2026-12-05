@@ -1540,6 +1540,16 @@ When adding a flow, add it here and a line to the root index.
   (`response_carries_token`), re-delivered copies reach the handler again.
   Elect refusals carry `details` (`HcpError::refusal_details`,
   `helpers::reject_declared_with_details`).
+  **Question 74 / 76** (trust-tasks-tf #1501): `management-client/{get,set}/0.1`
+  (`handle_management_client_{get,set}`: get for any admin, set for an admin
+  unrestricted in scope, both with the issuer proven and the sender; the rules
+  are `vta_hcp::management_client::set`'s), `grants/request/0.3` (refuses a
+  first submission with no Management Client as
+  `managementClientNotConfigured` — `refuse_unaskable`; 0.1/0.2 keep
+  `unavailable`; a hold awaiting election names `electBy` in the hint) and
+  `disclosures/summary/0.2` (per-grant `notice`; 0.1 is 0.2 with it
+  stripped, `summary_0_1`). The push engine's `attempt_settled` reaches
+  `hcp::notice_settled`. `get`'s `reachable` reads `state.tsp_reach`.
 - **Invariants to preserve**: the agent client holds **no ACL entry** and is
   admitted only through `hcp::is_context_client_task` (grants/request,
   entries/query, the notice acknowledgement), after the ACL refused it, on a
@@ -1547,8 +1557,9 @@ When adding a flow, add it here and a line to the root index.
   tokenless `entries/create`) need an unrestricted admin (`is_super_admin`,
   through `act_scope()`) and then `ManagementAuthority::from_enrolled_admin`
   against the resolved Management Client (`hcp::management_client`, the DID a
-  held request is put to) — never any other unrestricted admin, and nobody
-  while none resolves;
+  held request is put to: config, else the stored value while still a
+  candidate, else the sole unrestricted admin) — never any other unrestricted
+  admin, never a pick among several, and nobody while none resolves;
   a governance task carrying a Context Client's `accessToken` is
   `permissionDenied`. A **Management Client token** (`vta_hcp::management`,
   hcp.md §4.4) is honoured through `hcp::management_by_token` only — the admin

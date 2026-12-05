@@ -1254,6 +1254,12 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // (docs/05-design-notes/hcp.md §3, "Retained copies").
     (trust_tasks::TASK_HCP_GRANTS_REQUEST_0_1, RetrySafe),
     (trust_tasks::TASK_HCP_GRANTS_REQUEST_0_2, RetrySafe),
+    (trust_tasks::TASK_HCP_GRANTS_REQUEST_0_3, RetrySafe),
+    // Naming the Management Client converges: a repeat of the same `did` is a
+    // same-value set and changes nothing, a replacement repeated is one too
+    // (its "Repeated requests"). The read changes nothing.
+    (trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1, RetrySafe),
+    (trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1, ReadOnly),
     // An election is made once per request: a second, fresh document is
     // `alreadyElected`, and a re-delivered one is answered from the record.
     (trust_tasks::TASK_HCP_GRANTS_ELECT_0_1, Keyed),
@@ -1272,6 +1278,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_HCP_ENTRIES_CREATE_0_2, Keyed),
     (trust_tasks::TASK_HCP_AUDIT_READ_0_1, ReadOnly),
     (trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_1, ReadOnly),
+    (trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_2, ReadOnly),
     // A second execution sets a second, identical directive (the suite's
     // "Repeated requests"); its response carries no token.
     (trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1, Keyed),

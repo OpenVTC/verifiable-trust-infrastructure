@@ -24,6 +24,7 @@
 //! | `hcp_directives` | `rule:<ruleId>` | [`RuleRecord`] |
 //! | `hcp_notices` | `notice:<noticeId>` | [`NoticeRecord`] |
 //! | `hcp_audit_index` | see [`crate::events`] | index rows |
+//! | `hcp_settings` | `management-client` | [`ManagementClientRecord`] |
 //!
 //! A tombstone is written with `insert_if_absent` and never removed: the first
 //! revocation's time stands, and a repeat revoke finds it (`hcp/grants/revoke`,
@@ -36,8 +37,8 @@ use crate::ctx::Vid;
 use crate::error::HcpError;
 use crate::model::{
     ClientRegistration, DirectiveId, DirectiveRecord, EntryId, EntryRecord, GrantId, GrantRecord,
-    HoldKey, HoldRecord, ManagementTokenRecord, NoticeId, NoticeRecord, RuleId, RuleRecord,
-    TokenRecord, Tombstone,
+    HoldKey, HoldRecord, ManagementClientRecord, ManagementTokenRecord, NoticeId, NoticeRecord,
+    RuleId, RuleRecord, TokenRecord, Tombstone,
 };
 use crate::token::TokenHash;
 use chrono::{DateTime, Utc};
@@ -91,6 +92,10 @@ fn directive_key(id: &DirectiveId) -> String {
 fn rule_key(id: &RuleId) -> String {
     format!("rule:{id}")
 }
+/// The one `hcp_settings` row holding the Management Client set through
+/// `hcp/management-client/set`.
+const MANAGEMENT_CLIENT_KEY: &str = "management-client";
+
 fn notice_key(id: &NoticeId) -> String {
     format!("notice:{id}")
 }
@@ -163,6 +168,7 @@ pub struct HcpStores {
     directives: KeyspaceHandle,
     notices: KeyspaceHandle,
     audit_index: KeyspaceHandle,
+    settings: KeyspaceHandle,
 }
 
 impl HcpStores {
@@ -188,6 +194,7 @@ impl HcpStores {
             directives: open(vta_keyspaces::HCP_DIRECTIVES)?,
             notices: open(vta_keyspaces::HCP_NOTICES)?,
             audit_index: open(vta_keyspaces::HCP_AUDIT_INDEX)?,
+            settings: open(vta_keyspaces::HCP_SETTINGS)?,
         })
     }
 
@@ -733,5 +740,56 @@ impl HcpStores {
         all.retain(|n| &n.grant_id == grant);
         all.sort_by_key(|a| a.first_attempt_at);
         Ok(all)
+    }
+
+    // ---- settings (`hcp_settings`) -----------------------------------------
+
+    /// The Management Client set through `hcp/management-client/set`, as
+    /// read, for a compare-and-set replacement.
+    pub async fn management_client_for_update(
+        &self,
+    ) -> Result<Option<Read<ManagementClientRecord>>, HcpError> {
+        Ok(read_raw(&self.settings, MANAGEMENT_CLIENT_KEY.to_owned())
+            .await?
+            .map(|(raw, record)| Read { raw, record }))
+    }
+
+    /// Record `new` as the Management Client if the row is still as `read`
+    /// left it (`None`: still absent); `false` when another set got there
+    /// first.
+    pub async fn set_management_client(
+        &self,
+        read: Option<&Read<ManagementClientRecord>>,
+        new: &ManagementClientRecord,
+    ) -> Result<bool, HcpError> {
+        match read {
+            Some(read) => {
+                replace_if_unchanged(
+                    &self.settings,
+                    MANAGEMENT_CLIENT_KEY.to_owned(),
+                    read.raw.clone(),
+                    new,
+                )
+                .await
+            }
+            None => Ok(self
+                .settings
+                .insert_if_absent(MANAGEMENT_CLIENT_KEY.to_owned(), new)
+                .await?),
+        }
+    }
+
+    /// Drop the stored Management Client if it is still as `read` left it:
+    /// one that is no longer a candidate is not used, and is dropped so it
+    /// does not return if the DID is made an admin again.
+    pub async fn clear_management_client(
+        &self,
+        read: &Read<ManagementClientRecord>,
+    ) -> Result<bool, HcpError> {
+        let mut batch = Batch::new();
+        batch
+            .require_unchanged(MANAGEMENT_CLIENT_KEY.to_owned(), read.raw.clone())
+            .remove(MANAGEMENT_CLIENT_KEY.to_owned());
+        Ok(self.settings.apply_batch(batch).await?.is_applied())
     }
 }

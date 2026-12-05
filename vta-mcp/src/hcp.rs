@@ -72,9 +72,9 @@ use vta_sdk::trust_tasks as t;
 use vti_mcp_common::tool_error::ToolError;
 use zeroize::Zeroizing;
 
-/// `hcp/grants/request/0.2` — what `hcp_request_access` and
+/// `hcp/grants/request/0.3` — what `hcp_request_access` and
 /// `hcp_access_status` send.
-pub const REQUEST: &str = t::TASK_HCP_GRANTS_REQUEST_0_2;
+pub const REQUEST: &str = t::TASK_HCP_GRANTS_REQUEST_0_3;
 /// `hcp/grants/renew/0.1` — what `hcp_query` sends first when a persistent
 /// grant's token has run out.
 pub const RENEW: &str = t::TASK_HCP_GRANTS_RENEW_0_1;
@@ -811,12 +811,12 @@ impl HcpClient {
             ));
         }
         if let Err(e) = vta_sdk::schema_cache::check_payload::<
-            vta_sdk::specs::hcp::grants::request::v0_2::Payload,
+            vta_sdk::specs::hcp::grants::request::v0_3::Payload,
         >(&payload)
         {
             return Err(ToolError::new(
                 "invalidRequest",
-                format!("the request does not match hcp/grants/request/0.2: {e}"),
+                format!("the request does not match hcp/grants/request/0.3: {e}"),
             )
             .with_next(
                 "correct it against the specification: `access` is an array of details, each \

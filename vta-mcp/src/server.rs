@@ -422,7 +422,7 @@ pub struct VtaCallParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct HcpRequestAccessParams {
-    /// The `hcp/grants/request/0.2` payload: `access`, an array of
+    /// The `hcp/grants/request/0.3` payload: `access`, an array of
     /// authorization details, each `{ type, actions, categories, purposes }`
     /// (`actions` from `read`/`write`/`provenance`; each purpose `{ code,
     /// description }`); optionally `expiresIn` (seconds), `grantType`

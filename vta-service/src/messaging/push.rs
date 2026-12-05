@@ -22,7 +22,9 @@ use serde_json::Value;
 use tracing::warn;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
-use vti_common::trust_task_push::{self, PushContext, PushMessaging, PushReissuer};
+use vti_common::trust_task_push::{
+    self, AttemptEvidence, PushContext, PushMessaging, PushReissuer,
+};
 
 use crate::server::AppState;
 
@@ -194,6 +196,13 @@ impl PushReissuer for AppState {
             let _ = document;
             true
         }
+    }
+
+    async fn attempt_settled(&self, document: &Value, evidence: AttemptEvidence) {
+        #[cfg(feature = "hcp")]
+        crate::trust_tasks::hcp::notice_settled(self, document, evidence).await;
+        #[cfg(not(feature = "hcp"))]
+        let _ = (document, evidence);
     }
 }
 

@@ -497,6 +497,9 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     ("hcp/grants/elect", Risk::Sensitive),
     // C9: a new access token under a held grant (HCP 13.4).
     ("hcp/grants/renew", Risk::Mutating),
+    // Decides which device answers for the person: every later grant request
+    // is put to the Management Client it names (the suite's question 74).
+    ("hcp/management-client/set", Risk::Sensitive),
 ];
 
 /// Final-segment verbs that only ever read.
@@ -1584,7 +1587,7 @@ mod tests {
         let hcp: Vec<&str> = vti_specs::schema_index::type_uris()
             .filter(|u| !u.contains('#') && u.starts_with("https://trusttasks.org/spec/hcp/"))
             .collect();
-        assert_eq!(hcp.len(), 43, "the forty-three pinned hcp/* task versions");
+        assert_eq!(hcp.len(), 47, "the forty-seven pinned hcp/* task versions");
         for uri in hcp {
             assert!(never_bridged(uri).is_some(), "{uri}");
             assert!(

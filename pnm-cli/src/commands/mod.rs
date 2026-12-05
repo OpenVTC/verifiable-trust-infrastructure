@@ -28,6 +28,7 @@ pub(crate) mod did_templates;
 pub(crate) mod elections;
 pub(crate) mod external;
 pub(crate) mod findtime;
+pub(crate) mod hcp;
 pub(crate) mod health;
 pub(crate) mod keys;
 pub(crate) mod memory;
