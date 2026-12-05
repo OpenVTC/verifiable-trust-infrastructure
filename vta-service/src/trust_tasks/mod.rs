@@ -836,7 +836,9 @@ const BEARER_RESPONSES: &[&str] = &[
 /// policies say) is consulted for a task listed here. The authentication and
 /// authority checks still apply in full: an unlisted caller is refused by the
 /// task itself, and a caller without standing is still charged to the
-/// unauthenticated budget, so the list is no way past either. VTI-TRN-029
+/// unauthenticated budget (except a relinquishment whose token verifies, which
+/// is charged per grant: `separate_budget_key`), so the list is no way past
+/// either. VTI-TRN-029
 /// requires every task to be bounded per subject; this exemption is the
 /// divergence hcp.md §12 records. `unconditioned_census` holds the list to
 /// exactly these tasks, each with its reason.
@@ -844,11 +846,33 @@ pub(crate) const UNCONDITIONED_URIS: &[&str] = &[
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_REVOKE_0_1,
     // From the agent client, which has no standing: the policy gate never
-    // conditions it, but the budget for senders without standing still
-    // applies, as it must (hcp.md §12).
+    // conditions it, and one whose token verifies is budgeted per grant, not
+    // to the budget for senders without standing (`separate_budget_key`;
+    // question 62, hcp.md §12).
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_RELINQUISH_0_1,
 ];
+
+/// The bucket of its own a document from a sender without standing is charged
+/// to instead of the budget shared by such senders, where its task must never
+/// be refused for that budget: an `hcp/grants/relinquish` whose token verifies
+/// for the grant it names, per grant (the suite's question 62,
+/// trust-tasks-tf #1481). `None` charges the shared budget as usual, so a
+/// relinquishment with an unknown token or another grant's gets no exemption.
+async fn separate_budget_key(
+    state: &AppState,
+    doc: &trust_tasks_rs::TrustTask<serde_json::Value>,
+) -> Option<String> {
+    #[cfg(feature = "hcp")]
+    {
+        hcp::relinquish_budget_key(state, doc).await
+    }
+    #[cfg(not(feature = "hcp"))]
+    {
+        let _ = (state, doc);
+        None
+    }
+}
 
 /// Whether `type_uri` is one of [`UNCONDITIONED_URIS`].
 pub(crate) fn is_unconditioned(type_uri: &str) -> bool {
@@ -1509,12 +1533,25 @@ pub(crate) async fn accept_from_proven_sender(
                 // standing to the unauthenticated budget, so a stranger cannot
                 // spend what clients need.
                 Ok((auth, standing)) => {
-                    let caller = match standing {
-                        Standing::Acl => Caller::Client(&auth.did),
-                        Standing::ZeroAuthority => Caller::Unauthenticated,
-                    };
                     let type_uri = verified.doc().type_uri.to_string();
-                    match state.operation_budget.charge(caller, &type_uri) {
+                    let charged = match standing {
+                        Standing::Acl => state
+                            .operation_budget
+                            .charge(Caller::Client(&auth.did), &type_uri),
+                        // A relinquishment whose token verifies for the grant
+                        // it names is budgeted per grant, never to the budget
+                        // shared by senders without standing (suite question
+                        // 62); any other document from such a sender is.
+                        Standing::ZeroAuthority => match separate_budget_key(state, verified.doc())
+                            .await
+                        {
+                            Some(key) => state.operation_budget.charge_separately(&key, &type_uri),
+                            None => state
+                                .operation_budget
+                                .charge(Caller::Unauthenticated, &type_uri),
+                        },
+                    };
+                    match charged {
                         Ok(()) => {
                             dispatch_verified_core(state, &auth, verified, confidentiality).await
                         }

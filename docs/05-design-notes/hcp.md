@@ -238,7 +238,8 @@ purposes, whether it is temporary or persistent, and when it expires.
 - **Persistence by election (C9; the suite's `hcp/grants/elect` 0.1,
   `hcp/grants/request` 0.2).** A request with `grantType: persistent` is put to
   the person with an `electBy` instant: the hold's expiry plus
-  the policy's `election_window` (5 minutes). The consent request carries it as
+  the policy's `election_window` (5 minutes by default; `[hcp]
+  election_window_secs`, 60..3600). The consent request carries it as
   `payload.ext["vnd.trusttasks.hcp-carriage"].electBy`, and the
   `hcpGrantTerm` effect says persistence will be asked separately
   (`persistenceOffered`, `electBy`). An approval issues nothing: the hold waits
@@ -257,8 +258,8 @@ purposes, whether it is temporary or persistent, and when it expires.
   constraint, by construction). An unknown grant or another client's is the
   one `permissionDenied`; then `grantRevoked`, `grantExpired` (a temporary
   grant past `expiresAt`) or `renewalLapsed` (a persistent grant whose last
-  token is older than the policy's `renewal_horizon`, 30 days by default, at
-  most 1 year; HCP 13.4). The last renewal time is kept beside the grant
+  token is older than the policy's `renewal_horizon`, 30 days by default;
+  `[hcp] renewal_horizon_days`, 1..365, at most HCP 13.4's 1 year). The last renewal time is kept beside the grant
   (`issued:<grantId>` in `hcp_grants`, backed up), so a restore does not lapse
   a grant in use. Its response carries a token, so it is never recorded and a
   re-delivered copy is renewed again.
@@ -667,9 +668,19 @@ management_client = "did:key:z6Mk..."
 # How long removing another Management Client key waits, during which any
 # listed key may cancel it (trust-tasks-tf #1506). 3600..604800; default 86400.
 # management_client_removal_delay_secs = 86400
+# For a request asking for a persistent grant, how long after the hold's expiry
+# the person's election (hcp/grants/elect) is accepted: `electBy`. 60..3600;
+# default 300.
+# election_window_secs = 300
+# How long after its last token a persistent grant can still be renewed
+# (hcp/grants/renew; HCP 13.4). 1..365; default 30.
+# renewal_horizon_days = 30
+# Each of the three is refused at boot outside its range, never clamped.
 
 # The Client Operator recorded at registration (§5.2). Unset: the client's own
-# VID, named as unconfigured.
+# VID, named as unconfigured; the consent summary then shows the request's own
+# `requestingParty`, marked as stated by the agent and not verified, and
+# records nothing from it.
 [hcp.client_operator]
 id = "https://operator.example"
 name = "Example Operator"
@@ -723,7 +734,7 @@ C1 ([hcp-plan.md](hcp-plan.md) §4):
 
 | `kind` | One per | `detail` |
 |---|---|---|
-| `hcpClient` | request | `clientId` (the client VID), `name` (as the person will confirm it), `operator` (from VTA configuration) |
+| `hcpClient` | request | `clientId` (the client VID), `name` (as the person will confirm it), `operator` (from VTA configuration); when the request names one, `requestingParty` (as the client stated it) with `requestingPartyVerified: false`. With no Client Operator configured, the summary names that party in the operator's place, marked as the agent's unverified statement |
 | `hcpCategory` | requested category | `category` (slug or URI), `description`, `actions` (the HCP actions asked for it) |
 | `hcpPurpose` | requested purpose; one with `choose: true` when the request names none | `purpose` (the IRI), `description` |
 | `hcpUseUntil` | request | `maxUseSeconds` (the longest `useUntil` a disclosure may carry) |
@@ -1364,7 +1375,7 @@ Three registers hold them:
 | No HCP `conformsTo` until V2: an aligned pilot | HCP 18.1 (posture, not a breach) | This note §1; `trust-task-discovery` (no HCP discovery document until V2, §9.4) |
 | A Context Client acts with no ACL entry, through a zero-authority hook | VTI-ACL-001 | Appendix F |
 | `hcp/grants/revoke` exempt from the operation budget | VTI-TRN-029 | Appendix F |
-| `hcp/grants/relinquish` is never conditioned by the policy gate, but stays bounded by the budget for senders without standing (the agent has none), so a throttled relinquishment can be refused `unavailable` | `hcp/grants/relinquish` 0.1, Errors (MUST NOT refuse it for throttling); HCP 6.2.1 | This note (H1); exempting a sender without standing from its budget would let a stranger spend it (VTI-TRN-029), so the gap stands until relinquishment has a bound of its own |
+| `hcp/grants/relinquish` exempt from the budget shared by senders without standing: one whose token verifies for the grant it names is charged to a bucket of its own per grant (a client's share as quota), never the shared one, so it is never refused `unavailable` for another sender's load; one whose token does not verify is charged to the shared budget as before | VTI-TRN-029 | This note (H1); the suite's question 62 (trust-tasks-tf #1481), `hcp/grants/relinquish` 0.1 Errors (MUST NOT refuse it for throttling) |
 | Management by DID-proven request, not an HCP token (V0) | HCP 1.6, 5.4 | Appendix F; the suite's working assumption, questions 56 and 37 |
 | `hcp/*` refused over REST (V0), so the decision depends on the transport | VTI-TRN-002, VTI-OPS-092 | Appendix F |
 | A token is bound to the `issuer` VID, and every token-carrying request needs a proof | HCP 9.3, a plain Bearer token (stricter) | Suite carriage rule; questions 22 and 53 |

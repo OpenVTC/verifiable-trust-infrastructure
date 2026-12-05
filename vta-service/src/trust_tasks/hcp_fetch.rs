@@ -921,8 +921,12 @@ pub(crate) async fn error(state: &AppState, sender: &str, doc: &Value) -> bool {
     tracing::warn!(
         code,
         site = read.record.key.issuer.as_str(),
-        "the site refused a pushed grant; no further attempt (revoke it if it is unused)"
+        "the site refused a pushed grant; no further attempt"
     );
+    let pushed = match &read.record.delivery {
+        FetchedDelivery::Pushing { grant_id, .. } => Some(GrantId::new(grant_id.as_str())),
+        _ => None,
+    };
     let mut refused = read.record.clone();
     refused.delivery = FetchedDelivery::Refused {
         thread: thread.to_owned(),
@@ -931,7 +935,70 @@ pub(crate) async fn error(state: &AppState, sender: &str, doc: &Value) -> bool {
     if let Err(e) = state.hcp.stores.replace_fetched(&read, &refused).await {
         tracing::warn!(error = %e, "a grant push refusal not recorded");
     }
+    // `hcp/grants/issued:unknownRequest`: "The provider stops pushing and
+    // SHOULD revoke the grant, since no client is using it." Any other
+    // non-retryable error only ends the push.
+    if code == UNKNOWN_REQUEST
+        && let Some(grant_id) = pushed
+    {
+        revoke_refused_push(state, &read.record.key.issuer, &grant_id).await;
+    }
     true
+}
+
+/// `hcp/grants/issued`'s code for a push answering no request the site
+/// expects an answer on.
+const UNKNOWN_REQUEST: &str = "hcp/grants/issued:unknownRequest";
+
+/// Revoke the grant a site refused as pushed, as the provider, through the one
+/// revocation path ([`vta_hcp::revoke::revoke_unused_push`]: tombstone, its
+/// `grant.revoked`, any notice owed, which is queued as a person's revoke's
+/// is). Best effort: a failure is logged, and the grant stays usable only by a
+/// token the site says it never took.
+async fn revoke_refused_push(state: &AppState, site: &Vid, grant_id: &GrantId) {
+    let vta_did = state
+        .config
+        .read()
+        .await
+        .vta_did
+        .clone()
+        .unwrap_or_default();
+    let origin = RequestOrigin::new(
+        Vid::new(vta_did.clone()),
+        Some(Vid::new(vta_did)),
+        Transport::Didcomm,
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        None,
+    );
+    let policy = super::live_policy(state).await;
+    let ctx = super::ctx(state, &policy, &origin);
+    match vta_hcp::revoke::revoke_unused_push(&ctx, grant_id, site).await {
+        Ok(Some(outcome)) => {
+            tracing::info!(
+                grant = %grant_id,
+                revoked_now = outcome.revoked_now,
+                "hcp: revoked a pushed grant its site refused as unknown"
+            );
+            if let Some(plan) = &outcome.notice
+                && let Err(e) = super::send_notice(state, plan).await
+            {
+                tracing::warn!(
+                    notice = %plan.notice_id,
+                    error = %e,
+                    "hcp revocation notice not queued; the push sweep queues it again"
+                );
+            }
+        }
+        Ok(None) => tracing::info!(
+            grant = %grant_id,
+            "hcp: a refused push's grant was not revoked (in use, or not the site's)"
+        ),
+        Err(e) => tracing::warn!(
+            grant = %grant_id,
+            error = %e,
+            "hcp: a refused push's grant was not revoked"
+        ),
+    }
 }
 
 /// Stand-ins for a site answering leg B (unit tests): keyed by the site's

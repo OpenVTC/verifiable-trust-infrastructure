@@ -358,6 +358,10 @@ is refused (`managementClientNotConfigured`) until one is set. If the VTA's
 configuration names one (`[hcp] management_client`), `set` changes nothing
 and says to remove that key.
 
+Every `hcp` command takes `--json` (automatic when stdout is not a terminal):
+it prints the task's answer as the VTA gave it, e.g.
+`pnm hcp management-client get --json | jq .readiness`.
+
 ### Messaging
 
 | Command | Description |

@@ -3572,6 +3572,25 @@ pub(super) async fn handle_grants_read_own(
     }
 }
 
+/// The per-grant budget key for an `hcp/grants/relinquish` from a sender
+/// without standing, when its token is one the VTA minted for the grant it
+/// names (`super::separate_budget_key`; the suite's question 62). Only a hash
+/// lookup: the handler's per-request check still decides the request.
+pub(super) async fn relinquish_budget_key(
+    state: &AppState,
+    doc: &TrustTask<Value>,
+) -> Option<String> {
+    let task = vta_sdk::trust_tasks::TASK_HCP_GRANTS_RELINQUISH_0_1;
+    if doc.type_uri.to_string().split('#').next() != Some(task) {
+        return None;
+    }
+    let payload: grants_relinquish::Payload = serde_json::from_value(doc.payload.clone()).ok()?;
+    let token = AccessToken::presented(&payload.access_token);
+    let row = state.hcp.stores.token(&token.hash()).await.ok()??;
+    let named = payload.grant_id.to_string();
+    (row.grant_id.as_str() == named).then(|| format!("{task}:{named}"))
+}
+
 /// `hcp/grants/relinquish/0.1` (HCP 5.2.7; never conditioned, `super::UNCONDITIONED_URIS`): from the agent client, on a zero-authority claim. Its
 /// authority is the per-request check on its token (the grant alone).
 pub(super) async fn handle_grants_relinquish(

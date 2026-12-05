@@ -3052,6 +3052,64 @@ async fn hcp_6_2_1_a_revoke_succeeds_under_an_exhausted_operation_budget() {
     );
 }
 
+/// The suite's question 62 (trust-tasks-tf #1481), `hcp/grants/relinquish`
+/// 0.1 Errors: with the budget for senders without standing spent, a
+/// relinquishment whose token verifies still succeeds (budgeted per grant),
+/// while one with an unknown token is charged to that budget and dropped.
+#[tokio::test]
+async fn hcp_q62_a_relinquish_is_never_charged_to_the_shared_unauthenticated_budget() {
+    let mut vta = vta().await;
+    let (token, grant_id) = grant(&vta, "urn:uuid:thread-relinquish-budget").await;
+    let mut server = vta_config::ServerConfig::default();
+    server.operation_rate_limit_unauthenticated_per_sec = Some(1);
+    vta.state.operation_budget =
+        std::sync::Arc::new(super::super::operation_budget::OperationBudget::with_clock(
+            &server,
+            super::super::operation_budget::BudgetClock::manual(),
+        ));
+    let bogus = || {
+        document(
+            &vta,
+            AGENT,
+            uris::TASK_HCP_GRANTS_RELINQUISH_0_1,
+            json!({ "grantId": grant_id, "accessToken": "not-a-minted-token" }),
+            None,
+        )
+    };
+    let mut exhausted = false;
+    for _ in 0..50 {
+        if tsp(&vta, AGENT, &bogus()).await == Value::Null {
+            exhausted = true;
+            break;
+        }
+    }
+    assert!(
+        exhausted,
+        "an unverified relinquishment spends the shared budget"
+    );
+    let relinquish = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_GRANTS_RELINQUISH_0_1,
+        json!({ "grantId": grant_id, "accessToken": token }),
+        None,
+    );
+    let reply = tsp(&vta, AGENT, &relinquish).await;
+    assert!(
+        reply != Value::Null && code(&reply).is_none(),
+        "relinquished with the shared budget spent: {reply}"
+    );
+    assert!(
+        vta.state
+            .hcp
+            .stores
+            .tombstone(&vta_hcp::model::GrantId::new(grant_id))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
 /// HCP 6.2.3, decision 8: no operator rule can condition a revoke. With
 /// enforcement on and a consent rule naming both, `hcp/audit/read` is held by
 /// the gate while `hcp/grants/revoke` goes through.

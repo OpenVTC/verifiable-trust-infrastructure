@@ -17,15 +17,33 @@ use crate::render::{BOLD, DIM, GREEN, RESET, YELLOW, is_json_output, print_json}
 /// `fixedByProvider` explanation.
 const CONFIG_KEY: &str = "[hcp] management_client";
 
+/// Print an HCP task's answer: under `--json` (or stdout not a terminal) the
+/// answer exactly as the VTA gave it, the task's own response payload, and
+/// nothing else on stdout; otherwise `human` renders it. Every `pnm hcp`
+/// command prints through this, so each supports `--json` the same way:
+/// fetch, convert the typed answer to a [`Value`], then call this.
+pub fn print_json_or_human(
+    response: &Value,
+    human: impl FnOnce(&Value),
+) -> Result<(), Box<dyn std::error::Error>> {
+    if is_json_output() {
+        print_json(response)?;
+    } else {
+        human(response);
+    }
+    Ok(())
+}
+
 /// `management-client get` → `hcp/management-client/get/0.1`.
 pub async fn cmd_management_client_get(
     client: &VtaClient,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let response = serde_json::to_value(client.hcp_management_client_get().await?)?;
-    if is_json_output() {
-        print_json(&response)?;
-        return Ok(());
-    }
+    print_json_or_human(&response, print_get)
+}
+
+/// The human rendering of a `hcp/management-client/get` answer.
+fn print_get(response: &Value) {
     let did = response["managementClient"].as_str();
     let source = response["source"].as_str().unwrap_or("?");
     match did {
@@ -62,7 +80,7 @@ pub async fn cmd_management_client_get(
             );
         }
     }
-    print_pending(&response);
+    print_pending(response);
     if let Some(delay) = response["removalDelaySeconds"].as_u64() {
         println!(
             "{DIM}Removing another key waits {}h; a key removing itself leaves at once.{RESET}",
@@ -98,7 +116,6 @@ pub async fn cmd_management_client_get(
              in scope).{RESET}"
         );
     }
-    Ok(())
 }
 
 /// One change to the Management Client list
@@ -149,10 +166,11 @@ pub async fn cmd_management_client_change(
             return Err(e.into());
         }
     };
-    if is_json_output() {
-        print_json(&response)?;
-        return Ok(());
-    }
+    print_json_or_human(&response, print_change)
+}
+
+/// The human rendering of a `hcp/management-client/set` answer.
+fn print_change(response: &Value) {
     if response["changed"].as_bool() == Some(false) {
         println!("{DIM}Nothing changed.{RESET}");
     }
@@ -170,8 +188,7 @@ pub async fn cmd_management_client_change(
         let removed: Vec<&str> = removed.iter().filter_map(Value::as_str).collect();
         println!("{DIM}Removed: {}{RESET}", removed.join(", "));
     }
-    print_pending(&response);
-    Ok(())
+    print_pending(response);
 }
 
 /// The pending removals a get or set response lists, each with when it takes

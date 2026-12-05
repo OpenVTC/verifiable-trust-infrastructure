@@ -126,6 +126,10 @@ pub fn shown_client_name(hold: &HoldKey) -> String {
     format!("Agent \u{2026}{tail}")
 }
 
+/// The name an unconfigured Client Operator is recorded under, beside the
+/// client's own VID as its identifier ([`operator`]).
+pub const UNCONFIGURED_OPERATOR_NAME: &str = "Client Operator not configured";
+
 /// The Client Operator recorded at registration: the configured one, else the
 /// client's own VID named as unconfigured (hcp.md §5.2: from configuration,
 /// never from the request).
@@ -134,7 +138,7 @@ pub fn operator(policy: &HcpPolicy, client: &Vid) -> Result<grants_request::Name
         Some(n) => Ok(n.clone()),
         None => serde_json::from_value(json!({
             "id": client.as_str(),
-            "name": "Client Operator not configured",
+            "name": UNCONFIGURED_OPERATOR_NAME,
         }))
         .map_err(|e| HcpError::Internal(format!("operator: {e}"))),
     }
@@ -253,22 +257,43 @@ pub fn effects(
     let payload = &hold.payload;
     let mut out = Vec::new();
 
-    let mut client_text =
-        format!("{name} ({client}), operated by {operator_name}, asks to use your context.");
-    if let Some(party) = &payload.requesting_party {
-        let party = serde_json::to_value(party).unwrap_or(Value::Null);
-        let who = party
-            .get("name")
-            .or_else(|| party.get("id"))
+    // The operator recorded is the VTA's configuration, never the request's
+    // (hcp.md §5.2). Unconfigured, it names nothing the person can recognise,
+    // so the request's own `requestingParty` is shown in its place, marked as
+    // the agent's unverified statement; it is never recorded as the operator.
+    let unconfigured = operator_value.get("id").and_then(Value::as_str) == Some(client.as_str())
+        && operator_name == UNCONFIGURED_OPERATOR_NAME;
+    let party = payload
+        .requesting_party
+        .as_ref()
+        .map(|p| serde_json::to_value(p).unwrap_or(Value::Null));
+    let who = party.as_ref().and_then(|p| {
+        p.get("name")
+            .or_else(|| p.get("id"))
             .and_then(Value::as_str)
-            .unwrap_or_default();
-        client_text.push_str(&format!(" It asks on behalf of {who}."));
+            .filter(|w| !w.trim().is_empty())
+            .map(str::to_owned)
+    });
+    let client_text = match (&who, unconfigured) {
+        (Some(who), true) => format!(
+            "{name} ({client}) asks to use your context. The agent says it acts for {who} \
+             (stated by the agent, not verified: no Client Operator is configured)."
+        ),
+        (Some(who), false) => format!(
+            "{name} ({client}), operated by {operator_name}, asks to use your context. \
+             The agent says it asks on behalf of {who} (stated by the agent, not verified)."
+        ),
+        (None, _) => {
+            format!("{name} ({client}), operated by {operator_name}, asks to use your context.")
+        }
+    };
+    let mut client_detail =
+        json!({ "clientId": client.as_str(), "name": name, "operator": operator_value });
+    if let (Some(party), Some(_)) = (party, &who) {
+        client_detail["requestingParty"] = party;
+        client_detail["requestingPartyVerified"] = json!(false);
     }
-    out.push(effect(
-        "hcpClient",
-        client_text,
-        detail(json!({ "clientId": client.as_str(), "name": name, "operator": operator_value })),
-    ));
+    out.push(effect("hcpClient", client_text, detail(client_detail)));
 
     // One per category, with every action asked for it.
     let mut categories: BTreeMap<String, Vec<String>> = BTreeMap::new();

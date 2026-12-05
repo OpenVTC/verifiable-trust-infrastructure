@@ -273,6 +273,60 @@ async fn hcp_5_1_the_ask_carries_the_six_effect_kinds_each_with_a_summary() {
     assert_eq!(effects[5]["detail"]["followsDirectives"], false);
 }
 
+/// With no Client Operator configured, the person is shown the request's own
+/// `requestingParty`, marked as the agent's unverified statement, and the
+/// operator recorded stays the VTA's placeholder, never the request's party.
+#[tokio::test]
+async fn hcp_3_2_8_unconfigured_operator_shows_the_stated_requesting_party_unverified() {
+    let h = Harness::new();
+    assert!(h.policy.client_operator.is_none());
+    let mut payload = serde_json::to_value(request_payload()).unwrap();
+    payload["requestingParty"] =
+        json!({ "id": "https://acme.example", "name": "Acme Travel", "type": "organization" });
+    let payload: grants_request::Payload = serde_json::from_value(payload).unwrap();
+    let (_, ask) = held(
+        submit_with(
+            &h,
+            &agent_origin("t-party"),
+            &payload,
+            DIGEST,
+            ConsentStatus::NotRaised,
+            Utc::now(),
+        )
+        .await
+        .unwrap(),
+    );
+    let client = &ask.unwrap().effects[0];
+    let text = client["summary"].as_str().unwrap();
+    assert!(text.contains("Acme Travel"), "{text}");
+    assert!(text.contains("not verified"), "{text}");
+    assert!(
+        !text.contains(crate::request::UNCONFIGURED_OPERATOR_NAME),
+        "{text}"
+    );
+    assert_eq!(client["detail"]["requestingParty"]["name"], "Acme Travel");
+    assert_eq!(client["detail"]["requestingPartyVerified"], false);
+    assert_eq!(
+        client["detail"]["operator"]["name"],
+        crate::request::UNCONFIGURED_OPERATOR_NAME
+    );
+    assert_eq!(client["detail"]["operator"]["id"], AGENT);
+
+    // Without a requesting party, the placeholder text stays.
+    let (_, ask) = held(
+        submit(&h, "t-no-party", ConsentStatus::NotRaised, Utc::now())
+            .await
+            .unwrap(),
+    );
+    let client = &ask.unwrap().effects[0];
+    let text = client["summary"].as_str().unwrap();
+    assert!(
+        text.contains(crate::request::UNCONFIGURED_OPERATOR_NAME),
+        "{text}"
+    );
+    assert!(client["detail"].get("requestingParty").is_none());
+}
+
 /// HCP 6.1.5.2: a detail naming no purpose is put to the person as a choice,
 /// and granted the first configured purpose.
 #[tokio::test]

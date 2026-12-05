@@ -80,6 +80,13 @@ pub const FORMER_KEYS_SHOWN: usize = 64;
 /// How many times a compare-and-set is retried against a concurrent change.
 const CAS_ATTEMPTS: usize = 8;
 
+/// Serialises this process's writers of the Management Client record
+/// ([`set`], [`apply_due`], [`drop_stale`]). The compare-and-set stays the
+/// guard against any other writer; the lock keeps two of this process's
+/// writers from both auditing a change only one of them records, so a due
+/// removal's `removalApplied` / `removalLapsed` row is written once.
+static LIST_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Where the Management Client in effect comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -355,6 +362,7 @@ pub async fn drop_stale(stores: &HcpStores, resolution: &Resolution) {
     let Some(read) = &resolution.stale else {
         return;
     };
+    let _write = LIST_WRITE.lock().await;
     let mut next = read.record.clone();
     let now = Utc::now();
     for did in &resolution.dropped {
@@ -687,6 +695,7 @@ pub async fn set(
         .ok_or(HcpError::ProofRequired)?
         .clone();
     let stores = ctx.stores();
+    let _write = LIST_WRITE.lock().await;
     for _ in 0..CAS_ATTEMPTS {
         let read = stores.management_client_for_update().await?;
         let change = plan(read.as_ref(), candidates, req, &issuer, now, delay, request)?;
@@ -1005,12 +1014,20 @@ pub struct DueOutcome {
 /// (`management_client.set`, `removalApplied` / `removalLapsed`), which must
 /// land, then one compare-and-set; a write that loses a race is retried, at
 /// most [`CAS_ATTEMPTS`] times, and the rest wait for the next pass.
+///
+/// Idempotent under contention: passes are serialised with every other writer
+/// in this process ([`LIST_WRITE`]), and a retry after a lost compare-and-set
+/// never writes a second row for a removal it already audited with the same
+/// outcome (keyed by the removal: target, requester, `requestedAt`). A row is
+/// written again only where the retry reaches a different outcome.
 pub async fn apply_due(
     stores: &HcpStores,
     audit: &vta_audit::SharedAuditSink,
     candidates: &[Vid],
     now: DateTime<Utc>,
 ) -> Result<DueOutcome, HcpError> {
+    let _write = LIST_WRITE.lock().await;
+    let mut audited: Vec<(Vid, Vid, DateTime<Utc>, &'static str)> = Vec::new();
     for _ in 0..CAS_ATTEMPTS {
         let Some(read) = stores.management_client_for_update().await? else {
             return Ok(DueOutcome::default());
@@ -1063,6 +1080,15 @@ pub async fn apply_due(
         settle_departed(&mut next);
         next.changed_at = now;
         for (p, result) in &rows {
+            let removal = (
+                p.did.clone(),
+                p.requested_by.clone(),
+                p.requested_at,
+                *result,
+            );
+            if audited.contains(&removal) {
+                continue;
+            }
             let detail = json!({
                 "did": p.did.as_str(),
                 "requestedBy": p.requested_by.as_str(),
@@ -1088,6 +1114,7 @@ pub async fn apply_due(
                 tracing::error!(error = %e, "management-client removal audit row not written; not applying");
                 HcpError::AuditUnavailable
             })?;
+            audited.push(removal);
         }
         if stores.set_management_client(Some(&read), &next).await? {
             for (p, result) in &rows {

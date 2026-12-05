@@ -847,6 +847,17 @@ pub struct ManagementClientRecord {
     /// so each key sees the person under one pseudonym.
     pub person: Vid,
     /// Every period a key was on the list, oldest first; open while it is.
+    ///
+    /// Never pruned. Its length is bounded only by the person's own
+    /// governance acts (each `add` opens one period, each signed by a listed
+    /// key that is an unrestricted admin), not by anything a client sends. A
+    /// period cannot be dropped without knowing no stored write depends on
+    /// it: a compromise mark withholds the key's writes in it, and a period
+    /// with no mark still decides whether a confirmation made by that key
+    /// settled a withheld write (`settles`; a key with no period at all reads
+    /// as in effect from config). Proving that needs every stored entry's
+    /// author and confirmations, so no cap is applied here; the display is
+    /// capped instead ([`crate::management_client::FORMER_KEYS_SHOWN`]).
     pub history: Vec<KeyPeriod>,
     /// The issuer of the last change.
     pub changed_by: Vid,
