@@ -20,14 +20,66 @@
 //! (`jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER`), which governs JWT
 //! signing — pinning that one does nothing for the rustls TLS panic.
 
-/// Install the `aws-lc-rs` rustls `CryptoProvider` as the process default.
+/// The key-exchange groups every outbound TLS connection offers, in order of
+/// preference: the hybrid X25519MLKEM768 (RFC 10024) first, so a server that
+/// supports it negotiates a post-quantum key exchange and a recorded session
+/// cannot be decrypted later by a quantum-capable adversary; then the
+/// classical groups, for servers that have not moved.
+///
+/// Set explicitly rather than inherited: whether rustls puts the hybrid
+/// first depends on its `prefer-post-quantum` feature, which this workspace
+/// only receives through feature unification with whatever else depends on
+/// rustls (post-quantum-vta design note, §5.5).
+pub fn preferred_kx_groups() -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> {
+    use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
+    vec![X25519MLKEM768, X25519, SECP256R1, SECP384R1]
+}
+
+/// The `aws-lc-rs` provider with [`preferred_kx_groups`].
+pub fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::CryptoProvider {
+        kx_groups: preferred_kx_groups(),
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    }
+}
+
+/// Install the `aws-lc-rs` rustls `CryptoProvider` as the process default,
+/// with the post-quantum hybrid key exchange preferred ([`provider`]).
+/// `reqwest` and every other client built through `ClientConfig::builder()`
+/// takes its groups from here.
 ///
 /// Idempotent: if a default provider is already installed (by a dependency
 /// or a previous call) the redundant install is ignored, so this is safe to
 /// call unconditionally for every build configuration. Returns `true` if
 /// this call installed the provider, `false` if one was already present.
 pub fn install_default_crypto_provider() -> bool {
-    rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .is_ok()
+    provider().install_default().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::NamedGroup;
+
+    #[test]
+    fn the_hybrid_post_quantum_group_is_offered_first() {
+        let groups: Vec<NamedGroup> = provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            groups,
+            [
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_provider_is_otherwise_aws_lc_rs() {
+        let ours = provider();
+        let base = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(ours.cipher_suites.len(), base.cipher_suites.len());
+        assert!(ours.fips() == base.fips());
+    }
 }
