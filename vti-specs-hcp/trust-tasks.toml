@@ -11,6 +11,8 @@ registry = "https://trusttasks.org"
 
 [tasks]
 "hcp/audit/read" = "0.1"
+"hcp/context-sources/get" = "0.1"
+"hcp/context-sources/set" = "0.1"
 "hcp/directives/list" = "0.1"
 "hcp/directives/remove" = "0.1"
 "hcp/directives/set" = "0.1"

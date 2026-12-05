@@ -378,6 +378,8 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_HCP_TRANSFER_GET_CHUNK_0_1,
     vta_sdk::trust_tasks::TASK_HCP_IMPORT_FINALIZE_0_1,
     vta_sdk::trust_tasks::TASK_HCP_TRANSFER_END_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_CONTEXT_SOURCES_SET_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_CONTEXT_SOURCES_GET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CONFIRM_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
@@ -3564,6 +3566,11 @@ dispatch_table! {
         [ None Secret false ],
     vta_sdk::trust_tasks::TASK_VTA_MEMORY_GET_0_2 => memory::handle_get_v0_2
         [ None Secret false ],
+    // 0.3's (get 0.2's) reads, each item naming its read-only `writer`.
+    vta_sdk::trust_tasks::TASK_VTA_MEMORY_LIST_0_4 => memory::handle_list_v0_4
+        [ None Secret false ],
+    vta_sdk::trust_tasks::TASK_VTA_MEMORY_GET_0_3 => memory::handle_get_v0_3
+        [ None Secret false ],
     // ─── Room oracle (spec/rooms/keys/*) ─────────────────────────
     // An agent asks for a scoped presentation over its principal's room
     // credentials. Gated on the `roomPresent` capability plus context access
@@ -4186,6 +4193,14 @@ dispatch_table! {
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_TRANSFER_END_0_1 => hcp::transfer::handle_transfer_end
         [ Destructive None false ],
+    // The person's HCP context over agent memory (trust-tasks-tf #1503):
+    // set by the Management Client only; read by it or any administrator.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_CONTEXT_SOURCES_SET_0_1 => hcp::handle_context_sources_set
+        [ Mutating Metadata false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_CONTEXT_SOURCES_GET_0_1 => hcp::handle_context_sources_get
+        [ None Metadata false ],
     // The Management Client's governance over one entry (HCP 5.4.2, 3.8,
     // 4.2.1, 4.2.6): Keyring, DID-proven or with a management token.
     #[cfg(feature = "hcp")]

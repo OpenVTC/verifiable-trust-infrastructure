@@ -46,6 +46,9 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+# A custom category in a context source's prefix map must be a well-formed
+# absolute URI (HCP 4.5, A.3), which the schema pattern only outlines.
+url = { workspace = true }
 uuid = { workspace = true }
 zeroize = { workspace = true }
 

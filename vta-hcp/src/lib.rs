@@ -78,6 +78,7 @@
 
 pub mod audit;
 pub mod check;
+pub mod context_sources;
 pub mod ctx;
 pub mod cursor;
 pub mod directives;
@@ -161,6 +162,11 @@ pub use vta_provider::VtaHcp;
 /// rest of the crate names them by.
 pub mod wire {
     pub use vti_specs_hcp::hcp::audit::read::v0_1 as audit_read;
+    /// `hcp/context-sources/get/0.1`: the person's HCP context, read.
+    pub use vti_specs_hcp::hcp::context_sources::get::v0_1 as context_sources_get;
+    /// `hcp/context-sources/set/0.1`: the Management Client names the person's
+    /// HCP context and its prefix map.
+    pub use vti_specs_hcp::hcp::context_sources::set::v0_1 as context_sources_set;
     pub use vti_specs_hcp::hcp::directives::list::v0_1 as directives_list;
     pub use vti_specs_hcp::hcp::directives::remove::v0_1 as directives_remove;
     pub use vti_specs_hcp::hcp::directives::set::v0_1 as directives_set;

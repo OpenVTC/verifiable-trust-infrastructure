@@ -1,9 +1,12 @@
 # HCP over agent memory: one store
 
-**Status:** accepted 2026-12-05; nothing here is built yet. It reverses
+**Status:** accepted 2026-12-05. Phase 1 (writer records) and the setting
+of phase 2 (`hcp/context-sources/{set,get}/0.1`, with classification and the
+provider exclusions) are built; the sidecar, the one write path and HCP reads
+from items are not. It reverses
 [hcp.md](hcp.md) decision 24 ("`vta/memory/*` stays beside HCP in V0; a bridge
 is deferred") and settles the item [hcp-plan.md](hcp-plan.md) §8 left open. The
-questions in §10 are still open, several of them Keyring's to answer.
+questions in §10 are still open, except those marked decided.
 **Companion to:** [hcp.md](hcp.md) (§6 enforcement, §10 state and backup,
 §11 decisions), [hcp-plan.md](hcp-plan.md), and
 [appstate-store.md](appstate-store.md) (the versioned store `vta/memory`
@@ -161,8 +164,16 @@ person through Keyring, never by editing config. The natural place is the
 `hcp/management-client/set` task being specified now: add a `contextId` member,
 or define a sibling task.
 
-**Keyring decides:** which slot is the person's HCP context. The recommendation
-is the slot "Your memories" already shows, so the person sees one list.
+**Decided (wallet team, 2026-12-05):** the person's HCP context is the shared
+"General" memory, and it holds only **the person's profile**. This replaces the
+earlier decision that General ("Shared memory") is the default slot agents save
+to:
+- Each newly paired agent gets its own memory folder (a context), created at
+  pairing, and saves there by default. Agents' folders are not sources.
+- Facts reach General only when the person adds them on the phone: "Add to my
+  profile?" on a saved memory, or accepting an agent's suggestion card. Agents
+  do not save into General directly.
+- Sharing a folder between agents stays possible, as an option.
 
 ### 4.2 Categories and keys: one prefix map, used both ways
 
@@ -173,8 +184,20 @@ map, supplied by Keyring and stored with the HCP context, settles both:
 preference/  -> general_preferences
 contact/     -> contacts
 health/      -> health
+archive/     (excluded by the person)
+credential/  (always excluded by the VTA)
 (default)    -> general_preferences
 ```
+
+`archive/` is an exclusion the person sets. `credential/` is a **provider
+exclusion**: the VTA keeps it out of HCP whatever the setting says, because
+agents keep credential material there that is not the person's context to
+share. Those items now land in agents' own folders, which are not sources, so
+the exclusion is defence in depth. It is a constant in the VTA
+(`vta_hcp::context_sources::PROVIDER_EXCLUDED_PREFIXES`), applied first when an
+item is classified, failing closed. `hcp/context-sources/get` reports it as
+`providerExcludedPrefixes`, and a set mapping a prefix under it is refused
+`prefixExcluded` with `excludedBy: provider` (trust-tasks-tf #1504).
 
 - **A plain `vta/memory/put`** takes the category of the longest matching key
   prefix, or the default. It is recorded in the sidecar at creation. A later
@@ -185,6 +208,10 @@ health/      -> health
 
 **Keyring supplies:** the map and the default category. The categories must be
 ones the VTA's HCP policy accepts.
+
+The setting is `hcp/context-sources/set/0.1` (trust-tasks-tf #1503, #1504),
+from the Management Client in effect only, stored in `hcp_directives`
+(`ctxsrc:setting`, backed up) with the signed request.
 
 ## 5. Provenance: the condition
 
@@ -204,17 +231,20 @@ What changes is that the VTA must now tell, for every item, who stated it.
 The writer comes from the authenticated caller's ACL identity, never from
 anything the item or the payload says. An agent cannot claim to be the person.
 
-**What Keyring must accept:**
-- Memories the agent plugin saves are visible in Keyring and in the plugin, but
-  not to HCP clients, until H3.
-- To make one shareable now, the person *adopts* it in Keyring: Keyring
-  re-saves it as the Management Client. That is a new version, by the person,
-  so person-declared.
+**In practice** (§4.1), writes to the source are normally the Management
+Client's, so person-declared. Withholding model-inferred items is the
+exception path: an agent given write access to General.
+- Memories an agent saves land in its own folder, visible in Keyring and the
+  plugin, not to HCP clients.
+- To make one part of the profile, the person answers "Add to my profile?" (or
+  accepts the agent's suggestion card): Keyring copies it from the agent's
+  folder into General as the Management Client. That is a new item, by the
+  person, so person-declared.
 - The note does not let an agent mark its own write person-declared: a
   self-assertion is exactly what the provenance rule exists to refuse.
 
-A version's provenance is that of its writer. If the person adopts an agent's
-item, its earlier versions keep their own provenance in the history.
+A version's provenance is that of its writer. The copy in General does not
+change the agent's original, which keeps its own provenance in its folder.
 
 ## 6. Authorization: two gates over one item
 
@@ -290,9 +320,11 @@ Each surface keeps its own gate, and neither widens the other.
   - sets the HCP context and the prefix map;
   - "add a note" writes to that context, through `vta/memory/put` (works on
     every VTA) or `hcp/entries/create`;
-  - shows one list, marking items not shareable over HCP yet, with "adopt".
-- **The agent plugin**: reads and writes the same context through `vta/memory`
-  as today. Its writes are model-inferred (§5).
+  - creates each paired agent's folder at pairing;
+  - offers "Add to my profile?" and suggestion cards, copying into General as
+    the Management Client (§5).
+- **The agent plugin**: reads and writes its own folder through `vta/memory`
+  by default. A write to General, if granted, is model-inferred (§5).
 - **Docs**: [hcp.md](hcp.md) §6, §10 and decision 24; the `MEMORY` keyspace
   doc comment.
 
@@ -330,13 +362,12 @@ Each surface keeps its own gate, and neither widens the other.
 
 ## 10. Open questions
 
-1. **Which slot** is the person's HCP context (§4.1). Recommendation: the one
-   "Your memories" shows.
+1. **Which slot** is the person's HCP context (decided, §4.1): General, the
+   person's profile only; agents save to their own folders.
 2. **The prefix map and default category** (§4.2). Keyring's to supply.
-3. **Adopt** (§5): is re-saving as the person the right way for Keyring to make
-   an agent's memory shareable before H3, or should the person's confirmation
-   do it? HCP 3.8 confirmation records a disposition, not a `declarationType`,
-   so confirming alone would not.
+3. **Adopt** (decided, §5): "Add to my profile?" copies the item into General
+   as the person. HCP 3.8 confirmation alone would not do it: it records a
+   disposition, not a `declarationType`.
 4. **Narrowing on `vta/memory` reads** (§6): withholding the value is the
    recommendation; refusing the item outright is the alternative.
 5. **Non-text profiles** (§7): refuse in the HCP context, or store the content
@@ -346,3 +377,18 @@ Each surface keeps its own gate, and neither widens the other.
 7. **Writer records on items written before phase 1**: treated as
    model-inferred (§5) unless the person adopts them. Should Keyring offer a
    one-time "adopt all" for items it can show the person wrote?
+8. **Excluded prefixes** (decided): the person's own (`archive/` in the
+   examples) and the VTA's provider exclusions (`credential/`, always), which
+   no setting can lower.
+9. **Who counts as the person.** Today only the single Management Client DID
+   does. A second admin key of the same person does **not**: its writes are
+   model-inferred and withheld, like an agent's. The wallet team has confirmed
+   the shape of a **Management Client key list** (2026-12-05): the current
+   Management Client approves each new device's key, so writes made by an
+   earlier key of the person stay person-declared after a phone change. A
+   trust-tasks-tf spec PR is being drafted.
+10. **Current versus historic Management Client.** Provenance is judged
+    against the Management Client in effect *now*, not the one in effect when
+    the version was written. So a phone change (a new Management Client DID)
+    demotes every earlier person-declared write to model-inferred, withheld
+    until re-adopted, until the key list in question 9 exists.

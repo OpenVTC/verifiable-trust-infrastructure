@@ -252,6 +252,21 @@ recorded before the token is minted. `GrantRecord::election`,
 the new `HcpError`/`HoldState` variants make C9 a breaking change; the
 provider methods have defaults.
 
+Context sources' invariants (`hcp/context-sources/{set,get}/0.1`,
+`context_sources`; design `docs/05-design-notes/hcp-memory-one-store.md`):
+`check_sources` refuses in the spec's order (tooManySources, unknownContext,
+invalidMap: duplicatePrefix, prefixExcluded, fallbackExcluded, then
+categoryNotAccepted), with `excludedPrefix`/`excludedBy` on an exclusion,
+`provider` where both apply; `classify` takes the longest mapped prefix byte
+for byte and applies `PROVIDER_EXCLUDED_PREFIXES` (`credential/`) first,
+failing closed, whatever the setting; no provider exclusion is `hcp/` or a
+prefix of it (a test holds it), and `created_key` never yields a key under
+one; `provenance` treats only the Management Client in effect as the person
+(an unknown writer, an agent, another admin key and an earlier Management
+Client are model-inferred). The setting is one `ctxsrc:setting` row in
+`hcp_directives` (`HcpStores::{context_sources,put_context_sources}`). The
+four `HcpError` variants are additions to a `#[non_exhaustive]` enum.
+
 ## The contract other tasks build on
 
 `HcpProvider` (`src/provider.rs`), `HcpCtx` (`src/ctx.rs`), `HcpError`

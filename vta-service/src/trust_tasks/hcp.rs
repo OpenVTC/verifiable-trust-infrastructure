@@ -107,6 +107,8 @@ use vta_hcp::{
     AccessToken, HcpCtx, HcpError, ManagementAuthority, RefusalCode, RequestOrigin, Transport, Vid,
 };
 use vti_specs::hcp::audit::read::v0_1 as audit_read;
+use vti_specs::hcp::context_sources::get::v0_1 as context_sources_get;
+use vti_specs::hcp::context_sources::set::v0_1 as context_sources_set;
 use vti_specs::hcp::directives::list::v0_1 as directives_list;
 use vti_specs::hcp::directives::remove::v0_1 as directives_remove;
 use vti_specs::hcp::directives::set::v0_1 as directives_set;
@@ -2255,6 +2257,142 @@ pub(super) async fn handle_rules_set(
             success_response(&doc, outcome.response)
         }
         Err(e) => to_wire(&doc, &e),
+    }
+}
+
+/// `hcp/context-sources/set/0.1` (trust-tasks-tf #1503; design
+/// `docs/05-design-notes/hcp-memory-one-store.md` §4): the Management Client in
+/// effect names which VTA context is the person's HCP context and how its keys
+/// map to categories, replacing the setting whole.
+///
+/// Only the Management Client in effect ([`management_authority`], proof
+/// alone: the payload carries no token); every other caller, another admin
+/// included, is the one `permissionDenied`. The checks run in the
+/// specification's order and refuse the first failure, changing nothing
+/// ([`vta_hcp::context_sources::check_sources`]). A setting equal to the one in
+/// effect answers `changed: false` and writes nothing. Otherwise a
+/// `context_sources.set` audit row is written first, failing closed, and the
+/// setting is stored in one row with the signed request. Nothing is deleted
+/// when a context leaves: its items stay memory items, and setting it back
+/// makes them entries again.
+pub(super) async fn handle_context_sources_set(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    if let Err(resp) = parse_payload::<context_sources_set::Payload>(&doc) {
+        return resp;
+    }
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    let by = match governance(state, auth, &ctx, &doc, None).await {
+        Ok(by) => by,
+        Err(out) => return out,
+    };
+    let sources = match vta_hcp::context_sources::sources_from_json(&doc.payload["sources"]) {
+        Ok(s) => s,
+        Err(e) => return to_wire(&doc, &e),
+    };
+    // Which named contexts this VTA holds, read before the checks so they run
+    // in the specification's order over one answer.
+    let mut held = std::collections::HashSet::new();
+    for s in &sources {
+        match crate::contexts::get_context(&state.contexts_ks, &s.context_id).await {
+            Ok(Some(_)) => {
+                held.insert(s.context_id.clone());
+            }
+            Ok(None) => {}
+            Err(e) => return to_wire(&doc, &HcpError::Internal(format!("contexts: {e}"))),
+        }
+    }
+    if let Err(e) = vta_hcp::context_sources::check_sources(&sources, |c| held.contains(c)) {
+        return refuse(state, &ctx, &doc, e).await;
+    }
+    let current = match ctx.stores().context_sources().await {
+        Ok(rec) => rec.map(|r| r.sources).unwrap_or_default(),
+        Err(e) => return to_wire(&doc, &e),
+    };
+    let (changed, previous) = vta_hcp::context_sources::change(&current, &sources);
+    if changed {
+        let type_uri = doc.type_uri.for_routing().to_string();
+        let detail = format!("sources={} left={}", sources.len(), previous.len());
+        if vta_audit::record_with_detail(
+            &state.audit_sink,
+            "context_sources.set",
+            by.admin().as_str(),
+            Some(bare(&type_uri)),
+            "success",
+            Some(ctx.origin().transport().as_str()),
+            sources.first().map(|s| s.context_id.as_str()),
+            Some(&detail),
+        )
+        .await
+        .is_err()
+        {
+            return to_wire(&doc, &HcpError::AuditUnavailable);
+        }
+        let record = vta_hcp::context_sources::ContextSourcesRecord {
+            sources: sources.clone(),
+            set_by: by.admin().as_str().to_owned(),
+            set_at: ctx.now(),
+            request: serde_json::to_value(&doc).ok(),
+        };
+        if let Err(e) = ctx.stores().put_context_sources(&record).await {
+            return to_wire(&doc, &e);
+        }
+    }
+    let mut body = serde_json::json!({ "sources": sources, "changed": changed });
+    if changed && !previous.is_empty() {
+        body["previous"] = serde_json::json!(previous);
+    }
+    match serde_json::from_value::<context_sources_set::Response>(body) {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &HcpError::Internal(format!("response: {e}"))),
+    }
+}
+
+/// `hcp/context-sources/get/0.1` (trust-tasks-tf #1503): the setting in
+/// effect, to the Management Client in effect or to any administrator of the
+/// VTA, in any scope, each proven by the request (the issuer is the sender).
+/// A Context Client, and any other caller, is the one `permissionDenied`. The
+/// provider exclusions (`credential/`) are always reported, as
+/// `providerExcludedPrefixes` (trust-tasks-tf #1504).
+pub(super) async fn handle_context_sources_get(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    if let Err(resp) = parse_payload::<context_sources_get::Payload>(&doc) {
+        return resp;
+    }
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
+        return out;
+    }
+    let proven_admin = auth.role == crate::acl::Role::Admin
+        && ctx.origin().proven_issuer() == Some(ctx.origin().sender());
+    if !proven_admin {
+        // Not an admin: only the Management Client in effect may read it
+        // (which is itself an admin today, so this refuses).
+        if let Err(e) = management_authority(state, auth, ctx.origin()).await {
+            return refuse(state, &ctx, &doc, e).await;
+        }
+    }
+    let sources = match ctx.stores().context_sources().await {
+        Ok(rec) => rec.map(|r| r.sources).unwrap_or_default(),
+        Err(e) => return to_wire(&doc, &e),
+    };
+    let body = serde_json::json!({
+        "sources": sources,
+        "maxSources": vta_hcp::context_sources::MAX_SOURCES,
+        "providerExcludedPrefixes": vta_hcp::context_sources::PROVIDER_EXCLUDED_PREFIXES,
+    });
+    match serde_json::from_value::<context_sources_get::Response>(body) {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => to_wire(&doc, &HcpError::Internal(format!("response: {e}"))),
     }
 }
 

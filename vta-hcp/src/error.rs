@@ -287,6 +287,47 @@ pub enum HcpError {
     /// `hcp/management-client/set:notEligible`.
     #[error("the DID named cannot be the Management Client")]
     ManagementClientNotEligible,
+    /// More sources than the provider accepts →
+    /// `hcp/context-sources/set:tooManySources`, with `details.maxSources`.
+    #[error("more context sources than accepted")]
+    TooManySources {
+        /// The most the provider accepts.
+        max_sources: usize,
+    },
+
+    /// A source names a context the VTA does not hold →
+    /// `hcp/context-sources/set:unknownContext`, with `details.contextId`.
+    #[error("unknown context")]
+    UnknownContext {
+        /// The context, as the request named it.
+        context_id: String,
+    },
+
+    /// A source's prefix map cannot be applied →
+    /// `hcp/context-sources/set:invalidMap`, with `details.contextId`,
+    /// `reason` and `prefix`.
+    #[error("prefix map cannot be applied ({reason:?})")]
+    InvalidMap {
+        /// The source's context.
+        context_id: String,
+        /// Why.
+        reason: crate::context_sources::InvalidMapReason,
+        /// The prefix at fault.
+        prefix: String,
+        /// For `prefixExcluded` and `fallbackExcluded`: the excluded prefix
+        /// it begins with.
+        excluded_prefix: Option<String>,
+        /// And whose exclusion that is.
+        excluded_by: Option<crate::context_sources::ExcludedBy>,
+    },
+
+    /// A category the provider does not accept →
+    /// `hcp/context-sources/set:categoryNotAccepted`, with `details.category`.
+    #[error("category not accepted")]
+    CategoryNotAccepted {
+        /// The first such category.
+        category: String,
+    },
 
     /// The provider could not obtain a site's grant request
     /// (`hcp/grants/fetch-request`, leg B): the site did not answer within the
@@ -506,6 +547,26 @@ impl HcpError {
                 task::NOT_ELIGIBLE,
                 "that DID is not an administrator unrestricted in scope",
             ),
+            Self::TooManySources { .. } => task_code(
+                type_uri,
+                task::TOO_MANY_SOURCES,
+                "more context sources than this provider accepts",
+            ),
+            Self::UnknownContext { .. } => task_code(
+                type_uri,
+                task::UNKNOWN_CONTEXT,
+                "a source names a context this provider does not hold",
+            ),
+            Self::InvalidMap { .. } => task_code(
+                type_uri,
+                task::INVALID_MAP,
+                "a source's prefix map cannot be applied",
+            ),
+            Self::CategoryNotAccepted { .. } => task_code(
+                type_uri,
+                task::CATEGORY_NOT_ACCEPTED,
+                "a category this provider does not accept",
+            ),
             Self::AuditUnavailable | Self::SubjectUnavailable => {
                 standard(StandardCode::Unavailable, "temporarily unavailable", false)
             }
@@ -542,6 +603,35 @@ impl HcpError {
             | Self::ManagementClientFixed { current } => {
                 Some(serde_json::json!({ "current": current.as_str() }))
             }
+            Self::TooManySources { max_sources } => {
+                Some(serde_json::json!({ "maxSources": max_sources }))
+            }
+            Self::UnknownContext { context_id } => {
+                Some(serde_json::json!({ "contextId": context_id }))
+            }
+            Self::InvalidMap {
+                context_id,
+                reason,
+                prefix,
+                excluded_prefix,
+                excluded_by,
+            } => {
+                let mut d = serde_json::json!({
+                    "contextId": context_id,
+                    "reason": reason.as_str(),
+                    "prefix": prefix,
+                });
+                if let Some(x) = excluded_prefix {
+                    d["excludedPrefix"] = serde_json::json!(x);
+                }
+                if let Some(by) = excluded_by {
+                    d["excludedBy"] = serde_json::json!(by.as_str());
+                }
+                Some(d)
+            }
+            Self::CategoryNotAccepted { category } => {
+                Some(serde_json::json!({ "category": category }))
+            }
             _ => None,
         }
     }
@@ -572,6 +662,7 @@ fn task_code(type_uri: &str, code: &str, message: &'static str) -> HcpRefusal {
 /// The codes `hcp/grants/elect` and `hcp/grants/renew` declare, by their
 /// generated constants, never by a literal.
 mod task {
+    use vti_specs_hcp::hcp::context_sources::set::v0_1::error_codes as sources;
     use vti_specs_hcp::hcp::grants::elect::v0_1::error_codes as elect;
     use vti_specs_hcp::hcp::grants::fetch_request::v0_1::error_codes as fetch;
     use vti_specs_hcp::hcp::grants::renew::v0_1::error_codes as renew;
@@ -593,6 +684,10 @@ mod task {
     pub(super) const ALREADY_SET: &str = set::ALREADY_SET.code;
     pub(super) const FIXED_BY_PROVIDER: &str = set::FIXED_BY_PROVIDER.code;
     pub(super) const NOT_ELIGIBLE: &str = set::NOT_ELIGIBLE.code;
+    pub(super) const TOO_MANY_SOURCES: &str = sources::TOO_MANY_SOURCES.code;
+    pub(super) const UNKNOWN_CONTEXT: &str = sources::UNKNOWN_CONTEXT.code;
+    pub(super) const INVALID_MAP: &str = sources::INVALID_MAP.code;
+    pub(super) const CATEGORY_NOT_ACCEPTED: &str = sources::CATEGORY_NOT_ACCEPTED.code;
 }
 
 /// The family codes of the suite's `CONVENTIONS.md` §1, named by one

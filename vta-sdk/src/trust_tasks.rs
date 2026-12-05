@@ -912,13 +912,26 @@ pub const TASK_VTA_MEMORY_DELETE_0_3: &str =
 /// `spec/vta/memory/list/0.3` — 0.2's list, with the `purpose` the caller will
 /// use the values for; a listing with values is refused for a purpose the
 /// caller's entry does not grant.
+#[allow(deprecated)] // superseded by 0.4, and still served and sent
 pub const TASK_VTA_MEMORY_LIST_0_3: &str =
     <vti_specs::vta::memory::list::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/vta/memory/get/0.2` — 0.1's get, with the `purpose` the caller will
 /// use the items for; every recall is purpose-bound.
+#[allow(deprecated)] // superseded by 0.3, and still served and sent
 pub const TASK_VTA_MEMORY_GET_0_2: &str =
     <vti_specs::vta::memory::get::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/memory/list/0.4` — 0.3's list, each item naming its `writer`:
+/// the DID the VTA authenticated as the caller of the write that produced it,
+/// or null where it holds no record.
+pub const TASK_VTA_MEMORY_LIST_0_4: &str =
+    <vti_specs::vta::memory::list::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/memory/get/0.3` — 0.2's get, each item naming its `writer`, as
+/// [`TASK_VTA_MEMORY_LIST_0_4`].
+pub const TASK_VTA_MEMORY_GET_0_3: &str =
+    <vti_specs::vta::memory::get::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/rooms/keys/present/0.2` — an agent asks the VTA holding its
 /// principal's room credentials to mint a presentation for **one** room
@@ -3363,6 +3376,16 @@ pub const TASK_HCP_TRANSFER_GET_CHUNK_0_1: &str =
 pub const TASK_HCP_IMPORT_FINALIZE_0_1: &str =
     <vti_specs::hcp::import::finalize::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `hcp/context-sources/set/0.1` — the Management Client names which VTA
+/// context is the person's HCP context, and how its keys map to categories.
+pub const TASK_HCP_CONTEXT_SOURCES_SET_0_1: &str =
+    <vti_specs::hcp::context_sources::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/context-sources/get/0.1` — the Management Client, or an
+/// administrator, reads the person's HCP context sources.
+pub const TASK_HCP_CONTEXT_SOURCES_GET_0_1: &str =
+    <vti_specs::hcp::context_sources::get::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `hcp/transfer/end/0.1` — discard a chunked transfer now.
 pub const TASK_HCP_TRANSFER_END_0_1: &str =
     <vti_specs::hcp::transfer::end::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
@@ -3419,6 +3442,8 @@ pub const HCP_URIS: &[&str] = &[
     TASK_HCP_TRANSFER_GET_CHUNK_0_1,
     TASK_HCP_IMPORT_FINALIZE_0_1,
     TASK_HCP_TRANSFER_END_0_1,
+    TASK_HCP_CONTEXT_SOURCES_SET_0_1,
+    TASK_HCP_CONTEXT_SOURCES_GET_0_1,
 ];
 
 /// Whether `type_uri` is an `hcp/*` **request** (no fragment, or `#request`).
@@ -3656,6 +3681,8 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_MEMORY_DELETE_0_3,
     TASK_VTA_MEMORY_LIST_0_3,
     TASK_VTA_MEMORY_GET_0_2,
+    TASK_VTA_MEMORY_LIST_0_4,
+    TASK_VTA_MEMORY_GET_0_3,
     TASK_ROOMS_KEYS_PRESENT_0_2,
     TASK_ROOMS_KEYS_OPEN_0_2,
     TASK_ROOMS_KEYS_OPEN_0_3,
@@ -3961,6 +3988,8 @@ pub const ALL_URIS: &[&str] = &[
     TASK_HCP_TRANSFER_GET_CHUNK_0_1,
     TASK_HCP_IMPORT_FINALIZE_0_1,
     TASK_HCP_TRANSFER_END_0_1,
+    TASK_HCP_CONTEXT_SOURCES_SET_0_1,
+    TASK_HCP_CONTEXT_SOURCES_GET_0_1,
 ];
 
 /// The subset of [`ALL_URIS`] **not reachable through the session-gated
@@ -4029,7 +4058,7 @@ mod tests {
     /// all pinned versions.
     #[test]
     fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
-        assert_eq!(HCP_URIS.len(), 49);
+        assert_eq!(HCP_URIS.len(), 51);
         for uri in HCP_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(

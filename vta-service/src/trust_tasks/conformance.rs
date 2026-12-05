@@ -4369,6 +4369,60 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 })
             ),
         ),
+        (
+            uris::TASK_VTA_MEMORY_LIST_0_4,
+            checked!(
+                specs::vta::memory::list::v0_4::Payload,
+                specs::vta::memory::list::v0_4::Response,
+                json!({ "contextId": "ctx-a", "sinceVersion": 52, "limit": 2, "purpose": "personalisation" }),
+                json!({
+                    "items": [
+                        {
+                            "contextId": "ctx-a",
+                            "key": "contact/billing",
+                            "version": 54,
+                            "deleted": true,
+                            "updatedAt": "2026-11-09T13:00:01+00:00",
+                            "deletedAt": "2026-11-09T13:00:01+00:00",
+                            "writer": null
+                        },
+                        {
+                            "contextId": "ctx-a",
+                            "key": "preference/format",
+                            "version": 55,
+                            "value": "PDF",
+                            "valueBytes": 3,
+                            "deleted": false,
+                            "createdAt": "2026-11-09T13:30:00+00:00",
+                            "updatedAt": "2026-11-09T13:30:00+00:00",
+                            "writer": "did:key:z6MkAgent"
+                        }
+                    ],
+                    "highWatermark": 57
+                })
+            ),
+        ),
+        (
+            uris::TASK_VTA_MEMORY_GET_0_3,
+            checked!(
+                specs::vta::memory::get::v0_3::Payload,
+                specs::vta::memory::get::v0_3::Response,
+                json!({ "contextId": "ctx-a", "keys": ["preference/format", "contact/billing"], "purpose": "personalisation" }),
+                json!({
+                    "items": [{
+                        "contextId": "ctx-a",
+                        "key": "preference/format",
+                        "version": 55,
+                        "value": "PDF",
+                        "valueBytes": 3,
+                        "deleted": false,
+                        "updatedAt": "2026-11-09T13:30:00+00:00",
+                        "writer": "did:key:z6MkPerson"
+                    }],
+                    "missing": ["contact/billing"]
+                })
+            ),
+        ),
         // ─── vta/app-state ───────────────────────────────────────
         //
         // The fixtures deliberately exercise the members the design turns on
@@ -7356,7 +7410,50 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 parses::<hcp::transfer::end::v0_1::Response>,
             ),
         ),
+        (
+            uris::TASK_HCP_CONTEXT_SOURCES_SET_0_1,
+            (
+                json!({ "sources": [context_source()] }),
+                parses::<hcp::context_sources::set::v0_1::Payload>,
+                validates::<hcp::context_sources::set::v0_1::Payload>,
+            ),
+            (
+                json!({ "sources": [context_source()], "changed": true, "previous": ["work"] }),
+                parses::<hcp::context_sources::set::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_CONTEXT_SOURCES_GET_0_1,
+            (
+                json!({}),
+                parses::<hcp::context_sources::get::v0_1::Payload>,
+                validates::<hcp::context_sources::get::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "sources": [context_source()],
+                    "maxSources": 1,
+                    "providerExcludedPrefixes": ["credential/"],
+                }),
+                parses::<hcp::context_sources::get::v0_1::Response>,
+            ),
+        ),
     ]
+}
+
+/// A context source as `hcp/_shared/0.2/context-source` shapes it: a mapped
+/// prefix covered by a longer one, an exclusion and a default.
+#[cfg(feature = "hcp")]
+fn context_source() -> Value {
+    json!({
+        "contextId": "general",
+        "prefixes": [
+            { "prefix": "user/", "category": "general_preferences" },
+            { "prefix": "user/health/", "category": "health_context" },
+        ],
+        "excludedPrefixes": ["archive/"],
+        "defaultCategory": "general_preferences",
+    })
 }
 
 /// A whole HCP `Entry` (HCP 4.2) as the Management Client receives it, with

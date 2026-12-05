@@ -9,6 +9,18 @@ type_uri = "https://trusttasks.org/spec/hcp/audit/read/0.1"
 digest = "sha256:6fddb4cbe14275fe38a44230b2dec294581d1553cb1e8e1594e6488928cb6b51"
 
 [[task]]
+slug = "hcp/context-sources/get"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/context-sources/get/0.1"
+digest = "sha256:6a3094cf694003c9457b2768a1c797b1c003c863a054ff7c3fe9385e67b44f53"
+
+[[task]]
+slug = "hcp/context-sources/set"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/context-sources/set/0.1"
+digest = "sha256:aa9f69566edb04cc30561797ed4395ca61c216ba6ad2dcb7c65344be0bae25b8"
+
+[[task]]
 slug = "hcp/directives/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/directives/list/0.1"
