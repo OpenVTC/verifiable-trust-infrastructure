@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use vti_passkey::build_webauthn;
 use vti_passkey::store::{PasskeyUser, store_credential_mapping, store_passkey_user};
+use vti_passkey::webauthn::{PublicKeyCredential, RequestChallengeResponse};
 use vti_rooms_dtg::test_support::Party;
-use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse};
 
 use vtc_service::test_support::TestVtc;
 
@@ -70,9 +70,12 @@ impl Gesturer {
         )
         .unwrap();
         let (cred, _) = self.authenticator.register(&ccr, &origin);
-        let passkey =
-            vtc_service::webauthn::finish_passkey_registration(&webauthn, &cred, &reg_state)
-                .unwrap();
+        let passkey = vtc_service::webauthn::finish_passkey_registration(
+            &webauthn,
+            &cred,
+            vti_webauthn::rp::ceremony::MemoryStore::taken(&reg_state),
+        )
+        .unwrap();
         let cred_hex = hex::encode(<_ as AsRef<[u8]>>::as_ref(passkey.cred_id()));
         let ks = &vtc.state.passkey_ks;
         store_passkey_user(

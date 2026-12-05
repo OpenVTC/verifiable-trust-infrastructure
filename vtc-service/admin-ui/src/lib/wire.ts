@@ -428,7 +428,7 @@ export interface components {
             authId: string;
             /**
              * @description The value for `navigator.credentials.get({ publicKey: … })` — the
-             *     inner options, not webauthn-rs's `{publicKey: …}` wrapper. See
+             *     inner options, not the relying party's `{publicKey: …}` wrapper. See
              *     `admin::passkeys::RegisterStartResponse::options` for why the wrapper
              *     went.
              */
@@ -2852,7 +2852,7 @@ export interface components {
             /**
              * @description The value for `navigator.credentials.create({ publicKey: … })`.
              *
-             *     The **inner** options, not webauthn-rs's `{publicKey: …}` wrapper.
+             *     The **inner** options, not the relying party's `{publicKey: …}` wrapper.
              *     `CredentialCreationOptions` in the published schema describes itself as
              *     "server-issued options for `navigator.credentials.create({ publicKey:
              *     ... })`" — the value that goes *inside* the key, not the object

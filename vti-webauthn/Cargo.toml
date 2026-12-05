@@ -16,8 +16,13 @@ repository.workspace = true
 # run against. See `vta-service/Cargo.toml` for what unpublishing it actually
 # broke. See RELEASING.md ("What gets published").
 publish.workspace = true
-description = "DID-VM-resolved WebAuthn assertion verifier for the Verifiable Trust Infrastructure."
+description = "WebAuthn for the Verifiable Trust Infrastructure: a passkey relying party and a DID-VM-resolved assertion verifier."
 readme = "README.md"
+
+[features]
+# `rp::ceremony::MemoryStore`: an in-process ceremony store for tests and
+# fuzzing.
+test-store = []
 
 [dependencies]
 # Async trait sugar for the VmResolver seam.
@@ -25,15 +30,23 @@ async-trait = { workspace = true }
 
 # Workspace-hoisted deps.
 base64 = { workspace = true }
+# CBOR of attestation objects, authenticator data and COSE keys (`rp`).
+ciborium = { workspace = true }
 multibase = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 url = { workspace = true }
+# The WebAuthn user handle of a registration (`rp`).
+uuid = { workspace = true }
 
 # Crate-local deps.
 aws-lc-rs = { workspace = true }                # ECDSA verification — workspace crypto policy.
+# Ed25519 credential keys: refuse non-canonical encodings and small-order
+# points (which accept forged signatures). Already in the lockfile through
+# ed25519-dalek and vti-voting.
+curve25519-dalek = { workspace = true }
 p256 = {workspace = true}                                   # SEC1 point decompression ONLY (not signing or
                                                 # verifying). aws-lc-rs requires uncompressed
                                                 # points; Multikey carries compressed. Already
@@ -43,6 +56,7 @@ unsigned-varint = "0.8"                         # multicodec varint prefix decod
 
 [dev-dependencies]
 tokio = { workspace = true }
+vti-webauthn = { path = ".", features = ["test-store"] }
 
 [lints]
 workspace = true

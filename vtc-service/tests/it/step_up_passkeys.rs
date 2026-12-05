@@ -30,8 +30,8 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use vti_passkey::webauthn::{CreationChallengeResponse, RequestChallengeResponse};
 use vti_rooms_dtg::test_support::Party;
-use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse};
 
 use vtc_service::acl::bound_step_up::{self, Gate};
 use vtc_service::acl::{VtcAclEntry, VtcRole, store_acl_entry};
@@ -163,7 +163,7 @@ fn payload_ok(doc: &Value, what: &str) -> Value {
     doc["payload"].clone()
 }
 
-/// A webauthn-rs result as the browser's published JSON.
+/// A relying-party result as the browser's published JSON.
 fn published(v: impl serde::Serialize) -> Value {
     fn strip_nulls(v: &mut Value) {
         if let Value::Object(map) = v {

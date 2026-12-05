@@ -1,178 +1,140 @@
-//! VTC WebAuthn helpers — broaden the accepted algorithm set to
-//! include EdDSA.
+//! VTC WebAuthn helpers — the algorithms each VTC registration offers.
 //!
-//! Implements **M0.5.1** of the VTC MVP Phase 0 plan. Wraps
-//! `vti_passkey::build_webauthn`. There is **no**
-//! algorithm restriction: the admin `did:key` is carried in the
-//! install token, *not* projected from the passkey's COSE key, so the
-//! credential's algorithm is purely an auth-factor choice. Any
-//! algorithm the ceremony advertises — **ES256, RS256, and EdDSA** —
-//! is accepted at finish-time.
+//! Implements **M0.5.1** of the VTC MVP Phase 0 plan, over the relying party
+//! `vti_passkey` builds (`vti_webauthn::rp`). There is **no** algorithm
+//! restriction on a session or step-up passkey: the admin `did:key` is
+//! carried in the install token, *not* projected from the passkey's COSE
+//! key, so the credential's algorithm is purely an auth-factor choice. The
+//! ceremony offers **ES256 and EdDSA**, and either finishes.
 //!
-//! ## Why a wrapper
+//! ES256 is what browser-platform authenticators create (Apple iCloud
+//! Keychain, Windows Hello, Chrome passkeys); EdDSA is offered so
+//! Ed25519-capable hardware keys (YubiKey 5+, the soft test authenticator)
+//! register alongside them. RS256 is no longer offered to a new passkey; an
+//! RS256 passkey registered before still signs in, since the relying party
+//! verifies every algorithm it ever registered.
 //!
-//! `webauthn-rs` 0.5 builds its safe `Webauthn` instance with
-//! `COSEAlgorithm::secure_algs()`, which today returns `[ES256, RS256]`
-//! — `EDDSA` is commented out in the upstream `secure_algs`
-//! constructor, and the high-level builder exposes no `algorithms(…)`
-//! setter. So to let Ed25519-capable hardware keys (YubiKey 5+, the
-//! soft test authenticator) register **alongside** the platform
-//! authenticators, this module *adds* EdDSA to the ceremony — it does
-//! not remove anything.
-//!
-//! Two helpers, used instead of `Webauthn::{start,finish}_passkey_registration`
-//! directly:
-//!
-//! - [`start_passkey_registration`] — runs the upstream start, then
-//!   **appends** EdDSA to
-//!   `CreationChallengeResponse.public_key.pub_key_cred_params` and to
-//!   `PasskeyRegistration.rs.credential_algorithms`, leaving the
-//!   default ES256 + RS256 in place. The state rewrite uses the
-//!   `danger-allow-state-serialisation` feature (enabled
-//!   workspace-wide) to round-trip through JSON — there is no other
-//!   public path into the private `credential_algorithms` field.
-//! - [`finish_passkey_registration`] — a thin pass-through to the
-//!   upstream finish. It does **not** filter by algorithm; upstream's
-//!   own check already asserts the returned credential matches the
-//!   ceremony's `credential_algorithms` (which now includes all three).
-//!
-//! ## When upstream gains an `algorithms` setter
-//!
-//! Replace the JSON-rewrite in [`start_passkey_registration`] with the
-//! setter. Nothing else changes — there is no finish-time algorithm
-//! gate to keep.
+//! The passkey install (`vtc/install/claim/passkey/*`) is the exception: its
+//! passkey's key *names* the administrator, so it offers exactly EdDSA and
+//! ES256 ([`start_install_passkey_registration`]).
 
-use webauthn_rs::prelude::{
-    CreationChallengeResponse, Passkey, PasskeyRegistration, RegisterPublicKeyCredential, Webauthn,
+use serde::{Deserialize, Serialize};
+use vti_passkey::webauthn::ceremony::{Ceremony, ChallengeCeremony, RegistrationCeremony, Taken};
+use vti_passkey::webauthn::{Base64UrlData, CoseKey};
+use vti_passkey::{
+    CoseAlgorithm, CreationChallengeResponse, CredentialId, Passkey, PasskeyRegistration,
+    PublicKeyCredential, RegisterPublicKeyCredential, RelyingParty,
 };
-use webauthn_rs_proto::PubKeyCredParams;
 
 use vti_passkey::AuthenticatorName;
 
 use crate::error::AppError;
 
-/// COSE algorithm identifier for EdDSA. Pinned in code so the
-/// runtime check is independent of upstream renaming `COSEAlgorithm::EDDSA`.
+/// COSE algorithm identifier for EdDSA.
 pub const EDDSA_ALG: i64 = -8;
 
-/// Start a passkey registration ceremony that accepts ES256, RS256,
-/// and EdDSA. The upstream default offers ES256 + RS256 — sufficient
-/// for every browser-platform authenticator. This wrapper adds EdDSA
-/// so Ed25519-capable hardware keys (YubiKey 5+, soft test
-/// authenticators) also work. The candidate admin DID is carried in
-/// the install token, so the algorithm of the credential the
-/// authenticator produces is purely an auth-factor choice — not an
-/// identity input.
+/// What a session or step-up passkey registration offers, in order.
+pub const SESSION_ALGORITHMS: [CoseAlgorithm; 2] = [CoseAlgorithm::Es256, CoseAlgorithm::EdDsa];
+
+/// Start a passkey registration ceremony that accepts ES256 and EdDSA
+/// ([`SESSION_ALGORITHMS`]). The candidate admin DID is carried in the
+/// install token, so the algorithm of the credential the authenticator
+/// produces is purely an auth-factor choice — not an identity input.
 ///
 /// `name` is what the authenticator shows the passkey as — for a passkey whose
 /// subject is a DID, [`AuthenticatorName::for_did`]. Its type holds it to the
 /// 64 bytes some authenticators refuse to go past.
 pub fn start_passkey_registration(
-    webauthn: &Webauthn,
+    webauthn: &RelyingParty,
     user_unique_id: uuid::Uuid,
     name: &AuthenticatorName,
-    exclude_credentials: Option<Vec<webauthn_rs::prelude::CredentialID>>,
+    exclude_credentials: Option<Vec<CredentialId>>,
 ) -> Result<(CreationChallengeResponse, PasskeyRegistration), AppError> {
-    let (mut ccr, reg_state) = vti_passkey::start_passkey_registration(
+    vti_passkey::start_passkey_registration_with(
         webauthn,
         user_unique_id,
         name,
+        &SESSION_ALGORITHMS,
         exclude_credentials,
     )
-    .map_err(|e| AppError::Internal(format!("webauthn registration start failed: {e}")))?;
-
-    extend_ccr_with_eddsa(&mut ccr);
-    let reg_state = extend_state_with_eddsa(&reg_state)?;
-
-    Ok((ccr, reg_state))
+    .map_err(|e| AppError::Internal(format!("webauthn registration start failed: {e}")))
 }
 
-/// Finish a passkey registration ceremony. Any algorithm accepted by
-/// the ceremony's `credential_algorithms` list (ES256, RS256, EdDSA)
-/// is valid — the install token, not the passkey shape, dictates the
-/// admin DID.
-pub fn finish_passkey_registration(
-    webauthn: &Webauthn,
+/// Finish a passkey registration ceremony taken from its store. Any
+/// algorithm the ceremony offered is valid — the install token, not the
+/// passkey shape, dictates the admin DID.
+pub fn finish_passkey_registration<C: RegistrationCeremony>(
+    webauthn: &RelyingParty,
     credential: &RegisterPublicKeyCredential,
-    state: &PasskeyRegistration,
+    taken: Taken<C>,
 ) -> Result<Passkey, AppError> {
     webauthn
-        .finish_passkey_registration(credential, state)
+        .finish_registration(taken, credential)
+        .result
         .map_err(|e| AppError::Authentication(format!("passkey registration failed: {e}")))
 }
 
-/// Mutate a [`CreationChallengeResponse`] in place to **add** EdDSA
-/// to `pub_key_cred_params` if not already present. The webauthn-rs
-/// default offers ES256 + RS256 — enough for every browser-platform
-/// authenticator (Apple iCloud Keychain, Windows Hello, Chrome
-/// passkeys) — but no EdDSA. Operators with Ed25519-capable hardware
-/// keys (YubiKey 5+ etc.) still get a working ceremony when we
-/// append it here. Public so the unit tests can drive it directly.
-pub(crate) fn extend_ccr_with_eddsa(ccr: &mut CreationChallengeResponse) {
-    if ccr
-        .public_key
-        .pub_key_cred_params
-        .iter()
-        .any(|p| p.alg == EDDSA_ALG)
-    {
-        return;
-    }
-    ccr.public_key.pub_key_cred_params.push(PubKeyCredParams {
-        type_: "public-key".to_string(),
-        alg: EDDSA_ALG,
-    });
+/// Finish the registration stored under `id` in `ks`
+/// ([`vti_passkey::store::finish_registration`]: taken atomically, so it
+/// finishes at most once).
+pub async fn finish_stored_registration(
+    webauthn: &RelyingParty,
+    ks: &vti_common::store::KeyspaceHandle,
+    id: &str,
+    credential: &RegisterPublicKeyCredential,
+) -> Result<Passkey, AppError> {
+    vti_passkey::store::finish_registration(webauthn, ks, id, credential)
+        .await
+        .map_err(ceremony_failure)
 }
 
-/// Round-trip a [`PasskeyRegistration`] through JSON and append
-/// `"EDDSA"` to `rs.credential_algorithms` so the finish-time check
-/// accepts it alongside the upstream-default ES256 + RS256.
-/// Requires the `danger-allow-state-serialisation` feature on
-/// `webauthn-rs` (enabled workspace-wide in the root `Cargo.toml`).
-///
-/// Returns an [`AppError::Internal`] if the state's JSON shape ever
-/// drifts and the rewrite cannot find the expected
-/// `rs.credential_algorithms` path. That is a hard upstream-breakage
-/// signal, not an operator-facing condition.
-pub(crate) fn extend_state_with_eddsa(
-    state: &PasskeyRegistration,
-) -> Result<PasskeyRegistration, AppError> {
-    let mut value = serde_json::to_value(state).map_err(|e| {
-        AppError::Internal(format!(
-            "failed to serialise passkey registration state: {e}"
-        ))
-    })?;
+/// Finish the assertion ceremony stored under `id` in `ks`, as
+/// [`finish_stored_registration`] does a registration.
+pub async fn finish_stored_authentication(
+    webauthn: &RelyingParty,
+    ks: &vti_common::store::KeyspaceHandle,
+    id: &str,
+    credential: &PublicKeyCredential,
+) -> Result<vti_passkey::webauthn::AuthenticationResult, AppError> {
+    vti_passkey::store::finish_authentication(webauthn, ks, id, credential)
+        .await
+        .map_err(ceremony_failure)
+}
 
-    let rs = value
-        .get_mut("rs")
-        .and_then(|v| v.as_object_mut())
-        .ok_or_else(|| {
-            AppError::Internal("passkey registration state missing 'rs' object".into())
-        })?;
-
-    let algs = rs
-        .get_mut("credential_algorithms")
-        .and_then(|v| v.as_array_mut())
-        .ok_or_else(|| {
-            AppError::Internal(
-                "passkey registration state missing 'rs.credential_algorithms'".into(),
-            )
-        })?;
-
-    // `Vec<COSEAlgorithm>` serialises as enum-variant strings, not COSE
-    // integer identifiers. Match the upstream round-trip shape with the
-    // string `"EDDSA"`.
-    let already_present = algs
-        .iter()
-        .any(|v| v.as_str().map(|s| s == "EDDSA").unwrap_or(false));
-    if !already_present {
-        algs.push(serde_json::json!("EDDSA"));
+/// A stored ceremony's failure as this service answers it: none open (never
+/// started, finished, lapsed) is `NotFound`; a response that did not verify
+/// is `Authentication`.
+pub fn ceremony_failure<S>(e: vti_passkey::store::CeremonyFailure<S>) -> AppError {
+    use vti_passkey::store::CeremonyFailure;
+    match e {
+        CeremonyFailure::Rejected { error, .. } => {
+            AppError::Authentication(format!("passkey verification failed: {error}"))
+        }
+        CeremonyFailure::Store(e) => e,
+        _ => AppError::NotFound("no passkey ceremony in progress with this id".into()),
     }
+}
 
-    serde_json::from_value(value).map_err(|e| {
-        AppError::Internal(format!(
-            "failed to deserialise rewritten passkey registration state: {e}"
-        ))
-    })
+/// Whether `passkey`'s credential id is already registered with this
+/// community, as anyone's session, step-up or member-portal passkey — the
+/// three keyspaces holding credentials of this relying party (WebAuthn L3
+/// §7.1 step 26). Every registration site refuses such a credential before
+/// binding it: ids are public (a sign-in start lists them), and one bound
+/// twice would let its second registrant take over the id → user mapping.
+pub async fn credential_id_taken(
+    state: &crate::server::AppState,
+    passkey: &Passkey,
+) -> Result<bool, AppError> {
+    let hex_id = hex::encode(passkey.cred_id().as_slice());
+    vti_passkey::store::credential_registered(
+        &[
+            &state.passkey_ks,
+            &state.step_up_passkeys_ks,
+            &state.member_passkey_ks,
+        ],
+        &hex_id,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -188,52 +150,22 @@ pub const ES256_ALG: i64 = -7;
 /// item 5 puts no DID in the `user` members — the DID does not exist until
 /// finish derives it from the credential.
 ///
-/// The ceremony state accepts the same two, so webauthn-rs refuses any other
-/// algorithm at finish with `CredentialAlteredAlgFromRequest`, which the
-/// install answers as `unsupportedAlgorithm`.
+/// The ceremony state accepts the same two, so the relying party refuses any
+/// other algorithm at finish (`AlgorithmNotAllowed` / `UnsupportedAlgorithm`),
+/// which the install answers as `unsupportedAlgorithm`.
 pub fn start_install_passkey_registration(
-    webauthn: &Webauthn,
+    webauthn: &RelyingParty,
     user_unique_id: uuid::Uuid,
 ) -> Result<(CreationChallengeResponse, PasskeyRegistration), AppError> {
     let names_no_one = AuthenticatorName::from_label("first administrator");
-    let (mut ccr, reg_state) =
-        vti_passkey::start_passkey_registration(webauthn, user_unique_id, &names_no_one, None)
-            .map_err(|e| AppError::Internal(format!("webauthn registration start failed: {e}")))?;
-    ccr.public_key.pub_key_cred_params = [EDDSA_ALG, ES256_ALG]
-        .into_iter()
-        .map(|alg| PubKeyCredParams {
-            type_: "public-key".to_string(),
-            alg,
-        })
-        .collect();
-    let reg_state = set_state_algorithms(&reg_state, &["EDDSA", "ES256"])?;
-    Ok((ccr, reg_state))
-}
-
-/// Replace `rs.credential_algorithms` in a registration state (see
-/// [`extend_state_with_eddsa`] for why this goes through JSON).
-fn set_state_algorithms(
-    state: &PasskeyRegistration,
-    algorithms: &[&str],
-) -> Result<PasskeyRegistration, AppError> {
-    let mut value = serde_json::to_value(state).map_err(|e| {
-        AppError::Internal(format!(
-            "failed to serialise passkey registration state: {e}"
-        ))
-    })?;
-    let slot = value
-        .pointer_mut("/rs/credential_algorithms")
-        .ok_or_else(|| {
-            AppError::Internal(
-                "passkey registration state missing 'rs.credential_algorithms'".into(),
-            )
-        })?;
-    *slot = serde_json::json!(algorithms);
-    serde_json::from_value(value).map_err(|e| {
-        AppError::Internal(format!(
-            "failed to deserialise rewritten passkey registration state: {e}"
-        ))
-    })
+    vti_passkey::start_passkey_registration_with(
+        webauthn,
+        user_unique_id,
+        &names_no_one,
+        &[CoseAlgorithm::EdDsa, CoseAlgorithm::Es256],
+        None,
+    )
+    .map_err(|e| AppError::Internal(format!("webauthn registration start failed: {e}")))
 }
 
 /// Why a registered credential's key names no administrator DID.
@@ -256,25 +188,22 @@ pub enum PasskeyDidError {
 ///   + the 33-byte SEC1 **compressed** point, a DID beginning `did:key:zDn`.
 ///
 /// Read from the attested credential data alone — never from the install token
-/// or anything else in the request.
+/// or anything else in the request. The relying party has already refused a
+/// malformed key (a wrong length, a P-256 point off the curve, a small-order
+/// or non-canonical Ed25519 point) at registration; the key is validated
+/// again here, and [`PasskeyDidError::Malformed`] answers a record that came
+/// from anywhere else.
 pub fn passkey_did_key(passkey: &Passkey) -> Result<String, PasskeyDidError> {
-    use webauthn_rs::prelude::{COSEAlgorithm, COSEKeyType, ECDSACurve, EDDSACurve};
-    let key = passkey.get_public_key();
-    let multicodec: Vec<u8> = match (&key.type_, &key.key) {
-        (COSEAlgorithm::EDDSA, COSEKeyType::EC_OKP(okp)) if okp.curve == EDDSACurve::ED25519 => {
-            let x: &[u8] = okp.x.as_ref();
-            if x.len() != 32 {
-                return Err(PasskeyDidError::Malformed("an Ed25519 key is 32 bytes"));
-            }
-            [&[0xed, 0x01][..], x].concat()
-        }
-        (COSEAlgorithm::ES256, COSEKeyType::EC_EC2(ec2)) if ec2.curve == ECDSACurve::SECP256R1 => {
-            let (x, y): (&[u8], &[u8]) = (ec2.x.as_ref(), ec2.y.as_ref());
-            if x.len() != 32 || y.len() != 32 {
-                return Err(PasskeyDidError::Malformed(
-                    "a P-256 key's coordinates are 32 bytes each",
-                ));
-            }
+    // A key the relying party would not verify against (a small-order or
+    // non-canonical Ed25519 point, a P-256 point off the curve) names no
+    // administrator.
+    if let Some(key) = passkey.public_key() {
+        key.validate()
+            .map_err(|_| PasskeyDidError::Malformed("the credential's key is not a valid key"))?;
+    }
+    let multicodec: Vec<u8> = match passkey.public_key() {
+        Some(CoseKey::Ed25519 { x }) => [&[0xed, 0x01][..], x].concat(),
+        Some(CoseKey::P256 { x, y }) => {
             let uncompressed = [&[0x04][..], x, y].concat();
             let point = p256::PublicKey::from_sec1_bytes(&uncompressed)
                 .map_err(|_| PasskeyDidError::Malformed("the P-256 point is not on the curve"))?;
@@ -290,41 +219,56 @@ pub fn passkey_did_key(passkey: &Passkey) -> Result<String, PasskeyDidError> {
     ))
 }
 
+/// The install's assertion challenge (`vtc/install/claim/passkey/start/0.1`
+/// item 4), parked at start for finish: issued before the credential it is
+/// for exists, so finish names the credential.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallAssertionChallenge {
+    challenge: Base64UrlData,
+    expires_at: u64,
+}
+
+impl InstallAssertionChallenge {
+    /// `challenge`, lapsing with the registration it goes with.
+    pub fn new(challenge: Vec<u8>) -> Self {
+        Self {
+            challenge: challenge.into(),
+            expires_at: crate::auth::session::now_epoch()
+                .saturating_add(vti_passkey::store::CEREMONY_TTL_SECS),
+        }
+    }
+}
+
+impl Ceremony for InstallAssertionChallenge {
+    fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+}
+
+impl ChallengeCeremony for InstallAssertionChallenge {
+    fn challenge(&self) -> &[u8] {
+        self.challenge.as_slice()
+    }
+}
+
 /// Verify `assertion` — one `navigator.credentials.get()` by `passkey` — over
-/// `challenge`, bytes this service issued at start rather than ones
-/// webauthn-rs minted (`vtc/install/claim/passkey/finish/0.1` item 6).
-///
-/// webauthn-rs verifies only against a state it started, so a state is started
-/// over exactly this one credential and its challenge replaced with the issued
-/// one, as `acl::bound_step_up::verify_assertion_over_challenge` does. Every
-/// check webauthn-rs makes still runs: `webauthn.get`, the challenge, the
-/// origin, the RP ID hash, user presence and verification, the credential
-/// offered being this one, and the signature under its key.
+/// the challenge this service issued at start, `taken` from its store
+/// (`vtc/install/claim/passkey/finish/0.1` item 6). Every check of a passkey
+/// authentication runs: `webauthn.get`, the challenge, the origin, the RP ID
+/// hash, user presence and verification, the credential offered being this
+/// one, and the signature under its key.
 pub fn verify_install_assertion(
-    webauthn: &Webauthn,
+    webauthn: &RelyingParty,
     passkey: &Passkey,
-    challenge: &[u8],
+    taken: Taken<InstallAssertionChallenge>,
     assertion: &serde_json::Value,
 ) -> Result<(), String> {
-    use base64::Engine as _;
-    use webauthn_rs::prelude::{PasskeyAuthentication, PublicKeyCredential};
-    let (_, auth_state) = webauthn
-        .start_passkey_authentication(std::slice::from_ref(passkey))
-        .map_err(|e| format!("could not start the assertion: {e}"))?;
-    let mut state_json =
-        serde_json::to_value(&auth_state).map_err(|e| format!("assertion state: {e}"))?;
-    let slot = state_json
-        .pointer_mut("/ast/challenge")
-        .ok_or("assertion state has no challenge")?;
-    *slot = serde_json::Value::String(
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge),
-    );
-    let auth_state: PasskeyAuthentication =
-        serde_json::from_value(state_json).map_err(|e| format!("assertion state: {e}"))?;
     let credential: PublicKeyCredential = serde_json::from_value(assertion.clone())
         .map_err(|e| format!("webauthnAssertion does not parse: {e}"))?;
     webauthn
-        .finish_passkey_authentication(&credential, &auth_state)
+        .finish_authentication_over_challenge(taken, std::slice::from_ref(passkey), &credential)
+        .result
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -339,129 +283,62 @@ mod tests {
     use uuid::Uuid;
     use vti_passkey::build_webauthn;
 
-    fn webauthn() -> Webauthn {
-        build_webauthn("https://vtc.example.com").expect("webauthn builder")
+    fn webauthn() -> RelyingParty {
+        build_webauthn("https://vtc.example.com").expect("relying party")
     }
 
-    #[test]
-    fn start_advertises_eddsa_alongside_default_algorithms() {
-        let w = webauthn();
-        let (ccr, _state) = start_passkey_registration(
-            &w,
-            Uuid::new_v4(),
-            &AuthenticatorName::for_did("did:key:zABC"),
-            None,
-        )
-        .unwrap();
-
-        // EdDSA must be in the advertised list so Ed25519-capable
-        // authenticators (YubiKey 5+, soft test harness) work.
-        assert!(
-            ccr.public_key
-                .pub_key_cred_params
-                .iter()
-                .any(|p| p.alg == EDDSA_ALG),
-            "EdDSA missing from pub_key_cred_params: {:?}",
-            ccr.public_key.pub_key_cred_params
-        );
-        // Upstream defaults (ES256, RS256) must also remain — that's
-        // what platform passkey providers actually produce.
-        assert!(
-            ccr.public_key.pub_key_cred_params.len() >= 2,
-            "expected at least default ES256+RS256 plus EdDSA"
-        );
-    }
-
-    #[test]
-    fn start_state_credential_algorithms_includes_eddsa() {
-        let w = webauthn();
-        let (_ccr, state) = start_passkey_registration(
-            &w,
-            Uuid::new_v4(),
-            &AuthenticatorName::for_did("did:key:zABC"),
-            None,
-        )
-        .unwrap();
-
-        // `PasskeyRegistration` exposes no public algorithms accessor;
-        // inspect the JSON instead.
-        let json = serde_json::to_value(&state).unwrap();
-        let algs = json
-            .get("rs")
-            .and_then(|rs| rs.get("credential_algorithms"))
-            .and_then(|v| v.as_array())
-            .expect("credential_algorithms is an array");
-        assert!(
-            algs.iter().any(|v| v.as_str() == Some("EDDSA")),
-            "credential_algorithms must include EDDSA so the finish-time check accepts Ed25519 credentials: {algs:?}"
-        );
-    }
-
-    #[test]
-    fn extend_ccr_is_idempotent_and_additive() {
-        let w = webauthn();
-        let (mut ccr, _state) = w
-            .start_passkey_registration(Uuid::new_v4(), "u", "u", None)
-            .unwrap();
-
-        let before = ccr.public_key.pub_key_cred_params.clone();
-        // Sanity: upstream's default list contains at least one entry
-        // and does NOT include EdDSA. If this assertion fails it
-        // means upstream started shipping EdDSA in `secure_algs()` —
-        // at which point the extend is a no-op (still safe).
-        assert!(!before.is_empty());
-
-        extend_ccr_with_eddsa(&mut ccr);
-        // EdDSA appended exactly once.
-        let eddsa_count = ccr
-            .public_key
+    fn offered(ccr: &CreationChallengeResponse) -> Vec<i64> {
+        ccr.public_key
             .pub_key_cred_params
             .iter()
-            .filter(|p| p.alg == EDDSA_ALG)
-            .count();
-        assert_eq!(eddsa_count, 1);
+            .map(|p| p.alg)
+            .collect()
+    }
 
-        // Re-running is a no-op.
-        let after_first = ccr.public_key.pub_key_cred_params.len();
-        extend_ccr_with_eddsa(&mut ccr);
-        assert_eq!(ccr.public_key.pub_key_cred_params.len(), after_first);
-
-        // Original entries preserved (PubKeyCredParams doesn't impl PartialEq;
-        // compare on the alg field).
-        for p in &before {
-            assert!(
-                ccr.public_key
-                    .pub_key_cred_params
-                    .iter()
-                    .any(|q| q.alg == p.alg && q.type_ == p.type_)
-            );
-        }
+    /// ES256 (what platform authenticators make), then EdDSA. RS256 is no
+    /// longer offered.
+    #[test]
+    fn a_session_registration_offers_es256_then_eddsa_and_not_rs256() {
+        let (ccr, state) = start_passkey_registration(
+            &webauthn(),
+            Uuid::new_v4(),
+            &AuthenticatorName::for_did("did:key:zABC"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(offered(&ccr), [ES256_ALG, EDDSA_ALG]);
+        assert_eq!(state.algorithms(), SESSION_ALGORITHMS);
     }
 
     #[test]
-    fn extend_state_round_trips_through_serde() {
-        let w = webauthn();
-        let (_ccr, state) = w
-            .start_passkey_registration(Uuid::new_v4(), "u", "u", None)
-            .unwrap();
-
-        let rewritten = extend_state_with_eddsa(&state).unwrap();
-
-        let json = serde_json::to_value(&rewritten).unwrap();
-        let algs = json["rs"]["credential_algorithms"].as_array().unwrap();
-        assert!(
-            algs.iter().any(|v| v.as_str() == Some("EDDSA")),
-            "EDDSA must be appended: {algs:?}"
+    fn the_install_registration_offers_exactly_eddsa_and_es256() {
+        let (ccr, state) = start_install_passkey_registration(&webauthn(), Uuid::new_v4()).unwrap();
+        assert_eq!(offered(&ccr), [EDDSA_ALG, ES256_ALG]);
+        assert_eq!(
+            state.algorithms(),
+            [CoseAlgorithm::EdDsa, CoseAlgorithm::Es256]
         );
+        assert_eq!(ccr.public_key.user.name, "first administrator");
+    }
 
-        // Other state fields survive the round-trip — pick `policy`
-        // and `require_resident_key` as representative sentinels.
-        let original_json = serde_json::to_value(&state).unwrap();
-        for field in ["policy", "require_resident_key"] {
-            assert_eq!(
-                json["rs"][field], original_json["rs"][field],
-                "field {field} must survive the rewrite",
-            );
-        }
+    /// A small-order Ed25519 key would verify forged signatures, so it names
+    /// no administrator, even from a stored record.
+    #[test]
+    fn a_small_order_ed25519_key_names_no_did() {
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let x = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, identity);
+        let stored = serde_json::json!({"cred": {
+            "cred_id": "oaGhoaGhoaGhoaGhoaGhoQ",
+            "cred": {"type_": "EDDSA", "key": {"EC_OKP": {"curve": "ED25519", "x": x}}},
+            "counter": 0, "transports": null, "user_verified": true,
+            "backup_eligible": false, "backup_state": false,
+            "registration_policy": "required",
+            "extensions": {"cred_protect": "Ignored", "hmac_create_secret": "NotRequested",
+                           "appid": "NotRequested", "cred_props": "Ignored"},
+            "attestation": {"data": "None", "metadata": "None"},
+            "attestation_format": "none"}});
+        let passkey: Passkey = serde_json::from_value(stored).unwrap();
+        assert!(passkey_did_key(&passkey).is_err());
     }
 }

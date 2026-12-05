@@ -44,7 +44,7 @@ use vti_common::error::AppError;
 use vti_common::seed_store::SeedStore;
 use vti_common::store::Store;
 use vti_passkey::build_webauthn;
-use webauthn_rs::prelude::CreationChallengeResponse;
+use vti_passkey::webauthn::CreationChallengeResponse;
 
 use vtc_service::acl::admin::{AdminEntry, RegisteredPasskey, store_admin_entry};
 use vtc_service::config::AppConfig;

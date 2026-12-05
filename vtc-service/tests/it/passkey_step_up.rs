@@ -26,24 +26,24 @@ use uuid::Uuid;
 use vtc_service::acl::{AdminAuthority, VtcAclEntry, VtcRole, store_acl_entry};
 use vti_common::auth::jwt::JwtKeys;
 use vti_common::auth::session::{Session, SessionState, get_session, now_epoch, store_session};
+use vti_passkey::RelyingParty;
+use vti_passkey::webauthn::RequestChallengeResponse;
 use vti_passkey::{
     build_webauthn,
     store::{PasskeyUser, store_credential_mapping, store_passkey_user},
 };
-use webauthn_rs::Webauthn;
-use webauthn_rs::prelude::RequestChallengeResponse;
 
 use vtc_service::server::AppState;
 use vtc_service::test_support::TestVtc;
 
 use crate::common::webauthn_harness::SoftEd25519Authenticator;
 
-/// Re-wrap the inner WebAuthn options as webauthn-rs's `{publicKey: …}`.
+/// Re-wrap the inner WebAuthn options as the relying party's `{publicKey: …}`.
 ///
 /// The `auth/passkey/*/start` tasks send the *inner* options — the value a
 /// browser passes as `get({ publicKey: … })` — because that is what the
 /// canonical `CredentialRequestOptions` component describes. The
-/// soft-authenticator harness deserialises webauthn-rs's wrapper type, so the
+/// soft-authenticator harness deserialises the relying party's wrapper type, so the
 /// test does the same re-wrap a real client does.
 fn wrap_options<T: serde::de::DeserializeOwned>(inner: &serde_json::Value) -> T {
     serde_json::from_value(serde_json::json!({ "publicKey": inner })).expect("options re-wrap")
@@ -81,7 +81,7 @@ async fn build_fixture() -> (Fixture, String) {
     )
     .await
     .expect("install default policies");
-    let webauthn: Webauthn = build_webauthn(RP_ORIGIN).expect("webauthn builder");
+    let webauthn: RelyingParty = build_webauthn(RP_ORIGIN).expect("webauthn builder");
     let mut authenticator = SoftEd25519Authenticator::new();
 
     let enrol = |authenticator: &mut SoftEd25519Authenticator| {
@@ -97,7 +97,7 @@ async fn build_fixture() -> (Fixture, String) {
         let passkey = vtc_service::webauthn::finish_passkey_registration(
             &webauthn,
             &register_cred,
-            &reg_state,
+            vti_webauthn::rp::ceremony::MemoryStore::taken(&reg_state),
         )
         .unwrap();
         let did = format!(
