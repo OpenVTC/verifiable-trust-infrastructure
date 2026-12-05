@@ -80,7 +80,7 @@ vta-service/src/
   did_webvh.rs     `vta create-did-webvh` -- offline did:webvh wizard
 
   auth/
-    jwt.rs         EdDSA JWT encode/decode, PKCS8 DER key construction
+    jwt.rs         HS384 JWT encode/decode (EdDSA upgrade window)
     session.rs     Session lifecycle (ChallengeSent -> Authenticated), cleanup
     credentials.rs did:key credential generation
     extractor.rs   Axum extractors: AuthClaims, AdminAuth, StepUpAuth

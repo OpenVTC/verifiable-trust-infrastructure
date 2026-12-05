@@ -76,65 +76,107 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-/// Holds the JWT encoding and decoding keys derived from an Ed25519 seed.
+/// HKDF `info` for the HS384 session-token key: a version, so a later key
+/// derivation is a new label rather than a silent change to this one.
+const HS384_KEY_INFO: &[u8] = b"vti-session-token/hs384/v1";
+
+/// How long after this process started an Ed25519 (`EdDSA`) access token
+/// issued before it started is still accepted. Bounds the upgrade window:
+/// tokens minted by the previous version stay usable until they expire, and
+/// after this nothing signed with EdDSA is accepted at all.
+pub const LEGACY_EDDSA_WINDOW_SECS: u64 = 24 * 60 * 60;
+
+/// The keys of a service's own access tokens.
+///
+/// Tokens are **HS384** (RFC 7518 §3.2): an HMAC-SHA-384 under a 48-byte key
+/// derived from the service's 32-byte session secret by HKDF-SHA-384. The
+/// service is the only party that ever verifies its own tokens — nothing
+/// publishes a verification key — so a MAC is enough, and unlike the Ed25519
+/// signature it replaces it does not fall to a quantum-capable forger. It is
+/// also cheaper: an HMAC verify is well under a microsecond.
+///
+/// **Upgrade window.** Tokens issued by a version that signed with Ed25519 are
+/// accepted for [`LEGACY_EDDSA_WINDOW_SECS`] after this process started, and
+/// only if issued (`iat`) before it started and expiring (`exp`) inside the
+/// window. Nothing this process issues is EdDSA, so an EdDSA token claiming a
+/// later `iat` is refused outright.
+///
+/// The algorithm a token is checked under is chosen from this fixed table by
+/// its header, and each key is only ever tried under its own algorithm, so a
+/// token cannot pick a weaker check (no `none`, no algorithm confusion).
 pub struct JwtKeys {
     encoding: EncodingKey,
     decoding: DecodingKey,
+    /// Ed25519 verification key for tokens from before the upgrade.
+    legacy_eddsa: DecodingKey,
+    /// Unix seconds this key set was built (process start, in practice).
+    legacy_cutoff: u64,
     /// Audience string used for encoding and validation (e.g., "VTA" or "VTC").
     audience: String,
 }
 
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 impl JwtKeys {
     /// Create JWT keys from the configured `jwt_signing_key`: a base64
-    /// (unpadded) 32-byte Ed25519 seed. A bad encoding or length is
+    /// (unpadded) 32-byte session secret. A bad encoding or length is
     /// `AppError::Config`. Shared by the VTA and VTC boot paths (#2572).
     pub fn from_base64_seed(b64: &str, audience: &str) -> Result<Self, AppError> {
         use base64::Engine as _;
-        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(b64)
-            .map_err(|e| AppError::Config(format!("invalid jwt_signing_key base64: {e}")))?;
-        let key_bytes: [u8; 32] = bytes
+        let bytes = zeroize::Zeroizing::new(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(b64)
+                .map_err(|e| AppError::Config(format!("invalid jwt_signing_key base64: {e}")))?,
+        );
+        let key_bytes: &[u8; 32] = bytes
+            .as_slice()
             .try_into()
             .map_err(|_| AppError::Config("jwt_signing_key must be exactly 32 bytes".into()))?;
-        let keys = Self::from_ed25519_bytes(&key_bytes, audience)?;
+        let keys = Self::from_ed25519_bytes(key_bytes, audience)?;
         debug!("JWT signing key decoded successfully");
         Ok(keys)
     }
 
-    /// Create JWT keys from raw 32-byte Ed25519 private key bytes.
+    /// Create JWT keys from the 32-byte session secret.
     ///
     /// `audience` is the expected JWT audience claim (e.g., "VTA" or "VTC").
     ///
-    /// Computes the public key and wraps both in DER format as required
-    /// by `jsonwebtoken`'s `from_ed_der()` methods.
+    /// The name is historical: the secret was an Ed25519 seed, and still is
+    /// for the upgrade window (the legacy verification key is its public
+    /// half). New tokens are HS384 under a key derived from it, so the stored
+    /// secret, its backups and the TEE fingerprint over it are unchanged.
     pub fn from_ed25519_bytes(private_bytes: &[u8; 32], audience: &str) -> Result<Self, AppError> {
-        // Compute the Ed25519 public key from the private key seed
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(private_bytes);
-        let public_bytes = signing_key.verifying_key().to_bytes();
+        Self::with_cutoff(private_bytes, audience, now_secs())
+    }
 
-        // Build PKCS8 v1 DER for the private key (used by EncodingKey)
-        //
-        // SEQUENCE {                                  -- 0x30, 0x2e (46 bytes)
-        //   INTEGER 0                                 -- 0x02, 0x01, 0x00
-        //   SEQUENCE { OID 1.3.101.112 }              -- 0x30, 0x05, ...
-        //   OCTET STRING { OCTET STRING <32 bytes> }  -- 0x04, 0x22, 0x04, 0x20, ...
-        // }
-        let mut pkcs8 = Vec::with_capacity(48);
-        pkcs8.extend_from_slice(&[
-            0x30, 0x2e, // SEQUENCE, 46 bytes
-            0x02, 0x01, 0x00, // INTEGER 0 (version v1)
-            0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, // AlgorithmIdentifier (Ed25519)
-            0x04, 0x22, 0x04, 0x20, // OCTET STRING { OCTET STRING, 32 bytes }
-        ]);
-        pkcs8.extend_from_slice(private_bytes);
+    fn with_cutoff(
+        private_bytes: &[u8; 32],
+        audience: &str,
+        legacy_cutoff: u64,
+    ) -> Result<Self, AppError> {
+        let mut mac_key = zeroize::Zeroizing::new([0u8; 48]);
+        hkdf::Hkdf::<sha2::Sha384>::new(None, private_bytes)
+            .expand(HS384_KEY_INFO, mac_key.as_mut())
+            .map_err(|_| AppError::Internal("HKDF-SHA384 expand of 48 bytes failed".into()))?;
 
-        let encoding = EncodingKey::from_ed_der(&pkcs8);
-        // rust_crypto backend expects raw 32-byte public key, not SPKI DER
-        let decoding = DecodingKey::from_ed_der(&public_bytes);
+        let public_bytes = ed25519_dalek::SigningKey::from_bytes(private_bytes)
+            .verifying_key()
+            .to_bytes();
 
+        let key_err = |e: jsonwebtoken::errors::Error| {
+            AppError::Internal(format!("HS384 session-token key rejected: {e}"))
+        };
         Ok(Self {
-            encoding,
-            decoding,
+            encoding: EncodingKey::from_secret(mac_key.as_ref()).map_err(key_err)?,
+            decoding: DecodingKey::from_secret(mac_key.as_ref()).map_err(key_err)?,
+            // The aws_lc_rs backend takes the raw 32-byte public key here.
+            legacy_eddsa: DecodingKey::from_ed_der(&public_bytes),
+            legacy_cutoff,
             audience: audience.to_string(),
         })
     }
@@ -150,29 +192,70 @@ impl JwtKeys {
         Self {
             encoding: self.encoding.clone(),
             decoding: self.decoding.clone(),
+            legacy_eddsa: self.legacy_eddsa.clone(),
+            legacy_cutoff: self.legacy_cutoff,
             audience: audience.to_string(),
         }
     }
 
-    /// Encode claims into a signed JWT access token.
+    /// Encode claims into an HS384 access token.
     pub fn encode(&self, claims: &Claims) -> Result<String, AppError> {
-        let header = Header::new(Algorithm::EdDSA);
+        let header = Header::new(Algorithm::HS384);
         jsonwebtoken::encode(&header, claims, &self.encoding)
             .map_err(|e| AppError::Internal(format!("JWT encode failed: {e}")))
     }
 
-    /// Decode and validate a JWT access token, returning the claims.
-    pub fn decode(&self, token: &str) -> Result<Claims, AppError> {
-        let mut validation = Validation::new(Algorithm::EdDSA);
+    fn validation(&self, alg: Algorithm) -> Validation {
+        let mut validation = Validation::new(alg);
         validation.set_audience(&[&self.audience]);
         validation.set_required_spec_claims(&["exp", "sub", "aud", "session_id", "role"]);
+        validation
+    }
 
-        jsonwebtoken::decode::<Claims>(token, &self.decoding, &validation)
+    /// Decode and validate an access token, returning the claims.
+    pub fn decode(&self, token: &str) -> Result<Claims, AppError> {
+        self.decode_at(token, now_secs())
+    }
+
+    fn decode_at(&self, token: &str, now: u64) -> Result<Claims, AppError> {
+        let unauthorized = |e: &dyn std::fmt::Display| {
+            debug!(error = %e, "JWT decode failed");
+            AppError::Unauthorized(format!("invalid token: {e}"))
+        };
+        // The header is untrusted: it only selects which fixed (key, alg)
+        // pair to try, and each pair validates only its own algorithm.
+        let header = jsonwebtoken::decode_header(token).map_err(|e| unauthorized(&e))?;
+        match header.alg {
+            Algorithm::HS384 => jsonwebtoken::decode::<Claims>(
+                token,
+                &self.decoding,
+                &self.validation(Algorithm::HS384),
+            )
             .map(|data| data.claims)
-            .map_err(|e| {
-                debug!(error = %e, "JWT decode failed");
-                AppError::Unauthorized(format!("invalid token: {e}"))
-            })
+            .map_err(|e| unauthorized(&e)),
+            Algorithm::EdDSA => {
+                let window_end = self.legacy_cutoff.saturating_add(LEGACY_EDDSA_WINDOW_SECS);
+                if now >= window_end {
+                    return Err(unauthorized(&"EdDSA tokens are no longer accepted"));
+                }
+                let claims = jsonwebtoken::decode::<Claims>(
+                    token,
+                    &self.legacy_eddsa,
+                    &self.validation(Algorithm::EdDSA),
+                )
+                .map(|data| data.claims)
+                .map_err(|e| unauthorized(&e))?;
+                if claims.iat >= self.legacy_cutoff || claims.exp > window_end {
+                    return Err(unauthorized(
+                        &"EdDSA token not issued before the upgrade or outlives its window",
+                    ));
+                }
+                Ok(claims)
+            }
+            other => Err(unauthorized(&format!(
+                "unsupported token algorithm {other:?}"
+            ))),
+        }
     }
 
     /// Create claims for a new access token.
@@ -453,7 +536,7 @@ mod tests {
     ) -> String {
         let mut payload = serde_json::to_value(claims).unwrap();
         mutate(&mut payload);
-        let header = Header::new(Algorithm::EdDSA);
+        let header = Header::new(Algorithm::HS384);
         let header_json = serde_json::to_vec(&header).unwrap();
         let payload_json = serde_json::to_vec(&payload).unwrap();
         let signing_input = format!(
@@ -522,10 +605,9 @@ mod tests {
     #[test]
     fn decode_rejects_alg_none_header() {
         // Classic JWT bypass: forge a header claiming alg=none and
-        // omit the signature. The decoder must reject it — only EdDSA
-        // is accepted. A naive `Validation::default()` would allow
-        // alg=none in some jsonwebtoken versions; our wrapper pins
-        // Algorithm::EdDSA which prevents that.
+        // omit the signature. The decoder must reject it — only HS384
+        // (and, inside the upgrade window, EdDSA) is accepted, each
+        // under its own pinned `Validation`.
         let keys = test_keys();
         let claims = keys.new_claims(
             "did:key:z6Mk".into(),
@@ -591,25 +673,12 @@ mod tests {
             900,
             false,
         );
-        // Encode normally, then rewrite the payload without `exp`.
+        // Encode normally, then rewrite the payload without `exp`, MACing
+        // it with the SAME key so only the missing-claim check can reject it.
         let mut payload = serde_json::to_value(&claims).unwrap();
         payload.as_object_mut().unwrap().remove("exp");
-        let payload_bytes = serde_json::to_vec(&payload).unwrap();
-        let header = Header::new(Algorithm::EdDSA);
-        let header_bytes = serde_json::to_vec(&header).unwrap();
-
-        // Naively build + sign with the SAME keypair so only the
-        // missing-claim check can reject this.
-        let signing_input = format!(
-            "{}.{}",
-            B64URL.encode(&header_bytes),
-            B64URL.encode(&payload_bytes)
-        );
-        // Compute the raw Ed25519 signature over the signing input.
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x42u8; 32]);
-        use ed25519_dalek::Signer;
-        let sig = signing_key.sign(signing_input.as_bytes());
-        let forged = format!("{signing_input}.{}", B64URL.encode(sig.to_bytes()));
+        let forged =
+            jsonwebtoken::encode(&Header::new(Algorithm::HS384), &payload, &keys.encoding).unwrap();
 
         let err = keys
             .decode(&forged)
@@ -632,5 +701,165 @@ mod tests {
                 .expect_err(&format!("{bad:?} must be rejected"));
             assert!(matches!(err, AppError::Unauthorized(_)), "got {err:?}");
         }
+    }
+
+    // ── HS384 and the EdDSA upgrade window ──────────────────────────
+
+    fn header_alg(token: &str) -> String {
+        let header = B64URL.decode(token.split('.').next().unwrap()).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&header).unwrap()["alg"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn issued_tokens_are_hs384() {
+        let keys = test_keys();
+        let token = keys
+            .encode(&keys.new_claims(
+                "did:key:z6Mk".into(),
+                "s".into(),
+                "admin".into(),
+                vec![],
+                900,
+                false,
+            ))
+            .unwrap();
+        assert_eq!(header_alg(&token), "HS384");
+    }
+
+    #[test]
+    fn other_hmac_algorithms_under_the_same_key_are_refused() {
+        // Algorithm confusion: a token MACed with the right key but naming
+        // HS256 / HS512 must not be accepted — only HS384 is ever tried.
+        let keys = test_keys();
+        let claims = keys.new_claims(
+            "did:key:z6Mk".into(),
+            "s".into(),
+            "admin".into(),
+            vec![],
+            900,
+            false,
+        );
+        for alg in [Algorithm::HS256, Algorithm::HS512] {
+            let token = jsonwebtoken::encode(&Header::new(alg), &claims, &keys.encoding).unwrap();
+            let err = keys
+                .decode(&token)
+                .expect_err("non-HS384 HMAC must be refused");
+            assert!(matches!(err, AppError::Unauthorized(_)), "got {err:?}");
+        }
+    }
+
+    /// Sign `claims` as the previous version did: EdDSA over the seed.
+    fn legacy_eddsa_token(seed: &[u8; 32], claims: &Claims) -> String {
+        let mut pkcs8 = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        pkcs8.extend_from_slice(seed);
+        jsonwebtoken::encode(
+            &Header::new(Algorithm::EdDSA),
+            claims,
+            &EncodingKey::from_ed_der(&pkcs8),
+        )
+        .unwrap()
+    }
+
+    fn legacy_claims(keys: &JwtKeys, iat: u64, exp: u64) -> Claims {
+        let mut claims = keys.new_claims(
+            "did:key:z6Mk".into(),
+            "s".into(),
+            "admin".into(),
+            vec![],
+            900,
+            false,
+        );
+        claims.iat = iat;
+        claims.exp = exp;
+        claims
+    }
+
+    #[test]
+    fn eddsa_token_from_before_the_upgrade_is_accepted_inside_the_window() {
+        init_jwt_provider();
+        let now = now_secs();
+        let seed = [0x42u8; 32];
+        let keys = JwtKeys::with_cutoff(&seed, "VTA", now).unwrap();
+        let token = legacy_eddsa_token(&seed, &legacy_claims(&keys, now - 60, now + 840));
+        assert_eq!(keys.decode_at(&token, now).unwrap().sub, "did:key:z6Mk");
+    }
+
+    #[test]
+    fn eddsa_token_issued_after_the_upgrade_is_refused() {
+        // Nothing this process issues is EdDSA, so an EdDSA token claiming
+        // to be issued after it started was not minted by it.
+        init_jwt_provider();
+        let now = now_secs();
+        let seed = [0x42u8; 32];
+        let keys = JwtKeys::with_cutoff(&seed, "VTA", now - 60).unwrap();
+        let token = legacy_eddsa_token(&seed, &legacy_claims(&keys, now - 30, now + 840));
+        assert!(matches!(
+            keys.decode_at(&token, now),
+            Err(AppError::Unauthorized(_))
+        ));
+    }
+
+    #[test]
+    fn eddsa_token_outliving_the_window_is_refused() {
+        init_jwt_provider();
+        let now = now_secs();
+        let seed = [0x42u8; 32];
+        let keys = JwtKeys::with_cutoff(&seed, "VTA", now).unwrap();
+        let exp = now + LEGACY_EDDSA_WINDOW_SECS + 1;
+        let token = legacy_eddsa_token(&seed, &legacy_claims(&keys, now - 60, exp));
+        assert!(matches!(
+            keys.decode_at(&token, now),
+            Err(AppError::Unauthorized(_))
+        ));
+    }
+
+    #[test]
+    fn eddsa_is_refused_once_the_window_has_closed() {
+        init_jwt_provider();
+        let now = now_secs();
+        let seed = [0x42u8; 32];
+        let cutoff = now - LEGACY_EDDSA_WINDOW_SECS;
+        let keys = JwtKeys::with_cutoff(&seed, "VTA", cutoff).unwrap();
+        let token = legacy_eddsa_token(&seed, &legacy_claims(&keys, cutoff - 60, now + 840));
+        assert!(matches!(
+            keys.decode_at(&token, now),
+            Err(AppError::Unauthorized(_))
+        ));
+    }
+
+    #[test]
+    fn eddsa_token_from_a_foreign_seed_is_refused_inside_the_window() {
+        init_jwt_provider();
+        let now = now_secs();
+        let keys = JwtKeys::with_cutoff(&[0x42u8; 32], "VTA", now).unwrap();
+        let token = legacy_eddsa_token(&[0xAAu8; 32], &legacy_claims(&keys, now - 60, now + 840));
+        assert!(matches!(
+            keys.decode_at(&token, now),
+            Err(AppError::Unauthorized(_))
+        ));
+    }
+
+    #[test]
+    fn hs384_key_is_not_the_raw_secret() {
+        // The MAC key is HKDF-derived: a token MACed directly under the
+        // 32-byte session secret must not verify.
+        let keys = test_keys();
+        let claims = keys.new_claims(
+            "did:key:z6Mk".into(),
+            "s".into(),
+            "admin".into(),
+            vec![],
+            900,
+            false,
+        );
+        let raw = EncodingKey::from_secret(&[0x42u8; 32]).unwrap();
+        let token = jsonwebtoken::encode(&Header::new(Algorithm::HS384), &claims, &raw).unwrap();
+        assert!(keys.decode(&token).is_err());
     }
 }
