@@ -287,13 +287,14 @@ pub(super) async fn handle_put(
     if let Err(e) = auth.require_context(&req.context_id) {
         return app_error_to_reject(&doc, e);
     }
-    if let Err(e) = memory::put(
+    if let Err(e) = memory::put_by(
         &state.memory_ks,
         &state.memory_locks,
         &req.context_id,
         &req.key,
         &req.value,
         None,
+        &auth.did,
     )
     .await
     {
@@ -370,12 +371,13 @@ pub(super) async fn handle_delete(
     if let Err(e) = auth.require_context(&req.context_id) {
         return app_error_to_reject(&doc, e);
     }
-    match memory::delete(
+    match memory::delete_by(
         &state.memory_ks,
         &state.memory_locks,
         &req.context_id,
         &req.key,
         None,
+        &auth.did,
     )
     .await
     {
@@ -467,13 +469,14 @@ async fn put_v0_2(
             return purpose_refusal(&doc, &decision, codes.purpose);
         }
     }
-    let out = match memory::put(
+    let out = match memory::put_by(
         &state.memory_ks,
         &state.memory_locks,
         &context_id,
         &key,
         &req.value.0,
         req.expected_version.map(|v| v.0),
+        &auth.did,
     )
     .await
     {
@@ -565,12 +568,13 @@ async fn delete_v0_2(
             return purpose_refusal(&doc, &decision, codes.purpose);
         }
     }
-    let out = match memory::delete(
+    let out = match memory::delete_by(
         &state.memory_ks,
         &state.memory_locks,
         &context_id,
         &key,
         req.expected_version.map(|v| v.0.get()),
+        &auth.did,
     )
     .await
     {
@@ -2105,6 +2109,101 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("memory.get") && r.contains("purpose=analytics")),
             "a disclosing conflict is recorded as a read"
+        );
+    }
+
+    /// The stored writer of `(ctx, key)` in `state`'s memory.
+    async fn stored_writer(state: &AppState, ctx: &str, key: &str) -> Option<Option<String>> {
+        crate::operations::app_state::stored_writer(
+            &state.memory_ks,
+            ctx,
+            crate::operations::memory::NAMESPACE,
+            key,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The writer is the authenticated caller, whatever the document claims:
+    /// a forged `issuer`, an `ext` member or a payload member naming another
+    /// DID changes nothing (hcp-memory-one-store §9 phase 1).
+    #[tokio::test]
+    async fn the_writer_is_the_authenticated_caller_not_what_the_document_claims() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        let auth = seeded(&state, admin_of("acme")).await;
+        let forged = "did:key:zForged";
+
+        // 0.2/0.3 shape: `issuer` and `ext` naming someone else.
+        let mut d = doc(
+            TASK_VTA_MEMORY_PUT_0_2,
+            json!({"contextId": "acme", "key": "k", "value": "v"}),
+        );
+        d.issuer = Some(forged.into());
+        d.extra
+            .insert("ext".into(), json!({ "writer": forged, "author": forged }));
+        let out = handle_put_v0_2(&state, &auth, d).await;
+        assert!(
+            out.status.is_success(),
+            "{}",
+            String::from_utf8_lossy(&out.body)
+        );
+        assert_eq!(
+            stored_writer(&state, "acme", "k").await,
+            Some(Some(auth.did.clone()))
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.body).contains("writer"),
+            "no wire change: the response names no writer"
+        );
+
+        // A payload member naming a writer is refused or ignored — never stored.
+        let out = handle_put_v0_2(
+            &state,
+            &auth,
+            doc(
+                TASK_VTA_MEMORY_PUT_0_2,
+                json!({"contextId": "acme", "key": "p", "value": "v", "writer": forged}),
+            ),
+        )
+        .await;
+        let w = stored_writer(&state, "acme", "p").await;
+        assert!(
+            w.is_none() || w == Some(Some(auth.did.clone())),
+            "payload writer stored: {w:?} ({})",
+            String::from_utf8_lossy(&out.body)
+        );
+        let out = handle_put(
+            &state,
+            &auth,
+            doc(
+                TASK_VTA_MEMORY_PUT_0_1,
+                json!({"contextId": "acme", "key": "q", "value": "v", "writer": forged}),
+            ),
+        )
+        .await;
+        let w = stored_writer(&state, "acme", "q").await;
+        assert!(
+            w.is_none() || w == Some(Some(auth.did.clone())),
+            "payload writer stored: {w:?} ({})",
+            String::from_utf8_lossy(&out.body)
+        );
+
+        // A delete by another caller records that caller on the tombstone.
+        let other = seeded(&state, claims_for(Role::Application, "acme")).await;
+        let mut d = doc(
+            TASK_VTA_MEMORY_DELETE_0_2,
+            json!({"contextId": "acme", "key": "k"}),
+        );
+        d.extra.insert("ext".into(), json!({ "writer": forged }));
+        let out = handle_delete_v0_2(&state, &other, d).await;
+        assert!(
+            out.status.is_success(),
+            "{}",
+            String::from_utf8_lossy(&out.body)
+        );
+        assert_eq!(
+            stored_writer(&state, "acme", "k").await,
+            Some(Some(other.did.clone()))
         );
     }
 }

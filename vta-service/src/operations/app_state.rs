@@ -354,7 +354,7 @@ impl NamespaceLocks {
 // Storage keys
 // ---------------------------------------------------------------------------
 
-fn record_key(context_id: &str, namespace: &str, key: &str) -> String {
+pub(super) fn record_key(context_id: &str, namespace: &str, key: &str) -> String {
     format!("app:{context_id}:{namespace}:{key}")
 }
 
@@ -427,6 +427,14 @@ struct StoredRecord {
     updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     deleted_at: Option<String>,
+    /// The DID that wrote this version — the put's or, on a tombstone, the
+    /// delete's authenticated caller (`AuthClaims::did`), never anything the
+    /// request carried. Recorded only by callers that pass one (agent memory,
+    /// `docs/05-design-notes/hcp-memory-one-store.md` §9 phase 1); `None` reads
+    /// as an unknown writer, which is what every record written before this
+    /// field existed is. Not on the wire: [`to_wire`](Self::to_wire) drops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    writer: Option<String>,
 }
 
 impl StoredRecord {
@@ -465,6 +473,21 @@ async fn read_record(
             .map(Some)
             .map_err(|e| AppStateError::Internal(format!("decode app-state record: {e}"))),
     }
+}
+
+/// The stored writer of `(context_id, namespace, key)`'s current version or
+/// tombstone: `None` when there is no record, `Some(None)` when it was written
+/// by an unknown writer.
+#[cfg(test)]
+pub(crate) async fn stored_writer(
+    ks: &KeyspaceHandle,
+    context_id: &str,
+    namespace: &str,
+    key: &str,
+) -> Result<Option<Option<String>>, AppStateError> {
+    Ok(read_record(ks, context_id, namespace, key)
+        .await?
+        .map(|r| r.writer))
 }
 
 async fn read_counter(
@@ -753,6 +776,7 @@ async fn put_locked(
     version: u64,
     now: &str,
     measure: ValueMeasure,
+    writer: Option<&str>,
 ) -> Result<PutOutcome, AppStateError> {
     let mut batch = Batch::new();
     let outcome = stage_put(
@@ -767,6 +791,7 @@ async fn put_locked(
         version,
         now,
         measure,
+        writer,
     )
     .await?;
     ks.apply_batch(batch).await?;
@@ -790,6 +815,7 @@ async fn stage_put(
     version: u64,
     now: &str,
     measure: ValueMeasure,
+    writer: Option<&str>,
 ) -> Result<PutOutcome, AppStateError> {
     validate_address(context_id, namespace, key)?;
 
@@ -880,6 +906,7 @@ async fn stage_put(
         created_at,
         updated_at: now.to_string(),
         deleted_at: None,
+        writer: writer.map(str::to_owned),
     };
 
     // The counter was already advanced and fsynced by `reserve_versions`
@@ -927,11 +954,14 @@ pub async fn put(
         patch,
         expected_version,
         ValueMeasure::CompactJson,
+        None,
     )
     .await
 }
 
-/// [`put`], measuring the value with `measure` ([`ValueMeasure`]).
+/// [`put`], measuring the value with `measure` ([`ValueMeasure`]) and
+/// recording `writer` (the caller's authenticated DID, or `None` for unknown)
+/// on the version it writes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn put_measured(
     ks: &KeyspaceHandle,
@@ -943,6 +973,7 @@ pub(crate) async fn put_measured(
     patch: Option<&Value>,
     expected_version: Option<u64>,
     measure: ValueMeasure,
+    writer: Option<&str>,
 ) -> Result<PutOutcome, AppStateError> {
     // Validate before reserving. A reservation is a durable write, so a
     // malformed namespace would otherwise leave an `appc:` counter behind for
@@ -963,6 +994,7 @@ pub(crate) async fn put_measured(
         version,
         &now,
         measure,
+        writer,
     )
     .await
 }
@@ -1079,6 +1111,7 @@ pub async fn put_many(
                 first + i as u64,
                 &now,
                 ValueMeasure::CompactJson,
+                None,
             )
             .await
             {
@@ -1123,6 +1156,7 @@ pub async fn put_many(
             first + i as u64,
             &now,
             ValueMeasure::CompactJson,
+            None,
         )
         .await;
         results.push(write_result(&w.key, outcome)?);
@@ -1335,6 +1369,30 @@ pub async fn delete(
     key: &str,
     expected_version: Option<u64>,
 ) -> Result<DeleteOutcome, AppStateError> {
+    delete_by(
+        ks,
+        locks,
+        context_id,
+        namespace,
+        key,
+        expected_version,
+        None,
+    )
+    .await
+}
+
+/// [`delete`], recording `writer` (the deleting caller's authenticated DID, or
+/// `None` for unknown) on the tombstone it writes. The no-op cases write
+/// nothing, so they record nothing.
+pub(crate) async fn delete_by(
+    ks: &KeyspaceHandle,
+    locks: &NamespaceLocks,
+    context_id: &str,
+    namespace: &str,
+    key: &str,
+    expected_version: Option<u64>,
+    writer: Option<&str>,
+) -> Result<DeleteOutcome, AppStateError> {
     validate_address(context_id, namespace, key)?;
     if expected_version == Some(0) {
         return Err(AppStateError::VersionConflict {
@@ -1402,6 +1460,7 @@ pub async fn delete(
         created_at: prev.created_at,
         updated_at: now.clone(),
         deleted_at: Some(now.clone()),
+        writer: writer.map(str::to_owned),
     };
 
     // One store batch, as in `put`: the tombstone and its index move together.

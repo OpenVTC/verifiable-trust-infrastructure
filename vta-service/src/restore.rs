@@ -667,6 +667,95 @@ mod tests {
         }
     }
 
+    /// A memory item's recorded writer — on a live version and on a tombstone —
+    /// survives a backup and restore (hcp-memory-one-store §9 phase 1).
+    #[tokio::test]
+    async fn a_restore_keeps_each_memory_item_s_writer() {
+        use crate::operations::{app_state, memory};
+
+        let open = || {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(&vti_common::config::StoreConfig {
+                data_dir: dir.path().into(),
+            })
+            .unwrap();
+            (dir, store)
+        };
+        let seed = [0x44u8; 32];
+        let (_sd, source) = open();
+        let mem = source.keyspace(crate::keyspaces::MEMORY).unwrap();
+        let locks = Default::default();
+        memory::put_by(&mem, &locks, "ctx", "kept", "v", None, "did:key:zAgent")
+            .await
+            .unwrap();
+        memory::put_by(&mem, &locks, "ctx", "gone", "v", None, "did:key:zAgent")
+            .await
+            .unwrap();
+        memory::delete_by(&mem, &locks, "ctx", "gone", None, "did:key:zPerson")
+            .await
+            .unwrap();
+
+        let mut config: AppConfig = toml::from_str("").unwrap();
+        config.vta_did = Some("did:example:same".into());
+        let seed_store = vta_backup_test_seed(&seed);
+        let envelope = vta_backup::ops::export_backup(
+            &BackupTarget {
+                store: &source,
+                storage_key: None,
+                environment: BackupEnvironment::Plain,
+            },
+            &seed_store,
+            &config,
+            &crate::test_support::super_admin_claims(),
+            "restore-glue-password",
+            false,
+        )
+        .await
+        .unwrap();
+        let payload = vta_backup::ops::decrypt_backup(&envelope, "restore-glue-password").unwrap();
+
+        let (td, target) = open();
+        let before = BackupTarget {
+            store: &target,
+            storage_key: None,
+            environment: BackupEnvironment::Plain,
+        };
+        config.config_path = td.path().join("config.toml");
+        let config_lock = tokio::sync::RwLock::new(config);
+        vta_backup::ops::stage_import(
+            payload,
+            vta_backup::ops::StageRequest {
+                target: &before,
+                config: &config_lock,
+                committer: &SeedStoreCommitter {
+                    seed_store: &seed_store,
+                },
+                auth: &crate::test_support::super_admin_claims(),
+                replace_identity: false,
+                move_identity: false,
+            },
+        )
+        .await
+        .unwrap();
+        let mut config = config_lock.into_inner();
+        apply_pending_restore(&target, None, BackupEnvironment::Plain, &seed, &mut config)
+            .await
+            .unwrap()
+            .expect("a committed restore is applied");
+
+        let restored = target.keyspace(crate::keyspaces::MEMORY).unwrap();
+        let writer = |key: &'static str| {
+            let ks = restored.clone();
+            async move {
+                app_state::stored_writer(&ks, "ctx", memory::NAMESPACE, key)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(writer("kept").await, Some(Some("did:key:zAgent".into())));
+        assert_eq!(writer("gone").await, Some(Some("did:key:zPerson".into())));
+    }
+
     #[test]
     fn restore_row_names_match_the_hardened_bootstrap_s() {
         assert_eq!(

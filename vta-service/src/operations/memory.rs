@@ -75,7 +75,8 @@ struct LegacyRecord {
 }
 
 /// Store `value` at `(context_id, key)`, conditional on `expected_version`
-/// (`None` an upsert, `Some(0)` create-only).
+/// (`None` an upsert, `Some(0)` create-only). Records an unknown writer; a
+/// write made for a caller goes through [`put_by`].
 pub async fn put(
     ks: &KeyspaceHandle,
     locks: &NamespaceLocks,
@@ -83,6 +84,44 @@ pub async fn put(
     key: &str,
     value: &str,
     expected_version: Option<u64>,
+) -> Result<PutOutcome, AppStateError> {
+    put_as(ks, locks, context_id, key, value, expected_version, None).await
+}
+
+/// [`put`], recording `writer` on the version written.
+///
+/// `writer` is the caller's authenticated DID (`AuthClaims::did`, the proven
+/// sender) — never a value from the request's payload, `issuer` or `ext`
+/// (`docs/05-design-notes/hcp-memory-one-store.md` §9 phase 1).
+pub async fn put_by(
+    ks: &KeyspaceHandle,
+    locks: &NamespaceLocks,
+    context_id: &str,
+    key: &str,
+    value: &str,
+    expected_version: Option<u64>,
+    writer: &str,
+) -> Result<PutOutcome, AppStateError> {
+    put_as(
+        ks,
+        locks,
+        context_id,
+        key,
+        value,
+        expected_version,
+        Some(writer),
+    )
+    .await
+}
+
+async fn put_as(
+    ks: &KeyspaceHandle,
+    locks: &NamespaceLocks,
+    context_id: &str,
+    key: &str,
+    value: &str,
+    expected_version: Option<u64>,
+    writer: Option<&str>,
 ) -> Result<PutOutcome, AppStateError> {
     check_context(context_id)?;
     app_state::put_measured(
@@ -95,12 +134,14 @@ pub async fn put(
         None,
         expected_version,
         ValueMeasure::Utf8Text,
+        writer,
     )
     .await
 }
 
 /// Forget `(context_id, key)`, leaving a tombstone; conditional on a positive
-/// `expected_version`.
+/// `expected_version`. Records an unknown writer; a delete made for a caller
+/// goes through [`delete_by`].
 pub async fn delete(
     ks: &KeyspaceHandle,
     locks: &NamespaceLocks,
@@ -110,6 +151,30 @@ pub async fn delete(
 ) -> Result<DeleteOutcome, AppStateError> {
     check_context(context_id)?;
     app_state::delete(ks, locks, context_id, NAMESPACE, key, expected_version).await
+}
+
+/// [`delete`], recording `writer` (the deleting caller's authenticated DID, as
+/// [`put_by`]) on the tombstone. A delete that writes no tombstone records
+/// nothing.
+pub async fn delete_by(
+    ks: &KeyspaceHandle,
+    locks: &NamespaceLocks,
+    context_id: &str,
+    key: &str,
+    expected_version: Option<u64>,
+    writer: &str,
+) -> Result<DeleteOutcome, AppStateError> {
+    check_context(context_id)?;
+    app_state::delete_by(
+        ks,
+        locks,
+        context_id,
+        NAMESPACE,
+        key,
+        expected_version,
+        Some(writer),
+    )
+    .await
 }
 
 /// One page of a context's items: a snapshot, or the change feed from
@@ -251,6 +316,8 @@ pub async fn migrate_legacy(
             None,
             None,
             ValueMeasure::Utf8TextUncapped,
+            // A 0.1 row never recorded who wrote it.
+            None,
         )
         .await;
         match written {
@@ -284,6 +351,106 @@ mod tests {
         .unwrap();
         let ks = store.keyspace(crate::keyspaces::MEMORY).unwrap();
         (dir, ks, NamespaceLocks::default())
+    }
+
+    /// The authenticated caller every write here is made as.
+    const W: &str = "did:key:zWriter";
+
+    /// The stored writer of `(context_id, key)`: `Some(None)` is unknown.
+    async fn writer_of(ks: &KeyspaceHandle, context_id: &str, key: &str) -> Option<Option<String>> {
+        app_state::stored_writer(ks, context_id, NAMESPACE, key)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_put_records_its_writer_and_the_wire_record_does_not_carry_it() {
+        let (_d, ks, l) = open().await;
+        put_by(&ks, &l, "c", "k", "v", None, W).await.unwrap();
+        assert_eq!(writer_of(&ks, "c", "k").await, Some(Some(W.to_string())));
+
+        // No wire change: the record a listing hands out names no writer.
+        let page = list(&ks, "c", None, None, true, None, None, None, None)
+            .await
+            .unwrap();
+        let wire = serde_json::to_value(&page.records[0]).unwrap();
+        assert!(
+            !wire.to_string().contains(W),
+            "the writer reached the wire: {wire}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_overwrite_by_another_did_records_the_new_writer() {
+        let (_d, ks, l) = open().await;
+        put_by(&ks, &l, "c", "k", "one", None, W).await.unwrap();
+        put_by(&ks, &l, "c", "k", "two", None, "did:key:zOther")
+            .await
+            .unwrap();
+        assert_eq!(
+            writer_of(&ks, "c", "k").await,
+            Some(Some("did:key:zOther".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tombstone_records_the_deleter_and_a_no_op_delete_records_nothing() {
+        let (_d, ks, l) = open().await;
+        put_by(&ks, &l, "c", "k", "v", None, W).await.unwrap();
+        delete_by(&ks, &l, "c", "k", None, "did:key:zDeleter")
+            .await
+            .unwrap();
+        assert_eq!(
+            writer_of(&ks, "c", "k").await,
+            Some(Some("did:key:zDeleter".to_string()))
+        );
+        // Deleting the tombstone again writes nothing, so names no one.
+        delete_by(&ks, &l, "c", "k", None, "did:key:zLater")
+            .await
+            .unwrap();
+        assert_eq!(
+            writer_of(&ks, "c", "k").await,
+            Some(Some("did:key:zDeleter".to_string()))
+        );
+    }
+
+    /// A record stored before the field existed reads as an unknown writer —
+    /// never as whoever reads it — and the next write records its writer.
+    #[tokio::test]
+    async fn a_record_written_before_the_field_reads_as_unknown() {
+        let (_d, ks, l) = open().await;
+        put_by(&ks, &l, "c", "k", "v", None, W).await.unwrap();
+        let sk = app_state::record_key("c", NAMESPACE, "k");
+        let mut raw: Value =
+            serde_json::from_slice(&ks.get_raw(sk.clone()).await.unwrap().unwrap()).unwrap();
+        raw.as_object_mut().unwrap().remove("writer").unwrap();
+        ks.insert_raw(sk, serde_json::to_vec(&raw).unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(writer_of(&ks, "c", "k").await, Some(None));
+        assert_eq!(list_all_live(&ks, "c").await.unwrap()[0].value, "v");
+        put_by(&ks, &l, "c", "k", "v2", None, "did:key:zNext")
+            .await
+            .unwrap();
+        assert_eq!(
+            writer_of(&ks, "c", "k").await,
+            Some(Some("did:key:zNext".to_string()))
+        );
+    }
+
+    /// A 0.1 row moved by the migration never named its writer.
+    #[tokio::test]
+    async fn a_migrated_legacy_row_has_an_unknown_writer() {
+        let (_d, ks, l) = open().await;
+        ks.insert(
+            "mem:c:old",
+            &serde_json::json!({ "key": "old", "value": "v" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(migrate_legacy(&ks, &l).await.unwrap(), 1);
+        assert_eq!(writer_of(&ks, "c", "old").await, Some(None));
     }
 
     #[tokio::test]
