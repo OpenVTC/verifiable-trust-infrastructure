@@ -2,6 +2,41 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.14.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.13.1...vti-specs-rooms-v0.14.0) — 2026-12-05
+
+
+### Added
+
+- **specs**: Pin the latest trust task versions ([#3024](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3024))
+
+Re-resolve every pin against https://trusttasks.org and pin the newer
+  versions of tasks VTI already speaks.
+
+  - Drafts changed in place, re-pinned: the auth/oob request, claim,
+    identify, prove, respond, grant and redeem versions served now,
+    auth/step-up/approve-request 0.5, push/register 0.2, rooms/keys/list
+    0.2 and rooms/records/put 0.1-0.5 (deprecation notes only), and
+    rooms/{epoch,keys}/chain 0.3, whose EpochFloorAuthority text adds the
+    notAhead check and states that its recipient and age are not checked.
+    The key holder already does all three (room_group::verify_floor_authority).
+  - Newly pinned beside the versions served: auth/oob claim 0.3, grant 0.4,
+    identify 0.2, prove 0.4, redeem 0.3, request 0.3 and respond 0.4 (device
+    enrolment, 4-digit match numbers); auth/step-up/approve-request 0.6;
+    push/register 0.3 (selfControl); rooms/records/put 0.6 (2 MiB request
+    documents); vta/did-templates/{create,get,list,update} 3.2 (keyRoles,
+    schemaVersion 3). None is served or sent yet; the versions still
+    served carry allow(deprecated) with the reason.
+  - vta-sdk: room_list asks rooms/keys/list 0.3, falling back to 0.2 at a
+    VTA without it, and answers the 0.3 response (readMarker under
+    includePersonal).
+  - vti-rooms holds an open record's members to put 0.6's schema, whose
+    members are 0.5's.
+
+  Not pinned: vta/webvh/dids/rotate-keys 2.0 and update 2.1, retired in the
+  registry in favour of vta/dids/keys/rotate and vta/dids/update.
+
+
+
 ## [0.13.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.13.0...vti-specs-rooms-v0.13.1) — 2026-12-02
 
 
