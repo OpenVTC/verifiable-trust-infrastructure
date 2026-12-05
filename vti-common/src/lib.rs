@@ -29,6 +29,7 @@ pub mod pagination;
 /// The bounded regorus engine the VTA and the VTC evaluate policy with (#2577).
 #[cfg(feature = "policy")]
 pub mod policy_engine;
+pub mod process_hardening;
 #[cfg(feature = "rate-limit")]
 pub mod rate_limit;
 #[cfg(feature = "tsp")]
