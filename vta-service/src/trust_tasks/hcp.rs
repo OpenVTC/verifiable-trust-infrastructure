@@ -897,6 +897,30 @@ pub(crate) async fn boot_one_store(state: &AppState) {
 /// (`OneStore::materialize`): after every changed `hcp/context-sources/set`
 /// and at boot. Logged on failure, never fatal: the next run finishes it.
 pub(crate) async fn materialize_sources(state: &AppState) {
+    materialize_sources_with(state, true).await;
+}
+
+/// [`materialize_sources`], with the phase 3 migration only when `migrate`:
+/// the run before a set changes the setting freezes the old map's items and
+/// need not move `hcp_entries` (the run after does).
+async fn materialize_sources_with(state: &AppState, migrate: bool) {
+    // Phase 3: the entries recorded in `hcp_entries` move into the source.
+    if !migrate {
+        // Only the items.
+    } else if let Err(e) = crate::operations::hcp::one_store(state)
+        .migrate_legacy()
+        .await
+        .map(|n| {
+            if n > 0 {
+                tracing::info!(
+                    entries = n,
+                    "hcp: entries moved from hcp_entries into the source"
+                );
+            }
+        })
+    {
+        tracing::warn!(error = %e, "hcp: hcp_entries not migrated; retrying at the next set or boot");
+    }
     let (unstored, subject) = unstored_and_subject(state).await;
     match crate::operations::hcp::one_store(state)
         .materialize(unstored.as_deref(), &subject)
@@ -2502,7 +2526,7 @@ pub(super) async fn handle_context_sources_set(
         // Items still without a sidecar are classified under the map they
         // became entries under, before it changes; then the items the new
         // setting makes entries are, under it ("Classifying items" rule 3).
-        materialize_sources(state).await;
+        materialize_sources_with(state, false).await;
         if let Err(e) = ctx.stores().put_context_sources(&record).await {
             return to_wire(&doc, &e);
         }

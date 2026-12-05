@@ -17,7 +17,15 @@
 //! | `hcpver:<contextId>\0<entryId>\0<version, 20 digits>` | `EntryRecord`, a version a revision replaced, whole |
 //! | `hcpkey:<contextId>\0<key>` | the `entryId` the item at `key` currently is |
 //! | `hcpid:<entryId>` | the `contextId` the entry lives in |
-//! | `hcperased:<entryId>` | when a hard delete erased it (HCP 5.4.2); no content |
+//! | `hcperased:<entryId>` | [`ErasedMarker`]: the entry id, when a hard delete erased it (HCP 5.4.2) and where its content lived; no content |
+//! | `hcpmig:<entryId>` | `{id, at}`: when the phase 3 migration moved it out of `hcp_entries`; no content |
+//! | `hcpdone:migration` | set once a migration run leaves nothing to move |
+//!
+//! Every value names the entry it is about (a head's `entry.id`, a version's
+//! `id`, an item index's value, a marker's `id`): nothing decodes an id from
+//! a key, so the store may re-key or hide them. Every prefix scan ends on a
+//! segment boundary (`hcpmeta:<ctx>\0`, `hcpver:<ctx>\0<id>\0`,
+//! `hcpkey:<ctx>\0`, the whole `hcperased:` family).
 //!
 //! The sidecar is keyed by entry, with an item index (`hcpkey:`), rather than
 //! by key alone as the design first sketched: a key written again after its
@@ -41,9 +49,11 @@
 //!   anyone but a Management Client key in effect at the time is
 //!   `EntryAuthorRecord::Memory` (`model-inferred`), served only to the
 //!   Management Client's reads (design §5).
-//! - Entries recorded in `hcp_entries` before the one store keep being served
-//!   from there (design §9 phase 2), unless the one store holds or erased the
-//!   same id.
+//! - Entries recorded in `hcp_entries` before the one store move into the
+//!   source at boot ([`OneStore::migrate_legacy`], design §9 phase 3,
+//!   idempotent, `hcp_entries` never written); until then, and for one that
+//!   cannot move, they are served from there, unless the one store holds,
+//!   moved or erased the same id.
 
 #![allow(deprecated)] // an entry's write is create 0.1's shape, as `vta-hcp` stores it.
 
@@ -71,6 +81,16 @@ const ITEM: &str = "hcpkey:";
 const ID: &str = "hcpid:";
 /// The prefix of the marker a hard delete leaves in the one store.
 pub const ERASED: &str = "hcperased:";
+/// The prefix of the marker the phase 3 migration leaves for each entry it
+/// moved out of `hcp_entries` (design §9 phase 3); ids only, no content.
+pub const MIGRATED: &str = "hcpmig:";
+/// Set once a migration run leaves nothing in `hcp_entries` to move: later
+/// runs read it and stop (no new entry is ever written there; a restore
+/// brings this row back only with the state it describes).
+const MIGRATION_DONE: &str = "hcpdone:migration";
+/// The pseudo-context of the lock serialising writes to `hcp_entries`' copies
+/// with their migration (always taken before a source's namespace lock).
+const LEGACY_LOCK: &str = "\0hcp_entries";
 
 /// The content profile of an entry made from a plain memory item: HCP's
 /// General Context profile, whose `value` is the statement (HCP 11.2).
@@ -109,6 +129,9 @@ fn id_key(id: &EntryId) -> String {
 }
 fn erased_key(id: &EntryId) -> String {
     format!("{ERASED}{id}")
+}
+fn migrated_key(id: &EntryId) -> String {
+    format!("{MIGRATED}{id}")
 }
 
 /// The sidecar head of one entry.
@@ -371,9 +394,11 @@ impl OneStore {
             .and_then(|raw| String::from_utf8(raw).ok()))
     }
 
-    /// Whether `hcp_entries`' copy of `id` is no longer served: erased.
+    /// Whether `hcp_entries`' copy of `id` is no longer served: erased, or
+    /// moved into the one store (phase 3), whatever became of it since.
     async fn superseded(&self, id: &EntryId) -> Result<bool, HcpError> {
-        Ok(self.memory.get_raw(erased_key(id)).await?.is_some())
+        Ok(self.memory.get_raw(erased_key(id)).await?.is_some()
+            || self.memory.get_raw(migrated_key(id)).await?.is_some())
     }
 
     /// The hard-delete marker of `id`, if any.
@@ -927,6 +952,144 @@ impl OneStore {
         Ok(out)
     }
 
+    /// Move the entries recorded in `hcp_entries` into the source (design §9
+    /// phase 3), at boot and after each changed setting: each becomes an item
+    /// under its `created_key`, with a sidecar carrying its versions, author,
+    /// confirmations, narrowing and status, and a `hcpmig:` marker, all in one
+    /// batch, so a crash re-runs harmlessly. A withdrawn entry gets a sidecar
+    /// holding its content and no item. `erased:` markers are copied to
+    /// `hcperased:`. `hcp_entries` is never written: until phase 4 it still
+    /// holds every entry as it was, so the previous release reads them.
+    /// Skipped, and still served from `hcp_entries`: everything while no
+    /// source is set; an entry whose content has no memory form; one whose
+    /// key is taken by a live item. Returns how many moved.
+    ///
+    /// Each entry is read and moved under the `hcp_entries` lock, then the
+    /// source's namespace lock (always in that order), so a revision,
+    /// withdrawal or hard delete of the `hcp_entries` copy (which takes the
+    /// first) is either wholly before the move, and moved with it, or sees the
+    /// entry moved and is refused as a stale read (review finding 2). Once a
+    /// run leaves nothing to move, `hcpdone:migration` makes later runs one read.
+    pub async fn migrate_legacy(&self) -> Result<usize, HcpError> {
+        if self.memory.get_raw(MIGRATION_DONE).await?.is_some() {
+            return Ok(0);
+        }
+        // The markers first: an erased entry is never brought in.
+        for id in self.legacy.erased_ids().await? {
+            if self.memory.get_raw(erased_key(&id)).await?.is_none() {
+                self.memory
+                    .insert(erased_key(&id), &ErasedMarker::now(&id))
+                    .await?;
+            }
+        }
+        let setting = self.setting().await?;
+        let Some(source) = setting.as_ref().and_then(|s| s.sources.first()) else {
+            return Ok(0);
+        };
+        let ctx = source.context_id.as_str();
+        let mut moved = 0;
+        let mut stayed = 0;
+        let ids: Vec<EntryId> = self
+            .legacy
+            .entries()
+            .await?
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        for id in &ids {
+            if self.superseded(id).await? || self.locate(id).await?.is_some() {
+                continue;
+            }
+            let _legacy = self.locks.acquire(LEGACY_LOCK, NAMESPACE).await;
+            let _guard = self.locks.acquire(ctx, NAMESPACE).await;
+            // Re-read under both locks: what is moved is the copy as it now
+            // stands, and an entry erased or moved meanwhile is left alone.
+            if self.superseded(id).await?
+                || self.locate(id).await?.is_some()
+                || self.legacy.is_erased(id).await?
+            {
+                continue;
+            }
+            let Some(read) = self.legacy.entry_for_update(id).await? else {
+                continue;
+            };
+            let entry = read.record;
+            let write = serde_json::to_value(&entry.write)
+                .map_err(|e| HcpError::Internal(format!("entry write: {e}")))?;
+            let text = text_of(&write).map(str::to_owned);
+            if entry.is_active()
+                && text
+                    .as_ref()
+                    .is_none_or(|t| t.len() as u64 > MAX_VALUE_BYTES)
+            {
+                tracing::warn!(entry = %id, "hcp: an entry with no memory form stays in hcp_entries");
+                stayed += 1;
+                continue;
+            }
+            let categories = entry.categories();
+            let first = categories.first().map(String::as_str).unwrap_or_default();
+            let key = context_sources::created_key(source, first, id.as_str());
+            let versions = self.legacy.entry_versions(id).await?;
+            let mut batch = Batch::new();
+            let head = match text.filter(|_| entry.is_active()) {
+                Some(text) => {
+                    let out = match app_state::stage_put_one(
+                        &self.memory,
+                        &mut batch,
+                        ctx,
+                        NAMESPACE,
+                        &key,
+                        &Value::String(text),
+                        Some(0),
+                        ValueMeasure::Utf8Text,
+                        writer_of(&entry.author).as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(out) => out,
+                        Err(AppStateError::VersionConflict { .. }) => {
+                            tracing::warn!(entry = %id, "hcp: the migrated key is taken; the entry stays in hcp_entries");
+                            stayed += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(internal("migrate")(e)),
+                    };
+                    batch.insert_raw(item_key(ctx, &key), id.as_str().as_bytes().to_vec());
+                    Head {
+                        context_id: ctx.to_owned(),
+                        key: key.clone(),
+                        entry: with_value(&entry, None)?,
+                        memory_version: Some(out.version),
+                        held_up_to: None,
+                    }
+                }
+                None => Head {
+                    context_id: ctx.to_owned(),
+                    key: key.clone(),
+                    entry: entry.clone(),
+                    memory_version: None,
+                    held_up_to: None,
+                },
+            };
+            for v in &versions {
+                batch.insert(version_key(ctx, id, v.version.get()), v)?;
+            }
+            batch.insert(head_key(ctx, id), &head)?;
+            batch.insert_raw(id_key(id), ctx.as_bytes().to_vec());
+            // The id in the value too: nothing decodes it from the key.
+            batch.insert(
+                migrated_key(id),
+                &json!({ "id": id.as_str(), "at": Utc::now() }),
+            )?;
+            self.memory.apply_batch(batch).await?;
+            moved += 1;
+        }
+        if stayed == 0 {
+            self.memory.insert(MIGRATION_DONE, &Utc::now()).await?;
+        }
+        Ok(moved)
+    }
+
     /// Make every live item of the sources that is an entry under the setting
     /// and has no sidecar an entry now, its category frozen from the map
     /// (`hcp/context-sources/set`, "Classifying items"): run at boot and after
@@ -1191,6 +1354,10 @@ impl EntryBackend for OneStore {
     ) -> Result<bool, HcpError> {
         let id = &read.record.id;
         let Some(ctx) = self.locate(id).await? else {
+            let _legacy = self.locks.acquire(LEGACY_LOCK, NAMESPACE).await;
+            if self.locate(id).await?.is_some() || self.superseded(id).await? {
+                return Ok(false);
+            }
             return self.legacy.replace_entry(read, new).await;
         };
         let _guard = self.locks.acquire(&ctx, NAMESPACE).await;
@@ -1254,6 +1421,10 @@ impl EntryBackend for OneStore {
     ) -> Result<bool, HcpError> {
         let id = &read.record.id;
         let Some(ctx) = self.locate(id).await? else {
+            let _legacy = self.locks.acquire(LEGACY_LOCK, NAMESPACE).await;
+            if self.locate(id).await?.is_some() || self.superseded(id).await? {
+                return Ok(false);
+            }
             return self.legacy.revise_entry(read, new).await;
         };
         let write = serde_json::to_value(&new.write)
@@ -1350,6 +1521,12 @@ impl EntryBackend for OneStore {
     async fn hard_delete_entry(&self, read: &Read<EntryRecord>) -> Result<bool, HcpError> {
         let id = &read.record.id;
         let Some(ctx) = self.locate(id).await? else {
+            let _legacy = self.locks.acquire(LEGACY_LOCK, NAMESPACE).await;
+            if self.locate(id).await?.is_some()
+                || self.memory.get_raw(migrated_key(id)).await?.is_some()
+            {
+                return Ok(false);
+            }
             return self.legacy.hard_delete_entry(read).await;
         };
         {
@@ -2003,6 +2180,215 @@ mod tests {
             one.finish_erasures().await.unwrap(),
             0,
             "a settled boot writes nothing"
+        );
+    }
+
+    /// Design §9 phase 3: `hcp_entries` moves into the source, versions,
+    /// status and erasures with it, once (a re-run moves nothing), and is
+    /// left as it was; a hard delete afterwards erases both copies.
+    #[tokio::test]
+    async fn the_migration_moves_hcp_entries_once_and_leaves_them() {
+        let (_d, stores, one) = fixture();
+        let legacy = stores.without_entry_backend();
+        let active = person_entry("preferences", "Window");
+        assert!(legacy.insert_entry(&active).await.unwrap());
+        let read = legacy.entry_for_update(&active.id).await.unwrap().unwrap();
+        let v2 = read.record.next_version(
+            memory_write(&["preferences".into()], "Aisle", true, "urn:x:s").unwrap(),
+            active.author.clone(),
+            Utc::now(),
+        );
+        assert!(legacy.revise_entry(&read, &v2).await.unwrap());
+        let mut gone = person_entry("preferences", "Withdrawn");
+        assert!(legacy.insert_entry(&gone).await.unwrap());
+        let read = legacy.entry_for_update(&gone.id).await.unwrap().unwrap();
+        gone.status = EntryStatus::Deleted;
+        assert!(legacy.replace_entry(&read, &gone).await.unwrap());
+        let erased = person_entry("preferences", "Erased");
+        assert!(legacy.insert_entry(&erased).await.unwrap());
+        let read = legacy.entry_for_update(&erased.id).await.unwrap().unwrap();
+        assert!(legacy.hard_delete_entry(&read).await.unwrap());
+
+        assert_eq!(one.migrate_legacy().await.unwrap(), 0, "no source yet");
+        assert_eq!(
+            stores.entries_managed().await.unwrap().len(),
+            2,
+            "served from hcp_entries"
+        );
+        set(&stores, &[("pref/", "preferences")], &[]).await;
+        assert_eq!(one.migrate_legacy().await.unwrap(), 2);
+        assert_eq!(one.migrate_legacy().await.unwrap(), 0, "idempotent");
+        assert!(one.locate(&active.id).await.unwrap().is_some());
+        assert_eq!(
+            legacy.entries().await.unwrap().len(),
+            2,
+            "hcp_entries left as it was"
+        );
+
+        let all = stores.entries_managed().await.unwrap();
+        assert_eq!(all.len(), 2, "each entry once");
+        let e = stores.entry(&active.id).await.unwrap().unwrap();
+        assert_eq!(e.version.get(), 2);
+        assert_eq!(stores.entry_versions(&active.id).await.unwrap().len(), 1);
+        let (found, _, _) = crate::operations::memory::get_many(
+            &one.memory,
+            "general",
+            &[format!("pref/{}", active.id)],
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(found[0].value, Some(json!("Aisle")));
+        let w = stores.entry(&gone.id).await.unwrap().unwrap();
+        assert!(!w.is_active());
+        assert!(stores.is_erased(&erased.id).await.unwrap());
+        assert!(
+            one.memory
+                .get_raw(erased_key(&erased.id))
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let read = stores.entry_for_update(&active.id).await.unwrap().unwrap();
+        assert!(stores.hard_delete_entry(&read).await.unwrap());
+        assert!(
+            legacy.entry(&active.id).await.unwrap().is_none(),
+            "both copies erased"
+        );
+        assert!(stores.entry_managed(&active.id).await.unwrap().is_none());
+    }
+
+    /// Review finding 2: a revision or hard delete of the `hcp_entries` copy
+    /// racing the migration is either wholly before the move (and moved with
+    /// it) or refused as stale; an erased entry is never brought back as a
+    /// live item, and a revision that was answered is never lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_to_the_old_copy_never_races_the_migration() {
+        for _round in 0..5 {
+            let (_d, stores, one) = fixture();
+            let legacy = stores.without_entry_backend();
+            let mut erase = Vec::new();
+            let mut revise = Vec::new();
+            for i in 0..12 {
+                let e = person_entry("preferences", &format!("text {i}"));
+                assert!(legacy.insert_entry(&e).await.unwrap());
+                // Read through the stores, as a caller would before the move.
+                let read = stores.entry_for_update(&e.id).await.unwrap().unwrap();
+                if i % 2 == 0 {
+                    erase.push(read);
+                } else {
+                    revise.push(read);
+                }
+            }
+            set(&stores, &[("pref/", "preferences")], &[]).await;
+            let deletes = {
+                let stores = stores.clone();
+                let erase = erase.clone();
+                tokio::spawn(async move {
+                    let mut out = Vec::new();
+                    for r in &erase {
+                        out.push(stores.hard_delete_entry(r).await.unwrap());
+                    }
+                    out
+                })
+            };
+            let revisions = {
+                let stores = stores.clone();
+                let revise = revise.clone();
+                tokio::spawn(async move {
+                    let mut out = Vec::new();
+                    for r in &revise {
+                        let next = r.record.next_version(
+                            memory_write(&["preferences".into()], "revised", true, "urn:x:s")
+                                .unwrap(),
+                            r.record.author.clone(),
+                            Utc::now(),
+                        );
+                        out.push(stores.revise_entry(r, &next).await.unwrap());
+                    }
+                    out
+                })
+            };
+            let migrated = one.migrate_legacy();
+            let (deleted, revised, _) = tokio::join!(deletes, revisions, migrated);
+            let (deleted, revised) = (deleted.unwrap(), revised.unwrap());
+            // Finish whatever the race left, as the next set or boot would.
+            one.migrate_legacy().await.unwrap();
+
+            for (r, done) in erase.iter().zip(deleted) {
+                let id = &r.record.id;
+                let key = format!("pref/{id}");
+                let (found, _, _) = crate::operations::memory::get_many(
+                    &one.memory,
+                    "general",
+                    std::slice::from_ref(&key),
+                    true,
+                )
+                .await
+                .unwrap();
+                let live = found.iter().any(|f| !f.deleted);
+                if done || stores.is_erased(id).await.unwrap() {
+                    assert!(!live, "an erased entry came back as a live item");
+                    assert!(stores.entry_managed(id).await.unwrap().is_none());
+                } else {
+                    assert!(
+                        stores.entry_managed(id).await.unwrap().is_some(),
+                        "refused: still held"
+                    );
+                }
+            }
+            for (r, done) in revise.iter().zip(revised) {
+                let e = stores.entry_managed(&r.record.id).await.unwrap().unwrap();
+                if done {
+                    assert_eq!(e.version.get(), 2, "an answered revision was lost");
+                } else {
+                    assert_eq!(e.version.get(), 1);
+                }
+            }
+        }
+    }
+
+    /// Review finding 6: once nothing is left to move, later runs stop at one
+    /// read; an entry that cannot move keeps the runs going.
+    #[tokio::test]
+    async fn the_migration_records_when_nothing_is_left() {
+        let (_d, stores, one) = fixture();
+        let legacy = stores.without_entry_backend();
+        assert!(
+            legacy
+                .insert_entry(&person_entry("preferences", "a"))
+                .await
+                .unwrap()
+        );
+        set(&stores, &[], &[]).await;
+        assert_eq!(one.migrate_legacy().await.unwrap(), 1);
+        assert!(one.memory.get_raw(MIGRATION_DONE).await.unwrap().is_some());
+
+        let (_d2, stores2, two) = fixture();
+        let mut odd = person_entry("preferences", "b");
+        odd.write = serde_json::from_value(json!({
+            "schema": vta_hcp::entries::ENTRY_SCHEMA,
+            "subject": { "id": "urn:x:s" },
+            "content": { "profile": "p", "value": { "structured": true } },
+            "assertion": { "declarationType": "person-declared" },
+            "classification": { "categories": ["preferences"] },
+            "record": { "provenance": { "source": "person-input" } },
+        }))
+        .unwrap();
+        assert!(
+            stores2
+                .without_entry_backend()
+                .insert_entry(&odd)
+                .await
+                .unwrap()
+        );
+        set(&stores2, &[], &[]).await;
+        assert_eq!(two.migrate_legacy().await.unwrap(), 0);
+        assert!(two.memory.get_raw(MIGRATION_DONE).await.unwrap().is_none());
+        assert!(
+            stores2.entry(&odd.id).await.unwrap().is_some(),
+            "still served from hcp_entries"
         );
     }
 }

@@ -1629,7 +1629,12 @@ When adding a flow, add it here and a line to the root index.
   carries it and empties that item at or below its version before the store
   is read (`erase_addresses`). `entry_for_update` (the Management Client's
   change path) reaches entries out of the setting or drifted; no Context
-  Client read does. Entries in `hcp_entries` from before are still served. Every path
+  Client read does. Entries in `hcp_entries` move into the source at the same
+  points (`OneStore::migrate_legacy`, phase 3: idempotent, a `hcpmig:` marker
+  per entry, `hcp_entries` never written, `hcpdone:migration` once nothing is left);
+  one that cannot move is still served from there. Writes to an
+  `hcp_entries` copy and the migration serialise on `LEGACY_LOCK`, taken
+  before a source's namespace lock — never the other order. Every path
   that reads entries opens the stores with `operations::hcp::one_store_stores`
   (the restore's erase passes included). **No token is retained**: the
   grants/request response is never in the duplicate-execution record
