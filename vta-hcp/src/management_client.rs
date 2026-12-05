@@ -33,9 +33,18 @@
 //! it; anyone else is `alreadySet`. A change is recorded by compare-and-set,
 //! after an audit row that must land (VTI-AUD-003).
 //!
-//! Removal is one step (`remove_key`) applied to the read record, so a
-//! later delayed removal (a pending removal another key may cancel) is a
-//! second record kind beside it, not a change to the rules here.
+//! # Removal delay (trust-tasks-tf #1506)
+//!
+//! A key removing itself leaves at once, and the removals it asked for
+//! lapse. Removing **another** key, or marking a former key compromised, is
+//! a pending removal ([`PendingRemovalRecord`]): it waits the policy's
+//! removal delay, the target staying listed and acting fully for the person,
+//! and any listed key may cancel it (`cancelRemoval`). [`apply_due`], run by
+//! the spine's HCP sweep, applies each due one: it lapses where its requester
+//! is no longer listed or applying it would empty the list; otherwise the key
+//! leaves with `removedBy` the requester and any mark applies from
+//! `compromisedSince`. A pending removal whose target leaves first ends,
+//! unless it carries a mark, which then waits as a mark on the former key.
 //!
 //! # Provenance ("Provenance")
 //!
@@ -51,7 +60,7 @@ use crate::ctx::{HcpCtx, Vid};
 use crate::error::HcpError;
 use crate::model::{
     Disposition, EntryAuthorRecord, EntryRecord, KeyPeriod, ManagementClientKeyRecord,
-    ManagementClientRecord,
+    ManagementClientRecord, PendingRemovalRecord,
 };
 use crate::store::{HcpStores, Read};
 
@@ -61,6 +70,9 @@ pub const SET_ACTION: &str = "management_client.set";
 
 /// The most keys the provider accepts on the list (`maxKeys`, at most 8).
 pub const MAX_KEYS: usize = 8;
+
+/// The most removals held pending at once (`maxPendingRemovals`, at most 8).
+pub const MAX_PENDING_REMOVALS: usize = 8;
 
 /// The most closed key-history records `get` reports (`formerKeys`).
 pub const FORMER_KEYS_SHOWN: usize = 64;
@@ -174,6 +186,8 @@ pub struct Resolution {
     pub dropped: Vec<Vid>,
     /// The stored record as read, while it lists a key in `dropped`.
     pub stale: Option<Read<ManagementClientRecord>>,
+    /// The stored removals pending, soonest first.
+    pub pending: Vec<PendingRemovalRecord>,
 }
 
 impl Resolution {
@@ -216,6 +230,11 @@ pub async fn resolve(
         .as_ref()
         .map(|r| former_keys(&r.record))
         .unwrap_or_default();
+    let mut pending = stored
+        .as_ref()
+        .map(|r| r.record.pending.clone())
+        .unwrap_or_default();
+    pending.sort_by_key(|p| p.effective_at);
     if let Some(did) = configured {
         let did = Vid::new(did);
         return Ok(Resolution {
@@ -227,6 +246,7 @@ pub async fn resolve(
             former,
             dropped: Vec::new(),
             stale: None,
+            pending,
         });
     }
     let mut person = None;
@@ -270,6 +290,7 @@ pub async fn resolve(
                 former,
                 stale: (!dropped.is_empty()).then_some(read),
                 dropped,
+                pending,
             });
         }
         if !dropped.is_empty() {
@@ -286,6 +307,7 @@ pub async fn resolve(
             former,
             dropped,
             stale,
+            pending,
         },
         _ => Resolution {
             keys: Vec::new(),
@@ -300,6 +322,7 @@ pub async fn resolve(
             former,
             dropped,
             stale,
+            pending,
         },
     })
 }
@@ -337,6 +360,7 @@ pub async fn drop_stale(stores: &HcpStores, resolution: &Resolution) {
     for did in &resolution.dropped {
         close(&mut next, did, now, None);
     }
+    settle_departed(&mut next);
     match stores.set_management_client(Some(read), &next).await {
         Ok(true) => tracing::info!(
             dropped = resolution.dropped.len(),
@@ -362,6 +386,16 @@ fn close(record: &mut ManagementClientRecord, did: &Vid, at: DateTime<Utc>, by: 
     if record.primary.as_ref() == Some(did) || record.keys.is_empty() {
         record.primary = record.keys.first().map(|k| k.did.clone());
     }
+}
+
+/// End the pending removals whose target is no longer listed, unless they
+/// carry a compromise mark, which then waits as a mark on the former key (a
+/// key cannot escape a mark by leaving).
+fn settle_departed(record: &mut ManagementClientRecord) {
+    let keys: Vec<Vid> = record.keys.iter().map(|k| k.did.clone()).collect();
+    record
+        .pending
+        .retain(|p| p.compromised || keys.contains(&p.did));
 }
 
 /// Put `did` at the end of `record`'s list, opening its period.
@@ -391,6 +425,8 @@ pub enum Action {
     Remove,
     /// Make `did`, already listed, the primary.
     Primary,
+    /// Cancel the pending removal of `did`.
+    CancelRemoval,
 }
 
 impl Action {
@@ -402,6 +438,7 @@ impl Action {
             Some("add") => Some(Self::Add),
             Some("remove") => Some(Self::Remove),
             Some("primary") => Some(Self::Primary),
+            Some("cancelRemoval") => Some(Self::CancelRemoval),
             _ => None,
         }
     }
@@ -506,6 +543,8 @@ pub struct SetOutcome {
     pub previous: Option<Vid>,
     /// The keys that left the list.
     pub removed: Vec<Vid>,
+    /// The removals pending after the request, soonest first.
+    pub pending: Vec<PendingRemovalRecord>,
 }
 
 impl SetOutcome {
@@ -522,6 +561,9 @@ impl SetOutcome {
         }
         if !self.removed.is_empty() {
             response["removed"] = json!(self.removed.iter().map(Vid::as_str).collect::<Vec<_>>());
+        }
+        if !self.pending.is_empty() {
+            response["pendingRemovals"] = pending_json(&self.pending);
         }
         serde_json::from_value(response)
             .map_err(|e| HcpError::Internal(format!("management-client set response: {e}")))
@@ -547,6 +589,32 @@ pub fn keys_json(keys: &[ResolvedKey]) -> Value {
                     "addedAt": k.added_at.map(at),
                     "addedBy": k.added_by.as_ref().map(Vid::as_str),
                 })
+            })
+            .collect(),
+    )
+}
+
+/// `pendingRemovals` as `hcp/management-client/{get,set}` report them,
+/// soonest first.
+#[must_use]
+pub fn pending_json(pending: &[PendingRemovalRecord]) -> Value {
+    let mut sorted: Vec<&PendingRemovalRecord> = pending.iter().collect();
+    sorted.sort_by_key(|p| p.effective_at);
+    Value::Array(
+        sorted
+            .into_iter()
+            .map(|p| {
+                let mut v = json!({
+                    "did": p.did.as_str(),
+                    "requestedBy": p.requested_by.as_str(),
+                    "requestedAt": at(p.requested_at),
+                    "effectiveAt": at(p.effective_at),
+                    "compromised": p.compromised,
+                });
+                if let Some(since) = p.compromised_since {
+                    v["compromisedSince"] = json!(at(since));
+                }
+                v
             })
             .collect(),
     )
@@ -600,6 +668,8 @@ pub async fn set(
     request: &Value,
 ) -> Result<SetOutcome, HcpError> {
     let now = ctx.now();
+    let delay = chrono::Duration::from_std(ctx.policy().removal_delay())
+        .map_err(|e| HcpError::Internal(format!("removal delay: {e}")))?;
     req.check(now)?;
     // Rule 1: the configuration wins, and nothing is recorded.
     if let Some(current) = configured {
@@ -619,13 +689,19 @@ pub async fn set(
     let stores = ctx.stores();
     for _ in 0..CAS_ATTEMPTS {
         let read = stores.management_client_for_update().await?;
-        let change = plan(read.as_ref(), candidates, req, &issuer, now, request)?;
+        let change = plan(read.as_ref(), candidates, req, &issuer, now, delay, request)?;
         let outcome = |c: &Change| SetOutcome {
-            primary: c.record.primary.clone().unwrap_or_else(|| req.did.clone()),
+            primary: c
+                .record
+                .primary
+                .clone()
+                .or_else(|| candidates.first().cloned())
+                .unwrap_or_else(|| req.did.clone()),
             keys: c.record.keys.clone(),
             changed: c.changed,
             previous: c.previous.clone(),
             removed: c.removed.clone(),
+            pending: c.record.pending.clone(),
         };
         if !change.changed {
             return Ok(outcome(&change));
@@ -645,12 +721,14 @@ pub async fn set(
 
 /// Rule 3, the action, against the record as read with its stale keys
 /// dropped.
+#[allow(clippy::too_many_arguments)]
 fn plan(
     read: Option<&Read<ManagementClientRecord>>,
     candidates: &[Vid],
     req: &SetRequest,
     issuer: &Vid,
     now: DateTime<Utc>,
+    delay: chrono::Duration,
     request: &Value,
 ) -> Result<Change, HcpError> {
     let mut record = read.map(|r| r.record.clone());
@@ -676,6 +754,7 @@ fn plan(
         outcome: "unchanged",
     };
     let stamp = |mut r: ManagementClientRecord, outcome, previous, removed| {
+        settle_departed(&mut r);
         r.changed_by = issuer.clone();
         r.changed_at = now;
         r.request = request.clone();
@@ -701,30 +780,35 @@ fn plan(
         };
         return Ok(stamp(record, "set", None, Vec::new()));
     }
-    // A remove or primary with no list in effect from the store: only a
-    // compromise mark on a key in the history can apply. The only candidate
-    // in effect as `soleAdmin` is never removed (lastKey).
+    // A remove, primary or cancelRemoval with no list in effect from the
+    // store: only the key in effect as `soleAdmin` acts. It can mark a key in
+    // the history compromised (a pending removal like any other) or cancel
+    // one; it is never removed itself (lastKey).
     if !listed {
         let sole = match candidates {
             [only] => Some(only),
             _ => None,
         };
-        if sole.is_some_and(|s| s != issuer) {
+        if sole.is_none_or(|s| s != issuer) {
             return Err(HcpError::ManagementClientAlreadySet {
                 current: sole.cloned().unwrap_or_else(|| issuer.clone()),
             });
         }
-        if req.action == Action::Remove
-            && req.marks_compromised()
-            && let Some(mut r) = record
-            && mark(&mut r, &req.did, req.compromised_since)
-        {
-            return Ok(stamp(r, "compromised", None, Vec::new()));
-        }
-        if req.action == Action::Remove && sole == Some(&req.did) {
-            return Err(HcpError::ManagementClientLastKey);
-        }
-        return Err(HcpError::ManagementClientNotListed);
+        return match (req.action, record) {
+            (Action::Remove, Some(mut r))
+                if req.marks_compromised() && r.history.iter().any(|p| p.did == req.did) =>
+            {
+                request_removal(&mut r, req, issuer, now, delay)?;
+                Ok(stamp(r, "removalRequested", None, Vec::new()))
+            }
+            (Action::Remove, _) if sole == Some(&req.did) => Err(HcpError::ManagementClientLastKey),
+            (Action::CancelRemoval, Some(mut r)) => {
+                cancel_removal(&mut r, &req.did)?;
+                Ok(stamp(r, "removalCancelled", None, Vec::new()))
+            }
+            (Action::CancelRemoval, None) => Err(HcpError::ManagementClientNoPendingRemoval),
+            _ => Err(HcpError::ManagementClientNotListed),
+        };
     }
     let Some(mut record) = record else {
         return Err(HcpError::Internal(
@@ -733,6 +817,9 @@ fn plan(
     };
     let primary = record.primary.clone().unwrap_or_else(|| req.did.clone());
     let in_list = record.lists(issuer);
+    if req.action != Action::Set && !in_list {
+        return Err(HcpError::ManagementClientAlreadySet { current: primary });
+    }
     match req.action {
         Action::Set => {
             if record.keys.len() == 1 && record.lists(&req.did) {
@@ -745,6 +832,11 @@ fn plan(
             if req.replace != Some(true) || !in_list {
                 return Err(HcpError::ManagementClientAlreadySet { current: primary });
             }
+            // A replacement may not take other keys off past the delay.
+            if record.keys.iter().any(|k| &k.did != issuer) {
+                return Err(HcpError::ManagementClientOtherKeysListed);
+            }
+            record.pending.clear();
             let removed: Vec<Vid> = record
                 .keys
                 .iter()
@@ -761,9 +853,6 @@ fn plan(
             Ok(stamp(record, "replaced", Some(primary), removed))
         }
         Action::Add => {
-            if !in_list {
-                return Err(HcpError::ManagementClientAlreadySet { current: primary });
-            }
             if record.lists(&req.did) {
                 return Ok(unchanged(record));
             }
@@ -773,23 +862,11 @@ fn plan(
             append(&mut record, &req.did, now, issuer);
             Ok(stamp(record, "added", None, Vec::new()))
         }
-        Action::Remove => {
-            if !in_list {
-                return Err(HcpError::ManagementClientAlreadySet { current: primary });
-            }
-            let was_listed = record.lists(&req.did);
-            remove_key(&mut record, req, issuer, now)?;
-            Ok(if was_listed {
-                stamp(record, "removed", None, vec![req.did.clone()])
-            } else {
-                // A key marked compromised after it left: the history only.
-                stamp(record, "compromised", None, Vec::new())
-            })
-        }
+        Action::Remove => Ok(match remove_key(&mut record, req, issuer, now, delay)? {
+            Removal::Immediate => stamp(record, "removed", None, vec![req.did.clone()]),
+            Removal::Pending => stamp(record, "removalRequested", None, Vec::new()),
+        }),
         Action::Primary => {
-            if !in_list {
-                return Err(HcpError::ManagementClientAlreadySet { current: primary });
-            }
             if !record.lists(&req.did) {
                 return Err(HcpError::ManagementClientNotListed);
             }
@@ -799,30 +876,100 @@ fn plan(
             record.primary = Some(req.did.clone());
             Ok(stamp(record, "primary", None, Vec::new()))
         }
+        Action::CancelRemoval => {
+            cancel_removal(&mut record, &req.did)?;
+            Ok(stamp(record, "removalCancelled", None, Vec::new()))
+        }
     }
 }
 
-/// `remove` of `req.did` from a list `issuer` is on: immediate, as the
-/// suite's 0.1 says. A key not on the list is `notListed`, unless the request
-/// marks one in the history compromised; the only key is `lastKey`.
+/// What a `remove` did.
+enum Removal {
+    /// The key removed itself and has left.
+    Immediate,
+    /// A removal of another key, or a mark on a former key, is pending.
+    Pending,
+}
+
+/// `remove` of `req.did` from a list `issuer` is on (trust-tasks-tf #1506),
+/// in the specification's order: not listed → `notListed` (unless it marks a
+/// key in the history compromised, a pending removal); the list would be
+/// empty once this and every pending removal took effect → `lastKey`; one
+/// already pending → `removalPending`; too many pending →
+/// `tooManyPendingRemovals`. A key removing itself leaves at once, marked
+/// where asked, and the removals it requested lapse; another key's removal
+/// waits the delay.
 fn remove_key(
     record: &mut ManagementClientRecord,
     req: &SetRequest,
     issuer: &Vid,
     now: DateTime<Utc>,
-) -> Result<(), HcpError> {
+    delay: chrono::Duration,
+) -> Result<Removal, HcpError> {
     if !record.lists(&req.did) {
-        if req.marks_compromised() && mark(record, &req.did, req.compromised_since) {
-            return Ok(());
+        if req.marks_compromised() && record.history.iter().any(|p| p.did == req.did) {
+            request_removal(record, req, issuer, now, delay)?;
+            return Ok(Removal::Pending);
         }
         return Err(HcpError::ManagementClientNotListed);
     }
-    if record.keys.len() == 1 {
+    let leaving = |did: &Vid| &req.did == did || record.pending.iter().any(|p| &p.did == did);
+    if record.keys.iter().all(|k| leaving(&k.did)) {
         return Err(HcpError::ManagementClientLastKey);
     }
-    close(record, &req.did, now, Some(issuer));
-    if req.marks_compromised() {
-        mark(record, &req.did, req.compromised_since);
+    if let Some(p) = record.pending_for(&req.did) {
+        return Err(HcpError::ManagementClientRemovalPending {
+            effective_at: p.effective_at,
+        });
+    }
+    if &req.did == issuer {
+        close(record, &req.did, now, Some(issuer));
+        if req.marks_compromised() {
+            mark(record, &req.did, req.compromised_since);
+        }
+        record.pending.retain(|p| &p.requested_by != issuer);
+        return Ok(Removal::Immediate);
+    }
+    request_removal(record, req, issuer, now, delay)?;
+    Ok(Removal::Pending)
+}
+
+/// Record a pending removal of `req.did`, effective after `delay`.
+fn request_removal(
+    record: &mut ManagementClientRecord,
+    req: &SetRequest,
+    issuer: &Vid,
+    now: DateTime<Utc>,
+    delay: chrono::Duration,
+) -> Result<(), HcpError> {
+    if let Some(p) = record.pending_for(&req.did) {
+        return Err(HcpError::ManagementClientRemovalPending {
+            effective_at: p.effective_at,
+        });
+    }
+    if record.pending.len() >= MAX_PENDING_REMOVALS {
+        return Err(HcpError::ManagementClientTooManyPendingRemovals {
+            max_pending_removals: MAX_PENDING_REMOVALS,
+        });
+    }
+    record.pending.push(PendingRemovalRecord {
+        did: req.did.clone(),
+        requested_by: issuer.clone(),
+        requested_at: now,
+        effective_at: now + delay,
+        compromised: req.marks_compromised(),
+        compromised_since: req.compromised_since,
+    });
+    Ok(())
+}
+
+/// End the pending removal of `did`, with its mark; `noPendingRemoval`
+/// where there is none.
+fn cancel_removal(record: &mut ManagementClientRecord, did: &Vid) -> Result<(), HcpError> {
+    let before = record.pending.len();
+    record.pending.retain(|p| &p.did != did);
+    if record.pending.len() == before {
+        return Err(HcpError::ManagementClientNoPendingRemoval);
     }
     Ok(())
 }
@@ -837,6 +984,126 @@ fn mark(record: &mut ManagementClientRecord, did: &Vid, since: Option<DateTime<U
         }
         None => false,
     }
+}
+
+/// What one pass of [`apply_due`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DueOutcome {
+    /// Pending removals that took effect.
+    pub applied: usize,
+    /// Pending removals that lapsed.
+    pub lapsed: usize,
+}
+
+/// Apply the pending removals due at `now` (trust-tasks-tf #1506, "Removal
+/// delay"), soonest first. Each lapses where its requester is no longer
+/// listed (on the stored list and still a candidate, or the sole candidate
+/// where no stored key is) or applying it would empty the list; otherwise the
+/// key leaves with `until` its `effectiveAt` and `removedBy` its requester,
+/// and a mark applies from its `compromisedSince`. One audit row per removal
+/// (`management_client.set`, `removalApplied` / `removalLapsed`), which must
+/// land, then one compare-and-set; a write that loses a race is retried, at
+/// most [`CAS_ATTEMPTS`] times, and the rest wait for the next pass.
+pub async fn apply_due(
+    stores: &HcpStores,
+    audit: &vta_audit::SharedAuditSink,
+    candidates: &[Vid],
+    now: DateTime<Utc>,
+) -> Result<DueOutcome, HcpError> {
+    for _ in 0..CAS_ATTEMPTS {
+        let Some(read) = stores.management_client_for_update().await? else {
+            return Ok(DueOutcome::default());
+        };
+        let mut next = read.record.clone();
+        let mut due: Vec<PendingRemovalRecord> = next
+            .pending
+            .iter()
+            .filter(|p| p.effective_at <= now)
+            .cloned()
+            .collect();
+        if due.is_empty() {
+            return Ok(DueOutcome::default());
+        }
+        due.sort_by_key(|p| p.effective_at);
+        let mut rows = Vec::with_capacity(due.len());
+        let mut outcome = DueOutcome::default();
+        for p in &due {
+            next.pending.retain(|q| q.did != p.did);
+            let any_listed_candidate = next.keys.iter().any(|k| candidates.contains(&k.did));
+            let requester_listed = candidates.contains(&p.requested_by)
+                && (next.lists(&p.requested_by)
+                    || (!any_listed_candidate && candidates == [p.requested_by.clone()]));
+            let applies = requester_listed
+                && if next.lists(&p.did) {
+                    next.keys.len() > 1
+                } else {
+                    p.compromised && next.history.iter().any(|h| h.did == p.did)
+                };
+            if applies {
+                if next.lists(&p.did) {
+                    close(&mut next, &p.did, p.effective_at, Some(&p.requested_by));
+                }
+                if p.compromised {
+                    mark(&mut next, &p.did, p.compromised_since);
+                }
+                outcome.applied += 1;
+            } else {
+                outcome.lapsed += 1;
+            }
+            rows.push((
+                p,
+                if applies {
+                    "removalApplied"
+                } else {
+                    "removalLapsed"
+                },
+            ));
+        }
+        settle_departed(&mut next);
+        next.changed_at = now;
+        for (p, result) in &rows {
+            let detail = json!({
+                "did": p.did.as_str(),
+                "requestedBy": p.requested_by.as_str(),
+                "requestedAt": at(p.requested_at),
+                "effectiveAt": at(p.effective_at),
+                "compromised": p.compromised,
+                "compromisedSince": p.compromised_since.map(at),
+                "keys": next.keys.iter().map(|k| k.did.as_str()).collect::<Vec<_>>(),
+            })
+            .to_string();
+            vta_audit::record_with_detail(
+                audit,
+                SET_ACTION,
+                p.requested_by.as_str(),
+                Some(p.did.as_str()),
+                result,
+                None,
+                None,
+                Some(&detail),
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "management-client removal audit row not written; not applying");
+                HcpError::AuditUnavailable
+            })?;
+        }
+        if stores.set_management_client(Some(&read), &next).await? {
+            for (p, result) in &rows {
+                // No notice channel to admin keys exists yet: the listed keys
+                // and the target learn of it from `hcp/management-client/get`.
+                tracing::info!(
+                    target_key = %p.did.as_str(),
+                    requested_by = %p.requested_by.as_str(),
+                    outcome = result,
+                    "HCP Management Client pending removal settled"
+                );
+            }
+            return Ok(outcome);
+        }
+    }
+    Ok(DueOutcome::default())
 }
 
 /// The audit row of a change, which must land before the list is recorded

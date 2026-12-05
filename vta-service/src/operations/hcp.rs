@@ -144,7 +144,8 @@ impl HcpState {
 }
 
 /// The provider policy from `[hcp]` (task X5's VTA half; hcp.md §4.1,
-/// decision 9): the configured purposes and Client Operator. The lifetimes
+/// decision 9): the configured purposes, Client Operator and Management Client
+/// removal delay (refused outside 3600..=604800 seconds). The lifetimes
 /// stay the provider's defaults: a 300-second hold, a one-hour resubmission
 /// window, a 4-hour grant, a 5-second `retryAfter`.
 pub fn policy_from(
@@ -169,6 +170,18 @@ pub fn policy_from(
                 .map_err(|e| AppError::Config(format!("[hcp] client_operator: {e}")))
         })
         .transpose()?;
+    if let Some(secs) = config.management_client_removal_delay_secs {
+        let delay = std::time::Duration::from_secs(secs);
+        if !(vta_hcp::policy::MIN_REMOVAL_DELAY..=vta_hcp::policy::MAX_REMOVAL_DELAY)
+            .contains(&delay)
+        {
+            return Err(AppError::Config(format!(
+                "[hcp] management_client_removal_delay_secs = {secs} is outside 3600..=604800 \
+                 (one hour to seven days, trust-tasks-tf #1506)"
+            )));
+        }
+        policy.removal_delay = delay;
+    }
     if policy.client_operator.is_none() {
         // HCP 3.2.8: the person must be shown an operator they can
         // recognise. Without one configured, every grant names the client's
@@ -212,8 +225,45 @@ pub async fn sweep_holds(state: &crate::server::AppState) {
         Ok(n) => tracing::debug!(tokens = n, "forgot the token hashes of ended hcp grants"),
         Err(e) => tracing::warn!(error = %e, "hcp token sweep failed; retrying next pass"),
     }
+    apply_due_removals(state, chrono::Utc::now()).await;
     // Chunked transfers: expiry, retention, and the bindings of the ones gone.
     crate::trust_tasks::hcp::transfer::sweep(state).await;
+}
+
+/// Apply the Management Client removals due at `now` (trust-tasks-tf #1506,
+/// [`vta_hcp::management_client::apply_due`]): bounded, audited, and never
+/// fatal to the sweep, so a failure is logged and the removal stays pending
+/// for the next pass. No notice channel to admin keys exists yet, so the
+/// listed keys and the target learn of it from `hcp/management-client/get`.
+pub(crate) async fn apply_due_removals(
+    state: &crate::server::AppState,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    let candidates = match crate::trust_tasks::hcp::management_candidates(state).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "hcp management-client removals not checked; retrying next pass");
+            return;
+        }
+    };
+    match vta_hcp::management_client::apply_due(
+        &state.hcp.stores,
+        &state.audit_sink,
+        &candidates,
+        now,
+    )
+    .await
+    {
+        Ok(o) if o.applied == 0 && o.lapsed == 0 => {}
+        Ok(o) => tracing::info!(
+            applied = o.applied,
+            lapsed = o.lapsed,
+            "hcp management-client pending removals settled"
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "hcp management-client removals not applied; retrying next pass")
+        }
+    }
 }
 
 /// Run [`sweep_holds`] every [`HOLD_SWEEP_INTERVAL`] for the life of the

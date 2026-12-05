@@ -26,6 +26,7 @@ pub(crate) async fn run(
             },
         ),
         C::Primary { did } => (did, Change::Primary),
+        C::CancelRemoval { did } => (did, Change::CancelRemoval),
     };
     hcp::cmd_management_client_change(client, &did, change).await
 }

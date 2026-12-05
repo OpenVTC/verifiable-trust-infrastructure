@@ -371,6 +371,18 @@ impl VtaClient {
             .await
     }
 
+    /// `hcp/management-client/set/0.1`, `action: cancelRemoval` — any key on
+    /// the list, the target included, cancels the pending removal of `did`
+    /// (trust-tasks-tf #1506). Refusals: `noPendingRemoval`, `alreadySet`.
+    pub async fn hcp_management_client_cancel_removal(
+        &self,
+        did: &str,
+    ) -> Result<management_client_set::Response, VtaError> {
+        let payload = serde_json::json!({ "action": "cancelRemoval", "did": did });
+        self.hcp_call(trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1, &payload)
+            .await
+    }
+
     /// `hcp/directives/set/0.1` — the Management Client sets a directive the
     /// person gives Context Clients, delivered with query results.
     ///

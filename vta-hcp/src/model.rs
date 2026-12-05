@@ -855,6 +855,32 @@ pub struct ManagementClientRecord {
     /// The signed request behind the last change, kept as the record of who
     /// changed the list (the task's retention). It carries no token.
     pub request: serde_json::Value,
+    /// The removals waiting out the removal delay (trust-tasks-tf #1506), at
+    /// most one per target, in the order requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<PendingRemovalRecord>,
+}
+
+/// A removal of a key, or a compromise mark on a former key, waiting out the
+/// removal delay. Until `effective_at` the target stays as it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct PendingRemovalRecord {
+    /// The key to remove, or the former key to mark.
+    pub did: Vid,
+    /// The listed key that asked; it lapses if that key is not listed when
+    /// it falls due.
+    pub requested_by: Vid,
+    /// When the provider received the request.
+    pub requested_at: DateTime<Utc>,
+    /// `requested_at` plus the removal delay.
+    pub effective_at: DateTime<Utc>,
+    /// Whether it marks the key compromised when it takes effect.
+    pub compromised: bool,
+    /// From when, where given; absent, from the period's `from`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compromised_since: Option<DateTime<Utc>>,
 }
 
 /// One key on the Management Client list.
@@ -942,7 +968,14 @@ impl ManagementClientRecord {
             changed_by: set_by,
             changed_at: at,
             request,
+            pending: Vec::new(),
         }
+    }
+
+    /// The pending removal of `did`, if any.
+    #[must_use]
+    pub fn pending_for(&self, did: &Vid) -> Option<&PendingRemovalRecord> {
+        self.pending.iter().find(|p| &p.did == did)
     }
 
     /// Whether `did` is on the list.
@@ -970,6 +1003,8 @@ struct ManagementClientRecordWire {
     changed_at: Option<DateTime<Utc>>,
     #[serde(default)]
     request: serde_json::Value,
+    #[serde(default)]
+    pending: Vec<PendingRemovalRecord>,
     // The single-DID record.
     #[serde(default)]
     did: Option<Vid>,
@@ -998,6 +1033,7 @@ impl TryFrom<ManagementClientRecordWire> for ManagementClientRecord {
                     .changed_at
                     .ok_or("a Management Client list names its time")?,
                 request: w.request,
+                pending: w.pending,
             });
         }
         match (w.did, w.set_by, w.set_at) {

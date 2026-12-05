@@ -449,6 +449,8 @@ Management Client's own reads still return it.
 - **`get`** is open to any admin, in any scope, with the issuer proven, over
   TSP or DIDComm. It answers the primary as `managementClient`, `keys` (each
   with `addedAt`/`addedBy`, null where the list is not stored), `maxKeys`,
+  `removalDelaySeconds`, `maxPendingRemovals`, `pendingRemovals` (soonest
+  first, each with `requestedBy`/`requestedAt`/`effectiveAt` and any mark),
   `formerKeys` (the closed periods, newest first, at most 64, with
   `compromised`/`compromisedSince`), its `source`, `hcpServed` (always true
   where it is answered) and `reachable`: one sighting per transport the VTA
@@ -470,19 +472,46 @@ Management Client's own reads still return it.
     keys' periods close with `removedBy` null (`previous`, `removed`);
   - `add` with no list is a first set; an already listed key is unchanged; a
     full list → `tooManyKeys` with `details.maxKeys`; otherwise appended,
-    not primary;
-  - `remove`: a key not listed → `notListed`, unless `compromised` and the
-    key has history, which marks it; the only key → `lastKey`; otherwise its
-    period closes with `removedBy` the issuer, and if it was the primary the
-    next key is. `compromised` marks the period from `compromisedSince`
-    (default: when the period began), only ever earlier, never removed;
-  - `primary`: a key not listed → `notListed`; already primary → unchanged.
+    not primary; `set` with `replace: true` while any key other than the
+    issuer is listed → `otherKeysListed` (a replacement may not take other
+    keys off past the delay), and a replacement clears every pending removal;
+  - `remove` (trust-tasks-tf #1506): a key not listed → `notListed`, unless
+    `compromised` and the key has history, which becomes a pending mark;
+    leaving no key once every pending removal applied → `lastKey`; a removal
+    already pending for the target → `removalPending` with
+    `details.effectiveAt`; more than `maxPendingRemovals` (8) →
+    `tooManyPendingRemovals` with `details.maxPendingRemovals`. A key
+    **removing itself** leaves at once (`removedBy` itself, any mark applied
+    now) and the removals it asked for lapse. Removing **another** key is a
+    pending removal effective after the removal delay (`[hcp]
+    management_client_removal_delay_secs`, default 86400, 3600..604800, else
+    the config is refused at boot); the target stays listed and governs fully
+    until then. At most one pending removal per target (the spec's rule).
+    `compromised` marks the period from `compromisedSince` (default: when the
+    period began), only ever earlier, never removed, applied when its removal
+    is;
+  - `cancelRemoval`: any listed key, the target included; nothing pending for
+    the DID → `noPendingRemoval`;
+  - `primary`: a key not listed → `notListed`; already primary → unchanged;
+    immediate.
 
   A change is recorded by compare-and-set after a `management_client.set`
-  audit row (`set`, `replaced`, `added`, `removed`, `primary`, `compromised`)
-  that must land (VTI-AUD-003). Removal is one function
-  (`management_client::remove_key`) so a delayed removal with cancel
-  (dtgwg-trust-tasks-tf #1506, not merged) can replace its body.
+  audit row (`set`, `replaced`, `added`, `removed`, `primary`, `compromised`,
+  `removalRequested`, `removalCancelled`) that must land (VTI-AUD-003).
+  **Due removals** are applied by `operations::hcp::sweep_holds` (every
+  minute) through `management_client::apply_due`: one compare-and-set per
+  pass, bounded retries, an audit row per removal (`removalApplied` with the
+  requester as actor, or `removalLapsed`) written first, and a failure only
+  logged, never ending the sweep. A due removal lapses when its requester is
+  no longer listed (with no stored list, unless it is the sole candidate) or
+  applying it would empty the list; otherwise the key leaves at
+  `effectiveAt` with `removedBy` the requester and any mark applies from
+  `compromisedSince`. A pending removal whose target leaves first ends unless
+  it carries a mark, which then waits as a mark on the former key. Under
+  contention a sweep pass may write a removal's audit row twice. **Gap**: no
+  notice reaches the listed keys or the target when a removal is requested,
+  applied or lapses (there is no notice channel to admin keys); the sweep
+  logs it and they see it in `get`.
 - **No Management Client** refuses a grant request at 0.3 with
   `hcp/grants/request:managementClientNotConfigured`, `details.reason`
   `none` or `ambiguous` and `details.setWith` naming the set task's request
@@ -490,7 +519,8 @@ Management Client's own reads still return it.
   resubmission to an existing hold. 0.1 and 0.2 still answer `unavailable`
   (HCP 5.5 `subject-unavailable`). The operator runs
   `pnm hcp management-client set <did>`, then `add`, `remove [--compromised
-  [--since]]` and `primary` for further keys.
+  [--since]]` (pending for another key), `cancel-removal` and `primary` for
+  further keys.
 
 **The person's own `subject.id`.** Each party sees the Context Subject only
 through its own pseudonym (HCP 3.4), and the suite's `hcp/entries/create`
@@ -634,6 +664,9 @@ purposes = [
 # else the one unrestricted admin ACL entry; with none, a request is refused
 # and governance answers `permissionDenied`.
 management_client = "did:key:z6Mk..."
+# How long removing another Management Client key waits, during which any
+# listed key may cancel it (trust-tasks-tf #1506). 3600..604800; default 86400.
+# management_client_removal_delay_secs = 86400
 
 # The Client Operator recorded at registration (§5.2). Unset: the client's own
 # VID, named as unconfigured.
@@ -1252,7 +1285,7 @@ purge declared. No bare keyspace literals.
 | `hcp_entries` | Entries, with linear versions | Backed up |
 | `hcp_directives` | Directives (A7) | Backed up |
 | `hcp_notices` | The notice schedule per `noticeId`, with its delivery (attempts, the last attempt's time and settled evidence) for `hcp/disclosures/summary` 0.2 | Backed up |
-| `hcp_settings` | The Management Client list kept through `hcp/management-client/set` (§4.4): the keys with who added each and when, the primary, the person's anchor, the key history with compromise marks (never deleted), and the signed request of the last change | Backed up: a restored value is used only while it is still a candidate |
+| `hcp_settings` | The Management Client list kept through `hcp/management-client/set` (§4.4): the keys with who added each and when, the primary, the person's anchor, the key history with compromise marks (never deleted), the pending removals, and the signed request of the last change | Backed up: a restored value is used only while it is still a candidate |
 | `hcp_audit_index` | The HCP read index over the `hcp.*` audit rows (§7) | Excluded: rebuilt from the audit chain after a restore |
 | `hcp_transfers` | Chunked export and import transfers (§6): bundle records, chunk plans and each transfer's binding (owner, the opening token's expiry, the import options, the entry ids its bytes name); the bytes themselves in `<data_dir>/hcp-transfers`. Swept by `operations::hcp::sweep_loop` with the backup family's sweeper | Excluded: a staged export is a copy of the whole context, and a transfer outlives no restart of its authority |
 

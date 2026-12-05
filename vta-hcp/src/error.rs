@@ -293,6 +293,33 @@ pub enum HcpError {
     #[error("the last Management Client key cannot be removed")]
     ManagementClientLastKey,
 
+    /// A removal of that key is already pending →
+    /// `hcp/management-client/set:removalPending`, with `details.effectiveAt`.
+    #[error("a removal of that Management Client key is already pending")]
+    ManagementClientRemovalPending {
+        /// When the pending removal takes effect.
+        effective_at: chrono::DateTime<chrono::Utc>,
+    },
+
+    /// Too many removals pending at once →
+    /// `hcp/management-client/set:tooManyPendingRemovals`, with
+    /// `details.maxPendingRemovals`.
+    #[error("too many Management Client removals are pending")]
+    ManagementClientTooManyPendingRemovals {
+        /// The most the provider holds pending.
+        max_pending_removals: usize,
+    },
+
+    /// A `cancelRemoval` with nothing pending →
+    /// `hcp/management-client/set:noPendingRemoval`.
+    #[error("no removal of that Management Client key is pending")]
+    ManagementClientNoPendingRemoval,
+
+    /// A replacement while other keys are listed →
+    /// `hcp/management-client/set:otherKeysListed`.
+    #[error("other Management Client keys are listed")]
+    ManagementClientOtherKeysListed,
+
     /// The provider's configuration names the Management Client →
     /// `hcp/management-client/set:fixedByProvider`, with `details.current`.
     #[error("the Management Client is fixed by the provider's configuration")]
@@ -570,6 +597,26 @@ impl HcpError {
                 task::LAST_KEY,
                 "the only key on the Management Client list cannot be removed",
             ),
+            Self::ManagementClientRemovalPending { .. } => task_code(
+                type_uri,
+                task::REMOVAL_PENDING,
+                "a removal of that key is already pending",
+            ),
+            Self::ManagementClientTooManyPendingRemovals { .. } => task_code(
+                type_uri,
+                task::TOO_MANY_PENDING_REMOVALS,
+                "too many removals are pending",
+            ),
+            Self::ManagementClientNoPendingRemoval => task_code(
+                type_uri,
+                task::NO_PENDING_REMOVAL,
+                "no removal of that key is pending",
+            ),
+            Self::ManagementClientOtherKeysListed => task_code(
+                type_uri,
+                task::OTHER_KEYS_LISTED,
+                "other keys are listed; remove them before replacing the list",
+            ),
             Self::ManagementClientFixed { .. } => task_code(
                 type_uri,
                 task::FIXED_BY_PROVIDER,
@@ -668,6 +715,12 @@ impl HcpError {
             Self::ManagementClientTooManyKeys { max_keys } => {
                 Some(serde_json::json!({ "maxKeys": max_keys }))
             }
+            Self::ManagementClientRemovalPending { effective_at } => Some(serde_json::json!({
+                "effectiveAt": effective_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            })),
+            Self::ManagementClientTooManyPendingRemovals {
+                max_pending_removals,
+            } => Some(serde_json::json!({ "maxPendingRemovals": max_pending_removals })),
             _ => None,
         }
     }
@@ -727,6 +780,10 @@ mod task {
     pub(super) const TOO_MANY_KEYS: &str = set::TOO_MANY_KEYS.code;
     pub(super) const NOT_LISTED: &str = set::NOT_LISTED.code;
     pub(super) const LAST_KEY: &str = set::LAST_KEY.code;
+    pub(super) const REMOVAL_PENDING: &str = set::REMOVAL_PENDING.code;
+    pub(super) const TOO_MANY_PENDING_REMOVALS: &str = set::TOO_MANY_PENDING_REMOVALS.code;
+    pub(super) const NO_PENDING_REMOVAL: &str = set::NO_PENDING_REMOVAL.code;
+    pub(super) const OTHER_KEYS_LISTED: &str = set::OTHER_KEYS_LISTED.code;
 }
 
 /// The family codes of the suite's `CONVENTIONS.md` §1, named by one

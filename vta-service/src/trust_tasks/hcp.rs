@@ -777,7 +777,7 @@ async fn consent_status(
 /// The admins unrestricted in scope (through `act_scope()`, never an empty
 /// context list) and unexpired: the candidates for the person's Management
 /// Client (the suite's `hcp/management-client/set`, Definitions).
-async fn management_candidates(state: &AppState) -> Result<Vec<Vid>, HcpError> {
+pub(crate) async fn management_candidates(state: &AppState) -> Result<Vec<Vid>, HcpError> {
     let now = now_secs();
     let entries = crate::acl::list_acl_entries(&state.acl_ks)
         .await
@@ -2111,8 +2111,9 @@ pub(super) async fn handle_management_client_set(
 fn set_request(doc: &TrustTask<Value>) -> Result<vta_hcp::management_client::SetRequest, HcpError> {
     use vta_hcp::management_client::{Action, SetRequest};
     let p = &doc.payload;
-    let action = Action::parse(p.get("action").and_then(Value::as_str))
-        .ok_or(HcpError::Malformed("action is set, add, remove or primary"))?;
+    let action = Action::parse(p.get("action").and_then(Value::as_str)).ok_or(
+        HcpError::Malformed("action is set, add, remove, primary or cancelRemoval"),
+    )?;
     let did = p
         .get("did")
         .and_then(Value::as_str)
@@ -2191,6 +2192,9 @@ async fn management_client_view(state: &AppState) -> Result<Value, HcpError> {
         "managementClient": resolution.primary.as_ref().map(Vid::as_str),
         "keys": vta_hcp::management_client::keys_json(&resolution.keys),
         "maxKeys": vta_hcp::management_client::MAX_KEYS,
+        "removalDelaySeconds": state.hcp.policy.removal_delay().as_secs(),
+        "maxPendingRemovals": vta_hcp::management_client::MAX_PENDING_REMOVALS,
+        "pendingRemovals": vta_hcp::management_client::pending_json(&resolution.pending),
         "formerKeys": vta_hcp::management_client::former_keys_json(&resolution.former),
         "source": resolution.source.as_str(),
         // This handler is reached only where hcp/grants/request is served.

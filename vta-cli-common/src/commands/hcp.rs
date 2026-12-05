@@ -62,6 +62,13 @@ pub async fn cmd_management_client_get(
             );
         }
     }
+    print_pending(&response);
+    if let Some(delay) = response["removalDelaySeconds"].as_u64() {
+        println!(
+            "{DIM}Removing another key waits {}h; a key removing itself leaves at once.{RESET}",
+            delay / 3600
+        );
+    }
     let readiness = &response["readiness"];
     let reason = readiness["reason"].as_str().unwrap_or("?");
     let colour = if readiness["ready"].as_bool() == Some(true) {
@@ -113,9 +120,11 @@ pub enum Change {
     },
     /// `primary <did>`.
     Primary,
+    /// `cancel-removal <did>`: end a pending removal.
+    CancelRemoval,
 }
 
-/// `management-client set|add|remove|primary <did>` →
+/// `management-client set|add|remove|primary|cancel-removal <did>` →
 /// `hcp/management-client/set/0.1`.
 pub async fn cmd_management_client_change(
     client: &VtaClient,
@@ -129,6 +138,7 @@ pub async fn cmd_management_client_change(
             client.hcp_management_client_remove(did, compromised).await
         }
         Change::Primary => client.hcp_management_client_primary(did).await,
+        Change::CancelRemoval => client.hcp_management_client_cancel_removal(did).await,
     };
     let response = match sent {
         Ok(r) => serde_json::to_value(r)?,
@@ -160,7 +170,40 @@ pub async fn cmd_management_client_change(
         let removed: Vec<&str> = removed.iter().filter_map(Value::as_str).collect();
         println!("{DIM}Removed: {}{RESET}", removed.join(", "));
     }
+    print_pending(&response);
     Ok(())
+}
+
+/// The pending removals a get or set response lists, each with when it takes
+/// effect and how to cancel it.
+fn print_pending(response: &Value) {
+    let Some(pending) = response["pendingRemovals"]
+        .as_array()
+        .filter(|p| !p.is_empty())
+    else {
+        return;
+    };
+    println!("{YELLOW}Pending removals{RESET} {DIM}(any listed key can cancel){RESET}:");
+    for p in pending {
+        let mark = if p["compromised"].as_bool() == Some(true) {
+            format!(
+                " {YELLOW}marks it compromised{}{RESET}",
+                p["compromisedSince"]
+                    .as_str()
+                    .map(|s| format!(" since {s}"))
+                    .unwrap_or_default()
+            )
+        } else {
+            String::new()
+        };
+        let did = p["did"].as_str().unwrap_or("?");
+        println!(
+            "  {did} {DIM}takes effect {} (asked by {}){RESET}{mark}",
+            p["effectiveAt"].as_str().unwrap_or("?"),
+            p["requestedBy"].as_str().unwrap_or("?"),
+        );
+        println!("    {DIM}cancel: pnm hcp management-client cancel-removal {did}{RESET}");
+    }
 }
 
 /// An operator-facing explanation of a `hcp/management-client/set` refusal
@@ -197,9 +240,38 @@ fn refusal_text(e: &VtaError) -> Option<String> {
                 .to_string(),
         ),
         "lastKey" => Some(
-            "That is the only key on the list, which is never left empty: add another with \
-             `pnm hcp management-client add <did>` first, or replace the list with `set <did> \
-             --replace`. Nothing was changed."
+            "The list would be left empty once that removal, and every removal already pending, \
+             took effect. Add another key with `pnm hcp management-client add <did>` first, or \
+             cancel a pending removal. Nothing was changed."
+                .to_string(),
+        ),
+        "removalPending" => Some(format!(
+            "A removal of that key is already pending, taking effect {}. To change it, cancel it \
+             with `pnm hcp management-client cancel-removal <did>` and ask again. Nothing was \
+             changed.",
+            e.rejection_details()
+                .and_then(|d| d.get("effectiveAt"))
+                .and_then(Value::as_str)
+                .unwrap_or("later")
+        )),
+        "tooManyPendingRemovals" => Some(format!(
+            "The most removals this VTA holds pending at once ({}) are pending. Wait for one to \
+             take effect, or cancel one. Nothing was changed.",
+            e.rejection_details()
+                .and_then(|d| d.get("maxPendingRemovals"))
+                .and_then(Value::as_u64)
+                .unwrap_or(8)
+        )),
+        "noPendingRemoval" => Some(
+            "No removal of that key is pending: none was asked for, or it was cancelled, lapsed \
+             or has taken effect (`pnm hcp management-client get` lists those pending). Nothing \
+             was changed."
+                .to_string(),
+        ),
+        "otherKeysListed" => Some(
+            "Other keys are on the list, and replacing it would take them off at once. Remove \
+             them first with `pnm hcp management-client remove <did>` (each waits the removal \
+             delay), then replace. Nothing was changed."
                 .to_string(),
         ),
         "notEligible" => Some(
@@ -270,6 +342,27 @@ mod tests {
         let unlisted =
             refusal_text(&rejected("hcp/management-client/set:notListed", None)).unwrap();
         assert!(unlisted.contains("get"));
+        let pending = refusal_text(&rejected(
+            "hcp/management-client/set:removalPending",
+            Some(serde_json::json!({ "effectiveAt": "2026-12-06T10:00:00Z" })),
+        ))
+        .unwrap();
+        assert!(pending.contains("2026-12-06T10:00:00Z") && pending.contains("cancel-removal"));
+        let many = refusal_text(&rejected(
+            "hcp/management-client/set:tooManyPendingRemovals",
+            Some(serde_json::json!({ "maxPendingRemovals": 8 })),
+        ))
+        .unwrap();
+        assert!(many.contains("(8)"));
+        let none = refusal_text(&rejected(
+            "hcp/management-client/set:noPendingRemoval",
+            None,
+        ))
+        .unwrap();
+        assert!(none.contains("get"));
+        let others =
+            refusal_text(&rejected("hcp/management-client/set:otherKeysListed", None)).unwrap();
+        assert!(others.contains("remove"));
     }
 
     #[test]

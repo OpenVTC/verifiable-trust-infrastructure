@@ -2928,13 +2928,16 @@ pub(crate) enum HcpManagementClientCommands {
         /// The new key's DID.
         did: String,
     },
-    /// Take a key off the list (sent as a key on it; a key may remove itself). Removing the
-    /// primary makes the next key primary; the only key is never removed.
+    /// Take a key off the list (sent as a key on it). A key removing itself leaves at once;
+    /// removing another key is pending for the VTA's removal delay (24 hours by default),
+    /// during which any listed key can cancel it. Removing the primary makes the next key
+    /// primary; the list is never left empty.
     Remove {
         /// The key's DID.
         did: String,
         /// Mark the key compromised, so its writes stop counting as the person's until
-        /// confirmed from another key. May name a key removed earlier.
+        /// confirmed from another key. May name a key removed earlier; the mark waits the
+        /// removal delay too.
         #[arg(long)]
         compromised: bool,
         /// With `--compromised`: from when (RFC 3339). Default: from when it joined.
@@ -2944,6 +2947,11 @@ pub(crate) enum HcpManagementClientCommands {
     /// Make a key already on the list the primary that grant requests are put to.
     Primary {
         /// The key's DID.
+        did: String,
+    },
+    /// Cancel the pending removal of a key (sent as any key on the list, the target included).
+    CancelRemoval {
+        /// The DID whose removal is pending.
         did: String,
     },
 }
