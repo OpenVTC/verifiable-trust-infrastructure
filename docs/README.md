@@ -382,6 +382,11 @@ Others:
   the agreed client contract; links the three VTI specification drafts
   (Appendix F entries, the `VTI-HCP-*` proposal, the Appendix H purpose-IRI
   change) and the editor questions the demo's evidence answers.
+- **[HCP over agent memory: one store](05-design-notes/hcp-memory-one-store.md)** —
+  proposed: an HCP entry is a `vta/memory` item in the person's HCP context,
+  with HCP's versions, provenance, confirmations and narrowing in a sidecar;
+  one write path for both surfaces, agent writes withheld from HCP until H3,
+  the migration from `hcp_entries` and what Keyring must supply.
 - **[Application-state store](05-design-notes/appstate-store.md)** — the
   proposed third store (beside the secrets and credential vaults) for
   versioned, namespaced, per-context application JSON: why agent memory

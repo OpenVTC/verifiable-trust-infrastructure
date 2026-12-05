@@ -388,9 +388,11 @@ P2 items are separable and ship on their own exits.
   stays on a Keyring-controlled domain until the HCP editors answer question 51 (N8) and the
   registry's editors decide whether acts in another's name get a vocabulary.
 - **Exact wire members** beyond what the `hcp/*` specifications fix.
-- **`vta/memory/*` and the HCP entry store.** They stay side by side in V0,
-  with nothing copied between them; whether a bridge or a migration follows is
-  deferred ([hcp.md](hcp.md) §6).
+- **`vta/memory/*` and the HCP entry store** are now decided: one content
+  store, `vta/memory`, with HCP as the access layer
+  ([hcp-memory-one-store.md](hcp-memory-one-store.md), 2026-12-05). The
+  slot that becomes the HCP context, the prefix-to-category map and how an
+  agent's memory is adopted remain open there (§10).
 - **Narrowing at approval.** The suite allows a narrower grant than asked;
   V0 approves as asked and narrows with governance tasks; a decision that
   carries choices would be a new `task-consent/decision` version and is not

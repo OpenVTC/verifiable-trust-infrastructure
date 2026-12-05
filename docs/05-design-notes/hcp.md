@@ -809,11 +809,14 @@ sequenceDiagram
   asserter's list wherever an entry is disclosed, and kept by a revision. The
   VTA holds no conflicts (person-declared entries only, no relationships), so
   HCP 4.7.3's other-entry transitions and `conflict.resolved` never arise.
-- **`vta/memory/*` stays beside the HCP entry store in V0**, unchanged. The
-  two are separate stores: nothing is copied between them, and a Context
-  Client with a grant sees only `hcp_entries`. A bridge between them, or a
-  migration of one into the other, is **deferred**, not decided
-  ([hcp-plan.md](hcp-plan.md) §8).
+- **`vta/memory/*` is the one content store, and HCP the access layer over
+  it** (decided 2026-12-05, [hcp-memory-one-store.md](hcp-memory-one-store.md)).
+  Until that lands, V0 keeps the two stores separate: nothing is copied
+  between them, and a Context Client with a grant sees only `hcp_entries`.
+  The note sets the data model (HCP's metadata in a side record beside each
+  memory item), the provenance rule (only the Management Client's writes are
+  `person-declared`), the single write path and the migration of
+  `hcp_entries`.
 - **Same handlers on every path.** HTTP routes and Trust Task handlers call one
   `vta-hcp` operation each, so parity is by construction and a parity test
   proves it (V1).
@@ -1135,7 +1138,7 @@ carries it.
 | 21 | **The token expires with its grant** (`tokenExpiresAt` = grant `expiresAt`) | The suite's `0.1` has no refresh |
 | 22 | **No narrowing at approval in V0**: approve as asked, then narrow with governance tasks | §4.1: `task-consent/decision` carries no choices; the suite allows a narrower grant, V0 does not offer one |
 | 23 | **A key swap never moves a grant; disconnect revokes both grant and ACL entry** | §4.1: a new identity is a new client |
-| 24 | **`vta/memory/*` stays beside HCP in V0**; a bridge is deferred | §6: two stores, nothing copied |
+| 24 | **`vta/memory/*` is the one content store; HCP is the access layer** (superseding "stays beside HCP in V0; a bridge is deferred", 2026-12-05) | §6, [hcp-memory-one-store.md](hcp-memory-one-store.md) |
 | 25 | **`vta-mcp` is a client bridge**; Keyring's governance tasks are never held in V0 | §9.4, §4.4 |
 | 26 | **No HCP discovery document before V2**; the `hcp/*` tasks are advertised through `trust-task-discovery/0.4`, and a client anchors on the VID from the pairing | §9.4: a valid HCP discovery document needs an HCP binding in `conformsTo`; the suite's anchor rule (question 36) covers a provider with none |
 | 27 | **Query results in relevance order**, `lexical`, recency breaking ties | §6: HCP 7.3 and `hcp/entries/query` order by relevance |
