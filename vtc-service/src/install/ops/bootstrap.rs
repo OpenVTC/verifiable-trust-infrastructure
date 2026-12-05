@@ -28,8 +28,8 @@ use serde::Serialize;
 use tracing::info;
 use uuid::Uuid;
 use vtc_audit::{AuditEvent, AuditWriter, CommunityInstalledData};
-use vti_common::auth::passkey::store::get_passkey_user_by_did;
 use vti_common::error::AppError;
+use vti_passkey::store::get_passkey_user_by_did;
 
 use crate::acl::admin::{AdminEntry, RegisteredPasskey, store_admin_entry};
 use crate::community::{CommunityProfile, load_profile, store_profile};

@@ -295,8 +295,7 @@ pub async fn run_emergency_bootstrap_with_store(
             .remove(format!("admin:{}", entry.did).into_bytes())
             .await?;
         if let Some(user) =
-            vti_common::auth::passkey::store::get_passkey_user_by_did(&passkey_ks, &entry.did)
-                .await?
+            vti_passkey::store::get_passkey_user_by_did(&passkey_ks, &entry.did).await?
         {
             passkey_ks
                 .remove(format!("pk_user:{}", user.user_uuid).into_bytes())

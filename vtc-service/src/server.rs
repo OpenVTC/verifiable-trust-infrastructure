@@ -30,7 +30,7 @@ use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{debug, error, info, warn};
 use vtc_audit::{AuditKeyStore, AuditWriter};
-use vti_common::auth::passkey::{PasskeyState, build_webauthn};
+use vti_passkey::{PasskeyState, build_webauthn};
 use webauthn_rs::Webauthn;
 
 /// Default enrolment-invite TTL surfaced by `PasskeyState::enrollment_ttl`.
@@ -2142,7 +2142,7 @@ async fn report_invalid_claim_schemas(state: &AppState) {
 /// bootstrap that crashed between PasskeyUser and AdminEntry).
 async fn heal_missing_admin_entries(state: &AppState) -> Result<(), AppError> {
     use chrono::Utc;
-    use vti_common::auth::passkey::store::get_passkey_user_by_did;
+    use vti_passkey::store::get_passkey_user_by_did;
 
     use crate::acl::admin::{AdminEntry, RegisteredPasskey, get_admin_entry, store_admin_entry};
     // Use the VTC's own ACL type (`VtcRole`), not `vti_common`'s `Role`. The

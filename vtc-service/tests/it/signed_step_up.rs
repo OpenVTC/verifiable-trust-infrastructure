@@ -20,8 +20,8 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
-use vti_common::auth::passkey::build_webauthn;
-use vti_common::auth::passkey::store::{PasskeyUser, store_credential_mapping, store_passkey_user};
+use vti_passkey::build_webauthn;
+use vti_passkey::store::{PasskeyUser, store_credential_mapping, store_passkey_user};
 use vti_rooms_dtg::test_support::Party;
 use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse};
 
@@ -99,7 +99,7 @@ async fn enrol_passkey(fix: &mut Fixture, did: &str) {
     let (ccr, reg_state) = vtc_service::webauthn::start_passkey_registration(
         &webauthn,
         user_uuid,
-        &vti_common::auth::passkey::AuthenticatorName::for_did(did),
+        &vti_passkey::AuthenticatorName::for_did(did),
         None,
     )
     .unwrap();

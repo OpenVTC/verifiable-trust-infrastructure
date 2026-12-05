@@ -40,12 +40,6 @@ cli-synthesis = []
 # template instead of creating (and fsyncing) every keyspace. NEVER enable in a
 # production build.
 test-support = ["dep:log"]
-# Shared WebAuthn / passkey infrastructure (types + storage). Services
-# (VTA, VTC) implement the `auth::passkey::PasskeyState` trait on their
-# `AppState` and gain reusable enrolment + login storage primitives. The
-# concrete route handlers ship in a follow-up so this feature stays
-# storage-only for now.
-passkey = ["dep:webauthn-rs", "dep:url"]
 # Interactive setup helpers (dialoguer prompts) shared between
 # `vta-service` and `vtc-service`'s setup wizards. Headless consumers
 # (TEE enclave, server runtime) skip this to avoid pulling in
@@ -177,11 +171,6 @@ utoipa = { workspace = true, optional = true }
 # Trust-Task route helpers (`trust_task::openapi`). Gated on `openapi`.
 utoipa-axum = { workspace = true, optional = true }
 
-# Passkey feature deps. `rand` / `uuid` / `hex` are non-optional and
-# live in the main dep block since audit + idempotency need them
-# unconditionally.
-webauthn-rs = { workspace = true, optional = true }
-url = { workspace = true, optional = true }
 # Setup feature: shared dialoguer prompts for VTA + VTC `vtc setup` /
 # `vta setup` interactive wizards.
 dialoguer = { workspace = true, optional = true }

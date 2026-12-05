@@ -97,7 +97,7 @@ esac
 # crate's proposal does now (`semver_check = false` in release-plz.toml); this
 # list is the one place that decides which APIs are checked.
 #
-# These thirteen are the subsystem crates. They are on crates.io only because a
+# These fourteen are the subsystem crates. They are on crates.io only because a
 # published crate's whole dependency closure must be published and `vta-service`
 # is published (for OpenVTC's `MockVta` harness — see RELEASING.md). Nothing
 # consumes their APIs directly, here or outside.
@@ -126,6 +126,7 @@ EXCLUDED=(
   vta-vault
   vta-webvh
   vti-webauthn
+  vti-passkey
   vtc-audit
   vti-rooms-host
   vtc-service

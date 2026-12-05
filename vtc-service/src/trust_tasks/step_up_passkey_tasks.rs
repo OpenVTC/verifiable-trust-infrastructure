@@ -356,7 +356,7 @@ mod tests {
     use serde_json::{Value, json};
     use uuid::Uuid;
     use vtc_audit::AuditEvent;
-    use vti_common::auth::passkey::store::{
+    use vti_passkey::store::{
         PasskeyUser, get_all_passkeys, store_credential_mapping, store_passkey_user,
     };
     use vti_rooms_dtg::test_support::Party;
@@ -433,7 +433,7 @@ mod tests {
         let (ccr, reg) = crate::webauthn::start_passkey_registration(
             &webauthn,
             user_uuid,
-            &vti_common::auth::passkey::AuthenticatorName::for_did(&did),
+            &vti_passkey::AuthenticatorName::for_did(&did),
             None,
         )
         .unwrap();

@@ -80,7 +80,7 @@ impl RetentionSweeper {
     ///   `crate::step_up_passkey`. The credentials themselves are kept.
     /// - sign-in, step-up, enrolment and revocation passkey ceremony state
     ///   past its five-minute life (`passkey_ks`, `member_passkey_ks`), the
-    ///   same storage bound for `vti_common::auth::passkey::store`.
+    ///   same storage bound for `vti_passkey::store`.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         join_requests_ks: KeyspaceHandle,
@@ -180,7 +180,7 @@ async fn sweep_passkey_ceremonies(
     member_passkey_ks: &KeyspaceHandle,
     now: u64,
 ) -> usize {
-    use vti_common::auth::passkey::store::sweep_expired_ceremonies;
+    use vti_passkey::store::sweep_expired_ceremonies;
     let mut swept = 0;
     for (ks, extra) in [
         (
@@ -481,7 +481,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_passkey_ceremony_sweep_covers_both_keyspaces_and_the_host_pins() {
-        use vti_common::auth::passkey::store::store_pending;
+        use vti_passkey::store::store_pending;
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),

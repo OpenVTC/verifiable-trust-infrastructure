@@ -25,11 +25,11 @@ use tower::ServiceExt;
 use uuid::Uuid;
 use vtc_service::acl::{AdminAuthority, VtcAclEntry, VtcRole, store_acl_entry};
 use vti_common::auth::jwt::JwtKeys;
-use vti_common::auth::passkey::{
+use vti_common::auth::session::{Session, SessionState, get_session, now_epoch, store_session};
+use vti_passkey::{
     build_webauthn,
     store::{PasskeyUser, store_credential_mapping, store_passkey_user},
 };
-use vti_common::auth::session::{Session, SessionState, get_session, now_epoch, store_session};
 use webauthn_rs::Webauthn;
 use webauthn_rs::prelude::RequestChallengeResponse;
 
@@ -89,7 +89,7 @@ async fn build_fixture() -> (Fixture, String) {
         let (ccr, reg_state) = vtc_service::webauthn::start_passkey_registration(
             &webauthn,
             user_uuid,
-            &vti_common::auth::passkey::AuthenticatorName::for_did("did:key:zPlaceholder"),
+            &vti_passkey::AuthenticatorName::for_did("did:key:zPlaceholder"),
             None,
         )
         .unwrap();

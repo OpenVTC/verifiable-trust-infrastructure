@@ -54,7 +54,7 @@
 //! - `revoke:<revocationId>` — a [`Revocation`], five minutes.
 //! - `meta:<credentialIdHex>` — a [`CredentialMeta`] for listing.
 //! - `pk_user:` / `pk_did:` / `pk_cred:` — the credentials, in the passkey
-//!   store's own row format ([`vti_common::auth::passkey::store`]).
+//!   store's own row format ([`vti_passkey::store`]).
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -67,12 +67,12 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 use uuid::Uuid;
 use vtc_audit::{AuditEvent, StepUpPasskeyData};
-use vti_common::auth::passkey::store::{
+use vti_common::error::AppError;
+use vti_common::store::KeyspaceHandle;
+use vti_passkey::store::{
     PasskeyUser, get_passkey_user_by_cred, get_passkey_user_by_did, store_credential_mapping,
     store_passkey_user,
 };
-use vti_common::error::AppError;
-use vti_common::store::KeyspaceHandle;
 use vti_specs::auth::passkey::admin_list::v0_1 as admin_list;
 use vti_specs::auth::passkey::enroll::invite::v0_3 as invite;
 use vti_specs::auth::passkey::enroll::redeem::finish::v0_1 as redeem_finish;
@@ -725,7 +725,7 @@ pub async fn redeem_start(
     let user_uuid = existing.as_ref().map_or_else(Uuid::new_v4, |u| u.user_uuid);
     let held: Vec<Passkey> = existing.map(|u| u.credentials).unwrap_or_default();
     let exclude = held.iter().map(|p| p.cred_id().clone()).collect::<Vec<_>>();
-    let name = vti_common::auth::passkey::AuthenticatorName::for_did(&subject);
+    let name = vti_passkey::AuthenticatorName::for_did(&subject);
     let (ccr, reg_state) =
         crate::webauthn::start_passkey_registration(webauthn, user_uuid, &name, Some(exclude))?;
     let (uv_options, uv_state) = if held.is_empty() {

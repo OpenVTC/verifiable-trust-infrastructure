@@ -654,7 +654,7 @@ pub async fn passkey_login_start(
     State(state): State<AppState>,
     body: Option<Json<PasskeyLoginStartRequest>>,
 ) -> Result<Json<PasskeyLoginStartResponse>, AppError> {
-    use vti_common::auth::passkey::store::{
+    use vti_passkey::store::{
         StepUpBinding, get_all_passkeys, store_auth_state, store_auth_step_up,
     };
 
@@ -790,7 +790,7 @@ pub async fn passkey_login_finish(
 ) -> Result<axum::response::Response, AppError> {
     use axum::http::HeaderValue;
     use axum::http::header::SET_COOKIE;
-    use vti_common::auth::passkey::store::{
+    use vti_passkey::store::{
         get_passkey_user_by_cred, store_passkey_user, take_auth_state, take_auth_step_up,
     };
 
@@ -1012,7 +1012,7 @@ async fn credentials_for(
     did: &str,
 ) -> Result<Vec<webauthn_rs::prelude::Passkey>, AppError> {
     vti_common::identifier::validate_did("subject", did)?;
-    vti_common::auth::passkey::store::get_passkey_user_by_did(&state.passkey_ks, did)
+    vti_passkey::store::get_passkey_user_by_did(&state.passkey_ks, did)
         .await?
         .map(|user| user.credentials)
         .ok_or_else(|| AppError::Forbidden("no passkeys registered for that subject".into()))
@@ -1034,7 +1034,7 @@ async fn login_credentials_for(
     did: &str,
 ) -> Result<Vec<webauthn_rs::prelude::Passkey>, AppError> {
     vti_common::identifier::validate_did("subject", did)?;
-    let own = vti_common::auth::passkey::store::get_passkey_user_by_did(&state.passkey_ks, did)
+    let own = vti_passkey::store::get_passkey_user_by_did(&state.passkey_ks, did)
         .await?
         .map(|user| user.credentials)
         .unwrap_or_default();
@@ -1194,7 +1194,7 @@ pub struct PasskeyStepUpResponse {
 /// at finish need not be the one presented at start.
 async fn step_up_finish(
     state: &AppState,
-    binding: &vti_common::auth::passkey::store::StepUpBinding,
+    binding: &vti_passkey::store::StepUpBinding,
     auth: Option<&AuthClaims>,
     asserted_did: &str,
     auth_result: &webauthn_rs::prelude::AuthenticationResult,
@@ -2271,8 +2271,7 @@ mod stand_in_credential_tests {
 
     #[test]
     fn a_stand_in_set_starts_a_ceremony_like_a_real_one() {
-        let webauthn =
-            vti_common::auth::passkey::build_webauthn("https://vtc.example.com").unwrap();
+        let webauthn = vti_passkey::build_webauthn("https://vtc.example.com").unwrap();
         let passkeys = decoy_passkeys(&[7u8; 32], "did:key:z6MkA").unwrap();
         let (rcr, _state) = webauthn
             .start_passkey_authentication(&passkeys)

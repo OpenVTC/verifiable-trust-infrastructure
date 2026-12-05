@@ -17,9 +17,9 @@
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
-use vti_common::auth::passkey::{PasskeyState, build_webauthn};
 use vti_common::config::{AuthConfig, StoreConfig};
 use vti_common::store::Store;
+use vti_passkey::{PasskeyState, build_webauthn};
 
 use vtc_service::config::AppConfig;
 use vtc_service::server::AppState;

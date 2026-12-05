@@ -190,7 +190,6 @@ vti-rooms-dtg = { path = "../vti-rooms-dtg", version = "0.52" }
 # The `rooms/*` handlers, shared with room-host behind one `RoomHost` trait (#2575).
 vti-rooms-host = { path = "../vti-rooms-host", version = "0.15" }
 vti-common = { path = "../vti-common", version = "0.79", features = [
-  "passkey",
   # `setup` gates the shared dialoguer-driven secrets-prompt helper
   # the wizard calls into.
   "setup",
@@ -309,6 +308,10 @@ vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.25" }
 # Wallet sign-in (`auth/oob/*`, `crate::trust_tasks::oob_tasks`): the request
 # store, clocks, long poll and check order. Shared with the VTN service.
 vti-oob-server = { path = "../vti-oob-server", version = "0.23" }
+# Passkey ceremonies and storage (install, admin and member sign-in, step-up),
+# shared with the VTA. Its own crate, not a vti-common feature, so no CLI
+# compiles webauthn-rs (OpenSSL).
+vti-passkey = { path = "../vti-passkey", version = "0.1" }
 # JSON Schema validation of issued credentials against their credentialSchema.
 jsonschema = { workspace = true }
 # DCQL (via OpenID4VP) — the schema store's Accepts criterion is a DCQL query.

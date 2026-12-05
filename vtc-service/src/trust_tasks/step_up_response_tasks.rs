@@ -201,9 +201,7 @@ pub(super) async fn unsigned_answer_admissible(
     };
     let cred = hex::encode(raw);
     for ks in [&state.passkey_ks, &state.step_up_passkeys_ks] {
-        if let Ok(Some(_)) =
-            vti_common::auth::passkey::store::get_passkey_user_by_cred(ks, &cred).await
-        {
+        if let Ok(Some(_)) = vti_passkey::store::get_passkey_user_by_cred(ks, &cred).await {
             return true;
         }
     }

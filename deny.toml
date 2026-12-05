@@ -307,8 +307,15 @@ deny = [
   # CLAUDE.md: "Don't reintroduce `rsa`". rPGP verifies RSA signatures for
   # `cnm vetting bootstrap-pgp` (public keys only; see RUSTSEC-2023-0071 above).
   { crate = "rsa", wrappers = ["pgp"], reason = "RUSTSEC-2023-0071 (Marvin); only rPGP's verify-only path may pull it" },
-  # webauthn-rs 0.5 links OpenSSL for attestation parsing. Its 0.6 line drops
-  # it but is blocked (workspace Cargo.toml, `webauthn-rs`).
+  # webauthn-rs 0.5 links OpenSSL for COSE keys and attestation parsing. Its
+  # 0.6 line (0.6.2) drops it for RustCrypto via crypto-glue, but cannot verify
+  # Ed25519 / OKP COSE keys at all (crypto-glue has no ed25519), and the VTC's
+  # passkeys and the passkey install (`vtc/install/claim/passkey/start/0.1`
+  # offers EdDSA) need them; root Cargo.toml, `webauthn-rs`, has the detail.
+  # Only the two services link it: `vti-passkey` is webauthn-rs's one
+  # dependent, and `scripts/check-cli-no-openssl.sh` (ci.yml, `lockfile
+  # resolves`) fails if `pnm` or `cnm` reaches OpenSSL in a whole-workspace
+  # build. Ban it with no wrappers when webauthn-rs verifies Ed25519 without it.
   { crate = "openssl", wrappers = ["webauthn-rs-core", "webauthn-attestation-ca"], reason = "only webauthn-rs 0.5 may link OpenSSL; everything else uses aws-lc-rs" },
 ]
 # The skip list: every duplicate the graph (and the enclave proxy's graph)
@@ -414,9 +421,10 @@ skip = [
   { crate = "schemars_derive:<1", reason = "via schemars" },
   { crate = "serde_derive_internals:<0.30", reason = "via schemars_derive" },
 
-  # webauthn-rs 0.5 (the VTA's and VTC's passkeys): base64 0.21,
-  # x509-parser 0.16 and its asn1 / der stack, thiserror 1. Its 0.6 line is
-  # blocked (Cargo.toml has the detail); drops with it.
+  # webauthn-rs 0.5 (the VTA's and VTC's passkeys, through vti-passkey):
+  # base64 0.21, x509-parser 0.16 and its asn1 / der stack, thiserror 1. Its
+  # 0.6 line cannot verify Ed25519 (root Cargo.toml, `webauthn-rs`); drops
+  # when webauthn-rs moves.
   { crate = "asn1-rs:<0.7", reason = "via der-parser, oid-registry, x509-parser" },
   { crate = "asn1-rs-derive:<0.6", reason = "via asn1-rs" },
   { crate = "der-parser:<10", reason = "via webauthn-rs-core, x509-parser" },
