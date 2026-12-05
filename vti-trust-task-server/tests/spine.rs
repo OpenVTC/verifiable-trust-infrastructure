@@ -450,3 +450,198 @@ async fn the_https_route_serves_the_spine() {
     let answer: Value = serde_json::from_slice(&bytes).expect("JSON");
     assert_eq!(answer["proof"]["type"], "TestProof", "{answer}");
 }
+
+/// SEC-4254: a document whose `id` cannot key the duplicate-id record — here
+/// unsigned, so it takes the "no proof" branch — is refused `400
+/// malformedRequest` before the record is touched, and the next document is
+/// served as normal.
+#[tokio::test]
+async fn a_document_with_an_unusable_id_is_refused_before_the_record() {
+    let f = Fixture::new();
+    for bad in [
+        String::new(),
+        " ".to_string(),
+        "urn:uuid:a b".to_string(),
+        "urn:uuid:\n".to_string(),
+        "x".repeat(257),
+    ] {
+        let mut doc = unsigned(PING);
+        doc["id"] = json!(bad);
+        let (status, answer) = f.send(&ArrivalCtx::rest(), &doc).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}: {answer}");
+        assert_eq!(code(&answer), Some("malformedRequest"), "{answer}");
+        assert!(
+            answer.get("threadId").is_none_or(Value::is_null),
+            "the refusal does not echo the id: {answer}"
+        );
+    }
+    assert!(f.ids.is_empty(), "nothing was recorded");
+    assert_eq!(f.echo.runs.load(Ordering::SeqCst), 0);
+
+    let (status, answer) = f.send(&ArrivalCtx::rest(), &unsigned(PING)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(f.ids.len(), 1);
+}
+
+/// The same over messaging, for an unsigned public document the service runs
+/// anonymous: the "no proof" branch never reaches the record with a bad id.
+#[tokio::test]
+async fn an_unsigned_messaging_document_with_an_empty_id_never_reaches_the_record() {
+    let f = Fixture::new();
+    let mut doc = unsigned(PUBLIC_PING);
+    doc["id"] = json!("");
+    let body = serde_json::to_vec(&doc).expect("serialise");
+    let ctx = ArrivalCtx::didcomm("did:example:caller".into());
+    let out = f
+        .spine()
+        .accepting_unsigned_optional_over_messaging()
+        .receive(&ctx, &body)
+        .await;
+    assert_eq!(out.status, StatusCode::BAD_REQUEST);
+    assert!(f.ids.is_empty());
+    assert_eq!(f.echo.runs.load(Ordering::SeqCst), 0);
+}
+
+/// With the durable, store-backed record: an empty id leaves the store
+/// untouched and writable, and the service keeps answering.
+#[tokio::test]
+async fn an_empty_id_leaves_the_store_untouched_and_serving() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
+        data_dir: dir.path().to_path_buf(),
+    })
+    .expect("store");
+    let ks = store.keyspace("accepted_ids").expect("keyspace");
+    let ids = vti_trust_task_server::StoreAcceptedIds::new(ks.clone());
+    let f = Fixture::new();
+    let spine = || Spine::new(&f.policy, &f.verifier, &Hooks, &ids, &f.echo);
+
+    let mut doc = unsigned(PING);
+    doc["id"] = json!("");
+    let out = spine()
+        .receive(&ArrivalCtx::rest(), &serde_json::to_vec(&doc).unwrap())
+        .await;
+    assert_eq!(out.status, StatusCode::BAD_REQUEST);
+    assert!(ks.prefix_keys(Vec::<u8>::new()).await.unwrap().is_empty());
+
+    for _ in 0..2 {
+        let out = spine()
+            .receive(
+                &ArrivalCtx::rest(),
+                &serde_json::to_vec(&unsigned(PING)).unwrap(),
+            )
+            .await;
+        assert_eq!(out.status, StatusCode::OK);
+    }
+    ks.probe().await.expect("the store is healthy");
+}
+
+/// An unsigned document is charged by `BudgetCharge::charge_unsigned`; a
+/// refusal answers `unavailable` and spends neither the id nor a dispatch.
+#[tokio::test]
+async fn an_unsigned_document_is_charged_to_the_budget() {
+    use vti_trust_task_server::budget::{BudgetCharge, Refused, Scope};
+
+    struct NoStrangers;
+    #[async_trait::async_trait]
+    impl BudgetCharge for NoStrangers {
+        async fn charge_verified(&self, _: &str, _: &str) -> Result<(), Refused> {
+            Ok(())
+        }
+        async fn charge_unsigned(&self, _: &str) -> Result<(), Refused> {
+            Err(Refused {
+                scope: Scope::Unauthenticated,
+                retry_after: std::time::Duration::from_secs(1),
+            })
+        }
+    }
+
+    let f = Fixture::new();
+    let body = serde_json::to_vec(&unsigned(PING)).unwrap();
+    let out = f
+        .spine()
+        .with_budget(Some(&NoStrangers))
+        .receive(&ArrivalCtx::rest(), &body)
+        .await;
+    let answer: Value = serde_json::from_slice(&out.body).expect("JSON");
+    assert_eq!(code(&answer), Some("unavailable"), "{answer}");
+    assert!(f.ids.is_empty());
+    assert_eq!(f.echo.runs.load(Ordering::SeqCst), 0);
+}
+
+struct LimitedService(Fixture, Option<vti_trust_task_server::http::RequestLimit>);
+
+impl vti_trust_task_server::http::TrustTaskService for LimitedService {
+    fn spine(&self) -> Spine<'_> {
+        self.0.spine()
+    }
+    fn request_limit(&self) -> Option<vti_trust_task_server::http::RequestLimit> {
+        self.1
+    }
+}
+
+async fn post(app: &axum::Router, doc: &Value) -> axum::response::Response {
+    use tower::ServiceExt;
+    let request = axum::http::Request::post(vti_trust_task_server::http::TRUST_TASKS_PATH)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(serde_json::to_vec(doc).unwrap()))
+        .expect("request");
+    app.clone().oneshot(request).await.expect("response")
+}
+
+/// The HTTPS route refuses an unusable id `400` and goes on serving.
+#[tokio::test]
+async fn the_https_route_refuses_an_empty_id_and_keeps_serving() {
+    let app = vti_trust_task_server::http::routes(Arc::new(LimitedService(Fixture::new(), None)));
+    let mut doc = unsigned(PING);
+    doc["id"] = json!("");
+    assert_eq!(post(&app, &doc).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(post(&app, &unsigned(PING)).await.status(), StatusCode::OK);
+}
+
+/// The HTTPS route holds requests to the service's limit, refused with
+/// `Retry-After` before the spine runs.
+#[tokio::test]
+async fn the_https_route_holds_requests_to_the_limit() {
+    use std::num::NonZeroU32;
+    let one = NonZeroU32::new(1).unwrap();
+    let service = Arc::new(LimitedService(
+        Fixture::new(),
+        Some(vti_trust_task_server::http::RequestLimit {
+            per_sec: one,
+            burst: one,
+        }),
+    ));
+    let app = vti_trust_task_server::http::routes(service.clone());
+    assert_eq!(post(&app, &unsigned(PING)).await.status(), StatusCode::OK);
+    let refused = post(&app, &unsigned(PING)).await;
+    assert_ne!(refused.status(), StatusCode::OK);
+    assert!(
+        refused
+            .headers()
+            .contains_key(axum::http::header::RETRY_AFTER)
+    );
+    let bytes = http_body_util::BodyExt::collect(refused.into_body())
+        .await
+        .expect("body")
+        .to_bytes();
+    let answer: Value = serde_json::from_slice(&bytes).expect("JSON");
+    assert_eq!(code(&answer), Some("unavailable"), "{answer}");
+    assert_eq!(service.0.echo.runs.load(Ordering::SeqCst), 1);
+}
+
+/// The default is on, and generous.
+#[test]
+fn the_https_route_is_limited_by_default() {
+    use vti_trust_task_server::http::{RequestLimit, TrustTaskService};
+    struct Plain(Fixture);
+    impl TrustTaskService for Plain {
+        fn spine(&self) -> Spine<'_> {
+            self.0.spine()
+        }
+    }
+    assert_eq!(
+        Plain(Fixture::new()).request_limit(),
+        Some(RequestLimit::DEFAULT)
+    );
+}

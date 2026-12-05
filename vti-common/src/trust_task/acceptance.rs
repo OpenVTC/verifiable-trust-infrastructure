@@ -100,6 +100,30 @@ pub fn retain_until<P>(
     })
 }
 
+/// The longest document `id` a VTI node accepts, in bytes.
+///
+/// Trust Tasks SPEC §4.2.1 lets an `id` be any string unique to its producer —
+/// a UUID (RECOMMENDED, `urn:uuid:…` is 45 bytes), a URN, a DID URL, a content
+/// address. 256 bytes holds every one of those with room to spare, and keeps a
+/// caller-chosen value that becomes a store key (the accepted-id record,
+/// VTI-OPS-025) far inside the store's own key bound
+/// ([`crate::store::MAX_KEY_LEN`]).
+pub const MAX_DOCUMENT_ID_LEN: usize = 256;
+
+/// Is `id` usable as a Trust Task document identifier, and so as a key of the
+/// accepted-id record?
+///
+/// Non-empty, at most [`MAX_DOCUMENT_ID_LEN`] bytes, and printable ASCII with no
+/// whitespace or control characters. Every form the specification names —
+/// `urn:uuid:…`, other URNs, DID URLs (with path, query and fragment), a
+/// multibase content address — is written in that set; nothing outside it has
+/// a reason to be in an identifier, and an empty one panicked the store under
+/// a VTN node (SEC-4254). A document whose `id` fails this is refused as
+/// `malformedRequest` before anything keys a record by it.
+pub fn is_acceptable_document_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_DOCUMENT_ID_LEN && id.bytes().all(|b| b.is_ascii_graphic())
+}
+
 impl AcceptanceWindow {
     /// The freshness policy a consumer applying this window uses: its
     /// `max_age`, its skew and its expiry horizon. A node adds its own posture
@@ -210,6 +234,40 @@ impl AcceptanceWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SEC-4254: the identifier forms the specification names are accepted;
+    /// empty, oversized, whitespace and control characters are not.
+    #[test]
+    fn document_ids_are_held_to_a_usable_key() {
+        for ok in [
+            "urn:uuid:3fa85f64-5717-4562-b3fc-2c963f66afa6",
+            "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+            "urn:example:task:42",
+            "did:example:abc/tasks/1?v=2#task-1",
+            "did:webvh:QmScid:example.com%3A8443:alice#key-1",
+            "zQmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
+            "a",
+        ] {
+            assert!(is_acceptable_document_id(ok), "{ok}");
+        }
+        assert!(is_acceptable_document_id(&"x".repeat(MAX_DOCUMENT_ID_LEN)));
+
+        for bad in [
+            "",
+            " ",
+            "urn:uuid:a b",
+            "urn:uuid:a\tb",
+            "urn:uuid:\n",
+            "urn:uuid:\0",
+            "urn:uuid:\u{7f}",
+            "urn:uuid:é",
+        ] {
+            assert!(!is_acceptable_document_id(bad), "{bad:?}");
+        }
+        assert!(!is_acceptable_document_id(
+            &"x".repeat(MAX_DOCUMENT_ID_LEN + 1)
+        ));
+    }
 
     /// The VTI window is advertised exactly: ten minutes and sixty seconds are
     /// whole seconds, so rounding down loses nothing (VTI-TRN-047).

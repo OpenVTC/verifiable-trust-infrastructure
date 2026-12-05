@@ -202,6 +202,11 @@ impl StoreAcceptedIds {
         retain_until: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<Acceptance, AcceptedIdsError> {
+        // Before any key is formed from it: an empty or oversized key panics
+        // the store and poisons it for every later request (SEC-4254). The
+        // spine refuses such a document first; this holds for every other
+        // caller of the record.
+        crate::accepted::check_document_id(&doc.id)?;
         let digest = trust_tasks_rs::document_digest(doc)
             .map_err(|e| AcceptedIdsError::NotDigestible(e.to_string()))?;
         let retain_until =
@@ -800,5 +805,38 @@ mod tests {
             stored.retain_until,
             now + TimeDelta::seconds(FALLBACK_RETENTION_SECS)
         );
+    }
+
+    /// SEC-4254: an id that cannot key a record is refused before the store is
+    /// touched, as `malformedRequest`; the store keeps serving afterwards.
+    #[tokio::test]
+    async fn an_unusable_id_is_refused_before_the_store_is_touched() {
+        let (ids, ks, _dir) = ids().await;
+        let now = Utc::now();
+        let until = Some(now + TimeDelta::minutes(11));
+        for bad in [String::new(), " ".into(), "a\nb".into(), "x".repeat(257)] {
+            let refused = ids
+                .claim(&doc(&bad, serde_json::json!({})), until, now)
+                .await;
+            assert!(
+                matches!(refused, Err(AcceptedIdsError::InvalidId)),
+                "{bad:?}: {:?}",
+                refused.map(|_| ())
+            );
+            assert!(matches!(
+                AcceptedIdsError::InvalidId.reject_reason(),
+                trust_tasks_rs::RejectReason::MalformedRequest { .. }
+            ));
+        }
+        assert!(ks.prefix_keys(Vec::<u8>::new()).await.unwrap().is_empty());
+
+        let Ok(Acceptance::Fresh(claim)) = ids
+            .claim(&doc("req-ok", serde_json::json!({})), until, now)
+            .await
+        else {
+            panic!("a usable id is still claimed");
+        };
+        claim.completed(None).await;
+        ks.probe().await.expect("the store is healthy");
     }
 }
