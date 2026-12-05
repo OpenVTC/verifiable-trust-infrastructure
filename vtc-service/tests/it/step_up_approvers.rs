@@ -514,7 +514,7 @@ async fn a_dedicated_factor_supersedes_the_subjects_session_passkeys() {
     assert!(request.get("webauthn").is_none());
 
     // A passkey assertion over this challenge is not a gate it offered.
-    let options: webauthn_rs::prelude::RequestChallengeResponse = serde_json::from_value(json!({
+    let options: vti_passkey::webauthn::RequestChallengeResponse = serde_json::from_value(json!({
         "publicKey": {
             "challenge": request["challenge"],
             "rpId": "vtc.example.com",
@@ -580,8 +580,12 @@ async fn enrol_session_passkey(
     )
     .unwrap();
     let (cred, _) = authenticator.register(&ccr, RP_ORIGIN);
-    let passkey =
-        vtc_service::webauthn::finish_passkey_registration(&webauthn, &cred, &reg).unwrap();
+    let passkey = vtc_service::webauthn::finish_passkey_registration(
+        &webauthn,
+        &cred,
+        vti_webauthn::rp::ceremony::MemoryStore::taken(&reg),
+    )
+    .unwrap();
     let hex_id = hex::encode(<_ as AsRef<[u8]>>::as_ref(passkey.cred_id()));
     store_passkey_user(
         &vtc.state.passkey_ks,

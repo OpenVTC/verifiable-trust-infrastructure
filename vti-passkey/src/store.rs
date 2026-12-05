@@ -9,10 +9,21 @@
 //! webvh-common's storage relies on an atomic `take` (get + delete in
 //! one step) for race protection: a second concurrent finish-ceremony
 //! call must see `None` after the first has consumed the state. The
-//! helpers [`take`] / [`take_raw`] here are [`KeyspaceHandle::take_raw`],
+//! helpers `take` / `take_raw` here are [`KeyspaceHandle::take_raw`],
 //! which reads and deletes under the keyspace's write lock (the vsock
 //! store holds the key's lock across both), so of two racing calls
 //! exactly one sees `Some(_)`.
+//!
+//! ## A ceremony finishes only from state taken here
+//!
+//! Registration and assertion state is stored with
+//! [`store_registration_state`] / [`store_auth_state`] and finished only
+//! with [`finish_registration`] / [`finish_authentication`], which take it
+//! atomically, check its expiry and verify — no caller holds the state in
+//! between. The relying party accepts state only as a
+//! [`Taken`], so finishing from a copy
+//! that is still stored does not compile. A host keeping ceremony state in
+//! a record of its own takes it through [`KeyspaceCeremonies`].
 //!
 //! ## In-flight ceremony state is short-lived and bounded
 //!
@@ -41,7 +52,14 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use webauthn_rs::prelude::*;
+
+use crate::webauthn::ceremony::{
+    self, AuthenticationCeremony, Ceremony, CeremonyStore, RegistrationCeremony, TakeError, Taken,
+};
+use crate::webauthn::{
+    AuthenticationResult, Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
+    RegisterPublicKeyCredential, RelyingParty, WebauthnError,
+};
 
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
@@ -265,6 +283,130 @@ pub async fn take_pending<V: DeserializeOwned>(
         return Ok(None);
     }
     Ok(Some(row.value))
+}
+
+/// A keyspace as a [`CeremonyStore`]: its take is
+/// [`KeyspaceHandle::take_raw`], atomic across every process sharing the
+/// store. For a host keeping ceremony state in a record of its own shape.
+#[derive(Clone, Copy)]
+pub struct KeyspaceCeremonies<'a>(pub &'a KeyspaceHandle);
+
+impl CeremonyStore for KeyspaceCeremonies<'_> {
+    type Error = AppError;
+
+    fn take(
+        &self,
+        key: &[u8],
+    ) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, AppError>> + Send {
+        self.0.take_raw(key.to_vec())
+    }
+}
+
+impl<T: DeserializeOwned> Ceremony for Pending<T> {
+    fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+}
+
+impl RegistrationCeremony for Pending<PasskeyRegistration> {
+    fn registration(&self) -> &PasskeyRegistration {
+        &self.value
+    }
+}
+
+impl AuthenticationCeremony for Pending<PasskeyAuthentication> {
+    fn authentication(&self) -> Option<&PasskeyAuthentication> {
+        Some(&self.value)
+    }
+}
+
+/// Why a ceremony stored here did not finish.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CeremonyFailure<S> {
+    /// No ceremony with this id: never started, already finished (or
+    /// failed), or lapsed. Whichever, there is none now.
+    #[error("no passkey ceremony in progress with this id")]
+    NotFound,
+    /// The response did not verify. The ceremony is spent; `state` is
+    /// returned so a host may park it again for a retry, as a new ceremony
+    /// under a key of its choosing.
+    #[error("the passkey response did not verify: {error}")]
+    Rejected {
+        /// Why.
+        error: WebauthnError,
+        /// The spent ceremony's state.
+        state: S,
+    },
+    /// The store failed.
+    #[error(transparent)]
+    Store(AppError),
+}
+
+/// Take a state row and drop its owner index row.
+async fn take_state<T>(
+    ks: &KeyspaceHandle,
+    key: String,
+) -> Result<Option<Taken<Pending<T>>>, AppError>
+where
+    Pending<T>: Ceremony,
+{
+    match ceremony::take::<Pending<T>, _>(&KeyspaceCeremonies(ks), key.as_bytes()).await {
+        Ok(taken) => {
+            ks.remove(owner_index_key(taken.record().owner.as_deref(), &key))
+                .await?;
+            Ok(Some(taken))
+        }
+        // The owner index row of a lapsed or unreadable state lapses with it
+        // and is swept.
+        Err(TakeError::NotFound | TakeError::Expired) => Ok(None),
+        Err(TakeError::Unreadable(e)) => {
+            tracing::warn!(error = %e, "discarding an unreadable passkey ceremony row");
+            Ok(None)
+        }
+        Err(TakeError::Store(e)) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Finish the registration stored under `id` ([`store_registration_state`]):
+/// its state is taken atomically, so of two finishes of one ceremony exactly
+/// one verifies, and none can follow. The ceremony is spent whatever the
+/// outcome.
+pub async fn finish_registration(
+    rp: &RelyingParty,
+    ks: &KeyspaceHandle,
+    id: &str,
+    credential: &RegisterPublicKeyCredential,
+) -> Result<Passkey, CeremonyFailure<PasskeyRegistration>> {
+    let taken = take_state::<PasskeyRegistration>(ks, registration_state_key(id))
+        .await
+        .map_err(CeremonyFailure::Store)?
+        .ok_or(CeremonyFailure::NotFound)?;
+    let done = rp.finish_registration(taken, credential);
+    done.result.map_err(|error| CeremonyFailure::Rejected {
+        error,
+        state: done.record.value,
+    })
+}
+
+/// Finish the assertion ceremony stored under `id` ([`store_auth_state`]),
+/// as [`finish_registration`] does a registration.
+pub async fn finish_authentication(
+    rp: &RelyingParty,
+    ks: &KeyspaceHandle,
+    id: &str,
+    credential: &PublicKeyCredential,
+) -> Result<AuthenticationResult, CeremonyFailure<PasskeyAuthentication>> {
+    let taken = take_state::<PasskeyAuthentication>(ks, auth_state_key(id))
+        .await
+        .map_err(CeremonyFailure::Store)?
+        .ok_or(CeremonyFailure::NotFound)?;
+    let done = rp.finish_authentication(taken, credential);
+    done.result.map_err(|error| CeremonyFailure::Rejected {
+        error,
+        state: done.record.value,
+    })
 }
 
 /// Read the ceremony row at `key` without consuming it. `None` when there
@@ -521,15 +663,6 @@ pub async fn store_registration_state(
     store_ceremony_state(ks, registration_state_key(id), owner, state).await
 }
 
-/// Take a registration ceremony's state. `None` if absent, already taken,
-/// or lapsed.
-pub async fn take_registration_state(
-    ks: &KeyspaceHandle,
-    id: &str,
-) -> Result<Option<PasskeyRegistration>, AppError> {
-    take_pending(ks, registration_state_key(id)).await
-}
-
 // ---------------------------------------------------------------------------
 // Authentication state (in-flight WebAuthn ceremony state)
 // ---------------------------------------------------------------------------
@@ -543,15 +676,6 @@ pub async fn store_auth_state(
     state: &PasskeyAuthentication,
 ) -> Result<(), AppError> {
     store_ceremony_state(ks, auth_state_key(id), owner, state).await
-}
-
-/// Take an assertion ceremony's state. `None` if absent, already taken,
-/// or lapsed.
-pub async fn take_auth_state(
-    ks: &KeyspaceHandle,
-    id: &str,
-) -> Result<Option<PasskeyAuthentication>, AppError> {
-    take_pending(ks, auth_state_key(id)).await
 }
 
 /// Record that this assertion ceremony is a step-up for a specific session.
@@ -696,6 +820,33 @@ pub async fn store_credential_mapping(
     let mapping = CredentialMapping { user_uuid };
     ks.insert(credential_mapping_key(cred_id_hex), &mapping)
         .await
+}
+
+/// Whether `cred_id_hex` is already bound to a credential in any of
+/// `keyspaces`.
+///
+/// WebAuthn L3 §7.1 step 26: a relying party must refuse to register a
+/// credential id it already has. The relying party cannot do this itself —
+/// it holds no storage — so **every registration site calls this, across
+/// every keyspace holding credentials of this relying party**, before it
+/// binds the new credential. Credential ids are public (an authentication
+/// start lists them in `allowCredentials`), so without the check a user can
+/// register a credential under someone else's id and take over its
+/// id → user mapping.
+pub async fn credential_registered(
+    keyspaces: &[&KeyspaceHandle],
+    cred_id_hex: &str,
+) -> Result<bool, AppError> {
+    for ks in keyspaces {
+        if ks
+            .get_raw(credential_mapping_key(cred_id_hex))
+            .await?
+            .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Collect every stored passkey for discoverable-credential login.
@@ -1134,5 +1285,166 @@ mod tests {
         let b = owner_index_key(Some("did:web:a.example:x"), "pk_auth:1");
         assert!(!b.starts_with(&a));
         assert_ne!(owner_prefix(None), owner_prefix(Some("anon")));
+    }
+
+    // ── Compatibility with rows written before `vti_webauthn::rp` ──────
+
+    /// A `pk_user:` row as `webauthn-rs` 0.5.5 wrote it (captured from that
+    /// code; see `vti-webauthn/tests/fixtures/webauthn-rs-0.5.5/`), and an
+    /// assertion it accepted against that credential.
+    const LEGACY_USER_ROW: &str = r#"{"user_uuid":"6f1e9b0e-4c7a-4f8e-9a51-1f3a2b4c5d6e","did":"did:key:z6MkLegacy","display_name":"did:key:z6MkLegacy","credentials":[{"cred":{"cred_id":"oaGhoaGhoaGhoaGhoaGhoQ","cred":{"type_":"EDDSA","key":{"EC_OKP":{"curve":"ED25519","x":"1UIH2hlJd9z0atv-wrwudbUtWopCGE_t_cAAJPDj6No"}}},"counter":0,"transports":null,"user_verified":true,"backup_eligible":false,"backup_state":false,"registration_policy":"required","extensions":{"cred_protect":"Ignored","hmac_create_secret":"NotRequested","appid":"NotRequested","cred_props":"Ignored"},"attestation":{"data":"None","metadata":"None"},"attestation_format":"none"}}]}"#;
+    const LEGACY_CHALLENGE: &str = "FSdh-jNnrQ96nBkjPqjQEHjyCm2JiJS58nk7mvdjLEc";
+    const LEGACY_ASSERTION: &str = r#"{"id":"oaGhoaGhoaGhoaGhoaGhoQ","rawId":"oaGhoaGhoaGhoaGhoaGhoQ","response":{"authenticatorData":"VduyfkyGrjhV4Fi0rr9tv9CeKc5GRQxGYYQgM1-gP3QFAAAABw","clientDataJSON":"eyJjaGFsbGVuZ2UiOiJGU2RoLWpObnJROTZuQmtqUHFqUUVIanlDbTJKaUpTNThuazdtdmRqTEVjIiwiY3Jvc3NPcmlnaW4iOmZhbHNlLCJvcmlnaW4iOiJodHRwczovL3Z0Yy5leGFtcGxlLmNvbSIsInR5cGUiOiJ3ZWJhdXRobi5nZXQifQ","signature":"lgfK3bp0lynbwwgQJlkQGALo-uQQ5YjFK66P4no2FmEyye0hejM6lyVnEtQTs9TV3UEWdtC1O4dJFekwQ6DGBg"},"type":"public-key"}"#;
+
+    /// A passkey user stored before the upgrade loads through every lookup,
+    /// its credential still verifies, and the record written back after the
+    /// sign-in keeps the stored shape.
+    #[tokio::test]
+    async fn a_user_stored_before_the_upgrade_still_signs_in() {
+        use crate::webauthn::{Base64UrlData, PublicKeyCredential};
+        let (ks, _dir) = temp_ks();
+        let uuid = Uuid::parse_str("6f1e9b0e-4c7a-4f8e-9a51-1f3a2b4c5d6e").unwrap();
+        ks.insert_raw(passkey_user_key(&uuid), LEGACY_USER_ROW.as_bytes().to_vec())
+            .await
+            .unwrap();
+        store_credential_mapping(&ks, "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", uuid)
+            .await
+            .unwrap();
+
+        let mut user = get_passkey_user_by_cred(&ks, "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")
+            .await
+            .unwrap()
+            .expect("legacy row loads");
+        assert_eq!(user.did, "did:key:z6MkLegacy");
+        assert!(
+            get_passkey_user_by_did(&ks, "did:key:z6MkLegacy")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let all = get_all_passkeys(&ks).await.unwrap();
+        assert_eq!(all.len(), 1);
+
+        let rp = crate::build_webauthn("https://vtc.example.com").unwrap();
+        let challenge: Base64UrlData =
+            serde_json::from_value(serde_json::json!(LEGACY_CHALLENGE)).unwrap();
+        let (_, state) = rp.start_passkey_authentication_with_challenge(&all, &challenge);
+        let cred: PublicKeyCredential = serde_json::from_str(LEGACY_ASSERTION).unwrap();
+        let result = rp
+            .finish_authentication(crate::webauthn::ceremony::MemoryStore::taken(&state), &cred)
+            .result
+            .expect("verifies");
+        assert_eq!(result.counter(), 7);
+        for c in &mut user.credentials {
+            c.update_credential(&result);
+        }
+        store_passkey_user(&ks, &user).await.unwrap();
+
+        let raw = ks.get_raw(passkey_user_key(&uuid)).await.unwrap().unwrap();
+        let mut want: serde_json::Value = serde_json::from_str(LEGACY_USER_ROW).unwrap();
+        want["credentials"][0]["cred"]["counter"] = serde_json::json!(7);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&raw).unwrap(),
+            want
+        );
+    }
+
+    /// A ceremony state written before the upgrade is still taken and read.
+    #[tokio::test]
+    async fn a_ceremony_state_from_before_the_upgrade_is_read() {
+        let (ks, _dir) = temp_ks();
+        let legacy = serde_json::json!({ "rs": {
+            "allow_synchronised_authenticators": true, "authenticator_attachment": null,
+            "challenge": "kVv6fFn-UydxlGAKWwuasjUewHp1wHteQ93q13fNBtU",
+            "credential_algorithms": ["ES256", "RS256", "EDDSA"], "exclude_credentials": [],
+            "extensions": {}, "policy": "required", "require_resident_key": false } });
+        let row = serde_json::json!({ "expiresAt": now_secs() + 60, "value": legacy });
+        ks.insert_raw(
+            registration_state_key("r1"),
+            serde_json::to_vec(&row).unwrap(),
+        )
+        .await
+        .unwrap();
+        let st = take_state::<PasskeyRegistration>(&ks, registration_state_key("r1"))
+            .await
+            .unwrap()
+            .expect("read");
+        assert_eq!(st.record().value.algorithms().len(), 3);
+    }
+
+    /// The legacy sign-in ceremony, stored as a host stores it.
+    async fn stored_legacy_ceremony(ks: &KeyspaceHandle, id: &str) -> PublicKeyCredential {
+        use crate::webauthn::Base64UrlData;
+        let uuid = Uuid::parse_str("6f1e9b0e-4c7a-4f8e-9a51-1f3a2b4c5d6e").unwrap();
+        ks.insert_raw(passkey_user_key(&uuid), LEGACY_USER_ROW.as_bytes().to_vec())
+            .await
+            .unwrap();
+        let all = get_all_passkeys(ks).await.unwrap();
+        let rp = crate::build_webauthn("https://vtc.example.com").unwrap();
+        let challenge: Base64UrlData =
+            serde_json::from_value(serde_json::json!(LEGACY_CHALLENGE)).unwrap();
+        let (_, state) = rp.start_passkey_authentication_with_challenge(&all, &challenge);
+        store_auth_state(ks, id, Some("did:key:z6MkLegacy"), &state)
+            .await
+            .unwrap();
+        serde_json::from_str(LEGACY_ASSERTION).unwrap()
+    }
+
+    /// A finished ceremony cannot be finished again: its state was taken.
+    #[tokio::test]
+    async fn replaying_a_finished_ceremony_fails() {
+        let (ks, _dir) = temp_ks();
+        let cred = stored_legacy_ceremony(&ks, "a1").await;
+        let rp = crate::build_webauthn("https://vtc.example.com").unwrap();
+        finish_authentication(&rp, &ks, "a1", &cred).await.unwrap();
+        assert!(matches!(
+            finish_authentication(&rp, &ks, "a1", &cred).await,
+            Err(CeremonyFailure::NotFound)
+        ));
+        // Its owner index row went with it.
+        assert_eq!(
+            count_prefix(&ks, &owner_prefix(Some("did:key:z6MkLegacy")))
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    /// Two finishes of one ceremony racing: exactly one succeeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn of_concurrent_finishes_exactly_one_succeeds() {
+        let (ks, _dir) = temp_ks();
+        let cred = stored_legacy_ceremony(&ks, "a2").await;
+        let rp = std::sync::Arc::new(crate::build_webauthn("https://vtc.example.com").unwrap());
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let (ks, rp, cred, barrier) =
+                    (ks.clone(), rp.clone(), cred.clone(), barrier.clone());
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    finish_authentication(&rp, &ks, "a2", &cred).await.is_ok()
+                })
+            })
+            .collect();
+        let mut ok = 0;
+        for t in tasks {
+            ok += usize::from(t.await.unwrap());
+        }
+        assert_eq!(ok, 1);
+    }
+
+    /// §7.1 step 26: a credential id bound in any keyspace is registered.
+    #[tokio::test]
+    async fn a_credential_id_bound_in_any_keyspace_is_registered() {
+        let (a, _da) = temp_ks();
+        let (b, _db) = temp_ks();
+        assert!(!credential_registered(&[&a, &b], "abcd").await.unwrap());
+        store_credential_mapping(&b, "abcd", Uuid::new_v4())
+            .await
+            .unwrap();
+        assert!(credential_registered(&[&a, &b], "abcd").await.unwrap());
+        assert!(!credential_registered(&[&a], "abcd").await.unwrap());
+        assert!(!credential_registered(&[&a, &b], "abce").await.unwrap());
     }
 }

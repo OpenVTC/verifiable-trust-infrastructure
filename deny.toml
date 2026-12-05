@@ -10,7 +10,7 @@
 #
 #   advisories  every ignore states the attack surface, why it does not apply
 #               to our workloads, and the upstream condition that drops it.
-#   bans        no `rsa` or `openssl` beyond the one dependent each is allowed,
+#   bans        no `openssl`, no `rsa` beyond the one dependent allowed it,
 #               no wildcard requirements, and no second version of a crate
 #               without an entry in `skip` saying where it comes from.
 #   sources     crates.io only: no git dependency, no other registry.
@@ -307,16 +307,13 @@ deny = [
   # CLAUDE.md: "Don't reintroduce `rsa`". rPGP verifies RSA signatures for
   # `cnm vetting bootstrap-pgp` (public keys only; see RUSTSEC-2023-0071 above).
   { crate = "rsa", wrappers = ["pgp"], reason = "RUSTSEC-2023-0071 (Marvin); only rPGP's verify-only path may pull it" },
-  # webauthn-rs 0.5 links OpenSSL for COSE keys and attestation parsing. Its
-  # 0.6 line (0.6.2) drops it for RustCrypto via crypto-glue, but cannot verify
-  # Ed25519 / OKP COSE keys at all (crypto-glue has no ed25519), and the VTC's
-  # passkeys and the passkey install (`vtc/install/claim/passkey/start/0.1`
-  # offers EdDSA) need them; root Cargo.toml, `webauthn-rs`, has the detail.
-  # Only the two services link it: `vti-passkey` is webauthn-rs's one
-  # dependent, and `scripts/check-cli-no-openssl.sh` (ci.yml, `lockfile
-  # resolves`) fails if `pnm` or `cnm` reaches OpenSSL in a whole-workspace
-  # build. Ban it with no wrappers when webauthn-rs verifies Ed25519 without it.
-  { crate = "openssl", wrappers = ["webauthn-rs-core", "webauthn-attestation-ca"], reason = "only webauthn-rs 0.5 may link OpenSSL; everything else uses aws-lc-rs" },
+  # The workspace policy is rustls / aws-lc-rs. The last OpenSSL user was
+  # webauthn-rs 0.5 (the VTA's and VTC's passkeys), replaced by our own relying
+  # party, `vti_webauthn::rp`; `scripts/check-cli-no-openssl.sh` (ci.yml,
+  # `lockfile resolves`) also fails if a CLI or a service reaches it.
+  { crate = "openssl", reason = "the workspace uses rustls / aws-lc-rs; nothing may link OpenSSL" },
+  { crate = "openssl-sys", reason = "the workspace uses rustls / aws-lc-rs; nothing may link OpenSSL" },
+  { crate = "native-tls", reason = "OpenSSL on Linux; the workspace uses rustls" },
 ]
 # The skip list: every duplicate the graph (and the enclave proxy's graph)
 # carried when `multiple-versions = "deny"` was turned on, grouped by cause.
@@ -396,7 +393,7 @@ skip = [
   # rand_chacha / getrandom lines. rand 0.8 is a direct dependency of
   # `vti-vetting-pcs`, `vti-voting` and `cnm-cli` (dev) because arkworks and
   # rPGP take its traits (dependabot.yml has the detail); 0.9 comes from
-  # governor, metrics-util, tungstenite 0.29 and webauthn-rs-core. getrandom
+  # governor, metrics-util and tungstenite 0.29. getrandom
   # 0.2 is ring's, jsonwebtoken's and `vti-rooms`' wasm32 shim; 0.3 is
   # jsonschema's, tempfile's and governor's.
   { crate = "rand:<0.10", reason = "via ark-std, cnm-cli, num-bigint-dig, pgp, …" },
@@ -421,18 +418,9 @@ skip = [
   { crate = "schemars_derive:<1", reason = "via schemars" },
   { crate = "serde_derive_internals:<0.30", reason = "via schemars_derive" },
 
-  # webauthn-rs 0.5 (the VTA's and VTC's passkeys, through vti-passkey):
-  # base64 0.21, x509-parser 0.16 and its asn1 / der stack, thiserror 1. Its
-  # 0.6 line cannot verify Ed25519 (root Cargo.toml, `webauthn-rs`); drops
-  # when webauthn-rs moves.
-  { crate = "asn1-rs:<0.7", reason = "via der-parser, oid-registry, x509-parser" },
-  { crate = "asn1-rs-derive:<0.6", reason = "via asn1-rs" },
-  { crate = "der-parser:<10", reason = "via webauthn-rs-core, x509-parser" },
-  { crate = "oid-registry:<0.8", reason = "via x509-parser" },
-  { crate = "x509-parser:<0.18", reason = "via webauthn-rs-core" },
-  { crate = "thiserror:<2", reason = "via asn1-rs, rustify, webauthn-rs-core, x509-parser" },
+  # thiserror 1 beside the workspace's 2, from the Vault client.
+  { crate = "thiserror:<2", reason = "via rustify" },
   { crate = "thiserror-impl:<2", reason = "via thiserror" },
-  { crate = "pastey:<0.2", reason = "via base64urlsafedata" },
 
   # The HTTP stack one minor behind in places: axum 0.8 brings
   # tokio-tungstenite / tungstenite 0.29 (the messaging SDK is on 0.30), and
@@ -441,7 +429,7 @@ skip = [
   { crate = "tokio-tungstenite:<0.30", reason = "via axum" },
   { crate = "tungstenite:<0.30", reason = "via tokio-tungstenite" },
   { crate = "tower-http:<0.7", reason = "via reqwest" },
-  { crate = "base64:<0.23", reason = "via base64urlsafedata, webauthn-rs-core, webauthn-rs-proto, axum, …" },
+  { crate = "base64:<0.23", reason = "via axum, …" },
 
   # Build-time only: proc-macro and bindgen dependencies (syn 1 and 2 beside 3,
   # darling, synstructure, convert_case, itertools, shlex). Nothing links into

@@ -173,6 +173,36 @@ pub fn cose_key_to_multikey(cose_bytes: &[u8]) -> Result<(i64, String), Multikey
     }
 }
 
+/// The multikey of a credential the relying party has **verified** — the
+/// only source a published passkey VM's key may come from. `(cose_alg,
+/// multikey)`; RS256 and any other key a multikey here cannot name is
+/// [`MultikeyError::UnsupportedAlg`].
+pub fn passkey_to_multikey(passkey: &vti_passkey::Passkey) -> Result<(i64, String), MultikeyError> {
+    use vti_passkey::webauthn::CoseKey;
+    if let Some(key) = passkey.public_key() {
+        key.validate()
+            .map_err(|e| MultikeyError::Malformed(format!("credential key: {e}")))?;
+    }
+    match passkey.public_key() {
+        Some(CoseKey::Ed25519 { x }) => {
+            Ok((COSE_ALG_EDDSA, encode_multikey(MULTICODEC_ED25519_PUB, x)))
+        }
+        Some(CoseKey::P256 { x, y }) => {
+            let mut compressed = Vec::with_capacity(33);
+            compressed.push(if (y[31] & 1) == 0 { 0x02 } else { 0x03 });
+            compressed.extend_from_slice(x);
+            Ok((
+                COSE_ALG_ES256,
+                encode_multikey(MULTICODEC_P256_PUB, &compressed),
+            ))
+        }
+        Some(k) => Err(MultikeyError::UnsupportedAlg(k.algorithm().id())),
+        None => Err(MultikeyError::Malformed(
+            "the credential's key is not one this service reads".into(),
+        )),
+    }
+}
+
 /// `multibase(base58btc, varint(multicodec) || key_bytes)`.
 fn encode_multikey(multicodec: u64, key_bytes: &[u8]) -> String {
     let mut buf = encode_varint(multicodec);

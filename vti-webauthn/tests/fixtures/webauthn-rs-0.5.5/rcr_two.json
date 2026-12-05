@@ -1,0 +1,18 @@
+{
+  "publicKey": {
+    "allowCredentials": [
+      {
+        "id": "4eHh4eHh4eHh4eHh4eHh4Q",
+        "type": "public-key"
+      },
+      {
+        "id": "4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uI",
+        "type": "public-key"
+      }
+    ],
+    "challenge": "TrZdR7powPUMBbpY2jlpoFehQsAymwDeVq0sN-i9U34",
+    "rpId": "vtc.example.com",
+    "timeout": 300000,
+    "userVerification": "required"
+  }
+}

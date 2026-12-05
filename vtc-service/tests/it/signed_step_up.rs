@@ -22,8 +22,8 @@ use tower::ServiceExt;
 use uuid::Uuid;
 use vti_passkey::build_webauthn;
 use vti_passkey::store::{PasskeyUser, store_credential_mapping, store_passkey_user};
+use vti_passkey::webauthn::{PublicKeyCredential, RequestChallengeResponse};
 use vti_rooms_dtg::test_support::Party;
-use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse};
 
 use vtc_service::acl::{VtcAclEntry, VtcRole, get_acl_entry, store_acl_entry};
 use vtc_service::test_support::{TEST_VTC_DID, TestVtc};
@@ -104,8 +104,12 @@ async fn enrol_passkey(fix: &mut Fixture, did: &str) {
     )
     .unwrap();
     let (cred, _) = fix.authenticator.register(&ccr, RP_ORIGIN);
-    let passkey =
-        vtc_service::webauthn::finish_passkey_registration(&webauthn, &cred, &reg_state).unwrap();
+    let passkey = vtc_service::webauthn::finish_passkey_registration(
+        &webauthn,
+        &cred,
+        vti_webauthn::rp::ceremony::MemoryStore::taken(&reg_state),
+    )
+    .unwrap();
     let cred_hex = hex::encode(<_ as AsRef<[u8]>>::as_ref(passkey.cred_id()));
     let ks = &fix.vtc.state.passkey_ks;
     store_passkey_user(
@@ -176,17 +180,17 @@ fn step_up_request(refusal: &Value) -> Value {
     req
 }
 
-/// The WebAuthn options as webauthn-rs's `{publicKey: …}` wrapper, which the
+/// The WebAuthn options as the relying party's `{publicKey: …}` wrapper, which the
 /// soft authenticator reads — the re-wrap a browser client does.
 fn options(request: &Value) -> RequestChallengeResponse {
     let mut inner = request["webauthn"].clone();
-    // Members the published component leaves optional and webauthn-rs's
+    // Members the published component leaves optional and the relying party's
     // struct does not.
     inner["timeout"] = inner.get("timeout").cloned().unwrap_or(json!(60000));
     serde_json::from_value(json!({ "publicKey": inner })).expect("options re-wrap")
 }
 
-/// The published `AssertionResponse` for a webauthn-rs credential.
+/// The published `AssertionResponse` for a relying-party credential.
 fn assertion(cred: &PublicKeyCredential) -> Value {
     let v = serde_json::to_value(cred).unwrap();
     let mut response = json!({

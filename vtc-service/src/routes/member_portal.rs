@@ -29,10 +29,11 @@ use vtc_audit::{AuditEvent, MemberPasskeyData};
 use vti_common::auth::session::{
     Session, SessionState, delete_session, now_epoch, store_refresh_index, store_session,
 };
+use vti_passkey::store::{CeremonyFailure, finish_authentication, finish_registration};
 use vti_passkey::store::{
     PasskeyUser, get_all_passkeys, get_passkey_user_by_cred, get_passkey_user_by_did, get_pending,
     store_auth_state, store_credential_mapping, store_passkey_user, store_pending,
-    store_registration_state, take_auth_state, take_registration_state,
+    store_registration_state,
 };
 use vti_specs::auth::refresh::v0_2 as refresh_spec;
 
@@ -429,7 +430,7 @@ async fn load_meta(state: &AppState, did: &str) -> Result<PasskeyMeta, AppError>
         .unwrap_or_default())
 }
 
-fn require_webauthn(state: &AppState) -> Result<&webauthn_rs::prelude::Webauthn, AppError> {
+fn require_webauthn(state: &AppState) -> Result<&vti_passkey::RelyingParty, AppError> {
     state
         .webauthn
         .as_deref()
@@ -475,7 +476,7 @@ pub async fn list_passkeys(
 pub struct RegisterStartResponse {
     pub registration_id: String,
     /// For `navigator.credentials.create({ publicKey: … })`.
-    pub options: webauthn_rs_proto::PublicKeyCredentialCreationOptions,
+    pub options: vti_passkey::webauthn::PublicKeyCredentialCreationOptions,
 }
 
 /// `POST /v1/member/passkeys/register/start` — wallet-proven sessions only
@@ -523,7 +524,7 @@ pub async fn register_start(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RegisterFinishRequest {
     pub registration_id: String,
-    pub credential: webauthn_rs::prelude::RegisterPublicKeyCredential,
+    pub credential: vti_passkey::webauthn::RegisterPublicKeyCredential,
     #[serde(default)]
     pub label: Option<String>,
 }
@@ -553,11 +554,30 @@ pub async fn register_finish(
         ));
     }
     state.member_passkey_ks.remove(pin_key).await?;
-    let reg_state = take_registration_state(&state.member_passkey_ks, &req.registration_id)
-        .await?
-        .ok_or_else(|| AppError::Unauthorized("no registration in progress".into()))?;
-    let passkey =
-        crate::webauthn::finish_passkey_registration(webauthn, &req.credential, &reg_state)?;
+    // Taken atomically by the finish: the ceremony finishes at most once.
+    let passkey = match finish_registration(
+        webauthn,
+        &state.member_passkey_ks,
+        &req.registration_id,
+        &req.credential,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(CeremonyFailure::Rejected { error, .. }) => {
+            return Err(AppError::Authentication(format!(
+                "passkey registration failed: {error}"
+            )));
+        }
+        Err(CeremonyFailure::Store(e)) => return Err(e),
+        Err(_) => return Err(AppError::Unauthorized("no registration in progress".into())),
+    };
+    // WebAuthn L3 §7.1 step 26: one credential id, one credential.
+    if crate::webauthn::credential_id_taken(&state, &passkey).await? {
+        return Err(AppError::Conflict(
+            "that credential is already registered with this community".into(),
+        ));
+    }
     let credential_id = hex::encode(<_ as AsRef<[u8]>>::as_ref(passkey.cred_id()));
 
     let mut user = get_passkey_user_by_did(&state.member_passkey_ks, &auth.did)
@@ -626,7 +646,7 @@ pub async fn remove_passkey(
 pub struct PasskeyLoginStartResponse {
     pub auth_id: String,
     /// For `navigator.credentials.get({ publicKey: … })`.
-    pub options: webauthn_rs_proto::PublicKeyCredentialRequestOptions,
+    pub options: vti_passkey::webauthn::PublicKeyCredentialRequestOptions,
 }
 
 /// `POST /v1/member/passkey-login/start` — a discoverable challenge across
@@ -656,7 +676,7 @@ pub async fn passkey_login_start(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PasskeyLoginFinishRequest {
     pub auth_id: String,
-    pub credential: webauthn_rs::prelude::PublicKeyCredential,
+    pub credential: vti_passkey::webauthn::PublicKeyCredential,
 }
 
 /// `POST /v1/member/passkey-login/finish` — verify, re-check active
@@ -666,15 +686,26 @@ pub async fn passkey_login_finish(
     Json(req): Json<PasskeyLoginFinishRequest>,
 ) -> Result<Response, AppError> {
     let webauthn = require_webauthn(&state)?;
-    let auth_state = take_auth_state(&state.member_passkey_ks, &req.auth_id)
-        .await?
-        .ok_or_else(|| AppError::Authentication("sign-in expired; try again".into()))?;
-    let result = webauthn
-        .finish_passkey_authentication(&req.credential, &auth_state)
-        .map_err(|e| {
-            warn!(error = %e, "member passkey authentication failed");
-            AppError::Authentication("passkey sign-in failed".into())
-        })?;
+    let result = match finish_authentication(
+        webauthn,
+        &state.member_passkey_ks,
+        &req.auth_id,
+        &req.credential,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(CeremonyFailure::Rejected { error, .. }) => {
+            warn!(error = %error, "member passkey authentication failed");
+            return Err(AppError::Authentication("passkey sign-in failed".into()));
+        }
+        Err(CeremonyFailure::Store(e)) => return Err(e),
+        Err(_) => {
+            return Err(AppError::Authentication(
+                "sign-in expired; try again".into(),
+            ));
+        }
+    };
     let cred_id = hex::encode(result.cred_id());
     let mut user = get_passkey_user_by_cred(&state.member_passkey_ks, &cred_id)
         .await?

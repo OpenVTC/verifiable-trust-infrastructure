@@ -32,7 +32,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
-use webauthn_rs::prelude::CreationChallengeResponse;
+use vti_passkey::webauthn::CreationChallengeResponse;
 
 use vtc_service::install::{
     InstallTokenSigner, InstallTokenState, InstallTokenStore, InvitedAuthority, mint_install_token,
@@ -951,4 +951,109 @@ async fn the_claim_finish_task_answers_with_the_codes_its_spec_declares() {
 /// witness scan looks for this exact call name.
 fn tt_error_code(payload: &Value) -> Option<&str> {
     payload["code"].as_str()
+}
+
+/// A finish refused after its registration verified has spent the ceremony:
+/// the same registration, now with a valid assertion, does not finish — the
+/// installer starts again. Neither the registration nor the assertion
+/// challenge can be finished twice.
+#[tokio::test]
+async fn a_spent_install_ceremony_cannot_be_finished_again() {
+    let fix = build_fixture(Some(RP_ORIGIN), true).await;
+    let (token, jti) = mint_token_and_record(&fix, 600).await;
+    let (status, start) = post_json(&fix, START_TASK, json!({ "installToken": token })).await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    let mut authenticator = SoftEd25519Authenticator::new();
+    let (register_cred, _) = authenticator.register(&parse_ccr(&start), RP_ORIGIN);
+    let bad = json!({ "id": "AAAA", "rawId": "AAAA", "type": "public-key",
+                      "response": { "authenticatorData": "AA", "clientDataJSON": "AA",
+                                    "signature": "AA" } });
+    let (status, payload) = post_json(
+        &fix,
+        FINISH_TASK,
+        json!({
+            "installToken": token,
+            "registrationId": jti.to_string(),
+            "webauthnResponse": register_cred,
+            "webauthnAssertion": bad,
+        }),
+    )
+    .await;
+    assert_eq!(status, REJECTED, "{payload}");
+    assert_eq!(
+        tt_error_code(&payload),
+        Some(FINISH_ERR_POSSESSION_UNPROVEN)
+    );
+
+    let assertion = authenticator.install_assertion(&start, &register_cred, RP_ORIGIN);
+    let (status, payload) = post_json(
+        &fix,
+        FINISH_TASK,
+        json!({
+            "installToken": token,
+            "registrationId": jti.to_string(),
+            "webauthnResponse": register_cred,
+            "webauthnAssertion": assertion,
+        }),
+    )
+    .await;
+    assert_eq!(status, REJECTED, "replay: {payload}");
+    assert_eq!(
+        tt_error_code(&payload),
+        Some(FINISH_ERR_REGISTRATION_MISMATCH),
+        "{payload}"
+    );
+    assert!(matches!(
+        fix.install_store.get_token(&jti).await.unwrap(),
+        Some(InstallTokenState::Issued { .. })
+    ));
+}
+
+/// WebAuthn L3 §7.1 step 26: a passkey install under a credential id already
+/// registered with the community is refused, binds nothing and consumes
+/// nothing.
+#[tokio::test]
+async fn an_install_passkey_under_a_taken_credential_id_is_refused() {
+    let fix = build_fixture(Some(RP_ORIGIN), true).await;
+    let (token, jti) = mint_token_and_record(&fix, 600).await;
+    let id = [0x5a; 16];
+    vti_passkey::store::store_credential_mapping(
+        &fix._vtc.state.member_passkey_ks,
+        &hex::encode(id),
+        Uuid::new_v4(),
+    )
+    .await
+    .unwrap();
+    let (status, start) = post_json(&fix, START_TASK, json!({ "installToken": token })).await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    let mut authenticator = SoftEd25519Authenticator::new();
+    let register_cred = authenticator.register_with_id(&parse_ccr(&start), RP_ORIGIN, &id);
+    let assertion = authenticator.install_assertion(&start, &register_cred, RP_ORIGIN);
+    let (status, payload) = post_json(
+        &fix,
+        FINISH_TASK,
+        json!({
+            "installToken": token,
+            "registrationId": jti.to_string(),
+            "webauthnResponse": register_cred,
+            "webauthnAssertion": assertion,
+        }),
+    )
+    .await;
+    assert_eq!(status, REJECTED, "{payload}");
+    assert_eq!(tt_error_code(&payload), Some(FINISH_ERR_BINDING_INVALID));
+    assert!(
+        payload.to_string().contains("already registered"),
+        "{payload}"
+    );
+    assert!(matches!(
+        fix.install_store.get_token(&jti).await.unwrap(),
+        Some(InstallTokenState::Issued { .. })
+    ));
+    assert!(
+        vti_passkey::store::get_passkey_user_by_cred(&fix._vtc.state.passkey_ks, &hex::encode(id))
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

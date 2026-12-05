@@ -185,7 +185,7 @@ async fn run_claim_ceremony(fix: &Fixture) -> (String, String) {
     assert_eq!(status, StatusCode::OK, "start: {start}");
 
     let registration_id = start["registrationId"].as_str().unwrap().to_string();
-    let ccr: webauthn_rs::prelude::CreationChallengeResponse =
+    let ccr: vti_passkey::webauthn::CreationChallengeResponse =
         serde_json::from_value(start["options"].clone()).unwrap();
 
     let mut authenticator = SoftEd25519Authenticator::new();

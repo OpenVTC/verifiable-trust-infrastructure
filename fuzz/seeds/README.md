@@ -18,6 +18,7 @@ write into the committed one:
 | `sd-jwt-presentation/` | Compact SD-JWT-VC presentation | `fuzz_sd_jwt_presentation` (`parse_sd_jwt_presentation`) |
 | `vp-token/` | OID4VP `vp_token` (bare string + DCQL map) | `fuzz_vp_token` (`flatten_vp_token`, then `parse_sd_jwt_presentation` per entry) |
 | `oid4vci-proof/` | OID4VCI key-binding proof JWT | `fuzz_oid4vci_proof` (`verify_oid4vci_proof`) |
+| `webauthn-rp/` | Mode byte + a registration / assertion response (JSON), `attestationObject` (CBOR) or `authenticatorData`, from `webauthn-rs` 0.5.5's golden Ed25519 ceremony (`vti-webauthn/tests/fixtures/`) | `fuzz_webauthn_rp` |
 | `nitro-quote/` | COSE_Sign1 AWS Nitro attestation quote (`.cose`) | `fuzz_nitro_quote`, `fuzz_nitro_verify` |
 
 The credential-exchange entry points are the sync, IO-free cores in

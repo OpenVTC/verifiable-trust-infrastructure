@@ -42,22 +42,24 @@ use tracing::info;
 use uuid::Uuid;
 use vtc_audit::{AdminPasskeyData, AuditEvent, AuditWriter};
 use vti_common::error::AppError;
+use vti_passkey::store::{CeremonyFailure, finish_authentication, finish_registration};
 use vti_passkey::store::{
     get_passkey_user_by_did, get_pending, store_auth_state, store_credential_mapping,
-    store_passkey_user, store_pending, store_registration_state, take_auth_state,
-    take_registration_state,
+    store_passkey_user, store_pending, store_registration_state,
+};
+use vti_passkey::webauthn::{
+    Passkey, PublicKeyCredential, RegisterPublicKeyCredential, RelyingParty,
 };
 use vti_specs::auth::passkey::{
     enroll::finish::v0_2 as enroll_finish, enroll::start::v0_2 as enroll_start,
     revoke::finish::v0_2 as revoke_finish, revoke::start::v0_2 as revoke_start,
 };
-use webauthn_rs::prelude::{Passkey, PublicKeyCredential, RegisterPublicKeyCredential, Webauthn};
 
 use crate::acl::admin::{AdminEntry, RegisteredPasskey, get_admin_entry, store_admin_entry};
 use crate::error::TaskError;
 use crate::server::AppState;
 use crate::step_up_passkey::{webauthn_options, webauthn_result};
-use crate::webauthn::{finish_passkey_registration, start_passkey_registration};
+use crate::webauthn::start_passkey_registration;
 
 /// Serialises every passkey mutation per admin DID (in practice
 /// per-process since there's only one VTC). The last-passkey CAS
@@ -138,7 +140,7 @@ pub struct RegisterStartResponse {
     pub enrollment_id: String,
     /// The value for `navigator.credentials.create({ publicKey: … })`.
     ///
-    /// The **inner** options, not webauthn-rs's `{publicKey: …}` wrapper.
+    /// The **inner** options, not the relying party's `{publicKey: …}` wrapper.
     /// `CredentialCreationOptions` in the published schema describes itself as
     /// "server-issued options for `navigator.credentials.create({ publicKey:
     /// ... })`" — the value that goes *inside* the key, not the object
@@ -354,31 +356,52 @@ pub(crate) async fn register_finish(
     // registration state — the legitimate operator should be able to
     // retry. The take-then-restore pattern from `webvh-common` (defer
     // the registration-state take until UV verifies) achieves this.
-    let uv_state = take_auth_state(&state.passkey_ks, enrollment_id)
-        .await?
-        .ok_or_else(|| {
-            TaskError::declared(
-                enroll_finish::error_codes::ENROLLMENT_NOT_FOUND.code,
-                AppError::NotFound("no enrollment in progress with this id".into()),
-            )
-        })?;
-    webauthn
-        .finish_passkey_authentication(&uv_response, &uv_state)
-        .map_err(|_| AppError::Unauthorized("step-up UV failed".into()))?;
+    // Both states are taken atomically by their finish: a ceremony finishes
+    // at most once, on any instance.
+    let enrollment_not_found = || {
+        TaskError::declared(
+            enroll_finish::error_codes::ENROLLMENT_NOT_FOUND.code,
+            AppError::NotFound("no enrollment in progress with this id".into()),
+        )
+    };
+    let uv = match finish_authentication(webauthn, &state.passkey_ks, enrollment_id, &uv_response)
+        .await
+    {
+        Ok(uv) => uv,
+        Err(CeremonyFailure::Rejected { .. }) => {
+            return Err(AppError::Unauthorized("step-up UV failed".into()).into());
+        }
+        Err(CeremonyFailure::Store(e)) => return Err(e.into()),
+        Err(_) => return Err(enrollment_not_found()),
+    };
+    record_uv(state, did, &uv).await?;
 
-    let reg_state = take_registration_state(&state.passkey_ks, enrollment_id)
-        .await?
-        .ok_or_else(|| {
-            TaskError::declared(
-                enroll_finish::error_codes::ENROLLMENT_NOT_FOUND.code,
-                AppError::NotFound("no enrollment in progress with this id".into()),
-            )
-        })?;
-    let new_passkey = finish_passkey_registration(webauthn, &register_response, &reg_state)
-        .map_err(|e| {
-            TaskError::declared(enroll_finish::error_codes::ATTESTATION_INVALID.code, e)
-        })?;
+    let new_passkey = match finish_registration(
+        webauthn,
+        &state.passkey_ks,
+        enrollment_id,
+        &register_response,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(CeremonyFailure::Rejected { error, .. }) => {
+            return Err(TaskError::declared(
+                enroll_finish::error_codes::ATTESTATION_INVALID.code,
+                AppError::Authentication(format!("passkey registration failed: {error}")),
+            ));
+        }
+        Err(CeremonyFailure::Store(e)) => return Err(e.into()),
+        Err(_) => return Err(enrollment_not_found()),
+    };
 
+    // WebAuthn L3 §7.1 step 26: one credential id, one credential.
+    if crate::webauthn::credential_id_taken(state, &new_passkey).await? {
+        return Err(TaskError::declared(
+            enroll_finish::error_codes::ATTESTATION_INVALID.code,
+            AppError::Conflict("that credential is already registered with this community".into()),
+        ));
+    }
     let new_cred_id_hex = passkey_cred_id_hex(&new_passkey);
 
     // Append the credential to the PasskeyUser used by login.
@@ -390,7 +413,7 @@ pub(crate) async fn register_finish(
     store_credential_mapping(&state.passkey_ks, &new_cred_id_hex, pk_user.user_uuid).await?;
 
     // Mirror into the AdminEntry sister record so the list can serve
-    // operator-friendly metadata without walking the `webauthn-rs`
+    // operator-friendly metadata without walking the relying party's
     // credential blob.
     let mut admin_entry = get_admin_entry(&state.passkey_ks, did)
         .await?
@@ -547,16 +570,19 @@ pub(crate) async fn revoke_finish(
 
     // Take UV state. As with enroll/finish, a failed UV leaves the
     // pinned target intact so the legitimate operator can retry.
-    let uv_state = take_auth_state(&state.passkey_ks, revocation_id)
-        .await?
-        .ok_or_else(not_found)?;
-    let verified = webauthn
-        .finish_passkey_authentication(&uv_response, &uv_state)
-        .map_err(|_| uv_failed())?;
+    let verified =
+        match finish_authentication(webauthn, &state.passkey_ks, revocation_id, &uv_response).await
+        {
+            Ok(v) => v,
+            Err(CeremonyFailure::Rejected { .. }) => return Err(uv_failed()),
+            Err(CeremonyFailure::Store(e)) => return Err(e.into()),
+            Err(_) => return Err(not_found()),
+        };
     // 0.2 step 3: the UV flag, not only a valid signature.
     if !verified.user_verified() {
         return Err(uv_failed());
     }
+    record_uv(state, did, &verified).await?;
     state
         .passkey_ks
         .remove(revoke_target_key(revocation_id))
@@ -594,7 +620,7 @@ pub(crate) async fn revoke_finish(
     store_admin_entry(&state.passkey_ks, &admin_entry).await?;
 
     // Mirror the removal into the PasskeyUser used by login. The
-    // credential id on `webauthn-rs`'s `Passkey` is the raw byte
+    // credential id on the relying party's `Passkey` is the raw byte
     // form; compare hex-encoded.
     let mut pk_user = get_passkey_user_by_did(&state.passkey_ks, did)
         .await?
@@ -661,7 +687,28 @@ pub(crate) async fn owns_revocation(
     )
 }
 
-fn require_webauthn(state: &AppState) -> Result<&Webauthn, AppError> {
+/// Persist what a verified UV assertion says about the credential that made
+/// it — its signature counter above all, so the next assertion is held to
+/// it (a cloned authenticator shows up as a counter that did not advance).
+async fn record_uv(
+    state: &AppState,
+    did: &str,
+    result: &vti_passkey::AuthenticationResult,
+) -> Result<(), AppError> {
+    let Some(mut user) = get_passkey_user_by_did(&state.passkey_ks, did).await? else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for c in &mut user.credentials {
+        changed |= c.update_credential(result) == Some(true);
+    }
+    if changed {
+        store_passkey_user(&state.passkey_ks, &user).await?;
+    }
+    Ok(())
+}
+
+fn require_webauthn(state: &AppState) -> Result<&RelyingParty, AppError> {
     state
         .webauthn
         .as_deref()

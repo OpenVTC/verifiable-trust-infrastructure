@@ -57,8 +57,8 @@ members = [
   "vti-oob-server",
   "vti-secrets",
   "vti-webauthn",
-  # The passkey ceremonies and storage the VTA and VTC share, a crate of its
-  # own so no CLI compiles webauthn-rs (and through it OpenSSL).
+  # The passkey ceremonies and storage the VTA and VTC share, over
+  # `vti_webauthn::rp`.
   "vti-passkey",
   # The witness host service (docs/05-design-notes/witness-host-service.md):
   # `publish = false`, not a default member — a bare `cargo build` of the
@@ -1039,26 +1039,12 @@ agent-names = "0.3"
 # by DID and fragment (VTI-KEY-163).
 affinidi-did-common = "0.6"
 
-# WebAuthn / passkey infrastructure, used through `vti-passkey` by the VTA
-# (passkey VMs) and the VTC (install, admin and member sign-in, step-up).
-#
-# 0.5 links OpenSSL: webauthn-rs-core and webauthn-attestation-ca use
-# `openssl` for COSE keys and attestation. The policy is rustls / aws-lc-rs,
-# no OpenSSL, but 0.6 (0.6.2, which moved to RustCrypto through `crypto-glue`)
-# cannot be taken: it has no Ed25519 / OKP COSE key support at all
-# (`COSEKey::get_public_key` refuses EC_OKP, since crypto-glue has no
-# ed25519), so every Ed25519 passkey — the VTC's EdDSA registrations, the
-# passkey install that `vtc/install/claim/passkey/start/0.1` requires to offer
-# EdDSA, and Ed25519 credentials already stored — would stop working. Move
-# when a release verifies Ed25519.
-#
-# Until then OpenSSL is confined to the two services: `vti-passkey` is the only
-# crate that depends on this, only `vta-service` and `vtc-service` depend on
-# it, and `scripts/check-cli-no-openssl.sh` fails CI if `pnm` or `cnm` can
-# reach OpenSSL in a whole-workspace build.
-webauthn-rs = { version = "0.5", features = [
-  "danger-allow-state-serialisation",
-] }
+# WebAuthn / passkey infrastructure: the relying party is our own
+# (`vti_webauthn::rp`, aws-lc-rs + ciborium), used through `vti-passkey` by the
+# VTA (passkey VMs) and the VTC (install, admin and member sign-in, step-up).
+# It replaced webauthn-rs 0.5, which linked OpenSSL (and whose 0.6 cannot
+# verify Ed25519). `scripts/check-cli-no-openssl.sh` keeps OpenSSL out of the
+# CLIs and both services.
 
 # Rego (OPA policy language) interpreter. In-process — no OPA sidecar.
 # Used by `vtc-service`'s policy engine (Phase 2 M2.1). Defaults include
@@ -1112,7 +1098,6 @@ qrcode = { version = "0.15", default-features = false, features = ["std", "svg"]
 rcgen = { version = "0.14", default-features = false }
 object_store = { version = "0.14", default-features = false }
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
-webauthn-rs-proto = "0.5"
 affinidi-rate-limit = "0.1.4"
 # Pinned to the patch every DIDComm decrypt path in the workspace was built
 # against (ECDH-ES+A256KW + A256CBC-HS512 JWEs from `vta-sdk`'s light client).

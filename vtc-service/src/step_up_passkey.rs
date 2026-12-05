@@ -69,9 +69,16 @@ use uuid::Uuid;
 use vtc_audit::{AuditEvent, StepUpPasskeyData};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
+use vti_passkey::store::KeyspaceCeremonies;
 use vti_passkey::store::{
-    PasskeyUser, get_passkey_user_by_cred, get_passkey_user_by_did, store_credential_mapping,
-    store_passkey_user,
+    PasskeyUser, get_passkey_user_by_did, store_credential_mapping, store_passkey_user,
+};
+use vti_passkey::webauthn::ceremony::{
+    self, AuthenticationCeremony, Ceremony, RegistrationCeremony, TakeError,
+};
+use vti_passkey::webauthn::{
+    Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
+    RegisterPublicKeyCredential, RelyingParty,
 };
 use vti_specs::auth::passkey::admin_list::v0_1 as admin_list;
 use vti_specs::auth::passkey::enroll::invite::v0_3 as invite;
@@ -79,10 +86,6 @@ use vti_specs::auth::passkey::enroll::redeem::finish::v0_1 as redeem_finish;
 use vti_specs::auth::passkey::enroll::redeem::start::v0_1 as redeem_start;
 use vti_specs::auth::passkey::revoke::finish::v0_2 as revoke_finish;
 use vti_specs::auth::passkey::revoke::start::v0_2 as revoke_start;
-use webauthn_rs::prelude::{
-    Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
-    RegisterPublicKeyCredential, Webauthn,
-};
 
 use crate::auth::session::now_epoch;
 use crate::error::TaskError;
@@ -101,8 +104,12 @@ pub const MAX_INVITE_TTL_SECS: u64 = 24 * 3600;
 /// Where the invite URL lands, under the console's mount.
 pub const ENROL_PATH: &str = "/admin/enrol-step-up";
 
-/// Serialises every mutation of this store, so a claim-code count, the
-/// consumption of an invite and the binding it authorises cannot interleave.
+/// Serialises the read-modify-write of invites and passkey users in this
+/// store, so a claim-code count, the consumption of an invite and the binding
+/// it authorises cannot interleave in one process. Ceremony state does not
+/// depend on it: a redemption or revocation is taken from the store
+/// atomically ([`ceremony::take`]), so it finishes at most once on any
+/// number of instances, and an invite is consumed by an atomic take too.
 static LOCK: Mutex<()> = Mutex::const_new(());
 
 // ── records ─────────────────────────────────────────────────────────────────
@@ -146,6 +153,49 @@ struct RedeemCeremony {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     uv_state: Option<PasskeyAuthentication>,
     expires_at: u64,
+}
+
+impl Ceremony for RedeemCeremony {
+    fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+}
+
+impl RegistrationCeremony for RedeemCeremony {
+    fn registration(&self) -> &PasskeyRegistration {
+        &self.reg_state
+    }
+}
+
+/// The user-verification half of a [`RedeemCeremony`], split off at finish.
+#[derive(Deserialize)]
+struct RedeemUv {
+    uv_state: Option<PasskeyAuthentication>,
+    expires_at: u64,
+}
+
+impl Ceremony for RedeemUv {
+    fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+}
+
+impl AuthenticationCeremony for RedeemUv {
+    fn authentication(&self) -> Option<&PasskeyAuthentication> {
+        self.uv_state.as_ref()
+    }
+}
+
+impl Ceremony for Revocation {
+    fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+}
+
+impl AuthenticationCeremony for Revocation {
+    fn authentication(&self) -> Option<&PasskeyAuthentication> {
+        Some(&self.uv_state)
+    }
 }
 
 /// A revocation between start and finish.
@@ -207,7 +257,7 @@ fn epoch_to_utc(t: u64) -> DateTime<Utc> {
     DateTime::<Utc>::from_timestamp(t as i64, 0).unwrap_or_default()
 }
 
-fn require_webauthn(state: &AppState) -> Result<&Webauthn, AppError> {
+fn require_webauthn(state: &AppState) -> Result<&RelyingParty, AppError> {
     state
         .webauthn
         .as_deref()
@@ -224,7 +274,7 @@ fn as_response<T: serde::de::DeserializeOwned>(what: &str, value: Value) -> Resu
         .map_err(|e| AppError::Internal(format!("{what} response does not fit its schema: {e}")))
 }
 
-/// webauthn-rs options as the published `CredentialCreationOptions` /
+/// the relying party's options as the published `CredentialCreationOptions` /
 /// `CredentialRequestOptions`, which carry only what WebAuthn Level 2 names.
 pub(crate) fn webauthn_options(options: &impl Serialize) -> Result<Value, AppError> {
     let mut v = serde_json::to_value(options)
@@ -242,9 +292,9 @@ pub(crate) fn webauthn_options(options: &impl Serialize) -> Result<Value, AppErr
 }
 
 /// A published WebAuthn result (`AttestationResponse`, `AssertionResponse`)
-/// as the webauthn-rs type that verifies it. The two describe the same
-/// browser object; webauthn-rs requires `extensions` where the published
-/// shape calls it `clientExtensionResults`.
+/// as the relying-party type that verifies it. The two describe the same
+/// browser object; the published shape names the extension outputs
+/// `clientExtensionResults`, which the relying party reads as `extensions`.
 pub(crate) fn webauthn_result<T: serde::de::DeserializeOwned>(
     published: &impl Serialize,
 ) -> Option<T> {
@@ -289,7 +339,7 @@ pub async fn credentials_of(state: &AppState, did: &str) -> Result<Vec<Passkey>,
 pub async fn record_use(
     ks: &KeyspaceHandle,
     mut user: PasskeyUser,
-    result: &webauthn_rs::prelude::AuthenticationResult,
+    result: &vti_passkey::webauthn::AuthenticationResult,
 ) -> Result<(), AppError> {
     for cred in &mut user.credentials {
         cred.update_credential(result);
@@ -411,18 +461,12 @@ pub async fn admin_list(
     }
 
     let ks = &state.step_up_passkeys_ks;
-    // The counter lives on the credential, which webauthn-rs keeps opaque; its
-    // serialised form carries it as `cred.counter`.
     let counters: std::collections::HashMap<String, u32> = get_passkey_user_by_did(ks, subject)
         .await?
         .map(|u| u.credentials)
         .unwrap_or_default()
         .iter()
-        .filter_map(|p| {
-            let v = serde_json::to_value(p).ok()?;
-            let n = u32::try_from(v.pointer("/cred/counter")?.as_u64()?).ok()?;
-            Some((cred_hex(p), n))
-        })
+        .map(|p| (cred_hex(p), p.counter()))
         .collect();
     let mut metas = Vec::new();
     for (_, v) in ks.prefix_iter_raw(b"meta:".to_vec()).await? {
@@ -789,32 +833,49 @@ pub async fn redeem_finish(
     let ks = &state.step_up_passkeys_ks;
     let not_found =
         |why: &str| refused(codes::ENROLLMENT_NOT_FOUND, AppError::NotFound(why.into()));
-    let _guard = LOCK.lock().await;
-
     let enrollment_id = payload.enrollment_id.as_str();
-    let Some(c) = ks.get::<RedeemCeremony>(redeem_key(enrollment_id)).await? else {
+    // Looked at first, without taking it: a finish signed by someone else is
+    // not the member's, and leaves the ceremony for the member to finish.
+    let Some(peek) = ks.get::<RedeemCeremony>(redeem_key(enrollment_id)).await? else {
         return Err(not_found("no redemption in progress with this id"));
     };
-    if signer.is_some_and(|s| s != c.subject) {
-        // Not the member's ceremony. Left for the member to finish.
+    if signer.is_some_and(|s| s != peek.subject) {
         return Err(not_found("no redemption in progress with this id"));
     }
-    ks.remove(redeem_key(enrollment_id)).await?;
-    if now_epoch() >= c.expires_at {
-        return Err(refused(
-            codes::ENROLLMENT_EXPIRED,
-            AppError::Gone("this redemption lapsed; start again while the invite is valid".into()),
-        ));
-    }
-    let Some(invite) = ks.get::<Invite>(c.invite_key.clone()).await? else {
-        return Err(not_found(
-            "the invite this redemption was started for is no longer valid",
-        ));
+    drop(peek);
+    // Taken atomically, then its expiry: of two finishes exactly one gets
+    // the ceremony, and none follows.
+    let taken = match ceremony::take::<RedeemCeremony, _>(
+        &KeyspaceCeremonies(ks),
+        redeem_key(enrollment_id).as_bytes(),
+    )
+    .await
+    {
+        Ok(taken) => taken,
+        Err(TakeError::Expired) => {
+            return Err(refused(
+                codes::ENROLLMENT_EXPIRED,
+                AppError::Gone(
+                    "this redemption lapsed; start again while the invite is valid".into(),
+                ),
+            ));
+        }
+        Err(TakeError::Store(e)) => return Err(e.into()),
+        Err(_) => return Err(not_found("no redemption in progress with this id")),
     };
-    if now_epoch() >= invite.expires_at || invite.subject != c.subject {
-        return Err(not_found(
-            "the invite this redemption was started for is no longer valid",
-        ));
+    let _guard = LOCK.lock().await;
+    {
+        let c = taken.record();
+        let Some(invite) = ks.get::<Invite>(c.invite_key.clone()).await? else {
+            return Err(not_found(
+                "the invite this redemption was started for is no longer valid",
+            ));
+        };
+        if now_epoch() >= invite.expires_at || invite.subject != c.subject {
+            return Err(not_found(
+                "the invite this redemption was started for is no longer valid",
+            ));
+        }
     }
 
     // A further step-up passkey needs a gesture from one already held; a
@@ -825,8 +886,15 @@ pub async fn redeem_finish(
             AppError::Unauthorized(why.into()),
         )
     };
-    let mut existing = get_passkey_user_by_did(ks, &c.subject).await?;
-    if let Some(uv_state) = &c.uv_state {
+    let mut existing = get_passkey_user_by_did(ks, &taken.record().subject).await?;
+    let (uv_taken, reg_taken) = taken.split(|mut c| {
+        let uv = RedeemUv {
+            uv_state: c.uv_state.take(),
+            expires_at: c.expires_at,
+        };
+        (uv, c)
+    });
+    if uv_taken.record().uv_state.is_some() {
         let uv = payload.uv_credential.as_ref().ok_or_else(|| {
             uv_failed("a gesture from a step-up passkey you already hold is required")
         })?;
@@ -834,7 +902,8 @@ pub async fn redeem_finish(
             uv_failed("the assertion from your existing step-up passkey does not parse")
         })?;
         let result = webauthn
-            .finish_passkey_authentication(&uv, uv_state)
+            .finish_authentication(uv_taken, &uv)
+            .result
             .map_err(|_| {
                 uv_failed("the assertion from your existing step-up passkey did not verify")
             })?;
@@ -858,18 +927,17 @@ pub async fn redeem_finish(
     };
     let credential: RegisterPublicKeyCredential = webauthn_result(&payload.credential)
         .ok_or_else(|| attestation_invalid("the new passkey's attestation does not parse"))?;
-    let passkey = crate::webauthn::finish_passkey_registration(webauthn, &credential, &c.reg_state)
+    let done = webauthn.finish_registration(reg_taken, &credential);
+    let c = done.record;
+    let passkey = done
+        .result
         .map_err(|_| attestation_invalid("the new passkey's attestation did not verify"))?;
     let hex_id = cred_hex(&passkey);
     // A credential id names one credential to this relying party. One already
-    // bound — as anyone's session passkey or step-up passkey — would make
+    // bound — as anyone's session, step-up or member-portal passkey — would make
     // "whose passkey answered" ambiguous, and `bound_step_up` answers that
     // question by id.
-    if get_passkey_user_by_cred(&state.passkey_ks, &hex_id)
-        .await?
-        .is_some()
-        || get_passkey_user_by_cred(ks, &hex_id).await?.is_some()
-    {
+    if crate::webauthn::credential_id_taken(state, &passkey).await? {
         return Err(attestation_invalid(
             "that credential is already registered with this community",
         ));
@@ -882,10 +950,14 @@ pub async fn redeem_finish(
         return Err(not_found("the invite's subject is no longer a member"));
     }
 
-    // Consumed before the credential is bound: were the write to fail after
-    // this, the member asks for another invite — never a second credential on
-    // the same one.
-    ks.remove(c.invite_key).await?;
+    // Consumed before the credential is bound, by an atomic take: were the
+    // write to fail after this, the member asks for another invite — never a
+    // second credential on the same one, from any instance.
+    if ks.take_raw(c.invite_key.clone()).await?.is_none() {
+        return Err(not_found(
+            "the invite this redemption was started for is no longer valid",
+        ));
+    }
     let mut user = existing.unwrap_or(PasskeyUser {
         user_uuid: c.user_uuid,
         did: c.subject.clone(),
@@ -1079,25 +1151,40 @@ pub async fn revoke_finish(
             AppError::Unauthorized(why.into()),
         )
     };
-    let _guard = LOCK.lock().await;
-    let Some(r) = ks.get::<Revocation>(revoke_key(revocation_id)).await? else {
+    // Looked at first, without taking it: another producer's finish leaves
+    // the revocation for its own producer.
+    let Some(peek) = ks.get::<Revocation>(revoke_key(revocation_id)).await? else {
         return Err(not_found());
     };
-    if r.producer_did != producer_did {
+    if peek.producer_did != producer_did {
         return Err(not_found());
     }
-    ks.remove(revoke_key(revocation_id)).await?;
-    if now_epoch() >= r.expires_at {
-        return Err(refused(
-            codes::REVOCATION_EXPIRED,
-            AppError::Gone("this revocation lapsed; start again".into()),
-        ));
-    }
+    drop(peek);
+    // Taken atomically, then its expiry: it finishes at most once.
+    let taken = match ceremony::take::<Revocation, _>(
+        &KeyspaceCeremonies(ks),
+        revoke_key(revocation_id).as_bytes(),
+    )
+    .await
+    {
+        Ok(taken) => taken,
+        Err(TakeError::Expired) => {
+            return Err(refused(
+                codes::REVOCATION_EXPIRED,
+                AppError::Gone("this revocation lapsed; start again".into()),
+            ));
+        }
+        Err(TakeError::Store(e)) => return Err(e.into()),
+        Err(_) => return Err(not_found()),
+    };
     let uv: PublicKeyCredential = webauthn_result(&payload.uv_credential)
         .ok_or_else(|| uv_failed("your passkey assertion does not parse"))?;
-    let result = webauthn
-        .finish_passkey_authentication(&uv, &r.uv_state)
+    let done = webauthn.finish_authentication(taken, &uv);
+    let r = done.record;
+    let result = done
+        .result
         .map_err(|_| uv_failed("your passkey assertion did not verify"))?;
+    let _guard = LOCK.lock().await;
     if !result.user_verified() {
         return Err(uv_failed("your passkey did not verify the user"));
     }

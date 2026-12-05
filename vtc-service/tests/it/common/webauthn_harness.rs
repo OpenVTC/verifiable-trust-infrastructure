@@ -2,7 +2,7 @@
 //!
 //! Implements **M0.5.0** of the VTC MVP Phase 0 plan. The harness
 //! produces real CTAP attestation objects + COSE OKP-Ed25519 public
-//! keys that `webauthn-rs-core` can parse, so route-level integration
+//! keys that the relying party can parse, so route-level integration
 //! tests can drive a complete register + authenticate ceremony
 //! without a browser.
 //!
@@ -20,7 +20,7 @@
 //! ## Scope
 //!
 //! - Format: WebAuthn CTAP 2 "none" attestation. No attestation
-//!   signature, no `attStmt`. Sufficient because `webauthn-rs`'s
+//!   signature, no `attStmt`. Sufficient because the relying party's
 //!   `start_passkey_registration` uses
 //!   `AttestationConveyancePreference::None`.
 //! - Algorithm: EdDSA only. `register()` panics if the challenge's
@@ -44,11 +44,13 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
-use webauthn_rs::prelude::{
-    Base64UrlSafeData, CreationChallengeResponse, PublicKeyCredential, RegisterPublicKeyCredential,
+use vti_passkey::webauthn::{
+    AuthenticatorAssertionResponseRaw, AuthenticatorAttestationResponseRaw,
+};
+use vti_passkey::webauthn::{
+    Base64UrlData, CreationChallengeResponse, PublicKeyCredential, RegisterPublicKeyCredential,
     RequestChallengeResponse,
 };
-use webauthn_rs_proto::{AuthenticatorAssertionResponseRaw, AuthenticatorAttestationResponseRaw};
 
 /// Flags byte: User Present.
 const FLAG_UP: u8 = 0x01;
@@ -177,10 +179,10 @@ impl SoftEd25519Authenticator {
 
         let credential = RegisterPublicKeyCredential {
             id: B64.encode(&cred_id),
-            raw_id: Base64UrlSafeData::from(cred_id),
+            raw_id: Base64UrlData::from(cred_id),
             response: AuthenticatorAttestationResponseRaw {
-                attestation_object: Base64UrlSafeData::from(attestation_object),
-                client_data_json: Base64UrlSafeData::from(client_data_json),
+                attestation_object: Base64UrlData::from(attestation_object),
+                client_data_json: Base64UrlData::from(client_data_json),
                 transports: None,
             },
             type_: "public-key".to_string(),
@@ -188,6 +190,37 @@ impl SoftEd25519Authenticator {
         };
 
         (credential, verifying_key)
+    }
+
+    /// [`Self::register`], but under the credential id `cred_id` — what an
+    /// authenticator controlled by an attacker can claim, since credential
+    /// ids are public. A fresh Ed25519 key, owned by this authenticator.
+    pub fn register_with_id(
+        &mut self,
+        ccr: &CreationChallengeResponse,
+        origin: &str,
+        cred_id: &[u8],
+    ) -> RegisterPublicKeyCredential {
+        let seed: [u8; 32] = Sha256::digest(
+            [
+                ccr.public_key.challenge.as_ref(),
+                cred_id,
+                b"soft-eddsa-seed/id",
+            ]
+            .concat(),
+        )
+        .into();
+        let signing_key = SigningKey::from_bytes(&seed);
+        let cose = cose_okp_ed25519(&signing_key.verifying_key().to_bytes());
+        let credential = self.attest(ccr, origin, cred_id, &cose);
+        self.credentials.insert(
+            cred_id.to_vec(),
+            CredentialEntry {
+                signing_key: CredentialKey::Ed25519(signing_key),
+                sign_count: 0,
+            },
+        );
+        credential
     }
 
     /// Process a [`RequestChallengeResponse`] and produce a signed
@@ -259,11 +292,11 @@ impl SoftEd25519Authenticator {
 
         PublicKeyCredential {
             id: B64.encode(&cred_id),
-            raw_id: Base64UrlSafeData::from(cred_id),
+            raw_id: Base64UrlData::from(cred_id),
             response: AuthenticatorAssertionResponseRaw {
-                authenticator_data: Base64UrlSafeData::from(auth_data),
-                client_data_json: Base64UrlSafeData::from(client_data_json),
-                signature: Base64UrlSafeData::from(signature),
+                authenticator_data: Base64UrlData::from(auth_data),
+                client_data_json: Base64UrlData::from(client_data_json),
+                signature: Base64UrlData::from(signature),
                 user_handle: None,
             },
             type_: "public-key".to_string(),
@@ -354,10 +387,10 @@ impl SoftEd25519Authenticator {
         );
         RegisterPublicKeyCredential {
             id: B64.encode(cred_id),
-            raw_id: Base64UrlSafeData::from(cred_id.to_vec()),
+            raw_id: Base64UrlData::from(cred_id.to_vec()),
             response: AuthenticatorAttestationResponseRaw {
-                attestation_object: Base64UrlSafeData::from(attestation_object_none(&auth_data)),
-                client_data_json: Base64UrlSafeData::from(client_data_json),
+                attestation_object: Base64UrlData::from(attestation_object_none(&auth_data)),
+                client_data_json: Base64UrlData::from(client_data_json),
                 transports: None,
             },
             type_: "public-key".to_string(),
@@ -412,11 +445,11 @@ impl SoftEd25519Authenticator {
             .sign(&[&auth_data[..], &client_data_hash[..]].concat());
         PublicKeyCredential {
             id: B64.encode(cred_id),
-            raw_id: Base64UrlSafeData::from(cred_id.to_vec()),
+            raw_id: Base64UrlData::from(cred_id.to_vec()),
             response: AuthenticatorAssertionResponseRaw {
-                authenticator_data: Base64UrlSafeData::from(auth_data),
-                client_data_json: Base64UrlSafeData::from(client_data_json),
-                signature: Base64UrlSafeData::from(signature),
+                authenticator_data: Base64UrlData::from(auth_data),
+                client_data_json: Base64UrlData::from(client_data_json),
+                signature: Base64UrlData::from(signature),
                 user_handle: None,
             },
             type_: "public-key".to_string(),

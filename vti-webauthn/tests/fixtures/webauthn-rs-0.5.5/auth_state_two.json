@@ -1,0 +1,69 @@
+{
+  "ast": {
+    "allow_backup_eligible_upgrade": true,
+    "appid": null,
+    "challenge": "TrZdR7powPUMBbpY2jlpoFehQsAymwDeVq0sN-i9U34",
+    "credentials": [
+      {
+        "attestation": {
+          "data": "None",
+          "metadata": "None"
+        },
+        "attestation_format": "none",
+        "backup_eligible": false,
+        "backup_state": false,
+        "counter": 0,
+        "cred": {
+          "key": {
+            "EC_OKP": {
+              "curve": "ED25519",
+              "x": "_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg"
+            }
+          },
+          "type_": "EDDSA"
+        },
+        "cred_id": "4eHh4eHh4eHh4eHh4eHh4Q",
+        "extensions": {
+          "appid": "NotRequested",
+          "cred_props": "Ignored",
+          "cred_protect": "Ignored",
+          "hmac_create_secret": "NotRequested"
+        },
+        "registration_policy": "required",
+        "transports": null,
+        "user_verified": true
+      },
+      {
+        "attestation": {
+          "data": "None",
+          "metadata": "None"
+        },
+        "attestation_format": "none",
+        "backup_eligible": true,
+        "backup_state": true,
+        "counter": 0,
+        "cred": {
+          "key": {
+            "EC_EC2": {
+              "curve": "SECP256R1",
+              "x": "IJwxe2N5Nd09ocVPY0ld-zH5fSk98IVxAyBZXJqsuD8",
+              "y": "3eTGn8F6DHTCDMaSZi8EmJK6N6S6R9LHDNipmYY5H5s"
+            }
+          },
+          "type_": "ES256"
+        },
+        "cred_id": "4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uI",
+        "extensions": {
+          "appid": "NotRequested",
+          "cred_props": "Ignored",
+          "cred_protect": "Ignored",
+          "hmac_create_secret": "NotRequested"
+        },
+        "registration_policy": "required",
+        "transports": null,
+        "user_verified": true
+      }
+    ],
+    "policy": "required"
+  }
+}
