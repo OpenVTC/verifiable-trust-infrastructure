@@ -124,6 +124,13 @@ pub async fn sweep(state: &AppState) -> Result<(), AppError> {
 /// Run [`sweep`] every [`SWEEP_INTERVAL`], for the life of the process. Spawn
 /// once at startup, not per session: each pass reads the current session.
 pub async fn sweep_loop(state: AppState) {
+    // What was learned about each peer's transport before the restart: a
+    // notice to an agent last seen on TSP goes over TSP first again.
+    #[cfg(feature = "tsp")]
+    match state.tsp_reach.restore(&state.trust_task_pushes_ks).await {
+        Ok(n) => tracing::debug!(sightings = n, "restored transport sightings"),
+        Err(e) => warn!(error = %e, "could not restore transport sightings"),
+    }
     let mut tick = tokio::time::interval(SWEEP_INTERVAL);
     loop {
         tick.tick().await;

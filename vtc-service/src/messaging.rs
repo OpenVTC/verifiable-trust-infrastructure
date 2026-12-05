@@ -635,6 +635,15 @@ pub async fn run_didcomm_service(
         // Settle what has evidence and escalate what has none (VTI-TRN-042).
         let sweep_state = state.clone();
         tokio::spawn(async move {
+            // The sweep persists transport sightings beside the push records;
+            // read them back first, so stale rows are pruned after a restart.
+            if let Err(e) = sweep_state
+                .tsp_reach
+                .restore(&sweep_state.member_pushes_ks)
+                .await
+            {
+                warn!(error = %e, "could not restore transport sightings");
+            }
             let mut tick = tokio::time::interval(Duration::from_secs(30));
             loop {
                 tick.tick().await;
