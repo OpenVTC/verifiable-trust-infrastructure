@@ -3089,8 +3089,27 @@ pub const TASK_VTA_COLLECTION_SETTINGS_SET_0_1: &str =
 /// `hcp/grants/request/0.1` — a Context Client asks the person for a grant;
 /// answered with the grant and an access token once the person approves
 /// (HCP 6.1). Sent by the agent client, which holds no ACL entry.
+/// Superseded by [`TASK_HCP_GRANTS_REQUEST_0_2`] and still served.
+#[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
 pub const TASK_HCP_GRANTS_REQUEST_0_1: &str =
     <vti_specs::hcp::grants::request::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/grants/request/0.2` — 0.1's request, whose response also says how
+/// the person's election of persistence ended (`election`, HCP 6.1.4). Sent
+/// by the agent client, which holds no ACL entry.
+pub const TASK_HCP_GRANTS_REQUEST_0_2: &str =
+    <vti_specs::hcp::grants::request::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/grants/elect/0.1` — the person's Management Client sends their
+/// election of persistence for a request they approved (HCP 6.1.4).
+pub const TASK_HCP_GRANTS_ELECT_0_1: &str =
+    <vti_specs::hcp::grants::elect::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/grants/renew/0.1` — a Context Client asks for a new access token
+/// under a grant it holds, signed by its own key, in place of a refresh token
+/// (HCP 13.4). Sent by the agent client, which holds no ACL entry.
+pub const TASK_HCP_GRANTS_RENEW_0_1: &str =
+    <vti_specs::hcp::grants::renew::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `hcp/grants/revoke/0.1` — the person's Management Client revokes a grant
 /// (HCP 6.2). Never rate-limited or conditioned (HCP 6.2.1, 6.2.3).
@@ -3305,6 +3324,9 @@ pub const TASK_HCP_TRANSFER_END_0_1: &str =
 /// feature serves, and the notice it sends.
 pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_1,
+    TASK_HCP_GRANTS_REQUEST_0_2,
+    TASK_HCP_GRANTS_ELECT_0_1,
+    TASK_HCP_GRANTS_RENEW_0_1,
     TASK_HCP_GRANTS_REVOKE_0_1,
     TASK_HCP_GRANTS_REVOKED_0_1,
     TASK_HCP_ENTRIES_QUERY_0_1,
@@ -3838,6 +3860,9 @@ pub const ALL_URIS: &[&str] = &[
     // The Human Context Protocol (spec/hcp/*), served only with the VTA's
     // `hcp` feature; `hcp/grants/revoked` is sent, not served.
     TASK_HCP_GRANTS_REQUEST_0_1,
+    TASK_HCP_GRANTS_REQUEST_0_2,
+    TASK_HCP_GRANTS_ELECT_0_1,
+    TASK_HCP_GRANTS_RENEW_0_1,
     TASK_HCP_GRANTS_REVOKE_0_1,
     TASK_HCP_GRANTS_REVOKED_0_1,
     TASK_HCP_ENTRIES_QUERY_0_1,
@@ -3945,7 +3970,7 @@ mod tests {
     /// all pinned versions.
     #[test]
     fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
-        assert_eq!(HCP_URIS.len(), 40);
+        assert_eq!(HCP_URIS.len(), 43);
         for uri in HCP_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(

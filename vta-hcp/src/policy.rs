@@ -42,6 +42,15 @@ pub const NOTICE_REQUEUE_AFTER: Duration = Duration::from_secs(60);
 /// end, so the grant's first response is at the latest this long after that.
 pub const APPROVAL_COLLECT_WINDOW: Duration = Duration::from_secs(600);
 
+/// How long a persistent grant's access token lasts from minting: HCP 13.4's
+/// maximum. A persistent grant has no `expiresAt` to end it with, so the client
+/// renews it (`hcp/grants/renew`).
+pub const PERSISTENT_TOKEN_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The longest renewal horizon a persistent grant may have: HCP 13.4's maximum
+/// refresh-token lifetime for a persistent grant, 1 year.
+pub const MAX_RENEWAL_HORIZON: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 /// A purpose the VTA knows, by its DTG registry IRI, with the description the
 /// VTA shows in place of a request's (hcp.md §4.1, §11 decision 9).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +87,23 @@ pub struct HcpPolicy {
     /// The HCP Provider's identifier in audit participants (HCP 8.2): the
     /// VTA's DID, from configuration; `None` until configured.
     pub provider_id: Option<String>,
+    /// For a request that asks for persistence, how long after the latest
+    /// approval the person's election is still accepted: `electBy` is the
+    /// hold's expiry plus this (5 minutes; the suite's `hcp/grants/elect`, "The
+    /// election", rule 2).
+    pub election_window: Duration,
+    /// How long after its last token a persistent grant can still be renewed
+    /// (`hcp/grants/renew`): HCP 13.4's refresh-token lifetime, 30 days by
+    /// default, never more than [`MAX_RENEWAL_HORIZON`].
+    pub renewal_horizon: Duration,
+}
+
+impl HcpPolicy {
+    /// The renewal horizon, capped at [`MAX_RENEWAL_HORIZON`].
+    #[must_use]
+    pub fn renewal_horizon(&self) -> Duration {
+        self.renewal_horizon.min(MAX_RENEWAL_HORIZON)
+    }
 }
 
 impl Default for HcpPolicy {
@@ -91,6 +117,8 @@ impl Default for HcpPolicy {
             purposes: Vec::new(),
             client_operator: None,
             provider_id: None,
+            election_window: Duration::from_secs(5 * 60),
+            renewal_horizon: Duration::from_secs(30 * 24 * 60 * 60),
         }
     }
 }

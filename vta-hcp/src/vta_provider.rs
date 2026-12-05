@@ -36,8 +36,8 @@ use crate::error::HcpError;
 use crate::import::ImportOutcome;
 use crate::model::{HoldKey, NoticeId};
 use crate::provider::{
-    ConsentDecision, EntryAuthor, GrantRequest, GrantRequestOutcome, HcpProvider, NoticeAnswer,
-    RevokeOutcome,
+    ConsentDecision, ElectedGrant, EntryAuthor, GrantRequest, GrantRequestOutcome, HcpProvider,
+    NoticeAnswer, RevokeOutcome,
 };
 use crate::rules::RuleSetOutcome;
 use crate::wire::{
@@ -45,8 +45,9 @@ use crate::wire::{
     entries_confirm, entries_create, entries_create_0_2, entries_get, entries_get_0_3,
     entries_hard_delete, entries_query, entries_restrict_purposes, entries_revise,
     entries_revise_0_2, entries_revise_0_3, entries_set_categories, entries_withdraw,
-    entries_withdraw_0_2, entries_withdraw_0_3, export, grants_list, grants_read_own,
-    grants_relinquish, grants_revoke, import, rules_list, rules_remove, rules_set, shares_report,
+    entries_withdraw_0_2, entries_withdraw_0_3, export, grants_elect, grants_list, grants_read_own,
+    grants_relinquish, grants_renew, grants_revoke, import, rules_list, rules_remove, rules_set,
+    shares_report,
 };
 
 /// The VTA's HCP provider: one task module per method group.
@@ -255,6 +256,23 @@ impl HcpProvider for VtaHcp {
         payload: &grants_relinquish::Payload,
     ) -> Result<grants_relinquish::Response, HcpError> {
         crate::own_grant::relinquish(ctx, grant, payload).await
+    }
+
+    async fn elect_grant(
+        &self,
+        ctx: &HcpCtx<'_>,
+        authority: &ManagementAuthority,
+        payload: &grants_elect::Payload,
+    ) -> Result<ElectedGrant, HcpError> {
+        crate::request::elect(ctx, authority, payload).await
+    }
+
+    async fn renew_grant(
+        &self,
+        ctx: &HcpCtx<'_>,
+        payload: &grants_renew::Payload,
+    ) -> Result<grants_renew::Response, HcpError> {
+        crate::renew::renew(ctx, payload).await
     }
 
     async fn report_share(

@@ -234,7 +234,34 @@ purposes, whether it is temporary or persistent, and when it expires.
 - **Temporary by default**: a temporary grant lasts 4 hours unless the
   request says otherwise (`expiresIn` absent, in the `hcp/grants/request`
   specification), and none outlives 24 hours (HCP 6.1.3). A persistent grant is
-  never pre-selected; it is its own act after the person confirms (V1).
+  never pre-selected; it is its own act after the person confirms (C9, below).
+- **Persistence by election (C9; the suite's `hcp/grants/elect` 0.1,
+  `hcp/grants/request` 0.2).** A request with `grantType: persistent` is put to
+  the person with an `electBy` instant: the hold's expiry plus
+  the policy's `election_window` (5 minutes). The consent request carries it as
+  `payload.ext["vnd.trusttasks.hcp-carriage"].electBy`, and the
+  `hcpGrantTerm` effect says persistence will be asked separately
+  (`persistenceOffered`, `electBy`). An approval issues nothing: the hold waits
+  (`HoldState::AwaitingElection`, the approval kept in it) and a resubmission
+  is held. The Management Client then sends `hcp/grants/elect` as a governance
+  task: `persistent` issues the grant with `expiresAt: null`; `temporary`
+  issues the temporary grant at once. With no election by `electBy`, the next
+  resubmission or late election issues it temporary, and a late election is
+  refused `electionClosed` naming the grant. A second election is
+  `alreadyElected`; one for a request not awaiting it is `notAwaiting`.
+  `grant.issued` records `election` (`persistent`, `declined`, `none`) and
+  the election's modality (the approval's when none is given), and the 0.2
+  response says `election` to the client.
+- **Renewal (C9; `hcp/grants/renew` 0.1).** There is no refresh token: the
+  client renews by naming `grantId`, signed by its own key (HCP 13.6's sender
+  constraint, by construction). An unknown grant or another client's is the
+  one `permissionDenied`; then `grantRevoked`, `grantExpired` (a temporary
+  grant past `expiresAt`) or `renewalLapsed` (a persistent grant whose last
+  token is older than the policy's `renewal_horizon`, 30 days by default, at
+  most 1 year; HCP 13.4). The last renewal time is kept beside the grant
+  (`issued:<grantId>` in `hcp_grants`, backed up), so a restore does not lapse
+  a grant in use. Its response carries a token, so it is never recorded and a
+  re-delivered copy is renewed again.
 - **Purposes** (HCP 6.1.5.2): each purpose in a request's `access` detail
   carries a `code`, an absolute URI (here an IRI), and a `description`, both
   REQUIRED by `hcp/grants/request`; the VTA shows its own description where it
@@ -275,14 +302,15 @@ purposes, whether it is temporary or persistent, and when it expires.
   `issuer`, category and purpose. It returns a `VerifiedGrant`, a typestate
   with private fields that only the check can build; a handler that needs a
   grant takes one.
-- **The token lives as long as the grant.** The suite's `0.1` has no refresh,
-  so the response's `tokenExpiresAt` equals the grant's `expiresAt` (4 hours by
-  default), as `hcp/grants/request` ("Response") says it SHOULD. A shorter
-  token would end in `hcp:invalidToken` under a grant that is still live. The
-  same section sets two caps that take precedence and that V0 never reaches: a
-  persistent grant's token (its `expiresAt` is `null`) ends within 24 hours
-  (HCP 13.4), and a token under a grant covering `health_context` SHOULD NOT
-  last more than 1 hour (HCP 16.2).
+- **The token lives as long as the grant.** The response's `tokenExpiresAt`
+  equals a temporary grant's `expiresAt` (4 hours by default), as
+  `hcp/grants/request` ("Response") says it SHOULD. A shorter token would end
+  in `hcp:invalidToken` under a grant that is still live. The same section sets
+  two caps that take precedence: a persistent grant's token (its `expiresAt` is
+  `null`) ends 24 hours after minting (HCP 13.4; `check::token_ends_at`), and
+  the client renews it with `hcp/grants/renew`; and a token under a grant
+  covering `health_context` SHOULD NOT last more than 1 hour (HCP 16.2), which
+  the VTA does not yet apply.
 - **Refusals use the suite's wire codes.** A revoked, expired or unknown token
   answers `hcp:invalidToken` (`retryable: false`), which the client reads as
   notice of revocation (HCP 6.2.2). A request outside the grant (a category or

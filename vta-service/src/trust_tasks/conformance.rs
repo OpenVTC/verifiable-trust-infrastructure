@@ -6599,6 +6599,59 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            uris::TASK_HCP_GRANTS_REQUEST_0_2,
+            (
+                json!({ "access": access, "grantType": "persistent" }),
+                parses::<hcp::grants::request::v0_2::Payload>,
+                validates::<hcp::grants::request::v0_2::Payload>,
+            ),
+            (
+                json!({
+                    "accessToken": TOKEN,
+                    "tokenExpiresAt": "2026-07-29T04:00:00Z",
+                    "grant": grant,
+                    "election": "none",
+                }),
+                parses::<hcp::grants::request::v0_2::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_GRANTS_ELECT_0_1,
+            (
+                json!({
+                    "requestThreadId": "urn:uuid:7f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f",
+                    "grantType": "persistent",
+                    "modality": "graphical",
+                }),
+                parses::<hcp::grants::elect::v0_1::Payload>,
+                validates::<hcp::grants::elect::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "grantId": fixtures::GRANT_ID,
+                    "grantType": "persistent",
+                    "expiresAt": null,
+                }),
+                parses::<hcp::grants::elect::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_GRANTS_RENEW_0_1,
+            (
+                json!({ "grantId": fixtures::GRANT_ID }),
+                parses::<hcp::grants::renew::v0_1::Payload>,
+                validates::<hcp::grants::renew::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "accessToken": TOKEN,
+                    "tokenExpiresAt": "2026-07-29T04:00:00Z",
+                    "renewableUntil": "2026-08-28T04:00:00Z",
+                }),
+                parses::<hcp::grants::renew::v0_1::Response>,
+            ),
+        ),
+        (
             uris::TASK_HCP_ENTRIES_QUERY_0_1,
             (
                 json!({ "accessToken": TOKEN, "purpose": PURPOSE, "query": "seat" }),

@@ -21,6 +21,15 @@
 //! - The token never leaves for anywhere but the VTA: the only document that
 //!   carries it is the `hcp/entries/query` this module signs and sends.
 //!
+//! # Persistent grants
+//!
+//! A request may ask for a persistent grant (`grantType: persistent`). The
+//! person elects persistence on their device after approving, and until they do
+//! the request stays held. A persistent grant's token is short-lived (HCP 13.4):
+//! when it has run out, [`HcpClient::query`] renews it first with
+//! `hcp/grants/renew`, signed by this client's key and presenting no token
+//! (HCP 13.6), and the model only ever sees the handle.
+//!
 //! # Its own identity
 //!
 //! The HCP agent client is a third party with **no ACL entry** at the VTA: an
@@ -63,9 +72,12 @@ use vta_sdk::trust_tasks as t;
 use vti_mcp_common::tool_error::ToolError;
 use zeroize::Zeroizing;
 
-/// `hcp/grants/request/0.1` — what `hcp_request_access` and
+/// `hcp/grants/request/0.2` — what `hcp_request_access` and
 /// `hcp_access_status` send.
-pub const REQUEST: &str = t::TASK_HCP_GRANTS_REQUEST_0_1;
+pub const REQUEST: &str = t::TASK_HCP_GRANTS_REQUEST_0_2;
+/// `hcp/grants/renew/0.1` — what `hcp_query` sends first when a persistent
+/// grant's token has run out.
+pub const RENEW: &str = t::TASK_HCP_GRANTS_RENEW_0_1;
 /// `hcp/entries/query/0.1` — what `hcp_query` sends.
 pub const QUERY: &str = t::TASK_HCP_ENTRIES_QUERY_0_1;
 /// `hcp/grants/revoked/0.1` — the notice the VTA pushes; answered, never sent.
@@ -80,6 +92,9 @@ const ERROR: &str = vta_sdk::inbound::TRUST_TASK_ERROR_PREFIX;
 const REPLY_TIMEOUT_SECS: u64 = 30;
 /// `retryAfter` when a next step names none.
 const DEFAULT_RETRY_AFTER_SECS: u64 = 30;
+/// A persistent grant's token is renewed when it has less than this left, so a
+/// query never leaves with a token about to lapse.
+const RENEW_MARGIN: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
 /// How many notice ids are remembered for de-duplication.
 const SEEN_NOTICES: usize = 256;
 
@@ -521,6 +536,9 @@ enum Slot {
         grant: Value,
         token: Token,
         token_expires_at: String,
+        /// The person elected persistence: the token is renewed, not lost,
+        /// when it runs out.
+        persistent: bool,
     },
     /// Over: refused, declined, expired or revoked. Its token is gone.
     Ended {
@@ -793,12 +811,12 @@ impl HcpClient {
             ));
         }
         if let Err(e) = vta_sdk::schema_cache::check_payload::<
-            vta_sdk::specs::hcp::grants::request::v0_1::Payload,
+            vta_sdk::specs::hcp::grants::request::v0_2::Payload,
         >(&payload)
         {
             return Err(ToolError::new(
                 "invalidRequest",
-                format!("the request does not match hcp/grants/request/0.1: {e}"),
+                format!("the request does not match hcp/grants/request/0.2: {e}"),
             )
             .with_next(
                 "correct it against the specification: `access` is an array of details, each \
@@ -876,8 +894,10 @@ impl HcpClient {
                     ));
                 };
                 scrub(&mut response, Some(token.expose()));
+                let grant = response.get("grant").cloned().unwrap_or(Value::Null);
                 let slot = Slot::Granted {
-                    grant: response.get("grant").cloned().unwrap_or(Value::Null),
+                    persistent: is_persistent(&response, &grant),
+                    grant,
                     token_expires_at: response
                         .get("tokenExpiresAt")
                         .and_then(Value::as_str)
@@ -911,11 +931,22 @@ impl HcpClient {
         handle: &str,
         args: QueryArgs,
     ) -> Result<Value, ToolError> {
-        let token = {
+        let (token, renew) = {
             let state = self.state.lock().await;
             match state.slots.get(handle) {
                 None => return Err(unknown_handle(handle)),
-                Some(Slot::Granted { token, .. }) => Token(Zeroizing::new(token.expose().into())),
+                Some(Slot::Granted {
+                    token,
+                    token_expires_at,
+                    persistent,
+                    grant,
+                }) => {
+                    let renew = (*persistent && runs_out_soon(token_expires_at))
+                        .then(|| grant.get("grantId").and_then(Value::as_str))
+                        .flatten()
+                        .map(str::to_string);
+                    (Token(Zeroizing::new(token.expose().into())), renew)
+                }
                 Some(Slot::Pending { .. }) => {
                     return Err(ToolError::new(
                         "notGranted",
@@ -936,6 +967,11 @@ impl HcpClient {
                     ));
                 }
             }
+        };
+        // The lock is not held across the round trip (R1.3).
+        let token = match renew {
+            Some(grant_id) => self.renew(handle, &grant_id).await?,
+            None => token,
         };
         let mut payload = Map::new();
         payload.insert("query".into(), json!(args.query));
@@ -969,6 +1005,64 @@ impl HcpClient {
             Reply::Held { .. } => Err(ToolError::new(
                 "hcpUnexpectedReply",
                 "the VTA answered a query with a next step",
+            )),
+        }
+    }
+
+    /// Renew a persistent grant's token (`hcp/grants/renew`), keep the new one
+    /// and answer it. A refusal ends the handle: the VTA refuses a renewal only
+    /// for a grant revoked, expired or past its renewal horizon, and none of
+    /// those is retryable.
+    async fn renew(self: &Arc<Self>, handle: &str, grant_id: &str) -> Result<Token, ToolError> {
+        let reply = self
+            .send(RENEW, json!({ "grantId": grant_id }), None)
+            .await?;
+        let mut state = self.state.lock().await;
+        match reply {
+            Reply::Response(mut response) => {
+                let Some(token) = response
+                    .as_object_mut()
+                    .and_then(|o| o.remove("accessToken"))
+                    .and_then(|v| v.as_str().map(|s| Token(Zeroizing::new(s.to_string()))))
+                else {
+                    return Err(ToolError::new(
+                        "hcpUnexpectedReply",
+                        "the VTA renewed the grant but sent no access token",
+                    ));
+                };
+                let expires = response
+                    .get("tokenExpiresAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if let Some(Slot::Granted {
+                    token: held,
+                    token_expires_at,
+                    ..
+                }) = state.slots.get_mut(handle)
+                {
+                    *held = Token(Zeroizing::new(token.expose().into()));
+                    *token_expires_at = expires;
+                }
+                Ok(token)
+            }
+            Reply::Refused { code, message } => {
+                state.slots.insert(
+                    handle.to_string(),
+                    Slot::Ended {
+                        grant_id: Some(grant_id.to_string()),
+                        reason: format!("renewal refused ({code})"),
+                    },
+                );
+                Err(refusal(&code, &message, None).with_next(
+                    "the grant can no longer be renewed: it was revoked, has expired, or its \
+                     renewal period has ended. Ask the person before requesting access again \
+                     with hcp_request_access.",
+                ))
+            }
+            Reply::Held { .. } => Err(ToolError::new(
+                "hcpUnexpectedReply",
+                "the VTA answered a renewal with a next step",
             )),
         }
     }
@@ -1150,14 +1244,18 @@ fn describe(handle: &str, slot: &Slot) -> Value {
         Slot::Granted {
             grant,
             token_expires_at,
+            persistent,
             ..
         } => {
-            let expired = chrono::DateTime::parse_from_rfc3339(token_expires_at)
-                .is_ok_and(|t| t <= chrono::Utc::now());
+            // A persistent grant's token is renewed on the next query.
+            let expired = !persistent
+                && chrono::DateTime::parse_from_rfc3339(token_expires_at)
+                    .is_ok_and(|t| t <= chrono::Utc::now());
             json!({
                 "handle": handle,
                 "status": if expired { "expired" } else { "granted" },
                 "grant": grant,
+                "persistent": persistent,
                 "tokenExpiresAt": token_expires_at,
                 "next": if expired {
                     "the grant's token has expired; ask the person before requesting access again."
@@ -1174,6 +1272,20 @@ fn describe(handle: &str, slot: &Slot) -> Value {
             "reason": reason,
         }),
     }
+}
+
+/// Whether a grant response is for a persistent grant: the person elected it
+/// (`election`, request 0.2) or the grant says so.
+fn is_persistent(response: &Value, grant: &Value) -> bool {
+    response.get("election").and_then(Value::as_str) == Some("persistent")
+        || grant.get("grantType").and_then(Value::as_str) == Some("persistent")
+}
+
+/// Whether a token expiring at `expires_at` has less than [`RENEW_MARGIN`] left.
+/// An instant that does not parse counts as run out.
+fn runs_out_soon(expires_at: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(expires_at)
+        .map_or(true, |t| t <= chrono::Utc::now() + RENEW_MARGIN)
 }
 
 /// The error the HCP tools give when the bridge has no HCP client.
@@ -1407,6 +1519,111 @@ mod tests {
             assert_eq!(doc["recipient"], vta_did.as_str());
             assert!(doc.get("proof").is_some(), "{doc}");
         }
+    }
+
+    /// A persistent grant whose token has run out, as the VTA answers it.
+    fn granted_persistent(vta: &str, token_expires_at: &str) -> Value {
+        reply(
+            vta,
+            &format!("{REQUEST}#response"),
+            json!({
+                "accessToken": TOKEN,
+                "election": "persistent",
+                "grant": {
+                    "grantId": "urn:uuid:0d9f6a2e-1c3b-4b5a-9e8f-7a6b5c4d3e2f",
+                    "grantType": "persistent",
+                    "expiresAt": null,
+                },
+                "tokenExpiresAt": token_expires_at,
+            }),
+        )
+    }
+
+    /// HCP 13.4, 13.6: a persistent grant whose token has run out is renewed
+    /// before the query, under the client's own signature and presenting no
+    /// token; the query carries the new token, and neither reaches the model.
+    #[tokio::test]
+    async fn hcp_13_4_a_persistent_grant_is_renewed_before_the_query() {
+        const RENEWED: &str = "hcp_at_renewed_00112233445566778899aabbccdd";
+        let vta = FakeVta::new(vec![]);
+        let vta_did = vta.did.clone();
+        vta.replies.lock().unwrap().extend([
+            granted_persistent(&vta_did, "2000-01-01T00:00:00Z"),
+            reply(
+                &vta_did,
+                &format!("{RENEW}#response"),
+                json!({
+                    "accessToken": RENEWED,
+                    "tokenExpiresAt": "2099-01-01T00:00:00Z",
+                    "renewableUntil": "2099-01-31T00:00:00Z",
+                }),
+            ),
+            query_answer(&vta_did),
+        ]);
+        let c = client(&vta);
+        let granted = c.request_access(request()).await.unwrap();
+        assert_eq!(
+            granted["status"], "granted",
+            "a persistent grant never shows expired"
+        );
+        assert_eq!(granted["persistent"], true);
+        let handle = granted["handle"].as_str().unwrap().to_string();
+
+        let answer = c.query(&handle, query_args()).await.unwrap();
+        assert_eq!(answer["entries"][0]["content"], "aisle seat");
+        let shown = format!("{answer}{}", c.list().await);
+        assert!(
+            !shown.contains(RENEWED) && !shown.contains(TOKEN),
+            "{shown}"
+        );
+
+        let sent = vta.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[1]["type"], RENEW);
+        assert_eq!(
+            sent[1]["payload"],
+            json!({ "grantId": "urn:uuid:0d9f6a2e-1c3b-4b5a-9e8f-7a6b5c4d3e2f" })
+        );
+        assert!(sent[1].get("proof").is_some());
+        assert!(!sent[1].to_string().contains(TOKEN));
+        assert_eq!(sent[2]["payload"]["accessToken"], RENEWED);
+
+        // The renewed token is kept: a second query renews nothing.
+        vta.replies
+            .lock()
+            .unwrap()
+            .push_back(query_answer(&vta_did));
+        c.query(&handle, query_args()).await.unwrap();
+        let sent = vta.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[3]["type"], QUERY);
+    }
+
+    /// A refused renewal ends the handle: nothing more is sent under it.
+    #[tokio::test]
+    async fn a_refused_renewal_ends_the_handle() {
+        let vta = FakeVta::new(vec![]);
+        let vta_did = vta.did.clone();
+        vta.replies.lock().unwrap().extend([
+            granted_persistent(&vta_did, "2000-01-01T00:00:00Z"),
+            reply(
+                &vta_did,
+                "https://trusttasks.org/spec/trust-task-error/0.1",
+                json!({ "code": "hcp/grants/renew:grantRevoked", "message": "revoked" }),
+            ),
+        ]);
+        let c = client(&vta);
+        let handle = c.request_access(request()).await.unwrap()["handle"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let err = c.query(&handle, query_args()).await.expect_err("refused");
+        assert_eq!(err.kind, "hcpRefused");
+        assert!(err.message.contains("grantRevoked"), "{}", err.message);
+        let status = c.access_status(&handle).await.unwrap();
+        assert_eq!(status["status"], "ended", "{status}");
+        assert!(c.query(&handle, query_args()).await.is_err());
+        assert_eq!(vta.sent.lock().unwrap().len(), 2);
     }
 
     /// The tool error for a refused query names no token either, even when the

@@ -100,6 +100,7 @@ async fn issue(ctx: &HcpCtx<'_>, record: &GrantRecord) -> Result<IssuedGrant, Hc
         grant,
         token,
         token_expires_at,
+        election: None,
     })
 }
 
@@ -205,6 +206,7 @@ impl HcpProvider for StubHcp {
                 decided_at: now,
             },
             first_response_at: now,
+            election: None,
         };
 
         // Audit before the state change (VTI-AUD-003).
@@ -227,6 +229,7 @@ impl HcpProvider for StubHcp {
                 received_at: now,
                 expires_at: now + std_to_chrono(ctx.policy().hold_lifetime),
                 state: HoldState::Approved { grant_id },
+                elect_by: None,
             })
             .await?;
         Ok(GrantRequestOutcome::Issued(Box::new(

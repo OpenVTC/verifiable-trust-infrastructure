@@ -1,5 +1,5 @@
-//! Human Context Protocol client methods (`hcp/*/0.1`, a VTA built with its `hcp`
-//! feature; docs/05-design-notes/hcp.md).
+//! Human Context Protocol client methods (`hcp/*`, the current version of each,
+//! a VTA built with its `hcp` feature; docs/05-design-notes/hcp.md).
 //!
 //! Each takes the generated payload type and answers the generated response type
 //! (`vti_specs::hcp`), through the same Trust Task dispatcher as every other
@@ -30,8 +30,6 @@
 //! The token a grant answers with is the client's to keep out of logs and model
 //! context (HCP 10.5); nothing here logs a payload or a response.
 
-#![allow(deprecated)] // the client sends create 0.1, still served, until it moves to 0.2.
-
 use std::time::Duration;
 
 use serde::Serialize;
@@ -45,9 +43,11 @@ use crate::trust_tasks;
 use vti_specs::hcp::audit::read::v0_1 as audit_read;
 use vti_specs::hcp::directives::set::v0_1 as directives_set;
 use vti_specs::hcp::disclosures::summary::v0_1 as disclosures_summary;
-use vti_specs::hcp::entries::create::v0_1 as entries_create;
+use vti_specs::hcp::entries::create::v0_2 as entries_create;
 use vti_specs::hcp::entries::query::v0_1 as entries_query;
-use vti_specs::hcp::grants::request::v0_1 as grants_request;
+use vti_specs::hcp::grants::elect::v0_1 as grants_elect;
+use vti_specs::hcp::grants::renew::v0_1 as grants_renew;
+use vti_specs::hcp::grants::request::v0_2 as grants_request;
 use vti_specs::hcp::grants::revoke::v0_1 as grants_revoke;
 
 /// Round-trip timeout (seconds) for one `hcp/*` exchange.
@@ -134,7 +134,7 @@ impl VtaClient {
         Self::extract_trust_task_payload(reply)
     }
 
-    /// `hcp/grants/request/0.1` — the Context Client asks the person for a grant
+    /// `hcp/grants/request/0.2` — the Context Client asks the person for a grant
     /// (HCP 6.1). Sent by the agent client, which holds no ACL entry, over TSP
     /// or DIDComm (the VTA refuses `hcp/*` over REST).
     ///
@@ -142,6 +142,12 @@ impl VtaClient {
     /// hold under `hold` ([`dispatch_trust_task_held`](Self::dispatch_trust_task_held))
     /// and answers the grant and its access token — or the refusal: a decline, or
     /// a hold that lapsed, is `permissionDenied`.
+    ///
+    /// A request asking for a persistent grant (`grantType: persistent`) is also
+    /// held after the person approves, until they elect persistence or decline
+    /// it, or the election window closes (HCP 6.1.4); the response's `election`
+    /// says which. Its token is short-lived: renew it with
+    /// [`hcp_grants_renew`](Self::hcp_grants_renew).
     pub async fn hcp_grants_request(
         &self,
         payload: &grants_request::Payload,
@@ -149,13 +155,13 @@ impl VtaClient {
     ) -> Result<grants_request::Response, VtaError> {
         let value = self
             .dispatch_trust_task_held(
-                trust_tasks::TASK_HCP_GRANTS_REQUEST_0_1,
+                trust_tasks::TASK_HCP_GRANTS_REQUEST_0_2,
                 to_value(payload)?,
                 HCP_TT_TIMEOUT,
                 hold,
             )
             .await?;
-        from_value(trust_tasks::TASK_HCP_GRANTS_REQUEST_0_1, value)
+        from_value(trust_tasks::TASK_HCP_GRANTS_REQUEST_0_2, value)
     }
 
     /// `hcp/entries/query/0.1` — the Context Client reads the person's context
@@ -168,8 +174,9 @@ impl VtaClient {
             .await
     }
 
-    /// `hcp/entries/create/0.1` — a Context Client writes under its grant, or,
+    /// `hcp/entries/create/0.2` — a Context Client writes under its grant, or,
     /// with no access token, the person writes through the Management Client.
+    /// Every write names its `purpose`.
     ///
     /// A keyed task: wrap it in [`idempotent`](Self::idempotent) to have a lost
     /// reply retried without a second entry.
@@ -177,7 +184,34 @@ impl VtaClient {
         &self,
         payload: &entries_create::Payload,
     ) -> Result<entries_create::Response, VtaError> {
-        self.hcp_call(trust_tasks::TASK_HCP_ENTRIES_CREATE_0_1, payload)
+        self.hcp_call(trust_tasks::TASK_HCP_ENTRIES_CREATE_0_2, payload)
+            .await
+    }
+
+    /// `hcp/grants/renew/0.1` — the Context Client renews a persistent grant's
+    /// token (HCP 13.4), signed by its own key and presenting no token (HCP 13.6).
+    /// Only the client the grant was issued to may; a revoked grant, an expired
+    /// one or a lapsed renewal horizon is refused, never retryable.
+    pub async fn hcp_grants_renew(
+        &self,
+        payload: &grants_renew::Payload,
+    ) -> Result<grants_renew::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_GRANTS_RENEW_0_1, payload)
+            .await
+    }
+
+    /// `hcp/grants/elect/0.1` — the Management Client records the person's
+    /// election on an approved request that asked for persistence (HCP 6.1.4),
+    /// by the request's `requestThreadId`. Elected once: a second election is
+    /// `alreadyElected`, one after the window `electionClosed`.
+    ///
+    /// A keyed task: wrap it in [`idempotent`](Self::idempotent) to have a lost
+    /// reply retried.
+    pub async fn hcp_grants_elect(
+        &self,
+        payload: &grants_elect::Payload,
+    ) -> Result<grants_elect::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_GRANTS_ELECT_0_1, payload)
             .await
     }
 
@@ -289,7 +323,7 @@ mod tests {
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
-    const REQ: &str = trust_tasks::TASK_HCP_GRANTS_REQUEST_0_1;
+    const REQ: &str = trust_tasks::TASK_HCP_GRANTS_REQUEST_0_2;
 
     fn next_step(continuation: &str, expects: &str, hint: Value) -> Value {
         json!({

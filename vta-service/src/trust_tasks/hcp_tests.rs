@@ -291,6 +291,9 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
         .collect();
     let mut expected = vec![
         uris::TASK_HCP_GRANTS_REQUEST_0_1,
+        uris::TASK_HCP_GRANTS_REQUEST_0_2,
+        uris::TASK_HCP_GRANTS_ELECT_0_1,
+        uris::TASK_HCP_GRANTS_RENEW_0_1,
         uris::TASK_HCP_GRANTS_REVOKE_0_1,
         uris::TASK_HCP_ENTRIES_QUERY_0_1,
         uris::TASK_HCP_ENTRIES_CREATE_0_1,
@@ -397,6 +400,8 @@ fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
         admitted,
         vec![
             uris::TASK_HCP_GRANTS_REQUEST_0_1.to_string(),
+            uris::TASK_HCP_GRANTS_REQUEST_0_2.to_string(),
+            uris::TASK_HCP_GRANTS_RENEW_0_1.to_string(),
             format!("{}#response", uris::TASK_HCP_GRANTS_REVOKED_0_1),
             uris::TASK_HCP_ENTRIES_QUERY_0_1.to_string(),
             uris::TASK_HCP_ENTRIES_GET_0_1.to_string(),
@@ -4327,4 +4332,211 @@ async fn the_superseded_create_0_1_is_unchanged() {
         })
         .expect("context.created");
     assert!(created.event.purpose.is_none());
+}
+
+// ---- C9: persistent grants ------------------------------------------------------
+
+/// The agent's 0.2 request asking for persistence on `thread`.
+async fn request_persistent(vta: &Vta, thread: &str) -> Value {
+    let mut payload = grant_request();
+    payload["grantType"] = json!("persistent");
+    let doc = document(
+        vta,
+        AGENT,
+        uris::TASK_HCP_GRANTS_REQUEST_0_2,
+        payload,
+        Some(thread),
+    );
+    tsp(vta, AGENT, &doc).await
+}
+
+/// Keyring's election for the request on `thread`, as the admin DID.
+async fn elect(vta: &Vta, thread: &str, grant_type: &str) -> Value {
+    let doc = document(
+        vta,
+        ADMIN,
+        uris::TASK_HCP_GRANTS_ELECT_0_1,
+        json!({ "requestThreadId": thread, "grantType": grant_type }),
+        None,
+    );
+    didcomm(vta, ADMIN, &doc).await
+}
+
+/// `seed`'s renewal under `grant_id`, over TSP.
+async fn renew(vta: &Vta, seed: u8, grant_id: &str) -> Value {
+    let doc = document(
+        vta,
+        seed,
+        uris::TASK_HCP_GRANTS_RENEW_0_1,
+        json!({ "grantId": grant_id }),
+        None,
+    );
+    tsp(vta, seed, &doc).await
+}
+
+/// C9 end to end (the suite's `hcp/grants/elect` 0.1, `hcp/grants/request`
+/// 0.2, `hcp/grants/renew` 0.1): the person is told `electBy` with the
+/// request, the approval issues nothing, the election issues a persistent
+/// grant once, the agent collects it with `election: persistent`, a second
+/// election is `alreadyElected`, and the agent renews under its own key.
+#[tokio::test]
+async fn hcp_6_1_4_a_persistent_grant_is_elected_collected_and_renewed() {
+    let vta = vta().await;
+    let thread = "urn:uuid:c9000000-0000-4000-8000-000000000001";
+    let held = request_persistent(&vta, thread).await;
+    assert!(is_next_step(&held), "held: {held}");
+    assert_eq!(
+        held.pointer("/payload/expects/0/typeUri")
+            .and_then(Value::as_str),
+        Some(format!("{}#request", uris::TASK_HCP_GRANTS_REQUEST_0_2).as_str()),
+        "the next step names the version sent"
+    );
+    let mut asked = consent_requests(&vta, thread);
+    assert_eq!(asked.len(), 1);
+    let (_, request) = asked.remove(0);
+    let elect_by = request
+        .pointer("/payload/ext/vnd.trusttasks.hcp-carriage/electBy")
+        .and_then(Value::as_str)
+        .expect("electBy in the consent request's ext");
+    assert!(chrono::DateTime::parse_from_rfc3339(elect_by).is_ok());
+
+    let decided = decide(&vta, &request, "approve").await;
+    assert_eq!(
+        decided.pointer("/payload/status").and_then(Value::as_str),
+        Some("granted"),
+        "{decided}"
+    );
+    assert!(
+        is_next_step(&request_persistent(&vta, thread).await),
+        "an approval awaiting election issues nothing"
+    );
+
+    let elected = elect(&vta, thread, "persistent").await;
+    assert_eq!(
+        elected
+            .pointer("/payload/grantType")
+            .and_then(Value::as_str),
+        Some("persistent"),
+        "{elected}"
+    );
+    assert_eq!(elected.pointer("/payload/expiresAt"), Some(&Value::Null));
+    let grant_id = elected["payload"]["grantId"].as_str().unwrap().to_owned();
+
+    let got = request_persistent(&vta, thread).await;
+    assert_eq!(
+        got.pointer("/payload/election").and_then(Value::as_str),
+        Some("persistent"),
+        "{got}"
+    );
+    assert_eq!(
+        got.pointer("/payload/grant/grantId")
+            .and_then(Value::as_str),
+        Some(grant_id.as_str())
+    );
+    assert_eq!(got.pointer("/payload/grant/expiresAt"), Some(&Value::Null));
+    assert!(got.pointer("/payload/accessToken").is_some());
+
+    let again = elect(&vta, thread, "temporary").await;
+    assert_eq!(code(&again), Some("hcp/grants/elect:alreadyElected"));
+    assert_eq!(
+        again
+            .pointer("/payload/details/grantId")
+            .and_then(Value::as_str),
+        Some(grant_id.as_str())
+    );
+    assert_eq!(
+        again
+            .pointer("/payload/details/grantType")
+            .and_then(Value::as_str),
+        Some("persistent")
+    );
+
+    let renewed = renew(&vta, AGENT, &grant_id).await;
+    let token = renewed
+        .pointer("/payload/accessToken")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("a renewed token: {renewed}"));
+    assert!(renewed.pointer("/payload/renewableUntil").is_some());
+    // The renewed token queries under the grant.
+    let doc = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_QUERY_0_1,
+        query(token),
+        None,
+    );
+    let answered = tsp(&vta, AGENT, &doc).await;
+    assert_eq!(code(&answered), None, "{answered}");
+}
+
+/// `hcp/grants/elect:notAwaiting` for a request nobody holds; another client's
+/// renewal is the one `permissionDenied`; a revoked grant is
+/// `hcp/grants/renew:grantRevoked`.
+#[tokio::test]
+async fn hcp_6_1_4_elect_and_renew_refusals_reach_the_wire_as_declared() {
+    let vta = vta().await;
+    let unknown = elect(
+        &vta,
+        "urn:uuid:c9000000-0000-4000-8000-0000000000ff",
+        "persistent",
+    )
+    .await;
+    assert_eq!(code(&unknown), Some("hcp/grants/elect:notAwaiting"));
+
+    let (_, grant_id) = grant(&vta, "urn:uuid:c9000000-0000-4000-8000-000000000002").await;
+    let foreign = renew(&vta, 0xB7, &grant_id).await;
+    assert_eq!(code(&foreign), Some("permissionDenied"), "{foreign}");
+
+    let doc = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_GRANTS_REVOKE_0_1,
+        json!({ "grantId": grant_id }),
+        None,
+    );
+    let revoked = didcomm(&vta, ADMIN, &doc).await;
+    assert_eq!(code(&revoked), None, "{revoked}");
+    let refused = renew(&vta, AGENT, &grant_id).await;
+    assert_eq!(code(&refused), Some("hcp/grants/renew:grantRevoked"));
+    assert_eq!(refused.pointer("/payload/retryable"), Some(&json!(false)));
+}
+
+/// The codes the clock decides, sent as declared: `electionClosed` with the
+/// grant it issued, `grantExpired` and `renewalLapsed`, `retryable: false`.
+#[test]
+fn hcp_6_1_4_the_clock_decided_codes_are_sent_as_declared() {
+    let doc = |uri: &str| -> TrustTask<Value> {
+        TrustTask::new(
+            "urn:uuid:00000000-0000-4000-8000-0000000000c9".to_string(),
+            uri.parse().unwrap(),
+            json!({}),
+        )
+    };
+    let wire = |uri: &str, err: vta_hcp::HcpError| -> Value {
+        serde_json::from_slice(&hcp::to_wire(&doc(uri), &err).body).unwrap()
+    };
+    let grant_id = vta_hcp::model::GrantId::new("urn:uuid:c9000000-0000-4000-8000-0000000000aa");
+    let closed = wire(
+        uris::TASK_HCP_GRANTS_ELECT_0_1,
+        vta_hcp::HcpError::ElectionClosed {
+            grant_id: grant_id.clone(),
+        },
+    );
+    assert_eq!(code(&closed), Some("hcp/grants/elect:electionClosed"));
+    assert_eq!(
+        closed.pointer("/payload/details"),
+        Some(&json!({ "grantId": grant_id.as_str(), "grantType": "temporary" }))
+    );
+    let expired = wire(
+        uris::TASK_HCP_GRANTS_RENEW_0_1,
+        vta_hcp::HcpError::GrantExpired,
+    );
+    assert_eq!(code(&expired), Some("hcp/grants/renew:grantExpired"));
+    assert_eq!(expired.pointer("/payload/retryable"), Some(&json!(false)));
+    let lapsed = wire(
+        uris::TASK_HCP_GRANTS_RENEW_0_1,
+        vta_hcp::HcpError::RenewalLapsed,
+    );
+    assert_eq!(code(&lapsed), Some("hcp/grants/renew:renewalLapsed"));
+    assert_eq!(lapsed.pointer("/payload/retryable"), Some(&json!(false)));
 }

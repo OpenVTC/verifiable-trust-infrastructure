@@ -492,6 +492,11 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     ("hcp/import/finalize", Risk::Sensitive),
     // Discards a transfer: its staged bytes are gone for good.
     ("hcp/transfer/end", Risk::Destructive),
+    // C9: the person's election of persistence makes a grant last until
+    // revoked (HCP 6.1.4).
+    ("hcp/grants/elect", Risk::Sensitive),
+    // C9: a new access token under a held grant (HCP 13.4).
+    ("hcp/grants/renew", Risk::Mutating),
 ];
 
 /// Final-segment verbs that only ever read.
@@ -1579,7 +1584,7 @@ mod tests {
         let hcp: Vec<&str> = vti_specs::schema_index::type_uris()
             .filter(|u| !u.contains('#') && u.starts_with("https://trusttasks.org/spec/hcp/"))
             .collect();
-        assert_eq!(hcp.len(), 40, "the forty pinned hcp/* task versions");
+        assert_eq!(hcp.len(), 43, "the forty-three pinned hcp/* task versions");
         for uri in hcp {
             assert!(never_bridged(uri).is_some(), "{uri}");
             assert!(

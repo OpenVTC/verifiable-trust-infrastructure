@@ -332,6 +332,9 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     // ones above: the VTA sends the notice and receives only its
     // acknowledgement (`hcp::handle_notice_answer`).
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_REQUEST_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_REQUEST_0_2,
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_ELECT_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_RENEW_0_1,
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_REVOKE_0_1,
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_REVOKED_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_QUERY_0_1,
@@ -4038,6 +4041,19 @@ dispatch_table! {
     // token, a bearer secret, so its response is never recorded.
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_REQUEST_0_1 => hcp::handle_grants_request
+        [ Mutating Secret false ],
+    // 0.2 (C9): the response also says how a persistence election ended.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_REQUEST_0_2 => hcp::handle_grants_request_0_2
+        [ Mutating Secret false ],
+    // C9: the person's election of persistence, from the Management Client.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_ELECT_0_1 => hcp::handle_grants_elect
+        [ Mutating None false ],
+    // C9: a new token under a held grant, from the agent client; the token
+    // is a bearer secret, so the response is never recorded.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_RENEW_0_1 => hcp::handle_grants_renew
         [ Mutating Secret false ],
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_QUERY_0_1 => hcp::handle_entries_query

@@ -327,6 +327,26 @@ pub(super) fn reject_declared_as_declared(
     error_response(routed)
 }
 
+/// [`reject_declared_as_declared`] with the `details` the code declares (the
+/// suite's `hcp/grants/elect` errors carry the grant concerned).
+#[cfg_attr(not(feature = "hcp"), allow(dead_code))]
+pub(super) fn reject_declared_with_details(
+    doc: &TrustTask<Value>,
+    code: trust_tasks_rs::DeclaredErrorCode,
+    message: impl Into<String>,
+    details: Value,
+) -> TrustTaskOutcome {
+    let payload = trust_tasks_rs::ErrorPayload::new(TrustTaskCode::Extended {
+        slug: code.namespace().to_string(),
+        local: code.local().to_string(),
+    })
+    .with_message(message)
+    .with_retryable(code.retryable)
+    .with_details(details);
+    let routed = doc.reject_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload);
+    error_response(routed)
+}
+
 /// No reply at all. Every transport reads an empty body as "nothing goes back"
 /// (`accept_from_proven_sender`). For a fire-and-forget task that was accepted
 /// but not yet performed, where an acknowledgement would claim too much — the

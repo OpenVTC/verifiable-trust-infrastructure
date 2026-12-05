@@ -27,7 +27,7 @@ use vta_hcp::wire::{entries_query, grants_request};
 use vta_hcp::{AccessToken, HcpPolicy, Vid};
 use vta_sdk::schema_cache::check_payload;
 
-const GRANTS_REQUEST: &str = "https://trusttasks.org/spec/hcp/grants/request/0.1";
+const GRANTS_REQUEST: &str = "https://trusttasks.org/spec/hcp/grants/request/0.2";
 const ENTRIES_QUERY: &str = "https://trusttasks.org/spec/hcp/entries/query/0.1";
 
 fuzz_target!(|data: &[u8]| {
@@ -63,6 +63,7 @@ fuzz_target!(|data: &[u8]| {
                 payload: parsed,
                 received_at: now,
                 expires_at: now,
+                elect_by: None,
                 state: HoldState::Pending,
             };
             let _ = vta_hcp::request::shown_client_name(&hold.key);

@@ -98,6 +98,7 @@ pub mod policy;
 pub mod provider;
 pub mod query;
 pub mod refs;
+pub mod renew;
 pub mod request;
 pub mod revoke;
 pub mod rules;
@@ -111,6 +112,8 @@ pub mod vta_provider;
 mod audit_members_tests;
 #[cfg(test)]
 mod audit_tests;
+#[cfg(test)]
+mod c9_tests;
 #[cfg(test)]
 mod directives_tests;
 #[cfg(test)]
@@ -190,10 +193,20 @@ pub mod wire {
     /// `hcp/entries/withdraw/0.3`, as `entries_create_0_2`.
     pub use vti_specs_hcp::hcp::entries::withdraw::v0_3 as entries_withdraw_0_3;
     pub use vti_specs_hcp::hcp::export::v0_1 as export;
+    /// `hcp/grants/elect/0.1`: the person's election of persistence.
+    pub use vti_specs_hcp::hcp::grants::elect::v0_1 as grants_elect;
     pub use vti_specs_hcp::hcp::grants::list::v0_1 as grants_list;
     pub use vti_specs_hcp::hcp::grants::read_own::v0_1 as grants_read_own;
     pub use vti_specs_hcp::hcp::grants::relinquish::v0_1 as grants_relinquish;
-    pub use vti_specs_hcp::hcp::grants::request::v0_1 as grants_request;
+    /// `hcp/grants/renew/0.1`: a new access token under a held grant.
+    pub use vti_specs_hcp::hcp::grants::renew::v0_1 as grants_renew;
+    /// `hcp/grants/request/0.1`, superseded by 0.2 and still served: only its
+    /// response differs (no `election`).
+    pub use vti_specs_hcp::hcp::grants::request::v0_1 as grants_request_0_1;
+    /// `hcp/grants/request/0.2`: the grant, the payload and the 0.2 response,
+    /// which says how a persistence election ended. Its request payload and
+    /// grant are 0.1's; the crate stores and speaks them through this alias.
+    pub use vti_specs_hcp::hcp::grants::request::v0_2 as grants_request;
     pub use vti_specs_hcp::hcp::grants::revoke::v0_1 as grants_revoke;
     pub use vti_specs_hcp::hcp::grants::revoked::v0_1 as grants_revoked;
     /// `hcp/import/0.1`: the Management Client loads an HCP export.

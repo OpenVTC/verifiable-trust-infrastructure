@@ -130,10 +130,12 @@ use vti_specs::hcp::entries::withdraw::v0_1 as entries_withdraw;
 use vti_specs::hcp::entries::withdraw::v0_2 as entries_withdraw_0_2;
 use vti_specs::hcp::entries::withdraw::v0_3 as entries_withdraw_0_3;
 use vti_specs::hcp::export::v0_1 as export;
+use vti_specs::hcp::grants::elect::v0_1 as grants_elect;
 use vti_specs::hcp::grants::list::v0_1 as grants_list;
 use vti_specs::hcp::grants::read_own::v0_1 as grants_read_own;
 use vti_specs::hcp::grants::relinquish::v0_1 as grants_relinquish;
-use vti_specs::hcp::grants::request::v0_1 as grants_request;
+use vti_specs::hcp::grants::renew::v0_1 as grants_renew;
+use vti_specs::hcp::grants::request::v0_2 as grants_request;
 use vti_specs::hcp::grants::revoke::v0_1 as grants_revoke;
 #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
 use vti_specs::hcp::import::v0_1 as import;
@@ -152,8 +154,9 @@ use vta_sdk::trust_tasks::{
     TASK_HCP_ENTRIES_REVISE_0_1, TASK_HCP_ENTRIES_REVISE_0_2, TASK_HCP_ENTRIES_REVISE_0_3,
     TASK_HCP_ENTRIES_SET_CATEGORIES_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_1,
     TASK_HCP_ENTRIES_WITHDRAW_0_2, TASK_HCP_ENTRIES_WITHDRAW_0_3, TASK_HCP_EXPORT_0_1,
-    TASK_HCP_EXPORT_INITIATE_0_1, TASK_HCP_GRANTS_LIST_0_1, TASK_HCP_GRANTS_READ_OWN_0_1,
-    TASK_HCP_GRANTS_RELINQUISH_0_1, TASK_HCP_GRANTS_REQUEST_0_1, TASK_HCP_GRANTS_REVOKE_0_1,
+    TASK_HCP_EXPORT_INITIATE_0_1, TASK_HCP_GRANTS_ELECT_0_1, TASK_HCP_GRANTS_LIST_0_1,
+    TASK_HCP_GRANTS_READ_OWN_0_1, TASK_HCP_GRANTS_RELINQUISH_0_1, TASK_HCP_GRANTS_RENEW_0_1,
+    TASK_HCP_GRANTS_REQUEST_0_1, TASK_HCP_GRANTS_REQUEST_0_2, TASK_HCP_GRANTS_REVOKE_0_1,
     TASK_HCP_GRANTS_REVOKED_0_1, TASK_HCP_IMPORT_0_1, TASK_HCP_IMPORT_0_2,
     TASK_HCP_IMPORT_INITIATE_0_1, TASK_HCP_RULES_LIST_0_1, TASK_HCP_RULES_REMOVE_0_1,
     TASK_HCP_RULES_SET_0_1, TASK_HCP_SHARES_REPORT_0_1,
@@ -164,7 +167,7 @@ use crate::server::AppState;
 
 use super::helpers::{
     TrustTaskOutcome, next_step_response, parse_payload, reject_declared_as_declared,
-    reject_with_code, silence, success_response,
+    reject_declared_with_details, reject_with_code, silence, success_response,
 };
 
 /// The bare request Type URI of `type_uri` (no `#request`).
@@ -177,6 +180,8 @@ fn bare(type_uri: &str) -> &str {
 /// (`messaging::auth::resolve_trust_task_sender`, hcp.md §4.3, §11 decision 6).
 ///
 /// `hcp/grants/request` (authority: the person's decision on the held request),
+/// `hcp/grants/renew` (authority: the grant, held by the request's proven
+/// issuer; C9),
 /// the token-carrying context tasks (authority: the grant token):
 /// `hcp/entries/{query,get,revise,withdraw}`, `hcp/grants/{read-own,relinquish}`
 /// and `hcp/shares/report` (H1), `hcp/grants/list` (a Context Client's own
@@ -188,6 +193,8 @@ pub(crate) fn is_context_client_task(type_uri: &str) -> bool {
     let uri = bare(type_uri);
     [
         TASK_HCP_GRANTS_REQUEST_0_1,
+        TASK_HCP_GRANTS_REQUEST_0_2,
+        TASK_HCP_GRANTS_RENEW_0_1,
         TASK_HCP_ENTRIES_QUERY_0_1,
         TASK_HCP_ENTRIES_GET_0_1,
         TASK_HCP_ENTRIES_GET_0_2,
@@ -235,13 +242,16 @@ pub(crate) fn is_notice_answer(type_uri: &str) -> bool {
 }
 
 /// Whether a request or response of `type_uri` carries an access token: every
-/// served `hcp/*` request but `hcp/grants/request` has an `accessToken` member,
-/// and `hcp/grants/request`'s response carries the minted one. Its payload is
+/// served `hcp/*` request but `hcp/grants/request` and `hcp/grants/renew` has an
+/// `accessToken` member, and their responses carry the minted one. Its payload is
 /// never quoted in a log.
 pub(crate) fn carries_token(type_uri: &str) -> bool {
     let uri = type_uri.split('#').next().unwrap_or(type_uri);
     [
         TASK_HCP_GRANTS_REQUEST_0_1,
+        TASK_HCP_GRANTS_REQUEST_0_2,
+        TASK_HCP_GRANTS_RENEW_0_1,
+        TASK_HCP_GRANTS_ELECT_0_1,
         TASK_HCP_GRANTS_REVOKE_0_1,
         TASK_HCP_ENTRIES_QUERY_0_1,
         TASK_HCP_ENTRIES_CREATE_0_1,
@@ -294,7 +304,14 @@ pub(crate) fn carries_token(type_uri: &str) -> bool {
 /// response is not kept, and a duplicate reaches the handler again
 /// ([`reissued_on_redelivery`]).
 pub(crate) fn response_carries_token(type_uri: &str) -> bool {
-    type_uri.split('#').next() == Some(TASK_HCP_GRANTS_REQUEST_0_1)
+    type_uri.split('#').next().is_some_and(|uri| {
+        [
+            TASK_HCP_GRANTS_REQUEST_0_1,
+            TASK_HCP_GRANTS_REQUEST_0_2,
+            TASK_HCP_GRANTS_RENEW_0_1,
+        ]
+        .contains(&uri)
+    })
 }
 
 /// Whether a duplicate of an answered `type_uri` reaches its handler again
@@ -302,7 +319,9 @@ pub(crate) fn response_carries_token(type_uri: &str) -> bool {
 /// ([`response_carries_token`]), and the protocol answers a re-delivered copy
 /// with a newly minted token for the same grant (hcp.md §5.2, "A re-delivered
 /// copy with the same `id`"): the provider keys the request by (`threadId`,
-/// `issuer`), so the copy reads as a resubmission within the hour.
+/// `issuer`), so the copy reads as a resubmission within the hour. A
+/// re-delivered `hcp/grants/renew` is a renewal like any other (its "Repeated
+/// requests").
 pub(crate) fn reissued_on_redelivery(type_uri: &str) -> bool {
     response_carries_token(type_uri)
 }
@@ -341,7 +360,13 @@ pub(crate) fn completion_on_replay(
 /// `hcp/grants/read-own`, which have none.
 fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
     match bare(type_uri) {
-        u if u == TASK_HCP_GRANTS_REQUEST_0_1 => Some(HcpEventKind::GrantIssued),
+        u if u == TASK_HCP_GRANTS_REQUEST_0_1
+            || u == TASK_HCP_GRANTS_REQUEST_0_2
+            || u == TASK_HCP_GRANTS_ELECT_0_1
+            || u == TASK_HCP_GRANTS_RENEW_0_1 =>
+        {
+            Some(HcpEventKind::GrantIssued)
+        }
         u if u == TASK_HCP_ENTRIES_QUERY_0_1 => Some(HcpEventKind::ContextRead),
         u if u == TASK_HCP_ENTRIES_CREATE_0_1 || u == TASK_HCP_ENTRIES_CREATE_0_2 => {
             Some(HcpEventKind::ContextCreated)
@@ -455,7 +480,10 @@ fn to_wire(doc: &TrustTask<Value>, err: &HcpError) -> TrustTaskOutcome {
     }
     let refusal = err.refusal(bare(&doc.type_uri.for_routing().to_string()));
     match refusal.code() {
-        RefusalCode::Declared(code) => reject_declared_as_declared(doc, code, refusal.message()),
+        RefusalCode::Declared(code) => match err.refusal_details() {
+            Some(details) => reject_declared_with_details(doc, code, refusal.message(), details),
+            None => reject_declared_as_declared(doc, code, refusal.message()),
+        },
         RefusalCode::Standard(code) => {
             reject_with_code(doc, TrustTaskCode::Standard(code), refusal.message(), None)
         }
@@ -834,6 +862,16 @@ async fn raise_consent(
             .map_err(|e| HcpError::Internal(format!("hcp effect: {e}")))?;
         let class = super::class_for(TASK_HCP_GRANTS_REQUEST_0_1)
             .ok_or_else(|| HcpError::Internal("hcp/grants/request is unclassified".into()))?;
+        // The suite's `hcp/grants/elect`, "The election", rule 2: the
+        // Management Client is told `electBy`, and its presence that the
+        // request asked for persistence.
+        let ext = ask.elect_by.map(|t| {
+            serde_json::json!({
+                "vnd.trusttasks.hcp-carriage": {
+                    "electBy": t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                }
+            })
+        });
         super::consent_request::mint_signed_requests(
             state,
             &pending,
@@ -843,6 +881,7 @@ async fn raise_consent(
             None,
             None,
             Some(&ask.parent_thread_id),
+            ext.as_ref(),
         )
         .await
         .map_err(internal)
@@ -871,7 +910,7 @@ async fn raise_consent(
 fn held_next_step(doc: &TrustTask<Value>, retry_after: std::num::NonZeroU32) -> TrustTaskOutcome {
     let payload = serde_json::json!({
         "expects": [{
-            "typeUri": format!("{TASK_HCP_GRANTS_REQUEST_0_1}#request"),
+            "typeUri": format!("{}#request", bare(&doc.type_uri.for_routing().to_string())),
             "reason": "The request is with the person, who has not decided yet.",
             "hint": { "retryAfter": retry_after.get() },
         }],
@@ -950,12 +989,42 @@ pub(crate) async fn consent_decided(
 /// `hcp/grants/request/0.1` (HCP 6.1): from the agent client, on a
 /// zero-authority claim. The provider holds a first submission, answers a
 /// resubmission from the person's decision, and within the hour after approval
-/// mints a new token for the same grant.
+/// mints a new token for the same grant. Superseded by 0.2, whose response
+/// alone differs; one hold serves both.
 pub(super) async fn handle_grants_request(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
+    grants_request_at(state, auth, doc, RequestVersion::V0_1).await
+}
+
+/// `hcp/grants/request/0.2` (HCP 6.1, 6.1.4; C9): 0.1's request, whose
+/// response says how a persistence election ended (`election`).
+pub(super) async fn handle_grants_request_0_2(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    grants_request_at(state, auth, doc, RequestVersion::V0_2).await
+}
+
+/// The `hcp/grants/request` version answered: only the response shape differs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestVersion {
+    V0_1,
+    V0_2,
+}
+
+async fn grants_request_at(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+    version: RequestVersion,
+) -> TrustTaskOutcome {
+    // The payload is the same at both versions; it is read as 0.2's, the
+    // provider's wire type, after the spine validated it against the schema
+    // of the version sent.
     let payload: grants_request::Payload = match parse_payload(&doc) {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -993,9 +1062,15 @@ pub(super) async fn handle_grants_request(
     match outcome {
         // The one place the plaintext token is copied out (`IssuedGrant::
         // into_response`); the response goes to the sender and nowhere else.
-        Ok(GrantRequestOutcome::Issued(issued)) => match issued.into_response() {
-            Ok(response) => success_response(&doc, response),
-            Err(e) => to_wire(&doc, &e),
+        Ok(GrantRequestOutcome::Issued(issued)) => match version {
+            RequestVersion::V0_2 => match issued.into_response() {
+                Ok(response) => success_response(&doc, response),
+                Err(e) => to_wire(&doc, &e),
+            },
+            RequestVersion::V0_1 => match issued.into_response_0_1() {
+                Ok(response) => success_response(&doc, response),
+                Err(e) => to_wire(&doc, &e),
+            },
         },
         // A held request answers `trust-task-next-step`, never an error
         // (hcp.md §5.2, decision 4); a newly held one is put to the person
@@ -1263,6 +1338,70 @@ async fn governance(
     match management_authority(state, auth, ctx.origin()).await {
         Ok(by) => Ok(by),
         Err(e) => Err(refuse(state, ctx, doc, e).await),
+    }
+}
+
+/// `hcp/grants/elect/0.1` (HCP 6.1.4; C9): the person's election of
+/// persistence for a request they approved, from the Management Client, as a
+/// governance task. The grant is issued with the type elected; the client
+/// collects its token by resubmitting the held request.
+pub(super) async fn handle_grants_elect(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: grants_elect::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    let by = match governance(
+        state,
+        auth,
+        &ctx,
+        &doc,
+        payload.access_token.as_ref().map(|t| t.as_str()),
+    )
+    .await
+    {
+        Ok(by) => by,
+        Err(out) => return out,
+    };
+    match state.hcp.provider.elect_grant(&ctx, &by, &payload).await {
+        Ok(elected) => match elected.into_response() {
+            Ok(response) => success_response(&doc, response),
+            Err(e) => to_wire(&doc, &e),
+        },
+        Err(e) => refuse(state, &ctx, &doc, e).await,
+    }
+}
+
+/// `hcp/grants/renew/0.1` (HCP 13.4, 13.6; C9): a new access token under a
+/// grant the request's proven issuer holds, in place of a refresh token. From
+/// the agent client, on a zero-authority claim; no token is presented, so the
+/// provider checks the grant against the proven issuer. Its response carries a
+/// token and is never recorded ([`response_carries_token`]).
+pub(super) async fn handle_grants_renew(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: grants_renew::Payload = match parse_payload(&doc) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
+        return out;
+    }
+    match state.hcp.provider.renew_grant(&ctx, &payload).await {
+        Ok(response) => success_response(&doc, response),
+        // The provider recorded its own refusal.
+        Err(e) => to_wire(&doc, &e),
     }
 }
 

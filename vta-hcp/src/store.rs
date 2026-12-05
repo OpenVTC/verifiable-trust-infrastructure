@@ -40,9 +40,13 @@ use crate::model::{
     TokenRecord, Tombstone,
 };
 use crate::token::TokenHash;
+use chrono::{DateTime, Utc};
 
 fn grant_key(id: &GrantId) -> String {
     format!("grant:{id}")
+}
+fn renewed_key(id: &GrantId) -> String {
+    format!("issued:{id}")
 }
 fn client_key(vid: &Vid) -> String {
     format!("client:{vid}")
@@ -291,6 +295,19 @@ impl HcpStores {
     /// Replace a stored grant (its `first_response_at`, say).
     pub async fn put_grant(&self, rec: &GrantRecord) -> Result<(), HcpError> {
         Ok(self.grants.insert(grant_key(&rec.grant_id()), rec).await?)
+    }
+
+    /// When a token was last issued under a grant by `hcp/grants/renew`
+    /// (`issued:<grantId>`, beside the grant and backed up with it, outside
+    /// the `grant:` prefix): a persistent grant's renewal horizon runs from
+    /// it. `None` until the first renewal.
+    pub async fn last_renewed(&self, id: &GrantId) -> Result<Option<DateTime<Utc>>, HcpError> {
+        Ok(self.grants.get(renewed_key(id)).await?)
+    }
+
+    /// Record that a token was issued under `id` by a renewal at `at`.
+    pub async fn record_renewal(&self, id: &GrantId, at: DateTime<Utc>) -> Result<(), HcpError> {
+        Ok(self.grants.insert(renewed_key(id), &at).await?)
     }
 
     /// Every grant, newest first (for the summary and the audit read).

@@ -63,6 +63,10 @@ its own payload, never before `retryAfter` — the next step read by
 `vta_sdk::next_step::NextStep`, never a second parser; the bridge resubmits on
 the model's demand, not through the SDK's waiting loop; a `hcp/grants/revoked` notice is
 verified as the VTA's, purges the grant, and is acknowledged on every attempt.
+Requests are `hcp/grants/request/0.2`: a persistent grant's token is renewed
+(`hcp/grants/renew/0.1`, signed by the client key, no token presented) by
+`hcp_query` once it has under a minute left, and a refused renewal ends the
+handle — never retried, since every renewal refusal is final.
 End to end over both transports against a real VTA and mediator:
 `cargo test -p vta-mcp --features hcp-e2e -- hcp_e2e` (`src/hcp_e2e.rs`).
 Docs: `docs/02-vta/vta-mcp.md` §1.2.

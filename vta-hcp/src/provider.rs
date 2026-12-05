@@ -57,7 +57,7 @@ use crate::check::VerifiedGrant;
 use crate::ctx::{HcpCtx, ManagementAuthority, Vid};
 use crate::error::HcpError;
 use crate::import::ImportOutcome;
-use crate::model::{ConsentEvidence, GrantId, HoldKey, NoticeId};
+use crate::model::{ConsentEvidence, ElectionOutcome, GrantId, HoldKey, NoticeId};
 use crate::rules::RuleSetOutcome;
 use crate::token::AccessToken;
 use crate::wire::{
@@ -65,9 +65,9 @@ use crate::wire::{
     entries_confirm, entries_create, entries_create_0_2, entries_get, entries_get_0_3,
     entries_hard_delete, entries_query, entries_restrict_purposes, entries_revise,
     entries_revise_0_2, entries_revise_0_3, entries_set_categories, entries_withdraw,
-    entries_withdraw_0_2, entries_withdraw_0_3, export, grants_list, grants_read_own,
-    grants_relinquish, grants_request, grants_revoke, import, rules_list, rules_remove, rules_set,
-    shares_report,
+    entries_withdraw_0_2, entries_withdraw_0_3, export, grants_elect, grants_list, grants_read_own,
+    grants_relinquish, grants_renew, grants_request, grants_request_0_1, grants_revoke, import,
+    rules_list, rules_remove, rules_set, shares_report,
 };
 
 /// The answer of a provider that does not serve an H1 task.
@@ -124,6 +124,11 @@ pub struct ConsentAsk {
     pub effects: Vec<serde_json::Value>,
     /// When the hold times out undecided (the producer's own `expiresAt`).
     pub expires_at: DateTime<Utc>,
+    /// For a request that asked for persistence, until when the person's
+    /// election is accepted: the spine tells the Management Client it in the
+    /// consent request's `ext["vnd.trusttasks.hcp-carriage"].electBy` (the
+    /// suite's `hcp/grants/elect`, "The election", rule 2). `None` otherwise.
+    pub elect_by: Option<DateTime<Utc>>,
 }
 
 /// A grant issued for a response: the wire grant and the plaintext token.
@@ -134,8 +139,12 @@ pub struct IssuedGrant {
     pub grant: grants_request::Grant,
     /// The newly minted token. Its hash is already stored.
     pub token: AccessToken,
-    /// `tokenExpiresAt`: the grant's `expiresAt` (§11 decision 21).
+    /// `tokenExpiresAt`: the grant's `expiresAt` (§11 decision 21), or for a
+    /// persistent grant the token's own end, 24 hours after minting (HCP 13.4).
     pub token_expires_at: DateTime<Utc>,
+    /// How the person's election ended, for a request that asked for
+    /// persistence: the 0.2 response's `election`. `None` for one that did not.
+    pub election: Option<ElectionOutcome>,
 }
 
 impl fmt::Debug for IssuedGrant {
@@ -152,13 +161,65 @@ impl IssuedGrant {
     /// The wire response. The one place the token's plaintext is copied out;
     /// the spine must keep the result out of every retained copy (hcp.md §3,
     /// "Retained copies").
+    ///
+    /// The `hcp/grants/request/0.2` response, with `election` where the
+    /// request asked for persistence.
     pub fn into_response(self) -> Result<grants_request::Response, HcpError> {
-        grants_request::Response::builder()
-            .access_token(self.token.expose().to_owned())
-            .grant(self.grant)
-            .token_expires_at(grants_request::Instant(self.token_expires_at))
-            .try_into()
+        let mut response = serde_json::json!({
+            "accessToken": self.token.expose(),
+            "tokenExpiresAt": self
+                .token_expires_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "grant": self.grant,
+        });
+        if let Some(outcome) = self.election {
+            response["election"] = serde_json::json!(outcome.as_str());
+        }
+        serde_json::from_value(response)
             .map_err(|e| HcpError::Internal(format!("grant response: {e}")))
+    }
+
+    /// The superseded `hcp/grants/request/0.1` response: the same, without
+    /// `election`, which 0.1 does not carry.
+    #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
+    pub fn into_response_0_1(self) -> Result<grants_request_0_1::Response, HcpError> {
+        let response = serde_json::json!({
+            "accessToken": self.token.expose(),
+            "tokenExpiresAt": self
+                .token_expires_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "grant": self.grant,
+        });
+        serde_json::from_value(response)
+            .map_err(|e| HcpError::Internal(format!("grant response: {e}")))
+    }
+}
+
+/// A grant the person's election issued (`hcp/grants/elect`): what the
+/// Management Client is answered. It carries no token; the client collects
+/// one by resubmitting its held request.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ElectedGrant {
+    /// The grant issued.
+    pub grant_id: GrantId,
+    /// Whether it was issued persistent.
+    pub persistent: bool,
+    /// Its `expiresAt`; `None` for a persistent grant.
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl ElectedGrant {
+    /// The `hcp/grants/elect/0.1` response.
+    pub fn into_response(self) -> Result<grants_elect::Response, HcpError> {
+        serde_json::from_value(serde_json::json!({
+            "grantId": self.grant_id.as_str(),
+            "grantType": if self.persistent { "persistent" } else { "temporary" },
+            "expiresAt": self
+                .expires_at
+                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        }))
+        .map_err(|e| HcpError::Internal(format!("elect response: {e}")))
     }
 }
 
@@ -513,6 +574,30 @@ pub trait HcpProvider: Send + Sync {
     ) -> Result<grants_relinquish::Response, HcpError> {
         let _ = (ctx, grant, payload);
         Err(not_served("hcp/grants/relinquish"))
+    }
+
+    /// `hcp/grants/elect` (C9): the person's election of persistence for a
+    /// held request they approved, from their Management Client (HCP 6.1.4).
+    /// Issues the grant with the type elected.
+    async fn elect_grant(
+        &self,
+        ctx: &HcpCtx<'_>,
+        authority: &ManagementAuthority,
+        payload: &grants_elect::Payload,
+    ) -> Result<ElectedGrant, HcpError> {
+        let _ = (ctx, authority, payload);
+        Err(not_served("hcp/grants/elect"))
+    }
+
+    /// `hcp/grants/renew` (C9): a new access token under a grant held by the
+    /// request's proven issuer, in place of a refresh token (HCP 13.4).
+    async fn renew_grant(
+        &self,
+        ctx: &HcpCtx<'_>,
+        payload: &grants_renew::Payload,
+    ) -> Result<grants_renew::Response, HcpError> {
+        let _ = (ctx, payload);
+        Err(not_served("hcp/grants/renew"))
     }
 
     /// `hcp/shares/report` (H1): a share the client made, recorded whether or
