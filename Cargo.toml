@@ -141,7 +141,7 @@ repository = "https://github.com/OpenVTC/verifiable-trust-infrastructure"
 [workspace.dependencies]
 
 # Foreign-language bindings for the mobile engine crate (`vta-mobile-core`).
-uniffi = "0.32"
+uniffi = "0.33"
 
 # Affinidi Trust Development Kit.
 # The enforced-authcrypt fix (affinidi-tdk-rs #671 — `unpack` rejects plaintext
