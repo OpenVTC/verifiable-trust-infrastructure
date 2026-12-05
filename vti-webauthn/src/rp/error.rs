@@ -84,6 +84,10 @@ pub enum WebauthnError {
     /// The assertion signature does not verify.
     #[error("signature verification failed")]
     AuthenticationFailure,
+    /// The ceremony record holds no authentication state: the ceremony
+    /// offered no passkey gesture.
+    #[error("the ceremony offered no passkey gesture")]
+    NoAuthenticationState,
     /// The system random number generator failed.
     #[error("random number generator failed")]
     Random,

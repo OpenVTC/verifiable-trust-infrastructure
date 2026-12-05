@@ -53,9 +53,11 @@ use tracing::{info, warn};
 use uuid::Uuid;
 use vti_common::error::AppError;
 use vti_passkey::store::{
-    PasskeyUser, delete_registration_user, get_registration_user, store_credential_mapping,
-    store_passkey_user, store_registration_state, store_registration_user, take_registration_state,
+    CeremonyFailure, KeyspaceCeremonies, PasskeyUser, delete_registration_user,
+    get_registration_user, store_credential_mapping, store_passkey_user, store_registration_state,
+    store_registration_user,
 };
+use vti_passkey::webauthn::ceremony::{self, TakeError};
 use vti_passkey::{RegisterPublicKeyCredential, RelyingParty, WebauthnError};
 
 use crate::acl::admin::{AdminEntry, RegisteredPasskey, get_admin_entry, store_admin_entry};
@@ -351,7 +353,10 @@ pub(crate) async fn claim_start(
     }
     state
         .passkey_ks
-        .insert(assertion_challenge_key(&jti), &challenge_b64)
+        .insert(
+            assertion_challenge_key(&jti),
+            &crate::webauthn::InstallAssertionChallenge::new(challenge.to_vec()),
+        )
         .await?;
 
     let owner = jti.to_string();
@@ -427,9 +432,6 @@ pub(crate) async fn claim_finish(
     if reg_id != jti {
         return Err(registration_mismatch());
     }
-    let reg_state = take_registration_state(&state.passkey_ks, &jti.to_string())
-        .await?
-        .ok_or_else(registration_mismatch)?;
 
     // A refusal from here on spends this registration's challenges — except
     // `unsupportedAlgorithm`, which consumes nothing and lets the installer
@@ -442,14 +444,29 @@ pub(crate) async fn claim_finish(
         e
     };
 
-    // Items 3 and 4: the registration, as WebAuthn §7.1 verifies one. The
-    // ceremony state admits EdDSA and ES256 alone, so the relying party
-    // answers any other algorithm with `AlgorithmNotAllowed` (one it offered
-    // nowhere, such as RS256) or `UnsupportedAlgorithm` (one it cannot
-    // verify at all, such as Ed448 or ES384).
-    let passkey = match webauthn.finish_passkey_registration(&req.webauthn_response, &reg_state) {
+    // Items 3 and 4: the registration, as WebAuthn §7.1 verifies one, its
+    // state taken from the store (so it finishes at most once). The ceremony
+    // state admits EdDSA and ES256 alone, so the relying party answers any
+    // other algorithm with `AlgorithmNotAllowed` (one it offered nowhere,
+    // such as RS256) or `UnsupportedAlgorithm` (one it cannot verify at all,
+    // such as Ed448 or ES384).
+    let finished = vti_passkey::store::finish_registration(
+        webauthn,
+        &state.passkey_ks,
+        &jti.to_string(),
+        &req.webauthn_response,
+    )
+    .await;
+    let passkey = match finished {
         Ok(p) => p,
-        Err(WebauthnError::AlgorithmNotAllowed | WebauthnError::UnsupportedAlgorithm) => {
+        Err(CeremonyFailure::NotFound) => return Err(registration_mismatch()),
+        Err(CeremonyFailure::Store(e)) => return Err(e.into()),
+        Err(CeremonyFailure::Rejected {
+            error: WebauthnError::AlgorithmNotAllowed | WebauthnError::UnsupportedAlgorithm,
+            state: reg_state,
+        }) => {
+            // Consumes nothing: the spent state is parked again, as a new
+            // ceremony under the same registration id, for another passkey.
             let owner = jti.to_string();
             store_registration_state(&state.passkey_ks, &owner, Some(&owner), &reg_state).await?;
             return Err(declared(
@@ -479,14 +496,16 @@ pub(crate) async fn claim_finish(
     // Items 4 and 5: the DID, from the attested credential data alone.
     let admin_did = match crate::webauthn::passkey_did_key(&passkey) {
         Ok(did) => did,
+        // Unreachable for a credential the relying party just verified (it
+        // finishes only EdDSA over Ed25519 and ES256 over P-256, as offered),
+        // so the ceremony it spent is not parked again.
         Err(PasskeyDidError::UnsupportedAlgorithm) => {
-            let owner = jti.to_string();
-            store_registration_state(&state.passkey_ks, &owner, Some(&owner), &reg_state).await?;
-            return Err(declared(
+            return Err(abandon(declared(
                 FINISH_ERR_UNSUPPORTED_ALGORITHM,
                 "the passkey's key is neither EdDSA over Ed25519 nor ES256 over P-256, so no \
                  did:key can name it; register a passkey with one of the two",
-            ));
+            ))
+            .await);
         }
         Err(PasskeyDidError::Malformed(why)) => {
             return Err(abandon(declared(
@@ -499,24 +518,20 @@ pub(crate) async fn claim_finish(
 
     // Item 6: possession. The assertion challenge is single-use: taken now,
     // whatever the outcome.
-    let challenge = state
-        .passkey_ks
-        .take_raw(assertion_challenge_key(&jti))
-        .await?
-        .and_then(|raw| serde_json::from_slice::<String>(&raw).ok())
-        .and_then(|b64| {
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(b64)
-                .ok()
-        });
-    let possession = match challenge {
-        Some(challenge) => crate::webauthn::verify_install_assertion(
+    let taken = ceremony::take::<crate::webauthn::InstallAssertionChallenge, _>(
+        &KeyspaceCeremonies(&state.passkey_ks),
+        &assertion_challenge_key(&jti),
+    )
+    .await;
+    let possession = match taken {
+        Ok(taken) => crate::webauthn::verify_install_assertion(
             webauthn,
             &passkey,
-            &challenge,
+            taken,
             &req.webauthn_assertion,
         ),
-        None => Err("no assertion challenge is open for this registration".into()),
+        Err(TakeError::Store(e)) => return Err(e.into()),
+        Err(_) => Err("no assertion challenge is open for this registration".into()),
     };
     if let Err(why) = possession {
         warn!(%jti, %admin_did, reason = %why, security_alert = true, "passkey install: possession unproven");

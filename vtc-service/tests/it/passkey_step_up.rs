@@ -97,7 +97,7 @@ async fn build_fixture() -> (Fixture, String) {
         let passkey = vtc_service::webauthn::finish_passkey_registration(
             &webauthn,
             &register_cred,
-            &reg_state,
+            vti_passkey::webauthn::ceremony::MemoryStore::taken(&reg_state),
         )
         .unwrap();
         let did = format!(

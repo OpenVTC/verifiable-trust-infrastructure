@@ -38,6 +38,25 @@ fn user() -> uuid::Uuid {
 
 // ── Wire: what browsers are sent ────────────────────────────────────────
 
+/// What webauthn-rs 0.5 offered by default, and the fixtures were made with.
+/// The default now offers EdDSA in place of RS256
+/// ([`the_default_offers_es256_then_eddsa_and_not_rs256`]); the wire shape is
+/// checked against the fixtures with the fixtures' own algorithms.
+const LEGACY_ALGORITHMS: [CoseAlgorithm; 2] = [CoseAlgorithm::Es256, CoseAlgorithm::Rs256];
+
+fn legacy_start(
+    exclude: Option<Vec<CredentialId>>,
+) -> (CreationChallengeResponse, PasskeyRegistration) {
+    rp().start_registration(
+        user(),
+        "alice name",
+        "Alice Display",
+        &LEGACY_ALGORITHMS,
+        exclude,
+    )
+    .unwrap()
+}
+
 /// Creation options are byte-identical — member names, order, casing,
 /// base64url, which members are present — once the random challenge is the
 /// fixture's.
@@ -45,14 +64,7 @@ fn user() -> uuid::Uuid {
 fn creation_options_are_byte_identical() {
     let want = raw("raw_ccr.json");
     let want_v: Value = serde_json::from_str(&want).unwrap();
-    let (mut ccr, _) = rp()
-        .start_passkey_registration(
-            user(),
-            "alice name",
-            "Alice Display",
-            Some(vec![vec![1u8; 3].into()]),
-        )
-        .unwrap();
+    let (mut ccr, _) = legacy_start(Some(vec![vec![1u8; 3].into()]));
     ccr.public_key.challenge =
         serde_json::from_value(want_v["publicKey"]["challenge"].clone()).unwrap();
     assert_eq!(serde_json::to_string(&ccr).unwrap(), want);
@@ -69,14 +81,33 @@ fn creation_options_match_without_and_with_empty_exclusions() {
         ),
     ] {
         let mut want = fixture(fixture_name);
-        let (ccr, _) = rp()
-            .start_passkey_registration(user(), "alice name", "Alice Display", exclude)
-            .unwrap();
+        let (ccr, _) = legacy_start(exclude);
         let mut got = serde_json::to_value(&ccr).unwrap();
         got["publicKey"]["challenge"] = json!("x");
         want["publicKey"]["challenge"] = json!("x");
         assert_eq!(got, want, "{fixture_name}");
     }
+}
+
+/// RS256 is no longer offered to new credentials: the default creation
+/// options are the fixture's but for `pubKeyCredParams`, ES256 then EdDSA.
+#[test]
+fn the_default_offers_es256_then_eddsa_and_not_rs256() {
+    let mut want = fixture("ccr_default.json");
+    let (ccr, _) = rp()
+        .start_passkey_registration(user(), "alice name", "Alice Display", None)
+        .unwrap();
+    let mut got = serde_json::to_value(&ccr).unwrap();
+    assert_eq!(
+        got["publicKey"]["pubKeyCredParams"],
+        json!([{"type": "public-key", "alg": -7}, {"type": "public-key", "alg": -8}])
+    );
+    assert!(!got.to_string().contains("-257"));
+    got["publicKey"]["challenge"] = json!("x");
+    want["publicKey"]["challenge"] = json!("x");
+    got["publicKey"]["pubKeyCredParams"] = json!(null);
+    want["publicKey"]["pubKeyCredParams"] = json!(null);
+    assert_eq!(got, want);
 }
 
 #[test]
@@ -270,7 +301,7 @@ fn new_records_have_the_stored_shape() {
         .unwrap();
         let reg: RegisterPublicKeyCredential =
             serde_json::from_value(g["registrationResponse"].clone()).unwrap();
-        let pk = rp().finish_passkey_registration(&reg, &state).unwrap();
+        let pk = common::finish_reg(&rp(), &reg, &state).unwrap();
         assert_eq!(serde_json::to_value(&pk).unwrap(), g["passkey"]);
     }
 }
@@ -299,9 +330,7 @@ fn golden_ceremonies_verify() {
             "{name}"
         );
         let cred: PublicKeyCredential = serde_json::from_value(g["assertion"].clone()).unwrap();
-        let r = rp()
-            .finish_passkey_authentication(&cred, &state)
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let r = common::finish_auth(&rp(), &cred, &state).unwrap_or_else(|e| panic!("{name}: {e}"));
         let want = &g["result"];
         assert_eq!(r.user_verified(), want["userVerified"].as_bool().unwrap());
         assert_eq!(r.backup_state(), want["backupState"].as_bool().unwrap());
@@ -343,7 +372,7 @@ fn earlier_states_still_finish() {
     let key = common::Key::ed25519();
     let j = common::registration(&key, &[1; 16], st.challenge(), &common::Shape::create());
     let reg: RegisterPublicKeyCredential = serde_json::from_value(j).unwrap();
-    rp().finish_passkey_registration(&reg, &st).unwrap();
+    common::finish_reg(&rp(), &reg, &st).unwrap();
 
     // A legacy authentication state, with its two credentials.
     let st: PasskeyAuthentication = serde_json::from_value(fixture("auth_state_two.json")).unwrap();

@@ -205,7 +205,9 @@ impl std::fmt::Display for AuthenticatorName {
 /// Start a passkey registration whose `user.name` and `user.displayName` are
 /// `name`. Every registration in the VTA and the VTC starts here (the VTC's
 /// wrapper adds its algorithm choices on top), so the
-/// [`MAX_AUTHENTICATOR_NAME_BYTES`] bound holds in one place.
+/// [`MAX_AUTHENTICATOR_NAME_BYTES`] bound holds in one place. Offers the relying
+/// party's default algorithms: ES256, then EdDSA (RS256 is verified for
+/// credentials registered before, and offered to none).
 pub fn start_passkey_registration(
     webauthn: &RelyingParty,
     user_unique_id: Uuid,
@@ -221,7 +223,7 @@ pub fn start_passkey_registration(
 }
 
 /// [`start_passkey_registration`], offering `algorithms` (in that order)
-/// rather than the default ES256 and RS256.
+/// rather than the default ES256 and EdDSA.
 pub fn start_passkey_registration_with(
     webauthn: &RelyingParty,
     user_unique_id: Uuid,

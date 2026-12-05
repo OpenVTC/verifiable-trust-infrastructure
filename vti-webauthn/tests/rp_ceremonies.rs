@@ -288,12 +288,8 @@ fn registration_records_backup_flags_and_cred_protect() {
 
 #[test]
 fn registration_refuses_an_algorithm_the_ceremony_did_not_offer() {
-    let r = register_with(
-        &Key::ed25519(),
-        &[1; 16],
-        &DEFAULT_ALGORITHMS,
-        &Shape::create(),
-    );
+    // RS256 is not offered by default: an RS256 registration is refused.
+    let r = register_with(&Key::rsa(), &[1; 16], &DEFAULT_ALGORITHMS, &Shape::create());
     assert_eq!(err(r), WebauthnError::AlgorithmNotAllowed);
     let r = register_with(
         &Key::rsa(),
@@ -458,12 +454,12 @@ fn registration_refuses_an_excluded_credential() {
     let excluded: RegisterPublicKeyCredential =
         serde_json::from_value(registration(&k, &[7; 16], ch, &Shape::create())).unwrap();
     assert_eq!(
-        err(rp.finish_passkey_registration(&excluded, &state)),
+        err(common::finish_reg(&rp, &excluded, &state)),
         WebauthnError::CredentialExcluded
     );
     let other: RegisterPublicKeyCredential =
         serde_json::from_value(registration(&k, &[8; 16], ch, &Shape::create())).unwrap();
-    rp.finish_passkey_registration(&other, &state).unwrap();
+    common::finish_reg(&rp, &other, &state).unwrap();
 }
 
 #[test]
@@ -589,7 +585,7 @@ fn registration_refuses_garbage_attestation_objects() {
         let mut j = good.clone();
         j["response"]["attestationObject"] = json!(B64.encode(&v));
         let cred: RegisterPublicKeyCredential = serde_json::from_value(j).unwrap();
-        assert!(rp.finish_passkey_registration(&cred, &state).is_err());
+        assert!(common::finish_reg(&rp, &cred, &state).is_err());
     }
 }
 
@@ -762,7 +758,7 @@ fn authentication_refuses_a_credential_not_allowed() {
     );
     let cred: PublicKeyCredential = serde_json::from_value(j).unwrap();
     assert_eq!(
-        err(rp.finish_passkey_authentication(&cred, &state)),
+        err(common::finish_auth(&rp, &cred, &state)),
         WebauthnError::CredentialNotFound
     );
     // `id` and `rawId` must agree.
@@ -777,7 +773,7 @@ fn authentication_refuses_a_credential_not_allowed() {
     );
     let cred: PublicKeyCredential = serde_json::from_value(j).unwrap();
     assert!(matches!(
-        err(rp.finish_passkey_authentication(&cred, &state)),
+        err(common::finish_auth(&rp, &cred, &state)),
         WebauthnError::InvalidCredentialId(_)
     ));
 }
@@ -802,7 +798,7 @@ fn a_challenge_is_bound_to_its_state() {
     );
     let cred: PublicKeyCredential = serde_json::from_value(j).unwrap();
     assert_eq!(
-        err(rp.finish_passkey_authentication(&cred, &state2)),
+        err(common::finish_auth(&rp, &cred, &state2)),
         WebauthnError::MismatchedChallenge
     );
     // A caller-chosen challenge.
@@ -810,7 +806,7 @@ fn a_challenge_is_bound_to_its_state() {
         rp.start_passkey_authentication_with_challenge(std::slice::from_ref(&pk), b"issued");
     let j = assertion(&k, pk.cred_id(), b"issued", &Shape::get());
     let cred: PublicKeyCredential = serde_json::from_value(j).unwrap();
-    rp.finish_passkey_authentication(&cred, &state3).unwrap();
+    common::finish_auth(&rp, &cred, &state3).unwrap();
 }
 
 #[test]
@@ -936,7 +932,7 @@ fn oversized_inputs_are_refused() {
         let cred: PublicKeyCredential = serde_json::from_value(j).unwrap();
         assert!(
             matches!(
-                rp.finish_passkey_authentication(&cred, &state),
+                common::finish_auth(&rp, &cred, &state),
                 Err(WebauthnError::Malformed(_))
             ),
             "{member}"
@@ -947,7 +943,7 @@ fn oversized_inputs_are_refused() {
     j["id"] = j["rawId"].clone();
     let cred: PublicKeyCredential = serde_json::from_value(j).unwrap();
     assert!(matches!(
-        rp.finish_passkey_authentication(&cred, &state),
+        common::finish_auth(&rp, &cred, &state),
         Err(WebauthnError::InvalidCredentialId(_))
     ));
 }
@@ -977,7 +973,7 @@ fn truncated_and_mutated_authenticator_data_never_panics() {
             let mut j = good.clone();
             j["response"]["authenticatorData"] = json!(B64.encode(&m));
             let cred: PublicKeyCredential = serde_json::from_value(j).unwrap();
-            assert!(rp.finish_passkey_authentication(&cred, &state).is_err());
+            assert!(common::finish_auth(&rp, &cred, &state).is_err());
         }
     }
 }

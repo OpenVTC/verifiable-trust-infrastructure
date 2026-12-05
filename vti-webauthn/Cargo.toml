@@ -19,6 +19,11 @@ publish.workspace = true
 description = "WebAuthn for the Verifiable Trust Infrastructure: a passkey relying party and a DID-VM-resolved assertion verifier."
 readme = "README.md"
 
+[features]
+# `rp::ceremony::MemoryStore`: an in-process ceremony store for tests and
+# fuzzing.
+test-store = []
+
 [dependencies]
 # Async trait sugar for the VmResolver seam.
 async-trait = { workspace = true }
@@ -51,6 +56,7 @@ unsigned-varint = "0.8"                         # multicodec varint prefix decod
 
 [dev-dependencies]
 tokio = { workspace = true }
+vti-webauthn = { path = ".", features = ["test-store"] }
 
 [lints]
 workspace = true

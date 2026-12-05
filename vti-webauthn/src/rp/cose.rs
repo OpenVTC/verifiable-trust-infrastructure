@@ -8,9 +8,10 @@
 //! | -7       | ES256 | EC2 (2)  | P-256 (1), `x`, `y`  | ASN.1 DER `Ecdsa-Sig-Value`         |
 //! | -257     | RS256 | RSA (3)  | `n`, `e`             | RSASSA-PKCS1-v1_5 / SHA-256         |
 //!
-//! RS256 is here because the default creation options have always offered
-//! it (beside ES256) and Windows Hello creates RS256 credentials, so
-//! credentials of that algorithm may already be registered.
+//! RS256 is here because the creation options offered it (beside ES256)
+//! until it was dropped from them, and Windows Hello creates RS256
+//! credentials, so credentials of that algorithm may already be registered.
+//! It is verified, and offered to no new credential.
 
 use aws_lc_rs::signature::{
     ECDSA_P256_SHA256_ASN1, ED25519, RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents,

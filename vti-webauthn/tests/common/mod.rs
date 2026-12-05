@@ -257,7 +257,7 @@ pub fn register_with(
         .unwrap();
     let j = registration(key, cred_id, ccr.public_key.challenge.as_slice(), shape);
     let cred: RegisterPublicKeyCredential = serde_json::from_value(j).unwrap();
-    rp.finish_passkey_registration(&cred, &state)
+    finish_reg(&rp, &cred, &state)
 }
 
 pub fn register(key: &Key, cred_id: &[u8]) -> Passkey {
@@ -281,5 +281,26 @@ pub fn authenticate_with(
         shape,
     );
     let cred: PublicKeyCredential = serde_json::from_value(j).unwrap();
-    rp.finish_passkey_authentication(&cred, &state)
+    finish_auth(&rp, &cred, &state)
+}
+
+/// Finish a registration whose state the test holds: parked in a memory
+/// store and taken, as a host would.
+pub fn finish_reg(
+    rp: &RelyingParty,
+    cred: &RegisterPublicKeyCredential,
+    state: &PasskeyRegistration,
+) -> Result<Passkey, WebauthnError> {
+    rp.finish_registration(ceremony::MemoryStore::taken(state), cred)
+        .result
+}
+
+/// Finish an authentication whose state the test holds.
+pub fn finish_auth(
+    rp: &RelyingParty,
+    cred: &PublicKeyCredential,
+    state: &PasskeyAuthentication,
+) -> Result<AuthenticationResult, WebauthnError> {
+    rp.finish_authentication(ceremony::MemoryStore::taken(state), cred)
+        .result
 }

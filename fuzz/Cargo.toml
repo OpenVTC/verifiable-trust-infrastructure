@@ -41,7 +41,7 @@ vtc-service = { path = "../vtc-service", default-features = false, features = ["
 vta-hcp = { path = "../vta-hcp" }
 # The WebAuthn relying party (`vti_webauthn::rp`): passkey registration and
 # assertion responses, parsed and verified before anything is authenticated.
-vti-webauthn = { path = "../vti-webauthn" }
+vti-webauthn = { path = "../vti-webauthn", features = ["test-store"] }
 url = "2"
 
 [[bin]]

@@ -5,7 +5,10 @@ Verifiable Trust Community share: the `PasskeyState` trait each service
 implements on its state, `build_webauthn` (relying party from the service's
 public URL), `start_passkey_registration` with an authenticator name held to the
 64 bytes CTAP2 guarantees, and the storage layer — enrolment tokens, passkey
-users, credential mappings and in-flight ceremony state.
+users, credential mappings and in-flight ceremony state, which only
+`store::finish_registration` / `store::finish_authentication` finish: they take
+it atomically, so a ceremony finishes at most once, on any number of
+instances.
 
 The relying party itself — ceremonies, the options sent to browsers, the stored
 credential record — is `vti_webauthn::rp`, re-exported here as

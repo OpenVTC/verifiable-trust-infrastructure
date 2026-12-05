@@ -791,7 +791,8 @@ pub async fn passkey_login_finish(
     use axum::http::HeaderValue;
     use axum::http::header::SET_COOKIE;
     use vti_passkey::store::{
-        get_passkey_user_by_cred, store_passkey_user, take_auth_state, take_auth_step_up,
+        CeremonyFailure, finish_authentication, get_passkey_user_by_cred, store_passkey_user,
+        take_auth_step_up,
     };
 
     let webauthn = state
@@ -810,20 +811,26 @@ pub async fn passkey_login_finish(
     // credential not registered), so a finish tells a caller no more than the
     // start did about which subjects hold passkeys. The detail is logged.
     let failed = || AppError::Authentication("passkey authentication failed".into());
-    let Some(auth_state) = take_auth_state(&state.passkey_ks, &req.auth_id).await? else {
-        warn!(auth_id = %req.auth_id, "passkey authentication: no live ceremony");
-        return Err(failed());
-    };
-    // Consumed together with the ceremony state: a replayed `auth_id` finds
-    // neither, so a step-up assertion cannot be spent twice.
+    // The ceremony state is taken atomically by the finish, so a ceremony
+    // finishes at most once, on any instance.
+    let finished =
+        finish_authentication(webauthn, &state.passkey_ks, &req.auth_id, &req.credential).await;
+    // Consumed together with the ceremony state, whatever the outcome: a
+    // replayed `auth_id` finds neither, so a step-up assertion cannot be
+    // spent twice.
     let step_up = take_auth_step_up(&state.passkey_ks, &req.auth_id).await?;
-
-    let auth_result = webauthn
-        .finish_passkey_authentication(&req.credential, &auth_state)
-        .map_err(|e| {
-            warn!(auth_id = %req.auth_id, error = %e, "passkey authentication failed");
-            failed()
-        })?;
+    let auth_result = match finished {
+        Ok(r) => r,
+        Err(CeremonyFailure::Store(e)) => return Err(e),
+        Err(CeremonyFailure::Rejected { error, .. }) => {
+            warn!(auth_id = %req.auth_id, error = %error, "passkey authentication failed");
+            return Err(failed());
+        }
+        Err(_) => {
+            warn!(auth_id = %req.auth_id, "passkey authentication: no live ceremony");
+            return Err(failed());
+        }
+    };
 
     let cred_id_hex = hex::encode(auth_result.cred_id());
     let mut user = get_passkey_user_by_cred(&state.passkey_ks, &cred_id_hex)

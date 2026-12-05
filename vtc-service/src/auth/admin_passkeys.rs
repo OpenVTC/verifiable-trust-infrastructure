@@ -42,10 +42,10 @@ use tracing::info;
 use uuid::Uuid;
 use vtc_audit::{AdminPasskeyData, AuditEvent, AuditWriter};
 use vti_common::error::AppError;
+use vti_passkey::store::{CeremonyFailure, finish_authentication, finish_registration};
 use vti_passkey::store::{
     get_passkey_user_by_did, get_pending, store_auth_state, store_credential_mapping,
-    store_passkey_user, store_pending, store_registration_state, take_auth_state,
-    take_registration_state,
+    store_passkey_user, store_pending, store_registration_state,
 };
 use vti_passkey::webauthn::{
     Passkey, PublicKeyCredential, RegisterPublicKeyCredential, RelyingParty,
@@ -59,7 +59,7 @@ use crate::acl::admin::{AdminEntry, RegisteredPasskey, get_admin_entry, store_ad
 use crate::error::TaskError;
 use crate::server::AppState;
 use crate::step_up_passkey::{webauthn_options, webauthn_result};
-use crate::webauthn::{finish_passkey_registration, start_passkey_registration};
+use crate::webauthn::start_passkey_registration;
 
 /// Serialises every passkey mutation per admin DID (in practice
 /// per-process since there's only one VTC). The last-passkey CAS
@@ -356,31 +356,44 @@ pub(crate) async fn register_finish(
     // registration state — the legitimate operator should be able to
     // retry. The take-then-restore pattern from `webvh-common` (defer
     // the registration-state take until UV verifies) achieves this.
-    let uv_state = take_auth_state(&state.passkey_ks, enrollment_id)
-        .await?
-        .ok_or_else(|| {
-            TaskError::declared(
-                enroll_finish::error_codes::ENROLLMENT_NOT_FOUND.code,
-                AppError::NotFound("no enrollment in progress with this id".into()),
-            )
-        })?;
-    let uv = webauthn
-        .finish_passkey_authentication(&uv_response, &uv_state)
-        .map_err(|_| AppError::Unauthorized("step-up UV failed".into()))?;
+    // Both states are taken atomically by their finish: a ceremony finishes
+    // at most once, on any instance.
+    let enrollment_not_found = || {
+        TaskError::declared(
+            enroll_finish::error_codes::ENROLLMENT_NOT_FOUND.code,
+            AppError::NotFound("no enrollment in progress with this id".into()),
+        )
+    };
+    let uv = match finish_authentication(webauthn, &state.passkey_ks, enrollment_id, &uv_response)
+        .await
+    {
+        Ok(uv) => uv,
+        Err(CeremonyFailure::Rejected { .. }) => {
+            return Err(AppError::Unauthorized("step-up UV failed".into()).into());
+        }
+        Err(CeremonyFailure::Store(e)) => return Err(e.into()),
+        Err(_) => return Err(enrollment_not_found()),
+    };
     record_uv(state, did, &uv).await?;
 
-    let reg_state = take_registration_state(&state.passkey_ks, enrollment_id)
-        .await?
-        .ok_or_else(|| {
-            TaskError::declared(
-                enroll_finish::error_codes::ENROLLMENT_NOT_FOUND.code,
-                AppError::NotFound("no enrollment in progress with this id".into()),
-            )
-        })?;
-    let new_passkey = finish_passkey_registration(webauthn, &register_response, &reg_state)
-        .map_err(|e| {
-            TaskError::declared(enroll_finish::error_codes::ATTESTATION_INVALID.code, e)
-        })?;
+    let new_passkey = match finish_registration(
+        webauthn,
+        &state.passkey_ks,
+        enrollment_id,
+        &register_response,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(CeremonyFailure::Rejected { error, .. }) => {
+            return Err(TaskError::declared(
+                enroll_finish::error_codes::ATTESTATION_INVALID.code,
+                AppError::Authentication(format!("passkey registration failed: {error}")),
+            ));
+        }
+        Err(CeremonyFailure::Store(e)) => return Err(e.into()),
+        Err(_) => return Err(enrollment_not_found()),
+    };
 
     // WebAuthn L3 §7.1 step 26: one credential id, one credential.
     if crate::webauthn::credential_id_taken(state, &new_passkey).await? {
@@ -557,12 +570,14 @@ pub(crate) async fn revoke_finish(
 
     // Take UV state. As with enroll/finish, a failed UV leaves the
     // pinned target intact so the legitimate operator can retry.
-    let uv_state = take_auth_state(&state.passkey_ks, revocation_id)
-        .await?
-        .ok_or_else(not_found)?;
-    let verified = webauthn
-        .finish_passkey_authentication(&uv_response, &uv_state)
-        .map_err(|_| uv_failed())?;
+    let verified =
+        match finish_authentication(webauthn, &state.passkey_ks, revocation_id, &uv_response).await
+        {
+            Ok(v) => v,
+            Err(CeremonyFailure::Rejected { .. }) => return Err(uv_failed()),
+            Err(CeremonyFailure::Store(e)) => return Err(e.into()),
+            Err(_) => return Err(not_found()),
+        };
     // 0.2 step 3: the UV flag, not only a valid signature.
     if !verified.user_verified() {
         return Err(uv_failed());
