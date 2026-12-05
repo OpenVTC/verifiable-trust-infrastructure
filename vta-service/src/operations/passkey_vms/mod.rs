@@ -71,7 +71,9 @@ mod errors;
 pub(crate) mod multikey;
 
 pub use errors::PasskeyVmError;
-pub use multikey::{MultikeyError, cose_key_to_multikey, parse_auth_data_to_multikey};
+pub use multikey::{
+    MultikeyError, cose_key_to_multikey, parse_auth_data_to_multikey, passkey_to_multikey,
+};
 
 /// How long an issued challenge is valid before the ceremony record
 /// is treated as stale. Long enough for a relaxed authenticator
@@ -280,36 +282,27 @@ pub async fn finish_enrollment(
     // 2. Reconstruct the WebAuthn `RegisterPublicKeyCredential` from
     //    the wallet's flat fields, then drive the relying party's finish.
     let cred = build_register_public_key_credential(&body)?;
-    let _passkey = webauthn
+    let passkey = webauthn
         .finish_passkey_registration(&cred, &state.registration)
         .map_err(|e| PasskeyVmError::WebauthnFinishFailed(e.to_string()))?;
 
-    // 3. Independent multikey derivation from authenticatorData.
-    //    This is the anti-tamper gate: if the wallet's claimed
-    //    `public_key_multibase` doesn't match what we extract from
-    //    the attestation, fail closed.
-    let auth_data_bytes = b64u_decode(&body.authenticator_data)?;
-    let parsed = parse_auth_data_to_multikey(&auth_data_bytes)?;
-    if parsed.multikey != body.public_key_multibase {
-        return Err(PasskeyVmError::PublicKeyMismatch);
-    }
-    if parsed.cose_algorithm != body.cose_algorithm {
-        return Err(PasskeyVmError::InvalidAttestation(format!(
-            "cose_algorithm mismatch: claimed {} vs attested {}",
-            body.cose_algorithm, parsed.cose_algorithm
-        )));
-    }
+    // 3. The VM is built from the *verified* credential alone. Everything
+    //    else the wallet sends about it must agree with that credential, or
+    //    the enrolment is refused: a wallet (or an admin-token holder) that
+    //    ran a real ceremony must not be able to publish a different key —
+    //    a software key — as the passkey VM.
+    let (attested_alg, attested_multikey) = passkey_to_multikey(&passkey)?;
+    let verified_vm = verified_vm_binding(&body, &passkey, attested_alg, &attested_multikey)?;
 
     // 4. Build the VM JSON.
-    let credential_id_bytes = b64u_decode(&body.credential_id)?;
-    let fragment = fragment_for_credential(&credential_id_bytes);
+    let fragment = fragment_for_credential(passkey.cred_id());
     let vm_id = format!("{}#{fragment}", record.did);
     let vm = ApiVerificationMethod {
         id: vm_id.clone(),
         vm_type: "Multikey".into(),
         controller: record.did.clone(),
-        public_key_multibase: body.public_key_multibase.clone(),
-        webauthn_credential_id: body.credential_id.clone(),
+        public_key_multibase: verified_vm.multikey,
+        webauthn_credential_id: verified_vm.credential_id,
         webauthn_transports: body.transports.clone(),
         label: effective_label,
     };
@@ -388,6 +381,69 @@ async fn clear_non_passkey_elevation_for_did(
         }
     }
     Ok(cleared)
+}
+
+/// What a published passkey VM carries, read from the verified credential.
+#[derive(Debug, PartialEq, Eq)]
+struct VerifiedVmBinding {
+    multikey: String,
+    credential_id: String,
+}
+
+/// Hold every wallet-supplied claim about the credential to the credential
+/// the relying party verified: the credential id, the COSE algorithm, the
+/// multikey, and `authenticatorData`, which must be byte-for-byte the
+/// attestation object's own (it is otherwise unauthenticated).
+fn verified_vm_binding(
+    body: &EnrollPasskeySubmitBody,
+    passkey: &vti_passkey::Passkey,
+    attested_alg: i64,
+    attested_multikey: &str,
+) -> Result<VerifiedVmBinding, PasskeyVmError> {
+    if b64u_decode(&body.credential_id)?.as_slice() != passkey.cred_id().as_slice() {
+        return Err(PasskeyVmError::InvalidAttestation(
+            "credentialId is not the attested credential id".into(),
+        ));
+    }
+    if body.cose_algorithm != attested_alg {
+        return Err(PasskeyVmError::InvalidAttestation(format!(
+            "cose_algorithm mismatch: claimed {} vs attested {attested_alg}",
+            body.cose_algorithm
+        )));
+    }
+    if body.public_key_multibase != attested_multikey {
+        return Err(PasskeyVmError::PublicKeyMismatch);
+    }
+    let claimed_auth_data = b64u_decode(&body.authenticator_data)?;
+    let attested_auth_data = attestation_auth_data(&b64u_decode(&body.attestation_object)?)?;
+    if claimed_auth_data != attested_auth_data {
+        return Err(PasskeyVmError::PublicKeyMismatch);
+    }
+    Ok(VerifiedVmBinding {
+        multikey: attested_multikey.to_string(),
+        credential_id: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(passkey.cred_id()),
+    })
+}
+
+/// The `authData` member of a CBOR attestation object (already verified by
+/// the relying party; this only reads it back).
+fn attestation_auth_data(attestation_object: &[u8]) -> Result<Vec<u8>, PasskeyVmError> {
+    let value: ciborium::value::Value =
+        ciborium::de::from_reader(attestation_object).map_err(|_| {
+            PasskeyVmError::InvalidAttestation("attestationObject does not parse".into())
+        })?;
+    value
+        .as_map()
+        .and_then(|m| {
+            m.iter()
+                .find_map(|(k, v)| match (k.as_text(), v.as_bytes()) {
+                    (Some("authData"), Some(b)) => Some(b.clone()),
+                    _ => None,
+                })
+        })
+        .ok_or_else(|| {
+            PasskeyVmError::InvalidAttestation("attestationObject has no authData".into())
+        })
 }
 
 fn build_register_public_key_credential(
@@ -686,6 +742,105 @@ fn remove_vm_from_document(current: &Value, vm_id: &str) -> Result<Value, Passke
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── The published VM comes from the verified credential ────────────
+
+    const RP_ORIGIN: &str = "https://vta.example.com";
+
+    /// A real ceremony by `seed`'s authenticator: the body a wallet sends
+    /// and the credential the relying party verified from it.
+    fn verified_enrolment(seed: u8) -> (EnrollPasskeySubmitBody, vti_passkey::Passkey) {
+        use crate::test_support::SoftAuthenticator;
+        let rp = build_webauthn(RP_ORIGIN).unwrap();
+        let (ccr, state) = start_passkey_registration(
+            &rp,
+            uuid::Uuid::new_v4(),
+            &AuthenticatorName::for_did("did:webvh:x:vta.example.com"),
+            None,
+        )
+        .unwrap();
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(ccr.public_key.challenge.as_slice());
+        let reg = SoftAuthenticator::new(seed).register("vta.example.com", RP_ORIGIN, &challenge);
+        let body = EnrollPasskeySubmitBody {
+            did: "did:webvh:x:vta.example.com".into(),
+            ceremony_id: "c".into(),
+            credential_id: reg.credential_id,
+            public_key_multibase: reg.public_key_multibase,
+            cose_algorithm: reg.cose_algorithm,
+            attestation_object: reg.attestation_object,
+            client_data_json: reg.client_data_json,
+            authenticator_data: reg.authenticator_data,
+            transports: vec![],
+            label: None,
+        };
+        let cred = build_register_public_key_credential(&body).unwrap();
+        let passkey = rp.finish_passkey_registration(&cred, &state).unwrap();
+        (body, passkey)
+    }
+
+    fn bind(
+        body: &EnrollPasskeySubmitBody,
+        passkey: &vti_passkey::Passkey,
+    ) -> Result<VerifiedVmBinding, PasskeyVmError> {
+        let (alg, mk) = passkey_to_multikey(passkey).unwrap();
+        verified_vm_binding(body, passkey, alg, &mk)
+    }
+
+    #[test]
+    fn an_honest_enrolment_publishes_the_attested_key() {
+        let (body, passkey) = verified_enrolment(0x31);
+        let got = bind(&body, &passkey).unwrap();
+        assert_eq!(got.multikey, body.public_key_multibase);
+        assert_eq!(got.credential_id, body.credential_id);
+    }
+
+    /// The attack: a real ceremony, then a different (software) key in
+    /// `authenticatorData` and `publicKeyMultibase`, consistent with each
+    /// other. Both are held to the attestation, not to each other.
+    #[test]
+    fn a_key_other_than_the_attested_one_is_refused() {
+        let (other, _) = verified_enrolment(0x33);
+
+        let (mut body, passkey) = verified_enrolment(0x32);
+        body.authenticator_data = other.authenticator_data.clone();
+        body.public_key_multibase = other.public_key_multibase.clone();
+        assert!(matches!(
+            bind(&body, &passkey),
+            Err(PasskeyVmError::PublicKeyMismatch)
+        ));
+
+        let (mut body, passkey) = verified_enrolment(0x34);
+        body.public_key_multibase = other.public_key_multibase.clone();
+        assert!(matches!(
+            bind(&body, &passkey),
+            Err(PasskeyVmError::PublicKeyMismatch)
+        ));
+
+        let (mut body, passkey) = verified_enrolment(0x35);
+        body.authenticator_data = other.authenticator_data;
+        assert!(matches!(
+            bind(&body, &passkey),
+            Err(PasskeyVmError::PublicKeyMismatch)
+        ));
+    }
+
+    #[test]
+    fn a_claim_about_the_credential_that_is_not_the_attested_one_is_refused() {
+        let (mut body, passkey) = verified_enrolment(0x36);
+        body.cose_algorithm = -8;
+        assert!(matches!(
+            bind(&body, &passkey),
+            Err(PasskeyVmError::InvalidAttestation(_))
+        ));
+
+        let (mut body, passkey) = verified_enrolment(0x37);
+        body.credential_id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([9u8; 32]);
+        assert!(matches!(
+            bind(&body, &passkey),
+            Err(PasskeyVmError::InvalidAttestation(_))
+        ));
+    }
     use crate::store::Store;
     use serde_json::json;
     use vti_common::config::StoreConfig;

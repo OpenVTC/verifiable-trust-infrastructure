@@ -558,6 +558,12 @@ pub async fn register_finish(
         .ok_or_else(|| AppError::Unauthorized("no registration in progress".into()))?;
     let passkey =
         crate::webauthn::finish_passkey_registration(webauthn, &req.credential, &reg_state)?;
+    // WebAuthn L3 §7.1 step 26: one credential id, one credential.
+    if crate::webauthn::credential_id_taken(&state, &passkey).await? {
+        return Err(AppError::Conflict(
+            "that credential is already registered with this community".into(),
+        ));
+    }
     let credential_id = hex::encode(<_ as AsRef<[u8]>>::as_ref(passkey.cred_id()));
 
     let mut user = get_passkey_user_by_did(&state.member_passkey_ks, &auth.did)

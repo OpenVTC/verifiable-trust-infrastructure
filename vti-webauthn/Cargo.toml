@@ -38,6 +38,10 @@ uuid = { workspace = true }
 
 # Crate-local deps.
 aws-lc-rs = { workspace = true }                # ECDSA verification — workspace crypto policy.
+# Ed25519 credential keys: refuse non-canonical encodings and small-order
+# points (which accept forged signatures). Already in the lockfile through
+# ed25519-dalek and vti-voting.
+curve25519-dalek = { workspace = true }
 p256 = {workspace = true}                                   # SEC1 point decompression ONLY (not signing or
                                                 # verifying). aws-lc-rs requires uncompressed
                                                 # points; Multikey carries compressed. Already

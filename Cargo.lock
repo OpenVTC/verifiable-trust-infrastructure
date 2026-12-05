@@ -12893,6 +12893,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
  "ciborium",
+ "curve25519-dalek 5.1.0",
  "multibase",
  "p256 0.14.0",
  "serde",

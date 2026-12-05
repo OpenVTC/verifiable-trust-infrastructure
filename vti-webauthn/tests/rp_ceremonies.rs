@@ -472,15 +472,18 @@ fn attestation_policy() {
     let i = |n: i64| C::Integer(n.into());
     let t = |s: &str| C::Text(s.into());
     let reg = |key: Key, s: Shape| register_with(&key, &[1; 16], &all_algs(), &s);
-    // none, with any statement content.
-    reg(
-        Key::ed25519(),
-        Shape {
-            att_stmt: Some(C::Map(vec![(t("x"), i(1))])),
-            ..Shape::create()
-        },
-    )
-    .unwrap();
+    // none: an empty statement (§8.7), and nothing else.
+    reg(Key::ed25519(), Shape::create()).unwrap();
+    assert!(matches!(
+        reg(
+            Key::ed25519(),
+            Shape {
+                att_stmt: Some(C::Map(vec![(t("x"), i(1))])),
+                ..Shape::create()
+            },
+        ),
+        Err(AttestationStatementInvalid(_))
+    ));
     // packed self attestation, each algorithm.
     for k in [Key::ed25519(), Key::p256(), Key::rsa()] {
         let pk = reg(

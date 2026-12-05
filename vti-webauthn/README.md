@@ -82,24 +82,33 @@ id (1–1023 bytes), `clientDataJSON` (`type`, the challenge in constant time,
 the origin as a tuple, `crossOrigin` not true, `topOrigin` absent or the RP's
 own), the RP ID hash, UP, UV when the ceremony requires it (the default), BS
 only with BE, attested credential data present, no trailing bytes, the COSE
-key well formed (an Ed25519 key, a P-256 point on the curve, an RSA modulus of
-2048–8192 bits) and of an algorithm the ceremony offered, the exclude list,
+key well formed (an Ed25519 point canonically encoded and not of small order,
+a P-256 point on the curve, an RSA modulus of 2048–8192 bits) and of an algorithm the ceremony offered, the exclude list,
 and the attestation statement.
 
 Attestation: conveyance is always `none`, and there are no trust anchors.
-`none` is accepted; `packed` self-attestation is verified; a statement with
+`none` is accepted with an empty statement; `packed` self-attestation is
+verified; a statement with
 a certificate chain (`packed` x5c, `fido-u2f`, `tpm`, `android-key`,
 `android-safetynet`, `apple`) is accepted but **not verified**, and recorded
 as no attestation — the credential is trusted as any `none` credential is.
 An unknown format is refused.
 
 Authentication: the credential is one the ceremony allowed (`id` = `rawId`),
+and the only allowed credential with that id,
 `clientDataJSON` as above with `webauthn.get`, the RP ID hash, UP, UV when
 required, BS only with BE, BE never 1 → 0 (0 → 1 allowed, as an authenticator
 starts syncing), no trailing bytes, the signature (Ed25519; ES256 DER;
 RS256 PKCS#1 v1.5), and the counter: an error when either the stored or the
 presented counter is non-zero and the presented one is not greater.
-`userHandle` is not read. The state holding the challenge must be taken once.
+`userHandle` is not read: stored records carry no user handle to compare it
+with.
+
+The caller must take the state holding the challenge exactly once, and must
+refuse to store a registered credential whose id is already registered in any
+of its stores (WebAuthn L3 §7.1 step 26; `vti_passkey::store::credential_registered`).
+Stored keys that fail these checks still load and round-trip but are never
+verified against. CBOR maps are capped at 32 entries.
 
 ## License
 

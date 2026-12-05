@@ -70,8 +70,7 @@ use vtc_audit::{AuditEvent, StepUpPasskeyData};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 use vti_passkey::store::{
-    PasskeyUser, get_passkey_user_by_cred, get_passkey_user_by_did, store_credential_mapping,
-    store_passkey_user,
+    PasskeyUser, get_passkey_user_by_did, store_credential_mapping, store_passkey_user,
 };
 use vti_passkey::webauthn::{
     Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
@@ -856,14 +855,10 @@ pub async fn redeem_finish(
         .map_err(|_| attestation_invalid("the new passkey's attestation did not verify"))?;
     let hex_id = cred_hex(&passkey);
     // A credential id names one credential to this relying party. One already
-    // bound — as anyone's session passkey or step-up passkey — would make
+    // bound — as anyone's session, step-up or member-portal passkey — would make
     // "whose passkey answered" ambiguous, and `bound_step_up` answers that
     // question by id.
-    if get_passkey_user_by_cred(&state.passkey_ks, &hex_id)
-        .await?
-        .is_some()
-        || get_passkey_user_by_cred(ks, &hex_id).await?.is_some()
-    {
+    if crate::webauthn::credential_id_taken(state, &passkey).await? {
         return Err(attestation_invalid(
             "that credential is already registered with this community",
         ));
