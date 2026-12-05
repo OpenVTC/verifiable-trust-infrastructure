@@ -245,6 +245,16 @@ pub trait PushReissuer: Send + Sync {
     async fn attempt_settled(&self, document: &Value, evidence: AttemptEvidence) {
         let _ = (document, evidence);
     }
+
+    /// Strip from `document` what the node must not keep once the push has
+    /// ended — a bearer token it carried (`hcp/grants/issued`: "keeps no copy
+    /// of any token it sent") — before the finished record is stored for its
+    /// retention. Called once, as the push settles, whatever the outcome;
+    /// what remains is still the record of the push. The default keeps the
+    /// document whole.
+    async fn redact_settled(&self, document: &mut Value) {
+        let _ = document;
+    }
 }
 
 /// The evidence one attempt at a push made with
@@ -1787,6 +1797,11 @@ async fn settle(
         evidence: evidence.to_string(),
         at_ms: now_ms(),
     });
+    // A finished record is kept for its retention; what the node must not
+    // keep that long leaves the document now.
+    if let Some(node) = ctx.reissuer {
+        node.redact_settled(&mut record.document).await;
+    }
     if delivered {
         info!(
             recipient = %record.recipient,
@@ -3147,6 +3162,47 @@ mod receipt_tests {
             Some((false, WITHDRAWN.to_string()))
         );
         assert_eq!(f.record().await.document["id"], "urn:uuid:attempt-1");
+    }
+
+    /// A node that owes nothing more and keeps no secret in a finished push.
+    struct Redacting;
+
+    #[async_trait::async_trait]
+    impl PushReissuer for Redacting {
+        async fn sign_new_attempt(
+            &self,
+            _previous: &Value,
+            _next: &mut Value,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+        async fn still_owed(&self, _document: &Value) -> bool {
+            false
+        }
+        async fn redact_settled(&self, document: &mut Value) {
+            document["payload"] = json!({ "redacted": true });
+        }
+    }
+
+    /// `hcp/grants/issued`'s "keeps no copy of any token it sent": a push is
+    /// redacted by its node as it settles, before the finished record is
+    /// kept for its retention.
+    #[tokio::test]
+    async fn a_settled_push_is_redacted_before_it_is_kept() {
+        let f = fixture(HashMap::new()).await;
+        f.sent_push(DeliveryScope::Relayed, false).await;
+        f.until_answered(2, Some(now_ms() - 1), now_ms() + 86_400_000)
+            .await;
+        sweep(&PushContext {
+            reissuer: Some(&Redacting),
+            ..f.ctx()
+        })
+        .await
+        .unwrap();
+        let record = f.record().await;
+        assert!(record.outcome.is_some(), "settled");
+        assert_eq!(record.document["payload"], json!({ "redacted": true }));
+        assert_eq!(record.document["id"], "urn:uuid:attempt-1");
     }
 
     /// The suite's 24-hour bound: no attempt is made at or after the push's

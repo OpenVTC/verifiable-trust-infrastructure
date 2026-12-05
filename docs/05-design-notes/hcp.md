@@ -769,6 +769,37 @@ sequenceDiagram
   `threadId` and the client VID, so a person who types it has bound the
   phone's approval to the client they are looking at.
 
+### 5.3 The one-scan start (`hcp/grants/fetch-request`, `hcp/grants/issued`)
+
+A site shows a code carrying its DID (`sitePeerDid`) and a `requestId`. The
+person scans it with the Management Client, which sends
+`hcp/grants/fetch-request/0.1` (leg A) to the VTA. Only the Management Client
+in effect may ask, over TSP or DIDComm; with several candidates and none
+named, a candidate is told `managementClientNotConfigured` (`ambiguous`).
+
+The VTA sends leg B — the same task, `requestId` only, the site as
+`recipient` — through the outbound path every peer push uses (TSP, then
+DIDComm, then REST under the endpoint policy, each with a finite timeout),
+within a 30-second bound. The site answers with its signed
+`hcp/grants/request`, which the VTA verifies over the document as received:
+the answer and the request proven by the site's DID, the request addressed to
+this VTA, of a served version, inside the acceptance window, with a fresh
+`threadId` and a schema-valid payload. A site that does not answer, refuses,
+or whose key cannot be retrieved is `notFetched` (one answer for every cause);
+anything else wrong is `invalidRequest`. Nothing is held and nobody is asked
+in either case.
+
+The verified request is then held as if the site had sent it (§5.2), and leg A
+answers its `threadId` (`requestThreadId`), which is the consent request's
+`parentThreadId`. When the person approves, the VTA collects the grant as a
+resubmission would and pushes the signed response, whole, to the site as
+`hcp/grants/issued/0.1`, through the same push engine as a revocation notice
+(§8): one push per approval, each attempt a fresh document carrying a newly
+minted token for the same grant, until the site acknowledges it naming the
+`grantId`, refuses it, or the resubmission hour ends. A finished push record
+keeps no token. A decline pushes nothing. The VTA never serves leg B: it is
+the provider, not a site.
+
 ## 6. Enforcement
 
 - **`hcp/entries/query`** returns at most the lesser of `maxEntries`
@@ -1167,7 +1198,7 @@ purge declared. No bare keyspace literals.
 | `hcp_clients` | Client registrations made at the person's first approval (§5.2): the confirmed name, the Client Operator, the notice VID | Backed up |
 | `hcp_tokens` | SHA-256 of each token → grant, until the grant ends (revoked, or past `expiresAt`), when the VTA's sweep forgets it (`vta_hcp::check::sweep_ended_tokens`, `operations::hcp::sweep_loop`); a forgotten token answers `hcp:invalidToken` as an unknown one does | Excluded: never restored |
 | `hcp_tombstones` | Revoked grant ids; never removed within one store | Backed up. A revocation made after the backup was taken survives its restore: the restore tombstones every restored grant not already tombstoned or expired, naming `urn:openvtc:hcp:restore` as the revoker, with no notice (it is not the person's act). The first boot with an audit sink records one `grant.revoked` per grant it ended, as the VTA, so `hcp/audit/read` and `hcp/disclosures/summary` show the client disconnected (`vta_hcp::revoke::record_restore_revocations`); a failed row is retried on the next boot, never recorded twice |
-| `hcp_holds` | Held `grants/request` by (`threadId`, `issuer`), and ended threads for as long as a resubmission on them would be accepted (§5.2): until the hold's 300 seconds, the approval's 600-second collection window and the one-hour resubmission window have passed (`vta_hcp::request::remembered_until`), when the VTA's sweep forgets the hold and its `consent:` row (`operations::hcp::sweep_loop`); a request on the thread after that is a new request | Excluded |
+| `hcp_holds` | Held `grants/request` by (`threadId`, `issuer`), with a `fetched:` row beside each request the provider fetched for the Management Client (§5.3: its push state, forgotten with its hold), and ended threads for as long as a resubmission on them would be accepted (§5.2): until the hold's 300 seconds, the approval's 600-second collection window and the one-hour resubmission window have passed (`vta_hcp::request::remembered_until`), when the VTA's sweep forgets the hold and its `consent:` row (`operations::hcp::sweep_loop`); a request on the thread after that is a new request | Excluded |
 | `hcp_entries` | Entries, with linear versions | Backed up |
 | `hcp_directives` | Directives (A7) | Backed up |
 | `hcp_notices` | The notice schedule per `noticeId`, with its delivery (attempts, the last attempt's time and settled evidence) for `hcp/disclosures/summary` 0.2 | Backed up |

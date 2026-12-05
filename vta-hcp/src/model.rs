@@ -336,6 +336,110 @@ impl HoldRecord {
     }
 }
 
+/// A held request the provider fetched from its client, the site, at the
+/// Management Client's ask (the suite's `hcp/grants/fetch-request` 0.1,
+/// question 77), in `hcp_holds` under `fetched:<threadId>\0<issuer>` beside
+/// its hold and forgotten with it. The site did not send the request and is
+/// not polling, so once the person approves the grant is pushed to it with
+/// `hcp/grants/issued` (question 78); this record says the hold is one of
+/// those, and how that push stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct FetchedRequest {
+    /// The hold: the fetched request's `threadId` and its proven `issuer`, the
+    /// site.
+    pub key: HoldKey,
+    /// The `hcp/grants/request` Type URI the site signed it at (bare), which
+    /// the pushed response answers at.
+    pub request_type: String,
+    /// The Management Client that asked for the fetch.
+    pub asked_by: Vid,
+    /// When the provider held it.
+    pub fetched_at: DateTime<Utc>,
+    /// How the grant's push stands.
+    pub delivery: FetchedDelivery,
+}
+
+impl FetchedRequest {
+    /// A request just fetched and held: nothing pushed yet.
+    #[must_use]
+    pub fn new(
+        key: HoldKey,
+        request_type: impl Into<String>,
+        asked_by: Vid,
+        fetched_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            key,
+            request_type: request_type.into(),
+            asked_by,
+            fetched_at,
+            delivery: FetchedDelivery::Awaiting,
+        }
+    }
+
+    /// Whether the push is still owed: nothing acknowledged, refused or ended.
+    #[must_use]
+    pub fn owed(&self) -> bool {
+        matches!(
+            self.delivery,
+            FetchedDelivery::Awaiting | FetchedDelivery::Pushing { .. }
+        )
+    }
+
+    /// The `threadId` of the `hcp/grants/issued` push, once one was queued.
+    #[must_use]
+    pub fn push_thread(&self) -> Option<&str> {
+        match &self.delivery {
+            FetchedDelivery::Pushing { thread, .. }
+            | FetchedDelivery::Acknowledged { thread, .. }
+            | FetchedDelivery::Refused { thread, .. } => Some(thread),
+            _ => None,
+        }
+    }
+}
+
+/// Where the `hcp/grants/issued` push for a fetched request stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "state")]
+#[non_exhaustive]
+pub enum FetchedDelivery {
+    /// Held, or approved and not yet pushed.
+    Awaiting,
+    /// Pushed on `thread` (every attempt shares it), first at `first_at`,
+    /// under `grant_id`; not yet acknowledged.
+    Pushing {
+        /// The push's `threadId`.
+        thread: String,
+        /// The grant pushed.
+        grant_id: GrantId,
+        /// When the first attempt was queued: the hour of retries runs from
+        /// here.
+        first_at: DateTime<Utc>,
+    },
+    /// The site acknowledged the grant.
+    Acknowledged {
+        /// The push's `threadId`.
+        thread: String,
+        /// The grant acknowledged.
+        grant_id: GrantId,
+        /// When.
+        at: DateTime<Utc>,
+    },
+    /// The site refused the push for good (`hcp/grants/issued:unknownRequest`
+    /// or another non-retryable error): no further attempt.
+    Refused {
+        /// The push's `threadId`.
+        thread: String,
+        /// When.
+        at: DateTime<Utc>,
+    },
+    /// Nothing more will be pushed: the request was declined, its hold
+    /// expired, or the hour after approval passed.
+    Ended,
+}
+
 /// How the person's election of persistence ended (HCP 6.1.4; the suite's
 /// `hcp/grants/request` 0.2 `election`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

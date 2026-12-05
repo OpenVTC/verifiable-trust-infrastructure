@@ -153,6 +153,18 @@ type_uri = "https://trusttasks.org/spec/hcp/grants/elect/0.1"
 digest = "sha256:559c36c78ebc7eeed08ef51e1887f572f171eb27fc41fb88f79345d57876e108"
 
 [[task]]
+slug = "hcp/grants/fetch-request"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/grants/fetch-request/0.1"
+digest = "sha256:34d7bc973460279ed7b665c708a0c03041f8c5e3fce5589a1f7292e4a908a5e3"
+
+[[task]]
+slug = "hcp/grants/issued"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/grants/issued/0.1"
+digest = "sha256:8637764d34bbd0221c6914e9870141e72bdbaa2d65669dd445f39b409bd627ea"
+
+[[task]]
 slug = "hcp/grants/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/grants/list/0.1"

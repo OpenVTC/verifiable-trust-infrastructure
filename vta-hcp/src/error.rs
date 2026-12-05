@@ -288,6 +288,23 @@ pub enum HcpError {
     #[error("the DID named cannot be the Management Client")]
     ManagementClientNotEligible,
 
+    /// The provider could not obtain a site's grant request
+    /// (`hcp/grants/fetch-request`, leg B): the site did not answer within the
+    /// provider's bound, or refused — no request under `requestId`, expired,
+    /// or already handed to another provider. One answer for every cause →
+    /// `hcp/grants/fetch-request:notFetched`, retryable. Nothing is held.
+    #[error("the site's grant request could not be fetched")]
+    NotFetched,
+
+    /// The site answered, but what it returned is not a grant request the
+    /// provider can hold: its answer or the request is unsigned or signed by
+    /// another, not an `hcp/grants/request` version served, not addressed to
+    /// this provider, outside the acceptance window, or its payload fails the
+    /// schema → `hcp/grants/fetch-request:invalidRequest`. The text is for the
+    /// log, never the wire.
+    #[error("the fetched grant request cannot be held: {0}")]
+    FetchedRequestInvalid(&'static str),
+
     /// A store, custody or encoding failure → `internalError`. The text is for
     /// the log, never the wire.
     #[error("internal: {0}")]
@@ -452,7 +469,9 @@ impl HcpError {
             ),
             Self::ManagementClientNotConfigured { .. } => {
                 let message = "the person has not yet chosen where their consent is asked";
-                match declared(type_uri, task::MANAGEMENT_CLIENT_NOT_CONFIGURED) {
+                match declared(type_uri, task::MANAGEMENT_CLIENT_NOT_CONFIGURED)
+                    .or_else(|| declared(type_uri, task::FETCH_MANAGEMENT_CLIENT_NOT_CONFIGURED))
+                {
                     Some(code) => HcpRefusal {
                         code: RefusalCode::Declared(code),
                         message,
@@ -462,6 +481,16 @@ impl HcpError {
                     None => standard(StandardCode::Unavailable, "temporarily unavailable", false),
                 }
             }
+            Self::NotFetched => task_code(
+                type_uri,
+                task::NOT_FETCHED,
+                "the site's request could not be obtained; scan its code again",
+            ),
+            Self::FetchedRequestInvalid(_) => task_code(
+                type_uri,
+                task::INVALID_REQUEST,
+                "what the site returned is not a grant request this provider can hold",
+            ),
             Self::ManagementClientAlreadySet { .. } => task_code(
                 type_uri,
                 task::ALREADY_SET,
@@ -544,6 +573,7 @@ fn task_code(type_uri: &str, code: &str, message: &'static str) -> HcpRefusal {
 /// generated constants, never by a literal.
 mod task {
     use vti_specs_hcp::hcp::grants::elect::v0_1::error_codes as elect;
+    use vti_specs_hcp::hcp::grants::fetch_request::v0_1::error_codes as fetch;
     use vti_specs_hcp::hcp::grants::renew::v0_1::error_codes as renew;
     use vti_specs_hcp::hcp::grants::request::v0_3::error_codes as request;
     use vti_specs_hcp::hcp::management_client::set::v0_1::error_codes as set;
@@ -556,6 +586,10 @@ mod task {
     pub(super) const RENEWAL_LAPSED: &str = renew::RENEWAL_LAPSED.code;
     pub(super) const MANAGEMENT_CLIENT_NOT_CONFIGURED: &str =
         request::MANAGEMENT_CLIENT_NOT_CONFIGURED.code;
+    pub(super) const FETCH_MANAGEMENT_CLIENT_NOT_CONFIGURED: &str =
+        fetch::MANAGEMENT_CLIENT_NOT_CONFIGURED.code;
+    pub(super) const NOT_FETCHED: &str = fetch::NOT_FETCHED.code;
+    pub(super) const INVALID_REQUEST: &str = fetch::INVALID_REQUEST.code;
     pub(super) const ALREADY_SET: &str = set::ALREADY_SET.code;
     pub(super) const FIXED_BY_PROVIDER: &str = set::FIXED_BY_PROVIDER.code;
     pub(super) const NOT_ELIGIBLE: &str = set::NOT_ELIGIBLE.code;

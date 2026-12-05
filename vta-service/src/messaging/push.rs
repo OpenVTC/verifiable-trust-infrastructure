@@ -111,7 +111,9 @@ pub async fn push_trust_task_until_answered(
 /// queue again every revocation notice still owed that no push carries
 /// (`trust_tasks::hcp::requeue_notices`), and record the end of every one the
 /// engine has stopped sending for 24 hours after its first attempt
-/// (`vta_hcp::notify::expire_due`).
+/// (`vta_hcp::notify::expire_due`), and deliver every grant owed to a site
+/// whose request the VTA fetched and that no push carries
+/// (`trust_tasks::hcp::fetch::deliver_due`).
 pub async fn sweep(state: &AppState) -> Result<(), AppError> {
     let wiring = state.didcomm_bridge.push_wiring();
     let swept = trust_task_push::sweep(&context(state, &wiring)).await;
@@ -119,6 +121,7 @@ pub async fn sweep(state: &AppState) -> Result<(), AppError> {
     {
         crate::trust_tasks::hcp::requeue_notices(state).await;
         crate::trust_tasks::hcp::expire_notices(state).await;
+        crate::trust_tasks::hcp::fetch::deliver_due(state).await;
     }
     swept
 }
@@ -175,6 +178,12 @@ fn context<'a>(
 #[async_trait::async_trait]
 impl PushReissuer for AppState {
     async fn sign_new_attempt(&self, _previous: &Value, next: &mut Value) -> Result<(), AppError> {
+        // A grant push carries a fresh response with a newly minted token on
+        // every attempt (`hcp/grants/issued`, Delivery rule 3).
+        #[cfg(feature = "hcp")]
+        crate::trust_tasks::hcp::fetch::reissue(self, next)
+            .await
+            .map_err(AppError::Internal)?;
         if crate::trust_tasks::sign_outbound_request(self, next).await {
             #[cfg(feature = "hcp")]
             crate::trust_tasks::hcp::notice_attempted(self, next).await;
@@ -189,7 +198,10 @@ impl PushReissuer for AppState {
     async fn still_owed(&self, document: &Value) -> bool {
         #[cfg(feature = "hcp")]
         {
-            crate::trust_tasks::hcp::notice_still_owed(self, document).await
+            match crate::trust_tasks::hcp::fetch::still_owed(self, document).await {
+                Some(owed) => owed,
+                None => crate::trust_tasks::hcp::notice_still_owed(self, document).await,
+            }
         }
         #[cfg(not(feature = "hcp"))]
         {
@@ -203,6 +215,13 @@ impl PushReissuer for AppState {
         crate::trust_tasks::hcp::notice_settled(self, document, evidence).await;
         #[cfg(not(feature = "hcp"))]
         let _ = (document, evidence);
+    }
+
+    async fn redact_settled(&self, document: &mut Value) {
+        #[cfg(feature = "hcp")]
+        crate::trust_tasks::hcp::fetch::redact(document);
+        #[cfg(not(feature = "hcp"))]
+        let _ = document;
     }
 }
 

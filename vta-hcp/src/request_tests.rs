@@ -1116,3 +1116,55 @@ async fn hcp_5_1_each_grant_names_the_request_it_was_approved_from() {
     assert!(listed_threads.contains(&(a.grant.grant_id.to_string(), "t-overlap-a".into())));
     assert!(listed_threads.contains(&(b.grant.grant_id.to_string(), "t-overlap-b".into())));
 }
+
+/// `hcp/grants/fetch-request`: a fetched request's record is written and
+/// replaced by compare-and-set (one approval, one push), and goes with its
+/// hold: the sweep forgets a record whose hold is gone and keeps a live one.
+#[tokio::test]
+async fn hcp_question_77_a_fetched_record_goes_with_its_hold() {
+    use crate::model::{FetchedDelivery, FetchedRequest};
+    let h = Harness::new();
+    let now = Utc::now();
+    held(
+        submit(&h, "t-fetched", ConsentStatus::NotRaised, now)
+            .await
+            .unwrap(),
+    );
+    let asked_by = Vid::new("did:example:management-client");
+    for thread in ["t-fetched", "t-gone"] {
+        h.stores
+            .put_fetched(&FetchedRequest::new(
+                key(thread),
+                request_uri(),
+                asked_by.clone(),
+                now,
+            ))
+            .await
+            .unwrap();
+    }
+    let live = h.stores.fetched(&key("t-fetched")).await.unwrap().unwrap();
+    assert!(live.owed());
+    assert!(live.push_thread().is_none());
+
+    // Compare-and-set: the second writer from the same read loses.
+    let read = h
+        .stores
+        .fetched_for_update(&key("t-fetched"))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut ended = read.record.clone();
+    ended.delivery = FetchedDelivery::Ended;
+    assert!(h.stores.replace_fetched(&read, &ended).await.unwrap());
+    assert!(!h.stores.replace_fetched(&read, &ended).await.unwrap());
+    let row = h.stores.fetched(&key("t-fetched")).await.unwrap().unwrap();
+    assert!(!row.owed());
+
+    crate::request::sweep_ended_holds(&h.stores, &h.policy, now)
+        .await
+        .unwrap();
+    assert!(h.stores.fetched(&key("t-gone")).await.unwrap().is_none());
+    assert!(h.stores.fetched(&key("t-fetched")).await.unwrap().is_some());
+    // A fetched record is never read as a hold.
+    assert_eq!(h.stores.holds().await.unwrap().len(), 1);
+}

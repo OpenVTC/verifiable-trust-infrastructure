@@ -296,6 +296,7 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
         uris::TASK_HCP_GRANTS_ELECT_0_1,
         uris::TASK_HCP_GRANTS_RENEW_0_1,
         uris::TASK_HCP_GRANTS_REVOKE_0_1,
+        uris::TASK_HCP_GRANTS_FETCH_REQUEST_0_1,
         uris::TASK_HCP_ENTRIES_QUERY_0_1,
         uris::TASK_HCP_ENTRIES_CREATE_0_1,
         uris::TASK_HCP_AUDIT_READ_0_1,
@@ -343,11 +344,14 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
     assert_eq!(served_sorted, expected);
     assert!(!served.contains(&uris::TASK_HCP_GRANTS_REVOKED_0_1));
     assert!(KNOWN_FEATURE_GATED_URIS.contains(&uris::TASK_HCP_GRANTS_REVOKED_0_1));
+    assert!(!served.contains(&uris::TASK_HCP_GRANTS_ISSUED_0_1));
+    assert!(KNOWN_FEATURE_GATED_URIS.contains(&uris::TASK_HCP_GRANTS_ISSUED_0_1));
 }
 
 /// hcp.md §9.4, decision 26, end to end: the agent client — holding no ACL
 /// entry, over TSP — asks `trust-task-discovery/0.4` and is told every served
-/// `hcp/*` task, and not `hcp/grants/revoked`, which the VTA sends.
+/// `hcp/*` task, and not `hcp/grants/revoked` or `hcp/grants/issued`, which
+/// the VTA sends.
 #[tokio::test]
 async fn hcp_9_4_the_agent_discovers_the_served_hcp_tasks() {
     let vta = vta().await;
@@ -362,7 +366,8 @@ async fn hcp_9_4_the_agent_discovers_the_served_hcp_tasks() {
     assert_eq!(code(&reply), None, "answered: {reply}");
     let listed = reply.to_string();
     for uri in vta_sdk::trust_tasks::HCP_URIS {
-        let served = *uri != uris::TASK_HCP_GRANTS_REVOKED_0_1;
+        let served =
+            *uri != uris::TASK_HCP_GRANTS_REVOKED_0_1 && *uri != uris::TASK_HCP_GRANTS_ISSUED_0_1;
         assert_eq!(
             listed.contains(&format!("\"{uri}\"")),
             served,
@@ -392,7 +397,8 @@ async fn hcp_9_4_the_agent_discovers_the_served_hcp_tasks() {
 /// `grants/request`, the token-carrying context tasks (`entries/query`, H1's
 /// six, and `entries/{get,revise,withdraw}/0.2`, which carry a token when the
 /// agent sends them), `grants/list` (its own token lists its own grant,
-/// question 19) and the notice's acknowledgement.
+/// question 19), the notice's acknowledgement and a pushed grant's
+/// acknowledgement (`hcp/grants/issued`, from the site).
 #[test]
 fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
     let admitted: Vec<String> = vta_sdk::trust_tasks::HCP_URIS
@@ -408,6 +414,7 @@ fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
             uris::TASK_HCP_GRANTS_REQUEST_0_3.to_string(),
             uris::TASK_HCP_GRANTS_RENEW_0_1.to_string(),
             format!("{}#response", uris::TASK_HCP_GRANTS_REVOKED_0_1),
+            format!("{}#response", uris::TASK_HCP_GRANTS_ISSUED_0_1),
             uris::TASK_HCP_ENTRIES_QUERY_0_1.to_string(),
             uris::TASK_HCP_ENTRIES_GET_0_1.to_string(),
             uris::TASK_HCP_ENTRIES_GET_0_2.to_string(),
@@ -4982,3 +4989,6 @@ async fn hcp_summary_0_2_says_not_owed_for_a_relinquished_grant() {
         "{reply}"
     );
 }
+
+#[path = "hcp_fetch_tests.rs"]
+mod fetch_tests;
