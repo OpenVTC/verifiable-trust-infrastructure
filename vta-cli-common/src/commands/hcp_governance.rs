@@ -66,7 +66,9 @@ fn text(v: &Value) -> String {
 }
 
 /// Print the response as JSON under `--json`; answers whether it did.
-fn print_json_if_requested<T: serde::Serialize>(response: &T) -> Result<bool, Box<dyn std::error::Error>> {
+fn print_json_if_requested<T: serde::Serialize>(
+    response: &T,
+) -> Result<bool, Box<dyn std::error::Error>> {
     if is_json_output() {
         print_json(response)?;
         return Ok(true);
