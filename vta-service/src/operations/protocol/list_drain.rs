@@ -72,7 +72,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::DRAINS).unwrap();
         (dir, ks)
     }

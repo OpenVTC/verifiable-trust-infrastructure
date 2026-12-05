@@ -23,7 +23,8 @@ fn fixture() -> Fixture {
     let store = Store::open(&StoreConfig {
         data_dir: dir.path().to_path_buf(),
     })
-    .expect("store");
+    .expect("store")
+    .with_layouts(vta_keyspaces::layouts::LAYOUTS);
     let audit = store.keyspace("audit").expect("audit");
     let key = store.keyspace("audit_key").expect("audit_key");
     let checkpoints = store.keyspace("audit_checkpoint").expect("checkpoints");

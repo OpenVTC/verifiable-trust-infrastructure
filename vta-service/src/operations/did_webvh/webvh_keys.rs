@@ -205,7 +205,9 @@ mod tests {
         // Leak the tempdir so the keyspace stays valid for the test.
         // Test fixture only — no production code does this.
         std::mem::forget(dir);
-        let store = Store::open(&cfg).expect("open store");
+        let store = Store::open(&cfg)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         store.keyspace(crate::keyspaces::KEYS).expect("keyspace")
     }
 

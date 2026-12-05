@@ -71,7 +71,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("store");
+        .expect("store")
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace("idempotency-sweeper-test").expect("ks");
         (ks, dir)
     }

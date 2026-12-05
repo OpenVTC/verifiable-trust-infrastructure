@@ -411,7 +411,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::IDEMPOTENCY).unwrap();
         let payload = serde_json::json!({ "credential": "x" });
         let first = doc_with(issue, payload.clone(), Some("urn:uuid:step-1"));
@@ -458,7 +459,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::IDEMPOTENCY).unwrap();
         let actor = "did:example:caller";
         let key = "urn:uuid:long-lived";

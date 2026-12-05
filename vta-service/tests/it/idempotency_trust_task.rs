@@ -451,7 +451,11 @@ fn shut_down(dir: &std::path::Path, router: axum::Router, ctx: TestAppContext) {
     );
     drop(router);
     drop(ctx);
-    drop(vti_common::store::Store::open(&config).expect("store released by the first app"));
+    drop(
+        vti_common::store::Store::open(&config)
+            .expect("store released by the first app")
+            .with_layouts(vta_service::keyspaces::layouts::LAYOUTS),
+    );
 }
 
 async fn idempotency_record(

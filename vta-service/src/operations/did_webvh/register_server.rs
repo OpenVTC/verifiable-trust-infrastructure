@@ -361,7 +361,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let webvh_ks = store.keyspace(crate::keyspaces::WEBVH).unwrap();
         let audit: vta_audit::SharedAuditSink =
             vta_audit::shared_keyspace_sink(store.keyspace(crate::keyspaces::AUDIT).unwrap());

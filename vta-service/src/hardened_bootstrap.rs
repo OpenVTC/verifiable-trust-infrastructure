@@ -523,7 +523,9 @@ mod tests {
         let config = vti_common::config::StoreConfig {
             data_dir: dir.path().to_path_buf(),
         };
-        let store = crate::store::Store::open(&config).expect("open store");
+        let store = crate::store::Store::open(&config)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         (store, dir)
     }
 
@@ -626,12 +628,12 @@ mod tests {
 
         let bare = store.keyspace(crate::keyspaces::KEYS).unwrap();
         let envelope = bare.get_raw(HARDENED_JWT_KEY).await.unwrap().unwrap();
-        bare.insert_raw("hardened:jwt_key_copy", envelope)
+        bare.insert_raw("tee:did_log", envelope)
             .await
             .expect("cut-and-paste the envelope to another row");
 
         assert!(
-            keys_ks.get_raw("hardened:jwt_key_copy").await.is_err(),
+            keys_ks.get_raw("tee:did_log").await.is_err(),
             "a relocated envelope must not decrypt — that is the AAD binding"
         );
     }
@@ -756,7 +758,7 @@ mod tests {
         // Pre-hardened VTA: plaintext row via a bare handle.
         let bare_acl = store.keyspace(crate::keyspaces::ACL).expect("acl");
         bare_acl
-            .insert_raw("did:key:zLegacy", b"legacy-plaintext".to_vec())
+            .insert_raw("acl:did:key:zLegacy", b"legacy-plaintext".to_vec())
             .await
             .expect("write legacy row");
 
@@ -766,7 +768,7 @@ mod tests {
             .expect("acl")
             .with_encryption(key);
         assert!(
-            enc_acl.get_raw("did:key:zLegacy").await.is_err(),
+            enc_acl.get_raw("acl:did:key:zLegacy").await.is_err(),
             "a legacy plaintext row must NOT be silently readable through an \
              encrypted handle — that would be the downgrade hole"
         );
@@ -780,7 +782,7 @@ mod tests {
         );
 
         let value = enc_acl
-            .get_raw("did:key:zLegacy")
+            .get_raw("acl:did:key:zLegacy")
             .await
             .expect("read after migration")
             .expect("row present");
@@ -797,7 +799,7 @@ mod tests {
         store
             .keyspace(crate::keyspaces::ACL)
             .expect("acl")
-            .insert_raw("k", b"v".to_vec())
+            .insert_raw("acl:k", b"v".to_vec())
             .await
             .expect("seed row");
 
@@ -814,7 +816,7 @@ mod tests {
             .keyspace(crate::keyspaces::ACL)
             .expect("acl")
             .with_encryption(key)
-            .get_raw("k")
+            .get_raw("acl:k")
             .await
             .expect("read")
             .expect("present");

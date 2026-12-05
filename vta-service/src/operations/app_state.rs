@@ -1980,7 +1980,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::APP_STATE).unwrap();
         (dir, ks, NamespaceLocks::default())
     }
@@ -2523,10 +2524,18 @@ mod tests {
         );
     }
 
-    /// A real sink over a scratch keyspace — the sweeper audits each reap, and
-    /// a sink that swallowed the call would leave that path untested.
-    fn test_audit_sink(ks: &KeyspaceHandle) -> vta_audit::SharedAuditSink {
-        vta_audit::shared_keyspace_sink(ks.clone())
+    /// A real sink — the sweeper audits each reap, and a sink that swallowed
+    /// the call would leave that path untested. It writes to an audit keyspace
+    /// of its own store, as production does: audit rows in the app-state
+    /// keyspace would be keys of no app-state family.
+    fn test_audit_sink(_ks: &KeyspaceHandle) -> vta_audit::SharedAuditSink {
+        let dir: &'static tempfile::TempDir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        let store = Store::open(&StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        vta_audit::shared_keyspace_sink(store.keyspace(crate::keyspaces::AUDIT).unwrap())
     }
 
     #[tokio::test]

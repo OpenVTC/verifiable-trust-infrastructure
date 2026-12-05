@@ -187,7 +187,7 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
         }
     };
     let store = match Store::open(&config.store) {
-        Ok(s) => s,
+        Ok(s) => s.with_layouts(crate::keyspaces::layouts::LAYOUTS),
         Err(_) => {
             eprintln!();
             eprintln!(

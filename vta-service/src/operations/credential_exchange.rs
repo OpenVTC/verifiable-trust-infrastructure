@@ -1859,7 +1859,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::VAULT).unwrap();
         (dir, store, ks)
     }
@@ -1875,7 +1876,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
         crate::contexts::store_context(
             &ks,
@@ -1902,7 +1904,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let sink =
             vta_audit::shared_keyspace_sink(store.keyspace(crate::keyspaces::AUDIT).unwrap());
         (dir, store, sink)
@@ -2711,7 +2714,8 @@ mod tests {
         let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let vault = store.keyspace(crate::keyspaces::VAULT).unwrap();
         let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
 
@@ -2974,7 +2978,8 @@ mod tests {
         let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let vault = store.keyspace(crate::keyspaces::VAULT).unwrap();
         let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
 

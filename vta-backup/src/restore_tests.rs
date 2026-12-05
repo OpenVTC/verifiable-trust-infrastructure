@@ -205,6 +205,35 @@ async fn restore_into_as<'a>(
     (after, config, applied)
 }
 
+/// A key of one of `name`'s declared families (the store's key census refuses
+/// any other): the head of its last family with segments, each segment `census`.
+/// The last, because the first is usually the keyspace's main record (`key:`),
+/// which a restore may read as one.
+fn census_key(name: &str) -> String {
+    use vti_common::store::key_layout::{End, Kind};
+    let layout = vta_keyspaces::layouts::LAYOUTS
+        .iter()
+        .find(|l| l.keyspace == name)
+        .expect("every keyspace has a layout");
+    let family = layout
+        .families
+        .iter()
+        .rev()
+        .find(|f| !f.segments.is_empty())
+        .unwrap_or(&layout.families[0]);
+    let mut key = family.head.to_vec();
+    for seg in family.segments {
+        match seg.kind {
+            Kind::Literal(tag) => key.extend_from_slice(tag),
+            _ => key.extend_from_slice(b"census"),
+        }
+        if let End::Byte(sep) = seg.end {
+            key.push(sep);
+        }
+    }
+    String::from_utf8(key).expect("utf-8 census key")
+}
+
 /// A value unique to one keyspace, so a row landing in the wrong one shows.
 fn census_value(name: &str) -> Vec<u8> {
     format!("census-of-{name}").into_bytes()
@@ -219,7 +248,7 @@ async fn plant_census(ts: &TestStore, target: &BackupTarget<'_>) {
         }
         put(
             &target.keyspace(name).unwrap(),
-            "census:row",
+            &census_key(name),
             &census_value(name),
         )
         .await;
@@ -267,13 +296,13 @@ async fn every_backed_up_keyspace_survives_a_round_trip() {
         let before = target_for(&target, target_env, &TARGET_SEED);
         put(
             &before.keyspace(vta_keyspaces::SESSIONS).unwrap(),
-            "stale",
+            "session:stale",
             b"x",
         )
         .await;
         put(
             &before.keyspace(vta_keyspaces::MEMORY).unwrap(),
-            "stale",
+            "mem:ctx:stale",
             b"x",
         )
         .await;
@@ -283,7 +312,7 @@ async fn every_backed_up_keyspace_survives_a_round_trip() {
         for name in vta_keyspaces::BACKED_UP {
             let ks = after.keyspace(name).unwrap();
             assert_eq!(
-                get(&ks, "census:row").await,
+                get(&ks, &census_key(name)).await,
                 Some(census_value(name)),
                 "{source_env} → {target_env}: `{name}` did not survive the round trip"
             );
@@ -294,7 +323,7 @@ async fn every_backed_up_keyspace_survives_a_round_trip() {
             }
             let ks = target.store.keyspace(name).unwrap();
             assert!(
-                ks.get_raw("census:row").await.unwrap().is_none(),
+                ks.get_raw(census_key(name)).await.unwrap().is_none(),
                 "{source_env} → {target_env}: excluded `{name}` travelled"
             );
         }
@@ -310,7 +339,11 @@ async fn every_backed_up_keyspace_survives_a_round_trip() {
             "{source_env} → {target_env}: the target's pre-restore sessions survived"
         );
         assert_eq!(
-            get(&after.keyspace(vta_keyspaces::MEMORY).unwrap(), "stale").await,
+            get(
+                &after.keyspace(vta_keyspaces::MEMORY).unwrap(),
+                "mem:ctx:stale"
+            )
+            .await,
             None,
             "{source_env} → {target_env}: a pre-restore row survived in a restored keyspace"
         );
@@ -589,7 +622,7 @@ async fn applying_a_restore_twice_is_the_same_as_once() {
         &target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED)
             .keyspace(vta_keyspaces::VAULT)
             .unwrap(),
-        "entry:1",
+        "vault:1",
         b"secret",
     )
     .await;
@@ -630,7 +663,7 @@ async fn applying_a_restore_twice_is_the_same_as_once() {
     second.finish(&after).await.unwrap();
 
     assert_eq!(
-        get(&after.keyspace(vta_keyspaces::VAULT).unwrap(), "entry:1").await,
+        get(&after.keyspace(vta_keyspaces::VAULT).unwrap(), "vault:1").await,
         Some(b"secret".to_vec())
     );
     assert!(matches!(

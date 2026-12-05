@@ -420,7 +420,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: data_dir.clone(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         TestEnv {
             contexts_ks: store.keyspace(crate::keyspaces::CONTEXTS).unwrap(),
             keys_ks: store.keyspace(crate::keyspaces::KEYS).unwrap(),

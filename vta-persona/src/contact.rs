@@ -533,7 +533,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(vta_keyspaces::PERSONA).unwrap();
         (dir, PersonaStore::new(ks, [13u8; 32]))
     }

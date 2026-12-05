@@ -657,15 +657,14 @@ impl PersonaStore {
     pub async fn rebuild_blinded_indexes(&self) -> Result<(), AppError> {
         {
             let _guard = self.write_lock.lock().await;
-            for prefix in [
-                storage::CORRELATION_PREFIX,
-                storage::FACE_VALUE_PREFIX,
-                storage::FACE_VALUE_INDEX_BUILT_KEY,
-            ] {
+            for prefix in [storage::CORRELATION_PREFIX, storage::FACE_VALUE_PREFIX] {
                 for key in self.ks.prefix_keys(prefix.as_bytes().to_vec()).await? {
                     self.ks.remove(key).await?;
                 }
             }
+            // A single row, not a prefix: scanning `pxfv` would also take any
+            // later key that merely starts with it.
+            self.ks.remove(storage::FACE_VALUE_INDEX_BUILT_KEY).await?;
             let rows = self
                 .ks
                 .prefix_iter_raw(storage::ATTRIBUTE_PREFIX.as_bytes().to_vec())
@@ -786,7 +785,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("open");
+        .expect("open")
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(vta_keyspaces::PERSONA).expect("keyspace");
         let ks = if encrypted {
             ks.with_encryption(KEY)
@@ -946,7 +946,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("open");
+        .expect("open")
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let enc = store
             .keyspace(vta_keyspaces::PERSONA)
             .unwrap()
@@ -982,7 +983,8 @@ mod list_tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(vta_keyspaces::PERSONA).unwrap();
         (dir, PersonaStore::new(ks, [1u8; 32]))
     }

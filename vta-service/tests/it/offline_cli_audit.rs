@@ -53,7 +53,8 @@ async fn audit_rows(dir: &Path) -> Vec<(String, String, String, String, String)>
     let store = Store::open(&StoreConfig {
         data_dir: dir.join("data"),
     })
-    .expect("open store");
+    .expect("open store")
+    .with_layouts(vta_service::keyspaces::layouts::LAYOUTS);
     let ks = store.keyspace(vta_keyspaces::AUDIT).expect("audit ks");
     let mut rows = Vec::new();
     for (key, value) in ks.prefix_iter_raw("log:").await.expect("scan") {
@@ -126,7 +127,8 @@ async fn assert_chain_verifies(dir: &Path) {
     let store = Store::open(&StoreConfig {
         data_dir: dir.join("data"),
     })
-    .expect("open store");
+    .expect("open store")
+    .with_layouts(vta_service::keyspaces::layouts::LAYOUTS);
     let ks = store.keyspace(vta_keyspaces::AUDIT).expect("audit ks");
     let report = vta_service::operations::audit::verify_audit_chain(&ks)
         .await

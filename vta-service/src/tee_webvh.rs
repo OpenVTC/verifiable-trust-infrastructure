@@ -154,7 +154,9 @@ mod tests {
                 }))
                 .unwrap(),
             );
-            let store = Store::open(&config.store).unwrap();
+            let store = Store::open(&config.store)
+                .unwrap()
+                .with_layouts(crate::keyspaces::layouts::LAYOUTS);
             let seed = TestSeedStore(vec![7; 64]);
             maybe_generate_vta_did(&mut config, &seed, &store, Some(STORAGE_KEY))
                 .await

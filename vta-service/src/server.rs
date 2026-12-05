@@ -4452,7 +4452,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("store open");
+        .expect("store open")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let keys_ks = store
             .keyspace(crate::keyspaces::KEYS)
             .expect("keys keyspace");
@@ -4515,7 +4516,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("store open");
+        .expect("store open")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let service_state_ks = store
             .keyspace(crate::keyspaces::SERVICE_STATE)
             .expect("service state keyspace");
@@ -4550,7 +4552,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("store open");
+        .expect("store open")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let service_state_ks = store
             .keyspace(crate::keyspaces::SERVICE_STATE)
             .expect("service state keyspace");
@@ -4594,7 +4597,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("store open");
+        .expect("store open")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let webvh_ks = store
             .keyspace(crate::keyspaces::WEBVH)
             .expect("webvh keyspace");
@@ -4916,7 +4920,8 @@ mod unenforced_policy_tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(vta_keyspaces::POLICY).unwrap();
         let now = "2026-09-22T00:00:00Z";
         vta_policy::install_default_policy(&ks, now).await.unwrap();

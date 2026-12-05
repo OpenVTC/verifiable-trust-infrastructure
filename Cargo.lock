@@ -11570,6 +11570,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "vta-keyspaces",
  "vta-sdk",
  "vti-common",
 ]

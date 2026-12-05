@@ -123,7 +123,8 @@ fn fresh_vault() -> (tempfile::TempDir, Store, KeyspaceHandle) {
     let store = Store::open(&StoreConfig {
         data_dir: dir.path().to_path_buf(),
     })
-    .expect("open store");
+    .expect("open store")
+    .with_layouts(vta_service::keyspaces::layouts::LAYOUTS);
     // Encryption-at-rest, like every other vault value.
     let ks = store
         .keyspace("vault")
