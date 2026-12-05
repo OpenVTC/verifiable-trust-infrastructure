@@ -95,7 +95,9 @@ fn evidence(at: DateTime<Utc>) -> ConsentEvidence {
 
 fn held(out: GrantRequestOutcome) -> (u32, Option<ConsentAsk>) {
     match out {
-        GrantRequestOutcome::Held { retry_after, ask } => (retry_after.get(), ask),
+        GrantRequestOutcome::Held {
+            retry_after, ask, ..
+        } => (retry_after.get(), ask),
         other => panic!("held, got {other:?}"),
     }
 }

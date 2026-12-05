@@ -292,6 +292,7 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
     let mut expected = vec![
         uris::TASK_HCP_GRANTS_REQUEST_0_1,
         uris::TASK_HCP_GRANTS_REQUEST_0_2,
+        uris::TASK_HCP_GRANTS_REQUEST_0_3,
         uris::TASK_HCP_GRANTS_ELECT_0_1,
         uris::TASK_HCP_GRANTS_RENEW_0_1,
         uris::TASK_HCP_GRANTS_REVOKE_0_1,
@@ -299,6 +300,9 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
         uris::TASK_HCP_ENTRIES_CREATE_0_1,
         uris::TASK_HCP_AUDIT_READ_0_1,
         uris::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+        uris::TASK_HCP_DISCLOSURES_SUMMARY_0_2,
+        uris::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
+        uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
         uris::TASK_HCP_DIRECTIVES_SET_0_1,
         uris::TASK_HCP_ENTRIES_GET_0_1,
         uris::TASK_HCP_ENTRIES_REVISE_0_1,
@@ -401,6 +405,7 @@ fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
         vec![
             uris::TASK_HCP_GRANTS_REQUEST_0_1.to_string(),
             uris::TASK_HCP_GRANTS_REQUEST_0_2.to_string(),
+            uris::TASK_HCP_GRANTS_REQUEST_0_3.to_string(),
             uris::TASK_HCP_GRANTS_RENEW_0_1.to_string(),
             format!("{}#response", uris::TASK_HCP_GRANTS_REVOKED_0_1),
             uris::TASK_HCP_ENTRIES_QUERY_0_1.to_string(),
@@ -2149,7 +2154,10 @@ async fn hcp_5_5_a_hold_with_no_management_client_is_unavailable_until_one_is_co
     let reply = request_grant(&vta, thread).await;
     assert_eq!(code(&reply), Some("unavailable"), "{reply}");
     let row = denied_row(&vta, HcpEventKind::GrantIssued).await;
-    assert_eq!(row.event.refusal.as_deref(), Some("SubjectUnavailable"));
+    assert_eq!(
+        row.event.refusal.as_deref(),
+        Some("ManagementClientNotConfigured { ambiguous: true }")
+    );
     assert!(consent_requests(&vta, thread).is_empty());
 
     vta.state.config.write().await.hcp.management_client = Some(did(ADMIN));
@@ -4539,4 +4547,438 @@ fn hcp_6_1_4_the_clock_decided_codes_are_sent_as_declared() {
     );
     assert_eq!(code(&lapsed), Some("hcp/grants/renew:renewalLapsed"));
     assert_eq!(lapsed.pointer("/payload/retryable"), Some(&json!(false)));
+}
+
+// ---- the Management Client: get, set, request 0.3 (question 74) -----------------
+
+/// A second admin unrestricted in scope.
+const SECOND_ADMIN: u8 = 0xC4;
+
+async fn seed_admin(vta: &Vta, seed: u8, contexts: Vec<String>) {
+    seed_acl_entry(
+        &vta.state.acl_ks,
+        &did(seed),
+        crate::acl::Role::Admin,
+        contexts,
+    )
+    .await;
+}
+
+async fn management_client_get(vta: &Vta, seed: u8) -> Value {
+    let doc = document(
+        vta,
+        seed,
+        uris::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
+        json!({}),
+        None,
+    );
+    didcomm(vta, seed, &doc).await
+}
+
+async fn management_client_set(vta: &Vta, seed: u8, target: u8, replace: bool) -> Value {
+    let mut payload = json!({ "did": did(target) });
+    if replace {
+        payload["replace"] = json!(true);
+    }
+    let doc = document(
+        vta,
+        seed,
+        uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
+        payload,
+        None,
+    );
+    didcomm(vta, seed, &doc).await
+}
+
+/// The agent's grant request at `version`'s URI on `thread`.
+async fn request_grant_at(vta: &Vta, uri: &str, thread: &str, payload: Value) -> Value {
+    let doc = document(vta, AGENT, uri, payload, Some(thread));
+    tsp(vta, AGENT, &doc).await
+}
+
+/// `hcp/management-client/get`: the sole unrestricted admin is in effect
+/// (`soleAdmin`), `notSeen` until the VTA receives from it, then `ready` with
+/// one sighting per transport, most recent first, to the second. Any admin
+/// reads it, a restricted one too; an ACL holder that is not an admin is
+/// `permissionDenied`.
+#[tokio::test]
+async fn hcp_management_client_get_reports_source_sightings_and_readiness() {
+    let vta = vta().await;
+    let got = management_client_get(&vta, ADMIN).await;
+    assert!(code(&got).is_none(), "{got}");
+    assert_eq!(got["payload"]["managementClient"], did(ADMIN).as_str());
+    assert_eq!(got["payload"]["source"], "soleAdmin");
+    assert_eq!(got["payload"]["hcpServed"], true);
+    assert_eq!(got["payload"]["reachable"], json!([]));
+    assert_eq!(
+        got["payload"]["readiness"],
+        json!({ "ready": true, "reason": "notSeen" })
+    );
+
+    vta.state.tsp_reach.record_didcomm(&did(ADMIN));
+    vta.state.tsp_reach.record(&did(ADMIN));
+    let got = management_client_get(&vta, ADMIN).await;
+    let seen = got["payload"]["reachable"].as_array().unwrap();
+    assert_eq!(seen.len(), 2, "{got}");
+    assert_eq!(seen[0]["transport"], "tsp");
+    assert_eq!(seen[1]["transport"], "didcomm");
+    let at = seen[0]["lastSeenAt"].as_str().unwrap();
+    let at = chrono::DateTime::parse_from_rfc3339(at).unwrap();
+    assert!(at <= chrono::Utc::now(), "never later than the sighting");
+    assert_eq!(
+        got["payload"]["readiness"],
+        json!({ "ready": true, "reason": "ready" })
+    );
+
+    // A restricted admin reads it; a reader is refused.
+    seed_admin(&vta, SECOND_ADMIN, vec!["ctx-a".into()]).await;
+    let got = management_client_get(&vta, SECOND_ADMIN).await;
+    assert!(code(&got).is_none(), "{got}");
+    assert_eq!(
+        code(&management_client_get(&vta, READER).await),
+        Some("permissionDenied")
+    );
+}
+
+/// `get` with several candidates and none set is `ambiguous`; with none,
+/// `noCandidate`; with `[hcp] management_client`, `config`.
+#[tokio::test]
+async fn hcp_management_client_get_reports_ambiguous_none_and_config() {
+    let vta = vta().await;
+    seed_admin(&vta, SECOND_ADMIN, Vec::new()).await;
+    let got = management_client_get(&vta, ADMIN).await;
+    assert_eq!(got["payload"]["managementClient"], Value::Null, "{got}");
+    assert_eq!(got["payload"]["source"], "none");
+    assert_eq!(
+        got["payload"]["readiness"],
+        json!({ "ready": false, "reason": "ambiguous" })
+    );
+
+    vta.state.config.write().await.hcp.management_client = Some(did(SECOND_ADMIN));
+    let got = management_client_get(&vta, ADMIN).await;
+    assert_eq!(
+        got["payload"]["managementClient"],
+        did(SECOND_ADMIN).as_str()
+    );
+    assert_eq!(got["payload"]["source"], "config");
+
+    vta.state.config.write().await.hcp.management_client = None;
+    seed_admin(&vta, SECOND_ADMIN, vec!["ctx-a".into()]).await;
+    seed_admin(&vta, ADMIN, vec!["ctx-a".into()]).await;
+    let got = management_client_get(&vta, ADMIN).await;
+    assert_eq!(
+        got["payload"]["readiness"],
+        json!({ "ready": false, "reason": "noCandidate" })
+    );
+}
+
+/// `hcp/management-client/set`, every rule: a first set; the same DID
+/// unchanged; another DID `alreadySet` with `details.current`, `replace`
+/// from a non-current issuer too; a replacement by the current Management
+/// Client; `notEligible`; `fixedByProvider` with `details.current`; a
+/// restricted admin `permissionDenied`; each change audited.
+#[tokio::test]
+async fn hcp_management_client_set_follows_each_rule() {
+    let vta = vta().await;
+    seed_admin(&vta, SECOND_ADMIN, Vec::new()).await;
+
+    let set = management_client_set(&vta, ADMIN, SECOND_ADMIN, false).await;
+    assert!(code(&set).is_none(), "{set}");
+    assert_eq!(
+        set["payload"]["managementClient"],
+        did(SECOND_ADMIN).as_str()
+    );
+    assert_eq!(set["payload"]["source"], "store");
+    assert!(set["payload"].get("previous").is_none());
+    let got = management_client_get(&vta, ADMIN).await;
+    assert_eq!(got["payload"]["source"], "store");
+    assert_eq!(
+        got["payload"]["managementClient"],
+        did(SECOND_ADMIN).as_str()
+    );
+
+    // Rule 2: the same DID is answered with the current value.
+    let again = management_client_set(&vta, ADMIN, SECOND_ADMIN, true).await;
+    assert!(code(&again).is_none(), "{again}");
+    assert!(again["payload"].get("previous").is_none());
+
+    // Rule 3: only the current Management Client replaces itself.
+    for replace in [false, true] {
+        let refused = management_client_set(&vta, ADMIN, ADMIN, replace).await;
+        assert_eq!(
+            code(&refused),
+            Some("hcp/management-client/set:alreadySet"),
+            "{refused}"
+        );
+        assert_eq!(
+            refused["payload"]["details"]["current"],
+            did(SECOND_ADMIN).as_str()
+        );
+    }
+    let replaced = management_client_set(&vta, SECOND_ADMIN, ADMIN, true).await;
+    assert!(code(&replaced).is_none(), "{replaced}");
+    assert_eq!(replaced["payload"]["managementClient"], did(ADMIN).as_str());
+    assert_eq!(replaced["payload"]["previous"], did(SECOND_ADMIN).as_str());
+
+    // Rule 5: a DID that is not a candidate.
+    let refused = management_client_set(&vta, ADMIN, READER, false).await;
+    assert_eq!(
+        code(&refused),
+        Some("hcp/management-client/set:notEligible"),
+        "{refused}"
+    );
+
+    // A restricted admin may not set.
+    seed_admin(&vta, 0xC5, vec!["ctx-a".into()]).await;
+    assert_eq!(
+        code(&management_client_set(&vta, 0xC5, ADMIN, false).await),
+        Some("permissionDenied")
+    );
+
+    // Rule 4: the configuration wins, and nothing is recorded.
+    vta.state.config.write().await.hcp.management_client = Some(did(SECOND_ADMIN));
+    let fixed = management_client_set(&vta, ADMIN, ADMIN, false).await;
+    assert_eq!(
+        code(&fixed),
+        Some("hcp/management-client/set:fixedByProvider"),
+        "{fixed}"
+    );
+    assert_eq!(
+        fixed["payload"]["details"]["current"],
+        did(SECOND_ADMIN).as_str()
+    );
+    let stored = vta
+        .state
+        .hcp
+        .stores
+        .management_client_for_update()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.record.did.as_str(), did(ADMIN));
+
+    let rows = vta.audit.0.lock().unwrap().clone();
+    let audited: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.action == vta_hcp::management_client::SET_ACTION)
+        .map(|r| r.outcome.as_str())
+        .collect();
+    assert_eq!(audited, ["set", "replaced"], "{rows:?}");
+}
+
+/// A stored Management Client that is no longer a candidate is not in effect:
+/// `get` reports the sole admin and leaves it in place; the next grant
+/// request (a mutating path) drops it, so it cannot return.
+#[tokio::test]
+async fn hcp_a_stale_stored_management_client_is_ignored_then_dropped() {
+    let vta = vta().await;
+    seed_admin(&vta, SECOND_ADMIN, Vec::new()).await;
+    let set = management_client_set(&vta, ADMIN, SECOND_ADMIN, false).await;
+    assert!(code(&set).is_none(), "{set}");
+    seed_admin(&vta, SECOND_ADMIN, vec!["ctx-a".into()]).await;
+
+    let got = management_client_get(&vta, ADMIN).await;
+    assert_eq!(got["payload"]["source"], "soleAdmin", "{got}");
+    assert_eq!(got["payload"]["managementClient"], did(ADMIN).as_str());
+    let stores = &vta.state.hcp.stores;
+    assert!(
+        stores
+            .management_client_for_update()
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    assert!(is_next_step(
+        &request_grant(&vta, "urn:uuid:thread-stale").await
+    ));
+    assert!(
+        stores
+            .management_client_for_update()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    seed_admin(&vta, SECOND_ADMIN, Vec::new()).await;
+    let got = management_client_get(&vta, ADMIN).await;
+    assert_eq!(got["payload"]["source"], "none", "{got}");
+}
+
+/// Request 0.3 with no Management Client to ask is refused as
+/// `managementClientNotConfigured`, `details.reason` `ambiguous` or `none` and
+/// `details.setWith` naming the set task; 0.1 and 0.2 still answer
+/// `unavailable`.
+#[tokio::test]
+async fn hcp_request_0_3_without_a_management_client_is_refused_with_the_reason() {
+    let vta = vta().await;
+    seed_admin(&vta, SECOND_ADMIN, Vec::new()).await;
+    let set_with = format!("{}#request", uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1);
+
+    let reply = request_grant_at(
+        &vta,
+        uris::TASK_HCP_GRANTS_REQUEST_0_3,
+        "urn:uuid:thread-03-ambiguous",
+        grant_request(),
+    )
+    .await;
+    assert_eq!(
+        code(&reply),
+        Some("hcp/grants/request:managementClientNotConfigured"),
+        "{reply}"
+    );
+    assert_eq!(
+        reply["payload"]["details"],
+        json!({ "reason": "ambiguous", "setWith": set_with })
+    );
+    for (uri, thread) in [
+        (
+            uris::TASK_HCP_GRANTS_REQUEST_0_1,
+            "urn:uuid:thread-01-ambiguous",
+        ),
+        (
+            uris::TASK_HCP_GRANTS_REQUEST_0_2,
+            "urn:uuid:thread-02-ambiguous",
+        ),
+    ] {
+        let reply = request_grant_at(&vta, uri, thread, grant_request()).await;
+        assert_eq!(code(&reply), Some("unavailable"), "{uri}: {reply}");
+    }
+
+    seed_admin(&vta, SECOND_ADMIN, vec!["ctx-a".into()]).await;
+    seed_admin(&vta, ADMIN, vec!["ctx-a".into()]).await;
+    let reply = request_grant_at(
+        &vta,
+        uris::TASK_HCP_GRANTS_REQUEST_0_3,
+        "urn:uuid:thread-03-none",
+        grant_request(),
+    )
+    .await;
+    assert_eq!(
+        code(&reply),
+        Some("hcp/grants/request:managementClientNotConfigured"),
+        "{reply}"
+    );
+    assert_eq!(
+        reply["payload"]["details"],
+        json!({ "reason": "none", "setWith": set_with })
+    );
+    assert!(consent_requests(&vta, "urn:uuid:thread-03-none").is_empty());
+}
+
+/// A 0.3 hold awaiting the person's persistence election names `electBy` in
+/// its hint; 0.2's hint does not. Both say why it waits.
+#[tokio::test]
+async fn hcp_request_0_3_names_elect_by_while_an_election_is_pending() {
+    let vta = vta().await;
+    let mut payload = grant_request();
+    payload["grantType"] = json!("persistent");
+    for (uri, thread, names_elect_by) in [
+        (
+            uris::TASK_HCP_GRANTS_REQUEST_0_3,
+            "urn:uuid:c9000000-0000-4000-8000-000000000301",
+            true,
+        ),
+        (
+            uris::TASK_HCP_GRANTS_REQUEST_0_2,
+            "urn:uuid:c9000000-0000-4000-8000-000000000201",
+            false,
+        ),
+    ] {
+        let held = request_grant_at(&vta, uri, thread, payload.clone()).await;
+        assert!(is_next_step(&held), "held: {held}");
+        let (_, request) = consent_requests(&vta, thread).remove(0);
+        let decided = decide(&vta, &request, "approve").await;
+        assert_eq!(decided["payload"]["status"], "granted", "{decided}");
+
+        let waiting = request_grant_at(&vta, uri, thread, payload.clone()).await;
+        assert!(is_next_step(&waiting), "{waiting}");
+        let expects = &waiting["payload"]["expects"][0];
+        let reason = expects["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with("The person approved; a persistence choice is pending until "),
+            "{reason}"
+        );
+        let elect_by = expects["hint"].get("electBy");
+        assert_eq!(elect_by.is_some(), names_elect_by, "{uri}: {waiting}");
+        if let Some(t) = elect_by.and_then(Value::as_str) {
+            assert!(reason.ends_with(&format!("{t}.")), "{reason}");
+            assert!(chrono::DateTime::parse_from_rfc3339(t).is_ok());
+        }
+    }
+}
+
+/// Summary 0.2 gives each revoked grant its notice's delivery (`pending`
+/// with its attempts, `acknowledged` once answered); 0.1 carries no
+/// `notice`.
+#[tokio::test]
+async fn hcp_summary_0_2_carries_each_grants_notice_delivery() {
+    let vta = vta().await;
+    let (_, _, notice) = granted_queried_revoked(&vta, "urn:uuid:thread-summary-02").await;
+    let vta = &vta;
+    let summary = |uri| {
+        let doc = document(vta, ADMIN, uri, json!({}), None);
+        async move { didcomm(vta, ADMIN, &doc).await }
+    };
+    let pending = summary(uris::TASK_HCP_DISCLOSURES_SUMMARY_0_2).await;
+    assert!(code(&pending).is_none(), "{pending}");
+    let n = &pending["payload"]["clients"][0]["grants"][0]["notice"];
+    assert_eq!(n["status"], "pending", "{pending}");
+    assert!(n["attempts"].as_u64().unwrap() >= 1, "{n}");
+    assert!(n["lastAttemptAt"].is_string(), "{n}");
+    assert!(n["lastOutcome"].is_string(), "{n}");
+
+    let old = summary(uris::TASK_HCP_DISCLOSURES_SUMMARY_0_1).await;
+    assert!(code(&old).is_none(), "{old}");
+    assert!(
+        old["payload"]["clients"][0]["grants"][0]
+            .get("notice")
+            .is_none(),
+        "{old}"
+    );
+
+    let ack = format!("{}#response", uris::TASK_HCP_GRANTS_REVOKED_0_1);
+    answer_notice(vta, AGENT, &notice, &ack, json!({})).await;
+    let answered = summary(uris::TASK_HCP_DISCLOSURES_SUMMARY_0_2).await;
+    assert_eq!(
+        answered["payload"]["clients"][0]["grants"][0]["notice"]["status"], "acknowledged",
+        "{answered}"
+    );
+}
+
+/// A grant the agent relinquished owes no notice, though entries were
+/// disclosed under it: summary 0.2 says `notOwed`.
+#[tokio::test]
+async fn hcp_summary_0_2_says_not_owed_for_a_relinquished_grant() {
+    let vta = vta().await;
+    person_writes(&vta).await;
+    let (token, grant_id) = grant(&vta, "urn:uuid:thread-relinquished").await;
+    let q = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_QUERY_0_1,
+        query(&token),
+        None,
+    );
+    assert!(code(&tsp(&vta, AGENT, &q).await).is_none());
+    let relinquish = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_GRANTS_RELINQUISH_0_1,
+        json!({ "grantId": grant_id, "accessToken": token }),
+        None,
+    );
+    assert!(code(&tsp(&vta, AGENT, &relinquish).await).is_none());
+    let doc = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_DISCLOSURES_SUMMARY_0_2,
+        json!({}),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &doc).await;
+    assert_eq!(
+        reply["payload"]["clients"][0]["grants"][0]["notice"],
+        json!({ "status": "notOwed", "attempts": 0, "lastAttemptAt": null, "lastOutcome": "none" }),
+        "{reply}"
+    );
 }

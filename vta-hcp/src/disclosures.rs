@@ -32,6 +32,11 @@
 //! - HCP 9.5, question 3: clients in identifier order, `limit` (default
 //!   [`crate::audit::DEFAULT_PAGE`]) and the response's size bound, with an
 //!   opaque `nextCursor` present only while summaries remain.
+//! - 0.2, question 76: each `revoked` grant carries `notice`, its revocation
+//!   notice's delivery ([`NoticeRecord::delivery`]): `pending`,
+//!   `acknowledged`, `abandoned`, or `notOwed` where no notice was owed; the
+//!   attempts signed, the latest one's time, and what the push engine learnt
+//!   when it settled. The 0.1 handler drops it (the spine).
 //! - HCP 8.6: a summary appends no HCP event.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,6 +90,36 @@ fn notification(notice: Option<&NoticeRecord>) -> (&'static str, Option<DateTime
         Some(NoticeState::Abandoned { .. }) => ("abandoned", None),
         _ => ("none", None),
     }
+}
+
+/// A revoked grant's `notice` (0.2, "Notice delivery per grant"; question
+/// 76), from the grant's notice record: `notOwed` where the revocation owed
+/// none (the client held no entry disclosed under it, or registered no notice
+/// VID), so no record was written.
+fn notice_delivery(notice: Option<&NoticeRecord>) -> Value {
+    let Some(n) = notice else {
+        return json!({
+            "status": "notOwed",
+            "attempts": 0,
+            "lastAttemptAt": null,
+            "lastOutcome": "none",
+        });
+    };
+    let (status, pending_attempts) = match &n.state {
+        NoticeState::Pending { attempts } => ("pending", *attempts),
+        NoticeState::Delivered { .. } => ("acknowledged", 0),
+        NoticeState::Abandoned { .. } => ("abandoned", 0),
+        // A state this build does not know is still owed as far as it can tell.
+        #[allow(unreachable_patterns)]
+        _ => ("pending", 0),
+    };
+    let attempts = n.delivery.attempts.max(pending_attempts).min(10_000);
+    json!({
+        "status": status,
+        "attempts": attempts,
+        "lastAttemptAt": n.delivery.last_attempt_at.map(at),
+        "lastOutcome": n.delivery.last_outcome.map_or("none", |o| o.as_str()),
+    })
 }
 
 /// Every client's tally from the `context.read` events within the filters.
@@ -187,6 +222,12 @@ async fn summary_json(ctx: &HcpCtx<'_>, client: &Vid, t: &Tally) -> Result<Value
             "operator": { "id": client.as_str(), "name": client.as_str() },
         }),
     };
+    let notices: Vec<NoticeRecord> = stores
+        .notices()
+        .await?
+        .into_iter()
+        .filter(|n| &n.client == client)
+        .collect();
     let mut grants = Vec::with_capacity(t.grants.len());
     for g in &t.grants {
         let status = if stores.tombstone(g).await?.is_some() {
@@ -201,14 +242,16 @@ async fn summary_json(ctx: &HcpCtx<'_>, client: &Vid, t: &Tally) -> Result<Value
         } else {
             "active"
         };
-        grants.push(json!({ "grantId": g.as_str(), "status": status }));
+        let mut grant = json!({ "grantId": g.as_str(), "status": status });
+        if status == "revoked" {
+            let own = notices
+                .iter()
+                .filter(|n| &n.grant_id == g)
+                .max_by_key(|n| n.first_attempt_at);
+            grant["notice"] = notice_delivery(own);
+        }
+        grants.push(grant);
     }
-    let notices: Vec<NoticeRecord> = stores
-        .notices()
-        .await?
-        .into_iter()
-        .filter(|n| &n.client == client)
-        .collect();
     // `notification` is the client's most recent notice, whichever grant it
     // was for (question 59).
     let (notification, _) = notification(notices.iter().max_by_key(|n| n.first_attempt_at));

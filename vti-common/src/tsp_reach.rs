@@ -209,6 +209,28 @@ impl TspReachability {
         }
     }
 
+    /// When `did` was last seen on each transport within
+    /// [`SIGHTING_HORIZON`], epoch milliseconds, most recent first: one entry
+    /// per transport it was seen on. For a report of where a peer can be
+    /// reached (`hcp/management-client/get`'s `reachable`), never for planning.
+    pub fn sightings(&self, did: &str) -> Vec<(SeenOn, u64)> {
+        let Some(s) = self.sighting(did) else {
+            return Vec::new();
+        };
+        let horizon = SIGHTING_HORIZON.as_millis() as u64;
+        let now = now_ms();
+        let mut seen: Vec<(SeenOn, u64)> =
+            [(SeenOn::Tsp, s.tsp_ms), (SeenOn::Didcomm, s.didcomm_ms)]
+                .into_iter()
+                .filter_map(|(on, t)| {
+                    t.filter(|t| now.saturating_sub(*t) < horizon)
+                        .map(|t| (on, t))
+                })
+                .collect();
+        seen.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+        seen
+    }
+
     /// Whether `did` has spoken TSP at all within [`SIGHTING_HORIZON`].
     pub fn ever_tsp(&self, did: &str) -> bool {
         self.sighting(did)
@@ -335,6 +357,23 @@ fn evict_oldest(inner: &mut Inner) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sightings_list_each_transport_most_recent_first() {
+        let r = TspReachability::new();
+        assert!(r.sightings("did:key:zDevice").is_empty());
+        r.note("did:key:zDevice", SeenOn::Tsp, now_ms() - 5_000);
+        r.note("did:key:zDevice", SeenOn::Didcomm, now_ms() - 1_000);
+        let seen = r.sightings("did:key:zDevice");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, SeenOn::Didcomm);
+        assert_eq!(seen[1].0, SeenOn::Tsp);
+        assert!(seen[0].1 > seen[1].1);
+        // A sighting past the horizon is not reported.
+        let old = now_ms() - SIGHTING_HORIZON.as_millis() as u64 - 1;
+        r.note("did:key:zOld", SeenOn::Tsp, old);
+        assert!(r.sightings("did:key:zOld").is_empty());
+    }
 
     #[test]
     fn records_and_reads_back_fresh() {

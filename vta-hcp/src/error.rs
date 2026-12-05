@@ -138,6 +138,9 @@ pub enum NotPermittedCause {
     /// A grant every category of which a standing rule denies the client's
     /// operator (HCP 6.3 "New grants"): nothing is issued.
     StandingRule,
+    /// `hcp/management-client/{get,set}` from an issuer that is not an
+    /// administrator (`get`) or not one unrestricted in scope (`set`).
+    NotAdministrator,
 }
 
 /// A failure of an HCP operation.
@@ -250,6 +253,40 @@ pub enum HcpError {
     /// `hcp/grants/renew:renewalLapsed`.
     #[error("the grant's renewal horizon has passed")]
     RenewalLapsed,
+
+    /// The provider serves one person and cannot choose the Management Client
+    /// to put a grant request to: no unrestricted admin, or several and none
+    /// named (`ambiguous`) → `hcp/grants/request:managementClientNotConfigured`
+    /// where the request's version declares it (0.3), with `details.reason`
+    /// and `details.setWith`; `unavailable` (HCP 5.5 `subject-unavailable`)
+    /// for a version that does not (0.1, 0.2).
+    #[error("no Management Client to put the request to")]
+    ManagementClientNotConfigured {
+        /// Several candidates and none named, rather than none at all.
+        ambiguous: bool,
+    },
+
+    /// A different Management Client is in effect from the store, and the
+    /// request does not replace it → `hcp/management-client/set:alreadySet`,
+    /// with `details.current`.
+    #[error("a different Management Client is already set")]
+    ManagementClientAlreadySet {
+        /// The Management Client in effect.
+        current: crate::ctx::Vid,
+    },
+
+    /// The provider's configuration names the Management Client →
+    /// `hcp/management-client/set:fixedByProvider`, with `details.current`.
+    #[error("the Management Client is fixed by the provider's configuration")]
+    ManagementClientFixed {
+        /// The configured Management Client.
+        current: crate::ctx::Vid,
+    },
+
+    /// The DID named is not an administrator unrestricted in scope →
+    /// `hcp/management-client/set:notEligible`.
+    #[error("the DID named cannot be the Management Client")]
+    ManagementClientNotEligible,
 
     /// A store, custody or encoding failure → `internalError`. The text is for
     /// the log, never the wire.
@@ -413,6 +450,33 @@ impl HcpError {
                 task::RENEWAL_LAPSED,
                 "the grant was not renewed in time; ask for a new grant",
             ),
+            Self::ManagementClientNotConfigured { .. } => {
+                let message = "the person has not yet chosen where their consent is asked";
+                match declared(type_uri, task::MANAGEMENT_CLIENT_NOT_CONFIGURED) {
+                    Some(code) => HcpRefusal {
+                        code: RefusalCode::Declared(code),
+                        message,
+                        security_alert: false,
+                    },
+                    // 0.1 and 0.2 keep their own answer (HCP 5.5).
+                    None => standard(StandardCode::Unavailable, "temporarily unavailable", false),
+                }
+            }
+            Self::ManagementClientAlreadySet { .. } => task_code(
+                type_uri,
+                task::ALREADY_SET,
+                "a different Management Client is in effect; only it can replace itself",
+            ),
+            Self::ManagementClientFixed { .. } => task_code(
+                type_uri,
+                task::FIXED_BY_PROVIDER,
+                "the provider's configuration names the Management Client",
+            ),
+            Self::ManagementClientNotEligible => task_code(
+                type_uri,
+                task::NOT_ELIGIBLE,
+                "that DID is not an administrator unrestricted in scope",
+            ),
             Self::AuditUnavailable | Self::SubjectUnavailable => {
                 standard(StandardCode::Unavailable, "temporarily unavailable", false)
             }
@@ -439,10 +503,25 @@ impl HcpError {
                 "grantId": grant_id.as_str(),
                 "grantType": if *persistent { "persistent" } else { "temporary" },
             })),
+            // Only where the answered version declares the code: 0.1 and 0.2
+            // answer `unavailable`, which carries no details.
+            Self::ManagementClientNotConfigured { ambiguous } => Some(serde_json::json!({
+                "reason": if *ambiguous { "ambiguous" } else { "none" },
+                "setWith": format!("{SET_MANAGEMENT_CLIENT}#request"),
+            })),
+            Self::ManagementClientAlreadySet { current }
+            | Self::ManagementClientFixed { current } => {
+                Some(serde_json::json!({ "current": current.as_str() }))
+            }
             _ => None,
         }
     }
 }
+
+/// The Type URI of `hcp/management-client/set` 0.1, which
+/// `managementClientNotConfigured` names in `details.setWith`.
+const SET_MANAGEMENT_CLIENT: &str =
+    <vti_specs_hcp::hcp::management_client::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// A code only one task declares, as that task declares it; `taskFailed` with
 /// the same message where the answered task does not declare it.
@@ -466,6 +545,8 @@ fn task_code(type_uri: &str, code: &str, message: &'static str) -> HcpRefusal {
 mod task {
     use vti_specs_hcp::hcp::grants::elect::v0_1::error_codes as elect;
     use vti_specs_hcp::hcp::grants::renew::v0_1::error_codes as renew;
+    use vti_specs_hcp::hcp::grants::request::v0_3::error_codes as request;
+    use vti_specs_hcp::hcp::management_client::set::v0_1::error_codes as set;
 
     pub(super) const NOT_AWAITING: &str = elect::NOT_AWAITING.code;
     pub(super) const ELECTION_CLOSED: &str = elect::ELECTION_CLOSED.code;
@@ -473,6 +554,11 @@ mod task {
     pub(super) const GRANT_REVOKED: &str = renew::GRANT_REVOKED.code;
     pub(super) const GRANT_EXPIRED: &str = renew::GRANT_EXPIRED.code;
     pub(super) const RENEWAL_LAPSED: &str = renew::RENEWAL_LAPSED.code;
+    pub(super) const MANAGEMENT_CLIENT_NOT_CONFIGURED: &str =
+        request::MANAGEMENT_CLIENT_NOT_CONFIGURED.code;
+    pub(super) const ALREADY_SET: &str = set::ALREADY_SET.code;
+    pub(super) const FIXED_BY_PROVIDER: &str = set::FIXED_BY_PROVIDER.code;
+    pub(super) const NOT_ELIGIBLE: &str = set::NOT_ELIGIBLE.code;
 }
 
 /// The family codes of the suite's `CONVENTIONS.md` §1, named by one

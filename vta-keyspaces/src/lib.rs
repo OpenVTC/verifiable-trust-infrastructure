@@ -536,6 +536,15 @@ pub const HCP_AUDIT_INDEX: &str = "hcp_audit_index";
 /// *Life and cleanup*), and a transfer outlives no restart worth restoring.
 pub const HCP_TRANSFERS: &str = "hcp_transfers";
 
+/// The provider's own HCP settings: today the Management Client set through
+/// `hcp/management-client/set` (`management-client`), with the signed request
+/// that set it.
+///
+/// In [`BACKED_UP`]: the person's choice of where their consent is asked. A
+/// restored value is used only while its DID is still an unrestricted admin of
+/// the restored ACL; otherwise the VTA falls back as if none were set.
+pub const HCP_SETTINGS: &str = "hcp_settings";
+
 /// Every HCP keyspace, in the order of hcp.md §10.
 pub const HCP: &[&str] = &[
     HCP_GRANTS,
@@ -548,6 +557,7 @@ pub const HCP: &[&str] = &[
     HCP_NOTICES,
     HCP_AUDIT_INDEX,
     HCP_TRANSFERS,
+    HCP_SETTINGS,
 ];
 
 /// Every production keyspace. Partitioned by [`BACKED_UP`] +
@@ -608,6 +618,7 @@ pub const ALL: &[&str] = &[
     HCP_NOTICES,
     HCP_AUDIT_INDEX,
     HCP_TRANSFERS,
+    HCP_SETTINGS,
 ];
 
 /// Keyspaces a backup carries, **every row of each**, as a raw dump.
@@ -703,6 +714,7 @@ pub const BACKED_UP: &[&str] = &[
     HCP_ENTRIES,
     HCP_DIRECTIVES,
     HCP_NOTICES,
+    HCP_SETTINGS,
 ];
 
 /// Keyspaces deliberately **not** in a backup, each for a stated reason.
@@ -862,6 +874,7 @@ mod tests {
             HCP_ENTRIES,
             HCP_DIRECTIVES,
             HCP_NOTICES,
+            HCP_SETTINGS,
         ] {
             assert!(BACKED_UP.contains(&ks), "{ks} must be backed up");
         }
@@ -1082,7 +1095,7 @@ pub const fn did_delete_effect(keyspace: &str) -> Option<DidDeleteEffect> {
         // `hcp/grants/revoke`, not by a DID deletion.
         b"hcp_grants" | b"hcp_clients" | b"hcp_tokens" | b"hcp_tombstones" => Unrelated,
         b"hcp_holds" | b"hcp_entries" | b"hcp_directives" | b"hcp_notices" => Unrelated,
-        b"hcp_audit_index" | b"hcp_transfers" => Unrelated,
+        b"hcp_audit_index" | b"hcp_transfers" | b"hcp_settings" => Unrelated,
 
         _ => return None,
     })
@@ -1247,7 +1260,7 @@ pub const fn context_delete_effect(keyspace: &str) -> Option<ContextDeleteEffect
         // carry no context id in V0.
         b"hcp_grants" | b"hcp_clients" | b"hcp_tokens" | b"hcp_tombstones" => Unrelated,
         b"hcp_holds" | b"hcp_entries" | b"hcp_directives" | b"hcp_notices" => Unrelated,
-        b"hcp_audit_index" | b"hcp_transfers" => Unrelated,
+        b"hcp_audit_index" | b"hcp_transfers" | b"hcp_settings" => Unrelated,
 
         _ => return None,
     })

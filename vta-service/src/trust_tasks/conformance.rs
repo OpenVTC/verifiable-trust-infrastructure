@@ -6616,6 +6616,60 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            uris::TASK_HCP_GRANTS_REQUEST_0_3,
+            (
+                json!({ "access": access, "grantType": "persistent" }),
+                parses::<hcp::grants::request::v0_3::Payload>,
+                validates::<hcp::grants::request::v0_3::Payload>,
+            ),
+            (
+                json!({
+                    "accessToken": TOKEN,
+                    "tokenExpiresAt": "2026-07-29T04:00:00Z",
+                    "grant": grant,
+                    "election": "none",
+                }),
+                parses::<hcp::grants::request::v0_3::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
+            (
+                json!({}),
+                parses::<hcp::management_client::get::v0_1::Payload>,
+                validates::<hcp::management_client::get::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "managementClient": "did:example:keyring",
+                    "source": "soleAdmin",
+                    "hcpServed": true,
+                    "reachable": [
+                        { "transport": "tsp", "lastSeenAt": "2026-07-29T03:59:00Z" },
+                        { "transport": "didcomm", "lastSeenAt": "2026-07-28T10:00:00Z" },
+                    ],
+                    "readiness": { "ready": true, "reason": "ready" },
+                }),
+                parses::<hcp::management_client::get::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
+            (
+                json!({ "did": "did:example:keyring", "replace": true }),
+                parses::<hcp::management_client::set::v0_1::Payload>,
+                validates::<hcp::management_client::set::v0_1::Payload>,
+            ),
+            (
+                json!({
+                    "managementClient": "did:example:keyring",
+                    "source": "store",
+                    "previous": "did:example:laptop",
+                }),
+                parses::<hcp::management_client::set::v0_1::Response>,
+            ),
+        ),
+        (
             uris::TASK_HCP_GRANTS_ELECT_0_1,
             (
                 json!({
@@ -6724,6 +6778,32 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             (
                 to_v(fixtures::summary_response(&policy, now).expect("summary fixture")),
                 parses::<hcp::disclosures::summary::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_DISCLOSURES_SUMMARY_0_2,
+            (
+                json!({}),
+                parses::<hcp::disclosures::summary::v0_2::Payload>,
+                validates::<hcp::disclosures::summary::v0_2::Payload>,
+            ),
+            (
+                {
+                    let mut v =
+                        to_v(fixtures::summary_response(&policy, now).expect("summary fixture"));
+                    v["clients"][0]["grants"][0] = json!({
+                        "grantId": v["clients"][0]["grants"][0]["grantId"].clone(),
+                        "status": "revoked",
+                        "notice": {
+                            "status": "pending",
+                            "attempts": 2,
+                            "lastAttemptAt": "2026-07-29T03:58:00Z",
+                            "lastOutcome": "collected",
+                        },
+                    });
+                    v
+                },
+                parses::<hcp::disclosures::summary::v0_2::Response>,
             ),
         ),
         (

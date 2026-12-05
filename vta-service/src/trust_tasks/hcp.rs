@@ -110,7 +110,9 @@ use vti_specs::hcp::audit::read::v0_1 as audit_read;
 use vti_specs::hcp::directives::list::v0_1 as directives_list;
 use vti_specs::hcp::directives::remove::v0_1 as directives_remove;
 use vti_specs::hcp::directives::set::v0_1 as directives_set;
-use vti_specs::hcp::disclosures::summary::v0_1 as disclosures_summary;
+#[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
+use vti_specs::hcp::disclosures::summary::v0_1 as disclosures_summary_0_1;
+use vti_specs::hcp::disclosures::summary::v0_2 as disclosures_summary;
 use vti_specs::hcp::entries::confirm::v0_1 as entries_confirm;
 #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
 use vti_specs::hcp::entries::create::v0_1 as entries_create;
@@ -135,11 +137,12 @@ use vti_specs::hcp::grants::list::v0_1 as grants_list;
 use vti_specs::hcp::grants::read_own::v0_1 as grants_read_own;
 use vti_specs::hcp::grants::relinquish::v0_1 as grants_relinquish;
 use vti_specs::hcp::grants::renew::v0_1 as grants_renew;
-use vti_specs::hcp::grants::request::v0_2 as grants_request;
+use vti_specs::hcp::grants::request::v0_3 as grants_request;
 use vti_specs::hcp::grants::revoke::v0_1 as grants_revoke;
 #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
 use vti_specs::hcp::import::v0_1 as import;
 use vti_specs::hcp::import::v0_2 as import_0_2;
+use vti_specs::hcp::management_client::set::v0_1 as management_client_set;
 use vti_specs::hcp::rules::list::v0_1 as rules_list;
 use vti_specs::hcp::rules::remove::v0_1 as rules_remove;
 use vti_specs::hcp::rules::set::v0_1 as rules_set;
@@ -147,19 +150,20 @@ use vti_specs::hcp::shares::report::v0_1 as shares_report;
 
 use vta_sdk::trust_tasks::{
     TASK_HCP_AUDIT_READ_0_1, TASK_HCP_DIRECTIVES_LIST_0_1, TASK_HCP_DIRECTIVES_REMOVE_0_1,
-    TASK_HCP_DIRECTIVES_SET_0_1, TASK_HCP_DISCLOSURES_SUMMARY_0_1, TASK_HCP_ENTRIES_CONFIRM_0_1,
-    TASK_HCP_ENTRIES_CREATE_0_1, TASK_HCP_ENTRIES_CREATE_0_2, TASK_HCP_ENTRIES_GET_0_1,
-    TASK_HCP_ENTRIES_GET_0_2, TASK_HCP_ENTRIES_GET_0_3, TASK_HCP_ENTRIES_HARD_DELETE_0_1,
-    TASK_HCP_ENTRIES_QUERY_0_1, TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
-    TASK_HCP_ENTRIES_REVISE_0_1, TASK_HCP_ENTRIES_REVISE_0_2, TASK_HCP_ENTRIES_REVISE_0_3,
-    TASK_HCP_ENTRIES_SET_CATEGORIES_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_1,
-    TASK_HCP_ENTRIES_WITHDRAW_0_2, TASK_HCP_ENTRIES_WITHDRAW_0_3, TASK_HCP_EXPORT_0_1,
-    TASK_HCP_EXPORT_INITIATE_0_1, TASK_HCP_GRANTS_ELECT_0_1, TASK_HCP_GRANTS_LIST_0_1,
-    TASK_HCP_GRANTS_READ_OWN_0_1, TASK_HCP_GRANTS_RELINQUISH_0_1, TASK_HCP_GRANTS_RENEW_0_1,
-    TASK_HCP_GRANTS_REQUEST_0_1, TASK_HCP_GRANTS_REQUEST_0_2, TASK_HCP_GRANTS_REVOKE_0_1,
-    TASK_HCP_GRANTS_REVOKED_0_1, TASK_HCP_IMPORT_0_1, TASK_HCP_IMPORT_0_2,
-    TASK_HCP_IMPORT_INITIATE_0_1, TASK_HCP_RULES_LIST_0_1, TASK_HCP_RULES_REMOVE_0_1,
-    TASK_HCP_RULES_SET_0_1, TASK_HCP_SHARES_REPORT_0_1,
+    TASK_HCP_DIRECTIVES_SET_0_1, TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+    TASK_HCP_DISCLOSURES_SUMMARY_0_2, TASK_HCP_ENTRIES_CONFIRM_0_1, TASK_HCP_ENTRIES_CREATE_0_1,
+    TASK_HCP_ENTRIES_CREATE_0_2, TASK_HCP_ENTRIES_GET_0_1, TASK_HCP_ENTRIES_GET_0_2,
+    TASK_HCP_ENTRIES_GET_0_3, TASK_HCP_ENTRIES_HARD_DELETE_0_1, TASK_HCP_ENTRIES_QUERY_0_1,
+    TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1, TASK_HCP_ENTRIES_REVISE_0_1,
+    TASK_HCP_ENTRIES_REVISE_0_2, TASK_HCP_ENTRIES_REVISE_0_3, TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
+    TASK_HCP_ENTRIES_WITHDRAW_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_2, TASK_HCP_ENTRIES_WITHDRAW_0_3,
+    TASK_HCP_EXPORT_0_1, TASK_HCP_EXPORT_INITIATE_0_1, TASK_HCP_GRANTS_ELECT_0_1,
+    TASK_HCP_GRANTS_LIST_0_1, TASK_HCP_GRANTS_READ_OWN_0_1, TASK_HCP_GRANTS_RELINQUISH_0_1,
+    TASK_HCP_GRANTS_RENEW_0_1, TASK_HCP_GRANTS_REQUEST_0_1, TASK_HCP_GRANTS_REQUEST_0_2,
+    TASK_HCP_GRANTS_REQUEST_0_3, TASK_HCP_GRANTS_REVOKE_0_1, TASK_HCP_GRANTS_REVOKED_0_1,
+    TASK_HCP_IMPORT_0_1, TASK_HCP_IMPORT_0_2, TASK_HCP_IMPORT_INITIATE_0_1,
+    TASK_HCP_RULES_LIST_0_1, TASK_HCP_RULES_REMOVE_0_1, TASK_HCP_RULES_SET_0_1,
+    TASK_HCP_SHARES_REPORT_0_1,
 };
 
 use crate::auth::AuthClaims;
@@ -194,6 +198,7 @@ pub(crate) fn is_context_client_task(type_uri: &str) -> bool {
     [
         TASK_HCP_GRANTS_REQUEST_0_1,
         TASK_HCP_GRANTS_REQUEST_0_2,
+        TASK_HCP_GRANTS_REQUEST_0_3,
         TASK_HCP_GRANTS_RENEW_0_1,
         TASK_HCP_ENTRIES_QUERY_0_1,
         TASK_HCP_ENTRIES_GET_0_1,
@@ -250,6 +255,7 @@ pub(crate) fn carries_token(type_uri: &str) -> bool {
     [
         TASK_HCP_GRANTS_REQUEST_0_1,
         TASK_HCP_GRANTS_REQUEST_0_2,
+        TASK_HCP_GRANTS_REQUEST_0_3,
         TASK_HCP_GRANTS_RENEW_0_1,
         TASK_HCP_GRANTS_ELECT_0_1,
         TASK_HCP_GRANTS_REVOKE_0_1,
@@ -258,6 +264,7 @@ pub(crate) fn carries_token(type_uri: &str) -> bool {
         TASK_HCP_ENTRIES_CREATE_0_2,
         TASK_HCP_AUDIT_READ_0_1,
         TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+        TASK_HCP_DISCLOSURES_SUMMARY_0_2,
         TASK_HCP_DIRECTIVES_SET_0_1,
         TASK_HCP_ENTRIES_GET_0_1,
         TASK_HCP_ENTRIES_GET_0_2,
@@ -308,6 +315,7 @@ pub(crate) fn response_carries_token(type_uri: &str) -> bool {
         [
             TASK_HCP_GRANTS_REQUEST_0_1,
             TASK_HCP_GRANTS_REQUEST_0_2,
+            TASK_HCP_GRANTS_REQUEST_0_3,
             TASK_HCP_GRANTS_RENEW_0_1,
         ]
         .contains(&uri)
@@ -356,12 +364,14 @@ pub(crate) fn completion_on_replay(
 
 /// The HCP 8.1 event a refusal of `type_uri` is recorded under, or `None` for
 /// the governance reads (`hcp/audit/read`, `hcp/disclosures/summary`,
-/// `hcp/grants/list`, `hcp/directives/list`, `hcp/rules/list`) and
-/// `hcp/grants/read-own`, which have none.
+/// `hcp/grants/list`, `hcp/directives/list`, `hcp/rules/list`),
+/// `hcp/grants/read-own` and `hcp/management-client/{get,set}`, which have
+/// none.
 fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
     match bare(type_uri) {
         u if u == TASK_HCP_GRANTS_REQUEST_0_1
             || u == TASK_HCP_GRANTS_REQUEST_0_2
+            || u == TASK_HCP_GRANTS_REQUEST_0_3
             || u == TASK_HCP_GRANTS_ELECT_0_1
             || u == TASK_HCP_GRANTS_RENEW_0_1 =>
         {
@@ -599,7 +609,7 @@ async fn management_authority(
         Ok(did) => did,
         // No person is enrolled, so nobody manages: the same refusal as any
         // other caller gets. `management_client` has logged what to set.
-        Err(HcpError::SubjectUnavailable) => return Err(not_permitted()),
+        Err(HcpError::ManagementClientNotConfigured { .. }) => return Err(not_permitted()),
         Err(e) => return Err(e),
     };
     ManagementAuthority::from_enrolled_admin(origin, &Vid::new(enrolled))
@@ -631,7 +641,7 @@ async fn management_by_token(
     }
     let enrolled = match management_client(state).await {
         Ok(did) => Some(Vid::new(did)),
-        Err(HcpError::SubjectUnavailable) => None,
+        Err(HcpError::ManagementClientNotConfigured { .. }) => None,
         Err(e) => return Err(e),
     };
     let by = vta_hcp::management::authority(ctx, token, enrolled.as_ref()).await?;
@@ -760,32 +770,71 @@ async fn consent_status(
     Ok((ConsentStatus::Expired, None))
 }
 
-/// The person's Management Client, whom a held request is put to and the only
-/// DID governance is accepted from ([`management_authority`]): `[hcp]
-/// management_client`, else the VTA's one unrestricted admin ACL entry
-/// (through `act_scope()`, never an empty context list). With none, or more
-/// than one and nothing configured, no person can be asked, and the request is
-/// answered `unavailable` (HCP 5.5 `subject-unavailable`).
-async fn management_client(state: &AppState) -> Result<String, HcpError> {
-    if let Some(did) = state.config.read().await.hcp.management_client.clone() {
-        return Ok(did);
-    }
+/// The admins unrestricted in scope (through `act_scope()`, never an empty
+/// context list) and unexpired: the candidates for the person's Management
+/// Client (the suite's `hcp/management-client/set`, Definitions).
+async fn management_candidates(state: &AppState) -> Result<Vec<Vid>, HcpError> {
     let now = now_secs();
     let entries = crate::acl::list_acl_entries(&state.acl_ks)
         .await
         .map_err(|e| HcpError::Internal(format!("acl: {e}")))?;
-    let mut admins = entries.into_iter().filter(|e| {
-        e.role == crate::acl::Role::Admin && e.act_scope().is_unrestricted() && !e.is_expired(now)
-    });
-    match (admins.next(), admins.next()) {
-        (Some(only), None) => Ok(only.did),
-        (first, _) => {
+    let mut candidates: Vec<Vid> = entries
+        .into_iter()
+        .filter(|e| {
+            e.role == crate::acl::Role::Admin
+                && e.act_scope().is_unrestricted()
+                && !e.is_expired(now)
+        })
+        .map(|e| Vid::new(e.did))
+        .collect();
+    candidates.sort();
+    candidates.dedup();
+    Ok(candidates)
+}
+
+/// Whether `did` is one of the VTA's admins, in any scope, unexpired: who may
+/// read `hcp/management-client/get`.
+async fn is_administrator(state: &AppState, did: &str) -> Result<bool, HcpError> {
+    let now = now_secs();
+    Ok(crate::acl::list_acl_entries(&state.acl_ks)
+        .await
+        .map_err(|e| HcpError::Internal(format!("acl: {e}")))?
+        .into_iter()
+        .any(|e| e.role == crate::acl::Role::Admin && e.did == did && !e.is_expired(now)))
+}
+
+/// The Management Client in effect (the suite's `hcp/management-client/set`,
+/// "Choosing the Management Client"): `[hcp] management_client`, else the DID
+/// set through `hcp/management-client/set` while it is still a candidate,
+/// else the only candidate, else none.
+async fn resolve_management_client(
+    state: &AppState,
+) -> Result<vta_hcp::management_client::Resolution, HcpError> {
+    let configured = state.config.read().await.hcp.management_client.clone();
+    let candidates = management_candidates(state).await?;
+    vta_hcp::management_client::resolve(&state.hcp.stores, configured.as_deref(), &candidates).await
+}
+
+/// The person's Management Client, whom a held request is put to and the only
+/// DID governance is accepted from ([`management_authority`]), as
+/// [`resolve_management_client`] chooses it. With none — no candidate, or
+/// several and none set — no person can be asked:
+/// [`HcpError::ManagementClientNotConfigured`], which a 0.3 grant request
+/// answers as `managementClientNotConfigured` and 0.1 and 0.2 as
+/// `unavailable` (HCP 5.5 `subject-unavailable`). A stored value that is no
+/// longer a candidate is dropped here, on the mutating paths.
+async fn management_client(state: &AppState) -> Result<String, HcpError> {
+    let resolution = resolve_management_client(state).await?;
+    vta_hcp::management_client::drop_stale(&state.hcp.stores, &resolution).await;
+    match resolution.require() {
+        Ok(did) => Ok(did.to_string()),
+        Err(e) => {
             tracing::warn!(
-                admins = if first.is_some() { "several" } else { "none" },
-                "an hcp/grants/request cannot be put to the person: set [hcp] \
-                 management_client to the admin DID Keyring uses"
+                reason = ?resolution.unresolved,
+                "an hcp/grants/request cannot be put to the person: name the Management \
+                 Client with hcp/management-client/set (pnm hcp management-client set <did>)"
             );
-            Err(HcpError::SubjectUnavailable)
+            Err(e)
         }
     }
 }
@@ -907,12 +956,33 @@ async fn raise_consent(
 /// and 5): a `trust-task-next-step` naming this task's request Type URI, with
 /// `continuation: resubmit` and `hint.retryAfter` in whole seconds — never an
 /// error.
-fn held_next_step(doc: &TrustTask<Value>, retry_after: std::num::NonZeroU32) -> TrustTaskOutcome {
+///
+/// A hold awaiting the person's election (`elect_by`, after their approval)
+/// says so in the entry's `reason` at every version; a 0.3 request also gets
+/// `hint.electBy` (the suite's rule 7, question 75), which 0.1 and 0.2 do not
+/// define.
+fn held_next_step(
+    doc: &TrustTask<Value>,
+    retry_after: std::num::NonZeroU32,
+    elect_by: Option<chrono::DateTime<Utc>>,
+    version: RequestVersion,
+) -> TrustTaskOutcome {
+    let elect_by = elect_by.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    let reason = match &elect_by {
+        Some(t) => format!("The person approved; a persistence choice is pending until {t}."),
+        None => "The request is with the person, who has not decided yet.".to_owned(),
+    };
+    let mut hint = serde_json::json!({ "retryAfter": retry_after.get() });
+    if version == RequestVersion::V0_3
+        && let Some(t) = &elect_by
+    {
+        hint["electBy"] = serde_json::json!(t);
+    }
     let payload = serde_json::json!({
         "expects": [{
             "typeUri": format!("{}#request", bare(&doc.type_uri.for_routing().to_string())),
-            "reason": "The request is with the person, who has not decided yet.",
-            "hint": { "retryAfter": retry_after.get() },
+            "reason": reason,
+            "hint": hint,
         }],
         "continuation": "resubmit",
         "inResponseTo": {
@@ -1009,11 +1079,45 @@ pub(super) async fn handle_grants_request_0_2(
     grants_request_at(state, auth, doc, RequestVersion::V0_2).await
 }
 
-/// The `hcp/grants/request` version answered: only the response shape differs.
+/// `hcp/grants/request/0.3` (the suite's rules 7 and 8, questions 74 and 75):
+/// 0.2's request, refused at once with `managementClientNotConfigured` when
+/// no Management Client can be chosen, rather than held; its next step names
+/// `electBy` while the person's election is pending.
+pub(super) async fn handle_grants_request_0_3(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    grants_request_at(state, auth, doc, RequestVersion::V0_3).await
+}
+
+/// The `hcp/grants/request` version answered: the response shape, the refusal
+/// with no Management Client and the hint differ; one hold serves all three.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RequestVersion {
     V0_1,
     V0_2,
+    V0_3,
+}
+
+/// The suite's rule 8 for a 0.3 request: a first submission — no hold on its
+/// (`threadId`, proven `issuer`) yet — is refused at once when no Management
+/// Client can be chosen, so nothing is held and nobody is asked. A
+/// resubmission of a request already held is answered from its hold: whether
+/// to refuse is decided when the request arrives.
+async fn refuse_unaskable(state: &AppState, origin: &RequestOrigin) -> Result<(), HcpError> {
+    let (Some(thread), Some(issuer)) = (origin.thread_id(), origin.proven_issuer()) else {
+        // The provider refuses a request with neither.
+        return Ok(());
+    };
+    let key = vta_hcp::model::HoldKey {
+        thread_id: thread.to_owned(),
+        issuer: issuer.clone(),
+    };
+    if state.hcp.stores.hold(&key).await?.is_some() {
+        return Ok(());
+    }
+    management_client(state).await.map(|_| ())
 }
 
 async fn grants_request_at(
@@ -1022,7 +1126,7 @@ async fn grants_request_at(
     doc: TrustTask<Value>,
     version: RequestVersion,
 ) -> TrustTaskOutcome {
-    // The payload is the same at both versions; it is read as 0.2's, the
+    // The payload is the same at every version; it is read as 0.3's, the
     // provider's wire type, after the spine validated it against the schema
     // of the version sent.
     let payload: grants_request::Payload = match parse_payload(&doc) {
@@ -1034,6 +1138,11 @@ async fn grants_request_at(
     let ctx = ctx(state, &policy, &origin);
     if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
         return out;
+    }
+    if version == RequestVersion::V0_3
+        && let Err(e) = refuse_unaskable(state, &origin).await
+    {
+        return refuse(state, &ctx, &doc, e).await;
     }
     let digest = match payload_digest(&doc.payload) {
         Ok(d) => d,
@@ -1063,7 +1172,11 @@ async fn grants_request_at(
         // The one place the plaintext token is copied out (`IssuedGrant::
         // into_response`); the response goes to the sender and nowhere else.
         Ok(GrantRequestOutcome::Issued(issued)) => match version {
-            RequestVersion::V0_2 => match issued.into_response() {
+            RequestVersion::V0_3 => match issued.into_response() {
+                Ok(response) => success_response(&doc, response),
+                Err(e) => to_wire(&doc, &e),
+            },
+            RequestVersion::V0_2 => match issued.into_response_0_2() {
                 Ok(response) => success_response(&doc, response),
                 Err(e) => to_wire(&doc, &e),
             },
@@ -1075,13 +1188,17 @@ async fn grants_request_at(
         // A held request answers `trust-task-next-step`, never an error
         // (hcp.md §5.2, decision 4); a newly held one is put to the person
         // first, so the next step is never sent for a request nobody was asked.
-        Ok(GrantRequestOutcome::Held { retry_after, ask }) => {
+        Ok(GrantRequestOutcome::Held {
+            retry_after,
+            elect_by,
+            ask,
+        }) => {
             if let Some(ask) = &ask
                 && let Err(e) = raise_consent(state, &origin, &digest, ask).await
             {
                 return refuse(state, &ctx, &doc, e).await;
             }
-            held_next_step(&doc, retry_after)
+            held_next_step(&doc, retry_after, elect_by, version)
         }
         Ok(_) => to_wire(
             &doc,
@@ -1585,9 +1702,34 @@ pub(crate) async fn notice_still_owed(state: &AppState, document: &Value) -> boo
 /// Count an attempt at a revocation notice as it is signed.
 pub(crate) async fn notice_attempted(state: &AppState, document: &Value) {
     if let Some(notice) = notice_of(document)
-        && let Err(e) = vta_hcp::notify::attempted(&state.hcp.stores, &notice).await
+        && let Err(e) = vta_hcp::notify::attempted(&state.hcp.stores, &notice, Utc::now()).await
     {
         tracing::warn!(notice = %notice, error = %e, "hcp notice attempt not counted");
+    }
+}
+
+/// Record how an attempt at a revocation notice settled, the per-grant
+/// `notice.lastOutcome` of `hcp/disclosures/summary` 0.2. A receipt and a
+/// REST reply are delivery to the agent; collection from this VTA's mediator
+/// is reported as such.
+pub(crate) async fn notice_settled(
+    state: &AppState,
+    document: &Value,
+    evidence: vti_common::trust_task_push::AttemptEvidence,
+) {
+    use vta_hcp::model::DeliveryEvidence;
+    use vti_common::trust_task_push::AttemptEvidence;
+    let Some(notice) = notice_of(document) else {
+        return;
+    };
+    let outcome = match evidence {
+        AttemptEvidence::Receipt | AttemptEvidence::Reply => DeliveryEvidence::Delivered,
+        AttemptEvidence::Collected => DeliveryEvidence::Collected,
+        AttemptEvidence::Unconfirmable => DeliveryEvidence::Unconfirmable,
+        _ => DeliveryEvidence::None,
+    };
+    if let Err(e) = vta_hcp::notify::attempt_settled(&state.hcp.stores, &notice, outcome).await {
+        tracing::warn!(notice = %notice, error = %e, "hcp notice outcome not recorded");
     }
 }
 
@@ -1765,12 +1907,34 @@ async fn record_read(state: &AppState, ctx: &HcpCtx<'_>, doc: &TrustTask<Value>)
 }
 
 /// `hcp/disclosures/summary/0.1` (HCP 6.2.4): the Management Client reads what
-/// each client received, with each one's notice state.
+/// each client received, with each one's notice state. Superseded by 0.2 and
+/// still served: 0.2's summary without the per-grant `notice`.
 pub(super) async fn handle_disclosures_summary(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
+    disclosures_summary_at(state, auth, doc, false).await
+}
+
+/// `hcp/disclosures/summary/0.2` (the suite's question 76): 0.1's summary,
+/// each revoked grant carrying its notice's delivery (`notice`).
+pub(super) async fn handle_disclosures_summary_0_2(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    disclosures_summary_at(state, auth, doc, true).await
+}
+
+async fn disclosures_summary_at(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+    with_notice: bool,
+) -> TrustTaskOutcome {
+    // The payload is the same at both versions; it is read as 0.2's after
+    // the spine validated it against the schema of the version sent.
     let payload: disclosures_summary::Payload = match parse_payload(&doc) {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -1798,10 +1962,203 @@ pub(super) async fn handle_disclosures_summary(
     {
         Ok(response) => {
             record_read(state, &ctx, &doc).await;
-            success_response(&doc, response)
+            if with_notice {
+                return success_response(&doc, response);
+            }
+            match summary_0_1(&response) {
+                Ok(response) => success_response(&doc, response),
+                Err(e) => to_wire(&doc, &e),
+            }
         }
         Err(e) => refuse(state, &ctx, &doc, e).await,
     }
+}
+
+/// A 0.2 summary as 0.1 answers it: every member but the per-grant `notice`,
+/// which 0.1 does not define.
+#[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
+fn summary_0_1(
+    response: &disclosures_summary::Response,
+) -> Result<disclosures_summary_0_1::Response, HcpError> {
+    let mut value = serde_json::to_value(response)
+        .map_err(|e| HcpError::Internal(format!("disclosure summary: {e}")))?;
+    if let Some(clients) = value.get_mut("clients").and_then(Value::as_array_mut) {
+        for grant in clients
+            .iter_mut()
+            .filter_map(|c| c.get_mut("grants").and_then(Value::as_array_mut))
+            .flatten()
+        {
+            if let Some(g) = grant.as_object_mut() {
+                g.remove("notice");
+            }
+        }
+    }
+    serde_json::from_value(value)
+        .map_err(|e| HcpError::Internal(format!("disclosure summary 0.1: {e}")))
+}
+
+/// `hcp/management-client/get/0.1` (the suite's question 74; hcp.md §4.4):
+/// the Management Client in effect, where the choice comes from, and whether
+/// a grant request could reach it now. Any administrator, in any scope, over a
+/// binding that authenticates its sender, with the issuer proven. A read: a
+/// stored value that is no longer a candidate is reported as not in effect
+/// and left in place.
+pub(super) async fn handle_management_client_get(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
+        return out;
+    }
+    if let Err(e) = require_administrator(state, &origin, false).await {
+        return refuse(state, &ctx, &doc, e).await;
+    }
+    match management_client_view(state).await {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => refuse(state, &ctx, &doc, e).await,
+    }
+}
+
+/// `hcp/management-client/set/0.1` (the suite's question 74; hcp.md §4.4):
+/// name the person's Management Client. Signed by an administrator
+/// unrestricted in scope, over a binding that authenticates its sender; the
+/// rules are [`vta_hcp::management_client::set`]'s.
+pub(super) async fn handle_management_client_set(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    // The schema validated both members; they are read from the document
+    // below so the generated, non-exhaustive type is not reached into.
+    if let Err(resp) = parse_payload::<management_client_set::Payload>(&doc) {
+        return resp;
+    }
+    let origin = origin_of(auth, &doc);
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    if let Some(out) = refuse_unbound(state, &ctx, &doc).await {
+        return out;
+    }
+    if !auth.is_super_admin() {
+        return refuse(
+            state,
+            &ctx,
+            &doc,
+            HcpError::NotPermitted(NotPermittedCause::NotAdministrator),
+        )
+        .await;
+    }
+    if let Err(e) = require_administrator(state, &origin, true).await {
+        return refuse(state, &ctx, &doc, e).await;
+    }
+    let Some(did) = doc.payload.get("did").and_then(Value::as_str) else {
+        return to_wire(&doc, &HcpError::Malformed("did is required"));
+    };
+    let replace = doc
+        .payload
+        .get("replace")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let request = match serde_json::to_value(&doc) {
+        Ok(v) => v,
+        Err(e) => {
+            return to_wire(
+                &doc,
+                &HcpError::Internal(format!("management-client set: {e}")),
+            );
+        }
+    };
+    let configured = state.config.read().await.hcp.management_client.clone();
+    let candidates = match management_candidates(state).await {
+        Ok(c) => c,
+        Err(e) => return refuse(state, &ctx, &doc, e).await,
+    };
+    let outcome = vta_hcp::management_client::set(
+        &ctx,
+        configured.as_deref(),
+        &candidates,
+        &Vid::new(did),
+        replace,
+        &request,
+    )
+    .await
+    .and_then(vta_hcp::management_client::SetOutcome::into_response);
+    match outcome {
+        Ok(response) => success_response(&doc, response),
+        Err(e) => refuse(state, &ctx, &doc, e).await,
+    }
+}
+
+/// Require that the proven issuer, which must also be the sender, is an
+/// administrator: in any scope, or, with `unrestricted`, one of the
+/// candidates for the Management Client.
+async fn require_administrator(
+    state: &AppState,
+    origin: &RequestOrigin,
+    unrestricted: bool,
+) -> Result<(), HcpError> {
+    let issuer = origin.proven_issuer().ok_or(HcpError::ProofRequired)?;
+    let denied = || HcpError::NotPermitted(NotPermittedCause::NotAdministrator);
+    if issuer != origin.sender() {
+        return Err(denied());
+    }
+    let admitted = if unrestricted {
+        management_candidates(state).await?.contains(issuer)
+    } else {
+        is_administrator(state, issuer.as_str()).await?
+    };
+    if admitted { Ok(()) } else { Err(denied()) }
+}
+
+/// The `hcp/management-client/get/0.1` response: the resolution, without
+/// dropping a stale stored value, and the Management Client's sightings
+/// ([`vti_common::tsp_reach`]), most recent first, to the second and never
+/// later than the real one.
+async fn management_client_view(state: &AppState) -> Result<Value, HcpError> {
+    use vta_hcp::management_client::{Source, Unresolved};
+    let resolution = resolve_management_client(state).await?;
+    let reachable: Vec<Value> = resolution
+        .did
+        .as_ref()
+        .map(|did| state.tsp_reach.sightings(did.as_str()))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(on, ms)| {
+            let transport = match on {
+                crate::messaging::tsp_reach::SeenOn::Tsp => "tsp",
+                crate::messaging::tsp_reach::SeenOn::Didcomm => "didcomm",
+                // A binding this build does not name is not reported.
+                #[allow(unreachable_patterns)]
+                _ => return None,
+            };
+            let at = chrono::DateTime::<Utc>::from_timestamp((ms / 1000) as i64, 0)?;
+            Some(serde_json::json!({
+                "transport": transport,
+                "lastSeenAt": at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            }))
+        })
+        .collect();
+    let reason = match (resolution.source, resolution.unresolved) {
+        (Source::None, Some(Unresolved::Ambiguous)) => "ambiguous",
+        (Source::None, _) => "noCandidate",
+        _ if reachable.is_empty() => "notSeen",
+        _ => "ready",
+    };
+    Ok(serde_json::json!({
+        "managementClient": resolution.did.as_ref().map(Vid::as_str),
+        "source": resolution.source.as_str(),
+        // This handler is reached only where hcp/grants/request is served.
+        "hcpServed": true,
+        "reachable": reachable,
+        "readiness": {
+            "ready": matches!(reason, "ready" | "notSeen"),
+            "reason": reason,
+        },
+    }))
 }
 
 /// `hcp/directives/set/0.1` (HCP 6.4, A7): the Management Client sets a

@@ -531,12 +531,49 @@ async fn hcp_8_each_attempt_is_counted_on_the_pending_notice() {
     let h = Harness::new();
     let (_, notice) = revoked_with_notice(&h, "t-count", Utc::now()).await;
     for _ in 0..3 {
-        crate::notify::attempted(&h.stores, &notice).await.unwrap();
+        crate::notify::attempted(&h.stores, &notice, chrono::Utc::now())
+            .await
+            .unwrap();
     }
     assert_eq!(
         h.stores.notice(&notice).await.unwrap().unwrap().state,
         NoticeState::Pending { attempts: 3 }
     );
+}
+
+/// `hcp/disclosures/summary` 0.2's delivery fields: each attempt counts and
+/// stamps its time, and clears the last outcome until it settles; a settled
+/// attempt records its evidence, also after the notice ended.
+#[tokio::test]
+async fn question_76_each_attempt_and_its_outcome_are_recorded_on_the_notice() {
+    use crate::model::DeliveryEvidence;
+    let h = Harness::new();
+    let (_, notice) = revoked_with_notice(&h, "t-delivery", Utc::now()).await;
+    let fresh = h.stores.notice(&notice).await.unwrap().unwrap();
+    assert_eq!(fresh.delivery.attempts, 0);
+    assert!(fresh.delivery.last_attempt_at.is_none() && fresh.delivery.last_outcome.is_none());
+
+    let at = Utc::now();
+    crate::notify::attempted(&h.stores, &notice, at)
+        .await
+        .unwrap();
+    crate::notify::attempt_settled(&h.stores, &notice, DeliveryEvidence::Collected)
+        .await
+        .unwrap();
+    let record = h.stores.notice(&notice).await.unwrap().unwrap();
+    assert_eq!(record.delivery.attempts, 1);
+    assert_eq!(record.delivery.last_attempt_at, Some(at));
+    assert_eq!(
+        record.delivery.last_outcome,
+        Some(DeliveryEvidence::Collected)
+    );
+
+    crate::notify::attempted(&h.stores, &notice, Utc::now())
+        .await
+        .unwrap();
+    let record = h.stores.notice(&notice).await.unwrap().unwrap();
+    assert_eq!(record.delivery.attempts, 2);
+    assert!(record.delivery.last_outcome.is_none(), "unsettled again");
 }
 
 /// Review L5: a pending notice no push carries is handed back to be queued
@@ -680,7 +717,9 @@ async fn hcp_8_2_revocation_notified_carries_attempts_and_last_use_until() {
     let now = Utc::now();
     let (issued, notice) = revoked_with_notice(&h, "t-data", now).await;
     for _ in 0..2 {
-        crate::notify::attempted(&h.stores, &notice).await.unwrap();
+        crate::notify::attempted(&h.stores, &notice, chrono::Utc::now())
+            .await
+            .unwrap();
     }
     VtaHcp
         .notice_answered(

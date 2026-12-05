@@ -333,6 +333,7 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     // acknowledgement (`hcp::handle_notice_answer`).
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_REQUEST_0_1,
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_REQUEST_0_2,
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_REQUEST_0_3,
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_ELECT_0_1,
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_RENEW_0_1,
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_REVOKE_0_1,
@@ -342,6 +343,9 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CREATE_0_2,
     vta_sdk::trust_tasks::TASK_HCP_AUDIT_READ_0_1,
     vta_sdk::trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_2,
+    vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_RULES_SET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_RULES_LIST_0_1,
@@ -4046,6 +4050,12 @@ dispatch_table! {
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_REQUEST_0_2 => hcp::handle_grants_request_0_2
         [ Mutating Secret false ],
+    // 0.3 (the suite's question 74): with no Management Client to ask, the
+    // request is refused as `managementClientNotConfigured`; a hold awaiting
+    // election names its `electBy`.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_REQUEST_0_3 => hcp::handle_grants_request_0_3
+        [ Mutating Secret false ],
     // C9: the person's election of persistence, from the Management Client.
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_ELECT_0_1 => hcp::handle_grants_elect
@@ -4078,6 +4088,18 @@ dispatch_table! {
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_1 => hcp::handle_disclosures_summary
         [ None Metadata false ],
+    // 0.2 (the suite's question 76): each revoked grant's notice delivery.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_2 => hcp::handle_disclosures_summary_0_2
+        [ None Metadata false ],
+    // The person's Management Client (the suite's question 74, hcp.md §4.4):
+    // read by any admin, set by an admin unrestricted in scope.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1 => hcp::handle_management_client_get
+        [ None Metadata false ],
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1 => hcp::handle_management_client_set
+        [ Mutating None false ],
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1 => hcp::handle_directives_set
         [ Mutating Metadata false ],

@@ -40,6 +40,9 @@ by both `vta-service` (VTA) and `vtc-service` (VTC).
   delivery evidence does not settle it; each settled attempt is followed by a
   fresh, re-signed document after `answer_backoff`, until the node's
   `PushReissuer::still_owed` turns false or the deadline passes.
+  `PushReissuer::attempt_settled` hears each settled attempt's evidence
+  (`AttemptEvidence`; a receipt on a relayed entry is `Receipt`), before the
+  next is scheduled; a plain push is never reported.
   `unsettled_threads` lists the `threadId`s the engine still owns, so a node
   re-pushing a thread whose first push was never queued never doubles one.
   Such a push runs in **rounds** of `answer_backoff` (1, 2, 4 … minutes, at

@@ -236,7 +236,53 @@ pub trait PushReissuer: Send + Sync {
         let _ = document;
         true
     }
+
+    /// One attempt at `document`, a push made with
+    /// [`push_trust_task_until_answered`], settled with `evidence`: what the
+    /// node may tell whoever is waiting on the answer (an HCP notice's
+    /// delivery, `hcp/disclosures/summary` 0.2). Called once per settled
+    /// attempt, before the next is scheduled. A plain push is never reported.
+    async fn attempt_settled(&self, document: &Value, evidence: AttemptEvidence) {
+        let _ = (document, evidence);
+    }
 }
+
+/// The evidence one attempt at a push made with
+/// [`push_trust_task_until_answered`] settled with (VTI-TRN-041), as
+/// [`PushReissuer::attempt_settled`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AttemptEvidence {
+    /// The recipient's delivery layer sent a receipt for it: the only way an
+    /// attempt relayed to the recipient's own mediator settles delivered.
+    Receipt,
+    /// Collected from this node's mediator (or receipted while held there).
+    Collected,
+    /// The recipient's own server answered 2xx (REST).
+    Reply,
+    /// Relayed where no evidence class was available (VTI-TRN-042 as
+    /// amended).
+    Unconfirmable,
+    /// Settled with no evidence: its window passed, or no transport was left.
+    None,
+}
+
+impl AttemptEvidence {
+    fn of(evidence: &str) -> Self {
+        match evidence {
+            RECEIPT => Self::Receipt,
+            "collected" => Self::Collected,
+            "reply" => Self::Reply,
+            UNCONFIRMABLE => Self::Unconfirmable,
+            _ => Self::None,
+        }
+    }
+}
+
+/// The evidence an attempt relayed to the recipient's own mediator settles
+/// delivered with: only the recipient's receipt can settle such an entry. A
+/// plain push records it as `collected`, the class it always has.
+const RECEIPT: &str = "receipt";
 
 /// The node's running messaging.
 #[derive(Clone, Copy)]
@@ -1253,6 +1299,15 @@ pub async fn sweep(ctx: &PushContext<'_>) -> Result<(), AppError> {
         let no_evidence_path = entry
             .as_ref()
             .is_some_and(|e| no_evidence_path(e, &receipt_reach, now));
+        // A relayed entry is never polled, so only a receipt settles it.
+        let delivered_by = if entry
+            .as_ref()
+            .is_some_and(|e| e.scope == DeliveryScope::Relayed)
+        {
+            RECEIPT
+        } else {
+            "collected"
+        };
         let entry_state = entry.map(|e| e.state);
         let clock = Utc::now();
         if !expired
@@ -1303,7 +1358,7 @@ pub async fn sweep(ctx: &PushContext<'_>) -> Result<(), AppError> {
                 }
             }
             Some(OutboxState::Delivered) => {
-                finish(ctx, &mut record, true, "collected").await?;
+                finish(ctx, &mut record, true, delivered_by).await?;
             }
             // REST has no collection signal, and needs none: a 2xx is the
             // recipient's own server acknowledging the document.
@@ -1694,11 +1749,19 @@ async fn finish(
     delivered: bool,
     evidence: &str,
 ) -> Result<(), AppError> {
+    if record.until_answered.is_some()
+        && let Some(node) = ctx.reissuer
+    {
+        node.attempt_settled(&record.document, AttemptEvidence::of(evidence))
+            .await;
+    }
     if record.until_answered.is_some() && now_ms() < record.deadline_ms {
         return schedule_next(ctx, record).await;
     }
     let evidence = if record.until_answered.is_some() {
         UNANSWERED
+    } else if evidence == RECEIPT {
+        "collected"
     } else {
         evidence
     };
@@ -2977,6 +3040,64 @@ mod receipt_tests {
                 .unwrap()
                 .next_at_ms
                 .is_some()
+        );
+    }
+
+    /// What a node is told of each settled attempt at an answered push.
+    struct Recorder(std::sync::Mutex<Vec<AttemptEvidence>>);
+
+    #[async_trait::async_trait]
+    impl PushReissuer for Recorder {
+        async fn sign_new_attempt(
+            &self,
+            _previous: &Value,
+            next: &mut Value,
+        ) -> Result<(), AppError> {
+            next["proof"] = json!({ "proofValue": "fresh" });
+            Ok(())
+        }
+        async fn attempt_settled(&self, _document: &Value, evidence: AttemptEvidence) {
+            self.0.lock().unwrap().push(evidence);
+        }
+    }
+
+    /// `hcp/disclosures/summary` 0.2's `lastOutcome`: each settled attempt at
+    /// an answered push is reported with its evidence — a relayed attempt
+    /// the recipient receipted as `Receipt`, one relayed with no evidence
+    /// path as `Unconfirmable` — before the next is scheduled.
+    #[tokio::test]
+    async fn an_answered_push_reports_each_settled_attempt() {
+        let f = fixture(HashMap::new()).await;
+        f.sent_push(DeliveryScope::Relayed, false).await;
+        f.until_answered(1, None, now_ms() + 86_400_000).await;
+        // Collected inside its acceptance window, so no new attempt follows.
+        let mut record = f.record().await;
+        record.document["issuedAt"] = json!(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true));
+        f.records.insert(record_key("p1"), &record).await.unwrap();
+        f.receipt_from(ALICE, "p1:0:didcomm");
+        settle().await;
+        let node = Recorder(Default::default());
+        sweep(&PushContext {
+            reissuer: Some(&node),
+            ..f.ctx()
+        })
+        .await
+        .unwrap();
+        assert_eq!(*node.0.lock().unwrap(), vec![AttemptEvidence::Receipt]);
+
+        let g = fixture(HashMap::new()).await;
+        g.sent_push(DeliveryScope::Relayed, true).await;
+        g.until_answered(3, None, now_ms() + 86_400_000).await;
+        let node = Recorder(Default::default());
+        sweep(&PushContext {
+            reissuer: Some(&node),
+            ..g.ctx()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            *node.0.lock().unwrap(),
+            vec![AttemptEvidence::Unconfirmable]
         );
     }
 

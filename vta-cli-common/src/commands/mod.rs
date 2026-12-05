@@ -23,6 +23,8 @@ pub mod elections_trustee;
 pub mod external;
 /// Finding a time with contacts (`vta/findtime/*`).
 pub mod findtime;
+/// The person's HCP Management Client (`hcp/management-client/*`).
+pub mod hcp;
 pub mod keys;
 pub mod memory;
 pub mod memory_history;

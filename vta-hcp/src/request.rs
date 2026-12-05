@@ -512,9 +512,22 @@ async fn end(
 }
 
 fn held(policy: &HcpPolicy, ask: Option<ConsentAsk>) -> GrantRequestOutcome {
+    held_until(policy, ask, None)
+}
+
+/// [`held`] for a hold awaiting the person's election until `elect_by`.
+fn held_until(
+    policy: &HcpPolicy,
+    ask: Option<ConsentAsk>,
+    elect_by: Option<DateTime<Utc>>,
+) -> GrantRequestOutcome {
     let retry_after =
         NonZeroU32::new(policy.hold_retry_after_secs.clamp(1, 3600)).unwrap_or(NonZeroU32::MIN);
-    GrantRequestOutcome::Held { retry_after, ask }
+    GrantRequestOutcome::Held {
+        retry_after,
+        elect_by,
+        ask,
+    }
 }
 
 async fn ask_for(
@@ -741,7 +754,7 @@ async fn resubmission(
             if hold.elect_by.is_none_or(|e| ctx.now() >= e) {
                 issue(ctx, read, evidence, Some(no_election())).await
             } else {
-                Ok(Step::Answer(Ok(held(policy, None))))
+                Ok(Step::Answer(Ok(held_until(policy, None, hold.elect_by))))
             }
         }
         HoldState::Approved { grant_id } => {
@@ -996,7 +1009,11 @@ async fn await_election(
     if !ctx.stores().replace_hold(read, &awaiting).await? {
         return Ok(Step::Conflict);
     }
-    Ok(Step::Answer(Ok(held(ctx.policy(), None))))
+    Ok(Step::Answer(Ok(held_until(
+        ctx.policy(),
+        None,
+        read.record.elect_by,
+    ))))
 }
 
 /// Register the client of `hold` (the first registration stands).

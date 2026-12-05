@@ -31,7 +31,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::ctx::HcpCtx;
 use crate::error::HcpError;
 use crate::events::{self, EventOutcome, HcpEvent, HcpEventKind};
-use crate::model::{GrantRecord, NoticeId, NoticeRecord, NoticeState};
+use crate::model::{DeliveryEvidence, GrantRecord, NoticeId, NoticeRecord, NoticeState};
 use crate::policy::{NOTICE_GIVE_UP_AFTER, NOTICE_REQUEUE_AFTER};
 use crate::provider::{NoticeAnswer, NoticePlan};
 
@@ -67,6 +67,7 @@ pub async fn plan_notice(
         revoked_at: ctx.now(),
         first_attempt_at: ctx.now(),
         state: NoticeState::Pending { attempts: 0 },
+        delivery: crate::model::NoticeDelivery::default(),
     };
     ctx.stores().put_notice(&record).await?;
     Ok(Some(plan_of(record)))
@@ -133,7 +134,11 @@ fn contended(notice: &NoticeId) -> HcpError {
 /// Count one more attempt at a pending notice (for `hcp/disclosures/summary`
 /// and the log); called as each attempt is signed. A compare-and-set, so a
 /// count never writes back a notice an acknowledgement has just ended.
-pub async fn attempted(stores: &crate::HcpStores, notice: &NoticeId) -> Result<(), HcpError> {
+pub async fn attempted(
+    stores: &crate::HcpStores,
+    notice: &NoticeId,
+    at: DateTime<Utc>,
+) -> Result<(), HcpError> {
     for _ in 0..CAS_ATTEMPTS {
         let Some(read) = stores.notice_for_update(notice).await? else {
             return Ok(());
@@ -145,6 +150,36 @@ pub async fn attempted(stores: &crate::HcpStores, notice: &NoticeId) -> Result<(
         record.state = NoticeState::Pending {
             attempts: attempts.saturating_add(1),
         };
+        // A record written before the delivery was kept counts on from the
+        // attempts its state carries.
+        record.delivery.attempts = record.delivery.attempts.max(attempts).saturating_add(1);
+        record.delivery.last_attempt_at = Some(at);
+        record.delivery.last_outcome = None;
+        if stores.replace_notice(&read, &record).await? {
+            return Ok(());
+        }
+    }
+    Err(contended(notice))
+}
+
+/// Record what the push engine learnt of the latest attempt at `notice` once
+/// it settled (`hcp/disclosures/summary` 0.2's `lastOutcome`). Kept whatever
+/// the notice's state: an acknowledgement racing the settlement does not
+/// erase the transport evidence.
+pub async fn attempt_settled(
+    stores: &crate::HcpStores,
+    notice: &NoticeId,
+    outcome: DeliveryEvidence,
+) -> Result<(), HcpError> {
+    for _ in 0..CAS_ATTEMPTS {
+        let Some(read) = stores.notice_for_update(notice).await? else {
+            return Ok(());
+        };
+        if read.record.delivery.last_outcome == Some(outcome) {
+            return Ok(());
+        }
+        let mut record = read.record.clone();
+        record.delivery.last_outcome = Some(outcome);
         if stores.replace_notice(&read, &record).await? {
             return Ok(());
         }
