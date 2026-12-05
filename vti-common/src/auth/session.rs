@@ -829,27 +829,19 @@ pub async fn get_refresh_tombstone(
 /// callers that try to exhaust the keyspace with a churn of
 /// pending challenges.
 ///
-/// Default implementation is an O(N) prefix scan over `session:`.
-/// Backends with a per-DID tracker keyspace (like did-hosting's
-/// `pending_challenges:` index) can override the corresponding
-/// `SessionStore::count_pending_challenges` method to return O(1).
-/// Suitable for the current keyspace sizes vti-common consumers
-/// operate at; revisit when sessions cross five-figure cardinality.
+/// Reads the per-DID pending-challenge index, so its cost is bounded by that
+/// DID's own outstanding challenges (at most the cap) and not by the size of
+/// the keyspace. `/auth/challenge` needs no authentication, so a count that
+/// scanned every `session:` row let any stranger make each request cost as
+/// much as the whole session table. Every `ChallengeSent` row is written with
+/// its index entry in one batch ([`write_session`]), so the index is complete;
+/// an entry whose row is gone or has moved on is not counted, exactly as
+/// [`list_pending_challenges`] does not list it.
 pub async fn count_pending_challenges(
     sessions: &KeyspaceHandle,
     did: &str,
 ) -> Result<usize, AppError> {
-    let entries = sessions.prefix_iter_raw("session:").await?;
-    let mut count = 0usize;
-    for (_key, value) in entries {
-        if let Ok(s) = serde_json::from_slice::<Session>(&value)
-            && s.did == did
-            && s.state == SessionState::ChallengeSent
-        {
-            count += 1;
-        }
-    }
-    Ok(count)
+    Ok(list_pending_challenges(sessions, did).await?.len())
 }
 
 /// Returns the current UNIX epoch timestamp in seconds.
@@ -2284,6 +2276,52 @@ mod tests {
 
         let pending = list_pending_challenges(&ks, "did:web:a").await.unwrap();
         assert_eq!(pending_ids(&pending), ["c-old", "c-new"]);
+    }
+
+    /// The per-DID cap's count comes from the index, so it sees only `did`'s
+    /// own challenges and ignores everyone else's rows, including a DID that
+    /// shares its prefix.
+    #[tokio::test]
+    async fn pending_challenges_are_counted_from_the_per_did_index() {
+        let (ks, _dir) = temp_sessions_ks();
+        for id in ["a1", "a2", "a3"] {
+            store_session(
+                &ks,
+                &sample_session(id, "did:web:a", SessionState::ChallengeSent),
+            )
+            .await
+            .unwrap();
+        }
+        for id in ["b1", "b2"] {
+            store_session(
+                &ks,
+                &sample_session(id, "did:web:a:b", SessionState::ChallengeSent),
+            )
+            .await
+            .unwrap();
+        }
+        store_session(
+            &ks,
+            &sample_session("a-authed", "did:web:a", SessionState::Authenticated),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(count_pending_challenges(&ks, "did:web:a").await.unwrap(), 3);
+        assert_eq!(
+            count_pending_challenges(&ks, "did:web:a:b").await.unwrap(),
+            2
+        );
+        assert_eq!(count_pending_challenges(&ks, "did:web:z").await.unwrap(), 0);
+
+        take_session(&ks, "a1").await.unwrap().expect("row");
+        update_session(
+            &ks,
+            &sample_session("a2", "did:web:a", SessionState::Authenticated),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count_pending_challenges(&ks, "did:web:a").await.unwrap(), 1);
     }
 
     #[tokio::test]
