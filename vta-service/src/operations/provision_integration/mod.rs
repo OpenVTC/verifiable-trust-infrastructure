@@ -607,7 +607,7 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
                     add_mediator_service: false,
                     add_tsp_service: Some(false),
                     additional_services: None,
-                    pre_rotation_count: 0,
+                    pre_rotation_count: crate::operations::did_webvh::DEFAULT_PRE_ROTATION_COUNT,
                     did_document: None,
                     did_log: None,
                     set_primary,
