@@ -362,6 +362,30 @@ Every `hcp` command takes `--json` (automatic when stdout is not a terminal):
 it prints the task's answer as the VTA gave it, e.g.
 `pnm hcp management-client get --json | jq .readiness`.
 
+### HCP governance
+
+The person's governance of their HCP context, sent as the Management Client
+(a key on the list, no access token). Every command takes `--json`, which
+prints the VTA's response as sent.
+
+| Command | Description |
+| ------- | ----------- |
+| `hcp grants list [--status active\|revoked\|expired] [--limit N] [--cursor C]` | List the person's grants (`hcp/grants/list`) |
+| `hcp grants revoke <grant-id>` | Revoke a grant and notify its client (`hcp/grants/revoke`); a repeat succeeds |
+| `hcp audit [--category C] [--client ID] [--event-type T] [--from T] [--to T] [--limit N] [--cursor C]` | Read the HCP audit log (`hcp/audit/read`) |
+| `hcp disclosures [--category C] [--client ID] [--from T] [--to T] [--limit N] [--cursor C]` | What each client was disclosed, and notice delivery (`hcp/disclosures/summary/0.2`) |
+| `hcp directives list` / `hcp directives remove <id>` | The directives given to clients (`hcp/directives/{list,remove}`) |
+| `hcp rules set [--operator O]... [--category C]... [--requires URI]...` | Set a standing rule (`hcp/rules/set`); no `--operator` needs `--requires` |
+| `hcp rules list` / `hcp rules remove <id>` | List or remove standing rules |
+| `hcp entries hard-delete <id>` | Erase an entry and every version (`hcp/entries/hard-delete`); not reversible |
+| `hcp entries confirm <id> --version N [--reject]` | Confirm or reject the current version (`hcp/entries/confirm`) |
+| `hcp entries set-categories <id> --version N --category C...` | Replace the categories whole (`hcp/entries/set-categories`) |
+| `hcp entries restrict-purposes <id> --version N [--purpose URI]...` | Set the permitted purposes; none lifts the limit (`hcp/entries/restrict-purposes`) |
+| `hcp export --out FILE [--include-versions] [--include-audit] [--exclude-deleted] [--chunked]` | Export the whole context to FILE, owner-only (`hcp/export`). Falls back to the chunked transfer (`hcp/export/initiate`, `hcp/transfer/*`) when the VTA answers `tooLarge` |
+| `hcp import --file FILE [--dry-run] [--chunked]` | Import an export document (`hcp/import/0.2`); above 512 KiB it goes in chunks (`hcp/import/{initiate,finalize}`) |
+| `hcp context-sources get` | The context that is the person's HCP context, its prefix map and the VTA's own exclusions |
+| `hcp context-sources set --context ID --default-category C [--map PREFIX=CATEGORY]... [--exclude PREFIX]...` / `--clear` | Replace the setting whole (`hcp/context-sources/set`); nothing is deleted when a context leaves it |
+
 ### Messaging
 
 | Command | Description |

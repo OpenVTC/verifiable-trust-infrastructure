@@ -2903,6 +2903,233 @@ pub(crate) enum HcpCommands {
         #[command(subcommand)]
         command: HcpManagementClientCommands,
     },
+    /// The person's grants: list them, revoke one (`hcp/grants/{list,revoke}`).
+    Grants {
+        #[command(subcommand)]
+        command: HcpGrantsCommands,
+    },
+    /// Read the person's HCP audit log (`hcp/audit/read`).
+    Audit {
+        #[command(flatten)]
+        filter: HcpReadFilter,
+        /// Only events of this type, such as `context.read`.
+        #[arg(long, value_name = "TYPE")]
+        event_type: Option<String>,
+    },
+    /// What each client was disclosed, and how revocation notices are delivered
+    /// (`hcp/disclosures/summary`).
+    Disclosures {
+        #[command(flatten)]
+        filter: HcpReadFilter,
+    },
+    /// The directives the person gives Context Clients (`hcp/directives/{list,remove}`).
+    Directives {
+        #[command(subcommand)]
+        command: HcpDirectivesCommands,
+    },
+    /// Standing rules: grant requests refused without asking (`hcp/rules/*`).
+    Rules {
+        #[command(subcommand)]
+        command: HcpRulesCommands,
+    },
+    /// Govern one entry: erase, confirm, recategorise, restrict its purposes.
+    Entries {
+        #[command(subcommand)]
+        command: HcpEntriesCommands,
+    },
+    /// Export the person's whole HCP context to a file, written owner-only (`hcp/export`;
+    /// in chunks when the VTA answers `tooLarge`, or with `--chunked`).
+    Export {
+        /// Where to write the export document.
+        #[arg(long, value_name = "FILE")]
+        out: std::path::PathBuf,
+        /// Include superseded versions.
+        #[arg(long)]
+        include_versions: bool,
+        /// Include the audit log.
+        #[arg(long)]
+        include_audit: bool,
+        /// Omit deleted entries.
+        #[arg(long)]
+        exclude_deleted: bool,
+        /// Use the chunked transfer from the start.
+        #[arg(long)]
+        chunked: bool,
+    },
+    /// Import an HCP export document from a file (`hcp/import`; in chunks above 512 KiB, or
+    /// with `--chunked`).
+    Import {
+        /// The export document (JSON).
+        #[arg(long, value_name = "FILE")]
+        file: std::path::PathBuf,
+        /// Report what the import would do and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Use the chunked transfer whatever the size.
+        #[arg(long)]
+        chunked: bool,
+    },
+    /// Which VTA context is the person's HCP context, and how its keys map to categories
+    /// (`hcp/context-sources/{get,set}`).
+    #[command(name = "context-sources")]
+    ContextSources {
+        #[command(subcommand)]
+        command: HcpContextSourcesCommands,
+    },
+}
+
+/// The filters `pnm hcp audit` and `pnm hcp disclosures` share.
+#[derive(clap::Args, Debug)]
+pub(crate) struct HcpReadFilter {
+    /// Only this HCP category.
+    #[arg(long)]
+    pub(crate) category: Option<String>,
+    /// Only this HCP Client, by its client identifier.
+    #[arg(long)]
+    pub(crate) client: Option<String>,
+    /// At or after this instant (RFC 3339).
+    #[arg(long, value_name = "INSTANT")]
+    pub(crate) from: Option<String>,
+    /// At or before this instant (RFC 3339).
+    #[arg(long, value_name = "INSTANT")]
+    pub(crate) to: Option<String>,
+    /// Page size.
+    #[arg(long)]
+    pub(crate) limit: Option<u64>,
+    /// Continue from a previous page's cursor.
+    #[arg(long)]
+    pub(crate) cursor: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum HcpGrantsCommands {
+    /// List the person's grants by status (default: active).
+    List {
+        /// `active`, `revoked` or `expired`.
+        #[arg(long, value_parser = ["active", "revoked", "expired"])]
+        status: Option<String>,
+        /// Page size.
+        #[arg(long)]
+        limit: Option<u64>,
+        /// Continue from a previous page's cursor.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Revoke a grant; its client is notified. A repeat revoke succeeds.
+    Revoke {
+        /// The grant's id (`urn:uuid:…`).
+        grant_id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum HcpDirectivesCommands {
+    /// List the directives the person has set.
+    List,
+    /// Remove a directive.
+    Remove {
+        /// The directive's id (`urn:uuid:…`).
+        directive_id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum HcpRulesCommands {
+    /// Set a standing rule. Without `--operator` it applies to every operator, which needs
+    /// `--requires`; without `--category`, to every category.
+    Set {
+        /// A Client Operator, or a DNS domain covering its subdomains (repeatable).
+        #[arg(long = "operator", value_name = "OPERATOR")]
+        operators: Vec<String>,
+        /// An HCP category (repeatable).
+        #[arg(long = "category", value_name = "CATEGORY")]
+        categories: Vec<String>,
+        /// A conformance claim a client must make to escape the rule (repeatable).
+        #[arg(long = "requires", value_name = "URI")]
+        requires: Vec<String>,
+    },
+    /// List the standing rules.
+    List,
+    /// Remove a standing rule.
+    Remove {
+        /// The rule's id (`urn:uuid:…`).
+        rule_id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum HcpEntriesCommands {
+    /// Erase an entry and every version of it. Not reversible.
+    #[command(name = "hard-delete")]
+    HardDelete {
+        /// The entry's id (`urn:uuid:…`).
+        entry_id: String,
+    },
+    /// Confirm (or `--reject`) the entry's current version.
+    Confirm {
+        /// The entry's id.
+        entry_id: String,
+        /// The version confirmed; it must still be current.
+        #[arg(long)]
+        version: u64,
+        /// Reject the version instead.
+        #[arg(long)]
+        reject: bool,
+    },
+    /// Replace the entry's categories whole.
+    #[command(name = "set-categories")]
+    SetCategories {
+        /// The entry's id.
+        entry_id: String,
+        /// The version changed; it must still be current.
+        #[arg(long)]
+        version: u64,
+        /// An HCP category (repeatable, at least one).
+        #[arg(long = "category", value_name = "CATEGORY", required = true)]
+        categories: Vec<String>,
+    },
+    /// Set the purposes the entry may be used for; with no `--purpose`, lift the limit.
+    #[command(name = "restrict-purposes")]
+    RestrictPurposes {
+        /// The entry's id.
+        entry_id: String,
+        /// The version changed; it must still be current.
+        #[arg(long)]
+        version: u64,
+        /// A purpose code URI (repeatable).
+        #[arg(long = "purpose", value_name = "URI")]
+        purposes: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum HcpContextSourcesCommands {
+    /// Show the person's HCP context sources and the VTA's own exclusions.
+    Get,
+    /// Replace the setting whole: one context, its default category, its prefix map.
+    /// `--clear` names no context (nothing is deleted; setting it back restores its entries).
+    Set {
+        /// The VTA context whose memory items are HCP entries.
+        #[arg(
+            long,
+            value_name = "ID",
+            required_unless_present = "clear",
+            conflicts_with = "clear"
+        )]
+        context: Option<String>,
+        /// The category of an item no prefix maps.
+        #[arg(long, value_name = "CATEGORY", requires = "context")]
+        default_category: Option<String>,
+        /// PREFIX=CATEGORY: items whose key begins with PREFIX take CATEGORY (repeatable).
+        #[arg(long = "map", value_name = "PREFIX=CATEGORY", requires = "context")]
+        maps: Vec<String>,
+        /// A key prefix whose items are never HCP entries (repeatable).
+        #[arg(long = "exclude", value_name = "PREFIX", requires = "context")]
+        excluded: Vec<String>,
+        /// Name no context.
+        #[arg(long)]
+        clear: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
