@@ -115,12 +115,18 @@ struct Inner {
     dirty: HashSet<String>,
     /// Evicted or expired since the last persist: their stored rows go too.
     gone: HashSet<String>,
+    /// Recipients of a push whose TSP attempt is handed off and still
+    /// unsettled: a TSP frame from one wakes the push sweep
+    /// ([`TspReachability::watched_seen`]). Bounded at [`MAX_SIGHTINGS`].
+    watched: HashSet<String>,
 }
 
 /// What this node has learned about which transport each peer speaks.
 pub struct TspReachability {
     inner: RwLock<Inner>,
     ttl: Duration,
+    /// Woken by a TSP frame from a watched recipient.
+    wake: tokio::sync::Notify,
 }
 
 impl Default for TspReachability {
@@ -148,6 +154,7 @@ impl TspReachability {
         Self {
             inner: RwLock::new(Inner::default()),
             ttl,
+            wake: tokio::sync::Notify::new(),
         }
     }
 
@@ -156,6 +163,46 @@ impl TspReachability {
     /// spoofed into marking someone else reachable.
     pub fn record(&self, did: &str) {
         self.note(did, SeenOn::Tsp, now_ms());
+        let watched = self
+            .inner
+            .read()
+            .is_ok_and(|inner| inner.watched.contains(did));
+        if watched {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Watch `did`, the recipient of a TSP attempt just handed off: its next
+    /// TSP frame wakes [`Self::watched_seen`]. Ignored once [`MAX_SIGHTINGS`]
+    /// are watched.
+    pub fn watch(&self, did: &str) {
+        if let Ok(mut inner) = self.inner.write()
+            && inner.watched.len() < MAX_SIGHTINGS
+        {
+            inner.watched.insert(did.to_string());
+        }
+    }
+
+    /// Replace the watched recipients with `dids` (the push sweep's own
+    /// count of unsettled TSP attempts), truncated to [`MAX_SIGHTINGS`].
+    pub fn set_watched(&self, dids: HashSet<String>) {
+        if let Ok(mut inner) = self.inner.write() {
+            inner.watched = dids.into_iter().take(MAX_SIGHTINGS).collect();
+        }
+    }
+
+    /// Whether `did` is watched.
+    pub fn is_watched(&self, did: &str) -> bool {
+        self.inner
+            .read()
+            .is_ok_and(|inner| inner.watched.contains(did))
+    }
+
+    /// Resolves when a watched recipient sends a TSP frame (one wake for any
+    /// number of frames since the last). The push sweep loop waits on it
+    /// beside its timer, so a recipient back on TSP is answered at once.
+    pub async fn watched_seen(&self) {
+        self.wake.notified().await;
     }
 
     /// Note that `did` just sent us a DIDComm message. Called with the sender

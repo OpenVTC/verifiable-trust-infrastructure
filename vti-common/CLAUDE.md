@@ -46,6 +46,20 @@ by both `vta-service` (VTA) and `vtc-service` (VTC).
   `PushReissuer::redact_settled` lets the node strip what it must not keep
   (an HCP access token) from a push's document as it settles, before the
   finished record is kept for its retention.
+  **Resend on reconnect**: a TSP attempt at such a push that is handed off
+  (`Sent`) with no evidence is sent again at once, on TSP, when its recipient
+  sends this node a TSP frame at least `RESEND_AFTER_RECONNECT` (5 s) after it
+  was queued — the first sign of a session newer than the one the copy may
+  have been lost on (the recipient's own mediator session is not visible).
+  Once per attempt (`resent_on_reconnect`), as a fresh re-signed document on
+  the same thread inside the attempt's window, never extending the round; a
+  DIDComm attempt is left to `replan_on_sighting`. Plain pushes are not
+  resent: their document is unchanged across copies and their recipients have
+  no per-thread tolerance for a second one, so they keep their window and
+  escalation. The sweep keeps `TspReachability`'s watched set (recipients of
+  such an unsettled TSP attempt; `watch` at queueing, `set_watched` each pass),
+  and a TSP frame from one wakes `watched_seen`, which the VTA's sweep loop
+  waits on beside its timer (woken passes at least 2 s apart).
   `unsettled_threads` lists the `threadId`s the engine still owns, so a node
   re-pushing a thread whose first push was never queued never doubles one.
   Such a push runs in **rounds** of `answer_backoff` (1, 2, 4 … minutes, at
