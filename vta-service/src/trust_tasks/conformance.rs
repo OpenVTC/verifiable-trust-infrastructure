@@ -6690,6 +6690,21 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            uris::TASK_HCP_GRANTS_FETCH_REQUEST_0_1,
+            (
+                json!({
+                    "sitePeerDid": "did:example:site",
+                    "requestId": "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5Fd",
+                }),
+                parses::<hcp::grants::fetch_request::v0_1::Payload>,
+                validates::<hcp::grants::fetch_request::v0_1::Payload>,
+            ),
+            (
+                json!({ "requestThreadId": "urn:uuid:4b8e2d6a-1c3f-4e7a-9d5b-2a0f6c8e1d47" }),
+                parses::<hcp::grants::fetch_request::v0_1::Response>,
+            ),
+        ),
+        (
             uris::TASK_HCP_GRANTS_RENEW_0_1,
             (
                 json!({ "grantId": fixtures::GRANT_ID }),

@@ -337,7 +337,14 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_ELECT_0_1,
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_RENEW_0_1,
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_REVOKE_0_1,
+    // `hcp/grants/fetch-request` (leg A, from the Management Client); leg B,
+    // to the site, is sent and never served.
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_FETCH_REQUEST_0_1,
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_REVOKED_0_1,
+    // `hcp/grants/issued` is sent like the notice: the VTA pushes a grant to
+    // the site whose request it fetched, and receives only its
+    // acknowledgement (`hcp::handle_notice_answer`).
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_ISSUED_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_QUERY_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CREATE_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CREATE_0_2,
@@ -1150,6 +1157,27 @@ pub(crate) async fn sign_outbound_request(state: &AppState, doc: &mut serde_json
         return false;
     };
     sign_as_authentication(&secret, doc, EnvelopeRole::Request).await
+}
+
+/// [`sign_outbound_request`] for a **response** the VTA composes outside the
+/// dispatch path: an `hcp/grants/request` response carried inside an
+/// `hcp/grants/issued` push, signed exactly as the response to a resubmission
+/// would be (the suite's question 78).
+#[cfg(feature = "hcp")]
+pub(crate) async fn sign_outbound_response(state: &AppState, doc: &mut serde_json::Value) -> bool {
+    let (Some(resolver), Some(vm_id)) = (
+        state.secrets_resolver.as_ref(),
+        state.signing_vm_id.as_ref(),
+    ) else {
+        tracing::warn!("no signing key configured; an outbound response cannot be signed");
+        return false;
+    };
+    use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+    let Some(secret) = resolver.get_secret(vm_id).await else {
+        tracing::error!(%vm_id, "no resident secret for the signing key");
+        return false;
+    };
+    sign_as_authentication(&secret, doc, EnvelopeRole::Response).await
 }
 
 /// The VTA's operational signing key — the resident secret named by
@@ -4056,6 +4084,12 @@ dispatch_table! {
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_REQUEST_0_3 => hcp::handle_grants_request_0_3
         [ Mutating Secret false ],
+    // The suite's question 77: the Management Client asks the provider to
+    // fetch a site's signed grant request after the person scanned its code;
+    // the provider holds it for consent and answers its `threadId`.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_FETCH_REQUEST_0_1 => hcp::handle_grants_fetch_request
+        [ Mutating Metadata false ],
     // C9: the person's election of persistence, from the Management Client.
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_ELECT_0_1 => hcp::handle_grants_elect

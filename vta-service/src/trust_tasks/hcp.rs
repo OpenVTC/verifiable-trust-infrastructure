@@ -158,12 +158,12 @@ use vta_sdk::trust_tasks::{
     TASK_HCP_ENTRIES_REVISE_0_2, TASK_HCP_ENTRIES_REVISE_0_3, TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
     TASK_HCP_ENTRIES_WITHDRAW_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_2, TASK_HCP_ENTRIES_WITHDRAW_0_3,
     TASK_HCP_EXPORT_0_1, TASK_HCP_EXPORT_INITIATE_0_1, TASK_HCP_GRANTS_ELECT_0_1,
-    TASK_HCP_GRANTS_LIST_0_1, TASK_HCP_GRANTS_READ_OWN_0_1, TASK_HCP_GRANTS_RELINQUISH_0_1,
-    TASK_HCP_GRANTS_RENEW_0_1, TASK_HCP_GRANTS_REQUEST_0_1, TASK_HCP_GRANTS_REQUEST_0_2,
-    TASK_HCP_GRANTS_REQUEST_0_3, TASK_HCP_GRANTS_REVOKE_0_1, TASK_HCP_GRANTS_REVOKED_0_1,
-    TASK_HCP_IMPORT_0_1, TASK_HCP_IMPORT_0_2, TASK_HCP_IMPORT_INITIATE_0_1,
-    TASK_HCP_RULES_LIST_0_1, TASK_HCP_RULES_REMOVE_0_1, TASK_HCP_RULES_SET_0_1,
-    TASK_HCP_SHARES_REPORT_0_1,
+    TASK_HCP_GRANTS_FETCH_REQUEST_0_1, TASK_HCP_GRANTS_LIST_0_1, TASK_HCP_GRANTS_READ_OWN_0_1,
+    TASK_HCP_GRANTS_RELINQUISH_0_1, TASK_HCP_GRANTS_RENEW_0_1, TASK_HCP_GRANTS_REQUEST_0_1,
+    TASK_HCP_GRANTS_REQUEST_0_2, TASK_HCP_GRANTS_REQUEST_0_3, TASK_HCP_GRANTS_REVOKE_0_1,
+    TASK_HCP_GRANTS_REVOKED_0_1, TASK_HCP_IMPORT_0_1, TASK_HCP_IMPORT_0_2,
+    TASK_HCP_IMPORT_INITIATE_0_1, TASK_HCP_RULES_LIST_0_1, TASK_HCP_RULES_REMOVE_0_1,
+    TASK_HCP_RULES_SET_0_1, TASK_HCP_SHARES_REPORT_0_1,
 };
 
 use crate::auth::AuthClaims;
@@ -239,11 +239,12 @@ pub(crate) fn stranger_may_invoke(type_uri: &str) -> bool {
 }
 
 /// Whether `type_uri` is a client's acknowledgement of a `hcp/grants/revoked`
-/// notice: its `#response`. The spine dispatches it rather than dropping it as
+/// notice, or of an `hcp/grants/issued` push: its `#response`. The spine dispatches it rather than dropping it as
 /// a reply nobody waits on (a notice is retried for up to 24 hours, long after
 /// any waiter).
 pub(crate) fn is_notice_answer(type_uri: &str) -> bool {
     type_uri.strip_suffix("#response") == Some(TASK_HCP_GRANTS_REVOKED_0_1)
+        || fetch::is_issued_answer(type_uri)
 }
 
 /// Whether a request or response of `type_uri` carries an access token: every
@@ -373,7 +374,8 @@ fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
             || u == TASK_HCP_GRANTS_REQUEST_0_2
             || u == TASK_HCP_GRANTS_REQUEST_0_3
             || u == TASK_HCP_GRANTS_ELECT_0_1
-            || u == TASK_HCP_GRANTS_RENEW_0_1 =>
+            || u == TASK_HCP_GRANTS_RENEW_0_1
+            || u == TASK_HCP_GRANTS_FETCH_REQUEST_0_1 =>
         {
             Some(HcpEventKind::GrantIssued)
         }
@@ -1053,7 +1055,11 @@ pub(crate) async fn consent_decided(
         .await
     {
         tracing::warn!(error = %e, "hcp consent decision not recorded by the provider");
+        return;
     }
+    // A request the provider fetched (`hcp/grants/fetch-request`): the site is
+    // not resubmitting, so its grant is issued and pushed now.
+    fetch::decided(state, &hold, approved).await;
 }
 
 /// `hcp/grants/request/0.1` (HCP 6.1): from the agent client, on a
@@ -1809,6 +1815,10 @@ pub(crate) async fn notice_error(state: &AppState, sender: &str, body: &[u8]) ->
     let Some(thread) = doc.get("threadId").and_then(Value::as_str) else {
         return false;
     };
+    // A site refusing a pushed grant (`hcp/grants/issued`, "Errors").
+    if fetch::error(state, sender, &doc).await {
+        return true;
+    }
     let notice = NoticeId::new(thread);
     match state.hcp.stores.notice(&notice).await {
         Ok(Some(_)) => {}
@@ -2804,6 +2814,9 @@ pub(super) async fn handle_notice_answer(
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
+    if fetch::is_issued_answer(&doc.type_uri.to_string()) {
+        return fetch::handle_issued_answer(state, auth, doc).await;
+    }
     let origin = origin_of(auth, &doc);
     if !matches!(origin.transport(), Transport::Tsp | Transport::Didcomm) {
         return silence();
@@ -2828,6 +2841,12 @@ pub(super) async fn handle_notice_answer(
 #[cfg(all(test, any(feature = "didcomm", feature = "tsp")))]
 #[path = "hcp_tests.rs"]
 mod tests;
+
+/// The one-scan start for a site's grant request (`hcp/grants/fetch-request`,
+/// `hcp/grants/issued`; the suite's questions 77 and 78).
+#[path = "hcp_fetch.rs"]
+pub(crate) mod fetch;
+pub(super) use fetch::handle_grants_fetch_request;
 
 /// Chunked export and import (`hcp/export/initiate`, `hcp/import/initiate`,
 /// `hcp/import/finalize`, `hcp/transfer/*`).

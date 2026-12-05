@@ -3144,6 +3144,23 @@ pub const TASK_HCP_GRANTS_REVOKE_0_1: &str =
 pub const TASK_HCP_GRANTS_REVOKED_0_1: &str =
     <vti_specs::hcp::grants::revoked::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `hcp/grants/fetch-request/0.1` — the person's Management Client asks the
+/// provider to fetch a site's signed `hcp/grants/request` from the site, after
+/// the person scanned the site's code (the suite's question 77). The provider
+/// fetches it (leg B, the same Type URI, sent by the VTA), holds it for the
+/// person's consent as a request whose issuer is the site, and answers with
+/// its `threadId`.
+pub const TASK_HCP_GRANTS_FETCH_REQUEST_0_1: &str =
+    <vti_specs::hcp::grants::fetch_request::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/grants/issued/0.1` — the provider pushes a grant the person approved,
+/// with its access token, to the Context Client whose request it was, at its
+/// notice VID (the suite's question 78). **Sent** by the VTA for a request it
+/// fetched, never served by it; the client's acknowledgement (`#response`) is
+/// what the VTA receives.
+pub const TASK_HCP_GRANTS_ISSUED_0_1: &str =
+    <vti_specs::hcp::grants::issued::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `hcp/entries/query/0.1` — a Context Client reads the person's context under
 /// its grant (HCP 5.2.1).
 pub const TASK_HCP_ENTRIES_QUERY_0_1: &str =
@@ -3350,8 +3367,8 @@ pub const TASK_HCP_IMPORT_FINALIZE_0_1: &str =
 pub const TASK_HCP_TRANSFER_END_0_1: &str =
     <vti_specs::hcp::transfer::end::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// Every `hcp/*` URI in this module: the thirty-nine a VTA with the `hcp`
-/// feature serves, and the notice it sends.
+/// Every `hcp/*` URI in this module: the tasks a VTA with the `hcp` feature
+/// serves, and the revocation notice and grant push it sends.
 pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_1,
     TASK_HCP_GRANTS_REQUEST_0_2,
@@ -3362,6 +3379,8 @@ pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_RENEW_0_1,
     TASK_HCP_GRANTS_REVOKE_0_1,
     TASK_HCP_GRANTS_REVOKED_0_1,
+    TASK_HCP_GRANTS_FETCH_REQUEST_0_1,
+    TASK_HCP_GRANTS_ISSUED_0_1,
     TASK_HCP_ENTRIES_QUERY_0_1,
     TASK_HCP_ENTRIES_CREATE_0_1,
     TASK_HCP_ENTRIES_CREATE_0_2,
@@ -3902,6 +3921,8 @@ pub const ALL_URIS: &[&str] = &[
     TASK_HCP_GRANTS_RENEW_0_1,
     TASK_HCP_GRANTS_REVOKE_0_1,
     TASK_HCP_GRANTS_REVOKED_0_1,
+    TASK_HCP_GRANTS_FETCH_REQUEST_0_1,
+    TASK_HCP_GRANTS_ISSUED_0_1,
     TASK_HCP_ENTRIES_QUERY_0_1,
     TASK_HCP_ENTRIES_CREATE_0_1,
     TASK_HCP_ENTRIES_CREATE_0_2,
@@ -4008,7 +4029,7 @@ mod tests {
     /// all pinned versions.
     #[test]
     fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
-        assert_eq!(HCP_URIS.len(), 47);
+        assert_eq!(HCP_URIS.len(), 49);
         for uri in HCP_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(

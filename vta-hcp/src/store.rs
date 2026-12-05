@@ -36,9 +36,9 @@ use vti_common::store::{Batch, KeyspaceHandle, Store};
 use crate::ctx::Vid;
 use crate::error::HcpError;
 use crate::model::{
-    ClientRegistration, DirectiveId, DirectiveRecord, EntryId, EntryRecord, GrantId, GrantRecord,
-    HoldKey, HoldRecord, ManagementClientRecord, ManagementTokenRecord, NoticeId, NoticeRecord,
-    RuleId, RuleRecord, TokenRecord, Tombstone,
+    ClientRegistration, DirectiveId, DirectiveRecord, EntryId, EntryRecord, FetchedRequest,
+    GrantId, GrantRecord, HoldKey, HoldRecord, ManagementClientRecord, ManagementTokenRecord,
+    NoticeId, NoticeRecord, RuleId, RuleRecord, TokenRecord, Tombstone,
 };
 use crate::token::TokenHash;
 use chrono::{DateTime, Utc};
@@ -69,6 +69,9 @@ fn hold_key(key: &HoldKey) -> String {
 }
 fn consent_key(digest: &str) -> String {
     format!("consent:{digest}")
+}
+fn fetched_key(key: &HoldKey) -> String {
+    format!("fetched:{}\0{}", key.thread_id, key.issuer)
 }
 fn entry_key(id: &EntryId) -> String {
     format!("entry:{id}")
@@ -525,6 +528,56 @@ impl HcpStores {
     /// Forget a `consent:` row ([`crate::request::sweep_ended_holds`] only).
     pub async fn remove_consent_hold(&self, digest: &str) -> Result<(), HcpError> {
         Ok(self.holds.remove(consent_key(digest)).await?)
+    }
+
+    /// Record that the hold `rec.key` is a request the provider fetched
+    /// (`hcp/grants/fetch-request`), or replace that record. Kept beside the
+    /// holds, excluded from backup with them, and forgotten with the hold.
+    pub async fn put_fetched(&self, rec: &FetchedRequest) -> Result<(), HcpError> {
+        Ok(self.holds.insert(fetched_key(&rec.key), rec).await?)
+    }
+
+    /// The fetched-request record of the hold `key`, if it is one.
+    pub async fn fetched(&self, key: &HoldKey) -> Result<Option<FetchedRequest>, HcpError> {
+        Ok(self.holds.get(fetched_key(key)).await?)
+    }
+
+    /// A fetched-request record, read for
+    /// [`replace_fetched`](Self::replace_fetched).
+    pub async fn fetched_for_update(
+        &self,
+        key: &HoldKey,
+    ) -> Result<Option<Read<FetchedRequest>>, HcpError> {
+        Ok(read_raw(&self.holds, fetched_key(key))
+            .await?
+            .map(|(raw, record)| Read { raw, record }))
+    }
+
+    /// Replace the fetched-request record `read` with `new` only if it is
+    /// unchanged since it was read (compare and set).
+    pub async fn replace_fetched(
+        &self,
+        read: &Read<FetchedRequest>,
+        new: &FetchedRequest,
+    ) -> Result<bool, HcpError> {
+        replace_if_unchanged(
+            &self.holds,
+            fetched_key(&read.record.key),
+            read.raw.clone(),
+            new,
+        )
+        .await
+    }
+
+    /// Every fetched-request record.
+    pub async fn fetched_requests(&self) -> Result<Vec<FetchedRequest>, HcpError> {
+        all_under(&self.holds, "fetched:").await
+    }
+
+    /// Forget a fetched-request record
+    /// ([`crate::request::sweep_ended_holds`] only).
+    pub async fn remove_fetched(&self, key: &HoldKey) -> Result<(), HcpError> {
+        Ok(self.holds.remove(fetched_key(key)).await?)
     }
 
     // ---- entries (`hcp_entries`) ------------------------------------------

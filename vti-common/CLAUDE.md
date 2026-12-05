@@ -43,6 +43,9 @@ by both `vta-service` (VTA) and `vtc-service` (VTC).
   `PushReissuer::attempt_settled` hears each settled attempt's evidence
   (`AttemptEvidence`; a receipt on a relayed entry is `Receipt`), before the
   next is scheduled; a plain push is never reported.
+  `PushReissuer::redact_settled` lets the node strip what it must not keep
+  (an HCP access token) from a push's document as it settles, before the
+  finished record is kept for its retention.
   `unsettled_threads` lists the `threadId`s the engine still owns, so a node
   re-pushing a thread whose first push was never queued never doubles one.
   Such a push runs in **rounds** of `answer_backoff` (1, 2, 4 … minutes, at

@@ -1482,7 +1482,7 @@ When adding a flow, add it here and a line to the root index.
   A5's `revoke`/`notify`, A6's `audit`/`disclosures`, A7's `directives`,
   H1's `entry_ops`/`own_grant`/`shares`, `export`, `import`, `entry_governance`, `grant_list` and `rules` modules, configured
   by `[hcp]`; nothing is answered from `StubHcp`'s fixtures); `trust_tasks/hcp.rs` is the
-  spine's half: it authenticates, the provider decides. Thirty-five task versions are served
+  spine's half: it authenticates, the provider decides. Forty-seven task versions are served
   behind the feature (`grants/request`, `entries/{query,create}`,
   `grants/revoke`, `audit/read`, `disclosures/summary`, `directives/set`,
   H1's `entries/{get,revise,withdraw}`, `grants/{read-own,relinquish}`,
@@ -1633,7 +1633,26 @@ When adding a flow, add it here and a line to the root index.
   **The approval is spent only by an issued grant**: `consent_status` takes
   the single-use consent grant and hands it back to `handle_grants_request`,
   which stores it again if the provider fails to issue; never consume it
-  anywhere else.
+  anywhere else — the one other taker is a fetched request's push, below,
+  which follows the same take-and-put-back rule.
+  **One-scan start** (`trust_tasks/hcp_fetch.rs`, `hcp::fetch`; the suite's
+  questions 77–78): `grants/fetch-request/0.1` is served only to the
+  Management Client in effect, over TSP/DIDComm (REST refused). Leg B goes to
+  the site through `operations::outbound::Outbound` (never a new HTTP client),
+  bounded by `fetch::FETCH_BOUND`; the answer and the request inside it are
+  verified over the document as received (`proven_by`: a key that cannot be
+  retrieved is `notFetched`, a bad proof `invalidRequest`), then held exactly
+  as a `grants/request` from the site, with a `fetched:` row in `hcp_holds`
+  (`vta_hcp::model::FetchedRequest`). The approval (`consent_decided` →
+  `fetch::decided`) collects the grant as a resubmission would and pushes
+  `grants/issued/0.1` through `push_trust_task_until_answered`: the row moves
+  to `Pushing` by compare-and-set first (one approval, one push); each retry
+  re-mints a token for the same grant (`fetch::reissue` from
+  `sign_new_attempt`); `PushReissuer::redact_settled` (`fetch::redact`) strips
+  the token from the finished push record; `push::sweep` runs
+  `fetch::deliver_due` for a push never queued (after `NOTICE_REQUEUE_AFTER`).
+  The site's `#response` (`fetch::handle_issued_answer`) or a non-retryable
+  error (`fetch::error`) ends it. Never serve leg B: this VTA is not a site.
 - **Tests**: the spine's in `trust_tasks/hcp_tests.rs`; the V0 demo end to end
   (A9) in `tests/it/hcp_demo.rs` — Keyring (the admin DID) over DIDComm through
   `MockVta`'s embedded mediator, the agent (a `did:webvh`) over TSP — with its
@@ -1641,7 +1660,7 @@ When adding a flow, add it here and a line to the root index.
   (`HCP_DEMO_BLESS=1` rewrites it). Run both with `cargo test -p vta-service
   --features hcp,vta-test-support/transport-harness --lib --test it -- hcp`
   (the CI step in *Feature combos (mediator-backed)*).
-- **Code**: `vta-service/src/trust_tasks/{hcp,hcp_tests,hcp_transfer,hcp_transfer_tests}.rs`,
+- **Code**: `vta-service/src/trust_tasks/{hcp,hcp_tests,hcp_fetch,hcp_fetch_tests,hcp_transfer,hcp_transfer_tests}.rs`,
   `vta-service/src/messaging/auth.rs`, `vta-service/src/operations/hcp.rs`,
   `vta-hcp/`, `vta_sdk::trust_tasks::HCP_URIS`, `vta_sdk::retry_safety`.
 - **Docs**: `docs/05-design-notes/hcp.md`, `docs/05-design-notes/hcp-tasks.md`.

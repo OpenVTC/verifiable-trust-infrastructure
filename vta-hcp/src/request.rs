@@ -842,6 +842,13 @@ pub async fn sweep_ended_holds(
             swept.consents += 1;
         }
     }
+    // A fetched request's record (`hcp/grants/fetch-request`) goes with its
+    // hold, read again for the same reason.
+    for fetched in stores.fetched_requests().await? {
+        if stores.hold(&fetched.key).await?.is_none() {
+            stores.remove_fetched(&fetched.key).await?;
+        }
+    }
     Ok(swept)
 }
 

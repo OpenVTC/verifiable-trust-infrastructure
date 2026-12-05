@@ -46,6 +46,7 @@ use vti_specs::hcp::disclosures::summary::v0_2 as disclosures_summary;
 use vti_specs::hcp::entries::create::v0_2 as entries_create;
 use vti_specs::hcp::entries::query::v0_1 as entries_query;
 use vti_specs::hcp::grants::elect::v0_1 as grants_elect;
+use vti_specs::hcp::grants::fetch_request::v0_1 as grants_fetch_request;
 use vti_specs::hcp::grants::renew::v0_1 as grants_renew;
 use vti_specs::hcp::grants::request::v0_3 as grants_request;
 use vti_specs::hcp::grants::revoke::v0_1 as grants_revoke;
@@ -54,6 +55,11 @@ use vti_specs::hcp::management_client::set::v0_1 as management_client_set;
 
 /// Round-trip timeout (seconds) for one `hcp/*` exchange.
 const HCP_TT_TIMEOUT: u64 = 30;
+
+/// Round-trip timeout (seconds) for `hcp/grants/fetch-request`: the provider
+/// answers only after it has fetched the site's request (its leg B), which it
+/// bounds at 30 seconds, so the exchange needs room beyond the usual budget.
+const HCP_FETCH_TIMEOUT: u64 = 60;
 
 /// How long a held request is followed.
 ///
@@ -169,6 +175,32 @@ impl VtaClient {
             )
             .await?;
         from_value(trust_tasks::TASK_HCP_GRANTS_REQUEST_0_3, value)
+    }
+
+    /// `hcp/grants/fetch-request/0.1` (leg A) — the person's Management Client,
+    /// after the person scanned a site's code, asks its provider to fetch the
+    /// site's signed grant request (`sitePeerDid`, `requestId`). The provider
+    /// fetches it from the site, holds it for the person's consent as a
+    /// request whose issuer is the site, and answers `requestThreadId`: the
+    /// `parentThreadId` of the consent request that follows. The grant goes to
+    /// the site (`hcp/grants/issued`), never to the Management Client.
+    ///
+    /// The refusals are [`VtaError::Rejected`] with the task's own codes:
+    /// `notFetched` (retryable: the site did not answer, or refused),
+    /// `invalidRequest` (what the site returned cannot be held) and
+    /// `managementClientNotConfigured` (`details.reason`, `details.setWith`).
+    pub async fn hcp_grants_fetch_request(
+        &self,
+        payload: &grants_fetch_request::Payload,
+    ) -> Result<grants_fetch_request::Response, VtaError> {
+        let value = self
+            .dispatch_trust_task(
+                trust_tasks::TASK_HCP_GRANTS_FETCH_REQUEST_0_1,
+                to_value(payload)?,
+                HCP_FETCH_TIMEOUT,
+            )
+            .await?;
+        from_value(trust_tasks::TASK_HCP_GRANTS_FETCH_REQUEST_0_1, value)
     }
 
     /// `hcp/entries/query/0.1` — the Context Client reads the person's context

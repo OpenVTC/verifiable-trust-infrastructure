@@ -1271,6 +1271,13 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // The VTA's notice: a fresh document per attempt under one `noticeId`, which
     // the client de-duplicates on.
     (trust_tasks::TASK_HCP_GRANTS_REVOKED_0_1, RetrySafe),
+    // A repeated fetch converges: a re-delivered document is answered with the
+    // original response, and a fresh one for the same offer gets `notFetched`
+    // because the site hands its request over once; nothing is held twice.
+    (trust_tasks::TASK_HCP_GRANTS_FETCH_REQUEST_0_1, RetrySafe),
+    // Sent by the provider; each attempt is a fresh document under the same
+    // grant, and the client keeps the newest token.
+    (trust_tasks::TASK_HCP_GRANTS_ISSUED_0_1, RetrySafe),
     // A read; its `context.read` row is the audit trail, not state.
     (trust_tasks::TASK_HCP_ENTRIES_QUERY_0_1, ReadOnly),
     // A second execution stores a second entry.
