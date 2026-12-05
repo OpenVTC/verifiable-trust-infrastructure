@@ -583,7 +583,7 @@ async fn enrol_session_passkey(
     let passkey = vtc_service::webauthn::finish_passkey_registration(
         &webauthn,
         &cred,
-        vti_passkey::webauthn::ceremony::MemoryStore::taken(&reg),
+        vti_webauthn::rp::ceremony::MemoryStore::taken(&reg),
     )
     .unwrap();
     let hex_id = hex::encode(<_ as AsRef<[u8]>>::as_ref(passkey.cred_id()));

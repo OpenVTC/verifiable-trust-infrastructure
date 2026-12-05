@@ -104,7 +104,7 @@ async fn build_fixture(with_audit: bool) -> Fixture {
     let bootstrap_passkey = vtc_service::webauthn::finish_passkey_registration(
         &webauthn,
         &register_cred,
-        vti_passkey::webauthn::ceremony::MemoryStore::taken(&reg_state),
+        vti_webauthn::rp::ceremony::MemoryStore::taken(&reg_state),
     )
     .unwrap();
     let admin = Party::new();
