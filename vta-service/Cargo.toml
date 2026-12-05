@@ -433,6 +433,9 @@ aes-gcm = { workspace = true }
 hmac = { workspace = true }
 
 [dev-dependencies]
+# `rp::ceremony::MemoryStore`, for tests finishing a ceremony whose state
+# they hold.
+vti-webauthn = { path = "../vti-webauthn", version = "0.3", features = ["test-store"] }
 # `tests/it/payload_type_census.rs` reads every Trust Task handler's parse sites.
 syn = { workspace = true, features = ["full", "parsing", "visit"] }
 # Reads back the `keys/sign-csr` request and checks its signature.

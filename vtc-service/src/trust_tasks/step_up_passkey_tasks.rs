@@ -438,7 +438,12 @@ mod tests {
         )
         .unwrap();
         let (cred, _) = fix.admin_key.register(&ccr, RP_ORIGIN);
-        let passkey = crate::webauthn::finish_passkey_registration(&webauthn, &cred, &reg).unwrap();
+        let passkey = crate::webauthn::finish_passkey_registration(
+            &webauthn,
+            &cred,
+            vti_passkey::webauthn::ceremony::MemoryStore::taken(&reg),
+        )
+        .unwrap();
         let hex_id = hex::encode(<_ as AsRef<[u8]>>::as_ref(passkey.cred_id()));
         let ks = &fix.vtc.state.passkey_ks;
         store_passkey_user(
@@ -992,6 +997,182 @@ mod tests {
                 .unwrap();
             assert_eq!(held.len(), 2, "{t:?}");
         }
+    }
+
+    /// Start a redemption of `issued` as the member; the finish payload for
+    /// a credential under `cred_id`.
+    async fn redemption(
+        fix: &mut Fixture,
+        transport: JoinTransport,
+        issued: &Value,
+        cred_id: &[u8],
+    ) -> Value {
+        let started = send(
+            fix,
+            transport,
+            &fix.member,
+            REDEEM_START_TYPE,
+            json!({ "token": issued["invite"]["token"], "claimCode": issued["claimCode"] }),
+        )
+        .await;
+        let started = ok(&started, "redeem/start");
+        let cred =
+            fix.member_key
+                .register_with_id(&creation(&started["options"]), RP_ORIGIN, cred_id);
+        json!({ "enrollmentId": started["enrollmentId"], "credential": published(&cred) })
+    }
+
+    /// A finished redemption cannot be finished again: its ceremony was
+    /// taken from the store. (Each finish is a fresh document, so the spine's
+    /// duplicate-id record is not what refuses it.)
+    #[tokio::test]
+    async fn a_finished_redemption_cannot_be_replayed() {
+        let mut fix = fixture().await;
+        let member = fix.member.did.clone();
+        let issued = invite_over(&mut fix, JoinTransport::Rest, &member).await;
+        let finish = redemption(&mut fix, JoinTransport::Rest, &issued, &[0x31; 16]).await;
+        let out = send(
+            &fix,
+            JoinTransport::Rest,
+            &fix.member,
+            REDEEM_FINISH_TYPE,
+            finish.clone(),
+        )
+        .await;
+        ok(&out, "first finish");
+        let out = send(
+            &fix,
+            JoinTransport::Rest,
+            &fix.member,
+            REDEEM_FINISH_TYPE,
+            finish,
+        )
+        .await;
+        assert_code(
+            &out,
+            "auth/passkey/enroll/redeem/finish:enrollmentNotFound",
+            "replay",
+        );
+    }
+
+    /// Two finishes of one redemption racing: exactly one binds a passkey.
+    #[tokio::test]
+    async fn of_concurrent_redemption_finishes_exactly_one_succeeds() {
+        let mut fix = fixture().await;
+        let member = fix.member.did.clone();
+        let issued = invite_over(&mut fix, JoinTransport::Rest, &member).await;
+        let finish = redemption(&mut fix, JoinTransport::Rest, &issued, &[0x32; 16]).await;
+        let (a, b) = tokio::join!(
+            send(
+                &fix,
+                JoinTransport::Rest,
+                &fix.member,
+                REDEEM_FINISH_TYPE,
+                finish.clone()
+            ),
+            send(
+                &fix,
+                JoinTransport::Rest,
+                &fix.member,
+                REDEEM_FINISH_TYPE,
+                finish
+            ),
+        );
+        assert_eq!(
+            [&a, &b].iter().filter(|o| o.status.is_success()).count(),
+            1,
+            "{} / {}",
+            String::from_utf8_lossy(&a.body),
+            String::from_utf8_lossy(&b.body)
+        );
+        let held = crate::step_up_passkey::credentials_of(&fix.vtc.state, &member)
+            .await
+            .unwrap();
+        assert_eq!(held.len(), 1);
+    }
+
+    /// WebAuthn L3 §7.1 step 26: a step-up passkey under a credential id
+    /// already registered with the community — here an administrator's
+    /// session passkey — is refused, and the member holds none after.
+    #[tokio::test]
+    async fn a_step_up_passkey_under_a_taken_credential_id_is_refused() {
+        let mut fix = fixture().await;
+        let member = fix.member.did.clone();
+        let id = [0x33; 16];
+        store_credential_mapping(&fix.vtc.state.passkey_ks, &hex::encode(id), Uuid::new_v4())
+            .await
+            .unwrap();
+        let issued = invite_over(&mut fix, JoinTransport::Rest, &member).await;
+        let finish = redemption(&mut fix, JoinTransport::Rest, &issued, &id).await;
+        let out = send(
+            &fix,
+            JoinTransport::Rest,
+            &fix.member,
+            REDEEM_FINISH_TYPE,
+            finish,
+        )
+        .await;
+        assert_code(
+            &out,
+            "auth/passkey/enroll/redeem/finish:attestationInvalid",
+            "a taken credential id",
+        );
+        assert!(
+            String::from_utf8_lossy(&out.body).contains("already registered"),
+            "{}",
+            String::from_utf8_lossy(&out.body)
+        );
+        let held = crate::step_up_passkey::credentials_of(&fix.vtc.state, &member)
+            .await
+            .unwrap();
+        assert!(held.is_empty());
+    }
+
+    /// A finished revocation cannot be finished again.
+    #[tokio::test]
+    async fn a_finished_revocation_cannot_be_replayed() {
+        let mut fix = fixture().await;
+        let member = fix.member.did.clone();
+        let issued = invite_over(&mut fix, JoinTransport::Rest, &member).await;
+        let cred = redeem_over(&mut fix, JoinTransport::Rest, &issued).await;
+        let started = send(
+            &fix,
+            JoinTransport::Rest,
+            &fix.admin,
+            REVOKE_START_TYPE,
+            json!({ "credentialId": cred, "subject": member }),
+        )
+        .await;
+        let started = ok(&started, "revoke/start");
+        let uv = fix
+            .admin_key
+            .authenticate(&request_options(&started["uvOptions"]), RP_ORIGIN);
+        let finish = json!({
+            "revocationId": started["revocationId"],
+            "uvCredential": published(&uv),
+        });
+        let out = send(
+            &fix,
+            JoinTransport::Rest,
+            &fix.admin,
+            REVOKE_FINISH_TYPE,
+            finish.clone(),
+        )
+        .await;
+        ok(&out, "first finish");
+        let out = send(
+            &fix,
+            JoinTransport::Rest,
+            &fix.admin,
+            REVOKE_FINISH_TYPE,
+            finish,
+        )
+        .await;
+        assert_code(
+            &out,
+            "auth/passkey/revoke/finish:revocationNotFound",
+            "replay",
+        );
     }
 
     // ── use: auth/step-up/approve-response ───────────────────────────────

@@ -25,6 +25,9 @@ use vti_common::auth::session::now_epoch;
 use vtc_service::acl::{VtcAclEntry, VtcRole, store_acl_entry};
 use vtc_service::members::{Member, get_member, store_member};
 use vtc_service::test_support::TestVtc;
+use vti_passkey::webauthn::{CreationChallengeResponse, RequestChallengeResponse};
+
+use crate::common::webauthn_harness::SoftEd25519Authenticator;
 
 const VTC_DID: &str = "did:webvh:scidvtc:vtc.example.com";
 const AUTH_TYPE: &str = "https://trusttasks.org/spec/auth/authenticate/0.3";
@@ -430,4 +433,197 @@ async fn members_path_serves_the_portal_not_the_console_or_the_website() {
             "{path}: {html}"
         );
     }
+}
+
+// ── Portal passkeys: single use and one credential per id ───────────────────
+
+const RP_ORIGIN: &str = "https://vtc.example.com";
+
+async fn vtc_with_rp() -> TestVtc {
+    TestVtc::builder()
+        .vtc_did(VTC_DID)
+        .with_did_resolver(true)
+        .with_public_url(RP_ORIGIN)
+        .build()
+        .await
+}
+
+/// A relying-party result as the browser's published JSON.
+fn published(v: impl serde::Serialize) -> Value {
+    let mut v = serde_json::to_value(v).unwrap();
+    let obj = v.as_object_mut().unwrap();
+    obj.remove("extensions");
+    obj.insert("clientExtensionResults".into(), json!({}));
+    v
+}
+
+/// A wallet-signed-in member with a soft authenticator; the access token.
+async fn portal_member(vtc: &TestVtc, seed: u8) -> String {
+    let (sk, did, kid) = holder_identity(seed);
+    enrol(vtc, &did, VtcRole::Member, true).await;
+    let body = member_sign_in(vtc, &sk, &did, &kid).await;
+    body["tokens"]["accessToken"].as_str().unwrap().to_string()
+}
+
+/// `register/start`, then the finish body for a credential under `cred_id`.
+async fn portal_registration(
+    vtc: &TestVtc,
+    token: &str,
+    authenticator: &mut SoftEd25519Authenticator,
+    cred_id: &[u8],
+) -> Value {
+    let (status, start, _) = send(
+        &vtc.router,
+        "POST",
+        "/v1/member/passkeys/register/start",
+        &[("authorization", &bearer(token))],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "register/start: {start}");
+    let ccr: CreationChallengeResponse =
+        serde_json::from_value(json!({ "publicKey": start["options"] })).unwrap();
+    let cred = authenticator.register_with_id(&ccr, RP_ORIGIN, cred_id);
+    json!({
+        "registrationId": start["registrationId"],
+        "credential": published(&cred),
+    })
+}
+
+async fn portal_register_finish(vtc: &TestVtc, token: &str, body: &Value) -> (StatusCode, Value) {
+    let (status, resp, _) = send(
+        &vtc.router,
+        "POST",
+        "/v1/member/passkeys/register/finish",
+        &[("authorization", &bearer(token))],
+        Some(body.clone()),
+    )
+    .await;
+    (status, resp)
+}
+
+/// A finished registration cannot be finished again: its state was taken.
+#[tokio::test]
+async fn a_portal_registration_cannot_be_replayed() {
+    let vtc = vtc_with_rp().await;
+    let token = portal_member(&vtc, 71).await;
+    let mut authenticator = SoftEd25519Authenticator::new();
+    let finish = portal_registration(&vtc, &token, &mut authenticator, &[0x71; 16]).await;
+    let (status, resp) = portal_register_finish(&vtc, &token, &finish).await;
+    assert_eq!(status, StatusCode::OK, "first finish: {resp}");
+    let (status, resp) = portal_register_finish(&vtc, &token, &finish).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "replay: {resp}");
+}
+
+/// WebAuthn L3 §7.1 step 26: a credential id already registered anywhere in
+/// the community — here as an administrator's session passkey — is refused,
+/// and the member holds no passkey after.
+#[tokio::test]
+async fn a_portal_registration_under_a_taken_credential_id_is_refused() {
+    let vtc = vtc_with_rp().await;
+    let token = portal_member(&vtc, 72).await;
+    let id = [0x72; 16];
+    vti_passkey::store::store_credential_mapping(
+        &vtc.state.passkey_ks,
+        &hex::encode(id),
+        uuid::Uuid::new_v4(),
+    )
+    .await
+    .unwrap();
+    let mut authenticator = SoftEd25519Authenticator::new();
+    let finish = portal_registration(&vtc, &token, &mut authenticator, &id).await;
+    let (status, resp) = portal_register_finish(&vtc, &token, &finish).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{resp}");
+    let (_, did, _) = holder_identity(72);
+    assert!(
+        vti_passkey::store::get_passkey_user_by_did(&vtc.state.member_passkey_ks, &did)
+            .await
+            .unwrap()
+            .is_none_or(|u| u.credentials.is_empty())
+    );
+    // A fresh id registers.
+    let finish = portal_registration(&vtc, &token, &mut authenticator, &[0x73; 16]).await;
+    let (status, resp) = portal_register_finish(&vtc, &token, &finish).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+}
+
+/// A portal passkey sign-in: the assertion finish body, after a registration.
+async fn portal_login(vtc: &TestVtc, authenticator: &mut SoftEd25519Authenticator) -> Value {
+    let (status, start, _) = send(
+        &vtc.router,
+        "POST",
+        "/v1/member/passkey-login/start",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login start: {start}");
+    let rcr: RequestChallengeResponse =
+        serde_json::from_value(json!({ "publicKey": start["options"] })).unwrap();
+    let assertion = authenticator.authenticate(&rcr, RP_ORIGIN);
+    json!({ "authId": start["authId"], "credential": published(&assertion) })
+}
+
+async fn registered_portal_member(vtc: &TestVtc, seed: u8) -> SoftEd25519Authenticator {
+    let token = portal_member(vtc, seed).await;
+    let mut authenticator = SoftEd25519Authenticator::new();
+    let finish = portal_registration(vtc, &token, &mut authenticator, &[seed; 16]).await;
+    let (status, resp) = portal_register_finish(vtc, &token, &finish).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    authenticator
+}
+
+/// A finished sign-in cannot be finished again.
+#[tokio::test]
+async fn a_portal_passkey_sign_in_cannot_be_replayed() {
+    let vtc = vtc_with_rp().await;
+    let mut authenticator = registered_portal_member(&vtc, 74).await;
+    let finish = portal_login(&vtc, &mut authenticator).await;
+    let (status, resp, _) = send(
+        &vtc.router,
+        "POST",
+        "/v1/member/passkey-login/finish",
+        &[],
+        Some(finish.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "first finish: {resp}");
+    let (status, resp, _) = send(
+        &vtc.router,
+        "POST",
+        "/v1/member/passkey-login/finish",
+        &[],
+        Some(finish),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "replay: {resp}");
+}
+
+/// Two finishes of one sign-in racing: exactly one gets a session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_concurrent_portal_sign_in_finishes_exactly_one_succeeds() {
+    let vtc = vtc_with_rp().await;
+    let mut authenticator = registered_portal_member(&vtc, 75).await;
+    let finish = portal_login(&vtc, &mut authenticator).await;
+    let attempts = (0..6).map(|_| {
+        let (router, body) = (vtc.router.clone(), finish.clone());
+        tokio::spawn(async move {
+            send(
+                &router,
+                "POST",
+                "/v1/member/passkey-login/finish",
+                &[],
+                Some(body),
+            )
+            .await
+            .0
+        })
+    });
+    let mut ok = 0;
+    for a in attempts.collect::<Vec<_>>() {
+        if a.await.unwrap() == StatusCode::OK {
+            ok += 1;
+        }
+    }
+    assert_eq!(ok, 1);
 }

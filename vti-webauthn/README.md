@@ -5,7 +5,8 @@ WebAuthn for the Verifiable Trust Infrastructure, in two parts:
 - **`rp`** — a passkey relying party: registration and authentication
   ceremonies (WebAuthn Level 3 §7.1 / §7.2), the options sent to browsers, and
   the stored credential record. Ed25519 (COSE -8), ES256 (-7) and RS256
-  (-257), over aws-lc-rs; CBOR through ciborium behind a bounded scanner. No
+  (-257) verified, over aws-lc-rs — RS256 for credentials already registered
+  only: new registrations are offered ES256 and EdDSA; CBOR through ciborium behind a bounded scanner. No
   OpenSSL. It replaced `webauthn-rs` 0.5 in the VTA and the VTC, keeping the
   JSON browsers exchange and the stored records byte-compatible (pinned by
   `tests/rp_compat.rs` against fixtures captured from that code).
@@ -86,13 +87,20 @@ key well formed (an Ed25519 point canonically encoded and not of small order,
 a P-256 point on the curve, an RSA modulus of 2048–8192 bits) and of an algorithm the ceremony offered, the exclude list,
 and the attestation statement.
 
+Algorithms: the default creation options offer ES256, then EdDSA. RS256 is
+offered to no new credential — a registration finishes only with an
+algorithm its ceremony offered — but an RS256 credential registered before
+still authenticates.
+
 Attestation: conveyance is always `none`, and there are no trust anchors.
 `none` is accepted with an empty statement; `packed` self-attestation is
 verified; a statement with
 a certificate chain (`packed` x5c, `fido-u2f`, `tpm`, `android-key`,
 `android-safetynet`, `apple`) is accepted but **not verified**, and recorded
 as no attestation — the credential is trusted as any `none` credential is.
-An unknown format is refused.
+An unknown format is refused. Verifying chains against trust anchors (FIDO
+Metadata Service roots) would plug in at `attestation::verify`, the one
+function deciding what a statement proves (see the `rp` module docs).
 
 Authentication: the credential is one the ceremony allowed (`id` = `rawId`),
 and the only allowed credential with that id,
@@ -104,7 +112,15 @@ presented counter is non-zero and the presented one is not greater.
 `userHandle` is not read: stored records carry no user handle to compare it
 with.
 
-The caller must take the state holding the challenge exactly once, and must
+Single use is enforced by the API: a finish accepts a ceremony's state only
+as a `ceremony::Taken`, which only `ceremony::take` makes — an atomic
+read-and-delete from the host's `CeremonyStore`, then the expiry check — so a
+ceremony cannot be finished from a copy still stored, and of concurrent
+finishes exactly one gets the state (`vti_passkey::store::finish_registration`
+/ `finish_authentication` do it for its stores; `KeyspaceCeremonies` for a
+host's own records). The one exception,
+`RelyingParty::verify_assertion_over_external_challenge`, is for a challenge
+a protocol fixes and whose record the caller consumes. The caller must
 refuse to store a registered credential whose id is already registered in any
 of its stores (WebAuthn L3 §7.1 step 26; `vti_passkey::store::credential_registered`).
 Stored keys that fail these checks still load and round-trip but are never

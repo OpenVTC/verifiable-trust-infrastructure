@@ -47,8 +47,12 @@ fn register_then_authenticate_completes_end_to_end() {
 
     let (register_cred, ed25519_pub) = authenticator.register(&ccr, RP_ORIGIN);
 
-    let passkey = finish_passkey_registration(&webauthn, &register_cred, &reg_state)
-        .expect("finish_passkey_registration");
+    let passkey = finish_passkey_registration(
+        &webauthn,
+        &register_cred,
+        vti_passkey::webauthn::ceremony::MemoryStore::taken(&reg_state),
+    )
+    .expect("finish_passkey_registration");
 
     // Sanity: the relying party registered an EdDSA passkey, not something
     // else that the relying party's algorithm filter let through.
@@ -81,7 +85,11 @@ fn register_then_authenticate_completes_end_to_end() {
     let auth_cred = authenticator.authenticate(&rcr, RP_ORIGIN);
 
     let _auth_result = webauthn
-        .finish_passkey_authentication(&auth_cred, &auth_state)
+        .finish_authentication(
+            vti_passkey::webauthn::ceremony::MemoryStore::taken(&auth_state),
+            &auth_cred,
+        )
+        .result
         .expect("finish_passkey_authentication");
     // Don't assert on `needs_update()` — it reflects flag drift the
     // RP should persist (counter, backup-eligibility) and is true on
@@ -102,7 +110,12 @@ fn second_authenticate_increments_sign_count() {
     )
     .unwrap();
     let (register_cred, _ed25519_pub) = authenticator.register(&ccr, RP_ORIGIN);
-    let passkey = finish_passkey_registration(&webauthn, &register_cred, &reg_state).unwrap();
+    let passkey = finish_passkey_registration(
+        &webauthn,
+        &register_cred,
+        vti_passkey::webauthn::ceremony::MemoryStore::taken(&reg_state),
+    )
+    .unwrap();
 
     // First authentication.
     let (rcr1, state1) = webauthn
@@ -110,7 +123,11 @@ fn second_authenticate_increments_sign_count() {
         .unwrap();
     let auth1 = authenticator.authenticate(&rcr1, RP_ORIGIN);
     let result1 = webauthn
-        .finish_passkey_authentication(&auth1, &state1)
+        .finish_authentication(
+            vti_passkey::webauthn::ceremony::MemoryStore::taken(&state1),
+            &auth1,
+        )
+        .result
         .unwrap();
 
     // Second authentication. The harness counter must monotonically
@@ -121,7 +138,11 @@ fn second_authenticate_increments_sign_count() {
         .unwrap();
     let auth2 = authenticator.authenticate(&rcr2, RP_ORIGIN);
     let result2 = webauthn
-        .finish_passkey_authentication(&auth2, &state2)
+        .finish_authentication(
+            vti_passkey::webauthn::ceremony::MemoryStore::taken(&state2),
+            &auth2,
+        )
+        .result
         .unwrap();
 
     assert!(result1.counter() < result2.counter());
@@ -132,13 +153,19 @@ fn register_panics_when_challenge_lacks_eddsa() {
     let webauthn = webauthn();
     let mut authenticator = SoftEd25519Authenticator::new();
 
-    // Drive the upstream challenge directly (no EdDSA restriction). The
-    // harness must refuse — it produces only EdDSA credentials, so
+    // A challenge offering ES256 only (the default now offers EdDSA too, so
+    // the algorithm list is explicit). The harness must refuse — it produces only EdDSA credentials, so
     // accepting a non-EdDSA challenge would silently emit a mismatched
     // attestation that the relying party's finish-side validation rejects
     // with a misleading error.
     let (ccr, _state) = webauthn
-        .start_passkey_registration(Uuid::new_v4(), "did:key:zNoEdDSA", "did:key:zNoEdDSA", None)
+        .start_registration(
+            Uuid::new_v4(),
+            "did:key:zNoEdDSA",
+            "did:key:zNoEdDSA",
+            &[vti_passkey::webauthn::CoseAlgorithm::Es256],
+            None,
+        )
         .unwrap();
     assert!(
         !ccr.public_key

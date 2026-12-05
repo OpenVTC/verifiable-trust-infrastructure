@@ -28,6 +28,7 @@ use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
 use serde_json::{Value, json};
+use vti_webauthn::rp::ceremony::MemoryStore;
 use vti_webauthn::rp::{
     Base64UrlData, Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
     RegisterPublicKeyCredential, RelyingParty,
@@ -75,13 +76,17 @@ fn b64(bytes: &[u8]) -> Value {
 
 fn register(v: Value) {
     if let Ok(cred) = serde_json::from_value::<RegisterPublicKeyCredential>(v) {
-        let _ = FIXED.rp.finish_passkey_registration(&cred, &FIXED.registration);
+        let _ = FIXED
+            .rp
+            .finish_registration(MemoryStore::taken(&FIXED.registration), &cred);
     }
 }
 
 fn authenticate(v: Value) {
     if let Ok(cred) = serde_json::from_value::<PublicKeyCredential>(v) {
-        let _ = FIXED.rp.finish_passkey_authentication(&cred, &FIXED.authentication);
+        let _ = FIXED
+            .rp
+            .finish_authentication(MemoryStore::taken(&FIXED.authentication), &cred);
     }
 }
 

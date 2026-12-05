@@ -101,9 +101,12 @@ async fn build_fixture(with_audit: bool) -> Fixture {
     )
     .unwrap();
     let (register_cred, _) = authenticator.register(&ccr, RP_ORIGIN);
-    let bootstrap_passkey =
-        vtc_service::webauthn::finish_passkey_registration(&webauthn, &register_cred, &reg_state)
-            .unwrap();
+    let bootstrap_passkey = vtc_service::webauthn::finish_passkey_registration(
+        &webauthn,
+        &register_cred,
+        vti_passkey::webauthn::ceremony::MemoryStore::taken(&reg_state),
+    )
+    .unwrap();
     let admin = Party::new();
     let bootstrap_cred_id_hex =
         hex::encode(<_ as AsRef<[u8]>>::as_ref(bootstrap_passkey.cred_id()));
@@ -905,4 +908,91 @@ async fn the_step_up_uv_assertion_advances_the_stored_counter() {
     let (status, doc) = enrol_second(&mut fix, "second").await;
     assert_eq!(status, StatusCode::OK, "{doc}");
     assert_eq!(counter(&fix).await, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Single use: every ceremony is taken from its store by its finish
+// ---------------------------------------------------------------------------
+
+/// A finished enrolment cannot be finished again (a fresh document each
+/// time, so the spine's duplicate-id record is not what refuses it).
+#[tokio::test]
+async fn a_finished_enrolment_cannot_be_replayed() {
+    let mut fix = build_fixture(true).await;
+    let (status, start) = call(&fix.vtc, &fix.admin, ENROLL_START_TASK, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "start: {start}");
+    let body = payload(&start).clone();
+    let register_options: CreationChallengeResponse = wrap_options(&body["options"]);
+    let uv_options: RequestChallengeResponse = wrap_options(&body["uvOptions"]);
+    let (register_response, _) = fix.authenticator.register(&register_options, RP_ORIGIN);
+    let uv_response = fix.authenticator.authenticate(&uv_options, RP_ORIGIN);
+    let finish = json!({
+        "enrollmentId": body["enrollmentId"],
+        "credential": published(&register_response),
+        "uvCredential": published(&uv_response),
+        "deviceLabel": "once",
+    });
+    let (status, doc) = call(&fix.vtc, &fix.admin, ENROLL_FINISH_TASK, finish.clone()).await;
+    assert_eq!(status, StatusCode::OK, "first finish: {doc}");
+    let (status, doc) = call(&fix.vtc, &fix.admin, ENROLL_FINISH_TASK, finish).await;
+    assert_ne!(status, StatusCode::OK, "replay: {doc}");
+    assert!(doc.to_string().contains("enrollmentNotFound"), "{doc}");
+    let entry = get_admin_entry(&fix.vtc.state.passkey_ks, &fix.admin.did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.passkeys.len(), 2);
+}
+
+/// A finished revocation cannot be finished again.
+#[tokio::test]
+async fn a_finished_revocation_cannot_be_replayed() {
+    let mut fix = build_fixture(true).await;
+    let (status, doc) = enrol_second(&mut fix, "second").await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let cred_id = payload(&doc)["credentialId"].as_str().unwrap().to_string();
+    let (status, start) = call(
+        &fix.vtc,
+        &fix.admin,
+        REVOKE_START_TASK,
+        json!({ "credentialId": cred_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    let body = payload(&start).clone();
+    let uv_options: RequestChallengeResponse = wrap_options(&body["uvOptions"]);
+    let uv_response = fix.authenticator.authenticate(&uv_options, RP_ORIGIN);
+    let finish = json!({
+        "revocationId": body["revocationId"],
+        "uvCredential": published(&uv_response),
+    });
+    let (status, doc) = call(&fix.vtc, &fix.admin, REVOKE_FINISH_TASK, finish.clone()).await;
+    assert_eq!(status, StatusCode::OK, "first finish: {doc}");
+    let (status, doc) = call(&fix.vtc, &fix.admin, REVOKE_FINISH_TASK, finish).await;
+    assert_ne!(status, StatusCode::OK, "replay: {doc}");
+}
+
+/// A finished console sign-in cannot be finished again, and of two racing
+/// finishes exactly one signs in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_passkey_sign_in_finishes_once() {
+    let mut fix = build_fixture(true).await;
+    let (status, start, _) = login_leg(&fix, "start", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "start: {start}");
+    let options: RequestChallengeResponse = wrap_options(&start["options"]);
+    let assertion = fix.authenticator.authenticate(&options, RP_ORIGIN);
+    let body = json!({ "auth_id": start["authId"], "credential": assertion });
+    let (a, b) = tokio::join!(
+        login_leg(&fix, "finish", body.clone()),
+        login_leg(&fix, "finish", body.clone()),
+    );
+    assert_eq!(
+        [a.0, b.0].iter().filter(|s| **s == StatusCode::OK).count(),
+        1,
+        "{} / {}",
+        a.1,
+        b.1
+    );
+    let (status, doc, _) = login_leg(&fix, "finish", body).await;
+    assert_ne!(status, StatusCode::OK, "replay: {doc}");
 }

@@ -5,19 +5,22 @@
 //! restriction on a session or step-up passkey: the admin `did:key` is
 //! carried in the install token, *not* projected from the passkey's COSE
 //! key, so the credential's algorithm is purely an auth-factor choice. The
-//! ceremony offers **ES256, RS256 and EdDSA**, and any of the three finishes.
+//! ceremony offers **ES256 and EdDSA**, and either finishes.
 //!
-//! ES256 and RS256 are what browser-platform authenticators create (Apple
-//! iCloud Keychain, Windows Hello, Chrome passkeys); EdDSA is added so
+//! ES256 is what browser-platform authenticators create (Apple iCloud
+//! Keychain, Windows Hello, Chrome passkeys); EdDSA is offered so
 //! Ed25519-capable hardware keys (YubiKey 5+, the soft test authenticator)
-//! register alongside them. The order — ES256, RS256, then EdDSA — is the
-//! one browsers have always been offered here.
+//! register alongside them. RS256 is no longer offered to a new passkey; an
+//! RS256 passkey registered before still signs in, since the relying party
+//! verifies every algorithm it ever registered.
 //!
 //! The passkey install (`vtc/install/claim/passkey/*`) is the exception: its
 //! passkey's key *names* the administrator, so it offers exactly EdDSA and
 //! ES256 ([`start_install_passkey_registration`]).
 
-use vti_passkey::webauthn::CoseKey;
+use serde::{Deserialize, Serialize};
+use vti_passkey::webauthn::ceremony::{Ceremony, ChallengeCeremony, RegistrationCeremony, Taken};
+use vti_passkey::webauthn::{Base64UrlData, CoseKey};
 use vti_passkey::{
     CoseAlgorithm, CreationChallengeResponse, CredentialId, Passkey, PasskeyRegistration,
     PublicKeyCredential, RegisterPublicKeyCredential, RelyingParty,
@@ -31,14 +34,10 @@ use crate::error::AppError;
 pub const EDDSA_ALG: i64 = -8;
 
 /// What a session or step-up passkey registration offers, in order.
-pub const SESSION_ALGORITHMS: [CoseAlgorithm; 3] = [
-    CoseAlgorithm::Es256,
-    CoseAlgorithm::Rs256,
-    CoseAlgorithm::EdDsa,
-];
+pub const SESSION_ALGORITHMS: [CoseAlgorithm; 2] = [CoseAlgorithm::Es256, CoseAlgorithm::EdDsa];
 
-/// Start a passkey registration ceremony that accepts ES256, RS256 and
-/// EdDSA ([`SESSION_ALGORITHMS`]). The candidate admin DID is carried in the
+/// Start a passkey registration ceremony that accepts ES256 and EdDSA
+/// ([`SESSION_ALGORITHMS`]). The candidate admin DID is carried in the
 /// install token, so the algorithm of the credential the authenticator
 /// produces is purely an auth-factor choice — not an identity input.
 ///
@@ -61,17 +60,59 @@ pub fn start_passkey_registration(
     .map_err(|e| AppError::Internal(format!("webauthn registration start failed: {e}")))
 }
 
-/// Finish a passkey registration ceremony. Any algorithm the ceremony
-/// offered is valid — the install token, not the passkey shape, dictates the
-/// admin DID.
-pub fn finish_passkey_registration(
+/// Finish a passkey registration ceremony taken from its store. Any
+/// algorithm the ceremony offered is valid — the install token, not the
+/// passkey shape, dictates the admin DID.
+pub fn finish_passkey_registration<C: RegistrationCeremony>(
     webauthn: &RelyingParty,
     credential: &RegisterPublicKeyCredential,
-    state: &PasskeyRegistration,
+    taken: Taken<C>,
 ) -> Result<Passkey, AppError> {
     webauthn
-        .finish_passkey_registration(credential, state)
+        .finish_registration(taken, credential)
+        .result
         .map_err(|e| AppError::Authentication(format!("passkey registration failed: {e}")))
+}
+
+/// Finish the registration stored under `id` in `ks`
+/// ([`vti_passkey::store::finish_registration`]: taken atomically, so it
+/// finishes at most once).
+pub async fn finish_stored_registration(
+    webauthn: &RelyingParty,
+    ks: &vti_common::store::KeyspaceHandle,
+    id: &str,
+    credential: &RegisterPublicKeyCredential,
+) -> Result<Passkey, AppError> {
+    vti_passkey::store::finish_registration(webauthn, ks, id, credential)
+        .await
+        .map_err(ceremony_failure)
+}
+
+/// Finish the assertion ceremony stored under `id` in `ks`, as
+/// [`finish_stored_registration`] does a registration.
+pub async fn finish_stored_authentication(
+    webauthn: &RelyingParty,
+    ks: &vti_common::store::KeyspaceHandle,
+    id: &str,
+    credential: &PublicKeyCredential,
+) -> Result<vti_passkey::webauthn::AuthenticationResult, AppError> {
+    vti_passkey::store::finish_authentication(webauthn, ks, id, credential)
+        .await
+        .map_err(ceremony_failure)
+}
+
+/// A stored ceremony's failure as this service answers it: none open (never
+/// started, finished, lapsed) is `NotFound`; a response that did not verify
+/// is `Authentication`.
+pub fn ceremony_failure<S>(e: vti_passkey::store::CeremonyFailure<S>) -> AppError {
+    use vti_passkey::store::CeremonyFailure;
+    match e {
+        CeremonyFailure::Rejected { error, .. } => {
+            AppError::Authentication(format!("passkey verification failed: {error}"))
+        }
+        CeremonyFailure::Store(e) => e,
+        _ => AppError::NotFound("no passkey ceremony in progress with this id".into()),
+    }
 }
 
 /// Whether `passkey`'s credential id is already registered with this
@@ -178,8 +219,41 @@ pub fn passkey_did_key(passkey: &Passkey) -> Result<String, PasskeyDidError> {
     ))
 }
 
+/// The install's assertion challenge (`vtc/install/claim/passkey/start/0.1`
+/// item 4), parked at start for finish: issued before the credential it is
+/// for exists, so finish names the credential.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallAssertionChallenge {
+    challenge: Base64UrlData,
+    expires_at: u64,
+}
+
+impl InstallAssertionChallenge {
+    /// `challenge`, lapsing with the registration it goes with.
+    pub fn new(challenge: Vec<u8>) -> Self {
+        Self {
+            challenge: challenge.into(),
+            expires_at: crate::auth::session::now_epoch()
+                .saturating_add(vti_passkey::store::CEREMONY_TTL_SECS),
+        }
+    }
+}
+
+impl Ceremony for InstallAssertionChallenge {
+    fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+}
+
+impl ChallengeCeremony for InstallAssertionChallenge {
+    fn challenge(&self) -> &[u8] {
+        self.challenge.as_slice()
+    }
+}
+
 /// Verify `assertion` — one `navigator.credentials.get()` by `passkey` — over
-/// `challenge`, bytes this service issued at start
+/// the challenge this service issued at start, `taken` from its store
 /// (`vtc/install/claim/passkey/finish/0.1` item 6). Every check of a passkey
 /// authentication runs: `webauthn.get`, the challenge, the origin, the RP ID
 /// hash, user presence and verification, the credential offered being this
@@ -187,15 +261,14 @@ pub fn passkey_did_key(passkey: &Passkey) -> Result<String, PasskeyDidError> {
 pub fn verify_install_assertion(
     webauthn: &RelyingParty,
     passkey: &Passkey,
-    challenge: &[u8],
+    taken: Taken<InstallAssertionChallenge>,
     assertion: &serde_json::Value,
 ) -> Result<(), String> {
-    let (_, auth_state) = webauthn
-        .start_passkey_authentication_with_challenge(std::slice::from_ref(passkey), challenge);
     let credential: PublicKeyCredential = serde_json::from_value(assertion.clone())
         .map_err(|e| format!("webauthnAssertion does not parse: {e}"))?;
     webauthn
-        .finish_passkey_authentication(&credential, &auth_state)
+        .finish_authentication_over_challenge(taken, std::slice::from_ref(passkey), &credential)
+        .result
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -222,10 +295,10 @@ mod tests {
             .collect()
     }
 
-    /// ES256 and RS256 (what platform authenticators make), then EdDSA —
-    /// the list browsers have always been sent here.
+    /// ES256 (what platform authenticators make), then EdDSA. RS256 is no
+    /// longer offered.
     #[test]
-    fn a_session_registration_offers_es256_rs256_then_eddsa() {
+    fn a_session_registration_offers_es256_then_eddsa_and_not_rs256() {
         let (ccr, state) = start_passkey_registration(
             &webauthn(),
             Uuid::new_v4(),
@@ -233,7 +306,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(offered(&ccr), [ES256_ALG, -257, EDDSA_ALG]);
+        assert_eq!(offered(&ccr), [ES256_ALG, EDDSA_ALG]);
         assert_eq!(state.algorithms(), SESSION_ALGORITHMS);
     }
 

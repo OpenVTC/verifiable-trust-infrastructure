@@ -444,6 +444,9 @@ tempfile = { workspace = true, optional = true }
 qrcode = { workspace = true }
 
 [dev-dependencies]
+# `rp::ceremony::MemoryStore`, for tests finishing a ceremony whose state
+# they hold.
+vti-webauthn = { path = "../vti-webauthn", features = ["test-store"] }
 trust-tasks-rs = { workspace = true }
 # Signs ES256K holder signatures in tests; the service only verifies them,
 # through `vta_sdk::jws`.

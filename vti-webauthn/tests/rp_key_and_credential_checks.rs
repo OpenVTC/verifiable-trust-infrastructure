@@ -106,10 +106,7 @@ fn a_stored_small_order_key_loads_but_verifies_nothing() {
         forged[0] = 1; // R = the identity, S = 0
         a["response"]["signature"] = json!(B64.encode(forged));
         let cred: PublicKeyCredential = serde_json::from_value(a).unwrap();
-        assert!(
-            rp.finish_passkey_authentication(&cred, &state).is_err(),
-            "{what}"
-        );
+        assert!(common::finish_auth(&rp, &cred, &state).is_err(), "{what}");
     }
 }
 
@@ -189,7 +186,7 @@ fn a_stored_zero_padded_rsa_key_verifies_and_round_trips() {
     let rp = rp();
     let (_, state) = rp.start_passkey_authentication_with_challenge(&[pk], &challenge);
     let cred: PublicKeyCredential = serde_json::from_value(g["assertion"].clone()).unwrap();
-    rp.finish_passkey_authentication(&cred, &state).unwrap();
+    common::finish_auth(&rp, &cred, &state).unwrap();
 }
 
 /// A stored RSA key outside the size range loads as unknown and verifies
@@ -222,7 +219,7 @@ fn two_allowed_credentials_under_one_id_are_ambiguous() {
         let a = assertion(key, &id, rcr.public_key.challenge.as_slice(), &Shape::get());
         let cred: PublicKeyCredential = serde_json::from_value(a).unwrap();
         assert_eq!(
-            rp.finish_passkey_authentication(&cred, &state).unwrap_err(),
+            common::finish_auth(&rp, &cred, &state).unwrap_err(),
             WebauthnError::AmbiguousCredential
         );
     }

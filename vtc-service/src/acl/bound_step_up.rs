@@ -80,7 +80,9 @@ use tracing::{info, warn};
 use vtc_audit::{AuditEvent, OperationStepUpApprovedData, OperationStepUpData};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
+use vti_passkey::store::KeyspaceCeremonies;
 use vti_passkey::store::{get_passkey_user_by_cred, get_passkey_user_by_did, store_passkey_user};
+use vti_passkey::webauthn::ceremony::{self, AuthenticationCeremony, Ceremony, TakeError, Taken};
 use vti_passkey::webauthn::{Passkey, PasskeyAuthentication, PublicKeyCredential};
 use vti_specs::auth::step_up::approve_request::v0_5 as approve_request;
 use vti_specs::auth::step_up::approve_response::v0_7 as approve_response;
@@ -366,6 +368,41 @@ async fn take<T: serde::de::DeserializeOwned>(
         .map(|raw| serde_json::from_slice(&raw))
         .transpose()
         .map_err(|e| AppError::Internal(format!("step-up mark does not parse: {e}")))
+}
+
+impl Ceremony for PendingMark {
+    fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+}
+
+impl AuthenticationCeremony for PendingMark {
+    fn authentication(&self) -> Option<&PasskeyAuthentication> {
+        self.auth_state.as_ref()
+    }
+}
+
+/// Take the parked ceremony for `challenge`: one atomic read-and-delete
+/// (single use, VTI-SES-001–004), then its expiry. The relying party
+/// finishes only a mark taken so.
+async fn take_pending(
+    ks: &KeyspaceHandle,
+    challenge: &str,
+) -> Result<Taken<PendingMark>, ApproveError> {
+    match ceremony::take::<PendingMark, _>(
+        &KeyspaceCeremonies(ks),
+        pending_key(challenge).as_bytes(),
+    )
+    .await
+    {
+        Ok(taken) => Ok(taken),
+        Err(TakeError::Expired) => Err(ApproveError::ChallengeExpired),
+        Err(TakeError::Store(e)) => Err(ApproveError::Internal(e)),
+        Err(TakeError::Unreadable(e)) => Err(ApproveError::Internal(AppError::Internal(format!(
+            "step-up mark does not parse: {e}"
+        )))),
+        Err(_) => Err(ApproveError::ChallengeUnknown),
+    }
 }
 
 fn pending_key(challenge: &str) -> String {
@@ -1016,17 +1053,12 @@ pub async fn approve(
 ) -> Result<Approved, ApproveError> {
     let ks = &state.step_up_marks_ks;
     let challenge = payload.challenge.to_string();
-    let key = pending_key(&challenge);
     // Taken atomically: an unsigned answer carries no proof, so its `id` is
     // the sender's to choose and the spine's replay cache cannot stop two
     // concurrent copies of one assertion. Only one of them may find the
     // ceremony, or a second mark could be recorded after the first is spent.
-    let Some(pending) = take::<PendingMark>(ks, key).await? else {
-        return Err(ApproveError::ChallengeUnknown);
-    };
-    if now_epoch() >= pending.expires_at {
-        return Err(ApproveError::ChallengeExpired);
-    }
+    let taken = take_pending(ks, &challenge).await?;
+    let pending = taken.record();
     // A bound step-up is for the operation's actor, and it has no session: a
     // response naming either a different subject or a session answers a request
     // this service did not make.
@@ -1060,16 +1092,17 @@ pub async fn approve(
     // `webauthn` was not among what this step-up accepted (the subject holds
     // only approvers, or the community no relying party): approve-response 0.7
     // consumer item 1, a kind not listed in `accepts` is `noGate`.
-    let Some(auth_state) = pending.auth_state.as_ref() else {
+    if pending.auth_state.is_none() {
         return Err(ApproveError::NoGate);
-    };
+    }
     let credential = public_key_credential(assertion)?;
 
     let webauthn = state.webauthn.as_ref().ok_or_else(|| {
         ApproveError::Internal(AppError::Internal("WebAuthn not configured".into()))
     })?;
-    let result = webauthn
-        .finish_passkey_authentication(&credential, auth_state)
+    let done = webauthn.finish_authentication(taken, &credential);
+    let pending = done.record;
+    let result = done.result
         .map_err(|e| {
             warn!(admin = %pending.admin_did, error = %e, "operation-bound step-up assertion did not verify");
             ApproveError::AssertionInvalid(assertion_reason(&e))
@@ -1210,12 +1243,8 @@ pub async fn approve_with_statement(
     statement: &Value,
 ) -> Result<Approved, ApproveError> {
     let ks = &state.step_up_marks_ks;
-    let Some(pending) = take::<PendingMark>(ks, pending_key(challenge)).await? else {
-        return Err(ApproveError::ChallengeUnknown);
-    };
-    if now_epoch() >= pending.expires_at {
-        return Err(ApproveError::ChallengeExpired);
-    }
+    // No passkey is verified here, so the mark is given up as taken.
+    let pending = take_pending(ks, challenge).await?.into_record();
     if subject != pending.admin_did || session_id_present {
         return Err(ApproveError::SubjectMismatch);
     }
@@ -1287,8 +1316,14 @@ pub async fn approve_with_statement(
 }
 
 /// approve-response 0.7's `assertionInvalid` `details.reason` for a relying-party
-/// verification failure. The enum is closed, so a failure with no reason of
-/// its own is reported as the signature not verifying.
+/// verification failure. The enum is closed — it is the task's declared
+/// `detailsSchema`, part of the wire contract — so a failure with no reason of
+/// its own is reported as the signature not verifying. That includes
+/// [`WebauthnError::AmbiguousCredential`] (two allowed credentials under the
+/// presented id, which §7.1 step 26 keeps from arising): it has no value of
+/// its own in the enum, and the precise error is logged where this is called.
+///
+/// [`WebauthnError::AmbiguousCredential`]: vti_passkey::webauthn::WebauthnError::AmbiguousCredential
 fn assertion_reason(e: &vti_passkey::webauthn::WebauthnError) -> &'static str {
     use vti_passkey::webauthn::WebauthnError as E;
     match e {
@@ -1369,9 +1404,6 @@ pub(crate) async fn verify_assertion_over_challenge(
     if passkeys.is_empty() {
         return Err("noPasskey");
     }
-    let (_, auth_state) =
-        webauthn.start_passkey_authentication_with_challenge(&passkeys, challenge);
-
     let r = &assertion["response"];
     let mut response = json!({
         "authenticatorData": r["authenticatorData"],
@@ -1389,8 +1421,13 @@ pub(crate) async fn verify_assertion_over_challenge(
         "extensions": {},
     }))
     .map_err(|_| "unparseable")?;
+    // Not a ceremony this relying party parked: the challenge is the
+    // decision's own (task-consent/decision/0.2), and its single use is the
+    // decision slot's — `admin_actions::decide` verifies this under the
+    // action lock and records the slot decided, so the same decision (and
+    // the assertion inside it) is never accepted twice.
     let result = webauthn
-        .finish_passkey_authentication(&credential, &auth_state)
+        .verify_assertion_over_external_challenge(&passkeys, challenge, &credential)
         .map_err(|e| {
             warn!(%did, error = %e, "decision evidence assertion did not verify");
             "verificationFailed"

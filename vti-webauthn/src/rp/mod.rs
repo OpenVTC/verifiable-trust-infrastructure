@@ -3,14 +3,19 @@
 //! produce and check.
 //!
 //! ```text
-//! start_passkey_registration   → CreationChallengeResponse (to the browser) + PasskeyRegistration (kept)
-//! finish_passkey_registration  ← RegisterPublicKeyCredential               → Passkey (stored)
-//! start_passkey_authentication → RequestChallengeResponse  (to the browser) + PasskeyAuthentication (kept)
-//! finish_passkey_authentication← PublicKeyCredential                       → AuthenticationResult
+//! start_passkey_registration   → CreationChallengeResponse (to the browser) + PasskeyRegistration (parked)
+//! ceremony::take               ← the host's store                          → Taken<record>
+//! finish_registration          ← Taken + RegisterPublicKeyCredential       → Passkey (stored)
+//! start_passkey_authentication → RequestChallengeResponse  (to the browser) + PasskeyAuthentication (parked)
+//! ceremony::take               ← the host's store                          → Taken<record>
+//! finish_authentication        ← Taken + PublicKeyCredential               → AuthenticationResult
 //! ```
 //!
 //! Credential algorithms: EdDSA over Ed25519 (COSE -8), ES256 (-7), RS256
-//! (-257), verified with aws-lc-rs. Every ceremony requires user
+//! (-257), verified with aws-lc-rs. RS256 is verified for credentials
+//! already registered but offered to none: [`DEFAULT_ALGORITHMS`] are ES256
+//! and EdDSA, and a registration finishes only with an algorithm its
+//! ceremony offered. Every ceremony requires user
 //! verification by default. Attestation is requested as `"none"` and there
 //! are no trust anchors: `none` is accepted, `packed` self-attestation is
 //! verified, a statement with a certificate chain (`packed` x5c, `fido-u2f`,
@@ -39,10 +44,30 @@
 //! over `authenticatorData ‖ SHA-256(clientDataJSON)`; the signature
 //! counter advanced (unless the authenticator keeps none: both zero).
 //!
+//! ## Attestation
+//!
+//! Verification of attestation certificate chains against trust anchors
+//! (FIDO Metadata Service roots) is not done. It plugs in at one place:
+//! `attestation::verify`, called by the registration finish after every
+//! other check, which receives the parsed statement, the authenticator data
+//! and the client-data hash and returns what is recorded on the credential.
+//! The formats with an `x5c` chain are where the chain would be built and
+//! checked against configured anchors — anchors the [`RelyingParty`] would
+//! carry — with the recorded attestation then naming the verified chain.
+//! Nothing outside that function decides what an attestation proves.
+//!
+//! ## Single use, enforced
+//!
+//! A finish takes its state only as a [`ceremony::Taken`], which only
+//! [`ceremony::take`] produces: an atomic read-and-delete from the host's
+//! [`ceremony::CeremonyStore`], then the expiry check. A ceremony cannot be
+//! finished from a copy still stored, and of two concurrent finishes exactly
+//! one gets the state. The one exception is
+//! [`RelyingParty::verify_assertion_over_external_challenge`], for a
+//! challenge a protocol fixes and whose record the caller consumes.
+//!
 //! ## What the caller must do
 //!
-//! - **Single use of a challenge**: a state must be taken from storage
-//!   exactly once (read and delete atomically).
 //! - **Credential-id uniqueness (§7.1 step 26)**: before storing a
 //!   registered credential, refuse it if its id is already registered —
 //!   with any user, in any store holding credentials of this relying party.
@@ -62,6 +87,7 @@ mod attestation;
 mod authenticator_data;
 mod base64url;
 mod cbor;
+pub mod ceremony;
 mod client_data;
 mod cose;
 mod credential;
@@ -104,8 +130,9 @@ pub const CEREMONY_TIMEOUT_MS: u32 = 300_000;
 pub const CHALLENGE_LEN: usize = 32;
 
 /// The algorithms [`RelyingParty::start_passkey_registration`] offers:
-/// ES256, then RS256.
-pub const DEFAULT_ALGORITHMS: [CoseAlgorithm; 2] = [CoseAlgorithm::Es256, CoseAlgorithm::Rs256];
+/// ES256, then EdDSA. RS256 is not offered to new credentials; a stored
+/// RS256 credential still authenticates.
+pub const DEFAULT_ALGORITHMS: [CoseAlgorithm; 2] = [CoseAlgorithm::Es256, CoseAlgorithm::EdDsa];
 
 /// The largest assertion signature accepted (RSA-8192 is 1024 bytes).
 pub const MAX_SIGNATURE_LEN: usize = 1024;
@@ -261,9 +288,20 @@ impl RelyingParty {
         ))
     }
 
-    /// Finish a registration (WebAuthn L3 §7.1): the new credential's record
-    /// to store.
-    pub fn finish_passkey_registration(
+    /// Finish the registration taken from its store (WebAuthn L3 §7.1): the
+    /// new credential's record to store. The ceremony is spent whatever the
+    /// outcome.
+    pub fn finish_registration<C: ceremony::RegistrationCeremony>(
+        &self,
+        taken: ceremony::Taken<C>,
+        reg: &RegisterPublicKeyCredential,
+    ) -> ceremony::Finished<C, Passkey> {
+        let record = taken.into_record();
+        let result = self.finish_passkey_registration(reg, record.registration());
+        ceremony::Finished { record, result }
+    }
+
+    pub(crate) fn finish_passkey_registration(
         &self,
         reg: &RegisterPublicKeyCredential,
         state: &PasskeyRegistration,
@@ -327,16 +365,72 @@ impl RelyingParty {
         Ok(self.authentication_over(credentials, challenge))
     }
 
-    /// Start an authentication over a `challenge` the caller chose — for a
-    /// challenge that is itself a digest of what is being approved, or one
-    /// handed out before the credentials were known. The caller is
-    /// responsible for its freshness and single use.
+    /// Start an authentication over a `challenge` the caller chose — one
+    /// handed out before the credentials were known. Park the state like
+    /// any other; [`Self::finish_authentication`] takes it.
     pub fn start_passkey_authentication_with_challenge(
         &self,
         credentials: &[Passkey],
         challenge: &[u8],
     ) -> (RequestChallengeResponse, PasskeyAuthentication) {
         self.authentication_over(credentials, challenge.to_vec().into())
+    }
+
+    /// Finish the authentication taken from its store (WebAuthn L3 §7.2).
+    /// On success, apply the result to the stored record with
+    /// [`Passkey::update_credential`] and write it back when
+    /// [`AuthenticationResult::needs_update`]. The ceremony is spent
+    /// whatever the outcome; a record holding no authentication state
+    /// ([`ceremony::AuthenticationCeremony::authentication`] is `None`) is
+    /// refused ([`WebauthnError::NoAuthenticationState`]).
+    pub fn finish_authentication<C: ceremony::AuthenticationCeremony>(
+        &self,
+        taken: ceremony::Taken<C>,
+        cred: &PublicKeyCredential,
+    ) -> ceremony::Finished<C, AuthenticationResult> {
+        let record = taken.into_record();
+        let result = match record.authentication() {
+            Some(state) => self.finish_passkey_authentication(cred, state),
+            None => Err(WebauthnError::NoAuthenticationState),
+        };
+        ceremony::Finished { record, result }
+    }
+
+    /// Finish an authentication whose challenge was taken from its store
+    /// and whose credentials are known only now — a challenge handed out
+    /// before the user was. Any of `credentials` may answer; user
+    /// verification is required.
+    pub fn finish_authentication_over_challenge<C: ceremony::ChallengeCeremony>(
+        &self,
+        taken: ceremony::Taken<C>,
+        credentials: &[Passkey],
+        cred: &PublicKeyCredential,
+    ) -> ceremony::Finished<C, AuthenticationResult> {
+        let record = taken.into_record();
+        let (_, state) = self.authentication_over(credentials, record.challenge().to_vec().into());
+        let result = self.finish_passkey_authentication(cred, &state);
+        ceremony::Finished { record, result }
+    }
+
+    /// Verify an assertion over a `challenge` this relying party did not
+    /// mint and keeps no state for: one a protocol fixes to bytes of its own
+    /// record (task-consent decision 0.2's `webauthn` evidence signs the
+    /// decision's challenge). Any of `credentials` may answer; user
+    /// verification is required.
+    ///
+    /// **Single use is the caller's**: nothing here spends the challenge.
+    /// Use it only where the record the challenge belongs to is itself
+    /// consumed by the answer (a decision slot decided once); for a
+    /// challenge the host minted and stores, park it and use
+    /// [`Self::finish_authentication_over_challenge`].
+    pub fn verify_assertion_over_external_challenge(
+        &self,
+        credentials: &[Passkey],
+        challenge: &[u8],
+        cred: &PublicKeyCredential,
+    ) -> Result<AuthenticationResult, WebauthnError> {
+        let (_, state) = self.authentication_over(credentials, challenge.to_vec().into());
+        self.finish_passkey_authentication(cred, &state)
     }
 
     fn authentication_over(
@@ -373,10 +467,7 @@ impl RelyingParty {
         )
     }
 
-    /// Finish an authentication (WebAuthn L3 §7.2). On success, apply the
-    /// result to the stored record with [`Passkey::update_credential`] and
-    /// write it back when [`AuthenticationResult::needs_update`].
-    pub fn finish_passkey_authentication(
+    pub(crate) fn finish_passkey_authentication(
         &self,
         cred: &PublicKeyCredential,
         state: &PasskeyAuthentication,

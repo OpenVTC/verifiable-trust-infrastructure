@@ -10,9 +10,10 @@
 //!    flat schema ([`EnrollPasskeyChallengeResponse`]).
 //! 2. [`finish_enrollment`] — wallet returns the WebAuthn
 //!    registration response + the ceremony id. The VTA:
-//!    - looks up + consumes the ceremony state,
+//!    - takes the ceremony record (one atomic read-and-delete, then its
+//!      expiry; the relying party finishes only a record taken so),
 //!    - validates the DID matches,
-//!    - calls the relying party's `finish_passkey_registration` to verify
+//!    - calls the relying party's `finish_registration` to verify
 //!      the attestation against the stored challenge,
 //!    - re-parses the `authenticatorData` to extract the COSE
 //!      public key and re-derives the Multikey **independently** so
@@ -52,6 +53,8 @@ use vta_sdk::protocols::did_management::passkey_vms::{
     EnrollPasskeyChallengeResponse, EnrollPasskeySubmitBody, EnrollPasskeySubmitResponse,
     ListPasskeyVmsResponse, PasskeyVerificationMethod as ApiVerificationMethod,
 };
+use vti_passkey::store::KeyspaceCeremonies;
+use vti_passkey::webauthn::ceremony::{self, Ceremony, RegistrationCeremony, TakeError, Taken};
 use vti_passkey::webauthn::{AuthenticatorAttestationResponseRaw, PUBLIC_KEY};
 use vti_passkey::{
     AuthenticatorName, PasskeyRegistration, RegisterPublicKeyCredential, build_webauthn,
@@ -82,8 +85,9 @@ pub use multikey::{
 const CEREMONY_TTL_SECONDS: u64 = 300;
 
 /// Persisted ceremony record, keyed by ceremony id. Atomic-take
-/// semantics: [`take_ceremony`] reads then deletes — concurrent
-/// finish attempts can't both pass.
+/// semantics: [`take_ceremony`] reads and deletes in one step, and the
+/// relying party finishes only a record taken so — concurrent finish
+/// attempts can't both pass, and none can follow.
 #[derive(Debug, Serialize, Deserialize)]
 struct CeremonyState {
     did: String,
@@ -108,25 +112,33 @@ async fn put_ceremony(
         .map_err(|e| PasskeyVmError::Persistence(format!("put ceremony: {e}")))
 }
 
+impl Ceremony for CeremonyState {
+    fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+}
+
+impl RegistrationCeremony for CeremonyState {
+    fn registration(&self) -> &PasskeyRegistration {
+        &self.registration
+    }
+}
+
 async fn take_ceremony(
     ks: &KeyspaceHandle,
     id: &str,
-) -> Result<Option<CeremonyState>, PasskeyVmError> {
+) -> Result<Taken<CeremonyState>, PasskeyVmError> {
     // One read-and-delete, so of two concurrent finishes exactly one gets
-    // the ceremony: its challenge is single-use.
-    let Some(raw) = ks
-        .take_raw(ceremony_key(id))
-        .await
-        .map_err(|e| PasskeyVmError::Persistence(format!("take ceremony: {e}")))?
-    else {
-        return Ok(None);
-    };
-    match serde_json::from_slice(&raw) {
-        Ok(state) => Ok(Some(state)),
-        Err(e) => {
+    // the ceremony: its challenge is single-use. A lapsed record is gone
+    // all the same.
+    match ceremony::take(&KeyspaceCeremonies(ks), ceremony_key(id).as_bytes()).await {
+        Ok(taken) => Ok(taken),
+        Err(TakeError::Store(e)) => Err(PasskeyVmError::Persistence(format!("take ceremony: {e}"))),
+        Err(TakeError::Unreadable(e)) => {
             tracing::warn!(error = %e, "discarding an unreadable passkey-VM ceremony");
-            Ok(None)
+            Err(PasskeyVmError::UnknownCeremony)
         }
+        Err(_) => Err(PasskeyVmError::UnknownCeremony),
     }
 }
 
@@ -268,22 +280,18 @@ pub async fn finish_enrollment(
         .map_err(|_| PasskeyVmError::DidNotFound)?;
 
     // 1. Take ceremony state (atomic).
-    let state = take_ceremony(passkey_vms_ks, &body.ceremony_id)
-        .await?
-        .ok_or(PasskeyVmError::UnknownCeremony)?;
-    if state.expires_at < now_seconds() {
-        return Err(PasskeyVmError::UnknownCeremony);
-    }
-    if state.did != body.did {
+    let taken = take_ceremony(passkey_vms_ks, &body.ceremony_id).await?;
+    if taken.record().did != body.did {
         return Err(PasskeyVmError::CeremonyDidMismatch);
     }
-    let effective_label = body.label.clone().or_else(|| state.label.clone());
+    let effective_label = body.label.clone().or_else(|| taken.record().label.clone());
 
     // 2. Reconstruct the WebAuthn `RegisterPublicKeyCredential` from
     //    the wallet's flat fields, then drive the relying party's finish.
     let cred = build_register_public_key_credential(&body)?;
     let passkey = webauthn
-        .finish_passkey_registration(&cred, &state.registration)
+        .finish_registration(taken, &cred)
+        .result
         .map_err(|e| PasskeyVmError::WebauthnFinishFailed(e.to_string()))?;
 
     // 3. The VM is built from the *verified* credential alone. Everything
@@ -775,7 +783,13 @@ mod tests {
             label: None,
         };
         let cred = build_register_public_key_credential(&body).unwrap();
-        let passkey = rp.finish_passkey_registration(&cred, &state).unwrap();
+        let passkey = rp
+            .finish_registration(
+                vti_passkey::webauthn::ceremony::MemoryStore::taken(&state),
+                &cred,
+            )
+            .result
+            .unwrap();
         (body, passkey)
     }
 
@@ -882,6 +896,127 @@ mod tests {
             "publicKeyMultibase": "zNotRealButUnused",
             "webauthnCredentialId": credential_id_b64,
         })
+    }
+
+    fn temp_ceremony_ks() -> (Store, KeyspaceHandle, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(&StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .expect("store open");
+        let ks = store
+            .keyspace(crate::keyspaces::PASSKEY_VMS)
+            .expect("passkey_vms keyspace");
+        (store, ks, dir)
+    }
+
+    async fn parked_ceremony(ks: &KeyspaceHandle, id: &str) {
+        let rp = build_webauthn(RP_ORIGIN).unwrap();
+        let (_, registration) = start_passkey_registration(
+            &rp,
+            uuid::Uuid::new_v4(),
+            &AuthenticatorName::for_did("did:webvh:x:vta.example.com"),
+            None,
+        )
+        .unwrap();
+        put_ceremony(
+            ks,
+            id,
+            &CeremonyState {
+                did: "did:webvh:x:vta.example.com".into(),
+                registration,
+                expires_at: now_seconds() + CEREMONY_TTL_SECONDS,
+                label: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A ceremony is taken once: a replayed finish finds none.
+    #[tokio::test]
+    async fn a_taken_ceremony_cannot_be_taken_again() {
+        let (_store, ks, _dir) = temp_ceremony_ks();
+        parked_ceremony(&ks, "c1").await;
+        assert!(take_ceremony(&ks, "c1").await.is_ok());
+        assert!(matches!(
+            take_ceremony(&ks, "c1").await,
+            Err(PasskeyVmError::UnknownCeremony)
+        ));
+    }
+
+    /// Two finishes racing for one ceremony: exactly one gets it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn of_concurrent_takes_exactly_one_succeeds() {
+        let (_store, ks, _dir) = temp_ceremony_ks();
+        parked_ceremony(&ks, "c2").await;
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let (ks, barrier) = (ks.clone(), barrier.clone());
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    take_ceremony(&ks, "c2").await.is_ok()
+                })
+            })
+            .collect();
+        let mut ok = 0;
+        for t in tasks {
+            ok += usize::from(t.await.unwrap());
+        }
+        assert_eq!(ok, 1);
+    }
+
+    /// A lapsed ceremony is refused (and gone).
+    #[tokio::test]
+    async fn a_lapsed_ceremony_is_refused() {
+        let (_store, ks, _dir) = temp_ceremony_ks();
+        let rp = build_webauthn(RP_ORIGIN).unwrap();
+        let (_, registration) = start_passkey_registration(
+            &rp,
+            uuid::Uuid::new_v4(),
+            &AuthenticatorName::for_did("did:webvh:x:vta.example.com"),
+            None,
+        )
+        .unwrap();
+        put_ceremony(
+            &ks,
+            "c3",
+            &CeremonyState {
+                did: "d".into(),
+                registration,
+                expires_at: 1,
+                label: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            take_ceremony(&ks, "c3").await,
+            Err(PasskeyVmError::UnknownCeremony)
+        ));
+        assert!(ks.get_raw(ceremony_key("c3")).await.unwrap().is_none());
+    }
+
+    /// The VTA offers ES256 then EdDSA — never RS256, which a passkey VM
+    /// could not be published as anyway.
+    #[test]
+    fn enrolment_offers_es256_then_eddsa() {
+        let rp = build_webauthn(RP_ORIGIN).unwrap();
+        let (ccr, _) = start_passkey_registration(
+            &rp,
+            uuid::Uuid::new_v4(),
+            &AuthenticatorName::for_did("did:webvh:x:vta.example.com"),
+            None,
+        )
+        .unwrap();
+        let algs: Vec<i64> = ccr
+            .public_key
+            .pub_key_cred_params
+            .iter()
+            .map(|p| p.alg)
+            .collect();
+        assert_eq!(algs, vec![-7, -8]);
     }
 
     #[tokio::test]

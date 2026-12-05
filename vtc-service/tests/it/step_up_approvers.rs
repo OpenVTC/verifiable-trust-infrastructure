@@ -580,8 +580,12 @@ async fn enrol_session_passkey(
     )
     .unwrap();
     let (cred, _) = authenticator.register(&ccr, RP_ORIGIN);
-    let passkey =
-        vtc_service::webauthn::finish_passkey_registration(&webauthn, &cred, &reg).unwrap();
+    let passkey = vtc_service::webauthn::finish_passkey_registration(
+        &webauthn,
+        &cred,
+        vti_passkey::webauthn::ceremony::MemoryStore::taken(&reg),
+    )
+    .unwrap();
     let hex_id = hex::encode(<_ as AsRef<[u8]>>::as_ref(passkey.cred_id()));
     store_passkey_user(
         &vtc.state.passkey_ks,

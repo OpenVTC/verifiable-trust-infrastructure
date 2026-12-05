@@ -104,8 +104,12 @@ async fn enrol_passkey(fix: &mut Fixture, did: &str) {
     )
     .unwrap();
     let (cred, _) = fix.authenticator.register(&ccr, RP_ORIGIN);
-    let passkey =
-        vtc_service::webauthn::finish_passkey_registration(&webauthn, &cred, &reg_state).unwrap();
+    let passkey = vtc_service::webauthn::finish_passkey_registration(
+        &webauthn,
+        &cred,
+        vti_passkey::webauthn::ceremony::MemoryStore::taken(&reg_state),
+    )
+    .unwrap();
     let cred_hex = hex::encode(<_ as AsRef<[u8]>>::as_ref(passkey.cred_id()));
     let ks = &fix.vtc.state.passkey_ks;
     store_passkey_user(

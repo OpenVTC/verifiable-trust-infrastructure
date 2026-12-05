@@ -70,9 +70,12 @@ impl Gesturer {
         )
         .unwrap();
         let (cred, _) = self.authenticator.register(&ccr, &origin);
-        let passkey =
-            vtc_service::webauthn::finish_passkey_registration(&webauthn, &cred, &reg_state)
-                .unwrap();
+        let passkey = vtc_service::webauthn::finish_passkey_registration(
+            &webauthn,
+            &cred,
+            vti_passkey::webauthn::ceremony::MemoryStore::taken(&reg_state),
+        )
+        .unwrap();
         let cred_hex = hex::encode(<_ as AsRef<[u8]>>::as_ref(passkey.cred_id()));
         let ks = &vtc.state.passkey_ks;
         store_passkey_user(
