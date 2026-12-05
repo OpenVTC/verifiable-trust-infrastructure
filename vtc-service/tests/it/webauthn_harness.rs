@@ -50,7 +50,7 @@ fn register_then_authenticate_completes_end_to_end() {
     let passkey = finish_passkey_registration(
         &webauthn,
         &register_cred,
-        vti_passkey::webauthn::ceremony::MemoryStore::taken(&reg_state),
+        vti_webauthn::rp::ceremony::MemoryStore::taken(&reg_state),
     )
     .expect("finish_passkey_registration");
 
@@ -86,7 +86,7 @@ fn register_then_authenticate_completes_end_to_end() {
 
     let _auth_result = webauthn
         .finish_authentication(
-            vti_passkey::webauthn::ceremony::MemoryStore::taken(&auth_state),
+            vti_webauthn::rp::ceremony::MemoryStore::taken(&auth_state),
             &auth_cred,
         )
         .result
@@ -113,7 +113,7 @@ fn second_authenticate_increments_sign_count() {
     let passkey = finish_passkey_registration(
         &webauthn,
         &register_cred,
-        vti_passkey::webauthn::ceremony::MemoryStore::taken(&reg_state),
+        vti_webauthn::rp::ceremony::MemoryStore::taken(&reg_state),
     )
     .unwrap();
 
@@ -124,7 +124,7 @@ fn second_authenticate_increments_sign_count() {
     let auth1 = authenticator.authenticate(&rcr1, RP_ORIGIN);
     let result1 = webauthn
         .finish_authentication(
-            vti_passkey::webauthn::ceremony::MemoryStore::taken(&state1),
+            vti_webauthn::rp::ceremony::MemoryStore::taken(&state1),
             &auth1,
         )
         .result
@@ -139,7 +139,7 @@ fn second_authenticate_increments_sign_count() {
     let auth2 = authenticator.authenticate(&rcr2, RP_ORIGIN);
     let result2 = webauthn
         .finish_authentication(
-            vti_passkey::webauthn::ceremony::MemoryStore::taken(&state2),
+            vti_webauthn::rp::ceremony::MemoryStore::taken(&state2),
             &auth2,
         )
         .result
