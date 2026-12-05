@@ -66,7 +66,7 @@ fn text(v: &Value) -> String {
 }
 
 /// Print the response as JSON under `--json`; answers whether it did.
-fn json_out<T: serde::Serialize>(response: &T) -> Result<bool, Box<dyn std::error::Error>> {
+fn print_json_if_requested<T: serde::Serialize>(response: &T) -> Result<bool, Box<dyn std::error::Error>> {
     if is_json_output() {
         print_json(response)?;
         return Ok(true);
@@ -96,7 +96,7 @@ pub async fn cmd_grants_list(
     let response = client
         .hcp_grants_list(&payload("hcp/grants/list", Value::Object(p))?)
         .await?;
-    if json_out(&response)? {
+    if print_json_if_requested(&response)? {
         return Ok(());
     }
     let response = serde_json::to_value(response)?;
@@ -127,7 +127,7 @@ pub async fn cmd_grants_revoke(client: &VtaClient, grant_id: &str) -> CmdResult 
             json!({ "grantId": grant_id }),
         )?)
         .await?;
-    if json_out(&response)? {
+    if print_json_if_requested(&response)? {
         return Ok(());
     }
     println!("{GREEN}Revoked{RESET} {grant_id}");
@@ -177,7 +177,7 @@ pub async fn cmd_audit_read(
     let response = client
         .hcp_audit_read(&payload("hcp/audit/read", Value::Object(p))?)
         .await?;
-    if json_out(&response)? {
+    if print_json_if_requested(&response)? {
         return Ok(());
     }
     let response = serde_json::to_value(response)?;
@@ -214,7 +214,7 @@ pub async fn cmd_disclosures_summary(client: &VtaClient, filter: ReadFilter) -> 
             Value::Object(filter.into_map()),
         )?)
         .await?;
-    if json_out(&response)? {
+    if print_json_if_requested(&response)? {
         return Ok(());
     }
     let response = serde_json::to_value(response)?;
@@ -246,7 +246,7 @@ pub async fn cmd_directives_list(client: &VtaClient) -> CmdResult {
     let response = client
         .hcp_directives_list(&payload("hcp/directives/list", json!({}))?)
         .await?;
-    if json_out(&response)? {
+    if print_json_if_requested(&response)? {
         return Ok(());
     }
     let response = serde_json::to_value(response)?;
@@ -278,7 +278,7 @@ pub async fn cmd_directives_remove(client: &VtaClient, directive_id: &str) -> Cm
     let response = client
         .idempotent(|| client.hcp_directives_remove(&request))
         .await?;
-    if json_out(&response)? {
+    if print_json_if_requested(&response)? {
         return Ok(());
     }
     println!("{GREEN}Removed{RESET} {directive_id}");
@@ -298,7 +298,7 @@ pub async fn cmd_rules_set(
     put_list(&mut p, "requires", requires);
     let request = payload("hcp/rules/set", Value::Object(p))?;
     let response = client.idempotent(|| client.hcp_rules_set(&request)).await?;
-    if json_out(&response)? {
+    if print_json_if_requested(&response)? {
         return Ok(());
     }
     let response = serde_json::to_value(response)?;
@@ -314,7 +314,7 @@ pub async fn cmd_rules_list(client: &VtaClient) -> CmdResult {
     let response = client
         .hcp_rules_list(&payload("hcp/rules/list", json!({}))?)
         .await?;
-    if json_out(&response)? {
+    if print_json_if_requested(&response)? {
         return Ok(());
     }
     let response = serde_json::to_value(response)?;
@@ -353,7 +353,7 @@ pub async fn cmd_rules_remove(client: &VtaClient, rule_id: &str) -> CmdResult {
     let response = client
         .idempotent(|| client.hcp_rules_remove(&request))
         .await?;
-    if json_out(&response)? {
+    if print_json_if_requested(&response)? {
         return Ok(());
     }
     println!("{GREEN}Removed{RESET} {rule_id}");
@@ -445,7 +445,7 @@ pub async fn cmd_entry_change(
             )?
         }
     };
-    if json_out(&response)? {
+    if print_json_if_requested(&response)? {
         return Ok(());
     }
     if response["hardDeleted"].as_bool() == Some(true) {
@@ -532,7 +532,7 @@ pub async fn cmd_export(client: &VtaClient, out: &Path, options: ExportOptions) 
         "bytes": bytes.len(),
         "chunked": chunked,
     });
-    if json_out(&summary)? {
+    if print_json_if_requested(&summary)? {
         return Ok(());
     }
     println!(
@@ -577,7 +577,7 @@ pub async fn cmd_import(
         let request = payload("hcp/import", Value::Object(p))?;
         client.idempotent(|| client.hcp_import(&request)).await?
     };
-    if json_out(&response)? {
+    if print_json_if_requested(&response)? {
         return Ok(());
     }
     let response = serde_json::to_value(response)?;
@@ -616,7 +616,7 @@ pub async fn cmd_context_sources_get(client: &VtaClient) -> CmdResult {
     let response = client
         .hcp_context_sources_get(&payload("hcp/context-sources/get", json!({}))?)
         .await?;
-    if json_out(&response)? {
+    if print_json_if_requested(&response)? {
         return Ok(());
     }
     print_sources(&serde_json::to_value(response)?);
@@ -656,7 +656,7 @@ pub async fn cmd_context_sources_set(
     let response = client
         .idempotent(|| client.hcp_context_sources_set(&request))
         .await?;
-    if json_out(&response)? {
+    if print_json_if_requested(&response)? {
         return Ok(());
     }
     let response = serde_json::to_value(response)?;
