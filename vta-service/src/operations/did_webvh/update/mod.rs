@@ -135,6 +135,14 @@ mod tests {
     }
 
     #[test]
+    fn invalid_parameter_maps_to_400() {
+        assert_eq!(
+            status_of(UpdateDidWebvhError::InvalidParameter("x".into())),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
     fn library_maps_to_500() {
         assert_eq!(
             status_of(UpdateDidWebvhError::Library("x".into())),
@@ -699,12 +707,13 @@ mod pre_rotation_e2e_tests {
 
     use super::state::state_from_jsonl;
     use super::{
-        RotateDidWebvhKeysOptions, UpdateDidWebvhOptions, plan_did_webvh_update,
-        rotate_did_webvh_keys, update_did_webvh,
+        RotateDidWebvhKeysOptions, UpdateDidWebvhError, UpdateDidWebvhOptions,
+        plan_did_webvh_update, rotate_did_webvh_keys, update_did_webvh,
     };
     use crate::auth::AuthClaims;
     use crate::config::AppConfig;
     use crate::didcomm_bridge::DIDCommBridge;
+    use crate::error::AppError;
     use crate::keys::seed_store::PlaintextSeedStore;
     use crate::operations::did_webvh::{
         CreateDidWebvhDeps, CreateDidWebvhParams, create_did_webvh,
@@ -798,6 +807,33 @@ mod pre_rotation_e2e_tests {
         context_id: &str,
         pre_rotation_count: u32,
     ) -> (String, String) {
+        let result = try_create_did(
+            ts,
+            seed_store,
+            cfg,
+            auth,
+            resolver,
+            bridge,
+            context_id,
+            pre_rotation_count,
+        )
+        .await
+        .expect("create_did_webvh");
+        (result.did, result.scid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_create_did(
+        ts: &TestStore,
+        seed_store: &PlaintextSeedStore,
+        cfg: &AppConfig,
+        auth: &AuthClaims,
+        resolver: &DIDCacheClient,
+        bridge: &Arc<DIDCommBridge>,
+        context_id: &str,
+        pre_rotation_count: u32,
+    ) -> Result<vta_sdk::protocols::did_management::create::CreateDidWebvhResultBody, AppError>
+    {
         let deps = CreateDidWebvhDeps {
             keys_ks: &ts.keys_ks,
             imported_ks: &ts.imported_ks,
@@ -814,7 +850,7 @@ mod pre_rotation_e2e_tests {
             #[cfg(feature = "tsp")]
             tsp: None,
         };
-        let result = create_did_webvh(
+        create_did_webvh(
             &deps,
             auth,
             CreateDidWebvhParams {
@@ -845,8 +881,6 @@ mod pre_rotation_e2e_tests {
             "test",
         )
         .await
-        .expect("create_did_webvh");
-        (result.did, result.scid)
     }
 
     /// Build a well-formed DID document patch that swaps the only
@@ -1184,6 +1218,96 @@ mod pre_rotation_e2e_tests {
     /// workaround for the library: under pre-rotation the *next* entry is
     /// authorized by its own pre-committed keys, so a key minted here could
     /// never sign anything.
+    /// VTI-B003: a caller-chosen `preRotationCount` is bounded at every entry —
+    /// create, plan and execute — before any key is derived, so one request
+    /// cannot size an unbounded derivation loop.
+    #[tokio::test]
+    async fn pre_rotation_count_above_the_cap_is_refused_before_derivation() {
+        use crate::operations::did_webvh::MAX_PRE_ROTATION_COUNT;
+
+        let (ts, seed_store) = setup("ctx-pre-cap").await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let resolver = build_resolver().await;
+        let bridge = dummy_bridge();
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let base_path = crate::contexts::get_context(&ts.contexts_ks, "ctx-pre-cap")
+            .await
+            .expect("get_context")
+            .expect("context")
+            .base_path;
+
+        // Create: refused, and nothing allocated.
+        let counter_before = crate::keys::paths::peek_path_counter(&ts.keys_ks, &base_path)
+            .await
+            .expect("peek");
+        let err = try_create_did(
+            &ts,
+            &seed_store,
+            &cfg,
+            &auth,
+            &resolver,
+            &bridge,
+            "ctx-pre-cap",
+            MAX_PRE_ROTATION_COUNT + 1,
+        )
+        .await
+        .expect_err("create above the cap must be refused");
+        assert!(
+            matches!(err, AppError::Validation(ref m) if m.contains("preRotationCount")),
+            "{err:?}"
+        );
+        assert_eq!(
+            counter_before,
+            crate::keys::paths::peek_path_counter(&ts.keys_ks, &base_path)
+                .await
+                .expect("peek"),
+            "a refused create must not consume a derivation path"
+        );
+
+        let (did, scid) = create_did(
+            &ts,
+            &seed_store,
+            &cfg,
+            &auth,
+            &resolver,
+            &bridge,
+            "ctx-pre-cap",
+            0,
+        )
+        .await;
+        let opts = |n: u32| UpdateDidWebvhOptions {
+            document: Some(doc_patch(&did, "capped")),
+            pre_rotation_count: Some(n),
+            ..Default::default()
+        };
+
+        // Plan and execute: refused for an over-cap count, including the
+        // value that would wrap `auth_count + count`.
+        for n in [MAX_PRE_ROTATION_COUNT + 1, u32::MAX] {
+            let err = plan_did_webvh_update(&deps, &auth, &scid, opts(n))
+                .await
+                .expect_err("plan above the cap must be refused");
+            assert!(
+                matches!(err, UpdateDidWebvhError::InvalidParameter(_)),
+                "{err:?}"
+            );
+            let err = update_did_webvh(&deps, &auth, &scid, opts(n), None, "test")
+                .await
+                .expect_err("update above the cap must be refused");
+            assert!(
+                matches!(err, UpdateDidWebvhError::InvalidParameter(_)),
+                "{err:?}"
+            );
+            assert!(matches!(AppError::from(err), AppError::Validation(_)));
+        }
+
+        // The cap itself is allowed.
+        plan_did_webvh_update(&deps, &auth, &scid, opts(MAX_PRE_ROTATION_COUNT))
+            .await
+            .expect("a plan at the cap is allowed");
+    }
+
     #[tokio::test]
     async fn enabling_pre_rotation_on_a_did_without_it_succeeds() {
         let (ts, seed_store) = setup("ctx-pre-enable").await;

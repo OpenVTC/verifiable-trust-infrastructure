@@ -49,6 +49,11 @@ pub enum UpdateDidWebvhError {
     #[error("invalid watcher: {0}")]
     InvalidWatcher(String),
 
+    /// A caller-supplied parameter is out of range — `preRotationCount`
+    /// above [`crate::operations::did_webvh::MAX_PRE_ROTATION_COUNT`].
+    #[error("invalid parameter: {0}")]
+    InvalidParameter(String),
+
     /// Underlying `didwebvh-rs` library error *other than* a refused
     /// transition: a malformed stored log, a missing record, an
     /// orchestration invariant that broke. Surface as 500 — there is
@@ -149,7 +154,8 @@ impl From<UpdateDidWebvhError> for AppError {
             UpdateDidWebvhError::Conflict(msg) => AppError::Conflict(msg),
             UpdateDidWebvhError::InvalidDocument(msg)
             | UpdateDidWebvhError::InvalidWitness(msg)
-            | UpdateDidWebvhError::InvalidWatcher(msg) => AppError::Validation(msg),
+            | UpdateDidWebvhError::InvalidWatcher(msg)
+            | UpdateDidWebvhError::InvalidParameter(msg) => AppError::Validation(msg),
             // Kept as the variant's own text: the declared code leads it, so an
             // operator on a path that cannot answer with the code (a 1.0
             // request, a consent dry-run) still reads which refusal it was.

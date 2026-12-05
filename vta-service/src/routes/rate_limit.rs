@@ -21,8 +21,10 @@
 //! steps of a login draw on separate buckets for the reason given on
 //! [`apply_trust_tasks`].
 //!
-//! Authenticated (JWT-gated) requests are not limited per IP — the token is the
-//! gate — and neither is DIDComm / TSP traffic, which never reaches this
+//! Authenticated (JWT-gated) requests are not limited per IP — a token that
+//! verifies is the gate; presenting one is not (on `/trust-tasks`, a
+//! pre-session step and a refused credential are charged, see
+//! [`apply_trust_tasks`]) — and neither is DIDComm / TSP traffic, which never reaches this
 //! router. What bounds their Trust Tasks is the operation budgets
 //! (`trust_tasks::operation_budget`), charged on every transport.
 //!
@@ -389,16 +391,26 @@ where
     router.layer(axum::middleware::from_fn_with_state(state, enforce))
 }
 
-/// The `/trust-tasks` limiter: charges only requests that present **no**
-/// credential (`vti_common::auth::presents_credential`), each to the bucket
-/// for what it asks for — `auth/authenticate` to [`Limiter::AuthAuthenticate`],
+/// The `/trust-tasks` limiter: charges a request that presents **no**
+/// credential (`vti_common::auth::presents_credential`) to the bucket for what
+/// it asks for — `auth/authenticate` to [`Limiter::AuthAuthenticate`],
 /// `auth/refresh` to [`Limiter::AuthRefresh`], everything else (a challenge,
-/// a public task) to [`Limiter::Auth`]. Authenticated callers stay off the
-/// limiter: their credential is the gate.
+/// a public task) to [`Limiter::Auth`].
 ///
-/// The credential test is the extractor's own, so a request cannot dodge the
-/// limiter with a junk header and still be served anonymously: what this lets
-/// through uncharged is either authenticated or refused by the extractor.
+/// A request that presents a credential is charged by validity, not presence
+/// (VTI-B004):
+///
+/// - A **pre-session** document (`auth/challenge`, `auth/authenticate`,
+///   `auth/refresh` — `trust_tasks::auth::owns`) is always charged to its
+///   step's bucket, credential or not. The handler dispatches that family
+///   before it looks at the caller, so a credential buys it nothing and must
+///   not buy it an exemption: otherwise any header — or any one session —
+///   unthrottles DID resolution and signature checks on attacker-chosen DIDs.
+/// - Any other document is served uncharged, and charged to [`Limiter::Auth`]
+///   — as an anonymous request would have been — only if its credential is
+///   refused (`401`). Once that bucket is spent, the refusal is a `429`. An
+///   authenticated caller stays off the per-IP limiter; its credential is the
+///   gate, and the operation budgets bound its work.
 ///
 /// Why per step: a login is a challenge then an authenticate, and with one
 /// bucket every token that refilled went to whichever request arrived first.
@@ -455,7 +467,7 @@ async fn enforce_trust_tasks(
     next: Next,
 ) -> Response<Body> {
     if vti_common::auth::extractor::presents_credential(req.headers()) {
-        return next.run(req).await;
+        return enforce_credentialed(&limiters, req, next).await;
     }
     let limit = crate::trust_tasks::PUBLIC_TASK_BODY_LIMIT;
 
@@ -514,6 +526,63 @@ async fn enforce_trust_tasks(
         return limited;
     }
     next.run(req).await
+}
+
+/// The credentialed half of [`enforce_trust_tasks`]; see [`apply_trust_tasks`]
+/// for the rule. The body is read here (within the route's own ceiling, which
+/// the handler would read it under anyway) because only the document's `type`
+/// says whether it is a pre-session step.
+async fn enforce_credentialed(
+    limiters: &TrustTaskLimiters,
+    req: Request,
+    next: Next,
+) -> Response<Body> {
+    // A request labelled as a pre-session step pays for it before its body is
+    // read, as an anonymous one does. Other labels are not charged here: an
+    // authenticated request is not charged at all.
+    let labelled = req
+        .headers()
+        .get(TRUST_TASK_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|t| crate::trust_tasks::auth::owns(t))
+        .map(|t| limiters.for_type(Some(t)));
+    if let Some(state) = labelled
+        && let Some(refused) = refusal(state, state.client_key(&req)).await
+    {
+        return refused;
+    }
+
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, super::MAX_BODY_SIZE).await else {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
+    };
+    let type_uri = crate::trust_tasks::ceremony::peek_type_uri(&bytes);
+    let req = Request::from_parts(parts, Body::from(bytes));
+
+    if type_uri
+        .as_deref()
+        .is_some_and(crate::trust_tasks::auth::owns)
+    {
+        let actual = limiters.for_type(type_uri.as_deref());
+        if labelled.map(|l| l.limiter) != Some(actual.limiter)
+            && let Some(limited) = refusal(actual, actual.client_key(&req)).await
+        {
+            return limited;
+        }
+        return next.run(req).await;
+    }
+
+    // Not a pre-session step: exempt only if the credential verifies. The
+    // extractor refuses a bad one with a 401 before any task work, and that
+    // refusal is charged as the anonymous request it effectively was.
+    let key = limiters.auth.client_key(&req);
+    let response = next.run(req).await;
+    if response.status() == StatusCode::UNAUTHORIZED
+        && let Some(limited) = refusal(&limiters.auth, key).await
+    {
+        return limited;
+    }
+    response
 }
 
 /// The Trust Task URI header (`Trust-Task`) a client may send beside the
@@ -1086,16 +1155,101 @@ mod tests {
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }
 
+    fn with_bearer(mut req: HttpRequest<Body>, token: &'static str) -> HttpRequest<Body> {
+        req.headers_mut()
+            .insert(header::AUTHORIZATION, HeaderValue::from_static(token));
+        req
+    }
+
+    /// Stands in for `dispatch_trust_task`'s extractor: `Bearer good` verifies,
+    /// any other credential is refused with a 401.
+    async fn verifies_bearer(headers: axum::http::HeaderMap) -> StatusCode {
+        match headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        {
+            Some("Bearer good") | None => StatusCode::OK,
+            Some(_) => StatusCode::UNAUTHORIZED,
+        }
+    }
+
+    fn verifying_trust_tasks_router() -> axum::Router {
+        let (router, _) = apply_trust_tasks(
+            OpenApiRouter::<()>::new().route("/trust-tasks", axum::routing::post(verifies_bearer)),
+            &trusted_loopback(),
+            &QuotaSource::Fixed(tight()),
+        )
+        .split_for_parts();
+        router.layer(axum::middleware::from_fn(
+            vti_common::rate_limit::insert_default_connect_info_if_missing,
+        ))
+    }
+
+    const NOT_PRE_SESSION: &str = vta_sdk::trust_tasks::TASK_KEYS_LIST_0_2;
+
+    /// VTI-B004: a credential header — junk or genuine — does not exempt a
+    /// pre-session step. The handler dispatches that family before it looks at
+    /// the caller, so the header would otherwise buy unthrottled challenges.
     #[tokio::test]
-    async fn a_credentialed_request_is_not_charged() {
-        let app = trust_tasks_router();
+    async fn a_credentialed_pre_session_request_is_charged() {
+        let app = verifying_trust_tasks_router();
+        for (ip, token) in [
+            ("198.51.100.23", "Bearer some.jwt.value"),
+            ("198.51.100.26", "Bearer good"),
+        ] {
+            for _ in 0..2 {
+                let req = with_bearer(task_request(TASK_AUTH_CHALLENGE_0_1, ip), token);
+                assert_ne!(
+                    send(&app, req).await.status(),
+                    StatusCode::TOO_MANY_REQUESTS
+                );
+            }
+            let req = with_bearer(task_request(TASK_AUTH_CHALLENGE_0_1, ip), token);
+            let r = send(&app, req).await;
+            assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS, "{token}");
+            assert_eq!(r.headers()[RATE_LIMIT_SCOPE_HEADER], "auth");
+
+            // Its own step's bucket, as for an anonymous caller.
+            for _ in 0..2 {
+                let req = with_bearer(task_request(TASK_AUTH_AUTHENTICATE_0_3, ip), token);
+                assert_ne!(
+                    send(&app, req).await.status(),
+                    StatusCode::TOO_MANY_REQUESTS
+                );
+            }
+            let req = with_bearer(task_request(TASK_AUTH_AUTHENTICATE_0_3, ip), token);
+            let r = send(&app, req).await;
+            assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(r.headers()[RATE_LIMIT_SCOPE_HEADER], "auth-authenticate");
+        }
+    }
+
+    /// A non-pre-session request whose credential verifies is not charged.
+    #[tokio::test]
+    async fn a_verified_credential_is_not_charged() {
+        let app = verifying_trust_tasks_router();
         for _ in 0..5 {
-            let mut req = task_request(TASK_AUTH_CHALLENGE_0_1, "198.51.100.23");
-            req.headers_mut().insert(
-                header::AUTHORIZATION,
-                HeaderValue::from_static("Bearer some.jwt.value"),
+            let req = with_bearer(
+                task_request(NOT_PRE_SESSION, "198.51.100.27"),
+                "Bearer good",
             );
             assert_eq!(send(&app, req).await.status(), StatusCode::OK);
         }
+    }
+
+    /// VTI-B004: a refused credential is charged like the anonymous request it
+    /// effectively was, so a junk header cannot be replayed for free.
+    #[tokio::test]
+    async fn a_refused_credential_is_charged() {
+        let app = verifying_trust_tasks_router();
+        let ip = "198.51.100.28";
+        for _ in 0..2 {
+            let req = with_bearer(task_request(NOT_PRE_SESSION, ip), "Bearer junk");
+            assert_eq!(send(&app, req).await.status(), StatusCode::UNAUTHORIZED);
+        }
+        let req = with_bearer(task_request(NOT_PRE_SESSION, ip), "Bearer junk");
+        let r = send(&app, req).await;
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(r.headers()[RATE_LIMIT_SCOPE_HEADER], "auth");
     }
 }

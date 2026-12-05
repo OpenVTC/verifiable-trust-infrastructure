@@ -601,6 +601,12 @@ async fn run_update(
         did_resolver,
         ..
     } = *deps;
+    // 0. Bound caller-chosen work before anything reads the store or derives
+    //    a key — a plan derives too, before any approval (VTI-B003).
+    if let Some(n) = opts.pre_rotation_count {
+        crate::operations::did_webvh::check_pre_rotation_count(n)
+            .map_err(UpdateDidWebvhError::InvalidParameter)?;
+    }
     // 1. Resolve SCID → record. Snapshot the version-vector fields
     //    immediately. The snapshot is consulted just before the
     //    final store (step 11) to catch any concurrent record
@@ -1096,7 +1102,13 @@ async fn run_update(
         .map_err(|e| UpdateDidWebvhError::Persistence(format!("peek_path_counter: {e}")))?;
     let auth_count: u32 =
         u32::from(new_doc.is_some() && !pre_rotation_active && !activates_pre_rotation);
-    let total_keys = auth_count + pre_rotation_count;
+    // Checked: the requested count is bounded above, but a stored record's
+    // count is not re-validated, and a wrap would size the derivation wrong.
+    let total_keys = auth_count.checked_add(pre_rotation_count).ok_or_else(|| {
+        UpdateDidWebvhError::InvalidParameter(format!(
+            "preRotationCount {pre_rotation_count} is out of range"
+        ))
+    })?;
 
     // Plan and execute derive the *same contiguous block* and split it the same
     // way — that symmetry is what makes the prediction sound.
