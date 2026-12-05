@@ -2,6 +2,238 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.97.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.96.0...vta-service-v0.97.0) — 2026-12-05
+
+
+### Added
+
+- **push**: Resend an unsettled TSP attempt when its recipient comes back on TSP ([#3032](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3032))
+
+A TSP attempt at a push that waits for an answer, handed off with no
+  evidence, is sent again at once when its recipient sends a TSP frame at
+  least RESEND_AFTER_RECONNECT after the attempt was queued: once per
+  attempt, as a fresh re-signed document on the same thread, inside the
+  attempt's window. A TSP frame from such a recipient wakes the VTA's push
+  sweep (VTI-TRN-042).
+
+- **hcp**: Context sources set/get 0.1; memory list 0.4 and get 0.3 name the writer ([#3031](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3031))
+
+* feat(hcp): context sources set/get 0.1; memory list 0.4 and get 0.3 name the writer
+
+  Serves dtgwg-trust-tasks-tf #1503 and #1504.
+
+  - vta/memory/list 0.4 and get 0.3 return each item's read-only writer:
+    the stored writer DID of that version, or null when none was recorded.
+    A put carrying writer fails the closed schema; a writer in ext is
+    ignored. Older versions are unchanged.
+  - hcp/context-sources/set 0.1: only the Management Client in effect sets
+    the person's HCP context over agent memory (one source). The checks run
+    in the spec's order: tooManySources, unknownContext, invalidMap
+    (duplicatePrefix, prefixExcluded, fallbackExcluded, with excludedPrefix
+    and excludedBy), categoryNotAccepted. A changed setting is audited
+    first, failing closed, then stored in one backed-up row with the signed
+    request. Switching contexts deletes nothing.
+  - hcp/context-sources/get 0.1: the Management Client or any proven admin
+    reads the setting, maxSources and providerExcludedPrefixes.
+  - Provider exclusions: credential/ is always kept out of HCP. Classification
+    applies it first and fails closed, and a set mapping a prefix under it is
+    refused prefixExcluded, excludedBy provider.
+  - vta_hcp::context_sources holds the checks, longest-prefix classification,
+    created-entry keys and provenance; operations::hcp::context_items is the
+    classified, writer-attributed view HCP reads will build on.
+  - SDK methods, census lists, retry classes, conformance witnesses, design
+    note and CLAUDE.md updates.
+
+- **hcp**: One-scan grant request (fetch-request 0.1, issued 0.1) ([#3030](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3030))
+
+* feat(hcp)!: one-scan grant request (fetch-request 0.1, issued 0.1)
+
+  The Management Client asks the VTA to fetch a site's signed
+  hcp/grants/request (leg A); the VTA fetches it over the outbound path
+  (leg B), verifies it over the document as received, holds it for the
+  person's consent, and on approval pushes the grant to the site as
+  hcp/grants/issued through the push engine (questions 77 and 78).
+
+- **hcp**: Management Client tasks, request 0.3 and per-grant notice delivery ([#3029](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3029))
+
+VTI support for dtgwg-trust-tasks-tf #1501 (the suite's questions 74, 76).
+
+  - Pins hcp/management-client/{get,set}/0.1, hcp/grants/request/0.3 and
+    hcp/disclosures/summary/0.2.
+  - The Management Client in effect is [hcp] management_client, else the
+    DID set through hcp/management-client/set while still an unrestricted
+    admin (kept in the new backed-up hcp_settings keyspace), else the sole
+    unrestricted admin, else none. get answers any admin with the source,
+    per-transport sightings (vti_common::tsp_reach::sightings) and
+    readiness; set follows the spec's rules (fixedByProvider, notEligible,
+    unchanged, alreadySet unless the current one replaces itself) and is
+    audited before a compare-and-set write.
+  - grants/request 0.3 refuses a first submission with no Management
+    Client as managementClientNotConfigured {reason, setWith}; 0.1 and 0.2
+    keep unavailable. A hold awaiting election names electBy in the 0.3
+    hint.
+  - disclosures/summary 0.2 gives each revoked grant its notice delivery
+    (status, attempts, lastAttemptAt, lastOutcome; notOwed with none). The
+    push engine reports each settled attempt through
+    PushReissuer::attempt_settled.
+  - SDK methods, pnm hcp management-client get|set, census lists and docs.
+
+- **memory**: Record who wrote each memory item ([#3028](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3028))
+
+Phase 1 of docs/05-design-notes/hcp-memory-one-store.md (§9): every
+  vta/memory put, in every served version, and every tombstone a delete
+  writes, now stores the writer's DID beside the item. The writer is the
+  caller's authenticated identity (AuthClaims::did, the proven sender),
+  never anything the document carries: payload members, issuer and ext
+  are ignored.
+
+  - The writer is a private field of the stored app-state record
+    (StoredRecord.writer, serde default, skipped when absent), so it is
+    recorded per version and adds nothing to a public type. to_wire drops
+    it: no wire change.
+  - Records written before this change, and 0.1 rows the migration moves,
+    read as an unknown writer, never as the current caller.
+  - operations::memory gains put_by and delete_by; put and delete keep
+    their signatures and record an unknown writer. Generic app-state
+    writes record none.
+  - Backup export and restore copy MEMORY rows verbatim, so the field
+    round-trips; a restore test proves it for a live item and a tombstone.
+
+- **specs**: Pin the latest trust task versions ([#3024](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3024))
+
+Re-resolve every pin against https://trusttasks.org and pin the newer
+  versions of tasks VTI already speaks.
+
+  - Drafts changed in place, re-pinned: the auth/oob request, claim,
+    identify, prove, respond, grant and redeem versions served now,
+    auth/step-up/approve-request 0.5, push/register 0.2, rooms/keys/list
+    0.2 and rooms/records/put 0.1-0.5 (deprecation notes only), and
+    rooms/{epoch,keys}/chain 0.3, whose EpochFloorAuthority text adds the
+    notAhead check and states that its recipient and age are not checked.
+    The key holder already does all three (room_group::verify_floor_authority).
+  - Newly pinned beside the versions served: auth/oob claim 0.3, grant 0.4,
+    identify 0.2, prove 0.4, redeem 0.3, request 0.3 and respond 0.4 (device
+    enrolment, 4-digit match numbers); auth/step-up/approve-request 0.6;
+    push/register 0.3 (selfControl); rooms/records/put 0.6 (2 MiB request
+    documents); vta/did-templates/{create,get,list,update} 3.2 (keyRoles,
+    schemaVersion 3). None is served or sent yet; the versions still
+    served carry allow(deprecated) with the reason.
+  - vta-sdk: room_list asks rooms/keys/list 0.3, falling back to 0.2 at a
+    VTA without it, and answers the 0.3 response (readMarker under
+    includePersonal).
+  - vti-rooms holds an open record's members to put 0.6's schema, whose
+    members are 0.5's.
+
+  Not pinned: vta/webvh/dids/rotate-keys 2.0 and update 2.1, retired in the
+  registry in favour of vta/dids/keys/rotate and vta/dids/update.
+
+- **push**: Plan answered pushes by the transport a peer last spoke, in bounded rounds ([#3025](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3025))
+
+An HCP revocation notice to a did:key agent went over DIDComm only
+  unless the agent had sent a TSP frame in the last five minutes, and its
+  one attempt was given the whole 24-hour deadline, so an agent listening
+  on TSP alone never received it and the 1, 3, 7, 15-minute retries never
+  ran.
+
+  - Transport sightings (vti_common::tsp_reach) now record DIDComm
+    senders (proven by authcrypt) as well as TSP senders (proven by
+    unpack), keep the last-seen transport for 30 days, and survive a
+    restart: the push sweep persists them in the push-records keyspace
+    under a digest of the DID, and startup restores them. Freshness is
+    never restored. The map is bounded.
+  - A push that repeats until answered plans by the transport the
+    recipient last spoke: TSP first when that was TSP, TSP behind DIDComm
+    when it spoke TSP before but DIDComm since. A plain push still plans
+    by freshness alone, so a phone that switched back to DIDComm is not
+    held on a silent TSP attempt.
+  - Such a push now runs in rounds of answer_backoff: every attempt of a
+    round, escalations included, fits inside it, and the next round
+    starts when it ends (HCP 9.9).
+  - An attempt over DIDComm moves to TSP when its recipient is seen on
+    TSP after the attempt was queued, at most once a minute
+    (VTI-TRN-042).
+
+- **hcp**: Persistent grants by election, and renewal (C9) ([#3022](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3022))
+
+* feat(hcp)!: persistent grants by election, and renewal (C9)
+
+  Implements the hcp/grants/request 0.2, hcp/grants/elect 0.1 and
+  hcp/grants/renew 0.1 pins (HCP 6.1.4, 13.4, 13.6).
+
+  - A request asking for a persistent grant tells the person when the
+    election closes: task-consent/request carries
+    ext["vnd.trusttasks.hcp-carriage"].electBy (the hold's expiry plus the
+    policy election window, 5 minutes by default).
+  - Approving such a request issues nothing: the hold awaits the election.
+    hcp/grants/elect, from the Management Client, issues the grant once,
+    persistent or temporary; a second election is alreadyElected and one
+    after electBy electionClosed, both naming the grant in details. Past
+    electBy the grant is issued temporary with election none.
+  - hcp/grants/request/0.2 answers with election (persistent, declined or
+    none); 0.1 is still served, answering as before.
+  - hcp/grants/renew issues a new 24 h token under a persistent grant to the
+    client it was issued to, proven by its signature and presenting no token.
+    Any other client is permissionDenied, recorded as a denied issuance;
+    then grantRevoked, grantExpired and renewalLapsed (policy
+    renewal_horizon, 30 days by default, at most a year), none retryable.
+    The renewal is recorded before the token is minted.
+  - Audit: hcp.grant.issued gains election and electionModality.
+  - vta-sdk: hcp_grants_request sends request 0.2 and hcp_entries_create
+    sends create 0.2 (a required purpose); new hcp_grants_elect and
+    hcp_grants_renew; the three tasks are catalogued and classified for
+    retry (request and renew retry-safe, elect keyed).
+  - vta-mcp: requests are 0.2, and a persistent grant's token is renewed
+    before a query once it has under a minute left; a refused renewal ends
+    the handle.
+  - The MCP guard classifies elect as sensitive and renew as mutating.
+
+
+
+### Changed
+
+- **vti-common**: Move passkeys into vti-passkey, so no CLI links OpenSSL ([#3023](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3023))
+
+A release-mode build of the whole workspace on macOS produced a `pnm` binary
+  dynamically linked to Homebrew's libssl, which aborted on any Mac without that
+  package. `pnm` uses no passkeys. The libssl came from webauthn-rs 0.5
+  (webauthn-rs-core and webauthn-attestation-ca use `openssl`), reached through
+  vti-common's `passkey` feature: cargo unifies a package's features across
+  every member a build selects, so the services enabling the feature enabled it
+  for every crate depending on vti-common, the CLIs included. A per-crate
+  `cargo build -p pnm-cli` never showed it.
+
+  webauthn-rs 0.6.2 drops OpenSSL, but cannot be taken: it has no Ed25519 / OKP
+  COSE key support at all (`COSEKey::get_public_key` refuses EC_OKP, since
+  crypto-glue has no ed25519). Every Ed25519 passkey would stop working: the
+  VTC's EdDSA registrations, the passkey install that
+  `vtc/install/claim/passkey/start/0.1` requires to offer EdDSA, and Ed25519
+  credentials already stored. Tried on a branch, 168 of 360 passkey, step-up and
+  install tests failed, all on that error; stored P-256 passkeys and the stored
+  JSON shape were otherwise compatible.
+
+  So webauthn-rs stays on 0.5, and OpenSSL is confined to the two services that
+  run passkey ceremonies:
+
+  - The passkey module moves out of vti-common, unchanged, into a new published
+    crate, `vti-passkey` (`PasskeyState`, `build_webauthn`,
+    `start_passkey_registration`, `AuthenticatorName`, and `store`). Only
+    vta-service and vtc-service depend on it.
+  - vti-common loses the `passkey` feature, `auth::passkey`, and its optional
+    `webauthn-rs` and `url` dependencies. Breaking for vti-common: a consumer of
+    `vti_common::auth::passkey` imports `vti_passkey` instead (none outside this
+    workspace does).
+  - `scripts/check-cli-no-openssl.sh`, run in CI's `lockfile resolves` job,
+    inverts the resolved graph (`--workspace --all-features`, normal and build
+    edges, every target) from openssl-sys, openssl and native-tls and fails if
+    pnm-cli or cnm-cli reaches one. It fails on the previous main and passes
+    here.
+  - deny.toml's openssl ban and the root Cargo.toml note on webauthn-rs record
+    why 0.6 is blocked, in place of a pointer that no longer explained it.
+
+  No behaviour change: the passkey code is moved, not edited, beyond its paths.
+
+
+
 ## [0.96.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.95.0...vta-service-v0.96.0) — 2026-12-04
 
 

@@ -2,6 +2,137 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.104.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.103.0...vta-sdk-v0.104.0) — 2026-12-05
+
+
+### Added
+
+- **hcp**: Context sources set/get 0.1; memory list 0.4 and get 0.3 name the writer ([#3031](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3031))
+
+* feat(hcp): context sources set/get 0.1; memory list 0.4 and get 0.3 name the writer
+
+  Serves dtgwg-trust-tasks-tf #1503 and #1504.
+
+  - vta/memory/list 0.4 and get 0.3 return each item's read-only writer:
+    the stored writer DID of that version, or null when none was recorded.
+    A put carrying writer fails the closed schema; a writer in ext is
+    ignored. Older versions are unchanged.
+  - hcp/context-sources/set 0.1: only the Management Client in effect sets
+    the person's HCP context over agent memory (one source). The checks run
+    in the spec's order: tooManySources, unknownContext, invalidMap
+    (duplicatePrefix, prefixExcluded, fallbackExcluded, with excludedPrefix
+    and excludedBy), categoryNotAccepted. A changed setting is audited
+    first, failing closed, then stored in one backed-up row with the signed
+    request. Switching contexts deletes nothing.
+  - hcp/context-sources/get 0.1: the Management Client or any proven admin
+    reads the setting, maxSources and providerExcludedPrefixes.
+  - Provider exclusions: credential/ is always kept out of HCP. Classification
+    applies it first and fails closed, and a set mapping a prefix under it is
+    refused prefixExcluded, excludedBy provider.
+  - vta_hcp::context_sources holds the checks, longest-prefix classification,
+    created-entry keys and provenance; operations::hcp::context_items is the
+    classified, writer-attributed view HCP reads will build on.
+  - SDK methods, census lists, retry classes, conformance witnesses, design
+    note and CLAUDE.md updates.
+
+- **hcp**: One-scan grant request (fetch-request 0.1, issued 0.1) ([#3030](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3030))
+
+* feat(hcp)!: one-scan grant request (fetch-request 0.1, issued 0.1)
+
+  The Management Client asks the VTA to fetch a site's signed
+  hcp/grants/request (leg A); the VTA fetches it over the outbound path
+  (leg B), verifies it over the document as received, holds it for the
+  person's consent, and on approval pushes the grant to the site as
+  hcp/grants/issued through the push engine (questions 77 and 78).
+
+- **hcp**: Management Client tasks, request 0.3 and per-grant notice delivery ([#3029](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3029))
+
+VTI support for dtgwg-trust-tasks-tf #1501 (the suite's questions 74, 76).
+
+  - Pins hcp/management-client/{get,set}/0.1, hcp/grants/request/0.3 and
+    hcp/disclosures/summary/0.2.
+  - The Management Client in effect is [hcp] management_client, else the
+    DID set through hcp/management-client/set while still an unrestricted
+    admin (kept in the new backed-up hcp_settings keyspace), else the sole
+    unrestricted admin, else none. get answers any admin with the source,
+    per-transport sightings (vti_common::tsp_reach::sightings) and
+    readiness; set follows the spec's rules (fixedByProvider, notEligible,
+    unchanged, alreadySet unless the current one replaces itself) and is
+    audited before a compare-and-set write.
+  - grants/request 0.3 refuses a first submission with no Management
+    Client as managementClientNotConfigured {reason, setWith}; 0.1 and 0.2
+    keep unavailable. A hold awaiting election names electBy in the 0.3
+    hint.
+  - disclosures/summary 0.2 gives each revoked grant its notice delivery
+    (status, attempts, lastAttemptAt, lastOutcome; notOwed with none). The
+    push engine reports each settled attempt through
+    PushReissuer::attempt_settled.
+  - SDK methods, pnm hcp management-client get|set, census lists and docs.
+
+- **specs**: Pin the latest trust task versions ([#3024](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3024))
+
+Re-resolve every pin against https://trusttasks.org and pin the newer
+  versions of tasks VTI already speaks.
+
+  - Drafts changed in place, re-pinned: the auth/oob request, claim,
+    identify, prove, respond, grant and redeem versions served now,
+    auth/step-up/approve-request 0.5, push/register 0.2, rooms/keys/list
+    0.2 and rooms/records/put 0.1-0.5 (deprecation notes only), and
+    rooms/{epoch,keys}/chain 0.3, whose EpochFloorAuthority text adds the
+    notAhead check and states that its recipient and age are not checked.
+    The key holder already does all three (room_group::verify_floor_authority).
+  - Newly pinned beside the versions served: auth/oob claim 0.3, grant 0.4,
+    identify 0.2, prove 0.4, redeem 0.3, request 0.3 and respond 0.4 (device
+    enrolment, 4-digit match numbers); auth/step-up/approve-request 0.6;
+    push/register 0.3 (selfControl); rooms/records/put 0.6 (2 MiB request
+    documents); vta/did-templates/{create,get,list,update} 3.2 (keyRoles,
+    schemaVersion 3). None is served or sent yet; the versions still
+    served carry allow(deprecated) with the reason.
+  - vta-sdk: room_list asks rooms/keys/list 0.3, falling back to 0.2 at a
+    VTA without it, and answers the 0.3 response (readMarker under
+    includePersonal).
+  - vti-rooms holds an open record's members to put 0.6's schema, whose
+    members are 0.5's.
+
+  Not pinned: vta/webvh/dids/rotate-keys 2.0 and update 2.1, retired in the
+  registry in favour of vta/dids/keys/rotate and vta/dids/update.
+
+- **hcp**: Persistent grants by election, and renewal (C9) ([#3022](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3022))
+
+* feat(hcp)!: persistent grants by election, and renewal (C9)
+
+  Implements the hcp/grants/request 0.2, hcp/grants/elect 0.1 and
+  hcp/grants/renew 0.1 pins (HCP 6.1.4, 13.4, 13.6).
+
+  - A request asking for a persistent grant tells the person when the
+    election closes: task-consent/request carries
+    ext["vnd.trusttasks.hcp-carriage"].electBy (the hold's expiry plus the
+    policy election window, 5 minutes by default).
+  - Approving such a request issues nothing: the hold awaits the election.
+    hcp/grants/elect, from the Management Client, issues the grant once,
+    persistent or temporary; a second election is alreadyElected and one
+    after electBy electionClosed, both naming the grant in details. Past
+    electBy the grant is issued temporary with election none.
+  - hcp/grants/request/0.2 answers with election (persistent, declined or
+    none); 0.1 is still served, answering as before.
+  - hcp/grants/renew issues a new 24 h token under a persistent grant to the
+    client it was issued to, proven by its signature and presenting no token.
+    Any other client is permissionDenied, recorded as a denied issuance;
+    then grantRevoked, grantExpired and renewalLapsed (policy
+    renewal_horizon, 30 days by default, at most a year), none retryable.
+    The renewal is recorded before the token is minted.
+  - Audit: hcp.grant.issued gains election and electionModality.
+  - vta-sdk: hcp_grants_request sends request 0.2 and hcp_entries_create
+    sends create 0.2 (a required purpose); new hcp_grants_elect and
+    hcp_grants_renew; the three tasks are catalogued and classified for
+    retry (request and renew retry-safe, elect keyed).
+  - vta-mcp: requests are 0.2, and a persistent grant's token is renewed
+    before a query once it has under a minute left; a refused renewal ends
+    the handle.
+  - The MCP guard classifies elect as sensitive and renew as mutating.
+
+
+
 ## [0.103.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.102.1...vta-sdk-v0.103.0) — 2026-12-04
 
 

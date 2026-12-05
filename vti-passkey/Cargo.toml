@@ -26,7 +26,7 @@ repository.workspace = true
 [dependencies]
 # `AppError`, `KeyspaceHandle` / `Batch`, and the `AuthState` trait
 # `PasskeyState` extends.
-vti-common = { path = "../vti-common", version = "0.79" }
+vti-common = { path = "../vti-common", version = "0.80" }
 webauthn-rs = { workspace = true }
 url = { workspace = true }
 # `AppError::RateLimited`'s status.

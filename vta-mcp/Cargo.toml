@@ -41,7 +41,7 @@ hcp-e2e = [
 # accept-all on connect (`vta_sdk::acl_setup::set_client_acl_on_connection`).
 # Without it the MCP server's ACL is never configured and the mediator silently
 # drops message types it was not told to accept.
-vta-sdk = { path = "../vta-sdk", version = "0.103", features = ["client", "session", "sealed-transfer", "didcomm", "vp", "crypto-provider", "acl-setup", "tsp"] }
+vta-sdk = { path = "../vta-sdk", version = "0.104", features = ["client", "session", "sealed-transfer", "didcomm", "vp", "crypto-provider", "acl-setup", "tsp"] }
 # `elicitation` is what lets the bridge put a destructive operation back in
 # front of a human. An MCP host approves a *tool*; once `vta_call` is approved,
 # every Trust Task URI rides that one approval, so per-operation consent has to
@@ -68,9 +68,9 @@ zeroize = { workspace = true }
 # Resolves the VTA's DID document, which chooses the HCP client's transport.
 affinidi-did-resolver-cache-sdk = { workspace = true }
 # Feature `hcp-e2e` only (see above).
-vta-test-support = { path = "../vta-test-support", version = "0.15", optional = true }
-vta-service = { path = "../vta-service", version = "0.96", optional = true, default-features = false }
-vta-hcp = { path = "../vta-hcp", version = "0.7", optional = true }
+vta-test-support = { path = "../vta-test-support", version = "0.16", optional = true }
+vta-service = { path = "../vta-service", version = "0.97", optional = true, default-features = false }
+vta-hcp = { path = "../vta-hcp", version = "0.8", optional = true }
 affinidi-tdk = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true, optional = true }
 x25519-dalek = { workspace = true, optional = true }
