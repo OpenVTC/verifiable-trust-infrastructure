@@ -8,14 +8,20 @@ name: Fuzz
 # OID4VCI proofs.
 #
 #   build  every pull request or push that touches fuzz/ or a crate whose
-#          parsers it drives: all seven targets still compile.
-#   run    nightly (and by hand): each target for a few minutes over its seed
-#          corpus; a crash fails the job and uploads the reproducer.
+#          parsers it drives: every target still type-checks (`cargo check
+#          --bins`). No codegen and no libFuzzer instrumentation: the
+#          instrumented release build of this graph took 45-70 minutes, most
+#          of it in swap, to prove what a check proves in minutes.
+#   run    nightly (and by hand): the full instrumented `cargo fuzz build`,
+#          then each target for a few minutes over its seed corpus; a crash
+#          fails the job and uploads the reproducer. A failure only that build
+#          can see (linking, instrumentation) surfaces here, within a day.
 #
 # Nightly Rust, deliberately and only here: libFuzzer's instrumentation
 # (`-Zsanitizer`) is nightly-only. Pinned to a dated nightly so the build does
-# not break on a day's nightly; move the date on purpose. `cargo +<toolchain>`
-# overrides rust-toolchain.toml's pin.
+# not break on a day's nightly; move the date on purpose, in FUZZ_TOOLCHAIN and
+# RUSTUP_TOOLCHAIN together (each job checks they match). RUSTUP_TOOLCHAIN
+# overrides rust-toolchain.toml's pin for every cargo call here.
 on:
   pull_request:
     branches: [main]
@@ -53,47 +59,103 @@ env:
   CARGO_TERM_COLOR: always
   FUZZ_TOOLCHAIN: nightly-2026-10-16
   CARGO_FUZZ_VERSION: 0.13.2
+  # The nightly for every cargo call in this file, and the toolchain
+  # rust-cache reads its key from (rustc version + RUST*/CARGO* env): moving
+  # the date starts a fresh cache instead of restoring the old nightly's.
+  RUSTUP_TOOLCHAIN: nightly-2026-10-16
 
 jobs:
-  fuzz:
-    name: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'Fuzz targets run' || 'Fuzz targets build' }}
+  build:
+    name: Fuzz targets build
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # trust-tasks-rs with every spec does not fit in the runner's RAM; see
-      # .github/actions/add-swap.
-      - uses: ./.github/actions/add-swap
-
       - name: Install system dependencies
         run: bash scripts/install-build-deps.sh
 
-      - name: Install the nightly toolchain and cargo-fuzz
+      - name: Install the nightly toolchain
         run: |
+          [ "$RUSTUP_TOOLCHAIN" = "$FUZZ_TOOLCHAIN" ] \
+            || { echo "::error::RUSTUP_TOOLCHAIN and FUZZ_TOOLCHAIN must name the same nightly"; exit 1; }
           rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal --no-self-update
-          # From crates.io, checksummed by cargo, at a fixed version.
-          cargo +"$FUZZ_TOOLCHAIN" install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+
+      # Swap, mold and compiled third-party crates (see the action). Keyed per
+      # job, so this check's cache never mixes with the run job's.
+      - uses: ./.github/actions/rust-cache
+        with:
+          workspaces: fuzz
 
       # fuzz/ keeps no lockfile of its own (fuzz/.gitignore): it would record
       # this workspace's own crate versions, which every release moves, and go
       # stale on the next Release PR. Starting from the root Cargo.lock instead
       # gives every third-party crate the version the workspace's own CI
       # tested; cargo adds only what the harness needs on top (libfuzzer-sys).
+      #
+      # vta-sdk, vtc-service, vta-hcp and the crates under them are path
+      # dependencies of fuzz/ but not members of its workspace, so rust-cache
+      # may save their artifacts as if they were third-party. A restored
+      # artifact is newer than the checkout, so cargo would reuse it over
+      # edited source — the stale build #1133 removed the old cache for. Every
+      # path package is cleaned before the check, so only crates.io / git
+      # crates ever come from the cache.
+      - name: Check every target
+        working-directory: fuzz
+        run: |
+          set -euo pipefail
+          cp ../Cargo.lock Cargo.lock
+          mapfile -t local < <(cargo metadata --format-version 1 \
+            | jq -r '.packages[] | select(.source == null) | .name' | sort -u)
+          args=()
+          for p in "${local[@]}"; do args+=(-p "$p"); done
+          cargo clean "${args[@]}"
+          cargo check --bins
+
+  run:
+    name: Fuzz targets run
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: bash scripts/install-build-deps.sh
+
+      - name: Install the nightly toolchain and cargo-fuzz
+        run: |
+          [ "$RUSTUP_TOOLCHAIN" = "$FUZZ_TOOLCHAIN" ] \
+            || { echo "::error::RUSTUP_TOOLCHAIN and FUZZ_TOOLCHAIN must name the same nightly"; exit 1; }
+          rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal --no-self-update
+          # From crates.io, checksummed by cargo, at a fixed version.
+          cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+
+      # Swap and mold, and the registry and git sources only: an instrumented
+      # release tree restored once a day is several GB of the repository's
+      # 25 GB cache allowance for one run (see the action's `compiled`), and
+      # with no compiled cache no path crate can be restored stale.
+      - uses: ./.github/actions/rust-cache
+        with:
+          workspaces: fuzz
+          compiled: "false"
+
       - name: Build every target
         working-directory: fuzz
         run: |
           cp ../Cargo.lock Cargo.lock
-          cargo +"$FUZZ_TOOLCHAIN" fuzz list
-          cargo +"$FUZZ_TOOLCHAIN" fuzz build --release
+          cargo fuzz list
+          cargo fuzz build --release
 
       # Each target over a scratch corpus first (libFuzzer writes what it finds
       # into the FIRST directory) and its committed seeds second, so the seeds
       # stay as committed.
       - name: Run every target
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         working-directory: fuzz
         env:
           SECONDS_PER_TARGET: ${{ inputs.seconds || '300' }}
@@ -116,7 +178,7 @@ jobs:
             seeds=${pair#*:}
             echo "::group::$target ($SECONDS_PER_TARGET s over seeds/$seeds)"
             mkdir -p "corpus/$target"
-            if ! cargo +"$FUZZ_TOOLCHAIN" fuzz run --release "$target" "corpus/$target" "seeds/$seeds" \
+            if ! cargo fuzz run --release "$target" "corpus/$target" "seeds/$seeds" \
                  -- -max_total_time="$SECONDS_PER_TARGET"; then
               failed="$failed $target"
             fi

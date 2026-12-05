@@ -46,10 +46,12 @@ needing nightly.
 
 ## In CI
 
-`.github/workflows/fuzz.yml` builds every target on a pull request that touches
-`fuzz/`, `vta-sdk/`, `vta-hcp/` or `vtc-service/src/credentials/exchange/`, and every night
-runs each one for five minutes over its seeds, uploading `artifacts/` when one
-crashes. The nightly toolchain there is pinned to a date.
+`.github/workflows/fuzz.yml` type-checks every target (`cargo check --bins`) on a
+pull request that touches `fuzz/`, `vta-sdk/`, `vta-hcp/` or
+`vtc-service/src/credentials/exchange/`. Every night it does the full
+instrumented `cargo fuzz build` and runs each target for five minutes over its
+seeds, uploading `artifacts/` when one crashes. The nightly toolchain there is
+pinned to a date.
 
 ## Licence
 
