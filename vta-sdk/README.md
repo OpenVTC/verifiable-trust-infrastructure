@@ -98,6 +98,20 @@ let key = client.create_key(
 let sig = client.sign(&key.key_id, b"hello", "EdDSA").await?;
 ```
 
+### Human Context Protocol (`hcp/*`)
+
+Against a VTA built with its `hcp` feature, `VtaClient` has a typed
+`hcp_*` method for every `hcp/*` task a client sends, at its current pinned
+version: each takes the generated payload (`vta_sdk::specs::hcp::…`) and
+answers the generated response. Context Client tasks carry the grant's
+`accessToken`; the Management Client's tasks omit it (the request proof
+authenticates the enrolled key). `hcp_grants_request` follows the provider's
+hold under a `HoldPolicy`. An export or import too large for one document
+moves in chunks with `hcp_export_chunked` / `hcp_import_chunked`, which verify
+every chunk and end the transfer. A unit census fails when a newly pinned
+client-sent task has no method. The token is the caller's to keep out of logs
+and model context (HCP 10.5).
+
 ## License
 
 Apache-2.0

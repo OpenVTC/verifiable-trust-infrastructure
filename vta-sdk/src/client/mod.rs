@@ -440,6 +440,7 @@ mod collection;
 mod findtime;
 mod hcp;
 pub use hcp::HoldPolicy;
+mod hcp_transfer;
 #[cfg(feature = "test-loopback")]
 pub mod loopback;
 mod memory;

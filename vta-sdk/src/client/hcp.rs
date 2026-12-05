@@ -27,6 +27,17 @@
 //! `idempotent` to have transient faults retried, and the hold is followed inside
 //! each attempt.
 //!
+//! # Coverage
+//!
+//! There is a method for every `hcp/*` task a client sends, at its current
+//! pinned version (`every_client_sent_hcp_task_has_a_typed_method` holds it);
+//! a superseded version is still served, and is reached through
+//! [`VtaClient::dispatch_trust_task`] by its Type URI. Where one task serves
+//! both the Context Client and the Management Client (`hcp/entries/{get,
+//! revise,withdraw}`, `hcp/grants/list`), one method serves both: a payload
+//! with an `accessToken` is a grant's request, one without is the Management
+//! Client's. The chunked export and import are in `hcp_transfer`.
+//!
 //! The token a grant answers with is the client's to keep out of logs and model
 //! context (HCP 10.5); nothing here logs a payload or a response.
 
@@ -43,17 +54,35 @@ use crate::trust_tasks;
 use vti_specs::hcp::audit::read::v0_1 as audit_read;
 use vti_specs::hcp::context_sources::get::v0_1 as context_sources_get;
 use vti_specs::hcp::context_sources::set::v0_1 as context_sources_set;
+use vti_specs::hcp::directives::list::v0_1 as directives_list;
+use vti_specs::hcp::directives::remove::v0_1 as directives_remove;
 use vti_specs::hcp::directives::set::v0_1 as directives_set;
 use vti_specs::hcp::disclosures::summary::v0_2 as disclosures_summary;
+use vti_specs::hcp::entries::confirm::v0_1 as entries_confirm;
 use vti_specs::hcp::entries::create::v0_2 as entries_create;
+use vti_specs::hcp::entries::get::v0_3 as entries_get;
+use vti_specs::hcp::entries::hard_delete::v0_1 as entries_hard_delete;
 use vti_specs::hcp::entries::query::v0_1 as entries_query;
+use vti_specs::hcp::entries::restrict_purposes::v0_1 as entries_restrict_purposes;
+use vti_specs::hcp::entries::revise::v0_3 as entries_revise;
+use vti_specs::hcp::entries::set_categories::v0_1 as entries_set_categories;
+use vti_specs::hcp::entries::withdraw::v0_3 as entries_withdraw;
+use vti_specs::hcp::export::v0_1 as export;
 use vti_specs::hcp::grants::elect::v0_1 as grants_elect;
 use vti_specs::hcp::grants::fetch_request::v0_1 as grants_fetch_request;
+use vti_specs::hcp::grants::list::v0_1 as grants_list;
+use vti_specs::hcp::grants::read_own::v0_1 as grants_read_own;
+use vti_specs::hcp::grants::relinquish::v0_1 as grants_relinquish;
 use vti_specs::hcp::grants::renew::v0_1 as grants_renew;
 use vti_specs::hcp::grants::request::v0_3 as grants_request;
 use vti_specs::hcp::grants::revoke::v0_1 as grants_revoke;
+use vti_specs::hcp::import::v0_2 as import;
 use vti_specs::hcp::management_client::get::v0_1 as management_client_get;
 use vti_specs::hcp::management_client::set::v0_1 as management_client_set;
+use vti_specs::hcp::rules::list::v0_1 as rules_list;
+use vti_specs::hcp::rules::remove::v0_1 as rules_remove;
+use vti_specs::hcp::rules::set::v0_1 as rules_set;
+use vti_specs::hcp::shares::report::v0_1 as shares_report;
 
 /// Round-trip timeout (seconds) for one `hcp/*` exchange.
 const HCP_TT_TIMEOUT: u64 = 30;
@@ -62,6 +91,11 @@ const HCP_TT_TIMEOUT: u64 = 30;
 /// answers only after it has fetched the site's request (its leg B), which it
 /// bounds at 30 seconds, so the exchange needs room beyond the usual budget.
 const HCP_FETCH_TIMEOUT: u64 = 60;
+
+/// Round-trip timeout (seconds) for a whole export or import in one document
+/// (`hcp/export`, `hcp/import`, `hcp/import/finalize`): the provider builds or
+/// applies the person's whole context before it answers.
+pub(super) const HCP_BULK_TIMEOUT: u64 = 120;
 
 /// How long a held request is followed.
 ///
@@ -421,16 +455,251 @@ impl VtaClient {
             .await
     }
 
+    /// `hcp/entries/get/0.3` — read one entry by `entryId` or `ref` (HCP
+    /// 5.2.2). A Context Client sends it under its grant (`accessToken`,
+    /// `purpose` naming a purpose the grant permits); the Management Client
+    /// sends it with no token, or with a Management Client token, and may
+    /// omit `purpose`. One method serves both senders: the payload decides.
+    pub async fn hcp_entries_get(
+        &self,
+        payload: &entries_get::Payload,
+    ) -> Result<entries_get::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_ENTRIES_GET_0_3, payload)
+            .await
+    }
+
+    /// `hcp/entries/revise/0.3` — write a new version of an entry, provided
+    /// `expectedVersion` is still current (HCP 5.2.4); a stale one is
+    /// `versionConflict`. Sent by a Context Client under its grant or by the
+    /// Management Client (no token, or its own). A revision that committed
+    /// but whose result can no longer be released under current authority
+    /// answers `completion` in place of `entry` (HCP 5.6).
+    ///
+    /// A keyed task: wrap it in [`idempotent`](Self::idempotent) to have a lost
+    /// reply retried without a second version.
+    pub async fn hcp_entries_revise(
+        &self,
+        payload: &entries_revise::Payload,
+    ) -> Result<entries_revise::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_ENTRIES_REVISE_0_3, payload)
+            .await
+    }
+
+    /// `hcp/entries/withdraw/0.3` — withdraw an entry (HCP 5.2.5), by a
+    /// Context Client under its grant or by the Management Client. A repeat
+    /// withdrawal succeeds with the same result. May answer `completion`
+    /// (HCP 5.6), as a revision does.
+    pub async fn hcp_entries_withdraw(
+        &self,
+        payload: &entries_withdraw::Payload,
+    ) -> Result<entries_withdraw::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_ENTRIES_WITHDRAW_0_3, payload)
+            .await
+    }
+
+    /// `hcp/entries/hard-delete/0.1` — the Management Client erases an entry
+    /// and every version of it (HCP 5.2.6). Not reversible; a chunked export
+    /// still holding the entry is ended.
+    ///
+    /// A keyed task: wrap it in [`idempotent`](Self::idempotent).
+    pub async fn hcp_entries_hard_delete(
+        &self,
+        payload: &entries_hard_delete::Payload,
+    ) -> Result<entries_hard_delete::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_ENTRIES_HARD_DELETE_0_1, payload)
+            .await
+    }
+
+    /// `hcp/entries/confirm/0.1` — the person confirms or rejects an entry's
+    /// current version (`disposition`, HCP 3.8, 9.4.9), named by
+    /// `expectedVersion`.
+    ///
+    /// A keyed task: wrap it in [`idempotent`](Self::idempotent).
+    pub async fn hcp_entries_confirm(
+        &self,
+        payload: &entries_confirm::Payload,
+    ) -> Result<entries_confirm::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_ENTRIES_CONFIRM_0_1, payload)
+            .await
+    }
+
+    /// `hcp/entries/set-categories/0.1` — the person replaces an entry's
+    /// categories whole (HCP 9.4.10).
+    ///
+    /// A keyed task: wrap it in [`idempotent`](Self::idempotent).
+    pub async fn hcp_entries_set_categories(
+        &self,
+        payload: &entries_set_categories::Payload,
+    ) -> Result<entries_set_categories::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_ENTRIES_SET_CATEGORIES_0_1, payload)
+            .await
+    }
+
+    /// `hcp/entries/restrict-purposes/0.1` — the person sets the purposes an
+    /// entry may be used for; absent `permittedPurposes` lifts the limit.
+    ///
+    /// A keyed task: wrap it in [`idempotent`](Self::idempotent).
+    pub async fn hcp_entries_restrict_purposes(
+        &self,
+        payload: &entries_restrict_purposes::Payload,
+    ) -> Result<entries_restrict_purposes::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1, payload)
+            .await
+    }
+
+    /// `hcp/grants/read-own/0.1` — a Context Client reads the grant its token
+    /// stands for, and the directives that apply to it.
+    pub async fn hcp_grants_read_own(
+        &self,
+        payload: &grants_read_own::Payload,
+    ) -> Result<grants_read_own::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_GRANTS_READ_OWN_0_1, payload)
+            .await
+    }
+
+    /// `hcp/grants/relinquish/0.1` — a Context Client gives up its own grant
+    /// (`grantId`), presenting its token.
+    ///
+    /// A keyed task: wrap it in [`idempotent`](Self::idempotent).
+    pub async fn hcp_grants_relinquish(
+        &self,
+        payload: &grants_relinquish::Payload,
+    ) -> Result<grants_relinquish::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_GRANTS_RELINQUISH_0_1, payload)
+            .await
+    }
+
+    /// `hcp/grants/list/0.1` — the Management Client lists the person's
+    /// grants by `status` (absent: `active`), a page at a time
+    /// (`cursor`, `nextCursor`). A Context Client's own token lists its own
+    /// grant alone.
+    pub async fn hcp_grants_list(
+        &self,
+        payload: &grants_list::Payload,
+    ) -> Result<grants_list::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_GRANTS_LIST_0_1, payload)
+            .await
+    }
+
+    /// `hcp/shares/report/0.1` — a Context Client reports, under its grant,
+    /// that it told an organization (`recipient`) what entries (`refs`) said
+    /// (HCP 5.2.8).
+    ///
+    /// A keyed task: wrap it in [`idempotent`](Self::idempotent).
+    pub async fn hcp_shares_report(
+        &self,
+        payload: &shares_report::Payload,
+    ) -> Result<shares_report::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_SHARES_REPORT_0_1, payload)
+            .await
+    }
+
+    /// `hcp/directives/list/0.1` — the Management Client lists the directives
+    /// the person has set.
+    pub async fn hcp_directives_list(
+        &self,
+        payload: &directives_list::Payload,
+    ) -> Result<directives_list::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_DIRECTIVES_LIST_0_1, payload)
+            .await
+    }
+
+    /// `hcp/directives/remove/0.1` — the Management Client removes a
+    /// directive by `directiveId`.
+    ///
+    /// A keyed task: wrap it in [`idempotent`](Self::idempotent).
+    pub async fn hcp_directives_remove(
+        &self,
+        payload: &directives_remove::Payload,
+    ) -> Result<directives_remove::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_DIRECTIVES_REMOVE_0_1, payload)
+            .await
+    }
+
+    /// `hcp/rules/set/0.1` — the Management Client sets a standing rule
+    /// (HCP 6.3): which operators and categories a grant request is refused
+    /// for without asking the person.
+    ///
+    /// A keyed task: wrap it in [`idempotent`](Self::idempotent) to have a lost
+    /// reply retried without a second rule.
+    pub async fn hcp_rules_set(
+        &self,
+        payload: &rules_set::Payload,
+    ) -> Result<rules_set::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_RULES_SET_0_1, payload)
+            .await
+    }
+
+    /// `hcp/rules/list/0.1` — the Management Client lists the standing rules.
+    pub async fn hcp_rules_list(
+        &self,
+        payload: &rules_list::Payload,
+    ) -> Result<rules_list::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_RULES_LIST_0_1, payload)
+            .await
+    }
+
+    /// `hcp/rules/remove/0.1` — the Management Client removes a standing rule
+    /// by `ruleId`.
+    ///
+    /// A keyed task: wrap it in [`idempotent`](Self::idempotent).
+    pub async fn hcp_rules_remove(
+        &self,
+        payload: &rules_remove::Payload,
+    ) -> Result<rules_remove::Response, VtaError> {
+        self.hcp_call(trust_tasks::TASK_HCP_RULES_REMOVE_0_1, payload)
+            .await
+    }
+
+    /// `hcp/export/0.1` — the Management Client exports the person's context
+    /// in one response (HCP 5.4.1). An export too large for one document is
+    /// refused `tooLarge`: move it in chunks with
+    /// [`hcp_export_chunked`](Self::hcp_export_chunked).
+    ///
+    /// A keyed task: wrap it in [`idempotent`](Self::idempotent).
+    pub async fn hcp_export(
+        &self,
+        payload: &export::Payload,
+    ) -> Result<export::Response, VtaError> {
+        self.hcp_call_within(trust_tasks::TASK_HCP_EXPORT_0_1, payload, HCP_BULK_TIMEOUT)
+            .await
+    }
+
+    /// `hcp/import/0.2` — the Management Client imports an HCP export in one
+    /// request (HCP 5.4.3), or with `dryRun` asks what an import would do.
+    /// One past the request's size bound goes in chunks with
+    /// [`hcp_import_chunked`](Self::hcp_import_chunked).
+    ///
+    /// A keyed task: wrap it in [`idempotent`](Self::idempotent).
+    pub async fn hcp_import(
+        &self,
+        payload: &import::Payload,
+    ) -> Result<import::Response, VtaError> {
+        self.hcp_call_within(trust_tasks::TASK_HCP_IMPORT_0_2, payload, HCP_BULK_TIMEOUT)
+            .await
+    }
+
     /// One `hcp/*` request, its generated payload in and generated response out.
     /// A next step is an error here ([`VtaError::NextStep`]): only a grant
     /// request is held.
-    async fn hcp_call<P: Serialize, R: DeserializeOwned>(
+    pub(super) async fn hcp_call<P: Serialize, R: DeserializeOwned>(
         &self,
         type_uri: &str,
         payload: &P,
     ) -> Result<R, VtaError> {
+        self.hcp_call_within(type_uri, payload, HCP_TT_TIMEOUT)
+            .await
+    }
+
+    /// [`hcp_call`](Self::hcp_call) with its own round-trip timeout (seconds).
+    pub(super) async fn hcp_call_within<P: Serialize, R: DeserializeOwned>(
+        &self,
+        type_uri: &str,
+        payload: &P,
+        timeout: u64,
+    ) -> Result<R, VtaError> {
         let value = self
-            .dispatch_trust_task(type_uri, to_value(payload)?, HCP_TT_TIMEOUT)
+            .dispatch_trust_task(type_uri, to_value(payload)?, timeout)
             .await?;
         from_value(type_uri, value)
     }
@@ -468,11 +737,11 @@ where
     }
 }
 
-fn to_value<P: Serialize>(payload: &P) -> Result<Value, VtaError> {
+pub(super) fn to_value<P: Serialize>(payload: &P) -> Result<Value, VtaError> {
     serde_json::to_value(payload).map_err(VtaError::Serialization)
 }
 
-fn from_value<R: DeserializeOwned>(type_uri: &str, value: Value) -> Result<R, VtaError> {
+pub(super) fn from_value<R: DeserializeOwned>(type_uri: &str, value: Value) -> Result<R, VtaError> {
     serde_json::from_value(value).map_err(|e| {
         VtaError::Protocol(format!(
             "the answer to `{type_uri}` is not its specification's response: {e}"
@@ -688,5 +957,162 @@ mod tests {
             None,
         );
         assert!(ack.get("threadId").is_none());
+    }
+
+    /// Each typed method's payload serializes to the shape its pinned schema
+    /// requires: camelCase members, an unset option absent (never `null`),
+    /// and the request conforms (`check_payload_conforms`, the gate every
+    /// dispatch runs). The JSON round-trips through the generated type the
+    /// method takes, so a method bound to the wrong version fails here.
+    #[test]
+    fn each_typed_hcp_request_has_its_specification_shape() {
+        const ENTRY: &str = "urn:uuid:3f2504e0-4f89-41d3-9a0c-0305e82c3301";
+        const PURPOSE: &str = "https://example.org/purposes/scheduling";
+        fn shape<P: Serialize + DeserializeOwned>(uri: &str, sample: Value) {
+            let typed: P = serde_json::from_value(sample.clone())
+                .unwrap_or_else(|e| panic!("{uri}: the sample is not its payload: {e}"));
+            let sent = to_value(&typed).unwrap();
+            assert_eq!(sent, sample, "{uri}: the payload does not round-trip");
+            VtaClient::check_payload_conforms(uri, &sent).unwrap_or_else(|e| panic!("{e}"));
+        }
+        use trust_tasks as t;
+        shape::<entries_get::Payload>(t::TASK_HCP_ENTRIES_GET_0_3, json!({ "entryId": ENTRY }));
+        shape::<entries_get::Payload>(
+            t::TASK_HCP_ENTRIES_GET_0_3,
+            json!({ "accessToken": "tok", "entryId": ENTRY, "purpose": PURPOSE }),
+        );
+        shape::<entries_revise::Payload>(
+            t::TASK_HCP_ENTRIES_REVISE_0_3,
+            json!({ "entryId": ENTRY, "expectedVersion": 2, "purpose": PURPOSE,
+                    "reason": "moved", "content": { "profile": "https://hcp.example/spec/profiles/general-context/2.0", "value": "x" } }),
+        );
+        shape::<entries_withdraw::Payload>(
+            t::TASK_HCP_ENTRIES_WITHDRAW_0_3,
+            json!({ "entryId": ENTRY, "purpose": PURPOSE, "reason": "stale" }),
+        );
+        shape::<entries_hard_delete::Payload>(
+            t::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
+            json!({ "entryId": ENTRY }),
+        );
+        shape::<entries_confirm::Payload>(
+            t::TASK_HCP_ENTRIES_CONFIRM_0_1,
+            json!({ "entryId": ENTRY, "disposition": "confirmed", "expectedVersion": 1 }),
+        );
+        shape::<entries_set_categories::Payload>(
+            t::TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
+            json!({ "entryId": ENTRY, "categories": ["general_preferences"], "expectedVersion": 1 }),
+        );
+        shape::<entries_restrict_purposes::Payload>(
+            t::TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1,
+            json!({ "entryId": ENTRY, "expectedVersion": 1, "permittedPurposes": [PURPOSE] }),
+        );
+        shape::<grants_read_own::Payload>(
+            t::TASK_HCP_GRANTS_READ_OWN_0_1,
+            json!({ "accessToken": "tok" }),
+        );
+        shape::<grants_relinquish::Payload>(
+            t::TASK_HCP_GRANTS_RELINQUISH_0_1,
+            json!({ "accessToken": "tok", "grantId": ENTRY }),
+        );
+        shape::<grants_list::Payload>(t::TASK_HCP_GRANTS_LIST_0_1, json!({}));
+        shape::<grants_list::Payload>(
+            t::TASK_HCP_GRANTS_LIST_0_1,
+            json!({ "status": "revoked", "limit": 10, "cursor": "c1" }),
+        );
+        shape::<shares_report::Payload>(
+            t::TASK_HCP_SHARES_REPORT_0_1,
+            json!({ "accessToken": "tok", "purpose": PURPOSE,
+                    "recipient": { "domain": "example.org", "name": "Example" },
+                    "refs": ["r1"], "sharedAt": "2026-12-05T00:00:00Z" }),
+        );
+        shape::<directives_list::Payload>(t::TASK_HCP_DIRECTIVES_LIST_0_1, json!({}));
+        shape::<directives_remove::Payload>(
+            t::TASK_HCP_DIRECTIVES_REMOVE_0_1,
+            json!({ "directiveId": ENTRY }),
+        );
+        shape::<rules_set::Payload>(
+            t::TASK_HCP_RULES_SET_0_1,
+            json!({ "operators": ["example.org"], "categories": ["health_context"] }),
+        );
+        shape::<rules_list::Payload>(t::TASK_HCP_RULES_LIST_0_1, json!({}));
+        shape::<rules_remove::Payload>(t::TASK_HCP_RULES_REMOVE_0_1, json!({ "ruleId": ENTRY }));
+        shape::<export::Payload>(t::TASK_HCP_EXPORT_0_1, json!({ "includeVersions": true }));
+        shape::<vti_specs::hcp::export::initiate::v0_1::Payload>(
+            t::TASK_HCP_EXPORT_INITIATE_0_1,
+            json!({ "includeAudit": true }),
+        );
+        shape::<import::Payload>(
+            t::TASK_HCP_IMPORT_0_2,
+            json!({ "dryRun": true, "export": {
+                "@context": ["https://hcp.example/contexts/v2"],
+                "type": "ContextExport",
+                "schema": "https://hcp.example/spec/export/2.0",
+                "subject": { "id": "did:example:person" },
+                "exportedBy": "did:example:provider",
+                "exportedAt": "2026-12-05T00:00:00Z",
+                "entries": [],
+                "rules": [],
+            } }),
+        );
+        let bundle = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
+        shape::<vti_specs::hcp::transfer::get_chunk::v0_1::Payload>(
+            t::TASK_HCP_TRANSFER_GET_CHUNK_0_1,
+            json!({ "bundleId": bundle, "index": 0 }),
+        );
+        shape::<vti_specs::hcp::transfer::end::v0_1::Payload>(
+            t::TASK_HCP_TRANSFER_END_0_1,
+            json!({ "bundleId": bundle }),
+        );
+        shape::<vti_specs::hcp::import::finalize::v0_1::Payload>(
+            t::TASK_HCP_IMPORT_FINALIZE_0_1,
+            json!({ "bundleId": bundle }),
+        );
+    }
+
+    /// Census: every `hcp/*` task a client sends has a typed method at its
+    /// current pinned version. A task pinned later fails here until it gets
+    /// one, or is named below as one a client never sends.
+    #[test]
+    fn every_client_sent_hcp_task_has_a_typed_method() {
+        /// Sent by the provider to a client, never by a client.
+        const PROVIDER_SENT: &[&str] = &["hcp/grants/revoked", "hcp/grants/issued"];
+        let source = concat!(include_str!("hcp.rs"), include_str!("hcp_transfer.rs"));
+        let mut current: std::collections::BTreeMap<&str, (&str, &str)> = Default::default();
+        for uri in trust_tasks::HCP_URIS {
+            let rest = uri.strip_prefix("https://trusttasks.org/spec/").unwrap();
+            let (slug, version) = rest.rsplit_once('/').unwrap();
+            let newer = current.get(slug).is_none_or(|(v, _)| {
+                let parse = |v: &str| {
+                    let (a, b) = v.split_once('.').unwrap();
+                    (a.parse::<u32>().unwrap(), b.parse::<u32>().unwrap())
+                };
+                parse(version) > parse(v)
+            });
+            if newer {
+                current.insert(slug, (version, uri));
+            }
+        }
+        let mut missing = Vec::new();
+        for (slug, (version, _)) in &current {
+            if PROVIDER_SENT.contains(slug) {
+                continue;
+            }
+            let constant = format!(
+                "TASK_{}_{}",
+                slug.replace(['/', '-'], "_").to_uppercase(),
+                version.replace('.', "_")
+            );
+            let needle = format!("trust_tasks::{constant}");
+            let named = source.match_indices(&needle).any(|(at, _)| {
+                source[at + needle.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+            });
+            if !named {
+                missing.push(constant);
+            }
+        }
+        assert!(missing.is_empty(), "no typed method sends {missing:?}");
     }
 }
