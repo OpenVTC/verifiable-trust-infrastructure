@@ -926,35 +926,47 @@ impl VtaClient {
         parse_response(value, "rooms/keys/chain")
     }
 
-    /// `rooms/keys/list/0.2` — the rooms this VTA holds a group for, one entry per room
+    /// `rooms/keys/list/0.3` — the rooms this VTA holds a group for, one entry per room
     /// **and member** (each names its `member`), for the members this caller may act as;
     /// with `include_personal`, each entry carries the member's own label
-    /// ([`VtaClient::room_label`]) in `personal`.
+    /// ([`VtaClient::room_label`]) in `personal`, and its read marker in `readMarker`
+    /// where the VTA holds one.
     ///
     /// Ask with `include_personal: false` whenever the list will be passed on — to a web
-    /// page, a community, a room's host. A label is the member's alone, and a client that
-    /// never asked for it cannot leak it (`rooms/keys/list/0.2` consumer items 2–3).
+    /// page, a community, a room's host. A label or a read marker is the member's alone,
+    /// and a client that never asked for it cannot leak it (`rooms/keys/list` consumer
+    /// items 2–3).
+    ///
+    /// A VTA that does not serve 0.3 (`unsupportedType` / `unsupportedVersion`) is asked
+    /// at 0.2, whose request is 0.3's and whose response is 0.3's without `readMarker`.
     ///
     /// Key custody, never membership: a room whose Welcome never arrived is absent even
     /// where a good membership credential is held.
     pub async fn room_list(
         &self,
         include_personal: bool,
-    ) -> Result<vti_specs::rooms::keys::list::v0_2::Response, VtaError> {
-        use vti_specs::rooms::keys::list::v0_2::Payload;
-        let mut payload = json!({});
-        if include_personal {
-            payload["includePersonal"] = Value::Bool(true);
+    ) -> Result<vti_specs::rooms::keys::list::v0_3::Response, VtaError> {
+        match self.room_list_v0_3(include_personal).await {
+            Err(VtaError::UnsupportedTaskType { .. }) => {}
+            other => return other,
         }
-        let payload: Payload = serde_json::from_value(payload)
-            .map_err(|e| VtaError::Validation(format!("rooms/keys/list request: {e}")))?;
+        #[allow(deprecated)] // 0.2, still served by older VTAs.
+        let payload = {
+            use vti_specs::rooms::keys::list::v0_2::Payload;
+            let mut payload = json!({});
+            if include_personal {
+                payload["includePersonal"] = Value::Bool(true);
+            }
+            let payload: Payload = serde_json::from_value(payload)
+                .map_err(|e| VtaError::Validation(format!("rooms/keys/list request: {e}")))?;
+            serde_json::to_value(payload)?
+        };
+        #[allow(deprecated)]
+        let task = trust_tasks::TASK_ROOMS_KEYS_LIST_0_2;
         let value = self
-            .dispatch_trust_task(
-                trust_tasks::TASK_ROOMS_KEYS_LIST_0_2,
-                serde_json::to_value(payload)?,
-                ROOM_TT_TIMEOUT,
-            )
+            .dispatch_trust_task(task, payload, ROOM_TT_TIMEOUT)
             .await?;
+        // 0.2's response is 0.3's without `readMarker`.
         parse_response(value, "rooms/keys/list")
     }
 
@@ -984,8 +996,8 @@ impl VtaClient {
         parse_response(value, "rooms/keys/label")
     }
 
-    /// `rooms/keys/list/0.3` — [`VtaClient::room_list`], with `include_personal` also
-    /// returning each entry's read marker ([`VtaClient::room_read_marker_set`]) in
+    /// `rooms/keys/list/0.3` alone, never falling back to 0.2 — [`VtaClient::room_list`],
+    /// with `include_personal` also returning each entry's read marker ([`VtaClient::room_read_marker_set`]) in
     /// `readMarker`, where the VTA holds one. Count unread messages against it; where it is
     /// absent, against the client's own.
     ///

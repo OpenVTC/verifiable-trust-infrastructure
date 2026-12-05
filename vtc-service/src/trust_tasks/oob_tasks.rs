@@ -32,6 +32,10 @@
 //! login page) — [`SessionAudience`]. A member request's responses carry no
 //! extension, exactly as before the extension existed.
 
+// The auth/oob versions vti-oob-server serves; their successors add device enrolment,
+// which moves with the wallet and the VTC portal.
+#![allow(deprecated)]
+
 use super::routing::{Routes, on};
 use std::net::IpAddr;
 

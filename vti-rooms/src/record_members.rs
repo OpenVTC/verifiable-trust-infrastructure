@@ -20,7 +20,8 @@
 //! evidences a permission. The values are kept as received and only checked, never rewritten.
 
 use serde_json::{Map, Value};
-use vti_specs_rooms::rooms::records::put::v0_5 as spec;
+// 0.6's members are 0.5's: the current schema is the one a member is held to.
+use vti_specs_rooms::rooms::records::put::v0_6 as spec;
 
 /// The body members `recordMembers` governs, as the wire spells them.
 pub const BODY_MEMBERS: [&str; 4] = ["kind", "inReplyTo", "writtenAt", "editedAt"];

@@ -10,6 +10,12 @@
 //! `sessionEndsAt`) where 0.1 had integer epoch seconds; the record keeps
 //! epoch seconds and converts at the wire.
 
+// The versions served here were superseded by auth/oob request 0.3, claim 0.3,
+// identify 0.2, prove 0.4, respond 0.4, grant 0.4 and redeem 0.3, which add device
+// enrolment (`purpose: deviceEnrol`) and 4-digit match numbers. Serving them is new
+// behaviour shared with the wallet and the VTC portal, so these stay until then.
+#![allow(deprecated)]
+
 use vti_specs_core::auth::oob as spec;
 
 pub use spec::cancel::v0_1::{Payload as CancelPayload, Response as CancelResponse};

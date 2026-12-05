@@ -97,6 +97,10 @@
 //! fix it itself with `device/register`); a disabled or wiped one is
 //! [`OobError::DeviceDisabled`] (it cannot, and must not try).
 
+// The wallet side of the auth/oob versions VTCs serve (identify 0.1, grant 0.3); their
+// successors add device enrolment, which moves with the wallet and the VTC portal.
+#![allow(deprecated)]
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};

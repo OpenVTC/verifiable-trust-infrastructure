@@ -133,6 +133,7 @@ async fn a_label_is_named_and_listed_back_only_when_asked() {
 
     // includePersonal: the label rides on its own entry and no other.
     let listed = list(&f, &alice_caller(), json!({ "includePersonal": true })).await;
+    #[allow(deprecated)] // the 0.2 answer, still served
     let _: list_spec::Response = serde_json::from_value(listed["payload"].clone()).unwrap();
     assert_eq!(
         entry(&listed, ROOM, &f.alice.did)["personal"]["label"],

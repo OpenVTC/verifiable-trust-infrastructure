@@ -879,6 +879,7 @@ async fn mint_pending_step_up(
 /// now reads the constant instead of repeating the literal, so the document and
 /// this name cannot drift apart — which is why the gate came off, the mint site
 /// not being DIDComm-specific.
+#[allow(deprecated)] // 0.5 is what approvers accept; 0.6 differs only in its framework version
 const STEP_UP_APPROVE_REQUEST_TYPE: &str =
     <approve_request::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
@@ -886,6 +887,7 @@ const STEP_UP_APPROVE_REQUEST_TYPE: &str =
 /// generated type's schema check — the same shape as vtc-service's
 /// `approve_request_payload`. `sessionId` is present: this is a session
 /// step-up, whose response echoes it (`handle_approve_response`).
+#[allow(deprecated)] // 0.5 is what approvers accept; 0.6 differs only in its framework version
 fn approve_request_payload(
     subject: &str,
     session_id: &str,

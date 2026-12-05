@@ -26,7 +26,8 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use vti_specs_rooms::rooms::records::put::v0_5 as spec;
+// 0.6's members are 0.5's: the current schema is the one a member is held to.
+use vti_specs_rooms::rooms::records::put::v0_6 as spec;
 
 /// The five members, as they are spelled on the wire.
 pub const MEMBERS: [&str; 5] = ["basis", "confidence", "evidence", "validFor", "validUntil"];

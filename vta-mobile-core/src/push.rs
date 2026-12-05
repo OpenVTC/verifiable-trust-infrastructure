@@ -151,6 +151,7 @@ pub struct SetWakeOutcome {
 /// provision this handle's allowlist (the device conveys the handle there next
 /// via [`build_device_set_wake`]).
 #[uniffi::export]
+#[allow(deprecated)] // 0.3 adds `selfControl`; the push gateway serves 0.2 until it moves
 pub fn build_push_register(
     env: PushEnvelope,
     registration: PushRegistration,
@@ -169,6 +170,7 @@ pub fn build_push_register(
 /// Parse a `push/register/0.2#response` — the opaque [`WakeHandle`] the gateway
 /// issued for the registered token.
 #[uniffi::export]
+#[allow(deprecated)] // 0.3 adds `selfControl`; the push gateway serves 0.2 until it moves
 pub fn parse_push_register_response(json: String) -> Result<WakeHandle, FfiError> {
     let doc: TrustTask<register::Response> = serde_json::from_str(&json).map_err(decode)?;
     Ok(WakeHandle {

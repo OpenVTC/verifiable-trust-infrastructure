@@ -70,6 +70,7 @@ const EXT_KEY_AUTHZ_CONTEXT: &str = "org.openvtc.authorization-context";
 /// the VTA, the did-hosting RP and vtc-service all mint. One version, matched
 /// exactly — an approver offering a gate a superseded request named would be
 /// answering a question nobody asked.
+#[allow(deprecated)] // 0.5 is what every minter sends; 0.6 differs only in its framework version
 const STEP_UP_REQUEST: &str = <v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// Verify and parse an inbound `auth/step-up/approve-request/0.5` Trust Task
@@ -87,6 +88,7 @@ const STEP_UP_REQUEST: &str = <v0_5::Payload as trust_tasks_rs::Payload>::TYPE_U
 /// fields the native consent UI needs are surfaced. Returns
 /// [`FfiError::Decode`] if the input is not a well-formed approve-request.
 #[uniffi::export(async_runtime = "tokio")]
+#[allow(deprecated)] // 0.5 is what every minter sends; 0.6 differs only in its framework version
 pub async fn parse_step_up_request(
     json: String,
     trusted_issuers: Vec<String>,

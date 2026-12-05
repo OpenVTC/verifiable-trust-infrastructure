@@ -262,6 +262,7 @@ async fn audit_label(
 /// `ext["org.openvtc.rooms"].held` stays, index for index as on 0.1, for what the entry has
 /// no member for: the trust context each member's key lives in, and the actions the room's
 /// grant to it confers.
+#[allow(deprecated)] // superseded by 0.3, still served to clients that ask at 0.2
 pub(super) async fn handle_list_v0_2(
     state: &AppState,
     auth: &AuthClaims,

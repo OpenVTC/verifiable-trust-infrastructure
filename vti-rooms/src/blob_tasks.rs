@@ -571,6 +571,7 @@ pub fn put_v4_parts(payload: &Value) -> Result<(Vec<String>, Option<Value>), Ref
 /// its shape only: the host stores them as received and does not act on them (Host item
 /// 14), so it checks no rewrite against them and no write against the room's
 /// `recordMembers`. A sealed write is unchanged: the host sees ciphertext.
+#[allow(deprecated)] // 0.6 changes no member, only the document size a host must accept; 0.5 is what hosts serve
 pub fn put_v5_parts(payload: &Value) -> Result<(Vec<String>, Option<Value>), Refusal> {
     // The generated type checks the payload's structure; the schema also bounds what serde
     // does not (a kind's pattern and length, a reference's members, a UTC instant).
