@@ -121,6 +121,7 @@ pub struct ContextSourcesRecord {
 /// Why a map cannot be applied (`hcp/context-sources/set:invalidMap`'s
 /// `details.reason`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InvalidMapReason {
     /// A prefix appears twice in `prefixes`.
     DuplicatePrefix,
