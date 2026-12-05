@@ -937,6 +937,12 @@ const MUTATING_VERBS: &[&str] = &[
     // `hcp/grants/revoked`: a provider's revocation notice; the client stops using and
     // purges what it holds under the grant (HCP 6.2.3).
     "revoked",
+    // `hcp/grants/issued`: a provider pushes a grant to the site whose request
+    // it fetched; the site takes the grant and its token into use.
+    "issued",
+    // `hcp/grants/fetch-request`: the provider fetches a site's grant request
+    // and holds it for the person's consent.
+    "fetch-request",
     // `vetting/session`, `witness/session`: opens a session with an
     // applicant; `witness/session/submit`, `vtc/join-requests/submit`,
     // `submit-receipt`, `supplement`: the applicant's side of a ceremony.

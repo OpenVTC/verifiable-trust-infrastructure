@@ -337,6 +337,9 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_ELECT_0_1,
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_RENEW_0_1,
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_REVOKE_0_1,
+    // `hcp/grants/fetch-request` (leg A, from the Management Client); leg B,
+    // to the site, is sent and never served.
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_FETCH_REQUEST_0_1,
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_REVOKED_0_1,
     // `hcp/grants/issued` is sent like the notice: the VTA pushes a grant to
     // the site whose request it fetched, and receives only its
