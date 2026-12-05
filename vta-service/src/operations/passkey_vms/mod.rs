@@ -54,7 +54,7 @@ use vta_sdk::protocols::did_management::passkey_vms::{
     EnrollPasskeyChallengeResponse, EnrollPasskeySubmitBody, EnrollPasskeySubmitResponse,
     ListPasskeyVmsResponse, PasskeyVerificationMethod as ApiVerificationMethod,
 };
-use vti_common::auth::passkey::{AuthenticatorName, build_webauthn, start_passkey_registration};
+use vti_passkey::{AuthenticatorName, build_webauthn, start_passkey_registration};
 
 use crate::auth::AuthClaims;
 use crate::operations::did_webvh::{UpdateDidWebvhOptions, update_did_webvh};

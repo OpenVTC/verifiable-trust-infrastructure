@@ -26,13 +26,13 @@ use trust_tasks_rs::TrustTask;
 use uuid::Uuid;
 use vta_sdk::protocols::auth::{AuthenticateResponse, ChallengeRequest, ChallengeResponse};
 use vtc_audit::{AuditEvent, MemberPasskeyData};
-use vti_common::auth::passkey::store::{
+use vti_common::auth::session::{
+    Session, SessionState, delete_session, now_epoch, store_refresh_index, store_session,
+};
+use vti_passkey::store::{
     PasskeyUser, get_all_passkeys, get_passkey_user_by_cred, get_passkey_user_by_did, get_pending,
     store_auth_state, store_credential_mapping, store_passkey_user, store_pending,
     store_registration_state, take_auth_state, take_registration_state,
-};
-use vti_common::auth::session::{
-    Session, SessionState, delete_session, now_epoch, store_refresh_index, store_session,
 };
 use vti_specs::auth::refresh::v0_2 as refresh_spec;
 
@@ -494,7 +494,7 @@ pub async fn register_start(
         ),
         None => (Uuid::new_v4(), None),
     };
-    let name = vti_common::auth::passkey::AuthenticatorName::for_did(&auth.did);
+    let name = vti_passkey::AuthenticatorName::for_did(&auth.did);
     let (options, reg_state) =
         crate::webauthn::start_passkey_registration(webauthn, user_uuid, &name, exclude)?;
     let registration_id = Uuid::new_v4().to_string();

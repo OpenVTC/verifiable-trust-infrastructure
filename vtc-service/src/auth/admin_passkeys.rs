@@ -41,12 +41,12 @@ use tokio::sync::Mutex;
 use tracing::info;
 use uuid::Uuid;
 use vtc_audit::{AdminPasskeyData, AuditEvent, AuditWriter};
-use vti_common::auth::passkey::store::{
+use vti_common::error::AppError;
+use vti_passkey::store::{
     get_passkey_user_by_did, get_pending, store_auth_state, store_credential_mapping,
     store_passkey_user, store_pending, store_registration_state, take_auth_state,
     take_registration_state,
 };
-use vti_common::error::AppError;
 use vti_specs::auth::passkey::{
     enroll::finish::v0_2 as enroll_finish, enroll::start::v0_2 as enroll_start,
     revoke::finish::v0_2 as revoke_finish, revoke::start::v0_2 as revoke_start,
@@ -289,7 +289,7 @@ pub(crate) async fn register_start(
         .map(|p| p.cred_id().clone())
         .collect();
     let user_uuid = pk_user.user_uuid;
-    let name = vti_common::auth::passkey::AuthenticatorName::for_did(did);
+    let name = vti_passkey::AuthenticatorName::for_did(did);
     let (register_options, reg_state) =
         start_passkey_registration(webauthn, user_uuid, &name, Some(exclude))?;
 

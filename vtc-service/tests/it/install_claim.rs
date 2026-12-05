@@ -409,13 +409,10 @@ async fn possession_is_proven_before_any_authority() {
         );
         let cred_hex = hex::encode(register_cred.raw_id.as_ref() as &[u8]);
         assert!(
-            vti_common::auth::passkey::store::get_passkey_user_by_cred(
-                &fix._vtc.state.passkey_ks,
-                &cred_hex
-            )
-            .await
-            .unwrap()
-            .is_none(),
+            vti_passkey::store::get_passkey_user_by_cred(&fix._vtc.state.passkey_ks, &cred_hex)
+                .await
+                .unwrap()
+                .is_none(),
             "{case}: no passkey was kept"
         );
     }

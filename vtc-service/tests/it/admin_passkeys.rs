@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use vtc_audit::{AuditEnvelope, AuditEvent};
 use vtc_service::acl::{AdminAuthority, VtcAclEntry, VtcRole, store_acl_entry};
-use vti_common::auth::passkey::{
+use vti_passkey::{
     build_webauthn,
     store::{PasskeyUser, store_credential_mapping, store_passkey_user},
 };
@@ -96,7 +96,7 @@ async fn build_fixture(with_audit: bool) -> Fixture {
     let (ccr, reg_state) = vtc_service::webauthn::start_passkey_registration(
         &webauthn,
         user_uuid,
-        &vti_common::auth::passkey::AuthenticatorName::for_did("did:key:zPlaceholder"),
+        &vti_passkey::AuthenticatorName::for_did("did:key:zPlaceholder"),
         None,
     )
     .unwrap();

@@ -6,8 +6,6 @@ pub mod extractor;
 pub mod handlers;
 pub mod issuer_binding;
 pub mod jwt;
-#[cfg(feature = "passkey")]
-pub mod passkey;
 pub mod session;
 pub mod siop;
 pub mod step_up;

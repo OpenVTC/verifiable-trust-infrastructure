@@ -12177,6 +12177,7 @@ dependencies = [
  "vta-vault",
  "vta-webvh",
  "vti-common",
+ "vti-passkey",
  "vti-rooms",
  "vti-rooms-dtg",
  "vti-secrets",
@@ -12529,6 +12530,7 @@ dependencies = [
  "vtc-service",
  "vti-common",
  "vti-oob-server",
+ "vti-passkey",
  "vti-rooms",
  "vti-rooms-dtg",
  "vti-rooms-host",
@@ -12600,12 +12602,10 @@ dependencies = [
  "trust-tasks-capability-client",
  "trust-tasks-didcomm",
  "trust-tasks-rs",
- "url",
  "utoipa",
  "utoipa-axum",
  "uuid",
  "vta-sdk",
- "webauthn-rs",
  "zeroize",
 ]
 
@@ -12690,6 +12690,24 @@ dependencies = [
  "vti-common",
  "vti-specs-core",
  "vti-trust-task-server",
+]
+
+[[package]]
+name = "vti-passkey"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "vti-common",
+ "webauthn-rs",
 ]
 
 [[package]]

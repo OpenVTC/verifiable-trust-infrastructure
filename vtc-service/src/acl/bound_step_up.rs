@@ -74,11 +74,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::{info, warn};
 use vtc_audit::{AuditEvent, OperationStepUpApprovedData, OperationStepUpData};
-use vti_common::auth::passkey::store::{
-    get_passkey_user_by_cred, get_passkey_user_by_did, store_passkey_user,
-};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
+use vti_passkey::store::{get_passkey_user_by_cred, get_passkey_user_by_did, store_passkey_user};
 use vti_specs::auth::step_up::approve_request::v0_5 as approve_request;
 use vti_specs::auth::step_up::approve_response::v0_7 as approve_response;
 use vti_specs::auth::step_up::approver::attest::v0_1 as attest;
@@ -731,7 +729,7 @@ pub async fn request_for_enrolment(
                 .into(),
         )
     })?;
-    let passkeys = vti_common::auth::passkey::store::get_all_passkeys(&state.passkey_ks).await?;
+    let passkeys = vti_passkey::store::get_all_passkeys(&state.passkey_ks).await?;
     if passkeys.is_empty() {
         return Err(AppError::StepUpRequired(
             "enrolling a signing key needs a passkey gesture, and no passkey is registered \

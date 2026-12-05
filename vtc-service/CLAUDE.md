@@ -10,7 +10,8 @@ Rust workspace for **Verifiable Trust Communities (VTC)**. A VTC manages a commu
 
 `vtc-service` sits inside the wider workspace at the repo root. Key sibling crates:
 
-- **vti-common** (`../vti-common/`) — Shared library: auth (JWT, passkey), ACL, store (local fjall + vsock), audit envelope/chain/writer + HMAC key store (the VTC event vocabulary is `vtc-audit`), error types, config, pagination cursors.
+- **vti-passkey** (`../vti-passkey/`) — The passkey ceremonies and storage shared with the VTA, over `webauthn-rs` (its own crate so no CLI links OpenSSL).
+- **vti-common** (`../vti-common/`) — Shared library: auth (JWT), ACL, store (local fjall + vsock), audit envelope/chain/writer + HMAC key store (the VTC event vocabulary is `vtc-audit`), error types, config, pagination cursors.
 - **vta-sdk** (`../vta-sdk/`) — Shared SDK: types, VTA HTTP client, DIDComm protocol surfaces, `sealed_transfer`, provision-integration.
 - **vta-service** (`../vta-service/`) — VTA library + local/dev binary (key management, did:webvh, mediator).
 - **vtc-service** (this crate) — VTC binary service. Community management, policy, audit, public website, admin SPA.

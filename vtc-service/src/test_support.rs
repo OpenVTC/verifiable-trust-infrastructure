@@ -727,7 +727,7 @@ impl TestVtcBuilder {
         }
 
         let webauthn = match &self.public_url {
-            Some(url) => match vti_common::auth::passkey::build_webauthn(url) {
+            Some(url) => match vti_passkey::build_webauthn(url) {
                 Ok(w) => Some(Arc::new(w)),
                 Err(e) => panic!("build_webauthn({url}): {e}"),
             },

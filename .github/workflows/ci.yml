@@ -599,6 +599,13 @@ jobs:
         run: cargo machete --with-metadata
       - name: Every member inherits the workspace lints
         run: python3 scripts/check-workspace-lints.py
+      # No CLI reaches OpenSSL in a whole-workspace build: a root `cargo build
+      # --release` once gave a macOS `pnm` a dynamic libssl dependency through
+      # feature unification (webauthn-rs 0.5, then a vti-common feature). Here
+      # because it only resolves (`cargo tree`), like the steps above. See the
+      # script header.
+      - name: No CLI reaches OpenSSL
+        run: bash scripts/check-cli-no-openssl.sh
 
   deny:
     # cargo-deny enforces the advisory ignores documented in `deny.toml`

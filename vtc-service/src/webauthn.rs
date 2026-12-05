@@ -2,7 +2,7 @@
 //! include EdDSA.
 //!
 //! Implements **M0.5.1** of the VTC MVP Phase 0 plan. Wraps
-//! `vti_common::auth::passkey::build_webauthn`. There is **no**
+//! `vti_passkey::build_webauthn`. There is **no**
 //! algorithm restriction: the admin `did:key` is carried in the
 //! install token, *not* projected from the passkey's COSE key, so the
 //! credential's algorithm is purely an auth-factor choice. Any
@@ -47,7 +47,7 @@ use webauthn_rs::prelude::{
 };
 use webauthn_rs_proto::PubKeyCredParams;
 
-use vti_common::auth::passkey::AuthenticatorName;
+use vti_passkey::AuthenticatorName;
 
 use crate::error::AppError;
 
@@ -73,7 +73,7 @@ pub fn start_passkey_registration(
     name: &AuthenticatorName,
     exclude_credentials: Option<Vec<webauthn_rs::prelude::CredentialID>>,
 ) -> Result<(CreationChallengeResponse, PasskeyRegistration), AppError> {
-    let (mut ccr, reg_state) = vti_common::auth::passkey::start_passkey_registration(
+    let (mut ccr, reg_state) = vti_passkey::start_passkey_registration(
         webauthn,
         user_unique_id,
         name,
@@ -196,13 +196,9 @@ pub fn start_install_passkey_registration(
     user_unique_id: uuid::Uuid,
 ) -> Result<(CreationChallengeResponse, PasskeyRegistration), AppError> {
     let names_no_one = AuthenticatorName::from_label("first administrator");
-    let (mut ccr, reg_state) = vti_common::auth::passkey::start_passkey_registration(
-        webauthn,
-        user_unique_id,
-        &names_no_one,
-        None,
-    )
-    .map_err(|e| AppError::Internal(format!("webauthn registration start failed: {e}")))?;
+    let (mut ccr, reg_state) =
+        vti_passkey::start_passkey_registration(webauthn, user_unique_id, &names_no_one, None)
+            .map_err(|e| AppError::Internal(format!("webauthn registration start failed: {e}")))?;
     ccr.public_key.pub_key_cred_params = [EDDSA_ALG, ES256_ALG]
         .into_iter()
         .map(|alg| PubKeyCredParams {
@@ -341,7 +337,7 @@ pub fn verify_install_assertion(
 mod tests {
     use super::*;
     use uuid::Uuid;
-    use vti_common::auth::passkey::build_webauthn;
+    use vti_passkey::build_webauthn;
 
     fn webauthn() -> Webauthn {
         build_webauthn("https://vtc.example.com").expect("webauthn builder")

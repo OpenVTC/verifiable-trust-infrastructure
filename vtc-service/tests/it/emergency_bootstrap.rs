@@ -35,7 +35,6 @@ use vta_sdk::provision_client::EphemeralSetupKey;
 use vtc_audit::{AuditKeyStore, AuditWriter};
 use vtc_service::acl::{AdminAuthority, VtcAclEntry, VtcRole, list_acl_entries, store_acl_entry};
 use vti_common::auth::jwt::JwtKeys;
-use vti_common::auth::passkey::build_webauthn;
 use vti_common::auth::session::{
     Session, SessionState, get_session_by_refresh, list_sessions, store_refresh_index,
     store_session,
@@ -44,6 +43,7 @@ use vti_common::config::StoreConfig;
 use vti_common::error::AppError;
 use vti_common::seed_store::SeedStore;
 use vti_common::store::Store;
+use vti_passkey::build_webauthn;
 use webauthn_rs::prelude::CreationChallengeResponse;
 
 use vtc_service::acl::admin::{AdminEntry, RegisteredPasskey, store_admin_entry};
@@ -271,13 +271,13 @@ async fn build_fixture(public_url: Option<&str>) -> Fixture {
 
     let admin_did = "did:key:zOldAdmin".to_string();
     let user_uuid = uuid::Uuid::new_v4();
-    let pk_user = vti_common::auth::passkey::store::PasskeyUser {
+    let pk_user = vti_passkey::store::PasskeyUser {
         user_uuid,
         did: admin_did.clone(),
         display_name: admin_did.clone(),
         credentials: Vec::new(),
     };
-    vti_common::auth::passkey::store::store_passkey_user(&passkey_ks, &pk_user)
+    vti_passkey::store::store_passkey_user(&passkey_ks, &pk_user)
         .await
         .unwrap();
 

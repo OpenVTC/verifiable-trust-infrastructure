@@ -25,6 +25,16 @@
 //! `login_start`, `login_finish`) ship in a follow-up; this PR is
 //! intentionally storage-only so consumers can build their own
 //! orchestration on top.
+//!
+//! ## Why a crate of its own
+//!
+//! This was `vti-common`'s `passkey` feature. `webauthn-rs` 0.5 links
+//! OpenSSL, and cargo unifies a package's features across every member a
+//! build selects, so a whole-workspace build turned the feature on for every
+//! crate depending on `vti-common` — the CLIs included — and a release `pnm`
+//! linked the host's libssl. As its own crate it is in the graph only of
+//! `vta-service` and `vtc-service`. Nothing a CLI depends on may depend on it
+//! (`scripts/check-cli-no-openssl.sh`).
 
 pub mod store;
 
@@ -33,9 +43,9 @@ use std::sync::Arc;
 use url::Url;
 use webauthn_rs::prelude::*;
 
-use crate::auth::extractor::AuthState;
-use crate::error::AppError;
-use crate::store::KeyspaceHandle;
+use vti_common::auth::extractor::AuthState;
+use vti_common::error::AppError;
+use vti_common::store::KeyspaceHandle;
 
 /// How long an in-progress enrolment claim blocks other concurrent
 /// claims on the same token. Sized for a generous WebAuthn ceremony

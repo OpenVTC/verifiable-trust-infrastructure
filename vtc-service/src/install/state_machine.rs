@@ -37,7 +37,7 @@ use vti_common::store::KeyspaceHandle;
 
 /// How long an in-flight WebAuthn ceremony locks out concurrent
 /// claims on the same install token. Tracks the same value as
-/// `vti_common::auth::passkey::ENROLLMENT_CLAIM_WINDOW_SECS` (300 s).
+/// `vti_passkey::ENROLLMENT_CLAIM_WINDOW_SECS` (300 s).
 /// Duplicated locally rather than depending on the `passkey` feature
 /// of `vti-common` — the install state machine doesn't need anything
 /// else from that module, and feature-gating one constant through

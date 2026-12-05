@@ -91,17 +91,15 @@ async fn enrol_console_passkey(
     did: &str,
 ) {
     use uuid::Uuid;
-    use vti_common::auth::passkey::build_webauthn;
-    use vti_common::auth::passkey::store::{
-        PasskeyUser, store_credential_mapping, store_passkey_user,
-    };
+    use vti_passkey::build_webauthn;
+    use vti_passkey::store::{PasskeyUser, store_credential_mapping, store_passkey_user};
 
     let webauthn = build_webauthn(RP_ORIGIN).unwrap();
     let user_uuid = Uuid::new_v4();
     let (ccr, reg_state) = start_passkey_registration(
         &webauthn,
         user_uuid,
-        &vti_common::auth::passkey::AuthenticatorName::for_did(did),
+        &vti_passkey::AuthenticatorName::for_did(did),
         None,
     )
     .unwrap();

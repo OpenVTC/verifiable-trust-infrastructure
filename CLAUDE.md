@@ -85,6 +85,7 @@ Layer 4 (longest internal chain 4):
   vta-vault              → vta-sdk, vti-common
   vta-webvh              → vta-sdk, vti-common
   vtc-audit              → vti-common
+  vti-passkey            → vti-common
   vti-rooms              → vti-common, vti-specs-rooms
   vti-secrets            → vta-sdk, vti-common
   vti-trust-task-server  → vta-sdk, vti-common
@@ -127,18 +128,20 @@ Layer 7 (longest internal chain 7):
   vta-tee                → vta-config, vta-keys, vta-keyspaces, vta-support,
                            vti-common
   vtc-service            → vta-sdk, vtc-audit, vti-common, vti-oob-server,
-                           vti-rooms, vti-rooms-dtg, vti-rooms-host,
-                           vti-secrets, vti-specs, vti-trust-task-server,
-                           vti-vetting-pcs, vti-voting, vti-vtn
+                           vti-passkey, vti-rooms, vti-rooms-dtg,
+                           vti-rooms-host, vti-secrets, vti-specs,
+                           vti-trust-task-server, vti-vetting-pcs, vti-voting,
+                           vti-vtn
 
 Layer 8 (longest internal chain 8):
   vta-service            → vta-audit, vta-backup, vta-cli-common, vta-config,
                            vta-external, vta-hcp, vta-keys, vta-keyspaces,
                            vta-persona, vta-policy, vta-sdk, vta-signing,
                            vta-support, vta-sweepers, vta-tee, vta-vault,
-                           vta-webvh, vti-common, vti-rooms, vti-rooms-dtg,
-                           vti-secrets, vti-specs, vti-trust-task-server,
-                           vti-vetting-pcs, vti-voting, vti-webauthn
+                           vta-webvh, vti-common, vti-passkey, vti-rooms,
+                           vti-rooms-dtg, vti-secrets, vti-specs,
+                           vti-trust-task-server, vti-vetting-pcs, vti-voting,
+                           vti-webauthn
 
 Layer 9 (longest internal chain 9):
   vta-enclave            → vta-service, vta-tee
@@ -200,6 +203,7 @@ Layer 10 (longest internal chain 10):
 | `vti-rooms-wasm` | A data room's member half for the browser — MLS group custody, record sealing, the epoch key chain — compiled to WebAssembly (`publish = false`; built by `scripts/build-rooms-wasm-npm.sh`) |
 | `room-host` | A host service that stores data-room records for rooms it does not govern — a delivery service, not a community (`publish = false`) |
 | `vti-webauthn` | DID-VM-resolved WebAuthn assertion verifier (the `webauthn-vti-v1` cryptosuite), used by `vta-service` |
+| `vti-passkey` | **Passkey ceremonies and storage** the VTA and VTC share (`PasskeyState`, `build_webauthn`, `start_passkey_registration`, enrolment / user / credential / ceremony-state storage) over `webauthn-rs`. Formerly `vti-common`'s `passkey` feature; its own crate because webauthn-rs 0.5 links OpenSSL and a feature on `vti-common` reached the CLIs through feature unification. Only `vta-service` and `vtc-service` may depend on it (`scripts/check-cli-no-openssl.sh`) |
 | `vta-mobile-core` | UniFFI engine for the VTA mobile agent (Android / iOS): DIDComm, Trust Tasks, AAL step-up. Not a default member; cross-compiled by the mobile CI job (`publish = false`) |
 
 ## Default to DIDs wherever we handle public keys
@@ -664,7 +668,7 @@ Mechanics: [`RELEASING.md`](RELEASING.md).
   baseline resolves without a lockfile. Read what
   `scripts/semver-build-failure.py` attributes it to before blaming our crate
   (#1667).
-- **42 of 53 crates publish**; the eleven that do not set `publish = false`
+- **43 of 54 crates publish**; the eleven that do not set `publish = false`
   with a comment saying why. `vtc-service` publishes as a binary with pre-built web
   bundles — a new `include_dir!` / `include_str!` outside tests must sit inside
   its `include` list. `vta-service` publishes because `openvtc-core`

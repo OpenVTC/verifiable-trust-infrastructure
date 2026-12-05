@@ -57,6 +57,9 @@ members = [
   "vti-oob-server",
   "vti-secrets",
   "vti-webauthn",
+  # The passkey ceremonies and storage the VTA and VTC share, a crate of its
+  # own so no CLI compiles webauthn-rs (and through it OpenSSL).
+  "vti-passkey",
   # The witness host service (docs/05-design-notes/witness-host-service.md):
   # `publish = false`, not a default member — a bare `cargo build` of the
   # VTA/VTC need not compile it, and CI's `--workspace` runs still do.
@@ -116,6 +119,7 @@ default-members = [
   "vti-specs-vtc",
   "vti-specs-vtn",
   "vti-webauthn",
+  "vti-passkey",
   "vti-vtn",
   "vti-trust-task-server",
   "vti-oob-server",
@@ -1035,11 +1039,23 @@ agent-names = "0.3"
 # by DID and fragment (VTI-KEY-163).
 affinidi-did-common = "0.6"
 
-# WebAuthn / passkey infrastructure. Used by vti-common's `passkey` feature
-# for shared enrolment + login ceremonies — both VTA (admin auth, later) and
-# VTC (install + admin login) consume it. The version pin matches what
-# `affinidi-webvh-service` ships against, since we adopt that crate's
-# passkey module pattern.
+# WebAuthn / passkey infrastructure, used through `vti-passkey` by the VTA
+# (passkey VMs) and the VTC (install, admin and member sign-in, step-up).
+#
+# 0.5 links OpenSSL: webauthn-rs-core and webauthn-attestation-ca use
+# `openssl` for COSE keys and attestation. The policy is rustls / aws-lc-rs,
+# no OpenSSL, but 0.6 (0.6.2, which moved to RustCrypto through `crypto-glue`)
+# cannot be taken: it has no Ed25519 / OKP COSE key support at all
+# (`COSEKey::get_public_key` refuses EC_OKP, since crypto-glue has no
+# ed25519), so every Ed25519 passkey — the VTC's EdDSA registrations, the
+# passkey install that `vtc/install/claim/passkey/start/0.1` requires to offer
+# EdDSA, and Ed25519 credentials already stored — would stop working. Move
+# when a release verifies Ed25519.
+#
+# Until then OpenSSL is confined to the two services: `vti-passkey` is the only
+# crate that depends on this, only `vta-service` and `vtc-service` depend on
+# it, and `scripts/check-cli-no-openssl.sh` fails CI if `pnm` or `cnm` can
+# reach OpenSSL in a whole-workspace build.
 webauthn-rs = { version = "0.5", features = [
   "danger-allow-state-serialisation",
 ] }

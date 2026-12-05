@@ -569,15 +569,13 @@ async fn enrol_session_passkey(
     authenticator: &mut SoftEd25519Authenticator,
     did: &str,
 ) {
-    use vti_common::auth::passkey::store::{
-        PasskeyUser, store_credential_mapping, store_passkey_user,
-    };
+    use vti_passkey::store::{PasskeyUser, store_credential_mapping, store_passkey_user};
     let webauthn = vtc.state.webauthn.clone().expect("webauthn is configured");
     let user_uuid = uuid::Uuid::new_v4();
     let (ccr, reg) = vtc_service::webauthn::start_passkey_registration(
         &webauthn,
         user_uuid,
-        &vti_common::auth::passkey::AuthenticatorName::for_did(did),
+        &vti_passkey::AuthenticatorName::for_did(did),
         None,
     )
     .unwrap();

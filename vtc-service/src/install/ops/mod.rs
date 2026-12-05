@@ -51,11 +51,11 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 use uuid::Uuid;
-use vti_common::auth::passkey::store::{
+use vti_common::error::AppError;
+use vti_passkey::store::{
     PasskeyUser, delete_registration_user, get_registration_user, store_credential_mapping,
     store_passkey_user, store_registration_state, store_registration_user, take_registration_state,
 };
-use vti_common::error::AppError;
 use webauthn_rs::prelude::{RegisterPublicKeyCredential, Webauthn, WebauthnError};
 
 use crate::acl::admin::{AdminEntry, RegisteredPasskey, get_admin_entry, store_admin_entry};

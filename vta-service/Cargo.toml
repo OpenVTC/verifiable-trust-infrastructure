@@ -188,7 +188,10 @@ name = "it"
 path = "tests/it/main.rs"
 
 [dependencies]
-vti-common = { path = "../vti-common", version = "0.79", features = ["encryption", "passkey", "openapi", "rate-limit"] }
+vti-common = { path = "../vti-common", version = "0.79", features = ["encryption", "openapi", "rate-limit"] }
+# Passkey ceremonies and storage (passkey VMs), shared with the VTC. Its own
+# crate, not a vti-common feature, so no CLI compiles webauthn-rs (OpenSSL).
+vti-passkey = { path = "../vti-passkey", version = "0.1" }
 # Seed-store backends + `create_seed_store` factory + `SecretsConfig` (lifted
 # from this crate into a shared crate so external integrations can reuse them).
 # Per-backend features are activated by this crate's matching features below.

@@ -43,8 +43,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use webauthn_rs::prelude::*;
 
-use crate::error::AppError;
-use crate::store::{Batch, KeyspaceHandle};
+use vti_common::error::AppError;
+use vti_common::store::{Batch, KeyspaceHandle};
 
 // ---------------------------------------------------------------------------
 // Ceremony lifetime and bounds
@@ -720,8 +720,8 @@ pub async fn get_all_passkeys(ks: &KeyspaceHandle) -> Result<Vec<Passkey>, AppEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::StoreConfig;
-    use crate::store::Store;
+    use vti_common::config::StoreConfig;
+    use vti_common::store::Store;
 
     fn temp_ks() -> (KeyspaceHandle, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
