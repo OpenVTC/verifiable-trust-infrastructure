@@ -8,9 +8,10 @@
 //! `no_bare_keyspace_literals` guard in `vta-service` keeps it that way by
 //! scanning that crate's source for bare `.keyspace("…")` literals.
 //!
-//! Keyspace *names* live here; per-keyspace *key formats* (the `key:`, `seed:`,
-//! `path_counter:` … record families inside a keyspace) are a separate concern
-//! and are not yet centralised.
+//! Keyspace *names* live here, and so does each keyspace's declared key
+//! layout ([`layouts`]): the `key:`, `seed:`, `path_counter:` … record
+//! families inside it, which the store's census checks and key hiding
+//! tokenises by.
 //!
 //! A near-leaf crate: it holds the shared keyspace vocabulary (the name
 //! constants) plus the [`Keyspaces`] handle bundle, so that every VTA subsystem
@@ -18,6 +19,8 @@
 //! only dependency is `vti-common` (for `KeyspaceHandle`).
 
 use vti_common::store::KeyspaceHandle;
+
+pub mod layouts;
 
 /// Shared bundle of borrowed keyspace handles passed to operations that need
 /// several keyspaces at once.
