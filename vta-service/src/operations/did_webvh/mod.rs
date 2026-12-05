@@ -595,6 +595,14 @@ pub(crate) async fn resolve_template_for_render(
     )))
 }
 
+/// Next update keys committed when a caller does not say how many
+/// (VTI-KEY-224): one, so every identity the VTA creates has a successor whose
+/// public half is unpublished. Against compromise, a successor held by the same
+/// VTA adds nothing; against an adversary who can forge from a published
+/// public key (a quantum-capable one), the hash commitment is the defence.
+/// A caller that wants none says `0` explicitly.
+pub const DEFAULT_PRE_ROTATION_COUNT: u32 = 1;
+
 pub struct CreateDidWebvhParams {
     pub context_id: String,
     pub server_id: Option<String>,
@@ -702,7 +710,9 @@ impl From<CreateDidWebvhBody> for CreateDidWebvhParams {
             // Absent means "decide from capability" — not "no". See the field.
             add_tsp_service: body.add_tsp_service,
             additional_services: body.additional_services,
-            pre_rotation_count: body.pre_rotation_count.unwrap_or(0),
+            pre_rotation_count: body
+                .pre_rotation_count
+                .unwrap_or(DEFAULT_PRE_ROTATION_COUNT),
             did_document: body.did_document,
             did_log: body.did_log,
             // No wire field by design — see the field docs.
