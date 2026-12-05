@@ -2,6 +2,27 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.4.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-webauthn-v0.3.1...vti-webauthn-v0.4.0) — 2026-12-05
+
+
+### Added
+
+- **webauthn**: Own WebAuthn relying party; drop webauthn-rs and OpenSSL ([#3033](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3033))
+
+* feat(webauthn)!: own WebAuthn relying party; drop webauthn-rs and OpenSSL
+
+  Replace webauthn-rs / webauthn-rs-proto 0.5 with vti_webauthn::rp, a
+  WebAuthn Level 3 relying party over aws-lc-rs and ciborium. vta-service and
+  vtc-service no longer link OpenSSL; nothing in the workspace does.
+
+  Ed25519 (COSE -8), ES256 and RS256 are verified. The options sent to browsers
+  are byte-identical, stored Passkey records load and are written back in the
+  same JSON (rollback-safe), and ceremony states written before the upgrade
+  still finish. States written after it do not survive a rollback: a ceremony
+  in flight then must be started again.
+
+
+
 ## [0.3.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-webauthn-v0.3.0...vti-webauthn-v0.3.1) — 2026-11-14
 
 

@@ -2,6 +2,58 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.57.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.56.0...vta-config-v0.57.0) — 2026-12-05
+
+
+### Added
+
+- **hcp**: Management Client keys for several devices, with delayed removal ([#3034](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3034))
+
+* feat(hcp)!: Management Client keys for several devices (trust-tasks-tf #1505)
+
+  The Management Client becomes an ordered list of up to 8 keys with one
+  primary. hcp/management-client/set gains action (set|add|remove|primary)
+  and compromised/compromisedSince on remove, with tooManyKeys, notListed
+  and lastKey; get reports keys, maxKeys and formerKeys.
+
+  Any listed key governs, mints and presents a Management Client token,
+  asks hcp/grants/fetch-request and answers the HCP task-consent decision;
+  a held request is put to the primary. The stored record keeps a key
+  history, never deleted, that decides provenance: a write by a key marked
+  compromised from before it is withheld from Context Clients until the
+  person confirms it from a sound key. The person's subject.id derives
+  from the first key stored, so it is one id whichever key acts. A record
+  holding one stored DID is read as a one-key list.
+
+  pnm hcp management-client gains add, remove [--compromised [--since]]
+  and primary; the SDK gains the matching calls. Both specs re-pinned.
+
+- **hcp**: Management Client tasks, request 0.3 and per-grant notice delivery ([#3029](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3029))
+
+VTI support for dtgwg-trust-tasks-tf #1501 (the suite's questions 74, 76).
+
+  - Pins hcp/management-client/{get,set}/0.1, hcp/grants/request/0.3 and
+    hcp/disclosures/summary/0.2.
+  - The Management Client in effect is [hcp] management_client, else the
+    DID set through hcp/management-client/set while still an unrestricted
+    admin (kept in the new backed-up hcp_settings keyspace), else the sole
+    unrestricted admin, else none. get answers any admin with the source,
+    per-transport sightings (vti_common::tsp_reach::sightings) and
+    readiness; set follows the spec's rules (fixedByProvider, notEligible,
+    unchanged, alreadySet unless the current one replaces itself) and is
+    audited before a compare-and-set write.
+  - grants/request 0.3 refuses a first submission with no Management
+    Client as managementClientNotConfigured {reason, setWith}; 0.1 and 0.2
+    keep unavailable. A hold awaiting election names electBy in the 0.3
+    hint.
+  - disclosures/summary 0.2 gives each revoked grant its notice delivery
+    (status, attempts, lastAttemptAt, lastOutcome; notOwed with none). The
+    push engine reports each settled attempt through
+    PushReissuer::attempt_settled.
+  - SDK methods, pnm hcp management-client get|set, census lists and docs.
+
+
+
 ## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.55.0...vta-config-v0.56.0) — 2026-12-04
 
 
