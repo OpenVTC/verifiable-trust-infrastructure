@@ -160,6 +160,10 @@ pub async fn query(
     let cap = usize::try_from(asked.min(MAX_ENTRIES_CAP)).unwrap_or(0);
     let terms = words(payload.query.as_str());
 
+    // A person's write made by a key marked compromised is withheld until
+    // the person settles it (the suite's `hcp/management-client/set`,
+    // "Provenance", question 82).
+    let history = crate::management_client::key_history(ctx.stores()).await?;
     // Newest first, so a stable sort by score keeps recency as the tie-break.
     let mut ranked: Vec<(usize, EntryRecord, Vec<String>)> = ctx
         .stores()
@@ -172,6 +176,7 @@ pub async fn query(
             // through any of its categories, is never disclosed (HCP 6.3).
             if !e.is_active()
                 || grant.withholds(e.write.classification.categories.iter().map(|c| c.as_str()))
+                || crate::management_client::withheld_by_compromise(&history, &e)
             {
                 return None;
             }

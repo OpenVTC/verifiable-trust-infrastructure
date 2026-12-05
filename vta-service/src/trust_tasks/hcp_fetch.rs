@@ -122,7 +122,7 @@ pub(in crate::trust_tasks) async fn handle_grants_fetch_request(
 
 /// Who may ask for a fetch (the suite's `hcp/grants/fetch-request`,
 /// Authorization): an admin unrestricted in scope who is, proven and as the
-/// sender, the Management Client in effect. With none in effect, a candidate
+/// sender, a key on the Management Client list in effect. With none in effect, a candidate
 /// asking is told `managementClientNotConfigured` (`ambiguous`: several and
 /// none named); anyone else is `permissionDenied`.
 async fn fetch_authority(
@@ -136,8 +136,10 @@ async fn fetch_authority(
     }
     let resolution = resolve_management_client(state).await?;
     vta_hcp::management_client::drop_stale(&state.hcp.stores, &resolution).await;
-    match resolution.require() {
-        Ok(current) => ManagementAuthority::from_enrolled_admin(origin, current).map(|_| ()),
+    match resolution.enrolled() {
+        // Any key on the list may ask (the suite's
+        // `hcp/management-client/set`, Definitions).
+        Ok(e) => ManagementAuthority::from_listed_key(origin, &e.listed, &e.person).map(|_| ()),
         Err(HcpError::ManagementClientNotConfigured { ambiguous }) => {
             let Some(issuer) = origin.proven_issuer() else {
                 return Err(denied());

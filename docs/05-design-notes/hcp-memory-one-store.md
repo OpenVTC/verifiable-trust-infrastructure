@@ -380,15 +380,14 @@ Each surface keeps its own gate, and neither widens the other.
 8. **Excluded prefixes** (decided): the person's own (`archive/` in the
    examples) and the VTA's provider exclusions (`credential/`, always), which
    no setting can lower.
-9. **Who counts as the person.** Today only the single Management Client DID
-   does. A second admin key of the same person does **not**: its writes are
-   model-inferred and withheld, like an agent's. The wallet team has confirmed
-   the shape of a **Management Client key list** (2026-12-05): the current
-   Management Client approves each new device's key, so writes made by an
-   earlier key of the person stay person-declared after a phone change. A
-   trust-tasks-tf spec PR is being drafted.
-10. **Current versus historic Management Client.** Provenance is judged
-    against the Management Client in effect *now*, not the one in effect when
-    the version was written. So a phone change (a new Management Client DID)
-    demotes every earlier person-declared write to model-inferred, withheld
-    until re-adopted, until the key list in question 9 exists.
+9. **Who counts as the person** (decided, trust-tasks-tf #1505). Any key on
+   the Management Client list: a listed key adds each new device's key, so
+   writes made by an earlier key of the person stay person-declared after a
+   phone change. An admin never listed does not count; its writes are
+   model-inferred and withheld, like an agent's.
+10. **Current versus historic Management Client** (decided, #1505).
+    Provenance is judged by the key history at the version's write time
+    (`updated_at`), not by the list now: a write counts while a period of its
+    writer covers it and no compromise mark reaches back to it
+    (`vta_hcp::context_sources::provenance`). A key's writes after it leaves
+    do not count.

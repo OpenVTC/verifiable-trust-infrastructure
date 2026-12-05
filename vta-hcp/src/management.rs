@@ -37,7 +37,7 @@
 
 use chrono::{DateTime, Utc};
 
-use crate::ctx::{HcpCtx, ManagementAuthority, Vid};
+use crate::ctx::{HcpCtx, ManagementAuthority};
 use crate::error::{HcpError, InvalidTokenCause, NotPermittedCause};
 use crate::model::ManagementTokenRecord;
 use crate::token::AccessToken;
@@ -86,14 +86,14 @@ pub async fn issue(
 /// - `Ok(None)`: not a Management Client token (a grant token, or unknown);
 ///   the caller goes on as it would without this check.
 /// - `Ok(Some(_))`: live, sent and proven by the DID it was minted for, which
-///   is `enrolled` (the Management Client the spine resolved).
+///   is a key on `enrolled` (the Management Client list the spine resolved).
 ///
 /// Checked in the per-request check's order (`crate::check`): proof, token,
 /// binding, expiry, then the holder's standing.
 pub async fn authority(
     ctx: &HcpCtx<'_>,
     token: &AccessToken,
-    enrolled: Option<&Vid>,
+    enrolled: Option<&crate::management_client::Enrolled>,
 ) -> Result<Option<ManagementAuthority>, HcpError> {
     let Some(row) = ctx.stores().management_token(&token.hash()).await? else {
         return Ok(None);
@@ -110,15 +110,16 @@ pub async fn authority(
     if ctx.now() >= row.expires_at {
         return Err(HcpError::InvalidToken(InvalidTokenCause::Expired));
     }
-    // Minted for a DID that no longer manages (or nobody does): refused as
+    // Minted for a key no longer on the list (or nobody manages): refused as
     // any other non-Management Client is.
-    if enrolled != Some(&row.management_client) {
+    let Some(enrolled) = enrolled.filter(|e| e.listed.contains(&row.management_client)) else {
         return Err(HcpError::NotPermitted(
             NotPermittedCause::NotManagementClient,
         ));
-    }
+    };
     Ok(Some(ManagementAuthority::from_management_token(
         row.management_client,
+        enrolled.person.clone(),
     )))
 }
 

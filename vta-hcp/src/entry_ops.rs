@@ -104,7 +104,15 @@ async fn active_entry(
     r#ref: &str,
 ) -> Result<EntryRecord, HcpError> {
     match resolve_disclosed(ctx, &grant.grant_id(), grant.client(), r#ref).await? {
-        Some(e) if e.is_active() => not_withheld(grant, e),
+        Some(e) if e.is_active() => {
+            // Withheld as an entry no grant covers while a compromise mark
+            // stands on its write (question 82).
+            let history = crate::management_client::key_history(ctx.stores()).await?;
+            if crate::management_client::withheld_by_compromise(&history, &e) {
+                return Err(HcpError::OutsideGrant(OutsideGrantCause::UndisclosedRef));
+            }
+            not_withheld(grant, e)
+        }
         _ => Err(HcpError::OutsideGrant(OutsideGrantCause::UndisclosedRef)),
     }
 }

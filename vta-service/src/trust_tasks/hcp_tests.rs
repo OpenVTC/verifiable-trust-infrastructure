@@ -4617,6 +4617,12 @@ async fn hcp_management_client_get_reports_source_sightings_and_readiness() {
     assert!(code(&got).is_none(), "{got}");
     assert_eq!(got["payload"]["managementClient"], did(ADMIN).as_str());
     assert_eq!(got["payload"]["source"], "soleAdmin");
+    assert_eq!(
+        got["payload"]["keys"],
+        json!([{ "did": did(ADMIN), "addedAt": null, "addedBy": null }])
+    );
+    assert_eq!(got["payload"]["maxKeys"], 8);
+    assert_eq!(got["payload"]["formerKeys"], json!([]));
     assert_eq!(got["payload"]["hcpServed"], true);
     assert_eq!(got["payload"]["reachable"], json!([]));
     assert_eq!(
@@ -4764,7 +4770,7 @@ async fn hcp_management_client_set_follows_each_rule() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(stored.record.did.as_str(), did(ADMIN));
+    assert_eq!(stored.record.primary.as_ref().unwrap().as_str(), did(ADMIN));
 
     let rows = vta.audit.0.lock().unwrap().clone();
     let audited: Vec<&str> = rows
@@ -4801,16 +4807,24 @@ async fn hcp_a_stale_stored_management_client_is_ignored_then_dropped() {
     assert!(is_next_step(
         &request_grant(&vta, "urn:uuid:thread-stale").await
     ));
-    assert!(
-        stores
-            .management_client_for_update()
-            .await
-            .unwrap()
-            .is_none()
-    );
+    // Dropped from the list, its period closed with no remover; the history
+    // stays, since a write's provenance may depend on it.
+    let record = stores
+        .management_client_for_update()
+        .await
+        .unwrap()
+        .unwrap()
+        .record;
+    assert!(record.keys.is_empty());
+    assert!(record.history[0].until.is_some() && record.history[0].removed_by.is_none());
     seed_admin(&vta, SECOND_ADMIN, Vec::new()).await;
     let got = management_client_get(&vta, ADMIN).await;
     assert_eq!(got["payload"]["source"], "none", "{got}");
+    assert_eq!(
+        got["payload"]["formerKeys"][0]["did"],
+        did(SECOND_ADMIN).as_str()
+    );
+    assert_eq!(got["payload"]["formerKeys"][0]["removedBy"], Value::Null);
 }
 
 /// Request 0.3 with no Management Client to ask is refused as
@@ -5336,4 +5350,505 @@ async fn hcp_context_items_classify_and_withhold() {
     assert!(!project.disclosable(), "an unknown writer is withheld");
     assert_eq!(by_key("misc").unwrap().category, "general_preferences");
     assert_eq!(items.len(), 4);
+}
+
+// ---- Management Client keys (question 82, trust-tasks-tf #1505) -----------------
+
+/// A third admin unrestricted in scope.
+const THIRD_ADMIN: u8 = 0xC6;
+
+async fn management_client_change(vta: &Vta, seed: u8, payload: Value) -> Value {
+    let doc = document(
+        vta,
+        seed,
+        uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
+        payload,
+        None,
+    );
+    didcomm(vta, seed, &doc).await
+}
+
+/// Two keys on the list: ADMIN (primary, set by itself) and SECOND_ADMIN.
+async fn two_keys(vta: &Vta) {
+    seed_admin(vta, SECOND_ADMIN, Vec::new()).await;
+    let set = management_client_set(vta, ADMIN, ADMIN, false).await;
+    assert!(code(&set).is_none(), "{set}");
+    let added = management_client_change(
+        vta,
+        ADMIN,
+        json!({ "action": "add", "did": did(SECOND_ADMIN) }),
+    )
+    .await;
+    assert!(code(&added).is_none(), "{added}");
+}
+
+/// add, primary and remove over the wire, each refusal with its code; get
+/// reports the keys and the key that left.
+#[tokio::test]
+async fn hcp_management_client_keys_add_primary_remove() {
+    let vta = vta().await;
+    two_keys(&vta).await;
+    seed_admin(&vta, THIRD_ADMIN, Vec::new()).await;
+    let got = management_client_get(&vta, SECOND_ADMIN).await;
+    let keys = got["payload"]["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2, "{got}");
+    assert_eq!(keys[1]["addedBy"], did(ADMIN).as_str());
+    assert_eq!(got["payload"]["managementClient"], did(ADMIN).as_str());
+
+    // Only a listed key changes the list.
+    let refused = management_client_change(
+        &vta,
+        THIRD_ADMIN,
+        json!({ "action": "add", "did": did(THIRD_ADMIN) }),
+    )
+    .await;
+    assert_eq!(
+        code(&refused),
+        Some("hcp/management-client/set:alreadySet"),
+        "{refused}"
+    );
+    let refused = management_client_change(
+        &vta,
+        SECOND_ADMIN,
+        json!({ "action": "primary", "did": did(THIRD_ADMIN) }),
+    )
+    .await;
+    assert_eq!(
+        code(&refused),
+        Some("hcp/management-client/set:notListed"),
+        "{refused}"
+    );
+    let primary = management_client_change(
+        &vta,
+        SECOND_ADMIN,
+        json!({ "action": "primary", "did": did(SECOND_ADMIN) }),
+    )
+    .await;
+    assert_eq!(
+        primary["payload"]["managementClient"],
+        did(SECOND_ADMIN).as_str()
+    );
+    // Removing another key is pending for the delay (#1506): the list is
+    // unchanged and the response names the pending removal.
+    let remove_admin = json!({ "action": "remove", "did": did(ADMIN) });
+    let asked = management_client_change(&vta, SECOND_ADMIN, remove_admin.clone()).await;
+    assert!(code(&asked).is_none(), "{asked}");
+    assert_eq!(asked["payload"]["keys"].as_array().unwrap().len(), 2);
+    assert!(asked["payload"].get("removed").is_none());
+    assert_eq!(
+        asked["payload"]["pendingRemovals"][0]["did"],
+        did(ADMIN).as_str()
+    );
+    assert_eq!(
+        asked["payload"]["pendingRemovals"][0]["requestedBy"],
+        did(SECOND_ADMIN).as_str()
+    );
+    let again = management_client_change(&vta, SECOND_ADMIN, remove_admin.clone()).await;
+    assert_eq!(
+        code(&again),
+        Some("hcp/management-client/set:removalPending"),
+        "{again}"
+    );
+    assert_eq!(
+        again["payload"]["details"]["effectiveAt"],
+        asked["payload"]["pendingRemovals"][0]["effectiveAt"]
+    );
+    // SECOND leaving too would empty the list once ADMIN's removal applied.
+    let last = management_client_change(
+        &vta,
+        SECOND_ADMIN,
+        json!({ "action": "remove", "did": did(SECOND_ADMIN) }),
+    )
+    .await;
+    assert_eq!(
+        code(&last),
+        Some("hcp/management-client/set:lastKey"),
+        "{last}"
+    );
+    // The target cancels it; a second cancel finds nothing.
+    let cancel = json!({ "action": "cancelRemoval", "did": did(ADMIN) });
+    let cancelled = management_client_change(&vta, ADMIN, cancel.clone()).await;
+    assert!(code(&cancelled).is_none(), "{cancelled}");
+    assert!(cancelled["payload"].get("pendingRemovals").is_none());
+    let none = management_client_change(&vta, ADMIN, cancel).await;
+    assert_eq!(
+        code(&none),
+        Some("hcp/management-client/set:noPendingRemoval"),
+        "{none}"
+    );
+    let asked = management_client_change(&vta, SECOND_ADMIN, remove_admin).await;
+    assert!(code(&asked).is_none(), "{asked}");
+    let got = management_client_get(&vta, ADMIN).await;
+    assert_eq!(got["payload"]["removalDelaySeconds"], 86400, "{got}");
+    assert_eq!(got["payload"]["maxPendingRemovals"], 8);
+    assert_eq!(
+        got["payload"]["pendingRemovals"][0]["did"],
+        did(ADMIN).as_str()
+    );
+    settle_due(&vta).await;
+    let got = management_client_get(&vta, SECOND_ADMIN).await;
+    assert_eq!(got["payload"]["keys"].as_array().unwrap().len(), 1, "{got}");
+    assert_eq!(got["payload"]["pendingRemovals"], json!([]));
+    let former = &got["payload"]["formerKeys"][0];
+    assert_eq!(former["did"], did(ADMIN).as_str(), "{got}");
+    assert_eq!(former["removedBy"], did(SECOND_ADMIN).as_str());
+    assert_eq!(former["compromised"], false);
+
+    // A replacement may not take other keys off past the delay.
+    let added = management_client_change(
+        &vta,
+        SECOND_ADMIN,
+        json!({ "action": "add", "did": did(THIRD_ADMIN) }),
+    )
+    .await;
+    assert!(code(&added).is_none(), "{added}");
+    let replace = management_client_change(
+        &vta,
+        SECOND_ADMIN,
+        json!({ "did": did(THIRD_ADMIN), "replace": true }),
+    )
+    .await;
+    assert_eq!(
+        code(&replace),
+        Some("hcp/management-client/set:otherKeysListed"),
+        "{replace}"
+    );
+    let malformed = management_client_change(
+        &vta,
+        SECOND_ADMIN,
+        json!({ "action": "add", "did": did(THIRD_ADMIN), "replace": true }),
+    )
+    .await;
+    assert_eq!(code(&malformed), Some("malformedRequest"), "{malformed}");
+
+    let rows = vta.audit.0.lock().unwrap().clone();
+    let audited: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.action == vta_hcp::management_client::SET_ACTION)
+        .map(|r| r.outcome.as_str())
+        .collect();
+    assert_eq!(
+        audited,
+        [
+            "set",
+            "added",
+            "primary",
+            "removalRequested",
+            "removalCancelled",
+            "removalRequested",
+            "removalApplied",
+            "added"
+        ],
+        "{rows:?}"
+    );
+}
+
+/// Run the sweep's removal pass a day and a minute from now, past the default
+/// removal delay, so every removal pending is due.
+async fn settle_due(vta: &Vta) {
+    crate::operations::hcp::apply_due_removals(
+        &vta.state,
+        chrono::Utc::now() + chrono::Duration::hours(24) + chrono::Duration::minutes(1),
+    )
+    .await;
+}
+
+/// At most `maxPendingRemovals` removals pending at once:
+/// `tooManyPendingRemovals` with `details.maxPendingRemovals`.
+#[tokio::test]
+async fn hcp_management_client_too_many_pending_removals() {
+    let vta = vta().await;
+    let set = management_client_set(&vta, ADMIN, ADMIN, false).await;
+    assert!(code(&set).is_none(), "{set}");
+    let max = vta_hcp::management_client::MAX_KEYS as u8;
+    // Two former keys (0xE0, 0xE1), each added and then leaving by itself.
+    for former in [0xE0u8, 0xE1] {
+        seed_admin(&vta, former, Vec::new()).await;
+        let added =
+            management_client_change(&vta, ADMIN, json!({ "action": "add", "did": did(former) }))
+                .await;
+        assert!(code(&added).is_none(), "{added}");
+        let left = management_client_change(
+            &vta,
+            former,
+            json!({ "action": "remove", "did": did(former) }),
+        )
+        .await;
+        assert!(code(&left).is_none(), "{left}");
+    }
+    for seed in 1..max {
+        seed_admin(&vta, 0xD0 + seed, Vec::new()).await;
+        let added = management_client_change(
+            &vta,
+            ADMIN,
+            json!({ "action": "add", "did": did(0xD0 + seed) }),
+        )
+        .await;
+        assert!(code(&added).is_none(), "{added}");
+    }
+    for seed in 1..max {
+        let asked = management_client_change(
+            &vta,
+            ADMIN,
+            json!({ "action": "remove", "did": did(0xD0 + seed) }),
+        )
+        .await;
+        assert!(code(&asked).is_none(), "{asked}");
+    }
+    let mark = |seed: u8| json!({ "action": "remove", "did": did(seed), "compromised": true });
+    let eighth = management_client_change(&vta, ADMIN, mark(0xE0)).await;
+    assert!(code(&eighth).is_none(), "{eighth}");
+    let ninth = management_client_change(&vta, ADMIN, mark(0xE1)).await;
+    assert_eq!(
+        code(&ninth),
+        Some("hcp/management-client/set:tooManyPendingRemovals"),
+        "{ninth}"
+    );
+    assert_eq!(
+        ninth["payload"]["details"],
+        json!({ "maxPendingRemovals": 8 })
+    );
+}
+
+/// An add past `maxKeys` is `tooManyKeys` with `details.maxKeys`.
+#[tokio::test]
+async fn hcp_management_client_add_past_max_keys_is_too_many_keys() {
+    let vta = vta().await;
+    let set = management_client_set(&vta, ADMIN, ADMIN, false).await;
+    assert!(code(&set).is_none(), "{set}");
+    for seed in 0..=vta_hcp::management_client::MAX_KEYS as u8 {
+        seed_admin(&vta, 0xD0 + seed, Vec::new()).await;
+    }
+    for seed in 1..vta_hcp::management_client::MAX_KEYS as u8 {
+        let added = management_client_change(
+            &vta,
+            ADMIN,
+            json!({ "action": "add", "did": did(0xD0 + seed) }),
+        )
+        .await;
+        assert!(code(&added).is_none(), "{added}");
+    }
+    let full =
+        management_client_change(&vta, ADMIN, json!({ "action": "add", "did": did(0xD0) })).await;
+    assert_eq!(
+        code(&full),
+        Some("hcp/management-client/set:tooManyKeys"),
+        "{full}"
+    );
+    assert_eq!(full["payload"]["details"], json!({ "maxKeys": 8 }));
+}
+
+/// Any key on the list is the Management Client: the second key governs
+/// (reads the audit log) and answers a grant request put to the primary.
+#[tokio::test]
+async fn hcp_any_listed_key_governs_and_answers_the_primarys_request() {
+    let vta = vta().await;
+    two_keys(&vta).await;
+    let read = document(
+        &vta,
+        SECOND_ADMIN,
+        uris::TASK_HCP_AUDIT_READ_0_1,
+        json!({}),
+        None,
+    );
+    let reply = didcomm(&vta, SECOND_ADMIN, &read).await;
+    assert!(code(&reply).is_none(), "{reply}");
+
+    let thread = "urn:uuid:thread-second-key";
+    assert!(is_next_step(&request_grant(&vta, thread).await));
+    let (to, request) = consent_requests(&vta, thread).remove(0);
+    assert_eq!(to, did(ADMIN), "put to the primary");
+    let mut doc = TrustTask::new(
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        uris::TASK_TASK_CONSENT_DECISION_0_2.parse().unwrap(),
+        json!({
+            "challenge": request["payload"]["challenge"],
+            "payloadDigest": request["payload"]["payloadDigest"],
+            "decision": "approve",
+        }),
+    );
+    doc.issuer = Some(did(SECOND_ADMIN));
+    doc.recipient = Some(vta.vta_did.clone());
+    doc.issued_at = Some(chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0));
+    sign_as_for(SECOND_ADMIN, "assertionMethod", &mut doc);
+    let decided = didcomm(&vta, SECOND_ADMIN, &doc).await;
+    assert_eq!(decided["payload"]["status"], "granted", "{decided}");
+
+    // A key that is not on the list governs nothing.
+    seed_admin(&vta, THIRD_ADMIN, Vec::new()).await;
+    let read = document(
+        &vta,
+        THIRD_ADMIN,
+        uris::TASK_HCP_AUDIT_READ_0_1,
+        json!({}),
+        None,
+    );
+    assert_eq!(
+        code(&didcomm(&vta, THIRD_ADMIN, &read).await),
+        Some("permissionDenied")
+    );
+}
+
+async fn seen_entries(vta: &Vta, token: &str) -> usize {
+    let q = document(
+        vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_QUERY_0_1,
+        query(token),
+        None,
+    );
+    tsp(vta, AGENT, &q).await["payload"]["entries"]
+        .as_array()
+        .map_or(0, Vec::len)
+}
+
+/// Provenance (question 82): an entry the second key wrote stays disclosed
+/// after it leaves; marked compromised, it is withheld from the agent until
+/// the person confirms it from a key that is not; the person's `subject.id`
+/// is one whichever key writes.
+#[tokio::test]
+async fn hcp_a_compromised_keys_writes_are_withheld_until_confirmed() {
+    let vta = vta().await;
+    two_keys(&vta).await;
+    let create = document(
+        &vta,
+        SECOND_ADMIN,
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        entry(None),
+        None,
+    );
+    let created = didcomm(&vta, SECOND_ADMIN, &create).await;
+    assert!(code(&created).is_none(), "{created}");
+    let id = created["payload"]["entry"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mine = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        entry(None),
+        None,
+    );
+    let mine = didcomm(&vta, ADMIN, &mine).await;
+    assert_eq!(
+        mine["payload"]["entry"]["subject"]["id"], created["payload"]["entry"]["subject"]["id"],
+        "one person, whichever key writes"
+    );
+
+    let (token, _) = grant(&vta, "urn:uuid:thread-provenance").await;
+    assert_eq!(seen_entries(&vta, &token).await, 2);
+    // SECOND leaves by itself, at once.
+    let removed = management_client_change(
+        &vta,
+        SECOND_ADMIN,
+        json!({ "action": "remove", "did": did(SECOND_ADMIN) }),
+    )
+    .await;
+    assert!(code(&removed).is_none(), "{removed}");
+    assert_eq!(removed["payload"]["removed"], json!([did(SECOND_ADMIN)]));
+    assert_eq!(
+        seen_entries(&vta, &token).await,
+        2,
+        "a removed key's writes stay"
+    );
+
+    let marked = management_client_change(
+        &vta,
+        ADMIN,
+        json!({ "action": "remove", "did": did(SECOND_ADMIN), "compromised": true }),
+    )
+    .await;
+    assert!(code(&marked).is_none(), "{marked}");
+    assert_eq!(marked["payload"]["changed"], true);
+    assert_eq!(marked["payload"]["pendingRemovals"][0]["compromised"], true);
+    assert_eq!(
+        seen_entries(&vta, &token).await,
+        2,
+        "the mark waits the removal delay"
+    );
+    settle_due(&vta).await;
+    assert_eq!(seen_entries(&vta, &token).await, 1, "withheld once marked");
+    let got = management_client_get(&vta, ADMIN).await;
+    assert_eq!(
+        got["payload"]["formerKeys"][0]["compromised"], true,
+        "{got}"
+    );
+    assert!(got["payload"]["formerKeys"][0]["compromisedSince"].is_string());
+
+    let confirm = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_CONFIRM_0_1,
+        json!({ "entryId": id, "disposition": "confirmed", "expectedVersion": 1 }),
+        None,
+    );
+    let confirmed = didcomm(&vta, ADMIN, &confirm).await;
+    assert!(code(&confirmed).is_none(), "{confirmed}");
+    assert_eq!(
+        seen_entries(&vta, &token).await,
+        2,
+        "settled by a key that is not compromised"
+    );
+}
+
+/// Context-sources provenance follows the key history (#1505): any listed
+/// key writes for the person; a key that left, or one marked compromised
+/// from before its write, does not; an admin never listed does not either.
+#[tokio::test]
+async fn hcp_context_items_provenance_follows_the_key_history() {
+    let vta = vta().await;
+    with_contexts(&vta, &["general"]).await;
+    two_keys(&vta).await;
+    let reply = set_sources(&vta, SECOND_ADMIN, json!([source("general")])).await;
+    assert!(
+        code(&reply).is_none(),
+        "any listed key sets the sources: {reply}"
+    );
+    put_as(&vta, "user/a", Some(did(ADMIN))).await;
+    put_as(&vta, "user/b", Some(did(SECOND_ADMIN))).await;
+    seed_admin(&vta, THIRD_ADMIN, Vec::new()).await;
+    put_as(&vta, "user/c", Some(did(THIRD_ADMIN))).await;
+    let declared = |items: &[crate::operations::hcp::ContextItem], k: &str| {
+        items.iter().find(|i| i.key == k).unwrap().disclosable()
+    };
+    let items =
+        crate::operations::hcp::context_items(&vta.state.memory_ks, &vta.state.hcp.stores, None)
+            .await
+            .unwrap();
+    assert!(declared(&items, "user/a") && declared(&items, "user/b"));
+    assert!(!declared(&items, "user/c"), "never listed");
+
+    let removed = management_client_change(
+        &vta,
+        SECOND_ADMIN,
+        json!({ "action": "remove", "did": did(SECOND_ADMIN) }),
+    )
+    .await;
+    assert!(code(&removed).is_none(), "{removed}");
+    put_as(&vta, "user/d", Some(did(SECOND_ADMIN))).await;
+    let items =
+        crate::operations::hcp::context_items(&vta.state.memory_ks, &vta.state.hcp.stores, None)
+            .await
+            .unwrap();
+    assert!(declared(&items, "user/b"), "written while listed");
+    assert!(!declared(&items, "user/d"), "written after it left");
+
+    let marked = management_client_change(
+        &vta,
+        ADMIN,
+        json!({ "action": "remove", "did": did(SECOND_ADMIN), "compromised": true }),
+    )
+    .await;
+    assert!(code(&marked).is_none(), "{marked}");
+    settle_due(&vta).await;
+    let items =
+        crate::operations::hcp::context_items(&vta.state.memory_ks, &vta.state.hcp.stores, None)
+            .await
+            .unwrap();
+    assert!(
+        !declared(&items, "user/b"),
+        "compromised from before the write"
+    );
+    assert!(declared(&items, "user/a"));
 }

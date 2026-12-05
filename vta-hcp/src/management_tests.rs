@@ -49,7 +49,12 @@ async fn by_token(
     from: &RequestOrigin,
     now: chrono::DateTime<Utc>,
 ) -> Result<Option<ManagementAuthority>, HcpError> {
-    authority(&h.ctx(from, now), token, Some(&admin())).await
+    authority(
+        &h.ctx(from, now),
+        token,
+        Some(&crate::management_client::Enrolled::single(admin())),
+    )
+    .await
 }
 
 #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served (a Context Client's token path).
@@ -145,7 +150,10 @@ async fn hcp_4_4_a_token_minted_for_a_did_that_no_longer_manages_is_permission_d
     let now = Utc::now();
     let issued = mint(&h, now).await;
     let origin = origin_from(ADMIN, true);
-    for enrolled in [Some(Vid::new(OTHER)), None] {
+    for enrolled in [
+        Some(crate::management_client::Enrolled::single(Vid::new(OTHER))),
+        None,
+    ] {
         let err = authority(&h.ctx(&origin, now), &issued.token, enrolled.as_ref())
             .await
             .unwrap_err();

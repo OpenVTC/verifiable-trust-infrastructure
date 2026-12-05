@@ -1,6 +1,7 @@
-//! `pnm hcp management-client …` — which Management Client the VTA puts the
-//! person's grant requests to (`hcp/management-client/{get,set}/0.1`, the
-//! suite's question 74; hcp.md §4.4).
+//! `pnm hcp management-client …` — the person's Management Client keys, one
+//! per device, and the primary the VTA puts grant requests to
+//! (`hcp/management-client/{get,set}/0.1`, the suite's questions 74 and 82;
+//! hcp.md §4.4).
 //!
 //! A thin wrapper: the VTA chooses, records and refuses; this prints. The one
 //! refusal it explains is `fixedByProvider`, whose remedy is outside the
@@ -28,8 +29,45 @@ pub async fn cmd_management_client_get(
     let did = response["managementClient"].as_str();
     let source = response["source"].as_str().unwrap_or("?");
     match did {
-        Some(did) => println!("{BOLD}Management Client:{RESET} {did} {DIM}({source}){RESET}"),
+        Some(did) => println!("{BOLD}Primary:{RESET} {did} {DIM}({source}){RESET}"),
         None => println!("{BOLD}Management Client:{RESET} none"),
+    }
+    let keys = response["keys"].as_array().cloned().unwrap_or_default();
+    if keys.len() > 1 || keys.iter().any(|k| k["addedAt"].is_string()) {
+        println!(
+            "{BOLD}Keys{RESET} {DIM}(at most {}){RESET}:",
+            response["maxKeys"]
+        );
+        for k in &keys {
+            println!(
+                "  {} {DIM}added {} by {}{RESET}",
+                k["did"].as_str().unwrap_or("?"),
+                k["addedAt"].as_str().unwrap_or("?"),
+                k["addedBy"].as_str().unwrap_or("?"),
+            );
+        }
+    }
+    if let Some(former) = response["formerKeys"].as_array().filter(|f| !f.is_empty()) {
+        println!("{BOLD}Former keys:{RESET}");
+        for f in former {
+            let mark = match f["compromisedSince"].as_str() {
+                Some(since) => format!(" {YELLOW}compromised since {since}{RESET}"),
+                None => String::new(),
+            };
+            println!(
+                "  {} {DIM}{} – {}{RESET}{mark}",
+                f["did"].as_str().unwrap_or("?"),
+                f["from"].as_str().unwrap_or("?"),
+                f["until"].as_str().unwrap_or("?"),
+            );
+        }
+    }
+    print_pending(&response);
+    if let Some(delay) = response["removalDelaySeconds"].as_u64() {
+        println!(
+            "{DIM}Removing another key waits {}h; a key removing itself leaves at once.{RESET}",
+            delay / 3600
+        );
     }
     let readiness = &response["readiness"];
     let reason = readiness["reason"].as_str().unwrap_or("?");
@@ -63,14 +101,46 @@ pub async fn cmd_management_client_get(
     Ok(())
 }
 
-/// `management-client set <did> [--replace]` →
+/// One change to the Management Client list
+/// (`hcp/management-client/set/0.1`'s `action`).
+#[derive(Debug, Clone)]
+pub enum Change {
+    /// `set <did> [--replace]`: the whole list.
+    Set {
+        /// Replace a different list (as a key on it).
+        replace: bool,
+    },
+    /// `add <did>`: another device's key.
+    Add,
+    /// `remove <did> [--compromised [--since T]]`.
+    Remove {
+        /// Mark the key compromised, from `Some(since)` or from when it
+        /// joined.
+        compromised: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    },
+    /// `primary <did>`.
+    Primary,
+    /// `cancel-removal <did>`: end a pending removal.
+    CancelRemoval,
+}
+
+/// `management-client set|add|remove|primary|cancel-removal <did>` →
 /// `hcp/management-client/set/0.1`.
-pub async fn cmd_management_client_set(
+pub async fn cmd_management_client_change(
     client: &VtaClient,
     did: &str,
-    replace: bool,
+    change: Change,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let response = match client.hcp_management_client_set(did, replace).await {
+    let sent = match change {
+        Change::Set { replace } => client.hcp_management_client_set(did, replace).await,
+        Change::Add => client.hcp_management_client_add(did).await,
+        Change::Remove { compromised } => {
+            client.hcp_management_client_remove(did, compromised).await
+        }
+        Change::Primary => client.hcp_management_client_primary(did).await,
+        Change::CancelRemoval => client.hcp_management_client_cancel_removal(did).await,
+    };
+    let response = match sent {
         Ok(r) => serde_json::to_value(r)?,
         Err(e) => {
             if let Some(text) = refusal_text(&e) {
@@ -83,14 +153,57 @@ pub async fn cmd_management_client_set(
         print_json(&response)?;
         return Ok(());
     }
-    let now = response["managementClient"].as_str().unwrap_or(did);
-    match response["previous"].as_str() {
-        Some(previous) => println!(
-            "{GREEN}Management Client is now{RESET} {now} {DIM}(replacing {previous}){RESET}"
-        ),
-        None => println!("{GREEN}Management Client is{RESET} {now}"),
+    if response["changed"].as_bool() == Some(false) {
+        println!("{DIM}Nothing changed.{RESET}");
     }
+    let primary = response["managementClient"].as_str().unwrap_or("?");
+    let keys: Vec<&str> = response["keys"]
+        .as_array()
+        .map(|k| k.iter().filter_map(|k| k["did"].as_str()).collect())
+        .unwrap_or_default();
+    println!("{GREEN}Primary:{RESET} {primary}");
+    println!("{BOLD}Keys:{RESET} {}", keys.join(", "));
+    if let Some(previous) = response["previous"].as_str() {
+        println!("{DIM}Replaced the list whose primary was {previous}{RESET}");
+    }
+    if let Some(removed) = response["removed"].as_array() {
+        let removed: Vec<&str> = removed.iter().filter_map(Value::as_str).collect();
+        println!("{DIM}Removed: {}{RESET}", removed.join(", "));
+    }
+    print_pending(&response);
     Ok(())
+}
+
+/// The pending removals a get or set response lists, each with when it takes
+/// effect and how to cancel it.
+fn print_pending(response: &Value) {
+    let Some(pending) = response["pendingRemovals"]
+        .as_array()
+        .filter(|p| !p.is_empty())
+    else {
+        return;
+    };
+    println!("{YELLOW}Pending removals{RESET} {DIM}(any listed key can cancel){RESET}:");
+    for p in pending {
+        let mark = if p["compromised"].as_bool() == Some(true) {
+            format!(
+                " {YELLOW}marks it compromised{}{RESET}",
+                p["compromisedSince"]
+                    .as_str()
+                    .map(|s| format!(" since {s}"))
+                    .unwrap_or_default()
+            )
+        } else {
+            String::new()
+        };
+        let did = p["did"].as_str().unwrap_or("?");
+        println!(
+            "  {did} {DIM}takes effect {} (asked by {}){RESET}{mark}",
+            p["effectiveAt"].as_str().unwrap_or("?"),
+            p["requestedBy"].as_str().unwrap_or("?"),
+        );
+        println!("    {DIM}cancel: pnm hcp management-client cancel-removal {did}{RESET}");
+    }
 }
 
 /// An operator-facing explanation of a `hcp/management-client/set` refusal
@@ -109,10 +222,58 @@ fn refusal_text(e: &VtaError) -> Option<String> {
              the VTA's configuration and restart it. Nothing was changed."
         )),
         "alreadySet" => Some(format!(
-            "{current} is already the Management Client. Only it can replace itself: send \
-             `pnm hcp management-client set <did> --replace` signed as {current}. Nothing was \
-             changed."
+            "A Management Client list is in effect (primary {current}), and only a key on it can \
+             change it: run the command as one of its keys (`pnm hcp management-client get` \
+             lists them). Nothing was changed."
         )),
+        "tooManyKeys" => Some(format!(
+            "The list already holds the most keys this VTA accepts ({}). Remove one first with \
+             `pnm hcp management-client remove <did>`. Nothing was changed.",
+            e.rejection_details()
+                .and_then(|d| d.get("maxKeys"))
+                .and_then(Value::as_u64)
+                .unwrap_or(8)
+        )),
+        "notListed" => Some(
+            "That key is not on the Management Client list (`pnm hcp management-client get` \
+             lists them). Nothing was changed."
+                .to_string(),
+        ),
+        "lastKey" => Some(
+            "The list would be left empty once that removal, and every removal already pending, \
+             took effect. Add another key with `pnm hcp management-client add <did>` first, or \
+             cancel a pending removal. Nothing was changed."
+                .to_string(),
+        ),
+        "removalPending" => Some(format!(
+            "A removal of that key is already pending, taking effect {}. To change it, cancel it \
+             with `pnm hcp management-client cancel-removal <did>` and ask again. Nothing was \
+             changed.",
+            e.rejection_details()
+                .and_then(|d| d.get("effectiveAt"))
+                .and_then(Value::as_str)
+                .unwrap_or("later")
+        )),
+        "tooManyPendingRemovals" => Some(format!(
+            "The most removals this VTA holds pending at once ({}) are pending. Wait for one to \
+             take effect, or cancel one. Nothing was changed.",
+            e.rejection_details()
+                .and_then(|d| d.get("maxPendingRemovals"))
+                .and_then(Value::as_u64)
+                .unwrap_or(8)
+        )),
+        "noPendingRemoval" => Some(
+            "No removal of that key is pending: none was asked for, or it was cancelled, lapsed \
+             or has taken effect (`pnm hcp management-client get` lists those pending). Nothing \
+             was changed."
+                .to_string(),
+        ),
+        "otherKeysListed" => Some(
+            "Other keys are on the list, and replacing it would take them off at once. Remove \
+             them first with `pnm hcp management-client remove <did>` (each waits the removal \
+             delay), then replace. Nothing was changed."
+                .to_string(),
+        ),
         "notEligible" => Some(
             "That DID is not an admin of this VTA unrestricted in scope, so grant requests \
              cannot be put to it. Nothing was changed."
@@ -159,13 +320,49 @@ mod tests {
     }
 
     #[test]
-    fn already_set_names_who_may_replace() {
+    fn already_set_says_only_a_listed_key_changes_the_list() {
         let text = refusal_text(&rejected(
             "hcp/management-client/set:alreadySet",
             Some(serde_json::json!({ "current": "did:key:z6MkCurrent" })),
         ))
         .unwrap();
-        assert!(text.contains("--replace") && text.contains("did:key:z6MkCurrent"));
+        assert!(text.contains("key on it") && text.contains("did:key:z6MkCurrent"));
+    }
+
+    #[test]
+    fn the_key_refusals_say_what_to_do() {
+        let full = refusal_text(&rejected(
+            "hcp/management-client/set:tooManyKeys",
+            Some(serde_json::json!({ "maxKeys": 8 })),
+        ))
+        .unwrap();
+        assert!(full.contains("(8)") && full.contains("remove"));
+        let last = refusal_text(&rejected("hcp/management-client/set:lastKey", None)).unwrap();
+        assert!(last.contains("add"));
+        let unlisted =
+            refusal_text(&rejected("hcp/management-client/set:notListed", None)).unwrap();
+        assert!(unlisted.contains("get"));
+        let pending = refusal_text(&rejected(
+            "hcp/management-client/set:removalPending",
+            Some(serde_json::json!({ "effectiveAt": "2026-12-06T10:00:00Z" })),
+        ))
+        .unwrap();
+        assert!(pending.contains("2026-12-06T10:00:00Z") && pending.contains("cancel-removal"));
+        let many = refusal_text(&rejected(
+            "hcp/management-client/set:tooManyPendingRemovals",
+            Some(serde_json::json!({ "maxPendingRemovals": 8 })),
+        ))
+        .unwrap();
+        assert!(many.contains("(8)"));
+        let none = refusal_text(&rejected(
+            "hcp/management-client/set:noPendingRemoval",
+            None,
+        ))
+        .unwrap();
+        assert!(none.contains("get"));
+        let others =
+            refusal_text(&rejected("hcp/management-client/set:otherKeysListed", None)).unwrap();
+        assert!(others.contains("remove"));
     }
 
     #[test]

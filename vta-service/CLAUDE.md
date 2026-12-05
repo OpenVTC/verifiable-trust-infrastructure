@@ -1540,7 +1540,7 @@ When adding a flow, add it here and a line to the root index.
   (`response_carries_token`), re-delivered copies reach the handler again.
   Elect refusals carry `details` (`HcpError::refusal_details`,
   `helpers::reject_declared_with_details`).
-  **Question 74 / 76** (trust-tasks-tf #1501): `management-client/{get,set}/0.1`
+  **Question 74 / 76 / 82** (trust-tasks-tf #1501, #1505): `management-client/{get,set}/0.1`
   (`handle_management_client_{get,set}`: get for any admin, set for an admin
   unrestricted in scope, both with the issuer proven and the sender; the rules
   are `vta_hcp::management_client::set`'s), `grants/request/0.3` (refuses a
@@ -1548,23 +1548,25 @@ When adding a flow, add it here and a line to the root index.
   `managementClientNotConfigured` — `refuse_unaskable`; 0.1/0.2 keep
   `unavailable`; a hold awaiting election names `electBy` in the hint) and
   `disclosures/summary/0.2` (per-grant `notice`; 0.1 is 0.2 with it
-  stripped, `summary_0_1`). The push engine's `attempt_settled` reaches
+  stripped, `summary_0_1`). Per #1505 the Management Client is a list of keys
+  (`hcp::enrolled`): any listed key governs, fetches and answers the HCP
+  consent; the request goes to the primary (`hcp::management_client`). The push engine's `attempt_settled` reaches
   `hcp::notice_settled`. `get`'s `reachable` reads `state.tsp_reach`.
 - **Invariants to preserve**: the agent client holds **no ACL entry** and is
   admitted only through `hcp::is_context_client_task` (grants/request,
   entries/query, the notice acknowledgement), after the ACL refused it, on a
   zero-authority claim — never `PUBLIC_URIS`. It may also ask `trust-task-discovery/0.4` (`hcp::is_context_client_discovery`), which tells a caller the ACL does not know only `hcp::stranger_may_invoke` — never widen that to every served task. Keyring's tasks (governance and a
   tokenless `entries/create`) need an unrestricted admin (`is_super_admin`,
-  through `act_scope()`) and then `ManagementAuthority::from_enrolled_admin`
-  against the resolved Management Client (`hcp::management_client`, the DID a
-  held request is put to: config, else the stored value while still a
-  candidate, else the sole unrestricted admin) — never any other unrestricted
+  through `act_scope()`) and then `ManagementAuthority::from_listed_key`
+  against the resolved Management Client list (`hcp::enrolled`; a held request
+  is put to its primary: config, else the stored keys still candidates, else
+  the sole unrestricted admin) — never any other unrestricted
   admin, never a pick among several, and nobody while none resolves;
   a governance task carrying a Context Client's `accessToken` is
   `permissionDenied`. A **Management Client token** (`vta_hcp::management`,
   hcp.md §4.4) is honoured through `hcp::management_by_token` only — the admin
-  role, then the holder bound to the sender and proven issuer and still the
-  resolved Management Client — on governance, `entries/create` and
+  role, then the holder bound to the sender and proven issuer and still a
+  listed key — on governance, `entries/create` and
   `entries/{get,revise,withdraw}` by `entryId`; it is looked up before the
   Management Client is resolved, so a Context Client's request never lists the
   ACL. No task issues one yet: never invent a wire member for it. Keyring
@@ -1638,7 +1640,10 @@ When adding a flow, add it here and a line to the root index.
   (every minute, `vta_hcp::request::sweep_ended_holds`), with their `consent:`
   rows, once `remembered_until` has passed — never by the request path; the
   same loop forgets the token hashes of ended grants
-  (`vta_hcp::check::sweep_ended_tokens`). A per-request check's refusal is
+  (`vta_hcp::check::sweep_ended_tokens`) and applies due Management Client
+  removals (`apply_due_removals` → `vta_hcp::management_client::apply_due`,
+  #1506: logged on failure, never ending the sweep; no notice is sent, a
+  gap). A per-request check's refusal is
   recorded through `hcp::refuse_token` (`vta_hcp::check::denied_event`), so a
   wrong-VID row names the leaked token's grant; the answer never does.
   **The approval is spent only by an issued grant**: `consent_status` takes

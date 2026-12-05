@@ -144,7 +144,8 @@ impl HcpState {
 }
 
 /// The provider policy from `[hcp]` (task X5's VTA half; hcp.md §4.1,
-/// decision 9): the configured purposes and Client Operator. The lifetimes
+/// decision 9): the configured purposes, Client Operator and Management Client
+/// removal delay (refused outside 3600..=604800 seconds). The lifetimes
 /// stay the provider's defaults: a 300-second hold, a one-hour resubmission
 /// window, a 4-hour grant, a 5-second `retryAfter`.
 pub fn policy_from(
@@ -169,6 +170,18 @@ pub fn policy_from(
                 .map_err(|e| AppError::Config(format!("[hcp] client_operator: {e}")))
         })
         .transpose()?;
+    if let Some(secs) = config.management_client_removal_delay_secs {
+        let delay = std::time::Duration::from_secs(secs);
+        if !(vta_hcp::policy::MIN_REMOVAL_DELAY..=vta_hcp::policy::MAX_REMOVAL_DELAY)
+            .contains(&delay)
+        {
+            return Err(AppError::Config(format!(
+                "[hcp] management_client_removal_delay_secs = {secs} is outside 3600..=604800 \
+                 (one hour to seven days, trust-tasks-tf #1506)"
+            )));
+        }
+        policy.removal_delay = delay;
+    }
     if policy.client_operator.is_none() {
         // HCP 3.2.8: the person must be shown an operator they can
         // recognise. Without one configured, every grant names the client's
@@ -212,8 +225,45 @@ pub async fn sweep_holds(state: &crate::server::AppState) {
         Ok(n) => tracing::debug!(tokens = n, "forgot the token hashes of ended hcp grants"),
         Err(e) => tracing::warn!(error = %e, "hcp token sweep failed; retrying next pass"),
     }
+    apply_due_removals(state, chrono::Utc::now()).await;
     // Chunked transfers: expiry, retention, and the bindings of the ones gone.
     crate::trust_tasks::hcp::transfer::sweep(state).await;
+}
+
+/// Apply the Management Client removals due at `now` (trust-tasks-tf #1506,
+/// [`vta_hcp::management_client::apply_due`]): bounded, audited, and never
+/// fatal to the sweep, so a failure is logged and the removal stays pending
+/// for the next pass. No notice channel to admin keys exists yet, so the
+/// listed keys and the target learn of it from `hcp/management-client/get`.
+pub(crate) async fn apply_due_removals(
+    state: &crate::server::AppState,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    let candidates = match crate::trust_tasks::hcp::management_candidates(state).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "hcp management-client removals not checked; retrying next pass");
+            return;
+        }
+    };
+    match vta_hcp::management_client::apply_due(
+        &state.hcp.stores,
+        &state.audit_sink,
+        &candidates,
+        now,
+    )
+    .await
+    {
+        Ok(o) if o.applied == 0 && o.lapsed == 0 => {}
+        Ok(o) => tracing::info!(
+            applied = o.applied,
+            lapsed = o.lapsed,
+            "hcp management-client pending removals settled"
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "hcp management-client removals not applied; retrying next pass")
+        }
+    }
 }
 
 /// Run [`sweep_holds`] every [`HOLD_SWEEP_INTERVAL`] for the life of the
@@ -369,7 +419,10 @@ impl ContextItem {
 
 /// Every live memory item that is an HCP entry under the setting in effect,
 /// classified (longest prefix; excluded and provider-excluded prefixes, such
-/// as `credential/`, left out) and attributed to its recorded writer. Nothing
+/// as `credential/`, left out) and attributed to its recorded writer, whose
+/// provenance the Management Client key history decides at the version's
+/// write time (`vta_hcp::context_sources::provenance`; `unstored` is the key
+/// in effect when no list is stored, from `config` or as the sole admin). Nothing
 /// is read from a context that is not a source, so a context that left the
 /// setting is invisible here and back as it was once set again.
 ///
@@ -379,12 +432,13 @@ impl ContextItem {
 pub async fn context_items(
     memory_ks: &KeyspaceHandle,
     stores: &HcpStores,
-    management_client: Option<&str>,
+    unstored: Option<&str>,
 ) -> Result<Vec<ContextItem>, HcpError> {
     use vta_hcp::context_sources::{classify, provenance};
     let Some(setting) = stores.context_sources().await? else {
         return Ok(Vec::new());
     };
+    let history = vta_hcp::management_client::key_history(stores).await?;
     let internal =
         |e: crate::operations::app_state::AppStateError| HcpError::Internal(format!("memory: {e}"));
     let mut out = Vec::new();
@@ -408,21 +462,25 @@ pub async fn context_items(
                 .records
                 .iter()
                 .filter_map(|r| {
-                    classify(&setting.sources, &source.context_id, &r.key)
-                        .map(|c| (r.key.as_str(), r.version, c.to_owned()))
+                    classify(&setting.sources, &source.context_id, &r.key).map(|c| {
+                        let at = chrono::DateTime::parse_from_rfc3339(&r.updated_at)
+                            .ok()
+                            .map(|t| t.with_timezone(&chrono::Utc));
+                        (r.key.as_str(), r.version, c.to_owned(), at)
+                    })
                 })
                 .collect();
-            let asked: Vec<(&str, u64)> = entries.iter().map(|(k, v, _)| (*k, *v)).collect();
+            let asked: Vec<(&str, u64)> = entries.iter().map(|(k, v, _, _)| (*k, *v)).collect();
             let writers = crate::operations::memory::writers(memory_ks, &source.context_id, &asked)
                 .await
                 .map_err(internal)?;
-            for ((key, version, category), writer) in entries.into_iter().zip(writers) {
+            for ((key, version, category, at), writer) in entries.into_iter().zip(writers) {
                 out.push(ContextItem {
                     context_id: source.context_id.clone(),
                     key: key.to_owned(),
                     version,
                     category,
-                    provenance: provenance(writer.as_deref(), management_client),
+                    provenance: provenance(writer.as_deref(), at, &history, unstored),
                     writer,
                 });
             }

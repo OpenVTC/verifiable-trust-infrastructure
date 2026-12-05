@@ -97,6 +97,13 @@ pub struct HcpConfig {
     /// entry; with none, a request cannot be held and nobody governs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub management_client: Option<String>,
+    /// How long, in seconds, a removal of another Management Client key (or a
+    /// compromise mark on a former key) waits before it takes effect, so the
+    /// person can cancel it from any listed device (trust-tasks-tf #1506).
+    /// 3600 to 604800; unset, 86400. A value outside that range refuses to
+    /// start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_client_removal_delay_secs: Option<u64>,
 }
 
 /// A purpose the VTA describes, by its IRI (`[[hcp.purposes]]`).
@@ -145,6 +152,7 @@ impl Default for HcpConfig {
             purposes: default_hcp_purposes(),
             client_operator: None,
             management_client: None,
+            management_client_removal_delay_secs: None,
         }
     }
 }
@@ -3067,9 +3075,10 @@ mod validate_tests {
         );
         assert!(config.hcp.client_operator.is_none());
         assert!(config.hcp.management_client.is_none());
+        assert!(config.hcp.management_client_removal_delay_secs.is_none());
 
         let (config, _dir) = load(
-            "[hcp]\nmanagement_client = \"did:key:z6MkKeyring\"\n\
+            "[hcp]\nmanagement_client = \"did:key:z6MkKeyring\"\nmanagement_client_removal_delay_secs = 7200\n\
              purposes = [{ code = \"https://registry.trustoverip.org/dtg/purpose/task-execution/2\", description = \"Do a task\" }]\n\
              [hcp.client_operator]\nid = \"https://operator.example\"\nname = \"Operator\"\n",
         );
@@ -3084,6 +3093,7 @@ mod validate_tests {
             config.hcp.management_client.as_deref(),
             Some("did:key:z6MkKeyring")
         );
+        assert_eq!(config.hcp.management_client_removal_delay_secs, Some(7200));
     }
 
     #[test]
