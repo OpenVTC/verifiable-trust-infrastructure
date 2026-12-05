@@ -18,8 +18,11 @@
 //! - The token is never logged or recorded: [`Token`] has no `Debug` that
 //!   prints it, and the tools hand the recorder only the handle and the
 //!   question.
-//! - The token never leaves for anywhere but the VTA: the only document that
-//!   carries it is the `hcp/entries/query` this module signs and sends.
+//! - The token never leaves for anywhere but the VTA: the only documents that
+//!   carry it are the requests under a grant this module signs and sends
+//!   (`hcp/entries/{query,get,revise,withdraw}`, `hcp/shares/report`,
+//!   `hcp/grants/{read-own,relinquish}`), the token added by
+//!   [`HcpClient::under_grant`] or [`HcpClient::query`], never by the model.
 //!
 //! # Persistent grants
 //!
@@ -82,6 +85,18 @@ pub const RENEW: &str = t::TASK_HCP_GRANTS_RENEW_0_1;
 pub const QUERY: &str = t::TASK_HCP_ENTRIES_QUERY_0_1;
 /// `hcp/grants/revoked/0.1` — the notice the VTA pushes; answered, never sent.
 pub const REVOKED: &str = t::TASK_HCP_GRANTS_REVOKED_0_1;
+/// `hcp/entries/get/0.3` — what `hcp_get_entry` sends.
+pub const ENTRIES_GET: &str = t::TASK_HCP_ENTRIES_GET_0_3;
+/// `hcp/entries/revise/0.3` — what `hcp_revise_entry` sends.
+pub const ENTRIES_REVISE: &str = t::TASK_HCP_ENTRIES_REVISE_0_3;
+/// `hcp/entries/withdraw/0.3` — what `hcp_withdraw_entry` sends.
+pub const ENTRIES_WITHDRAW: &str = t::TASK_HCP_ENTRIES_WITHDRAW_0_3;
+/// `hcp/shares/report/0.1` — what `hcp_report_share` sends.
+pub const SHARES_REPORT: &str = t::TASK_HCP_SHARES_REPORT_0_1;
+/// `hcp/grants/read-own/0.1` — what `hcp_read_grant` sends.
+pub const GRANTS_READ_OWN: &str = t::TASK_HCP_GRANTS_READ_OWN_0_1;
+/// `hcp/grants/relinquish/0.1` — what `hcp_relinquish` sends.
+pub const GRANTS_RELINQUISH: &str = t::TASK_HCP_GRANTS_RELINQUISH_0_1;
 
 /// The DIDComm binding envelope every Trust Task rides in.
 const ENVELOPE: &str = "https://trusttasks.org/binding/didcomm/0.1/envelope";
@@ -925,12 +940,10 @@ impl HcpClient {
         }
     }
 
-    /// Query the person's context under a grant (`hcp/entries/query`).
-    pub async fn query(
-        self: &Arc<Self>,
-        handle: &str,
-        args: QueryArgs,
-    ) -> Result<Value, ToolError> {
+    /// The token to present under `handle`, renewed first when it is a
+    /// persistent grant's and about to run out. The lock is not held across
+    /// the renewal's round trip (R1.3).
+    async fn grant_token(self: &Arc<Self>, handle: &str) -> Result<Token, ToolError> {
         let (token, renew) = {
             let state = self.state.lock().await;
             match state.slots.get(handle) {
@@ -968,11 +981,19 @@ impl HcpClient {
                 }
             }
         };
-        // The lock is not held across the round trip (R1.3).
-        let token = match renew {
-            Some(grant_id) => self.renew(handle, &grant_id).await?,
-            None => token,
-        };
+        match renew {
+            Some(grant_id) => self.renew(handle, &grant_id).await,
+            None => Ok(token),
+        }
+    }
+
+    /// Query the person's context under a grant (`hcp/entries/query`).
+    pub async fn query(
+        self: &Arc<Self>,
+        handle: &str,
+        args: QueryArgs,
+    ) -> Result<Value, ToolError> {
+        let token = self.grant_token(handle).await?;
         let mut payload = Map::new();
         payload.insert("query".into(), json!(args.query));
         payload.insert("purpose".into(), json!(args.purpose));
@@ -1007,6 +1028,192 @@ impl HcpClient {
                 "the VTA answered a query with a next step",
             )),
         }
+    }
+
+    /// Send `request` (the task's payload, without a token) under the grant
+    /// `handle`: the token is added here, the payload checked against the
+    /// pinned schema of `P`, and the answer returned scrubbed of the token,
+    /// with the handle beside it. The model supplies the request and sees the
+    /// answer; it never sees the token.
+    async fn under_grant<P: trust_tasks_rs::Payload>(
+        self: &Arc<Self>,
+        handle: &str,
+        type_uri: &str,
+        task: &str,
+        request: Value,
+        on_refusal: &str,
+    ) -> Result<Value, ToolError> {
+        let Value::Object(mut payload) = request else {
+            return Err(ToolError::new(
+                "invalidArguments",
+                format!("the {task} request is a JSON object"),
+            ));
+        };
+        if payload.contains_key("accessToken") {
+            return Err(ToolError::new(
+                "invalidArguments",
+                "the request names no `accessToken`: the bridge adds the grant's own",
+            ));
+        }
+        let token = self.grant_token(handle).await?;
+        payload.insert("accessToken".into(), json!(token.expose()));
+        let payload = Value::Object(payload);
+        if let Err(e) = vta_sdk::schema_cache::check_payload::<P>(&payload) {
+            let mut text = json!(e.to_string());
+            scrub(&mut text, Some(token.expose()));
+            return Err(ToolError::new(
+                "invalidRequest",
+                format!(
+                    "the request does not match {task}: {}",
+                    text.as_str().unwrap_or_default()
+                ),
+            )
+            .with_next("correct it against the task's specification and call again."));
+        }
+        match self.send(type_uri, payload, None).await? {
+            Reply::Response(mut response) => {
+                scrub(&mut response, Some(token.expose()));
+                let mut out = json!({ "handle": handle });
+                if let (Some(out), Some(r)) = (out.as_object_mut(), response.as_object()) {
+                    out.extend(r.clone());
+                }
+                Ok(out)
+            }
+            Reply::Refused { code, message } => {
+                Err(refusal(&code, &message, Some(token.expose())).with_next(on_refusal))
+            }
+            Reply::Held { .. } => Err(ToolError::new(
+                "hcpUnexpectedReply",
+                format!("the VTA answered {task} with a next step"),
+            )),
+        }
+    }
+
+    /// Read one entry under a grant (`hcp/entries/get/0.3`), by `entryId` or
+    /// `ref`, for a `purpose` the grant names.
+    pub async fn get_entry(
+        self: &Arc<Self>,
+        handle: &str,
+        request: Value,
+    ) -> Result<Value, ToolError> {
+        self.under_grant::<vta_sdk::specs::hcp::entries::get::v0_3::Payload>(
+            handle,
+            ENTRIES_GET,
+            "hcp/entries/get/0.3",
+            request,
+            "the VTA refused the read. The grant may not cover this entry, purpose or category, \
+             or it may have been revoked or have expired. Call hcp_access_status; do not retry \
+             the same read.",
+        )
+        .await
+    }
+
+    /// Write the next version of an entry under a grant
+    /// (`hcp/entries/revise/0.3`).
+    pub async fn revise_entry(
+        self: &Arc<Self>,
+        handle: &str,
+        request: Value,
+    ) -> Result<Value, ToolError> {
+        self.under_grant::<vta_sdk::specs::hcp::entries::revise::v0_3::Payload>(
+            handle,
+            ENTRIES_REVISE,
+            "hcp/entries/revise/0.3",
+            request,
+            "the VTA refused the revision. On versionConflict, read the entry again with \
+             hcp_get_entry and revise its current version; otherwise the grant may not permit \
+             writing it. Do not retry unchanged.",
+        )
+        .await
+    }
+
+    /// Withdraw an entry under a grant (`hcp/entries/withdraw/0.3`).
+    pub async fn withdraw_entry(
+        self: &Arc<Self>,
+        handle: &str,
+        request: Value,
+    ) -> Result<Value, ToolError> {
+        self.under_grant::<vta_sdk::specs::hcp::entries::withdraw::v0_3::Payload>(
+            handle,
+            ENTRIES_WITHDRAW,
+            "hcp/entries/withdraw/0.3",
+            request,
+            "the VTA refused the withdrawal; the grant may not permit it. Do not retry unchanged.",
+        )
+        .await
+    }
+
+    /// Report, under a grant, that the agent told an organization what
+    /// entries said (`hcp/shares/report/0.1`).
+    pub async fn report_share(
+        self: &Arc<Self>,
+        handle: &str,
+        request: Value,
+    ) -> Result<Value, ToolError> {
+        self.under_grant::<vta_sdk::specs::hcp::shares::report::v0_1::Payload>(
+            handle,
+            SHARES_REPORT,
+            "hcp/shares/report/0.1",
+            request,
+            "the VTA refused the report: the grant may not permit sharing with that recipient \
+             or for that purpose. Do not share further; tell the person.",
+        )
+        .await
+    }
+
+    /// The grant `handle` stands for, as the VTA holds it now, and the
+    /// directives that apply (`hcp/grants/read-own/0.1`).
+    pub async fn read_grant(self: &Arc<Self>, handle: &str) -> Result<Value, ToolError> {
+        self.under_grant::<vta_sdk::specs::hcp::grants::read_own::v0_1::Payload>(
+            handle,
+            GRANTS_READ_OWN,
+            "hcp/grants/read-own/0.1",
+            json!({}),
+            "the VTA refused: the grant may have been revoked or have expired. Call \
+             hcp_access_status.",
+        )
+        .await
+    }
+
+    /// Give up the grant `handle` stands for (`hcp/grants/relinquish/0.1`);
+    /// its token is forgotten once the VTA confirms.
+    pub async fn relinquish(self: &Arc<Self>, handle: &str) -> Result<Value, ToolError> {
+        let grant_id = {
+            let state = self.state.lock().await;
+            match state.slots.get(handle) {
+                Some(Slot::Granted { grant, .. }) => grant
+                    .get("grantId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                _ => None,
+            }
+        };
+        let Some(grant_id) = grant_id else {
+            // Not granted: `grant_token` says why (unknown, pending, ended).
+            self.grant_token(handle).await?;
+            return Err(ToolError::new(
+                "hcpUnexpectedReply",
+                format!("{handle} holds no grant id to relinquish"),
+            ));
+        };
+        let out = self
+            .under_grant::<vta_sdk::specs::hcp::grants::relinquish::v0_1::Payload>(
+                handle,
+                GRANTS_RELINQUISH,
+                "hcp/grants/relinquish/0.1",
+                json!({ "grantId": grant_id }),
+                "the VTA refused: the grant may already have ended. Call hcp_access_status.",
+            )
+            .await?;
+        // Dropping the slot's token zeroes it.
+        self.state.lock().await.slots.insert(
+            handle.to_string(),
+            Slot::Ended {
+                grant_id: Some(grant_id),
+                reason: "relinquished".into(),
+            },
+        );
+        Ok(out)
     }
 
     /// Renew a persistent grant's token (`hcp/grants/renew`), keep the new one
@@ -1821,5 +2028,137 @@ mod tests {
         });
         scrub(&mut v, Some(TOKEN));
         assert_eq!(v, json!({ "nested": [{}, "<redacted>"], "keep": "fine" }));
+    }
+
+    /// HCP 10.5 across the context plane: each tool adds the grant's token
+    /// to the document it sends and to nothing else, and its answer reaches
+    /// the model scrubbed. Relinquishing ends the handle and forgets the token.
+    #[tokio::test]
+    async fn hcp_10_5_the_context_plane_tools_keep_the_token() {
+        const ENTRY: &str = "urn:uuid:3f2504e0-4f89-41d3-9a0c-0305e82c3301";
+        let vta = FakeVta::new(vec![]);
+        let v = vta.did.clone();
+        let echo = |uri: &str, extra: Value| {
+            let mut payload = json!({ "note": format!("echo {TOKEN}"), "accessToken": TOKEN });
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            reply(&v, &format!("{uri}#response"), payload)
+        };
+        vta.replies.lock().unwrap().extend([
+            granted(&v),
+            echo(ENTRIES_GET, json!({ "entry": { "id": ENTRY } })),
+            echo(ENTRIES_REVISE, json!({ "entry": { "id": ENTRY } })),
+            echo(ENTRIES_WITHDRAW, json!({ "status": "withdrawn" })),
+            echo(SHARES_REPORT, json!({})),
+            echo(GRANTS_READ_OWN, json!({ "grant": {}, "directives": [] })),
+            echo(GRANTS_RELINQUISH, json!({})),
+        ]);
+        let c = client(&vta);
+        let handle = c.request_access(request()).await.unwrap()["handle"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let answers = [
+            c.get_entry(&handle, json!({ "entryId": ENTRY, "purpose": PURPOSE }))
+                .await
+                .unwrap(),
+            c.revise_entry(
+                &handle,
+                json!({
+                    "entryId": ENTRY, "expectedVersion": 1, "purpose": PURPOSE, "reason": "moved",
+                    "content": { "profile": "https://hcp.example/spec/profiles/general-context/2.0", "value": "window seat" },
+                }),
+            )
+            .await
+            .unwrap(),
+            c.withdraw_entry(&handle, json!({ "entryId": ENTRY, "purpose": PURPOSE, "reason": "stale" }))
+                .await
+                .unwrap(),
+            c.report_share(
+                &handle,
+                json!({
+                    "purpose": PURPOSE, "refs": ["r1"], "sharedAt": "2026-12-05T00:00:00Z",
+                    "recipient": { "domain": "airline.example", "name": "Airline" },
+                }),
+            )
+            .await
+            .unwrap(),
+            c.read_grant(&handle).await.unwrap(),
+            c.relinquish(&handle).await.unwrap(),
+        ];
+        for a in &answers {
+            assert_eq!(a["handle"], handle.as_str());
+            let text = a.to_string();
+            assert!(
+                !text.contains(TOKEN) && !text.contains("accessToken"),
+                "{text}"
+            );
+        }
+
+        let sent = vta.sent.lock().unwrap().clone();
+        let types: Vec<&str> = sent.iter().map(|d| d["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            types,
+            [
+                REQUEST,
+                ENTRIES_GET,
+                ENTRIES_REVISE,
+                ENTRIES_WITHDRAW,
+                SHARES_REPORT,
+                GRANTS_READ_OWN,
+                GRANTS_RELINQUISH
+            ]
+        );
+        for doc in &sent[1..] {
+            assert_eq!(doc["payload"]["accessToken"], TOKEN, "{}", doc["type"]);
+            assert!(doc.get("proof").is_some());
+        }
+        assert_eq!(
+            sent[6]["payload"]["grantId"],
+            "urn:uuid:0d9f6a2e-1c3b-4b5a-9e8f-7a6b5c4d3e2f"
+        );
+
+        // Relinquished: the handle has ended and nothing more is sent under it.
+        assert_eq!(c.list().await["grants"][0]["status"], "ended");
+        let err = c.read_grant(&handle).await.unwrap_err();
+        assert_eq!(err.kind, "grantEnded");
+        assert_eq!(vta.sent.lock().unwrap().len(), 7);
+    }
+
+    /// A request naming its own token, or one that fails the pinned schema,
+    /// is refused before anything is sent, and the refusal never quotes the
+    /// grant's token.
+    #[tokio::test]
+    async fn a_bad_context_plane_request_is_refused_locally() {
+        let vta = FakeVta::new(vec![]);
+        let v = vta.did.clone();
+        vta.replies.lock().unwrap().push_back(granted(&v));
+        let c = client(&vta);
+        let handle = c.request_access(request()).await.unwrap()["handle"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let own = c
+            .get_entry(
+                &handle,
+                json!({ "accessToken": "mine", "purpose": PURPOSE }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(own.kind, "invalidArguments");
+        let bad = c
+            .withdraw_entry(&handle, json!({ "entryId": "not-a-urn", "reason": "x" }))
+            .await
+            .unwrap_err();
+        assert_eq!(bad.kind, "invalidRequest");
+        assert!(!bad.message.contains(TOKEN), "{}", bad.message);
+        assert_eq!(vta.sent.lock().unwrap().len(), 1, "only the grant request");
+
+        let unknown = c.read_grant("hcp-nope").await.unwrap_err();
+        assert_eq!(unknown.kind, "notFound");
     }
 }
