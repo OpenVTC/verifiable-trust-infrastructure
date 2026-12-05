@@ -167,14 +167,19 @@ impl RequestOrigin {
 /// §11 decision 7; the suite's question 56): Keyring, as the admin DID the
 /// person enrolled.
 ///
-/// Built only by [`ManagementAuthority::from_enrolled_admin`], which holds the
-/// rule: the sender, the proven `issuer` and the enrolled admin DID are one
-/// identifier. The spine supplies the enrolled admin DID after its ACL check
+/// Built by [`ManagementAuthority::from_listed_key`] (the sender is the proven
+/// `issuer`, a key on the Management Client list) or
+/// [`ManagementAuthority::from_enrolled_admin`] (its one-key form), which hold
+/// the rule. The spine supplies the list after its ACL check
 /// (the admin role through `act_scope()` and `require_capability`); any other
 /// issuer is refused `permissionDenied` with the fixed message.
 #[derive(Debug)]
 pub struct ManagementAuthority {
     admin: Vid,
+    /// The DID the person's own `subject.id` is derived from: the list's
+    /// anchor ([`crate::model::ManagementClientRecord::person`]), the same
+    /// whichever key acts.
+    person: Vid,
     /// Established by a Management Client token, not by the request's proof
     /// alone ([`Self::by_management_token`]).
     by_token: bool,
@@ -198,6 +203,33 @@ impl ManagementAuthority {
         }
         Ok(Self {
             admin: enrolled_admin.clone(),
+            person: enrolled_admin.clone(),
+            by_token: false,
+        })
+    }
+
+    /// The Management Client, when `origin`'s sender and proven issuer are
+    /// one key on `listed`, the Management Client list in effect (the suite's
+    /// `hcp/management-client/set`, Definitions: any listed key qualifies
+    /// where the issuer must be the Management Client in effect); `person` is
+    /// the list's anchor. Otherwise [`HcpError::NotPermitted`]; with no
+    /// proof, [`HcpError::ProofRequired`].
+    pub fn from_listed_key(
+        origin: &RequestOrigin,
+        listed: &[Vid],
+        person: &Vid,
+    ) -> Result<Self, HcpError> {
+        let Some(issuer) = origin.proven_issuer() else {
+            return Err(HcpError::ProofRequired);
+        };
+        if origin.sender() != issuer || !listed.contains(issuer) {
+            return Err(HcpError::NotPermitted(
+                NotPermittedCause::NotManagementClient,
+            ));
+        }
+        Ok(Self {
+            admin: issuer.clone(),
+            person: person.clone(),
             by_token: false,
         })
     }
@@ -206,9 +238,10 @@ impl ManagementAuthority {
     /// presenting a live Management Client token minted for it, sent and
     /// proven by it, and still the enrolled admin DID. Only that check calls
     /// this.
-    pub(crate) fn from_management_token(enrolled_admin: Vid) -> Self {
+    pub(crate) fn from_management_token(enrolled_admin: Vid, person: Vid) -> Self {
         Self {
             admin: enrolled_admin,
+            person,
             by_token: true,
         }
     }
@@ -222,10 +255,16 @@ impl ManagementAuthority {
         self.by_token
     }
 
-    /// The admin DID, for the audit row's actor.
+    /// The admin DID, for the audit row's actor: the key that acted.
     #[must_use]
     pub fn admin(&self) -> &Vid {
         &self.admin
+    }
+
+    /// The DID the person's own `subject.id` is derived from.
+    #[must_use]
+    pub fn person(&self) -> &Vid {
+        &self.person
     }
 }
 

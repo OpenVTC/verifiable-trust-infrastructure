@@ -58,7 +58,7 @@ use chrono::{DateTime, Duration, Timelike, Utc};
 use serde_json::{Value, json};
 
 use crate::check::VerifiedGrant;
-use crate::ctx::{HcpCtx, ManagementAuthority};
+use crate::ctx::{HcpCtx, ManagementAuthority, Vid};
 use crate::error::{HcpError, OutsideGrantCause};
 use crate::events::{self, EventOutcome, HcpEvent, HcpEventKind};
 use crate::model::{EntryAuthorRecord, EntryRecord, GrantId};
@@ -167,14 +167,28 @@ pub(crate) fn provider_id(ctx: &HcpCtx<'_>) -> String {
 }
 
 /// The person's own `subject.id` as the Management Client `by` sees it
-/// (HCP 3.4): the pairwise id of the resolved Management Client's DID, the
-/// same keyed hash every client's pseudonym is. Stable across restores
-/// (custody rule 8), and equal to no client's.
+/// (HCP 3.4): the pairwise id of the Management Client list's anchor
+/// ([`ManagementAuthority::person`], the first key set, or the one key in
+/// effect from config or as the sole admin), the same keyed hash every
+/// client's pseudonym is. One id whichever listed key acts; stable across
+/// restores (custody rule 8), and equal to no client's.
 pub async fn person_subject_id(
     ctx: &HcpCtx<'_>,
     by: &ManagementAuthority,
 ) -> Result<String, HcpError> {
-    ctx.keys().pairwise_subject_id(by.admin()).await
+    ctx.keys().pairwise_subject_id(by.person()).await
+}
+
+/// The person's own id for a write `key` made: the person's anchor when `key`
+/// is or was one of the person's Management Client keys, so every key's
+/// writes show one `subject.id`; otherwise `key`'s own (a sole admin with no
+/// stored list).
+async fn author_subject_id(ctx: &HcpCtx<'_>, key: &Vid) -> Result<String, HcpError> {
+    let anchor = match ctx.stores().management_client_for_update().await? {
+        Some(read) if read.record.history.iter().any(|p| &p.did == key) => read.record.person,
+        _ => key.clone(),
+    };
+    ctx.keys().pairwise_subject_id(&anchor).await
 }
 
 fn read<T: serde::de::DeserializeOwned>(what: &str, v: Value) -> Result<T, HcpError> {
@@ -257,7 +271,7 @@ pub(crate) async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<
     let mut subject = write.get("subject").cloned().unwrap_or(Value::Null);
     let (submitted_by, authorized_under) = match &entry.author {
         EntryAuthorRecord::Person { admin } => {
-            let person = ctx.keys().pairwise_subject_id(admin).await?;
+            let person = author_subject_id(ctx, admin).await?;
             subject = json!({ "id": person });
             (
                 json!({
@@ -290,7 +304,7 @@ pub(crate) async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<
             // The person's own entry at this provider: its subject is the
             // person as this Management Client sees them, and its provenance
             // is the exporting provider's record, shown as exported.
-            let person = ctx.keys().pairwise_subject_id(admin).await?;
+            let person = author_subject_id(ctx, admin).await?;
             return Ok(entry_doc(
                 entry,
                 &write,

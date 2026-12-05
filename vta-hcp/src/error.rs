@@ -266,14 +266,32 @@ pub enum HcpError {
         ambiguous: bool,
     },
 
-    /// A different Management Client is in effect from the store, and the
-    /// request does not replace it → `hcp/management-client/set:alreadySet`,
-    /// with `details.current`.
+    /// A Management Client list is in effect, and the request would change
+    /// it without the act of a key on it →
+    /// `hcp/management-client/set:alreadySet`, with `details.current`.
     #[error("a different Management Client is already set")]
     ManagementClientAlreadySet {
-        /// The Management Client in effect.
+        /// The primary of the list in effect.
         current: crate::ctx::Vid,
     },
+
+    /// An `add` would put more keys on the list than the provider accepts →
+    /// `hcp/management-client/set:tooManyKeys`, with `details.maxKeys`.
+    #[error("the Management Client list is full")]
+    ManagementClientTooManyKeys {
+        /// The most keys the provider accepts.
+        max_keys: usize,
+    },
+
+    /// A `remove` or `primary` names a key not on the list (or a compromise
+    /// mark one never on it) → `hcp/management-client/set:notListed`.
+    #[error("that key is not on the Management Client list")]
+    ManagementClientNotListed,
+
+    /// A `remove` names the only key on the list →
+    /// `hcp/management-client/set:lastKey`.
+    #[error("the last Management Client key cannot be removed")]
+    ManagementClientLastKey,
 
     /// The provider's configuration names the Management Client →
     /// `hcp/management-client/set:fixedByProvider`, with `details.current`.
@@ -535,7 +553,22 @@ impl HcpError {
             Self::ManagementClientAlreadySet { .. } => task_code(
                 type_uri,
                 task::ALREADY_SET,
-                "a different Management Client is in effect; only it can replace itself",
+                "a Management Client is in effect; only a key on its list can change it",
+            ),
+            Self::ManagementClientTooManyKeys { .. } => task_code(
+                type_uri,
+                task::TOO_MANY_KEYS,
+                "the Management Client list already holds as many keys as the provider accepts",
+            ),
+            Self::ManagementClientNotListed => task_code(
+                type_uri,
+                task::NOT_LISTED,
+                "that key is not on the Management Client list",
+            ),
+            Self::ManagementClientLastKey => task_code(
+                type_uri,
+                task::LAST_KEY,
+                "the only key on the Management Client list cannot be removed",
             ),
             Self::ManagementClientFixed { .. } => task_code(
                 type_uri,
@@ -632,6 +665,9 @@ impl HcpError {
             Self::CategoryNotAccepted { category } => {
                 Some(serde_json::json!({ "category": category }))
             }
+            Self::ManagementClientTooManyKeys { max_keys } => {
+                Some(serde_json::json!({ "maxKeys": max_keys }))
+            }
             _ => None,
         }
     }
@@ -688,6 +724,9 @@ mod task {
     pub(super) const UNKNOWN_CONTEXT: &str = sources::UNKNOWN_CONTEXT.code;
     pub(super) const INVALID_MAP: &str = sources::INVALID_MAP.code;
     pub(super) const CATEGORY_NOT_ACCEPTED: &str = sources::CATEGORY_NOT_ACCEPTED.code;
+    pub(super) const TOO_MANY_KEYS: &str = set::TOO_MANY_KEYS.code;
+    pub(super) const NOT_LISTED: &str = set::NOT_LISTED.code;
+    pub(super) const LAST_KEY: &str = set::LAST_KEY.code;
 }
 
 /// The family codes of the suite's `CONVENTIONS.md` §1, named by one

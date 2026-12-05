@@ -1,6 +1,7 @@
-//! `pnm hcp management-client …` — which Management Client the VTA puts the
-//! person's grant requests to (`hcp/management-client/{get,set}/0.1`, the
-//! suite's question 74; hcp.md §4.4).
+//! `pnm hcp management-client …` — the person's Management Client keys, one
+//! per device, and the primary the VTA puts grant requests to
+//! (`hcp/management-client/{get,set}/0.1`, the suite's questions 74 and 82;
+//! hcp.md §4.4).
 //!
 //! A thin wrapper: the VTA chooses, records and refuses; this prints. The one
 //! refusal it explains is `fixedByProvider`, whose remedy is outside the
@@ -28,8 +29,38 @@ pub async fn cmd_management_client_get(
     let did = response["managementClient"].as_str();
     let source = response["source"].as_str().unwrap_or("?");
     match did {
-        Some(did) => println!("{BOLD}Management Client:{RESET} {did} {DIM}({source}){RESET}"),
+        Some(did) => println!("{BOLD}Primary:{RESET} {did} {DIM}({source}){RESET}"),
         None => println!("{BOLD}Management Client:{RESET} none"),
+    }
+    let keys = response["keys"].as_array().cloned().unwrap_or_default();
+    if keys.len() > 1 || keys.iter().any(|k| k["addedAt"].is_string()) {
+        println!(
+            "{BOLD}Keys{RESET} {DIM}(at most {}){RESET}:",
+            response["maxKeys"]
+        );
+        for k in &keys {
+            println!(
+                "  {} {DIM}added {} by {}{RESET}",
+                k["did"].as_str().unwrap_or("?"),
+                k["addedAt"].as_str().unwrap_or("?"),
+                k["addedBy"].as_str().unwrap_or("?"),
+            );
+        }
+    }
+    if let Some(former) = response["formerKeys"].as_array().filter(|f| !f.is_empty()) {
+        println!("{BOLD}Former keys:{RESET}");
+        for f in former {
+            let mark = match f["compromisedSince"].as_str() {
+                Some(since) => format!(" {YELLOW}compromised since {since}{RESET}"),
+                None => String::new(),
+            };
+            println!(
+                "  {} {DIM}{} – {}{RESET}{mark}",
+                f["did"].as_str().unwrap_or("?"),
+                f["from"].as_str().unwrap_or("?"),
+                f["until"].as_str().unwrap_or("?"),
+            );
+        }
     }
     let readiness = &response["readiness"];
     let reason = readiness["reason"].as_str().unwrap_or("?");
@@ -63,14 +94,43 @@ pub async fn cmd_management_client_get(
     Ok(())
 }
 
-/// `management-client set <did> [--replace]` →
+/// One change to the Management Client list
+/// (`hcp/management-client/set/0.1`'s `action`).
+#[derive(Debug, Clone)]
+pub enum Change {
+    /// `set <did> [--replace]`: the whole list.
+    Set {
+        /// Replace a different list (as a key on it).
+        replace: bool,
+    },
+    /// `add <did>`: another device's key.
+    Add,
+    /// `remove <did> [--compromised [--since T]]`.
+    Remove {
+        /// Mark the key compromised, from `Some(since)` or from when it
+        /// joined.
+        compromised: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    },
+    /// `primary <did>`.
+    Primary,
+}
+
+/// `management-client set|add|remove|primary <did>` →
 /// `hcp/management-client/set/0.1`.
-pub async fn cmd_management_client_set(
+pub async fn cmd_management_client_change(
     client: &VtaClient,
     did: &str,
-    replace: bool,
+    change: Change,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let response = match client.hcp_management_client_set(did, replace).await {
+    let sent = match change {
+        Change::Set { replace } => client.hcp_management_client_set(did, replace).await,
+        Change::Add => client.hcp_management_client_add(did).await,
+        Change::Remove { compromised } => {
+            client.hcp_management_client_remove(did, compromised).await
+        }
+        Change::Primary => client.hcp_management_client_primary(did).await,
+    };
+    let response = match sent {
         Ok(r) => serde_json::to_value(r)?,
         Err(e) => {
             if let Some(text) = refusal_text(&e) {
@@ -83,12 +143,22 @@ pub async fn cmd_management_client_set(
         print_json(&response)?;
         return Ok(());
     }
-    let now = response["managementClient"].as_str().unwrap_or(did);
-    match response["previous"].as_str() {
-        Some(previous) => println!(
-            "{GREEN}Management Client is now{RESET} {now} {DIM}(replacing {previous}){RESET}"
-        ),
-        None => println!("{GREEN}Management Client is{RESET} {now}"),
+    if response["changed"].as_bool() == Some(false) {
+        println!("{DIM}Nothing changed.{RESET}");
+    }
+    let primary = response["managementClient"].as_str().unwrap_or("?");
+    let keys: Vec<&str> = response["keys"]
+        .as_array()
+        .map(|k| k.iter().filter_map(|k| k["did"].as_str()).collect())
+        .unwrap_or_default();
+    println!("{GREEN}Primary:{RESET} {primary}");
+    println!("{BOLD}Keys:{RESET} {}", keys.join(", "));
+    if let Some(previous) = response["previous"].as_str() {
+        println!("{DIM}Replaced the list whose primary was {previous}{RESET}");
+    }
+    if let Some(removed) = response["removed"].as_array() {
+        let removed: Vec<&str> = removed.iter().filter_map(Value::as_str).collect();
+        println!("{DIM}Removed: {}{RESET}", removed.join(", "));
     }
     Ok(())
 }
@@ -109,10 +179,29 @@ fn refusal_text(e: &VtaError) -> Option<String> {
              the VTA's configuration and restart it. Nothing was changed."
         )),
         "alreadySet" => Some(format!(
-            "{current} is already the Management Client. Only it can replace itself: send \
-             `pnm hcp management-client set <did> --replace` signed as {current}. Nothing was \
-             changed."
+            "A Management Client list is in effect (primary {current}), and only a key on it can \
+             change it: run the command as one of its keys (`pnm hcp management-client get` \
+             lists them). Nothing was changed."
         )),
+        "tooManyKeys" => Some(format!(
+            "The list already holds the most keys this VTA accepts ({}). Remove one first with \
+             `pnm hcp management-client remove <did>`. Nothing was changed.",
+            e.rejection_details()
+                .and_then(|d| d.get("maxKeys"))
+                .and_then(Value::as_u64)
+                .unwrap_or(8)
+        )),
+        "notListed" => Some(
+            "That key is not on the Management Client list (`pnm hcp management-client get` \
+             lists them). Nothing was changed."
+                .to_string(),
+        ),
+        "lastKey" => Some(
+            "That is the only key on the list, which is never left empty: add another with \
+             `pnm hcp management-client add <did>` first, or replace the list with `set <did> \
+             --replace`. Nothing was changed."
+                .to_string(),
+        ),
         "notEligible" => Some(
             "That DID is not an admin of this VTA unrestricted in scope, so grant requests \
              cannot be put to it. Nothing was changed."
@@ -159,13 +248,28 @@ mod tests {
     }
 
     #[test]
-    fn already_set_names_who_may_replace() {
+    fn already_set_says_only_a_listed_key_changes_the_list() {
         let text = refusal_text(&rejected(
             "hcp/management-client/set:alreadySet",
             Some(serde_json::json!({ "current": "did:key:z6MkCurrent" })),
         ))
         .unwrap();
-        assert!(text.contains("--replace") && text.contains("did:key:z6MkCurrent"));
+        assert!(text.contains("key on it") && text.contains("did:key:z6MkCurrent"));
+    }
+
+    #[test]
+    fn the_key_refusals_say_what_to_do() {
+        let full = refusal_text(&rejected(
+            "hcp/management-client/set:tooManyKeys",
+            Some(serde_json::json!({ "maxKeys": 8 })),
+        ))
+        .unwrap();
+        assert!(full.contains("(8)") && full.contains("remove"));
+        let last = refusal_text(&rejected("hcp/management-client/set:lastKey", None)).unwrap();
+        assert!(last.contains("add"));
+        let unlisted =
+            refusal_text(&rejected("hcp/management-client/set:notListed", None)).unwrap();
+        assert!(unlisted.contains("get"));
     }
 
     #[test]

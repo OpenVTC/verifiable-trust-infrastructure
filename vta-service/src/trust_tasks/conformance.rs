@@ -6696,7 +6696,28 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             (
                 json!({
                     "managementClient": "did:example:keyring",
-                    "source": "soleAdmin",
+                    "keys": [
+                        {
+                            "did": "did:example:keyring",
+                            "addedAt": "2026-07-01T09:00:00Z",
+                            "addedBy": "did:example:keyring",
+                        },
+                        {
+                            "did": "did:example:phone",
+                            "addedAt": "2026-07-02T09:00:00Z",
+                            "addedBy": "did:example:keyring",
+                        },
+                    ],
+                    "maxKeys": 8,
+                    "formerKeys": [{
+                        "did": "did:example:laptop",
+                        "from": "2026-06-01T09:00:00Z",
+                        "until": "2026-07-01T09:00:00Z",
+                        "removedBy": "did:example:keyring",
+                        "compromised": true,
+                        "compromisedSince": "2026-06-20T00:00:00Z",
+                    }],
+                    "source": "store",
                     "hcpServed": true,
                     "reachable": [
                         { "transport": "tsp", "lastSeenAt": "2026-07-29T03:59:00Z" },
@@ -6710,15 +6731,27 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
         (
             uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
             (
-                json!({ "did": "did:example:keyring", "replace": true }),
+                json!({
+                    "action": "remove",
+                    "did": "did:example:laptop",
+                    "compromised": true,
+                    "compromisedSince": "2026-06-20T00:00:00Z",
+                }),
                 parses::<hcp::management_client::set::v0_1::Payload>,
                 validates::<hcp::management_client::set::v0_1::Payload>,
             ),
             (
                 json!({
                     "managementClient": "did:example:keyring",
+                    "keys": [{
+                        "did": "did:example:keyring",
+                        "addedAt": "2026-07-01T09:00:00Z",
+                        "addedBy": "did:example:keyring",
+                    }],
                     "source": "store",
+                    "changed": true,
                     "previous": "did:example:laptop",
+                    "removed": ["did:example:laptop"],
                 }),
                 parses::<hcp::management_client::set::v0_1::Response>,
             ),

@@ -246,6 +246,17 @@ pub(super) async fn handle_decision(
     // member's phone, `oob_sign_in::remote_approval`) names that approver and
     // no set: only its decision counts, whatever any policy set says.
     let members = match &pending.bound_approver {
+        // A held HCP grant request is put to the primary, and any key on the
+        // person's Management Client list may answer it (the suite's
+        // `hcp/management-client/set`, "Changing the list"); with no list
+        // to read, the bound approver alone.
+        #[cfg(feature = "hcp")]
+        Some(bound) if pending.approver_set == super::hcp::HCP_APPROVER_SET => {
+            match super::hcp::enrolled(state).await {
+                Ok(e) => e.listed.iter().map(ToString::to_string).collect(),
+                Err(_) => vec![bound.clone()],
+            }
+        }
         Some(bound) => vec![bound.clone()],
         None => {
             match super::policy_gate::approver_set_members(state, &pending.approver_set).await {

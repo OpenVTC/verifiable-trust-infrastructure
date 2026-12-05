@@ -33,7 +33,7 @@
 //! | `hcp/grants/request` | the agent client, no ACL entry | none: zero-authority admission ([`is_context_client_task`], hcp.md §4.3) |
 //! | `hcp/entries/query` | the agent client, no ACL entry | the per-request check ([`vta_hcp::check::verify_grant`]) on its token |
 //! | the `hcp/grants/revoked` acknowledgement | the agent client, no ACL entry | none ([`is_context_client_task`]) |
-//! | `hcp/entries/create` with no `accessToken` | Keyring, the admin DID | the admin role through `act_scope()`, then [`ManagementAuthority::from_enrolled_admin`] against the resolved Management Client ([`management_client`], hcp.md §4.4) |
+//! | `hcp/entries/create` with no `accessToken` | Keyring, the admin DID | the admin role through `act_scope()`, then [`ManagementAuthority::from_listed_key`] against the resolved Management Client list ([`enrolled`], hcp.md §4.4) |
 //! | `hcp/entries/create` with an `accessToken` | a client under a grant, or Keyring with a Management Client token | the per-request check, or [`management_by_token`] |
 //! | `hcp/entries/{get,revise,withdraw}` | the agent client under a grant, or Keyring with a Management Client token (by `entryId`) | the per-request check, or [`management_by_token`] |
 //! | `hcp/grants/revoke`, `hcp/audit/read`, `hcp/disclosures/summary`, `hcp/directives/{set,list,remove}`, `hcp/export` | Keyring, the admin DID | the admin role and [`ManagementAuthority`] against the resolved Management Client — the DID a held request is put to, and no other admin — proven by the request alone, or by a Management Client token in `accessToken` ([`management_by_token`]); a Context Client's token is refused |
@@ -595,11 +595,11 @@ async fn refuse_unbound(
 
 /// The person's Management Client (hcp.md §4.4, §11 decision 7): the ACL admin
 /// role through `act_scope()` (an admin whose act scope is unrestricted), and
-/// then the sender, the proven issuer and **the enrolled admin DID** — the one
-/// [`management_client`] resolves, the same DID a held request is put to — are
-/// one identifier. Any other caller, another unrestricted admin included, is
-/// `permissionDenied`; so is every caller while no Management Client can be
-/// resolved (none configured and not exactly one unrestricted admin).
+/// then the sender and the proven issuer are one **key on the Management
+/// Client list in effect** ([`enrolled`]; the suite's
+/// `hcp/management-client/set`, Definitions: any listed key qualifies). Any
+/// other caller, another unrestricted admin included, is `permissionDenied`;
+/// so is every caller while no Management Client can be resolved.
 async fn management_authority(
     state: &AppState,
     auth: &AuthClaims,
@@ -609,14 +609,14 @@ async fn management_authority(
     if !auth.is_super_admin() {
         return Err(not_permitted());
     }
-    let enrolled = match management_client(state).await {
-        Ok(did) => did,
+    let enrolled = match enrolled(state).await {
+        Ok(e) => e,
         // No person is enrolled, so nobody manages: the same refusal as any
-        // other caller gets. `management_client` has logged what to set.
+        // other caller gets. `enrolled` has logged what to set.
         Err(HcpError::ManagementClientNotConfigured { .. }) => return Err(not_permitted()),
         Err(e) => return Err(e),
     };
-    ManagementAuthority::from_enrolled_admin(origin, &Vid::new(enrolled))
+    ManagementAuthority::from_listed_key(origin, &enrolled.listed, &enrolled.person)
 }
 
 /// The Management Client a presented token makes the requester, if it is a
@@ -643,8 +643,8 @@ async fn management_by_token(
     {
         return Ok(None);
     }
-    let enrolled = match management_client(state).await {
-        Ok(did) => Some(Vid::new(did)),
+    let enrolled = match enrolled(state).await {
+        Ok(e) => Some(e),
         Err(HcpError::ManagementClientNotConfigured { .. }) => None,
         Err(e) => return Err(e),
     };
@@ -819,8 +819,8 @@ async fn resolve_management_client(
     vta_hcp::management_client::resolve(&state.hcp.stores, configured.as_deref(), &candidates).await
 }
 
-/// The person's Management Client, whom a held request is put to and the only
-/// DID governance is accepted from ([`management_authority`]), as
+/// The primary of the person's Management Client list, to whom a held request
+/// is put (governance is accepted from any listed key, [`enrolled`]), as
 /// [`resolve_management_client`] chooses it. With none — no candidate, or
 /// several and none set — no person can be asked:
 /// [`HcpError::ManagementClientNotConfigured`], which a 0.3 grant request
@@ -828,10 +828,19 @@ async fn resolve_management_client(
 /// `unavailable` (HCP 5.5 `subject-unavailable`). A stored value that is no
 /// longer a candidate is dropped here, on the mutating paths.
 async fn management_client(state: &AppState) -> Result<String, HcpError> {
+    enrolled(state).await.map(|e| e.primary.to_string())
+}
+
+/// The Management Client list in effect: every key, which any act of the
+/// person's may come from, the primary, to which the provider puts things,
+/// and the person's anchor. Refused and logged as [`management_client`] is.
+pub(crate) async fn enrolled(
+    state: &AppState,
+) -> Result<vta_hcp::management_client::Enrolled, HcpError> {
     let resolution = resolve_management_client(state).await?;
     vta_hcp::management_client::drop_stale(&state.hcp.stores, &resolution).await;
-    match resolution.require() {
-        Ok(did) => Ok(did.to_string()),
+    match resolution.enrolled() {
+        Ok(e) => Ok(e),
         Err(e) => {
             tracing::warn!(
                 reason = ?resolution.unresolved,
@@ -2067,14 +2076,10 @@ pub(super) async fn handle_management_client_set(
     if let Err(e) = require_administrator(state, &origin, true).await {
         return refuse(state, &ctx, &doc, e).await;
     }
-    let Some(did) = doc.payload.get("did").and_then(Value::as_str) else {
-        return to_wire(&doc, &HcpError::Malformed("did is required"));
+    let req = match set_request(&doc) {
+        Ok(r) => r,
+        Err(e) => return to_wire(&doc, &e),
     };
-    let replace = doc
-        .payload
-        .get("replace")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let request = match serde_json::to_value(&doc) {
         Ok(v) => v,
         Err(e) => {
@@ -2089,20 +2094,42 @@ pub(super) async fn handle_management_client_set(
         Ok(c) => c,
         Err(e) => return refuse(state, &ctx, &doc, e).await,
     };
-    let outcome = vta_hcp::management_client::set(
-        &ctx,
-        configured.as_deref(),
-        &candidates,
-        &Vid::new(did),
-        replace,
-        &request,
-    )
-    .await
-    .and_then(vta_hcp::management_client::SetOutcome::into_response);
+    let outcome =
+        vta_hcp::management_client::set(&ctx, configured.as_deref(), &candidates, &req, &request)
+            .await
+            .and_then(vta_hcp::management_client::SetOutcome::into_response);
     match outcome {
         Ok(response) => success_response(&doc, response),
         Err(e) => refuse(state, &ctx, &doc, e).await,
     }
+}
+
+/// The `hcp/management-client/set` request as the schema validated it, read
+/// from the document so the generated, non-exhaustive type is not reached
+/// into: `replace` and `compromised` kept as given or absent, so a member
+/// given with the wrong action is `malformedRequest`.
+fn set_request(doc: &TrustTask<Value>) -> Result<vta_hcp::management_client::SetRequest, HcpError> {
+    use vta_hcp::management_client::{Action, SetRequest};
+    let p = &doc.payload;
+    let action = Action::parse(p.get("action").and_then(Value::as_str))
+        .ok_or(HcpError::Malformed("action is set, add, remove or primary"))?;
+    let did = p
+        .get("did")
+        .and_then(Value::as_str)
+        .ok_or(HcpError::Malformed("did is required"))?;
+    let compromised_since = match p.get("compromisedSince").and_then(Value::as_str) {
+        Some(t) => Some(
+            chrono::DateTime::parse_from_rfc3339(t)
+                .map_err(|_| HcpError::Malformed("compromisedSince is an RFC 3339 instant"))?
+                .with_timezone(&Utc),
+        ),
+        None => None,
+    };
+    let mut req = SetRequest::new(action, Vid::new(did)).issued_at(doc.issued_at);
+    req.replace = p.get("replace").and_then(Value::as_bool);
+    req.compromised = p.get("compromised").and_then(Value::as_bool);
+    req.compromised_since = compromised_since;
+    Ok(req)
 }
 
 /// Require that the proven issuer, which must also be the sender, is an
@@ -2134,7 +2161,7 @@ async fn management_client_view(state: &AppState) -> Result<Value, HcpError> {
     use vta_hcp::management_client::{Source, Unresolved};
     let resolution = resolve_management_client(state).await?;
     let reachable: Vec<Value> = resolution
-        .did
+        .primary
         .as_ref()
         .map(|did| state.tsp_reach.sightings(did.as_str()))
         .unwrap_or_default()
@@ -2161,7 +2188,10 @@ async fn management_client_view(state: &AppState) -> Result<Value, HcpError> {
         _ => "ready",
     };
     Ok(serde_json::json!({
-        "managementClient": resolution.did.as_ref().map(Vid::as_str),
+        "managementClient": resolution.primary.as_ref().map(Vid::as_str),
+        "keys": vta_hcp::management_client::keys_json(&resolution.keys),
+        "maxKeys": vta_hcp::management_client::MAX_KEYS,
+        "formerKeys": vta_hcp::management_client::former_keys_json(&resolution.former),
         "source": resolution.source.as_str(),
         // This handler is reached only where hcp/grants/request is served.
         "hcpServed": true,
