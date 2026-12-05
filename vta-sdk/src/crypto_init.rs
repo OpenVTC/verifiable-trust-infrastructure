@@ -75,6 +75,16 @@ mod tests {
         );
     }
 
+    /// Clients that build their own provider (the AWS SDK's
+    /// `aws-smithy-http-client`) call `aws_lc_rs::default_provider()`, whose
+    /// order follows rustls's `prefer-post-quantum` feature. The workspace
+    /// declares that feature, so they prefer the hybrid too.
+    #[test]
+    fn the_library_default_provider_also_prefers_the_hybrid() {
+        let first = rustls::crypto::aws_lc_rs::default_provider().kx_groups[0].name();
+        assert_eq!(first, NamedGroup::X25519MLKEM768);
+    }
+
     #[test]
     fn the_provider_is_otherwise_aws_lc_rs() {
         let ours = provider();
