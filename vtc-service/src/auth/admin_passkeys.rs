@@ -364,9 +364,10 @@ pub(crate) async fn register_finish(
                 AppError::NotFound("no enrollment in progress with this id".into()),
             )
         })?;
-    webauthn
+    let uv = webauthn
         .finish_passkey_authentication(&uv_response, &uv_state)
         .map_err(|_| AppError::Unauthorized("step-up UV failed".into()))?;
+    record_uv(state, did, &uv).await?;
 
     let reg_state = take_registration_state(&state.passkey_ks, enrollment_id)
         .await?
@@ -381,6 +382,13 @@ pub(crate) async fn register_finish(
             TaskError::declared(enroll_finish::error_codes::ATTESTATION_INVALID.code, e)
         })?;
 
+    // WebAuthn L3 §7.1 step 26: one credential id, one credential.
+    if crate::webauthn::credential_id_taken(state, &new_passkey).await? {
+        return Err(TaskError::declared(
+            enroll_finish::error_codes::ATTESTATION_INVALID.code,
+            AppError::Conflict("that credential is already registered with this community".into()),
+        ));
+    }
     let new_cred_id_hex = passkey_cred_id_hex(&new_passkey);
 
     // Append the credential to the PasskeyUser used by login.
@@ -559,6 +567,7 @@ pub(crate) async fn revoke_finish(
     if !verified.user_verified() {
         return Err(uv_failed());
     }
+    record_uv(state, did, &verified).await?;
     state
         .passkey_ks
         .remove(revoke_target_key(revocation_id))
@@ -661,6 +670,27 @@ pub(crate) async fn owns_revocation(
             .await?
             .is_some(),
     )
+}
+
+/// Persist what a verified UV assertion says about the credential that made
+/// it — its signature counter above all, so the next assertion is held to
+/// it (a cloned authenticator shows up as a counter that did not advance).
+async fn record_uv(
+    state: &AppState,
+    did: &str,
+    result: &vti_passkey::AuthenticationResult,
+) -> Result<(), AppError> {
+    let Some(mut user) = get_passkey_user_by_did(&state.passkey_ks, did).await? else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for c in &mut user.credentials {
+        changed |= c.update_credential(result) == Some(true);
+    }
+    if changed {
+        store_passkey_user(&state.passkey_ks, &user).await?;
+    }
+    Ok(())
 }
 
 fn require_webauthn(state: &AppState) -> Result<&RelyingParty, AppError> {

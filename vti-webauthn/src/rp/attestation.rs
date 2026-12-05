@@ -10,7 +10,8 @@
 //! `"packed"` with no certificate (WebAuthn L3 §5.1.3, `[[Create]]`: under
 //! conveyance `"none"` any other statement is replaced with `"none"`).
 //!
-//! - **`none`** — accepted. The statement is not read.
+//! - **`none`** — accepted with an empty statement (§8.7); a `none`
+//!   statement with members is refused.
 //! - **`packed` without `x5c`** (self attestation) — verified: its `alg`
 //!   must be the credential's, and its `sig` must verify under the
 //!   credential's own key over `authenticatorData ‖ SHA-256(clientDataJSON)`
@@ -104,7 +105,10 @@ pub(crate) fn verify(
     let none = json!({ "data": "None", "metadata": "None" });
     let m = map_entries(&att.att_stmt).unwrap_or(&[]);
     match att.fmt.as_str() {
-        "none" => Ok(none),
+        "none" if m.is_empty() => Ok(none),
+        "none" => Err(WebauthnError::AttestationStatementInvalid(
+            "a none attestation statement must be empty",
+        )),
         "packed" if get_text(m, "x5c").is_some() => Ok(none),
         "packed" => {
             if get_text(m, "ecdaaKeyId").is_some() {

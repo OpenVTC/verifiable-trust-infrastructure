@@ -192,6 +192,37 @@ impl SoftEd25519Authenticator {
         (credential, verifying_key)
     }
 
+    /// [`Self::register`], but under the credential id `cred_id` — what an
+    /// authenticator controlled by an attacker can claim, since credential
+    /// ids are public. A fresh Ed25519 key, owned by this authenticator.
+    pub fn register_with_id(
+        &mut self,
+        ccr: &CreationChallengeResponse,
+        origin: &str,
+        cred_id: &[u8],
+    ) -> RegisterPublicKeyCredential {
+        let seed: [u8; 32] = Sha256::digest(
+            [
+                ccr.public_key.challenge.as_ref(),
+                cred_id,
+                b"soft-eddsa-seed/id",
+            ]
+            .concat(),
+        )
+        .into();
+        let signing_key = SigningKey::from_bytes(&seed);
+        let cose = cose_okp_ed25519(&signing_key.verifying_key().to_bytes());
+        let credential = self.attest(ccr, origin, cred_id, &cose);
+        self.credentials.insert(
+            cred_id.to_vec(),
+            CredentialEntry {
+                signing_key: CredentialKey::Ed25519(signing_key),
+                sign_count: 0,
+            },
+        );
+        credential
+    }
+
     /// Process a [`RequestChallengeResponse`] and produce a signed
     /// [`PublicKeyCredential`] for one of the credentials this
     /// authenticator owns. Increments the credential's `sign_count`

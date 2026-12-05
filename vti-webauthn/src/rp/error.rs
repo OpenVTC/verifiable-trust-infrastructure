@@ -73,6 +73,10 @@ pub enum WebauthnError {
     /// The asserted credential is not one this ceremony allowed.
     #[error("credential not allowed by this ceremony")]
     CredentialNotFound,
+    /// More than one allowed credential has the presented id (WebAuthn L3
+    /// §7.1 step 26 was not enforced where they were registered).
+    #[error("more than one allowed credential has this id")]
+    AmbiguousCredential,
     /// The signature counter did not advance (WebAuthn L3 §6.1.1): the
     /// authenticator may have been cloned.
     #[error("signature counter did not advance; credential may be cloned")]

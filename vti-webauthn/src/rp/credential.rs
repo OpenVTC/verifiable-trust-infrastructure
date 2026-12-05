@@ -196,6 +196,10 @@ fn parse_known(v: &Value) -> Option<CoseKey> {
         }
         _ => return None,
     };
+    // A key that fails validation (a small-order Ed25519 point, a P-256 point
+    // off the curve, an RSA modulus out of range) is kept as stored, so the
+    // record round-trips, but is never verified against: it reads as unknown.
+    k.validate().ok()?;
     Some(k)
 }
 

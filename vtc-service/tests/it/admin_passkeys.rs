@@ -817,3 +817,92 @@ async fn a_passkey_login_refuses_a_malformed_browser_key() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(cookies.is_empty(), "{cookies:?}");
 }
+
+// ---------------------------------------------------------------------------
+// credential-id uniqueness (WebAuthn L3 §7.1 step 26) and the UV counter
+// ---------------------------------------------------------------------------
+
+/// Run `enroll/{start,finish}` registering a credential under `cred_id`.
+async fn enrol_with_id(fix: &mut Fixture, cred_id: &[u8]) -> (StatusCode, Value) {
+    let (status, start) = call(&fix.vtc, &fix.admin, ENROLL_START_TASK, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "start: {start}");
+    let body = payload(&start).clone();
+    let enrollment_id = body["enrollmentId"].as_str().unwrap().to_string();
+    let register_options: CreationChallengeResponse = wrap_options(&body["options"]);
+    let uv_options: RequestChallengeResponse = wrap_options(&body["uvOptions"]);
+    let register_response =
+        fix.authenticator
+            .register_with_id(&register_options, RP_ORIGIN, cred_id);
+    let uv_response = fix.authenticator.authenticate(&uv_options, RP_ORIGIN);
+    call(
+        &fix.vtc,
+        &fix.admin,
+        ENROLL_FINISH_TASK,
+        json!({
+            "enrollmentId": enrollment_id,
+            "credential": published(&register_response),
+            "uvCredential": published(&uv_response),
+            "deviceLabel": "duplicate",
+        }),
+    )
+    .await
+}
+
+/// Credential ids are public — any sign-in start lists them — so a
+/// registration under an id already bound anywhere in this community (here:
+/// a member-portal passkey, then a step-up passkey) is refused, and the
+/// existing binding is left alone.
+#[tokio::test]
+async fn a_credential_id_registered_elsewhere_is_refused() {
+    let mut fix = build_fixture(true).await;
+    let victim = Uuid::new_v4();
+    for (n, ks) in [
+        fix.vtc.state.member_passkey_ks.clone(),
+        fix.vtc.state.step_up_passkeys_ks.clone(),
+        fix.vtc.state.passkey_ks.clone(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = [0xa0 + n as u8; 16];
+        store_credential_mapping(&ks, &hex::encode(id), victim)
+            .await
+            .unwrap();
+        let (status, doc) = enrol_with_id(&mut fix, &id).await;
+        assert_ne!(status, StatusCode::OK, "keyspace {n}: {doc}");
+        assert!(
+            doc.to_string().contains("already registered"),
+            "keyspace {n}: {doc}"
+        );
+        let admin_entry = get_admin_entry(&fix.vtc.state.passkey_ks, &fix.admin.did)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admin_entry.passkeys.len(), 1, "keyspace {n}");
+    }
+    // A fresh id still registers.
+    let (status, doc) = enrol_with_id(&mut fix, &[0xb0; 16]).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+}
+
+/// The UV assertion enroll/finish verifies advances the stored counter, so
+/// the next assertion is held to it.
+#[tokio::test]
+async fn the_step_up_uv_assertion_advances_the_stored_counter() {
+    let mut fix = build_fixture(true).await;
+    let counter = |fix: &Fixture| {
+        let ks = fix.vtc.state.passkey_ks.clone();
+        let did = fix.admin.did.clone();
+        async move {
+            let user = vti_passkey::store::get_passkey_user_by_did(&ks, &did)
+                .await
+                .unwrap()
+                .unwrap();
+            user.credentials[0].counter()
+        }
+    };
+    assert_eq!(counter(&fix).await, 0);
+    let (status, doc) = enrol_second(&mut fix, "second").await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(counter(&fix).await, 1);
+}

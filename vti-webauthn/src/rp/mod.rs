@@ -25,19 +25,38 @@
 //! object parses within bounds; `rpIdHash` is SHA-256 of the RP ID; UP is set;
 //! UV is set; BS is not set without BE; attested credential data is present,
 //! its id is 1–1023 bytes and equals `rawId` (and `id`); the key is a valid
-//! `COSE_Key` of an algorithm the ceremony offered; the credential is not in
+//! `COSE_Key` (an Ed25519 point canonically encoded and not of small order,
+//! a P-256 point on the curve, an RSA modulus of 2048–8192 bits) of an
+//! algorithm the ceremony offered; the credential is not in
 //! `excludeCredentials`; the attestation statement meets the policy.
 //!
 //! Authentication (§7.2): `type` is `public-key`; `id` equals `rawId`; the
-//! credential is one the ceremony allowed; `clientDataJSON` as above with
+//! credential is one the ceremony allowed, and exactly one allowed
+//! credential has that id; `clientDataJSON` as above with
 //! `webauthn.get`; the authenticator data parses strictly and carries no
 //! attested credential; `rpIdHash`; UP; UV; BE/BS consistent, and BE not
 //! withdrawn from a credential registered eligible; the signature verifies
 //! over `authenticatorData ‖ SHA-256(clientDataJSON)`; the signature
 //! counter advanced (unless the authenticator keeps none: both zero).
 //!
-//! Single use of a challenge is the caller's: a state must be taken from
-//! storage exactly once.
+//! ## What the caller must do
+//!
+//! - **Single use of a challenge**: a state must be taken from storage
+//!   exactly once (read and delete atomically).
+//! - **Credential-id uniqueness (§7.1 step 26)**: before storing a
+//!   registered credential, refuse it if its id is already registered —
+//!   with any user, in any store holding credentials of this relying party.
+//!   The relying party holds no storage and cannot check it; credential ids
+//!   are public (they are listed in `allowCredentials`), so without the
+//!   check a second registrant can take over the id. An authentication
+//!   whose allowed credentials share the presented id is refused
+//!   ([`WebauthnError::AmbiguousCredential`]).
+//! - **`userHandle` (§7.2 step 6)** is not checked: the stored credential
+//!   record (kept in the shape earlier releases wrote) carries no user
+//!   handle to check it against. The credential is identified by its id
+//!   among the ones the caller allowed, which are the user's own when the
+//!   user is known; for a discoverable sign-in the caller maps the id to its
+//!   user, which the uniqueness rule above keeps unambiguous.
 
 mod attestation;
 mod authenticator_data;
@@ -371,11 +390,18 @@ impl RelyingParty {
             return Err(WebauthnError::InvalidCredentialId("length out of range"));
         }
         check_id_matches_raw(&cred.id, &cred.raw_id)?;
-        let stored = state
+        let mut matching = state
             .credentials
             .iter()
-            .find(|c| c.cred_id().as_slice() == cred.raw_id.as_slice())
-            .ok_or(WebauthnError::CredentialNotFound)?;
+            .filter(|c| c.cred_id().as_slice() == cred.raw_id.as_slice());
+        let stored = matching.next().ok_or(WebauthnError::CredentialNotFound)?;
+        // Two allowed credentials under one id: which one answered — and so
+        // whose key, counter and user — is undecidable. The registration
+        // sites' uniqueness check (§7.1 step 26) should make this
+        // unreachable; refusing keeps it so if one is missed.
+        if matching.next().is_some() {
+            return Err(WebauthnError::AmbiguousCredential);
+        }
 
         let r = &cred.response;
         client_data::verify(
@@ -407,6 +433,7 @@ impl RelyingParty {
         let key = stored
             .public_key()
             .ok_or(WebauthnError::UnsupportedAlgorithm)?;
+        key.validate()?;
         let signed = [
             r.authenticator_data.as_slice(),
             &Sha256::digest(r.client_data_json.as_slice())[..],

@@ -74,6 +74,28 @@ pub fn finish_passkey_registration(
         .map_err(|e| AppError::Authentication(format!("passkey registration failed: {e}")))
 }
 
+/// Whether `passkey`'s credential id is already registered with this
+/// community, as anyone's session, step-up or member-portal passkey — the
+/// three keyspaces holding credentials of this relying party (WebAuthn L3
+/// §7.1 step 26). Every registration site refuses such a credential before
+/// binding it: ids are public (a sign-in start lists them), and one bound
+/// twice would let its second registrant take over the id → user mapping.
+pub async fn credential_id_taken(
+    state: &crate::server::AppState,
+    passkey: &Passkey,
+) -> Result<bool, AppError> {
+    let hex_id = hex::encode(passkey.cred_id().as_slice());
+    vti_passkey::store::credential_registered(
+        &[
+            &state.passkey_ks,
+            &state.step_up_passkeys_ks,
+            &state.member_passkey_ks,
+        ],
+        &hex_id,
+    )
+    .await
+}
+
 // ---------------------------------------------------------------------------
 // The passkey install (`vtc/install/claim/passkey/{start,finish}/0.1`)
 // ---------------------------------------------------------------------------
@@ -126,10 +148,18 @@ pub enum PasskeyDidError {
 ///
 /// Read from the attested credential data alone — never from the install token
 /// or anything else in the request. The relying party has already refused a
-/// malformed key (a wrong length, a P-256 point off the curve) at
-/// registration; [`PasskeyDidError::Malformed`] is kept for a record that
-/// came from anywhere else.
+/// malformed key (a wrong length, a P-256 point off the curve, a small-order
+/// or non-canonical Ed25519 point) at registration; the key is validated
+/// again here, and [`PasskeyDidError::Malformed`] answers a record that came
+/// from anywhere else.
 pub fn passkey_did_key(passkey: &Passkey) -> Result<String, PasskeyDidError> {
+    // A key the relying party would not verify against (a small-order or
+    // non-canonical Ed25519 point, a P-256 point off the curve) names no
+    // administrator.
+    if let Some(key) = passkey.public_key() {
+        key.validate()
+            .map_err(|_| PasskeyDidError::Malformed("the credential's key is not a valid key"))?;
+    }
     let multicodec: Vec<u8> = match passkey.public_key() {
         Some(CoseKey::Ed25519 { x }) => [&[0xed, 0x01][..], x].concat(),
         Some(CoseKey::P256 { x, y }) => {
@@ -216,5 +246,26 @@ mod tests {
             [CoseAlgorithm::EdDsa, CoseAlgorithm::Es256]
         );
         assert_eq!(ccr.public_key.user.name, "first administrator");
+    }
+
+    /// A small-order Ed25519 key would verify forged signatures, so it names
+    /// no administrator, even from a stored record.
+    #[test]
+    fn a_small_order_ed25519_key_names_no_did() {
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let x = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, identity);
+        let stored = serde_json::json!({"cred": {
+            "cred_id": "oaGhoaGhoaGhoaGhoaGhoQ",
+            "cred": {"type_": "EDDSA", "key": {"EC_OKP": {"curve": "ED25519", "x": x}}},
+            "counter": 0, "transports": null, "user_verified": true,
+            "backup_eligible": false, "backup_state": false,
+            "registration_policy": "required",
+            "extensions": {"cred_protect": "Ignored", "hmac_create_secret": "NotRequested",
+                           "appid": "NotRequested", "cred_props": "Ignored"},
+            "attestation": {"data": "None", "metadata": "None"},
+            "attestation_format": "none"}});
+        let passkey: Passkey = serde_json::from_value(stored).unwrap();
+        assert!(passkey_did_key(&passkey).is_err());
     }
 }

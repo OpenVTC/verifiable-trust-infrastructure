@@ -467,6 +467,15 @@ pub(crate) async fn claim_finish(
         }
     };
 
+    // WebAuthn L3 §7.1 step 26: one credential id, one credential.
+    if crate::webauthn::credential_id_taken(state, &passkey).await? {
+        return Err(abandon(declared(
+            FINISH_ERR_BINDING_INVALID,
+            "that credential is already registered with this community",
+        ))
+        .await);
+    }
+
     // Items 4 and 5: the DID, from the attested credential data alone.
     let admin_did = match crate::webauthn::passkey_did_key(&passkey) {
         Ok(did) => did,

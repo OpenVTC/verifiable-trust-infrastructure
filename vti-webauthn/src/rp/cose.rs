@@ -92,8 +92,8 @@ impl std::fmt::Debug for CoseKey {
 /// RSA moduli accepted: 2048 to 8192 bits, aws-lc-rs's range for
 /// verification. A smaller key is refused at registration rather than
 /// registered and then never verifiable.
-const RSA_MIN_MODULUS_BYTES: usize = 256;
-const RSA_MAX_MODULUS_BYTES: usize = 1024;
+const RSA_MIN_MODULUS_BITS: usize = 2048;
+const RSA_MAX_MODULUS_BITS: usize = 8192;
 /// RSA public exponents of up to 32 bits (65537 is three bytes).
 const RSA_MAX_EXPONENT_BYTES: usize = 4;
 
@@ -131,7 +131,9 @@ impl CoseKey {
                 }
                 let x = bytes_of(get_int(m, -2), "Ed25519 x missing")?;
                 let x = fixed32(x, "Ed25519 x is not 32 bytes")?;
-                Self::Ed25519 { x }
+                let key = Self::Ed25519 { x };
+                key.validate()?;
+                key
             }
             (CoseAlgorithm::Es256, 2) => {
                 if get_int(m, -1).and_then(as_i64) != Some(1) {
@@ -173,11 +175,34 @@ impl CoseKey {
         }
     }
 
-    /// Check the key is usable: a P-256 point on the curve, an RSA key in
-    /// the accepted size range. Ed25519 points are checked at verification.
-    pub(crate) fn validate(&self) -> Result<(), WebauthnError> {
+    /// Check the key is usable: an Ed25519 point canonically encoded, on
+    /// the curve and not of small order; a P-256 point on the curve; an RSA
+    /// modulus of 2048 to 8192 bits and an exponent of 1 to 4 bytes.
+    ///
+    /// A small-order Ed25519 key (the identity, or any of the 8-torsion
+    /// points) accepts forged signatures — `R` the identity and `S = 0`
+    /// verify for every message — so such a key is never registered,
+    /// loaded or verified against.
+    pub fn validate(&self) -> Result<(), WebauthnError> {
         match self {
-            Self::Ed25519 { .. } => Ok(()),
+            Self::Ed25519 { x } => {
+                let point = curve25519_dalek::edwards::CompressedEdwardsY(*x)
+                    .decompress()
+                    .ok_or(WebauthnError::InvalidCoseKey(
+                        "Ed25519 key is not a point on the curve",
+                    ))?;
+                if point.compress().as_bytes() != x {
+                    return Err(WebauthnError::InvalidCoseKey(
+                        "Ed25519 key is not canonically encoded",
+                    ));
+                }
+                if point.is_small_order() {
+                    return Err(WebauthnError::InvalidCoseKey(
+                        "Ed25519 key is of small order",
+                    ));
+                }
+                Ok(())
+            }
             Self::P256 { x, y } => {
                 let sec1 = [&[0x04][..], x, y].concat();
                 p256::PublicKey::from_sec1_bytes(&sec1)
@@ -185,11 +210,12 @@ impl CoseKey {
                     .map_err(|_| WebauthnError::InvalidCoseKey("P-256 point is not on the curve"))
             }
             Self::Rsa { n, e } => {
-                if !(RSA_MIN_MODULUS_BYTES..=RSA_MAX_MODULUS_BYTES).contains(&n.len()) {
+                if !(RSA_MIN_MODULUS_BITS..=RSA_MAX_MODULUS_BITS).contains(&bit_len(n)) {
                     return Err(WebauthnError::InvalidCoseKey(
                         "RSA modulus is not 2048 to 8192 bits",
                     ));
                 }
+                let e = strip_leading_zeros(e);
                 if e.is_empty() || e.len() > RSA_MAX_EXPONENT_BYTES {
                     return Err(WebauthnError::InvalidCoseKey("RSA exponent out of range"));
                 }
@@ -211,8 +237,8 @@ impl CoseKey {
                     .is_ok()
             }
             Self::Rsa { n, e } => RsaPublicKeyComponents {
-                n: n.as_slice(),
-                e: e.as_slice(),
+                n: strip_leading_zeros(n),
+                e: strip_leading_zeros(e),
             }
             .verify(&RSA_PKCS1_2048_8192_SHA256, message, signature)
             .is_ok(),
@@ -222,6 +248,16 @@ impl CoseKey {
         } else {
             Err(WebauthnError::AuthenticationFailure)
         }
+    }
+}
+
+/// The length in bits of a big-endian unsigned integer, ignoring leading
+/// zero bytes and bits.
+fn bit_len(b: &[u8]) -> usize {
+    let b = strip_leading_zeros(b);
+    match b.first() {
+        None => 0,
+        Some(top) => (b.len() - 1) * 8 + (8 - top.leading_zeros() as usize),
     }
 }
 

@@ -18,6 +18,12 @@ use ciborium::Value;
 /// object three (its `attStmt` holds an array of certificates).
 pub(crate) const MAX_DEPTH: usize = 8;
 
+/// Most entries a map may have. The largest map an authenticator sends here
+/// is an RSA `COSE_Key` or an attestation statement — a handful of entries;
+/// the cap keeps the duplicate-key check ([`map_entries`]) cheap whatever
+/// the input.
+pub(crate) const MAX_MAP_ENTRIES: usize = 32;
+
 /// Why a CBOR item could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CborError {
@@ -25,7 +31,8 @@ pub(crate) enum CborError {
     Truncated,
     /// Nesting deeper than [`MAX_DEPTH`].
     TooDeep,
-    /// An indefinite length, or a reserved additional-information value.
+    /// An indefinite length, a reserved additional-information value, or a
+    /// map of more than [`MAX_MAP_ENTRIES`] entries.
     Unsupported,
     /// `ciborium` refused bytes the scan accepted.
     Decode,
@@ -82,6 +89,9 @@ fn scan(bytes: &[u8], at: usize, depth: usize) -> Result<usize, CborError> {
         4 | 5 => {
             let per = if major == 5 { 2 } else { 1 };
             let count = usize::try_from(arg).map_err(|_| CborError::Truncated)?;
+            if major == 5 && count > MAX_MAP_ENTRIES {
+                return Err(CborError::Unsupported);
+            }
             let items = count.checked_mul(per).ok_or(CborError::Truncated)?;
             if items > bytes.len().saturating_sub(pos) {
                 return Err(CborError::Truncated);
@@ -129,6 +139,9 @@ pub(crate) fn map_entries(v: &Value) -> Option<&[(Value, Value)]> {
     let Value::Map(entries) = v else {
         return None;
     };
+    if entries.len() > MAX_MAP_ENTRIES {
+        return None;
+    }
     for (i, (k, _)) in entries.iter().enumerate() {
         if entries[..i].iter().any(|(k2, _)| k2 == k) {
             return None;
@@ -185,8 +198,12 @@ mod tests {
         // Array claiming u64::MAX elements.
         let b = [0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
         assert_eq!(item_len(&b), Err(CborError::Truncated));
-        // Map claiming 2^62 entries (count * 2 must not overflow into success).
+        // Map claiming 2^62 entries: refused (over the entry cap) without
+        // count * 2 overflowing into success.
         let b = [0xbb, 0x40, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(item_len(&b), Err(CborError::Unsupported));
+        // A map within the cap claiming more entries than there are bytes.
+        let b = [0xb8, 0x20, 0x01];
         assert_eq!(item_len(&b), Err(CborError::Truncated));
     }
 
@@ -238,5 +255,29 @@ mod tests {
                 let _ = read_item(&m);
             }
         }
+    }
+
+    /// A map is capped, so a large one costs a scan of its header, not a
+    /// quadratic duplicate-key check.
+    #[test]
+    fn a_map_over_the_cap_is_refused_quickly() {
+        let at_cap = Value::Map(
+            (0..MAX_MAP_ENTRIES as i64)
+                .map(|i| (Value::Integer(i.into()), Value::Null))
+                .collect(),
+        );
+        assert!(read_exact(&enc(&at_cap)).is_ok());
+        assert!(map_entries(&at_cap).is_some());
+
+        let big = Value::Map(
+            (0..20_000i64)
+                .map(|i| (Value::Integer(i.into()), Value::Null))
+                .collect(),
+        );
+        let bytes = enc(&big);
+        let started = std::time::Instant::now();
+        assert_eq!(item_len(&bytes), Err(CborError::Unsupported));
+        assert!(map_entries(&big).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_millis(50));
     }
 }

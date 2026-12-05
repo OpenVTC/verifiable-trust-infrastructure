@@ -699,6 +699,33 @@ pub async fn store_credential_mapping(
         .await
 }
 
+/// Whether `cred_id_hex` is already bound to a credential in any of
+/// `keyspaces`.
+///
+/// WebAuthn L3 §7.1 step 26: a relying party must refuse to register a
+/// credential id it already has. The relying party cannot do this itself —
+/// it holds no storage — so **every registration site calls this, across
+/// every keyspace holding credentials of this relying party**, before it
+/// binds the new credential. Credential ids are public (an authentication
+/// start lists them in `allowCredentials`), so without the check a user can
+/// register a credential under someone else's id and take over its
+/// id → user mapping.
+pub async fn credential_registered(
+    keyspaces: &[&KeyspaceHandle],
+    cred_id_hex: &str,
+) -> Result<bool, AppError> {
+    for ks in keyspaces {
+        if ks
+            .get_raw(credential_mapping_key(cred_id_hex))
+            .await?
+            .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Collect every stored passkey for discoverable-credential login.
 /// Scans the `pk_user:` prefix and flattens out each user's
 /// credentials. Tolerates corrupt rows the same way [`list_enrollments`]
@@ -1219,5 +1246,19 @@ mod tests {
             .unwrap()
             .expect("read");
         assert_eq!(st.algorithms().len(), 3);
+    }
+
+    /// §7.1 step 26: a credential id bound in any keyspace is registered.
+    #[tokio::test]
+    async fn a_credential_id_bound_in_any_keyspace_is_registered() {
+        let (a, _da) = temp_ks();
+        let (b, _db) = temp_ks();
+        assert!(!credential_registered(&[&a, &b], "abcd").await.unwrap());
+        store_credential_mapping(&b, "abcd", Uuid::new_v4())
+            .await
+            .unwrap();
+        assert!(credential_registered(&[&a, &b], "abcd").await.unwrap());
+        assert!(!credential_registered(&[&a], "abcd").await.unwrap());
+        assert!(!credential_registered(&[&a, &b], "abce").await.unwrap());
     }
 }
