@@ -328,21 +328,78 @@ Each surface keeps its own gate, and neither widens the other.
 - A restore re-applies the `erased:` markers before anything is served, as
   today.
 
-## 10. Open questions
+## 10. Decided with Keyring, and still open
 
-1. **Which slot** is the person's HCP context (§4.1). Recommendation: the one
-   "Your memories" shows.
-2. **The prefix map and default category** (§4.2). Keyring's to supply.
-3. **Adopt** (§5): is re-saving as the person the right way for Keyring to make
-   an agent's memory shareable before H3, or should the person's confirmation
-   do it? HCP 3.8 confirmation records a disposition, not a `declarationType`,
-   so confirming alone would not.
-4. **Narrowing on `vta/memory` reads** (§6): withholding the value is the
+Keyring answered the first round on 2026-12-05. Where an answer amends an
+earlier section, it wins over that section's text.
+
+### 10.1 Decided
+
+1. **The slot (amends §4.1).** One slot, chosen by the person in Keyring and
+   shown there as "Shared memory". Keyring creates it on first use, named
+   "General" (renamable), and it is also the default slot agents save to
+   unless the person names another. Keyring sets it with the HCP setting task
+   and the person may change it later. **On a change:** the old slot's items
+   stop being HCP entries; nothing is deleted, sidecars and versions included,
+   and moving back restores them. A grant's disclosures that name an entry in
+   the old slot keep their audit rows; a query no longer returns the entry.
+2. **The setting is a list (amends §4.1).** It carries a list of HCP contexts
+   (each with its prefix map), with exactly one entry for now, so a second
+   slot later (a work slot beside a personal one) is not a wire change.
+3. **The prefix map (amends §4.2).** The plugin's keys are `<type>/<slug>`
+   with type `user`, `feedback`, `project` or `reference`, and history copies
+   `archive/<type>/<slug>/v<n>`. Keyring writes its own items as
+   `user/<slug>` so the plugin reads them.
+
+   | Prefix | Category |
+   |---|---|
+   | `user/` | `general_preferences` |
+   | `feedback/` | `general_preferences` |
+   | `project/` | `goals_and_constraints` |
+   | `reference/` | `general_preferences` |
+   | `archive/` | **excluded**: never an entry |
+   | default | `general_preferences` |
+
+   The map supports **excluded prefixes**: an item under one is not an HCP
+   entry at all, so the plugin's history copies do not each become an entry.
+   An HCP-created entry takes the first prefix mapped to its category
+   (`user/<entryId>` for `general_preferences`), so the plugin lists it. The
+   map is stored with the HCP context in the VTA, which needs it to answer
+   queries; Keyring only sets it.
+4. **Adopt (amends §5).** Adoption is Keyring re-saving the item as the person,
+   with or without edits; confirmation does not change the declaration type
+   (HCP 3.8, invariant 12). Keyring shows it as "Keep as mine". **When an agent
+   later overwrites an adopted item, the whole entry is withheld** until the
+   person adopts it again: the current text is what is shared, and an earlier
+   adopted version is never disclosed in its place. Keyring flags it as
+   "changed by <agent>, keep as yours to share again".
+5. **More than one HCP context:** one for now, shaped as a list (item 2).
+6. **Items written before writer records:** no automatic "adopt all". Keyring
+   has never written into a memory slot (its only `vta/memory` write is
+   `credential/<id>` in its own context), so every existing item was written
+   by an agent. Keyring offers a one-time review list ("N memories were saved
+   before we tracked who saved them"), nothing pre-ticked, and adopts only what
+   the person ticks.
+7. **Provenance (§5) accepted.** HCP 3.7 also allows a client's
+   `person-declared` write recorded with assurance `unverified`, or
+   `authenticated` when the person confirms at write time ("what you told me",
+   confirmed in Keyring). Keyring may ask for that path after the first
+   release; nothing is built for it now.
+
+### 10.2 Asked by Keyring
+
+1. **Land phase 1 (the writer record) first and early:** every write before it
+   has an unknown writer for good. Phase 1 needs no wire change.
+2. **The writer DID on `vta/memory` reads:** a read-only `writer` on each item
+   in `list` and `get`, so Keyring can show who saved what. A new version of
+   each task in trust-tasks-tf first.
+3. **For H3:** render `content.value` from the plugin's record (description
+   and body) rather than its raw JSON, once Keyring publishes that record shape
+   as a schema.
+
+### 10.3 Still open
+
+1. **Narrowing on `vta/memory` reads** (§6): withholding the value is the
    recommendation; refusing the item outright is the alternative.
-5. **Non-text profiles** (§7): refuse in the HCP context, or store the content
+2. **Non-text profiles** (§7): refuse in the HCP context, or store the content
    JSON as the item's text with the profile in the sidecar.
-6. **More than one HCP context**, e.g. a work slot and a personal slot. Out of
-   scope here: one context per person.
-7. **Writer records on items written before phase 1**: treated as
-   model-inferred (§5) unless the person adopts them. Should Keyring offer a
-   one-time "adopt all" for items it can show the person wrote?
