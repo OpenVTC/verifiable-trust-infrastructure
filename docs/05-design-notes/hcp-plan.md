@@ -201,7 +201,10 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   semantics — the token-bearing response is never recorded
   (`hcp::response_carries_token`) and a re-delivery reaches the handler again
   (`hcp::reissued_on_redelivery`); SDK client methods (done: `VtaClient::hcp_*`, one per served task, on
-  the generated types) and `pnm` commands with `--json` (not yet); held replies
+  the generated types) and `pnm` commands with `--json` (done for
+  `pnm hcp management-client`, printing the task's answer unchanged through
+  `vta_cli_common::commands::hcp::print_json_or_human`, which every further `pnm hcp` command
+  uses; commands for the other tasks not yet); held replies
   in `vta-sdk` (done: a `threadId` on every `hcp/*` request, a
   `trust-task-next-step` never returned as the result — `VtaError::NextStep` —
   and resubmission per its continuation, honouring `hint.retryAfter`, in

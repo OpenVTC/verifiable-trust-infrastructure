@@ -144,8 +144,9 @@ impl HcpState {
 }
 
 /// The provider policy from `[hcp]` (task X5's VTA half; hcp.md §4.1,
-/// decision 9): the configured purposes, Client Operator and Management Client
-/// removal delay (refused outside 3600..=604800 seconds). The lifetimes
+/// decision 9): the configured purposes, Client Operator, Management Client
+/// removal delay (refused outside 3600..=604800 seconds), persistence election
+/// window (60..=3600 seconds) and renewal horizon (1..=365 days). The lifetimes
 /// stay the provider's defaults: a 300-second hold, a one-hour resubmission
 /// window, a 4-hour grant, a 5-second `retryAfter`.
 pub fn policy_from(
@@ -181,6 +182,34 @@ pub fn policy_from(
             )));
         }
         policy.removal_delay = delay;
+    }
+    if let Some(secs) = config.election_window_secs {
+        let window = std::time::Duration::from_secs(secs);
+        if !(vta_hcp::policy::MIN_ELECTION_WINDOW..=vta_hcp::policy::MAX_ELECTION_WINDOW)
+            .contains(&window)
+        {
+            return Err(AppError::Config(format!(
+                "[hcp] election_window_secs = {secs} is outside 60..=3600 \
+                 (one minute to one hour, hcp/grants/elect rule 2)"
+            )));
+        }
+        policy.election_window = window;
+    }
+    if let Some(days) = config.renewal_horizon_days {
+        let horizon = days
+            .checked_mul(24 * 60 * 60)
+            .map(std::time::Duration::from_secs)
+            .filter(|h| {
+                (vta_hcp::policy::MIN_RENEWAL_HORIZON..=vta_hcp::policy::MAX_RENEWAL_HORIZON)
+                    .contains(h)
+            })
+            .ok_or_else(|| {
+                AppError::Config(format!(
+                    "[hcp] renewal_horizon_days = {days} is outside 1..=365 \
+                     (HCP 13.4's refresh-token lifetime for a persistent grant)"
+                ))
+            })?;
+        policy.renewal_horizon = horizon;
     }
     if policy.client_operator.is_none() {
         // HCP 3.2.8: the person must be shown an operator they can
@@ -547,5 +576,37 @@ mod tests {
         assert_eq!(r1, k.disclosure_ref(&g1, &e).await.unwrap());
         assert_ne!(r1, k.disclosure_ref(&g2, &e).await.unwrap());
         assert!(!sa.contains(&r1));
+    }
+    /// `[hcp] election_window_secs` and `renewal_horizon_days`: unset keep the
+    /// provider's defaults, in range they are used, and out of range (or
+    /// overflowing) refuse to start, never clamped.
+    #[test]
+    fn hcp_c9_election_window_and_renewal_horizon_are_configurable_within_bounds() {
+        let mut config = crate::config::HcpConfig::default();
+        let p = policy_from(&config, None).unwrap();
+        assert_eq!(p.election_window, vta_hcp::policy::DEFAULT_ELECTION_WINDOW);
+        assert_eq!(p.renewal_horizon, vta_hcp::policy::DEFAULT_RENEWAL_HORIZON);
+
+        config.election_window_secs = Some(900);
+        config.renewal_horizon_days = Some(90);
+        let p = policy_from(&config, None).unwrap();
+        assert_eq!(p.election_window, std::time::Duration::from_secs(900));
+        assert_eq!(
+            p.renewal_horizon(),
+            std::time::Duration::from_secs(90 * 86_400)
+        );
+
+        for secs in [0, 59, 3601, u64::MAX] {
+            config.election_window_secs = Some(secs);
+            config.renewal_horizon_days = None;
+            let err = policy_from(&config, None).unwrap_err().to_string();
+            assert!(err.contains("election_window_secs"), "{secs}: {err}");
+        }
+        config.election_window_secs = None;
+        for days in [0, 366, u64::MAX] {
+            config.renewal_horizon_days = Some(days);
+            let err = policy_from(&config, None).unwrap_err().to_string();
+            assert!(err.contains("renewal_horizon_days"), "{days}: {err}");
+        }
     }
 }

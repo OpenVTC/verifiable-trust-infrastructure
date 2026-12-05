@@ -838,6 +838,49 @@ async fn a_due_removal_whose_audit_row_fails_is_not_applied() {
     assert_eq!((record.keys.len(), record.pending.len()), (2, 1));
 }
 
+/// An audit sink that keeps each row's outcome.
+#[derive(Default)]
+struct Outcomes(std::sync::Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl vta_audit::AuditSink for Outcomes {
+    async fn record(
+        &self,
+        row: &vta_sdk::protocols::audit_management::list::AuditLogEntry,
+    ) -> Result<(), vti_common::error::AppError> {
+        self.0.lock().unwrap().push(row.outcome.clone());
+        Ok(())
+    }
+}
+
+/// Two sweeps racing over one due removal write its audit row once, and
+/// apply it once (#3034 follow-up).
+#[tokio::test]
+async fn racing_sweeps_audit_a_due_removal_once() {
+    let mut h = Harness::new();
+    let t0 = Utc::now();
+    apply_at(&h, ADMIN, None, &ALL, req(Action::Set, OTHER), t0)
+        .await
+        .unwrap();
+    apply_at(&h, OTHER, None, &ALL, req(Action::Add, THIRD), t0)
+        .await
+        .unwrap();
+    apply_at(&h, OTHER, None, &ALL, req(Action::Remove, THIRD), t0)
+        .await
+        .unwrap();
+    let sink = Arc::new(Outcomes::default());
+    h.audit = sink.clone();
+    let candidates = vids(&ALL);
+    let (a, b) = tokio::join!(
+        management_client::apply_due(&h.stores, &h.audit, &candidates, t0 + DELAY),
+        management_client::apply_due(&h.stores, &h.audit, &candidates, t0 + DELAY),
+    );
+    assert_eq!(a.unwrap().applied + b.unwrap().applied, 1);
+    let rows = sink.0.lock().unwrap().clone();
+    assert_eq!(rows, vec!["removalApplied".to_owned()]);
+    assert_eq!(stored(&h).await.keys.len(), 1);
+}
+
 /// A key removing itself leaves at once, and the removals it asked for
 /// lapse; `lastKey` counts pending removals; a pending removal lapses where
 /// its requester is no longer listed when it falls due.

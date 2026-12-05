@@ -248,6 +248,10 @@ async fn hcp_question_78_the_sites_non_retryable_error_ends_the_push() {
         "message": "no such request",
         "retryable": false,
     });
+    let grants = vta.state.hcp.stores.grants().await.unwrap();
+    assert_eq!(grants.len(), 1);
+    let grant_id = grants[0].grant_id();
+    let tombstone = || async { vta.state.hcp.stores.tombstone(&grant_id).await.unwrap() };
     answer_notice(&vta, OTHER_AGENT, &push, ERROR_TYPE, refuse.clone()).await;
     answer_notice(
         &vta,
@@ -258,10 +262,21 @@ async fn hcp_question_78_the_sites_non_retryable_error_ends_the_push() {
     )
     .await;
     assert_eq!(fetch::still_owed(&vta.state, &push).await, Some(true));
+    assert!(tombstone().await.is_none(), "neither error revokes");
     answer_notice(&vta, SITE, &push, ERROR_TYPE, refuse).await;
     assert_eq!(fetch::still_owed(&vta.state, &push).await, Some(false));
     fetch::deliver_due(&vta.state).await;
     assert!(pushed_grants(&vta).is_empty());
+    // "SHOULD revoke the grant, since no client is using it" (#3030): the
+    // provider revokes it, through the revocation path, as itself.
+    let tomb = tombstone().await.expect("the unused grant is revoked");
+    let vta_did = vta.state.config.read().await.vta_did.clone();
+    assert_eq!(
+        tomb.revoked_by.as_str(),
+        vta_did
+            .as_deref()
+            .unwrap_or(vta_hcp::revoke::PROVIDER_REVOKER)
+    );
 }
 
 /// hcp.md §4.2: leg A over REST is refused, and nothing is fetched.

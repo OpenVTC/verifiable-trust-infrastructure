@@ -141,6 +141,15 @@ impl OperationBudget {
         }
         self.0.charge(caller, type_uri)
     }
+
+    /// Charge one request for `type_uri` to a bucket of its own named `key`
+    /// (a client's share as quota), never to the appliance budget or the one
+    /// shared by senders without standing: an `hcp/grants/relinquish` whose
+    /// token verifies, per grant (`super::separate_budget_key`, the suite's
+    /// question 62).
+    pub(crate) fn charge_separately(&self, key: &str, type_uri: &str) -> Result<(), Refused> {
+        self.0.charge_separately(key, type_uri)
+    }
 }
 
 #[cfg(test)]

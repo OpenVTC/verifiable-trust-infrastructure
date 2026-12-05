@@ -114,6 +114,21 @@ pub async fn revoke_grant(
     let Some(grant) = stores.grant(&grant_id).await? else {
         return refuse(ctx, &grant_id, NotPermittedCause::UnknownGrant).await;
     };
+    end_grant(ctx, &grant, by.admin()).await
+}
+
+/// End `grant`, revoked by `revoked_by`: the one path every revocation takes
+/// once its authority is settled. Tombstone first (HCP 6.2.2), the
+/// `grant.revoked` event best effort after it (HCP 6.2.1, 6.2.3), then the
+/// notice the client may be owed; an expired or already revoked grant is
+/// unchanged, with no event and no notice (question 15).
+async fn end_grant(
+    ctx: &HcpCtx<'_>,
+    grant: &GrantRecord,
+    revoked_by: &crate::Vid,
+) -> Result<RevokeOutcome, HcpError> {
+    let grant_id = grant.grant_id();
+    let stores = ctx.stores();
     let unchanged = RevokeOutcome {
         revoked_now: false,
         notice: None,
@@ -127,7 +142,7 @@ pub async fn revoke_grant(
         .insert_tombstone(&Tombstone {
             grant_id: grant_id.clone(),
             revoked_at: ctx.now(),
-            revoked_by: by.admin().clone(),
+            revoked_by: revoked_by.clone(),
         })
         .await?;
     if !revoked_now {
@@ -142,7 +157,7 @@ pub async fn revoke_grant(
     .await;
     // The notice is best effort too: a failure to schedule it never undoes or
     // refuses the revocation, which has taken effect.
-    let notice = match crate::notify::plan_notice(ctx, &grant).await {
+    let notice = match crate::notify::plan_notice(ctx, grant).await {
         Ok(plan) => plan,
         Err(e) => {
             tracing::warn!(grant = %grant_id, error = %e, "hcp revocation notice not scheduled");
@@ -153,6 +168,61 @@ pub async fn revoke_grant(
         revoked_now: true,
         notice,
     })
+}
+
+/// Who a provider's own revocation names as revoking where no provider DID is
+/// configured ([`revoke_unused_push`]).
+pub const PROVIDER_REVOKER: &str = "urn:openvtc:hcp:provider";
+
+/// The provider revokes a grant its client's site refused as pushed
+/// (`hcp/grants/issued:unknownRequest`: "The provider stops pushing and SHOULD
+/// revoke the grant, since no client is using it"), through the one
+/// revocation path ([`end_grant`]): tombstone, `grant.revoked` (its actor the
+/// provider, so `hcp/audit/read` names the `hcp-provider` as initiator) and
+/// any notice owed.
+///
+/// `ctx`'s origin must be the provider itself (its proven issuer the VTA's
+/// DID). Only `client`'s own grant is revoked, so a VID cannot end another
+/// client's grant by refusing a push it never received; and a grant its
+/// client has already used under its own token (a successful `context.*`
+/// event) is left alone, since the refusal then cannot mean it is unused.
+/// `Ok(None)` where nothing was revoked for either reason, or the grant is
+/// unknown.
+pub async fn revoke_unused_push(
+    ctx: &HcpCtx<'_>,
+    grant_id: &GrantId,
+    client: &crate::Vid,
+) -> Result<Option<RevokeOutcome>, HcpError> {
+    let Some(grant) = ctx.stores().grant(grant_id).await? else {
+        return Ok(None);
+    };
+    if &grant.client != client {
+        return Ok(None);
+    }
+    let used = events::index_rows(ctx.stores()).await?.iter().any(|r| {
+        let e = &r.event;
+        e.outcome == EventOutcome::Success
+            && e.grant_id.as_ref() == Some(grant_id)
+            && e.client.as_ref() == Some(client)
+            && matches!(
+                e.kind,
+                HcpEventKind::ContextRead
+                    | HcpEventKind::ContextCreated
+                    | HcpEventKind::ContextRevised
+                    | HcpEventKind::ContextWithdrawn
+                    | HcpEventKind::ContextShared
+            )
+    });
+    if used {
+        return Ok(None);
+    }
+    let revoker = crate::Vid::new(
+        ctx.policy()
+            .provider_id
+            .clone()
+            .unwrap_or_else(|| PROVIDER_REVOKER.to_owned()),
+    );
+    end_grant(ctx, &grant, &revoker).await.map(Some)
 }
 
 /// Who a restore's tombstones name as revoking ([`end_restored_grants`]): no

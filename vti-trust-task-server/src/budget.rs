@@ -306,6 +306,25 @@ impl OperationBudget {
                 Scope::Unauthenticated,
             ),
         };
+        self.noted(result)
+    }
+
+    /// Charge one request for `type_uri` to a bucket of its own named `key`,
+    /// with a client's share as its quota, and to nothing else: never the node
+    /// budget nor the budget shared by senders without standing.
+    ///
+    /// For a task a service must budget apart from those shared buckets, such
+    /// as a revocation that may never be refused for throttling (HCP 6.2.1)
+    /// budgeted per grant. `key` must not be a value a client's DID could take
+    /// (prefix it with the task), and the caller decides it only from evidence
+    /// it has checked, so a stranger cannot reach a bucket of its own at will.
+    pub fn charge_separately(&self, key: &str, type_uri: &str) -> Result<(), Refused> {
+        let cost = NonZeroU32::new(self.weight(type_uri)).expect("every weight is at least 1");
+        let result = self.charge_subject(key, cost);
+        self.noted(result)
+    }
+
+    fn noted(&self, result: Result<(), Refused>) -> Result<(), Refused> {
         if let Err(refused) = result {
             metrics::counter!(self.spec.metric, "scope" => refused.scope.name()).increment(1);
             match refused.scope {
@@ -393,6 +412,27 @@ mod tests {
             Scope::Unauthenticated
         );
         b.charge(Caller::Client("did:c"), "x/0.1").unwrap();
+    }
+
+    #[test]
+    fn a_separate_charge_spends_neither_shared_budget_nor_is_refused_by_them() {
+        let b = budget(Some(10), 10, 10);
+        for _ in 0..10 {
+            b.charge(Caller::Unauthenticated, "x/0.1").unwrap();
+            b.charge(Caller::Client("did:a"), "x/0.1").unwrap();
+        }
+        assert!(b.charge(Caller::Unauthenticated, "x/0.1").is_err());
+        assert!(b.charge(Caller::Client("did:b"), "x/0.1").is_err());
+        for _ in 0..10 {
+            b.charge_separately("t/0.1:grant-1", "x/0.1").unwrap();
+        }
+        assert_eq!(
+            b.charge_separately("t/0.1:grant-1", "x/0.1")
+                .unwrap_err()
+                .scope,
+            Scope::Subject
+        );
+        b.charge_separately("t/0.1:grant-2", "x/0.1").unwrap();
     }
 
     #[test]

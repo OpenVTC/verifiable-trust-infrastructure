@@ -104,6 +104,17 @@ pub struct HcpConfig {
     /// start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub management_client_removal_delay_secs: Option<u64>,
+    /// For a request asking for a persistent grant, how long, in seconds,
+    /// after the hold's expiry the person's election (`hcp/grants/elect`) is
+    /// still accepted: the request's `electBy` is the hold's expiry plus this.
+    /// 60 to 3600; unset, 300. A value outside that range refuses to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub election_window_secs: Option<u64>,
+    /// How long, in days, after its last token a persistent grant can still be
+    /// renewed (`hcp/grants/renew`; HCP 13.4's refresh-token lifetime). 1 to
+    /// 365; unset, 30. A value outside that range refuses to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_horizon_days: Option<u64>,
 }
 
 /// A purpose the VTA describes, by its IRI (`[[hcp.purposes]]`).
@@ -153,6 +164,8 @@ impl Default for HcpConfig {
             client_operator: None,
             management_client: None,
             management_client_removal_delay_secs: None,
+            election_window_secs: None,
+            renewal_horizon_days: None,
         }
     }
 }
@@ -3076,9 +3089,12 @@ mod validate_tests {
         assert!(config.hcp.client_operator.is_none());
         assert!(config.hcp.management_client.is_none());
         assert!(config.hcp.management_client_removal_delay_secs.is_none());
+        assert!(config.hcp.election_window_secs.is_none());
+        assert!(config.hcp.renewal_horizon_days.is_none());
 
         let (config, _dir) = load(
             "[hcp]\nmanagement_client = \"did:key:z6MkKeyring\"\nmanagement_client_removal_delay_secs = 7200\n\
+             election_window_secs = 600\nrenewal_horizon_days = 90\n\
              purposes = [{ code = \"https://registry.trustoverip.org/dtg/purpose/task-execution/2\", description = \"Do a task\" }]\n\
              [hcp.client_operator]\nid = \"https://operator.example\"\nname = \"Operator\"\n",
         );
@@ -3094,6 +3110,8 @@ mod validate_tests {
             Some("did:key:z6MkKeyring")
         );
         assert_eq!(config.hcp.management_client_removal_delay_secs, Some(7200));
+        assert_eq!(config.hcp.election_window_secs, Some(600));
+        assert_eq!(config.hcp.renewal_horizon_days, Some(90));
     }
 
     #[test]

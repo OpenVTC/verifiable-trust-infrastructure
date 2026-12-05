@@ -51,6 +51,26 @@ pub const PERSISTENT_TOKEN_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60
 /// refresh-token lifetime for a persistent grant, 1 year.
 pub const MAX_RENEWAL_HORIZON: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
+/// The shortest renewal horizon a provider may set (one day): shorter, a
+/// persistent grant's 24-hour token could not be renewed once.
+pub const MIN_RENEWAL_HORIZON: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The renewal horizon unless configured otherwise (30 days).
+pub const DEFAULT_RENEWAL_HORIZON: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// The shortest election window a provider may set (one minute): the suite's
+/// `hcp/grants/elect` asks for "a few minutes" beyond the approval, and less
+/// than a minute leaves the person no time to read what persistence means.
+pub const MIN_ELECTION_WINDOW: Duration = Duration::from_secs(60);
+
+/// The longest election window a provider may set (one hour): "short enough
+/// that the client is not kept waiting long" (`hcp/grants/elect`, "The
+/// election", rule 2).
+pub const MAX_ELECTION_WINDOW: Duration = Duration::from_secs(60 * 60);
+
+/// The election window unless configured otherwise (5 minutes).
+pub const DEFAULT_ELECTION_WINDOW: Duration = Duration::from_secs(5 * 60);
+
 /// A purpose the VTA knows, by its DTG registry IRI, with the description the
 /// VTA shows in place of a request's (hcp.md §4.1, §11 decision 9).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,11 +110,15 @@ pub struct HcpPolicy {
     /// For a request that asks for persistence, how long after the latest
     /// approval the person's election is still accepted: `electBy` is the
     /// hold's expiry plus this (5 minutes; the suite's `hcp/grants/elect`, "The
-    /// election", rule 2).
+    /// election", rule 2). `vta-service` fills it from `[hcp]
+    /// election_window_secs`, refusing to start outside
+    /// [`MIN_ELECTION_WINDOW`]..=[`MAX_ELECTION_WINDOW`].
     pub election_window: Duration,
     /// How long after its last token a persistent grant can still be renewed
     /// (`hcp/grants/renew`): HCP 13.4's refresh-token lifetime, 30 days by
-    /// default, never more than [`MAX_RENEWAL_HORIZON`].
+    /// default, never more than [`MAX_RENEWAL_HORIZON`]. `vta-service` fills it
+    /// from `[hcp] renewal_horizon_days`, refusing to start outside
+    /// [`MIN_RENEWAL_HORIZON`]..=[`MAX_RENEWAL_HORIZON`].
     pub renewal_horizon: Duration,
     /// How long a removal of another Management Client key, or a compromise
     /// mark on a former key, waits before it takes effect
@@ -136,8 +160,8 @@ impl Default for HcpPolicy {
             purposes: Vec::new(),
             client_operator: None,
             provider_id: None,
-            election_window: Duration::from_secs(5 * 60),
-            renewal_horizon: Duration::from_secs(30 * 24 * 60 * 60),
+            election_window: DEFAULT_ELECTION_WINDOW,
+            renewal_horizon: DEFAULT_RENEWAL_HORIZON,
             removal_delay: DEFAULT_REMOVAL_DELAY,
         }
     }
