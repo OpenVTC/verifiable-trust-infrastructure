@@ -557,9 +557,10 @@ pub async fn list_keys(
     // filter, not an authorization gate; the gate is here.
     auth.require_read()?;
 
-    // Keyset pagination (`keys/list/0.2`): records in `key_id` order, a page
-    // resuming strictly after the last id the previous one returned, under the
-    // filters its cursor was minted for. A cursor this VTA did not issue for
+    // Keyset pagination (`keys/list/0.2`): records in storage order — the
+    // specification's "custodian's own order" — a page resuming strictly after
+    // the row of the last id the previous one returned, under the filters its
+    // cursor was minted for. A cursor this VTA did not issue for
     // these filters is refused rather than guessed at.
     let filters = list_cursor_filters(&params);
     let after = match params.cursor.as_deref() {
@@ -574,11 +575,14 @@ pub async fn list_keys(
     };
     let limit = usize::try_from(params.limit.unwrap_or(50)).unwrap_or(usize::MAX);
 
-    // Rows are `key:{key_id}`, so storage order is `key_id` order: a page is a
-    // range read from the cursor that stops once one more record than the page
-    // passes the filters (#2627) — not every key record decoded and sorted per
+    // A page is a range read from the cursor's row that stops once one more
+    // record than the page passes the filters (#2627) — not every key record decoded and sorted per
     // page, which made walking the list quadratic and, over vsock, one frame
-    // that stops fitting.
+    // that stops fitting. Nothing here compares key ids: storage order is
+    // `key_id` order only while keys are stored in clear, and a store that
+    // hides its keys (post-quantum-vta design note, §5.1.1) orders rows by
+    // token. The store resumes after the cursor's row in whatever order it
+    // keeps, so paging stays exact either way.
     let mut opts = ScanOpts::new("key:", LIST_SCAN_PAGE);
     if let Some(after) = &after {
         opts = opts.after(format!("key:{after}"));
@@ -622,11 +626,16 @@ pub async fn list_keys(
                     _ => continue,
                 }
             }
-            // The row's key names the id the cursor resumes after; a record whose
-            // `key_id` disagreed with its row would otherwise be served out of order.
-            if let Some(after) = &after
-                && record.key_id <= *after
-            {
+            // The cursor names a record by its `key_id` and resumes after that
+            // id's row, so a record whose `key_id` disagrees with its row would
+            // resume the next page somewhere else. Refuse to serve one.
+            if key.as_slice() != vta_keys::store_key(&record.key_id).as_bytes() {
+                skipped += 1;
+                tracing::warn!(
+                    key = %String::from_utf8_lossy(&key),
+                    key_id = %record.key_id,
+                    "skipping key row whose record names another key id in list_keys"
+                );
                 continue;
             }
             records.push(record);
@@ -639,7 +648,6 @@ pub async fn list_keys(
         tracing::warn!(channel, skipped, "list_keys skipped corrupt rows");
     }
 
-    records.sort_by(|a, b| a.key_id.cmp(&b.key_id));
     let more = records.len() > limit;
     records.truncate(limit);
     let next_cursor = more
@@ -1279,5 +1287,76 @@ mod tests {
         get_key(&h.keys_ks, &reader, &key.key_id, "test")
             .await
             .expect("reader-role caller can get_key");
+    }
+
+    /// `keys/list` pages in storage order and resumes after the cursor's row,
+    /// so it never compares key ids (post-quantum-vta design note, §5.1.1):
+    /// every record is served exactly once across pages, and a row whose
+    /// record names another key id is not served at all.
+    #[tokio::test]
+    async fn list_keys_pages_in_storage_order_and_skips_misfiled_rows() {
+        let h = TestHarness::new().await;
+        let admin = h.super_admin_auth();
+        let mut created = Vec::new();
+        for i in 0..5 {
+            let key = create_key(
+                &h.keys_ks,
+                &h.internal_ks,
+                &h.contexts_ks,
+                &h.seed_store,
+                &h.audit,
+                &h.acl_ks,
+                &admin,
+                CreateKeyParams {
+                    internal: false,
+                    key_type: KeyType::Ed25519,
+                    derivation_path: None,
+                    key_id: Some(format!("page-key-{i}")),
+                    mnemonic: None,
+                    label: None,
+                    context_id: Some("test-ctx".into()),
+                },
+                "test",
+            )
+            .await
+            .expect("create key");
+            created.push(key);
+        }
+        // A record filed under another key id's row.
+        let mut misfiled = created[0].clone();
+        misfiled.key_id = "page-key-elsewhere".into();
+        h.keys_ks
+            .insert(keys::store_key("page-key-misfiled"), &misfiled)
+            .await
+            .unwrap();
+
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = list_keys(
+                &h.keys_ks,
+                &admin,
+                ListKeysParams {
+                    status: None,
+                    context_id: Some("test-ctx".into()),
+                    cursor: cursor.take(),
+                    limit: Some(2),
+                },
+                "test",
+            )
+            .await
+            .expect("list page");
+            assert!(page.keys.len() <= 2);
+            seen.extend(page.keys.into_iter().map(|k| k.key_id));
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        let mut want: Vec<String> = created.into_iter().map(|k| k.key_id).collect();
+        let mut got = seen.clone();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want, "every record once, none misfiled: {seen:?}");
     }
 }
