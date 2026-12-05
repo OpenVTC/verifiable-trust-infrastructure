@@ -508,6 +508,17 @@ pub enum EntryAuthorRecord {
         /// The exported `record.provenance`, verbatim.
         provenance: serde_json::Value,
     },
+    /// Written through `vta/memory` into the person's HCP context by an
+    /// identity that was not one of the person's Management Client keys when
+    /// it wrote (an agent, the plugin, another admin), or by an unknown
+    /// writer (`docs/05-design-notes/hcp-memory-one-store.md` §5):
+    /// `model-inferred`, withheld from every Context Client and from export
+    /// until the Memory Manager profile (H3). `writer` is the authenticated
+    /// caller of the write, never anything the item or the request said.
+    Memory {
+        /// The writer's DID; `None` when no writer was recorded.
+        writer: Option<Vid>,
+    },
 }
 
 /// An entry's `record.status` (HCP 4.2, 5.2.5). Absent from a row written

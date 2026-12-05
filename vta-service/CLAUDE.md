@@ -1598,9 +1598,26 @@ When adding a flow, add it here and a line to the root index.
   first, failing closed, then one `ctxsrc:setting` row; nothing is deleted when
   a context leaves. `get` always reports the provider exclusions
   (`PROVIDER_EXCLUDED_PREFIXES`, `credential/`). `operations::hcp::context_items`
-  is the classified, writer-attributed view of the source contexts; HCP's
-  query/get/export do not read it yet (design `hcp-memory-one-store.md` §9
-  phase 2). **No token is retained**: the
+  is the classified, writer-attributed view of the source contexts.
+  **The one store** (`operations::hcp_one_store`, design
+  `hcp-memory-one-store.md` §9 phase 2): `HcpState::stores` carries
+  `OneStore` as its `EntryBackend`, so every entry read and write is a memory
+  item of the source with a sidecar (`hcpmeta:`/`hcpver:`/`hcpkey:`/`hcpid:`/
+  `hcperased:` in `memory`), written in one batch under the `memory_locks`
+  namespace lock `vta/memory` takes; `trust_tasks::memory`'s `put_item` /
+  `delete_item` send writes into a source through `memory_put` /
+  `memory_delete` (a new HCP version; a delete withdraws). A create with no
+  source is `permissionDenied`; content that is not text within 64 KiB is
+  `malformedRequest`, refused before the audit row. A write through
+  `vta/memory` by anyone but a Management Client key in effect
+  (`hcp::memory_writer`, failing closed) is `EntryAuthorRecord::Memory`:
+  never returned by `HcpStores::{entry, entries, entry_version(s)}`, only by
+  the `*_managed` reads, and marked `record.metadata.hiddenFromContextClients`
+  on the Management Client's get. Items already in a source become entries,
+  category frozen, at `hcp::materialize_sources` (boot and each changed
+  set). Entries in `hcp_entries` from before are still served. Every path
+  that reads entries opens the stores with `operations::hcp::one_store_stores`
+  (the restore's erase passes included). **No token is retained**: the
   grants/request response is never in the duplicate-execution record
   (`hcp::response_carries_token` → `records_response`), a re-delivered copy
   reaches the handler again and gets a new token for the same grant

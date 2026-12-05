@@ -172,7 +172,10 @@ impl HcpState {
     /// Open the HCP keyspaces through `open` (which applies the VTA's at-rest
     /// encryption) and install the provider. `vta_did` is the provider's
     /// identifier in audit participants (HCP 8.2); `config` is `[hcp]`;
-    /// `transfer_dir` is where chunked transfers stage their bytes.
+    /// `transfer_dir` is where chunked transfers stage their bytes;
+    /// `memory_locks` are the namespace locks `vta/memory` takes, which the
+    /// one store shares (`operations::hcp_one_store`).
+    #[allow(clippy::too_many_arguments)]
     pub fn build<F>(
         open: F,
         keys_ks: KeyspaceHandle,
@@ -180,12 +183,13 @@ impl HcpState {
         vta_did: Option<String>,
         config: &crate::config::HcpConfig,
         transfer_dir: std::path::PathBuf,
+        memory_locks: crate::operations::app_state::NamespaceLocks,
     ) -> Result<Self, AppError>
     where
         F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
     {
         let transfers = open(crate::keyspaces::HCP_TRANSFERS)?;
-        let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
+        let stores = one_store_stores(&open, memory_locks)?;
         Ok(Self {
             stores,
             provider: Arc::new(VtaHcp),
@@ -376,6 +380,32 @@ pub async fn sweep_loop(state: crate::server::AppState) {
     }
 }
 
+/// The HCP stores with the one store holding the entries
+/// (`operations::hcp_one_store`; design hcp-memory-one-store.md §8): every
+/// path that reads or writes entries opens them this way, the restore's
+/// included, so none reads `hcp_entries` alone.
+pub fn one_store_stores<F>(
+    open: &F,
+    memory_locks: crate::operations::app_state::NamespaceLocks,
+) -> Result<HcpStores, AppError>
+where
+    F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
+{
+    let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
+    let memory = open(crate::keyspaces::MEMORY)?;
+    let backend = crate::operations::hcp_one_store::OneStore::new(memory, memory_locks, &stores);
+    Ok(stores.with_entry_backend(Arc::new(backend)))
+}
+
+/// The one store over `state`'s memory keyspace.
+pub fn one_store(state: &crate::server::AppState) -> crate::operations::hcp_one_store::OneStore {
+    crate::operations::hcp_one_store::OneStore::new(
+        state.memory_ks.clone(),
+        state.memory_locks.clone(),
+        &state.hcp.stores,
+    )
+}
+
 fn hcp_to_app(e: HcpError) -> AppError {
     AppError::Internal(format!("hcp: {e}"))
 }
@@ -432,7 +462,10 @@ pub async fn carry_erased_across_restore<F>(
 where
     F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
 {
-    let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
+    let stores = one_store_stores(
+        &open,
+        crate::operations::app_state::NamespaceLocks::default(),
+    )?;
     let mut ids: Vec<String> = bootstrap
         .get::<Vec<String>>(ERASED_CARRY)
         .await?
@@ -459,7 +492,10 @@ pub async fn erase_entries_after_restore<F>(
 where
     F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
 {
-    let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
+    let stores = one_store_stores(
+        &open,
+        crate::operations::app_state::NamespaceLocks::default(),
+    )?;
     let mut ids: Vec<EntryId> = bootstrap
         .get::<Vec<String>>(ERASED_CARRY)
         .await?

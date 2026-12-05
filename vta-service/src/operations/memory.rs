@@ -276,6 +276,7 @@ pub async fn list_all_live(
 /// items (live or tombstoned) went.
 pub async fn purge_context(ks: &KeyspaceHandle, context_id: &str) -> Result<usize, AppError> {
     let mut n = app_state::purge_context(ks, context_id).await?;
+    purge_hcp_sidecars(ks, context_id).await?;
     // Rows from before versioning, should the boot migration not have run yet.
     let legacy = ks
         .prefix_keys(format!("{LEGACY_PREFIX}{context_id}:"))
@@ -289,6 +290,40 @@ pub async fn purge_context(ks: &KeyspaceHandle, context_id: &str) -> Result<usiz
         ks.apply_batch(batch).await?;
     }
     Ok(n)
+}
+
+/// Remove the HCP one store's sidecar rows of `context_id`
+/// (`operations::hcp_one_store`; `docs/05-design-notes/hcp-memory-one-store.md`
+/// §8: the context purge also removes sidecars): the heads, prior versions,
+/// item index and each entry's `hcpid:` row. Read from the keys alone
+/// (`hcpmeta:<contextId>\0<entryId>`), so it runs with or without `hcp`. A
+/// purge leaves no erasure marker, as it leaves no memory tombstone.
+async fn purge_hcp_sidecars(ks: &KeyspaceHandle, context_id: &str) -> Result<(), AppError> {
+    let mut batch = vti_common::store::Batch::new();
+    let mut any = false;
+    let head = format!("hcpmeta:{context_id}\0");
+    for key in ks.prefix_keys(head.clone()).await? {
+        if let Some(id) = key.strip_prefix(head.as_bytes()) {
+            let mut id_row = b"hcpid:".to_vec();
+            id_row.extend_from_slice(id);
+            batch.remove(id_row);
+        }
+        batch.remove(key);
+        any = true;
+    }
+    for prefix in [
+        format!("hcpver:{context_id}\0"),
+        format!("hcpkey:{context_id}\0"),
+    ] {
+        for key in ks.prefix_keys(prefix).await? {
+            batch.remove(key);
+            any = true;
+        }
+    }
+    if any {
+        ks.apply_batch(batch).await?;
+    }
+    Ok(())
 }
 
 /// Move every row the 0.1 store wrote into the versioned layout. Returns how

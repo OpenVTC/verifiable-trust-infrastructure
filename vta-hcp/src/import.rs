@@ -116,6 +116,10 @@ impl Outcome {
 /// The `reason` for an entry a hard delete erased here (HCP 5.4.2). The
 /// importer is the person's own Management Client, which made the hard delete.
 const ERASED_BY_HARD_DELETE: &str = "entry not accepted: a hard delete erased it here";
+/// The `reason` for an entry the person's HCP context cannot hold: no source
+/// is set, or its content is not text within the memory value cap
+/// (`docs/05-design-notes/hcp-memory-one-store.md` §4.1, §7).
+const NOT_STORABLE: &str = "entry not accepted: the person's HCP context cannot hold it";
 
 const HELD_WITH_OTHER_CONTENT: &str = "id held with different content";
 
@@ -420,9 +424,15 @@ async fn plan_entry(
     if ctx.stores().is_erased(&record.id).await? {
         return Ok(skip(Outcome::Rejected(ERASED_BY_HARD_DELETE)));
     }
+    // The one store holds an entry only as a memory item of the person's HCP
+    // context (hcp-memory-one-store.md §4.1, §7): with no source set, or
+    // content that has no memory form, it is not imported.
+    if ctx.stores().check_entry_write(&record.write).await.is_err() {
+        return Ok(skip(Outcome::Rejected(NOT_STORABLE)));
+    }
     // Nothing is overwritten (HCP 5.4.3): an exact duplicate is skipped, any
     // other entry under the id rejected.
-    if let Some(held) = ctx.stores().entry(&record.id).await? {
+    if let Some(held) = ctx.stores().entry_managed(&record.id).await? {
         return Ok(skip(if same_content(&held, &record) {
             Outcome::Skipped
         } else {

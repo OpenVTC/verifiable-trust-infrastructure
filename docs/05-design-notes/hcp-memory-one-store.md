@@ -1,9 +1,10 @@
 # HCP over agent memory: one store
 
-**Status:** accepted 2026-12-05. Phase 1 (writer records) and the setting
-of phase 2 (`hcp/context-sources/{set,get}/0.1`, with classification and the
-provider exclusions) are built; the sidecar, the one write path and HCP reads
-from items are not. It reverses
+**Status:** accepted 2026-12-05. Phase 1 (writer records) and phase 2 (the
+setting, `hcp/context-sources/{set,get}/0.1`, with classification and the
+provider exclusions; the sidecar, the one write path and HCP reads from
+items, `vta-service`'s `operations::hcp_one_store`) are built; phase 3 (the
+migration of `hcp_entries`) is not. It reverses
 [hcp.md](hcp.md) decision 24 ("`vta/memory/*` stays beside HCP in V0; a bridge
 is deferred") and settles the item [hcp-plan.md](hcp-plan.md) §8 left open. The
 questions in §10 are still open, except those marked decided.
@@ -100,8 +101,10 @@ There were two options. **The recommendation is the second.**
    client could read the metadata and overwrite it, including a writer able to
    forge `declarationType`.
 2. **Sidecar rows in the `memory` keyspace itself, under their own prefix**
-   (`hcpmeta:<contextId>\0<key>` for the head, and
-   `hcpver:<contextId>\0<key>\0<hcpVersion>` for prior versions).
+   (as built: `hcpmeta:<contextId>\0<entryId>` for the head,
+   `hcpver:<contextId>\0<entryId>\0<hcpVersion>` for prior versions,
+   `hcpkey:<contextId>\0<key>` naming the entry the item currently is, and
+   `hcpid:<entryId>` naming its context; §10 question 11).
    - No `vta/memory` task can read or write these rows: memory's
      application-state layout scans only its own namespace prefix.
    - They share the keyspace's encryption at rest, its backup partition
@@ -391,3 +394,48 @@ Each surface keeps its own gate, and neither widens the other.
     writer covers it and no compromise mark reaches back to it
     (`vta_hcp::context_sources::provenance`). A key's writes after it leaves
     do not count.
+
+
+11. **Sidecar keyed by entry** (decided, phase 2). The head is keyed by
+    `entryId`, with an item index (`hcpkey:`), not by key alone: a key written
+    again after its entry was withdrawn starts a new entry, while the
+    withdrawn one keeps its versions until a hard delete (HCP 5.2.5). A hard
+    delete leaves its marker as `hcperased:<entryId>` in `memory`, in the same
+    batch; `erased_ids` and a restore's erase pass read both markers.
+12. **Non-text profiles** (question 5, decided for phase 2, the safer option):
+    refused in the HCP context, `malformedRequest`, before anything is
+    audited. Content is stored when its `value` is a string with nothing but
+    `profile` and `language` beside it; the profile and language stay in the
+    sidecar, so it renders as written. Over 64 KiB is refused the same way,
+    as is a mapped prefix that would make a created key over 512 bytes.
+13. **No source** (decided, the spec's rule 6): `hcp/entries/create` (and an
+    import's entries, each rejected) with no source is `permissionDenied`,
+    refused before the audit row.
+14. **How a withheld item reads** (decided, phase 2). A version written
+    through `vta/memory` by anyone but a Management Client key in effect at
+    the time is `model-inferred`, rendered with `confidence: "low"` (no model
+    stated one; the lowest overclaims least). The store's ordinary reads never
+    return it, nor its prior versions, so query, get, export and a Context
+    Client's revise or withdraw cannot reach it: a path that forgets which
+    view it wants gets the narrower one. Only the Management Client's own
+    reads see it, and its get marks it, and a write by a compromised key,
+    in `record.metadata.hiddenFromContextClients` (`model-inferred` or
+    `compromised-key`; HCP 4.2 leaves `metadata` to the implementation). The
+    writer is judged once, when it writes (any key of the list in effect,
+    failing closed when none resolves); a later compromise mark is applied at
+    read time as before.
+15. **When an item becomes an entry** (decided, phase 2). Written into a
+    source, at once; already there when its context joins or its key leaves
+    an exclusion, at the next `hcp/context-sources/set` (run before and after
+    the setting changes) or boot (`materialize`), category frozen then. A
+    sidecar whose item no longer holds the version it names is served to
+    nobody and logged.
+16. **What a `vta/memory` delete records** (decided, phase 2). In the source
+    it withdraws the entry, audited as `memory.delete` only: HCP's log records
+    what was done over HCP. An HCP withdrawal's memory tombstone records no
+    writer. A context purge removes the sidecars and leaves no erasure
+    marker, as it leaves no memory tombstone.
+17. **Transition** (decided, phase 2): entries in `hcp_entries` keep being
+    read and written there until phase 3 moves them; an id the one store holds
+    or erased is never served from `hcp_entries`, and a hard delete of such an
+    id erases both copies.

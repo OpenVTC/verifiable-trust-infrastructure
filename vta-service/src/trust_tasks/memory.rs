@@ -293,6 +293,83 @@ async fn retention_seconds(state: &AppState) -> Option<u64> {
     (days > 0).then(|| u64::from(days) * 24 * 60 * 60)
 }
 
+// ─── the one write path (hcp-memory-one-store.md §3.4) ───────────────────
+
+/// Put an item for the authenticated `writer`. Into a context that is the
+/// person's HCP context source (feature `hcp`), through the one store
+/// (`operations::hcp_one_store::OneStore::memory_put`), so the item's HCP
+/// sidecar is written in the same batch; anywhere else, as always.
+async fn put_item(
+    state: &AppState,
+    context_id: &str,
+    key: &str,
+    value: &str,
+    expected_version: Option<u64>,
+    writer: &str,
+) -> Result<crate::operations::app_state::PutOutcome, AppStateError> {
+    #[cfg(feature = "hcp")]
+    {
+        let store = crate::operations::hcp::one_store(state);
+        if source_context(&store, context_id).await? {
+            let w = super::hcp::memory_writer(state, writer).await;
+            return store
+                .memory_put(context_id, key, value, expected_version, &w)
+                .await;
+        }
+    }
+    memory::put_by(
+        &state.memory_ks,
+        &state.memory_locks,
+        context_id,
+        key,
+        value,
+        expected_version,
+        writer,
+    )
+    .await
+}
+
+/// Delete an item for the authenticated `writer`; in the person's HCP context
+/// source, a withdrawal of its entry (`OneStore::memory_delete`).
+async fn delete_item(
+    state: &AppState,
+    context_id: &str,
+    key: &str,
+    expected_version: Option<u64>,
+    writer: &str,
+) -> Result<crate::operations::app_state::DeleteOutcome, AppStateError> {
+    #[cfg(feature = "hcp")]
+    {
+        let store = crate::operations::hcp::one_store(state);
+        if source_context(&store, context_id).await? {
+            return store
+                .memory_delete(context_id, key, expected_version, writer)
+                .await;
+        }
+    }
+    memory::delete_by(
+        &state.memory_ks,
+        &state.memory_locks,
+        context_id,
+        key,
+        expected_version,
+        writer,
+    )
+    .await
+}
+
+/// Whether `context_id` is a source; a store fault fails the write (closed).
+#[cfg(feature = "hcp")]
+async fn source_context(
+    store: &crate::operations::hcp_one_store::OneStore,
+    context_id: &str,
+) -> Result<bool, AppStateError> {
+    store
+        .is_source(context_id)
+        .await
+        .map_err(|e| AppStateError::Internal(format!("hcp one store: {e}")))
+}
+
 // ─── 0.1, on the versioned store ──────────────────────────────────────────
 
 /// Handler for `spec/vta/memory/put/0.1`: an unconditional put.
@@ -311,9 +388,8 @@ pub(super) async fn handle_put(
     if let Err(e) = auth.require_context(&req.context_id) {
         return app_error_to_reject(&doc, e);
     }
-    if let Err(e) = memory::put_by(
-        &state.memory_ks,
-        &state.memory_locks,
+    if let Err(e) = put_item(
+        state,
         &req.context_id,
         &req.key,
         &req.value,
@@ -395,16 +471,7 @@ pub(super) async fn handle_delete(
     if let Err(e) = auth.require_context(&req.context_id) {
         return app_error_to_reject(&doc, e);
     }
-    match memory::delete_by(
-        &state.memory_ks,
-        &state.memory_locks,
-        &req.context_id,
-        &req.key,
-        None,
-        &auth.did,
-    )
-    .await
-    {
+    match delete_item(state, &req.context_id, &req.key, None, &auth.did).await {
         Ok(out) if out.existed => {}
         Ok(_) => {
             return super::helpers::reject_declared(
@@ -493,9 +560,8 @@ async fn put_v0_2(
             return purpose_refusal(&doc, &decision, codes.purpose);
         }
     }
-    let out = match memory::put_by(
-        &state.memory_ks,
-        &state.memory_locks,
+    let out = match put_item(
+        state,
         &context_id,
         &key,
         &req.value.0,
@@ -592,9 +658,8 @@ async fn delete_v0_2(
             return purpose_refusal(&doc, &decision, codes.purpose);
         }
     }
-    let out = match memory::delete_by(
-        &state.memory_ks,
-        &state.memory_locks,
+    let out = match delete_item(
+        state,
         &context_id,
         &key,
         req.expected_version.map(|v| v.0.get()),
