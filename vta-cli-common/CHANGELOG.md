@@ -2,6 +2,65 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.77.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.76.0...vta-cli-common-v0.77.0) — 2026-12-05
+
+
+### Added
+
+- **hcp**: Context sources set/get 0.1; memory list 0.4 and get 0.3 name the writer ([#3031](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3031))
+
+* feat(hcp): context sources set/get 0.1; memory list 0.4 and get 0.3 name the writer
+
+  Serves dtgwg-trust-tasks-tf #1503 and #1504.
+
+  - vta/memory/list 0.4 and get 0.3 return each item's read-only writer:
+    the stored writer DID of that version, or null when none was recorded.
+    A put carrying writer fails the closed schema; a writer in ext is
+    ignored. Older versions are unchanged.
+  - hcp/context-sources/set 0.1: only the Management Client in effect sets
+    the person's HCP context over agent memory (one source). The checks run
+    in the spec's order: tooManySources, unknownContext, invalidMap
+    (duplicatePrefix, prefixExcluded, fallbackExcluded, with excludedPrefix
+    and excludedBy), categoryNotAccepted. A changed setting is audited
+    first, failing closed, then stored in one backed-up row with the signed
+    request. Switching contexts deletes nothing.
+  - hcp/context-sources/get 0.1: the Management Client or any proven admin
+    reads the setting, maxSources and providerExcludedPrefixes.
+  - Provider exclusions: credential/ is always kept out of HCP. Classification
+    applies it first and fails closed, and a set mapping a prefix under it is
+    refused prefixExcluded, excludedBy provider.
+  - vta_hcp::context_sources holds the checks, longest-prefix classification,
+    created-entry keys and provenance; operations::hcp::context_items is the
+    classified, writer-attributed view HCP reads will build on.
+  - SDK methods, census lists, retry classes, conformance witnesses, design
+    note and CLAUDE.md updates.
+
+- **hcp**: Management Client tasks, request 0.3 and per-grant notice delivery ([#3029](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3029))
+
+VTI support for dtgwg-trust-tasks-tf #1501 (the suite's questions 74, 76).
+
+  - Pins hcp/management-client/{get,set}/0.1, hcp/grants/request/0.3 and
+    hcp/disclosures/summary/0.2.
+  - The Management Client in effect is [hcp] management_client, else the
+    DID set through hcp/management-client/set while still an unrestricted
+    admin (kept in the new backed-up hcp_settings keyspace), else the sole
+    unrestricted admin, else none. get answers any admin with the source,
+    per-transport sightings (vti_common::tsp_reach::sightings) and
+    readiness; set follows the spec's rules (fixedByProvider, notEligible,
+    unchanged, alreadySet unless the current one replaces itself) and is
+    audited before a compare-and-set write.
+  - grants/request 0.3 refuses a first submission with no Management
+    Client as managementClientNotConfigured {reason, setWith}; 0.1 and 0.2
+    keep unavailable. A hold awaiting election names electBy in the 0.3
+    hint.
+  - disclosures/summary 0.2 gives each revoked grant its notice delivery
+    (status, attempts, lastAttemptAt, lastOutcome; notOwed with none). The
+    push engine reports each settled attempt through
+    PushReissuer::attempt_settled.
+  - SDK methods, pnm hcp management-client get|set, census lists and docs.
+
+
+
 ## [0.76.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.75.0...vta-cli-common-v0.76.0) — 2026-12-04
 
 
