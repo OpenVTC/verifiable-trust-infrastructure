@@ -13,7 +13,7 @@ questions in §10 are still open, except those marked decided.
 §11 decisions), [hcp-plan.md](hcp-plan.md), and
 [appstate-store.md](appstate-store.md) (the versioned store `vta/memory`
 is built on).
-**Last updated:** 2026-12-05
+**Last updated:** 2026-12-06 (decision 12 amended: VC Evidence content)
 
 ---
 
@@ -89,7 +89,9 @@ in a sidecar record beside the item.**
   - `schema` is entry 2.0;
   - `subject` is the person's pairwise `subject.id` for the reading client, as
     today;
-  - `content.profile` is the text profile;
+  - `content.profile` is the text profile, or the VC Evidence Profile for an
+    entry whose content is a credential (§10 item 12), which the sidecar
+    records;
   - `assertion.declarationType` comes from the version's writer (§5).
 
 ### 3.3 Where the sidecar lives
@@ -291,10 +293,11 @@ Each surface keeps its own gate, and neither widens the other.
   `versionConflict` with the current value (where its caller may read it) and
   `hcp:versionConflict`.
 - **Size**: an entry in the HCP context is bounded by the memory value cap
-  (64 KiB of text). HCP entries larger than that are refused at create,
-  revise and import.
-- **Profiles**: V0 entries are text. A non-text `content.profile` has no
-  memory form. It is refused in the HCP context until a mapping is agreed (§10).
+  (64 KiB of text, or of serialised credential). HCP entries larger than that
+  are refused at create, revise and import.
+- **Profiles**: text, and a content credential under the VC Evidence Profile
+  (§10 item 12). Any other content has no memory form and is refused in the
+  HCP context.
 
 ## 8. What changes
 
@@ -374,8 +377,9 @@ Each surface keeps its own gate, and neither widens the other.
    disposition, not a `declarationType`.
 4. **Narrowing on `vta/memory` reads** (§6): decided, the recommendation
    (item 21).
-5. **Non-text profiles** (§7): refuse in the HCP context, or store the content
-   JSON as the item's text with the profile in the sidecar.
+5. **Non-text profiles** (§7; decided, item 12): text and VC Evidence
+   content are stored, the credential as the item's text with the rest of
+   the entry in the sidecar; anything else is refused.
 6. **More than one HCP context**, e.g. a work slot and a personal slot. Out of
    scope here: one context per person.
 7. **Writer records on items written before phase 1**: treated as
@@ -403,12 +407,72 @@ Each surface keeps its own gate, and neither widens the other.
     withdrawn one keeps its versions until a hard delete (HCP 5.2.5). A hard
     delete leaves its marker as `hcperased:<entryId>` in `memory`, in the same
     batch; `erased_ids` and a restore's erase pass read both markers.
-12. **Non-text profiles** (question 5, decided for phase 2, the safer option):
-    refused in the HCP context, `malformedRequest`, before anything is
-    audited. Content is stored when its `value` is a string with nothing but
-    `profile` and `language` beside it; the profile and language stay in the
-    sidecar, so it renders as written. Over 64 KiB is refused the same way,
-    as is a mapped prefix that would make a created key over 512 bytes.
+12. **What the one store holds** (question 5; decided for phase 2, amended
+    2026-12-06 so that H3 works with the one store). Two forms of content,
+    and nothing else:
+    - **Text**: a `value` that is a string with nothing but `profile` and
+      `language` beside it. The profile and language stay in the sidecar, so
+      it renders as written.
+    - **VC Evidence** (HCP 14, `vta_hcp::vc_evidence`): content under the VC
+      Evidence Profile whose content evidence item carries the credential.
+      The item's value is that credential, serialised as compact JSON exactly
+      as it was verified: the provider verifies it (`eddsa-rdfc-2022`, its
+      issuer's `assertionMethod` key, its status) at create, revise and
+      import, before it is stored. The store refuses to hold one whose
+      verification it did not stamp (a fault, not a refusal a caller can
+      reach). The rest of the entry stays in the sidecar, which marks the
+      entry's form (`Head::form`) as credential, so a read puts the credential
+      back in its evidence item and restores the content profile, the
+      evidence and their `verification` exactly. The proof therefore still
+      verifies over what is read, and the status re-check before disclosure
+      (HCP 14.7) reads the credential's `credentialStatus` as issued. A head
+      and item that disagree (the form, or a credential no longer stamped
+      verified) are served to nobody, as a version mismatch is.
+    - **The bound** is the memory value cap, 64 KiB. The VC Evidence verifier
+      already bounds a credential at 64 KiB of its compact serialisation
+      (`MAX_CREDENTIAL_BYTES`), which is what the item stores and what the
+      memory cap measures, so every credential that verifies fits its item;
+      a compile-time assertion keeps the two bounds in that order. Nothing
+      larger is needed: a credential the verifier accepts is already within
+      it.
+    - **What `vta/memory` sees**: a get or list of such an item returns the
+      credential's JSON as the item's text value, under the person's
+      narrowing like any item (§6, item 21); its writer is the issuer, the
+      Context Client that wrote it.
+    - **`vta/memory/put` on such an item is refused**, `permissionDenied`,
+      whoever writes it, the Management Client included. A memory write
+      cannot carry the issuer's proof of authorship (only the issuer revises
+      an issuer-attested entry, HCP 3.7, 4.2.6), and treating it as a
+      revision would either keep the issuer-attested mark over content no
+      one verified or silently turn the issuer's statement into the writer's.
+      The refusal is decided under the namespace lock before anything is
+      staged. The safe option was chosen over "a revision that must pass
+      verification" because `vta/memory` has no surface to present a
+      credential as the issuer. A new credential reaches the entry only
+      through `hcp/entries/revise` by its issuer (or an import), verified
+      then. An item whose content is no longer the entry's version (written
+      past the sidecar by an older release) is not refused: it is withdrawn
+      as item 20 says, and the write starts a text entry judged afresh,
+      never issuer-attested.
+    - **`vta/memory/delete` on such an item withdraws the entry**, as for
+      text (§3.4): the credential moves into the sidecar with the rest of
+      the entry, status `deleted`, versions kept until a hard delete. A
+      withdrawal writes no content, and the person withdraws an
+      issuer-attested entry over HCP in the same way. Writer attribution
+      (§5, item 16) and the narrowing (§6, item 21) are unchanged.
+    - An entry its credential's issuer revoked or suspended keeps its
+      credential in the item (it is revised, HCP 4.2.4), so the memory
+      surface treats it as above; only `deleted` moves the content into the
+      sidecar.
+    - **Migration** (item 18) moves a legacy VC Evidence entry the same way,
+      provided its credential is stamped verified; one that is not stays in
+      `hcp_entries`, as content with no memory form does.
+    - **Hard delete** erases the item (the credential included), every prior
+      version and the head, as for text (§7).
+
+    Any other content is refused in the HCP context, `malformedRequest`,
+    before anything is audited. Over 64 KiB is refused the same way, as is a
+    mapped prefix that would make a created key over 512 bytes.
 13. **No source** (decided, the spec's rule 6): `hcp/entries/create` (and an
     import's entries, each rejected) with no source is `permissionDenied`,
     refused before the audit row.

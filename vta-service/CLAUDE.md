@@ -1615,8 +1615,14 @@ When adding a flow, add it here and a line to the root index.
   `[[hcp.purposes]]` by `dtg_purpose`, unstated or unmapped withheld),
   `list/0.1` leaves it out, a conflict does not carry it — never add a
   memory read that skips `narrowed_away`. A create with no
-  source is `permissionDenied`; content that is not text within 64 KiB is
-  `malformedRequest`, refused before the audit row. A write through
+  source is `permissionDenied`; content that is neither text nor a VC
+  Evidence content credential, or over 64 KiB, is `malformedRequest`, refused
+  before the audit row. A credential is the item's value as verified (compact
+  JSON; design §10 item 12), the sidecar's `form` marks it, and a read puts it
+  back in its evidence item; the store holds none it did not verify. A
+  `vta/memory` put on such an item is `permissionDenied` for everyone (never
+  let a memory write keep the issuer-attested mark over unverified content);
+  a delete withdraws it. A write through
   `vta/memory` by anyone but a Management Client key in effect
   (`hcp::memory_writer`, failing closed) is `EntryAuthorRecord::Memory`:
   never returned by `HcpStores::{entry, entries, entry_version(s)}`, only by

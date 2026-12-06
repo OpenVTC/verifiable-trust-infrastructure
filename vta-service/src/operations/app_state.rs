@@ -229,6 +229,11 @@ pub enum AppStateError {
     /// A malformed request the schema did not catch (bad namespace, bad key,
     /// both/neither of `value` and `mergePatch`, too many items).
     Validation(String),
+    /// The caller may not make this write, whatever its capabilities: an item
+    /// of the person's HCP context that holds an issuer-attested entry's
+    /// content credential is never rewritten through `vta/memory`
+    /// (hcp-memory-one-store.md §10 item 12). The standard `permissionDenied`.
+    PermissionDenied(String),
     /// A store or encoding failure.
     Internal(String),
 }
@@ -309,6 +314,7 @@ impl std::fmt::Display for AppStateError {
                 "cursor is not valid for this query; restart the enumeration without one"
             ),
             Self::Validation(m) => write!(f, "{m}"),
+            Self::PermissionDenied(m) => write!(f, "{m}"),
             Self::Internal(m) => write!(f, "internal error: {m}"),
         }
     }
