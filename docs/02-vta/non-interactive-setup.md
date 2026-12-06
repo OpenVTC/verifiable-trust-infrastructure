@@ -557,10 +557,30 @@ store and forge any token. That is the exact capability hardened configuration
 exists to remove, so at-rest encryption provides no protection in these two
 configurations.
 
-Since hardened configuration is always on, a VTA upgraded over one of these
-backends stops at boot and names the secure backends to move the seed to.
-`VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND=1` lets it start anyway, with a
-`SECURITY:` warning at every boot — for local development only.
+Setup refuses both. A VTA **upgraded** over one of them has its seed moved
+automatically on its first boot, to the first protected backend that is
+present and unlocks without a person:
+
+1. an `encrypted_file` sealed to the **TPM 2.0** (the `tpm` feature, Linux,
+   `/dev/tpmrm0` present);
+2. an `encrypted_file` keyed by the **systemd credential** `vta-seed-kek`, when
+   the unit delivers one (`LoadCredentialEncrypted=vta-seed-kek:…`);
+3. the **platform keyring**, when it accepts a write without a login prompt.
+
+The move is crash-safe: the seed is written to the new backend, read back and
+compared; `config.toml` is then rewritten atomically to name it (the old file
+kept as `config.toml.bak`, unless it held the seed itself); only then is the
+plaintext seed file overwritten and deleted. A process killed at any step boots
+from the old backend or the new one, and a plaintext file left by an
+interrupted move is removed on the next boot once the new backend is shown to
+hold the same seed. A backend that already holds a *different* seed is never
+overwritten. The boot logs a `SECURITY: moved the master seed` line.
+
+Where none of these is available — typically a container with no TPM and no
+systemd — the VTA refuses to start and names the backends to configure (for a
+container, a cloud secret manager or Kubernetes).
+`VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND=1` keeps a development VTA on its
+cleartext seed, with a `SECURITY:` warning at every boot.
 
 #### Upgrading a VTA that already has plaintext data
 
