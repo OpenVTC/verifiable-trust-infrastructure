@@ -2604,52 +2604,15 @@ async fn main() {
                     };
                 }
 
-                // `[secrets] seed` is the hex seed inlined in config.toml itself
-                // (the config-seed backend). That is the single worst pairing
-                // with this feature: the whole point is keeping secrets out of
-                // config.toml, and here the storage key and the sealed JWT key
-                // are both re-derivable by anyone who can read that one file —
-                // exactly the adversary this module's header names.
-                //
-                // It belongs on the warn side. Treating it as evidence of a
-                // "real" backend, as the first cut did, meant the deployment
-                // that most needs this warning was the only one that never saw
-                // it.
-                if config.secrets.seed.is_some() {
-                    tracing::warn!(
-                        "SECURITY: hardened.enabled = true but the master seed is inlined in \
-                         config.toml via [secrets] seed. The storage-encryption key and the JWT \
-                         signing key are both derived from that seed, so anyone who can read \
-                         config.toml can re-derive both, decrypt the whole store and forge any \
-                         token — the exact capability hardened configuration exists to remove. \
-                         At-rest encryption is providing no protection in this configuration. \
-                         Move the seed to a real secret-store backend (OS keyring, aws-secrets, \
-                         gcp-secrets, azure-secrets, vault, k8s) before relying on it."
-                    );
-                }
-
-                // Separately, warn when the factory would fall back to the
-                // plaintext seed *file*: no backend field is set AND the
-                // keyring feature is not compiled in (keyring is on by
-                // default, so this fires only in stripped builds).
-                let looks_like_plaintext_backend = config.secrets.seed.is_none()
-                    && config.secrets.aws_secret_name.is_none()
-                    && config.secrets.gcp_project.is_none()
-                    && config.secrets.azure_vault_url.is_none()
-                    && config.secrets.vault_addr.is_none()
-                    && config.secrets.k8s_secret_name.is_none()
-                    && !cfg!(feature = "keyring");
-                if looks_like_plaintext_backend {
-                    tracing::warn!(
-                        "SECURITY: hardened.enabled = true but the [secrets] backend resolves to \
-                         the plaintext seed file, which sits in the same data directory as the \
-                         store it is meant to protect. Anyone who can read that file re-derives \
-                         the storage-encryption key and the JWT signing key, decrypts the whole \
-                         store and forges any token. At-rest encryption is providing no \
-                         protection in this configuration. Use a real secret-store backend (OS \
-                         keyring, aws-secrets, gcp-secrets, azure-secrets, vault, k8s) before \
-                         relying on it."
-                    );
+                // A cleartext seed backend — `[secrets] seed` inlined in
+                // config.toml, or the plaintext seed file beside the store —
+                // lets anyone who can read that one file re-derive the storage
+                // key and the JWT key: exactly the adversary hardened mode
+                // exists to remove. Refused unless the operator opts in for
+                // development (SEC-4254, VTI-B067; this was a warning).
+                if let Err(e) = hardened_bootstrap::check_seed_backend(&config) {
+                    tracing::error!("{e}");
+                    std::process::exit(1);
                 }
 
                 // Derives the storage key, migrates any pre-hardened plaintext

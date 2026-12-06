@@ -17,6 +17,10 @@ path = "src/main.rs"
 [features]
 default = ["keyring"]
 keyring = ["vta-sdk/keyring"]
+# Plaintext at rest: sessions, including each community's admin private key,
+# are stored as JSON in ~/.config/cnm/sessions.json (mode 0600 in a 0700
+# directory, re-checked on every read). For hosts with no OS credential store
+# where the filesystem is the trust boundary; never the default.
 config-session = ["vta-sdk/config-session"]
 azure-secrets = ["vta-sdk/azure-secrets"]
 

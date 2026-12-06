@@ -51,6 +51,17 @@ impl FileBackend {
 
     fn load_map(&self) -> std::collections::HashMap<String, serde_json::Value> {
         let path = self.sessions_path();
+        // A file left group- or world-readable (written by a build from before
+        // the mode-before-content hardening, or chmod'ed by hand) is repaired
+        // before it is read, not only on the next write; one that cannot be
+        // made owner-only is not read at all (SEC-4254). It holds private keys.
+        if let Err(e) = ensure_owner_only_for_read(&path) {
+            tracing::warn!(
+                "not reading sessions file {}: {e}. Make it owner-only (chmod 600).",
+                path.display()
+            );
+            return std::collections::HashMap::new();
+        }
         let data = match std::fs::read_to_string(&path) {
             Ok(d) => d,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -80,6 +91,40 @@ impl FileBackend {
         std::fs::write(&path, json)?;
         Ok(())
     }
+}
+
+/// Before reading: tighten an existing sessions file to `0600` and fail if it
+/// is still accessible to group or others. A missing file is fine — there is
+/// nothing to read. The SDK cannot reach `vti_common::secure_file`, so this
+/// mirrors its `ensure_file_owner_only`.
+fn ensure_owner_only_for_read(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if meta.permissions().mode() & 0o077 != 0 {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o600);
+            let _ = std::fs::set_permissions(path, perms);
+            let mode = std::fs::metadata(path)?.permissions().mode();
+            if mode & 0o077 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "it is accessible to other accounts (mode {:o})",
+                        mode & 0o777
+                    ),
+                ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// Create the sessions directory owner-only (`0700`).
@@ -222,6 +267,27 @@ mod tests {
             0o600,
             "an existing file must be re-hardened"
         );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Reading repairs a world-readable file too, before its contents are used.
+    #[test]
+    fn a_world_readable_file_is_repaired_before_it_is_read() {
+        let dir =
+            std::env::temp_dir().join(format!("vta-sdk-file-backend-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.json");
+        std::fs::write(&path, r#"{"k":{"a":1}}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let backend = FileBackend {
+            sessions_dir: dir.clone(),
+            reason: "a test",
+        };
+        assert!(backend.load("k").is_some());
+        assert_eq!(mode_of(&path), 0o600, "reading must re-harden the file");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

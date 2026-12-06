@@ -40,7 +40,11 @@
 //!   outage indistinguishable from an unprovisioned VTA for the whole TTL, and
 //!   would race first-boot provisioning.
 //! - **The cached copy is zeroized** on eviction and on drop, preserving P0.7.
-//!   The TTL doubles as the bound on how long the seed sits resident.
+//!   The TTL doubles as the bound on how long the seed sits resident: each
+//!   installed entry schedules its own eviction at `expires_at`, so an idle
+//!   VTA does not keep an expired seed in memory until the next read (VTI-B159).
+//!   Outside a Tokio runtime no eviction task can be spawned, and the entry is
+//!   then wiped by the next read or write, as before.
 //!
 //! Nothing here defends against an *out-of-process* writer, because there is no
 //! supported topology with one: runtime rotation is in-process under
@@ -48,6 +52,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use tokio::sync::RwLock;
 use tokio::time::{Duration, Instant};
@@ -81,7 +86,7 @@ struct CacheState {
 pub struct CachingSeedStore {
     inner: Box<dyn SeedStore>,
     ttl: Duration,
-    state: RwLock<CacheState>,
+    state: Arc<RwLock<CacheState>>,
 }
 
 impl CachingSeedStore {
@@ -94,10 +99,10 @@ impl CachingSeedStore {
         Self {
             inner,
             ttl,
-            state: RwLock::new(CacheState {
+            state: Arc::new(RwLock::new(CacheState {
                 entry: None,
                 generation: 0,
-            }),
+            })),
         }
     }
 
@@ -109,6 +114,34 @@ impl CachingSeedStore {
         state.entry = None;
         state.generation = state.generation.wrapping_add(1);
     }
+}
+
+/// Wipe the cached seed once it expires, even if nothing reads it again.
+///
+/// Holds only a `Weak` to the state, so a dropped store is not kept alive. An
+/// entry refreshed in the meantime has a later `expires_at` and is left for its
+/// own task. Without a Tokio runtime this is a no-op; the entry is then wiped
+/// by the next read or write.
+fn schedule_eviction(state: &Arc<RwLock<CacheState>>, expires_at: Instant) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let weak = Arc::downgrade(state);
+    handle.spawn(async move {
+        tokio::time::sleep_until(expires_at).await;
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
+        let mut state = state.write().await;
+        if state
+            .entry
+            .as_ref()
+            .is_some_and(|e| e.expires_at <= Instant::now())
+        {
+            // `Zeroizing` wipes the bytes as the entry drops.
+            state.entry = None;
+        }
+    });
 }
 
 impl SeedStore for CachingSeedStore {
@@ -139,10 +172,12 @@ impl SeedStore for CachingSeedStore {
             {
                 let mut state = self.state.write().await;
                 if state.generation == generation_at_start {
+                    let expires_at = Instant::now() + self.ttl;
                     state.entry = Some(CacheEntry {
                         seed: Zeroizing::new(seed.clone()),
-                        expires_at: Instant::now() + self.ttl,
+                        expires_at,
                     });
+                    schedule_eviction(&self.state, expires_at);
                 } else {
                     // A write landed while this read was in flight. The value
                     // in hand may predate it, so return it to *this* caller but
@@ -273,6 +308,21 @@ mod tests {
             reads.load(Ordering::SeqCst),
             2,
             "a read past the TTL must go back to the backend"
+        );
+    }
+
+    /// VTI-B159: an expired seed does not stay resident while the store is
+    /// idle; it is wiped at expiry without waiting for another read.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_seed_is_evicted_without_another_read() {
+        let (store, _reads) = cache(Some(vec![9u8; 32]), 60);
+        store.get().await.expect("get");
+        assert!(store.state.read().await.entry.is_some());
+
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert!(
+            store.state.read().await.entry.is_none(),
+            "the cached seed must be wiped at expiry"
         );
     }
 

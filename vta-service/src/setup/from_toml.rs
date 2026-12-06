@@ -875,6 +875,24 @@ pub async fn apply_inputs(
     //    needs `services.didcomm = true`, and so on.
     validate_inputs(&inputs)?;
 
+    // A new hardened install gets a salt of its own (VTI-B169). The constant
+    // `HardenedConfig` falls back to exists so configs written before per-VTA
+    // salts can still re-derive their storage key; a fresh install has no such
+    // data, so an omitted salt is replaced with a random one, which step 13
+    // writes into config.toml.
+    let mut inputs = inputs;
+    if inputs.hardened.enabled
+        && inputs.hardened.storage_key_salt
+            == crate::config::HardenedConfig::default().storage_key_salt
+    {
+        inputs.hardened.storage_key_salt = crate::hardened_bootstrap::generate_storage_key_salt();
+        say!(
+            ui,
+            "  Hardened configuration: generated a random per-VTA storage_key_salt (written to \
+             config.toml; never change it)."
+        );
+    }
+
     // 2.5. A mediator the operator brings must carry the TSP this VTA would
     //      advertise through it (Keyring VTI-33). Checked before anything is
     //      minted, so a refusal leaves nothing half-built. One that does not
@@ -1773,6 +1791,26 @@ fn validate_inputs(inputs: &WizardInputs) -> Result<(), Box<dyn std::error::Erro
     // sweeper assumes a positive window).
     if inputs.audit.retention_days == 0 {
         errors.push("audit.retention_days must be > 0 (default is 28)".into());
+    }
+
+    // Hardened mode derives the storage key and the JWT key from the master
+    // seed; a seed kept in clear beside them gives both away. Refused unless
+    // the operator opts in for development, as at boot (SEC-4254, VTI-B067).
+    if inputs.hardened.enabled
+        && matches!(
+            inputs.secrets,
+            SecretsBackendInput::ConfigSeed | SecretsBackendInput::Plaintext
+        )
+        && !std::env::var(crate::hardened_bootstrap::ALLOW_INSECURE_SEED_BACKEND_ENV)
+            .is_ok_and(|v| v == "1")
+    {
+        errors.push(format!(
+            "hardened.enabled = true needs a secret-store backend for the master seed \
+             (keyring, encrypted_file, aws, gcp, azure, vault, kubernetes), not config_seed or \
+             plaintext: anyone who can read a cleartext seed re-derives the storage and JWT \
+             keys. For local development only, set {}=1",
+            crate::hardened_bootstrap::ALLOW_INSECURE_SEED_BACKEND_ENV
+        ));
     }
 
     if errors.is_empty() {

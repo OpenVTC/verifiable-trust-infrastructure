@@ -75,7 +75,8 @@ struct Args {
     vtc_url: Option<String>,
 
     /// Rung 1: a `did:webvh` secrets bundle — a path to a JSON
-    /// `DidSecretsBundle` file, or the inline JSON. The bridge speaks as the
+    /// `DidSecretsBundle` file, or the inline JSON (inline only through the
+    /// environment variable; inline on the command line is refused). The bridge speaks as the
     /// bundle's `did`: a member's persona. Stays in this process; never sent
     /// over MCP. Mutually exclusive with `--agent-did`/`--agent-key`.
     #[arg(long, env = "VTC_MCP_AGENT_SECRETS")]
@@ -87,8 +88,8 @@ struct Args {
     agent_did: Option<String>,
 
     /// Rung 2: the agent's Ed25519 signing key (multibase). Stays in this
-    /// process; never sent over MCP. Prefer the environment variable — a
-    /// command-line argument is readable by every process on the machine.
+    /// process; never sent over MCP. Environment only: given on the command
+    /// line, where every account on the machine can read it, it is refused.
     #[arg(long, env = "VTC_MCP_AGENT_KEY")]
     agent_key: Option<String>,
 
@@ -256,19 +257,24 @@ fn load_bundle(raw: &str) -> Result<DidSecretsBundle, String> {
         .map_err(|e| format!("parsing the agent secrets bundle (path or inline JSON): {e}"))
 }
 
-/// A key on the command line is readable by every process on the machine;
-/// say so once, at startup, rather than silently.
-fn warn_about_argv_secrets() {
+/// Key material on the command line is readable by every account on the
+/// machine; refuse it at startup and name the environment variable instead
+/// (SEC-4254). A path for `--agent-secrets` is still accepted.
+fn refuse_argv_secrets() -> anyhow::Result<()> {
+    use vti_mcp_common::argv_secrets::{BundleFlag, KeyFlag, refuse_secrets_on_argv};
     let argv: Vec<String> = std::env::args().collect();
-    if argv
-        .iter()
-        .any(|a| a == "--agent-key" || a.starts_with("--agent-key="))
-    {
-        tracing::warn!(
-            "--agent-key was passed on the command line, where other processes can read it; \
-             prefer VTC_MCP_AGENT_KEY in the environment"
-        );
-    }
+    refuse_secrets_on_argv(
+        &argv,
+        &[KeyFlag {
+            flag: "--agent-key",
+            env: "VTC_MCP_AGENT_KEY",
+        }],
+        &[BundleFlag {
+            flag: "--agent-secrets",
+            env: "VTC_MCP_AGENT_SECRETS",
+        }],
+    )
+    .map_err(|e| anyhow::anyhow!(e))
 }
 
 /// Whether this agent key was used with another community before, recorded
@@ -335,7 +341,7 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|| "-".into()),
         "vtc-mcp starting"
     );
-    warn_about_argv_secrets();
+    refuse_argv_secrets()?;
     // Settled before anything connects: a listen address or token that cannot
     // be used is a policy failure, and policy failures are fatal.
     let serving =

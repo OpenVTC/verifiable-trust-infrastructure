@@ -280,15 +280,27 @@ pub fn create_secret_store(config: &AppConfig) -> Result<Box<dyn SecretStore>, A
         return Ok(Box::new(store));
     }
 
-    // Plaintext — explicit `backend = "plaintext"`, or the unconditional last
-    // resort when no keyring is compiled and nothing else matched.
+    // Plaintext — explicit `backend = "plaintext"` only. With no keyring
+    // compiled and nothing else configured this used to fall through to the
+    // plaintext file with a warning, writing the community's secret in clear
+    // because of a missing TOML key or a `--no-default-features` build. It is
+    // now refused and the operator must ask for it (SEC-4254, VTI-B184).
     #[allow(unreachable_code)]
     {
         if !matches!(explicit, Some(SecretBackend::Plaintext)) {
-            tracing::warn!(
-                "no secure secret store backend available — falling back to plaintext file storage"
-            );
+            return Err(AppError::Config(
+                "no secure secret-store backend is configured or compiled in (keyring, \
+                 encrypted-file, aws, gcp, azure, vault, k8s), and the plaintext file is never \
+                 chosen implicitly. Configure a secure backend, or set `backend = \"plaintext\"` \
+                 in [secrets] to explicitly store the community secret in a cleartext file \
+                 (dev/test only)."
+                    .into(),
+            ));
         }
+        tracing::warn!(
+            "storing the VTC secret in a PLAINTEXT file (secrets.backend = \"plaintext\"). This is \
+             NOT secure; use a keyring, encrypted-file or cloud/Vault backend in production."
+        );
         let store =
             PlaintextSecretStore::with_filename(&config.store.data_dir, VTC_PLAINTEXT_FILENAME);
         Ok(Box::new(store))
@@ -298,6 +310,25 @@ pub fn create_secret_store(config: &AppConfig) -> Result<Box<dyn SecretStore>, A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VTI-B184: without keyring, an unconfigured `[secrets]` is refused rather
+    /// than silently written to a cleartext file; `backend = "plaintext"` is the
+    /// explicit way to ask for it.
+    #[cfg(not(feature = "keyring"))]
+    #[test]
+    fn plaintext_is_never_the_implicit_fallback() {
+        let config = base_config();
+        let err = create_secret_store(&config).err().expect("must refuse");
+        assert!(err.to_string().contains("backend = \"plaintext\""), "{err}");
+    }
+
+    #[test]
+    fn explicit_plaintext_is_still_honoured() {
+        let mut config = base_config();
+        config.store.data_dir = std::env::temp_dir();
+        config.secrets.backend = Some(SecretBackend::Plaintext);
+        assert!(create_secret_store(&config).is_ok());
+    }
 
     fn base_config() -> AppConfig {
         // Every `AppConfig` field is optional or has a serde default, so an

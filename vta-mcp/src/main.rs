@@ -85,7 +85,8 @@ struct Args {
     url: Option<String>,
 
     /// did:webvh agent secrets bundle (DIDComm mode) — a path to a JSON
-    /// `DidSecretsBundle` file, or the inline JSON itself. The agent's
+    /// `DidSecretsBundle` file, or the inline JSON itself (inline only through
+    /// the environment variable; inline on the command line is refused). The agent's
     /// `client_did` is the bundle's `did`; its `#key-0` (Ed25519) +
     /// `#key-1` (X25519) keys authenticate + decrypt. Requires `--vta-did`
     /// and `--mediator-did`. Mutually exclusive with `--agent-did`/`--agent-key`.
@@ -102,8 +103,9 @@ struct Args {
     agent_did: Option<String>,
 
     /// Agent Ed25519 signing key (multibase) for did:key DIDComm mode. Stays in
-    /// this process; never sent over MCP. Prefer the environment variable — a
-    /// command-line argument is readable by every process on the machine.
+    /// this process; never sent over MCP. Environment only: given on the
+    /// command line, where every account on the machine can read it, it is
+    /// refused.
     #[arg(long, env = "VTA_MCP_AGENT_KEY")]
     agent_key: Option<String>,
 
@@ -132,7 +134,8 @@ struct Args {
     holder_did: Option<String>,
 
     /// Holder Ed25519 signing key (multibase) for `issue_vp`. Stays in this
-    /// process; never sent over MCP. Prefer the environment variable.
+    /// process; never sent over MCP. Environment only: refused on the command
+    /// line.
     #[arg(long, env = "VTA_MCP_HOLDER_KEY")]
     holder_key: Option<String>,
 
@@ -203,12 +206,13 @@ struct Args {
     hcp_client_did: Option<String>,
 
     /// The HCP client's Ed25519 signing key (multibase). Stays in this process;
-    /// never sent over MCP. Prefer the environment variable.
+    /// never sent over MCP. Environment only: refused on the command line.
     #[arg(long, env = "VTA_MCP_HCP_CLIENT_KEY")]
     hcp_client_key: Option<String>,
 
     /// The HCP client's identity as a did:webvh secrets bundle (a path to a
-    /// JSON `DidSecretsBundle`, or the inline JSON). Mutually exclusive with
+    /// JSON `DidSecretsBundle`, or the inline JSON through the environment
+    /// variable only). Mutually exclusive with
     /// `--hcp-client-did`/`--hcp-client-key`.
     #[arg(long, env = "VTA_MCP_HCP_CLIENT_SECRETS")]
     hcp_client_secrets: Option<String>,
@@ -322,7 +326,7 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|| "-".into()),
         "vta-mcp starting"
     );
-    warn_about_argv_secrets();
+    refuse_argv_secrets()?;
     // Policy too: a listen address or token that cannot be used is fatal.
     let serving = Serving::from_listen(&BRIDGE, args.listen).map_err(|e| anyhow::anyhow!(e))?;
     let connect = agent_connect_from(&args);
@@ -619,34 +623,41 @@ fn hcp_client(args: &Args) -> Result<Option<Arc<hcp::HcpClient>>, String> {
     .map(Some)
 }
 
-/// Warn when key material arrived as a command-line argument.
+/// Refuse key material given as a command-line argument (SEC-4254).
 ///
-/// `/proc/<pid>/cmdline` and `ps` are readable by other processes on the same
-/// machine; the environment is not, on any platform this runs on. The flags
-/// stay supported — an operator scripting a one-off should not have to export
-/// variables — but they should know.
-fn warn_about_argv_secrets() {
-    const SECRET_FLAGS: &[&str] = &[
-        "--agent-key",
-        "--holder-key",
-        "--agent-secrets",
-        "--hcp-client-key",
-        "--hcp-client-secrets",
+/// `/proc/<pid>/cmdline` and `ps` are readable by other accounts on the same
+/// machine; the environment is not, on any platform this runs on. These flags
+/// used to be accepted with a warning; they now stop startup with the
+/// environment variable to use instead. A *path* for a secrets bundle is not a
+/// secret and is still accepted on the command line.
+fn refuse_argv_secrets() -> anyhow::Result<()> {
+    use vti_mcp_common::argv_secrets::{BundleFlag, KeyFlag, refuse_secrets_on_argv};
+    const KEYS: &[KeyFlag] = &[
+        KeyFlag {
+            flag: "--agent-key",
+            env: "VTA_MCP_AGENT_KEY",
+        },
+        KeyFlag {
+            flag: "--holder-key",
+            env: "VTA_MCP_HOLDER_KEY",
+        },
+        KeyFlag {
+            flag: "--hcp-client-key",
+            env: "VTA_MCP_HCP_CLIENT_KEY",
+        },
     ];
-    let args: Vec<String> = std::env::args().collect();
-    for flag in SECRET_FLAGS {
-        if args
-            .iter()
-            .any(|a| a == flag || a.starts_with(&format!("{flag}=")))
-        {
-            tracing::warn!(
-                flag,
-                "key material passed as a command-line argument is visible to every process on \
-                 this machine (ps / /proc/<pid>/cmdline) — prefer the matching VTA_MCP_* \
-                 environment variable, or a file path for --agent-secrets"
-            );
-        }
-    }
+    const BUNDLES: &[BundleFlag] = &[
+        BundleFlag {
+            flag: "--agent-secrets",
+            env: "VTA_MCP_AGENT_SECRETS",
+        },
+        BundleFlag {
+            flag: "--hcp-client-secrets",
+            env: "VTA_MCP_HCP_CLIENT_SECRETS",
+        },
+    ];
+    let argv: Vec<String> = std::env::args().collect();
+    refuse_secrets_on_argv(&argv, KEYS, BUNDLES).map_err(|e| anyhow::anyhow!(e))
 }
 
 /// Translate the CLI/env args into the SDK's connect ladder. Keeping this a

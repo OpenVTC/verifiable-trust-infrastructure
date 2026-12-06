@@ -271,10 +271,14 @@ identity. That warning is the whole of §2.3's first bullet, said out loud.
 
 ### 2.5 Key material on the command line
 
-`--agent-key`, `--holder-key` and an inline `--agent-secrets` JSON blob are all
-readable by any process on the machine via `ps` / `/proc/<pid>/cmdline`. The
-flags stay supported, and the bridge warns when it sees one. Prefer the matching
-`VTA_MCP_*` environment variable, or a **file path** for `--agent-secrets`.
+`--agent-key`, `--holder-key`, `--hcp-client-key` and an inline JSON blob for
+`--agent-secrets` / `--hcp-client-secrets` would be readable by any account on
+the machine via `ps` / `/proc/<pid>/cmdline`. The bridge **refuses to start**
+when it sees one on the command line, and the error names the replacement: the
+matching `VTA_MCP_*` environment variable (an MCP host's `"env"` block), or a
+**file path** (owner-only, `0600`) for the secrets bundles. The flags remain
+the names of those settings; only the command-line form of the value is
+refused (SEC-4254).
 
 ---
 
