@@ -70,8 +70,11 @@ impl Codec {
 
     #[cfg(feature = "encryption")]
     pub(crate) fn set_encryption(&mut self, key: [u8; 32]) {
-        let k_idx = (self.pending_hiding && self.layout.is_some())
-            .then(|| Arc::new(KeyIndexKey::derive(&key)));
+        // Hiding stays on across a re-key: a handle already hiding its keys
+        // (a sealed store's handle given a key again) derives its index key
+        // from the new key rather than falling back to keys in clear.
+        let hiding = self.pending_hiding || self.keys.as_ref().is_some_and(|k| k.k_idx.is_some());
+        let k_idx = (hiding && self.layout.is_some()).then(|| Arc::new(KeyIndexKey::derive(&key)));
         self.pending_hiding = false;
         self.keys = Some(Arc::new(CodecKeys {
             enc_key: zeroize::Zeroizing::new(key),

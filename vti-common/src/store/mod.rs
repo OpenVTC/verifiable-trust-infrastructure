@@ -21,6 +21,8 @@ mod codec;
 pub(crate) mod generation;
 #[cfg(any(feature = "vsock-store", test))]
 mod key_locks;
+#[cfg(feature = "encryption")]
+mod sealing;
 #[cfg(feature = "vsock-store")]
 pub mod vsock;
 #[cfg(any(feature = "vsock-store", test))]
@@ -465,11 +467,53 @@ impl Store {
         }
     }
 
+    /// Open the keyspace `name`. On a store [sealed](Self::seal) the handle
+    /// comes out encrypted under the storage key, unless `name` was declared
+    /// bare; the caller never holds the key.
     pub fn keyspace(&self, name: &str) -> Result<KeyspaceHandle, AppError> {
-        match self {
-            Store::Local(s) => Ok(KeyspaceHandle::Local(s.keyspace(name)?)),
+        let handle = match self {
+            Store::Local(s) => KeyspaceHandle::Local(s.keyspace(name)?),
             #[cfg(feature = "vsock-store")]
-            Store::Vsock(s) => Ok(KeyspaceHandle::Vsock(s.keyspace(name)?)),
+            Store::Vsock(s) => KeyspaceHandle::Vsock(s.keyspace(name)?),
+        };
+        #[cfg(feature = "encryption")]
+        if let Some(key) = self.sealing().key_for(name) {
+            return Ok(handle.with_encryption(key));
+        }
+        Ok(handle)
+    }
+
+    /// Give the store its storage key, once, at boot: every keyspace opened
+    /// from this store (or any clone of it) from now on is encrypted under it,
+    /// except those named in `bare`, which stay unencrypted by design. Handles
+    /// opened before this call are unchanged.
+    ///
+    /// Sealing again with the same key and `bare` is a no-op; with a different
+    /// key it is refused. This is how a VTA's keyspaces get their key without
+    /// it passing through the code that uses them (post-quantum-vta §5.8.2).
+    #[cfg(feature = "encryption")]
+    pub fn seal(&self, key: [u8; 32], bare: &'static [&'static str]) -> Result<(), AppError> {
+        self.sealing().seal(key, bare)
+    }
+
+    /// Whether [`Self::seal`] has been called on this store.
+    pub fn is_sealed(&self) -> bool {
+        #[cfg(feature = "encryption")]
+        {
+            self.sealing().is_sealed()
+        }
+        #[cfg(not(feature = "encryption"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    fn sealing(&self) -> &sealing::Sealing {
+        match self {
+            Store::Local(s) => &s.sealing,
+            #[cfg(feature = "vsock-store")]
+            Store::Vsock(s) => s.sealing(),
         }
     }
 
@@ -1226,6 +1270,9 @@ pub struct LocalStore {
     /// handle opened from any of them afterwards hides its keys.
     #[cfg(feature = "encryption")]
     hiding: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The storage key, once given ([`Store::seal`]); shared by every clone.
+    #[cfg(feature = "encryption")]
+    sealing: sealing::Sealing,
     /// Test fixtures only: something that must outlive the database, such as
     /// the guard that deletes a test's data directory ([`Store::holding`]).
     /// Declared after `_flusher`, so when the last holder drops, the
@@ -1372,6 +1419,8 @@ impl LocalStore {
             layouts: None,
             #[cfg(feature = "encryption")]
             hiding: std::sync::Arc::default(),
+            #[cfg(feature = "encryption")]
+            sealing: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             keep_alive: None,
         })
@@ -2878,6 +2927,74 @@ mod tests {
     }
 
     // ── Key hiding (post-quantum-vta design note, §5.1.1) ───────────
+
+    /// §5.8.2: the store holds the storage key and hands out encrypted
+    /// handles; the caller never passes the key.
+    #[cfg(feature = "encryption")]
+    mod sealed {
+        use super::*;
+
+        const KEY: [u8; 32] = [7; 32];
+        static BARE: &[&str] = &["bootstrap"];
+
+        #[tokio::test]
+        async fn a_sealed_store_opens_encrypted_handles_except_the_bare_ones() {
+            let (store, _dir) = temp_store();
+            assert!(!store.is_sealed());
+            store.seal(KEY, BARE).unwrap();
+            assert!(store.is_sealed());
+
+            let acl = store.keyspace("acl").unwrap();
+            assert!(acl.is_encrypted());
+            acl.insert("a", &1u8).await.unwrap();
+            // The same row read through a handle given the key by hand: the
+            // store sealed it under exactly that key.
+            let by_hand = store.keyspace("acl").unwrap().with_encryption(KEY);
+            assert_eq!(by_hand.get::<u8>("a").await.unwrap(), Some(1));
+
+            assert!(!store.keyspace("bootstrap").unwrap().is_encrypted());
+            // A clone shares the key.
+            assert!(store.clone().keyspace("keys").unwrap().is_encrypted());
+        }
+
+        /// A handle from a sealed, hiding store given the key again still
+        /// hides its keys: the row it writes is the row the store wrote.
+        #[tokio::test]
+        async fn giving_a_hiding_handle_the_key_again_keeps_it_hiding() {
+            use crate::store::key_layout::{Family, KeyspaceLayout, Segment};
+            static LAYOUT: KeyspaceLayout = KeyspaceLayout {
+                keyspace: "acl",
+                families: &[Family {
+                    name: "acl",
+                    head: b"acl:",
+                    segments: &[Segment::hidden_rest()],
+                }],
+            };
+            static ONE: &[KeyspaceLayout] = std::slice::from_ref(&LAYOUT);
+            let (store, _dir) = temp_store();
+            let store = store.with_layouts(ONE);
+            store.enable_key_hiding().unwrap();
+            store.seal(KEY, BARE).unwrap();
+
+            let sealed = store.keyspace("acl").unwrap();
+            assert!(sealed.hides_keys());
+            sealed.insert("acl:x", &1u8).await.unwrap();
+            let again = store.keyspace("acl").unwrap().with_encryption(KEY);
+            assert!(again.hides_keys());
+            assert_eq!(again.get::<u8>("acl:x").await.unwrap(), Some(1));
+        }
+
+        #[test]
+        fn a_store_is_sealed_once() {
+            let (store, _dir) = temp_store();
+            store.seal(KEY, BARE).unwrap();
+            store
+                .seal(KEY, BARE)
+                .expect("the same key again is a no-op");
+            assert!(store.seal([8; 32], BARE).is_err());
+            assert!(store.seal(KEY, &[]).is_err());
+        }
+    }
 
     #[cfg(feature = "encryption")]
     mod hiding {

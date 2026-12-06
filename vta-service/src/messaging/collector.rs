@@ -361,10 +361,6 @@ pub(crate) async fn identifier_atm(
             .store
             .keyspace(crate::keyspaces::RELATIONSHIPS)
             .map_err(|e| format!("open the relationships keyspace: {e}"))?;
-        let ks = match state.storage_encryption_key {
-            Some(key) => ks.with_encryption(key),
-            None => ks,
-        };
         atm_config.with_relationship_store(Arc::new(
             affinidi_messaging_sdk::PersistentRelationshipStore::new(
                 crate::messaging::tsp_relationship_store::KeyspaceRelationshipKv::new(ks),
