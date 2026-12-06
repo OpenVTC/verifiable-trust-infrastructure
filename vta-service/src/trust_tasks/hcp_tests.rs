@@ -4175,8 +4175,18 @@ async fn hcp_5_4_2_a_redelivery_after_a_hard_delete_returns_no_content() {
     let first = didcomm(&vta, ADMIN, &get).await;
     assert!(first.to_string().contains("Vegetarian"), "get: {first}");
     let again = didcomm(&vta, ADMIN, &get).await;
+    // The replayed response is signed afresh, so its proof's `created` can
+    // tick over a second boundary; everything else is the original.
+    let unsigned = |v: &Value| {
+        let mut v = v.clone();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("proof");
+        }
+        v
+    };
     assert_eq!(
-        again, first,
+        unsigned(&again),
+        unsigned(&first),
         "before the delete a redelivery gets the original"
     );
 
