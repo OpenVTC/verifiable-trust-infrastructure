@@ -66,9 +66,25 @@ use crate::trust_tasks::helpers::{
 /// on either side, so it is bounded well under that.
 pub const MAX_TRANSFER_BYTES: u64 = 64 * 1024 * 1024;
 
+/// The prefix of a transfer's binding row.
+const META_PREFIX: &str = "hcp-transfer:";
+
 /// Where a transfer's binding is kept, beside its bundle record.
 fn meta_key(id: &Uuid) -> String {
-    format!("hcp-transfer:{id}")
+    format!("{META_PREFIX}{id}")
+}
+
+/// The transfer a binding row is about: the id its value names, else (a row
+/// written before the value named it, or one whose value does not decode) the
+/// id decoded from its key. A store hiding its keys cannot give the key back
+/// (`vta_keyspaces::layouts`), so every row written now names its transfer.
+fn meta_row_id(key: &[u8], meta: Option<&TransferMeta>) -> Option<Uuid> {
+    meta.and_then(|m| m.bundle_id).or_else(|| {
+        std::str::from_utf8(key)
+            .ok()
+            .and_then(|k| k.strip_prefix(META_PREFIX))
+            .and_then(|k| Uuid::parse_str(k).ok())
+    })
 }
 
 /// What a transfer moves.
@@ -88,6 +104,10 @@ enum TransferKind {
 /// its staged bytes name. Never a token or a token hash.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TransferMeta {
+    /// The transfer (its bundle) this row binds, as its key names it. Set by
+    /// [`store_meta`]; absent on a row written before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundle_id: Option<Uuid>,
     kind: TransferKind,
     /// The VID that opened the transfer; every later task answers only it.
     owner: String,
@@ -121,10 +141,12 @@ async fn load_meta(state: &AppState, id: &Uuid) -> Result<Option<TransferMeta>, 
 }
 
 async fn store_meta(state: &AppState, id: &Uuid, meta: &TransferMeta) -> Result<(), ChunkedError> {
+    let mut row = meta.clone();
+    row.bundle_id = Some(*id);
     state
         .hcp
         .transfers
-        .insert(meta_key(id), meta)
+        .insert(meta_key(id), &row)
         .await
         .map_err(ChunkedError::App)
 }
@@ -412,6 +434,7 @@ pub(in crate::trust_tasks) async fn handle_export_initiate(
         Err(e) => return chunked_reject(&doc, e),
     };
     let meta = TransferMeta {
+        bundle_id: Some(staged.bundle_id),
         kind: TransferKind::Export,
         owner,
         token_until: token_until(state, presented).await,
@@ -506,6 +529,7 @@ pub(in crate::trust_tasks) async fn handle_import_initiate(
         Err(e) => return chunked_reject(&doc, e),
     };
     let meta = TransferMeta {
+        bundle_id: Some(opened.bundle_id),
         kind: TransferKind::Import,
         owner,
         token_until: token_until(state, presented).await,
@@ -828,6 +852,7 @@ pub(in crate::trust_tasks) async fn handle_import_finalize(
         Err(e) => return chunked_reject(&doc, e),
     };
     let result_meta = TransferMeta {
+        bundle_id: Some(staged.bundle_id),
         kind: TransferKind::Result,
         owner: meta.owner.clone(),
         token_until: meta.token_until,
@@ -899,7 +924,7 @@ pub(in crate::trust_tasks) async fn end_transfers_holding(state: &AppState, entr
     let rows = match state
         .hcp
         .transfers
-        .prefix_iter_raw("hcp-transfer:".to_owned())
+        .prefix_iter_raw(META_PREFIX.to_owned())
         .await
     {
         Ok(rows) => rows,
@@ -915,11 +940,7 @@ pub(in crate::trust_tasks) async fn end_transfers_holding(state: &AppState, entr
         if meta.kind == TransferKind::Import || !meta.entry_ids.iter().any(|e| e == entry_id) {
             continue;
         }
-        let Some(id) = std::str::from_utf8(&key)
-            .ok()
-            .and_then(|k| k.strip_prefix("hcp-transfer:"))
-            .and_then(|k| Uuid::parse_str(k).ok())
-        else {
+        let Some(id) = meta_row_id(&key, Some(&meta)) else {
             continue;
         };
         match backup_transfer::abort(&state.hcp.transfers, &meta.owner, &id).await {
@@ -947,17 +968,14 @@ pub async fn sweep(state: &AppState) {
     let Ok(rows) = state
         .hcp
         .transfers
-        .prefix_keys("hcp-transfer:".to_owned())
+        .prefix_iter_raw(META_PREFIX.to_owned())
         .await
     else {
         return;
     };
-    for key in rows {
-        let Some(id) = std::str::from_utf8(&key)
-            .ok()
-            .and_then(|k| k.strip_prefix("hcp-transfer:"))
-            .and_then(|k| Uuid::parse_str(k).ok())
-        else {
+    for (key, raw) in rows {
+        let meta = serde_json::from_slice::<TransferMeta>(&raw).ok();
+        let Some(id) = meta_row_id(&key, meta.as_ref()) else {
             continue;
         };
         if matches!(
@@ -966,5 +984,49 @@ pub async fn sweep(state: &AppState) {
         ) {
             let _ = state.hcp.transfers.remove(meta_key(&id)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod row_id_tests {
+    use super::*;
+
+    fn meta(bundle_id: Option<Uuid>) -> TransferMeta {
+        TransferMeta {
+            bundle_id,
+            kind: TransferKind::Export,
+            owner: "did:example:keyring".into(),
+            token_until: None,
+            dry_run: None,
+            category_map: None,
+            entry_ids: Vec::new(),
+            finalized: false,
+        }
+    }
+
+    #[test]
+    fn the_transfer_id_is_read_from_the_value_first() {
+        let in_value = Uuid::new_v4();
+        let in_key = Uuid::new_v4();
+        let key = meta_key(&in_key);
+        assert_eq!(
+            meta_row_id(key.as_bytes(), Some(&meta(Some(in_value)))),
+            Some(in_value)
+        );
+    }
+
+    #[test]
+    fn a_row_from_before_the_value_named_its_transfer_falls_back_to_the_key() {
+        let id = Uuid::new_v4();
+        let key = meta_key(&id);
+        // A row written before `bundle_id`, and one whose value does not decode.
+        assert_eq!(meta_row_id(key.as_bytes(), Some(&meta(None))), Some(id));
+        assert_eq!(meta_row_id(key.as_bytes(), None), Some(id));
+        let old: TransferMeta = serde_json::from_value(
+            serde_json::json!({ "kind": "export", "owner": "did:example:k" }),
+        )
+        .unwrap();
+        assert_eq!(old.bundle_id, None);
+        assert_eq!(meta_row_id(b"hcp-transfer:not-a-uuid", None), None);
     }
 }

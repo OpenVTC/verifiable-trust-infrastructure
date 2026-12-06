@@ -1242,6 +1242,11 @@ async fn refuse_unaskable(state: &AppState, origin: &RequestOrigin) -> Result<()
         // The provider refuses a request with neither.
         return Ok(());
     };
+    if !vta_hcp::model::is_key_segment(thread) {
+        // Not a key the holds can be read by: the provider refuses it
+        // (`malformedRequest`), with its audit row.
+        return Ok(());
+    }
     let key = vta_hcp::model::HoldKey {
         thread_id: thread.to_owned(),
         issuer: issuer.clone(),

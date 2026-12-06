@@ -50,9 +50,12 @@ use serde_json::{Value, json};
 
 use crate::ctx::{HcpCtx, ManagementAuthority};
 use crate::entries::{at, entry_json, person_subject_id};
+use crate::entry_ops::ENTRY_ID_NOT_KEY_SAFE;
 use crate::error::{HcpError, NotPermittedCause, OutsideGrantCause};
 use crate::events::{self, ChangeFacts, EventOutcome, HcpEvent, HcpEventKind};
-use crate::model::{ConfirmationRecord, Disposition, EntryId, EntryRecord, EntryStatus};
+use crate::model::{
+    ConfirmationRecord, Disposition, EntryId, EntryRecord, EntryStatus, is_key_segment,
+};
 use crate::store::Read;
 use crate::wire::{
     entries_confirm, entries_hard_delete, entries_restrict_purposes, entries_set_categories,
@@ -116,6 +119,11 @@ async fn current(
 ) -> Result<Read<EntryRecord>, HcpError> {
     if let Err(e) = not_a_context_client(presented, by) {
         return refused(ctx, kind, None, e).await;
+    }
+    // The id becomes a store key segment: refused before any read, and the
+    // refusal's row does not carry it.
+    if !is_key_segment(id.as_str()) {
+        return refused(ctx, kind, None, HcpError::Malformed(ENTRY_ID_NOT_KEY_SAFE)).await;
     }
     let read = match held(ctx, id).await {
         Ok(r) => r,

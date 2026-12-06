@@ -79,6 +79,23 @@ macro_rules! urn_id {
     };
 }
 
+/// Whether `s` may be one segment of a store key: it holds no NUL and no other
+/// ASCII control character (U+0000–U+001F, U+007F).
+///
+/// The HCP keyspaces separate a key's segments with `\0` (`hold:<threadId>\0
+/// <issuer>`, `version:<entryId>\0<n>`, the one store's `hcpver:<ctx>\0<id>\0
+/// <n>`), and a hiding store splits each key at those separators before it
+/// tokenises each segment (`vta_keyspaces::layouts`). A NUL inside a value
+/// would move a segment boundary, so a value received from outside that
+/// becomes a key segment (a `threadId`, an `entryId`, an imported entry's
+/// `id`) is refused at the boundary with `malformedRequest` when this is
+/// false. The other control characters are refused with it: none belongs in an
+/// identifier, and U+001F separates keys elsewhere in the VTA.
+#[must_use]
+pub fn is_key_segment(s: &str) -> bool {
+    !s.bytes().any(|b| b.is_ascii_control())
+}
+
 urn_id!(
     /// A grant's `grantId` (HCP 6.1.5): a URN, minted at issue.
     GrantId

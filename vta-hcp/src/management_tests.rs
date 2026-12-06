@@ -448,3 +448,21 @@ async fn hcp_5_2_5_the_management_client_withdraws_by_id_and_a_repeat_succeeds()
     assert_permission_denied(&err);
     let _ = EntryId::new(AGENT);
 }
+
+/// The Management Client's `entryId` becomes a segment of the entry's store
+/// keys (`version:<entryId>\0<n>`, the one store's `hcpver:<ctx>\0<id>\0<n>`).
+/// The pinned schema already holds it to `urn:uuid:` (so NUL or another
+/// control character never reaches the provider through the generated
+/// payload); `entry_ops::named_id` refuses one again as `malformedRequest`
+/// (its own unit test).
+#[test]
+fn a_control_character_in_the_management_clients_entry_id_never_parses() {
+    for bad in [
+        "urn:uuid:00000000-0000-4000-8000-000000000000\0",
+        "urn:uuid:00000000-0000-4000-8000-00000000000\u{1}",
+    ] {
+        let mut body = json!({ "entryId": bad });
+        body["purpose"] = json!(PURPOSE);
+        assert!(serde_json::from_value::<entries_get_0_3::Payload>(body).is_err());
+    }
+}

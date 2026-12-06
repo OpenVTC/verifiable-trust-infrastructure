@@ -15,7 +15,7 @@ use crate::provider::{
     ConsentAsk, ConsentDecision, ConsentStatus, GrantRequest, GrantRequestOutcome, HcpProvider,
     IssuedGrant,
 };
-use crate::request::{TASK_CONSENT_MODALITY, shown_client_name};
+use crate::request::{TASK_CONSENT_MODALITY, THREAD_ID_NOT_KEY_SAFE, shown_client_name};
 use crate::tests::{
     ADMIN, AGENT, Harness, OTHER, admin_origin, agent_origin, assert_permission_denied,
     request_payload,
@@ -659,4 +659,21 @@ async fn hcp_6_2_2_a_revoked_grant_does_not_renew() {
     .unwrap_err();
     assert!(matches!(err, HcpError::GrantRevoked));
     assert!(wire_code(&err, renew_uri()).ends_with("grantRevoked"));
+}
+
+/// An election names its request by `requestThreadId`, which keys the hold it
+/// reads (`hold:<threadId>\0`): NUL or another control character in it is
+/// `malformedRequest`, before any hold is read.
+#[tokio::test]
+async fn hcp_grants_elect_a_control_character_in_the_request_thread_id_is_malformed() {
+    let h = Harness::new();
+    for thread in ["t-elect\0", "t-elect\u{1}x"] {
+        let err = elect(&h, thread, "persistent", None, Utc::now())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, HcpError::Malformed(m) if m == THREAD_ID_NOT_KEY_SAFE),
+            "{thread:?}: {err:?}"
+        );
+    }
 }

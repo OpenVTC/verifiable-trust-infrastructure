@@ -16,16 +16,22 @@
 //! | `hcp_tokens` | `mgmt:<sha256 hex>` | [`ManagementTokenRecord`] |
 //! | `hcp_tombstones` | `tomb:<grantId>` | [`Tombstone`] |
 //! | `hcp_holds` | `hold:<threadId>\0<issuer>` | [`HoldRecord`] |
-//! | `hcp_holds` | `consent:<task-consent digest>` | the [`HoldKey`] that consent decides |
+//! | `hcp_holds` | `consent:<task-consent digest>` | the [`HoldKey`] that consent decides, and the digest |
 //! | `hcp_entries` | `entry:<entryId>` | [`EntryRecord`], the current version |
 //! | `hcp_entries` | `version:<entryId>\0<version, 20 digits>` | [`EntryRecord`], a version a revision replaced |
-//! | `hcp_entries` | `erased:<entryId>` | when a hard delete erased it (HCP 5.4.2); no content |
+//! | `hcp_entries` | `erased:<entryId>` | the entry id, and when a hard delete erased it (HCP 5.4.2); no content |
 //! | `hcp_directives` | `directive:<directiveId>` | [`DirectiveRecord`] |
 //! | `hcp_directives` | `rule:<ruleId>` | [`RuleRecord`] |
 //! | `hcp_directives` | `ctxsrc:setting` | [`ContextSourcesRecord`], the person's HCP context sources |
 //! | `hcp_notices` | `notice:<noticeId>` | [`NoticeRecord`] |
 //! | `hcp_audit_index` | see [`crate::events`] | index rows |
 //! | `hcp_settings` | `management-client` | [`ManagementClientRecord`] |
+//!
+//! Every value written names what its key does (a `consent:` row's digest, an
+//! `erased:` marker's entry id), so a reader takes the id from the value and
+//! never needs to decode it from a key, which a store hiding its keys cannot
+//! give back (`vta_keyspaces::layouts`). A row written before the value named
+//! it falls back to decoding its key.
 //!
 //! A tombstone is written with `insert_if_absent` and never removed: the first
 //! revocation's time stands, and a repeat revoke finds it (`hcp/grants/revoke`,
@@ -78,6 +84,18 @@ fn hold_key(key: &HoldKey) -> String {
 fn consent_key(digest: &str) -> String {
     format!("consent:{digest}")
 }
+
+/// A `consent:` row's value: the hold the consent decides, with the digest
+/// that keys the row beside its fields. A row written before the digest was
+/// recorded is a bare [`HoldKey`] and reads with `digest` absent; it keeps
+/// reading as one, so an older reader still reads a new row.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ConsentRow {
+    #[serde(flatten)]
+    key: HoldKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
+}
 fn fetched_key(key: &HoldKey) -> String {
     format!("fetched:{}\0{}", key.thread_id, key.issuer)
 }
@@ -92,6 +110,37 @@ fn version_prefix(id: &EntryId) -> String {
 pub const ERASED_PREFIX: &str = "erased:";
 fn erased_key(id: &EntryId) -> String {
     format!("{ERASED_PREFIX}{id}")
+}
+
+/// An `erased:` marker's value: the erased entry's id and when it was erased;
+/// never content. A marker written before the id was recorded is a bare
+/// timestamp, and its id is decoded from its key.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ErasedRow {
+    id: EntryId,
+    at: DateTime<Utc>,
+}
+
+impl ErasedRow {
+    fn now(id: &EntryId) -> Self {
+        Self {
+            id: id.clone(),
+            at: Utc::now(),
+        }
+    }
+}
+
+/// The entry id an `erased:` row names: its value's, else (a row from before
+/// the value named it, or one that does not decode) its key's.
+fn erased_row_id(key: &[u8], raw: Option<&[u8]>) -> Option<EntryId> {
+    raw.and_then(|v| serde_json::from_slice::<ErasedRow>(v).ok())
+        .map(|row| row.id)
+        .or_else(|| {
+            std::str::from_utf8(key)
+                .ok()
+                .and_then(|k| k.strip_prefix(ERASED_PREFIX))
+                .map(EntryId::new)
+        })
 }
 fn version_key(id: &EntryId, version: u64) -> String {
     format!("{}{version:020}", version_prefix(id))
@@ -639,12 +688,20 @@ impl HcpStores {
     /// decides, so the person's decision can be delivered to it (A3). Kept
     /// beside the holds, and excluded from backup with them.
     pub async fn put_consent_hold(&self, digest: &str, key: &HoldKey) -> Result<(), HcpError> {
-        Ok(self.holds.insert(consent_key(digest), key).await?)
+        let row = ConsentRow {
+            key: key.clone(),
+            digest: Some(digest.to_owned()),
+        };
+        Ok(self.holds.insert(consent_key(digest), &row).await?)
     }
 
     /// The hold the task-consent request keyed by `digest` decides.
     pub async fn consent_hold(&self, digest: &str) -> Result<Option<HoldKey>, HcpError> {
-        Ok(self.holds.get(consent_key(digest)).await?)
+        Ok(self
+            .holds
+            .get::<ConsentRow>(consent_key(digest))
+            .await?
+            .map(|row| row.key))
     }
 
     /// Every hold, whatever its thread or state.
@@ -658,17 +715,21 @@ impl HcpStores {
     }
 
     /// Every `consent:` row: the task-consent digest and the hold it decides.
+    /// The digest is the value's; a row from before the value named it falls
+    /// back to its key.
     pub async fn consent_holds(&self) -> Result<Vec<(String, HoldKey)>, HcpError> {
         let rows = self.holds.prefix_iter_raw("consent:".to_owned()).await?;
         rows.into_iter()
             .map(|(k, v)| {
-                let digest = String::from_utf8_lossy(&k)
-                    .strip_prefix("consent:")
-                    .unwrap_or_default()
-                    .to_owned();
-                serde_json::from_slice(&v)
-                    .map(|key| (digest, key))
-                    .map_err(|e| HcpError::Internal(format!("corrupt consent: row: {e}")))
+                let row: ConsentRow = serde_json::from_slice(&v)
+                    .map_err(|e| HcpError::Internal(format!("corrupt consent: row: {e}")))?;
+                let digest = row.digest.unwrap_or_else(|| {
+                    String::from_utf8_lossy(&k)
+                        .strip_prefix("consent:")
+                        .unwrap_or_default()
+                        .to_owned()
+                });
+                Ok((digest, row.key))
             })
             .collect()
     }
@@ -867,7 +928,7 @@ impl HcpStores {
             batch.remove(key);
         }
         // In the same batch: an entry is never gone without its marker.
-        batch.insert(erased_key(id), &chrono::Utc::now())?;
+        batch.insert(erased_key(id), &ErasedRow::now(id))?;
         Ok(self.entries.apply_batch(batch).await?.is_applied())
     }
 
@@ -882,24 +943,28 @@ impl HcpStores {
     }
 
     /// The ids of every entry a hard delete erased in this store, read from
-    /// the markers' keys (the keys are never encrypted, so this reads a store
-    /// sealed under another key too).
+    /// the markers' values; a marker from before the value named its entry
+    /// falls back to its key. Where the values cannot be read at all (a store
+    /// sealed under another storage key, before a restore), every id comes
+    /// from the keys.
     pub async fn erased_ids(&self) -> Result<Vec<EntryId>, HcpError> {
         if let Some(b) = &self.backend {
             return b.erased_ids().await;
         }
-        Ok(self
-            .entries
-            .prefix_keys(ERASED_PREFIX)
-            .await?
-            .into_iter()
-            .filter_map(|k| {
-                std::str::from_utf8(&k)
-                    .ok()
-                    .and_then(|k| k.strip_prefix(ERASED_PREFIX))
-                    .map(EntryId::new)
-            })
-            .collect())
+        let ids = match self.entries.prefix_iter_raw(ERASED_PREFIX).await {
+            Ok(rows) => rows
+                .iter()
+                .filter_map(|(k, v)| erased_row_id(k, Some(v)))
+                .collect(),
+            Err(_) => self
+                .entries
+                .prefix_keys(ERASED_PREFIX)
+                .await?
+                .iter()
+                .filter_map(|k| erased_row_id(k, None))
+                .collect(),
+        };
+        Ok(ids)
     }
 
     /// After a restore (hcp.md §10): erase again every entry in `ids`, every
@@ -920,7 +985,7 @@ impl HcpStores {
                 batch.remove(key.clone());
             }
             if self.entries.get_raw(erased_key(id)).await?.is_none() {
-                batch.insert(erased_key(id), &chrono::Utc::now())?;
+                batch.insert(erased_key(id), &ErasedRow::now(id))?;
             }
             self.entries.apply_batch(batch).await?;
             if held || !versions.is_empty() {
@@ -1044,5 +1109,131 @@ impl HcpStores {
                 .insert_if_absent(MANAGEMENT_CLIENT_KEY.to_owned(), new)
                 .await?),
         }
+    }
+}
+
+/// The rows whose key alone named an id now name it in the value too; rows
+/// written before still read (`vta_keyspaces::layouts`: a store hiding its
+/// keys cannot give an id back from the key).
+#[cfg(test)]
+mod value_named_ids {
+    use super::*;
+    use crate::tests::Harness;
+
+    fn hold_key(thread: &str) -> HoldKey {
+        HoldKey {
+            thread_id: thread.to_owned(),
+            issuer: Vid::new("did:example:agent"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_erased_marker_names_its_entry_in_the_value() {
+        let h = Harness::new();
+        let id = EntryId::new("urn:uuid:00000000-0000-4000-8000-0000000000e1");
+        h.stores
+            .erase_restored(std::slice::from_ref(&id))
+            .await
+            .unwrap();
+        let raw = h.stores.entries.get_raw(erased_key(&id)).await.unwrap();
+        let row: ErasedRow = serde_json::from_slice(&raw.unwrap()).unwrap();
+        assert_eq!(row.id, id);
+        assert_eq!(h.stores.erased_ids().await.unwrap(), vec![id]);
+    }
+
+    #[tokio::test]
+    async fn the_erased_markers_id_is_read_from_the_value_not_the_key() {
+        let h = Harness::new();
+        let id = EntryId::new("urn:uuid:00000000-0000-4000-8000-0000000000e2");
+        // A key that says something else: the value is what is read.
+        h.stores
+            .entries
+            .insert(format!("{ERASED_PREFIX}rekeyed"), &ErasedRow::now(&id))
+            .await
+            .unwrap();
+        assert_eq!(h.stores.erased_ids().await.unwrap(), vec![id]);
+    }
+
+    #[tokio::test]
+    async fn an_erased_marker_from_before_the_value_named_its_entry_still_reads() {
+        let h = Harness::new();
+        let id = EntryId::new("urn:uuid:00000000-0000-4000-8000-0000000000e3");
+        // The old format: a bare timestamp, the id only in the key.
+        h.stores
+            .entries
+            .insert(erased_key(&id), &Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(h.stores.erased_ids().await.unwrap(), vec![id.clone()]);
+        assert!(h.stores.is_erased(&id).await.unwrap());
+        // A restore's pass keeps the old marker as it is and still erases.
+        assert_eq!(
+            h.stores
+                .erase_restored(std::slice::from_ref(&id))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(h.stores.erased_ids().await.unwrap(), vec![id]);
+    }
+
+    #[tokio::test]
+    async fn a_new_consent_row_names_its_digest_in_the_value() {
+        let h = Harness::new();
+        let key = hold_key("t-consent-new");
+        h.stores.put_consent_hold("d-new", &key).await.unwrap();
+        let raw = h.stores.holds.get_raw(consent_key("d-new")).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&raw.unwrap()).unwrap();
+        assert_eq!(v["digest"], "d-new");
+        // Still a HoldKey to a reader that knows nothing of the digest.
+        let bare: HoldKey = serde_json::from_value(v).unwrap();
+        assert_eq!(bare, key);
+        assert_eq!(
+            h.stores.consent_hold("d-new").await.unwrap(),
+            Some(key.clone())
+        );
+        assert_eq!(
+            h.stores.consent_holds().await.unwrap(),
+            vec![("d-new".to_owned(), key)]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_consent_rows_digest_is_read_from_the_value_not_the_key() {
+        let h = Harness::new();
+        let key = hold_key("t-consent-value");
+        let row = ConsentRow {
+            key: key.clone(),
+            digest: Some("d-value".into()),
+        };
+        h.stores
+            .holds
+            .insert("consent:rekeyed", &row)
+            .await
+            .unwrap();
+        assert_eq!(
+            h.stores.consent_holds().await.unwrap(),
+            vec![("d-value".to_owned(), key)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_consent_row_from_before_the_value_named_its_digest_still_reads() {
+        let h = Harness::new();
+        let key = hold_key("t-consent-old");
+        // The old format: a bare HoldKey, the digest only in the key.
+        h.stores
+            .holds
+            .insert(consent_key("d-old"), &key)
+            .await
+            .unwrap();
+        assert_eq!(
+            h.stores.consent_hold("d-old").await.unwrap(),
+            Some(key.clone())
+        );
+        assert_eq!(
+            h.stores.consent_holds().await.unwrap(),
+            vec![("d-old".to_owned(), key)]
+        );
     }
 }
