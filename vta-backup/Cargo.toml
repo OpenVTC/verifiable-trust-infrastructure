@@ -53,6 +53,9 @@ async-trait = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# `Store::restarted`: a restore's "next boot" seals the same database under the
+# key the restored seed yields.
+vti-common = { path = "../vti-common", features = ["test-support"] }
 # The HCP records, for the round trip that keeps tombstones and drops token
 # hashes (HCP V0 task A2). A dev-dependency only: it is no edge in the layers.
 vta-hcp = { path = "../vta-hcp" }

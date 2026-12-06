@@ -37,10 +37,21 @@ fn storage_key_for(env: BackupEnvironment, seed: &[u8]) -> Option<[u8; 32]> {
     }
 }
 
+/// The store as a deployment booted on `seed` sees it: the test store's
+/// database, sealed under the storage key that seed yields (a plain store is
+/// not sealed). Each call is a fresh "boot", so a restore that brings another
+/// seed is sealed under that seed's key.
 fn target_for<'a>(ts: &'a TestStore, env: BackupEnvironment, seed: &[u8]) -> BackupTarget<'a> {
+    let store = ts.store.restarted();
+    if let Some(key) = storage_key_for(env, seed) {
+        store
+            .seal(key, &[vta_keyspaces::BOOTSTRAP])
+            .expect("seal the test store");
+    }
     BackupTarget {
-        store: &ts.store,
-        storage_key: storage_key_for(env, seed),
+        // Leaked so the target can borrow it for the test's lifetime, as a
+        // booted VTA's target borrows the store it runs on.
+        store: Box::leak(Box::new(store)),
         environment: env,
     }
 }
@@ -429,11 +440,13 @@ async fn a_restore_into_a_hardened_vta_is_sealed_under_the_restored_seed() {
     let (after, config, applied) =
         restore_into(&target, BackupEnvironment::Hardened, payload, None, false).await;
 
-    assert_eq!(
-        after.storage_key,
-        storage_key_for(BackupEnvironment::Hardened, &SOURCE_SEED),
-        "the next boot derives its storage key from the restored seed"
-    );
+    after
+        .store
+        .seal(
+            storage_key_for(BackupEnvironment::Hardened, &SOURCE_SEED).unwrap(),
+            &[vta_keyspaces::BOOTSTRAP],
+        )
+        .expect("the next boot derives its storage key from the restored seed");
     let keys = after.keyspace(vta_keyspaces::KEYS).unwrap();
     assert_eq!(
         get(&keys, restore::HARDENED_JWT_KEY).await,
