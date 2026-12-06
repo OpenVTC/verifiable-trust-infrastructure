@@ -299,6 +299,59 @@ async fn load_leaves(records: &KeyspaceHandle, room_id: &str) -> Result<Vec<Leaf
     Ok(out)
 }
 
+/// How many times [`load_leaves_consistent`] rescans a room that keeps changing
+/// under it before giving up. Callers that hold the room's record lock never
+/// rescan; this bounds the work of one that does not.
+const CONSISTENT_SCAN_ATTEMPTS: usize = 8;
+
+/// The room's leaf rows as they stood at one moment, with the head row read at
+/// that moment (VTI-B158).
+///
+/// The store offers no snapshot scan, and a plain prefix scan can straddle a
+/// write: a root over leaves from two moments is one no member could ever
+/// reproduce, and reads as the host equivocating. The head row is the room's
+/// sequence lock: every write replaces it in the same atomic batch as its leaf
+/// rows (`stale` with a fresh nonce, never equal to an earlier marker; a cached
+/// head is only written over the marker it was computed after, and versions
+/// only grow, so a `Fresh` row is never repeated either). So if the head row
+/// reads byte-for-byte the same after the scan as before it, no write committed
+/// in between and the scan saw exactly that state. A changed row means the scan
+/// may be torn: rescan against the new row, a bounded number of times.
+///
+/// Hosts also hold the room's record lock while computing an answer's head
+/// ([`crate::blobs::BlobHost::read_snapshot`]), under which the first scan
+/// always validates; this check is what keeps the storage API honest for a
+/// caller that does not.
+async fn load_leaves_consistent(
+    records: &KeyspaceHandle,
+    room_id: &str,
+    mut raw: Vec<u8>,
+    mut row: HeadRow,
+) -> Result<(Vec<u8>, HeadRow, Vec<Leaf>), AppError> {
+    for _ in 0..CONSISTENT_SCAN_ATTEMPTS {
+        let leaves = load_leaves(records, room_id).await?;
+        let after = match records.get_raw(head_key(room_id)).await? {
+            Some(after) => after,
+            // Dropped for a rebuild ([`forget`]) mid-scan: rebuild, then rescan.
+            None => {
+                ensure(records, room_id).await?;
+                records
+                    .get_raw(head_key(room_id))
+                    .await?
+                    .ok_or_else(|| internal(room_id, "the head row went while it was read"))?
+            }
+        };
+        if after == raw {
+            return Ok((raw, row, leaves));
+        }
+        row = serde_json::from_slice(&after).map_err(|e| internal(room_id, e))?;
+        raw = after;
+    }
+    Err(AppError::Conflict(format!(
+        "record index of `{room_id}`: the room kept changing while its head was computed; retry"
+    )))
+}
+
 /// The head over `leaves`, and the trace for `key` if it is one of them — computed off
 /// the async executor, since a large room is a lot of node hashes.
 async fn compute(
@@ -351,7 +404,7 @@ pub(super) async fn head(
             None,
         ));
     }
-    let leaves = load_leaves(records, room_id).await?;
+    let (raw, row, leaves) = load_leaves_consistent(records, room_id, raw, row).await?;
     let (head, trace) = compute(leaves, key.map(str::to_string)).await?;
     if matches!(row, HeadRow::Stale { .. }) {
         // Cached only over the marker this read saw: a write since has replaced it, and

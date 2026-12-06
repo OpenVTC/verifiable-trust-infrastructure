@@ -1653,6 +1653,14 @@ pub async fn list_records_bounded(
 /// a head is cached only over the marker it was computed after, and a write in between
 /// leaves it uncached. The commitment is byte-for-byte [`crate::merkle::tree_head`] over
 /// the records.
+///
+/// # One state, with or without the caller's lock
+///
+/// The leaf scan is validated against the head row, which every write replaces in
+/// the same batch: a scan a write landed in is redone, so the root is always over
+/// one state of the room even for a caller that does not hold the record lock
+/// (VTI-B158). Hosts still hold it ([`crate::blobs::BlobHost::read_snapshot`]), so
+/// the root also matches the records they answer with.
 pub async fn tree_head(
     records: &KeyspaceHandle,
     room_id: &str,
@@ -2061,6 +2069,73 @@ mod tests {
             created_at: None,
             created_by: None,
             body_stored_at: None,
+        }
+    }
+
+    /// VTI-B158: a head computed with no record lock while records are written is
+    /// still over one state of the room. Keys land out of key order, so a torn scan
+    /// (a later key seen, an earlier one missed) gives a root no prefix of the
+    /// writes has; every head read must equal the reference head for its count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn vti_b158_an_unlocked_head_during_writes_is_over_one_state() {
+        const N: u64 = 64;
+        let key = |i: u64| format!("k{:03}", (i * 37) % N);
+
+        // The heads each prefix of the writes commits to, from a quiet store.
+        let (_rd, ref_rooms, ref_rec) = open().await;
+        create_room(&ref_rooms, &room("r1", Visibility::Open))
+            .await
+            .unwrap();
+        let mut expected = std::collections::HashMap::new();
+        expected.insert(0u64, tree_head(&ref_rec, "r1").await.unwrap());
+        for i in 0..N {
+            put_record(&ref_rooms, &ref_rec, "r1", open_record(&key(i)), None, i)
+                .await
+                .unwrap();
+            let head = tree_head(&ref_rec, "r1").await.unwrap();
+            expected.insert(head.record_count, head);
+        }
+
+        let (_d, rooms, rec) = open().await;
+        create_room(&rooms, &room("r1", Visibility::Open))
+            .await
+            .unwrap();
+        let writer = {
+            let (rooms, rec) = (rooms.clone(), rec.clone());
+            tokio::spawn(async move {
+                for i in 0..N {
+                    put_record(&rooms, &rec, "r1", open_record(&key(i)), None, i)
+                        .await
+                        .unwrap();
+                }
+            })
+        };
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let (rec, expected) = (rec.clone(), expected.clone());
+            readers.push(tokio::spawn(async move {
+                loop {
+                    let head = match tree_head_with_trace(&rec, "r1", "k000").await {
+                        Ok((head, _)) => head,
+                        // Gave up after the bounded rescans: allowed, never a wrong root.
+                        Err(AppError::Conflict(_)) => continue,
+                        Err(e) => panic!("{e}"),
+                    };
+                    assert_eq!(
+                        Some(&head),
+                        expected.get(&head.record_count),
+                        "a head over {} records is not the one that state commits to",
+                        head.record_count
+                    );
+                    if head.record_count == N {
+                        break;
+                    }
+                }
+            }));
+        }
+        writer.await.unwrap();
+        for r in readers {
+            r.await.unwrap();
         }
     }
 

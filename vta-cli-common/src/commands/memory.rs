@@ -168,6 +168,12 @@ pub async fn cmd_memory_forget(
 /// another writer changed after the operator confirmed is not wiped with it:
 /// the `versionConflict` stops the wipe and says where.
 ///
+/// Items written *after* the list are wiped too: the context is re-listed
+/// after each pass until it comes back empty, for at most [`WIPE_PASSES`]
+/// passes. A context still holding items after the last one fails the wipe
+/// and names them, so a concurrent writer is never hidden behind a success
+/// line (VTI-B029).
+///
 /// The confirmation is where the operator consents to a destructive op;
 /// `--yes` is the only thing allowed to stand in for it. `--json` selects an
 /// output format, not consent — so with neither a prompt (JSON mode) nor
@@ -214,21 +220,39 @@ pub async fn cmd_memory_wipe(
     // Not atomic: on a mid-loop failure, name what did delete before surfacing
     // the error. Re-running `wipe` is safe and finishes the job — but only if
     // the operator can see where it stopped.
+    //
+    // Nor is the list a snapshot: an item written after it is not in it. So
+    // after each pass the context is listed again and whatever arrived is
+    // wiped too, until a list comes back empty — bounded, so a writer that
+    // never stops cannot keep the wipe running forever. Anything still there
+    // after the last pass is named and the wipe fails, rather than reporting
+    // a context wiped that is not (VTI-B029).
     let mut wiped: Vec<String> = Vec::with_capacity(items.len());
-    for item in &items {
-        if let Err(e) = client
-            .memory_delete_versioned(context, &item.key, Some(item.version))
-            .await
-        {
-            return Err(format!(
-                "wiped {} of {} before failing on '{}': {e}",
-                wiped.len(),
-                items.len(),
-                item.key,
-            )
-            .into());
+    let mut pending = items;
+    for pass in 1..=WIPE_PASSES {
+        let attempted = wiped.len() + pending.len();
+        for item in &pending {
+            if let Err(e) = client
+                .memory_delete_versioned(context, &item.key, Some(item.version))
+                .await
+            {
+                return Err(format!(
+                    "wiped {} of {} before failing on '{}': {e}",
+                    wiped.len(),
+                    attempted,
+                    sanitize_display_bounded(&item.key, MAX_KEY_DISPLAY_CHARS),
+                )
+                .into());
+            }
+            wiped.push(item.key.clone());
         }
-        wiped.push(item.key.clone());
+        pending = list_items(client, context, None).await?;
+        if pending.is_empty() {
+            break;
+        }
+        if pass == WIPE_PASSES {
+            return Err(survivors_error(context, wiped.len(), &pending).into());
+        }
     }
 
     if is_json_output() {
@@ -240,6 +264,46 @@ pub async fn cmd_memory_wipe(
         count_memories(wiped.len())
     );
     Ok(())
+}
+
+/// Delete passes `wipe` makes before giving up on a context that keeps being
+/// written to: the confirmed list, then re-lists for what arrived meanwhile.
+const WIPE_PASSES: usize = 4;
+
+/// How many surviving keys a failed `wipe` names; the count covers the rest.
+const MAX_SURVIVORS_NAMED: usize = 10;
+
+/// How much of one key an error message shows.
+const MAX_KEY_DISPLAY_CHARS: usize = 128;
+
+/// The error for a `wipe` that ended with items still in the context: written
+/// by someone else while it ran, faster than it could delete them. Keys are
+/// caller-written, so they are escaped and bounded (as `recall` does).
+fn survivors_error(context: &str, wiped: usize, survivors: &[Item]) -> String {
+    let mut named: Vec<String> = survivors
+        .iter()
+        .take(MAX_SURVIVORS_NAMED)
+        .map(|i| {
+            format!(
+                "'{}'",
+                sanitize_display_bounded(&i.key, MAX_KEY_DISPLAY_CHARS)
+            )
+        })
+        .collect();
+    if survivors.len() > MAX_SURVIVORS_NAMED {
+        named.push(format!(
+            "and {} more",
+            survivors.len() - MAX_SURVIVORS_NAMED
+        ));
+    }
+    format!(
+        "wiped {} but context '{}' is not empty: {} written during the wipe survived \
+         {WIPE_PASSES} passes: {}",
+        count_memories(wiped),
+        sanitize_display_bounded(context, MAX_KEY_DISPLAY_CHARS),
+        count_memories(survivors.len()),
+        named.join(", ")
+    )
 }
 
 /// Every live item in a context, every page, typed-decoded. Decoding into the
@@ -408,6 +472,26 @@ mod tests {
                                      "deleted": false, "updatedAt": "2026-11-09T00:00:00Z" } ],
                         "highWatermark": 1 });
         assert!(decode_page(v).is_err());
+    }
+
+    /// VTI-B029: a wipe that could not empty the context names what survived,
+    /// escaped and bounded, instead of reporting the context wiped.
+    #[test]
+    fn vti_b029_survivors_are_named_not_hidden() {
+        let item = |key: &str| Item {
+            key: key.into(),
+            value: String::new(),
+            version: 1,
+        };
+        let one = survivors_error("ctx", 3, &[item("late\x1b[2Jkey")]);
+        assert!(one.contains("wiped 3 memories"), "{one}");
+        assert!(one.contains("1 memory written during the wipe"), "{one}");
+        assert!(!one.contains('\x1b'), "keys are escaped: {one}");
+
+        let many: Vec<Item> = (0..13).map(|i| item(&format!("k{i}"))).collect();
+        let msg = survivors_error("ctx", 0, &many);
+        assert!(msg.contains("'k9'") && !msg.contains("'k10'"), "{msg}");
+        assert!(msg.contains("and 3 more"), "{msg}");
     }
 
     #[test]

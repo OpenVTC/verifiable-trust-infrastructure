@@ -255,8 +255,13 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // ── Password vault ──────────────────────────────────────────────────
     (trust_tasks::TASK_VAULT_LIST_0_4, ReadOnly),
     (trust_tasks::TASK_VAULT_GET_0_3, ReadOnly),
-    // Upsert is addressed by entry id — a repeat writes the same value.
-    (trust_tasks::TASK_VAULT_UPSERT_0_4, RetrySafe),
+    // `Keyed`, not `RetrySafe` (VTI-B062). A repeat is not harmless: without
+    // an `id` it creates a second entry, and with one it writes the caller's
+    // old value back over any update another writer made in between — a lost
+    // update nothing detects. Dedup on the idempotency key replays the first
+    // answer instead; a caller wanting the write itself to be safe against
+    // concurrent writers passes `expectedVersion`, which upsert already honours.
+    (trust_tasks::TASK_VAULT_UPSERT_0_4, Keyed),
     (trust_tasks::TASK_VAULT_DELETE_0_1, RetrySafe),
     (trust_tasks::TASK_VAULT_ARCHIVE_0_1, RetrySafe),
     (trust_tasks::TASK_VAULT_UNARCHIVE_0_1, RetrySafe),
