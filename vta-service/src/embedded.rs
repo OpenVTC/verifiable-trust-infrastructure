@@ -23,8 +23,6 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::AppConfig;
@@ -253,6 +251,7 @@ async fn prepare_boot(
         .await
         .map_err(|e| AppError::Internal(format!("hardened boot: {e}")))?;
     store.persist().await?;
-    config.auth.jwt_signing_key = Some(BASE64.encode(boot.jwt_key));
+    // The session-token key stays in the encrypted KEYS row, where `server`
+    // reads it: config never holds it.
     Ok(Some(boot.storage_key))
 }

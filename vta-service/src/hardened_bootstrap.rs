@@ -376,15 +376,11 @@ pub struct HardenedBootSecrets {
     /// AES-256-GCM storage-encryption key — pass to `server::run` as
     /// `storage_encryption_key`.
     pub storage_key: [u8; 32],
-    /// Random JWT signing key — encode to base64 and inject into
-    /// `config.auth.jwt_signing_key` in memory.
-    pub jwt_key: [u8; 32],
 }
 
 impl Drop for HardenedBootSecrets {
     fn drop(&mut self) {
         self.storage_key.zeroize();
-        self.jwt_key.zeroize();
     }
 }
 
@@ -399,9 +395,9 @@ impl Drop for HardenedBootSecrets {
 ///    through an *encrypted* handle on the `KEYS` keyspace — against an
 ///    unmigrated store that read would fail on the first legacy row.
 /// 3. Load (or generate, or carry over from the legacy layout) the JWT signing
-///    key.
+///    key into the encrypted `KEYS` row, where `server` reads it.
 ///
-/// Returns [`HardenedBootSecrets`], whose `Drop` zeroizes both keys.
+/// Returns [`HardenedBootSecrets`], whose `Drop` zeroizes the storage key.
 pub async fn load_boot_secrets(
     config: &crate::config::AppConfig,
     seed_store: &dyn crate::keys::seed_store::SeedStore,
@@ -446,9 +442,12 @@ pub async fn load_boot_secrets(
         .flatten()
         .is_some();
 
-    let jwt_key = load_or_generate_jwt_key(&keys_ks, &bootstrap_ks, &storage_key)
+    // Established here, read by `server` from the row: the key itself is not
+    // handed back, so no caller can park it in config (design note §5.8.4).
+    let mut jwt_key = load_or_generate_jwt_key(&keys_ks, &bootstrap_ks, &storage_key)
         .await
         .map_err(|e| format!("{e}"))?;
+    jwt_key.zeroize();
 
     if existed {
         tracing::info!("hardened: JWT signing key loaded from the encrypted KEYS keyspace");
@@ -459,10 +458,7 @@ pub async fn load_boot_secrets(
         );
     }
 
-    Ok(HardenedBootSecrets {
-        storage_key,
-        jwt_key,
-    })
+    Ok(HardenedBootSecrets { storage_key })
 }
 
 #[cfg(test)]
