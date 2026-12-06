@@ -522,6 +522,21 @@ enum Step {
     Conflict,
 }
 
+/// Build a future in this function's frame, not the caller's, and put it on
+/// the heap: vta-service's `boxed_task` (Keyring VTI-08). In a debug build
+/// every inline await of a large future takes a stack slot of that size in its
+/// caller's frame, and a grant request runs under the whole dispatch spine;
+/// [`request_grant`] and [`resubmission`] await the largest futures here.
+#[inline(never)]
+fn boxed<'a, T, F>(
+    make: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>
+where
+    F: std::future::Future<Output = T> + Send + 'a,
+{
+    Box::pin(make())
+}
+
 /// End the hold `read` with `end` and refuse with `cause`, if it is unchanged
 /// since it was read. The hold stays, so every later resubmission on the
 /// thread gets the same answer.
@@ -658,8 +673,8 @@ pub async fn request_grant(
 
     for _ in 0..CAS_ATTEMPTS {
         let step = match stores.hold_for_update(&key).await? {
-            None => first_submission(ctx, &key, &request).await?,
-            Some(read) => resubmission(ctx, &read, &request).await?,
+            None => boxed(|| first_submission(ctx, &key, &request)).await?,
+            Some(read) => boxed(|| resubmission(ctx, &read, &request)).await?,
         };
         if let Step::Answer(answer) = step {
             return answer;
@@ -755,11 +770,13 @@ async fn resubmission(
     match hold.state.clone() {
         HoldState::Pending => match &request.consent {
             ConsentStatus::Approved(evidence) if hold.asks_persistence() => {
-                await_election(ctx, read, evidence.clone()).await
+                boxed(|| await_election(ctx, read, evidence.clone())).await
             }
-            ConsentStatus::Approved(evidence) => issue(ctx, read, evidence.clone(), None).await,
+            ConsentStatus::Approved(evidence) => {
+                boxed(|| issue(ctx, read, evidence.clone(), None)).await
+            }
             ConsentStatus::Declined => {
-                end(ctx, read, HoldEnd::Declined, NotPermittedCause::Declined).await
+                boxed(|| end(ctx, read, HoldEnd::Declined, NotPermittedCause::Declined)).await
             }
             // A consent record no longer pending while the hold is still live
             // is not a lapse: another resubmission took the approval and is
@@ -769,10 +786,10 @@ async fn resubmission(
                 Ok(Step::Answer(Ok(held(policy, None))))
             }
             ConsentStatus::Expired => {
-                end(ctx, read, HoldEnd::TimedOut, NotPermittedCause::HoldExpired).await
+                boxed(|| end(ctx, read, HoldEnd::TimedOut, NotPermittedCause::HoldExpired)).await
             }
             _ if ctx.now() >= hold.expires_at => {
-                end(ctx, read, HoldEnd::TimedOut, NotPermittedCause::HoldExpired).await
+                boxed(|| end(ctx, read, HoldEnd::TimedOut, NotPermittedCause::HoldExpired)).await
             }
             ConsentStatus::NotRaised => {
                 let registration = stores.client(issuer).await?;
@@ -785,14 +802,15 @@ async fn resubmission(
         // person elects or `electBy` passes, when it is issued temporary.
         HoldState::AwaitingElection { evidence } => {
             if hold.elect_by.is_none_or(|e| ctx.now() >= e) {
-                issue(ctx, read, evidence, Some(no_election())).await
+                boxed(|| issue(ctx, read, evidence, Some(no_election()))).await
             } else {
                 Ok(Step::Answer(Ok(held_until(policy, None, hold.elect_by))))
             }
         }
         HoldState::Approved { grant_id } => {
             let Some(record) = stores.grant(&grant_id).await? else {
-                return end(ctx, read, HoldEnd::Closed, NotPermittedCause::ThreadEnded).await;
+                return boxed(|| end(ctx, read, HoldEnd::Closed, NotPermittedCause::ThreadEnded))
+                    .await;
             };
             let window_end = record.first_response_at + std_to_chrono(policy.resubmit_window);
             // A persistent grant has no `expiresAt`, and is not ended by it.
@@ -800,7 +818,8 @@ async fn resubmission(
                 || ctx.now() >= window_end
                 || record.expires_at().is_some_and(|e| ctx.now() >= e);
             if ended {
-                return end(ctx, read, HoldEnd::Closed, NotPermittedCause::ThreadEnded).await;
+                return boxed(|| end(ctx, read, HoldEnd::Closed, NotPermittedCause::ThreadEnded))
+                    .await;
             }
             // The same grant, a newly minted token, no second `grant.issued`.
             Ok(Step::Answer(Ok(GrantRequestOutcome::Issued(Box::new(
