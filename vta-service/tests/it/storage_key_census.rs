@@ -209,7 +209,7 @@ fn every_allowed_entry_states_a_reason() {
 }
 
 /// Source with `#[cfg(test)]` modules removed.
-fn production_part(text: &str) -> String {
+pub(crate) fn production_part(text: &str) -> String {
     let mut out = String::new();
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
@@ -244,14 +244,14 @@ fn production_part(text: &str) -> String {
 }
 
 /// Occurrences of `pattern` outside `//` comments.
-fn count_calls(text: &str, pattern: &str) -> usize {
+pub(crate) fn count_calls(text: &str, pattern: &str) -> usize {
     text.lines()
         .map(|l| l.split("//").next().unwrap_or(""))
         .map(|code| code.matches(pattern).count())
         .sum()
 }
 
-fn rust_files(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn rust_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();

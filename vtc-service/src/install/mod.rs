@@ -100,7 +100,7 @@ pub async fn write_invite_entry(
 /// `AclBreakGlassWritten` row when it next starts. Call it in the same store
 /// session as the write, before `persist`.
 pub async fn record_offline_acl_write(
-    store: &vti_common::store::Store,
+    store: &impl crate::store::at_rest::OpenKeyspace,
     command: &str,
     action: &str,
     did: &str,

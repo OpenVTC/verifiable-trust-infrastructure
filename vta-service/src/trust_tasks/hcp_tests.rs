@@ -6146,3 +6146,161 @@ async fn hcp_one_store_create_with_no_source_is_permission_denied() {
             .is_empty()
     );
 }
+
+// ---- VC Evidence through the one store (hcp-memory-one-store.md §10 item 12)
+
+/// The agent's grant on `thread`, with the person's pairwise `subject.id`
+/// under it (a content credential is about that subject, HCP 14.2).
+async fn grant_with_subject(vta: &Vta, thread: &str) -> (String, String) {
+    let (_, decided) = hold_and_decide(vta, thread, "approve").await;
+    assert_eq!(decided["payload"]["status"], "granted", "{decided}");
+    let reply = request_grant(vta, thread).await;
+    let token = reply["payload"]["accessToken"].as_str().unwrap().to_owned();
+    let subject = reply
+        .pointer("/payload/grant/subject/id")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("a subject: {reply}"))
+        .to_owned();
+    (token, subject)
+}
+
+/// H3 with the one store: the agent, as a credential's issuer, creates a VC
+/// Evidence entry under its grant; it is stored as a memory item of the
+/// source, and Keyring's get returns the credential, which still verifies.
+/// The issuer revises it with a new credential. A `vta/memory/put` on the
+/// item, by the person, is `permissionDenied` and changes nothing; a hard
+/// delete erases the item.
+#[tokio::test]
+async fn hcp_14_a_vc_evidence_entry_lives_in_the_one_store() {
+    use crate::operations::hcp_one_store::vc_fixtures::{credential, signed, vc_write, verifies};
+    let vta = vta().await;
+    // A client that holds an ACL entry, so it reaches `hcp/entries/create`.
+    seed_acl_entry(
+        &vta.state.acl_ks,
+        &did(AGENT),
+        crate::acl::Role::Reader,
+        Vec::new(),
+    )
+    .await;
+    let (token, subject) = grant_with_subject(&vta, "urn:uuid:thread-vc").await;
+    let now = chrono::Utc::now();
+    let cred = signed(credential(AGENT, &subject, "Member", None, now), AGENT, now).await;
+    let mut body = vc_write(&cred, &subject);
+    body["accessToken"] = json!(token);
+    let doc = document(&vta, AGENT, uris::TASK_HCP_ENTRIES_CREATE_0_1, body, None);
+    let reply = tsp(&vta, AGENT, &doc).await;
+    assert!(code(&reply).is_none(), "create: {reply}");
+    let r#ref = reply["payload"]["entry"]["ref"].clone();
+    let entries = vta.state.hcp.stores.entries().await.unwrap();
+    assert_eq!(entries.len(), 1);
+    let id = entries[0].id.as_str().to_owned();
+
+    // Keyring's get: the credential as issued, verified, still verifying.
+    let get = |vta: &Vta| {
+        document(
+            vta,
+            ADMIN,
+            uris::TASK_HCP_ENTRIES_GET_0_2,
+            json!({ "entryId": id, "purpose": PURPOSE }),
+            None,
+        )
+    };
+    let reply = didcomm(&vta, ADMIN, &get(&vta)).await;
+    assert!(code(&reply).is_none(), "get: {reply}");
+    let e = &reply["payload"]["entry"];
+    assert_eq!(
+        e["content"]["profile"],
+        vta_hcp::vc_evidence::VC_EVIDENCE_PROFILE
+    );
+    assert_eq!(e["assertion"]["declarationType"], "issuer-attested");
+    assert_eq!(e["evidence"][0]["credential"], cred);
+    assert_eq!(e["evidence"][0]["verification"]["result"], "verified");
+    assert!(verifies(&e["evidence"][0]["credential"]).await);
+
+    // The issuer revises it with a new credential.
+    let now = chrono::Utc::now();
+    let cred2 = signed(
+        credential(AGENT, &subject, "Officer", None, now),
+        AGENT,
+        now,
+    )
+    .await;
+    let revise = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_REVISE_0_1,
+        json!({
+            "accessToken": token,
+            "ref": r#ref,
+            "expectedVersion": 1,
+            "reason": "promoted",
+            "content": { "profile": vta_hcp::vc_evidence::VC_EVIDENCE_PROFILE, "evidence": 0 },
+            "evidence": [{ "role": "content", "type": "verifiable-credential", "credential": cred2 }],
+        }),
+        None,
+    );
+    let reply = tsp(&vta, AGENT, &revise).await;
+    assert!(code(&reply).is_none(), "revise: {reply}");
+    let reply = didcomm(&vta, ADMIN, &get(&vta)).await;
+    let e = &reply["payload"]["entry"];
+    assert_eq!(e["record"]["version"], 2, "{reply}");
+    assert_eq!(e["evidence"][0]["credential"], cred2);
+    assert!(verifies(&e["evidence"][0]["credential"]).await);
+
+    // A `vta/memory/put` on the item, by the person: refused, nothing written.
+    let key = format!("hcp/{id}");
+    let item = |vta: &Vta| {
+        let ks = vta.state.memory_ks.clone();
+        let key = key.clone();
+        async move {
+            crate::operations::memory::get_many(&ks, "general", &[key], true)
+                .await
+                .unwrap()
+                .0
+                .remove(0)
+        }
+    };
+    let before = item(&vta).await;
+    assert_eq!(
+        before.value,
+        Some(Value::String(serde_json::to_string(&cred2).unwrap())),
+        "the item holds the credential as verified"
+    );
+    let put = document(
+        &vta,
+        ADMIN,
+        uris::TASK_VTA_MEMORY_PUT_0_1,
+        json!({ "contextId": "general", "key": key, "value": "{\"forged\":true}" }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &put).await;
+    assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
+    assert_eq!(item(&vta).await.version, before.version);
+    let reply = didcomm(&vta, ADMIN, &get(&vta)).await;
+    assert_eq!(
+        reply["payload"]["entry"]["evidence"][0]["credential"],
+        cred2
+    );
+
+    // A hard delete erases it.
+    let doc = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
+        json!({ "entryId": id }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &doc).await;
+    assert!(code(&reply).is_none(), "hard-delete: {reply}");
+    let gone = item(&vta).await;
+    assert!(gone.deleted && gone.value.is_none());
+    assert!(
+        vta.state
+            .hcp
+            .stores
+            .entries_managed()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

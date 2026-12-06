@@ -65,7 +65,7 @@ pub async fn get_key_secret(
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     key_id: &str,
@@ -76,7 +76,7 @@ pub async fn get_key_secret(
         imported_ks,
         contexts_ks,
         acl_ks,
-        seed_store,
+        engine,
         audit,
         auth,
         key_id,
@@ -149,7 +149,7 @@ pub async fn export_key_secret(
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     acl_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     key_id: &str,
@@ -171,7 +171,7 @@ pub async fn export_key_secret(
         keys_ks,
         imported_ks,
         contexts_ks,
-        seed_store,
+        engine,
         audit,
         auth,
         key_id,
@@ -204,7 +204,7 @@ pub(super) async fn release_key_secret(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     key_id: &str,
@@ -270,17 +270,9 @@ pub(super) async fn release_key_secret(
         }
         KeyOrigin::Imported => {
             // Decrypt from imported_secrets keyspace
-            let seed = load_seed_bytes(keys_ks, &**seed_store, None)
-                .await
-                .map_err(|e| AppError::Internal(format!("{e}")))?;
-            let mut secret_bytes = imported::load_secret(
-                imported_ks,
-                keys_ks,
-                &seed,
-                key_id,
-                &record.key_type.to_string(),
-            )
-            .await?;
+            let mut secret_bytes = engine
+                .imported_secret(imported_ks, keys_ks, key_id, &record.key_type.to_string())
+                .await?;
             let priv_mb = encode_private_multibase(&record.key_type, &secret_bytes);
             secret_bytes.zeroize();
             (record.public_key.clone(), priv_mb)
@@ -292,7 +284,7 @@ pub(super) async fn release_key_secret(
             let key = crate::operations::key_custody::derive_record_key(
                 contexts_ks,
                 keys_ks,
-                &**seed_store,
+                engine,
                 audit,
                 &auth.did,
                 &record,
@@ -446,7 +438,7 @@ pub(crate) async fn key_secret_for_test_support(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     key_id: &str,
 ) -> Result<GetKeySecretResultBody, AppError> {
@@ -454,7 +446,7 @@ pub(crate) async fn key_secret_for_test_support(
         keys_ks,
         imported_ks,
         contexts_ks,
-        seed_store,
+        engine,
         audit,
         crate::operations::internal_authority::InternalAuthority::new("test-support"),
         key_id,
@@ -483,7 +475,7 @@ pub async fn get_key_secret_internal(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     authority: crate::operations::internal_authority::InternalAuthority,
     key_id: &str,
@@ -516,17 +508,9 @@ pub async fn get_key_secret_internal(
             )));
         }
         KeyOrigin::Imported => {
-            let seed = load_seed_bytes(keys_ks, seed_store, None)
-                .await
-                .map_err(|e| AppError::Internal(format!("{e}")))?;
-            let mut secret_bytes = imported::load_secret(
-                imported_ks,
-                keys_ks,
-                &seed,
-                key_id,
-                &record.key_type.to_string(),
-            )
-            .await?;
+            let mut secret_bytes = engine
+                .imported_secret(imported_ks, keys_ks, key_id, &record.key_type.to_string())
+                .await?;
             let priv_mb = encode_private_multibase(&record.key_type, &secret_bytes);
             secret_bytes.zeroize();
             (record.public_key.clone(), priv_mb)
@@ -538,7 +522,7 @@ pub async fn get_key_secret_internal(
             let key = crate::operations::key_custody::derive_record_key(
                 contexts_ks,
                 keys_ks,
-                seed_store,
+                engine,
                 audit,
                 &authority.audit_actor(),
                 &record,
@@ -600,7 +584,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.super_admin_auth(),
             "k-internal",
@@ -637,7 +621,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.super_admin_auth(),
             "k-open",
@@ -670,7 +654,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.super_admin_auth(),
             "k-shut",
@@ -762,7 +746,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.super_admin_auth(),
             "k-reopen",
@@ -881,7 +865,7 @@ mod tests {
             &h.keys_ks,
             &h.imported_ks,
             &h.contexts_ks,
-            &*h.seed_store,
+            &h.engine,
             &h.audit,
             crate::operations::internal_authority::InternalAuthority::new("test"),
             "k-internal",
@@ -920,7 +904,7 @@ mod tests {
             &h.keys_ks,
             &h.imported_ks,
             &h.contexts_ks,
-            &*h.seed_store,
+            &h.engine,
             &h.audit,
             crate::operations::internal_authority::InternalAuthority::new("test"),
             "k-retired",
@@ -1136,7 +1120,7 @@ mod tests {
             &h.keys_ks,
             &h.imported_ks,
             &h.contexts_ks,
-            &*h.seed_store,
+            &h.engine,
             &audit,
             crate::operations::internal_authority::InternalAuthority::new("test"),
             "k-used",
@@ -1191,7 +1175,7 @@ mod tests {
             &h.imported_ks,
             &h.contexts_ks,
             &h.acl_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.super_admin_auth(),
             "k-p256",
@@ -1291,7 +1275,7 @@ mod tests {
             &h.keys_ks,
             &h.imported_ks,
             &h.contexts_ks,
-            &*h.seed_store,
+            &h.engine,
             &h.audit,
             crate::operations::internal_authority::InternalAuthority::new("test"),
             "k-gone",

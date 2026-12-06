@@ -20,7 +20,6 @@ use vti_common::vault::{
 };
 
 use crate::error::AppError;
-use crate::keys::seed_store::SeedStore;
 use crate::store::KeyspaceHandle;
 use crate::trust_tasks::wire_v0_2::camelize_paths;
 
@@ -75,7 +74,7 @@ pub(crate) async fn proxy_login(
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
-    seed_store: &dyn SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
     vta_did: &str,
     holder_did: &str,
     mut stored: StoredVaultEntry,
@@ -103,7 +102,7 @@ pub(crate) async fn proxy_login(
                 keys_ks,
                 imported_ks,
                 contexts_ks,
-                seed_store,
+                engine,
                 audit,
                 signing_key_id,
                 &stored.entry.context_id,

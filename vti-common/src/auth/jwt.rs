@@ -122,22 +122,48 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-impl JwtKeys {
-    /// Create JWT keys from the configured `jwt_signing_key`: a base64
-    /// (unpadded) 32-byte session secret. A bad encoding or length is
-    /// `AppError::Config`. Shared by the VTA and VTC boot paths (#2572).
-    pub fn from_base64_seed(b64: &str, audience: &str) -> Result<Self, AppError> {
+/// The 32-byte session-token secret: the one object holding it between where
+/// it is read (the VTA's encrypted `KEYS` row, a VTC's config) and the
+/// [`JwtKeys`] built from it (post-quantum design note §5.8.4).
+///
+/// Deliberately not `Clone`, `Debug` or `Serialize`: it cannot be copied into
+/// a log line, a config struct or a second owner by accident. Zeroized on drop.
+pub struct SessionTokenKey(zeroize::Zeroizing<[u8; 32]>);
+
+impl SessionTokenKey {
+    /// Take the secret from its 32 stored bytes. Any other length is
+    /// `AppError::Config`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AppError> {
+        let arr: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| AppError::Config("session-token key must be exactly 32 bytes".into()))?;
+        Ok(Self(zeroize::Zeroizing::new(arr)))
+    }
+
+    /// Take the secret from its config encoding: base64url without padding.
+    pub fn from_base64(b64: &str) -> Result<Self, AppError> {
         use base64::Engine as _;
         let bytes = zeroize::Zeroizing::new(
             base64::engine::general_purpose::URL_SAFE_NO_PAD
                 .decode(b64)
                 .map_err(|e| AppError::Config(format!("invalid jwt_signing_key base64: {e}")))?,
         );
-        let key_bytes: &[u8; 32] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| AppError::Config("jwt_signing_key must be exactly 32 bytes".into()))?;
-        let keys = Self::from_ed25519_bytes(key_bytes, audience)?;
+        Self::from_bytes(&bytes)
+            .map_err(|_| AppError::Config("jwt_signing_key must be exactly 32 bytes".into()))
+    }
+}
+
+impl JwtKeys {
+    /// Build the key set for `audience` from the session-token secret.
+    pub fn from_session_key(key: &SessionTokenKey, audience: &str) -> Result<Self, AppError> {
+        Self::from_ed25519_bytes(&key.0, audience)
+    }
+
+    /// Create JWT keys from the configured `jwt_signing_key`: a base64
+    /// (unpadded) 32-byte session secret. A bad encoding or length is
+    /// `AppError::Config`. Shared by the VTA and VTC boot paths (#2572).
+    pub fn from_base64_seed(b64: &str, audience: &str) -> Result<Self, AppError> {
+        let keys = Self::from_session_key(&SessionTokenKey::from_base64(b64)?, audience)?;
         debug!("JWT signing key decoded successfully");
         Ok(keys)
     }

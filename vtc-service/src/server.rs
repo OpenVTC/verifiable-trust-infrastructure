@@ -22,6 +22,7 @@ use crate::install::{InstallTokenSigner, InstallTokenStore};
 use crate::keys::seed_store::SecretStore;
 use crate::messaging;
 use crate::routes;
+use crate::store::at_rest::AtRestStore;
 use crate::store::{KeyspaceHandle, Store};
 use crate::supervisor::{SupervisorKind, detect_supervisor};
 use tokio::sync::{RwLock, watch};
@@ -491,6 +492,9 @@ pub async fn run(
     store: Store,
     secret_store: Box<dyn SecretStore>,
 ) -> Result<(), AppError> {
+    // Before anything verifies: retired cryptosuites (VTI-KEY-013).
+    config.crypto.apply()?;
+
     // A console served from a directory must be there, and not writable by
     // everyone, before anything is served — see `check_serve_dir`.
     #[cfg(feature = "admin-ui")]
@@ -509,10 +513,9 @@ pub async fn run(
         info!(dir = %dir.display(), "landing page served from directory");
     }
 
-    // Open cached keyspace handles
-    let sessions_ks = store.keyspace(keyspaces::SESSIONS)?;
-    let acl_ks = store.keyspace(keyspaces::ACL)?;
-    let community_ks = store.keyspace(keyspaces::COMMUNITY)?;
+    // `config` is the one keyspace kept in the clear: it is read here, before
+    // the storage key exists (`store::at_rest::PLAINTEXT` says why). Every
+    // other handle is opened from the `AtRestStore` `init_auth` returns.
     let config_ks = store.keyspace(keyspaces::CONFIG)?;
 
     // P3.9: refuse to boot on a half-applied backup import. The sentinel
@@ -560,45 +563,68 @@ pub async fn run(
     // both of which an operator PATCH can move.
     crate::transport_capability::enforce_at_boot(&config).await?;
 
-    let passkey_ks = store.keyspace(keyspaces::PASSKEY)?;
-    let install_ks = store.keyspace(keyspaces::INSTALL)?;
-    // `install_store` is built later (after `init_auth` yields the storage
-    // key) so it wraps the encrypted `install` handle — see P0.7 below.
-    let members_ks = store.keyspace(keyspaces::MEMBERS)?;
-    let join_requests_ks = store.keyspace(keyspaces::JOIN_REQUESTS)?;
-    let policies_ks = store.keyspace(keyspaces::POLICIES)?;
-    let active_policies_ks = store.keyspace(keyspaces::ACTIVE_POLICIES)?;
-    let status_lists_ks = store.keyspace(keyspaces::STATUS_LISTS)?;
-    let registry_records_ks = store.keyspace(keyspaces::REGISTRY_RECORDS)?;
-    let sync_queue_ks = store.keyspace(keyspaces::SYNC_QUEUE)?;
-    let sync_cursor_ks = store.keyspace(keyspaces::SYNC_CURSOR)?;
-    let hooks_queue_ks = store.keyspace(keyspaces::HOOKS_QUEUE)?;
-    let hooks_cursor_ks = store.keyspace(keyspaces::HOOKS_CURSOR)?;
-    let relationships_ks = store.keyspace(keyspaces::RELATIONSHIPS)?;
-    let relationships_by_did_ks = store.keyspace(keyspaces::RELATIONSHIPS_BY_DID)?;
-    let endorsement_types_ks = store.keyspace(keyspaces::ENDORSEMENT_TYPES)?;
-    let vetting_revocations_ks = store.keyspace(keyspaces::VETTING_REVOCATIONS)?;
-    let vetter_profiles_ks = store.keyspace(keyspaces::VETTER_PROFILES)?;
-    let vetting_pcs_spent_ks = store.keyspace(keyspaces::VETTING_PCS_SPENT)?;
-    let vetting_pcs_issue_ks = store.keyspace(keyspaces::VETTING_PCS_ISSUE)?;
-    let accepted_ids_ks = store.keyspace(keyspaces::ACCEPTED_IDS)?;
-    let console_keys_ks = store.keyspace(keyspaces::CONSOLE_KEYS)?;
-    let step_up_marks_ks = store.keyspace(keyspaces::STEP_UP_MARKS)?;
-    let step_up_passkeys_ks = store.keyspace(keyspaces::STEP_UP_PASSKEYS)?;
-    let member_sessions_ks = store.keyspace(keyspaces::MEMBER_SESSIONS)?;
-    let member_passkey_ks = store.keyspace(keyspaces::MEMBER_PASSKEYS)?;
-    let admin_actions_ks = store.keyspace(keyspaces::ADMIN_ACTIONS)?;
-    let step_up_approvers_ks = store.keyspace(keyspaces::STEP_UP_APPROVERS)?;
-    let member_pushes_ks = store.keyspace(keyspaces::MEMBER_PUSHES)?;
-    let notifications_ks = store.keyspace(keyspaces::NOTIFICATIONS)?;
-    let boards_ks = store.keyspace(keyspaces::BOARDS)?;
-    let badges_ks = store.keyspace(keyspaces::BADGES)?;
-    let events_ks = store.keyspace(keyspaces::EVENTS)?;
-    let badge_images_ks = store.keyspace(keyspaces::BADGE_IMAGES)?;
-    let oid4vp_keys_ks = store.keyspace(keyspaces::OID4VP_KEYS)?;
-    let oid4vp_sessions_ks = store.keyspace(keyspaces::OID4VP_SESSIONS)?;
-    let backup_bundles_ks = store.keyspace(keyspaces::BACKUP_BUNDLES)?;
-    let schemas_ks = store.keyspace(keyspaces::SCHEMAS)?;
+    // Initialize auth infrastructure. This is also where the at-rest storage
+    // key comes into existence (derived from the key bundle in the secret
+    // store), so `init_auth` opens the store under it and migrates every
+    // encrypted keyspace (SEC-4254) before any keyspace below is opened or
+    // seeded: an encrypted read of a plaintext row fails closed, and a seed
+    // written through a bare handle would land in the clear.
+    let (
+        did_resolver,
+        secrets_resolver,
+        jwt_keys,
+        atm,
+        install_signer,
+        audit_writer,
+        credential_signer,
+        at_rest,
+    ) = init_auth(&config, &*secret_store, &store).await?;
+    if let Some(warning) = cleartext_storage_key_warning(at_rest.has_key(), &*secret_store) {
+        warn!("{warning}");
+    }
+    let storage_key = at_rest.storage_key();
+
+    let sessions_ks = at_rest.keyspace(keyspaces::SESSIONS)?;
+    let acl_ks = at_rest.keyspace(keyspaces::ACL)?;
+    let community_ks = at_rest.keyspace(keyspaces::COMMUNITY)?;
+    let passkey_ks = at_rest.keyspace(keyspaces::PASSKEY)?;
+    let install_ks = at_rest.keyspace(keyspaces::INSTALL)?;
+    let install_store = InstallTokenStore::new(install_ks.clone());
+    let members_ks = at_rest.keyspace(keyspaces::MEMBERS)?;
+    let join_requests_ks = at_rest.keyspace(keyspaces::JOIN_REQUESTS)?;
+    let policies_ks = at_rest.keyspace(keyspaces::POLICIES)?;
+    let active_policies_ks = at_rest.keyspace(keyspaces::ACTIVE_POLICIES)?;
+    let status_lists_ks = at_rest.keyspace(keyspaces::STATUS_LISTS)?;
+    let registry_records_ks = at_rest.keyspace(keyspaces::REGISTRY_RECORDS)?;
+    let sync_queue_ks = at_rest.keyspace(keyspaces::SYNC_QUEUE)?;
+    let sync_cursor_ks = at_rest.keyspace(keyspaces::SYNC_CURSOR)?;
+    let hooks_queue_ks = at_rest.keyspace(keyspaces::HOOKS_QUEUE)?;
+    let hooks_cursor_ks = at_rest.keyspace(keyspaces::HOOKS_CURSOR)?;
+    let relationships_ks = at_rest.keyspace(keyspaces::RELATIONSHIPS)?;
+    let relationships_by_did_ks = at_rest.keyspace(keyspaces::RELATIONSHIPS_BY_DID)?;
+    let endorsement_types_ks = at_rest.keyspace(keyspaces::ENDORSEMENT_TYPES)?;
+    let vetting_revocations_ks = at_rest.keyspace(keyspaces::VETTING_REVOCATIONS)?;
+    let vetter_profiles_ks = at_rest.keyspace(keyspaces::VETTER_PROFILES)?;
+    let vetting_pcs_spent_ks = at_rest.keyspace(keyspaces::VETTING_PCS_SPENT)?;
+    let vetting_pcs_issue_ks = at_rest.keyspace(keyspaces::VETTING_PCS_ISSUE)?;
+    let accepted_ids_ks = at_rest.keyspace(keyspaces::ACCEPTED_IDS)?;
+    let console_keys_ks = at_rest.keyspace(keyspaces::CONSOLE_KEYS)?;
+    let step_up_marks_ks = at_rest.keyspace(keyspaces::STEP_UP_MARKS)?;
+    let step_up_passkeys_ks = at_rest.keyspace(keyspaces::STEP_UP_PASSKEYS)?;
+    let member_sessions_ks = at_rest.keyspace(keyspaces::MEMBER_SESSIONS)?;
+    let member_passkey_ks = at_rest.keyspace(keyspaces::MEMBER_PASSKEYS)?;
+    let admin_actions_ks = at_rest.keyspace(keyspaces::ADMIN_ACTIONS)?;
+    let step_up_approvers_ks = at_rest.keyspace(keyspaces::STEP_UP_APPROVERS)?;
+    let member_pushes_ks = at_rest.keyspace(keyspaces::MEMBER_PUSHES)?;
+    let notifications_ks = at_rest.keyspace(keyspaces::NOTIFICATIONS)?;
+    let boards_ks = at_rest.keyspace(keyspaces::BOARDS)?;
+    let badges_ks = at_rest.keyspace(keyspaces::BADGES)?;
+    let events_ks = at_rest.keyspace(keyspaces::EVENTS)?;
+    let badge_images_ks = at_rest.keyspace(keyspaces::BADGE_IMAGES)?;
+    let oid4vp_keys_ks = at_rest.keyspace(keyspaces::OID4VP_KEYS)?;
+    let oid4vp_sessions_ks = at_rest.keyspace(keyspaces::OID4VP_SESSIONS)?;
+    let backup_bundles_ks = at_rest.keyspace(keyspaces::BACKUP_BUNDLES)?;
+    let schemas_ks = at_rest.keyspace(keyspaces::SCHEMAS)?;
     // Seed the schema store with the built-in catalog Issues types (idempotent;
     // never overwrites operator edits) so the registry reflects what the VTC
     // mints out of the box.
@@ -607,32 +633,32 @@ pub async fn run(
     // profiles, once (an operator's deletions stay deleted). Without it the
     // fail-closed accept list would refuse every presented statement.
     crate::endorsement_types::seed_defaults(&endorsement_types_ks).await?;
-    let endorsements_ks = store.keyspace(keyspaces::ENDORSEMENTS)?;
-    let rooms_ks = store.keyspace(keyspaces::ROOMS)?;
-    let room_records_ks = store.keyspace(keyspaces::ROOM_RECORDS)?;
-    let room_epoch_links_ks = store.keyspace(keyspaces::ROOM_EPOCH_LINKS)?;
-    let room_revocations_ks = store.keyspace(keyspaces::ROOM_REVOCATIONS)?;
+    let endorsements_ks = at_rest.keyspace(keyspaces::ENDORSEMENTS)?;
+    let rooms_ks = at_rest.keyspace(keyspaces::ROOMS)?;
+    let room_records_ks = at_rest.keyspace(keyspaces::ROOM_RECORDS)?;
+    let room_epoch_links_ks = at_rest.keyspace(keyspaces::ROOM_EPOCH_LINKS)?;
+    let room_revocations_ks = at_rest.keyspace(keyspaces::ROOM_REVOCATIONS)?;
     let room_storage = crate::rooms::files::open_room_storage(
-        &store,
+        &at_rest,
         &config.store.data_dir,
         config.rooms.files.as_ref(),
         config.vtc_did.as_deref(),
     )
     .await?;
     let room_files = Arc::new(crate::rooms::files::open_blob_host(
-        &store,
+        &at_rest,
         &config.store.data_dir,
         config.rooms.files.as_ref(),
         room_storage.clone(),
     )?);
-    let audit_ks = store.keyspace(keyspaces::AUDIT)?;
-    let audit_key_ks = store.keyspace(keyspaces::AUDIT_KEY)?;
-    let audit_checkpoint_ks = store.keyspace(keyspaces::AUDIT_CHECKPOINT)?;
-    let audit_index_ks = store.keyspace(keyspaces::AUDIT_INDEX)?;
-    let consumed_invitations_ks = store.keyspace(keyspaces::CONSUMED_INVITATIONS)?;
-    let invitations_ks = store.keyspace(keyspaces::INVITATIONS)?;
-    let outbox_ks = store.keyspace(keyspaces::OUTBOX)?;
-    let tsp_relationships_ks = store.keyspace(keyspaces::TSP_RELATIONSHIPS)?;
+    let audit_ks = at_rest.keyspace(keyspaces::AUDIT)?;
+    let audit_key_ks = at_rest.keyspace(keyspaces::AUDIT_KEY)?;
+    let audit_checkpoint_ks = at_rest.keyspace(keyspaces::AUDIT_CHECKPOINT)?;
+    let audit_index_ks = at_rest.keyspace(keyspaces::AUDIT_INDEX)?;
+    let consumed_invitations_ks = at_rest.keyspace(keyspaces::CONSUMED_INVITATIONS)?;
+    let invitations_ks = at_rest.keyspace(keyspaces::INVITATIONS)?;
+    let outbox_ks = at_rest.keyspace(keyspaces::OUTBOX)?;
+    let tsp_relationships_ks = at_rest.keyspace(keyspaces::TSP_RELATIONSHIPS)?;
 
     // M2.5: install the workspace-shipped default policies for any
     // PolicyPurpose that lacks an active row. Idempotent — operator
@@ -723,29 +749,6 @@ pub async fn run(
     let registry_health = crate::registry::RegistryHealth::new();
     let registry_drift = crate::registry::DriftState::new();
 
-    // Initialize auth infrastructure. Pass the audit keyspaces in so
-    // `init_auth` can derive the HMAC audit key from the same secret
-    // store contents it uses for the install signer.
-    let (
-        did_resolver,
-        secrets_resolver,
-        jwt_keys,
-        atm,
-        install_signer,
-        audit_writer,
-        credential_signer,
-        storage_key,
-    ) = init_auth(
-        &config,
-        &*secret_store,
-        audit_ks.clone(),
-        audit_key_ks.clone(),
-    )
-    .await?;
-    if let Some(warning) = cleartext_storage_key_warning(storage_key.is_some(), &*secret_store) {
-        warn!("{warning}");
-    }
-
     // The did:scid identities verified here before resolve by their bare DID
     // again, from the sources recorded when they were (VTI-KEY-162).
     if let Some(resolver) = did_resolver.as_ref() {
@@ -756,35 +759,10 @@ pub async fn run(
         }
     }
 
-    // P0.7: `install` (ephemeral install-token signing key) and `passkey`
-    // (WebAuthn state) also hold secrets in the clear. `init_auth` already
-    // migrated + wrapped `audit_key`; do the same for these two here, where
-    // the derived storage key is in scope. Migration is idempotent and
-    // crash-safe; a failure aborts boot rather than serving a store with a
-    // half-encrypted secret keyspace. `install_store` is (re)built on the
-    // wrapped handle so issued tokens are encrypted on disk.
-    // A push record holds the signed Trust Task a TSP or REST outbox entry
-    // names, so it is encrypted like the other stores that hold content; it
-    // starts empty, so there is nothing to migrate.
-    let member_pushes_ks = match storage_key {
-        Some(key) => member_pushes_ks.with_encryption(key),
-        None => member_pushes_ks,
-    };
-    // Held notifications name who told this community what, and whom it relayed
-    // them to: encrypted like the push records. New, so nothing to migrate.
-    let notifications_ks = match storage_key {
-        Some(key) => notifications_ks.with_encryption(key),
-        None => notifications_ks,
-    };
-    // Verifier identities hold private keys; written only through
-    // `vtc oid4vp install`, which encrypts under the same key, so there is
-    // nothing plaintext to migrate. A record that does not load fails the
-    // boot: a verifier that cannot sign answers every wallet with a request
-    // the wallet cannot verify.
-    let oid4vp_keys_ks = match storage_key {
-        Some(key) => oid4vp_keys_ks.with_encryption(key),
-        None => oid4vp_keys_ks,
-    };
+    // Verifier identities hold private keys (`oid4vp_keys`, encrypted at rest
+    // like every keyspace not in `at_rest::PLAINTEXT`). A record that does not
+    // load fails the boot: a verifier that cannot sign answers every wallet
+    // with a request the wallet cannot verify.
     // An identity whose key the VTA keeps signs over the link to the VTA,
     // which can be built only once messaging and the credential signer exist —
     // below. The signers hold the cell it lands in.
@@ -792,13 +770,6 @@ pub async fn run(
     let oid4vp_signers =
         Arc::new(crate::oid4vp::load_signers(&oid4vp_keys_ks, &vta_link_cell).await?);
     let vta_held_identities = crate::oid4vp::needs_vta_link(&oid4vp_keys_ks).await?;
-    // A session holds the ephemeral key a wallet's response is encrypted to
-    // and, once answered, the presented claims. New, so nothing plaintext to
-    // migrate.
-    let oid4vp_sessions_ks = match storage_key {
-        Some(key) => oid4vp_sessions_ks.with_encryption(key),
-        None => oid4vp_sessions_ks,
-    };
     if !oid4vp_signers.is_empty() {
         info!(
             identities = ?oid4vp_signers.keys().collect::<Vec<_>>(),
@@ -809,40 +780,6 @@ pub async fn run(
     if let Some(swiyu) = &config.oid4vp.swiyu_trust {
         swiyu.check().map_err(AppError::Config)?;
     }
-    // The outbox (VTI-B146) holds pending delivery payloads — DIDComm and TSP
-    // messages to members, Trust Task pushes — until the mediator confirms
-    // them, so it is encrypted like the other stores that hold content. Unlike
-    // the push records it predates encryption, so a store written by an older
-    // binary carries plaintext rows: they are converted in place, once, before
-    // the encrypted handle is built (an encrypted read of a plaintext row
-    // fails closed by design).
-    let (install_ks, passkey_ks, audit_key_ks, outbox_ks) = match storage_key {
-        Some(key) => {
-            let n_install = install_ks.migrate_to_encrypted(key).await?;
-            let n_passkey = passkey_ks.migrate_to_encrypted(key).await?;
-            let (outbox_ks, n_outbox) = encrypt_outbox_at_rest(outbox_ks, key).await?;
-            if n_install > 0 || n_passkey > 0 || n_outbox > 0 {
-                info!(
-                    "encrypted {n_install} legacy install + {n_passkey} legacy passkey + \
-                     {n_outbox} legacy outbox row(s) at rest"
-                );
-            }
-            // `audit_key`'s on-disk rows were already migrated inside
-            // `init_auth`; wrap the `AppState`-bound handle too so the
-            // field is consistent with what the `AuditKeyStore` uses.
-            (
-                install_ks.with_encryption(key),
-                passkey_ks.with_encryption(key),
-                audit_key_ks.with_encryption(key),
-                outbox_ks,
-            )
-        }
-        // Pre-setup only (no `vtc_did`, so no key material yet): nothing is
-        // sent, so the outbox is empty. The first boot after setup migrates
-        // whatever is there.
-        None => (install_ks, passkey_ks, audit_key_ks, outbox_ks),
-    };
-    let install_store = InstallTokenStore::new(install_ks.clone());
 
     // Build WebAuthn relying party handle from `public_url`. Optional —
     // a serverless / pre-setup deployment has no public URL yet and
@@ -993,7 +930,7 @@ pub async fn run(
     // keys, reached over the same link. Without one, a create is refused
     // `noKeyHolder`.
     let community_rooms = crate::rooms::community::CommunityRooms::new(
-        store.keyspace(keyspaces::COMMUNITY_ROOMS)?,
+        at_rest.keyspace(keyspaces::COMMUNITY_ROOMS)?,
         vta_link
             .clone()
             .map(|l| l as Arc<dyn crate::rooms::vta_storage::VtaChannel>),
@@ -1003,7 +940,7 @@ pub async fn run(
     // operator's `[directory]`; one it cannot use stops the boot rather than
     // run wider than written.
     let directory = Arc::new(crate::directory::Directory::new(
-        store.keyspace(keyspaces::DIRECTORY)?,
+        at_rest.keyspace(keyspaces::DIRECTORY)?,
         config.directory.settings().map_err(AppError::Config)?,
     ));
 
@@ -1022,7 +959,7 @@ pub async fn run(
         _ => None,
     };
     let elections = Arc::new(crate::elections::Elections::new(
-        store.keyspace(keyspaces::ELECTIONS)?,
+        at_rest.keyspace(keyspaces::ELECTIONS)?,
         ballot_box_link,
     ));
 
@@ -1030,7 +967,7 @@ pub async fn run(
     // messaging as this community, so it needs the signing key and a resolver; without
     // them every address is unreachable and a watch is refused `addressUnreachable`.
     let room_watches = Arc::new(vti_rooms::watch::RoomWatches::new(
-        store.keyspace(keyspaces::ROOM_WATCHES)?,
+        at_rest.keyspace(keyspaces::ROOM_WATCHES)?,
         rooms_ks.clone(),
         room_revocations_ks.clone(),
     ));
@@ -1054,7 +991,7 @@ pub async fn run(
         && let Some(root) = signer.derivation_root()
     {
         let sealed = crate::rooms::storage_credentials::SealedCredentials::new(
-            store.keyspace(keyspaces::STORAGE_CREDENTIALS)?,
+            at_rest.keyspace(keyspaces::STORAGE_CREDENTIALS)?,
             key,
             &seed,
             root.as_bytes(),
@@ -1121,10 +1058,10 @@ pub async fn run(
     // the client that reaches bridges over the messaging socket the listener
     // publishes into `didcomm_cell`.
     let git_ns = crate::git_ns::GitNsHandles {
-        ks: store.keyspace(keyspaces::GIT_NS)?,
-        acl_ks: store.keyspace(keyspaces::ACL)?,
-        jobs_ks: store.keyspace(keyspaces::GIT_NS_JOBS)?,
-        projection_ks: store.keyspace(keyspaces::GIT_NS_PROJECTION)?,
+        ks: at_rest.keyspace(keyspaces::GIT_NS)?,
+        acl_ks: at_rest.keyspace(keyspaces::ACL)?,
+        jobs_ks: at_rest.keyspace(keyspaces::GIT_NS_JOBS)?,
+        projection_ks: at_rest.keyspace(keyspaces::GIT_NS_PROJECTION)?,
         bridge: Arc::new(crate::git_ns::bridge::MessagingBridgeClient::new(
             didcomm_cell.clone(),
             credential_signer.clone(),
@@ -2522,8 +2459,7 @@ fn run_didcomm_thread(
 async fn init_auth(
     config: &AppConfig,
     secret_store: &dyn SecretStore,
-    audit_ks: KeyspaceHandle,
-    audit_key_ks: KeyspaceHandle,
+    store: &Store,
 ) -> Result<
     (
         Option<DIDCacheClient>,
@@ -2533,12 +2469,11 @@ async fn init_auth(
         Option<Arc<InstallTokenSigner>>,
         Option<AuditWriter>,
         Option<Arc<crate::credentials::LocalSigner>>,
-        // P0.7: at-rest storage-encryption key (HKDF of the bundle Ed25519
-        // seed). `None` only when no key material is configured yet (pre-setup)
-        // or derivation fails — the caller then leaves keyspaces unencrypted.
-        // The `audit_key` keyspace is already migrated + wrapped with this key
-        // before return; the caller re-wraps `install` + `passkey`.
-        Option<[u8; 32]>,
+        // The store opened under the at-rest storage key (SEC-4254): every
+        // keyspace not in `at_rest::PLAINTEXT` already migrated, so its handles
+        // are encrypted. Bare (no key) only pre-setup, when there is no key
+        // material yet; a migration or derivation failure fails the boot.
+        AtRestStore,
     ),
     AppError,
 > {
@@ -2554,7 +2489,8 @@ async fn init_auth(
         Some(did) => did.clone(),
         None => {
             warn!("vtc_did not configured — auth endpoints will not work (run setup first)");
-            return Ok((None, None, None, None, None, None, None, None));
+            let (at_rest, _) = AtRestStore::open(store.clone(), None).await?;
+            return Ok((None, None, None, None, None, None, None, at_rest));
         }
     };
 
@@ -2626,14 +2562,33 @@ async fn init_auth(
     // what it encrypted. A derivation failure (practically impossible for a
     // 32-byte HKDF output) fails the boot rather than serving secret keyspaces
     // in the clear (SEC-4254, VTI-B146).
-    let storage_key: Option<[u8; 32]> =
-        Some(derive_storage_key(&*derivation_root).ok_or_else(|| {
-            AppError::Internal(
-                "failed to derive the at-rest storage-encryption key; refusing to boot with \
+    let storage_key: [u8; 32] = derive_storage_key(&*derivation_root).ok_or_else(|| {
+        AppError::Internal(
+            "failed to derive the at-rest storage-encryption key; refusing to boot with \
                  secret keyspaces unencrypted"
-                    .into(),
-            )
-        })?);
+                .into(),
+        )
+    })?;
+
+    // SEC-4254: open the store under that key. Every keyspace not in
+    // `at_rest::PLAINTEXT` — the audit log and its key included — has its
+    // legacy plaintext rows converted in place before any encrypted handle is
+    // built; any failure fails the boot rather than serving a keyspace half in
+    // the clear. Idempotent: a converted store costs one read-only scan.
+    let (at_rest, migrated) = AtRestStore::open(store.clone(), Some(storage_key))
+        .await
+        .map_err(|e| {
+            AppError::Internal(format!(
+                "encryption-at-rest migration failed: {e}; refusing to boot with keyspaces \
+                 left unencrypted"
+            ))
+        })?;
+    if migrated.total() > 0 {
+        info!(
+            rows = migrated.total(),
+            "encrypted legacy plaintext rows at rest: {migrated}"
+        );
+    }
 
     // M2.9 credential signer — wraps the same 32-byte Ed25519
     // seed in a [`LocalSigner`] handle so VMC / VAC / status-list
@@ -2683,30 +2638,12 @@ async fn init_auth(
         }
     };
 
-    // P0.7: the `audit_key` keyspace holds the HMAC audit key in the clear.
-    // Migrate any pre-encryption plaintext row in place, then wrap the
-    // handle so the key is encrypted at rest going forward. A migration
-    // failure leaves the keyspace bare (still readable) and is logged — we
-    // only build the encrypted handle once the legacy rows are converted,
-    // so an encrypted read can never hit a stale plaintext row.
-    let audit_key_ks = match storage_key {
-        Some(key) => match audit_key_ks.migrate_to_encrypted(key).await {
-            Ok(n) => {
-                if n > 0 {
-                    info!("encrypted {n} legacy audit_key row(s) at rest");
-                }
-                audit_key_ks.with_encryption(key)
-            }
-            Err(e) => {
-                warn!(
-                    "audit_key encryption-at-rest migration failed: {e} — \
-                     keyspace left unencrypted"
-                );
-                audit_key_ks
-            }
-        },
-        None => audit_key_ks,
-    };
+    // The `audit_key` keyspace holds the HMAC audit key, and `audit` the log
+    // itself: both were migrated by `AtRestStore::open` above, which fails the
+    // boot on any error (an audit_key migration failure used to leave the key
+    // in the clear with only a warning; SEC-4254).
+    let audit_key_ks = at_rest.keyspace(keyspaces::AUDIT_KEY)?;
+    let audit_ks = at_rest.keyspace(keyspaces::AUDIT)?;
 
     // Derive the initial HMAC audit key from the derivation root (it is
     // persisted on first boot, encrypted under the storage key). The
@@ -2753,7 +2690,7 @@ async fn init_auth(
                     install_signer,
                     audit_writer,
                     credential_signer,
-                    storage_key,
+                    at_rest,
                 ));
             }
         };
@@ -2829,7 +2766,7 @@ async fn init_auth(
                     install_signer,
                     audit_writer,
                     credential_signer,
-                    storage_key,
+                    at_rest,
                 ));
             }
         },
@@ -2845,7 +2782,7 @@ async fn init_auth(
                 install_signer,
                 audit_writer,
                 credential_signer,
-                storage_key,
+                at_rest,
             ));
         }
     };
@@ -2900,20 +2837,10 @@ async fn init_auth(
         install_signer,
         audit_writer,
         credential_signer,
-        storage_key,
+        at_rest,
     ))
 }
 
-/// Derive the at-rest storage-encryption key (P0.7).
-///
-/// `HKDF-SHA256(IKM = derivation root, info = b"vtc-storage-key/v1")`, where the
-/// root is the bundle's Ed25519 seed unless the bundle stores one
-/// ([`crate::setup::bundle::VtcKeyBundle::derivation_root`]).
-/// The info string domain-separates this key from the install-token signer
-/// (`vtc-install-jwt-key/v2`) and audit HMAC key (`vtc-audit-key/v2`) that
-/// share the same IKM. Returns `None` only if HKDF expand fails (it cannot
-/// for a 32-byte output), in which case the caller leaves keyspaces
-/// unencrypted rather than refusing to boot.
 /// The at-rest storage key, derived exactly as the daemon derives it, for an
 /// offline command that writes an encrypted keyspace (`vtc oid4vp install`).
 ///
@@ -2925,7 +2852,17 @@ pub(crate) async fn offline_storage_key(config: &AppConfig) -> Result<[u8; 32], 
         AppError::Config("this VTC is not set up (no vtc_did); run `vtc setup` first".into())
     })?;
     let store = crate::keys::seed_store::create_secret_store(config)?;
-    let stored = store
+    storage_key_from(vtc_did, &*store).await
+}
+
+/// The at-rest storage key for `vtc_did`, derived from the key bundle in
+/// `secret_store` exactly as the daemon derives it. Fails when the store is
+/// empty, unreadable or holds another identity's bundle.
+pub(crate) async fn storage_key_from(
+    vtc_did: &str,
+    secret_store: &dyn SecretStore,
+) -> Result<[u8; 32], AppError> {
+    let stored = secret_store
         .get()
         .await
         .map_err(|e| AppError::Config(format!("the secret store failed to load: {e}")))?
@@ -2933,21 +2870,6 @@ pub(crate) async fn offline_storage_key(config: &AppConfig) -> Result<[u8; 32], 
     let own = crate::setup::bundle::own_key_material(vtc_did, &stored).map_err(AppError::Config)?;
     derive_storage_key(&*own.derivation_root)
         .ok_or_else(|| AppError::Internal("storage-key derivation failed".into()))
-}
-
-/// Convert the outbox's legacy plaintext rows to the `VAE1` format in place,
-/// then return the encrypted handle the daemon uses, and how many rows were
-/// converted (VTI-B146).
-///
-/// Idempotent and crash-safe (rows already encrypted are skipped), so it is
-/// one scan and no writes on every boot after the first. It must run on the
-/// bare handle: an encrypted handle refuses to read a plaintext row.
-pub(crate) async fn encrypt_outbox_at_rest(
-    outbox_ks: KeyspaceHandle,
-    key: [u8; 32],
-) -> Result<(KeyspaceHandle, usize), AppError> {
-    let migrated = outbox_ks.migrate_to_encrypted(key).await?;
-    Ok((outbox_ks.with_encryption(key), migrated))
 }
 
 /// The boot warning for a VTC whose at-rest storage key is only as safe as a
@@ -2978,6 +2900,15 @@ pub(crate) fn cleartext_storage_key_warning(
     )
 }
 
+/// Derive the at-rest storage-encryption key (P0.7).
+///
+/// `HKDF-SHA256(IKM = derivation root, info = b"vtc-storage-key/v1")`, where the
+/// root is the bundle's Ed25519 seed unless the bundle stores one
+/// ([`crate::setup::bundle::VtcKeyBundle::derivation_root`]).
+/// The info string domain-separates this key from the install-token signer
+/// (`vtc-install-jwt-key/v2`) and audit HMAC key (`vtc-audit-key/v2`) that
+/// share the same IKM. Returns `None` only if HKDF expand fails (it cannot
+/// for a 32-byte output), in which case the boot fails (SEC-4254).
 pub(crate) fn derive_storage_key(root: &[u8]) -> Option<[u8; 32]> {
     let mut key = [0u8; 32];
     match Hkdf::<Sha256>::new(None, root).expand(b"vtc-storage-key/v1", &mut key) {
@@ -3408,9 +3339,7 @@ mod p0_9_init_auth_tests {
 
     // The Ok tuple isn't `Debug`, so `expect_err` won't compile — match instead.
     async fn assert_hard_fails(config: &AppConfig, secret: &dyn SecretStore, store: &Store) {
-        let audit = store.keyspace("audit").unwrap();
-        let audit_key = store.keyspace("audit_key").unwrap();
-        match init_auth(config, secret, audit, audit_key).await {
+        match init_auth(config, secret, store).await {
             Err(AppError::Config(_)) => {}
             Err(other) => panic!("expected Config error, got {other:?}"),
             Ok(_) => panic!("expected a hard boot failure, but init_auth booted"),
@@ -3420,10 +3349,8 @@ mod p0_9_init_auth_tests {
     #[tokio::test]
     async fn boots_degraded_when_vtc_did_unset() {
         let (store, _d) = temp_store();
-        let audit = store.keyspace("audit").unwrap();
-        let audit_key = store.keyspace("audit_key").unwrap();
         // Secret store is never consulted when there's no vtc_did.
-        let result = init_auth(&config_with_did(None), &ErroringStore, audit, audit_key).await;
+        let result = init_auth(&config_with_did(None), &ErroringStore, &store).await;
         let tuple = result.expect("no vtc_did must boot degraded, not error");
         assert!(
             tuple.0.is_none() && tuple.2.is_none(),
@@ -3437,6 +3364,56 @@ mod p0_9_init_auth_tests {
         // Empty plaintext store → get() yields Ok(None).
         let secret = PlaintextSecretStore::new(dir.path());
         assert_hard_fails(&config_with_did(Some("did:key:zVtc")), &secret, &store).await;
+    }
+
+    /// A secret store holding the legacy 64-byte `[Ed25519 ‖ X25519]` shape.
+    struct FixedStore(Vec<u8>);
+    impl SecretStore for FixedStore {
+        fn get(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, AppError>> + Send + '_>> {
+            let v = self.0.clone();
+            Box::pin(async move { Ok(Some(v)) })
+        }
+        fn set(
+            &self,
+            _secret: &[u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// SEC-4254: an `audit_key` migration that fails no longer leaves the HMAC
+    /// audit key in the clear with a warning — the boot fails. Here the
+    /// keyspace holds a row encrypted under some other key, which no migration
+    /// can open.
+    #[tokio::test]
+    async fn boot_fails_closed_when_the_audit_key_migration_fails() {
+        let (store, _d) = temp_store();
+        let mut raw = vec![0x11u8; 32];
+        raw.extend_from_slice(&[0x22u8; 32]);
+        let foreign = derive_storage_key(&[0x99u8; 32]).unwrap();
+        store
+            .keyspace(keyspaces::AUDIT_KEY)
+            .unwrap()
+            .with_encryption(foreign)
+            .insert_raw("audit_key:current", b"not-ours".to_vec())
+            .await
+            .unwrap();
+        match init_auth(
+            &config_with_did(Some("did:key:zVtc")),
+            &FixedStore(raw),
+            &store,
+        )
+        .await
+        {
+            Err(AppError::Internal(msg)) => {
+                assert!(msg.contains("encryption-at-rest migration failed"), "{msg}");
+                assert!(msg.contains("audit_key"), "names the keyspace: {msg}");
+            }
+            Err(other) => panic!("expected an Internal boot failure, got {other:?}"),
+            Ok(_) => panic!("init_auth booted over an audit_key it cannot migrate"),
+        }
     }
 
     #[tokio::test]
@@ -3507,6 +3484,14 @@ mod outbox_at_rest_tests {
 
     fn key() -> [u8; 32] {
         derive_storage_key(&ROOT).expect("derive")
+    }
+
+    /// The boot's conversion, for the outbox alone.
+    async fn encrypt_outbox_at_rest(
+        bare: KeyspaceHandle,
+        key: [u8; 32],
+    ) -> Result<(KeyspaceHandle, usize), AppError> {
+        crate::store::at_rest::encrypt_keyspace(keyspaces::OUTBOX, bare, key).await
     }
 
     /// Every row on disk, raw: no payload in the clear, every value `VAE1`.

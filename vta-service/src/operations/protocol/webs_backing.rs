@@ -315,6 +315,7 @@ pub(crate) async fn publish(
         acl_ks: None,
         audit: deps.audit,
         seed_store: deps.seed_store,
+        key_engine: deps.key_engine,
         config: &config,
         did_resolver: deps.did_resolver,
         // An update renders no template.

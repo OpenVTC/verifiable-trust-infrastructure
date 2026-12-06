@@ -32,7 +32,7 @@ binaries (`vta-enclave`, etc.) forward relevant flags to
 | `k8s-secrets` | Kubernetes `Secret` seed storage (in-cluster SA or kubeconfig) | `kube`, `k8s-openapi` |
 | `vsock-store` | Vsock-proxied persistent storage (for enclaves) | `vti-common/vsock-store` |
 | `vsock-log` | Vsock-proxied log forwarding (for enclaves) | `vti-common/vsock-log` |
-| `hcp` | Human Context Protocol provider ([design](../05-design-notes/hcp.md)); off by default; `hcp/grants/request` holds for the person's consent (A3), entries are created and queried (A4), revocation notifies the client (A5), and the audit log and disclosure summary are read from the hash-chained trail (A6). Configured by `[hcp]` ([hcp.md §4.5](../05-design-notes/hcp.md#45-configuration-hcp)) | `vta-hcp` |
+| `hcp` | Human Context Protocol provider ([design](../05-design-notes/hcp.md)); off by default; serves the `hcp/*` tasks (49 versions; [hcp-tasks.md](../05-design-notes/hcp-tasks.md)): `hcp/grants/request` holds for the person's consent (A3), entries are created and queried (A4), revocation notifies the client (A5), the audit log and disclosure summary are read from the hash-chained trail (A6), and the context plane, governance, persistent grants, the Management Client, the one-scan start and context sources are served since, with entries held in `vta/memory` ([one store](../05-design-notes/hcp-memory-one-store.md)). Configured by `[hcp]` ([hcp.md §4.5](../05-design-notes/hcp.md#45-configuration-hcp)) | `vta-hcp` |
 
 **Default features:** `setup`, `keyring`, `rest`, `didcomm`
 

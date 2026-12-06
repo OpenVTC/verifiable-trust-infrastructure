@@ -197,6 +197,8 @@ pub struct ServiceOpDeps<'a> {
     /// semantics).
     pub drains_ks: &'a crate::store::KeyspaceHandle,
     pub seed_store: &'a dyn vti_common::seed_store::SeedStore,
+    /// Derivation through the custody doors.
+    pub key_engine: &'a crate::keys::engine::KeyEngine,
     pub did_resolver: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
     pub didcomm_bridge: &'a std::sync::Arc<crate::didcomm_bridge::DIDCommBridge>,
     pub telemetry: &'a vti_common::telemetry::SharedTelemetrySink,
@@ -236,6 +238,7 @@ impl<'a> ServiceOpDeps<'a> {
             service_state_ks: &s.service_state_ks,
             drains_ks: &s.drains_ks,
             seed_store: &*s.seed_store,
+            key_engine: &s.key_engine,
             did_resolver,
             #[cfg(any(feature = "didcomm", feature = "tsp"))]
             didcomm_bridge: &s.didcomm_bridge,
@@ -269,6 +272,7 @@ impl<'a> ServiceOpDeps<'a> {
             service_state_ks: &s.service_state_ks,
             drains_ks: &s.drains_ks,
             seed_store: &*s.seed_store,
+            key_engine: &s.key_engine,
             did_resolver,
             #[cfg(any(feature = "didcomm", feature = "tsp"))]
             didcomm_bridge: &s.didcomm_bridge,

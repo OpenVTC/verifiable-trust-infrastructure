@@ -1482,7 +1482,7 @@ When adding a flow, add it here and a line to the root index.
   A5's `revoke`/`notify`, A6's `audit`/`disclosures`, A7's `directives`,
   H1's `entry_ops`/`own_grant`/`shares`, `export`, `import`, `entry_governance`, `grant_list` and `rules` modules, configured
   by `[hcp]`; nothing is answered from `StubHcp`'s fixtures); `trust_tasks/hcp.rs` is the
-  spine's half: it authenticates, the provider decides. Forty-seven task versions are served
+  spine's half: it authenticates, the provider decides. Forty-nine task versions are served
   behind the feature (`grants/request`, `entries/{query,create}`,
   `grants/revoke`, `audit/read`, `disclosures/summary`, `directives/set`,
   H1's `entries/{get,revise,withdraw}`, `grants/{read-own,relinquish}`,
@@ -1615,8 +1615,14 @@ When adding a flow, add it here and a line to the root index.
   `[[hcp.purposes]]` by `dtg_purpose`, unstated or unmapped withheld),
   `list/0.1` leaves it out, a conflict does not carry it — never add a
   memory read that skips `narrowed_away`. A create with no
-  source is `permissionDenied`; content that is not text within 64 KiB is
-  `malformedRequest`, refused before the audit row. A write through
+  source is `permissionDenied`; content that is neither text nor a VC
+  Evidence content credential, or over 64 KiB, is `malformedRequest`, refused
+  before the audit row. A credential is the item's value as verified (compact
+  JSON; design §10 item 12), the sidecar's `form` marks it, and a read puts it
+  back in its evidence item; the store holds none it did not verify. A
+  `vta/memory` put on such an item is `permissionDenied` for everyone (never
+  let a memory write keep the issuer-attested mark over unverified content);
+  a delete withdraws it. A write through
   `vta/memory` by anyone but a Management Client key in effect
   (`hcp::memory_writer`, failing closed) is `EntryAuthorRecord::Memory`:
   never returned by `HcpStores::{entry, entries, entry_version(s)}`, only by

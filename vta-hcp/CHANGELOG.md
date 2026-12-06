@@ -2,6 +2,21 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.10.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-v0.9.0...vta-hcp-v0.10.0) — 2026-12-06
+
+
+### Fixed
+
+- **hcp**: Box the spine's large futures so the hcp tests keep stack headroom ([#3097](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3097))
+
+Boxes the largest futures on the Trust Task spine and the HCP request path so their state lives on the heap: the document once before dispatch_typed's match, accept_from_proven_sender's body, dispatch_claimed's call sites and policy gate, the hcp refusal recorder and consent push, and vta-hcp's request_grant steps. hcp_a_compromised_keys_writes_are_withheld_until_confirmed now needs about 616 KiB of stack, down from about 2003 KiB. Behaviour is unchanged.
+
+- **hcp**: Refuse control characters in key-forming ids and name ids in row values ([#3077](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3077))
+
+Refuse NUL and ASCII control characters where HCP ids form store keys (threadId, requestThreadId, imported and governed entry ids), name each entry in the erased:, consent: and hcp-transfer: row values with a key fallback for older rows, and run vta-hcp's tests under the key-layout census.
+
+
+
 ## [0.9.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-v0.8.0...vta-hcp-v0.9.0) — 2026-12-06
 
 

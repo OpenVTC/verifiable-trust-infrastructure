@@ -1,6 +1,6 @@
 use axum::Json;
 use axum::extract::State;
-use vti_common::health::ReadyResponse;
+use vti_common::health::{LiveResponse, ReadyResponse};
 
 use crate::server::AppState;
 use serde::Serialize;
@@ -29,4 +29,10 @@ pub async fn health() -> Json<HealthResponse> {
 /// the mediator connection is not one of them.
 pub async fn readyz(State(state): State<AppState>) -> ReadyResponse {
     state.readiness.check().await
+}
+
+/// `GET /livez` — `200` while this VTA is alive, `503` once its store is
+/// poisoned and only a restart can reopen it. See `vti_common::health`.
+pub async fn livez(State(state): State<AppState>) -> LiveResponse {
+    state.readiness.liveness().await
 }

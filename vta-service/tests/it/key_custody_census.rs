@@ -41,14 +41,14 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "defines load_seed_bytes; its one call is the external store read inside it",
     ),
     (
-        "vta-keys/src/custody.rs",
-        8,
-        "the custody doors: load the seed for an authorized record (holding the root privately), for an authorized PCS member key (returning only its domain-separated seed — the hidden-vetting domain, or the events key's own, VTI-EVT-212), for an authorized, bounded PCS key search inside one context's base (returning only which candidate matched), and for an instance secret at its fixed node in the reserved m/26'/10' subtree (returning only its domain-separated hash; rule 8, the HCP subject.id and ref keys)",
+        "vta-keys/src/engine.rs",
+        1,
+        "the key engine (post-quantum design note §5.8.1): the one load of the seed the custody doors derive through (KeyEngine::load_seed, crate-private), also unwrapping one named imported key under the seed KEK",
     ),
     (
-        "vta-service/src/operations/key_custody.rs",
-        2,
-        "the delegated-identity door: derives only after authorize_delegated_identity_path",
+        "vta-keys/src/custody.rs",
+        5,
+        "the custody doors, deriving from the seed the key engine loads: the root for an authorized record (holding the root privately), for an authorized PCS member key (returning only its domain-separated seed — the hidden-vetting domain, or the events key's own, VTI-EVT-212), for an authorized, bounded PCS key search inside one context's base (returning only which candidate matched), and for an instance secret at its fixed node in the reserved m/26'/10' subtree (returning only its domain-separated hash; rule 8, the HCP subject.id and ref keys)",
     ),
     (
         "vta-keys/src/derivation.rs",
@@ -73,19 +73,9 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "create_key (path authorized by authorize_explicit_key_path or allocated under the context base) and import_key (the imported-key KEK); derived keys go through derive_record_key",
     ),
     (
-        "vta-service/src/operations/keys/secret.rs",
-        2,
-        "the imported-key KEK in release_key_secret (behind get_key_secret) and get_key_secret_internal; derived keys go through derive_record_key",
-    ),
-    (
-        "vta-service/src/operations/keys/sign.rs",
-        1,
-        "the imported-key KEK in sign_payload; derived keys go through derive_record_key",
-    ),
-    (
         "vta-service/src/operations/did_webvh/mod.rs",
-        4,
-        "imported-key KEK in load_key_as_secret, and fresh DID keys allocated under the target context's base (entity keys, sealed-transfer, pre-rotation)",
+        3,
+        "fresh DID keys allocated under the target context's base (entity keys, sealed-transfer, pre-rotation)",
     ),
     (
         "vta-service/src/operations/did_webs/mod.rs",

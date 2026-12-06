@@ -13,7 +13,7 @@
 //!
 //! | Key | Value |
 //! |---|---|
-//! | `hcpmeta:<contextId>\0<entryId>` | [`Head`]: the current version, its item, the item version holding its content |
+//! | `hcpmeta:<contextId>\0<entryId>` | [`Head`]: the current version, its item, the item version holding its content, and whether that is text or a content credential (design §10 item 12) |
 //! | `hcpver:<contextId>\0<entryId>\0<version, 20 digits>` | `EntryRecord`, a version a revision replaced, whole |
 //! | `hcpkey:<contextId>\0<key>` | the `entryId` the item at `key` currently is |
 //! | `hcpid:<entryId>` | the `contextId` the entry lives in |
@@ -67,6 +67,7 @@ use serde_json::{Value, json};
 use vta_hcp::context_sources::{self, ContextSourcesRecord, Provenance};
 use vta_hcp::model::{EntryAuthorRecord, EntryId, EntryRecord, EntryStatus};
 use vta_hcp::store::{EntryBackend, Read};
+use vta_hcp::vc_evidence;
 use vta_hcp::{HcpError, HcpStores, Vid};
 use vti_common::store::{Batch, KeyspaceHandle};
 
@@ -96,10 +97,20 @@ const LEGACY_LOCK: &str = "\0hcp_entries";
 /// General Context profile, whose `value` is the statement (HCP 11.2).
 pub const GENERAL_CONTEXT_PROFILE: &str = "https://hcp.example/spec/profiles/general-context/2.0";
 
-/// The refusal of content that has no memory form (design §7, §10 question 5).
-pub const NOT_TEXT: &str = "the person's HCP context holds text only: content.value must be a string, with only profile and language beside it";
-/// The refusal of content over the memory value cap (design §7).
-pub const TOO_LARGE: &str = "the person's HCP context holds at most 64 KiB of text per entry";
+/// The refusal of content that has no memory form (design §7, §10 item 12).
+pub const NOT_TEXT: &str = "the person's HCP context holds text or a content credential: content.value must be a string, with only profile and language beside it, or the content a credential under the VC Evidence Profile";
+/// The refusal of content over the memory value cap (design §7, §10 item 12).
+pub const TOO_LARGE: &str =
+    "the person's HCP context holds at most 64 KiB of text, or of serialised credential, per entry";
+/// The refusal of a `vta/memory` put to an item holding an entry's content
+/// credential (design §10 item 12): only its issuer replaces it, over HCP,
+/// with a credential verified then; the item is withdrawn with a delete.
+pub const CREDENTIAL_ITEM: &str = "this item holds an issuer-attested HCP entry's content credential: only its issuer revises it, over HCP; withdraw it with vta/memory/delete";
+
+// A credential that verifies always fits its item: the credential bound
+// (`vc_evidence::MAX_CREDENTIAL_BYTES`, its compact serialisation) is within
+// the memory value cap, which measures the stored string the same way.
+const _: () = assert!(vc_evidence::MAX_CREDENTIAL_BYTES as u64 <= MAX_VALUE_BYTES);
 /// The refusal of a created entry whose key would exceed the memory key cap.
 pub const KEY_TOO_LONG: &str = "the prefix mapped to this category makes a key over 512 bytes";
 
@@ -153,6 +164,24 @@ fn migrated_key(id: &EntryId) -> String {
     format!("{MIGRATED}{}", seg(id.as_str()))
 }
 
+/// What an entry's item holds (design §10 item 12).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum ItemForm {
+    /// The content's text (`content.value`).
+    #[default]
+    Text,
+    /// The content credential (VC Evidence Profile, HCP 14), serialised as
+    /// verified: `evidence[content.evidence].credential`.
+    Credential,
+}
+
+impl ItemForm {
+    fn is_text(&self) -> bool {
+        *self == Self::Text
+    }
+}
+
 /// The sidecar head of one entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Head {
@@ -161,8 +190,12 @@ struct Head {
     /// The item's key.
     key: String,
     /// The current version. While [`memory_version`](Self::memory_version)
-    /// is set its `content.value` is left out: the item holds it.
+    /// is set what the item holds ([`form`](Self::form)) is left out of it.
     entry: EntryRecord,
+    /// What the item holds: the text, or the content credential, which marks
+    /// the entry issuer-attested (VC Evidence) for every read and write.
+    #[serde(default, skip_serializing_if = "ItemForm::is_text")]
+    form: ItemForm,
     /// The item version holding the current content; `None` once the item
     /// is a tombstone (withdrawn), when `entry` holds the content itself.
     memory_version: Option<u64>,
@@ -268,6 +301,9 @@ fn decode<V: serde::de::DeserializeOwned>(key: &str, raw: &[u8]) -> Result<V, Hc
 /// `value` with nothing but `profile` and `language` beside it.
 fn text_of(write: &Value) -> Option<&str> {
     let content = write.get("content")?.as_object()?;
+    if content.get("profile").and_then(Value::as_str) == Some(vc_evidence::VC_EVIDENCE_PROFILE) {
+        return None;
+    }
     if content
         .keys()
         .any(|k| !matches!(k.as_str(), "profile" | "value" | "language"))
@@ -277,22 +313,99 @@ fn text_of(write: &Value) -> Option<&str> {
     content.get("value")?.as_str()
 }
 
-/// `entry` with its content's `value` set to `text`, or left out (`None`).
-fn with_value(entry: &EntryRecord, text: Option<&str>) -> Result<EntryRecord, HcpError> {
+/// What an entry's content puts in its item, if it has a memory form (design
+/// §10 item 12): its text, or its content credential (VC Evidence Profile)
+/// serialised exactly as held, the compact JSON the credential bound measures.
+fn item_of(write: &Value) -> Option<(ItemForm, String)> {
+    if let Some(text) = text_of(write) {
+        return Some((ItemForm::Text, text.to_owned()));
+    }
+    if write.pointer("/content/value").is_some() {
+        return None;
+    }
+    let credential = vc_evidence::content_credential(write).filter(|c| c.is_object())?;
+    serde_json::to_string(credential)
+        .ok()
+        .map(|s| (ItemForm::Credential, s))
+}
+
+/// The content evidence item of `write`, where its content is a credential.
+fn credential_slot(write: &mut Value) -> Option<&mut serde_json::Map<String, Value>> {
+    let i = usize::try_from(write.pointer("/content/evidence")?.as_u64()?).ok()?;
+    let item = write.get_mut("evidence")?.get_mut(i)?.as_object_mut()?;
+    (item.get("role").and_then(Value::as_str) == Some("content")).then_some(item)
+}
+
+/// `entry` with what its item holds (`form`) set to `item`, or left out
+/// (`None`): the text as `content.value`, or the credential, parsed, as its
+/// content evidence item's `credential`.
+fn with_item(
+    entry: &EntryRecord,
+    form: ItemForm,
+    item: Option<&str>,
+) -> Result<EntryRecord, HcpError> {
     let mut write = serde_json::to_value(&entry.write)
         .map_err(|e| HcpError::Internal(format!("entry write: {e}")))?;
-    let content = write
-        .get_mut("content")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| HcpError::Internal("entry without content".into()))?;
-    match text {
-        Some(t) => content.insert("value".into(), Value::String(t.to_owned())),
-        None => content.remove("value"),
-    };
+    match form {
+        ItemForm::Text => {
+            let content = write
+                .get_mut("content")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| HcpError::Internal("entry without content".into()))?;
+            match item {
+                Some(t) => content.insert("value".into(), Value::String(t.to_owned())),
+                None => content.remove("value"),
+            };
+        }
+        ItemForm::Credential => {
+            let slot = credential_slot(&mut write)
+                .ok_or_else(|| HcpError::Internal("credential entry without its item".into()))?;
+            match item {
+                Some(s) => {
+                    let credential = serde_json::from_str(s)
+                        .map_err(|e| HcpError::Internal(format!("credential item: {e}")))?;
+                    slot.insert("credential".into(), credential)
+                }
+                None => slot.remove("credential"),
+            };
+        }
+    }
     let mut out = entry.clone();
     out.write = serde_json::from_value(write)
         .map_err(|e| HcpError::Internal(format!("entry write: {e}")))?;
     Ok(out)
+}
+
+/// `entry`'s item content, checked for storing: its form and value, a
+/// credential only once verified here (`vc_evidence` stamps it; the store
+/// never holds an issuer-attested entry whose credential it did not verify).
+fn storable(entry: &EntryRecord) -> Result<(ItemForm, String), HcpError> {
+    let write = serde_json::to_value(&entry.write)
+        .map_err(|e| HcpError::Internal(format!("entry write: {e}")))?;
+    let (form, item) = item_of(&write).ok_or(HcpError::Malformed(NOT_TEXT))?;
+    if form == ItemForm::Credential && !vc_evidence::content_verified(&write) {
+        return Err(HcpError::Internal(
+            "one store: a content credential not verified here".into(),
+        ));
+    }
+    Ok((form, item))
+}
+
+/// Whether `entry`, read back with its item, holds content of `form`: a
+/// credential only stamped verified. A head and item that disagree are served
+/// to nobody (fail closed).
+fn holds_form(entry: &EntryRecord, form: ItemForm) -> bool {
+    serde_json::to_value(&entry.write).is_ok_and(|w| {
+        item_of(&w).is_some_and(|(f, _)| f == form)
+            && (form == ItemForm::Text || vc_evidence::content_verified(&w))
+    })
+}
+
+/// Whether `head`'s item holds its current content: written, and not
+/// withdrawn (an entry its credential's issuer revoked or suspended still
+/// holds it, HCP 4.2.4).
+fn holds_item(head: &Head) -> bool {
+    head.memory_version.is_some() && head.entry.status != EntryStatus::Deleted
 }
 
 /// The DID recorded as the writer of an item version for `author`.
@@ -462,7 +575,16 @@ impl OneStore {
                 .map_err(internal("item read"))?;
         match item {
             Some((r, _)) if !r.deleted && r.version == v => match r.value {
-                Some(Value::String(t)) => Ok(Some(with_value(&head.entry, Some(&t))?)),
+                Some(Value::String(t)) => match with_item(&head.entry, head.form, Some(&t)) {
+                    Ok(e) if holds_form(&e, head.form) => Ok(Some(e)),
+                    _ => {
+                        tracing::warn!(
+                            entry = %head.entry.id,
+                            "hcp one store: the item does not hold the entry's content; not served"
+                        );
+                        Ok(None)
+                    }
+                },
                 _ => Ok(None),
             },
             _ => {
@@ -683,9 +805,27 @@ impl OneStore {
                 .head(context_id, &id)
                 .await
                 .map_err(to_app)?
-                .filter(|(_, h)| h.memory_version.is_some() && h.entry.is_active()),
+                .filter(|(_, h)| holds_item(h)),
             None => None,
         };
+        // Its current content, read from the item; `None` where the item no
+        // longer holds the entry's version.
+        let active = match active {
+            Some((_, head)) => {
+                let current = self.render(&head).await.map_err(to_app)?;
+                Some((head, current))
+            }
+            None => None,
+        };
+        // An item holding a verified credential is never rewritten through
+        // `vta/memory`, by anyone: the write could not be verified as the
+        // issuer's, and the entry would keep its issuer-attested mark over
+        // unverified content (design §10 item 12).
+        if let Some((head, Some(_))) = &active
+            && head.form == ItemForm::Credential
+        {
+            return Err(AppStateError::PermissionDenied(CREDENTIAL_ITEM.into()));
+        }
         let now = Utc::now();
         let mut batch = Batch::new();
         let text = Value::String(value.to_owned());
@@ -704,15 +844,13 @@ impl OneStore {
         // The item no longer holds the entry's version: withdraw it cleanly
         // and judge this write afresh.
         let active = match active {
-            Some((raw, head)) => match self.render(&head).await.map_err(to_app)? {
-                Some(current) => Some((raw, head, current)),
-                None => {
-                    // The key is freed, or (a new entry) taken over below.
-                    Self::stage_drift_withdrawal(&mut batch, &head, category.is_none())
-                        .map_err(to_app)?;
-                    None
-                }
-            },
+            Some((head, Some(current))) => Some((head, current)),
+            Some((head, None)) => {
+                // The key is freed, or (a new entry) taken over below.
+                Self::stage_drift_withdrawal(&mut batch, &head, category.is_none())
+                    .map_err(to_app)?;
+                None
+            }
             None => None,
         };
         if active.is_none() && category.is_none() {
@@ -721,7 +859,7 @@ impl OneStore {
         }
         let writer = writer().await;
         match (active, category) {
-            (Some((_, head, current)), _) => {
+            (Some((head, current)), _) => {
                 // A new HCP version: the replaced one kept whole (HCP 5.2.4).
                 batch
                     .insert(
@@ -738,7 +876,8 @@ impl OneStore {
                 .map_err(to_app)?;
                 let next = current.next_version(write, writer.author(), now);
                 let head = Head {
-                    entry: with_value(&next, None).map_err(to_app)?,
+                    entry: with_item(&next, ItemForm::Text, None).map_err(to_app)?,
+                    form: ItemForm::Text,
                     memory_version: Some(out.version),
                     ..head
                 };
@@ -753,7 +892,15 @@ impl OneStore {
                 let write = memory_write(&[category], value, writer.person, &writer.subject_id)
                     .map_err(to_app)?;
                 let entry = EntryRecord::new(id.clone(), write, writer.author(), now);
-                stage_new(&mut batch, context_id, key, &entry, out.version).map_err(to_app)?;
+                stage_new(
+                    &mut batch,
+                    context_id,
+                    key,
+                    &entry,
+                    ItemForm::Text,
+                    out.version,
+                )
+                .map_err(to_app)?;
                 self.memory.apply_batch(batch).await?;
                 Ok(out)
             }
@@ -765,9 +912,12 @@ impl OneStore {
     }
 
     /// `vta/memory/delete` in `context_id`, through the one write path: where
-    /// the item is an active entry, a **withdrawal** (design §3.4): the item
-    /// becomes a tombstone and the entry's content moves into its sidecar,
-    /// status `deleted`, every version kept until a hard delete (HCP 5.2.5).
+    /// the item is an entry holding its content, a **withdrawal** (design
+    /// §3.4): the item becomes a tombstone and the entry's content (its text,
+    /// or its credential, as verified) moves into its sidecar, status
+    /// `deleted`, every version kept until a hard delete (HCP 5.2.5). A
+    /// withdrawal discloses nothing and writes no content, so it is allowed on
+    /// an issuer-attested entry too, as the person withdraws one over HCP.
     pub async fn memory_delete(
         &self,
         context_id: &str,
@@ -782,7 +932,7 @@ impl OneStore {
                 .head(context_id, &id)
                 .await
                 .map_err(to_app)?
-                .filter(|(_, h)| h.memory_version.is_some() && h.entry.is_active()),
+                .filter(|(_, h)| holds_item(h)),
             None => None,
         };
         let current = match &active {
@@ -1035,11 +1185,17 @@ impl OneStore {
             let entry = read.record;
             let write = serde_json::to_value(&entry.write)
                 .map_err(|e| HcpError::Internal(format!("entry write: {e}")))?;
-            let text = text_of(&write).map(str::to_owned);
-            if entry.is_active()
-                && text
+            // Text, or a content credential this provider verified when it was
+            // written (design §10 item 12); every state but withdrawn keeps its
+            // content in the item (a revoked or suspended entry is revised).
+            let held = entry.status != EntryStatus::Deleted;
+            let item = item_of(&write).filter(|(form, _)| {
+                *form == ItemForm::Text || vc_evidence::content_verified(&write)
+            });
+            if held
+                && item
                     .as_ref()
-                    .is_none_or(|t| t.len() as u64 > MAX_VALUE_BYTES)
+                    .is_none_or(|(_, v)| v.len() as u64 > MAX_VALUE_BYTES)
             {
                 tracing::warn!(entry = %id, "hcp: an entry with no memory form stays in hcp_entries");
                 stayed += 1;
@@ -1050,15 +1206,15 @@ impl OneStore {
             let key = context_sources::created_key(source, first, id.as_str());
             let versions = self.legacy.entry_versions(id).await?;
             let mut batch = Batch::new();
-            let head = match text.filter(|_| entry.is_active()) {
-                Some(text) => {
+            let head = match item.filter(|_| held) {
+                Some((form, value)) => {
                     let out = match app_state::stage_put_one(
                         &self.memory,
                         &mut batch,
                         ctx,
                         NAMESPACE,
                         &key,
-                        &Value::String(text),
+                        &Value::String(value),
                         Some(0),
                         ValueMeasure::Utf8Text,
                         writer_of(&entry.author).as_deref(),
@@ -1077,7 +1233,8 @@ impl OneStore {
                     Head {
                         context_id: ctx.to_owned(),
                         key: key.clone(),
-                        entry: with_value(&entry, None)?,
+                        entry: with_item(&entry, form, None)?,
+                        form,
                         memory_version: Some(out.version),
                         held_up_to: None,
                     }
@@ -1086,6 +1243,7 @@ impl OneStore {
                     context_id: ctx.to_owned(),
                     key: key.clone(),
                     entry: entry.clone(),
+                    form: ItemForm::Text,
                     memory_version: None,
                     held_up_to: None,
                 },
@@ -1188,7 +1346,14 @@ impl OneStore {
                     // Provenance is judged at this version's write time.
                     entry.version_recorded_at = written.filter(|w| *w != created);
                     let mut batch = Batch::new();
-                    stage_new(&mut batch, ctx, &r.key, &entry, item.version)?;
+                    stage_new(
+                        &mut batch,
+                        ctx,
+                        &r.key,
+                        &entry,
+                        ItemForm::Text,
+                        item.version,
+                    )?;
                     self.memory.apply_batch(batch).await?;
                     made += 1;
                 }
@@ -1236,18 +1401,21 @@ pub fn dtg_purpose(vti: &str, configured: &[String]) -> Option<String> {
         .cloned()
 }
 
-/// Stage a new entry's head and indexes beside its item at `item_version`.
+/// Stage a new entry's head and indexes beside its item at `item_version`,
+/// which holds its content as `form`.
 fn stage_new(
     batch: &mut Batch,
     ctx: &str,
     key: &str,
     entry: &EntryRecord,
+    form: ItemForm,
     item_version: u64,
 ) -> Result<(), HcpError> {
     let head = Head {
         context_id: ctx.to_owned(),
         key: key.to_owned(),
-        entry: with_value(entry, None)?,
+        entry: with_item(entry, form, None)?,
+        form,
         memory_version: Some(item_version),
         held_up_to: None,
     };
@@ -1270,10 +1438,14 @@ impl EntryBackend for OneStore {
                 vta_hcp::error::NotPermittedCause::NoContextSource,
             ));
         };
-        let Some(text) = text_of(write) else {
+        // Text, or a content credential (design §10 item 12). The write is
+        // checked before its credential is verified (create, import), so only
+        // its form and size are checked here; storing it requires the
+        // provider's verification (`storable`).
+        let Some((_, item)) = item_of(write) else {
             return Err(HcpError::Malformed(NOT_TEXT));
         };
-        if text.len() as u64 > MAX_VALUE_BYTES {
+        if item.len() as u64 > MAX_VALUE_BYTES {
             return Err(HcpError::Malformed(TOO_LARGE));
         }
         let first = write
@@ -1318,11 +1490,7 @@ impl EntryBackend for OneStore {
                 vta_hcp::error::NotPermittedCause::NoContextSource,
             ));
         };
-        let write = serde_json::to_value(&rec.write)
-            .map_err(|e| HcpError::Internal(format!("entry write: {e}")))?;
-        let Some(text) = text_of(&write) else {
-            return Err(HcpError::Malformed(NOT_TEXT));
-        };
+        let (form, item) = storable(rec)?;
         let categories = rec.categories();
         let first = categories.first().map(String::as_str).unwrap_or_default();
         let ctx = source.context_id.as_str();
@@ -1338,7 +1506,7 @@ impl EntryBackend for OneStore {
             ctx,
             NAMESPACE,
             &key,
-            &Value::String(text.to_owned()),
+            &Value::String(item),
             Some(0),
             ValueMeasure::Utf8Text,
             writer_of(&rec.author).as_deref(),
@@ -1348,7 +1516,7 @@ impl EntryBackend for OneStore {
             AppStateError::ValueTooLarge { .. } => HcpError::Malformed(TOO_LARGE),
             other => HcpError::Internal(format!("one store put: {other}")),
         })?;
-        stage_new(&mut batch, ctx, &key, rec, out.version)?;
+        stage_new(&mut batch, ctx, &key, rec, form, out.version)?;
         self.memory.apply_batch(batch).await?;
         Ok(true)
     }
@@ -1419,7 +1587,7 @@ impl EntryBackend for OneStore {
             }
         } else if head.memory_version.is_some() {
             Head {
-                entry: with_value(new, None)?,
+                entry: with_item(new, head.form, None)?,
                 ..head
             }
         } else {
@@ -1446,11 +1614,7 @@ impl EntryBackend for OneStore {
             }
             return self.legacy.revise_entry(read, new).await;
         };
-        let write = serde_json::to_value(&new.write)
-            .map_err(|e| HcpError::Internal(format!("entry write: {e}")))?;
-        let Some(text) = text_of(&write) else {
-            return Err(HcpError::Malformed(NOT_TEXT));
-        };
+        let (form, item) = storable(new)?;
         let _guard = self.locks.acquire(&ctx, NAMESPACE).await;
         let Some((raw, head)) = self.head(&ctx, id).await? else {
             return Ok(false);
@@ -1465,7 +1629,7 @@ impl EntryBackend for OneStore {
             &ctx,
             NAMESPACE,
             &head.key,
-            &Value::String(text.to_owned()),
+            &Value::String(item),
             Some(item_version),
             ValueMeasure::Utf8Text,
             writer_of(&new.author).as_deref(),
@@ -1480,7 +1644,8 @@ impl EntryBackend for OneStore {
         let prior = &read.record;
         batch.insert(version_key(&ctx, id, prior.version.get()), prior)?;
         let head = Head {
-            entry: with_value(new, None)?,
+            entry: with_item(new, form, None)?,
+            form,
             memory_version: Some(out.version),
             ..head
         };
@@ -2409,5 +2574,525 @@ mod tests {
             stores2.entry(&odd.id).await.unwrap().is_some(),
             "still served from hcp_entries"
         );
+    }
+
+    // ---- VC Evidence content (design §10 item 12) ------------------------
+
+    use super::vc_fixtures::{ISSUER, credential, entry_with, issuer_did, signed, verifies};
+
+    /// The issuer's verified VC Evidence entry about `subject`, as the
+    /// provider stores it after verifying (`vc_evidence` stamps it).
+    async fn vc_entry(name: &str) -> (EntryRecord, Value) {
+        let now = Utc::now();
+        let cred = signed(credential(ISSUER, "urn:x:s", name, None, now), ISSUER, now).await;
+        (entry_with(&cred, "urn:x:s", true), cred)
+    }
+
+    /// The one store holds a verified content credential as its item, the
+    /// serialised credential, and reads it back so its proof still verifies;
+    /// a revision with a new credential moves the item and keeps the prior
+    /// version whole; a hard delete erases it all.
+    #[tokio::test]
+    async fn a_credential_is_stored_as_its_item_and_read_back_as_verified() {
+        let (_d, stores, one) = fixture();
+        set(&stores, &[("pref/", "preferences")], &[]).await;
+        let (rec, cred) = vc_entry("Member").await;
+        stores
+            .check_entry_write(&serde_json::to_value(&rec.write).unwrap())
+            .await
+            .unwrap();
+        assert!(stores.insert_entry(&rec).await.unwrap());
+        let key = format!("pref/{}", rec.id);
+
+        // The item holds the credential as verified, as compact JSON.
+        let (found, _, _) = crate::operations::memory::get_many(
+            &one.memory,
+            "general",
+            std::slice::from_ref(&key),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            found[0].value,
+            Some(Value::String(serde_json::to_string(&cred).unwrap()))
+        );
+        // The head does not keep a second copy.
+        let (_, head) = one.head("general", &rec.id).await.unwrap().unwrap();
+        assert_eq!(head.form, ItemForm::Credential);
+        let head_write = serde_json::to_value(&head.entry.write).unwrap();
+        assert!(vc_evidence::content_credential(&head_write).is_none());
+
+        // Read back whole: the credential, its verification, the profile.
+        let got = stores.entry(&rec.id).await.unwrap().unwrap();
+        let w = serde_json::to_value(&got.write).unwrap();
+        assert_eq!(w, serde_json::to_value(&rec.write).unwrap());
+        assert_eq!(vc_evidence::content_credential(&w), Some(&cred));
+        assert!(vc_evidence::content_verified(&w));
+        assert!(verifies(vc_evidence::content_credential(&w).unwrap()).await);
+        assert_eq!(stores.entries().await.unwrap()[0].id, rec.id);
+
+        // A revision by the issuer with a new credential.
+        let now = Utc::now();
+        let cred2 = signed(
+            credential(ISSUER, "urn:x:s", "Officer", None, now),
+            ISSUER,
+            now,
+        )
+        .await;
+        let read = stores.entry_for_update(&rec.id).await.unwrap().unwrap();
+        let next = read.record.next_version(
+            entry_with(&cred2, "urn:x:s", true).write,
+            rec.author.clone(),
+            now,
+        );
+        assert!(stores.revise_entry(&read, &next).await.unwrap());
+        let got = stores.entry(&rec.id).await.unwrap().unwrap();
+        assert_eq!(got.version.get(), 2);
+        let w = serde_json::to_value(&got.write).unwrap();
+        assert_eq!(vc_evidence::content_credential(&w), Some(&cred2));
+        assert!(verifies(&cred2).await);
+        let prior = stores.entry_versions(&rec.id).await.unwrap();
+        assert_eq!(prior.len(), 1);
+        let pw = serde_json::to_value(&prior[0].write).unwrap();
+        assert_eq!(vc_evidence::content_credential(&pw), Some(&cred));
+
+        // A hard delete erases the item, the versions and the head.
+        let read = stores.entry_for_update(&rec.id).await.unwrap().unwrap();
+        assert!(stores.hard_delete_entry(&read).await.unwrap());
+        assert!(stores.entry_managed(&rec.id).await.unwrap().is_none());
+        assert!(stores.is_erased(&rec.id).await.unwrap());
+        let (found, _, _) =
+            crate::operations::memory::get_many(&one.memory, "general", &[key], true)
+                .await
+                .unwrap();
+        assert!(found[0].deleted && found[0].value.is_none());
+        assert!(one.memory.prefix_keys(VERSION).await.unwrap().is_empty());
+        assert!(one.memory.prefix_keys(HEAD).await.unwrap().is_empty());
+    }
+
+    /// The store never holds a credential it did not verify: an unstamped
+    /// one is refused at insert and at revision; content that is neither
+    /// text nor a credential, or a credential over the cap, is refused by
+    /// the check before anything is audited.
+    #[tokio::test]
+    async fn an_unverified_or_oversized_credential_is_never_stored() {
+        let (_d, stores, one) = fixture();
+        set(&stores, &[], &[]).await;
+        let now = Utc::now();
+        let cred = signed(
+            credential(ISSUER, "urn:x:s", "Member", None, now),
+            ISSUER,
+            now,
+        )
+        .await;
+        let unverified = entry_with(&cred, "urn:x:s", false);
+        // The check is on form and size: it runs before verification.
+        stores
+            .check_entry_write(&serde_json::to_value(&unverified.write).unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            stores.insert_entry(&unverified).await,
+            Err(HcpError::Internal(_))
+        ));
+        assert!(one.locate(&unverified.id).await.unwrap().is_none());
+
+        let (rec, _) = vc_entry("Member").await;
+        assert!(stores.insert_entry(&rec).await.unwrap());
+        let read = stores.entry_for_update(&rec.id).await.unwrap().unwrap();
+        let next = read
+            .record
+            .next_version(unverified.write.clone(), rec.author.clone(), now);
+        assert!(matches!(
+            stores.revise_entry(&read, &next).await,
+            Err(HcpError::Internal(_))
+        ));
+        assert_eq!(
+            stores.entry(&rec.id).await.unwrap().unwrap().version.get(),
+            1
+        );
+
+        let mut big = credential(ISSUER, "urn:x:s", "Member", None, now);
+        big["credentialSubject"]["note"] =
+            json!("x".repeat(usize::try_from(MAX_VALUE_BYTES).unwrap()));
+        let oversized = entry_with(&big, "urn:x:s", true);
+        assert!(matches!(
+            stores
+                .check_entry_write(&serde_json::to_value(&oversized.write).unwrap())
+                .await,
+            Err(HcpError::Malformed(TOO_LARGE))
+        ));
+        let mut odd = serde_json::to_value(&rec.write).unwrap();
+        odd["content"]["value"] = json!("text beside a credential");
+        assert!(matches!(
+            stores.check_entry_write(&odd).await,
+            Err(HcpError::Malformed(NOT_TEXT))
+        ));
+    }
+
+    /// Design §10 item 12: a `vta/memory` put on an item holding a credential
+    /// is refused for everyone, the person included, and changes nothing: no
+    /// memory write leaves the issuer-attested mark over unverified content.
+    /// A delete withdraws the entry, the credential kept in the sidecar.
+    #[tokio::test]
+    async fn a_memory_write_never_replaces_a_verified_credential() {
+        let (_d, stores, one) = fixture();
+        set(&stores, &[("pref/", "preferences")], &[]).await;
+        let (rec, cred) = vc_entry("Member").await;
+        assert!(stores.insert_entry(&rec).await.unwrap());
+        let key = format!("pref/{}", rec.id);
+        let forged = serde_json::to_string(&credential(
+            ISSUER,
+            "urn:x:s",
+            "Administrator",
+            None,
+            Utc::now(),
+        ))
+        .unwrap();
+        for (did, person) in [
+            (PERSON, true),
+            (AGENT, false),
+            (issuer_did().as_str(), false),
+        ] {
+            for value in ["plain text", forged.as_str()] {
+                let err = one
+                    .memory_put("general", &key, value, None, &writer(did, person))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(err, AppStateError::PermissionDenied(ref m) if m == CREDENTIAL_ITEM),
+                    "{err:?}"
+                );
+            }
+        }
+        let item = item(&one, &key).await;
+        assert_eq!(item.version, 1, "nothing written");
+        let got = stores.entry(&rec.id).await.unwrap().unwrap();
+        assert_eq!(got.version.get(), 1);
+        let w = serde_json::to_value(&got.write).unwrap();
+        assert_eq!(vc_evidence::content_credential(&w), Some(&cred));
+        assert!(vc_evidence::content_verified(&w));
+
+        // A revoked entry still holds its credential: refused the same way.
+        let read = stores.entry_for_update(&rec.id).await.unwrap().unwrap();
+        let mut revoked = read.record.clone();
+        revoked.status = EntryStatus::Revoked;
+        assert!(stores.replace_entry(&read, &revoked).await.unwrap());
+        assert!(matches!(
+            one.memory_put("general", &key, "x", None, &writer(PERSON, true))
+                .await,
+            Err(AppStateError::PermissionDenied(_))
+        ));
+
+        // A delete withdraws: the item a tombstone, the credential in the
+        // sidecar, as verified.
+        one.memory_delete("general", &key, None, PERSON)
+            .await
+            .unwrap();
+        let w = stores.entry_managed(&rec.id).await.unwrap().unwrap();
+        assert_eq!(w.status, EntryStatus::Deleted);
+        let ww = serde_json::to_value(&w.write).unwrap();
+        assert_eq!(vc_evidence::content_credential(&ww), Some(&cred));
+        // The key is then free for a new, text, entry: never issuer-attested.
+        one.memory_put("general", &key, "Window", None, &writer(PERSON, true))
+            .await
+            .unwrap();
+        let fresh = one.item_entry("general", &key).await.unwrap().unwrap();
+        assert_ne!(fresh, rec.id);
+        let e = stores.entry(&fresh).await.unwrap().unwrap();
+        assert_eq!(
+            e.write.assertion.declaration_type.to_string(),
+            "person-declared"
+        );
+    }
+
+    /// An item rewritten past the sidecar (an older release) no longer holds
+    /// the credential: the entry is served to nobody, then withdrawn by the
+    /// next write, which starts a text entry; a head whose item no longer
+    /// parses as its credential is served to nobody either.
+    #[tokio::test]
+    async fn a_drifted_credential_item_is_never_served_as_attested() {
+        let (_d, stores, one) = fixture();
+        set(&stores, &[("pref/", "preferences")], &[]).await;
+        let (rec, _) = vc_entry("Member").await;
+        assert!(stores.insert_entry(&rec).await.unwrap());
+        let key = format!("pref/{}", rec.id);
+        // Past the sidecar, as an older release's put would.
+        crate::operations::memory::put_by(
+            &one.memory,
+            &NamespaceLocks::default(),
+            "general",
+            &key,
+            "{\"issuer\":\"forged\"}",
+            None,
+            AGENT,
+        )
+        .await
+        .unwrap();
+        assert!(stores.entry(&rec.id).await.unwrap().is_none());
+        assert!(stores.entries_managed().await.unwrap().is_empty());
+        one.memory_put("general", &key, "Window", None, &writer(AGENT, false))
+            .await
+            .unwrap();
+        let old = stores.entry_for_update(&rec.id).await.unwrap().unwrap();
+        assert_eq!(old.record.status, EntryStatus::Deleted);
+        let fresh = one.item_entry("general", &key).await.unwrap().unwrap();
+        let e = stores.entry_managed(&fresh).await.unwrap().unwrap();
+        assert_eq!(
+            e.write.assertion.declaration_type.to_string(),
+            "model-inferred"
+        );
+    }
+
+    /// HCP 14.7, "Before disclosure": the credential read back from the item
+    /// carries its `credentialStatus` as issued, so the status re-check
+    /// withholds a revoked one and discloses a clear one.
+    #[tokio::test]
+    async fn the_status_recheck_reads_the_stored_credential() {
+        use super::vc_fixtures::{Lists, STATUS_URL};
+        let (_d, stores, _one) = fixture();
+        set(&stores, &[], &[]).await;
+        let now = Utc::now();
+        let status = json!({
+            "id": format!("{STATUS_URL}#7"),
+            "type": "BitstringStatusListEntry",
+            "statusPurpose": "revocation",
+            "statusListIndex": "7",
+            "statusListCredential": STATUS_URL,
+        });
+        let cred = signed(
+            credential(ISSUER, "urn:x:s", "Member", Some(status), now),
+            ISSUER,
+            now,
+        )
+        .await;
+        let rec = entry_with(&cred, "urn:x:s", true);
+        assert!(stores.insert_entry(&rec).await.unwrap());
+        let got = stores.entry(&rec.id).await.unwrap().unwrap();
+        let w = serde_json::to_value(&got.write).unwrap();
+        let interval = chrono::Duration::hours(1);
+        for (revoked, disclosed) in [(None, true), (Some(7), false)] {
+            let cache = std::sync::Arc::new(vc_evidence::StatusCache::new());
+            let sources = vc_evidence::CredentialSources::new(
+                std::sync::Arc::new(vti_common::auth::TrustTaskVmResolver::default()),
+                Some(std::sync::Arc::new(Lists {
+                    issuer: issuer_did(),
+                    revoked,
+                })),
+            )
+            .with_cache(cache.clone());
+            let stored = vc_evidence::content_credential(&w).unwrap();
+            vc_evidence::credential_state(stored, &issuer_did(), &sources, None, now)
+                .await
+                .unwrap();
+            assert_eq!(
+                vc_evidence::status_established(&w, Some(&cache), interval, now),
+                disclosed
+            );
+        }
+    }
+
+    /// Design §9 phase 3 with §10 item 12: a legacy VC Evidence entry moves
+    /// into the source as a credential item, read back verified; one whose
+    /// credential was never stamped verified stays in `hcp_entries`.
+    #[tokio::test]
+    async fn the_migration_moves_a_verified_credential_entry() {
+        let (_d, stores, one) = fixture();
+        let legacy = stores.without_entry_backend();
+        let (rec, cred) = vc_entry("Member").await;
+        assert!(legacy.insert_entry(&rec).await.unwrap());
+        let now = Utc::now();
+        let other = signed(
+            credential(ISSUER, "urn:x:s", "Guest", None, now),
+            ISSUER,
+            now,
+        )
+        .await;
+        let unstamped = entry_with(&other, "urn:x:s", false);
+        assert!(legacy.insert_entry(&unstamped).await.unwrap());
+
+        set(&stores, &[("pref/", "preferences")], &[]).await;
+        assert_eq!(one.migrate_legacy().await.unwrap(), 1);
+        assert!(one.locate(&rec.id).await.unwrap().is_some());
+        assert!(one.locate(&unstamped.id).await.unwrap().is_none());
+        let (found, _, _) = crate::operations::memory::get_many(
+            &one.memory,
+            "general",
+            &[format!("pref/{}", rec.id)],
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            found[0].value,
+            Some(Value::String(serde_json::to_string(&cred).unwrap()))
+        );
+        let got = stores.entry(&rec.id).await.unwrap().unwrap();
+        let w = serde_json::to_value(&got.write).unwrap();
+        assert_eq!(w, serde_json::to_value(&rec.write).unwrap());
+        assert!(verifies(vc_evidence::content_credential(&w).unwrap()).await);
+        assert!(
+            stores.entry_managed(&unstamped.id).await.unwrap().is_some(),
+            "still served from hcp_entries"
+        );
+        // A hard delete erases both copies.
+        let read = stores.entry_for_update(&rec.id).await.unwrap().unwrap();
+        assert!(stores.hard_delete_entry(&read).await.unwrap());
+        assert!(legacy.entry(&rec.id).await.unwrap().is_none());
+        assert!(stores.entry_managed(&rec.id).await.unwrap().is_none());
+    }
+}
+
+/// VC Evidence fixtures (HCP 14) for the one store's and the spine's tests:
+/// the shapes of `vta_hcp`'s `vc_evidence` tests (private to that crate),
+/// with a `did:key` issuer from a test seed, which the VTA's resolver
+/// resolves without I/O.
+#[cfg(test)]
+pub(crate) mod vc_fixtures {
+    use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite};
+    use async_trait::async_trait;
+    use chrono::{DateTime, Duration, SecondsFormat, Utc};
+    use serde_json::{Value, json};
+    use vta_hcp::Vid;
+    use vta_hcp::model::{EntryAuthorRecord, EntryId, EntryRecord, GrantId};
+    use vta_hcp::vc_evidence::{self, StatusListDoc, StatusLists};
+
+    /// The issuer the one store's tests use.
+    pub(crate) const ISSUER: u8 = 0xC1;
+    /// The status list the fixtures' credentials name.
+    pub(crate) const STATUS_URL: &str = "https://issuer.example/status/1";
+
+    /// The one store tests' issuer DID.
+    pub(crate) fn issuer_did() -> String {
+        crate::test_support::did_for_seed(ISSUER).0
+    }
+
+    fn ts(t: DateTime<Utc>) -> String {
+        t.to_rfc3339_opts(SecondsFormat::Secs, true)
+    }
+
+    /// An unsigned VC Data Model 2.0 credential by `seed`'s `did:key` about
+    /// `subject`, naming `name`, with `status` as its `credentialStatus`.
+    pub(crate) fn credential(
+        seed: u8,
+        subject: &str,
+        name: &str,
+        status: Option<Value>,
+        now: DateTime<Utc>,
+    ) -> Value {
+        let mut c = json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": ["VerifiableCredential"],
+            "issuer": crate::test_support::did_for_seed(seed).0,
+            "validFrom": ts(now - Duration::days(1)),
+            "validUntil": ts(now + Duration::days(30)),
+            "credentialSubject": { "id": subject, "name": name },
+        });
+        if let Some(s) = status {
+            c["credentialStatus"] = s;
+        }
+        c
+    }
+
+    /// `cred` secured `eddsa-rdfc-2022` by `seed`'s key, for its
+    /// `assertionMethod` (a `did:key` lists its one key there).
+    pub(crate) async fn signed(mut cred: Value, seed: u8, now: DateTime<Utc>) -> Value {
+        let (_, vm) = crate::test_support::did_for_seed(seed);
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let mut prefixed = vec![0x80u8, 0x26];
+        prefixed.extend_from_slice(sk.to_bytes().as_slice());
+        let mb = multibase::encode(multibase::Base::Base58Btc, prefixed);
+        let secret =
+            affinidi_secrets_resolver::secrets::Secret::from_multibase(&mb, Some(&vm)).unwrap();
+        let proof = DataIntegrityProof::sign(
+            &cred,
+            &secret,
+            SignOptions::new()
+                .with_cryptosuite(CryptoSuite::EddsaRdfc2022)
+                .with_created(now - Duration::hours(1)),
+        )
+        .await
+        .unwrap();
+        cred["proof"] = serde_json::to_value(proof).unwrap();
+        cred
+    }
+
+    /// Whether `cred` verifies whole (no status list resolver: a credential
+    /// carrying `credentialStatus` does not), through the VTA's resolver.
+    pub(crate) async fn verifies(cred: &Value) -> bool {
+        let sources = vc_evidence::CredentialSources::new(
+            std::sync::Arc::new(vti_common::auth::TrustTaskVmResolver::default()),
+            None,
+        );
+        vc_evidence::verify_credential(cred, Some(&sources), Utc::now())
+            .await
+            .is_ok()
+    }
+
+    /// The VC Evidence create write carrying `cred` as its content, about
+    /// `subject`, in `preferences`.
+    pub(crate) fn vc_write(cred: &Value, subject: &str) -> Value {
+        json!({
+            "schema": vta_hcp::entries::ENTRY_SCHEMA,
+            "subject": { "id": subject },
+            "content": { "profile": vc_evidence::VC_EVIDENCE_PROFILE, "evidence": 0 },
+            "assertion": { "declarationType": "issuer-attested" },
+            "classification": { "categories": ["preferences"] },
+            "record": { "provenance": {
+                "source": "integration",
+                "assertedBy": { "id": vc_evidence::credential_issuer(cred).unwrap() },
+            } },
+            "evidence": [{ "role": "content", "type": "verifiable-credential", "credential": cred }],
+        })
+    }
+
+    /// The issuer's entry carrying `cred`, as the provider stores it:
+    /// `verified` stamps the content item as `vc_evidence` does once it
+    /// verified the credential.
+    pub(crate) fn entry_with(cred: &Value, subject: &str, verified: bool) -> EntryRecord {
+        let mut write = vc_write(cred, subject);
+        if verified {
+            write["evidence"][0]["verification"] =
+                json!({ "result": "verified", "at": ts(Utc::now()), "by": "provider" });
+        }
+        let issuer = vc_evidence::credential_issuer(cred).unwrap().to_owned();
+        EntryRecord::new(
+            EntryId::mint(),
+            serde_json::from_value(write).unwrap(),
+            EntryAuthorRecord::Client {
+                client: Vid::new(&issuer),
+                grant_id: GrantId::new("urn:uuid:00000000-0000-4000-8000-000000000001".to_owned()),
+            },
+            Utc::now(),
+        )
+    }
+
+    /// A status list of `issuer`'s at [`STATUS_URL`], `revoked` set.
+    pub(crate) struct Lists {
+        pub(crate) issuer: String,
+        pub(crate) revoked: Option<usize>,
+    }
+
+    #[async_trait]
+    impl StatusLists for Lists {
+        async fn fetch(&self, url: &str, issuer: &str) -> Result<StatusListDoc, String> {
+            if url != STATUS_URL || issuer != self.issuer {
+                return Err("unknown list".into());
+            }
+            let mut list = affinidi_status_list::BitstringStatusList::new(
+                131_072,
+                affinidi_status_list::StatusPurpose::Revocation,
+            );
+            if let Some(i) = self.revoked {
+                list.set(i, true).unwrap();
+            }
+            Ok(StatusListDoc {
+                encoded_list: list.encode().unwrap(),
+                size: 131_072,
+                purpose: "revocation".into(),
+            })
+        }
     }
 }

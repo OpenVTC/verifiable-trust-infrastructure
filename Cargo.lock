@@ -223,9 +223,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.10.0"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03e4d4eeed6811f5655bafebad36858f5371d35f7dc1f979e8f65b36b8170e57"
+checksum = "8f85ba418eb1124217063733bbde775617a126ccc9c0fb0f526dc075e9a67dd6"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
@@ -284,9 +284,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-webs"
-version = "0.15.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3dd5bb9fc7d9b8651f3d22e9c9adef321d2eaa7052770f27847bbfe6b04490a2"
+checksum = "85aeada18ad18afd04edad2c53bc610f428746352cab02e0b1f56c927034c340"
 dependencies = [
  "affinidi-cesr",
  "affinidi-crypto",
@@ -323,9 +323,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-keri"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b009ddbfd19f6d61b2ee7bd89602ecd2af21b953dc812dc7e6db8e41ba97ee9"
+checksum = "88951f0d35e2228d25c0bd0238b5a749e2a656a3720d8940f7b9aa2c2afaa4b0"
 dependencies = [
  "affinidi-cesr",
  "affinidi-keri-core",
@@ -333,14 +333,13 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
 name = "affinidi-keri-core"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0df34f1230bf3053e981ad0fb3512f85cef36462812615d8011314fe70cc98b7"
+checksum = "9604a0632c6db888ac9cbc664f67fcce4b533bfcda6ca69580ab84f318e5f0b4"
 dependencies = [
  "affinidi-cesr",
  "affinidi-keri-crypto",
@@ -351,14 +350,13 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
 name = "affinidi-keri-crypto"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce6bd958ef704a793e890759c8083edd3875e0a801fa143dfd9176a886e969e3"
+checksum = "1e5709323671506618c8e801bce16adb3da7ac3fe757fd700aabbde22502e86d"
 dependencies = [
  "affinidi-cesr",
  "argon2 0.5.3",
@@ -698,9 +696,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-net-guard"
-version = "0.1.2"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "054a7ab7aeb20fa206ba24ba6cf22597f60f8adc3d6a9f274a265406fd18791b"
+checksum = "ae5eecf7fb782e43a2383d1f144ad7f445e48400289fcdf693dbf45bb36e119b"
 dependencies = [
  "reqwest",
  "thiserror 2.0.21",
@@ -2756,7 +2754,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "cnm-cli"
-version = "0.72.0"
+version = "0.73.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "base64 0.23.1",
@@ -3666,9 +3664,9 @@ dependencies = [
 
 [[package]]
 name = "did-scid"
-version = "0.6.0"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc5e7d73313a8fb2fcf8f6610e2a8d9ca97d39727305d31312a9bcf72c4f3ac0"
+checksum = "4c4f2972f79341450863419cf05074e69c482fe477d74871bf0f274bff936cd9"
 dependencies = [
  "affinidi-did-common",
  "didwebvh-rs",
@@ -3696,9 +3694,9 @@ dependencies = [
 
 [[package]]
 name = "didwebvh-rs"
-version = "0.8.5"
+version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddb00f6e7d7d9c205c996cfcb55dec835337053cb2dfdc37fe7daaaa128da1af"
+checksum = "b96c3abe371fb42dd5dcb0c124e45c8320d3f1c69e0ce0a4a61564261326a3a6"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
@@ -4091,7 +4089,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7998,7 +7996,7 @@ dependencies = [
 
 [[package]]
 name = "pnm-cli"
-version = "0.77.0"
+version = "0.78.0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-resolver-cache-sdk",
@@ -8356,7 +8354,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9140,7 +9138,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9198,7 +9196,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9462,7 +9460,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43fb82d550b07e6f929a58d7d0935182602f48ddead875f5ee313c41c8f07fe"
 dependencies = [
  "annotate-snippets",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -10244,10 +10242,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -11640,7 +11638,7 @@ dependencies = [
 
 [[package]]
 name = "vta-audit"
-version = "0.53.0"
+version = "0.54.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -11661,7 +11659,7 @@ dependencies = [
 
 [[package]]
 name = "vta-backup"
-version = "0.58.0"
+version = "0.59.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "argon2 0.6.0",
@@ -11690,7 +11688,7 @@ dependencies = [
 
 [[package]]
 name = "vta-cli-common"
-version = "0.78.0"
+version = "0.79.0"
 dependencies = [
  "affinidi-crypto",
  "base64 0.23.1",
@@ -11720,7 +11718,7 @@ dependencies = [
 
 [[package]]
 name = "vta-config"
-version = "0.58.0"
+version = "0.59.0"
 dependencies = [
  "affinidi-crypto",
  "ipnetwork",
@@ -11755,7 +11753,7 @@ dependencies = [
 
 [[package]]
 name = "vta-external"
-version = "0.42.0"
+version = "0.43.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -11778,7 +11776,7 @@ dependencies = [
 
 [[package]]
 name = "vta-hcp"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-secrets-resolver",
@@ -11829,7 +11827,7 @@ dependencies = [
 
 [[package]]
 name = "vta-keys"
-version = "0.59.0"
+version = "0.60.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-crypto",
@@ -11863,7 +11861,7 @@ dependencies = [
 
 [[package]]
 name = "vta-keyspaces"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "vti-common",
 ]
@@ -11934,7 +11932,7 @@ dependencies = [
 
 [[package]]
 name = "vta-persona"
-version = "0.59.0"
+version = "0.60.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -11955,7 +11953,7 @@ dependencies = [
 
 [[package]]
 name = "vta-policy"
-version = "0.54.0"
+version = "0.55.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -11970,7 +11968,7 @@ dependencies = [
 
 [[package]]
 name = "vta-sdk"
-version = "0.105.0"
+version = "0.106.0"
 dependencies = [
  "affinidi-bbs",
  "affinidi-crypto",
@@ -12041,7 +12039,7 @@ dependencies = [
 
 [[package]]
 name = "vta-service"
-version = "0.98.0"
+version = "0.99.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-bbs",
@@ -12065,6 +12063,7 @@ dependencies = [
  "affinidi-rate-limit",
  "affinidi-sd-jwt",
  "affinidi-secrets-resolver",
+ "affinidi-status-list",
  "affinidi-tdk",
  "affinidi-tdk-common",
  "affinidi-vc",
@@ -12178,7 +12177,7 @@ dependencies = [
 
 [[package]]
 name = "vta-support"
-version = "0.56.0"
+version = "0.57.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "base64 0.23.1",
@@ -12203,7 +12202,7 @@ dependencies = [
 
 [[package]]
 name = "vta-sweepers"
-version = "0.54.0"
+version = "0.55.0"
 dependencies = [
  "chrono",
  "serde_json",
@@ -12218,7 +12217,7 @@ dependencies = [
 
 [[package]]
 name = "vta-tee"
-version = "0.58.0"
+version = "0.59.0"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -12254,7 +12253,7 @@ dependencies = [
 
 [[package]]
 name = "vta-test-support"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-core",
@@ -12285,7 +12284,7 @@ dependencies = [
 
 [[package]]
 name = "vta-vault"
-version = "0.57.0"
+version = "0.58.0"
 dependencies = [
  "affinidi-bbs",
  "affinidi-crypto",
@@ -12319,7 +12318,7 @@ dependencies = [
 
 [[package]]
 name = "vta-webvh"
-version = "0.55.0"
+version = "0.56.0"
 dependencies = [
  "chrono",
  "serde",
@@ -12347,7 +12346,7 @@ dependencies = [
 
 [[package]]
 name = "vtc-client"
-version = "0.60.0"
+version = "0.61.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -12515,7 +12514,7 @@ dependencies = [
 
 [[package]]
 name = "vti-common"
-version = "0.81.0"
+version = "0.82.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-did-resolver-cache-sdk",
@@ -12658,7 +12657,7 @@ dependencies = [
 
 [[package]]
 name = "vti-passkey"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "hex",
@@ -12679,7 +12678,7 @@ dependencies = [
 
 [[package]]
 name = "vti-rooms"
-version = "0.52.0"
+version = "0.53.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -12711,7 +12710,7 @@ dependencies = [
 
 [[package]]
 name = "vti-rooms-dtg"
-version = "0.54.0"
+version = "0.55.0"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-secrets-resolver",
@@ -12734,7 +12733,7 @@ dependencies = [
 
 [[package]]
 name = "vti-rooms-host"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -12775,7 +12774,7 @@ dependencies = [
 
 [[package]]
 name = "vti-secrets"
-version = "0.54.0"
+version = "0.55.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "argon2 0.6.0",
@@ -12871,7 +12870,7 @@ dependencies = [
 
 [[package]]
 name = "vti-trust-task-server"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -12897,7 +12896,7 @@ dependencies = [
 
 [[package]]
 name = "vti-vetting-pcs"
-version = "0.39.0"
+version = "0.40.0"
 dependencies = [
  "ark-serialize",
  "chrono",
@@ -12918,7 +12917,7 @@ dependencies = [
 
 [[package]]
 name = "vti-voting"
-version = "0.35.0"
+version = "0.36.0"
 dependencies = [
  "ark-serialize",
  "chacha20poly1305 0.11.0",
@@ -12999,7 +12998,7 @@ dependencies = [
 
 [[package]]
 name = "vti-webauthn"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -13332,7 +13331,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

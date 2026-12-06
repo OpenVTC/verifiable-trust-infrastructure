@@ -27,7 +27,7 @@ use crate::contexts::{get_context, list_contexts};
 use crate::error::AppError;
 use crate::keys::KeyRecord;
 use crate::keys::custody::{self, CustodyViolation, RecordKey};
-use crate::keys::seed_store::SeedStore;
+use crate::keys::engine::KeyEngine;
 use vta_sdk::context_policy::ContextPolicy;
 use vta_sdk::keys::KeyOrigin;
 
@@ -94,7 +94,7 @@ pub async fn require_instance_authority(
 pub async fn derive_record_key(
     contexts_ks: &KeyspaceHandle,
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     audit_sink: &vta_audit::SharedAuditSink,
     actor: &str,
     record: &KeyRecord,
@@ -104,10 +104,7 @@ pub async fn derive_record_key(
         Some(ctx) => get_context(contexts_ks, ctx).await?.map(|c| c.base_path),
         None => None,
     };
-    derive_with_base(
-        keys_ks, seed_store, audit_sink, actor, record, base, channel,
-    )
-    .await
+    derive_with_base(keys_ks, engine, audit_sink, actor, record, base, channel).await
 }
 
 /// One key's context as key custody reads it for a signature: the effective
@@ -165,7 +162,7 @@ pub async fn load_sign_context(
 pub async fn derive_record_key_in(
     contexts_ks: &KeyspaceHandle,
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     audit_sink: &vta_audit::SharedAuditSink,
     actor: &str,
     record: &KeyRecord,
@@ -178,7 +175,7 @@ pub async fn derive_record_key_in(
         return derive_record_key(
             contexts_ks,
             keys_ks,
-            seed_store,
+            engine,
             audit_sink,
             actor,
             record,
@@ -187,16 +184,13 @@ pub async fn derive_record_key_in(
         .await;
     };
     let base = context.base_path.clone();
-    derive_with_base(
-        keys_ks, seed_store, audit_sink, actor, record, base, channel,
-    )
-    .await
+    derive_with_base(keys_ks, engine, audit_sink, actor, record, base, channel).await
 }
 
 /// Rule 6 against a base path key custody itself read.
 async fn derive_with_base(
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     audit_sink: &vta_audit::SharedAuditSink,
     actor: &str,
     record: &KeyRecord,
@@ -218,7 +212,7 @@ async fn derive_with_base(
             return Err(v.into());
         }
     };
-    authorized.load(keys_ks, seed_store).await
+    authorized.load(keys_ks, engine).await
 }
 
 /// The 32-byte seed of a hidden-vetting (PCS) member key at `path`, in
@@ -231,7 +225,7 @@ async fn derive_with_base(
 pub async fn derive_pcs_member_seed(
     contexts_ks: &KeyspaceHandle,
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     audit_sink: &vta_audit::SharedAuditSink,
     actor: &str,
     context_id: &str,
@@ -250,7 +244,7 @@ pub async fn derive_pcs_member_seed(
             return Err(v.into());
         }
     };
-    authorized.seed(keys_ks, seed_store).await
+    authorized.seed(keys_ks, engine).await
 }
 
 /// The seed of a member's **events** key (`vta/pcs/member/*`, VTI-EVT-212): the
@@ -261,7 +255,7 @@ pub async fn derive_pcs_member_seed(
 pub async fn derive_pcs_events_seed(
     contexts_ks: &KeyspaceHandle,
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     audit_sink: &vta_audit::SharedAuditSink,
     actor: &str,
     context_id: &str,
@@ -280,7 +274,7 @@ pub async fn derive_pcs_events_seed(
             return Err(v.into());
         }
     };
-    authorized.events_seed(keys_ks, seed_store).await
+    authorized.events_seed(keys_ks, engine).await
 }
 
 /// Audit action for a search over a context's PCS member keys.
@@ -300,7 +294,7 @@ pub const PCS_KEY_SEARCH_ACTION: &str = "key.pcs_search";
 pub async fn search_pcs_member_keys<F>(
     contexts_ks: &KeyspaceHandle,
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     audit_sink: &vta_audit::SharedAuditSink,
     actor: &str,
     context_id: &str,
@@ -327,7 +321,7 @@ where
             return Err(v.into());
         }
     };
-    let outcome = authorized.find(keys_ks, seed_store, skip, matches).await?;
+    let outcome = authorized.find(keys_ks, engine, skip, matches).await?;
     let (result, detail) = match &outcome {
         custody::PcsSearchOutcome::Found { .. } => ("success", "a key matched".to_string()),
         custody::PcsSearchOutcome::NotFound { derived } => {
@@ -457,7 +451,7 @@ pub async fn authorize_delegated_identity_path(
 #[allow(clippy::too_many_arguments)]
 pub async fn derive_delegated_identity(
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     auth: &AuthClaims,
     path: &str,
     action: &str,
@@ -465,17 +459,7 @@ pub async fn derive_delegated_identity(
     channel: &str,
 ) -> Result<zeroize::Zeroizing<[u8; 32]>, AppError> {
     authorize_delegated_identity_path(auth, path, action, audit_sink, channel).await?;
-    let parsed = custody::parse_path(path)?;
-    let seed = crate::keys::seeds::load_seed_bytes(keys_ks, seed_store, None)
-        .await
-        .map_err(|e| AppError::Internal(format!("{e}")))?;
-    let root = vti_common::slip10::ExtendedSigningKey::from_seed(&seed).map_err(|e| {
-        crate::error::key_derivation_error(format!("failed to create BIP-32 root key: {e}"))
-    })?;
-    let node = root
-        .derive(&parsed)
-        .map_err(|e| crate::error::key_derivation_error(format!("derivation failed: {e}")))?;
-    Ok(zeroize::Zeroizing::new(*node.signing_key.as_bytes()))
+    custody::derive_delegated_identity_key(keys_ks, engine, path).await
 }
 
 /// What [`scan_key_custody`] found.
@@ -603,7 +587,7 @@ mod tests {
         contexts_ks: KeyspaceHandle,
         audit_ks: KeyspaceHandle,
         audit: vta_audit::SharedAuditSink,
-        seed_store: Arc<dyn SeedStore>,
+        engine: KeyEngine,
     }
 
     fn record(key_id: &str, ctx: Option<&str>, path: &str) -> KeyRecord {
@@ -664,7 +648,7 @@ mod tests {
             contexts_ks,
             audit: vta_audit::shared_keyspace_sink(audit_ks.clone()),
             audit_ks,
-            seed_store: Arc::new(crate::test_support::TestSeedStore(vec![7u8; 64])),
+            engine: KeyEngine::new(Arc::new(crate::test_support::TestSeedStore(vec![7u8; 64]))),
             _dir: dir,
         }
     }
@@ -755,7 +739,7 @@ mod tests {
         let derive = async |auth: &AuthClaims, path: &str| {
             derive_delegated_identity(
                 &h.keys_ks,
-                &*h.seed_store,
+                &h.engine,
                 auth,
                 path,
                 "keys.derive-and-sign",
@@ -788,7 +772,7 @@ mod tests {
             derive_record_key(
                 &h.contexts_ks,
                 &h.keys_ks,
-                &*h.seed_store,
+                &h.engine,
                 &h.audit,
                 "did:key:z6MkTenant",
                 r,
@@ -817,7 +801,7 @@ mod tests {
             derive_record_key_in(
                 &h.contexts_ks,
                 &h.keys_ks,
-                &*h.seed_store,
+                &h.engine,
                 &h.audit,
                 "did:key:z6MkTenant",
                 r,
@@ -854,7 +838,7 @@ mod tests {
             &h.keys_ks,
             &h.imported_ks,
             &h.contexts_ks,
-            &*h.seed_store,
+            &h.engine,
             &h.audit,
             VTA_KEY,
             "tenant-a",

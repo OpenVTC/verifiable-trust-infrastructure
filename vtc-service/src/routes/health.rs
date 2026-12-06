@@ -54,6 +54,12 @@ pub async fn readyz(State(state): State<AppState>) -> vti_common::health::ReadyR
     state.readiness.check().await
 }
 
+/// `GET /livez` — `200` while this VTC is alive, `503` once its store is
+/// poisoned and only a restart can reopen it. See `vti_common::health`.
+pub async fn livez(State(state): State<AppState>) -> vti_common::health::LiveResponse {
+    state.readiness.liveness().await
+}
+
 /// Phase 3 M3.8 — admin-gated diagnostics view.
 ///
 /// Surfaces enough of the trust-registry reconciler's internal

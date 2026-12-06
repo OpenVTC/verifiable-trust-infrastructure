@@ -17,14 +17,11 @@
 //! admin DID if none exists) is done via `super::acl::create_acl` in the
 //! caller, kept out of this module so its boundaries stay "fetch state".
 
-use std::sync::Arc;
-
 use tracing::debug;
 
 use super::keys::ExportChannel;
 use crate::auth::AuthClaims;
 use crate::error::AppError;
-use crate::keys::seed_store::SeedStore;
 use crate::store::KeyspaceHandle;
 use vta_sdk::context_provision::ContextProvisionBundle;
 #[cfg(feature = "webvh")]
@@ -49,7 +46,7 @@ pub struct ExportDeps<'a> {
     /// The `did:webs` records, whose key event logs give such a DID's current
     /// document: what a bundle for one is checked against.
     pub webs_ks: &'a KeyspaceHandle,
-    pub seed_store: &'a Arc<dyn SeedStore>,
+    pub engine: &'a crate::keys::engine::KeyEngine,
 }
 
 /// Every private key of `context_id`'s own DID, for the service that operates it.
@@ -167,7 +164,7 @@ pub async fn build_did_secrets_bundle(
                 deps.imported_ks,
                 deps.contexts_ks,
                 deps.acl_ks,
-                deps.seed_store,
+                deps.engine,
                 deps.audit,
                 auth,
                 &key.key_id,
@@ -279,7 +276,7 @@ pub async fn credential_from_key_offline(
         deps.imported_ks,
         deps.contexts_ks,
         deps.acl_ks,
-        deps.seed_store,
+        deps.engine,
         deps.audit,
         auth,
         key_id,
@@ -395,8 +392,10 @@ mod tests {
     use super::*;
     use crate::config::StoreConfig;
     use crate::keys::seed_store::PlaintextSeedStore;
+    use crate::keys::seed_store::SeedStore;
     use crate::store::{KeyspaceHandle, Store};
     use std::path::PathBuf;
+    use std::sync::Arc;
     use vti_common::acl::Capability;
 
     struct TestEnv {
@@ -411,6 +410,7 @@ mod tests {
         webvh_ks: KeyspaceHandle,
         webs_ks: KeyspaceHandle,
         seed_store: Arc<dyn SeedStore>,
+        engine: crate::keys::engine::KeyEngine,
         data_dir: PathBuf,
     }
 
@@ -434,6 +434,9 @@ mod tests {
             webvh_ks: store.keyspace(crate::keyspaces::WEBVH).unwrap(),
             webs_ks: store.keyspace(crate::keyspaces::WEBS).unwrap(),
             seed_store: Arc::new(PlaintextSeedStore::new(&data_dir)),
+            engine: crate::keys::engine::KeyEngine::new(Arc::new(PlaintextSeedStore::new(
+                &data_dir,
+            ))),
             _dir: dir,
             _store: store,
             data_dir,
@@ -450,7 +453,7 @@ mod tests {
             #[cfg(feature = "webvh")]
             webvh_ks: &env.webvh_ks,
             webs_ks: &env.webs_ks,
-            seed_store: &env.seed_store,
+            engine: &env.engine,
         }
     }
 

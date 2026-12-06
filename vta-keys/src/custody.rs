@@ -71,7 +71,13 @@
 //! | Derive a member's events key's seed (VTI-EVT-212, its own domain) | [`authorize_pcs_derivation`] → [`AuthorizedPcsDerivation::events_seed`] |
 //! | Search a context's PCS member keys for one identifier | [`authorize_pcs_search`] → [`AuthorizedPcsSearch::find`] (bounded by [`PCS_SEARCH_MAX_DERIVATIONS`]) |
 //! | Derive an instance secret (the HCP `subject.id` and `ref` keys) | [`derive_instance_secret`] → a domain-separated 32-byte key |
+//! | Delegated-identity key at an authorized path | [`derive_delegated_identity_key`] |
+//! | An imported key's secret | [`KeyEngine::imported_secret`] |
 //! | Raw seed bytes | [`crate::seeds::load_seed_bytes`]. **Restricted:** see below |
+//!
+//! Every door takes the [`KeyEngine`], not a `SeedStore`: the engine loads the
+//! seed for a door and hands it to nothing else (`KeyEngine::load_seed` is
+//! crate-private), so code given an engine can reach keys only through here.
 //!
 //! [`RecordKey`] deliberately holds its BIP-32 root privately and exposes only
 //! derivations at the record's own path, so a caller given one cannot derive
@@ -97,8 +103,7 @@ use vti_common::store::KeyspaceHandle;
 use zeroize::Zeroizing;
 
 use crate::derivation::{Bip32Extension, P256Secret};
-use crate::seed_store::SeedStore;
-use crate::seeds::load_seed_bytes;
+use crate::engine::KeyEngine;
 use crate::{KeyOrigin, KeyRecord, KeyType, encode_private_multibase, encode_public_multibase};
 
 /// The subtree reserved for delegated identities that `keys/derive-and-sign*`
@@ -348,6 +353,30 @@ pub fn check_delegated_identity_path(path: &str) -> Result<DerivationPath, Custo
     Ok(parsed)
 }
 
+/// Derive a delegated identity's Ed25519 signing key (seed form) at `path`,
+/// which [`check_delegated_identity_path`] confines to
+/// [`DELEGATED_IDENTITY_ROOT`] here as well as wherever the caller checked it.
+/// The seed and root are dropped (zeroized) before this returns; only the key
+/// at `path` leaves. The caller authorizes the *actor* (super-admin, audited)
+/// before asking.
+pub async fn derive_delegated_identity_key(
+    keys_ks: &KeyspaceHandle,
+    engine: &KeyEngine,
+    path: &str,
+) -> Result<Zeroizing<[u8; 32]>, AppError> {
+    let parsed = check_delegated_identity_path(path)?;
+    let seed = engine
+        .load_seed(keys_ks, None)
+        .await
+        .map_err(|e| AppError::Internal(format!("{e}")))?;
+    let root = ExtendedSigningKey::from_seed(&seed)
+        .map_err(|e| key_derivation_error(format!("failed to create BIP-32 root key: {e}")))?;
+    let node = root
+        .derive(&parsed)
+        .map_err(|e| key_derivation_error(format!("derivation failed: {e}")))?;
+    Ok(Zeroizing::new(*node.signing_key.as_bytes()))
+}
+
 /// Rule 7: a key referenced from a resource in `scope_context` must be in
 /// that context or one of its descendants. A context-less key (the VTA's own)
 /// is never in scope for a context-scoped resource.
@@ -439,9 +468,10 @@ impl AuthorizedRecordDerivation {
     pub async fn load(
         self,
         keys_ks: &KeyspaceHandle,
-        seed_store: &dyn SeedStore,
+        engine: &KeyEngine,
     ) -> Result<RecordKey, AppError> {
-        let seed = load_seed_bytes(keys_ks, seed_store, self.seed_id)
+        let seed = engine
+            .load_seed(keys_ks, self.seed_id)
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))?;
         let root = ExtendedSigningKey::from_seed(&seed)
@@ -519,9 +549,9 @@ impl AuthorizedPcsDerivation {
     pub async fn seed(
         self,
         keys_ks: &KeyspaceHandle,
-        seed_store: &dyn SeedStore,
+        engine: &KeyEngine,
     ) -> Result<Zeroizing<[u8; 32]>, AppError> {
-        Ok(pcs_member_seed_of(&self.node(keys_ks, seed_store).await?))
+        Ok(pcs_member_seed_of(&self.node(keys_ks, engine).await?))
     }
 
     /// The 32-byte seed a member's **events** engine builds its key from
@@ -530,11 +560,11 @@ impl AuthorizedPcsDerivation {
     pub async fn events_seed(
         self,
         keys_ks: &KeyspaceHandle,
-        seed_store: &dyn SeedStore,
+        engine: &KeyEngine,
     ) -> Result<Zeroizing<[u8; 32]>, AppError> {
         Ok(domain_seed_of(
             PCS_EVENTS_KEY_DOMAIN,
-            &self.node(keys_ks, seed_store).await?,
+            &self.node(keys_ks, engine).await?,
         ))
     }
 
@@ -543,9 +573,10 @@ impl AuthorizedPcsDerivation {
     async fn node(
         self,
         keys_ks: &KeyspaceHandle,
-        seed_store: &dyn SeedStore,
+        engine: &KeyEngine,
     ) -> Result<ExtendedSigningKey, AppError> {
-        let seed = load_seed_bytes(keys_ks, seed_store, self.seed_id)
+        let seed = engine
+            .load_seed(keys_ks, self.seed_id)
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))?;
         let root = ExtendedSigningKey::from_seed(&seed)
@@ -622,12 +653,13 @@ impl InstanceSecret {
 /// rotation, and a backup and restore, unchanged.
 pub async fn derive_instance_secret(
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     which: InstanceSecret,
 ) -> Result<Zeroizing<[u8; 32]>, AppError> {
     use sha2::{Digest, Sha256};
     let path = parse_path(which.path()).map_err(AppError::from)?;
-    let seed = load_seed_bytes(keys_ks, seed_store, None)
+    let seed = engine
+        .load_seed(keys_ks, None)
         .await
         .map_err(|e| AppError::Internal(format!("{e}")))?;
     let root = ExtendedSigningKey::from_seed(&seed)
@@ -720,7 +752,7 @@ impl AuthorizedPcsSearch {
     pub async fn find<F>(
         self,
         keys_ks: &KeyspaceHandle,
-        seed_store: &dyn SeedStore,
+        engine: &KeyEngine,
         skip: &std::collections::HashSet<String>,
         matches: F,
     ) -> Result<PcsSearchOutcome, AppError>
@@ -754,7 +786,7 @@ impl AuthorizedPcsSearch {
         // (and zeroized) as soon as the base node is derived from it.
         let mut bases = Vec::with_capacity(generations.len());
         for seed_id in generations {
-            let seed = match load_seed_bytes(keys_ks, seed_store, Some(seed_id)).await {
+            let seed = match engine.load_seed(keys_ks, Some(seed_id)).await {
                 Ok(s) => s,
                 Err(e) if seed_id != active => {
                     tracing::warn!(
@@ -1127,7 +1159,7 @@ mod tests {
         type Fut<'a, T> =
             std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, AppError>> + Send + 'a>>;
         struct Mem(Vec<u8>);
-        impl SeedStore for Mem {
+        impl crate::seed_store::SeedStore for Mem {
             fn get(&self) -> Fut<'_, Option<Vec<u8>>> {
                 let s = self.0.clone();
                 Box::pin(async move { Ok(Some(s)) })
@@ -1143,7 +1175,7 @@ mod tests {
         .unwrap()
         .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let keys = store.keyspace("keys").unwrap();
-        let seed = Mem(vec![7u8; 32]);
+        let seed = KeyEngine::new(std::sync::Arc::new(Mem(vec![7u8; 32])));
         let a = derive_instance_secret(&keys, &seed, InstanceSecret::HcpSubjectId)
             .await
             .unwrap();
@@ -1160,10 +1192,10 @@ mod tests {
             .derive(&p(InstanceSecret::HcpSubjectId.path()))
             .unwrap();
         assert_ne!(*a, *node.signing_key.as_bytes());
-        let other =
-            derive_instance_secret(&keys, &Mem(vec![8u8; 32]), InstanceSecret::HcpSubjectId)
-                .await
-                .unwrap();
+        let other_seed = KeyEngine::new(std::sync::Arc::new(Mem(vec![8u8; 32])));
+        let other = derive_instance_secret(&keys, &other_seed, InstanceSecret::HcpSubjectId)
+            .await
+            .unwrap();
         assert_ne!(*a, *other);
     }
 }

@@ -36,7 +36,13 @@ fn now_epoch() -> u64 {
 /// `vtc acl list` — print every ACL entry.
 pub async fn run_acl_list(config_path: Option<PathBuf>) -> CliResult {
     let config = AppConfig::load(config_path)?;
-    let store = crate::store::offline::open_offline(&config.store)?;
+    // Encrypted keyspaces open under the storage key (SEC-4254), derived from
+    // the key bundle in the secret store, exactly as the daemon opens them.
+    let store = crate::store::at_rest::AtRestStore::offline_from_config(
+        crate::store::offline::open_offline(&config.store)?,
+        &config,
+    )
+    .await?;
     let acl_ks = store.keyspace(keyspaces::ACL)?;
 
     let mut entries = list_acl_entries(&acl_ks).await?;
@@ -140,7 +146,13 @@ pub async fn run_acl_add(args: AclAddArgs) -> CliResult {
     let admin = authority_from_args(&role, args.admin_role.as_deref(), &args.capabilities)?;
 
     let config = AppConfig::load(args.config_path)?;
-    let store = crate::store::offline::open_offline(&config.store)?;
+    // Encrypted keyspaces open under the storage key (SEC-4254), derived from
+    // the key bundle in the secret store, exactly as the daemon opens them.
+    let store = crate::store::at_rest::AtRestStore::offline_from_config(
+        crate::store::offline::open_offline(&config.store)?,
+        &config,
+    )
+    .await?;
     let acl_ks = store.keyspace(keyspaces::ACL)?;
 
     let now = now_epoch();
@@ -258,7 +270,13 @@ pub fn describe_authority(admin: &AdminAuthority) -> String {
 /// `vtc acl remove` — delete the ACL entry for a DID.
 pub async fn run_acl_remove(config_path: Option<PathBuf>, did: String) -> CliResult {
     let config = AppConfig::load(config_path)?;
-    let store = crate::store::offline::open_offline(&config.store)?;
+    // Encrypted keyspaces open under the storage key (SEC-4254), derived from
+    // the key bundle in the secret store, exactly as the daemon opens them.
+    let store = crate::store::at_rest::AtRestStore::offline_from_config(
+        crate::store::offline::open_offline(&config.store)?,
+        &config,
+    )
+    .await?;
     let acl_ks = store.keyspace(keyspaces::ACL)?;
 
     // A row that does not decode is still a row: removing it is the fix the

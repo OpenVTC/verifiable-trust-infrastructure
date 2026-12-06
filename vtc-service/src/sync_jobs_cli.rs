@@ -43,10 +43,15 @@ use vta_sdk::display_name::shorten_did;
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
 
-/// Open the `sync_queue` keyspace on a stopped daemon.
-fn open(config_path: Option<PathBuf>) -> Result<KeyspaceHandle, Box<dyn std::error::Error>> {
+/// Open the `sync_queue` keyspace on a stopped daemon, encrypted under the
+/// storage key as the daemon opens it (SEC-4254).
+async fn open(config_path: Option<PathBuf>) -> Result<KeyspaceHandle, Box<dyn std::error::Error>> {
     let config = AppConfig::load(config_path)?;
-    let store = crate::store::offline::open_offline(&config.store)?;
+    let store = crate::store::at_rest::AtRestStore::offline_from_config(
+        crate::store::offline::open_offline(&config.store)?,
+        &config,
+    )
+    .await?;
     Ok(store.keyspace(keyspaces::SYNC_QUEUE)?)
 }
 
@@ -86,7 +91,7 @@ pub fn requeue(job: &mut SyncJob, now: DateTime<Utc>) {
 /// Defaults to `Failed` rows only, because those are the ones that need a
 /// human: everything else is either moving or will move on its own.
 pub async fn run_list(config_path: Option<PathBuf>, all: bool) -> CliResult {
-    let ks = open(config_path)?;
+    let ks = open(config_path).await?;
     let mut jobs = list_sync_jobs(&ks).await?;
     if !all {
         jobs.retain(|j| j.state == SyncJobState::Failed);
@@ -158,7 +163,7 @@ pub async fn run_retry(
     if job_id.is_none() && !all {
         return Err("pass --job-id <id>, or --all to retry every failed job".into());
     }
-    let ks = open(config_path)?;
+    let ks = open(config_path).await?;
 
     let targets: Vec<SyncJob> = match &job_id {
         Some(id) => {
@@ -227,7 +232,7 @@ pub async fn run_retry(
 /// stays as the registry currently has them; discarding changes nothing
 /// upstream.
 pub async fn run_discard(config_path: Option<PathBuf>, job_id: String) -> CliResult {
-    let ks = open(config_path)?;
+    let ks = open(config_path).await?;
     let uuid = Uuid::parse_str(&job_id).map_err(|e| format!("not a job id: {e}"))?;
 
     let Some(job) = get_sync_job(&ks, uuid).await? else {
@@ -353,14 +358,14 @@ mod tests {
         drop(ks);
 
         // `run_discard` opens the store itself, so this asserts the guard
-        // through the real entry point rather than a re-implementation.
+        // through the real entry point rather than a re-implementation. No
+        // `vtc_did`: a set-up VTC's offline commands open the store under the
+        // storage key from its secret store (SEC-4254), which this fixture
+        // does not have; the guard is the same either way.
         let config = dir.path().join("config.toml");
         std::fs::write(
             &config,
-            format!(
-                "vtc_did = \"did:key:zVtc\"\n[store]\ndata_dir = \"{}\"\n",
-                dir.path().display()
-            ),
+            format!("[store]\ndata_dir = \"{}\"\n", dir.path().display()),
         )
         .unwrap();
         let err = run_discard(Some(config), in_flight.id.to_string())

@@ -19,7 +19,6 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::error::AppError;
-use crate::keys::seed_store::SeedStore;
 use crate::operations::internal_authority::InternalAuthority;
 use crate::store::KeyspaceHandle;
 use vta_sdk::did_key::decode_private_key_multibase;
@@ -124,7 +123,7 @@ pub async fn load_signing_key_by_id(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     key_id: &str,
     entry_context_id: &str,
@@ -147,7 +146,7 @@ pub async fn load_signing_key_by_id(
         keys_ks,
         imported_ks,
         contexts_ks,
-        seed_store,
+        engine,
         audit,
         authority,
         key_id,
@@ -173,7 +172,7 @@ pub async fn load_signing_secret_by_id(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     key_id: &str,
     entry_context_id: &str,
@@ -196,7 +195,7 @@ pub async fn load_signing_secret_by_id(
         keys_ks,
         imported_ks,
         contexts_ks,
-        seed_store,
+        engine,
         audit,
         authority,
         key_id,

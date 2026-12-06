@@ -249,7 +249,7 @@ pub(super) async fn handle_secrets(
         #[cfg(feature = "webvh")]
         webvh_ks: &state.webvh_ks,
         webs_ks: &state.webs_ks,
-        seed_store: &state.seed_store,
+        engine: &state.key_engine,
     };
     let channel = super::keys::export_channel();
     match operations::export::get_context_secrets(&deps, auth, &req.id, channel).await {

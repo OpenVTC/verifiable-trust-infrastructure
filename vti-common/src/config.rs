@@ -550,6 +550,38 @@ fn default_did_cache_capacity() -> u32 {
     DID_CACHE_CAPACITY_DEFAULT
 }
 
+/// `[crypto]`: the algorithm policy an operator sets without a software
+/// change (VTI-KEY-013).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[non_exhaustive]
+pub struct CryptoPolicyConfig {
+    /// Data Integrity cryptosuites this node no longer accepts, by name
+    /// (`ecdsa-jcs-2019`). A proof in a retired suite is refused by every
+    /// verifier on this node from the next start (or configuration reload).
+    /// Only suites this build accepts may be named, and not all of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_cryptosuites: Vec<String>,
+}
+
+impl CryptoPolicyConfig {
+    /// Apply the policy to this process
+    /// ([`vta_sdk::data_integrity_suites::retire`]). Called once at boot,
+    /// before anything verifies; an invalid list is `AppError::Config`, so a
+    /// node never starts accepting a suite its operator tried to retire.
+    pub fn apply(&self) -> Result<(), crate::error::AppError> {
+        vta_sdk::data_integrity_suites::retire(&self.retired_cryptosuites).map_err(|e| {
+            crate::error::AppError::Config(format!("[crypto] retired_cryptosuites: {e}"))
+        })?;
+        if !self.retired_cryptosuites.is_empty() {
+            tracing::warn!(
+                retired = ?self.retired_cryptosuites,
+                "cryptosuites retired by configuration: proofs in them are refused (VTI-KEY-013)"
+            );
+        }
+        Ok(())
+    }
+}
+
 impl Default for DidCacheConfig {
     fn default() -> Self {
         Self {

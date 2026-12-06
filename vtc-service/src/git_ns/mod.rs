@@ -127,7 +127,7 @@ impl GitNsHandles {
     /// behind it — every job answers `Transient`, as for an unreachable
     /// bridge. For offline tools and fixtures that build an `AppState` by hand.
     pub fn open_unconnected(
-        store: &vti_common::store::Store,
+        store: &impl crate::store::at_rest::OpenKeyspace,
     ) -> Result<Self, vti_common::error::AppError> {
         use crate::store::keyspaces;
         Ok(Self {

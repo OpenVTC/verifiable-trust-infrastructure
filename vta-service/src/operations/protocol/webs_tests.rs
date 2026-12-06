@@ -73,6 +73,7 @@ struct Env {
     did: String,
     config: Arc<RwLock<AppConfig>>,
     seed: PlaintextSeedStore,
+    engine: crate::keys::engine::KeyEngine,
     resolver: DIDCacheClient,
     bridge: Arc<DIDCommBridge>,
     telemetry: SharedTelemetrySink,
@@ -150,6 +151,9 @@ impl Env {
                 acl_ks: Some(&ts.acl_ks),
                 audit: &ts.audit,
                 seed_store: &seed,
+                key_engine: &crate::keys::engine::KeyEngine::new(Arc::new(
+                    PlaintextSeedStore::new(&ts.data_dir),
+                )),
                 config: &cfg,
                 did_resolver: &resolver,
                 did_templates_ks: None,
@@ -189,6 +193,9 @@ impl Env {
         Self {
             did: created.did,
             config: Arc::new(RwLock::new(cfg)),
+            engine: crate::keys::engine::KeyEngine::new(Arc::new(PlaintextSeedStore::new(
+                &ts.data_dir,
+            ))),
             seed,
             resolver,
             bridge: Arc::new(DIDCommBridge::placeholder()),
@@ -216,6 +223,7 @@ impl Env {
             service_state_ks: &self.ts.service_state_ks,
             drains_ks: &self.ts.drains_ks,
             seed_store: &self.seed,
+            key_engine: &self.engine,
             did_resolver: &self.resolver,
             didcomm_bridge: &self.bridge,
             telemetry: &self.telemetry,

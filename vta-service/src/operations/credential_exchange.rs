@@ -34,7 +34,6 @@
 //!   sealed-issuance slice (3.6).
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_openid4vp::{CandidateCredential, ClaimPathSegment, DcqlQuery, Oid4vpError};
@@ -50,7 +49,6 @@ use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
 use crate::auth::AuthClaims;
-use crate::keys::seed_store::SeedStore;
 use crate::operations::holder_keys::{resolve_holder_keys, resolve_mdoc_device_keys};
 use crate::vault::consent::{self, ConsentGrant};
 use crate::vault::model::{CredentialFormat, StoredCredential};
@@ -307,7 +305,7 @@ pub async fn seal_issued_credential(
 pub async fn build_credential_request_for_offer(
     keys_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     offer: &affinidi_openid4vci::CredentialOffer,
@@ -338,8 +336,7 @@ pub async fn build_credential_request_for_offer(
         })?;
 
     // ACL-gated holder key for the subject the credential will bind to.
-    let keys =
-        resolve_holder_keys(keys_ks, contexts_ks, seed_store, audit, auth, subject_did).await?;
+    let keys = resolve_holder_keys(keys_ks, contexts_ks, engine, audit, auth, subject_did).await?;
     let kid = keys.signer.key_id().unwrap_or(subject_did).to_string();
 
     let header = serde_json::json!({
@@ -781,7 +778,7 @@ async fn present_matched_set(
     vault: &KeyspaceHandle,
     keys_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     matches: &[HeldMatch],
@@ -825,15 +822,9 @@ async fn present_matched_set(
                         stored.id
                     ))
                 })?;
-            let keys = resolve_mdoc_device_keys(
-                keys_ks,
-                contexts_ks,
-                seed_store,
-                audit,
-                auth,
-                device_key_id,
-            )
-            .await?;
+            let keys =
+                resolve_mdoc_device_keys(keys_ks, contexts_ks, engine, audit, auth, device_key_id)
+                    .await?;
 
             let consent = consent::create(
                 vault,
@@ -877,7 +868,7 @@ async fn present_matched_set(
             // match so credentials in different contexts each present under the
             // right key.
             let keys =
-                resolve_holder_keys(keys_ks, contexts_ks, seed_store, audit, auth, subject).await?;
+                resolve_holder_keys(keys_ks, contexts_ks, engine, audit, auth, subject).await?;
 
             let consent = consent::create(
                 vault,
@@ -1032,7 +1023,7 @@ pub async fn present_query(
     vault: &KeyspaceHandle,
     keys_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     query: &QueryBody,
@@ -1093,7 +1084,7 @@ pub async fn present_query(
         vault,
         keys_ks,
         contexts_ks,
-        seed_store,
+        engine,
         audit,
         auth,
         &matched,
@@ -1299,7 +1290,7 @@ pub async fn approve_pending_presentation(
     vault: &KeyspaceHandle,
     keys_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     id: &str,
@@ -1342,7 +1333,7 @@ pub async fn approve_pending_presentation(
         vault,
         keys_ks,
         contexts_ks,
-        seed_store,
+        engine,
         audit,
         auth,
         &matched,
@@ -1646,7 +1637,7 @@ async fn present_named(
         resolve_holder_keys(
             &state.keys_ks,
             &state.contexts_ks,
-            &state.seed_store,
+            &state.key_engine,
             &state.audit_sink,
             auth,
             &subject,
@@ -1656,7 +1647,7 @@ async fn present_named(
         crate::operations::holder_keys::resolve_persona_holder_keys(
             crate::operations::persona::PersonaStores::from_state(state),
             &state.contexts_ks,
-            &state.seed_store,
+            &state.key_engine,
             &state.audit_sink,
             auth,
             &subject,
@@ -1803,6 +1794,7 @@ pub async fn present_least(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     /// Guard for the matchable ⇒ presentable invariant (P0.11). Every
     /// format `dcql_format` admits MUST have a real `present_single` arm;
@@ -1920,7 +1912,7 @@ mod tests {
     async fn present_query_excludes_credentials_their_context_forbids_the_verifier() {
         use crate::acl::Role;
 
-        let (_dir, vault, keys_ks, seed_store, _subject) = holder_fixture().await;
+        let (_dir, vault, keys_ks, engine, _subject) = holder_fixture().await;
         let (_cd, _cs, contexts_ks) = fresh_contexts().await;
         let (_ad, _as, audit) = fresh_audit();
 
@@ -1975,7 +1967,7 @@ mod tests {
             &vault,
             &keys_ks,
             &contexts_ks,
-            &seed_store,
+            &engine,
             &audit,
             &auth,
             &query,
@@ -1995,7 +1987,7 @@ mod tests {
             &vault,
             &keys_ks,
             &contexts_ks,
-            &seed_store,
+            &engine,
             &audit,
             &auth,
             &query,
@@ -2721,8 +2713,9 @@ mod tests {
 
         // The holder subject key is a VTA-derived key (context `acme`).
         let seed = vec![42u8; 64];
-        let seed_store: Arc<dyn SeedStore> =
-            Arc::new(crate::test_support::TestSeedStore(seed.clone()));
+        let engine = Arc::new(crate::keys::engine::KeyEngine::new(Arc::new(
+            crate::test_support::TestSeedStore(seed.clone()),
+        )));
         let path = "m/26'/2'/0'/0'";
         let bip32 = ExtendedSigningKey::from_seed(&seed).unwrap();
         let derived = bip32
@@ -2803,7 +2796,7 @@ mod tests {
             &vault,
             &keys_ks,
             &contexts_ks,
-            &seed_store,
+            &engine,
             &audit,
             &auth,
             &query,
@@ -2836,7 +2829,7 @@ mod tests {
             &vault,
             &keys_ks,
             &contexts_ks,
-            &seed_store,
+            &engine,
             &audit,
             &auth,
             &query,
@@ -2858,7 +2851,7 @@ mod tests {
 
         // The fixture stores a MembershipCredential bound to `subject_did`; add a
         // second SD-JWT-VC of a different type bound to the same holder subject.
-        let (_dir, vault, keys_ks, seed_store, subject_did) = holder_fixture().await;
+        let (_dir, vault, keys_ks, engine, subject_did) = holder_fixture().await;
         let issuer = SigningKey::from_bytes(&[9u8; 32]);
         let issuer_did =
             affinidi_crypto::did_key::ed25519_pub_to_did_key(issuer.verifying_key().as_bytes());
@@ -2929,7 +2922,7 @@ mod tests {
             &vault,
             &keys_ks,
             &contexts_ks,
-            &seed_store,
+            &engine,
             &audit,
             &auth,
             &query,
@@ -2968,7 +2961,7 @@ mod tests {
         tempfile::TempDir,
         KeyspaceHandle,
         KeyspaceHandle,
-        Arc<dyn SeedStore>,
+        Arc<crate::keys::engine::KeyEngine>,
         String,
     ) {
         use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
@@ -2984,8 +2977,9 @@ mod tests {
         let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
 
         let seed = vec![42u8; 64];
-        let seed_store: Arc<dyn SeedStore> =
-            Arc::new(crate::test_support::TestSeedStore(seed.clone()));
+        let engine = Arc::new(crate::keys::engine::KeyEngine::new(Arc::new(
+            crate::test_support::TestSeedStore(seed.clone()),
+        )));
         let path = "m/26'/2'/0'/0'";
         let bip32 = ExtendedSigningKey::from_seed(&seed).unwrap();
         let derived = bip32
@@ -3047,7 +3041,7 @@ mod tests {
         .await
         .unwrap();
 
-        (dir, vault, keys_ks, seed_store, subject_did)
+        (dir, vault, keys_ks, engine, subject_did)
     }
 
     #[tokio::test]
@@ -3058,7 +3052,7 @@ mod tests {
         use ed25519_dalek::Verifier;
         use vti_common::slip10::{DerivationPath, ExtendedSigningKey};
 
-        let (_dir, _vault, keys_ks, seed_store, subject_did) = holder_fixture().await;
+        let (_dir, _vault, keys_ks, engine, subject_did) = holder_fixture().await;
         let (_cd, _cs, contexts_ks) = fresh_contexts().await;
         let (_ad, _as, audit) = fresh_audit();
         let auth = AuthClaims {
@@ -3084,7 +3078,7 @@ mod tests {
         let request = build_credential_request_for_offer(
             &keys_ks,
             &contexts_ks,
-            &seed_store,
+            &engine,
             &audit,
             &auth,
             &offer,
@@ -3144,7 +3138,7 @@ mod tests {
     async fn build_credential_request_for_offer_refuses_an_offer_without_a_code() {
         use crate::acl::Role;
 
-        let (_dir, _vault, keys_ks, seed_store, subject_did) = holder_fixture().await;
+        let (_dir, _vault, keys_ks, engine, subject_did) = holder_fixture().await;
         let (_cd, _cs, contexts_ks) = fresh_contexts().await;
         let (_ad, _as, audit) = fresh_audit();
         let auth = AuthClaims {
@@ -3161,7 +3155,7 @@ mod tests {
         let err = build_credential_request_for_offer(
             &keys_ks,
             &contexts_ks,
-            &seed_store,
+            &engine,
             &audit,
             &auth,
             &offer,
@@ -3180,7 +3174,7 @@ mod tests {
     async fn defer_then_approve_presents_and_deletes_on_terminal() {
         use crate::acl::Role;
 
-        let (_dir, vault, keys_ks, seed_store, _subject) = holder_fixture().await;
+        let (_dir, vault, keys_ks, engine, _subject) = holder_fixture().await;
         let verifier = "did:web:stranger.example";
         let now = Utc::now();
         let auth = AuthClaims {
@@ -3197,7 +3191,7 @@ mod tests {
             &vault,
             &keys_ks,
             &contexts_ks,
-            &seed_store,
+            &engine,
             &audit,
             &auth,
             &query,
@@ -3234,7 +3228,7 @@ mod tests {
             &vault,
             &keys_ks,
             &contexts_ks,
-            &seed_store,
+            &engine,
             &audit,
             &auth,
             "req-1",
@@ -3262,7 +3256,7 @@ mod tests {
             &vault,
             &keys_ks,
             &contexts_ks,
-            &seed_store,
+            &engine,
             &audit,
             &auth,
             "req-1",
@@ -3278,7 +3272,7 @@ mod tests {
     async fn deny_deletes_on_terminal_and_blocks_approval() {
         use crate::acl::Role;
 
-        let (_dir, vault, keys_ks, seed_store, _subject) = holder_fixture().await;
+        let (_dir, vault, keys_ks, engine, _subject) = holder_fixture().await;
         let (_cd, _cs, contexts_ks) = fresh_contexts().await;
         let (_ad, _as, audit) = fresh_audit();
         let verifier = "did:web:stranger.example";
@@ -3314,7 +3308,7 @@ mod tests {
             &vault,
             &keys_ks,
             &contexts_ks,
-            &seed_store,
+            &engine,
             &audit,
             &auth,
             "req-2",
@@ -3328,7 +3322,7 @@ mod tests {
 
     #[tokio::test]
     async fn sweep_reclaims_terminal_and_stale_records_keeps_live() {
-        let (_dir, vault, _keys_ks, _seed_store, _subject) = holder_fixture().await;
+        let (_dir, vault, _keys_ks, _engine, _subject) = holder_fixture().await;
         let query = membership_query();
         let verifier = "did:web:stranger.example";
         let requested = || {
@@ -3390,7 +3384,7 @@ mod tests {
     async fn approve_refuses_an_expired_deferral() {
         use crate::acl::Role;
 
-        let (_dir, vault, keys_ks, seed_store, _subject) = holder_fixture().await;
+        let (_dir, vault, keys_ks, engine, _subject) = holder_fixture().await;
         let (_cd, _cs, contexts_ks) = fresh_contexts().await;
         let (_ad, _as, audit) = fresh_audit();
         let query = membership_query();
@@ -3422,7 +3416,7 @@ mod tests {
             &vault,
             &keys_ks,
             &contexts_ks,
-            &seed_store,
+            &engine,
             &audit,
             &auth,
             "req-3",
