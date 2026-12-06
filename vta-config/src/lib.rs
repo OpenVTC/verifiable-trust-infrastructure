@@ -850,6 +850,10 @@ pub struct AppConfig {
     /// [`vti_common::config::DidCacheConfig`].
     #[serde(default)]
     pub did_cache: vti_common::config::DidCacheConfig,
+    /// `[crypto]`: algorithm policy — cryptosuites retired without a software
+    /// change (VTI-KEY-013).
+    #[serde(default)]
+    pub crypto: vti_common::config::CryptoPolicyConfig,
     #[serde(default = "default_server_config")]
     pub server: ServerConfig,
     #[serde(default)]

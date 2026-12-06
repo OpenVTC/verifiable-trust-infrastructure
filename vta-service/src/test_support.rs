@@ -147,6 +147,7 @@ pub fn test_app_config(data_dir: PathBuf) -> AppConfig {
         public_url: None,
         resolver_url: None,
         did_cache: Default::default(),
+        crypto: Default::default(),
         server: Default::default(),
         log: Default::default(),
         store: StoreConfig { data_dir },

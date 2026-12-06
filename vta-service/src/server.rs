@@ -1055,6 +1055,8 @@ pub async fn run_with(
     // Fail fast on a broken config rather than booting a half-started
     // service that passes a port-liveness check but can't function (P0.9).
     config.validate()?;
+    // Before anything verifies: retired cryptosuites (VTI-KEY-013).
+    config.crypto.apply()?;
 
     // From here the store holds the storage key and every keyspace handle
     // comes out of it encrypted — `bootstrap` excepted, by design. No handle

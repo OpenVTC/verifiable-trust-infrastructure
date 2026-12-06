@@ -491,6 +491,9 @@ pub async fn run(
     store: Store,
     secret_store: Box<dyn SecretStore>,
 ) -> Result<(), AppError> {
+    // Before anything verifies: retired cryptosuites (VTI-KEY-013).
+    config.crypto.apply()?;
+
     // A console served from a directory must be there, and not writable by
     // everyone, before anything is served — see `check_serve_dir`.
     #[cfg(feature = "admin-ui")]

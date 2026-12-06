@@ -404,6 +404,25 @@ Escalate privileges
 | COSE_Sign1 | Attestation reports (Nitro) | ES384 | RFC 8152 |
 | RSAES-OAEP-SHA256 | KMS attested `Recipient` (data-key unwrap) | RSA-2048 (ephemeral) | PKCS#1 v2.2 |
 | AES-256-CBC | KMS `CiphertextForRecipient` CMS content encryption | 256-bit | RFC 5652 / NIST SP 800-38A |
+| HS384 (HMAC-SHA-384) | Session tokens | 384-bit (HKDF from the 32-byte session secret) | RFC 7518 |
+| X-Wing (MLKEM768-X25519) | Sealed transfer v2 | ML-KEM-768 + X25519 | draft-connolly-cfrg-xwing-kem |
+
+### Retiring an algorithm
+
+The Data Integrity cryptosuites a node accepts are `eddsa-jcs-2022`,
+`ecdsa-jcs-2019` and `mldsa44-jcs-2024`
+(`vta_sdk::data_integrity_suites::ACCEPTED_CRYPTOSUITES`). An operator retires
+one without a software change (VTI-KEY-013), in the VTA's or the VTC's
+`config.toml`:
+
+```toml
+[crypto]
+retired_cryptosuites = ["ecdsa-jcs-2019"]
+```
+
+From the next start every verifier on that node refuses a proof in a retired
+suite. A name the build does not accept, or a list retiring every suite, stops
+the node from starting rather than being ignored.
 
 ## Deployment Security Checklist
 

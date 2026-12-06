@@ -103,6 +103,10 @@ pub struct AppConfig {
     /// [`vti_common::config::DidCacheConfig`].
     #[serde(default)]
     pub did_cache: vti_common::config::DidCacheConfig,
+    /// `[crypto]`: algorithm policy — cryptosuites retired without a software
+    /// change (VTI-KEY-013).
+    #[serde(default)]
+    pub crypto: vti_common::config::CryptoPolicyConfig,
     /// Local GeoIP database (`[geoip]`) for the city and country a wallet
     /// shows its approver at sign-in. Absent ⇒ every location is `"unknown"`.
     #[serde(default)]
