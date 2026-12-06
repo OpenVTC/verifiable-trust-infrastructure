@@ -37,7 +37,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use vti_common::store::KeyspaceHandle;
-use vti_webauthn::rp::mds::{DEFAULT_MDS_URL, MAX_BLOB_LEN};
+use vti_webauthn::rp::mds::{DEFAULT_MDS_SIGNER, DEFAULT_MDS_URL, MAX_BLOB_LEN, MdsError};
 use vti_webauthn::rp::{AttestationConveyance, AttestationTrustStore, ConfiguredRoot};
 
 /// The key the last accepted BLOB is cached under, in the host's passkey
@@ -67,6 +67,17 @@ pub struct MdsConfig {
     pub enabled: bool,
     /// The BLOB's URL. Must be `https` on a public host.
     pub url: String,
+    /// The DNS name the BLOB's signing certificate must carry (its subject
+    /// alternative name `dNSName`, or CN when it has none), compared
+    /// exactly. The official BLOB is fetched from `mds3.fidoalliance.org`
+    /// but signed as `mds.fidoalliance.org`; set this with `url` for a
+    /// mirror or a private metadata service that signs as itself.
+    pub signer_name: String,
+    /// Ignore the BLOB cached in the store at startup, so the next
+    /// successful fetch replaces it whatever its serial number. The reset
+    /// for a cached BLOB that should not be trusted (see the operator
+    /// docs); set it for one start, then unset it.
+    pub discard_cache: bool,
     /// Hours between refreshes (the BLOB is published about monthly).
     pub refresh_hours: u64,
     /// Seconds one fetch may take, start to end of body.
@@ -81,6 +92,8 @@ impl Default for MdsConfig {
         Self {
             enabled: true,
             url: DEFAULT_MDS_URL.to_string(),
+            signer_name: DEFAULT_MDS_SIGNER.to_string(),
+            discard_cache: false,
             refresh_hours: 24,
             timeout_secs: 120,
             max_bytes: MAX_BLOB_LEN,
@@ -103,6 +116,12 @@ pub struct TrustRootConfig {
     /// here and FIDO metadata has none.
     pub description: Option<String>,
     /// Restrict the root to these AAGUIDs; empty, it applies to any.
+    ///
+    /// The AAGUID is the one the registration claims. For `android-key` and
+    /// `tpm` it is chosen by software on the device, not bound by the
+    /// certified key, so a device under the same vendor root can claim a
+    /// sibling model's: this narrows the root to a vendor's claimed models,
+    /// it does not prove the exact model.
     pub aaguids: Vec<String>,
 }
 
@@ -165,7 +184,9 @@ impl AttestationTrustConfig {
                 ));
             }
         }
-        Ok(AttestationTrustStore::new(self.mds.enabled, roots))
+        AttestationTrustStore::new(self.mds.enabled, roots)
+            .with_mds_signer(self.mds.signer_name.clone())
+            .map_err(|e| AttestationConfigError(format!("mds.signer_name: {e}")))
     }
 }
 
@@ -179,11 +200,28 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// [`AttestationTrustStore::load_blob`] off the async workers: verifying
+/// and parsing a BLOB of about 11 MB is CPU work of tens of milliseconds.
+async fn load_blob_blocking(
+    store: &Arc<AttestationTrustStore>,
+    blob: Vec<u8>,
+) -> (Vec<u8>, Result<u64, String>) {
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || {
+        let r = store
+            .load_blob(&blob, now())
+            .map_err(|e: MdsError| e.to_string());
+        (blob, r)
+    })
+    .await
+    .unwrap_or_else(|e| (Vec::new(), Err(format!("verifying the BLOB panicked: {e}"))))
+}
+
 /// Load the BLOB cached in `cache` into `store`, if there is one and it is
 /// still current. Returns whether one was loaded.
-pub async fn load_cached_blob(store: &AttestationTrustStore, cache: &KeyspaceHandle) -> bool {
+pub async fn load_cached_blob(store: &Arc<AttestationTrustStore>, cache: &KeyspaceHandle) -> bool {
     match cache.get_raw(MDS_CACHE_KEY).await {
-        Ok(Some(blob)) => match store.load_blob(&blob, now()) {
+        Ok(Some(blob)) => match load_blob_blocking(store, blob).await.1 {
             Ok(serial) => {
                 tracing::info!(serial, "FIDO metadata loaded from the store's cache");
                 true
@@ -245,14 +283,14 @@ pub async fn fetch_blob(cfg: &MdsConfig) -> Result<Vec<u8>, String> {
 /// One refresh: fetch, verify and hold, and cache what was accepted. Every
 /// failure is recorded in the store's status and returned.
 pub async fn refresh_once(
-    store: &AttestationTrustStore,
+    store: &Arc<AttestationTrustStore>,
     cfg: &MdsConfig,
     cache: Option<&KeyspaceHandle>,
 ) -> Result<u64, String> {
     let before = store.serial();
     let result = match fetch_blob(cfg).await {
-        Ok(blob) => match store.load_blob(&blob, now()) {
-            Ok(serial) => {
+        Ok(blob) => match load_blob_blocking(store, blob).await {
+            (blob, Ok(serial)) => {
                 if before != Some(serial)
                     && let Some(ks) = cache
                 {
@@ -267,7 +305,7 @@ pub async fn refresh_once(
                 }
                 Ok(serial)
             }
-            Err(e) => Err(e.to_string()),
+            (_, Err(e)) => Err(e),
         },
         Err(e) => Err(e),
     };
@@ -311,7 +349,14 @@ pub fn spawn_mds_refresh(
     }
     Some(tokio::spawn(async move {
         if let Some(ks) = &cache {
-            load_cached_blob(&store, ks).await;
+            if cfg.discard_cache {
+                tracing::info!(
+                    "mds.discard_cache is set: the cached FIDO metadata is ignored; \
+                     the next successful fetch replaces it"
+                );
+            } else {
+                load_cached_blob(&store, ks).await;
+            }
         }
         let interval = Duration::from_secs(cfg.refresh_hours.saturating_mul(3600));
         let mut failures = 0u32;
@@ -398,6 +443,23 @@ mod tests {
     }
 
     #[test]
+    fn signer_name_is_checked_and_defaults_to_the_official_one() {
+        let c = AttestationTrustConfig::default();
+        assert_eq!(c.mds.signer_name, "mds.fidoalliance.org");
+        assert!(!c.mds.discard_cache);
+        assert!(c.build_store().is_ok());
+        let mut bad = AttestationTrustConfig::default();
+        bad.mds.signer_name = "not a name".into();
+        assert!(bad.build_store().is_err());
+        let mirror: AttestationTrustConfig = serde_json::from_value(serde_json::json!({
+            "mds": { "url": "https://mds.example.com/blob", "signer_name": "mds.example.com",
+                     "discard_cache": true }
+        }))
+        .unwrap();
+        assert!(mirror.build_store().is_ok());
+    }
+
+    #[test]
     fn backoff_is_bounded() {
         let day = Duration::from_secs(86_400);
         let b1 = backoff(1, day);
@@ -411,7 +473,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_url_fails_open_and_is_recorded() {
-        let store = AttestationTrustStore::new(true, vec![]);
+        let store = Arc::new(AttestationTrustStore::new(true, vec![]));
         let cfg = MdsConfig {
             url: "https://localhost/blob".into(),
             ..Default::default()

@@ -2,8 +2,8 @@
 
 use super::info::{AttestationType, UnverifiedReason};
 use super::{
-    Ctx, Outcome, check_aaguid_extension, get_alg, get_bytes, get_x5c, invalid,
-    statement_signature, x509,
+    Ctx, Outcome, ProfileDeviation, check_aaguid_extension, get_alg, get_bytes, get_x5c, invalid,
+    nonconforming, statement_signature, x509,
 };
 use crate::rp::cbor::get_text;
 use crate::rp::error::WebauthnError;
@@ -32,7 +32,7 @@ pub(super) fn verify(ctx: &Ctx<'_>) -> Result<Outcome, WebauthnError> {
     };
 
     let leaf = x509::parse(&chain[0]).ok_or(invalid("attestation certificate does not parse"))?;
-    check_certificate(&leaf, &ctx.cred.aaguid)?;
+    let deviation = check_certificate(&leaf, &ctx.cred.aaguid)?;
     let key = x509::spki(&leaf).ok_or(invalid("attestation certificate key does not parse"))?;
     if !statement_signature(&key, alg, &signed, sig)? {
         return Ok(Outcome::Unverifiable {
@@ -40,6 +40,14 @@ pub(super) fn verify(ctx: &Ctx<'_>) -> Result<Outcome, WebauthnError> {
             reason: UnverifiedReason::UnsupportedAlgorithm,
             chain,
         });
+    }
+    if let Some(why) = deviation {
+        return Ok(nonconforming(
+            "packed",
+            why,
+            AttestationType::BasicOrAttCa,
+            chain,
+        ));
     }
     Ok(Outcome::Chain {
         attestation_type: AttestationType::BasicOrAttCa,
@@ -52,39 +60,38 @@ pub(super) fn verify(ctx: &Ctx<'_>) -> Result<Outcome, WebauthnError> {
 /// §8.2.1: version 3; subject C, O, `OU=Authenticator Attestation`, CN;
 /// the AAGUID extension, if present, non-critical and the authenticator
 /// data's; basic constraints CA=false.
+///
+/// Only an AAGUID that is not the authenticator data's refuses (class (a));
+/// every other departure is returned as a [`ProfileDeviation`] (class (b)).
 fn check_certificate(
     leaf: &x509_parser::certificate::X509Certificate<'_>,
     aaguid: &[u8; 16],
-) -> Result<(), WebauthnError> {
+) -> Result<ProfileDeviation, WebauthnError> {
+    let aaguid_deviation = check_aaguid_extension(leaf, aaguid)?;
     if leaf.version().0 != 2 {
-        return Err(invalid("attestation certificate is not version 3"));
+        return Ok(Some("attestation certificate is not version 3"));
     }
     let subject = leaf.subject();
-    let one = |n: usize, msg| if n == 1 { Ok(()) } else { Err(invalid(msg)) };
-    one(
-        subject.iter_country().count(),
-        "attestation certificate subject has no single C",
-    )?;
-    one(
-        subject.iter_organization().count(),
-        "attestation certificate subject has no single O",
-    )?;
-    one(
-        subject.iter_common_name().count(),
-        "attestation certificate subject has no single CN",
-    )?;
+    if subject.iter_country().count() != 1 {
+        return Ok(Some("attestation certificate subject has no single C"));
+    }
+    if subject.iter_organization().count() != 1 {
+        return Ok(Some("attestation certificate subject has no single O"));
+    }
+    if subject.iter_common_name().count() != 1 {
+        return Ok(Some("attestation certificate subject has no single CN"));
+    }
     let mut ou = subject.iter_organizational_unit();
     match (ou.next().map(|a| a.as_str()), ou.next()) {
         (Some(Ok(ATTESTATION_OU)), None) => {}
         _ => {
-            return Err(invalid(
+            return Ok(Some(
                 "attestation certificate subject OU is not \"Authenticator Attestation\"",
             ));
         }
     }
-    check_aaguid_extension(leaf, aaguid)?;
     if !x509::is_not_ca(leaf) {
-        return Err(invalid("attestation certificate is a CA"));
+        return Ok(Some("attestation certificate is a CA"));
     }
-    Ok(())
+    Ok(aaguid_deviation)
 }

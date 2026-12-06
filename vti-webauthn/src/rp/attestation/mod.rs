@@ -11,19 +11,25 @@
 //! The statement is cryptographically wrong or inconsistent with the
 //! authenticator data: its signature does not verify, its certificate's key
 //! is not the credential's, the AAGUID in its certificate is not the one in
-//! the authenticator data, a certificate requirement of the format is not
-//! met (a CA leaf, a missing `OU=Authenticator Attestation`), a TPM `certInfo`
-//! does not hash what it must, a nonce or challenge does not match, or a
-//! member is missing or malformed. Each is a tampered or broken response,
-//! and §7.1 step 21 fails the ceremony on it. These run whether or not the
-//! relying party holds any trust anchors.
+//! the authenticator data, a TPM `certInfo` does not hash what it must, a
+//! nonce or challenge does not match, or a member is missing or malformed.
+//! Each is a tampered or broken response, and §7.1 step 21 fails the
+//! ceremony on it. These run whether or not the relying party holds any
+//! trust anchors.
 //!
 //! **(b) The statement is valid but its provenance is not established — the
 //! registration goes ahead, recorded unverified.** The chain does not reach
 //! a trusted root, there is no metadata for the authenticator, metadata is
-//! disabled, unavailable or stale, the statement's signature algorithm is
-//! one not verified here (SHA-1 RSA from older TPMs), or the format is
-//! deprecated (`android-safetynet`). The metadata reporting the authenticator
+//! disabled, unavailable or stale, the attestation certificate departs from
+//! the format's certificate profile (§8.2.1 / §8.3.1: a missing or extra
+//! subject attribute, not version 3, a CA leaf, a critical or malformed
+//! AAGUID extension, a TPM AIK without its TCG names or EKU —
+//! `nonConformingCertificate`, reported only once every cryptographic check
+//! has passed), the statement's signature algorithm is one not verified
+//! here (SHA-1 RSA from older TPMs; any `alg` not recognised, whose
+//! signature is then not checked), or the format is deprecated
+//! (`android-safetynet`) or unknown (`unsupportedFormat`; nothing in such
+//! a statement is checked). The metadata reporting the authenticator
 //! revoked or compromised is (b) as well: recorded
 //! [`Untrusted`](AttestationTrust::Untrusted), and logged. This is the
 //! policy: attestation records what is known about an authenticator, it does
@@ -35,13 +41,14 @@
 //! |---------------------|-----------------------------------------------------------------------------|----------------|
 //! | `none`              | statement empty                                                             | none           |
 //! | `packed`, no `x5c`  | `alg` is the credential's; `sig` under the credential key                   | self           |
-//! | `packed`, `x5c`     | §8.2.1 certificate (v3, C/O/CN, `OU=Authenticator Attestation`, CA=false, AAGUID extension non-critical and equal); `sig` | basic / AttCA |
+//! | `packed`, `x5c`     | AAGUID extension equal; `sig`. §8.2.1 profile (v3, C/O/CN, `OU=Authenticator Attestation`, CA=false, AAGUID extension non-critical) is (b) | basic / AttCA |
 //! | `fido-u2f`          | one P-256 certificate; credential key P-256; `sig` over the U2F data        | basic / AttCA  |
-//! | `tpm`               | `ver` 2.0; `pubArea` key is the credential's; `certInfo` magic, type, `extraData`, `attested.name`; §8.3.1 AIK certificate (v3, empty subject, TPM SAN, EKU `2.23.133.8.3`, CA=false, AAGUID); `sig` | basic / AttCA |
+//! | `tpm`               | `ver` 2.0; `pubArea` key is the credential's; `certInfo` magic, type, `extraData`, `attested.name`; AAGUID extension equal; `sig`. §8.3.1 AIK profile (v3, empty subject, TPM SAN, EKU `2.23.133.8.3`, CA=false) is (b) | basic / AttCA |
 //! | `android-key`       | certificate key is the credential's; key description: challenge, no `allApplications`, origin generated, purpose sign; `sig` | basic / AttCA |
 //! | `apple`             | nonce extension = SHA-256(authData ‖ clientDataHash); certificate key is the credential's | anonCA |
 //! | `android-safetynet` | none — deprecated; recorded unverified (`deprecatedFormat`)                 | unknown        |
-//! | other, or ECDAA     | refused                                                                     | —              |
+//! | other (`compound`, …) | none — recorded unverified (`unsupportedFormat`)                          | unknown        |
+//! | ECDAA (`ecdaaKeyId`) | refused                                                                    | —              |
 //!
 //! Once a chain's statement passes, [`AttestationTrustStore`] decides (b):
 //! see [`super::trust`].
@@ -218,28 +225,54 @@ pub(crate) fn statement_signature(
 /// id-fido-gen-ce-aaguid (1.3.6.1.4.1.45724.1.1.4).
 pub(crate) const FIDO_AAGUID_EXT: &[u64] = &[1, 3, 6, 1, 4, 1, 45724, 1, 1, 4];
 
-/// The AAGUID extension, if present, must be non-critical and hold the
-/// authenticator data's AAGUID (§8.2.1, §8.3.1).
+/// A way an attestation certificate departs from its format's profile:
+/// class (b), recorded [`UnverifiedReason::NonConformingCertificate`].
+pub(crate) type ProfileDeviation = Option<&'static str>;
+
+/// The AAGUID extension, if present, should be non-critical and must hold
+/// the authenticator data's AAGUID (§8.2.1, §8.3.1). A different AAGUID is
+/// class (a) — the certificate vouches for another model than the
+/// authenticator data claims; a duplicated, critical or malformed extension
+/// is a profile deviation, class (b).
 pub(crate) fn check_aaguid_extension(
     cert: &x509_parser::certificate::X509Certificate<'_>,
     aaguid: &[u8; 16],
-) -> Result<(), WebauthnError> {
+) -> Result<ProfileDeviation, WebauthnError> {
     match x509::extension(cert, FIDO_AAGUID_EXT) {
-        Err(()) => Err(invalid("AAGUID extension appears twice")),
-        Ok(None) => Ok(()),
-        Ok(Some((_, true))) => Err(invalid("AAGUID extension is critical")),
-        Ok(Some((value, false))) => {
-            let inner = der::read_exact(value)
-                .filter(|t| t.is_universal(der::OCTET_STRING))
-                .ok_or(invalid("AAGUID extension is not an OCTET STRING"))?;
-            if inner.value == aaguid {
-                Ok(())
-            } else {
-                Err(invalid(
+        Err(()) => Ok(Some("AAGUID extension appears twice")),
+        Ok(None) => Ok(None),
+        Ok(Some((value, critical))) => {
+            let Some(inner) = der::read_exact(value).filter(|t| t.is_universal(der::OCTET_STRING))
+            else {
+                return Ok(Some("AAGUID extension is not an OCTET STRING"));
+            };
+            if inner.value != aaguid {
+                return Err(invalid(
                     "AAGUID in the certificate is not the authenticator data's",
-                ))
+                ));
             }
+            Ok(critical.then_some("AAGUID extension is critical"))
         }
+    }
+}
+
+/// The outcome for a statement that verified but whose certificate departs
+/// from the profile.
+pub(crate) fn nonconforming(
+    format: &str,
+    why: &'static str,
+    attestation_type: AttestationType,
+    chain: Vec<Vec<u8>>,
+) -> Outcome {
+    tracing::debug!(
+        format,
+        deviation = why,
+        "attestation verifies but its certificate is off-profile; recorded unverified"
+    );
+    Outcome::Unverifiable {
+        attestation_type,
+        reason: UnverifiedReason::NonConformingCertificate,
+        chain,
     }
 }
 
@@ -291,7 +324,13 @@ pub(crate) fn verify(
             reason: UnverifiedReason::DeprecatedFormat,
             chain: vec![],
         },
-        _ => return Err(WebauthnError::AttestationNotSupported),
+        // A format this relying party does not know (a later one, such as
+        // `compound`): registered, recorded unverified, nothing checked.
+        _ => Outcome::Unverifiable {
+            attestation_type: AttestationType::Unknown,
+            reason: UnverifiedReason::UnsupportedFormat,
+            chain: vec![],
+        },
     };
     let legacy = legacy_member(&outcome);
     let aaguid = Some(cred.aaguid).filter(|a| *a != [0; 16]);

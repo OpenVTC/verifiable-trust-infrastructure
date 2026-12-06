@@ -18,7 +18,7 @@ Each passkey registered from this release on carries an attestation record:
 | Field | Meaning |
 |---|---|
 | `trust` | `none` (no attestation sent), `selfAttested` (signed by the credential's own key), `verified` (the chain reaches a trusted root), `unverified` (valid, but provenance not established), `untrusted` (FIDO metadata reports the authenticator revoked or compromised) |
-| `reason` | why `unverified` / `untrusted`: `noTrustAnchor`, `chainNotTrusted`, `metadataUnavailable`, `unsupportedAlgorithm`, `deprecatedFormat`, `statusCompromised`, `trustNotConfigured` |
+| `reason` | why `unverified` / `untrusted`: `noTrustAnchor`, `chainNotTrusted`, `metadataUnavailable`, `nonConformingCertificate`, `unsupportedAlgorithm`, `unsupportedFormat`, `deprecatedFormat`, `statusCompromised`, `trustNotConfigured` |
 | `format`, `type` | the statement format (`packed`, `tpm`, …) and attestation type (`basicOrAttCa`, `anonCa`, `self`, `none`) |
 | `aaguid` | the authenticator model's AAGUID, when it sent one |
 | `description` | the model's name, from FIDO metadata (or the configured root) — only when verified |
@@ -43,15 +43,30 @@ Passkeys registered before this release show no record.
 ## What is refused
 
 A statement that is **cryptographically invalid or inconsistent** with the
-registration — a bad signature, a certificate for another key, an AAGUID that
-contradicts the authenticator data, a CA certificate as the attestation
-certificate, a TPM or Android structure that does not match — fails the
+registration — a bad signature, a certificate for another key, a certificate
+AAGUID that contradicts the authenticator data, a TPM `certInfo` or Android
+key description that does not match, a wrong Apple nonce — fails the
 registration, whatever is configured. A genuine authenticator never sends
-one; a tampered or broken response does.
+one; a tampered or broken response does. ECDAA statements are refused too.
 
-Everything else registers: no attestation, an unknown root, no metadata, a
-revoked authenticator (recorded `untrusted` and logged with
-`security_alert = true`), the deprecated `android-safetynet` format.
+Everything else registers:
+
+- no attestation, an unknown root, no metadata;
+- an attestation certificate that departs from its format's profile — a
+  missing or extra subject attribute, a version 1 certificate, a CA leaf, a
+  critical AAGUID extension, a TPM AIK without its TCG names — recorded
+  `unverified` (`nonConformingCertificate`), so an off-spec security key
+  can still enrol (the first administrator's at install included). It is
+  judged only after the signature verifies;
+- a statement algorithm not verified here (`unsupportedAlgorithm`): TPM
+  SHA-1, or an `alg` not recognised at all, whose signature is then **not
+  checked** — the record says so, and the passkey is never `verified`;
+- a revoked or compromised model (recorded `untrusted` and logged with
+  `security_alert = true`), whichever root its chain reached — a configured
+  root does not make a model FIDO metadata reports revoked trustworthy;
+- the deprecated `android-safetynet` format (`deprecatedFormat`) and any
+  format not known here, such as `compound` (`unsupportedFormat`): nothing
+  in them is checked.
 
 ## Configuration
 
@@ -68,6 +83,8 @@ member = "none"      # member-portal passkeys
 [webauthn.attestation.mds]
 enabled = true                              # use the FIDO Metadata Service
 url = "https://mds3.fidoalliance.org/"      # the BLOB's URL (https, public host)
+signer_name = "mds.fidoalliance.org"        # the name its signing certificate must carry
+discard_cache = false                       # true for one start: ignore the cached BLOB
 refresh_hours = 24
 timeout_secs = 120
 max_bytes = 33554432                        # 32 MiB, the most accepted
@@ -78,6 +95,13 @@ pem_file = "/etc/vtc/attestation/acme-root.pem"   # or pem = """-----BEGIN CERTI
 description = "ACME corporate security key"
 aaguids = ["0b4f3699-4016-4fa5-8e32-9948e0dce59c"] # optional: only these models
 ```
+
+`aaguids` limits which models a root vouches for, by the AAGUID the
+registration claims. For `android-key` and `tpm` that AAGUID is chosen by
+software on the device, not by the certified key, so any device under the
+same vendor root can claim a sibling model's AAGUID: treat the restriction
+as a statement about the vendor root, not proof of the exact model. The same
+holds for FIDO metadata matched by AAGUID for those two formats.
 
 A configured root that cannot be read fails startup.
 
@@ -105,8 +129,25 @@ Service BLOB in the background — at startup and every `refresh_hours` — and
 verifies its signature chain to the FIDO-published root built into the
 binary (GlobalSign Root CA - R3, SHA-256
 `cbb522d7b7f127ad6a0113865bdf1cd4102e7d0759af635a7cf4720dc963c53b`, valid to
-2029-03-18). A BLOB is refused if its signature does not verify, it is past
-its `nextUpdate`, or its serial number is lower than the one held.
+2029-03-18). That root is a public WebPKI root, so the BLOB must also be
+signed by a certificate named `signer_name` (`mds.fidoalliance.org`, the
+name on the official BLOB's signing certificate; exact match, no
+wildcards). A BLOB is refused if its signature does not verify, its signer
+is another name, it is past its `nextUpdate`, its `nextUpdate` is more than
+90 days ahead, or — while the BLOB held is still current — its serial number
+is lower than the one held. Once the held BLOB is past its `nextUpdate`, any
+valid current BLOB replaces it whatever its serial, so a bad BLOB holds its
+place for at most 90 days.
+
+The serial floor lives in memory, set by the BLOB held; across a restart it
+survives only through the cached BLOB. A host with no cache (none
+configured) starts each run with no floor, and accepts the first valid
+current BLOB it fetches.
+
+**Resetting the cache.** To drop a cached BLOB you no longer trust (or to
+switch to a mirror whose serials are lower), set `discard_cache = true` and
+restart: the cached BLOB is not loaded, and the next successful fetch
+replaces it. Then unset the key.
 
 - **One outbound HTTPS fetch** per refresh (about 11 MB today), through the
   workspace's hardened client: public addresses only, at most three

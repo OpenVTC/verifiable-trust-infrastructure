@@ -3,7 +3,7 @@
 //! and changes monthly, so it is not a fixture.
 
 use vti_webauthn::rp::AttestationTrustStore;
-use vti_webauthn::rp::mds::{FIDO_MDS_ROOT_DER, MdsBlob};
+use vti_webauthn::rp::mds::{DEFAULT_MDS_SIGNER, FIDO_MDS_ROOT_DER, MdsBlob};
 
 #[test]
 fn a_real_blob_verifies_when_given() {
@@ -15,7 +15,8 @@ fn a_real_blob_verifies_when_given() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let blob = MdsBlob::verify(&jws, &[FIDO_MDS_ROOT_DER], now).expect("the live BLOB verifies");
+    let blob = MdsBlob::verify(&jws, &[FIDO_MDS_ROOT_DER], DEFAULT_MDS_SIGNER, now)
+        .expect("the live BLOB verifies");
     assert!(blob.len() > 100, "{}", blob.len());
     eprintln!(
         "no {} nextUpdate {} entries {}",
@@ -41,5 +42,5 @@ fn a_real_blob_verifies_when_given() {
     let mut bad = jws.clone();
     let dot = bad.iter().position(|b| *b == b'.').unwrap();
     bad[dot + 10] = if bad[dot + 10] == b'A' { b'B' } else { b'A' };
-    assert!(MdsBlob::verify(&bad, &[FIDO_MDS_ROOT_DER], now).is_err());
+    assert!(MdsBlob::verify(&bad, &[FIDO_MDS_ROOT_DER], DEFAULT_MDS_SIGNER, now).is_err());
 }

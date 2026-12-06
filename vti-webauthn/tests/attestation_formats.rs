@@ -243,6 +243,20 @@ fn assert_refused(r: Result<Passkey, WebauthnError>, why: &str) {
     }
 }
 
+/// A registration that went ahead with a certificate off its format's
+/// profile: recorded unverified, `nonConformingCertificate`, never verified.
+fn assert_nonconforming(r: Result<Passkey, WebauthnError>, what: &str) {
+    let pk = r.unwrap_or_else(|e| panic!("{what}: refused with {e:?}, expected to register"));
+    let i = info(&pk);
+    assert_eq!(i.trust, AttestationTrust::Unverified, "{what}");
+    assert_eq!(
+        i.reason,
+        Some(UnverifiedReason::NonConformingCertificate),
+        "{what}"
+    );
+    assert!(i.certificate_sha256.is_some(), "{what}");
+}
+
 /// A packed statement over `ad ‖ cdh` with a leaf from `params` under `ca`.
 fn packed(ca: &Ca, params: CertificateParams) -> impl FnOnce(&Signed<'_>) -> C {
     let att = KeyPair::generate().unwrap();
@@ -363,52 +377,109 @@ fn refused_packed_aaguid_mismatch() {
     assert_refused(r, "AAGUID in the certificate");
 }
 
+/// §8.2.1 certificate-profile departures register, recorded unverified —
+/// even under a root that would otherwise verify them. Refusal is kept for
+/// what is cryptographically wrong.
 #[test]
-fn refused_packed_critical_aaguid_extension() {
+fn unverified_packed_certificate_off_profile() {
     let root = ca("r");
-    let mut p = packed_params();
-    let mut e = aaguid_ext(&AAGUID);
-    e.set_criticality(true);
-    p.custom_extensions = vec![e];
     let cred = KeyPair::generate().unwrap();
-    assert_refused(
-        register(None, &cred, &AAGUID, "packed", packed(&root, p)),
-        "AAGUID extension is critical",
-    );
+    let with_subject = |attrs: &[(DnType, &str)]| {
+        let mut p = packed_params();
+        p.distinguished_name = DistinguishedName::new();
+        for (t, v) in attrs {
+            p.distinguished_name.push(t.clone(), *v);
+        }
+        p
+    };
+    let ou = (DnType::OrganizationalUnitName, "Authenticator Attestation");
+    let cases: Vec<(&str, CertificateParams)> = vec![
+        ("critical AAGUID extension", {
+            let mut p = packed_params();
+            let mut e = aaguid_ext(&AAGUID);
+            e.set_criticality(true);
+            p.custom_extensions = vec![e];
+            p
+        }),
+        ("CA leaf", {
+            let mut p = packed_params();
+            p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            p
+        }),
+        (
+            "wrong OU",
+            with_subject(&[
+                (DnType::CountryName, "SE"),
+                (DnType::OrganizationName, "Test"),
+                (DnType::OrganizationalUnitName, "Something Else"),
+                (DnType::CommonName, "Test"),
+            ]),
+        ),
+        (
+            "missing OU",
+            with_subject(&[
+                (DnType::CountryName, "SE"),
+                (DnType::OrganizationName, "Test"),
+                (DnType::CommonName, "Test"),
+            ]),
+        ),
+        (
+            "missing C",
+            with_subject(&[
+                (DnType::OrganizationName, "Test"),
+                ou.clone(),
+                (DnType::CommonName, "Test"),
+            ]),
+        ),
+        (
+            "missing O",
+            with_subject(&[
+                (DnType::CountryName, "SE"),
+                ou.clone(),
+                (DnType::CommonName, "Test"),
+            ]),
+        ),
+        (
+            "missing CN",
+            with_subject(&[
+                (DnType::CountryName, "SE"),
+                (DnType::OrganizationName, "Test"),
+                ou.clone(),
+            ]),
+        ),
+    ];
+    for (what, p) in cases {
+        assert_nonconforming(
+            register(
+                Some(configured(&root, "r")),
+                &cred,
+                &AAGUID,
+                "packed",
+                packed(&root, p),
+            ),
+            what,
+        );
+    }
 }
 
+/// An off-profile certificate does not excuse a bad signature: the
+/// signature is checked first, and refuses.
 #[test]
-fn refused_packed_ca_leaf() {
+fn refused_packed_off_profile_with_a_bad_signature() {
     let root = ca("r");
     let mut p = packed_params();
     p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let att = KeyPair::generate().unwrap();
+    let leaf = issue(&p, &att, &root);
     let cred = KeyPair::generate().unwrap();
     assert_refused(
-        register(
-            Some(configured(&root, "r")),
-            &cred,
-            &AAGUID,
-            "packed",
-            packed(&root, p),
-        ),
-        "is a CA",
-    );
-}
-
-#[test]
-fn refused_packed_wrong_ou() {
-    let root = ca("r");
-    let mut p = packed_params();
-    p.distinguished_name = DistinguishedName::new();
-    p.distinguished_name.push(DnType::CountryName, "SE");
-    p.distinguished_name.push(DnType::OrganizationName, "Test");
-    p.distinguished_name
-        .push(DnType::OrganizationalUnitName, "Something Else");
-    p.distinguished_name.push(DnType::CommonName, "Test");
-    let cred = KeyPair::generate().unwrap();
-    assert_refused(
-        register(None, &cred, &AAGUID, "packed", packed(&root, p)),
-        "OU is not",
+        register(None, &cred, &AAGUID, "packed", move |s| {
+            let mut sig = att.sign(&s.data()).unwrap();
+            let n = sig.len() - 1;
+            sig[n] ^= 1;
+            stmt(-7, sig, &[&leaf])
+        }),
+        "signature",
     );
 }
 
@@ -553,7 +624,7 @@ fn verified_fido_u2f_through_metadata_key_identifier() {
     .as_ref());
     let blob = mds.blob(
         10,
-        "2999-01-01",
+        &soon(),
         json!([{
             "attestationCertificateKeyIdentifiers": [kid],
             "metadataStatement": {
@@ -738,23 +809,57 @@ fn refused_tpm_inconsistencies() {
     assert_refused(tpm_case(|_, ci| ci.push(0)).1, "certInfo malformed");
 }
 
+/// §8.3.1 AIK certificate-profile departures register, recorded
+/// unverified: a subject, no TCG names in the SAN, no AIK EKU.
 #[test]
-fn refused_tpm_aik_certificate_with_a_subject() {
+fn unverified_tpm_aik_certificate_off_profile() {
     let root = ca("TPM Root");
-    let aik = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate().unwrap();
+    let cases: Vec<(&str, CertificateParams)> = vec![
+        ("a subject", {
+            let mut p = aik_params();
+            p.distinguished_name.push(DnType::CommonName, "not empty");
+            p
+        }),
+        ("no TCG SAN attributes", {
+            let mut p = aik_params();
+            p.custom_extensions = vec![aaguid_ext(&AAGUID)];
+            p
+        }),
+        ("no AIK EKU", {
+            let mut p = aik_params();
+            p.extended_key_usages = vec![];
+            p
+        }),
+    ];
+    for (what, p) in cases {
+        let aik = KeyPair::generate().unwrap();
+        let leaf = issue(&p, &aik, &root);
+        assert_nonconforming(
+            register(
+                Some(configured(&root, "TPM")),
+                &cred,
+                &AAGUID,
+                "tpm",
+                tpm_stmt(aik, leaf, &cred, |_, _| {}),
+            ),
+            what,
+        );
+    }
+    // The cryptographic checks still refuse an off-profile AIK.
     let mut p = aik_params();
     p.distinguished_name.push(DnType::CommonName, "not empty");
+    let aik = KeyPair::generate().unwrap();
     let leaf = issue(&p, &aik, &root);
-    let cred = KeyPair::generate().unwrap();
     assert_refused(
         register(
             None,
             &cred,
             &AAGUID,
             "tpm",
-            tpm_stmt(aik, leaf, &cred, |_, _| {}),
+            tpm_stmt(aik, leaf, &cred, |_, ci| ci[12] ^= 1),
         ),
-        "subject is not empty",
+        "extraData",
     );
 }
 
@@ -888,12 +993,24 @@ fn unverified_android_safetynet_is_deprecated() {
 }
 
 #[test]
-fn refused_unknown_format_and_empty_statements() {
+fn unverified_unknown_format() {
+    let root = ca("r");
     let cred = KeyPair::generate().unwrap();
-    assert!(matches!(
-        register(None, &cred, &AAGUID, "mystery", |_| C::Map(vec![])),
-        Err(WebauthnError::AttestationNotSupported)
-    ));
+    for fmt in ["compound", "mystery"] {
+        let pk = register(Some(configured(&root, "r")), &cred, &AAGUID, fmt, |_| {
+            C::Map(vec![(C::Text("x".into()), C::Integer(1.into()))])
+        })
+        .unwrap_or_else(|e| panic!("{fmt}: refused with {e:?}"));
+        let i = info(&pk);
+        assert_eq!(i.trust, AttestationTrust::Unverified);
+        assert_eq!(i.reason, Some(UnverifiedReason::UnsupportedFormat));
+        assert_eq!(i.format, fmt);
+    }
+}
+
+#[test]
+fn refused_empty_statements() {
+    let cred = KeyPair::generate().unwrap();
     for fmt in ["packed", "fido-u2f", "tpm", "android-key", "apple"] {
         let r = register(None, &cred, &AAGUID, fmt, |_| C::Map(vec![]));
         assert!(
@@ -910,6 +1027,26 @@ fn refused_unknown_format_and_empty_statements() {
 }
 
 // ---------------------------------------------------------------- MDS
+
+/// A `YYYY-MM-DD` `days` from now (UTC).
+fn date_in(days: i64) -> String {
+    // Civil from days (H. Hinnant).
+    let z = (now() / 86_400) as i64 + days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// A `nextUpdate` a month ahead: current, and within the 90-day ceiling.
+fn soon() -> String {
+    date_in(30)
+}
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -930,12 +1067,20 @@ struct MdsPki {
 }
 
 impl MdsPki {
+    /// A BLOB signer under its own test root, named as the official one.
     fn new() -> Self {
+        Self::named(mds::DEFAULT_MDS_SIGNER)
+    }
+
+    /// A BLOB signer under its own test root, its CN and SAN `dNSName`
+    /// `name`.
+    fn named(name: &str) -> Self {
         let root = ca("Test MDS Root");
         let k = KeyPair::generate().unwrap();
         let mut p = CertificateParams::default();
         p.distinguished_name = DistinguishedName::new();
-        p.distinguished_name.push(DnType::CommonName, "mds.test");
+        p.distinguished_name.push(DnType::CommonName, name);
+        p.subject_alt_names = vec![rcgen::SanType::DnsName(name.try_into().unwrap())];
         let leaf = issue(&p, &k, &root);
         let key =
             EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &k.serialize_der()).unwrap();
@@ -993,7 +1138,7 @@ fn verified_packed_through_metadata() {
     let root = ca("Vendor Root");
     let blob = mds.blob(
         42,
-        "2999-01-01",
+        &soon(),
         packed_entry(
             &root,
             json!([
@@ -1035,7 +1180,7 @@ fn unverified_revoked_in_metadata_is_untrusted() {
     let root = ca("Vendor Root");
     let blob = mds.blob(
         1,
-        "2999-01-01",
+        &soon(),
         packed_entry(
             &root,
             json!([
@@ -1086,7 +1231,7 @@ fn unverified_metadata_without_an_entry_or_unavailable() {
     // Loaded, but no entry for this AAGUID.
     let blob = mds.blob(
         1,
-        "2999-01-01",
+        &soon(),
         json!([{"aaguid": "00000000-0000-0000-0000-000000000009"}]),
     );
     store.load_blob(&blob, now()).unwrap();
@@ -1146,7 +1291,7 @@ fn verified_by_a_configured_root_does_not_inherit_metadata() {
     );
     let blob = mds.blob(
         3,
-        "2999-01-01",
+        &soon(),
         packed_entry(
             &vendor,
             json!([{"status": "FIDO_CERTIFIED_L3", "effectiveDate": "2024-01-01"}]),
@@ -1180,10 +1325,7 @@ fn unverified_metadata_disabled_ignores_a_blob() {
             .unwrap(),
     );
     store
-        .load_blob(
-            &mds.blob(1, "2999-01-01", packed_entry(&root, json!([]))),
-            now(),
-        )
+        .load_blob(&mds.blob(1, &soon(), packed_entry(&root, json!([]))), now())
         .unwrap();
     let cred = KeyPair::generate().unwrap();
     let pk = register(
@@ -1201,9 +1343,12 @@ fn unverified_metadata_disabled_ignores_a_blob() {
 fn mds_blob_checks() {
     let mds = MdsPki::new();
     let anchors: [&[u8]; 1] = [&mds.root.der];
-    let good = mds.blob(7, "2999-01-01", json!([]));
-    let b = MdsBlob::verify(&good, &anchors, now()).expect("valid");
-    assert_eq!((b.serial(), b.next_update(), b.len()), (7, "2999-01-01", 0));
+    let good = mds.blob(7, &soon(), json!([]));
+    let b = MdsBlob::verify(&good, &anchors, mds::DEFAULT_MDS_SIGNER, now()).expect("valid");
+    assert_eq!(
+        (b.serial(), b.next_update(), b.len()),
+        (7, soon().as_str(), 0)
+    );
 
     // Tampered payload.
     let s = String::from_utf8(good.clone()).unwrap();
@@ -1211,19 +1356,31 @@ fn mds_blob_checks() {
     let other_payload = B64.encode(br#"{"no":8,"nextUpdate":"2999-01-01","entries":[]}"#);
     let tampered = format!("{}.{}.{}", parts[0], other_payload, parts[2]);
     assert_eq!(
-        MdsBlob::verify(tampered.as_bytes(), &anchors, now()).unwrap_err(),
+        MdsBlob::verify(
+            tampered.as_bytes(),
+            &anchors,
+            mds::DEFAULT_MDS_SIGNER,
+            now()
+        )
+        .unwrap_err(),
         MdsError::BadSignature
     );
 
     // Signed under another root.
     let stranger = MdsPki::new();
     assert_eq!(
-        MdsBlob::verify(&good, &[&stranger.root.der], now()).unwrap_err(),
+        MdsBlob::verify(&good, &[&stranger.root.der], mds::DEFAULT_MDS_SIGNER, now()).unwrap_err(),
         MdsError::UntrustedChain
     );
     // Nor the real FIDO root.
     assert_eq!(
-        MdsBlob::verify(&good, &[mds::FIDO_MDS_ROOT_DER], now()).unwrap_err(),
+        MdsBlob::verify(
+            &good,
+            &[mds::FIDO_MDS_ROOT_DER],
+            mds::DEFAULT_MDS_SIGNER,
+            now()
+        )
+        .unwrap_err(),
         MdsError::UntrustedChain
     );
 
@@ -1232,28 +1389,28 @@ fn mds_blob_checks() {
     h["alg"] = json!("none");
     let none = mds.jws(h, br#"{"no":1,"nextUpdate":"2999-01-01","entries":[]}"#);
     assert_eq!(
-        MdsBlob::verify(&none, &anchors, now()).unwrap_err(),
+        MdsBlob::verify(&none, &anchors, mds::DEFAULT_MDS_SIGNER, now()).unwrap_err(),
         MdsError::UnsupportedAlgorithm
     );
     let mut h = mds.header();
     h["alg"] = json!("RS256");
     let wrong = mds.jws(h, br#"{"no":1,"nextUpdate":"2999-01-01","entries":[]}"#);
     assert_eq!(
-        MdsBlob::verify(&wrong, &anchors, now()).unwrap_err(),
+        MdsBlob::verify(&wrong, &anchors, mds::DEFAULT_MDS_SIGNER, now()).unwrap_err(),
         MdsError::UnsupportedAlgorithm
     );
 
     // Oversized.
     let big = vec![b'a'; mds::MAX_BLOB_LEN + 1];
     assert_eq!(
-        MdsBlob::verify(&big, &anchors, now()).unwrap_err(),
+        MdsBlob::verify(&big, &anchors, mds::DEFAULT_MDS_SIGNER, now()).unwrap_err(),
         MdsError::TooLarge
     );
 
     // Not a date.
     let bad = mds.blob(1, "next tuesday", json!([]));
     assert!(matches!(
-        MdsBlob::verify(&bad, &anchors, now()),
+        MdsBlob::verify(&bad, &anchors, mds::DEFAULT_MDS_SIGNER, now()),
         Err(MdsError::Malformed(_))
     ));
 }
@@ -1274,20 +1431,20 @@ fn mds_store_refuses_expired_and_older_blobs() {
 
     // Newer replaces; same is a no-op success; older is a rollback.
     assert_eq!(
-        store.load_blob(&mds.blob(5, "2999-01-01", json!([])), now()),
+        store.load_blob(&mds.blob(5, &soon(), json!([])), now()),
         Ok(5)
     );
     assert_eq!(store.status(now()).consecutive_failures, 0);
     assert_eq!(
-        store.load_blob(&mds.blob(5, "2999-01-01", json!([])), now()),
+        store.load_blob(&mds.blob(5, &soon(), json!([])), now()),
         Ok(5)
     );
     assert_eq!(
-        store.load_blob(&mds.blob(6, "2999-01-01", json!([])), now()),
+        store.load_blob(&mds.blob(6, &soon(), json!([])), now()),
         Ok(6)
     );
     assert_eq!(
-        store.load_blob(&mds.blob(4, "2999-01-01", json!([])), now()),
+        store.load_blob(&mds.blob(4, &soon(), json!([])), now()),
         Err(MdsError::NotNewer { got: 4, held: 6 })
     );
     assert_eq!(store.serial(), Some(6));
@@ -1295,6 +1452,179 @@ fn mds_store_refuses_expired_and_older_blobs() {
     // A tampered BLOB leaves the held one in place.
     assert!(store.load_blob(b"x.y.z", now()).is_err());
     assert_eq!(store.serial(), Some(6));
+}
+
+/// The signing chain reaching the MDS root is not enough: the root is a
+/// public WebPKI root, so the leaf must also be the publisher's.
+#[test]
+fn mds_blob_signed_by_another_name_is_refused() {
+    let other = MdsPki::named("www.example.com");
+    let anchors: [&[u8]; 1] = [&other.root.der];
+    let blob = other.blob(3, &soon(), json!([]));
+    assert_eq!(
+        MdsBlob::verify(&blob, &anchors, mds::DEFAULT_MDS_SIGNER, now()).unwrap_err(),
+        MdsError::WrongSigner
+    );
+    let store = Arc::new(
+        AttestationTrustStore::new(true, vec![])
+            .with_mds_anchors(vec![other.root.der.clone()])
+            .unwrap(),
+    );
+    assert_eq!(store.load_blob(&blob, now()), Err(MdsError::WrongSigner));
+    assert_eq!(store.serial(), None);
+
+    // A mirror signing as its own name is accepted once configured.
+    let mirror = store_with_signer(&other, "www.example.com");
+    assert_eq!(mirror.load_blob(&blob, now()), Ok(3));
+    // Names are compared whole: no suffix or wildcard match.
+    assert!(
+        AttestationTrustStore::new(true, vec![])
+            .with_mds_signer("not a name")
+            .is_err()
+    );
+    let suffix = MdsPki::named("evil-mds.fidoalliance.org.example");
+    assert_eq!(
+        MdsBlob::verify(
+            &suffix.blob(1, &soon(), json!([])),
+            &[&suffix.root.der],
+            mds::DEFAULT_MDS_SIGNER,
+            now()
+        )
+        .unwrap_err(),
+        MdsError::WrongSigner
+    );
+}
+
+fn store_with_signer(pki: &MdsPki, name: &str) -> Arc<AttestationTrustStore> {
+    Arc::new(
+        AttestationTrustStore::new(true, vec![])
+            .with_mds_anchors(vec![pki.root.der.clone()])
+            .unwrap()
+            .with_mds_signer(name)
+            .unwrap(),
+    )
+}
+
+/// A BLOB claiming to stay current for more than 90 days is refused, so one
+/// bad BLOB cannot pin itself (and its serial) for long.
+#[test]
+fn mds_blob_next_update_ceiling() {
+    let mds = MdsPki::new();
+    let store = mds.store();
+    assert!(matches!(
+        store.load_blob(&mds.blob(u64::MAX, &date_in(400), json!([])), now()),
+        Err(MdsError::TooFarAhead(_))
+    ));
+    assert!(matches!(
+        store.load_blob(&mds.blob(u64::MAX, "2999-01-01", json!([])), now()),
+        Err(MdsError::TooFarAhead(_))
+    ));
+    assert_eq!(store.serial(), None);
+    assert_eq!(
+        store.load_blob(&mds.blob(1, &date_in(85), json!([])), now()),
+        Ok(1)
+    );
+}
+
+/// The serial floor lasts only while the BLOB that set it is current: once
+/// it is stale, a valid current BLOB replaces it whatever its `no`.
+#[test]
+fn mds_stale_blob_gives_way_to_a_lower_serial() {
+    let mds = MdsPki::new();
+    let store = mds.store();
+    assert_eq!(
+        store.load_blob(&mds.blob(u64::MAX, &date_in(10), json!([])), now()),
+        Ok(u64::MAX)
+    );
+    // While it is current, a lower serial is a rollback.
+    assert_eq!(
+        store.load_blob(&mds.blob(5, &date_in(20), json!([])), now()),
+        Err(MdsError::NotNewer {
+            got: 5,
+            held: u64::MAX
+        })
+    );
+    // Forty days on, it is stale: the lower serial replaces it.
+    let later = now() + 40 * 86_400;
+    assert_eq!(
+        store.load_blob(&mds.blob(5, &date_in(60), json!([])), later),
+        Ok(5)
+    );
+    assert_eq!(store.serial(), Some(5));
+}
+
+/// A model the metadata reports revoked stays untrusted when its chain
+/// reaches a configured root instead of the entry's own.
+#[test]
+fn untrusted_revoked_model_under_a_configured_root() {
+    let mds = MdsPki::new();
+    let vendor = ca("Vendor Root");
+    let corporate = ca("Corporate Root");
+    let store = Arc::new(
+        AttestationTrustStore::new(
+            true,
+            vec![
+                ConfiguredRoot::from_der(corporate.der.clone(), Some("Corporate".into()), &[])
+                    .unwrap(),
+            ],
+        )
+        .with_mds_anchors(vec![mds.root.der.clone()])
+        .unwrap(),
+    );
+    store
+        .load_blob(
+            &mds.blob(
+                2,
+                &soon(),
+                packed_entry(
+                    &vendor,
+                    json!([{"status": "REVOKED", "effectiveDate": "2024-01-01"}]),
+                ),
+            ),
+            now(),
+        )
+        .unwrap();
+    let cred = KeyPair::generate().unwrap();
+    let pk = register(
+        Some(store),
+        &cred,
+        &AAGUID,
+        "packed",
+        packed(&corporate, packed_params()),
+    )
+    .expect("registers");
+    let i = info(&pk);
+    assert_eq!(i.trust, AttestationTrust::Untrusted);
+    assert_eq!(i.reason, Some(UnverifiedReason::StatusCompromised));
+    assert_eq!(i.trust_source, Some(TrustSource::Configured));
+}
+
+/// A `REVOKED` after more than 64 other reports is still seen.
+#[test]
+fn untrusted_late_revocation_beyond_the_report_cap() {
+    let mds = MdsPki::new();
+    let root = ca("Vendor Root");
+    let mut reports: Vec<Value> = (0..100)
+        .map(|i| json!({"status": "FIDO_CERTIFIED_L1", "effectiveDate": format!("2030-01-{:02}", i % 28 + 1)}))
+        .collect();
+    reports.push(json!({"status": "REVOKED", "effectiveDate": "2020-06-01"}));
+    let store = mds.store();
+    store
+        .load_blob(
+            &mds.blob(1, &soon(), packed_entry(&root, json!(reports))),
+            now(),
+        )
+        .unwrap();
+    let cred = KeyPair::generate().unwrap();
+    let pk = register(
+        Some(store),
+        &cred,
+        &AAGUID,
+        "packed",
+        packed(&root, packed_params()),
+    )
+    .expect("registers");
+    assert_eq!(info(&pk).trust, AttestationTrust::Untrusted);
 }
 
 #[test]

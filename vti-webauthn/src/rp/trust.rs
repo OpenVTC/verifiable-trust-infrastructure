@@ -28,7 +28,7 @@ use super::attestation::info::{
     AttestationInfo, AttestationTrust, AttestationType, TrustSource, UnverifiedReason,
 };
 use super::attestation::x509;
-use super::mds::{FIDO_MDS_ROOT_DER, MdsBlob, MdsEntry, MdsError};
+use super::mds::{DEFAULT_MDS_SIGNER, FIDO_MDS_ROOT_DER, MdsBlob, MdsEntry, MdsError};
 
 /// A root the operator configured.
 #[derive(Clone, PartialEq, Eq)]
@@ -160,6 +160,7 @@ struct State {
 pub struct AttestationTrustStore {
     mds_enabled: bool,
     mds_anchors: Vec<Vec<u8>>,
+    mds_signer: String,
     configured: Vec<ConfiguredRoot>,
     state: RwLock<State>,
 }
@@ -192,6 +193,7 @@ impl AttestationTrustStore {
         Self {
             mds_enabled,
             mds_anchors: vec![FIDO_MDS_ROOT_DER.to_vec()],
+            mds_signer: DEFAULT_MDS_SIGNER.to_string(),
             configured,
             state: RwLock::new(State::default()),
         }
@@ -204,6 +206,26 @@ impl AttestationTrustStore {
             return Err(TrustRootError("an MDS anchor is not a certificate".into()));
         }
         self.mds_anchors = anchors;
+        Ok(self)
+    }
+
+    /// Replace the name a BLOB's signing certificate must carry (a mirror or
+    /// private metadata service; [`DEFAULT_MDS_SIGNER`] otherwise). See
+    /// [`MdsBlob::verify`].
+    pub fn with_mds_signer(mut self, name: impl Into<String>) -> Result<Self, TrustRootError> {
+        let name = name.into();
+        let host = name.trim_end_matches('.');
+        if host.is_empty()
+            || host.len() > 253
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            return Err(TrustRootError(format!(
+                "MDS signer {name:?} is not a DNS name"
+            )));
+        }
+        self.mds_signer = name;
         Ok(self)
     }
 
@@ -225,17 +247,34 @@ impl AttestationTrustStore {
     ///
     /// Refused, keeping what is held: a BLOB that does not verify
     /// ([`MdsBlob::verify`]), one past its `nextUpdate`
-    /// ([`MdsError::Expired`]), one whose `no` is lower than the held one's
+    /// ([`MdsError::Expired`]), one whose `nextUpdate` is more than
+    /// [`MAX_NEXT_UPDATE_AHEAD_SECS`](super::mds::MAX_NEXT_UPDATE_AHEAD_SECS)
+    /// ahead ([`MdsError::TooFarAhead`]), and — while the held BLOB is still
+    /// current — one whose `no` is lower than the held one's
     /// ([`MdsError::NotNewer`], a rollback). One with the same `no` is
     /// accepted as a successful refresh and changes nothing else.
+    ///
+    /// The serial floor lasts only while the BLOB that set it is current: once
+    /// it is past its `nextUpdate`, any valid current BLOB replaces it,
+    /// whatever its `no`. With the `nextUpdate` ceiling, a BLOB with an
+    /// absurd serial holds its place for at most 90 days. The floor is held
+    /// in memory, and survives a restart only through the host's cache of the
+    /// BLOB itself.
     pub fn load_blob(&self, jws: &[u8], now: u64) -> Result<u64, MdsError> {
         let anchors: Vec<&[u8]> = self.mds_anchors.iter().map(Vec::as_slice).collect();
-        let blob = MdsBlob::verify(jws, &anchors, now)?;
+        let blob = MdsBlob::verify(jws, &anchors, &self.mds_signer, now)?;
         if !blob.is_current(now) {
             return Err(MdsError::Expired(blob.next_update().to_string()));
         }
+        if blob.is_too_far_ahead(now) {
+            return Err(MdsError::TooFarAhead(blob.next_update().to_string()));
+        }
         let mut st = self.write();
-        let held = st.blob.as_ref().map(|b| b.serial());
+        let held = st
+            .blob
+            .as_ref()
+            .filter(|b| b.is_current(now))
+            .map(|b| b.serial());
         match held {
             Some(h) if blob.serial() < h => {
                 return Err(MdsError::NotNewer {
@@ -354,10 +393,31 @@ impl AttestationTrustStore {
         };
         let (_, source, configured) = anchors[i];
         info.trust_source = Some(source);
-        // What the metadata entry says (its description, certification and
-        // status) is reported only when the entry's own roots verified the
-        // chain: a configured root that issues for a claimed AAGUID does not
-        // inherit that model's certification.
+        // A compromise the metadata reports for this model (or this
+        // attestation certificate) applies whichever root the chain reached:
+        // a configured root does not make a revoked model trustworthy.
+        if let Some(e) = &entry
+            && let Some(status) = e.compromise(ev.chain)
+        {
+            tracing::warn!(
+                security_alert = true,
+                format = ev.format,
+                aaguid = info.aaguid.as_deref().unwrap_or("-"),
+                status,
+                trust_source = ?source,
+                "attestation chains to a trusted root but FIDO metadata reports it \
+                 compromised; recorded untrusted"
+            );
+            info.certification_status = e.certification_status().map(str::to_string);
+            info.latest_status = e.latest_status().map(str::to_string);
+            info.trust = AttestationTrust::Untrusted;
+            info.reason = Some(UnverifiedReason::StatusCompromised);
+            return info;
+        }
+        // What the metadata entry says otherwise (its description and
+        // certification) is reported only when the entry's own roots verified
+        // the chain: a configured root that issues for a claimed AAGUID does
+        // not inherit that model's certification.
         let entry = entry.filter(|_| source == TrustSource::FidoMds);
         if entry.is_none() {
             info.mds_serial = None;
@@ -369,19 +429,6 @@ impl AttestationTrustStore {
         if let Some(e) = &entry {
             info.certification_status = e.certification_status().map(str::to_string);
             info.latest_status = e.latest_status().map(str::to_string);
-            if let Some(status) = e.compromise(ev.chain) {
-                tracing::warn!(
-                    security_alert = true,
-                    format = ev.format,
-                    aaguid = info.aaguid.as_deref().unwrap_or("-"),
-                    status,
-                    "attestation chains to a trusted root but FIDO metadata reports it \
-                     compromised; recorded untrusted"
-                );
-                info.trust = AttestationTrust::Untrusted;
-                info.reason = Some(UnverifiedReason::StatusCompromised);
-                return info;
-            }
         }
         info.trust = AttestationTrust::Verified;
         info

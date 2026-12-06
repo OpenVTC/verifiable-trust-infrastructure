@@ -8,8 +8,8 @@ use aws_lc_rs::digest;
 
 use super::info::{AttestationType, UnverifiedReason};
 use super::{
-    Ctx, Outcome, check_aaguid_extension, get_alg, get_bytes, get_x5c, invalid,
-    statement_signature, x509,
+    Ctx, Outcome, ProfileDeviation, check_aaguid_extension, get_alg, get_bytes, get_x5c, invalid,
+    nonconforming, statement_signature, x509,
 };
 use crate::rp::cbor::get_text;
 use crate::rp::cose::CoseKey;
@@ -209,7 +209,7 @@ pub(super) fn verify(ctx: &Ctx<'_>) -> Result<Outcome, WebauthnError> {
     }
 
     let leaf = x509::parse(&chain[0]).ok_or(invalid("AIK certificate does not parse"))?;
-    check_aik_certificate(&leaf, &ctx.cred.aaguid)?;
+    let deviation = check_aik_certificate(&leaf, &ctx.cred.aaguid)?;
     let key = x509::spki(&leaf).ok_or(invalid("AIK certificate key does not parse"))?;
 
     let Some(hash) = cose_hash(alg) else {
@@ -224,6 +224,14 @@ pub(super) fn verify(ctx: &Ctx<'_>) -> Result<Outcome, WebauthnError> {
     // verified here: what it would prove rests on SHA-1.
     if alg == COSE_RS1 || !statement_signature(&key, alg, cert_info_bytes, sig)? {
         return Ok(unverifiable(chain));
+    }
+    if let Some(why) = deviation {
+        return Ok(nonconforming(
+            "tpm",
+            why,
+            AttestationType::BasicOrAttCa,
+            chain,
+        ));
     }
     Ok(Outcome::Chain {
         attestation_type: AttestationType::BasicOrAttCa,
@@ -244,20 +252,25 @@ fn unverifiable(chain: Vec<Vec<u8>>) -> Outcome {
 /// §8.3.1: version 3, an empty subject, a subject alternative name naming
 /// the TPM (manufacturer, model, version), extended key usage
 /// `tcg-kp-AIKCertificate`, CA=false, and the AAGUID extension if present.
+///
+/// Only an AAGUID that is not the authenticator data's refuses (class (a));
+/// every other departure is returned as a [`ProfileDeviation`] (class (b)).
 fn check_aik_certificate(
     leaf: &x509_parser::certificate::X509Certificate<'_>,
     aaguid: &[u8; 16],
-) -> Result<(), WebauthnError> {
+) -> Result<ProfileDeviation, WebauthnError> {
+    let aaguid_deviation = check_aaguid_extension(leaf, aaguid)?;
     if leaf.version().0 != 2 {
-        return Err(invalid("AIK certificate is not version 3"));
+        return Ok(Some("AIK certificate is not version 3"));
     }
     if leaf.subject().iter_attributes().next().is_some() {
-        return Err(invalid("AIK certificate subject is not empty"));
+        return Ok(Some("AIK certificate subject is not empty"));
     }
-    let san = leaf
-        .subject_alternative_name()
-        .map_err(|_| invalid("AIK certificate subject alternative name malformed"))?
-        .ok_or(invalid("AIK certificate has no subject alternative name"))?;
+    let san = match leaf.subject_alternative_name() {
+        Ok(Some(san)) => san,
+        Ok(None) => return Ok(Some("AIK certificate has no subject alternative name")),
+        Err(_) => return Ok(Some("AIK certificate subject alternative name malformed")),
+    };
     let has = |arcs: &[u64]| {
         let want = super::der::oid_bytes(arcs);
         san.value.general_names.iter().any(|g| match g {
@@ -268,7 +281,7 @@ fn check_aik_certificate(
         })
     };
     if !TCG_AT.iter().all(|a| has(a)) {
-        return Err(invalid(
+        return Ok(Some(
             "AIK certificate subject alternative name does not name the TPM",
         ));
     }
@@ -280,10 +293,10 @@ fn check_aik_certificate(
                 .other
                 .iter()
                 .any(|o| o.as_bytes() == aik.as_slice()) => {}
-        _ => return Err(invalid("AIK certificate lacks tcg-kp-AIKCertificate")),
+        _ => return Ok(Some("AIK certificate lacks tcg-kp-AIKCertificate")),
     }
     if !x509::is_not_ca(leaf) {
-        return Err(invalid("AIK certificate is a CA"));
+        return Ok(Some("AIK certificate is a CA"));
     }
-    check_aaguid_extension(leaf, aaguid)
+    Ok(aaguid_deviation)
 }

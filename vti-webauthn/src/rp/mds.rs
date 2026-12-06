@@ -11,9 +11,20 @@
 //!    must be absent, `x5c` must hold one to five certificates;
 //! 3. validates `x5c` to a trust anchor at `now` — by default only
 //!    [`FIDO_MDS_ROOT_DER`], the root the FIDO Alliance names for MDS3;
-//! 4. verifies the signature over `header.payload` under the leaf's key;
-//! 5. parses the payload: `no` (the serial number), `nextUpdate`, and the
+//! 4. requires the leaf to be the expected signer: not a CA, and named
+//!    `signer` (by default [`DEFAULT_MDS_SIGNER`]) — one of its subject
+//!    alternative name `dNSName`s, or its subject CN when it has none,
+//!    compared exactly (no wildcards). The root is a public WebPKI root, so
+//!    a chain to it alone says only that *some* GlobalSign customer signed;
+//!    the name is what makes it the FIDO Alliance;
+//! 5. verifies the signature over `header.payload` under the leaf's key;
+//! 6. parses the payload: `no` (the serial number), `nextUpdate`, and the
 //!    entries, each capped (see the `MAX_*` constants).
+//!
+//! The issuing CA is not pinned: the live chain runs through a dated
+//! GlobalSign intermediate (`GlobalSign GCC R46 EV TLS CA 2025`), and a pin
+//! would silently switch metadata off at its next rotation. The name check
+//! above is what binds the BLOB to its publisher.
 //!
 //! Whether the BLOB is still current (`nextUpdate`) and newer than the one
 //! held (`no`) is the holder's question: see
@@ -55,6 +66,17 @@ pub const FIDO_MDS_ROOT_SHA256: &str =
 /// The official MDS3 BLOB endpoint.
 pub const DEFAULT_MDS_URL: &str = "https://mds3.fidoalliance.org/";
 
+/// The name the official BLOB's signing certificate carries (its SAN
+/// `dNSName` and CN). The BLOB is fetched from `mds3.`, but signed as
+/// `mds.`.
+pub const DEFAULT_MDS_SIGNER: &str = "mds.fidoalliance.org";
+
+/// How far past `now` a BLOB's `nextUpdate` may be: 90 days. The BLOB is
+/// published about monthly; one claiming to stay current for longer is
+/// refused, so a single bad BLOB cannot hold its place (and the serial floor)
+/// for long.
+pub const MAX_NEXT_UPDATE_AHEAD_SECS: u64 = 90 * 86_400;
+
 /// The largest BLOB accepted. The live BLOB is about 11.5 MB (2026-12).
 pub const MAX_BLOB_LEN: usize = 32 * 1024 * 1024;
 
@@ -65,7 +87,9 @@ pub const MAX_ENTRIES: usize = 20_000;
 /// 45); further ones are ignored.
 pub const MAX_ROOTS_PER_ENTRY: usize = 64;
 
-/// The most status reports read per entry; further ones are ignored.
+/// The most status reports kept per entry: the newest ones by
+/// `effectiveDate`. Reports with a [`COMPROMISE_STATUSES`] status are kept
+/// in addition (up to as many again), so a late `REVOKED` is never cut.
 pub const MAX_STATUS_REPORTS: usize = 64;
 
 /// The most attestation key identifiers read per entry.
@@ -87,12 +111,19 @@ pub enum MdsError {
     /// The signing chain does not validate to a configured root.
     #[error("metadata BLOB signing chain does not reach the MDS root")]
     UntrustedChain,
+    /// The signing certificate is not the expected signer's (another name,
+    /// or a CA).
+    #[error("metadata BLOB is not signed by the expected publisher")]
+    WrongSigner,
     /// The signature does not verify.
     #[error("metadata BLOB signature does not verify")]
     BadSignature,
     /// `nextUpdate` has passed.
     #[error("metadata BLOB is past its nextUpdate ({0})")]
     Expired(String),
+    /// `nextUpdate` is further ahead than [`MAX_NEXT_UPDATE_AHEAD_SECS`].
+    #[error("metadata BLOB nextUpdate ({0}) is implausibly far ahead")]
+    TooFarAhead(String),
     /// Its serial number is lower than the BLOB held.
     #[error("metadata BLOB no {got} is older than the {held} held")]
     NotNewer {
@@ -296,6 +327,70 @@ pub(crate) fn days_from_date(s: &str) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
+/// The status reports kept of an entry's: the newest
+/// [`MAX_STATUS_REPORTS`] by `effectiveDate`, and as many compromise reports
+/// again, in list order.
+fn keep_reports(raw: Vec<RawStatus>) -> Vec<StatusReport> {
+    let mut order: Vec<usize> = (0..raw.len()).collect();
+    // Newest first; on a tie the later one in the list first.
+    order.sort_by(|&a, &b| {
+        raw[b]
+            .effective_date
+            .cmp(&raw[a].effective_date)
+            .then(b.cmp(&a))
+    });
+    let mut keep = vec![false; raw.len()];
+    for &i in order.iter().take(MAX_STATUS_REPORTS) {
+        keep[i] = true;
+    }
+    for &i in order
+        .iter()
+        .filter(|&&i| COMPROMISE_STATUSES.contains(&raw[i].status.as_str()))
+        .take(MAX_STATUS_REPORTS)
+    {
+        keep[i] = true;
+    }
+    raw.into_iter()
+        .zip(keep)
+        .filter(|(_, k)| *k)
+        .map(|(r, _)| StatusReport {
+            status: r.status,
+            effective_date: r.effective_date,
+            certificate: r.certificate.as_deref().and_then(decode_cert),
+        })
+        .collect()
+}
+
+/// Whether `leaf` names `signer`: one of its SAN `dNSName`s, or — only when
+/// it has none — a subject CN, compared case-insensitively, a trailing dot
+/// ignored, no wildcards.
+fn names_signer(leaf: &x509_parser::certificate::X509Certificate<'_>, signer: &str) -> bool {
+    let want = signer.trim_end_matches('.');
+    if want.is_empty() {
+        return false;
+    }
+    let is = |n: &str| n.trim_end_matches('.').eq_ignore_ascii_case(want);
+    let san = match leaf.subject_alternative_name() {
+        Ok(san) => san,
+        Err(_) => return false,
+    };
+    let dns: Vec<&str> = san
+        .iter()
+        .flat_map(|s| s.value.general_names.iter())
+        .filter_map(|g| match g {
+            x509_parser::extensions::GeneralName::DNSName(d) => Some(*d),
+            _ => None,
+        })
+        .collect();
+    if !dns.is_empty() {
+        return dns.into_iter().any(is);
+    }
+    leaf.subject()
+        .iter_common_name()
+        .filter_map(|c| c.as_str().ok())
+        .any(is)
+}
+
 fn decode_cert(s: &str) -> Option<Vec<u8>> {
     // Standard base64; tolerate the URL-safe alphabet some tools emit.
     let der = STANDARD
@@ -307,9 +402,10 @@ fn decode_cert(s: &str) -> Option<Vec<u8>> {
 
 impl MdsBlob {
     /// Verify a BLOB (the JWS bytes as fetched) against `anchors` at `now`
-    /// (Unix seconds), and read it. `nextUpdate` and the serial number are
-    /// read but not judged here.
-    pub fn verify(jws: &[u8], anchors: &[&[u8]], now: u64) -> Result<Self, MdsError> {
+    /// (Unix seconds), signed by `signer` (a DNS name, normally
+    /// [`DEFAULT_MDS_SIGNER`]), and read it. `nextUpdate` and the serial
+    /// number are read but not judged here.
+    pub fn verify(jws: &[u8], anchors: &[&[u8]], signer: &str, now: u64) -> Result<Self, MdsError> {
         if jws.len() > MAX_BLOB_LEN {
             return Err(MdsError::TooLarge);
         }
@@ -341,6 +437,9 @@ impl MdsBlob {
         let now_i = i64::try_from(now).map_err(|_| MdsError::UntrustedChain)?;
         x509::validate_chain(&chain, anchors, now_i).map_err(|_| MdsError::UntrustedChain)?;
         let leaf = x509::parse(&chain[0]).ok_or(MdsError::UntrustedChain)?;
+        if !x509::is_not_ca(&leaf) || !names_signer(&leaf, signer) {
+            return Err(MdsError::WrongSigner);
+        }
         let key = x509::spki(&leaf).ok_or(MdsError::UntrustedChain)?;
 
         use aws_lc_rs::signature as s;
@@ -413,16 +512,7 @@ impl MdsBlob {
                     .take(MAX_ROOTS_PER_ENTRY)
                     .filter_map(|c| decode_cert(c))
                     .collect(),
-                status_reports: e
-                    .status_reports
-                    .into_iter()
-                    .take(MAX_STATUS_REPORTS)
-                    .map(|r| StatusReport {
-                        status: r.status,
-                        effective_date: r.effective_date,
-                        certificate: r.certificate.as_deref().and_then(decode_cert),
-                    })
-                    .collect(),
+                status_reports: keep_reports(e.status_reports),
             };
             let i = blob.entries.len();
             if let Some(a) = entry.aaguid {
@@ -450,6 +540,12 @@ impl MdsBlob {
     /// `nextUpdate` day (UTC).
     pub fn is_current(&self, now: u64) -> bool {
         now < self.next_update_end
+    }
+
+    /// Whether `nextUpdate` is further past `now` than
+    /// [`MAX_NEXT_UPDATE_AHEAD_SECS`].
+    pub fn is_too_far_ahead(&self, now: u64) -> bool {
+        self.next_update_end > now.saturating_add(MAX_NEXT_UPDATE_AHEAD_SECS)
     }
 
     /// How many entries it holds.
@@ -521,13 +617,13 @@ mod tests {
     fn refuses_what_is_not_a_jws() {
         for bad in [&b""[..], b"a.b", b"a.b.c.d", b"\xff.\xff.\xff"] {
             assert!(matches!(
-                MdsBlob::verify(bad, &[FIDO_MDS_ROOT_DER], 0),
+                MdsBlob::verify(bad, &[FIDO_MDS_ROOT_DER], DEFAULT_MDS_SIGNER, 0),
                 Err(MdsError::Malformed(_))
             ));
         }
         let big = vec![b'a'; MAX_BLOB_LEN + 1];
         assert_eq!(
-            MdsBlob::verify(&big, &[FIDO_MDS_ROOT_DER], 0).unwrap_err(),
+            MdsBlob::verify(&big, &[FIDO_MDS_ROOT_DER], DEFAULT_MDS_SIGNER, 0).unwrap_err(),
             MdsError::TooLarge
         );
     }

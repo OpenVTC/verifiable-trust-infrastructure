@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use vti_webauthn::rp::ceremony::MemoryStore;
 
-use vti_webauthn::rp::mds::{FIDO_MDS_ROOT_DER, MdsBlob};
+use vti_webauthn::rp::mds::{DEFAULT_MDS_SIGNER, FIDO_MDS_ROOT_DER, MdsBlob};
 use vti_webauthn::rp::{
     AttestationTrustStore, Base64UrlData, ConfiguredRoot, Passkey, PasskeyAuthentication,
     PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, RelyingParty,
@@ -241,7 +241,12 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         5 => {
-            let _ = MdsBlob::verify(rest, &[FIDO_MDS_ROOT_DER], 1_800_000_000);
+            let _ = MdsBlob::verify(
+                rest,
+                &[FIDO_MDS_ROOT_DER],
+                DEFAULT_MDS_SIGNER,
+                1_800_000_000,
+            );
             let _ = FIXED.trust.load_blob(rest, 1_800_000_000);
         }
         6 => {

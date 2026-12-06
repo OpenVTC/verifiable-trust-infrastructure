@@ -86,6 +86,16 @@ pub enum UnverifiedReason {
     StatusCompromised,
     /// The relying party holds no attestation trust at all.
     TrustNotConfigured,
+    /// The statement verifies, but its attestation certificate does not
+    /// meet the format's certificate profile (WebAuthn §8.2.1, §8.3.1: a
+    /// missing or extra subject attribute, not version 3, a CA leaf, a
+    /// critical or malformed AAGUID extension, a TPM AIK without its TCG
+    /// names). Not evaluated against any root.
+    NonConformingCertificate,
+    /// The statement format is not one this relying party verifies (a
+    /// format later than WebAuthn L3, such as `compound`). Nothing in the
+    /// statement was checked.
+    UnsupportedFormat,
     /// A value written by a later release.
     #[serde(other)]
     Unknown,

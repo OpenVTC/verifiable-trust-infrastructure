@@ -54,17 +54,23 @@
 //!
 //! - **(a) invalid** — the statement is cryptographically wrong or
 //!   inconsistent with the authenticator data (bad signature, a certificate
-//!   key that is not the credential's, an AAGUID mismatch, a CA leaf, a
-//!   missing `OU=Authenticator Attestation`, a TPM `certInfo` that does not
-//!   hash what it must, a wrong nonce or challenge, a malformed member):
-//!   [`WebauthnError::AttestationStatementInvalid`], refused.
+//!   key that is not the credential's, a certificate AAGUID that is not the
+//!   authenticator data's, a TPM `certInfo` that does not hash what it
+//!   must, a wrong nonce or challenge, a malformed member):
+//!   [`WebauthnError::AttestationStatementInvalid`], refused. ECDAA is
+//!   refused as [`WebauthnError::AttestationNotSupported`].
 //! - **(b) unestablished** — the statement is valid but its chain reaches no
-//!   trusted root, there is no or no current FIDO metadata, the statement
-//!   algorithm is one not verified here (TPM's SHA-1 `RS1`), or the format is
-//!   deprecated (`android-safetynet`): registered, recorded
-//!   [`AttestationTrust::Unverified`] with an [`UnverifiedReason`]. FIDO
-//!   metadata reporting the authenticator revoked or compromised records it
-//!   [`AttestationTrust::Untrusted`] and logs it — still registered.
+//!   trusted root, there is no or no current FIDO metadata, its certificate
+//!   departs from the format's profile (a missing or extra subject
+//!   attribute, not version 3, a CA leaf, a critical AAGUID extension, a TPM
+//!   AIK without its TCG names), the statement algorithm is one not verified
+//!   here (TPM's SHA-1 `RS1`; an unrecognised `alg` skips the signature
+//!   check), or the format is deprecated (`android-safetynet`) or unknown
+//!   (`compound`): registered, recorded [`AttestationTrust::Unverified`]
+//!   with an [`UnverifiedReason`]. FIDO metadata reporting the authenticator
+//!   revoked or compromised records it [`AttestationTrust::Untrusted`] and
+//!   logs it — whichever root the chain reached — and it is still
+//!   registered.
 //!
 //! The per-format checks are tabled in `attestation/mod.rs`. Trust anchors
 //! come from an [`AttestationTrustStore`]

@@ -560,17 +560,19 @@ fn attestation_policy() {
     let info = pk.attestation_info().unwrap();
     assert_eq!(info.trust, AttestationTrust::Unverified);
     assert_eq!(info.reason, Some(UnverifiedReason::DeprecatedFormat));
-    // Unknown formats.
-    assert_eq!(
-        err(reg(
-            Key::ed25519(),
-            Shape {
-                fmt: "foo".into(),
-                ..Shape::create()
-            }
-        )),
-        AttestationNotSupported
-    );
+    // Unknown formats register, recorded unverified: nothing checked.
+    let info = reg(
+        Key::ed25519(),
+        Shape {
+            fmt: "foo".into(),
+            ..Shape::create()
+        },
+    )
+    .expect("an unknown format registers")
+    .attestation_info()
+    .expect("recorded");
+    assert_eq!(info.trust, AttestationTrust::Unverified);
+    assert_eq!(info.reason, Some(UnverifiedReason::UnsupportedFormat));
 }
 
 #[test]
