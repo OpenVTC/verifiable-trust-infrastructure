@@ -278,17 +278,17 @@ portable           = true   # default true — DID can move to a different domai
 pre_rotation_count = 2      # default 1; recommended 1–3
 
 # ---------------------------------------------------------------------------
-# Hardened non-TEE mode (optional; default = disabled)
+# Hardened non-TEE mode (always on; `enabled = false` is refused)
 #
-# When enabled, closes two security gaps present in standard vta-service:
+# Closes two security gaps:
 #   1. Storage encryption — all 23 fjall keyspaces encrypted with AES-256-GCM
 #      (VAE1 format, same as TEE mode). Key derived from master seed via HKDF.
 #   2. JWT signing key — randomly generated on first boot, AES-GCM sealed in
 #      the `bootstrap` keyspace. Never written to config.toml.
 #
 # Requires the [secrets] backend to be a real secret store (OS keyring,
-# encrypted_file, cloud SM, …). config_seed and plaintext are refused with
-# hardened enabled — at setup and at every boot — because a cleartext seed
+# encrypted_file, cloud SM, …). config_seed and plaintext are refused
+# — at setup and at every boot — because a cleartext seed
 # gives away the storage and JWT keys. Local development only:
 # VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND=1.
 #

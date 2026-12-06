@@ -2588,6 +2588,11 @@ async fn main() {
             // signing key from the master seed so neither secret lives in
             // config.toml or on disk.  Mirrors what `vta-enclave` does inside a
             // Nitro enclave without requiring KMS.  See `hardened_bootstrap.rs`.
+            // A VTA's store is always encrypted (D8): `enabled = false` stops here.
+            if let Err(e) = config.hardened.check() {
+                tracing::error!("{e}");
+                std::process::exit(1);
+            }
             let storage_encryption_key = if config.hardened.enabled {
                 // Gap 4: if VTA_AUTH_JWT_SIGNING_KEY is set in the environment, its
                 // value would sit in /proc/<pid>/environ visible to root even though

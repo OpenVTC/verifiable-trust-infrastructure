@@ -23,6 +23,19 @@ use vti_common::store::Store;
 const POLICY_UPSERT: &str = "https://trusttasks.org/spec/policy/upsert/0.3";
 const ACL_GRANT: &str = "https://trusttasks.org/spec/acl/grant/0.3";
 
+/// The test VTA's seed, inlined (`[secrets] seed`): a VTA's store is always
+/// encrypted (D8), so the offline CLI derives its storage key from this.
+const SEED: [u8; 64] = [0x42; 64];
+
+fn seed_hex() -> String {
+    SEED.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The storage key the `vta` binary derives from [`SEED`] (default salt).
+fn storage_key() -> [u8; 32] {
+    *vta_service::hardened_bootstrap::derive_storage_key(&SEED, "vta-storage-v1")
+}
+
 /// Write the config file the `vta` binary will read.
 fn write_config(dir: &Path) -> std::path::PathBuf {
     let data_dir = dir.join("data");
@@ -41,8 +54,12 @@ data_dir = "{}"
 
 [auth]
 jwt_signing_key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[secrets]
+seed = "{}"
 "#,
-            data_dir.display()
+            data_dir.display(),
+            seed_hex()
         ),
     )
     .expect("write config");
@@ -59,7 +76,10 @@ async fn seed_lockout(data_dir: &Path) {
     })
     .expect("open store")
     .with_layouts(vta_service::keyspaces::layouts::LAYOUTS);
-    let ks = store.keyspace(vta_keyspaces::POLICY).expect("policy ks");
+    let ks = store
+        .keyspace(vta_keyspaces::POLICY)
+        .expect("policy ks")
+        .with_encryption(storage_key());
 
     let model = DeclarativeModel {
         rules: vec![
@@ -208,7 +228,10 @@ async fn a_hand_authored_module_is_surfaced_and_removable() {
         })
         .expect("open store")
         .with_layouts(vta_service::keyspaces::layouts::LAYOUTS);
-        let ks = store.keyspace(vta_keyspaces::POLICY).expect("policy ks");
+        let ks = store
+            .keyspace(vta_keyspaces::POLICY)
+            .expect("policy ks")
+            .with_encryption(storage_key());
         storage::store_policy(
             &ks,
             &vta_policy::types::PolicyModule {
