@@ -408,6 +408,10 @@ skip = [
   { crate = "jiff:<1", reason = "via affinidi-messaging-mediator-config" },
   { crate = "jiff-core:<1", reason = "via jiff 0.2" },
 
+  # uniffi 0.33 (vta-mobile-core bindings) builds with target-lexicon 0.13;
+  # tss-esapi-sys (TPM, build only) is still on 0.12.
+  { crate = "target-lexicon:<0.13", reason = "via tss-esapi-sys" },
+
   # regorus 0.15 (vti-common's policy engine) is on jsonschema 0.60; the
   # workspace and trust-tasks-rs 0.41 are on 0.61. Drops when regorus moves.
   # `vta_sdk::schema_cache` names no jsonschema of its own (#2622): it wraps
