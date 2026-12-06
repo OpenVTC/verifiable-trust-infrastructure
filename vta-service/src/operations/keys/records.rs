@@ -56,6 +56,8 @@ pub(super) async fn create_internal_key(
         )
     })?;
 
+    // A cheap early refusal, so a taken id does not mint a secret first. Not the
+    // guard: the conditional writes below are (VTI-B083).
     if keys_ks
         .get::<KeyRecord>(keys::store_key(&key_id))
         .await?
@@ -87,7 +89,20 @@ pub(super) async fn create_internal_key(
         created_at: now,
         updated_at: now,
     };
-    keys_ks.insert(keys::store_key(&key_id), &record).await?;
+    // Conditional, as the derived path's write is: a plain insert let a
+    // concurrent create of the same id overwrite this record (VTI-B083). The
+    // secret's own insert is conditional too, so a racer that got this far
+    // holds the only secret stored under the id — and if a derived key took the
+    // record id meanwhile, that secret is this call's alone to discard.
+    if !keys_ks
+        .insert_if_absent(keys::store_key(&key_id), &record)
+        .await?
+    {
+        if let Err(e) = vta_keys::internal::delete(internal_ks, &key_id).await {
+            tracing::warn!(key_id = %key_id, error = %e, "could not discard an internal secret whose record lost a create race");
+        }
+        return Err(AppError::Conflict(format!("key `{key_id}` already exists")));
+    }
 
     audit::record_best_effort(
         audit,

@@ -531,6 +531,43 @@ async fn admin_remove_of_a_departed_member_is_not_found() {
     );
 }
 
+/// VTI-B125: concurrent removals of one member. Each passed the not-found
+/// check before either wrote, and both ran the departure — two removals
+/// audited, two notices pushed. The executor re-reads under its lock now, so
+/// exactly one removes and the rest are `notFound`.
+#[tokio::test]
+async fn vti_b125_concurrent_removals_of_one_member_remove_it_once() {
+    let fix = build_fixture().await;
+    let target = "did:key:zRemovedConcurrently";
+    let _ = seed_member_with_session(&fix, target, VtcRole::Member).await;
+
+    let (a, b, c, d) = tokio::join!(
+        admin_remove(&fix, target, json!({ "reason": "a" })),
+        admin_remove(&fix, target, json!({ "reason": "b" })),
+        admin_remove(&fix, target, json!({ "reason": "c" })),
+        admin_remove(&fix, target, json!({ "reason": "d" })),
+    );
+    let mut removed = 0;
+    for (status, body) in [a, b, c, d] {
+        if status == StatusCode::OK {
+            removed += 1;
+        } else {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "got {body}");
+            assert!(
+                body["code"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .ends_with(":notFound"),
+                "a losing removal is notFound: {body}"
+            );
+        }
+    }
+    assert_eq!(
+        removed, 1,
+        "exactly one concurrent removal runs the departure"
+    );
+}
+
 #[tokio::test]
 async fn admin_remove_overlong_reason_rejected() {
     let fix = build_fixture().await;

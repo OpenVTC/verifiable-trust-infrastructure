@@ -813,6 +813,8 @@ pub async fn purge_member(
     .await
     .map_err(|e| match e {
         e @ AppError::Conflict(_) => TaskError::declared(PURGE_ERR_LAST_ADMINISTRATOR, e),
+        // A concurrent purge landed first (VTI-B125).
+        e @ AppError::NotFound(_) => TaskError::declared(PURGE_ERR_NOT_FOUND, e),
         e => TaskError::App(e),
     })?
     else {
@@ -1037,7 +1039,24 @@ pub async fn remove_inner(
         subject: target_did.to_string(),
         disposition: Some(disposition_wire(resolved).to_string()),
     };
-    let EffectOutcome::Departed(outcome) = execute::apply(state, plan, actor_did).await? else {
+    // A removal that raced this one and landed first leaves nothing for the
+    // executor to remove; it says so with `NotFound`, re-checked under its
+    // lock, and that is the same declared answer as the check above (VTI-B125).
+    let EffectOutcome::Departed(outcome) =
+        execute::apply(state, plan, actor_did)
+            .await
+            .map_err(|e| match e {
+                e @ AppError::NotFound(_) => TaskError::declared(
+                    if actor_did == target_did {
+                        SELF_REMOVE_ERR_NOT_MEMBER
+                    } else {
+                        ADMIN_REMOVE_ERR_NOT_FOUND
+                    },
+                    e,
+                ),
+                e => TaskError::App(e),
+            })?
+    else {
         return Err(
             AppError::Internal("depart effect did not produce a departure outcome".into()).into(),
         );

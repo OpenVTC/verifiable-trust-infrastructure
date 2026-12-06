@@ -49,46 +49,110 @@ impl FileBackend {
         });
     }
 
-    fn load_map(&self) -> std::collections::HashMap<String, serde_json::Value> {
+    fn lock_path(&self) -> PathBuf {
+        self.sessions_dir.join("sessions.json.lock")
+    }
+
+    /// Hold an exclusive advisory lock across a whole read-modify-write of the
+    /// sessions file, so two processes saving at once (two `pnm` invocations)
+    /// cannot each read the old map and the later write drop the earlier one's
+    /// session. A sidecar file, because the sessions file itself is replaced by
+    /// rename and a lock on a replaced inode excludes nobody.
+    fn lock_exclusive(&self) -> std::io::Result<std::fs::File> {
+        let path = self.lock_path();
+        create_owner_only(&path)?;
+        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// The stored map, or `Ok(empty)` when there is no file yet.
+    ///
+    /// A file that is present but unreadable or unparsable is an error, not an
+    /// empty map: a writer that took it for empty would then save a map with
+    /// only its own entry and destroy every other stored session (VTI-B064).
+    fn try_load_map(
+        &self,
+    ) -> Result<std::collections::HashMap<String, serde_json::Value>, Box<dyn std::error::Error>>
+    {
         let path = self.sessions_path();
         // A file left group- or world-readable (written by a build from before
         // the mode-before-content hardening, or chmod'ed by hand) is repaired
         // before it is read, not only on the next write; one that cannot be
         // made owner-only is not read at all (SEC-4254). It holds private keys.
+        // Refused as an error, so a save does not then replace it with a map
+        // holding only its own entry.
         if let Err(e) = ensure_owner_only_for_read(&path) {
-            tracing::warn!(
+            return Err(format!(
                 "not reading sessions file {}: {e}. Make it owner-only (chmod 600).",
                 path.display()
-            );
-            return std::collections::HashMap::new();
+            )
+            .into());
         }
         let data = match std::fs::read_to_string(&path) {
             Ok(d) => d,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return std::collections::HashMap::new();
+                return Ok(std::collections::HashMap::new());
             }
             Err(e) => {
-                tracing::warn!("failed to read sessions file {}: {e}", path.display());
-                return std::collections::HashMap::new();
+                return Err(format!("failed to read sessions file {}: {e}", path.display()).into());
             }
         };
-        match serde_json::from_str(&data) {
-            Ok(map) => map,
-            Err(e) => {
-                tracing::warn!("failed to parse sessions file {}: {e}", path.display());
-                std::collections::HashMap::new()
-            }
+        // Pre-created empty by `create_owner_only` and never written: no sessions.
+        if data.trim().is_empty() {
+            return Ok(std::collections::HashMap::new());
         }
+        serde_json::from_str(&data).map_err(|e| {
+            format!(
+                "sessions file {} is not valid JSON ({e}); refusing to overwrite it — move it \
+                 aside to start afresh",
+                path.display()
+            )
+            .into()
+        })
     }
 
+    /// For reads: an unreadable file reads as no sessions, with a warning.
+    fn load_map(&self) -> std::collections::HashMap<String, serde_json::Value> {
+        self.try_load_map().unwrap_or_else(|e| {
+            tracing::warn!("{e}");
+            std::collections::HashMap::new()
+        })
+    }
+
+    /// Replace the sessions file atomically: write a fresh `0600` temporary
+    /// file beside it, fsync it, rename it over the target, then fsync the
+    /// directory. `std::fs::write` truncated the live file first, so a crash or
+    /// a concurrent writer could leave it empty or torn, and the next load read
+    /// every stored session as gone (VTI-B064).
     fn save_map(
         &self,
         map: &std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write as _;
         let path = self.sessions_path();
         let json = serde_json::to_string_pretty(map)?;
-        create_owner_only(&path)?;
-        std::fs::write(&path, json)?;
+        create_dir_owner_only(&self.sessions_dir)?;
+        let tmp = self.sessions_dir.join(format!(
+            ".sessions.json.{}.{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let written = (|| -> std::io::Result<()> {
+            let mut file = create_new_owner_only(&tmp)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, &path)?;
+            sync_dir(&self.sessions_dir);
+            Ok(())
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written?;
         Ok(())
     }
 }
@@ -125,6 +189,33 @@ fn ensure_owner_only_for_read(path: &std::path::Path) -> std::io::Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+/// Create `path` fresh (never an existing file, never through a symlink) at
+/// mode `0600`.
+fn create_new_owner_only(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Best-effort fsync of a directory, so a rename into it survives a crash.
+fn sync_dir(dir: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
 }
 
 /// Create the sessions directory owner-only (`0700`).
@@ -196,16 +287,29 @@ impl SessionBackend for FileBackend {
 
     fn save(&self, key: &str, value: &str) -> Result<(), Box<dyn std::error::Error>> {
         self.notice_once();
-        let mut map = self.load_map();
         let parsed: serde_json::Value = serde_json::from_str(value)?;
+        let _lock = self.lock_exclusive()?;
+        let mut map = self.try_load_map()?;
         map.insert(key.to_string(), parsed);
         self.save_map(&map)
     }
 
     fn clear(&self, key: &str) {
-        let mut map = self.load_map();
-        map.remove(key);
-        let _ = self.save_map(&map);
+        let Ok(_lock) = self.lock_exclusive() else {
+            tracing::warn!("could not lock the sessions file to clear a session");
+            return;
+        };
+        match self.try_load_map() {
+            Ok(mut map) => {
+                if map.remove(key).is_some()
+                    && let Err(e) = self.save_map(&map)
+                {
+                    tracing::warn!("failed to clear a session: {e}");
+                }
+            }
+            // Leave an unreadable file as it is rather than replace it.
+            Err(e) => tracing::warn!("{e}"),
+        }
     }
 }
 
@@ -239,6 +343,72 @@ mod tests {
         assert_eq!(mode_of(&dir), 0o700, "directory must be 0700");
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// VTI-B064: a sessions file that does not parse is not taken for an empty
+    /// one. Saving over it would replace every stored session with the one
+    /// being saved; it is refused and the file left exactly as it was.
+    #[test]
+    fn vti_b064_an_unparsable_sessions_file_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FileBackend {
+            sessions_dir: dir.path().join("s"),
+            reason: "a test",
+        };
+        std::fs::create_dir_all(&backend.sessions_dir).unwrap();
+        let torn = r#"{"vta-a": {"private_key": "sec"#;
+        std::fs::write(backend.sessions_path(), torn).unwrap();
+
+        backend
+            .save("vta-b", r#"{"private_key":"other"}"#)
+            .expect_err("a torn file is refused, not replaced");
+        assert_eq!(
+            std::fs::read_to_string(backend.sessions_path()).unwrap(),
+            torn,
+            "the torn file is left for the operator to recover"
+        );
+    }
+
+    /// VTI-B064: concurrent savers each keep their session. Each save reads,
+    /// adds and replaces the whole file; unlocked, a saver could read the map
+    /// before another's write and then drop that session with its own.
+    #[test]
+    fn vti_b064_concurrent_saves_keep_every_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("s");
+        let threads: Vec<_> = (0..16)
+            .map(|i| {
+                let sessions_dir = sessions_dir.clone();
+                std::thread::spawn(move || {
+                    let backend = FileBackend {
+                        sessions_dir,
+                        reason: "a test",
+                    };
+                    backend
+                        .save(&format!("vta-{i}"), &format!(r#"{{"private_key":"k{i}"}}"#))
+                        .unwrap();
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let backend = FileBackend {
+            sessions_dir: sessions_dir.clone(),
+            reason: "a test",
+        };
+        for i in 0..16 {
+            assert!(
+                backend.load(&format!("vta-{i}")).is_some(),
+                "session {i} survived the concurrent saves"
+            );
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&sessions_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temporary file is left behind");
     }
 
     /// A sessions file written by a build from before this hardening is

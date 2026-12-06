@@ -464,6 +464,47 @@ async fn rest_submit_dedups_an_open_request_for_the_same_applicant() {
     assert_eq!(body2.pointer("/payload/details/status").unwrap(), "pending");
 }
 
+/// VTI-B132: concurrent submissions by one applicant. The open-request check
+/// and the store were separated by awaits, so every concurrent submission
+/// found no open request and each stored one. They are serialised per
+/// applicant now: one is stored and the rest are `requestAlreadyOpen`.
+#[tokio::test]
+async fn vti_b132_concurrent_submissions_store_one_open_request() {
+    let fix = build_fixture().await;
+    let vp = json!({ "type": "VerifiablePresentation" });
+    let (did, d1) = submit_doc(&vp).await;
+    let (_, d2) = submit_doc(&vp).await;
+    let (_, d3) = submit_doc(&vp).await;
+    let (_, d4) = submit_doc(&vp).await;
+
+    let (a, b, c, d) = tokio::join!(
+        post_tt(&fix.router, d1),
+        post_tt(&fix.router, d2),
+        post_tt(&fix.router, d3),
+        post_tt(&fix.router, d4),
+    );
+    let mut stored = 0;
+    for (status, body) in [a, b, c, d] {
+        if status == StatusCode::OK {
+            stored += 1;
+        } else {
+            assert_eq!(
+                tt_error_code(&body),
+                vta_sdk::protocols::join_requests::JOIN_REQUEST_SUBMIT_ERR_REQUEST_ALREADY_OPEN,
+                "a losing submission is answered requestAlreadyOpen: {body}"
+            );
+        }
+    }
+    assert_eq!(stored, 1, "exactly one concurrent submission is stored");
+    let open = vtc_service::join::list_join_requests(&fix.join_requests_ks)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.applicant_did == did)
+        .count();
+    assert_eq!(open, 1, "one request row for the applicant");
+}
+
 #[tokio::test]
 async fn rest_submit_refuses_a_current_member_before_review() {
     // A current (ACL-present) member applying again is refused at submit with

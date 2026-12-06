@@ -123,6 +123,20 @@ fn is_witnessed(log: Option<&str>) -> bool {
     })
 }
 
+/// The `versionId` of the log's last entry — the version the witness check read.
+#[cfg(any(feature = "webvh", test))]
+fn head_version_id(log: Option<&str>) -> Option<String> {
+    log?.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .and_then(|l| serde_json::from_str::<Value>(l).ok())
+        .and_then(|e| {
+            e.get("versionId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+}
+
 /// Write `anchor` into the room's log.
 ///
 /// Behind `webvh` because publishing an anchor **is** a `did:webvh` update: it
@@ -191,6 +205,11 @@ pub async fn publish(
         crate::operations::did_webvh::UpdateDidWebvhOptions {
             document: Some(document),
             label: Some(format!("anchor {room_id}")),
+            // Pinned to the version the witness check above read: an update to
+            // the log in between (its witnesses changed, say) refuses this
+            // publish with `Conflict` instead of writing past a check that no
+            // longer describes the log (VTI-B091).
+            expected_version_id: head_version_id(current.log.as_deref()),
             ..Default::default()
         },
         vta_did.as_deref(),
@@ -239,6 +258,20 @@ mod tests {
         assert!(is_witnessed(Some(
             "{\"parameters\":{\"witness\":{\"witnesses\":[{\"id\":\"did:key:zW\"}]}}}\n{\"parameters\":{}}"
         )));
+    }
+
+    /// VTI-B091: the publish is pinned to the head the witness check read.
+    #[test]
+    fn vti_b091_the_head_version_is_the_last_entrys() {
+        assert_eq!(head_version_id(None), None);
+        assert_eq!(head_version_id(Some("")), None);
+        assert_eq!(
+            head_version_id(Some(
+                "{\"versionId\":\"1-a\",\"parameters\":{}}\n{\"versionId\":\"2-b\",\"parameters\":{}}\n"
+            ))
+            .as_deref(),
+            Some("2-b")
+        );
     }
 
     /// A root without the state it describes never reaches the log.

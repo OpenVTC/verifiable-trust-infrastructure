@@ -1309,6 +1309,45 @@ pub async fn move_acl_entry_if_unchanged(
     Ok(outcome)
 }
 
+/// Why [`create_acl_entry_if_absent`] wrote nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateRefused {
+    /// `entry.did` already has an entry.
+    Exists,
+    /// The granter's own row is no longer the one its authority was checked
+    /// against.
+    GranterChanged,
+}
+
+/// Create `entry` in one conditional write: only if `entry.did` has no entry,
+/// and — when `granter` is given as `(did, bytes)` from
+/// [`get_acl_entry_with_bytes`] — only while the granter's row is still exactly
+/// those bytes. The authority a create is bounded by is then the authority the
+/// granter holds when it lands: a demotion or revoke between the check and the
+/// write refuses the create instead of letting it exceed what is left, and two
+/// creates of one DID cannot both pass an absence check and both write.
+pub async fn create_acl_entry_if_absent(
+    acl: &KeyspaceHandle,
+    entry: &AclEntry,
+    granter: Option<(&str, Vec<u8>)>,
+) -> Result<Result<(), CreateRefused>, AppError> {
+    let mut batch = Batch::new();
+    batch.require_absent(acl_key(&entry.did));
+    if let Some((did, bytes)) = granter {
+        batch.require_unchanged(acl_key(did), bytes);
+    }
+    batch.insert(acl_key(&entry.did), entry)?;
+    match acl.apply_batch(batch).await? {
+        crate::store::BatchOutcome::Applied => {}
+        crate::store::BatchOutcome::Refused { check: 0 } => return Ok(Err(CreateRefused::Exists)),
+        crate::store::BatchOutcome::Refused { .. } => {
+            return Ok(Err(CreateRefused::GranterChanged));
+        }
+    }
+    crate::integrity::reseal_if_active().await?; // P0.2a
+    Ok(Ok(()))
+}
+
 /// Store (create or overwrite) an ACL entry.
 ///
 /// Unconditional write — no version check. Use
