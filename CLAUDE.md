@@ -506,10 +506,18 @@ sealed via `vta_sdk::sealed_transfer` — HPKE-encrypted to a consumer-supplied
 (`PinnedOnly` / `DidSigned` / `Attested`) + out-of-band SHA-256 digest.
 
 Invariants (do not relax):
-- HPKE suite is hardcoded: X25519-HKDF-SHA256 KEM, HKDF-SHA256 KDF,
-  ChaCha20-Poly1305 AEAD. Not negotiable.
-- Info string is domain-bound: `b"vta-sealed-transfer/v1"`. New protocol →
-  new info string, not a version parameter.
+- HPKE suites are hardcoded, one per wire version: v1 X25519-HKDF-SHA256,
+  v2 X-Wing (MLKEM768-X25519); both HKDF-SHA256 and ChaCha20-Poly1305. Not
+  negotiable: the consumer's request names the suite
+  (`BootstrapRequest::recipient`), and a consumer that asked for v2 refuses
+  v1 (`open_bundle_v2`) so a relay cannot downgrade it.
+- Info string is domain-bound: `b"vta-sealed-transfer/v1"`,
+  `b"vta-sealed-transfer/v2"`. New protocol → new info string, not a version
+  parameter.
+- A v2 recipient's X-Wing key (1216 bytes) is too large for a DID, so it rides
+  beside the Ed25519 `client_did`, bound to it by that key's signature — the
+  one recorded exception to "DIDs for public keys"; the binding identity is
+  still a DID.
 - `SealedPayloadV1` is tagged with `#[serde(rename_all = "snake_case")]` and
   new variants are **additive**. Never reshape an existing variant — you
   break every existing opener. Add a new variant and let consumers migrate.
@@ -517,8 +525,9 @@ Invariants (do not relax):
   exists only as an explicit opt-out with a warning. (`pnm bootstrap connect`
   is not a sealed transfer since #2066 — no bundle, no digest; its anchor is
   `--expect-pcr0`. See *TEE Mode B bootstrap* in `vta-service/CLAUDE.md`.)
-- `DID_SIGNED_DOMAIN_TAG = b"vta-sealed-transfer/v1\0"` prefixes the bytes
-  that Ed25519 signs. Don't reuse this tag elsewhere.
+- `DID_SIGNED_DOMAIN_TAG = b"vta-sealed-transfer/v1\0"` (v2:
+  `DID_SIGNED_DOMAIN_TAG_V2`, binding the consumer's KEM key too) prefixes the
+  bytes that Ed25519 signs. Don't reuse these tags elsewhere.
 
 If you find yourself emitting plaintext JSON containing private keys, stop
 and wrap it in a `SealedPayloadV1` variant instead.

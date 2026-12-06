@@ -68,10 +68,31 @@ sealed_transfer/
 
 ### Cryptography
 
-- HPKE (RFC 9180), suite `0x0020, 0x0001, 0x0003`:
-  - KEM: DHKEM(X25519, HKDF-SHA256)
-  - KDF: HKDF-SHA256
-  - AEAD: ChaCha20-Poly1305
+- HPKE (RFC 9180), two suites, each its own protocol (own info string,
+  own wire version, never negotiated):
+  - **v1** — `0x0020, 0x0001, 0x0003`: DHKEM(X25519, HKDF-SHA256),
+    HKDF-SHA256, ChaCha20-Poly1305; info `vta-sealed-transfer/v1`.
+  - **v2** — `0x647a, 0x0001, 0x0003`: X-Wing (MLKEM768-X25519),
+    HKDF-SHA256, ChaCha20-Poly1305; info `vta-sealed-transfer/v2`. Hybrid, so
+    a bundle recorded today stays confidential against a later quantum
+    computer, and X25519 still holds if ML-KEM falls
+    (`post-quantum-vta.md` §5.3).
+- **Which suite**: the consumer's request decides. A version 2
+  `BootstrapRequest` carries `kem_key` — the X-Wing encapsulation key derived
+  from the consumer's Ed25519 seed, 1216 bytes, too large for a `did:key` — and
+  `kem_key_proof`, the `client_did` key's signature over
+  `vta-sealed-transfer/v2/kem-key-binding\0 || Ed25519 key || nonce || kem_key`.
+  `BootstrapRequest::recipient()` checks the binding and returns the
+  `Recipient` a producer seals to with `seal_payload_to`; the armor's
+  `Version` header (1 or 2) is in every chunk's AAD.
+- **No downgrade**: a consumer that asked for v2 opens with `open_bundle_v2`,
+  which refuses a v1 bundle (`SealedTransferError::Downgrade`) — otherwise
+  whoever relays the request could strip `kem_key` and have it sealed under
+  X25519 alone.
+- A v2 `DidSigned` assertion signs
+  `vta-sealed-transfer/v2\0 || client X25519 key || SHA-256(kem_key) || bundle_id`
+  (`verify::did_signed_message_v2`); the ML-DSA-65 member of its proof set
+  follows once producers hold post-quantum keys.
 - Chunk headers (version, bundle-id, chunk index, total chunks, digest algo) are bound as AEAD AAD — a MITM cannot reshuffle or truncate chunks without detection.
 - CRC24 trailing checksum (OpenPGP-style) for early corruption detection on pasted text.
 

@@ -10,8 +10,11 @@ use serde::{Deserialize, Serialize};
 use super::bundle::ProducerAssertion;
 use super::error::SealedTransferError;
 
-/// The (current) only supported wire-format version.
+/// Wire-format version 1: the X25519 suite.
 pub const VERSION: u8 = 1;
+
+/// Wire-format version 2: the X-Wing (MLKEM768-X25519) suite.
+pub const VERSION_V2: u8 = 2;
 
 /// Maximum payload bytes per chunk before we split. Sized to keep a
 /// single-chunk armored bundle reasonable to paste, while leaving room for
@@ -75,7 +78,7 @@ pub fn reassemble(mut chunks: Vec<ChunkPlaintext>) -> Result<Vec<u8>, SealedTran
     }
     let bundle_id = chunks[0].bundle_id;
     let version = chunks[0].version;
-    if version != VERSION {
+    if version != VERSION && version != VERSION_V2 {
         return Err(SealedTransferError::UnsupportedVersion(version));
     }
     for c in &chunks {

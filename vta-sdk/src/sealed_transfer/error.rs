@@ -30,6 +30,13 @@ pub enum SealedTransferError {
     #[error("unsupported version: {0}")]
     UnsupportedVersion(u8),
 
+    /// A consumer that asked for one suite was handed a bundle under an older
+    /// one: opening it would let a relay downgrade the transfer.
+    #[error(
+        "sealed-transfer downgrade refused: asked for a version {asked} bundle, got version {got}"
+    )]
+    Downgrade { asked: u8, got: u8 },
+
     #[error("missing chunk(s) for bundle: have {have}, expected {expected}")]
     MissingChunks { have: usize, expected: usize },
 

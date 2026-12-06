@@ -47,11 +47,16 @@ pub fn crc24(data: &[u8]) -> u32 {
 }
 
 /// Encode a single chunk as an armored block.
-fn encode_chunk(bundle_id: &[u8; 16], digest_algo: &str, chunk: &ArmoredChunk) -> String {
+fn encode_chunk(
+    version: u8,
+    bundle_id: &[u8; 16],
+    digest_algo: &str,
+    chunk: &ArmoredChunk,
+) -> String {
     let mut out = String::new();
     out.push_str(BEGIN);
     out.push('\n');
-    out.push_str("Version: 1\n");
+    out.push_str(&format!("Version: {version}\n"));
     out.push_str(&format!("Bundle-Id: {}\n", hex::encode_lower(bundle_id)));
     out.push_str(&format!(
         "Chunk: {}/{}\n",
@@ -91,13 +96,19 @@ pub fn encode(bundle: &SealedBundle) -> String {
             out.push('\n');
         }
         first = false;
-        out.push_str(&encode_chunk(&bundle.bundle_id, &bundle.digest_algo, chunk));
+        out.push_str(&encode_chunk(
+            bundle.version,
+            &bundle.bundle_id,
+            &bundle.digest_algo,
+            chunk,
+        ));
     }
     out
 }
 
 #[derive(Debug)]
 struct ParsedBlock {
+    version: u8,
     bundle_id: [u8; 16],
     digest_algo: String,
     chunk_index: u16,
@@ -175,7 +186,7 @@ fn parse_block(lines: &[&str]) -> Result<ParsedBlock, SealedTransferError> {
     }
 
     let version = version.ok_or_else(|| SealedTransferError::Armor("missing Version".into()))?;
-    if version != 1 {
+    if version != super::chunk::VERSION && version != super::chunk::VERSION_V2 {
         return Err(SealedTransferError::UnsupportedVersion(version));
     }
     let bundle_id =
@@ -218,6 +229,7 @@ fn parse_block(lines: &[&str]) -> Result<ParsedBlock, SealedTransferError> {
     }
 
     Ok(ParsedBlock {
+        version,
         bundle_id,
         digest_algo,
         chunk_index,
@@ -251,6 +263,11 @@ pub fn decode(input: &str) -> Result<Vec<SealedBundle>, SealedTransferError> {
         let block = parse_block(&lines[body_start..j])?;
         // Group into bundles.
         if let Some(b) = bundles.iter_mut().find(|b| b.bundle_id == block.bundle_id) {
+            if b.version != block.version {
+                return Err(SealedTransferError::ChunkMismatch(
+                    "version across chunks".into(),
+                ));
+            }
             if b.digest_algo != block.digest_algo {
                 return Err(SealedTransferError::ChunkMismatch(
                     "digest_algo across chunks".into(),
@@ -263,6 +280,7 @@ pub fn decode(input: &str) -> Result<Vec<SealedBundle>, SealedTransferError> {
             });
         } else {
             bundles.push(SealedBundle {
+                version: block.version,
                 bundle_id: block.bundle_id,
                 digest_algo: block.digest_algo,
                 chunks: vec![ArmoredChunk {
