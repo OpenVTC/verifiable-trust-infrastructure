@@ -359,6 +359,20 @@ impl OperationBudget {
 pub trait BudgetCharge: Send + Sync {
     /// Charge one request for `type_uri` by the verified `signer`.
     async fn charge_verified(&self, signer: &str, type_uri: &str) -> Result<(), Refused>;
+
+    /// Charge one request for `type_uri` by a document that carries **no**
+    /// proof — an anonymous request to a task whose specification makes the
+    /// proof OPTIONAL. Asked at the same point as [`Self::charge_verified`].
+    ///
+    /// The default admits everything, so an implementation written before
+    /// this method existed behaves as it did. A service that serves unsigned
+    /// tasks should charge [`Caller::Unauthenticated`] here
+    /// ([`OperationBudget::charge`]): VTI-TRN-029 requires the resources
+    /// unauthenticated peers can consume to be bounded, and nothing else
+    /// bounds an unsigned document between the size gate and dispatch.
+    async fn charge_unsigned(&self, _type_uri: &str) -> Result<(), Refused> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

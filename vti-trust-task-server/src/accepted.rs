@@ -29,6 +29,25 @@ use trust_tasks_rs::{RejectReason, TrustTask};
 /// only keeps a durable record from growing without bound if a caller does.
 pub const FALLBACK_RETENTION_SECS: i64 = 11 * 60;
 
+/// Why a document whose `id` is not a usable identifier is refused. Names the
+/// rule, never echoes the value.
+pub(crate) const INVALID_ID_REASON: &str = "the document `id` must be 1 to 256 bytes of printable \
+                                           ASCII with no whitespace (a UUID URN is recommended)";
+
+/// Refuse `id` unless it is a usable identifier — the guard every
+/// [`AcceptedIdStore`] in this crate applies before its record is touched.
+pub(crate) fn check_document_id(id: &str) -> Result<(), AcceptedIdsError> {
+    if vti_common::trust_task::acceptance::is_acceptable_document_id(id) {
+        Ok(())
+    } else {
+        tracing::warn!(
+            id_len = id.len(),
+            "refusing to record a document whose id is not a usable identifier"
+        );
+        Err(AcceptedIdsError::InvalidId)
+    }
+}
+
 /// What the record says about a document offered for execution.
 pub enum Acceptance {
     /// This `id` has not been accepted before. Execute, then settle the claim.
@@ -59,6 +78,12 @@ pub enum AcceptedIdsError {
     /// The document cannot be canonicalised, so it has no content identity to
     /// key a record by. Not retryable — the document is the problem.
     NotDigestible(String),
+    /// The document's `id` is not a usable identifier
+    /// ([`vti_common::trust_task::acceptance::is_acceptable_document_id`]:
+    /// empty, over 256 bytes, or not printable ASCII), so it cannot key a
+    /// record. Refused before the store sees it — an empty key panics the
+    /// store (SEC-4254). Not retryable: `malformedRequest`.
+    InvalidId,
     /// The record could not be consulted or written. **Fail closed**, as the
     /// retryable `unavailable`. Carries no detail: the store's failure is
     /// logged where it arises, not named on the wire.
@@ -73,6 +98,9 @@ impl AcceptedIdsError {
                 reason: format!(
                     "cannot canonicalise the document to key its replay record: {reason}"
                 ),
+            },
+            Self::InvalidId => RejectReason::MalformedRequest {
+                reason: INVALID_ID_REASON.to_string(),
             },
             Self::Unavailable => RejectReason::Unavailable { retry_after: None },
         }
@@ -172,6 +200,7 @@ impl AcceptedIdStore for InMemoryAcceptedIds {
         retain_until: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<Acceptance, AcceptedIdsError> {
+        check_document_id(&doc.id)?;
         let digest = trust_tasks_rs::document_digest(doc)
             .map_err(|e| AcceptedIdsError::NotDigestible(e.to_string()))?
             .as_str()
@@ -237,5 +266,23 @@ impl ClaimSettle for InMemoryClaim {
         {
             records.remove(&self.id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_in_memory_record_refuses_an_unusable_id() {
+        let ids = InMemoryAcceptedIds::new();
+        let doc = TrustTask::new(
+            "",
+            trust_tasks_rs::TypeUri::canonical("test/ping", 0, 1).unwrap(),
+            Value::Null,
+        );
+        let refused = ids.claim(&doc, None, Utc::now()).await;
+        assert!(matches!(refused, Err(AcceptedIdsError::InvalidId)));
+        assert!(ids.is_empty());
     }
 }

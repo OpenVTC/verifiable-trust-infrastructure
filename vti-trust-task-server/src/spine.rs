@@ -3,7 +3,11 @@
 //! In order ([`Spine::receive`]):
 //!
 //! 1. **Size** ([`SizeGate`]), before anything in the body is parsed.
-//! 2. **Parse** the envelope, keeping the received JSON verbatim for the proof.
+//! 2. **Parse** the envelope, keeping the received JSON verbatim for the proof,
+//!    and refuse a document whose `id` is not a usable identifier
+//!    ([`vti_common::trust_task::acceptance::is_acceptable_document_id`]) as
+//!    `malformedRequest`, before anything — the duplicate-id record above all —
+//!    keys a store row by it (SEC-4254).
 //! 3. **Freshness**: SPEC §7.2 item 13 and VTI-OPS-024's acceptance window
 //!    over `issuedAt`. Decided from the document alone, before any resolution.
 //! 4. **Expiry and recipient binding**: §7.2 items 4 and 5, against
@@ -18,7 +22,9 @@
 //! 8. **Sender binding**: over DIDComm and TSP every document must carry a
 //!    proof, and its issuer must be the transport-reported sender
 //!    (VTI-OPS-021/093).
-//! 9. **Admission** ([`VerifiedAdmission`]) of the verified signer.
+//! 9. **Admission** ([`VerifiedAdmission`]) of the verified signer, and the
+//!    operation budget ([`crate::budget::BudgetCharge`]): a verified signer is
+//!    charged by `charge_verified`, an unsigned document by `charge_unsigned`.
 //! 10. **Duplicate-id record** ([`AcceptedIdStore`]), claimed before
 //!     execution (§7.2 item 11, VTI-OPS-025…027).
 //! 11. **Dispatch** ([`Dispatcher`]), then **sign** the answer
@@ -41,7 +47,7 @@ use trust_tasks_rs::{FreshnessPolicy, RejectReason, SpecPolicy, TrustTask};
 use crate::TrustTaskOutcome;
 use crate::accepted::{Acceptance, AcceptedIdStore};
 use crate::context::ArrivalCtx;
-use crate::reject::{body_parse_error_response, reject_with};
+use crate::reject::{body_parse_error_response, reject_with, unrouted_error_response};
 use crate::sign::{ResponseSigner, sign_response};
 use crate::size::{SizeCharge, SizeGate, default_size_table};
 use crate::verify::ProofVerifier;
@@ -237,6 +243,11 @@ impl<'a> Spine<'a> {
     /// DIDComm or TSP gets no reply, so a flood cannot make the service sign one per
     /// message (over HTTPS, where a per-address limit stands in front, it is answered
     /// as a client is).
+    ///
+    /// A document with no proof is charged by
+    /// [`BudgetCharge::charge_unsigned`](crate::budget::BudgetCharge::charge_unsigned)
+    /// at the same point, so an anonymous flood of unsigned tasks is bounded by
+    /// the same budget once the service implements it.
     pub fn with_budget(mut self, budget: Option<&'a dyn crate::budget::BudgetCharge>) -> Self {
         self.budget = budget;
         self
@@ -310,6 +321,23 @@ impl<'a> Spine<'a> {
             Ok(v) => v,
             Err(e) => return body_parse_error_response(&e.to_string()),
         };
+
+        // 1b. The `id` is the key of the duplicate-id record and the
+        //     `threadId` of every answer, so one that cannot be either is
+        //     refused here, on every path — signed or not — before it reaches
+        //     a store or a reply. Unrouted: the answer must not echo it.
+        if !vti_common::trust_task::acceptance::is_acceptable_document_id(&doc.id) {
+            tracing::info!(
+                id_len = doc.id.len(),
+                "document refused: its id is not a usable identifier"
+            );
+            return unrouted_error_response(
+                RejectReason::MalformedRequest {
+                    reason: crate::accepted::INVALID_ID_REASON.to_string(),
+                }
+                .into(),
+            );
+        }
 
         // One instant for every temporal decision: the acceptance window and
         // the record's retention are the same bound.
@@ -436,10 +464,15 @@ impl<'a> Spine<'a> {
         }
 
         // 3a''. The operation budget (VTI-TRN-029): charged once the signer is proven
-        //       and before the claim, so a refused document keeps its `id`.
-        if let (Some(budget), Some(signer)) = (self.budget, ctx.verified_signer.as_deref())
-            && let Err(refused) = budget.charge_verified(signer, &type_uri).await
-        {
+        //       (or known to be absent) and before the claim, so a refused
+        //       document keeps its `id`. An unsigned document is charged to
+        //       the budget for senders without standing.
+        let charged = match (self.budget, ctx.verified_signer.as_deref()) {
+            (None, _) => Ok(()),
+            (Some(budget), Some(signer)) => budget.charge_verified(signer, &type_uri).await,
+            (Some(budget), None) => budget.charge_unsigned(&type_uri).await,
+        };
+        if let Err(refused) = charged {
             if refused.scope == crate::budget::Scope::Unauthenticated
                 && ctx.transport.reports_sender()
             {

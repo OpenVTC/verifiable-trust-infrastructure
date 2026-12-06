@@ -435,6 +435,45 @@ impl Store {
 // KeyspaceHandle — dispatches to local (fjall) or vsock backend
 // ===========================================================================
 
+/// The longest key the store accepts, in bytes: the largest key
+/// `lsm-tree` (under fjall) can hold. A key of 64 KiB or more is refused.
+pub const MAX_KEY_LEN: usize = u16::MAX as usize;
+
+/// Refuse a key the store cannot hold: empty, or longer than [`MAX_KEY_LEN`].
+///
+/// `lsm-tree` **asserts** both bounds, so a key outside them panics inside the
+/// store rather than returning an error, and a panic there poisons the
+/// database: every later operation fails, and the failed write is replayed at
+/// startup, so the node does not come back either (SEC-4254, where one Trust
+/// Task with `"id": ""` took a service down). Keys are often derived from
+/// caller-chosen values (document ids, DIDs, credential ids), so every
+/// key-taking [`KeyspaceHandle`] and [`LocalKeyspaceHandle`] method calls this
+/// before the key goes anywhere near fjall or the vsock proxy, and an unusable
+/// key is an ordinary [`AppError::Validation`].
+///
+/// Prefixes and range bounds are not keys: an empty prefix (every row) stays
+/// valid.
+pub fn check_key(key: &[u8]) -> Result<(), AppError> {
+    if key.is_empty() {
+        Err(AppError::Validation(
+            "an empty store key is not accepted".into(),
+        ))
+    } else if key.len() > MAX_KEY_LEN {
+        Err(AppError::Validation(format!(
+            "a store key longer than {MAX_KEY_LEN} bytes is not accepted"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+/// [`check_key`] over a key in any of the forms the handle methods take.
+fn checked_key(key: impl Into<Vec<u8>>) -> Result<Vec<u8>, AppError> {
+    let key = key.into();
+    check_key(&key)?;
+    Ok(key)
+}
+
 /// Handle to a keyspace with optional transparent encryption.
 ///
 /// Wraps either a local fjall keyspace or a vsock-proxied keyspace.
@@ -604,6 +643,7 @@ impl KeyspaceHandle {
         key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<(), AppError> {
+        let key = checked_key(key)?;
         match self {
             KeyspaceHandle::Local(h) => h.insert(key, value).await,
             #[cfg(feature = "vsock-store")]
@@ -624,6 +664,7 @@ impl KeyspaceHandle {
         key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<bool, AppError> {
+        let key = checked_key(key)?;
         match self {
             KeyspaceHandle::Local(h) => h.insert_if_absent(key, value).await,
             #[cfg(feature = "vsock-store")]
@@ -639,6 +680,7 @@ impl KeyspaceHandle {
         key: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
     ) -> Result<bool, AppError> {
+        let key = checked_key(key)?;
         match self {
             KeyspaceHandle::Local(h) => h.insert_raw_if_absent(key, value).await,
             #[cfg(feature = "vsock-store")]
@@ -650,6 +692,7 @@ impl KeyspaceHandle {
         &self,
         key: impl Into<Vec<u8>>,
     ) -> Result<Option<V>, AppError> {
+        let key = checked_key(key)?;
         match self {
             KeyspaceHandle::Local(h) => h.get(key).await,
             #[cfg(feature = "vsock-store")]
@@ -658,6 +701,7 @@ impl KeyspaceHandle {
     }
 
     pub async fn remove(&self, key: impl Into<Vec<u8>>) -> Result<(), AppError> {
+        let key = checked_key(key)?;
         match self {
             KeyspaceHandle::Local(h) => h.remove(key).await,
             #[cfg(feature = "vsock-store")]
@@ -671,6 +715,7 @@ impl KeyspaceHandle {
     /// (RFC 9700 §4.14.2). The vsock store holds the key's lock across the
     /// read and the delete (see `key_locks`).
     pub async fn take_raw(&self, key: impl Into<Vec<u8>>) -> Result<Option<Vec<u8>>, AppError> {
+        let key = checked_key(key)?;
         match self {
             KeyspaceHandle::Local(h) => h.take_raw(key).await,
             #[cfg(feature = "vsock-store")]
@@ -683,6 +728,7 @@ impl KeyspaceHandle {
         key: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
     ) -> Result<(), AppError> {
+        let key = checked_key(key)?;
         match self {
             KeyspaceHandle::Local(h) => h.insert_raw(key, value).await,
             #[cfg(feature = "vsock-store")]
@@ -691,6 +737,7 @@ impl KeyspaceHandle {
     }
 
     pub async fn get_raw(&self, key: impl Into<Vec<u8>>) -> Result<Option<Vec<u8>>, AppError> {
+        let key = checked_key(key)?;
         match self {
             KeyspaceHandle::Local(h) => h.get_raw(key).await,
             #[cfg(feature = "vsock-store")]
@@ -790,6 +837,8 @@ impl KeyspaceHandle {
         new_key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<bool, AppError> {
+        let old_key = checked_key(old_key)?;
+        let new_key = checked_key(new_key)?;
         match self {
             KeyspaceHandle::Local(h) => h.swap(old_key, new_key, value).await,
             #[cfg(feature = "vsock-store")]
@@ -809,6 +858,8 @@ impl KeyspaceHandle {
         new_key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<MoveOutcome, AppError> {
+        let old_key = checked_key(old_key)?;
+        let new_key = checked_key(new_key)?;
         match self {
             KeyspaceHandle::Local(h) => {
                 h.move_if_unchanged(old_key, expected, new_key, value).await
@@ -971,7 +1022,18 @@ impl Batch {
     /// Refuse a batch that writes one key twice. Within one fjall write
     /// batch every item shares a sequence number, so which of two writes to a
     /// key survives would be decided by the memtable, not by the caller.
+    ///
+    /// And refuse one that checks or writes a key the store cannot hold
+    /// ([`check_key`]), before anything is applied.
     pub(crate) fn validate(&self) -> Result<(), AppError> {
+        for check in &self.checks {
+            match check {
+                Check::Absent(k) | Check::Present(k) | Check::Unchanged(k, _) => check_key(k)?,
+            }
+        }
+        for w in &self.writes {
+            check_key(w.key())?;
+        }
         let mut seen = std::collections::HashSet::new();
         for w in &self.writes {
             if !seen.insert(w.key()) {
@@ -1295,7 +1357,7 @@ impl LocalKeyspaceHandle {
         key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<(), AppError> {
-        let key = key.into();
+        let key = checked_key(key)?;
         let bytes = serde_json::to_vec(value)?;
         let bytes = self.maybe_encrypt(&key, bytes)?;
         self.locked_write(move |ks| Ok(ks.insert(key, bytes)?))
@@ -1306,7 +1368,7 @@ impl LocalKeyspaceHandle {
         &self,
         key: impl Into<Vec<u8>>,
     ) -> Result<Option<V>, AppError> {
-        let key = key.into();
+        let key = checked_key(key)?;
         let ks = self.keyspace.clone();
         #[cfg(feature = "encryption")]
         let enc_key = self.encryption_key.clone();
@@ -1331,7 +1393,7 @@ impl LocalKeyspaceHandle {
     }
 
     pub async fn remove(&self, key: impl Into<Vec<u8>>) -> Result<(), AppError> {
-        let key = key.into();
+        let key = checked_key(key)?;
         self.locked_write(move |ks| Ok(ks.remove(key)?)).await
     }
 
@@ -1372,7 +1434,7 @@ impl LocalKeyspaceHandle {
     /// close the rotation TOCTOU: a leaked refresh token can be
     /// presented exactly once even under concurrent retries.
     pub async fn take_raw(&self, key: impl Into<Vec<u8>>) -> Result<Option<Vec<u8>>, AppError> {
-        let key = key.into();
+        let key = checked_key(key)?;
         let ks = self.keyspace.clone();
         let lock = self.write_lock.clone();
         let write = self.writes.begin().known_on_drop();
@@ -1407,14 +1469,14 @@ impl LocalKeyspaceHandle {
         key: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
     ) -> Result<(), AppError> {
-        let key = key.into();
+        let key = checked_key(key)?;
         let value = self.maybe_encrypt(&key, value.into())?;
         self.locked_write(move |ks| Ok(ks.insert(key, value)?))
             .await
     }
 
     pub async fn get_raw(&self, key: impl Into<Vec<u8>>) -> Result<Option<Vec<u8>>, AppError> {
-        let key = key.into();
+        let key = checked_key(key)?;
         let ks = self.keyspace.clone();
         #[cfg(feature = "encryption")]
         let enc_key = self.encryption_key.clone();
@@ -1567,8 +1629,8 @@ impl LocalKeyspaceHandle {
         new_key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<bool, AppError> {
-        let old_key = old_key.into();
-        let new_key = new_key.into();
+        let old_key = checked_key(old_key)?;
+        let new_key = checked_key(new_key)?;
         let bytes = serde_json::to_vec(value)?;
         // The value lands at `new_key`, so bind the AAD to `new_key`.
         let bytes = self.maybe_encrypt(&new_key, bytes)?;
@@ -1602,8 +1664,8 @@ impl LocalKeyspaceHandle {
         new_key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<MoveOutcome, AppError> {
-        let old_key = old_key.into();
-        let new_key = new_key.into();
+        let old_key = checked_key(old_key)?;
+        let new_key = checked_key(new_key)?;
         let bytes = serde_json::to_vec(value)?;
         let bytes = self.maybe_encrypt(&new_key, bytes)?;
         let db = self.db.clone();
@@ -1648,7 +1710,7 @@ impl LocalKeyspaceHandle {
         key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<bool, AppError> {
-        let key = key.into();
+        let key = checked_key(key)?;
         let bytes = serde_json::to_vec(value)?;
         self.insert_bytes_if_absent(key, bytes).await
     }
@@ -1660,7 +1722,8 @@ impl LocalKeyspaceHandle {
         key: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
     ) -> Result<bool, AppError> {
-        self.insert_bytes_if_absent(key.into(), value.into()).await
+        self.insert_bytes_if_absent(checked_key(key)?, value.into())
+            .await
     }
 
     /// Shared body: check and insert run under the per-keyspace write
@@ -1688,6 +1751,7 @@ impl LocalKeyspaceHandle {
     /// under the per-keyspace write lock (see [`WriteLocks`]), and the writes
     /// are one fjall write batch — one journal record.
     pub async fn apply_batch(&self, batch: Batch) -> Result<BatchOutcome, AppError> {
+        batch.validate()?;
         let Batch { checks, writes } = batch;
         let writes = writes
             .into_iter()
@@ -2857,5 +2921,83 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("fjall.block_cache"), "got: {msg}");
         assert!(msg.contains("zero"), "got: {msg}");
+    }
+
+    /// SEC-4254: `lsm-tree` asserts a key is non-empty and under 64 KiB, and an
+    /// assertion there poisons the store. Every key-taking method refuses such
+    /// a key with an error before it reaches fjall, and the store keeps serving.
+    #[tokio::test]
+    async fn keys_the_store_cannot_hold_are_refused_before_fjall() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("keys").unwrap();
+        let too_long = vec![b'k'; MAX_KEY_LEN + 1];
+        for bad in [Vec::new(), too_long] {
+            let refused = |r: Result<(), AppError>| {
+                assert!(matches!(r, Err(AppError::Validation(_))), "got {r:?}");
+            };
+            refused(ks.insert(bad.clone(), &1u8).await);
+            refused(ks.insert_raw(bad.clone(), b"v".to_vec()).await);
+            refused(ks.insert_if_absent(bad.clone(), &1u8).await.map(|_| ()));
+            refused(
+                ks.insert_raw_if_absent(bad.clone(), b"v".to_vec())
+                    .await
+                    .map(|_| ()),
+            );
+            refused(ks.get::<u8>(bad.clone()).await.map(|_| ()));
+            refused(ks.get_raw(bad.clone()).await.map(|_| ()));
+            refused(ks.take_raw(bad.clone()).await.map(|_| ()));
+            refused(ks.remove(bad.clone()).await);
+            refused(ks.swap(bad.clone(), b"ok".to_vec(), &1u8).await.map(|_| ()));
+            refused(ks.swap(b"ok".to_vec(), bad.clone(), &1u8).await.map(|_| ()));
+            refused(
+                ks.move_if_unchanged(bad.clone(), b"1".to_vec(), b"ok".to_vec(), &1u8)
+                    .await
+                    .map(|_| ()),
+            );
+            refused(
+                ks.move_if_unchanged(b"ok".to_vec(), b"1".to_vec(), bad.clone(), &1u8)
+                    .await
+                    .map(|_| ()),
+            );
+            let mut write = Batch::new();
+            write.insert_raw(bad.clone(), b"v".to_vec());
+            refused(ks.apply_batch(write).await.map(|_| ()));
+            let mut check = Batch::new();
+            check.require_absent(bad.clone());
+            check.insert_raw(b"ok".to_vec(), b"v".to_vec());
+            refused(ks.apply_batch(check).await.map(|_| ()));
+
+            // The local handle, reached directly, refuses as well.
+            let local = match &ks {
+                KeyspaceHandle::Local(local) => local,
+                #[allow(unreachable_patterns)]
+                _ => unreachable!("a local store"),
+            };
+            refused(local.insert_raw(bad.clone(), b"v".to_vec()).await);
+            refused(local.get_raw(bad.clone()).await.map(|_| ()));
+            let mut write = Batch::new();
+            write.remove(bad.clone());
+            refused(local.apply_batch(write).await.map(|_| ()));
+        }
+
+        // Nothing was written, and the store still serves.
+        assert!(ks.get_raw(b"ok".to_vec()).await.unwrap().is_none());
+        ks.insert_raw(vec![b'k'; MAX_KEY_LEN], b"v".to_vec())
+            .await
+            .expect("a key of exactly the limit is accepted");
+        ks.insert(b"after".to_vec(), &7u8).await.unwrap();
+        assert_eq!(ks.get::<u8>(b"after".to_vec()).await.unwrap(), Some(7));
+        ks.probe().await.expect("the store is healthy");
+        // An empty prefix is not a key: it still lists every row.
+        assert_eq!(ks.prefix_keys(Vec::<u8>::new()).await.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn check_key_bounds() {
+        assert!(check_key(b"a").is_ok());
+        assert!(check_key(&vec![0u8; MAX_KEY_LEN]).is_ok());
+        assert!(check_key(b"").is_err());
+        assert!(check_key(&vec![0u8; MAX_KEY_LEN + 1]).is_err());
+        assert_eq!(MAX_KEY_LEN, 65_535);
     }
 }
