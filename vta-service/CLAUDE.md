@@ -1605,8 +1605,16 @@ When adding a flow, add it here and a line to the root index.
   item of the source with a sidecar (`hcpmeta:`/`hcpver:`/`hcpkey:`/`hcpid:`/
   `hcperased:` in `memory`), written in one batch under the `memory_locks`
   namespace lock `vta/memory` takes; `trust_tasks::memory`'s `put_item` /
-  `delete_item` send writes into a source through `memory_put` /
-  `memory_delete` (a new HCP version; a delete withdraws). A create with no
+  `delete_item` send **every** write through `memory_put_with` /
+  `memory_delete`, which decide under that lock whether the item is or
+  becomes an entry (a new HCP version; a delete withdraws; an item an older
+  release wrote past its sidecar is withdrawn, never left stuck). The
+  person's narrowing binds `vta/memory` reads (design §6, §10 item 21):
+  get/list withhold value, size and writer of a narrowed entry's item for a
+  purpose it does not permit (`OneStore::withheld`, purpose mapped through
+  `[[hcp.purposes]]` by `dtg_purpose`, unstated or unmapped withheld),
+  `list/0.1` leaves it out, a conflict does not carry it — never add a
+  memory read that skips `narrowed_away`. A create with no
   source is `permissionDenied`; content that is not text within 64 KiB is
   `malformedRequest`, refused before the audit row. A write through
   `vta/memory` by anyone but a Management Client key in effect
@@ -1614,8 +1622,14 @@ When adding a flow, add it here and a line to the root index.
   never returned by `HcpStores::{entry, entries, entry_version(s)}`, only by
   the `*_managed` reads, and marked `record.metadata.hiddenFromContextClients`
   on the Management Client's get. Items already in a source become entries,
-  category frozen, at `hcp::materialize_sources` (boot and each changed
-  set). Entries in `hcp_entries` from before are still served. Every path
+  category frozen, at `hcp::materialize_sources` (each changed set, and at
+  boot inside `hcp::boot_one_store`, awaited before anything is served,
+  after `OneStore::finish_erasures` completes half-done hard deletes). The
+  hard-delete marker records the item address (`ErasedMarker`); the restore
+  carries it and empties that item at or below its version before the store
+  is read (`erase_addresses`). `entry_for_update` (the Management Client's
+  change path) reaches entries out of the setting or drifted; no Context
+  Client read does. Entries in `hcp_entries` from before are still served. Every path
   that reads entries opens the stores with `operations::hcp::one_store_stores`
   (the restore's erase passes included). **No token is retained**: the
   grants/request response is never in the duplicate-execution record

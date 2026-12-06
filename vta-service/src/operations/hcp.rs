@@ -450,6 +450,25 @@ where
 /// a crash after the wipe re-runs the restore with the ids still in hand.
 const ERASED_CARRY: &str = "hcp:erased-carry";
 
+/// The `bootstrap` row that carries the one store's hard-delete markers with
+/// their addresses (`hcp_one_store::ErasedMarker`) across the wipe, so the
+/// restore can empty an item a backup taken before the delete still holds
+/// (design hcp-memory-one-store.md §10 item 19). Dropped with the carry.
+const ERASED_MARKER_CARRY: &str = "hcp:erased-marker-carry";
+
+/// The one store over the keyspaces `open` names, for the restore's passes.
+fn restore_one_store<F>(open: &F) -> Result<crate::operations::hcp_one_store::OneStore, AppError>
+where
+    F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
+{
+    let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
+    Ok(crate::operations::hcp_one_store::OneStore::new(
+        open(crate::keyspaces::MEMORY)?,
+        crate::operations::app_state::NamespaceLocks::default(),
+        &stores,
+    ))
+}
+
 /// Before a restore wipes the store: carry the ids of every entry a hard delete
 /// erased here into `bootstrap` (hcp.md §10, HCP 5.4.2), so a backup taken
 /// before the delete cannot bring the entry back. Ids only, never content; the
@@ -478,6 +497,29 @@ where
     }
     if !ids.is_empty() {
         bootstrap.insert(ERASED_CARRY, &ids).await?;
+    }
+    // The markers' addresses, where this store's values can still be read
+    // (a store sealed under another storage key cannot: then the ids alone
+    // are carried, and the restored markers' own addresses apply).
+    let mut markers: Vec<(String, crate::operations::hcp_one_store::ErasedMarker)> = bootstrap
+        .get(ERASED_MARKER_CARRY)
+        .await?
+        .unwrap_or_default();
+    match restore_one_store(&open)?.erased_markers().await {
+        Ok(held) => {
+            for (id, m) in held {
+                if m.address_known() && !markers.iter().any(|(i, _)| i == id.as_str()) {
+                    markers.push((id.as_str().to_owned(), m));
+                }
+            }
+        }
+        Err(e) => tracing::warn!(
+            error = %e,
+            "hcp: the erased entries' addresses could not be read before the restore; their ids are carried"
+        ),
+    }
+    if !markers.is_empty() {
+        bootstrap.insert(ERASED_MARKER_CARRY, &markers).await?;
     }
     Ok(ids.len())
 }
@@ -508,7 +550,20 @@ where
             ids.push(id);
         }
     }
-    let dropped = stores.erase_restored(&ids).await.map_err(hcp_to_app)?;
+    let mut dropped = stores.erase_restored(&ids).await.map_err(hcp_to_app)?;
+    // An item a backup taken before the delete (or before the item became an
+    // entry) still holds at the erased address: emptied before materializing
+    // could make it an entry again.
+    let one = restore_one_store(&open)?;
+    let mut markers: Vec<(EntryId, crate::operations::hcp_one_store::ErasedMarker)> = bootstrap
+        .get::<Vec<(String, crate::operations::hcp_one_store::ErasedMarker)>>(ERASED_MARKER_CARRY)
+        .await?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, m)| (EntryId::new(id), m))
+        .collect();
+    markers.extend(one.erased_markers().await.map_err(hcp_to_app)?);
+    dropped += one.erase_addresses(&markers).await.map_err(hcp_to_app)?;
     if dropped > 0 {
         tracing::info!(
             dropped,
@@ -520,7 +575,8 @@ where
 
 /// Drop the carry once the restore is finished.
 pub async fn clear_erased_carry(bootstrap: &KeyspaceHandle) -> Result<(), AppError> {
-    bootstrap.remove(ERASED_CARRY).await
+    bootstrap.remove(ERASED_CARRY).await?;
+    bootstrap.remove(ERASED_MARKER_CARRY).await
 }
 
 /// A live memory item of the person's HCP context, as HCP will see it

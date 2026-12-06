@@ -875,6 +875,24 @@ pub(crate) async fn unstored_and_subject(state: &AppState) -> (Option<String>, S
     (unstored, w.subject_id)
 }
 
+/// The one store at boot, awaited before anything is served: every hard
+/// delete a crash left half done is finished (`OneStore::finish_erasures`:
+/// both stores and each marker's address, HCP 5.4.2), then
+/// [`materialize_sources`]. Logged on failure, never fatal.
+pub(crate) async fn boot_one_store(state: &AppState) {
+    match crate::operations::hcp::one_store(state)
+        .finish_erasures()
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(n, "hcp: finished hard deletes a crash left half done"),
+        Err(e) => {
+            tracing::warn!(error = %e, "hcp: hard deletes not finished; retrying at the next boot")
+        }
+    }
+    materialize_sources(state).await;
+}
+
 /// Freeze, as entries, the source items that have no sidecar yet
 /// (`OneStore::materialize`): after every changed `hcp/context-sources/set`
 /// and at boot. Logged on failure, never fatal: the next run finishes it.

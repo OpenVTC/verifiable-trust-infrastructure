@@ -371,8 +371,8 @@ Each surface keeps its own gate, and neither widens the other.
 3. **Adopt** (decided, §5): "Add to my profile?" copies the item into General
    as the person. HCP 3.8 confirmation alone would not do it: it records a
    disposition, not a `declarationType`.
-4. **Narrowing on `vta/memory` reads** (§6): withholding the value is the
-   recommendation; refusing the item outright is the alternative.
+4. **Narrowing on `vta/memory` reads** (§6): decided, the recommendation
+   (item 21).
 5. **Non-text profiles** (§7): refuse in the HCP context, or store the content
    JSON as the item's text with the profile in the sidecar.
 6. **More than one HCP context**, e.g. a work slot and a personal slot. Out of
@@ -439,3 +439,40 @@ Each surface keeps its own gate, and neither widens the other.
     read and written there until phase 3 moves them; an id the one store holds
     or erased is never served from `hcp_entries`, and a hard delete of such an
     id erases both copies.
+19. **Where an erased entry lived** (decided, security review). The
+    hard-delete marker `hcperased:<entryId>` records the source context, the
+    item key and the highest item version that held the content (a withdrawn
+    head keeps that version as `held_up_to`). The restore carries the markers
+    with their addresses across its wipe beside the ids, and before anything
+    reads the store makes every item at a recorded address, at or below its
+    version, a tombstone without a value; boot does the same before
+    materializing. A backup taken before the delete, or before the item became
+    an entry, so cannot bring the value back or have it minted as a new
+    person-declared entry. A later write (a higher version) is kept. A store
+    sealed under another storage key cannot be read before the wipe: then the
+    ids alone are carried, and the restored markers' own addresses apply.
+    Boot also finishes any hard delete a crash left half done in either store,
+    and an entry erased in either store is never served.
+20. **No entry is left stuck** (decided, security review). With the `hcp`
+    feature every `vta/memory` put and delete goes through the one store,
+    which decides under the namespace lock, from the setting then in effect,
+    whether the item is or becomes an entry; an item that is an entry keeps
+    its sidecar whatever the setting now says. An item a write reached past
+    the sidecar (an older release) is withdrawn cleanly by its next write or
+    delete: status `deleted`, versions kept, the content it no longer has left
+    out, the key judged afresh. The Management Client's reads for a change
+    (`entry_for_update`: governance, withdraw, hard delete) reach an entry the
+    setting no longer covers (an exclusion over a mapped prefix included) and
+    a drifted one, so the person can always erase it; no Context Client read
+    does, and the listing and export are unchanged.
+21. **Narrowing on `vta/memory` reads** (question 4, decided: withhold). An
+    item that is an HCP entry the person (or its asserter) narrowed is read
+    through `vta/memory` get and list without its value, its size and its
+    writer, for a purpose the narrowing does not permit; the item is still
+    listed, as a write-only caller sees it, and a conflict does not carry its
+    value. The read's VTI purpose maps to a DTG purpose IRI through
+    `[[hcp.purposes]]`: an IRI configured there maps to itself, a registered
+    name to the configured IRI whose name segment is its kebab-case form
+    (`taskExecution` → `…/purpose/task-execution/1`); unstated or unmapped is
+    withheld. `list/0.1`, whose item requires a value, leaves such an item
+    out. It applies whatever the setting now says.

@@ -124,6 +124,80 @@ struct Head {
     /// The item version holding the current content; `None` once the item
     /// is a tombstone (withdrawn), when `entry` holds the content itself.
     memory_version: Option<u64>,
+    /// Once withdrawn, the last item version that held the content: where a
+    /// hard delete's marker says the content lived, so a restore of a backup
+    /// taken before the withdrawal finds it (design §10 item 19).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held_up_to: Option<u64>,
+}
+
+/// The hard-delete marker (`hcperased:<entryId>`): when, and where the erased
+/// entry's content last lived — the item `key` of `context_id` up to item
+/// version `up_to`. A restore of a backup taken before the delete makes every
+/// version of that item up to `up_to` a tombstone without a value before
+/// anything reads the store ([`OneStore::erase_addresses`]), so a value the
+/// backup still holds is never served or turned into an entry again. A marker
+/// written before the address was recorded (a bare timestamp) reads as one
+/// with no address.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErasedMarker {
+    /// When the entry was erased.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<DateTime<Utc>>,
+    /// The source context its item was in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_id: Option<String>,
+    /// Its item's key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The highest item version that held its content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_to: Option<u64>,
+}
+
+impl ErasedMarker {
+    fn now() -> Self {
+        Self {
+            at: Some(Utc::now()),
+            ..Self::default()
+        }
+    }
+
+    /// Whether it records where the content lived.
+    #[must_use]
+    pub fn address_known(&self) -> bool {
+        self.address().is_some()
+    }
+
+    fn address(&self) -> Option<(&str, &str, u64)> {
+        Some((
+            self.context_id.as_deref()?,
+            self.key.as_deref()?,
+            self.up_to?,
+        ))
+    }
+
+    fn read(raw: &[u8]) -> Self {
+        serde_json::from_slice(raw).unwrap_or_default()
+    }
+}
+
+/// Which entries a sidecar read may return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    /// What a Context Client may be disclosed: in the setting, by the person
+    /// or a client, the item holding the version the head names.
+    Client,
+    /// As [`View::Client`], `model-inferred` versions included (the version
+    /// reads, which filter per version).
+    AllAuthors,
+    /// The Management Client's reads for a change (`entry_for_update`, and so
+    /// governance and hard delete): also an entry the setting no longer
+    /// covers, and one whose item no longer holds its version (shown without
+    /// its value), so the person can always withdraw or erase it (design §10
+    /// item 20). Never reaches a Context Client: every client path resolves
+    /// the entry through a [`View::Client`] read first.
+    Managed,
 }
 
 fn internal(what: &str) -> impl Fn(AppStateError) -> HcpError + '_ {
@@ -283,6 +357,20 @@ impl OneStore {
             .and_then(|raw| String::from_utf8(raw).ok()))
     }
 
+    /// Whether `hcp_entries`' copy of `id` is no longer served: erased.
+    async fn superseded(&self, id: &EntryId) -> Result<bool, HcpError> {
+        Ok(self.memory.get_raw(erased_key(id)).await?.is_some())
+    }
+
+    /// The hard-delete marker of `id`, if any.
+    async fn marker(&self, id: &EntryId) -> Result<Option<ErasedMarker>, HcpError> {
+        Ok(self
+            .memory
+            .get_raw(erased_key(id))
+            .await?
+            .map(|raw| ErasedMarker::read(&raw)))
+    }
+
     async fn head(&self, ctx: &str, id: &EntryId) -> Result<Option<(Vec<u8>, Head)>, HcpError> {
         let key = head_key(ctx, id);
         match self.memory.get_raw(key.clone()).await? {
@@ -341,16 +429,72 @@ impl OneStore {
         &self,
         ctx: &str,
         id: &EntryId,
-        managed: bool,
+        view: View,
     ) -> Result<Option<(Vec<u8>, EntryRecord)>, HcpError> {
+        // Erased in either store: never served, whatever a crash or a race
+        // left behind (finished by the boot's erase pass).
+        if self.is_erased(id).await? {
+            return Ok(None);
+        }
         let Some((raw, head)) = self.head(ctx, id).await? else {
             return Ok(None);
         };
-        let setting = self.setting().await?;
-        if !Self::in_setting(setting.as_ref(), &head) || (!managed && hidden(&head.entry)) {
-            return Ok(None);
+        if view != View::Managed {
+            let setting = self.setting().await?;
+            if !Self::in_setting(setting.as_ref(), &head)
+                || (view == View::Client && hidden(&head.entry))
+            {
+                return Ok(None);
+            }
         }
-        Ok(self.render(&head).await?.map(|e| (raw, e)))
+        match self.render(&head).await? {
+            Some(e) => Ok(Some((raw, e))),
+            None if view == View::Managed => Ok(Some((raw, head.entry))),
+            None => Ok(None),
+        }
+    }
+
+    /// Where the content of the entry `head` describes last lived, for its
+    /// hard-delete marker; read under the lock.
+    async fn address_of(
+        &self,
+        ctx: &str,
+        id: &EntryId,
+        head: &Head,
+    ) -> Result<ErasedMarker, HcpError> {
+        let mut up_to = head.memory_version.or(head.held_up_to);
+        if self.item_entry(ctx, &head.key).await?.as_ref() == Some(id)
+            && let Some((r, _)) =
+                app_state::read_with_writer(&self.memory, ctx, NAMESPACE, &head.key)
+                    .await
+                    .map_err(internal("item read"))?
+        {
+            up_to = Some(up_to.map_or(r.version, |v| v.max(r.version)));
+        }
+        Ok(ErasedMarker {
+            at: Some(Utc::now()),
+            context_id: Some(ctx.to_owned()),
+            key: Some(head.key.clone()),
+            up_to,
+        })
+    }
+
+    /// Stage `marker` as `id`'s hard-delete marker, unless one already
+    /// records an address and `marker` does not.
+    async fn stage_marker(
+        &self,
+        batch: &mut Batch,
+        id: &EntryId,
+        marker: &ErasedMarker,
+    ) -> Result<(), HcpError> {
+        match self.marker(id).await? {
+            Some(held) if held.address().is_some() && marker.address().is_none() => {}
+            Some(held) if held == *marker => {}
+            _ => {
+                batch.insert(erased_key(id), marker)?;
+            }
+        }
+        Ok(())
     }
 
     /// Stage the removal of everything the one store holds for the entry in
@@ -367,6 +511,10 @@ impl OneStore {
             batch.remove(key);
         }
         batch.remove(head_key(ctx, id)).remove(id_key(id));
+        let marker = match head {
+            Some(h) => self.address_of(ctx, id, h).await?,
+            None => ErasedMarker::now(),
+        };
         if let Some(h) = head
             && self.item_entry(ctx, &h.key).await?.as_ref() == Some(id)
         {
@@ -375,8 +523,35 @@ impl OneStore {
                 .await
                 .map_err(internal("tombstone"))?;
         }
-        if self.memory.get_raw(erased_key(id)).await?.is_none() {
-            batch.insert(erased_key(id), &Utc::now())?;
+        self.stage_marker(batch, id, &marker).await?;
+        Ok(())
+    }
+
+    /// Stage the withdrawal of the entry `head` describes whose item no
+    /// longer holds its version (written past the one store before this
+    /// release, or by a path that bypassed it): status `deleted`, every
+    /// version kept, the content it no longer has left out, and the key freed
+    /// so the item's next write is judged afresh. The caller holds the lock.
+    fn stage_drift_withdrawal(
+        batch: &mut Batch,
+        head: &Head,
+        free_key: bool,
+    ) -> Result<(), HcpError> {
+        tracing::warn!(
+            entry = %head.entry.id,
+            "hcp one store: the item no longer holds the entry's version; the entry is withdrawn"
+        );
+        let mut entry = head.entry.clone();
+        entry.status = EntryStatus::Deleted;
+        let withdrawn = Head {
+            entry,
+            memory_version: None,
+            held_up_to: head.memory_version.or(head.held_up_to),
+            ..head.clone()
+        };
+        batch.insert(head_key(&head.context_id, &head.entry.id), &withdrawn)?;
+        if free_key {
+            batch.remove(item_key(&head.context_id, &head.key));
         }
         Ok(())
     }
@@ -398,6 +573,37 @@ impl OneStore {
         expected_version: Option<u64>,
         writer: &MemoryWriter,
     ) -> Result<PutOutcome, AppStateError> {
+        let w = writer.clone();
+        self.memory_put_with(
+            context_id,
+            key,
+            value,
+            expected_version,
+            &writer.did,
+            || async { w },
+        )
+        .await
+    }
+
+    /// [`memory_put`](Self::memory_put) for every `vta/memory` put, in any
+    /// context: whether the item is or becomes an entry is decided under the
+    /// namespace lock, from the setting then in effect and the item's own
+    /// index, so a write racing `hcp/context-sources/set` is never left past
+    /// the sidecar. `writer` resolves who wrote it ([`MemoryWriter`]), asked
+    /// only when the item is or becomes an entry.
+    pub async fn memory_put_with<W, F>(
+        &self,
+        context_id: &str,
+        key: &str,
+        value: &str,
+        expected_version: Option<u64>,
+        writer_did: &str,
+        writer: W,
+    ) -> Result<PutOutcome, AppStateError>
+    where
+        W: FnOnce() -> F,
+        F: std::future::Future<Output = MemoryWriter>,
+    {
         let to_app = |e: HcpError| AppStateError::Internal(format!("hcp one store: {e}"));
         let _guard = self.locks.acquire(context_id, NAMESPACE).await;
         let setting = self.setting().await.map_err(to_app)?;
@@ -405,6 +611,8 @@ impl OneStore {
             .as_ref()
             .and_then(|s| context_sources::classify(&s.sources, context_id, key))
             .map(str::to_owned);
+        // The entry the item is, whatever the setting now says: its sidecar
+        // is kept for every write (design §10 item 20).
         let active = match self.item_entry(context_id, key).await.map_err(to_app)? {
             Some(id) => self
                 .head(context_id, &id)
@@ -425,16 +633,31 @@ impl OneStore {
             &text,
             expected_version,
             ValueMeasure::Utf8Text,
-            Some(&writer.did),
+            Some(writer_did),
         )
         .await?;
+        // The item no longer holds the entry's version: withdraw it cleanly
+        // and judge this write afresh.
+        let active = match active {
+            Some((raw, head)) => match self.render(&head).await.map_err(to_app)? {
+                Some(current) => Some((raw, head, current)),
+                None => {
+                    // The key is freed, or (a new entry) taken over below.
+                    Self::stage_drift_withdrawal(&mut batch, &head, category.is_none())
+                        .map_err(to_app)?;
+                    None
+                }
+            },
+            None => None,
+        };
+        if active.is_none() && category.is_none() {
+            self.memory.apply_batch(batch).await?;
+            return Ok(out);
+        }
+        let writer = writer().await;
         match (active, category) {
-            (Some((_, head)), _) => {
+            (Some((_, head, current)), _) => {
                 // A new HCP version: the replaced one kept whole (HCP 5.2.4).
-                let current =
-                    self.render(&head).await.map_err(to_app)?.ok_or_else(|| {
-                        AppStateError::Internal("hcp one store: item drift".into())
-                    })?;
                 batch
                     .insert(
                         version_key(context_id, &current.id, current.version.get()),
@@ -515,18 +738,149 @@ impl OneStore {
         if !out.existed {
             return Ok(out);
         }
-        if let (Some((_, head)), Some(mut entry)) = (active, current) {
-            entry.status = EntryStatus::Deleted;
-            let head = Head {
-                entry,
-                memory_version: None,
-                ..head
-            };
-            batch
-                .insert(head_key(context_id, &head.entry.id), &head)
-                .map_err(|e| AppStateError::Internal(e.to_string()))?;
+        match (active, current) {
+            (Some((_, head)), Some(mut entry)) => {
+                entry.status = EntryStatus::Deleted;
+                let head = Head {
+                    entry,
+                    held_up_to: head.memory_version,
+                    memory_version: None,
+                    ..head
+                };
+                batch
+                    .insert(head_key(context_id, &head.entry.id), &head)
+                    .map_err(|e| AppStateError::Internal(e.to_string()))?;
+            }
+            (Some((_, head)), None) => Self::stage_drift_withdrawal(&mut batch, &head, true)
+                .map_err(|e| AppStateError::Internal(format!("hcp one store: {e}")))?,
+            _ => {}
         }
         self.memory.apply_batch(batch).await?;
+        Ok(out)
+    }
+
+    // ---- erasure across a restore, and at boot (HCP 5.4.2) ---------------
+
+    /// Every hard-delete marker the one store holds, with its address.
+    pub async fn erased_markers(&self) -> Result<Vec<(EntryId, ErasedMarker)>, HcpError> {
+        let mut out = Vec::new();
+        for (key, raw) in self.memory.prefix_iter_raw(ERASED).await? {
+            if let Some(id) = std::str::from_utf8(&key)
+                .ok()
+                .and_then(|k| k.strip_prefix(ERASED))
+            {
+                out.push((EntryId::new(id), ErasedMarker::read(&raw)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Make a tombstone without a value of every item a marker's address
+    /// names that is still at or below the version it records (a restore of
+    /// a backup taken before the delete, or before the item became an entry,
+    /// brings the value back), and keep each marker with its address. Run by
+    /// the restore before anything reads the store, and at boot before
+    /// materializing; idempotent. Returns how many items it emptied.
+    pub async fn erase_addresses(
+        &self,
+        markers: &[(EntryId, ErasedMarker)],
+    ) -> Result<usize, HcpError> {
+        let mut emptied = 0;
+        for (id, marker) in markers {
+            let Some((ctx, key, up_to)) = marker.address() else {
+                continue;
+            };
+            let _guard = self.locks.acquire(ctx, NAMESPACE).await;
+            let mut batch = Batch::new();
+            let item = app_state::read_with_writer(&self.memory, ctx, NAMESPACE, key)
+                .await
+                .map_err(internal("item read"))?;
+            if let Some((r, _)) = item
+                && !r.deleted
+                && r.version <= up_to
+            {
+                app_state::stage_delete(&self.memory, &mut batch, ctx, NAMESPACE, key, None, None)
+                    .await
+                    .map_err(internal("tombstone"))?;
+                emptied += 1;
+            }
+            if self.item_entry(ctx, key).await?.as_ref() == Some(id) {
+                batch.remove(item_key(ctx, key));
+            }
+            self.stage_marker(&mut batch, id, marker).await?;
+            if !batch.is_empty() {
+                self.memory.apply_batch(batch).await?;
+            }
+        }
+        Ok(emptied)
+    }
+
+    /// Finish every hard delete a crash left half done, before anything is
+    /// served: the one store's copy, the `hcp_entries` copy and the item at
+    /// each marker's address (HCP 5.4.2). Idempotent; run at boot.
+    pub async fn finish_erasures(&self) -> Result<usize, HcpError> {
+        let mut done = 0;
+        for id in EntryBackend::erased_ids(self).await? {
+            // Only what is still there is written: a settled boot writes
+            // nothing.
+            if self.legacy.entry(&id).await?.is_some()
+                || !self.legacy.entry_versions(&id).await?.is_empty()
+            {
+                done += self
+                    .legacy
+                    .erase_restored(std::slice::from_ref(&id))
+                    .await?;
+            }
+            if let Some(ctx) = self.locate(&id).await? {
+                let _guard = self.locks.acquire(&ctx, NAMESPACE).await;
+                let head = self.head(&ctx, &id).await?.map(|(_, h)| h);
+                let mut batch = Batch::new();
+                self.stage_erase(&mut batch, &ctx, &id, head.as_ref())
+                    .await?;
+                self.memory.apply_batch(batch).await?;
+                done += 1;
+            }
+        }
+        done += self.erase_addresses(&self.erased_markers().await?).await?;
+        Ok(done)
+    }
+
+    // ---- the person's narrowing on vta/memory reads (design §6) ----------
+
+    /// The keys among `keys` of `ctx` whose value (and writer) a
+    /// `vta/memory` read may not carry: items that are HCP entries the person
+    /// or the asserter narrowed (`restrict-purposes`, HCP 4.2.6), read for a
+    /// purpose they do not permit. `purpose` is the VTI purpose the read was
+    /// served for (`None`: unstated), mapped to a DTG purpose IRI through the
+    /// configured `[[hcp.purposes]]` ([`dtg_purpose`]); an unstated or
+    /// unmapped purpose is withheld (fail closed). Applies whatever the
+    /// setting now says: the narrowing is the person's, on the content.
+    pub async fn withheld(
+        &self,
+        ctx: &str,
+        keys: &[&str],
+        purpose: Option<&str>,
+        configured: &[String],
+    ) -> Result<BTreeSet<String>, HcpError> {
+        let iri = purpose.and_then(|p| dtg_purpose(p, configured));
+        let mut out = BTreeSet::new();
+        for key in keys {
+            let Some(id) = self.item_entry(ctx, key).await? else {
+                continue;
+            };
+            let Some((_, head)) = self.head(ctx, &id).await? else {
+                continue;
+            };
+            let narrowed = head.entry.restricted_purposes.is_some()
+                || head.entry.write.assertion.permitted_purposes.is_some();
+            if narrowed
+                && !iri
+                    .as_deref()
+                    .is_some_and(|i| head.entry.permits_purpose(i))
+            {
+                out.insert((*key).to_owned());
+            }
+        }
         Ok(out)
     }
 
@@ -623,6 +977,40 @@ impl OneStore {
     }
 }
 
+/// The DTG purpose IRI a VTI purpose of use maps to (design §6), among the
+/// `configured` `[[hcp.purposes]]` codes: the IRI itself where the purpose is
+/// one, else the code whose name segment is the registered name in kebab case
+/// (`taskExecution` → `…/purpose/task-execution/1`). `None`: unmapped.
+#[must_use]
+pub fn dtg_purpose(vti: &str, configured: &[String]) -> Option<String> {
+    if configured.iter().any(|c| c == vti) {
+        return Some(vti.to_owned());
+    }
+    if vti.contains(':') || vti.is_empty() {
+        return None;
+    }
+    let mut kebab = String::with_capacity(vti.len() + 4);
+    for c in vti.chars() {
+        if c.is_ascii_uppercase() {
+            kebab.push('-');
+            kebab.push(c.to_ascii_lowercase());
+        } else {
+            kebab.push(c);
+        }
+    }
+    configured
+        .iter()
+        .find(|code| {
+            let mut segs = code.trim_end_matches('/').rsplit('/');
+            let last = segs.next();
+            let name = segs.next();
+            let versioned =
+                last.is_some_and(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_digit()));
+            (versioned && name == Some(kebab.as_str())) || last == Some(kebab.as_str())
+        })
+        .cloned()
+}
+
 /// Stage a new entry's head and indexes beside its item at `item_version`.
 fn stage_new(
     batch: &mut Batch,
@@ -636,6 +1024,7 @@ fn stage_new(
         key: key.to_owned(),
         entry: with_value(entry, None)?,
         memory_version: Some(item_version),
+        held_up_to: None,
     };
     batch.insert(head_key(ctx, &entry.id), &head)?;
     batch.insert_raw(item_key(ctx, key), entry.id.as_str().as_bytes().to_vec());
@@ -675,9 +1064,16 @@ impl EntryBackend for OneStore {
 
     async fn entry(&self, id: &EntryId, managed: bool) -> Result<Option<EntryRecord>, HcpError> {
         if let Some(ctx) = self.locate(id).await? {
-            return Ok(self.rendered(&ctx, id, managed).await?.map(|(_, e)| e));
+            // `managed` widens to model-inferred versions only, never to an
+            // entry out of the setting (that is `entry_for_update`'s alone).
+            let view = if managed {
+                View::AllAuthors
+            } else {
+                View::Client
+            };
+            return Ok(self.rendered(&ctx, id, view).await?.map(|(_, e)| e));
         }
-        if self.memory.get_raw(erased_key(id)).await?.is_some() {
+        if self.superseded(id).await? {
             return Ok(None);
         }
         self.legacy.entry(id).await
@@ -735,11 +1131,11 @@ impl EntryBackend for OneStore {
     async fn entry_for_update(&self, id: &EntryId) -> Result<Option<Read<EntryRecord>>, HcpError> {
         if let Some(ctx) = self.locate(id).await? {
             return Ok(self
-                .rendered(&ctx, id, true)
+                .rendered(&ctx, id, View::Managed)
                 .await?
                 .map(|(raw, e)| Read::from_parts(raw, e)));
         }
-        if self.memory.get_raw(erased_key(id)).await?.is_some() {
+        if self.superseded(id).await? {
             return Ok(None);
         }
         self.legacy.entry_for_update(id).await
@@ -765,7 +1161,15 @@ impl EntryBackend for OneStore {
         let head = if new.status == EntryStatus::Deleted && head.memory_version.is_some() {
             // A withdrawal (design §3.4): the item becomes a tombstone and the
             // content, as read, moves into the sidecar.
-            if self.item_entry(&ctx, &head.key).await?.as_ref() == Some(id) {
+            let item_version =
+                app_state::read_with_writer(&self.memory, &ctx, NAMESPACE, &head.key)
+                    .await
+                    .map_err(internal("item read"))?
+                    .filter(|(r, _)| !r.deleted)
+                    .map(|(r, _)| r.version);
+            if self.item_entry(&ctx, &head.key).await?.as_ref() == Some(id)
+                && item_version == head.memory_version
+            {
                 app_state::stage_delete(
                     &self.memory,
                     &mut batch,
@@ -780,6 +1184,7 @@ impl EntryBackend for OneStore {
             }
             Head {
                 entry: new.clone(),
+                held_up_to: head.memory_version,
                 memory_version: None,
                 ..head
             }
@@ -857,12 +1262,12 @@ impl EntryBackend for OneStore {
         version: u64,
     ) -> Result<Option<EntryRecord>, HcpError> {
         let Some(ctx) = self.locate(id).await? else {
-            if self.memory.get_raw(erased_key(id)).await?.is_some() {
+            if self.superseded(id).await? {
                 return Ok(None);
             }
             return self.legacy.entry_version(id, version).await;
         };
-        let Some((_, current)) = self.rendered(&ctx, id, true).await? else {
+        let Some((_, current)) = self.rendered(&ctx, id, View::AllAuthors).await? else {
             return Ok(None);
         };
         let found = if current.version.get() == version {
@@ -877,11 +1282,16 @@ impl EntryBackend for OneStore {
 
     async fn entry_versions(&self, id: &EntryId) -> Result<Vec<EntryRecord>, HcpError> {
         let Some(ctx) = self.locate(id).await? else {
-            if self.memory.get_raw(erased_key(id)).await?.is_some() {
+            if self.superseded(id).await? {
                 return Ok(Vec::new());
             }
             return self.legacy.entry_versions(id).await;
         };
+        // Only for an entry a client read could reach: erased or out of the
+        // setting, none.
+        if self.rendered(&ctx, id, View::AllAuthors).await?.is_none() {
+            return Ok(Vec::new());
+        }
         let prefix = version_prefix(&ctx, id);
         let mut all: Vec<EntryRecord> = Vec::new();
         for (_, raw) in self.memory.prefix_iter_raw(prefix.clone()).await? {
@@ -947,7 +1357,9 @@ impl EntryBackend for OneStore {
         for id in ids {
             let Some(ctx) = self.locate(id).await? else {
                 if self.memory.get_raw(erased_key(id)).await?.is_none() {
-                    self.memory.insert(erased_key(id), &Utc::now()).await?;
+                    self.memory
+                        .insert(erased_key(id), &ErasedMarker::now())
+                        .await?;
                 }
                 continue;
             };
@@ -972,6 +1384,7 @@ impl EntryBackend for OneStore {
                     let head: Head = decode(&prefix, &raw)?;
                     if !Self::in_setting(setting.as_ref(), &head)
                         || (!managed && hidden(&head.entry))
+                        || self.is_erased(&head.entry.id).await?
                     {
                         continue;
                     }
@@ -983,7 +1396,7 @@ impl EntryBackend for OneStore {
         }
         for e in self.legacy.entries().await? {
             if self.memory.get_raw(id_key(&e.id)).await?.is_none()
-                && self.memory.get_raw(erased_key(&e.id)).await?.is_none()
+                && !self.superseded(&e.id).await?
             {
                 out.push(e);
             }
@@ -1226,5 +1639,310 @@ mod tests {
                 "{prefix}"
             );
         }
+    }
+
+    const TASK: &str = "https://registry.trustoverip.org/dtg/purpose/task-execution/1";
+    const PERSONAL: &str = "https://registry.trustoverip.org/dtg/purpose/personalisation/1";
+
+    async fn item(one: &OneStore, key: &str) -> vta_sdk::protocols::app_state::AppStateRecord {
+        app_state::read_with_writer(&one.memory, "general", NAMESPACE, key)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+    }
+
+    /// Review finding 1 (design §6, §10 item 21): the person's narrowing
+    /// binds `vta/memory` reads: an item that is a narrowed entry is withheld
+    /// from a read whose purpose maps to no permitted IRI, an unstated or
+    /// unmapped purpose included; an unnarrowed item never is.
+    #[tokio::test]
+    async fn the_persons_narrowing_withholds_memory_reads_for_other_purposes() {
+        assert_eq!(
+            dtg_purpose("taskExecution", &[TASK.into(), PERSONAL.into()]).as_deref(),
+            Some(TASK)
+        );
+        assert_eq!(
+            dtg_purpose(PERSONAL, &[PERSONAL.into()]).as_deref(),
+            Some(PERSONAL)
+        );
+        assert_eq!(dtg_purpose("analytics", &[TASK.into()]), None);
+        assert_eq!(dtg_purpose("https://other/purpose/1", &[TASK.into()]), None);
+
+        let (_d, stores, one) = fixture();
+        set(&stores, &[("pref/", "preferences")], &[]).await;
+        one.memory_put(
+            "general",
+            "pref/seat",
+            "Window",
+            None,
+            &writer(PERSON, true),
+        )
+        .await
+        .unwrap();
+        one.memory_put("general", "pref/open", "Aisle", None, &writer(PERSON, true))
+            .await
+            .unwrap();
+        let id = one
+            .item_entry("general", "pref/seat")
+            .await
+            .unwrap()
+            .unwrap();
+        let read = stores.entry_for_update(&id).await.unwrap().unwrap();
+        let mut narrowed = read.record.clone();
+        narrowed.restricted_purposes = Some(vec![TASK.into()]);
+        assert!(stores.replace_entry(&read, &narrowed).await.unwrap());
+
+        let configured = [TASK.to_owned(), PERSONAL.to_owned()];
+        let keys = ["pref/seat", "pref/open", "plain"];
+        let w = |p: Option<&'static str>| {
+            let one = one.clone();
+            let configured = configured.clone();
+            async move {
+                one.withheld("general", &keys, p, &configured)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(w(Some("taskExecution")).await.is_empty(), "permitted");
+        assert!(w(Some(TASK)).await.is_empty(), "the IRI itself");
+        let seat = BTreeSet::from(["pref/seat".to_owned()]);
+        assert_eq!(w(Some("personalisation")).await, seat, "not permitted");
+        assert_eq!(w(Some("analytics")).await, seat, "unmapped: fail closed");
+        assert_eq!(w(None).await, seat, "unstated: fail closed");
+        // Still binding once the context leaves the setting.
+        stores
+            .put_context_sources(&ContextSourcesRecord {
+                sources: vec![],
+                set_by: PERSON.into(),
+                set_at: Utc::now(),
+                request: None,
+            })
+            .await
+            .ok();
+        assert_eq!(w(Some("personalisation")).await, seat);
+    }
+
+    /// Review finding 4: a put into a context that is not a source never asks
+    /// who wrote it; an item that is an entry keeps its sidecar whatever the
+    /// setting now says; an item written past the sidecar (before this
+    /// release) is withdrawn cleanly by the next write, not stuck behind
+    /// "item drift"; and the Management Client can still reach (and erase)
+    /// an entry the setting no longer covers, or one that drifted.
+    #[tokio::test]
+    async fn a_write_is_judged_under_the_lock_and_no_entry_is_left_stuck() {
+        let (_d, stores, one) = fixture();
+        one.memory_put_with("elsewhere", "k", "v", None, AGENT, || async {
+            panic!("no entry here: the writer is never resolved")
+        })
+        .await
+        .unwrap();
+        assert!(one.memory.prefix_keys(HEAD).await.unwrap().is_empty());
+
+        set(&stores, &[("pref/", "preferences")], &[]).await;
+        one.memory_put("general", "pref/a", "one", None, &writer(PERSON, true))
+            .await
+            .unwrap();
+        let id = one.item_entry("general", "pref/a").await.unwrap().unwrap();
+        // Out of the setting: the sidecar still follows the item.
+        set(&stores, &[], &["pref/"]).await;
+        one.memory_put("general", "pref/a", "two", None, &writer(PERSON, true))
+            .await
+            .unwrap();
+        assert!(stores.entry_managed(&id).await.unwrap().is_none(), "hidden");
+        let read = stores
+            .entry_for_update(&id)
+            .await
+            .unwrap()
+            .expect("managed reach");
+        assert_eq!(read.record.version.get(), 2);
+        assert_eq!(
+            serde_json::to_value(&read.record.write.content.value).unwrap(),
+            json!("two")
+        );
+        set(&stores, &[("pref/", "preferences")], &[]).await;
+
+        // A write past the sidecar, as an older release could leave one.
+        crate::operations::memory::put_by(
+            &one.memory,
+            &NamespaceLocks::default(),
+            "general",
+            "pref/a",
+            "drifted",
+            None,
+            AGENT,
+        )
+        .await
+        .unwrap();
+        assert!(stores.entry(&id).await.unwrap().is_none(), "not served");
+        assert!(
+            stores.entry_for_update(&id).await.unwrap().is_some(),
+            "reachable"
+        );
+        one.memory_put("general", "pref/a", "three", None, &writer(PERSON, true))
+            .await
+            .expect("no longer stuck");
+        let old = stores.entry_for_update(&id).await.unwrap().unwrap();
+        assert_eq!(old.record.status, EntryStatus::Deleted, "withdrawn cleanly");
+        assert_eq!(
+            stores.entry_versions(&id).await.unwrap().len(),
+            1,
+            "versions kept"
+        );
+        let new = one.item_entry("general", "pref/a").await.unwrap().unwrap();
+        assert_ne!(new, id, "the write is a new entry");
+        let three = stores.entry(&new).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(&three.write.content.value).unwrap(),
+            json!("three")
+        );
+        // The old one can still be erased, and erasing it leaves the new.
+        assert!(stores.hard_delete_entry(&old).await.unwrap());
+        assert_eq!(item(&one, "pref/a").await.value, Some(json!("three")));
+
+        // A delete of a drifted item withdraws it too.
+        crate::operations::memory::put_by(
+            &one.memory,
+            &NamespaceLocks::default(),
+            "general",
+            "pref/a",
+            "again",
+            None,
+            AGENT,
+        )
+        .await
+        .unwrap();
+        one.memory_delete("general", "pref/a", None, PERSON)
+            .await
+            .unwrap();
+        let gone = stores.entry_for_update(&new).await.unwrap().unwrap();
+        assert_eq!(gone.record.status, EntryStatus::Deleted);
+        assert!(one.item_entry("general", "pref/a").await.unwrap().is_none());
+    }
+
+    /// Review finding 3: the hard-delete marker records where the content
+    /// lived, and a restore of a backup taken before the item became an
+    /// entry (or before the delete) empties that item before anything can
+    /// materialize it again; a later write at a higher version is kept.
+    #[tokio::test]
+    async fn a_restore_empties_the_erased_address_before_materializing() {
+        let (_d, stores, one) = fixture();
+        let locks = NamespaceLocks::default();
+        crate::operations::memory::put_by(
+            &one.memory,
+            &locks,
+            "general",
+            "seat",
+            "Window",
+            None,
+            PERSON,
+        )
+        .await
+        .unwrap();
+        set(&stores, &[], &[]).await;
+        assert_eq!(one.materialize(Some(PERSON), "urn:x:s").await.unwrap(), 1);
+        let id = one.item_entry("general", "seat").await.unwrap().unwrap();
+        let read = stores.entry_for_update(&id).await.unwrap().unwrap();
+        assert!(stores.hard_delete_entry(&read).await.unwrap());
+        let markers = one.erased_markers().await.unwrap();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].1.address(), Some(("general", "seat", 1)));
+
+        // The restored store: the backup held the item, not yet an entry.
+        let (_d2, stores2, two) = fixture();
+        crate::operations::memory::put_by(
+            &two.memory,
+            &locks,
+            "general",
+            "seat",
+            "Window",
+            None,
+            PERSON,
+        )
+        .await
+        .unwrap();
+        crate::operations::memory::put_by(
+            &two.memory,
+            &locks,
+            "general",
+            "later",
+            "x",
+            None,
+            PERSON,
+        )
+        .await
+        .unwrap();
+        assert_eq!(two.erase_addresses(&markers).await.unwrap(), 1);
+        let emptied = item(&two, "seat").await;
+        assert!(emptied.deleted && emptied.value.is_none());
+        set(&stores2, &[], &[]).await;
+        assert_eq!(
+            two.materialize(Some(PERSON), "urn:x:s").await.unwrap(),
+            1,
+            "only `later`"
+        );
+        assert!(
+            two.is_erased(&id).await.unwrap(),
+            "the marker is kept, with its address"
+        );
+        assert_eq!(two.erased_markers().await.unwrap()[0].1, markers[0].1);
+
+        // A write after the delete is newer than the address: kept.
+        let (_d3, _s3, three) = fixture();
+        for v in ["a", "b"] {
+            crate::operations::memory::put_by(
+                &three.memory,
+                &locks,
+                "general",
+                "seat",
+                v,
+                None,
+                PERSON,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(three.erase_addresses(&markers).await.unwrap(), 0);
+        assert_eq!(item(&three, "seat").await.value, Some(json!("b")));
+    }
+
+    /// Review findings 2 and 5: a copy erased in `hcp_entries` is never
+    /// served from the one store, and the boot pass finishes a hard delete a
+    /// crash left half done in either store.
+    #[tokio::test]
+    async fn the_boot_pass_finishes_a_half_done_hard_delete() {
+        let (_d, stores, one) = fixture();
+        set(&stores, &[], &[]).await;
+        // The one store erased, the crash before `hcp_entries`.
+        let old = person_entry("preferences", "Old");
+        let legacy = stores.without_entry_backend();
+        assert!(legacy.insert_entry(&old).await.unwrap());
+        one.memory
+            .insert(erased_key(&old.id), &ErasedMarker::now())
+            .await
+            .unwrap();
+        assert!(stores.entry_managed(&old.id).await.unwrap().is_none());
+        // The other order: erased in `hcp_entries`, still in the one store.
+        let rec = person_entry("preferences", "New");
+        assert!(stores.insert_entry(&rec).await.unwrap());
+        assert!(legacy.insert_entry(&rec).await.unwrap());
+        legacy
+            .erase_restored(std::slice::from_ref(&rec.id))
+            .await
+            .unwrap();
+        assert!(
+            stores.entry(&rec.id).await.unwrap().is_none(),
+            "erased anywhere: not served"
+        );
+        assert!(stores.entries_managed().await.unwrap().is_empty());
+
+        assert_eq!(one.finish_erasures().await.unwrap(), 2);
+        assert!(legacy.entry(&old.id).await.unwrap().is_none());
+        assert!(one.locate(&rec.id).await.unwrap().is_none());
+        assert_eq!(
+            one.finish_erasures().await.unwrap(),
+            0,
+            "a settled boot writes nothing"
+        );
     }
 }

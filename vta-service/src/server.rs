@@ -1540,6 +1540,13 @@ pub async fn run_with(
             }
         }
 
+        // The HCP one store before anything is served (hcp-memory-one-store.md
+        // §9): half-done hard deletes finished, then source items written
+        // before it become entries, so the first request reads a settled
+        // store. Idempotent; a failure is logged and retried next boot.
+        #[cfg(feature = "hcp")]
+        crate::trust_tasks::hcp::boot_one_store(&app_state).await;
+
         // VTI-VTA-051: a restore is recorded in the audit trail — by the first
         // boot with a sink, since the trail is part of what the restore replaced.
         // Retried on every boot until it lands.
@@ -1620,10 +1627,6 @@ pub async fn run_with(
             let state = app_state.clone();
             let mut stop = shutdown_rx.clone();
             tokio::spawn(async move {
-                // The one store: source items written before it, or while
-                // a set raced a write, become entries (hcp-memory-one-store.md
-                // §9 phase 2). Idempotent; off the startup path.
-                crate::trust_tasks::hcp::materialize_sources(&state).await;
                 tokio::select! {
                     _ = stop.changed() => {}
                     _ = crate::operations::hcp::sweep_loop(state) => {}
