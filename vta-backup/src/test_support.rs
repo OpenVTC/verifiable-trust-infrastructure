@@ -31,7 +31,8 @@ pub async fn open_test_store() -> TestStore {
     let store = Store::open(&StoreConfig {
         data_dir: data_dir.clone(),
     })
-    .expect("open store");
+    .expect("open store")
+    .with_layouts(vta_keyspaces::layouts::LAYOUTS);
     TestStore {
         keys_ks: store.keyspace(vta_keyspaces::KEYS).expect("keys ks"),
         _dir: dir,

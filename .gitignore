@@ -3,8 +3,13 @@ target/
 # for git — but release-plz copies the worktree honouring these rules, and
 # excluding `.git` made the copy "not a git repository" (#941).
 **data/
+# A real config.toml can carry secrets (a JWT key, an inlined seed), so every
+# one is ignored. The only exception is the Nitro image's baked config, which
+# Dockerfile.nitro COPYs and which holds placeholders only — named exactly,
+# not by a deploy/** wildcard that would let a live config under deploy/<env>/
+# be staged (SEC-4254). Track any other template as *.example.
 **config.toml
-!deploy/**/config.toml
+!/deploy/nitro/config.toml
 **.jsonl
 **.vtabak
 **.vtcbak

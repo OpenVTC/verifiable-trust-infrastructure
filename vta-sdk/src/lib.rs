@@ -90,6 +90,9 @@ pub mod error;
 pub use vti_specs as specs;
 pub mod hex;
 pub mod rate_limit;
+// Escapes control/format characters and bounds length before untrusted text
+// is printed or logged. Pure, so unconditional.
+pub mod untrusted_text;
 // Pure, dependency-light validators shared with clients so they apply the
 // VTA's canonical context-path / identifier rules without mirroring them.
 pub mod acl;
@@ -124,6 +127,14 @@ pub mod context_policy;
 pub mod context_provision;
 pub mod contexts;
 pub mod credentials;
+/// The Data Integrity cryptosuites a VTI verifier accepts.
+#[cfg(any(
+    feature = "proof-verify",
+    feature = "client",
+    feature = "provision-integration",
+    feature = "vp"
+))]
+pub mod data_integrity_suites;
 pub mod did_key;
 /// Forcing a fresh resolution of a DID a verification failed against — see
 /// the module docs.

@@ -511,7 +511,8 @@ mod tests {
             let store = Store::open(&vti_common::config::StoreConfig {
                 data_dir: dir.path().into(),
             })
-            .unwrap();
+            .unwrap()
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
             (dir, store)
         };
         let source_seed = [0x11u8; 32];
@@ -678,7 +679,8 @@ mod tests {
             let store = Store::open(&vti_common::config::StoreConfig {
                 data_dir: dir.path().into(),
             })
-            .unwrap();
+            .unwrap()
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
             (dir, store)
         };
         let seed = [0x44u8; 32];
@@ -774,7 +776,8 @@ mod tests {
         let store = Store::open(&vti_common::config::StoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let seed = [0x33u8; 32];
         let target = BackupTarget {
             store: &store,

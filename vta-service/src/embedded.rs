@@ -88,7 +88,8 @@ impl EmbeddedVta {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(AppError::Io)?;
         let rest_addr = listener.local_addr().map_err(AppError::Io)?;
 
-        let store = Store::open_with(&config.store, &config.fjall)?;
+        let store = Store::open_with(&config.store, &config.fjall)?
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let seed_store: Arc<dyn SeedStore> = match seed_store {
             Some(s) => s,
             None => Arc::from(create_seed_store(&config)?),

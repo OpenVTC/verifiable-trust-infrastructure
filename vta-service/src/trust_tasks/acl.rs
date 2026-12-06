@@ -588,11 +588,16 @@ pub(super) async fn handle_swap_key(
         }
     };
 
-    match operations::acl::swap_acl(
+    // The declared newSubject must be the VP holder the operation verifies
+    // (defence-in-depth over the proof). Checked inside the operation, before
+    // the entry moves: checked here after it returned, a mismatch was refused
+    // with the rotation already committed (VTI-B098).
+    match operations::acl::swap_acl_to(
         &state.acl_ks,
         &state.audit_sink,
         auth,
         &link_proof,
+        Some(&req.new_subject),
         did_resolver,
         &vta_did,
         TRANSPORT_TRUST_TASK,
@@ -600,19 +605,6 @@ pub(super) async fn handle_swap_key(
     .await
     {
         Ok(result) => {
-            // Cross-check the declared newSubject matches the VP holder the
-            // operation actually verified (defence-in-depth over the proof).
-            if req.new_subject != result.did {
-                return reject_with(
-                    &doc,
-                    RejectReason::MalformedRequest {
-                        reason: format!(
-                            "acl/swap-key: newSubject {} does not match verified VP holder {}",
-                            req.new_subject, result.did
-                        ),
-                    },
-                );
-            }
             // A key rotation carries the subject's collection claims
             // (VTI-NTF-084, VTI-CLT-025).
             if let Err(e) = crate::operations::collection::carry_claims(

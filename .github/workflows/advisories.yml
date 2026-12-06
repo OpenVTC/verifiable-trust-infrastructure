@@ -61,7 +61,7 @@ jobs:
 
       # The same release of cargo-deny as ci.yml's cargo-deny-action (0.20),
       # installed checksummed; the workflow runs no build, only the scan.
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-deny@0.20.2
 

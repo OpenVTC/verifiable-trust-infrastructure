@@ -144,6 +144,125 @@ fn decrypt_value(
         })
 }
 
+/// Format magic for a value that also carries its logical key: the format a
+/// store that hides its keys writes ([`super::key_layout`]).
+const MAGIC_V2: &[u8; 4] = b"VAE2";
+
+/// Encrypt a value **and its logical key** for a store that hides its keys.
+///
+/// ```text
+/// [4-byte magic "VAE2"][12-byte nonce][AES-256-GCM(len(logical) u32 ‖ logical ‖ value) + tag]
+/// ```
+///
+/// The AAD binds the **on-disk** (tokenised) key, exactly as `VAE1` binds the
+/// key it is stored at, so a value moved to another token fails to open. The
+/// logical key travels inside the ciphertext, so a scan can give callers back
+/// the keys they wrote without the store keeping a token ↔ key map.
+pub fn encrypt_value_v2(
+    enc_key: &[u8; 32],
+    keyspace: &str,
+    disk_key: &[u8],
+    logical_key: &[u8],
+    value: &[u8],
+) -> Result<Vec<u8>, AppError> {
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead, aead::Payload};
+
+    let len = u32::try_from(logical_key.len())
+        .map_err(|_| AppError::Internal("store key longer than 4 GiB".into()))?;
+    let mut plaintext =
+        zeroize::Zeroizing::new(Vec::with_capacity(4 + logical_key.len() + value.len()));
+    plaintext.extend_from_slice(&len.to_be_bytes());
+    plaintext.extend_from_slice(logical_key);
+    plaintext.extend_from_slice(value);
+
+    let cipher = Aes256Gcm::new_from_slice(enc_key)
+        .map_err(|e| AppError::Internal(format!("AES key error: {e}")))?;
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rand::fill(&mut nonce_bytes);
+    let nonce: &Nonce<_> = (&nonce_bytes).into();
+    let aad = build_aad(keyspace, disk_key);
+    let ciphertext = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: &plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|e| AppError::Internal(format!("AES-GCM encryption failed: {e}")))?;
+
+    let mut output = Vec::with_capacity(MAGIC_V2.len() + NONCE_LEN + ciphertext.len());
+    output.extend_from_slice(MAGIC_V2);
+    output.extend_from_slice(&nonce_bytes);
+    output.extend_from_slice(&ciphertext);
+    Ok(output)
+}
+
+/// True if `data` is in the `VAE2` format (a format check only).
+pub(crate) fn is_v2_encrypted(data: &[u8]) -> bool {
+    data.len() >= MAGIC_V2.len() && &data[..MAGIC_V2.len()] == MAGIC_V2
+}
+
+/// Open a `VAE2` value stored at `disk_key`: its logical key and its value.
+/// Only `VAE2` is accepted — a store that hides its keys never reads `VAE1`,
+/// so no downgrade path exists.
+pub fn decrypt_value_v2(
+    enc_key: &[u8; 32],
+    keyspace: &str,
+    disk_key: &[u8],
+    data: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), AppError> {
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead, aead::Payload};
+
+    if !is_v2_encrypted(data) {
+        return Err(AppError::Internal(
+            "value in a key-hiding keyspace is not in the VAE2 format; the store \
+             has not been migrated, or the row was written by another build"
+                .into(),
+        ));
+    }
+    let body = &data[MAGIC_V2.len()..];
+    if body.len() < NONCE_LEN + TAG_LEN {
+        return Err(AppError::Internal(
+            "encrypted value too short (missing nonce or auth tag)".into(),
+        ));
+    }
+    let cipher = Aes256Gcm::new_from_slice(enc_key)
+        .map_err(|e| AppError::Internal(format!("AES key error: {e}")))?;
+    let nonce = Nonce::try_from(&body[..NONCE_LEN])
+        .map_err(|_| AppError::Internal("stored nonce is not NONCE_LEN bytes".into()))?;
+    let aad = build_aad(keyspace, disk_key);
+    let mut plaintext = cipher
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: &body[NONCE_LEN..],
+                aad: &aad,
+            },
+        )
+        .map_err(|e| {
+            AppError::Internal(format!(
+                "AES-GCM decryption failed (corrupt data, wrong key, or value \
+                 moved to a different keyspace/key): {e}"
+            ))
+        })?;
+    let malformed = || AppError::Internal("VAE2 plaintext is malformed".into());
+    let len_bytes: [u8; 4] = plaintext
+        .get(..4)
+        .ok_or_else(malformed)?
+        .try_into()
+        .map_err(|_| malformed())?;
+    let len = u32::from_be_bytes(len_bytes) as usize;
+    let end = 4usize
+        .checked_add(len)
+        .filter(|&e| e <= plaintext.len())
+        .ok_or_else(malformed)?;
+    let logical = plaintext[4..end].to_vec();
+    let value = plaintext.split_off(end);
+    zeroize::Zeroize::zeroize(&mut plaintext);
+    Ok((logical, value))
+}
+
 /// Decrypt bytes if an encryption key is provided, otherwise return a copy.
 /// `keyspace` and `store_key` identify the value's location for AAD
 /// verification.
@@ -216,5 +335,30 @@ mod tests {
         let data = b"plain";
         let out = maybe_decrypt_bytes(None, "acl", b"k", data).unwrap();
         assert_eq!(out, data);
+    }
+
+    #[test]
+    fn v2_round_trips_the_logical_key_and_value() {
+        let ct = encrypt_value_v2(&KEY, "acl", b"acl:TOKEN", b"acl:did:key:zX", b"row").unwrap();
+        assert!(is_v2_encrypted(&ct) && !is_v1_encrypted(&ct));
+        let (key, value) = decrypt_value_v2(&KEY, "acl", b"acl:TOKEN", &ct).unwrap();
+        assert_eq!(key, b"acl:did:key:zX");
+        assert_eq!(value, b"row");
+    }
+
+    #[test]
+    fn v2_is_bound_to_its_disk_key_and_keyspace() {
+        let ct = encrypt_value_v2(&KEY, "acl", b"acl:A", b"acl:did:a", b"row").unwrap();
+        assert!(decrypt_value_v2(&KEY, "acl", b"acl:B", &ct).is_err());
+        assert!(decrypt_value_v2(&KEY, "keys", b"acl:A", &ct).is_err());
+        assert!(decrypt_value_v2(&[9u8; 32], "acl", b"acl:A", &ct).is_err());
+    }
+
+    #[test]
+    fn v2_and_v1_do_not_open_as_each_other() {
+        let v1 = encrypt_value(&KEY, "acl", b"k", b"v").unwrap();
+        assert!(decrypt_value_v2(&KEY, "acl", b"k", &v1).is_err());
+        let v2 = encrypt_value_v2(&KEY, "acl", b"k", b"k", b"v").unwrap();
+        assert!(decrypt_value(&KEY, "acl", b"k", &v2).is_err());
     }
 }

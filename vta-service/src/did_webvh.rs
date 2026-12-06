@@ -40,7 +40,7 @@ pub async fn run_create_did_webvh(
     args: CreateDidWebvhArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::load(args.config_path)?;
-    let store = Store::open(&config.store)?;
+    let store = Store::open(&config.store)?.with_layouts(crate::keyspaces::layouts::LAYOUTS);
     let keys_ks = store.keyspace(crate::keyspaces::KEYS)?;
     let imported_ks = store.keyspace(crate::keyspaces::IMPORTED_SECRETS)?;
     let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS)?;
@@ -505,7 +505,9 @@ mod tests {
         // Bootstrap the seed generation record (the bytes live in the
         // config-seed backend); record generation 0 as active.
         let config = AppConfig::load(Some(config_path.clone())).expect("load config");
-        let store = Store::open(&config.store).expect("open store");
+        let store = Store::open(&config.store)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
         let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
 
@@ -548,7 +550,9 @@ mod tests {
         run_create_did_webvh(args).await.expect("create-did-webvh");
 
         // Reopen the store and assert the side effects.
-        let store = Store::open(&config.store).expect("reopen store");
+        let store = Store::open(&config.store)
+            .expect("reopen store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let webvh_ks = store.keyspace(crate::keyspaces::WEBVH).unwrap();
         let acl_ks = store.keyspace(crate::keyspaces::ACL).unwrap();
 
@@ -605,7 +609,9 @@ mod tests {
         .unwrap();
 
         let config = AppConfig::load(Some(config_path.clone())).expect("load config");
-        let store = Store::open(&config.store).expect("open store");
+        let store = Store::open(&config.store)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
         let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
 
@@ -686,7 +692,9 @@ mod tests {
         .unwrap();
 
         let config = AppConfig::load(Some(config_path.clone())).expect("load config");
-        let store = Store::open(&config.store).expect("open store");
+        let store = Store::open(&config.store)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
         let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
 
@@ -779,7 +787,9 @@ mod tests {
             .expect("DID doc must have an Ed25519 key");
 
         // Fetch the same key from the store (same path the VTA REST would use)
-        let store = Store::open(&config.store).expect("reopen store");
+        let store = Store::open(&config.store)
+            .expect("reopen store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
         let imported_ks = store.keyspace(crate::keyspaces::IMPORTED_SECRETS).unwrap();
         let audit_ks = store.keyspace(crate::keyspaces::AUDIT).unwrap();
@@ -877,7 +887,9 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let (config, _config_path) = setup_seeded_store(&dir, None).await;
 
-        let store = Store::open(&config.store).expect("open store");
+        let store = Store::open(&config.store)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
         let imported_ks = store.keyspace(crate::keyspaces::IMPORTED_SECRETS).unwrap();
         let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
@@ -1102,7 +1114,9 @@ mod tests {
         String,
     ) {
         let (config, _config_path) = setup_seeded_store(dir, None).await;
-        let store = Store::open(&config.store).expect("open store");
+        let store = Store::open(&config.store)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let did_templates_ks = store.keyspace(crate::keyspaces::DID_TEMPLATES).unwrap();
         let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
 
@@ -1346,7 +1360,9 @@ mod tests {
     async fn a_primary_slot_with_no_classical_fallback_is_refused_with_guidance() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let (config, _config_path) = setup_seeded_store(&dir, None).await;
-        let store = Store::open(&config.store).expect("open store");
+        let store = Store::open(&config.store)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let did_templates_ks = store.keyspace(crate::keyspaces::DID_TEMPLATES).unwrap();
 
         let template = pqc_template("pq-only", vec!["mldsa44"]);

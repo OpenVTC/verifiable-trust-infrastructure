@@ -124,6 +124,12 @@ async fn signed_response(payload: Value) -> Value {
     .await
 }
 
+/// A `trust-task-error` document carrying `payload`, signed as the mock VTA —
+/// a client verifies a refusal as it verifies a result (SEC-4254 VTI-B053).
+async fn signed_refusal(payload: Value) -> Value {
+    signed_response_typed("https://trusttasks.org/spec/trust-task-error/0.5", payload).await
+}
+
 /// [`signed_response`], keeping the caller's own response type.
 async fn signed_response_typed(type_uri: &str, payload: Value) -> Value {
     let (vta_did, vta_priv) = test_vta_key();
@@ -2262,12 +2268,15 @@ async fn shutdown_is_noop_for_rest() {
 /// refuses `invalidBatch` a batch whose `uploadId` no operation needs (as
 /// `vta_external::batch::check_batch` does, Conformance item 4), and
 /// `responseTooLarge` one of more than `fits` operations — naming `fits` as
-/// `maxOperations` when `names_max`. Every request's size and whether it
+/// `maxOperations` when mounted with `names_max`. Every request's size and whether it
 /// carried `uploadId` is recorded.
 struct PresignVta {
     fits: usize,
-    names_max: bool,
     ok: Value,
+    /// The signed `invalidBatch` refusal.
+    invalid_batch: Value,
+    /// The signed `responseTooLarge` refusal (naming `fits` when mounted with `names_max`).
+    too_large: Value,
     asked: std::sync::Arc<std::sync::Mutex<Vec<(usize, bool)>>>,
 }
 
@@ -2278,14 +2287,7 @@ impl wiremock::Respond for PresignVta {
         let ops = presign["requests"].as_array().unwrap();
         let has_upload_id = presign.get("uploadId").is_some();
         self.asked.lock().unwrap().push((ops.len(), has_upload_id));
-        let refuse = |code: &str, details: Value| {
-            ResponseTemplate::new(422).set_body_json(json!({
-                "id": "urn:uuid:00000000-0000-4000-8000-000000000001",
-                "type": "https://trusttasks.org/spec/trust-task-error/0.5",
-                "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                "payload": { "code": code, "message": "no", "retryable": false, "details": details },
-            }))
-        };
+        let refuse = |doc: &Value| ResponseTemplate::new(422).set_body_json(doc.clone());
         let needs = ops.iter().any(|op| {
             matches!(
                 op["operation"].as_str(),
@@ -2293,15 +2295,10 @@ impl wiremock::Respond for PresignVta {
             )
         });
         if has_upload_id != needs {
-            return refuse("external/credentials/issue:invalidBatch", json!({}));
+            return refuse(&self.invalid_batch);
         }
         if ops.len() > self.fits {
-            let details = if self.names_max {
-                json!({ "maxOperations": self.fits })
-            } else {
-                json!({})
-            };
-            return refuse("external/credentials/issue:responseTooLarge", details);
+            return refuse(&self.too_large);
         }
         ResponseTemplate::new(200).set_body_json(self.ok.clone())
     }
@@ -2322,13 +2319,29 @@ async fn mount_presign_vta(
         "presign": { "prefix": "rooms/x/", "objectKey": "o", "requests": [{ "operation": "head" }] },
     }))
     .await;
+    let refusal = |code: &'static str, details: Value| {
+        signed_refusal(
+            json!({ "code": code, "message": "no", "retryable": false, "details": details }),
+        )
+    };
+    let invalid_batch = refusal("external/credentials/issue:invalidBatch", json!({})).await;
+    let too_large = refusal(
+        "external/credentials/issue:responseTooLarge",
+        if names_max {
+            json!({ "maxOperations": fits })
+        } else {
+            json!({})
+        },
+    )
+    .await;
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     Mock::given(method("POST"))
         .and(path("/trust-tasks"))
         .and(auth_match())
         .respond_with(PresignVta {
+            invalid_batch,
+            too_large,
             fits,
-            names_max,
             ok,
             asked: asked.clone(),
         })
@@ -2446,16 +2459,16 @@ async fn mount_unsupported(
     Mock::given(method("POST"))
         .and(path("/trust-tasks"))
         .and(task_type(uri))
-        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
-            "id": "urn:uuid:00000000-0000-4000-8000-000000000001",
-            "type": "https://trusttasks.org/spec/trust-task-error/0.5",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            "payload": {
-                "code": "unsupportedType",
-                "message": format!("unsupported type: {uri}"),
-                "retryable": false,
-            },
-        })))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(
+                signed_refusal(json!({
+                    "code": "unsupportedType",
+                    "message": format!("unsupported type: {uri}"),
+                    "retryable": false,
+                }))
+                .await,
+            ),
+        )
         .expect(times)
         .mount_as_scoped(server)
         .await
@@ -2638,25 +2651,23 @@ async fn an_earlier_removal_refused_is_final_and_never_falls_back() {
     let server = MockServer::start().await;
     let room = "did:webvh:example.com:rooms:northwind";
     let earlier = "did:key:z6MkEarlier";
-    let refusal = |code: &str| {
-        ResponseTemplate::new(409).set_body_json(json!({
-            "id": "urn:uuid:00000000-0000-4000-8000-000000000001",
-            "type": "https://trusttasks.org/spec/trust-task-error/0.5",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            "payload": {
+    let refusal = |code: &'static str| async move {
+        ResponseTemplate::new(409).set_body_json(
+            signed_refusal(json!({
                 "code": code,
                 "message": "an earlier removal did not take effect",
                 "retryable": true,
                 "details": { "member": earlier, "code": "permissionDenied", "listKept": true },
-            },
-        }))
+            }))
+            .await,
+        )
     };
     let _add = Mock::given(method("POST"))
         .and(path("/trust-tasks"))
         .and(task_type(
             "https://trusttasks.org/spec/rooms/owner/group/add/0.3",
         ))
-        .respond_with(refusal("rooms/owner/group/add:earlierRemovalRefused"))
+        .respond_with(refusal("rooms/owner/group/add:earlierRemovalRefused").await)
         .expect(1)
         .mount_as_scoped(&server)
         .await;
@@ -2665,7 +2676,7 @@ async fn an_earlier_removal_refused_is_final_and_never_falls_back() {
         .and(task_type(
             "https://trusttasks.org/spec/rooms/owner/group/renew/0.2",
         ))
-        .respond_with(refusal("rooms/owner/group/renew:earlierRemovalRefused"))
+        .respond_with(refusal("rooms/owner/group/renew:earlierRemovalRefused").await)
         .expect(1)
         .mount_as_scoped(&server)
         .await;

@@ -115,6 +115,12 @@ pub struct HcpConfig {
     /// 365; unset, 30. A value outside that range refuses to start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renewal_horizon_days: Option<u64>,
+    /// The most, in seconds, a VC Evidence content credential's cached
+    /// status may age before the entry resting on it is withheld from
+    /// Context Clients (`credential_status_interval`, HCP 14.7). 60 to 86400;
+    /// unset, 3600. A value outside that range refuses to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_status_interval_secs: Option<u64>,
 }
 
 /// A purpose the VTA describes, by its IRI (`[[hcp.purposes]]`).
@@ -166,6 +172,7 @@ impl Default for HcpConfig {
             management_client_removal_delay_secs: None,
             election_window_secs: None,
             renewal_horizon_days: None,
+            credential_status_interval_secs: None,
         }
     }
 }
@@ -3121,10 +3128,12 @@ mod validate_tests {
         assert!(config.hcp.management_client_removal_delay_secs.is_none());
         assert!(config.hcp.election_window_secs.is_none());
         assert!(config.hcp.renewal_horizon_days.is_none());
+        assert!(config.hcp.credential_status_interval_secs.is_none());
 
         let (config, _dir) = load(
             "[hcp]\nmanagement_client = \"did:key:z6MkKeyring\"\nmanagement_client_removal_delay_secs = 7200\n\
              election_window_secs = 600\nrenewal_horizon_days = 90\n\
+             credential_status_interval_secs = 900\n\
              purposes = [{ code = \"https://registry.trustoverip.org/dtg/purpose/task-execution/2\", description = \"Do a task\" }]\n\
              [hcp.client_operator]\nid = \"https://operator.example\"\nname = \"Operator\"\n",
         );
@@ -3142,6 +3151,7 @@ mod validate_tests {
         assert_eq!(config.hcp.management_client_removal_delay_secs, Some(7200));
         assert_eq!(config.hcp.election_window_secs, Some(600));
         assert_eq!(config.hcp.renewal_horizon_days, Some(90));
+        assert_eq!(config.hcp.credential_status_interval_secs, Some(900));
     }
 
     #[test]

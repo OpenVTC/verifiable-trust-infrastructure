@@ -134,8 +134,11 @@ pub async fn handle_challenge<B: AuthBackend>(
         // through `ChallengeIssued` rows should not find entries for
         // subjects that hold no authority. It is a warning because a run of
         // these is what identifier probing looks like.
+        //
+        // The DID is unauthenticated caller input: escaped and bounded so it
+        // cannot forge a log line or inflate the record (VTI-B144).
         tracing::warn!(
-            did = %session.did,
+            did = %vta_sdk::untrusted_text::sanitize_display_bounded(&session.did, 128),
             "auth challenge requested for a subject with no effective ACL entry — \
              answered with an unusable challenge, nothing persisted"
         );

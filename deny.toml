@@ -403,6 +403,15 @@ skip = [
   { crate = "r-efi:<6", reason = "via getrandom" },
   { crate = "wit-bindgen:<0.57", reason = "via wasip3" },
 
+  # rmcp 3.12 is on jiff 1.x; the mediator config (test harness only) is
+  # still on jiff 0.2. Drops when the mediator moves to jiff 1.
+  { crate = "jiff:<1", reason = "via affinidi-messaging-mediator-config" },
+  { crate = "jiff-core:<1", reason = "via jiff 0.2" },
+
+  # uniffi 0.33 (vta-mobile-core bindings) builds with target-lexicon 0.13;
+  # tss-esapi-sys (TPM, build only) is still on 0.12.
+  { crate = "target-lexicon:<0.13", reason = "via tss-esapi-sys" },
+
   # regorus 0.15 (vti-common's policy engine) is on jsonschema 0.60; the
   # workspace and trust-tasks-rs 0.41 are on 0.61. Drops when regorus moves.
   # `vta_sdk::schema_cache` names no jsonschema of its own (#2622): it wraps

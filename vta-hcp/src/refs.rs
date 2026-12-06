@@ -42,6 +42,9 @@ pub fn entry_id_for_write(author: &EntryAuthorRecord, document_id: &str) -> Entr
         EntryAuthorRecord::Person { admin } => format!("person\0{admin}"),
         EntryAuthorRecord::Client { client, .. } => format!("client\0{client}"),
         EntryAuthorRecord::Imported { admin, .. } => format!("import\0{admin}"),
+        EntryAuthorRecord::Memory { writer } => {
+            format!("memory\0{}", writer.as_ref().map_or("", |w| w.as_str()))
+        }
     };
     let digest = Sha256::digest(format!("vti:hcp:entry\0{who}\0{document_id}"));
     let mut bytes = [0u8; 16];

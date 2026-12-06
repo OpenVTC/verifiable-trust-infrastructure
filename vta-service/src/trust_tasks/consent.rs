@@ -30,8 +30,8 @@ use vti_common::auth::session::now_epoch;
 use vti_common::consent::{
     ApproverBinding, ConsentEffect, ConsentGrant, ConsentKind, ConsentRoute, ConsentScope,
     ConsentSubject, ConsumeConsent, consume_pending_consent, delete_consent_grant, get_approver,
-    get_consent_grant, list_approvers, list_consent_grants, new_pending_consent, store_approver,
-    store_consent_grant, store_pending_consent,
+    get_consent_grant, list_approvers, list_consent_grants, new_pending_consent,
+    peek_pending_consent, store_approver, store_consent_grant, store_pending_consent,
 };
 use vti_common::error::AppError;
 
@@ -124,6 +124,34 @@ use vti_specs::consent::{
     decision::v1_0 as decision, list::v1_1 as list, request::v1_0 as request,
     revoke::v1_0 as revoke,
 };
+
+/// The `consent.revoke` audit detail. `platform` and `agent` are caller-chosen,
+/// so they are recorded as a JSON object rather than interpolated into
+/// `key=value` text a value could extend with members of its own (VTI-B100).
+fn revoke_audit_detail(platform: &str, agent: &str) -> String {
+    serde_json::json!({ "platform": platform, "agent": agent }).to_string()
+}
+
+/// An approver is a VID (a DID): one token, no whitespace, no control or
+/// format characters. It is logged on every consent push, so a value that
+/// could split a log line is refused when it is stored (VTI-B178).
+fn check_approver_vid(approver: &str) -> Result<(), AppError> {
+    if approver
+        .chars()
+        .any(|c| c.is_whitespace() || vta_sdk::untrusted_text::is_unsafe_display_char(c))
+    {
+        return Err(AppError::Validation(
+            "approver must be a VID without whitespace or control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The `consent.approver-set` audit detail, structured for the same reason as
+/// [`revoke_audit_detail`].
+fn approver_audit_detail(platform: &str, approver: &str, route: &str) -> String {
+    serde_json::json!({ "platform": platform, "approver": approver, "route": route }).to_string()
+}
 
 /// A generated subject's members as the store's [`ConsentSubject`]. Each
 /// `consent/*` module generates its own subject type; they agree member for
@@ -535,9 +563,12 @@ pub(super) async fn handle_decision(
     };
     let now = now_epoch();
 
-    // Resolve + consume the pending request this decision answers (when echoed).
+    // Resolve the pending request this decision answers (when echoed). It is
+    // read, the issuer authorised against it, and only then consumed: consuming
+    // first let any DID that reached this handler burn another approver's
+    // pending request before the binding check refused it (VTI-B099).
     let (evidence, scope_default, context) = if let Some(challenge) = &payload.challenge {
-        match consume_pending_consent(&state.consent_ks, challenge.as_str(), now).await {
+        match peek_pending_consent(&state.consent_ks, challenge.as_str(), now).await {
             Ok(ConsumeConsent::Found(p)) => {
                 if p.subject != subject {
                     return app_error_to_reject(
@@ -589,6 +620,21 @@ pub(super) async fn handle_decision(
                         }
                         Err(e) => return app_error_to_reject(&doc, e),
                     }
+                }
+                // Authorised: spend the request. The take is atomic, so of two
+                // racing decisions one wins; the taken row must be the one just
+                // authorised against, or the decision answers nothing.
+                match consume_pending_consent(&state.consent_ks, challenge.as_str(), now).await {
+                    Ok(ConsumeConsent::Found(taken)) if *taken == *p => {}
+                    Ok(_) => {
+                        return app_error_to_reject(
+                            &doc,
+                            AppError::Validation(
+                                "consent/decision: no pending request matches the challenge".into(),
+                            ),
+                        );
+                    }
+                    Err(e) => return app_error_to_reject(&doc, e),
                 }
                 let evidence = if is_bridge {
                     "bridge-attested"
@@ -738,10 +784,7 @@ pub(super) async fn handle_revoke(
         "success",
         Some(TRANSPORT_TRUST_TASK),
         None,
-        Some(&format!(
-            "platform={} agent={}",
-            subject.platform, subject.agent
-        )),
+        Some(&revoke_audit_detail(&subject.platform, &subject.agent)),
     )
     .await
     {
@@ -823,6 +866,9 @@ pub(super) async fn handle_approver_set(
     if let Err(e) = auth.require_context(&payload.context) {
         return app_error_to_reject(&doc, e);
     }
+    if let Err(e) = check_approver_vid(&payload.approver) {
+        return app_error_to_reject(&doc, e);
+    }
     let binding = ApproverBinding {
         platform: payload.platform.to_string(),
         context: payload.context.to_string(),
@@ -830,9 +876,10 @@ pub(super) async fn handle_approver_set(
         route,
         route_hint: payload.route_hint,
     };
-    let audit_detail = format!(
-        "platform={} approver={} route={:?}",
-        binding.platform, binding.approver, binding.route
+    let audit_detail = approver_audit_detail(
+        &binding.platform,
+        &binding.approver,
+        &format!("{:?}", binding.route),
     );
     let audit_context = binding.context.clone();
     if let Err(e) = store_approver(&state.consent_approvers_ks, &binding).await {
@@ -902,6 +949,37 @@ pub(super) async fn handle_approver_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VTI-B178: an approver that could split a log line is never stored.
+    #[test]
+    fn approver_vid_with_whitespace_or_controls_is_refused() {
+        for bad in [
+            "did:key:z\nINFO forged",
+            "did:key:z x",
+            "did:key:\u{1b}[2J",
+            "did:\u{202e}x",
+        ] {
+            assert!(check_approver_vid(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_approver_vid("did:webvh:Qm123:example.com%3A8080:alice").is_ok());
+    }
+
+    /// VTI-B100: a caller-chosen value cannot add members to the audit detail.
+    #[test]
+    fn audit_detail_values_cannot_forge_extra_members() {
+        let d = revoke_audit_detail("x approver=did:example:victim", "a\nb\"c");
+        let v: Value = serde_json::from_str(&d).unwrap();
+        let obj = v.as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+        assert_eq!(obj["platform"], "x approver=did:example:victim");
+        assert_eq!(obj["agent"], "a\nb\"c");
+        assert!(!d.contains('\n'));
+
+        let d = approver_audit_detail("p\" ,\"approver\":\"evil", "did:key:z", "Push");
+        let v: Value = serde_json::from_str(&d).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 3);
+        assert_eq!(v["approver"], "did:key:z");
+    }
 
     #[test]
     fn wire_subject_parses_camelcase_and_maps() {
@@ -1018,6 +1096,97 @@ mod tests {
         assert!(v.get("routeHint").is_none());
         let list = serde_json::to_value(ApproverListResponse { approvers: vec![] }).unwrap();
         assert_eq!(list["approvers"], serde_json::json!([]));
+    }
+
+    /// VTI-B099: a DID that is not the bound approver cannot burn another
+    /// approver's pending request — its decision is refused and the request
+    /// stays live for the approver it was raised for.
+    #[tokio::test]
+    async fn unbound_issuer_cannot_consume_a_pending_consent() {
+        use crate::test_support::{build_signing_test_app_state, super_admin_claims};
+        let (state, _dir) = build_signing_test_app_state().await;
+        let subject = ConsentSubject {
+            platform: "signal".into(),
+            conversation_ref: "sig-1".into(),
+            kind: ConsentKind::Dm,
+            agent: "did:key:zAgent".into(),
+        };
+        store_approver(
+            &state.consent_approvers_ks,
+            &ApproverBinding {
+                platform: "signal".into(),
+                context: "ctx".into(),
+                approver: "did:key:zBound".into(),
+                route: None,
+                route_hint: None,
+            },
+        )
+        .await
+        .unwrap();
+        let pending = new_pending_consent(
+            subject.clone(),
+            ConsentScope::Converse,
+            "Q29uc2VudENoYWxsZW5nZQ",
+            "did:key:zBridge",
+            Some("ctx".into()),
+            600,
+        );
+        store_pending_consent(&state.consent_ks, &pending)
+            .await
+            .unwrap();
+
+        let decision_doc = || {
+            let uri: trust_tasks_rs::TypeUri = vta_sdk::trust_tasks::TASK_CONSENT_DECISION_1_0
+                .parse()
+                .unwrap();
+            TrustTask::new(
+                format!("urn:uuid:{}", Uuid::new_v4()),
+                uri,
+                serde_json::json!({
+                    "subject": {"platform":"signal","conversationRef":"sig-1","kind":"dm","agent":"did:key:zAgent"},
+                    "effect": "allow",
+                    "challenge": "Q29uc2VudENoYWxsZW5nZQ",
+                }),
+            )
+        };
+        let intruder = AuthClaims {
+            did: "did:key:zOtherApprover".into(),
+            ..super_admin_claims()
+        };
+        let out = handle_decision(&state, &intruder, decision_doc()).await;
+        assert_eq!(out.status, axum::http::StatusCode::FORBIDDEN);
+        assert!(
+            matches!(
+                vti_common::consent::peek_pending_consent(
+                    &state.consent_ks,
+                    "Q29uc2VudENoYWxsZW5nZQ",
+                    now_epoch()
+                )
+                .await
+                .unwrap(),
+                ConsumeConsent::Found(_)
+            ),
+            "the refused decision must leave the pending request in place"
+        );
+        assert!(
+            get_consent_grant(&state.consent_ks, &subject)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // The bound approver still decides it, once.
+        let bound = AuthClaims {
+            did: "did:key:zBound".into(),
+            ..super_admin_claims()
+        };
+        let out = handle_decision(&state, &bound, decision_doc()).await;
+        assert!(out.status.is_success(), "bound approver: {}", out.status);
+        let again = handle_decision(&state, &bound, decision_doc()).await;
+        assert!(
+            !again.status.is_success(),
+            "a pending request is single-use"
+        );
     }
 }
 

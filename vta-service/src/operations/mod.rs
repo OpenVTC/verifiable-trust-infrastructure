@@ -62,6 +62,10 @@ pub mod findtime;
 /// (`vta-hcp`, feature `hcp`; docs/05-design-notes/hcp.md).
 #[cfg(feature = "hcp")]
 pub mod hcp;
+/// The HCP one store: entries as memory items with a sidecar
+/// (docs/05-design-notes/hcp-memory-one-store.md).
+#[cfg(feature = "hcp")]
+pub mod hcp_one_store;
 /// ACL-gated holder-key resolution for credential presentation — derive the
 /// VTA-managed subject key (kb-jwt signer + consent secret), refusing keys
 /// outside the caller's authorised context.

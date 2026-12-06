@@ -278,7 +278,7 @@ async fn main() {
         }
     } else {
         match store::Store::open(&config.store) {
-            Ok(s) => s,
+            Ok(s) => s.with_layouts(vta_service::keyspaces::layouts::LAYOUTS),
             Err(e) => {
                 tracing::error!("failed to open store: {e}");
                 std::process::exit(1);
@@ -287,7 +287,7 @@ async fn main() {
     };
     #[cfg(not(feature = "vsock-store"))]
     let store = match store::Store::open(&config.store) {
-        Ok(s) => s,
+        Ok(s) => s.with_layouts(vta_service::keyspaces::layouts::LAYOUTS),
         Err(e) => {
             tracing::error!("failed to open store: {e}");
             std::process::exit(1);

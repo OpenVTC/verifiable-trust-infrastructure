@@ -508,6 +508,17 @@ pub enum EntryAuthorRecord {
         /// The exported `record.provenance`, verbatim.
         provenance: serde_json::Value,
     },
+    /// Written through `vta/memory` into the person's HCP context by an
+    /// identity that was not one of the person's Management Client keys when
+    /// it wrote (an agent, the plugin, another admin), or by an unknown
+    /// writer (`docs/05-design-notes/hcp-memory-one-store.md` §5):
+    /// `model-inferred`, withheld from every Context Client and from export
+    /// until the Memory Manager profile (H3). `writer` is the authenticated
+    /// caller of the write, never anything the item or the request said.
+    Memory {
+        /// The writer's DID; `None` when no writer was recorded.
+        writer: Option<Vid>,
+    },
 }
 
 /// An entry's `record.status` (HCP 4.2, 5.2.5). Absent from a row written
@@ -522,6 +533,19 @@ pub enum EntryStatus {
     /// Withdrawn (`hcp/entries/withdraw`, HCP 5.2.5): never disclosed again,
     /// kept, with its versions, until a hard delete (not served).
     Deleted,
+    /// Its content credential's issuer revoked it (HCP 4.2.4, 14.7): never
+    /// disclosed to a Context Client; left only by a revision carrying a new
+    /// credential.
+    Revoked,
+    /// Its content credential's issuer suspended it (HCP 4.2.4, 14.7): never
+    /// disclosed to a Context Client; back to `active` when the suspension is
+    /// lifted.
+    Suspended,
+    /// Past its content credential's `validUntil` (HCP 14.6, 4.2.4). Shown,
+    /// never stored: an `active` entry reads as `expired` once its credential
+    /// lapses (`entries::entry_json`), and is not disclosed to a Context
+    /// Client (`query`, `entry_ops::get`).
+    Expired,
 }
 
 impl EntryStatus {
@@ -531,6 +555,9 @@ impl EntryStatus {
         match self {
             Self::Active => "active",
             Self::Deleted => "deleted",
+            Self::Revoked => "revoked",
+            Self::Suspended => "suspended",
+            Self::Expired => "expired",
         }
     }
 }
@@ -706,6 +733,17 @@ impl EntryRecord {
     #[must_use]
     pub fn is_active(&self) -> bool {
         self.status == EntryStatus::Active
+    }
+
+    /// Whether the entry takes a revision: `active`, or `revoked` or
+    /// `suspended`, which a revision carrying a new credential leaves
+    /// (HCP 4.2.4, 14.7).
+    #[must_use]
+    pub fn is_revisable(&self) -> bool {
+        matches!(
+            self.status,
+            EntryStatus::Active | EntryStatus::Revoked | EntryStatus::Suspended
+        )
     }
 
     /// The categories it is classified under.

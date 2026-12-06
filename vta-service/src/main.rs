@@ -1706,7 +1706,9 @@ fn install_claim_type_extensions() {
                 "{CLAIM_TYPE_EXTENSIONS_ENV} names a file that cannot be read — this deployment's own \
                  claim types are NOT in force"
             );
-            vta_persona::claim_types::note_extension_file_error(format!("{path}: {e}"));
+            vta_persona::claim_types::note_extension_file_error(format!(
+                "the file {CLAIM_TYPE_EXTENSIONS_ENV} names: {e}"
+            ));
             return;
         }
     };
@@ -1719,7 +1721,9 @@ fn install_claim_type_extensions() {
                 "claim-type extension file could not be read as a table — this deployment's own \
                  claim types are NOT in force"
             );
-            vta_persona::claim_types::note_extension_file_error(format!("{path}: {e}"));
+            vta_persona::claim_types::note_extension_file_error(format!(
+                "the file {CLAIM_TYPE_EXTENSIONS_ENV} names: {e}"
+            ));
             return;
         }
     };
@@ -2542,7 +2546,8 @@ async fn main() {
             hardening.log("vta");
 
             let store = store::Store::open_with(&config.store, &config.fjall)
-                .expect("failed to open store");
+                .expect("failed to open store")
+                .with_layouts(crate::keyspaces::layouts::LAYOUTS);
             let seed_store: Arc<dyn keys::seed_store::SeedStore> =
                 Arc::from(create_seed_store(&config).expect("failed to create seed store"));
 
@@ -2604,52 +2609,15 @@ async fn main() {
                     };
                 }
 
-                // `[secrets] seed` is the hex seed inlined in config.toml itself
-                // (the config-seed backend). That is the single worst pairing
-                // with this feature: the whole point is keeping secrets out of
-                // config.toml, and here the storage key and the sealed JWT key
-                // are both re-derivable by anyone who can read that one file —
-                // exactly the adversary this module's header names.
-                //
-                // It belongs on the warn side. Treating it as evidence of a
-                // "real" backend, as the first cut did, meant the deployment
-                // that most needs this warning was the only one that never saw
-                // it.
-                if config.secrets.seed.is_some() {
-                    tracing::warn!(
-                        "SECURITY: hardened.enabled = true but the master seed is inlined in \
-                         config.toml via [secrets] seed. The storage-encryption key and the JWT \
-                         signing key are both derived from that seed, so anyone who can read \
-                         config.toml can re-derive both, decrypt the whole store and forge any \
-                         token — the exact capability hardened configuration exists to remove. \
-                         At-rest encryption is providing no protection in this configuration. \
-                         Move the seed to a real secret-store backend (OS keyring, aws-secrets, \
-                         gcp-secrets, azure-secrets, vault, k8s) before relying on it."
-                    );
-                }
-
-                // Separately, warn when the factory would fall back to the
-                // plaintext seed *file*: no backend field is set AND the
-                // keyring feature is not compiled in (keyring is on by
-                // default, so this fires only in stripped builds).
-                let looks_like_plaintext_backend = config.secrets.seed.is_none()
-                    && config.secrets.aws_secret_name.is_none()
-                    && config.secrets.gcp_project.is_none()
-                    && config.secrets.azure_vault_url.is_none()
-                    && config.secrets.vault_addr.is_none()
-                    && config.secrets.k8s_secret_name.is_none()
-                    && !cfg!(feature = "keyring");
-                if looks_like_plaintext_backend {
-                    tracing::warn!(
-                        "SECURITY: hardened.enabled = true but the [secrets] backend resolves to \
-                         the plaintext seed file, which sits in the same data directory as the \
-                         store it is meant to protect. Anyone who can read that file re-derives \
-                         the storage-encryption key and the JWT signing key, decrypts the whole \
-                         store and forges any token. At-rest encryption is providing no \
-                         protection in this configuration. Use a real secret-store backend (OS \
-                         keyring, aws-secrets, gcp-secrets, azure-secrets, vault, k8s) before \
-                         relying on it."
-                    );
+                // A cleartext seed backend — `[secrets] seed` inlined in
+                // config.toml, or the plaintext seed file beside the store —
+                // lets anyone who can read that one file re-derive the storage
+                // key and the JWT key: exactly the adversary hardened mode
+                // exists to remove. Refused unless the operator opts in for
+                // development (SEC-4254, VTI-B067; this was a warning).
+                if let Err(e) = hardened_bootstrap::check_seed_backend(&config) {
+                    tracing::error!("{e}");
+                    std::process::exit(1);
                 }
 
                 // Derives the storage key, migrates any pre-hardened plaintext
@@ -2842,7 +2810,7 @@ async fn run_hardened_rotate_jwt(
         );
     }
 
-    let store = store::Store::open(&config.store)?;
+    let store = store::Store::open(&config.store)?.with_layouts(crate::keyspaces::layouts::LAYOUTS);
 
     // The JWT signing key now lives in the *encrypted* KEYS keyspace, so
     // clearing it needs the storage key — the row is a VAE1 envelope like every
@@ -2923,7 +2891,7 @@ async fn check_seal(config_path: &Option<PathBuf>) {
         Err(_) => return, // Config not loadable — let the actual command handle it
     };
     let store = match store::Store::open(&config.store) {
-        Ok(s) => s,
+        Ok(s) => s.with_layouts(crate::keyspaces::layouts::LAYOUTS),
         Err(_) => return, // Store not openable — let the actual command handle it
     };
     // In hardened configuration the ACL keyspace is encrypted — derive the storage key
@@ -3131,7 +3099,7 @@ async fn auth_sign_challenge(
     let multibase = did.strip_prefix("did:key:").unwrap();
     let key_id = format!("{did}#{multibase}");
 
-    let store = store::Store::open(&config.store)?;
+    let store = store::Store::open(&config.store)?.with_layouts(crate::keyspaces::layouts::LAYOUTS);
     let keys_ks = match cli_store::load_storage_key_for_cli(config).await {
         Ok(Some(key)) => store.keyspace(crate::keyspaces::KEYS)?.with_encryption(key),
         Ok(None) => store.keyspace(crate::keyspaces::KEYS)?,

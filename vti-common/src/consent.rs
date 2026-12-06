@@ -127,11 +127,26 @@ pub enum ConsumeConsent {
 
 // ── Grants ───────────────────────────────────────────────────────────────────
 
+/// Refuse a unit separator (U+001F) inside a field that a storage key joins
+/// with it. Two subjects whose fields differ only in where a separator falls
+/// would otherwise share one key, and the store's declared key layout splits
+/// these keys at the separator.
+fn refuse_unit_separator(field: &str, value: &str) -> Result<(), AppError> {
+    if value.contains('\u{1f}') {
+        return Err(AppError::Validation(format!(
+            "{field} must not contain the unit separator (U+001F)"
+        )));
+    }
+    Ok(())
+}
+
 /// Store (upsert) a consent grant keyed by its subject.
 pub async fn store_consent_grant(
     ks: &KeyspaceHandle,
     grant: &ConsentGrant,
 ) -> Result<(), AppError> {
+    refuse_unit_separator("platform", &grant.subject.platform)?;
+    refuse_unit_separator("conversationRef", &grant.subject.conversation_ref)?;
     ks.insert(grant.subject.grant_key(), grant).await
 }
 
@@ -185,6 +200,27 @@ pub async fn consume_pending_consent(
 ) -> Result<ConsumeConsent, AppError> {
     // Single-use, live or expired.
     let Some(bytes) = ks.take_raw(pending_key(challenge)).await? else {
+        return Ok(ConsumeConsent::NotFound);
+    };
+    let pending: PendingConsent = serde_json::from_slice(&bytes)?;
+    if now >= pending.expires_at {
+        return Ok(ConsumeConsent::Expired);
+    }
+    Ok(ConsumeConsent::Found(Box::new(pending)))
+}
+
+/// Read the pending consent matching `challenge` **without** consuming it.
+///
+/// For a caller that must authorise the responder against the pending row
+/// before spending it: an unauthorised response must not be able to destroy a
+/// live request (VTI-B099). Peek, authorise, then [`consume_pending_consent`]
+/// and check the taken row is the one that was authorised.
+pub async fn peek_pending_consent(
+    ks: &KeyspaceHandle,
+    challenge: &str,
+    now: u64,
+) -> Result<ConsumeConsent, AppError> {
+    let Some(bytes) = ks.get_raw(pending_key(challenge)).await? else {
         return Ok(ConsumeConsent::NotFound);
     };
     let pending: PendingConsent = serde_json::from_slice(&bytes)?;
@@ -255,6 +291,8 @@ pub async fn store_approver(
     ks: &KeyspaceHandle,
     binding: &ApproverBinding,
 ) -> Result<(), AppError> {
+    refuse_unit_separator("platform", &binding.platform)?;
+    refuse_unit_separator("context", &binding.context)?;
     ks.insert(
         ApproverBinding::key(&binding.platform, &binding.context),
         binding,
@@ -530,6 +568,37 @@ mod tests {
         };
         let s = serde_json::to_string(&g).unwrap();
         assert_eq!(serde_json::from_str::<ConsentGrant>(&s).unwrap(), g);
+    }
+
+    #[tokio::test]
+    async fn a_unit_separator_in_a_key_field_is_refused() {
+        let ks = ks().await;
+        for field in ["platform", "conversationRef"] {
+            let mut g = grant(ConsentEffect::Allow);
+            match field {
+                "platform" => g.subject.platform = "sig\u{1f}nal".into(),
+                _ => g.subject.conversation_ref = "sig\u{1f}1".into(),
+            }
+            let err = store_consent_grant(&ks, &g).await.unwrap_err();
+            assert!(matches!(err, AppError::Validation(_)), "{field}: {err:?}");
+        }
+        assert!(list_consent_grants(&ks).await.unwrap().is_empty());
+
+        let binding = |platform: &str, context: &str| ApproverBinding {
+            platform: platform.into(),
+            context: context.into(),
+            approver: "did:web:operator".into(),
+            route: None,
+            route_hint: None,
+        };
+        for b in [
+            binding("sig\u{1f}nal", "ctx"),
+            binding("signal", "c\u{1f}tx"),
+        ] {
+            let err = store_approver(&ks, &b).await.unwrap_err();
+            assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+        }
+        assert!(list_approvers(&ks).await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -81,11 +81,36 @@ async fn vta_with(chained: bool) -> Vta {
         setup_acl: false,
         drain_inbox_on_start: false,
     });
+    // The person's HCP context: entries are memory items of a source
+    // (hcp-memory-one-store.md §4.1), so the fixture sets one, as Keyring
+    // would; the context-sources tests start from none (`with_contexts`).
+    state
+        .hcp
+        .stores
+        .put_context_sources(&default_sources())
+        .await
+        .unwrap();
     Vta {
         state,
         _dir: dir,
         audit,
         vta_did,
+    }
+}
+
+/// The fixture's source: context `general`, no map, default
+/// `general_preferences`.
+fn default_sources() -> vta_hcp::context_sources::ContextSourcesRecord {
+    vta_hcp::context_sources::ContextSourcesRecord {
+        sources: vec![vta_hcp::context_sources::ContextSource {
+            context_id: "general".into(),
+            prefixes: Vec::new(),
+            excluded_prefixes: None,
+            default_category: "general_preferences".into(),
+        }],
+        set_by: did(ADMIN),
+        set_at: chrono::Utc::now(),
+        request: None,
     }
 }
 
@@ -2601,6 +2626,12 @@ async fn vti_aud_003_a_dead_trail_refuses_a_create_and_never_a_revoke() {
         audit: Arc::new(Recording::default()),
         vta_did,
     };
+    vta.state
+        .hcp
+        .stores
+        .put_context_sources(&default_sources())
+        .await
+        .unwrap();
     let (_, grant_id) = grant(&vta, "urn:uuid:thread-dead-trail").await;
     sink.down.store(true, std::sync::atomic::Ordering::SeqCst);
 
@@ -5083,6 +5114,14 @@ fn source(context_id: &str) -> Value {
 }
 
 async fn with_contexts(vta: &Vta, ids: &[&str]) {
+    // These tests set the sources themselves, from none.
+    vta.state
+        .hcp
+        .stores
+        .directives()
+        .remove("ctxsrc:setting")
+        .await
+        .unwrap();
     for id in ids {
         crate::contexts::create_context(&vta.state.contexts_ks, id, id)
             .await
@@ -5909,4 +5948,168 @@ async fn hcp_context_items_provenance_follows_the_key_history() {
         "compromised from before the write"
     );
     assert!(declared(&items, "user/a"));
+}
+
+// ---- the one store (hcp-memory-one-store.md §9 phase 2) ------------------------
+
+/// Design §3.4, §5: one item, read from both surfaces. What the person writes
+/// through `vta/memory` into the source is an entry a granted query finds;
+/// what another identity writes there is withheld from it and from the export,
+/// and the Management Client's get marks it `model-inferred`; Keyring's
+/// `hcp/entries/create` lands as a memory item under `hcp/<entryId>`; a
+/// `vta/memory` overwrite is a new HCP version, a delete a withdrawal.
+#[tokio::test]
+async fn hcp_one_store_memory_and_hcp_read_one_item() {
+    let vta = vta().await;
+    let mut sources = default_sources();
+    sources.sources[0].default_category = "preferences".into();
+    vta.state
+        .hcp
+        .stores
+        .put_context_sources(&sources)
+        .await
+        .unwrap();
+    let store = crate::operations::hcp::one_store(&vta.state);
+
+    let person = hcp::memory_writer(&vta.state, &did(ADMIN)).await;
+    assert!(person.person, "the sole admin is the Management Client");
+    store
+        .memory_put(
+            "general",
+            "user/seat",
+            "Prefers a window seat",
+            None,
+            &person,
+        )
+        .await
+        .unwrap();
+    let agent = hcp::memory_writer(&vta.state, &did(READER)).await;
+    assert!(!agent.person);
+    store
+        .memory_put("general", "user/meal", "Window seat meals", None, &agent)
+        .await
+        .unwrap();
+
+    let (token, _) = grant(&vta, "urn:uuid:thread-one-store").await;
+    let doc = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_QUERY_0_1,
+        query(&token),
+        None,
+    );
+    let reply = tsp(&vta, AGENT, &doc).await;
+    let entries = reply["payload"]["entries"].as_array().cloned().unwrap();
+    assert_eq!(entries.len(), 1, "only the person's: {reply}");
+    assert_eq!(entries[0]["content"]["value"], "Prefers a window seat");
+
+    // The agent's write: in the Management Client's view, marked.
+    let hidden = vta
+        .state
+        .hcp
+        .stores
+        .entries_managed()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| matches!(e.author, vta_hcp::model::EntryAuthorRecord::Memory { .. }))
+        .expect("the agent's write is held");
+    let get = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_GET_0_2,
+        json!({ "entryId": hidden.id.as_str(), "purpose": PURPOSE }),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &get).await;
+    assert!(code(&reply).is_none(), "get: {reply}");
+    assert_eq!(
+        reply["payload"]["entry"]["record"]["metadata"]["hiddenFromContextClients"],
+        "model-inferred"
+    );
+    let export = document(&vta, ADMIN, uris::TASK_HCP_EXPORT_0_1, json!({}), None);
+    let reply = didcomm(&vta, ADMIN, &export).await;
+    let exported = reply["payload"]["export"]["entries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| panic!("export: {reply}"));
+    assert!(
+        exported.iter().all(|e| e["id"] != hidden.id.as_str()),
+        "withheld from the export: {reply}"
+    );
+
+    // Keyring's create is a memory item.
+    let id = keyring_creates(&vta).await;
+    let key = format!("hcp/{id}");
+    let (found, _, _) = crate::operations::memory::get_many(
+        &vta.state.memory_ks,
+        "general",
+        std::slice::from_ref(&key),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(found[0].value, Some(json!("Vegetarian")));
+
+    // A memory overwrite is version 2; a delete withdraws, versions kept.
+    store
+        .memory_put("general", &key, "Vegan", None, &person)
+        .await
+        .unwrap();
+    let eid = vta_hcp::model::EntryId::new(&id);
+    let e = vta.state.hcp.stores.entry(&eid).await.unwrap().unwrap();
+    assert_eq!(e.version.get(), 2);
+    assert_eq!(
+        vta.state
+            .hcp
+            .stores
+            .entry_versions(&eid)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    store
+        .memory_delete("general", &key, None, &did(ADMIN))
+        .await
+        .unwrap();
+    let e = vta.state.hcp.stores.entry(&eid).await.unwrap().unwrap();
+    assert!(!e.is_active());
+    assert_eq!(
+        serde_json::to_value(&e.write).unwrap()["content"]["value"],
+        "Vegan",
+        "the withdrawn content lives in the sidecar"
+    );
+}
+
+/// `hcp/context-sources/set`, rule 6: with no source, `hcp/entries/create`
+/// has nowhere to put an entry and is `permissionDenied`, nothing stored.
+#[tokio::test]
+async fn hcp_one_store_create_with_no_source_is_permission_denied() {
+    let vta = vta().await;
+    vta.state
+        .hcp
+        .stores
+        .directives()
+        .remove("ctxsrc:setting")
+        .await
+        .unwrap();
+    let create = document(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        entry(None),
+        None,
+    );
+    let reply = didcomm(&vta, ADMIN, &create).await;
+    assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
+    assert!(
+        vta.state
+            .hcp
+            .stores
+            .entries_managed()
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

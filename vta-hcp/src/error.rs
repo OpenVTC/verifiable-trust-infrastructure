@@ -83,6 +83,13 @@ pub enum OutsideGrantCause {
     /// A category, or an entry with a category, that a standing rule denies to
     /// the grant's Client Operator (HCP 6.3).
     StandingRule,
+    /// An entry whose content credential's status is not established within
+    /// the policy's `credential_status_interval`, or whose credential is
+    /// suspended or revoked (HCP 14.7).
+    CredentialStatus,
+    /// An entry past its `assertion.validUntil` or its content credential's
+    /// `validUntil` (HCP 14.6, `expired`).
+    Expired,
 }
 
 /// Why a request is not permitted, other than a grant's scope or a token's
@@ -117,6 +124,11 @@ pub enum NotPermittedCause {
     /// A Context Client naming an entry by its `id` (the suite's question 6):
     /// it knows only the `ref`s disclosed to it.
     EntryIdFromContextClient,
+    /// An entry write with nowhere to go: no context source is set, so the
+    /// person's HCP context holds nothing (`hcp/context-sources/set`,
+    /// "Changing the setting" rule 6;
+    /// `docs/05-design-notes/hcp-memory-one-store.md` §4.1).
+    NoContextSource,
     /// A Management Client naming an entry by a `ref` (the suite's question
     /// 6): a `ref` is grant-scoped, and the Management Client holds no grant;
     /// it names entries by `id`.

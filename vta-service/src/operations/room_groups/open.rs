@@ -595,7 +595,8 @@ mod file_key_tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::ROOM_GROUPS).unwrap();
         (dir, ks)
     }
@@ -687,7 +688,8 @@ mod epoch_floor_tests {
         let store_ = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store_.keyspace(crate::keyspaces::ROOM_GROUPS).unwrap();
         let mut room = SealedRoom::new(ROOM, RoomGroup::create("did:key:zAlice").unwrap());
         for joiner in ["did:key:zBob", "did:key:zCarol", "did:key:zDave"] {

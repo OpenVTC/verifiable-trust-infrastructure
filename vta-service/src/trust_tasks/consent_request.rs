@@ -198,7 +198,9 @@ async fn push_one(
         // this DID, via this mediator" must be on the record either way, so a
         // missing prompt can be attributed to a side rather than argued about.
         super::step_up::DevicePush::Queued { push, mediator } => tracing::info!(
-            approver = %approver, mediator = %mediator, push = %push,
+            approver = %vta_sdk::untrusted_text::sanitize_display(approver),
+            mediator = %vta_sdk::untrusted_text::sanitize_display(&mediator),
+            push = %push,
             "consent request queued for approver"
         ),
         // `warn`, not `debug`. This is the VTA deciding not to notify anybody
@@ -210,7 +212,7 @@ async fn push_one(
         super::step_up::DevicePush::NoRoute {
             configured_mediator,
         } => tracing::warn!(
-            approver = %approver,
+            approver = %vta_sdk::untrusted_text::sanitize_display(approver),
             configured_mediator = ?configured_mediator,
             "no mediator route for consent approver — NOT notifying; the approver \
              learns of this request only if the requester relays it (a CLI cannot). \

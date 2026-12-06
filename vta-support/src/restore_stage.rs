@@ -336,7 +336,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         (store, dir)
     }
 
@@ -462,7 +463,8 @@ mod tests {
             open_stage(&bs, &[1u8; 32]).await.unwrap(),
             StageState::None
         ));
-        assert!(bs.prefix_keys("restore:").await.unwrap().is_empty());
+        // `restore:stage` is the header and the head of every chunk key.
+        assert!(bs.prefix_keys("restore:stage").await.unwrap().is_empty());
     }
 
     #[test]

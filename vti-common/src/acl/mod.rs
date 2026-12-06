@@ -559,6 +559,11 @@ pub fn without_persona_signing(role: &Role, explicit: &[Capability]) -> Option<V
 /// the explicit `capabilities` field. Keeps existing behaviour byte-identical
 /// — a pre-Phase-3 Admin still has every capability without any data
 /// migration required.
+///
+/// That read-time derivation is also the hazard (VTI-B141): **adding** a
+/// capability here grants it to every stored entry of the role that has no
+/// explicit list, with no per-row record. `role_default_capabilities_are_pinned`
+/// fails on any change, so a widening is a deliberate, reviewed decision.
 pub fn derived_capabilities_for_role(role: &Role) -> Vec<Capability> {
     match role {
         Role::Admin => vec![
@@ -1309,6 +1314,45 @@ pub async fn move_acl_entry_if_unchanged(
     Ok(outcome)
 }
 
+/// Why [`create_acl_entry_if_absent`] wrote nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateRefused {
+    /// `entry.did` already has an entry.
+    Exists,
+    /// The granter's own row is no longer the one its authority was checked
+    /// against.
+    GranterChanged,
+}
+
+/// Create `entry` in one conditional write: only if `entry.did` has no entry,
+/// and — when `granter` is given as `(did, bytes)` from
+/// [`get_acl_entry_with_bytes`] — only while the granter's row is still exactly
+/// those bytes. The authority a create is bounded by is then the authority the
+/// granter holds when it lands: a demotion or revoke between the check and the
+/// write refuses the create instead of letting it exceed what is left, and two
+/// creates of one DID cannot both pass an absence check and both write.
+pub async fn create_acl_entry_if_absent(
+    acl: &KeyspaceHandle,
+    entry: &AclEntry,
+    granter: Option<(&str, Vec<u8>)>,
+) -> Result<Result<(), CreateRefused>, AppError> {
+    let mut batch = Batch::new();
+    batch.require_absent(acl_key(&entry.did));
+    if let Some((did, bytes)) = granter {
+        batch.require_unchanged(acl_key(did), bytes);
+    }
+    batch.insert(acl_key(&entry.did), entry)?;
+    match acl.apply_batch(batch).await? {
+        crate::store::BatchOutcome::Applied => {}
+        crate::store::BatchOutcome::Refused { check: 0 } => return Ok(Err(CreateRefused::Exists)),
+        crate::store::BatchOutcome::Refused { .. } => {
+            return Ok(Err(CreateRefused::GranterChanged));
+        }
+    }
+    crate::integrity::reseal_if_active().await?; // P0.2a
+    Ok(Ok(()))
+}
+
 /// Store (create or overwrite) an ACL entry.
 ///
 /// Unconditional write — no version check. Use
@@ -1961,6 +2005,119 @@ mod delegated_any_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// VTI-B141: an entry with no capability list takes its authority from its
+    /// role's default **at read time**, so widening a default silently widens
+    /// every such stored row, with no per-row record and no operator step.
+    /// This pins each role's default. If it fails, you changed what existing
+    /// entries can do: narrowing is safe; a widening needs a migration that
+    /// materialises the previous set into the affected rows (or an explicit,
+    /// release-noted decision that every such entry should gain it), then
+    /// update this table in the same change.
+    #[test]
+    fn role_default_capabilities_are_pinned() {
+        let pinned: Vec<(Role, Vec<&str>)> = vec![
+            (
+                Role::Admin,
+                vec![
+                    "vault-read",
+                    "vault-write",
+                    "credential-write",
+                    "memory-read",
+                    "memory-write",
+                    "room-present",
+                    "room-open",
+                    "proxy-login",
+                    "fill-release",
+                    "policy-admin",
+                    "device-admin",
+                    "sign",
+                    "sign-sshsig",
+                    "sign-jws",
+                    "sign-csr",
+                    "sign-document",
+                    "sign-trust-task",
+                    "key-mint",
+                    "key-export",
+                    "external-accounts-manage",
+                    "external-auth-use",
+                    "pcs-vetter",
+                    "pcs-applicant",
+                    "pcs-voter",
+                    "pcs-trustee",
+                    "witness-request",
+                    "credential-present",
+                ],
+            ),
+            (
+                Role::Initiator,
+                vec![
+                    "vault-read",
+                    "vault-write",
+                    "credential-write",
+                    "memory-read",
+                    "memory-write",
+                    "room-present",
+                    "room-open",
+                    "proxy-login",
+                    "fill-release",
+                    "device-admin",
+                    "sign",
+                    "sign-sshsig",
+                    "sign-jws",
+                    "sign-csr",
+                    "sign-document",
+                    "sign-trust-task",
+                    "key-mint",
+                    "external-auth-use",
+                    "pcs-vetter",
+                    "pcs-applicant",
+                    "pcs-voter",
+                    "pcs-trustee",
+                    "witness-request",
+                    "credential-present",
+                ],
+            ),
+            (
+                Role::Application,
+                vec![
+                    "vault-read",
+                    "proxy-login",
+                    "fill-release",
+                    "sign",
+                    "sign-sshsig",
+                    "sign-jws",
+                    "sign-csr",
+                    "sign-document",
+                    "sign-trust-task",
+                    "memory-read",
+                    "memory-write",
+                    "room-present",
+                    "room-open",
+                    "external-auth-use",
+                ],
+            ),
+            (Role::Reader, vec!["vault-read", "memory-read"]),
+            (Role::Monitor, vec![]),
+        ];
+        for (role, expected) in pinned {
+            let actual: Vec<String> = derived_capabilities_for_role(&role)
+                .iter()
+                .map(|c| {
+                    serde_json::to_value(c)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "the default capabilities of {role:?} changed; every stored entry of this role \
+                 with no explicit capability list changes with it (see this test's doc)"
+            );
+        }
+    }
 
     #[test]
     fn without_persona_signing_drops_every_signing_capability_and_keeps_the_rest() {

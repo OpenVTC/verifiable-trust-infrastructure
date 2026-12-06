@@ -52,7 +52,9 @@ async fn state_with_sink(
     init_jwt_provider();
     let dir = tempfile::tempdir().expect("temp dir");
     let config = test_app_config(dir.path().to_path_buf());
-    let store = Store::open(&config.store).expect("open store");
+    let store = Store::open(&config.store)
+        .expect("open store")
+        .with_layouts(vta_service::keyspaces::layouts::LAYOUTS);
     let seed_store: Arc<dyn vta_service::keys::seed_store::SeedStore> =
         Arc::new(TestSeedStore(vec![0xABu8; 32]));
     let (restart_tx, _rx) = tokio::sync::watch::channel(false);

@@ -96,7 +96,8 @@ pub async fn open_test_store() -> TestStore {
     // `vti_common::store::test_fixture`.
     let store =
         vti_common::store::test_fixture::open_with_keyspaces(&data_dir, crate::keyspaces::ALL)
-            .expect("open store");
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
     TestStore {
         contexts_ks: store
             .keyspace(crate::keyspaces::CONTEXTS)
@@ -674,7 +675,8 @@ pub async fn build_signing_test_app_state_with_sink(
     let dir = tempfile::tempdir().expect("temp dir");
     let store =
         vti_common::store::test_fixture::open_with_keyspaces(dir.path(), crate::keyspaces::ALL)
-            .expect("open store");
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
 
     // Provision the VTA's `{vta_did}#key-0` VC-issuance key into the keystore
     // and point the config at the resulting self-resolving did:key.
@@ -1317,9 +1319,11 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
             data_dir: data_dir.clone(),
         })
         .expect("reopen the retained store — is a handle from the previous app still alive?")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS)
     } else {
         vti_common::store::test_fixture::open_with_keyspaces(&data_dir, crate::keyspaces::ALL)
             .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS)
     };
     let store = store.holding(RemoveDirOnDrop(dir.path().to_path_buf()));
 
@@ -1523,6 +1527,7 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
     }
 
     let policy_ks = store.keyspace(crate::keyspaces::POLICY).unwrap();
+    let memory_locks = crate::operations::app_state::NamespaceLocks::default();
     let state = crate::server::AppState {
         // The chained sink, as `build_app_state` installs in production: a test
         // VTA that writes a flat, keyless trail cannot show what a real one
@@ -1572,6 +1577,7 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
             config.read().await.vta_did.clone(),
             &config.read().await.hcp,
             config.read().await.store.data_dir.join("hcp-transfers"),
+            memory_locks.clone(),
         )
         .unwrap(),
         operation_budget: std::sync::Arc::new(
@@ -1601,7 +1607,7 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
         // correlation index only needs a key that is stable within one run.
         persona_correlation_key: [0u8; 32],
         app_state_locks: crate::operations::app_state::NamespaceLocks::default(),
-        memory_locks: crate::operations::app_state::NamespaceLocks::default(),
+        memory_locks: memory_locks.clone(),
         policy_ks: policy_ks.clone(),
         policy_cache: std::sync::Arc::new(crate::policy::PolicyCache::new()),
         task_consent_ks: store.keyspace(crate::keyspaces::TASK_CONSENT).unwrap(),

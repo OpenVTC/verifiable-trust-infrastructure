@@ -258,7 +258,10 @@ async fn main() {
         cli.resolver_port,
     ));
 
-    let log_receiver = tokio::spawn(channels::run_log_receiver(cli.vsock_logs));
+    let log_receiver = tokio::spawn(channels::run_log_receiver(
+        cli.vsock_logs,
+        config.enclave_cid,
+    ));
 
     // [0] Config server (un-baked config): serve the envelope over vsock when a
     // path is supplied and the file exists. Absent → the enclave uses a

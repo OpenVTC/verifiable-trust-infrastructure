@@ -132,6 +132,19 @@ pub fn credential_sources(
         Arc::new(vm),
         status.map(|s| Arc::new(VaultStatusLists(s)) as Arc<dyn vta_hcp::vc_evidence::StatusLists>),
     )
+    .with_cache(status_cache())
+}
+
+/// The process's one cache of status lists (HCP 14.7): filled at ingest and
+/// by the sweep, read by every disclosure, which never fetches. Bounded
+/// (`vc_evidence::MAX_CACHED_LISTS`); not persisted, so after a restart an
+/// entry resting on a list is withheld until the first sweep re-reads it.
+fn status_cache() -> Arc<vta_hcp::vc_evidence::StatusCache> {
+    static CACHE: std::sync::OnceLock<Arc<vta_hcp::vc_evidence::StatusCache>> =
+        std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| Arc::new(vta_hcp::vc_evidence::StatusCache::new()))
+        .clone()
 }
 
 /// The HCP provider as `AppState` holds it.
@@ -159,7 +172,10 @@ impl HcpState {
     /// Open the HCP keyspaces through `open` (which applies the VTA's at-rest
     /// encryption) and install the provider. `vta_did` is the provider's
     /// identifier in audit participants (HCP 8.2); `config` is `[hcp]`;
-    /// `transfer_dir` is where chunked transfers stage their bytes.
+    /// `transfer_dir` is where chunked transfers stage their bytes;
+    /// `memory_locks` are the namespace locks `vta/memory` takes, which the
+    /// one store shares (`operations::hcp_one_store`).
+    #[allow(clippy::too_many_arguments)]
     pub fn build<F>(
         open: F,
         keys_ks: KeyspaceHandle,
@@ -167,12 +183,13 @@ impl HcpState {
         vta_did: Option<String>,
         config: &crate::config::HcpConfig,
         transfer_dir: std::path::PathBuf,
+        memory_locks: crate::operations::app_state::NamespaceLocks,
     ) -> Result<Self, AppError>
     where
         F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
     {
         let transfers = open(crate::keyspaces::HCP_TRANSFERS)?;
-        let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
+        let stores = one_store_stores(&open, memory_locks)?;
         Ok(Self {
             stores,
             provider: Arc::new(VtaHcp),
@@ -252,6 +269,19 @@ pub fn policy_from(
             })?;
         policy.renewal_horizon = horizon;
     }
+    if let Some(secs) = config.credential_status_interval_secs {
+        let interval = std::time::Duration::from_secs(secs);
+        if !(vta_hcp::policy::MIN_CREDENTIAL_STATUS_INTERVAL
+            ..=vta_hcp::policy::MAX_CREDENTIAL_STATUS_INTERVAL)
+            .contains(&interval)
+        {
+            return Err(AppError::Config(format!(
+                "[hcp] credential_status_interval_secs = {secs} is outside 60..=86400 \
+                 (one minute to 24 hours, HCP 14.7)"
+            )));
+        }
+        policy.credential_status_interval = interval;
+    }
     if policy.client_operator.is_none() {
         // HCP 3.2.8: the person must be shown an operator they can
         // recognise. Without one configured, every grant names the client's
@@ -296,6 +326,9 @@ pub async fn sweep_holds(state: &crate::server::AppState) {
         Err(e) => tracing::warn!(error = %e, "hcp token sweep failed; retrying next pass"),
     }
     apply_due_removals(state, chrono::Utc::now()).await;
+    // VC Evidence: keep the status lists fresh and move entries between
+    // active, suspended and revoked (HCP 14.7).
+    crate::trust_tasks::hcp::refresh_credential_statuses(state).await;
     // Chunked transfers: expiry, retention, and the bindings of the ones gone.
     crate::trust_tasks::hcp::transfer::sweep(state).await;
 }
@@ -347,6 +380,32 @@ pub async fn sweep_loop(state: crate::server::AppState) {
     }
 }
 
+/// The HCP stores with the one store holding the entries
+/// (`operations::hcp_one_store`; design hcp-memory-one-store.md §8): every
+/// path that reads or writes entries opens them this way, the restore's
+/// included, so none reads `hcp_entries` alone.
+pub fn one_store_stores<F>(
+    open: &F,
+    memory_locks: crate::operations::app_state::NamespaceLocks,
+) -> Result<HcpStores, AppError>
+where
+    F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
+{
+    let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
+    let memory = open(crate::keyspaces::MEMORY)?;
+    let backend = crate::operations::hcp_one_store::OneStore::new(memory, memory_locks, &stores);
+    Ok(stores.with_entry_backend(Arc::new(backend)))
+}
+
+/// The one store over `state`'s memory keyspace.
+pub fn one_store(state: &crate::server::AppState) -> crate::operations::hcp_one_store::OneStore {
+    crate::operations::hcp_one_store::OneStore::new(
+        state.memory_ks.clone(),
+        state.memory_locks.clone(),
+        &state.hcp.stores,
+    )
+}
+
 fn hcp_to_app(e: HcpError) -> AppError {
     AppError::Internal(format!("hcp: {e}"))
 }
@@ -391,6 +450,25 @@ where
 /// a crash after the wipe re-runs the restore with the ids still in hand.
 const ERASED_CARRY: &str = "hcp:erased-carry";
 
+/// The `bootstrap` row that carries the one store's hard-delete markers with
+/// their addresses (`hcp_one_store::ErasedMarker`) across the wipe, so the
+/// restore can empty an item a backup taken before the delete still holds
+/// (design hcp-memory-one-store.md §10 item 19). Dropped with the carry.
+const ERASED_MARKER_CARRY: &str = "hcp:erased-marker-carry";
+
+/// The one store over the keyspaces `open` names, for the restore's passes.
+fn restore_one_store<F>(open: &F) -> Result<crate::operations::hcp_one_store::OneStore, AppError>
+where
+    F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
+{
+    let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
+    Ok(crate::operations::hcp_one_store::OneStore::new(
+        open(crate::keyspaces::MEMORY)?,
+        crate::operations::app_state::NamespaceLocks::default(),
+        &stores,
+    ))
+}
+
 /// Before a restore wipes the store: carry the ids of every entry a hard delete
 /// erased here into `bootstrap` (hcp.md §10, HCP 5.4.2), so a backup taken
 /// before the delete cannot bring the entry back. Ids only, never content; the
@@ -403,7 +481,10 @@ pub async fn carry_erased_across_restore<F>(
 where
     F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
 {
-    let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
+    let stores = one_store_stores(
+        &open,
+        crate::operations::app_state::NamespaceLocks::default(),
+    )?;
     let mut ids: Vec<String> = bootstrap
         .get::<Vec<String>>(ERASED_CARRY)
         .await?
@@ -416,6 +497,29 @@ where
     }
     if !ids.is_empty() {
         bootstrap.insert(ERASED_CARRY, &ids).await?;
+    }
+    // The markers' addresses, where this store's values can still be read
+    // (a store sealed under another storage key cannot: then the ids alone
+    // are carried, and the restored markers' own addresses apply).
+    let mut markers: Vec<(String, crate::operations::hcp_one_store::ErasedMarker)> = bootstrap
+        .get(ERASED_MARKER_CARRY)
+        .await?
+        .unwrap_or_default();
+    match restore_one_store(&open)?.erased_markers().await {
+        Ok(held) => {
+            for (id, m) in held {
+                if m.address_known() && !markers.iter().any(|(i, _)| i == id.as_str()) {
+                    markers.push((id.as_str().to_owned(), m));
+                }
+            }
+        }
+        Err(e) => tracing::warn!(
+            error = %e,
+            "hcp: the erased entries' addresses could not be read before the restore; their ids are carried"
+        ),
+    }
+    if !markers.is_empty() {
+        bootstrap.insert(ERASED_MARKER_CARRY, &markers).await?;
     }
     Ok(ids.len())
 }
@@ -430,7 +534,10 @@ pub async fn erase_entries_after_restore<F>(
 where
     F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
 {
-    let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
+    let stores = one_store_stores(
+        &open,
+        crate::operations::app_state::NamespaceLocks::default(),
+    )?;
     let mut ids: Vec<EntryId> = bootstrap
         .get::<Vec<String>>(ERASED_CARRY)
         .await?
@@ -443,7 +550,20 @@ where
             ids.push(id);
         }
     }
-    let dropped = stores.erase_restored(&ids).await.map_err(hcp_to_app)?;
+    let mut dropped = stores.erase_restored(&ids).await.map_err(hcp_to_app)?;
+    // An item a backup taken before the delete (or before the item became an
+    // entry) still holds at the erased address: emptied before materializing
+    // could make it an entry again.
+    let one = restore_one_store(&open)?;
+    let mut markers: Vec<(EntryId, crate::operations::hcp_one_store::ErasedMarker)> = bootstrap
+        .get::<Vec<(String, crate::operations::hcp_one_store::ErasedMarker)>>(ERASED_MARKER_CARRY)
+        .await?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, m)| (EntryId::new(id), m))
+        .collect();
+    markers.extend(one.erased_markers().await.map_err(hcp_to_app)?);
+    dropped += one.erase_addresses(&markers).await.map_err(hcp_to_app)?;
     if dropped > 0 {
         tracing::info!(
             dropped,
@@ -455,7 +575,8 @@ where
 
 /// Drop the carry once the restore is finished.
 pub async fn clear_erased_carry(bootstrap: &KeyspaceHandle) -> Result<(), AppError> {
-    bootstrap.remove(ERASED_CARRY).await
+    bootstrap.remove(ERASED_CARRY).await?;
+    bootstrap.remove(ERASED_MARKER_CARRY).await
 }
 
 /// A live memory item of the person's HCP context, as HCP will see it
@@ -592,7 +713,8 @@ mod tests {
             dir.path(),
             &[crate::keyspaces::KEYS],
         )
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
         (dir, CustodyHcpKeys::new(ks, Arc::new(Mem(vec![seed; 32]))))
     }
@@ -648,6 +770,33 @@ mod tests {
             config.renewal_horizon_days = Some(days);
             let err = policy_from(&config, None).unwrap_err().to_string();
             assert!(err.contains("renewal_horizon_days"), "{days}: {err}");
+        }
+    }
+
+    /// `[hcp] credential_status_interval_secs` (HCP 14.7): unset is one hour,
+    /// in range it is used, and out of range refuses to start (HCP 14.7 caps
+    /// it at 24 hours), never clamped.
+    #[test]
+    fn hcp_14_7_credential_status_interval_is_configurable_within_bounds() {
+        let mut config = crate::config::HcpConfig::default();
+        let p = policy_from(&config, None).unwrap();
+        assert_eq!(
+            p.credential_status_interval(),
+            vta_hcp::policy::DEFAULT_CREDENTIAL_STATUS_INTERVAL
+        );
+        config.credential_status_interval_secs = Some(900);
+        let p = policy_from(&config, None).unwrap();
+        assert_eq!(
+            p.credential_status_interval(),
+            std::time::Duration::from_secs(900)
+        );
+        for secs in [0, 59, 86_401, u64::MAX] {
+            config.credential_status_interval_secs = Some(secs);
+            let err = policy_from(&config, None).unwrap_err().to_string();
+            assert!(
+                err.contains("credential_status_interval_secs"),
+                "{secs}: {err}"
+            );
         }
     }
 }

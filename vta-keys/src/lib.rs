@@ -645,7 +645,9 @@ mod tests {
         let config = StoreConfig {
             data_dir: dir.path().to_path_buf(),
         };
-        let store = Store::open(&config).expect("failed to open store");
+        let store = Store::open(&config)
+            .expect("failed to open store")
+            .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         (store, dir)
     }
 
@@ -963,7 +965,9 @@ mod tests {
             let config = StoreConfig {
                 data_dir: dir.path().to_path_buf(),
             };
-            let store = Store::open(&config).unwrap();
+            let store = Store::open(&config)
+                .unwrap()
+                .with_layouts(vta_keyspaces::layouts::LAYOUTS);
             let keys_ks = store.keyspace(vta_keyspaces::KEYS).unwrap();
 
             let derived = derive_entity_keys(&seed, "m/44'/0'", "signing", "ka", &keys_ks)
@@ -982,7 +986,9 @@ mod tests {
             let config = StoreConfig {
                 data_dir: dir.path().to_path_buf(),
             };
-            let store = Store::open(&config).unwrap();
+            let store = Store::open(&config)
+                .unwrap()
+                .with_layouts(vta_keyspaces::layouts::LAYOUTS);
             let keys_ks = store.keyspace(vta_keyspaces::KEYS).unwrap();
 
             let signing: KeyRecord = keys_ks

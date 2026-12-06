@@ -42,6 +42,10 @@ pub const DEFAULT_RETENTION_DAYS: u32 = 90;
 const EPOCH_LIFETIME_DAYS_SECS: u64 =
     vti_rooms::lifecycle::DEFAULT_EPOCH_LIFETIME_DAYS as u64 * 24 * 60 * 60;
 
+/// Most rungs one `rooms/epoch/chain` answer carries: the schema's `limit`
+/// maximum (0.1 – 0.3), and what an absent `limit` gets.
+const MAX_CHAIN_LINKS: usize = 500;
+
 /// Register a room: `rooms/create/0.2`, which also records the room's record retention as
 /// given and echoes it, and `rooms/create/0.3` (`signal_delay` given), which also records and
 /// always echoes the signal delay.
@@ -836,19 +840,22 @@ async fn epoch_chain_at<P>(
         return o;
     }
 
-    let mut links = match storage::servable_epoch_links(host.epoch_links(), &room).await {
+    // Highest epoch first: the chain is walked downwards, so a member reads it in the order
+    // they will use it. `fromEpoch` and `limit` are applied in the scan, so a read costs
+    // what it returns, not the chain's length (VTI-B149). An absent `limit` is the
+    // schema's maximum: the host MAY return fewer.
+    let limit = vti_common::pagination::clamp_limit(req.limit, MAX_CHAIN_LINKS, MAX_CHAIN_LINKS);
+    let links = match storage::servable_epoch_links_descending(
+        host.epoch_links(),
+        &room,
+        req.from_epoch,
+        limit,
+    )
+    .await
+    {
         Ok(l) => l,
         Err(e) => return app_error_to_reject(doc, &e),
     };
-    // Highest epoch first: the chain is walked downwards, so a member reads it in the order
-    // they will use it.
-    links.reverse();
-    if let Some(from) = req.from_epoch {
-        links.retain(|l| l.epoch <= from);
-    }
-    if let Some(limit) = req.limit {
-        links.truncate(limit as usize);
-    }
 
     ctx.audit(&room, &authorized, RoomOperation::ListRecords, None)
         .await;

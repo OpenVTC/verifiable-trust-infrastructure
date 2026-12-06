@@ -33,7 +33,7 @@
 //!    plumbing. [`LocalSigner::from_ed25519_seed`] gives them
 //!    that without exposing the wrapper internals.
 
-use affinidi_data_integrity::{DataIntegrityProof, SignOptions, VerifyOptions};
+use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
 use affinidi_secrets_resolver::secrets::Secret;
 use affinidi_vc::VerifiableCredential;
 use vti_common::error::AppError;
@@ -566,7 +566,7 @@ impl LocalSigner {
                         .verify_with_public_key(
                             &vc_without_proof,
                             secret.get_public_bytes(),
-                            VerifyOptions::new(),
+                            vta_sdk::data_integrity_suites::verify_options(),
                         )
                         .map_err(|e| e.to_string()),
                 };

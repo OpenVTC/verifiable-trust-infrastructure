@@ -675,7 +675,11 @@ management_client = "did:key:z6Mk..."
 # How long after its last token a persistent grant can still be renewed
 # (hcp/grants/renew; HCP 13.4). 1..365; default 30.
 # renewal_horizon_days = 30
-# Each of the three is refused at boot outside its range, never clamped.
+# The most a VC Evidence credential's cached status list may age before the
+# entry resting on it is withheld from Context Clients (HCP 14.7,
+# `credential_status_interval`). 60..86400; default 3600.
+# credential_status_interval_secs = 3600
+# Each of the four is refused at boot outside its range, never clamped.
 
 # The Client Operator recorded at registration (§5.2). Unset: the client's own
 # VID, named as unconfigured; the consent summary then shows the request's own
@@ -967,12 +971,38 @@ the provider, not a site.
   disclosed whole). An entry is not a query result after its credential's
   `validUntil`, and its `useUntil` never passes it (HCP 14.6). A revision
   replaces `evidence` whole, omitted meaning none (HCP 5.2.4), and re-verifies.
-  Import still refuses evidence. Not yet built, and so the profile is not
-  claimed: status re-established before each disclosure from a cached list
-  within a declared `credential_status_interval`, and the `revoked`/
-  `suspended` resting states with `context.credentialStatus` (HCP 14.7);
-  `expired` as an entry status and its exclusion from `hcp/entries/get`;
-  import's re-verification (HCP 5.4.3); attestation authorizations (HCP
+  **Status after ingest** (HCP 14.7; `vta_hcp::vc_status`): every list a
+  credential names is kept in one process-wide cache
+  (`vc_evidence::StatusCache`, at most `MAX_CACHED_LISTS`, filled at ingest
+  and by the sweep, not persisted). A disclosure to a Context Client (query
+  and get) reads the cache only, never fetching, and withholds an entry
+  whose content credential's lists are not all cached within
+  `credential_status_interval` and clear (`[hcp]
+  credential_status_interval_secs`, 60 to 86400, unset 3600; out of range
+  refuses to start); a get answers `permissionDenied`
+  (`OutsideGrantCause::CredentialStatus`). The HCP sweep (every minute,
+  `operations::hcp::sweep_holds`) re-reads each list in use once it is half
+  the interval old (`vc_status::refresh_statuses`, as the provider): a
+  revoked content credential moves the entry to `revoked` (left only by the
+  issuer's revision carrying a new credential), a suspended one to
+  `suspended` (back to `active` when lifted, or by such a revision), and a
+  revoked or suspended supporting credential has its `verification` set
+  `failed`; each change records `context.credentialStatus` (`evidence`,
+  `role`, `status`, `entryStatus`; never the list or the index) before it is
+  stored, failing closed. A list that cannot be fetched changes nothing and
+  ages out, withholding its entries until it can; after a restart the cache
+  is empty, so they are withheld until the first sweep. An `active` entry
+  whose credential's `validUntil` has passed reads `expired` to the
+  Management Client and is disclosed by neither query nor get
+  (`OutsideGrantCause::Expired`). The vault's status-list resolver refuses a
+  list credential outside its own validity period (`validFrom`,
+  `validUntil`, `expirationDate`). **Import** re-verifies every credential
+  an entry carries (`vc_evidence::reverify_imported`, the write's budget):
+  a content credential that fails is `rejected` with the reason
+  `entry not accepted: credential invalid`, supports are stamped `verified`
+  or `failed`; no issuer rule and no subject binding (the export is the
+  person's own, its `subject.id` pairwise to the exporter). Not yet built,
+  and so the profile is not claimed: attestation authorizations (HCP
   14.10); `vc_securing` in a discovery document (HCP 14.5, 19), which the
   VTA does not publish (§9.4). A credential needing any other JSON-LD context
   (Open Badges 3.0, for one) is refused until that context is bundled
@@ -1511,7 +1541,7 @@ surface infers it (§8).
 |---|---|---|---|
 | Aligned pilot | `vta-hcp` behind the Trust Task carriage | None | V0, V1 |
 | **First-Party package** (HCP 18.2) | Core, General Context (HCP 11), the whole HTTP Binding (HCP 9.5–9.9), discovery (HCP 19), First-Party Authorization (HCP 12), the HCP 20.2 test hook on lab builds only | Listed on one deployment whose operator also runs Keyring and the agent client (HCP 12.1) | V2 |
-| Add-ons | Delegated Authorization (HCP 17), VC Evidence (HCP 14; ingest verification built, §6, disclosure-time status not yet), Memory Manager (HCP 15) | Each, once built | V3 (H3) |
+| Add-ons | Delegated Authorization (HCP 17), VC Evidence (HCP 14; ingest, disclosure-time status, resting states and import built, §6; attestation authorizations not yet), Memory Manager (HCP 15) | Each, once built | V3 (H3) |
 | **Provider Interop** | OAuth Interop (HCP 13) through the sidecar; First-Party dropped, since the two exclude each other (HCP 12.2) | Required once another organisation's clients connect (HCP 18.3) | V3 (H4) |
 | **Agent Interop** | MCP over Streamable HTTP from `vta-mcp`, MCP authorization onto HCP 13.5 | | V3 (H5) |
 

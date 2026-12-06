@@ -181,7 +181,10 @@ pub async fn principals(
         Vec::new();
     for (id, vac) in room_credentials(&state.vault_ks, room_id, AUTHORITY_TYPE, &scope).await? {
         let parsed: DTGCredential = serde_json::from_value(vac.clone()).map_err(|e| {
-            AppError::Internal(format!("stored authority credential for `{room_id}`: {e}"))
+            vti_common::error::internal_with_correlation(
+                &format!("stored authority credential for `{room_id}` does not parse"),
+                e,
+            )
         })?;
         let subject = parsed.subject().to_string();
         if let Some((_, _, held)) = by_persona.iter_mut().find(|(did, _, _)| *did == subject) {
@@ -204,7 +207,10 @@ pub async fn principals(
         let mut mine = Vec::new();
         for (id, vmc) in &vmcs {
             let parsed: DTGCredential = serde_json::from_value(vmc.clone()).map_err(|e| {
-                AppError::Internal(format!("stored membership credential for `{room_id}`: {e}"))
+                vti_common::error::internal_with_correlation(
+                    &format!("stored membership credential for `{room_id}` does not parse"),
+                    e,
+                )
             })?;
             if parsed.subject() == did {
                 mine.push(Held::new(id.clone(), &parsed, vmc.clone()));
@@ -371,7 +377,10 @@ pub async fn present_as(
     action: &str,
 ) -> Result<MintedPresentation, AppError> {
     let root: DTGCredential = serde_json::from_value(principal.vac.clone()).map_err(|e| {
-        AppError::Internal(format!("stored authority credential for `{room_id}`: {e}"))
+        vti_common::error::internal_with_correlation(
+            &format!("stored authority credential for `{room_id}` does not parse"),
+            e,
+        )
     })?;
 
     // Attenuation, not issuance. `attenuate` refuses to widen, so a caller asking for more
@@ -431,13 +440,12 @@ pub async fn present_as(
     )
     .await
     .map_err(|e| {
-        let mut cause = String::new();
-        let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&e);
-        while let Some(inner) = src {
-            cause = format!("{cause}: {inner}");
-            src = inner.source();
-        }
-        AppError::Internal(format!("sign the attenuated credential: {e}{cause}"))
+        // The source chain goes to the log under a correlation id, not to the
+        // caller: it names key ids, contexts and policy state (VTI-B176).
+        vti_common::error::internal_with_correlation(
+            "sign the attenuated credential failed",
+            vti_common::error::error_chain(&e),
+        )
     })?;
     leaf.credential_mut().proof = Some(proof);
 
@@ -507,7 +515,10 @@ async fn room_credentials(
         out.push((
             found.id,
             serde_json::from_slice(&stored.body).map_err(|e| {
-                AppError::Internal(format!("stored {type_tag} for `{room_id}`: {e}"))
+                vti_common::error::internal_with_correlation(
+                    &format!("stored {type_tag} for `{room_id}` does not parse"),
+                    e,
+                )
             })?,
         ));
     }

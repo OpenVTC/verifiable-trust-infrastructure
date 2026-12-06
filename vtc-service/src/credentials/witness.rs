@@ -230,6 +230,34 @@ fn asserted_issuer(claims: &JsonValue) -> Option<&str> {
         .and_then(JsonValue::as_str)
 }
 
+/// Most witness statements one presentation may carry.
+///
+/// Each one is resolved by [`resolve_binding`], a scan of every stored
+/// relationship (there is no digest index yet), so the cost of a presentation is
+/// statements × relationships. A real admission or ceremony names a handful of
+/// witnessed edges; the cap keeps a presentation stuffed with statements from
+/// buying a full scan per statement (VTI-B128).
+pub const MAX_WITNESS_STATEMENTS_PER_PRESENTATION: usize = 16;
+
+/// Refuse a presentation whose credentials carry more than
+/// [`MAX_WITNESS_STATEMENTS_PER_PRESENTATION`] witness statements, before any
+/// of them is resolved.
+pub fn refuse_excess_witness_statements<'a>(
+    credentials: impl IntoIterator<Item = &'a JsonValue>,
+) -> Result<(), AppError> {
+    let count = credentials
+        .into_iter()
+        .filter(|c| is_witness_statement(c))
+        .count();
+    if count > MAX_WITNESS_STATEMENTS_PER_PRESENTATION {
+        return Err(AppError::Validation(format!(
+            "the presentation carries {count} witness statements; at most \
+             {MAX_WITNESS_STATEMENTS_PER_PRESENTATION} are accepted in one presentation"
+        )));
+    }
+    Ok(())
+}
+
 /// Resolve a presented VWC's digest binding against the relationships this
 /// service holds.
 ///
@@ -1746,5 +1774,25 @@ mod tests {
             "credentialSubject": { "predicate": "dtg:witnessed" }
         })));
         assert!(!is_witness_statement(&json!({})));
+    }
+
+    /// VTI-B128: a presentation may carry at most the cap of witness
+    /// statements; other credentials do not count toward it.
+    #[test]
+    fn excess_witness_statements_are_refused_before_resolution() {
+        let vwc = json!({
+            "type": "StatementCredential",
+            "credentialSubject": { "id": ALICE, "predicate": dtg_credentials::WITNESSED_V1 }
+        });
+        let other = json!({ "type": ["VerifiableCredential", "RelationshipCredential"] });
+        let at_cap: Vec<_> =
+            std::iter::repeat_n(vwc.clone(), MAX_WITNESS_STATEMENTS_PER_PRESENTATION)
+                .chain(std::iter::repeat_n(other, 50))
+                .collect();
+        refuse_excess_witness_statements(&at_cap).expect("at the cap is accepted");
+        let over: Vec<_> =
+            std::iter::repeat_n(vwc, MAX_WITNESS_STATEMENTS_PER_PRESENTATION + 1).collect();
+        let err = refuse_excess_witness_statements(&over).unwrap_err();
+        assert!(matches!(err, AppError::Validation(_)), "{err:?}");
     }
 }

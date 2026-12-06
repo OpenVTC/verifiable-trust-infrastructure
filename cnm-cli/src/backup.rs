@@ -21,6 +21,7 @@ use vta_cli_common::render::{DIM, GREEN, RED, RESET, bin_name};
 use vta_cli_common::secret_input::backup_password;
 use vta_cli_common::secure_file;
 use vta_sdk::protocols::backup_management::{MIN_BACKUP_PASSWORD_LEN, validate_backup_password};
+use vta_sdk::untrusted_text::sanitize_display;
 
 use crate::vtc::{self, Connected, VtcTarget};
 
@@ -32,8 +33,11 @@ fn backup_error(vtc: &Connected, err: vtc_client::VtcError) -> Box<dyn std::erro
 /// The environment variable a scheduled backup reads its password from.
 const PASSWORD_ENV: &str = "CNM_BACKUP_PASSWORD";
 
-fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
-    v.get(key).and_then(Value::as_str).unwrap_or("(none)")
+/// A string field of a backup envelope, made safe to print: the file may have
+/// come from someone else, so its text is untrusted (control characters and
+/// bidi overrides escaped, length bounded).
+fn str_field(v: &Value, key: &str) -> String {
+    sanitize_display(v.get(key).and_then(Value::as_str).unwrap_or("(none)"))
 }
 
 pub(crate) async fn cmd_export(
@@ -71,7 +75,10 @@ pub(crate) async fn cmd_export(
     secure_file::write_secret_export(&path, json_str.as_bytes(), force)?;
 
     println!("{GREEN}✓{RESET} Backup saved to {}", path.display());
-    println!("  Source DID:     {}", source_did.unwrap_or("(none)"));
+    println!(
+        "  Source DID:     {}",
+        sanitize_display(source_did.unwrap_or("(none)"))
+    );
     println!(
         "  Includes audit: {}",
         envelope
@@ -166,10 +173,12 @@ async fn import_over(
         .map_err(|e| backup_error(vtc, e))?;
     println!(
         "{GREEN}✓{RESET} {}",
-        result
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("Import complete")
+        sanitize_display(
+            result
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Import complete")
+        )
     );
     if result.get("status").and_then(Value::as_str) == Some("committed") {
         println!("  Restart the VTC daemon to serve the restored identity.");
@@ -178,19 +187,39 @@ async fn import_over(
     Ok(())
 }
 
+/// The most keyspaces [`print_counts`] lists. The VTC has a few dozen; a reply
+/// naming more is not one to scroll through.
+const MAX_COUNT_LINES: usize = 64;
+
 /// Print the per-keyspace row counts from an import preview/result.
 fn print_counts(result: &Value) {
-    let Some(counts) = result.get("counts").and_then(Value::as_object) else {
-        return;
-    };
-    if counts.is_empty() {
+    let lines = count_lines(result);
+    if lines.is_empty() {
         return;
     }
     println!();
     println!("  Rows by keyspace:");
-    for (ks, n) in counts {
-        println!("    {ks}: {}", n.as_u64().unwrap_or(0));
+    for line in lines {
+        println!("{line}");
     }
+}
+
+/// The lines [`print_counts`] prints. The counts come from the VTC's reply, so
+/// keyspace names are sanitised and the list is capped at
+/// [`MAX_COUNT_LINES`].
+fn count_lines(result: &Value) -> Vec<String> {
+    let Some(counts) = result.get("counts").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut lines: Vec<String> = counts
+        .iter()
+        .take(MAX_COUNT_LINES)
+        .map(|(ks, n)| format!("    {}: {}", sanitize_display(ks), n.as_u64().unwrap_or(0)))
+        .collect();
+    if counts.len() > MAX_COUNT_LINES {
+        lines.push(format!("    … and {} more", counts.len() - MAX_COUNT_LINES));
+    }
+    lines
 }
 
 /// A filename-safe stamp derived from the envelope's `created_at` (the
@@ -233,5 +262,28 @@ mod tests {
         // Must not panic on a result without counts or with an empty map.
         print_counts(&json!({ "status": "imported" }));
         print_counts(&json!({ "counts": {} }));
+    }
+
+    /// VTI-B012: a backup file or a VTC reply cannot drive the terminal.
+    #[test]
+    fn envelope_fields_and_counts_are_sanitised_before_printing() {
+        let env = json!({ "sourceDid": "did:web:x\u{1b}]0;pwned\u{7}\u{202e}" });
+        let shown = str_field(&env, "sourceDid");
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
+        assert!(!shown.contains('\u{202e}'), "{shown:?}");
+
+        let lines = count_lines(&json!({ "counts": { "ks\u{1b}[2J": 3 } }));
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].chars().any(char::is_control), "{lines:?}");
+    }
+
+    #[test]
+    fn count_lines_are_capped() {
+        let counts: serde_json::Map<String, Value> = (0..MAX_COUNT_LINES + 5)
+            .map(|i| (format!("ks{i:03}"), json!(1)))
+            .collect();
+        let lines = count_lines(&json!({ "counts": counts }));
+        assert_eq!(lines.len(), MAX_COUNT_LINES + 1);
+        assert!(lines.last().unwrap().contains("5 more"), "{lines:?}");
     }
 }

@@ -57,18 +57,18 @@ use serde_json::{Map, Value, json};
 use crate::check::VerifiedGrant;
 use crate::ctx::{HcpCtx, ManagementAuthority};
 use crate::entries::{
-    at, check_write_with_evidence, completion, disclosure_json, disclosure_use_until, entry_json,
-    person_subject_id, reread, withheld, without_purpose,
+    at, check_write_with_evidence, completion, disclosure_json, disclosure_use_until,
+    effective_valid_until, entry_json, person_subject_id, reread, withheld, without_purpose,
 };
 use crate::error::{HcpError, NotPermittedCause, OutsideGrantCause};
 use crate::events::{self, DisclosedEntry, EventOutcome, HcpEvent, HcpEventKind};
 use crate::model::{EntryAuthorRecord, EntryId, EntryRecord, EntryStatus};
 use crate::refs::resolve_disclosed;
-use crate::vc_evidence;
 use crate::wire::{
     entries_get, entries_get_0_3, entries_revise, entries_revise_0_2, entries_revise_0_3,
     entries_withdraw, entries_withdraw_0_2, entries_withdraw_0_3,
 };
+use crate::{vc_evidence, vc_status};
 
 /// The `minimization.method` of a get: none, since the caller names one entry
 /// (HCP 5.2.2, 7.5).
@@ -99,15 +99,17 @@ fn named_ref(r#ref: Option<&str>, entry_id: bool) -> Result<&str, HcpError> {
     }
 }
 
-/// The entry `r#ref` names under `grant`, if it is still `active` and no
-/// standing rule withholds it from the grant's client.
+/// The entry `r#ref` names under `grant`, if it is still `active` (or, for a
+/// revision, `revoked`: HCP 14.7) and no standing rule withholds it from the
+/// grant's client.
 async fn active_entry(
     ctx: &HcpCtx<'_>,
     grant: &VerifiedGrant,
     r#ref: &str,
+    revisable: bool,
 ) -> Result<EntryRecord, HcpError> {
     match resolve_disclosed(ctx, &grant.grant_id(), grant.client(), r#ref).await? {
-        Some(e) if e.is_active() => {
+        Some(e) if e.is_active() || (revisable && e.is_revisable()) => {
             // Withheld as an entry no grant covers while a compromise mark
             // stands on its write (question 82).
             let history = crate::management_client::key_history(ctx.stores()).await?;
@@ -181,7 +183,7 @@ pub async fn get(
         Ok(r) => r.to_owned(),
         Err(e) => return refused(ctx, kind, grant, e).await,
     };
-    let current = match active_entry(ctx, grant, &r#ref).await {
+    let current = match active_entry(ctx, grant, &r#ref, false).await {
         Ok(e) => e,
         Err(e) => return refused(ctx, kind, grant, e).await,
     };
@@ -209,6 +211,16 @@ pub async fn get(
     // Both the asserter's list and the person's narrowing (HCP 4.2.6).
     if !entry.permits_purpose(&purpose) {
         let e = HcpError::OutsideGrant(OutsideGrantCause::EntryPurpose);
+        return refused(ctx, kind, grant, e).await;
+    }
+    // Past its `validUntil`, or its content credential's (HCP 14.6).
+    if effective_valid_until(&entry).is_some_and(|v| v <= now) {
+        let e = HcpError::OutsideGrant(OutsideGrantCause::Expired);
+        return refused(ctx, kind, grant, e).await;
+    }
+    // Its content credential's status, from the cache only (HCP 14.7).
+    if !vc_status::disclosable(ctx, &entry, now) {
+        let e = HcpError::OutsideGrant(OutsideGrantCause::CredentialStatus);
         return refused(ctx, kind, grant, e).await;
     }
 
@@ -413,7 +425,7 @@ async fn revise_at(
         Ok(r) => r.to_owned(),
         Err(e) => return refused(ctx, kind, grant, e).await,
     };
-    let current = match active_entry(ctx, grant, &r#ref).await {
+    let current = match active_entry(ctx, grant, &r#ref, true).await {
         Ok(e) => e,
         Err(e) => return refused(ctx, kind, grant, e).await,
     };
@@ -444,6 +456,21 @@ async fn revise_at(
     {
         return refused(ctx, kind, grant, e).await;
     }
+    // A revoked or suspended entry is left by a revision only with a
+    // credential that verified now (HCP 4.2.4, 14.7).
+    if matches!(
+        current.status,
+        EntryStatus::Revoked | EntryStatus::Suspended
+    ) && !vc_evidence::content_verified(&write_json)
+    {
+        let e = HcpError::CredentialInvalid(vc_evidence::REVOKED_NEEDS_CREDENTIAL);
+        return refused(ctx, kind, grant, e).await;
+    }
+    // The one store holds what fits a memory item only; refused before
+    // anything is audited (hcp-memory-one-store.md §7).
+    if let Err(e) = ctx.stores().check_entry_write(&write_json).await {
+        return refused(ctx, kind, grant, e).await;
+    }
     let write = match serde_json::from_value(write_json) {
         Ok(w) => w,
         Err(_) => {
@@ -455,7 +482,10 @@ async fn revise_at(
         let e = HcpError::OutsideGrant(OutsideGrantCause::UndisclosedRef);
         return refused(ctx, kind, grant, e).await;
     };
-    if read_current.record.version != current.version || !read_current.record.is_active() {
+    if read_current.record.version != current.version
+        || read_current.record.status != current.status
+        || !read_current.record.is_revisable()
+    {
         return refused(ctx, kind, grant, HcpError::VersionConflict).await;
     }
     let revised = current.next_version(
@@ -662,7 +692,7 @@ pub async fn get_managed(
         Ok(id) => id,
         Err(e) => return refused_managed(ctx, kind, None, e).await,
     };
-    let Some(current) = ctx.stores().entry(&id).await? else {
+    let Some(current) = ctx.stores().entry_managed(&id).await? else {
         let e = HcpError::OutsideGrant(OutsideGrantCause::UnknownEntry);
         return refused_managed(ctx, kind, Some(&id), e).await;
     };
@@ -676,7 +706,7 @@ pub async fn get_managed(
         },
         _ => current,
     };
-    let whole = entry_json(ctx, &entry).await?;
+    let whole = crate::entries::managed_entry_json(ctx, &entry).await?;
     let retrieval_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     let person = person_subject_id(ctx, by).await?;
 
@@ -758,7 +788,7 @@ async fn revise_managed_at(
         Ok(id) => id,
         Err(e) => return refused_managed(ctx, kind, None, e).await,
     };
-    let current = match ctx.stores().entry(&id).await? {
+    let current = match ctx.stores().entry_managed(&id).await? {
         Some(e) if e.is_active() => e,
         _ => {
             let e = HcpError::OutsideGrant(OutsideGrantCause::UnknownEntry);
@@ -778,6 +808,11 @@ async fn revise_managed_at(
         return refused_managed(ctx, kind, Some(&id), e).await;
     }
     if let Err(e) = vet_evidence(ctx, &mut write_json, vc_evidence::Writer::Person).await {
+        return refused_managed(ctx, kind, Some(&id), e).await;
+    }
+    // The one store holds what fits a memory item only; refused before
+    // anything is audited (hcp-memory-one-store.md §7).
+    if let Err(e) = ctx.stores().check_entry_write(&write_json).await {
         return refused_managed(ctx, kind, Some(&id), e).await;
     }
     let write = match serde_json::from_value(write_json) {
@@ -864,7 +899,7 @@ async fn withdraw_managed_at(
         Ok(id) => id,
         Err(e) => return refused_managed(ctx, kind, None, e).await,
     };
-    let Some(entry) = ctx.stores().entry(&id).await? else {
+    let Some(entry) = ctx.stores().entry_managed(&id).await? else {
         let e = HcpError::OutsideGrant(OutsideGrantCause::UnknownEntry);
         return refused_managed(ctx, kind, Some(&id), e).await;
     };

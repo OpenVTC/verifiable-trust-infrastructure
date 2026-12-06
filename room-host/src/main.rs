@@ -123,12 +123,19 @@ struct Args {
 
     /// A TOML file carrying a `[secrets]` table, in the shape the VTA and VTC take.
     ///
-    /// Omitted, the host keeps its identity in a plaintext file under `--data-dir`. That is
-    /// the right default for running this on a laptop and the wrong one for a deployment: it
-    /// is a private key on whatever volume the container was given.
+    /// Required whenever this host holds an identity (`--mediator-did`, `--vta-did`), unless
+    /// `--allow-plaintext-identity` accepts keeping it in a cleartext file under `--data-dir`.
     #[cfg(any(feature = "didcomm", feature = "onboarding"))]
     #[arg(long)]
     secrets: Option<std::path::PathBuf>,
+
+    /// With no `--secrets`, keep this host's identity — its DID private keys — in a
+    /// cleartext file under `--data-dir`. For a laptop or a test; never a deployment, where
+    /// it is a private key on whatever volume the container was given. Without this flag a
+    /// host that needs an identity and has no `--secrets` refuses to start (SEC-4254).
+    #[cfg(any(feature = "didcomm", feature = "onboarding"))]
+    #[arg(long)]
+    allow_plaintext_identity: bool,
 
     /// Enrol with this VTA, so it can authorize this host to serve the rooms it governs.
     ///
@@ -486,22 +493,39 @@ async fn main() -> anyhow::Result<()> {
                 }
                 file.secrets
             }
-            // No `[secrets]` given: keep the identity in a cleartext file under `--data-dir`,
-            // and say so rather than doing it quietly. `vti-secrets` gates plaintext behind
-            // an explicit opt-in because for a VTA the secret is a BIP-32 master seed; for a
-            // host it is one service identity that holds no room keys and can read no record.
-            // That makes the default defensible, not invisible — an operator who is going to
-            // deploy this should be told once, here, rather than find out from the volume.
+            // No `[secrets]` given. The plaintext file under `--data-dir` holds the host's
+            // DID private keys, so it is used only when the operator says so (SEC-4254,
+            // VTI-B019); it used to be the silent default with a warning. A host that holds
+            // no identity never touches the store, and needs neither.
             None => {
+                #[cfg(feature = "didcomm")]
+                let needs_identity_dc = args.mediator_did.is_some();
+                #[cfg(not(feature = "didcomm"))]
+                let needs_identity_dc = false;
+                #[cfg(feature = "onboarding")]
+                let needs_identity_vta = args.vta_did.is_some();
+                #[cfg(not(feature = "onboarding"))]
+                let needs_identity_vta = false;
+                let needs_identity = needs_identity_dc || needs_identity_vta;
+                if needs_identity && !args.allow_plaintext_identity {
+                    anyhow::bail!(
+                        "this host needs an identity (--mediator-did or --vta-did) but no \
+                         --secrets was given. Pass --secrets with a `[secrets]` table (keyring, \
+                         encrypted_file or a secret manager, the same shape the VTA and VTC \
+                         take), or for a laptop or test only, --allow-plaintext-identity to keep its private keys in a \
+                         cleartext file under --data-dir"
+                    );
+                }
                 let mut config = vti_secrets::SecretsConfig::default();
                 config.backend = Some(vti_secrets::SecretBackend::Plaintext);
                 config.allow_plaintext = true;
-                tracing::warn!(
-                    data_dir = %args.data_dir.display(),
-                    "no --secrets given, so this host's identity is kept in a cleartext file \
-                     under --data-dir. Pass --secrets with a `[secrets]` table to use the \
-                     keyring or a secret manager, in the same shape the VTA and VTC take."
-                );
+                if needs_identity {
+                    tracing::warn!(
+                        data_dir = %args.data_dir.display(),
+                        "--allow-plaintext-identity: this host's identity is kept in a \
+                         cleartext file under --data-dir. Development only."
+                    );
+                }
                 config
             }
         };

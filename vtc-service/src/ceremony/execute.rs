@@ -610,17 +610,36 @@ async fn depart(
 ) -> Result<DepartOutcome, AppError> {
     let _guard = LAST_ADMIN_LOCK.lock().await;
 
+    let acl = get_acl_entry(&state.acl_ks, subject_did).await?;
+    let member = get_member(&state.members_ks, subject_did).await?;
+
+    // Nothing left to remove, re-read under the lock. The callers check this
+    // too, but before the lock and with awaits in between, so two removals of
+    // one member could both pass it and both run the departure — a second
+    // removal audited and a second notice pushed (VTI-B125, OBS-02). Departures
+    // serialise here, so the later one finds the first's result and stops.
+    // A purge still has a tombstone or historical row to erase; every other
+    // disposition needs a live one, or an ACL entry.
+    let nothing_left = acl.is_none()
+        && match disposition {
+            Disposition::Purge => member.is_none(),
+            _ => member.as_ref().is_none_or(Member::is_removed),
+        };
+    if nothing_left {
+        return Err(AppError::NotFound(format!(
+            "member not found: {subject_did}"
+        )));
+    }
+
     // Attrition — checked before any write so a refusal leaves the community
     // untouched: removing a holder of `vtc.roles.assign` must not leave nobody
     // able to grant or consent to authority (VTI-APV-009).
-    let acl = get_acl_entry(&state.acl_ks, subject_did).await?;
     if let Some(acl) = acl.as_ref()
         && crate::acl::admin_consent::is_live_role_assigner(acl, crate::auth::session::now_epoch())
     {
         crate::acl::admin_consent::check_attrition(state, subject_did).await?;
     }
 
-    let member = get_member(&state.members_ks, subject_did).await?;
     // Capture the revocation slot before the disposition path mutates
     // (purge deletes the row) or clears it.
     let slot = member.as_ref().and_then(|m| m.status_list_index);

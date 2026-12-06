@@ -42,6 +42,9 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# The VTA's key layouts, attached to test stores so the store key census
+# checks the audit families.
+vta-keyspaces = { path = "../vta-keyspaces" }
 tokio = { workspace = true, features = ["macros", "rt"] }
 # So the "a failed sink is reported" test can assert on what was logged. The
 # point of `record_best_effort` is the log line, and a test that only checked

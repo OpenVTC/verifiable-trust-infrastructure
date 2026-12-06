@@ -2479,7 +2479,7 @@ mod tsp_unseal_tests {
 
     /// With the `tsp` feature on but no mediator session (the default test
     /// state), a `tspMessage` envelope must be refused with an `InternalError`
-    /// "TSP not configured" reject rather than panicking or attempting an
+    /// (cause logged, "TSP not configured") rather than panicking or attempting an
     /// unpack. This exercises the configuration gate in the TSP arm —
     /// `state.tsp_transport()` is `None` here, because the harness leaves the
     /// bridge a placeholder.
@@ -2494,11 +2494,16 @@ mod tsp_unseal_tests {
             "tspMessage with no TSP configured must be rejected, got {}",
             out.status
         );
+        // An `internalError`: the configuration gap goes to the operator's
+        // log under the correlation id, not onto the wire (framework 0.5.0,
+        // *What a `message` May Not Say*).
         let body = String::from_utf8_lossy(&out.body);
+        assert!(body.contains("\"internalError\""), "{body}");
         assert!(
-            body.contains("TSP not configured"),
-            "rejection should explain TSP isn't configured, got: {body}"
+            body.contains(vti_trust_task_server::reject::OPAQUE_INTERNAL_ERROR),
+            "{body}"
         );
+        assert!(!body.contains("TSP not configured"), "{body}");
     }
 }
 

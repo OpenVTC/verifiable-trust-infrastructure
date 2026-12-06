@@ -21,6 +21,7 @@ pub use didcomm::{AuthcryptError, bind_authcrypt_sender, verify_authcrypt_header
 pub use extractor::{AdminAuth, AuthClaims, AuthState, StepUpAuth, touch_cookie_session_for};
 pub use issuer_binding::check_issuer_binding;
 pub use siop::{SiopError, VerifiedSiopIdToken, parse_unverified_iss, verify_siop_id_token};
+pub use vta_sdk::data_integrity_suites;
 pub use vta_sdk::trust_task_proof::TrustTaskVmResolver;
 pub use vta_sdk::trust_task_proof::{
     DiProofError, verify_approval_proof, verify_approval_proof_value, verify_approval_proof_with,

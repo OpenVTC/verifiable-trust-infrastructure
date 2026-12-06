@@ -175,6 +175,8 @@ pub async fn query(
             if !e.is_active()
                 || grant.withholds(e.write.classification.categories.iter().map(|c| c.as_str()))
                 || crate::management_client::withheld_by_compromise(&history, &e)
+                // Its content credential's status, from the cache (HCP 14.7).
+                || !crate::vc_status::disclosable(ctx, &e, now)
             {
                 return None;
             }

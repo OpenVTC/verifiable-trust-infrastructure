@@ -159,6 +159,17 @@ impl PurposeVmResolver for DidVmResolver {
         // ML-DSA proof must resolve as ML-DSA to verify as one.
         self.keys.resolve_vm_for_purpose(vm, purpose).await
     }
+
+    async fn published_key_types(
+        &self,
+        did: &str,
+        purpose: ProofPurpose,
+    ) -> Result<
+        Vec<affinidi_secrets_resolver::secrets::KeyType>,
+        affinidi_data_integrity::DataIntegrityError,
+    > {
+        self.keys.published_key_types(did, purpose).await
+    }
 }
 
 /// A credential proof's `verificationMethod` must sit under the credential's

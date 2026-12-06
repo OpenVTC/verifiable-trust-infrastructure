@@ -503,7 +503,50 @@ async fn consent_gate(
                 )),
             )
             .await;
-            *delegated_out = grant.delegated_contexts;
+            // The conferral is re-checked here, not trusted from grant time: an
+            // approver who lost authority over a delegated context during the
+            // approval window confers nothing (VTI-B108).
+            let still_valid: Vec<String> = grant
+                .approvers
+                .iter()
+                .filter(|a| members.iter().any(|m| m == *a))
+                .filter(|a| !(require.exclude_requester && a.as_str() == auth.did))
+                .cloned()
+                .collect();
+            let conferred = super::task_consent::reconfirm_delegated_contexts(
+                state,
+                &still_valid,
+                grant.delegated_contexts.clone(),
+                require.min_approvals,
+                now,
+            )
+            .await;
+            if conferred.len() != grant.delegated_contexts.len() {
+                let dropped: Vec<&str> = grant
+                    .delegated_contexts
+                    .iter()
+                    .filter(|c| !conferred.contains(c))
+                    .map(String::as_str)
+                    .collect();
+                tracing::warn!(
+                    security_alert = true,
+                    requester = %auth.did,
+                    type_uri,
+                    dropped = ?dropped,
+                    "consent grant delegation dropped: its approvers no longer hold authority \
+                     over the delegated context(s)"
+                );
+                crate::audit::record_consent(
+                    &state.audit_sink,
+                    "consent.consumed",
+                    &auth.did,
+                    type_uri,
+                    "denied:delegation_dropped",
+                    Some(&format!("digest={digest}; dropped={}", dropped.join(","))),
+                )
+                .await;
+            }
+            *delegated_out = conferred;
             return None;
         }
         Ok(None) => {
@@ -1585,6 +1628,79 @@ mod tests {
                 .is_none(),
             "an approver still in the set must carry the task through"
         );
+    }
+
+    /// VTI-B108: a grant's delegated context is re-checked when it is consumed.
+    /// An approver who lost admin over the context during the approval window
+    /// (still in the approver set) confers nothing; one who kept it still does.
+    #[tokio::test]
+    async fn a_delegation_is_dropped_when_the_approver_lost_context_authority() {
+        use crate::acl::Role;
+        use crate::policy::consent;
+        use crate::test_support::seed_acl_entry;
+        const CTX: &str = "openvtc";
+        const APPROVER: &str = "did:key:zApprover";
+
+        for (approver_role, expected) in [
+            (Role::Reader, Vec::<String>::new()),
+            (Role::Admin, vec![CTX.to_string()]),
+        ] {
+            let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+            let auth = crate::test_support::admin_claims_for_context("elsewhere");
+            let d = doc(UNGATED_URI);
+            {
+                let mut cfg = state.config.write().await;
+                cfg.policy.enforcement = true;
+                cfg.policy
+                    .approver_sets
+                    .insert("ops".into(), vec![APPROVER.into()]);
+            }
+            crate::policy::storage::store_policy(
+                &state.policy_ks,
+                &module("consent", 0, REQUIRE_CONSENT),
+            )
+            .await
+            .unwrap();
+            // The approver's live ACL entry: demoted to reader, or still admin.
+            seed_acl_entry(
+                &state.acl_ks,
+                APPROVER,
+                approver_role.clone(),
+                vec![CTX.into()],
+            )
+            .await;
+
+            let now = super::gate_now_secs();
+            let digest = consent::payload_digest(UNGATED_URI, &d.payload).unwrap();
+            consent::store_grant(
+                &state.task_consent_ks,
+                &consent::TaskConsentGrant {
+                    digest,
+                    requester_did: auth.did.clone(),
+                    type_uri: UNGATED_URI.into(),
+                    approvers: vec![APPROVER.into()],
+                    state_pin: None,
+                    guards: Default::default(),
+                    delegated_contexts: vec![CTX.into()],
+                    granted_at: now,
+                    expires_at: now + 600,
+                },
+            )
+            .await
+            .unwrap();
+
+            let mut delegated = Vec::new();
+            assert!(
+                policy_gate(&state, &auth, UNGATED_URI, &d, &mut delegated)
+                    .await
+                    .is_none(),
+                "the approval itself still carries the task"
+            );
+            assert_eq!(
+                delegated, expected,
+                "approver as {approver_role:?}: conferral must reflect live authority"
+            );
+        }
     }
 
     /// A threshold raised during the approval window applies to the grant already

@@ -125,7 +125,9 @@ mod tests {
         let config = StoreConfig {
             data_dir: dir.path().to_path_buf(),
         };
-        let store = Store::open(&config).unwrap();
+        let store = Store::open(&config)
+            .unwrap()
+            .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let acl_ks = store.keyspace(vta_keyspaces::ACL).unwrap();
         let audit_ks = store.keyspace(vta_keyspaces::AUDIT).unwrap();
         // Both halves: the sink the sweeper writes through, and the keyspace

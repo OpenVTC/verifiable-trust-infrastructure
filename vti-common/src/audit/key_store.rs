@@ -115,6 +115,15 @@ impl std::fmt::Debug for AuditKey {
     }
 }
 
+/// Every copy of the key material is wiped when it is dropped: the store's
+/// decoded row, the cache's copy and each clone handed to a hasher
+/// (post-quantum-vta design note, §5.8.5).
+impl Drop for AuditKey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.key);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Storage keys
 // ---------------------------------------------------------------------------

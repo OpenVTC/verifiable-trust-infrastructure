@@ -170,29 +170,33 @@ pub(super) async fn handle_revoke(
 
 /// Handler for `spec/vta/credentials/list/0.2`.
 ///
-/// ## Why this is gated differently from its siblings
+/// ## Why this is gated the way it is
 ///
 /// `issue` and `revoke` are super-admin plus a step-up floor, because each
-/// changes what a holder can prove. This is a read, and it is gated on
-/// `require_manage` — the same gate `acl::handle_list` uses for the equivalent
-/// question about authority.
+/// changes what a holder can prove. This is a read, so it carries no step-up
+/// (a gate that fires on every page of a list is a gate people learn to clear
+/// without reading), but it takes the same **authority** gate as its siblings.
 ///
-/// Admin-only would have been the easy consistency, and the wrong one: it would
-/// mean an operator who may read the ACL and the policy set may not read what
-/// their own agent has issued, which is the same category of question. A
-/// step-up on a read would be worse still — a gate that fires on every page of
-/// a list is a gate people learn to clear without reading.
-///
-/// What the read does disclose is real and is not a per-credential fact: the
-/// response is a map of the issuer's holder set, and the *pattern* of issuance
-/// can be sensitive where no single credential is. That is why the gate is here
-/// at all rather than the task being open to any authenticated caller.
+/// The records it returns are the VTA's own instance-level issuances: signed
+/// with `#key-0`, belonging to no context, and carrying no context to filter on.
+/// A role-only gate (`require_manage`) let a context-narrowed admin or initiator
+/// read the holder DIDs, types and statuses of every one of them (VTI-B072), a
+/// map of the issuer's holder set that no context's authority covers. Reading
+/// the instance's issuance log therefore needs instance authority, and the
+/// refusal is audited.
 pub(super) async fn handle_list(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> super::helpers::TrustTaskOutcome {
-    if let Err(e) = auth.require_manage() {
+    if let Err(e) = crate::operations::key_custody::require_instance_authority(
+        auth,
+        "credentials.list",
+        &state.audit_sink,
+        TRANSPORT_TRUST_TASK,
+    )
+    .await
+    {
         return app_error_to_reject(&doc, e);
     }
     let req: ListCredentialsBody = match parse_payload(&doc) {
@@ -456,5 +460,48 @@ mod tests {
             body.contains("not found"),
             "unknown id should report not-found, got: {body}"
         );
+    }
+    /// VTI-B072: the issuance log is instance-level, so a caller with
+    /// `require_manage` but a context-narrowed scope cannot read it.
+    #[tokio::test]
+    async fn list_is_refused_to_a_context_scoped_manager() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        handle_issue(
+            &state,
+            &stepped_up_admin(),
+            issue_doc(json!({
+                "holder": "did:key:zHolder",
+                "claims": { "role": "member" },
+                "validitySeconds": 3600u64,
+            })),
+        )
+        .await;
+        let list_doc = || {
+            let uri: TypeUri = vta_sdk::trust_tasks::TASK_VTA_CREDENTIALS_LIST_0_2
+                .parse()
+                .expect("list uri");
+            TrustTask::new(format!("urn:uuid:{}", uuid::Uuid::new_v4()), uri, json!({}))
+        };
+
+        let scoped_admin = crate::test_support::admin_claims_for_context("ctx-a");
+        let scoped_initiator = AuthClaims {
+            role: Role::Initiator,
+            ..crate::test_support::admin_claims_for_context("ctx-a")
+        };
+        for caller in [scoped_admin, scoped_initiator] {
+            let out = handle_list(&state, &caller, list_doc()).await;
+            assert_eq!(
+                out.status,
+                axum::http::StatusCode::FORBIDDEN,
+                "a {:?} confined to ctx-a must not read the instance issuance log",
+                caller.role
+            );
+            let body = String::from_utf8_lossy(&out.body);
+            assert!(!body.contains("zHolder"), "refusal leaked a holder: {body}");
+        }
+
+        let out = handle_list(&state, &super_admin_claims(), list_doc()).await;
+        assert!(out.status.is_success(), "super-admin list: {}", out.status);
+        assert!(String::from_utf8_lossy(&out.body).contains("zHolder"));
     }
 }

@@ -193,7 +193,11 @@ async fn memory_reject_for(
                 .await;
             if may_read && let Some((context_id, key, requested)) = item {
                 let decision = decide_purpose(state, auth, requested).await;
-                may_read = decision.is_granted();
+                may_read = decision.is_granted()
+                    && narrowed_away(state, context_id, &[key], Some(&decision))
+                        .await
+                        .map(|w| w.is_empty())
+                        .unwrap_or(false);
                 if may_read {
                     audit_read(
                         state,
@@ -293,6 +297,131 @@ async fn retention_seconds(state: &AppState) -> Option<u64> {
     (days > 0).then(|| u64::from(days) * 24 * 60 * 60)
 }
 
+// ─── the one write path (hcp-memory-one-store.md §3.4) ───────────────────
+
+/// Put an item for the authenticated `writer`. With feature `hcp`, every put
+/// goes through the one store (`OneStore::memory_put_with`), which decides
+/// under the namespace lock whether the item is or becomes an HCP entry and
+/// writes its sidecar in the same batch; without it, as always.
+async fn put_item(
+    state: &AppState,
+    context_id: &str,
+    key: &str,
+    value: &str,
+    expected_version: Option<u64>,
+    writer: &str,
+) -> Result<crate::operations::app_state::PutOutcome, AppStateError> {
+    #[cfg(feature = "hcp")]
+    {
+        crate::operations::hcp::one_store(state)
+            .memory_put_with(context_id, key, value, expected_version, writer, || {
+                super::hcp::memory_writer(state, writer)
+            })
+            .await
+    }
+    #[cfg(not(feature = "hcp"))]
+    memory::put_by(
+        &state.memory_ks,
+        &state.memory_locks,
+        context_id,
+        key,
+        value,
+        expected_version,
+        writer,
+    )
+    .await
+}
+
+/// Delete an item for the authenticated `writer`; with feature `hcp` through
+/// the one store, so an item that is an HCP entry is withdrawn
+/// (`OneStore::memory_delete`), decided under the namespace lock.
+async fn delete_item(
+    state: &AppState,
+    context_id: &str,
+    key: &str,
+    expected_version: Option<u64>,
+    writer: &str,
+) -> Result<crate::operations::app_state::DeleteOutcome, AppStateError> {
+    #[cfg(feature = "hcp")]
+    {
+        crate::operations::hcp::one_store(state)
+            .memory_delete(context_id, key, expected_version, writer)
+            .await
+    }
+    #[cfg(not(feature = "hcp"))]
+    memory::delete_by(
+        &state.memory_ks,
+        &state.memory_locks,
+        context_id,
+        key,
+        expected_version,
+        writer,
+    )
+    .await
+}
+
+/// The keys among `keys` whose value and writer a read served for
+/// `decision` may not carry: HCP entries whose purposes the person (or the
+/// asserter) narrowed, read for a purpose that narrowing does not permit
+/// (hcp-memory-one-store.md §6, §10 item 21). The read's purpose maps to a
+/// DTG purpose IRI through `[[hcp.purposes]]`; unstated or unmapped is
+/// withheld. A store fault fails the read (closed). Empty without `hcp`.
+async fn narrowed_away(
+    state: &AppState,
+    context_id: &str,
+    keys: &[&str],
+    decision: Option<&vti_common::acl::PurposeDecision>,
+) -> Result<std::collections::BTreeSet<String>, AppStateError> {
+    #[cfg(feature = "hcp")]
+    {
+        let purpose = match decision {
+            Some(vti_common::acl::PurposeDecision::Granted(p)) => Some(p.as_str()),
+            _ => None,
+        };
+        let configured: Vec<String> = state
+            .config
+            .read()
+            .await
+            .hcp
+            .purposes
+            .iter()
+            .map(|p| p.code.clone())
+            .collect();
+        crate::operations::hcp::one_store(state)
+            .withheld(context_id, keys, purpose, &configured)
+            .await
+            .map_err(|e| AppStateError::Internal(format!("hcp one store: {e}")))
+    }
+    #[cfg(not(feature = "hcp"))]
+    {
+        let _ = (state, context_id, keys, decision);
+        Ok(std::collections::BTreeSet::new())
+    }
+}
+
+/// `items` (as [`records_json`] built them) with the value, its size and the
+/// writer of each key in `withheld` left out: the item is still listed, as a
+/// write-only caller sees it.
+fn withhold(items: &mut [Value], withheld: &std::collections::BTreeSet<String>) {
+    if withheld.is_empty() {
+        return;
+    }
+    for item in items {
+        if item
+            .get("key")
+            .and_then(Value::as_str)
+            .is_some_and(|k| withheld.contains(k))
+            && let Some(o) = item.as_object_mut()
+        {
+            o.remove("value");
+            o.remove("valueBytes");
+            if o.contains_key("writer") {
+                o.insert("writer".into(), Value::Null);
+            }
+        }
+    }
+}
+
 // ─── 0.1, on the versioned store ──────────────────────────────────────────
 
 /// Handler for `spec/vta/memory/put/0.1`: an unconditional put.
@@ -311,9 +440,8 @@ pub(super) async fn handle_put(
     if let Err(e) = auth.require_context(&req.context_id) {
         return app_error_to_reject(&doc, e);
     }
-    if let Err(e) = memory::put_by(
-        &state.memory_ks,
-        &state.memory_locks,
+    if let Err(e) = put_item(
+        state,
         &req.context_id,
         &req.key,
         &req.value,
@@ -359,10 +487,18 @@ pub(super) async fn handle_list(
         Ok(d) => d,
         Err(r) => return r,
     };
-    let items = match memory::list_all_live(&state.memory_ks, &req.context_id).await {
+    let mut items = match memory::list_all_live(&state.memory_ks, &req.context_id).await {
         Ok(items) => items,
         Err(e) => return memory_reject(state, auth, &doc, e).await,
     };
+    // 0.1's item requires its value, so one the person's narrowing withholds
+    // is left out (hcp-memory-one-store.md §10 item 21).
+    let all: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
+    let withheld = match narrowed_away(state, &req.context_id, &all, Some(&decision)).await {
+        Ok(w) => w,
+        Err(e) => return memory_reject(state, auth, &doc, e).await,
+    };
+    items.retain(|i| !withheld.contains(&i.key));
     let keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
     audit_read(
         state,
@@ -395,16 +531,7 @@ pub(super) async fn handle_delete(
     if let Err(e) = auth.require_context(&req.context_id) {
         return app_error_to_reject(&doc, e);
     }
-    match memory::delete_by(
-        &state.memory_ks,
-        &state.memory_locks,
-        &req.context_id,
-        &req.key,
-        None,
-        &auth.did,
-    )
-    .await
-    {
+    match delete_item(state, &req.context_id, &req.key, None, &auth.did).await {
         Ok(out) if out.existed => {}
         Ok(_) => {
             return super::helpers::reject_declared(
@@ -493,9 +620,8 @@ async fn put_v0_2(
             return purpose_refusal(&doc, &decision, codes.purpose);
         }
     }
-    let out = match memory::put_by(
-        &state.memory_ks,
-        &state.memory_locks,
+    let out = match put_item(
+        state,
         &context_id,
         &key,
         &req.value.0,
@@ -592,9 +718,8 @@ async fn delete_v0_2(
             return purpose_refusal(&doc, &decision, codes.purpose);
         }
     }
-    let out = match memory::delete_by(
-        &state.memory_ks,
-        &state.memory_locks,
+    let out = match delete_item(
+        state,
         &context_id,
         &key,
         req.expected_version.map(|v| v.0.get()),
@@ -754,10 +879,16 @@ async fn list_v0_2(
         decision.as_ref(),
     )
     .await;
-    let items = match records_json(state, &context_id, &page.records, with_writer).await {
+    let mut items = match records_json(state, &context_id, &page.records, with_writer).await {
         Ok(items) => items,
         Err(e) => return memory_reject(state, auth, &doc, e).await,
     };
+    if include_values || with_writer {
+        match narrowed_away(state, &context_id, &keys, decision.as_ref()).await {
+            Ok(w) => withhold(&mut items, &w),
+            Err(e) => return memory_reject(state, auth, &doc, e).await,
+        }
+    }
     let mut body = json!({
         "items": items,
         // Always present: the namespace is fixed, so there is always one
@@ -903,10 +1034,14 @@ async fn get_v0_1(
         Some(&decision),
     )
     .await;
-    let items = match records_json(state, &context_id, &found, with_writer).await {
+    let mut items = match records_json(state, &context_id, &found, with_writer).await {
         Ok(items) => items,
         Err(e) => return memory_reject(state, auth, &doc, e).await,
     };
+    match narrowed_away(state, &context_id, &keys, Some(&decision)).await {
+        Ok(w) => withhold(&mut items, &w),
+        Err(e) => return memory_reject(state, auth, &doc, e).await,
+    }
     let mut body = json!({ "items": items, "missing": missing });
     if !deferred.is_empty() {
         body.as_object_mut()
@@ -2455,6 +2590,141 @@ mod tests {
         assert_eq!(
             response_payload(&out)["items"][0]["writer"],
             json!(auth.did)
+        );
+    }
+
+    // ─── The person's narrowing (hcp-memory-one-store.md §6) ─────────────
+
+    /// Review finding 1 (design §6, §10 item 21): an item of the person's HCP
+    /// context whose purposes the person narrowed is read through
+    /// `vta/memory` without its value or writer for any other purpose — the
+    /// item still listed, as a write-only caller sees it; `list/0.1`, whose
+    /// item requires a value, leaves it out; a conflict does not disclose it.
+    /// For a permitted purpose it is read as before.
+    #[cfg(feature = "hcp")]
+    #[allow(deprecated)] // an entry's write is create 0.1's shape
+    #[tokio::test]
+    async fn the_persons_narrowing_binds_memory_reads() {
+        use vta_hcp::context_sources::{ContextSource, ContextSourcesRecord};
+        let (state, _dir) = build_signing_test_app_state().await;
+        state
+            .hcp
+            .stores
+            .put_context_sources(&ContextSourcesRecord {
+                sources: vec![ContextSource {
+                    context_id: "acme".into(),
+                    prefixes: vec![],
+                    excluded_prefixes: None,
+                    default_category: "general_preferences".into(),
+                }],
+                set_by: "did:key:z6MkPerson".into(),
+                set_at: chrono::Utc::now(),
+                request: None,
+            })
+            .await
+            .unwrap();
+        let v = plant(&state, "acme", "seat", "Window").await;
+        plant(&state, "acme", "open", "Aisle").await;
+        let stores = &state.hcp.stores;
+        let entry = stores
+            .entries_managed()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|e| serde_json::to_value(&e.write.content.value).unwrap() == json!("Window"))
+            .expect("the item is an entry");
+        let read = stores.entry_for_update(&entry.id).await.unwrap().unwrap();
+        let mut narrowed = read.record.clone();
+        narrowed.restricted_purposes = Some(vec![vta_config::HCP_PURPOSE_TASK_EXECUTION.into()]);
+        assert!(stores.replace_entry(&read, &narrowed).await.unwrap());
+
+        let agent = agent_for(
+            &state,
+            "acme",
+            listed(&["taskExecution", "personalisation"]),
+        )
+        .await;
+        let get3 = |purpose: &str| {
+            handle_get_v0_3(
+                &state,
+                &agent,
+                doc(
+                    TASK_VTA_MEMORY_GET_0_3,
+                    json!({"contextId": "acme", "keys": ["seat", "open"], "purpose": purpose}),
+                ),
+            )
+        };
+        let out = get3("taskExecution").await;
+        let items = response_payload(&out)["items"].clone();
+        assert_eq!(items[0]["value"], "Window", "permitted: {items}");
+
+        let out = get3("personalisation").await;
+        let items = response_payload(&out)["items"].clone();
+        let seat = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["key"] == "seat")
+            .unwrap();
+        let open = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["key"] == "open")
+            .unwrap();
+        assert!(
+            seat.get("value").is_none() && seat.get("valueBytes").is_none(),
+            "{seat}"
+        );
+        assert_eq!(seat["writer"], Value::Null, "{seat}");
+        assert_eq!(
+            open["value"], "Aisle",
+            "an unnarrowed item is read as before"
+        );
+
+        let out = handle_list_v0_3(
+            &state,
+            &agent,
+            doc(
+                TASK_VTA_MEMORY_LIST_0_3,
+                json!({"contextId": "acme", "purpose": "personalisation"}),
+            ),
+        )
+        .await;
+        let items = response_payload(&out)["items"].clone();
+        assert!(
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["key"] == "seat" && i.get("value").is_none()),
+            "listed without its value: {items}"
+        );
+
+        let one = agent_for(&state, "acme", listed(&["personalisation"])).await;
+        let out = handle_list(&state, &one, list_doc("acme")).await;
+        let items = response_payload(&out)["items"].clone();
+        assert!(
+            items.as_array().unwrap().iter().all(|i| i["key"] != "seat"),
+            "0.1 leaves it out: {items}"
+        );
+
+        // A stale write's conflict does not carry the narrowed value.
+        let writer = agent_for(&state, "acme", listed(&["personalisation"])).await;
+        let out = handle_put_v0_3(
+            &state,
+            &writer,
+            doc(
+                TASK_VTA_MEMORY_PUT_0_3,
+                json!({"contextId": "acme", "key": "seat", "value": "x",
+                       "expectedVersion": v + 100, "purpose": "personalisation"}),
+            ),
+        )
+        .await;
+        assert!(
+            !String::from_utf8_lossy(&out.body).contains("Window"),
+            "{}",
+            String::from_utf8_lossy(&out.body)
         );
     }
 }

@@ -42,7 +42,7 @@ mod scid_alias;
 mod state;
 mod validate;
 
-pub use errors::UpdateDidWebvhError;
+pub use errors::{DID_NOT_REACHABLE, UpdateDidWebvhError};
 pub use options::{RotateDidWebvhKeysOptions, UpdateDidWebvhOptions, UpdateDidWebvhResult};
 pub use orchestrator::{
     AgentNameVerb, Commit, agent_name_op, check_agent_name, list_agent_names,
@@ -99,6 +99,34 @@ mod tests {
         assert_eq!(
             status_of(UpdateDidWebvhError::Forbidden("x".into())),
             StatusCode::NOT_FOUND
+        );
+    }
+
+    /// "Absent" and "in a context you cannot reach" read the same on the
+    /// wire — status *and* message — and the message names no context.
+    #[test]
+    fn absent_and_forbidden_dids_are_indistinguishable() {
+        let absent: AppError = UpdateDidWebvhError::NotFound("SCID QmNope not found".into()).into();
+        let foreign: AppError =
+            UpdateDidWebvhError::Forbidden("caller has no admin role in context `payroll`".into())
+                .into();
+        assert_eq!(absent.to_string(), foreign.to_string());
+        assert!(!foreign.to_string().contains("payroll"), "{foreign}");
+        assert!(matches!(foreign, AppError::NotFound(_)), "{foreign:?}");
+    }
+
+    /// A library rejection reaches the caller bounded and control-escaped.
+    #[test]
+    fn rejected_text_is_bounded_and_escaped() {
+        let long = format!("bad\r\nINJECTED {}", "x".repeat(4096));
+        let message = AppError::from(UpdateDidWebvhError::Rejected(long)).to_string();
+        assert!(
+            !message.contains('\n') && !message.contains('\r'),
+            "{message}"
+        );
+        assert!(
+            message.chars().count() < errors::MAX_REJECTION_CHARS + 64,
+            "{message}"
         );
     }
 
@@ -396,7 +424,9 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
         };
         std::mem::forget(dir);
-        let store = Store::open(&cfg).expect("open store");
+        let store = Store::open(&cfg)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         store.keyspace(crate::keyspaces::KEYS).expect("keyspace")
     }
 

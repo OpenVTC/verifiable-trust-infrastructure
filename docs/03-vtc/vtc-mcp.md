@@ -222,10 +222,11 @@ exactly what a human's assistant acting as a second administrator should hold.
 
 ### 2.6 Key material on the command line
 
-`--agent-key` and an inline `--agent-secrets` JSON blob are readable by any
-process on the machine. The flags stay supported and the bridge warns when it
-sees one; prefer the matching `VTC_MCP_*` environment variable, or a file path
-for `--agent-secrets`.
+`--agent-key` and an inline `--agent-secrets` JSON blob would be readable by
+any account on the machine. The bridge refuses to start when it sees either on
+the command line, and the error names the replacement: `VTC_MCP_AGENT_KEY` /
+`VTC_MCP_AGENT_SECRETS` in the environment, or a file path (owner-only, `0600`)
+for `--agent-secrets` (SEC-4254).
 
 ### 2.7 One agent key per community
 

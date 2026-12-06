@@ -1665,7 +1665,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
         (dir, store, ks)
     }
@@ -2045,7 +2046,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let k = |n: &str| store.keyspace(n).unwrap();
         use crate::keyspaces as ks;
         OwnedKs {
@@ -2942,7 +2944,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let contexts = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
         let acl = store.keyspace(crate::keyspaces::ACL).unwrap();
         (dir, store, contexts, acl)

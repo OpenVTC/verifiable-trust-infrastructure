@@ -385,19 +385,9 @@ pub async fn set_key_exportability(
     exportable: bool,
     channel: &str,
 ) -> Result<KeyRecord, AppError> {
-    let mut record: KeyRecord = keys_ks
-        .get(keys::store_key(key_id))
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("key {key_id} not found")))?;
-
-    // Standing over the key's scope, exactly as the export path requires it.
-    if let Some(ref ctx) = record.context_id {
-        auth.require_context(ctx)?;
-    } else if !auth.is_super_admin() {
-        return Err(AppError::Forbidden(
-            "only super admin can act on keys without a context".into(),
-        ));
-    }
+    // Standing over the key's scope, exactly as the export path requires it;
+    // absent and out-of-scope answer alike (no existence oracle).
+    let mut record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
     auth.require_admin()?;
 
     // An internal key has no export surface at all, so `exportable: true` is

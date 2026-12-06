@@ -41,7 +41,7 @@
 
 use vti_common::error::AppError;
 use vti_common::identifier::validate_did;
-use vti_common::store::KeyspaceHandle;
+use vti_common::store::{KeyspaceHandle, ScanOpts};
 
 use super::{Record, RecordStatus, Room};
 
@@ -241,15 +241,17 @@ pub async fn prune_chain_to_floor(
     before_epoch: u32,
     now: u64,
 ) -> Result<(usize, u32, u32), AppError> {
-    let mut room = get_room(rooms, room_id).await?;
-    let floor = room
-        .epoch_floor
-        .unwrap_or(0)
-        .max(before_epoch.saturating_sub(1))
-        .max(1);
-    room.epoch_floor = Some(floor);
-    room.updated_at = now;
-    rooms.insert(room_key(room_id), &room).await?;
+    let (_, floor) = update_room(rooms, room_id, |room| {
+        let floor = room
+            .epoch_floor
+            .unwrap_or(0)
+            .max(before_epoch.saturating_sub(1))
+            .max(1);
+        room.epoch_floor = Some(floor);
+        room.updated_at = room.updated_at.max(now);
+        Ok(floor)
+    })
+    .await?;
     let (pruned, earliest) = prune_chain(links, room_id, before_epoch).await?;
     Ok((pruned, earliest, floor))
 }
@@ -318,6 +320,59 @@ pub async fn servable_epoch_links(
         .into_iter()
         .filter(|l| l.epoch > floor)
         .collect())
+}
+
+/// The servable rungs of `room`'s chain, **highest epoch first**, at or below
+/// `from_epoch` when given, and at most `limit` of them.
+///
+/// What `rooms/epoch/chain` serves, read the way it serves it: a descending
+/// scan that starts at `from_epoch` and stops at the floor or at `limit`, so a
+/// request for one rung reads one rung rather than loading, reversing and
+/// truncating the whole chain (VTI-B149, VTI-B193). Epoch keys are zero-padded,
+/// so key order is epoch order.
+pub async fn servable_epoch_links_descending(
+    links: &KeyspaceHandle,
+    room: &Room,
+    from_epoch: Option<u32>,
+    limit: usize,
+) -> Result<Vec<EpochLink>, AppError> {
+    /// Rungs per storage page: a link is a few hundred bytes.
+    const PAGE: usize = 64;
+    let floor = room.epoch_floor.unwrap_or(0);
+    let room_id = &room.room_id;
+    let mut opts = ScanOpts::newest_first(epoch_link_prefix(room_id), PAGE.min(limit.max(1)));
+    // `after` is exclusive in the scan's direction: resuming after
+    // `from_epoch + 1` yields `from_epoch` and below.
+    if let Some(from) = from_epoch
+        && let Some(above) = from.checked_add(1)
+    {
+        opts = opts.after(epoch_link_key(room_id, above));
+    }
+    let mut pages = links.scan_pager(opts);
+    let mut out = Vec::new();
+    'scan: while out.len() < limit {
+        let page = pages.next_page().await?;
+        if page.is_empty() {
+            break;
+        }
+        for (_k, v) in page {
+            let link: EpochLink = serde_json::from_slice(&v).map_err(|e| {
+                AppError::Internal(format!("decode epoch link in `{room_id}`: {e}"))
+            })?;
+            if link.epoch <= floor {
+                // Descending: everything after this is below the floor too.
+                break 'scan;
+            }
+            if from_epoch.is_some_and(|from| link.epoch > from) {
+                continue;
+            }
+            out.push(link);
+            if out.len() == limit {
+                break 'scan;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Store a rung for `room`, refusing one numbered at or below the room's epoch floor
@@ -422,13 +477,17 @@ pub async fn commits_since(
 /// the version counter, which a client would read as the room having been rolled back.
 pub async fn create_room(rooms: &KeyspaceHandle, room: &Room) -> Result<(), AppError> {
     validate_did("ownerDid", &room.owner_did)?;
-    if rooms.get_raw(room_key(&room.room_id)).await?.is_some() {
+    // One conditional insert: a separate existence check let two concurrent registrations
+    // both pass it, and the second replaced the first.
+    if !rooms
+        .insert_if_absent(room_key(&room.room_id), room)
+        .await?
+    {
         return Err(AppError::Conflict(format!(
             "room `{}` is already registered here",
             room.room_id
         )));
     }
-    rooms.insert(room_key(&room.room_id), room).await?;
     // A room registered: the host's rooms list moved (`crate::observe`).
     crate::observe::changed();
     Ok(())
@@ -453,6 +512,45 @@ pub async fn get_room(rooms: &KeyspaceHandle, room_id: &str) -> Result<Room, App
         .map_err(|e| AppError::Internal(format!("decode room `{room_id}`: {e}")))
 }
 
+/// How many times [`update_room`] re-reads a room that changed under it before giving up.
+const ROOM_UPDATE_ATTEMPTS: usize = 16;
+
+/// Read-modify-write the room row as one compare-and-set: `change` is applied to the room
+/// as stored, and the result is written only if the row is still exactly what was read;
+/// otherwise the room is read again and `change` re-applied to the newer one.
+///
+/// Every write of the room row goes through here. Each writer changes a few fields of one
+/// record that holds them all, and a plain read-then-insert let one writer put back the
+/// stale copy it read over another's change — an epoch prune lowering `next_version` under
+/// a concurrent record write, or a record write dropping the floor a prune had just raised
+/// (VTI-B147). `change` may refuse (`Err`), and is then not written; it may run more than
+/// once, so it must only compute from the room it is given.
+async fn update_room<T>(
+    rooms: &KeyspaceHandle,
+    room_id: &str,
+    mut change: impl FnMut(&mut Room) -> Result<T, AppError>,
+) -> Result<(Room, T), AppError> {
+    let key = room_key(room_id);
+    for _ in 0..ROOM_UPDATE_ATTEMPTS {
+        let raw = rooms
+            .get_raw(key.clone())
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("room `{room_id}` not found")))?;
+        let mut room: Room = serde_json::from_slice(&raw)
+            .map_err(|e| AppError::Internal(format!("decode room `{room_id}`: {e}")))?;
+        let out = change(&mut room)?;
+        let mut batch = vti_common::store::Batch::new();
+        batch.require_unchanged(key.clone(), raw);
+        batch.insert(key.clone(), &room)?;
+        if rooms.apply_batch(batch).await?.is_applied() {
+            return Ok((room, out));
+        }
+    }
+    Err(AppError::Conflict(format!(
+        "room `{room_id}` kept changing while it was being updated; retry"
+    )))
+}
+
 /// Advance a room's epoch.
 ///
 /// `new_epoch` must be exactly one greater than the current one. A gap would leave records
@@ -474,17 +572,21 @@ pub async fn advance_epoch(
     new_epoch: u32,
     now: u64,
 ) -> Result<Room, AppError> {
-    let mut room = get_room(rooms, room_id).await?;
-    if new_epoch != room.epoch + 1 {
-        return Err(AppError::Validation(format!(
-            "epoch must advance by exactly one: room `{room_id}` is at {}, got {new_epoch}",
-            room.epoch
-        )));
-    }
-    room.epoch = new_epoch;
-    room.epoch_expires_at = Some(now + epoch_lifetime_seconds());
-    room.updated_at = now;
-    rooms.insert(room_key(room_id), &room).await?;
+    // The exactly-one check and the write are one compare-and-set, so two advances to the
+    // same number cannot both pass the check and both succeed.
+    let (room, ()) = update_room(rooms, room_id, |room| {
+        if new_epoch != room.epoch + 1 {
+            return Err(AppError::Validation(format!(
+                "epoch must advance by exactly one: room `{room_id}` is at {}, got {new_epoch}",
+                room.epoch
+            )));
+        }
+        room.epoch = new_epoch;
+        room.epoch_expires_at = Some(now + epoch_lifetime_seconds());
+        room.updated_at = now;
+        Ok(())
+    })
+    .await?;
     // A renewal may bring the room back from a lapse (`crate::observe`).
     crate::observe::changed();
     Ok(room)
@@ -513,10 +615,12 @@ pub async fn set_owner(
     // bad value replaced.
     validate_did("ownerDid", new_owner_did)?;
 
-    let mut room = get_room(rooms, room_id).await?;
-    room.owner_did = new_owner_did.to_string();
-    room.updated_at = now;
-    rooms.insert(room_key(room_id), &room).await?;
+    let (room, ()) = update_room(rooms, room_id, |room| {
+        room.owner_did = new_owner_did.to_string();
+        room.updated_at = now;
+        Ok(())
+    })
+    .await?;
     Ok(room)
 }
 
@@ -535,10 +639,12 @@ pub async fn set_frozen(
     room_id: &str,
     frozen_at: Option<u64>,
 ) -> Result<(), AppError> {
-    let mut room = get_room(rooms, room_id).await?;
-    room.frozen_at = frozen_at;
-    room.updated_at = room.updated_at.max(frozen_at.unwrap_or_else(now_secs));
-    rooms.insert(room_key(room_id), &room).await?;
+    update_room(rooms, room_id, |room| {
+        room.frozen_at = frozen_at;
+        room.updated_at = room.updated_at.max(frozen_at.unwrap_or_else(now_secs));
+        Ok(())
+    })
+    .await?;
     // Whether the room accepts writes changed (`crate::observe`).
     crate::observe::changed();
     Ok(())
@@ -797,10 +903,15 @@ pub async fn put_record(
     expected_version: Option<u64>,
     now: u64,
 ) -> Result<Record, AppError> {
-    let mut room = get_room(rooms, room_id).await?;
+    let room = get_room(rooms, room_id).await?;
     index::ensure(records, room_id).await?;
 
-    let existing = get_record(records, room_id, &record.key).await.ok();
+    // The stored bytes, for the conditional write below; a row that does not decode is
+    // overwritten as before, but still only if nothing changed it meanwhile.
+    let existing_raw = records.get_raw(record_key(room_id, &record.key)).await?;
+    let existing: Option<Record> = existing_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_slice(raw).ok());
 
     if let Some(expected) = expected_version {
         match (&existing, expected) {
@@ -897,11 +1008,9 @@ pub async fn put_record(
     record.body_stored_at = Some(now);
     record.version = room.next_version;
     record.updated_at = now;
-    room.next_version += 1;
-    room.updated_at = now;
 
-    write_record(records, room_id, existing.as_ref(), &record).await?;
-    rooms.insert(room_key(room_id), &room).await?;
+    write_record_if_unchanged(records, room_id, existing_raw, existing.as_ref(), &record).await?;
+    take_version(rooms, room_id, record.version, now).await?;
     Ok(record)
 }
 
@@ -917,6 +1026,53 @@ async fn write_record(
     batch.insert(record_key(room_id, &record.key), record)?;
     index::stage(&mut batch, room_id, existing, Some(record))?;
     index::apply(records, batch).await
+}
+
+/// [`write_record`], applied only if the record's row is still `existing_raw` — or still
+/// absent, for `None`. A precondition a writer checked against the record it read (its
+/// `expected_version`, create-only) then holds at the write, not only at the read: two
+/// writers that read one version cannot both pass and both write (VTI-B155).
+async fn write_record_if_unchanged(
+    records: &KeyspaceHandle,
+    room_id: &str,
+    existing_raw: Option<Vec<u8>>,
+    existing: Option<&Record>,
+    record: &Record,
+) -> Result<(), AppError> {
+    let key = record_key(room_id, &record.key);
+    let mut batch = vti_common::store::Batch::new();
+    match existing_raw {
+        Some(raw) => batch.require_unchanged(key.clone(), raw),
+        None => batch.require_absent(key.clone()),
+    };
+    batch.insert(key, record)?;
+    index::stage(&mut batch, room_id, existing, Some(record))?;
+    match records.apply_batch(batch).await? {
+        vti_common::store::BatchOutcome::Applied => Ok(()),
+        vti_common::store::BatchOutcome::Refused { .. } => Err(AppError::Conflict(format!(
+            "record `{}` changed while this write was prepared; re-read and retry",
+            record.key
+        ))),
+    }
+}
+
+/// Take `version` from the room's counter: `next_version` moves past it (never back) and
+/// `updated_at` forward, through [`update_room`] so nothing else written to the room
+/// meanwhile is lost. The caller holds the record-write lock, so no other writer takes a
+/// version between its read of the counter and this.
+async fn take_version(
+    rooms: &KeyspaceHandle,
+    room_id: &str,
+    version: u64,
+    now: u64,
+) -> Result<(), AppError> {
+    update_room(rooms, room_id, |room| {
+        room.next_version = room.next_version.max(version + 1);
+        room.updated_at = room.updated_at.max(now);
+        Ok(())
+    })
+    .await?;
+    Ok(())
 }
 
 /// Remove `existing` and its index rows, in one batch. The room must be indexed.
@@ -972,7 +1128,7 @@ pub async fn store_mirrored_record(
     record: Record,
     now: u64,
 ) -> Result<Record, AppError> {
-    let mut room = get_room(rooms, room_id).await?;
+    let room = get_room(rooms, room_id).await?;
     if !room.is_mirror() {
         // Writing a "mirrored" record into a room this host is the primary of
         // would put a version on the row that its own counter did not assign,
@@ -990,16 +1146,27 @@ pub async fn store_mirrored_record(
         )));
     }
 
-    // The mirror's watermark tracks the primary's numbering rather than counting
-    // its own writes, so a gap in what it has pulled stays a gap it can see.
-    room.next_version = record.version + 1;
-    room.updated_at = now;
-
     index::ensure(records, room_id).await?;
     let existing = get_record(records, room_id, &record.key).await.ok();
     write_record(records, room_id, existing.as_ref(), &record).await?;
-    rooms.insert(room_key(room_id), &room).await?;
+    // The mirror's watermark tracks the primary's numbering rather than counting
+    // its own writes, so a gap in what it has pulled stays a gap it can see.
+    take_version(rooms, room_id, record.version, now).await?;
     Ok(record)
+}
+
+/// [`get_record`], with the row's stored bytes for a conditional write; `None` when absent.
+async fn get_record_with_bytes(
+    records: &KeyspaceHandle,
+    room_id: &str,
+    key: &str,
+) -> Result<Option<(Record, Vec<u8>)>, AppError> {
+    let Some(raw) = records.get_raw(record_key(room_id, key)).await? else {
+        return Ok(None);
+    };
+    let record = serde_json::from_slice(&raw)
+        .map_err(|e| AppError::Internal(format!("decode record `{key}`: {e}")))?;
+    Ok(Some((record, raw)))
 }
 
 /// Fetch one record.
@@ -1045,6 +1212,57 @@ pub async fn list_rooms(rooms: &KeyspaceHandle) -> Result<Vec<Room>, AppError> {
     }
     out.sort_by(|a, b| a.room_id.cmp(&b.room_id));
     Ok(out)
+}
+
+/// One page of the rooms this host stores that `keep` admits, in storage order,
+/// resuming strictly after the room `after` names; with the room id to resume
+/// after when more may follow.
+///
+/// A range read that stops once one more admitted room than the page has been
+/// seen — not every room decoded and sorted per page, which made walking the
+/// listing quadratic in the number of rooms (VTI-B157, VTI-B199). Storage order
+/// is room-id order while keys are stored in clear; a store that hides its keys
+/// orders rows by token, and paging stays exact either way because the store
+/// resumes after the cursor's own row.
+pub async fn list_rooms_page(
+    rooms: &KeyspaceHandle,
+    after: Option<&str>,
+    limit: usize,
+    mut keep: impl FnMut(&Room) -> bool,
+) -> Result<(Vec<Room>, Option<String>), AppError> {
+    /// Rows per storage page.
+    const SCAN_PAGE: usize = 128;
+    let limit = limit.max(1);
+    let mut opts = ScanOpts::new(ROOMS_PREFIX, SCAN_PAGE);
+    if let Some(after) = after {
+        opts = opts.after(room_key(after));
+    }
+    let mut pages = rooms.scan_pager(opts);
+    let mut out = Vec::new();
+    'scan: loop {
+        let page = pages.next_page().await?;
+        if page.is_empty() {
+            break;
+        }
+        for (k, v) in page {
+            let room: Room = serde_json::from_slice(&v).map_err(|e| {
+                let which = String::from_utf8_lossy(&k).to_string();
+                AppError::Internal(format!("decode room at `{which}`: {e}"))
+            })?;
+            if keep(&room) {
+                out.push(room);
+                if out.len() > limit {
+                    break 'scan;
+                }
+            }
+        }
+    }
+    let more = out.len() > limit;
+    out.truncate(limit);
+    let next = more
+        .then(|| out.last().map(|r| r.room_id.clone()))
+        .flatten();
+    Ok((out, next))
 }
 
 /// List a room's records, optionally filtered by key prefix and a `since_version`
@@ -1528,7 +1746,9 @@ pub async fn curate_record(
         expected_version,
     } = curation;
     index::ensure(records, room_id).await?;
-    let mut record = get_record(records, room_id, key).await?;
+    let (mut record, before_raw) = get_record_with_bytes(records, room_id, key)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("record `{key}` not found in `{room_id}`")))?;
     let before = record.clone();
 
     if let Some(expected) = expected_version
@@ -1549,7 +1769,7 @@ pub async fn curate_record(
         )));
     }
 
-    let mut room = get_room(rooms, room_id).await?;
+    let room = get_room(rooms, room_id).await?;
 
     if let Some(status) = status {
         record.status = status;
@@ -1575,11 +1795,11 @@ pub async fn curate_record(
     // search for it.
     record.version = room.next_version;
     record.updated_at = now;
-    room.next_version += 1;
-    room.updated_at = now;
 
-    write_record(records, room_id, Some(&before), &record).await?;
-    rooms.insert(room_key(room_id), &room).await?;
+    // Conditional on the record still being the one `expected_version` was checked against,
+    // so the precondition holds on its own and not only under the caller's lock (VTI-B155).
+    write_record_if_unchanged(records, room_id, Some(before_raw), Some(&before), &record).await?;
+    take_version(rooms, room_id, record.version, now).await?;
     Ok(record)
 }
 
@@ -1641,16 +1861,18 @@ pub async fn remove_pruned(
             "a prune that removes nothing leaves no mark".into(),
         ));
     }
-    let mut room = get_room(rooms, room_id).await?;
-    let mark = crate::record_retention::RecordPrune {
-        version: room.next_version,
-        at: now,
-        removed: keys.len() as u64,
-    };
-    room.next_version += 1;
-    room.last_prune = Some(mark);
-    room.updated_at = now;
-    rooms.insert(room_key(room_id), &room).await?;
+    let (_, mark) = update_room(rooms, room_id, |room| {
+        let mark = crate::record_retention::RecordPrune {
+            version: room.next_version,
+            at: now,
+            removed: keys.len() as u64,
+        };
+        room.next_version += 1;
+        room.last_prune = Some(mark);
+        room.updated_at = now;
+        Ok(mark)
+    })
+    .await?;
     index::ensure(records, room_id).await?;
     for key in keys {
         match get_record(records, room_id, key).await {
@@ -1671,10 +1893,12 @@ pub async fn set_record_retention(
     retention: Option<crate::record_retention::RecordRetention>,
     now: u64,
 ) -> Result<Option<crate::record_retention::RecordRetention>, AppError> {
-    let mut room = get_room(rooms, room_id).await?;
-    let previous = std::mem::replace(&mut room.record_retention, retention);
-    room.updated_at = now;
-    rooms.insert(room_key(room_id), &room).await?;
+    let (_, previous) = update_room(rooms, room_id, |room| {
+        let previous = std::mem::replace(&mut room.record_retention, retention.clone());
+        room.updated_at = now;
+        Ok(previous)
+    })
+    .await?;
     Ok(previous)
 }
 
@@ -1687,12 +1911,16 @@ pub async fn set_signal_delay(
     delay: crate::signal_delay::SignalDelay,
     now: u64,
 ) -> Result<crate::signal_delay::SignalDelay, AppError> {
-    let mut room = get_room(rooms, room_id).await?;
-    let previous = std::mem::replace(&mut room.signal_delay, delay);
-    if previous != delay {
-        room.updated_at = now;
-        rooms.insert(room_key(room_id), &room).await?;
+    let room = get_room(rooms, room_id).await?;
+    if room.signal_delay == delay {
+        return Ok(delay);
     }
+    let (_, previous) = update_room(rooms, room_id, |room| {
+        let previous = std::mem::replace(&mut room.signal_delay, delay);
+        room.updated_at = now;
+        Ok(previous)
+    })
+    .await?;
     Ok(previous)
 }
 
@@ -1834,6 +2062,184 @@ mod tests {
             created_by: None,
             body_stored_at: None,
         }
+    }
+
+    /// VTI-B147: an epoch prune racing record writes. The prune rewrote the whole room row
+    /// from a copy read before the writes, rolling `next_version` back so a later write
+    /// reused a version; a write could equally drop the floor the prune raised. Every room
+    /// write is a compare-and-set now: all versions distinct, counter past the last, floor
+    /// kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn vti_b147_an_epoch_prune_racing_record_writes_loses_neither() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap();
+        let rooms = store.keyspace(crate::ROOMS_KEYSPACE).unwrap();
+        let rec = store.keyspace(crate::ROOM_RECORDS_KEYSPACE).unwrap();
+        let links = store.keyspace(crate::ROOM_EPOCH_LINKS_KEYSPACE).unwrap();
+        create_room(&rooms, &room("r1", Visibility::Open))
+            .await
+            .unwrap();
+
+        // Record writes are serialised among themselves by the host's record lock, which
+        // the prune does not take; model that with one mutex the prunes do not see.
+        let records_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let mut tasks = Vec::new();
+        for i in 0..24u64 {
+            let (rooms_w, rec, lock) = (rooms.clone(), rec.clone(), records_lock.clone());
+            tasks.push(tokio::spawn(async move {
+                let _held = lock.lock().await;
+                put_record(
+                    &rooms_w,
+                    &rec,
+                    "r1",
+                    open_record(&format!("k{i}")),
+                    None,
+                    10 + i,
+                )
+                .await
+                .map(|_| ())
+            }));
+            if i % 3 == 0 {
+                let (rooms, links) = (rooms.clone(), links.clone());
+                tasks.push(tokio::spawn(async move {
+                    prune_chain_to_floor(&rooms, &links, "r1", 5, 1)
+                        .await
+                        .map(|_| ())
+                }));
+            }
+        }
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+
+        let after = get_room(&rooms, "r1").await.unwrap();
+        assert_eq!(
+            after.epoch_floor,
+            Some(4),
+            "no write dropped the raised floor"
+        );
+        assert_eq!(after.next_version, 25, "the counter never went back");
+        let mut versions: Vec<u64> = list_records(&rec, "r1", None, None)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.version)
+            .collect();
+        versions.sort_unstable();
+        assert_eq!(
+            versions,
+            (1..=24).collect::<Vec<_>>(),
+            "every version distinct"
+        );
+    }
+
+    /// Two advances to the same epoch: the exactly-one check and the write are one
+    /// compare-and-set, so only one succeeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_advances_to_one_epoch_succeed_once() {
+        let (_d, rooms, _rec) = open().await;
+        create_room(&rooms, &room("r1", Visibility::Open))
+            .await
+            .unwrap();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let racers: Vec<_> = (0..8)
+            .map(|_| {
+                let (rooms, barrier) = (rooms.clone(), barrier.clone());
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    advance_epoch(&rooms, "r1", 2, 100).await
+                })
+            })
+            .collect();
+        let mut won = 0;
+        for r in racers {
+            match r.await.unwrap() {
+                Ok(_) => won += 1,
+                Err(AppError::Validation(_)) => {}
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
+        assert_eq!(won, 1, "one advance to epoch 2");
+        assert_eq!(get_room(&rooms, "r1").await.unwrap().epoch, 2);
+    }
+
+    /// VTI-B155: two curations carrying the same `expectedVersion`, with no lock held by
+    /// the caller. Both passed the version check before either wrote; the write is now
+    /// conditional on the record still being the one checked, so one lands and the other
+    /// is a conflict.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn vti_b155_concurrent_curations_at_one_expected_version_land_once() {
+        let (_d, rooms, rec) = open().await;
+        create_room(&rooms, &room("r1", Visibility::Open))
+            .await
+            .unwrap();
+        let first = put_record(&rooms, &rec, "r1", open_record("k"), None, 1)
+            .await
+            .unwrap();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let racers: Vec<_> = (0..8)
+            .map(|i| {
+                let (rooms, rec, barrier) = (rooms.clone(), rec.clone(), barrier.clone());
+                let expected = first.version;
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    curate_record(
+                        &rooms,
+                        &rec,
+                        "r1",
+                        "k",
+                        Curation {
+                            status: None,
+                            pinned: Some(i % 2 == 0),
+                            expected_version: Some(expected),
+                        },
+                        2,
+                    )
+                    .await
+                })
+            })
+            .collect();
+        let mut won = 0;
+        for r in racers {
+            match r.await.unwrap() {
+                Ok(_) => won += 1,
+                Err(AppError::Conflict(_)) => {}
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
+        assert_eq!(won, 1, "one curation at the expected version");
+    }
+
+    /// Create-only puts (`expected_version: Some(0)`) of one key: one creates it, the rest
+    /// conflict, even without the host's record lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_create_only_puts_create_once() {
+        let (_d, rooms, rec) = open().await;
+        create_room(&rooms, &room("r1", Visibility::Open))
+            .await
+            .unwrap();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let racers: Vec<_> = (0..8)
+            .map(|_| {
+                let (rooms, rec, barrier) = (rooms.clone(), rec.clone(), barrier.clone());
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    put_record(&rooms, &rec, "r1", open_record("once"), Some(0), 1).await
+                })
+            })
+            .collect();
+        let mut won = 0;
+        for r in racers {
+            match r.await.unwrap() {
+                Ok(_) => won += 1,
+                Err(AppError::Conflict(_)) => {}
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
+        assert_eq!(won, 1, "one create-only put creates the record");
     }
 
     #[tokio::test]
@@ -3188,6 +3594,44 @@ mod tests {
         );
     }
 
+    /// The chain read the way `rooms/epoch/chain` serves it: descending, from
+    /// `from_epoch`, above the floor, at most `limit`.
+    #[tokio::test]
+    async fn servable_links_descend_from_a_bound_and_stop_at_the_limit() {
+        let (_d, links) = open_links().await;
+        for e in 2u32..=12 {
+            put_epoch_link(&links, "r1", &link(e)).await.expect("put");
+        }
+        let mut room = room("r1", Visibility::Open);
+        room.epoch_floor = Some(4);
+        let epochs = |v: Vec<EpochLink>| v.into_iter().map(|l| l.epoch).collect::<Vec<_>>();
+
+        let all = servable_epoch_links_descending(&links, &room, None, 500)
+            .await
+            .expect("all");
+        assert_eq!(epochs(all), (5..=12).rev().collect::<Vec<_>>());
+
+        let top = servable_epoch_links_descending(&links, &room, None, 1)
+            .await
+            .expect("top");
+        assert_eq!(epochs(top), vec![12]);
+
+        let mid = servable_epoch_links_descending(&links, &room, Some(9), 3)
+            .await
+            .expect("mid");
+        assert_eq!(epochs(mid), vec![9, 8, 7]);
+
+        let to_floor = servable_epoch_links_descending(&links, &room, Some(6), 10)
+            .await
+            .expect("to floor");
+        assert_eq!(epochs(to_floor), vec![6, 5]);
+
+        let none = servable_epoch_links_descending(&links, &room, Some(u32::MAX), 2)
+            .await
+            .expect("max bound");
+        assert_eq!(epochs(none), vec![12, 11]);
+    }
+
     /// A second link for one epoch is a replay or a re-pointing of the room's history,
     /// and the members who already walked the original would never see the difference.
     #[tokio::test]
@@ -3297,6 +3741,44 @@ mod tests {
             vec!["r1", "r2", "r3"],
             "an operator's list is stable, or two reads disagree about nothing"
         );
+    }
+
+    /// The listing pages by keyset: every admitted room once, at most `limit` a page,
+    /// and a filter that admits none ends without a cursor.
+    #[tokio::test]
+    async fn listing_rooms_pages_by_keyset_under_a_filter() {
+        let (_d, rooms, _r) = open().await;
+        for i in 0..7 {
+            let vis = if i % 2 == 0 {
+                Visibility::Open
+            } else {
+                Visibility::Attributed
+            };
+            create_room(&rooms, &room(&format!("r{i}"), vis))
+                .await
+                .expect("create");
+        }
+        let open_only = |r: &Room| r.visibility == Visibility::Open;
+        let mut seen = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let (page, next) = list_rooms_page(&rooms, after.as_deref(), 2, open_only)
+                .await
+                .expect("page");
+            assert!(page.len() <= 2);
+            seen.extend(page.into_iter().map(|r| r.room_id));
+            match next {
+                Some(n) => after = Some(n),
+                None => break,
+            }
+        }
+        seen.sort();
+        assert_eq!(seen, vec!["r0", "r2", "r4", "r6"]);
+
+        let (none, next) = list_rooms_page(&rooms, None, 2, |_| false)
+            .await
+            .expect("none");
+        assert!(none.is_empty() && next.is_none());
     }
 
     /// The scan is prefix-bound to the rooms keyspace, so nothing else it may share a

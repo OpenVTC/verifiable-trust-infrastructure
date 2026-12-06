@@ -710,7 +710,8 @@ mod removal_tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::ROOM_GROUPS).unwrap();
         let bob = Member::new(ROOM, BOB).unwrap();
         let pending = mint_key_package(&ks, &bob, 3600, 0).await.unwrap();
@@ -764,7 +765,8 @@ mod removal_tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::ROOM_GROUPS).unwrap();
         let bob = Member::new(ROOM, BOB).unwrap();
 

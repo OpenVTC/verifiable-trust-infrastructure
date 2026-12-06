@@ -103,19 +103,15 @@ impl MirrorConfig {
     /// It holds a private key and a room's credentials, so it gets the same
     /// treatment as every other secret this workspace writes to disk. The
     /// hardening is applied rather than merely asserted: a config an operator
-    /// created with a permissive umask is the common case, and refusing to
-    /// start over it would teach them to `chmod` and move on rather than fixing
-    /// anything. A failure to tighten is *not* fatal — it is logged, because a
-    /// filesystem that cannot express the mode (a mounted volume, a container
-    /// overlay) is not a reason to refuse to mirror.
+    /// created with a permissive umask is the common case, so it is tightened to
+    /// `0600` rather than refused. What is refused is a file that is *still*
+    /// readable by other accounts afterwards — a filesystem that ignores the
+    /// mode used to earn a warning and the key was read anyway (SEC-4254,
+    /// VTI-B023). Keep the config on a filesystem that honours file modes.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        if let Err(e) = vti_common::secure_file::restrict_file_to_owner(path) {
-            tracing::warn!(
-                path = %path.display(),
-                error = %e,
-                "could not restrict the mirror config to its owner; it holds a private key"
-            );
-        }
+        vti_common::secure_file::ensure_file_owner_only(path).map_err(|e| {
+            anyhow::anyhow!("refusing to read the mirror config, which holds a private key: {e}")
+        })?;
         let raw = std::fs::read_to_string(path)?;
         Ok(serde_json::from_str(&raw)?)
     }

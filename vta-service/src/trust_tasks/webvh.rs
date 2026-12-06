@@ -105,9 +105,12 @@ async fn log_did_of(
     }
     match vta_webvh::webvh_store::log_did_for(&state.webvh_ks, did).await {
         Ok(Some(log_did)) => Ok(log_did),
+        // The same words as a DID held in a context the caller cannot reach
+        // (`DID_NOT_REACHABLE`), so this lookup is no cross-context
+        // existence oracle.
         Ok(None) => Err(app_error_to_reject(
             doc,
-            AppError::NotFound(format!("no did:webvh log here is known as {did}")),
+            AppError::NotFound(operations::did_webvh::DID_NOT_REACHABLE.into()),
         )),
         Err(e) => Err(app_error_to_reject(doc, e)),
     }

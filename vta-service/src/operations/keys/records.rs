@@ -56,6 +56,8 @@ pub(super) async fn create_internal_key(
         )
     })?;
 
+    // A cheap early refusal, so a taken id does not mint a secret first. Not the
+    // guard: the conditional writes below are (VTI-B083).
     if keys_ks
         .get::<KeyRecord>(keys::store_key(&key_id))
         .await?
@@ -87,7 +89,20 @@ pub(super) async fn create_internal_key(
         created_at: now,
         updated_at: now,
     };
-    keys_ks.insert(keys::store_key(&key_id), &record).await?;
+    // Conditional, as the derived path's write is: a plain insert let a
+    // concurrent create of the same id overwrite this record (VTI-B083). The
+    // secret's own insert is conditional too, so a racer that got this far
+    // holds the only secret stored under the id — and if a derived key took the
+    // record id meanwhile, that secret is this call's alone to discard.
+    if !keys_ks
+        .insert_if_absent(keys::store_key(&key_id), &record)
+        .await?
+    {
+        if let Err(e) = vta_keys::internal::delete(internal_ks, &key_id).await {
+            tracing::warn!(key_id = %key_id, error = %e, "could not discard an internal secret whose record lost a create race");
+        }
+        return Err(AppError::Conflict(format!("key `{key_id}` already exists")));
+    }
 
     audit::record_best_effort(
         audit,
@@ -515,16 +530,16 @@ pub async fn get_key(
     // both REST and DIDComm callers hit it.
     auth.require_read()?;
 
-    let record: KeyRecord = keys_ks
-        .get(keys::store_key(key_id))
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("key {key_id} not found")))?;
+    // "Absent" and "outside your scope" answer identically, so `keys/show` is
+    // no existence oracle for key ids in contexts the caller cannot reach.
+    let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
 
-    // The guarantee, enforced before any authorization check so it cannot be
-    // reasoned around: an internal key is never exported, to anybody, at any
-    // role. Admin is not a bypass — the whole point of the origin is that no
-    // caller has this power, so treating it as a permission question would be
-    // the wrong shape.
+    // The guarantee, enforced before any role check so it cannot be reasoned
+    // around: an internal key is never exported, to anybody, at any role.
+    // Admin is not a bypass — the whole point of the origin is that no caller
+    // has this power, so treating it as a permission question would be the
+    // wrong shape. It runs after the scope check only so that it does not
+    // confirm, to a caller outside the key's scope, that the id exists.
     if record.origin == KeyOrigin::Internal {
         return Err(AppError::Forbidden(format!(
             "key `{key_id}` is an internal key: its material is generated from the \
@@ -532,14 +547,6 @@ pub async fn get_key(
              exported by any surface. Use the signing oracle instead — and note \
              that an internal key cannot be recovered if lost"
         )));
-    }
-
-    if let Some(ref ctx) = record.context_id {
-        auth.require_context(ctx)?;
-    } else if !auth.is_super_admin() {
-        return Err(AppError::Forbidden(
-            "only super admin can access keys without a context".into(),
-        ));
     }
 
     info!(channel, key_id = %key_id, "key retrieved");
@@ -573,7 +580,13 @@ pub async fn list_keys(
         })?),
         None => None,
     };
-    let limit = usize::try_from(params.limit.unwrap_or(50)).unwrap_or(usize::MAX);
+    // `keys/list/0.2` lets the responder impose its own ceiling: a `limit` of
+    // `u64::MAX` is a request for one full page, not the whole key directory.
+    let limit = vti_common::pagination::clamp_limit(
+        params.limit,
+        vti_common::pagination::DEFAULT_LIMIT,
+        vti_common::pagination::MAX_LIMIT,
+    );
 
     // A page is a range read from the cursor's row that stops once one more
     // record than the page passes the filters (#2627) — not every key record decoded and sorted per
@@ -716,18 +729,8 @@ pub async fn rename_key(
 
     let old_store_key = keys::store_key(key_id);
 
-    let mut record: KeyRecord = keys_ks
-        .get(old_store_key.clone())
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("key {key_id} not found")))?;
-
-    if let Some(ref ctx) = record.context_id {
-        auth.require_context(ctx)?;
-    } else if !auth.is_super_admin() {
-        return Err(AppError::Forbidden(
-            "only super admin can rename keys without a context".into(),
-        ));
-    }
+    // Absent and out-of-scope answer alike (no existence oracle).
+    let mut record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
 
     let new_store_key = keys::store_key(new_key_id);
     record.key_id = new_key_id.to_string();
@@ -774,18 +777,8 @@ pub async fn revoke_key(
 ) -> Result<RevokeKeyResultBody, AppError> {
     let store_key = keys::store_key(key_id);
 
-    let mut record: KeyRecord = keys_ks
-        .get(store_key.clone())
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("key {key_id} not found")))?;
-
-    if let Some(ref ctx) = record.context_id {
-        auth.require_context(ctx)?;
-    } else if !auth.is_super_admin() {
-        return Err(AppError::Forbidden(
-            "only super admin can revoke keys without a context".into(),
-        ));
-    }
+    // Absent and out-of-scope answer alike (no existence oracle).
+    let mut record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
 
     if record.status == KeyStatus::Revoked {
         return Err(AppError::Conflict(format!(

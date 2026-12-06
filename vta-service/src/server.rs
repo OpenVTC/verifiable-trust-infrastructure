@@ -702,6 +702,9 @@ pub async fn build_app_state(
     // The calendar: which communities the principal belongs to and what they registered for,
     // encrypted at rest like the notifications.
     let calendar_ks = apply_encryption(store.keyspace(crate::keyspaces::CALENDAR)?);
+    // One set of memory namespace locks, shared by `vta/memory` and the HCP
+    // one store (`operations::hcp_one_store`).
+    let memory_locks = crate::operations::app_state::NamespaceLocks::default();
     // The HCP provider's keyspaces: grants, tokens' hashes, entries — the
     // person's context — encrypted at rest like the vault.
     #[cfg(feature = "hcp")]
@@ -712,6 +715,7 @@ pub async fn build_app_state(
         config.vta_did.clone(),
         &config.hcp,
         config.store.data_dir.join("hcp-transfers"),
+        memory_locks.clone(),
     )?;
     // Watches: each record holds its address's private keys.
     let room_key_watches_ks = apply_encryption(store.keyspace(crate::keyspaces::ROOM_KEY_WATCHES)?);
@@ -889,7 +893,7 @@ pub async fn build_app_state(
         persona_ks,
         persona_correlation_key,
         app_state_locks: crate::operations::app_state::NamespaceLocks::default(),
-        memory_locks: crate::operations::app_state::NamespaceLocks::default(),
+        memory_locks: memory_locks.clone(),
         policy_ks,
         policy_cache: Arc::new(crate::policy::PolicyCache::new()),
         task_consent_ks,
@@ -1550,6 +1554,13 @@ pub async fn run_with(
                 warn!(error = %e, "agent memory: could not finish moving 0.1 rows; retried next boot")
             }
         }
+
+        // The HCP one store before anything is served (hcp-memory-one-store.md
+        // §9): half-done hard deletes finished, then source items written
+        // before it become entries, so the first request reads a settled
+        // store. Idempotent; a failure is logged and retried next boot.
+        #[cfg(feature = "hcp")]
+        crate::trust_tasks::hcp::boot_one_store(&app_state).await;
 
         // VTI-VTA-051: a restore is recorded in the audit trail — by the first
         // boot with a sink, since the trail is part of what the restore replaced.
@@ -4492,7 +4503,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("store open");
+        .expect("store open")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let keys_ks = store
             .keyspace(crate::keyspaces::KEYS)
             .expect("keys keyspace");
@@ -4555,7 +4567,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("store open");
+        .expect("store open")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let service_state_ks = store
             .keyspace(crate::keyspaces::SERVICE_STATE)
             .expect("service state keyspace");
@@ -4590,7 +4603,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("store open");
+        .expect("store open")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let service_state_ks = store
             .keyspace(crate::keyspaces::SERVICE_STATE)
             .expect("service state keyspace");
@@ -4634,7 +4648,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("store open");
+        .expect("store open")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let webvh_ks = store
             .keyspace(crate::keyspaces::WEBVH)
             .expect("webvh keyspace");
@@ -4956,7 +4971,8 @@ mod unenforced_policy_tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(vta_keyspaces::POLICY).unwrap();
         let now = "2026-09-22T00:00:00Z";
         vta_policy::install_default_policy(&ks, now).await.unwrap();

@@ -166,6 +166,30 @@ impl From<SubmitRefusal> for AppError {
     }
 }
 
+/// How long a submission waits for an earlier one by the same applicant to
+/// finish before giving up. Bounded, so a wedged store or peer cannot hold the
+/// applicant's later submissions forever (R1.3).
+const SUBMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Per-applicant submit locks (VTI-B132). Weak, so an entry lives only while a
+/// submission holds or awaits it; dead entries are pruned on insert.
+static SUBMIT_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn submit_lock(applicant_did: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let mut locks = SUBMIT_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(lock) = locks.get(applicant_did).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(applicant_did.to_owned(), std::sync::Arc::downgrade(&lock));
+    lock
+}
+
 /// Shared inner implementation called by both REST and the DIDComm
 /// handler — the join ceremony's decide → effect spine.
 ///
@@ -248,6 +272,25 @@ pub async fn submit_inner(
     if let Err(reason) = check_presentation_holder(&applicant_did, &vp) {
         return Err(SubmitRefusal::PresentationInvalid(reason));
     }
+
+    // One submission per applicant at a time, held from here until the request
+    // is stored. The open-request check below and the store at the end are
+    // separated by verification, policy and invitation reads, so two
+    // concurrent submissions both found no open request and both stored one
+    // (VTI-B132). Waiting rather than refusing: the later submission then
+    // sees the earlier one's outcome and is answered by the declared checks —
+    // `alreadyMember` after an auto-admit, `requestAlreadyOpen` after a
+    // referral. Only the applicant's own proven submissions contend here.
+    let submit_lock = submit_lock(&applicant_did);
+    let _submitting = tokio::time::timeout(SUBMIT_LOCK_WAIT, submit_lock.lock())
+        .await
+        .map_err(|_| {
+            AppError::Conflict(
+                "another join submission for this applicant is still being processed; retry \
+                 shortly"
+                    .into(),
+            )
+        })?;
 
     // 1a'. A current member has nothing to apply for. Refused here, before the
     //     request is stored, rather than by the admit effect's duplicate-ACL

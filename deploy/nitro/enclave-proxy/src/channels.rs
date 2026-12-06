@@ -541,12 +541,79 @@ pub async fn run_resolver(vsock_port: u32, resolver_port: u16) {
 // [7] Log receiver: vsock → stdout (enclave logs → parent console)
 // ---------------------------------------------------------------------------
 
+/// The most characters of one enclave log line printed to the console.
+const MAX_LOG_LINE_CHARS: usize = 8192;
+
+/// An enclave log line made safe for the parent console (VTI-B017).
+///
+/// The line comes over vsock from the enclave (the receiver refuses any other
+/// peer CID, but a compromised enclave is still untrusted), so control characters (ANSI/OSC escapes, a CR that
+/// rewrites the `[vta]` prefix) and Unicode format characters (bidi overrides,
+/// zero-width) are escaped and the length bounded. This crate is standalone
+/// (no workspace dependencies), so it mirrors
+/// `vta_sdk::untrusted_text::sanitize_display_bounded` rather than calling it;
+/// keep the two in step.
+fn sanitize_log_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len().min(MAX_LOG_LINE_CHARS));
+    for (kept, c) in line.chars().enumerate() {
+        if kept == MAX_LOG_LINE_CHARS {
+            let dropped = line.chars().count() - kept;
+            out.push_str(&format!("…[+{dropped} chars]"));
+            break;
+        }
+        if c.is_control() || is_format_char(c) {
+            match c {
+                '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                '\n' => out.push_str("\\n"),
+                c => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Unicode general category Cf (Format), as of Unicode 16.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
 /// Receive log lines from the enclave over vsock and print them to stdout.
 ///
 /// Each line is printed with a `[vta]` prefix so enclave logs are clearly
 /// distinguishable from the proxy's own tracing output. The listener
 /// accepts connections in a loop so the enclave can reconnect after restarts.
-pub(crate) async fn run_log_receiver(vsock_port: u32) {
+///
+/// Only the enclave may write to the parent console (VTI-B017): a connection
+/// from any other vsock CID (the parent itself, another enclave on the host)
+/// is dropped before a byte is read, so no other local peer can forge `[vta]`
+/// lines.
+pub(crate) async fn run_log_receiver(vsock_port: u32, enclave_cid: u32) {
     let listener = match VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, vsock_port)) {
         Ok(l) => l,
         Err(e) => {
@@ -557,13 +624,22 @@ pub(crate) async fn run_log_receiver(vsock_port: u32) {
     info!("[logs] listening on vsock:{vsock_port} for enclave log stream");
 
     loop {
-        let (stream, _peer) = match listener.accept().await {
+        let (stream, peer) = match listener.accept().await {
             Ok(s) => s,
             Err(e) => {
                 warn!("[logs] accept error: {e}");
                 continue;
             }
         };
+        if !log_peer_allowed(peer.cid(), enclave_cid) {
+            warn!(
+                security_alert = true,
+                "[logs] refused log stream from vsock CID {} (only the enclave, CID {enclave_cid}, may log)",
+                peer.cid()
+            );
+            drop(stream);
+            continue;
+        }
         info!("[logs] enclave log stream connected");
 
         // The VTA sends a heartbeat every 15 seconds when idle.
@@ -578,7 +654,7 @@ pub(crate) async fn run_log_receiver(vsock_port: u32) {
                 Ok(Ok(Some(line))) => {
                     // Filter out heartbeat lines — don't print them
                     if line != "__heartbeat__" {
-                        println!("[vta] {line}");
+                        println!("[vta] {}", sanitize_log_line(&line));
                     }
                 }
                 Ok(Ok(None)) => {
@@ -601,6 +677,11 @@ pub(crate) async fn run_log_receiver(vsock_port: u32) {
         }
         warn!("[logs] enclave log stream disconnected — waiting for reconnect");
     }
+}
+
+/// Whether a log-stream connection from `peer_cid` comes from the enclave.
+fn log_peer_allowed(peer_cid: u32, enclave_cid: u32) -> bool {
+    peer_cid == enclave_cid
 }
 
 // ---------------------------------------------------------------------------
@@ -707,6 +788,35 @@ pub async fn run_config_server(vsock_port: u32, envelope_path: std::path::PathBu
 
 #[cfg(test)]
 mod tests {
+    use super::{MAX_LOG_LINE_CHARS, log_peer_allowed, sanitize_log_line};
+    use tokio_vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VMADDR_CID_HYPERVISOR};
+
+    /// VTI-B017: only the enclave's CID may stream logs to the parent console.
+    #[test]
+    fn log_stream_is_refused_from_any_cid_but_the_enclave() {
+        assert!(log_peer_allowed(16, 16));
+        for other in [
+            17,
+            15,
+            VMADDR_CID_HOST,
+            VMADDR_CID_HYPERVISOR,
+            1,
+            VMADDR_CID_ANY,
+        ] {
+            assert!(!log_peer_allowed(other, 16), "CID {other} must be refused");
+        }
+    }
+
+    /// VTI-B017: an enclave log line cannot drive the parent console.
+    #[test]
+    fn enclave_log_lines_are_escaped_and_bounded() {
+        let out = sanitize_log_line("ok\r[vta] forged\u{1b}]0;t\u{7}\u{202e}");
+        assert_eq!(out, "ok\\r[vta] forged\\u{1b}]0;t\\u{7}\\u{202e}");
+        let long = "x".repeat(MAX_LOG_LINE_CHARS + 3);
+        assert!(sanitize_log_line(&long).ends_with("…[+3 chars]"));
+        assert_eq!(sanitize_log_line("plain"), "plain");
+    }
+
     #[test]
     fn parse_connect_target() {
         // Verify host:port parsing logic used in handle_connect_request

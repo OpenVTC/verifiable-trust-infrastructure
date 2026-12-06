@@ -825,6 +825,115 @@ async fn resolve_management_client(
     vta_hcp::management_client::resolve(&state.hcp.stores, configured.as_deref(), &candidates).await
 }
 
+/// Who a `vta/memory` write into the person's HCP context source is, for the
+/// one store (`docs/05-design-notes/hcp-memory-one-store.md` §5, §10
+/// questions 9 and 10): the person when `did` is a key of the Management
+/// Client list in effect now, else not — and not, failing closed, when none
+/// resolves. Read only, so no stale key is dropped here.
+pub(crate) async fn memory_writer(
+    state: &AppState,
+    did: &str,
+) -> crate::operations::hcp_one_store::MemoryWriter {
+    let resolution = resolve_management_client(state).await.ok();
+    let person = resolution.as_ref().is_some_and(|r| r.lists(&Vid::new(did)));
+    let anchor = resolution
+        .as_ref()
+        .and_then(|r| r.person.clone().or_else(|| r.primary.clone()));
+    let subject_id = match anchor {
+        Some(a) => state
+            .hcp
+            .keys
+            .pairwise_subject_id(&a)
+            .await
+            .unwrap_or_else(|_| UNENROLLED_SUBJECT.to_owned()),
+        None => UNENROLLED_SUBJECT.to_owned(),
+    };
+    crate::operations::hcp_one_store::MemoryWriter {
+        did: did.to_owned(),
+        person,
+        subject_id,
+    }
+}
+
+/// The `subject.id` of an entry written while no person is enrolled.
+const UNENROLLED_SUBJECT: &str = "urn:vti:hcp:subject:unenrolled";
+
+/// The key in effect when no Management Client list is stored (`config` or
+/// the sole admin), which the key history has no period for
+/// (`vta_hcp::context_sources::provenance`), and the person's `subject.id`.
+pub(crate) async fn unstored_and_subject(state: &AppState) -> (Option<String>, String) {
+    let w = memory_writer(state, "").await;
+    let unstored = resolve_management_client(state).await.ok().and_then(|r| {
+        matches!(
+            r.source,
+            vta_hcp::management_client::Source::Config
+                | vta_hcp::management_client::Source::SoleAdmin
+        )
+        .then(|| r.primary.as_ref().map(ToString::to_string))
+        .flatten()
+    });
+    (unstored, w.subject_id)
+}
+
+/// The one store at boot, awaited before anything is served: every hard
+/// delete a crash left half done is finished (`OneStore::finish_erasures`:
+/// both stores and each marker's address, HCP 5.4.2), then
+/// [`materialize_sources`]. Logged on failure, never fatal.
+pub(crate) async fn boot_one_store(state: &AppState) {
+    match crate::operations::hcp::one_store(state)
+        .finish_erasures()
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(n, "hcp: finished hard deletes a crash left half done"),
+        Err(e) => {
+            tracing::warn!(error = %e, "hcp: hard deletes not finished; retrying at the next boot")
+        }
+    }
+    materialize_sources(state).await;
+}
+
+/// Freeze, as entries, the source items that have no sidecar yet
+/// (`OneStore::materialize`): after every changed `hcp/context-sources/set`
+/// and at boot. Logged on failure, never fatal: the next run finishes it.
+pub(crate) async fn materialize_sources(state: &AppState) {
+    materialize_sources_with(state, true).await;
+}
+
+/// [`materialize_sources`], with the phase 3 migration only when `migrate`:
+/// the run before a set changes the setting freezes the old map's items and
+/// need not move `hcp_entries` (the run after does).
+async fn materialize_sources_with(state: &AppState, migrate: bool) {
+    // Phase 3: the entries recorded in `hcp_entries` move into the source.
+    if !migrate {
+        // Only the items.
+    } else if let Err(e) = crate::operations::hcp::one_store(state)
+        .migrate_legacy()
+        .await
+        .map(|n| {
+            if n > 0 {
+                tracing::info!(
+                    entries = n,
+                    "hcp: entries moved from hcp_entries into the source"
+                );
+            }
+        })
+    {
+        tracing::warn!(error = %e, "hcp: hcp_entries not migrated; retrying at the next set or boot");
+    }
+    let (unstored, subject) = unstored_and_subject(state).await;
+    match crate::operations::hcp::one_store(state)
+        .materialize(unstored.as_deref(), &subject)
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(entries = n, "hcp: source items became entries"),
+        Err(e) => {
+            tracing::warn!(error = %e, "hcp: source items not classified; retrying at the next set or boot")
+        }
+    }
+}
+
 /// The primary of the person's Management Client list, to whom a held request
 /// is put (governance is accepted from any listed key, [`enrolled`]), as
 /// [`resolve_management_client`] chooses it. With none — no candidate, or
@@ -1787,6 +1896,42 @@ pub(crate) async fn expire_notices(state: &AppState) {
     }
 }
 
+/// Re-check the status of every VC Evidence credential an entry rests on,
+/// refreshing the cached lists and recording `context.credentialStatus` for
+/// each change (HCP 14.7, [`vta_hcp::vc_status::refresh_statuses`]). Run on
+/// the HCP sweep, as the provider; a failure is logged and the next pass
+/// tries again (an entry whose list ages out is withheld meanwhile).
+pub(crate) async fn refresh_credential_statuses(state: &AppState) {
+    let vta_did = state
+        .config
+        .read()
+        .await
+        .vta_did
+        .clone()
+        .unwrap_or_default();
+    let origin = RequestOrigin::new(
+        Vid::new(vta_did.clone()),
+        Some(Vid::new(vta_did)),
+        Transport::Didcomm,
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        None,
+    );
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    match vta_hcp::vc_status::refresh_statuses(&ctx).await {
+        Ok(o) if o.changed == 0 && o.unknown == 0 => {}
+        Ok(o) => tracing::info!(
+            checked = o.checked,
+            changed = o.changed,
+            unknown = o.unknown,
+            "hcp credential statuses re-checked"
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "hcp credential statuses not re-checked; retrying next pass")
+        }
+    }
+}
+
 /// Record a `grant.revoked` for each grant a restore ended and has none yet
 /// ([`vta_hcp::revoke::record_restore_revocations`]). Run on every boot once
 /// the audit sink exists, since the restore itself runs before there is one;
@@ -2378,9 +2523,14 @@ pub(super) async fn handle_context_sources_set(
             set_at: ctx.now(),
             request: serde_json::to_value(&doc).ok(),
         };
+        // Items still without a sidecar are classified under the map they
+        // became entries under, before it changes; then the items the new
+        // setting makes entries are, under it ("Classifying items" rule 3).
+        materialize_sources_with(state, false).await;
         if let Err(e) = ctx.stores().put_context_sources(&record).await {
             return to_wire(&doc, &e);
         }
+        materialize_sources(state).await;
     }
     let mut body = serde_json::json!({ "sources": sources, "changed": changed });
     if changed && !previous.is_empty() {

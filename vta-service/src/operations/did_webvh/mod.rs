@@ -40,10 +40,10 @@ pub use servers::{
     register_webvh_server, remove_webvh_server, retire_orphan_slot,
 };
 pub use update::{
-    AgentNameVerb, Commit, RotateDidWebvhKeysOptions, StagedRotationRecovery, UpdateDidWebvhError,
-    UpdateDidWebvhOptions, UpdateDidWebvhResult, UpdatePlan, agent_name_op, check_agent_name,
-    list_agent_names, plan_did_webvh_update, recover_staged_rotations, resolve_webvh_did,
-    rotate_did_webvh_keys, state_from_jsonl_pub, update_did_webvh,
+    AgentNameVerb, Commit, DID_NOT_REACHABLE, RotateDidWebvhKeysOptions, StagedRotationRecovery,
+    UpdateDidWebvhError, UpdateDidWebvhOptions, UpdateDidWebvhResult, UpdatePlan, agent_name_op,
+    check_agent_name, list_agent_names, plan_did_webvh_update, recover_staged_rotations,
+    resolve_webvh_did, rotate_did_webvh_keys, state_from_jsonl_pub, update_did_webvh,
     update_did_webvh_reporting_commit,
 };
 
@@ -2861,7 +2861,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let webvh_ks = store.keyspace(crate::keyspaces::WEBVH).expect("keyspace");
 
         let now = Utc::now();
@@ -2943,7 +2944,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::ACL).expect("acl keyspace");
         (dir, ks)
     }
@@ -3129,7 +3131,8 @@ mod delete_cascade_tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store
             .keyspace(crate::keyspaces::ISSUED_CREDENTIALS)
             .expect("issued_credentials ks");
