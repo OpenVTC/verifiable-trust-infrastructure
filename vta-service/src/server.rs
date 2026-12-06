@@ -692,7 +692,7 @@ pub async fn build_app_state(
     // person's context — encrypted at rest like the vault.
     #[cfg(feature = "hcp")]
     let hcp = crate::operations::hcp::HcpState::build(
-        |name| Ok(store.keyspace(name)?),
+        |name| store.keyspace(name),
         keys_ks.clone(),
         seed_store.clone(),
         config.vta_did.clone(),
