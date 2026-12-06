@@ -546,7 +546,8 @@ pub(crate) mod verify_tests_support {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("store");
+        .expect("store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         (
             store
                 .keyspace(crate::keyspaces::AUDIT)

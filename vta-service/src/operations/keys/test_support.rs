@@ -59,7 +59,9 @@ impl TestHarness {
         let store_config = StoreConfig {
             data_dir: dir.path().to_path_buf(),
         };
-        let store = Store::open(&store_config).expect("open store");
+        let store = Store::open(&store_config)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
 
         let keys_ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
         let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();

@@ -2546,7 +2546,8 @@ async fn main() {
             hardening.log("vta");
 
             let store = store::Store::open_with(&config.store, &config.fjall)
-                .expect("failed to open store");
+                .expect("failed to open store")
+                .with_layouts(crate::keyspaces::layouts::LAYOUTS);
             let seed_store: Arc<dyn keys::seed_store::SeedStore> =
                 Arc::from(create_seed_store(&config).expect("failed to create seed store"));
 
@@ -2846,7 +2847,7 @@ async fn run_hardened_rotate_jwt(
         );
     }
 
-    let store = store::Store::open(&config.store)?;
+    let store = store::Store::open(&config.store)?.with_layouts(crate::keyspaces::layouts::LAYOUTS);
 
     // The JWT signing key now lives in the *encrypted* KEYS keyspace, so
     // clearing it needs the storage key — the row is a VAE1 envelope like every
@@ -2927,7 +2928,7 @@ async fn check_seal(config_path: &Option<PathBuf>) {
         Err(_) => return, // Config not loadable — let the actual command handle it
     };
     let store = match store::Store::open(&config.store) {
-        Ok(s) => s,
+        Ok(s) => s.with_layouts(crate::keyspaces::layouts::LAYOUTS),
         Err(_) => return, // Store not openable — let the actual command handle it
     };
     // In hardened configuration the ACL keyspace is encrypted — derive the storage key
@@ -3135,7 +3136,7 @@ async fn auth_sign_challenge(
     let multibase = did.strip_prefix("did:key:").unwrap();
     let key_id = format!("{did}#{multibase}");
 
-    let store = store::Store::open(&config.store)?;
+    let store = store::Store::open(&config.store)?.with_layouts(crate::keyspaces::layouts::LAYOUTS);
     let keys_ks = match cli_store::load_storage_key_for_cli(config).await {
         Ok(Some(key)) => store.keyspace(crate::keyspaces::KEYS)?.with_encryption(key),
         Ok(None) => store.keyspace(crate::keyspaces::KEYS)?,

@@ -1659,7 +1659,8 @@ mod tests {
         let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let bs_ks = store.keyspace(vta_keyspaces::BOOTSTRAP).unwrap();
 
         // A bootstrap keyspace shaped like a VTA that has booted once:

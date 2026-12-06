@@ -337,7 +337,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(name).unwrap();
         (dir, ks)
     }

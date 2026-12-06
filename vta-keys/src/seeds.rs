@@ -575,7 +575,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let keys_ks = store.keyspace(vta_keyspaces::KEYS).unwrap();
         save_seed_record(
             &keys_ks,

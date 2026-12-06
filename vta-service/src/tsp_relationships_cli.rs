@@ -258,7 +258,8 @@ mod tests {
         let store = crate::store::Store::open(&vti_common::config::StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let cs = CliStore::from_store(store, Some([0x5Au8; 32]));
         let ks = cs
             .keyspace(crate::keyspaces::RELATIONSHIPS)

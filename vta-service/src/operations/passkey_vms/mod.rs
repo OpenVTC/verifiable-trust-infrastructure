@@ -864,7 +864,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("store open");
+        .expect("store open")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let webvh_ks = store
             .keyspace(crate::keyspaces::WEBVH)
             .expect("webvh keyspace");
@@ -1106,7 +1107,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("store open");
+        .expect("store open")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let sessions_ks = store
             .keyspace(crate::keyspaces::SESSIONS)
             .expect("sessions keyspace");

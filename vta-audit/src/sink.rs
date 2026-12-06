@@ -444,7 +444,8 @@ mod chained_sink_tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("store");
+        .expect("store")
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         (
             store.keyspace("audit").expect("audit"),
             store.keyspace("audit_key").expect("audit_key"),
@@ -633,7 +634,8 @@ mod verify_support_tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("store");
+        .expect("store")
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         (
             store.keyspace("audit").expect("audit"),
             store.keyspace("audit_key").expect("audit_key"),

@@ -1505,7 +1505,8 @@ mod tests {
         let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::WITNESS_SESSIONS).unwrap();
         let now = Utc::now();
         let stub = |id: &str, expires_at| {

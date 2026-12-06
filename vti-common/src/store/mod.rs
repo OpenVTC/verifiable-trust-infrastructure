@@ -416,6 +416,21 @@ impl Store {
         }
     }
 
+    /// Register the services' declared key layouts, one per keyspace name.
+    /// Every later [`Self::keyspace`] call whose name has one attaches it
+    /// ([`KeyspaceHandle::with_layout`]): the census in debug builds, and what
+    /// key hiding tokenises by. Callers of `keyspace(name)` do not change.
+    ///
+    /// Handles opened before this call keep no layout. A vsock (TEE) store
+    /// ignores it, as [`KeyspaceHandle::with_layout`] does.
+    pub fn with_layouts(self, layouts: &'static [key_layout::KeyspaceLayout]) -> Self {
+        match self {
+            Store::Local(s) => Store::Local(s.with_layouts(layouts)),
+            #[cfg(feature = "vsock-store")]
+            other => other,
+        }
+    }
+
     pub fn keyspace(&self, name: &str) -> Result<KeyspaceHandle, AppError> {
         match self {
             Store::Local(s) => Ok(KeyspaceHandle::Local(s.keyspace(name)?)),
@@ -1156,6 +1171,8 @@ pub struct LocalStore {
     /// Keeps fjall's memtables flushed (see [`flusher`]). Shared with every
     /// keyspace handle, so it runs as long as anything can still write.
     _flusher: std::sync::Arc<flusher::Flusher>,
+    /// Declared key layouts by keyspace name ([`Self::with_layouts`]).
+    layouts: Option<&'static [key_layout::KeyspaceLayout]>,
     /// Test fixtures only: something that must outlive the database, such as
     /// the guard that deletes a test's data directory ([`Store::holding`]).
     /// Declared after `_flusher`, so when the last holder drops, the
@@ -1299,9 +1316,24 @@ impl LocalStore {
             write_locks: WriteLocks::default(),
             writes: generation::Generations::default(),
             _flusher: std::sync::Arc::new(flusher),
+            layouts: None,
             #[cfg(any(test, feature = "test-support"))]
             keep_alive: None,
         })
+    }
+
+    /// See [`Store::with_layouts`].
+    pub fn with_layouts(mut self, layouts: &'static [key_layout::KeyspaceLayout]) -> Self {
+        debug_assert!(
+            {
+                let mut names: Vec<&str> = layouts.iter().map(|l| l.keyspace).collect();
+                names.sort_unstable();
+                names.windows(2).all(|w| w[0] != w[1])
+            },
+            "two key layouts name the same keyspace"
+        );
+        self.layouts = Some(layouts);
+        self
     }
 
     pub fn keyspace(&self, name: &str) -> Result<LocalKeyspaceHandle, AppError> {
@@ -1313,9 +1345,16 @@ impl LocalStore {
             .entry(name.to_string())
             .or_default()
             .clone();
+        let mut codec = codec::Codec::new(name);
+        if let Some(layout) = self
+            .layouts
+            .and_then(|all| all.iter().find(|l| l.keyspace == name))
+        {
+            codec.set_layout(layout);
+        }
         Ok(LocalKeyspaceHandle {
             keyspace,
-            codec: codec::Codec::new(name),
+            codec,
             db: self.db.clone(),
             data_dir: self.data_dir.clone(),
             write_lock,
@@ -2852,6 +2891,49 @@ mod tests {
                     .with_key_hiding(k())
                     .is_err()
             );
+        }
+
+        static LAYOUTS: [KeyspaceLayout; 1] = [KeyspaceLayout {
+            keyspace: "acl",
+            families: &[Family {
+                name: "acl",
+                head: b"acl:",
+                segments: &[Segment::hidden_rest()],
+            }],
+        }];
+
+        #[tokio::test]
+        async fn a_store_attaches_a_registered_layout_by_keyspace_name() {
+            let (store, _dir) = temp_store();
+            let store = store.with_layouts(&LAYOUTS);
+            // A keyspace with a registered layout can hide keys straight away:
+            // `with_key_hiding` needs a layout, and `keyspace` attached it.
+            let ks = store
+                .keyspace("acl")
+                .unwrap()
+                .with_encryption([3; 32])
+                .with_key_hiding(std::sync::Arc::new(KeyIndexKey::derive(&[3; 32])))
+                .unwrap();
+            ks.insert(format!("acl:{DID}"), &1u8).await.unwrap();
+            assert_eq!(ks.get::<u8>(format!("acl:{DID}")).await.unwrap(), Some(1));
+            // One without a registered layout gets none: no census, no hiding.
+            let other = store.keyspace("other").unwrap();
+            other.insert("anything at all", &2u8).await.unwrap();
+            assert!(
+                other
+                    .with_encryption([3; 32])
+                    .with_key_hiding(std::sync::Arc::new(KeyIndexKey::derive(&[3; 32])))
+                    .is_err()
+            );
+        }
+
+        #[tokio::test]
+        #[should_panic(expected = "store key census")]
+        #[cfg(debug_assertions)]
+        async fn a_registered_layout_runs_the_census() {
+            let (store, _dir) = temp_store();
+            let ks = store.with_layouts(&LAYOUTS).keyspace("acl").unwrap();
+            ks.insert("session:abc", &1u8).await.unwrap();
         }
 
         #[tokio::test]

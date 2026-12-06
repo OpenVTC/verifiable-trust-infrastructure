@@ -555,7 +555,8 @@ async fn vti_ntf_094_the_setting_survives_a_restart() {
     // The store opened again, as the next boot opens it: the setting is what
     // was stored, not anything the first process held.
     let store = crate::store::Store::open(&vti_common::config::StoreConfig { data_dir })
-        .expect("reopen store");
+        .expect("reopen store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
     let ks = store.keyspace(crate::keyspaces::COLLECTION).unwrap();
     assert!(!context_collects_by_default(&ks, CTX).await.unwrap());
     assert!(context_collects_by_default(&ks, OTHER).await.unwrap());

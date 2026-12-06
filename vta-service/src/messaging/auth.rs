@@ -284,7 +284,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let acl_ks = store.keyspace(crate::keyspaces::ACL).unwrap();
         let sessions_ks = store.keyspace(crate::keyspaces::SESSIONS).unwrap();
         (store, acl_ks, sessions_ks, dir)

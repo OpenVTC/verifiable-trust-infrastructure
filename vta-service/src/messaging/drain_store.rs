@@ -59,7 +59,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::DRAINS).unwrap();
         (dir, ks)
     }
@@ -110,7 +111,15 @@ mod tests {
 
     #[tokio::test]
     async fn list_ignores_unrelated_keys() {
-        let (_d, ks) = fresh_keyspace().await;
+        // A row outside every declared family: the key census would refuse to
+        // write it, so this store carries no layouts. The point is that a
+        // stray row, from an older build say, does not break the listing.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&StoreConfig {
+            data_dir: dir.path().into(),
+        })
+        .unwrap();
+        let ks = store.keyspace(crate::keyspaces::DRAINS).unwrap();
         ks.insert("other:foo", &"unrelated").await.unwrap();
         store_drain(&ks, &entry("did:m:A", 60)).await.unwrap();
         let out = list_drains(&ks).await.unwrap();

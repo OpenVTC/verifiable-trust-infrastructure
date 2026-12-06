@@ -123,7 +123,7 @@ pub(crate) async fn read_unseal_state(
     store_config: &StoreConfig,
     enc_key: Option<[u8; 32]>,
 ) -> Result<UnsealChallenge, AppError> {
-    let store = Store::open(store_config)?;
+    let store = Store::open(store_config)?.with_layouts(vta_keyspaces::layouts::LAYOUTS);
     let acl_ks_raw = store.keyspace(vta_keyspaces::ACL)?;
     let acl_ks = match enc_key {
         Some(key) => acl_ks_raw.with_encryption(key),
@@ -164,7 +164,7 @@ pub(crate) async fn remove_seal_marker(
     store_config: &StoreConfig,
     enc_key: Option<[u8; 32]>,
 ) -> Result<bool, AppError> {
-    let store = Store::open(store_config)?;
+    let store = Store::open(store_config)?.with_layouts(vta_keyspaces::layouts::LAYOUTS);
     let acl_ks_raw = store.keyspace(vta_keyspaces::ACL)?;
     let acl_ks = match enc_key {
         Some(key) => acl_ks_raw.with_encryption(key),
@@ -364,7 +364,9 @@ mod tests {
         let config = StoreConfig {
             data_dir: data_dir.to_path_buf(),
         };
-        let store = Store::open(&config).expect("open store");
+        let store = Store::open(&config)
+            .expect("open store")
+            .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let acl_ks = store.keyspace(vta_keyspaces::ACL).expect("acl keyspace");
 
         let entry = AclEntry::new(admin_did, Role::Admin, "test")
@@ -404,10 +406,12 @@ mod tests {
         // be able to acquire the lock now. If `read_unseal_state` ever
         // regresses to holding the store across the stdin wait, this
         // open fails with `FjallError: Locked`.
-        let _sibling = Store::open(&config).expect(
-            "sibling Store::open after read_unseal_state must succeed — \
+        let _sibling = Store::open(&config)
+            .expect(
+                "sibling Store::open after read_unseal_state must succeed — \
              the fjall lock from phase 1 should have been released on drop",
-        );
+            )
+            .with_layouts(vta_keyspaces::layouts::LAYOUTS);
     }
 
     /// `remove_seal_marker` removes the seal on first call, then is
@@ -434,7 +438,9 @@ mod tests {
         );
 
         // Store reopens fine afterwards — lock released.
-        let _after = Store::open(&config).expect("reopen after remove");
+        let _after = Store::open(&config)
+            .expect("reopen after remove")
+            .with_layouts(vta_keyspaces::layouts::LAYOUTS);
     }
 
     /// Phase 1 fails cleanly when the VTA isn't sealed (no marker row).
@@ -446,7 +452,9 @@ mod tests {
         };
         // Open + drop to create the data dir but don't seal.
         {
-            let store = Store::open(&config).expect("open");
+            let store = Store::open(&config)
+                .expect("open")
+                .with_layouts(vta_keyspaces::layouts::LAYOUTS);
             store.persist().await.expect("persist");
         }
 
@@ -466,7 +474,9 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
         };
         {
-            let store = Store::open(&config).expect("open");
+            let store = Store::open(&config)
+                .expect("open")
+                .with_layouts(vta_keyspaces::layouts::LAYOUTS);
             let acl_ks = store.keyspace(vta_keyspaces::ACL).expect("acl");
             // Seal directly without seeding a super-admin.
             seal(&acl_ks, "did:key:zPhantom").await.expect("seal");

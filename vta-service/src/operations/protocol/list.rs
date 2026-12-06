@@ -233,7 +233,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let webvh_ks = store.keyspace(crate::keyspaces::WEBVH).unwrap();
         let webs_ks = store.keyspace(crate::keyspaces::WEBS).unwrap();
         let context_admin = AuthClaims {
@@ -272,7 +273,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let webvh_ks = store.keyspace(crate::keyspaces::WEBVH).unwrap();
         let webs_ks = store.keyspace(crate::keyspaces::WEBS).unwrap();
         let super_admin = AuthClaims::unsafe_local_cli_super_admin("test");
@@ -308,7 +310,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let webvh_ks = store.keyspace(crate::keyspaces::WEBVH).unwrap();
         let webs_ks = store.keyspace(crate::keyspaces::WEBS).unwrap();
         let super_admin = AuthClaims::unsafe_local_cli_super_admin("test");
@@ -379,7 +382,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let webvh_ks = store.keyspace(crate::keyspaces::WEBVH).unwrap();
         let webs_ks = store.keyspace(crate::keyspaces::WEBS).unwrap();
 

@@ -96,7 +96,8 @@ pub async fn open_test_store() -> TestStore {
     // `vti_common::store::test_fixture`.
     let store =
         vti_common::store::test_fixture::open_with_keyspaces(&data_dir, crate::keyspaces::ALL)
-            .expect("open store");
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
     TestStore {
         contexts_ks: store
             .keyspace(crate::keyspaces::CONTEXTS)
@@ -673,7 +674,8 @@ pub async fn build_signing_test_app_state_with_sink(
     let dir = tempfile::tempdir().expect("temp dir");
     let store =
         vti_common::store::test_fixture::open_with_keyspaces(dir.path(), crate::keyspaces::ALL)
-            .expect("open store");
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
 
     // Provision the VTA's `{vta_did}#key-0` VC-issuance key into the keystore
     // and point the config at the resulting self-resolving did:key.
@@ -1316,9 +1318,11 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
             data_dir: data_dir.clone(),
         })
         .expect("reopen the retained store — is a handle from the previous app still alive?")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS)
     } else {
         vti_common::store::test_fixture::open_with_keyspaces(&data_dir, crate::keyspaces::ALL)
             .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS)
     };
     let store = store.holding(RemoveDirOnDrop(dir.path().to_path_buf()));
 

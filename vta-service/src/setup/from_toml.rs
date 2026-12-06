@@ -971,7 +971,8 @@ pub async fn apply_inputs(
     //    plaintext window exists on disk.
     let store = Store::open(&StoreConfig {
         data_dir: inputs.data_dir.clone(),
-    })?;
+    })?
+    .with_layouts(crate::keyspaces::layouts::LAYOUTS);
 
     let maybe_encrypt = |ks: KeyspaceHandle| -> KeyspaceHandle {
         match setup_storage_key {
@@ -2590,7 +2591,8 @@ async fn seed_initial_admin(
 
     let store = Store::open(&StoreConfig {
         data_dir: data_dir.to_path_buf(),
-    })?;
+    })?
+    .with_layouts(crate::keyspaces::layouts::LAYOUTS);
     let acl_ks_raw = store.keyspace(crate::keyspaces::ACL)?;
     let acl_ks = match storage_key {
         Some(key) => acl_ks_raw.with_encryption(key),
@@ -2640,7 +2642,8 @@ async fn seed_staff(
 
     let store = Store::open(&StoreConfig {
         data_dir: data_dir.to_path_buf(),
-    })?;
+    })?
+    .with_layouts(crate::keyspaces::layouts::LAYOUTS);
     let contexts_ks_raw = store.keyspace(crate::keyspaces::CONTEXTS)?;
     let acl_ks_raw = store.keyspace(crate::keyspaces::ACL)?;
     let (contexts_ks, acl_ks) = match storage_key {
@@ -2737,7 +2740,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
         let acl_ks = store.keyspace(crate::keyspaces::ACL).unwrap();
 
@@ -2939,7 +2943,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: data_dir.to_path_buf(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let keys_ks = store
             .keyspace(crate::keyspaces::KEYS)
             .expect("keys keyspace");
@@ -2978,7 +2983,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().join("data"),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let webs_ks = store.keyspace(crate::keyspaces::WEBS).unwrap();
         let webvh_ks = store.keyspace(crate::keyspaces::WEBVH).unwrap();
         let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();

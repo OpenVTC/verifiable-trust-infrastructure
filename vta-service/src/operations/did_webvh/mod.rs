@@ -2861,7 +2861,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let webvh_ks = store.keyspace(crate::keyspaces::WEBVH).expect("keyspace");
 
         let now = Utc::now();
@@ -2943,7 +2944,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::ACL).expect("acl keyspace");
         (dir, ks)
     }
@@ -3129,7 +3131,8 @@ mod delete_cascade_tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store
             .keyspace(crate::keyspaces::ISSUED_CREDENTIALS)
             .expect("issued_credentials ks");

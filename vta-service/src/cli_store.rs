@@ -101,7 +101,8 @@ impl CliStore {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let enc_key = load_storage_key_for_cli(config).await?;
         let store = crate::store::Store::open(&config.store)
-            .map_err(|e| format!("failed to open store: {e}"))?;
+            .map_err(|e| format!("failed to open store: {e}"))?
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         Ok(Self::from_store(store, enc_key))
     }
 
@@ -236,7 +237,9 @@ mod tests {
         let config = vti_common::config::StoreConfig {
             data_dir: dir.path().to_path_buf(),
         };
-        let store = crate::store::Store::open(&config).expect("open store");
+        let store = crate::store::Store::open(&config)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         (CliStore::from_store(store, enc_key), dir)
     }
 
@@ -294,7 +297,9 @@ mod tests {
         };
 
         {
-            let store = crate::store::Store::open(&config).expect("open");
+            let store = crate::store::Store::open(&config)
+                .expect("open")
+                .with_layouts(crate::keyspaces::layouts::LAYOUTS);
             let cs = CliStore::from_store(store, Some(enc_key));
             cs.keyspace(KS_DATA)
                 .unwrap()
@@ -304,7 +309,9 @@ mod tests {
             cs.persist().await.unwrap();
         }
         {
-            let store = crate::store::Store::open(&config).expect("reopen");
+            let store = crate::store::Store::open(&config)
+                .expect("reopen")
+                .with_layouts(crate::keyspaces::layouts::LAYOUTS);
             let cs = CliStore::from_store(store, Some(enc_key));
             let val = cs
                 .keyspace(KS_DATA)
@@ -326,7 +333,9 @@ mod tests {
         };
 
         {
-            let store = crate::store::Store::open(&config).expect("open");
+            let store = crate::store::Store::open(&config)
+                .expect("open")
+                .with_layouts(crate::keyspaces::layouts::LAYOUTS);
             let cs = CliStore::from_store(store, Some([0x11u8; 32]));
             cs.keyspace(KS_DATA)
                 .unwrap()
@@ -336,7 +345,9 @@ mod tests {
             cs.persist().await.unwrap();
         }
         {
-            let store = crate::store::Store::open(&config).expect("reopen");
+            let store = crate::store::Store::open(&config)
+                .expect("reopen")
+                .with_layouts(crate::keyspaces::layouts::LAYOUTS);
             let cs = CliStore::from_store(store, Some([0x22u8; 32]));
             let result = cs.keyspace(KS_DATA).unwrap().get_raw("row").await;
             assert!(result.is_err(), "wrong key must fail AAD authentication");
@@ -350,7 +361,9 @@ mod tests {
         let config = vti_common::config::StoreConfig {
             data_dir: dir.path().to_path_buf(),
         };
-        let store = crate::store::Store::open(&config).expect("open");
+        let store = crate::store::Store::open(&config)
+            .expect("open")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
 
         let cs_none = CliStore::from_store(store.clone(), None);
         assert!(cs_none.enc_key().is_none());

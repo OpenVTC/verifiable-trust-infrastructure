@@ -48,7 +48,7 @@ pub async fn run_create_did_peer(
     args: CreateDidPeerArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::load(args.config_path)?;
-    let store = Store::open(&config.store)?;
+    let store = Store::open(&config.store)?.with_layouts(crate::keyspaces::layouts::LAYOUTS);
     let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS)?;
 
     // Resolve the target context. Non-interactive: fail if it doesn't exist
@@ -332,7 +332,9 @@ mod tests {
 
         // Create the target context up-front (the command refuses if missing).
         let config = AppConfig::load(Some(config_path.clone())).expect("load config");
-        let store = Store::open(&config.store).expect("open store");
+        let store = Store::open(&config.store)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
         crate::contexts::create_context(&contexts_ks, "agents", "Agents")
             .await
@@ -356,7 +358,9 @@ mod tests {
         // The DID printed to the operator must be a did:peer:2. Re-mint with
         // the same service shape to assert the bundle contents via the store
         // side effect (the ACL entry holds the exact DID).
-        let store = Store::open(&config.store).expect("reopen store");
+        let store = Store::open(&config.store)
+            .expect("reopen store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let acl_ks = store.keyspace(crate::keyspaces::ACL).unwrap();
 
         // Find the single ACL entry created for the new did:peer.

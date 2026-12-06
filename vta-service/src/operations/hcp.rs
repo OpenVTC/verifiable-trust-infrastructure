@@ -713,7 +713,8 @@ mod tests {
             dir.path(),
             &[crate::keyspaces::KEYS],
         )
-        .unwrap();
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::KEYS).unwrap();
         (dir, CustodyHcpKeys::new(ks, Arc::new(Mem(vec![seed; 32]))))
     }

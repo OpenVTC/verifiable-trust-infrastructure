@@ -252,7 +252,9 @@ mod tests {
                 serde_json::from_value(serde_json::json!({ "mediator_did": MEDIATOR })).unwrap(),
             );
             config.tee.kms = Some(serde_json::from_value(kms).unwrap());
-            let store = Store::open(&config.store).unwrap();
+            let store = Store::open(&config.store)
+                .unwrap()
+                .with_layouts(crate::keyspaces::layouts::LAYOUTS);
             Self {
                 _dir: dir,
                 store,

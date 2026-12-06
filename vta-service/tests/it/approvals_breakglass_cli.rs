@@ -57,7 +57,8 @@ async fn seed_lockout(data_dir: &Path) {
     let store = Store::open(&StoreConfig {
         data_dir: data_dir.to_path_buf(),
     })
-    .expect("open store");
+    .expect("open store")
+    .with_layouts(vta_service::keyspaces::layouts::LAYOUTS);
     let ks = store.keyspace(vta_keyspaces::POLICY).expect("policy ks");
 
     let model = DeclarativeModel {
@@ -205,7 +206,8 @@ async fn a_hand_authored_module_is_surfaced_and_removable() {
         let store = Store::open(&StoreConfig {
             data_dir: data_dir.clone(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(vta_service::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(vta_keyspaces::POLICY).expect("policy ks");
         storage::store_policy(
             &ks,

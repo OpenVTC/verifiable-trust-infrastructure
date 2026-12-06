@@ -93,7 +93,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .expect("open store");
+        .expect("open store")
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let keys_ks = Arc::new(store.keyspace(vta_keyspaces::KEYS).expect("keyspace"));
 
         let base = "m/26'/0'";

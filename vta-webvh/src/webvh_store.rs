@@ -236,7 +236,8 @@ mod tests {
         let store = Store::open(&VtiStoreConfig {
             data_dir: dir.path().into(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(vta_keyspaces::WEBVH).unwrap();
         (dir, ks)
     }

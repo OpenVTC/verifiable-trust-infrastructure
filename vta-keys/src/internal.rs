@@ -265,7 +265,8 @@ mod tests {
         let store = Store::open(&StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(vta_keyspaces::INTERNAL_KEYS).unwrap();
         (dir, store, ks)
     }

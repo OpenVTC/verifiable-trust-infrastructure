@@ -1140,7 +1140,8 @@ mod tests {
         let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
             data_dir: dir.path().to_path_buf(),
         })
-        .unwrap();
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let keys = store.keyspace("keys").unwrap();
         let seed = Mem(vec![7u8; 32]);
         let a = derive_instance_secret(&keys, &seed, InstanceSecret::HcpSubjectId)
