@@ -86,6 +86,9 @@ pub enum EndReason {
         /// The refusal's code.
         code: String,
     },
+    /// A one-scan code expired before the person's VTA fetched the request,
+    /// so nothing was asked. Show a new code.
+    CodeExpired,
 }
 
 impl fmt::Display for EndReason {
@@ -97,6 +100,7 @@ impl fmt::Display for EndReason {
             Self::Relinquished => f.write_str("relinquished"),
             Self::Expired => f.write_str("expired"),
             Self::TokenRefused { code } => write!(f, "token refused ({code})"),
+            Self::CodeExpired => f.write_str("the code expired before the VTA fetched the request"),
         }
     }
 }

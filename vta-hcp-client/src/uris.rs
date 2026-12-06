@@ -1,4 +1,4 @@
-//! The Type URIs the client sends, and the one it answers. Each is the pinned
+//! The Type URIs the client sends, and the ones it answers. Each is the pinned
 //! version `vta-sdk` names, never a literal.
 
 use vta_sdk::trust_tasks as t;
@@ -23,3 +23,9 @@ pub const SHARES_REPORT: &str = t::TASK_HCP_SHARES_REPORT_0_1;
 pub const GRANTS_READ_OWN: &str = t::TASK_HCP_GRANTS_READ_OWN_0_1;
 /// `hcp/grants/relinquish/0.1`.
 pub const GRANTS_RELINQUISH: &str = t::TASK_HCP_GRANTS_RELINQUISH_0_1;
+/// `hcp/grants/fetch-request/0.1` — the VTA asking a one-scan site for its
+/// request (leg B); answered, never sent.
+pub const FETCH_REQUEST: &str = t::TASK_HCP_GRANTS_FETCH_REQUEST_0_1;
+/// `hcp/grants/issued/0.1` — the VTA pushing a one-scan site its grant;
+/// acknowledged, never sent.
+pub const ISSUED: &str = t::TASK_HCP_GRANTS_ISSUED_0_1;

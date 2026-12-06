@@ -36,6 +36,20 @@ client.shutdown().await;
 - **Persistent grants** are renewed before their token runs out.
 - **Revocation notices** are verified, applied once, acknowledged every time,
   and reported to the observer.
+- **One-scan starts** (`hcp/grants/fetch-request/0.1`, `hcp/grants/issued/0.1`):
+  a site that runs as a fresh `did:peer` (`ClientSecrets::mint_site_for`)
+  offers its request behind a code (`offer_by_code`); the person's VTA fetches
+  it when they scan, and pushes the grant once they approve
+  (`wait_for_pushed_grant`). The pushed grant is an ordinary handle. Not yet
+  proven against a live VTA and mediator; see the crate docs.
+
+```rust,ignore
+let site = ClientSecrets::mint_site_for(vta_did, None).await?;
+let client = HcpClient::new(HcpConfig::new(site, vta_did))?;
+let offer = client.offer_by_code(request, "Example Travel", Duration::from_secs(600)).await?;
+show_qr(&offer.code.link()?);
+let status = client.wait_for_pushed_grant(&offer.handle, Duration::from_secs(600)).await?;
+```
 
 ## Origin
 
@@ -47,8 +61,12 @@ kept at the tag `archive/agent-connect-with-hcp-2026-12-06` on
 `bmiller59/vta-agent-memory`). Their grant, notice, `read-own` and `relinquish`
 cases, which settled how a late grant answer, an expired or refused token and a
 relinquishment behave, are this crate's tests under "Cases settled by the
-vta-agent-memory HCP client", each naming the case it came from. Their one-scan
-vector (`hcp-fetch.json`) comes in with the one-scan site support. Commits that
-draw on their code credit them as co-authors.
+vta-agent-memory HCP client", each naming the case it came from. The one-scan
+site support follows their `hcp connect --await-fetch` (its code format, its
+fetch and push checks, and recording a pushed grant before acknowledging it);
+their one-scan vector is vendored unchanged as `tests/fixtures/hcp-fetch.json`
+(see `tests/fixtures/README.md`), and their `hcp_await_fetch.rs` cases are
+ported in `src/client/tests.rs` and `src/one_scan/tests.rs`, each naming its
+source. Commits that draw on their code credit them as co-authors.
 
 License: Apache-2.0.
