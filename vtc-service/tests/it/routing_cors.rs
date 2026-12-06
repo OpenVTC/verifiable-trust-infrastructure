@@ -64,6 +64,7 @@ fn cfg_with(routing: RoutingConfig, cors: CorsConfig) -> AppConfig {
         groups: None,
         dids: Default::default(),
         credentials: Default::default(),
+        webauthn: Default::default(),
         config_path: std::path::PathBuf::new(),
     }
 }

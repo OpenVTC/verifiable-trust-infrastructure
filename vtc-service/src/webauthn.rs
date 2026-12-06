@@ -26,7 +26,7 @@ use vti_passkey::{
     PublicKeyCredential, RegisterPublicKeyCredential, RelyingParty,
 };
 
-use vti_passkey::AuthenticatorName;
+use vti_passkey::{AttestationConveyance, AuthenticatorName};
 
 use crate::error::AppError;
 
@@ -44,18 +44,23 @@ pub const SESSION_ALGORITHMS: [CoseAlgorithm; 2] = [CoseAlgorithm::Es256, CoseAl
 /// `name` is what the authenticator shows the passkey as — for a passkey whose
 /// subject is a DID, [`AuthenticatorName::for_did`]. Its type holds it to the
 /// 64 bytes some authenticators refuse to go past.
+///
+/// `conveyance` is the attestation asked for: the caller's ceremony setting
+/// in `[webauthn.attestation]` ([`crate::config::WebauthnAttestationConfig`]).
 pub fn start_passkey_registration(
     webauthn: &RelyingParty,
     user_unique_id: uuid::Uuid,
     name: &AuthenticatorName,
     exclude_credentials: Option<Vec<CredentialId>>,
+    conveyance: AttestationConveyance,
 ) -> Result<(CreationChallengeResponse, PasskeyRegistration), AppError> {
-    vti_passkey::start_passkey_registration_with(
+    vti_passkey::start_passkey_registration_attested(
         webauthn,
         user_unique_id,
         name,
-        &SESSION_ALGORITHMS,
+        Some(&SESSION_ALGORITHMS),
         exclude_credentials,
+        conveyance,
     )
     .map_err(|e| AppError::Internal(format!("webauthn registration start failed: {e}")))
 }
@@ -156,14 +161,16 @@ pub const ES256_ALG: i64 = -7;
 pub fn start_install_passkey_registration(
     webauthn: &RelyingParty,
     user_unique_id: uuid::Uuid,
+    conveyance: AttestationConveyance,
 ) -> Result<(CreationChallengeResponse, PasskeyRegistration), AppError> {
     let names_no_one = AuthenticatorName::from_label("first administrator");
-    vti_passkey::start_passkey_registration_with(
+    vti_passkey::start_passkey_registration_attested(
         webauthn,
         user_unique_id,
         &names_no_one,
-        &[CoseAlgorithm::EdDsa, CoseAlgorithm::Es256],
+        Some(&[CoseAlgorithm::EdDsa, CoseAlgorithm::Es256]),
         None,
+        conveyance,
     )
     .map_err(|e| AppError::Internal(format!("webauthn registration start failed: {e}")))
 }
@@ -273,6 +280,34 @@ pub fn verify_install_assertion(
         .map_err(|e| e.to_string())
 }
 
+/// The `ext` namespace the passkey listings record attestation under.
+pub const ATTESTATION_EXT: &str = "org.openvtc.webauthn";
+
+/// What each of `passkeys` recorded about its attestation, for a listing's
+/// `ext`: `{"org.openvtc.webauthn": {"attestation": {<credentialIdHex>:
+/// AttestationInfo}}}`. `None` when none of them recorded any (passkeys
+/// registered before attestation was recorded), so a listing of only those
+/// is unchanged.
+///
+/// Data only: nothing here decides what a passkey may do. A later policy
+/// reads the same [`vti_passkey::AttestationInfo`] (`is_verified`,
+/// `meets_certification`).
+pub fn attestation_ext<'a>(
+    passkeys: impl IntoIterator<Item = &'a Passkey>,
+) -> Option<serde_json::Value> {
+    let map: serde_json::Map<String, serde_json::Value> = passkeys
+        .into_iter()
+        .filter_map(|p| {
+            let info = p.attestation_info()?;
+            Some((
+                hex::encode(p.cred_id().as_slice()),
+                serde_json::to_value(info).ok()?,
+            ))
+        })
+        .collect();
+    (!map.is_empty()).then(|| serde_json::json!({ ATTESTATION_EXT: { "attestation": map } }))
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -304,6 +339,7 @@ mod tests {
             Uuid::new_v4(),
             &AuthenticatorName::for_did("did:key:zABC"),
             None,
+            vti_passkey::AttestationConveyance::None,
         )
         .unwrap();
         assert_eq!(offered(&ccr), [ES256_ALG, EDDSA_ALG]);
@@ -312,7 +348,12 @@ mod tests {
 
     #[test]
     fn the_install_registration_offers_exactly_eddsa_and_es256() {
-        let (ccr, state) = start_install_passkey_registration(&webauthn(), Uuid::new_v4()).unwrap();
+        let (ccr, state) = start_install_passkey_registration(
+            &webauthn(),
+            Uuid::new_v4(),
+            vti_passkey::AttestationConveyance::None,
+        )
+        .unwrap();
         assert_eq!(offered(&ccr), [EDDSA_ALG, ES256_ALG]);
         assert_eq!(
             state.algorithms(),

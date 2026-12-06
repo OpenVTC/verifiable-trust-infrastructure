@@ -801,6 +801,30 @@ where
     ))
 }
 
+/// `[webauthn]`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct WebauthnConfig {
+    /// `[webauthn.attestation]`: `[webauthn.attestation.mds]` (the FIDO
+    /// Metadata Service; set `enabled = false` where the VTA has no egress,
+    /// as in an enclave) and `[[webauthn.attestation.trust_roots]]`.
+    ///
+    /// Attestation is recorded, never required: a passkey verification
+    /// method whose authenticator sent none, or whose chain reaches no
+    /// trusted root, still enrols. A statement that is cryptographically
+    /// invalid is refused whatever is configured here. What the VTA asks for
+    /// is the wallet's to send: `vta/passkey-vms/enroll-challenge` carries
+    /// no conveyance, so the wallet's own `attestation` choice applies.
+    pub attestation: vti_passkey::attestation::AttestationTrustConfig,
+}
+
+impl WebauthnConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AppConfig {
     pub vta_did: Option<String>,
@@ -841,6 +865,12 @@ pub struct AppConfig {
     pub mediator_readiness: MediatorReadinessConfig,
     #[serde(default)]
     pub services: ServicesConfig,
+    /// Passkey attestation (`[webauthn.attestation]`): the roots a passkey
+    /// verification method's attestation is verified against. **Absent means
+    /// the defaults**: FIDO metadata on, no further roots. See
+    /// [`WebauthnConfig`].
+    #[serde(default, skip_serializing_if = "WebauthnConfig::is_default")]
+    pub webauthn: WebauthnConfig,
     /// How the DIDs this VTA creates are presented (`[dids]`): as `did:webvh`
     /// or as their `did:scid:vh:1` DID, and whether a new log lists its
     /// did:scid alias (VTI-VTA-034, VTI-VTA-035). A create request, or the VTC

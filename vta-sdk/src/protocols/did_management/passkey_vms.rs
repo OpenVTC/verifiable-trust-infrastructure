@@ -200,6 +200,13 @@ pub struct EnrollPasskeySubmitResponse {
 pub struct ListPasskeyVmsResponse {
     #[serde(rename = "verificationMethods", alias = "verification_methods")]
     pub verification_methods: Vec<PasskeyVerificationMethod>,
+    /// Vendor-namespaced additions (SPEC.md §4.5.1). The VTA records what
+    /// each VM's enrolment established about its authenticator's
+    /// attestation under `ext["org.openvtc.webauthn"].attestation`, keyed by
+    /// VM id. Absent when there is nothing to add.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<Object>))]
+    pub ext: Option<serde_json::Value>,
 }
 
 /// A passkey verification-method entry as published in the DID

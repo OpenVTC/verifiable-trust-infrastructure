@@ -92,15 +92,51 @@ offered to no new credential — a registration finishes only with an
 algorithm its ceremony offered — but an RS256 credential registered before
 still authenticates.
 
-Attestation: conveyance is always `none`, and there are no trust anchors.
-`none` is accepted with an empty statement; `packed` self-attestation is
-verified; a statement with
-a certificate chain (`packed` x5c, `fido-u2f`, `tpm`, `android-key`,
-`android-safetynet`, `apple`) is accepted but **not verified**, and recorded
-as no attestation — the credential is trusted as any `none` credential is.
-An unknown format is refused. Verifying chains against trust anchors (FIDO
-Metadata Service roots) would plug in at `attestation::verify`, the one
-function deciding what a statement proves (see the `rp` module docs).
+Attestation: a registration asks for the conveyance its host chooses
+(`start_registration_with_attestation`, `AttestationConveyance`; `none` by
+default), and whatever statement arrives is checked per WebAuthn L3 §8 and
+recorded on the credential (`Passkey::attestation_info`). It is **recorded,
+never required**:
+
+- **Invalid statements are refused** — a bad signature, a certificate key
+  that is not the credential's, an AAGUID mismatch, a CA or wrongly named
+  attestation certificate, a TPM `certInfo` / `pubArea` that does not match,
+  a wrong Apple nonce or Android challenge, a malformed member.
+- **Valid statements whose provenance is not established still register**,
+  recorded `unverified` with the reason: no trusted root, no (or stale) FIDO
+  metadata, metadata disabled, an algorithm not verified here (TPM SHA-1),
+  or a deprecated format (`android-safetynet`, not verified at all). Metadata
+  reporting the authenticator revoked or compromised records it `untrusted`.
+
+| `fmt` | checked | recorded |
+|---|---|---|
+| `none` | empty statement | `none` |
+| `packed` (self) | `alg` is the credential's, signature | `selfAttested` |
+| `packed` (x5c) | §8.2.1 certificate, AAGUID extension, signature | chain → trust store |
+| `fido-u2f` | one P-256 certificate, signature over the U2F data | chain → trust store (by key identifier) |
+| `tpm` | `ver` 2.0, `pubArea` key, `certInfo` magic / type / `extraData` / name, §8.3.1 AIK certificate, signature | chain → trust store |
+| `android-key` | certificate key, key description (challenge, no `allApplications`, origin generated, purpose sign), signature | chain → trust store |
+| `apple` | nonce extension, certificate key | chain → trust store |
+| `android-safetynet` | nothing (deprecated) | `unverified` / `deprecatedFormat` |
+
+Trust anchors are an `AttestationTrustStore`
+(`RelyingParty::with_attestation_trust`): the FIDO Metadata Service (MDS3)
+BLOB, whose JWS is verified here to the FIDO-published root embedded in the
+crate (`roots/fido-mds-root-globalsign-r3.der`, GlobalSign Root CA - R3,
+SHA-256 `cbb522d7b7f127ad6a0113865bdf1cd4102e7d0759af635a7cf4720dc963c53b`,
+valid to 2029-03-18), and operator-configured roots. Fetching the BLOB is
+the host's (`vti-passkey`'s background refresh). Certificates are parsed with
+`x509-parser` and every signature is verified with aws-lc-rs: ECDSA P-256 /
+P-384 / P-521 with SHA-256/384/512, RSA PKCS#1 v1.5 with SHA-256/384/512
+(2048–8192 bits), Ed25519; statement signatures also RSA-PSS SHA-256. SHA-1
+and RSA-PSS certificate signatures are not accepted; chains are at most five
+certificates, each at most 8 KiB, checked for validity at the time of
+registration, basic constraints, path length, key usage and unknown critical
+extensions. Revocation (CRLs) is not checked.
+
+Records keep the legacy `attestation` member exactly as before and add a
+`fido_attestation` member, so they still load in an earlier release (which
+ignores the new member, and drops it if it writes the record back).
 
 Authentication: the credential is one the ceremony allowed (`id` = `rawId`),
 and the only allowed credential with that id,

@@ -519,36 +519,47 @@ fn attestation_policy() {
         err(reg(Key::ed25519(), packed(vec![]))),
         AttestationStatementInvalid(_)
     ));
-    // Full attestation: accepted, not verified, recorded as none.
-    let pk = reg(
-        Key::ed25519(),
-        packed(vec![
-            (t("alg"), i(-7)),
-            (t("sig"), C::Bytes(vec![0; 70])),
-            (t("x5c"), C::Array(vec![C::Bytes(vec![0x30, 0])])),
-        ]),
-    )
-    .unwrap();
-    assert_eq!(
-        serde_json::to_value(&pk).unwrap()["cred"]["attestation"]["data"],
-        "None"
-    );
-    for f in [
-        "fido-u2f",
-        "tpm",
-        "android-key",
-        "android-safetynet",
-        "apple",
-    ] {
-        reg(
+    // Full attestation with a certificate that does not parse: class (a),
+    // refused (it was accepted unverified before attestation was checked).
+    assert!(matches!(
+        err(reg(
+            Key::ed25519(),
+            packed(vec![
+                (t("alg"), i(-7)),
+                (t("sig"), C::Bytes(vec![0; 70])),
+                (t("x5c"), C::Array(vec![C::Bytes(vec![0x30, 0])])),
+            ]),
+        )),
+        AttestationStatementInvalid(_)
+    ));
+    // Formats with a certificate chain and an empty statement: refused.
+    // android-safetynet is deprecated and not verified: accepted, recorded
+    // unverified. (Valid statements of each: tests/attestation_formats.rs.)
+    for f in ["fido-u2f", "tpm", "android-key", "apple"] {
+        let r = reg(
             Key::p256(),
             Shape {
                 fmt: f.into(),
                 ..Shape::create()
             },
-        )
-        .unwrap_or_else(|e| panic!("{f}: {e}"));
+        );
+        assert!(
+            matches!(r, Err(AttestationStatementInvalid(_))),
+            "{f}: {:?}",
+            r.map(|_| ())
+        );
     }
+    let pk = reg(
+        Key::p256(),
+        Shape {
+            fmt: "android-safetynet".into(),
+            ..Shape::create()
+        },
+    )
+    .unwrap();
+    let info = pk.attestation_info().unwrap();
+    assert_eq!(info.trust, AttestationTrust::Unverified);
+    assert_eq!(info.reason, Some(UnverifiedReason::DeprecatedFormat));
     // Unknown formats.
     assert_eq!(
         err(reg(

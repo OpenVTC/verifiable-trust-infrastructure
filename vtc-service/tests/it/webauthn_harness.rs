@@ -42,6 +42,7 @@ fn register_then_authenticate_completes_end_to_end() {
         user_uuid,
         &vti_passkey::AuthenticatorName::for_did("did:key:zHarness"),
         None,
+        vti_passkey::AttestationConveyance::None,
     )
     .expect("start_passkey_registration");
 
@@ -107,6 +108,7 @@ fn second_authenticate_increments_sign_count() {
         Uuid::new_v4(),
         &vti_passkey::AuthenticatorName::for_did("did:key:zHarness2"),
         None,
+        vti_passkey::AttestationConveyance::None,
     )
     .unwrap();
     let (register_cred, _ed25519_pub) = authenticator.register(&ccr, RP_ORIGIN);

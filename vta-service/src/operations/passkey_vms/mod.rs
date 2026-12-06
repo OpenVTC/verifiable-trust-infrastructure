@@ -49,15 +49,18 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use std::sync::Arc;
 use vta_sdk::protocols::did_management::passkey_vms::{
     EnrollPasskeyChallengeResponse, EnrollPasskeySubmitBody, EnrollPasskeySubmitResponse,
     ListPasskeyVmsResponse, PasskeyVerificationMethod as ApiVerificationMethod,
 };
+
 use vti_passkey::store::KeyspaceCeremonies;
 use vti_passkey::webauthn::ceremony::{self, Ceremony, RegistrationCeremony, TakeError, Taken};
 use vti_passkey::webauthn::{AuthenticatorAttestationResponseRaw, PUBLIC_KEY};
 use vti_passkey::{
-    AuthenticatorName, PasskeyRegistration, RegisterPublicKeyCredential, build_webauthn,
+    AttestationInfo, AttestationTrustStore, AuthenticatorName, PasskeyRegistration,
+    RegisterPublicKeyCredential, build_webauthn, build_webauthn_with_trust,
     start_passkey_registration,
 };
 
@@ -101,6 +104,16 @@ struct CeremonyState {
 fn ceremony_key(id: &str) -> String {
     format!("ceremony:{id}")
 }
+
+/// The row recording a passkey VM's attestation ([`AttestationInfo`]),
+/// keyed by the VM id. In this keyspace, which backups exclude: a restored
+/// VTA lists its passkey VMs with no attestation recorded.
+fn attestation_key(vm_id: &str) -> String {
+    format!("attestation:{vm_id}")
+}
+
+/// The `ext` namespace the passkey-VM listing records attestation under.
+pub const ATTESTATION_EXT: &str = "org.openvtc.webauthn";
 
 async fn put_ceremony(
     ks: &KeyspaceHandle,
@@ -263,11 +276,12 @@ pub async fn finish_enrollment(
     body: EnrollPasskeySubmitBody,
     vta_did: Option<&str>,
     config: &crate::config::AppConfig,
+    attestation_trust: Option<Arc<AttestationTrustStore>>,
     channel: &str,
 ) -> Result<EnrollPasskeySubmitResponse, PasskeyVmError> {
     // 0. Service-availability + auth-context.
     let public_url = require_public_url(config)?;
-    let webauthn = build_webauthn(public_url)
+    let webauthn = build_webauthn_with_trust(public_url, attestation_trust)
         .map_err(|e| PasskeyVmError::NotAvailable(format!("webauthn builder: {e}")))?;
 
     let record = webvh_store::get_did(deps.webvh_ks, &body.did)
@@ -337,6 +351,16 @@ pub async fn finish_enrollment(
         scid_also_known_as: None,
     };
     let result = update_did_webvh(deps, auth, &record.scid, opts, vta_did, channel).await?;
+
+    // 6a. What the registration established about the authenticator's
+    //     attestation — kept beside the VM, never in the DID document (it
+    //     describes the device, and the document is public). Best-effort: the
+    //     VM is published; a lost record only shows as "not recorded".
+    if let Some(info) = passkey.attestation_info()
+        && let Err(e) = passkey_vms_ks.insert(attestation_key(&vm_id), &info).await
+    {
+        tracing::warn!(vm = %vm_id, error = %e, "passkey VM enrolled, but recording its attestation failed");
+    }
 
     // 7. This DID now has a passkey: `handle_approve_response` will refuse a
     //    did-signed approve-response for it from here on (`noGate`), so a live
@@ -483,6 +507,7 @@ fn build_register_public_key_credential(
 
 pub async fn list_passkeys(
     webvh_ks: &KeyspaceHandle,
+    passkey_vms_ks: &KeyspaceHandle,
     auth: &AuthClaims,
     did: &str,
 ) -> Result<ListPasskeyVmsResponse, PasskeyVmError> {
@@ -516,8 +541,32 @@ pub async fn list_passkeys(
         }
     }
 
+    // `ext["org.openvtc.webauthn"].attestation`, keyed by VM id: what each
+    // enrolment recorded about its authenticator's attestation. Absent when
+    // none did (VMs enrolled before it was recorded).
+    let mut recorded = serde_json::Map::new();
+    for vm in &vms {
+        match passkey_vms_ks
+            .get::<AttestationInfo>(attestation_key(&vm.id))
+            .await
+        {
+            Ok(Some(info)) => {
+                if let Ok(v) = serde_json::to_value(info) {
+                    recorded.insert(vm.id.clone(), v);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(vm = %vm.id, error = %e, "reading a passkey VM's attestation failed")
+            }
+        }
+    }
+    let ext = (!recorded.is_empty())
+        .then(|| serde_json::json!({ ATTESTATION_EXT: { "attestation": recorded } }));
+
     Ok(ListPasskeyVmsResponse {
         verification_methods: vms,
+        ext,
     })
 }
 
@@ -617,6 +666,7 @@ pub async fn find_passkey_vm_by_credential_id(
 
 pub async fn revoke_passkey(
     deps: &crate::operations::did_webvh::WebvhDeps<'_>,
+    passkey_vms_ks: &KeyspaceHandle,
     auth: &AuthClaims,
     did: &str,
     fragment: &str,
@@ -655,6 +705,9 @@ pub async fn revoke_passkey(
         scid_also_known_as: None,
     };
     update_did_webvh(deps, auth, &record.scid, opts, vta_did, channel).await?;
+    if let Err(e) = passkey_vms_ks.remove(attestation_key(&vm_id)).await {
+        tracing::warn!(vm = %vm_id, error = %e, "passkey VM revoked, but removing its attestation record failed");
+    }
     Ok(())
 }
 

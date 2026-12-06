@@ -6185,6 +6185,14 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     }),
                     to_v(pk::ListPasskeyVmsResponse {
                         verification_methods: vec![vm()],
+                        ext: Some(serde_json::json!({
+                            "org.openvtc.webauthn": { "attestation": {
+                                "did:webvh:scid:vta.example#passkey-x": {
+                                    "trust": "verified", "format": "packed",
+                                    "type": "basicOrAttCa", "evaluatedAt": 1
+                                }
+                            } }
+                        })),
                     })
                 ),
             ),
