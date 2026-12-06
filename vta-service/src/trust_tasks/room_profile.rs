@@ -921,6 +921,13 @@ pub(super) async fn handle_write(
         Ok(n) => n,
         Err(resp) => return resp,
     };
+    // A delegate naming a member is decided before resolving it, so it learns nothing
+    // about which personas this VTA holds; the unnamed case is decided below.
+    if let Some(n) = named.as_deref()
+        && let Err(r) = super::room_act::require_not_delegate_as(state, auth, &doc, n).await
+    {
+        return r;
+    }
 
     let sp = match Speaker::for_caller(state, auth, &resolver, &room_id, &host, named.as_deref())
         .await
