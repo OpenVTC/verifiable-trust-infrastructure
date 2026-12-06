@@ -2347,6 +2347,9 @@ fn run_storage_thread(
             let mut timer = tokio::time::interval(interval);
             // First tick completes immediately; skip it so cleanup doesn't run at startup
             timer.tick().await;
+            // The first retention sweep logs where retention stands even when
+            // it removes nothing; later ones only when they remove something.
+            let mut audit_sweep_reported = false;
 
             loop {
                 tokio::select! {
@@ -2354,10 +2357,16 @@ fn run_storage_thread(
                         if let Err(e) = cleanup_expired_sessions(&sessions_ks, auth_config.challenge_ttl).await {
                             warn!("session cleanup error: {e}");
                         }
-                        // Also clean up expired audit logs
-                        let audit_retention = audit_config.retention_days;
-                        if let Err(e) = crate::audit::cleanup_expired_logs(&audit_ks, audit_retention).await {
-                            warn!("audit cleanup error: {e}");
+                        // Also clean up expired audit logs, and say so in the logs.
+                        if crate::audit::sweep_expired_logged(
+                            &audit_ks,
+                            audit_config.retention_days,
+                            !audit_sweep_reported,
+                        )
+                        .await
+                        .is_some()
+                        {
+                            audit_sweep_reported = true;
                         }
                         // Prune expired AclEntry rows and PendingBootstrap rows.
                         // `audit_ks` threaded in so each deletion produces

@@ -95,7 +95,11 @@ level  = "info"   # "trace" | "debug" | "info" | "warn" | "error"
 format = "json"   # "text" | "json"
 
 # Audit-log retention. Default 28 days. Compliance-driven deployments
-# typically want 90 or 365.
+# typically want 90 or 365. A sweep runs every
+# `auth.session_cleanup_interval` (600 s) and logs
+# `audit retention: swept entries older than the retention period` at info,
+# with how many it removed, the total pruned so far and the oldest entry
+# kept: always for the first sweep after start, then whenever it removes any.
 [audit]
 retention_days = 28
 
