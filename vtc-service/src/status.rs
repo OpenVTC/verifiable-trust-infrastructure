@@ -219,6 +219,23 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
         }
     };
 
+    // Encrypted keyspaces open under the storage key (SEC-4254). A secret store
+    // that cannot produce it is reported, not fatal: the rest of the
+    // diagnostics above still stand.
+    let store = match crate::store::at_rest::AtRestStore::offline_from_config(store, &config).await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!();
+            eprintln!(
+                "  {YELLOW}Note:{RESET} Could not open the encrypted keyspaces (storage key \
+                 unavailable): {e}"
+            );
+            eprintln!();
+            return Ok(());
+        }
+    };
+
     // 7. Trust-ping to mediator
     if let (Some(vtc_did), Some(mediator)) = (&config.vtc_did, mediator_did) {
         match tokio::time::timeout(

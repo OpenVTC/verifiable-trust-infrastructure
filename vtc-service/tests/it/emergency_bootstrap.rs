@@ -34,6 +34,7 @@ use vta_sdk::provision_client::EphemeralSetupKey;
 
 use vtc_audit::{AuditKeyStore, AuditWriter};
 use vtc_service::acl::{AdminAuthority, VtcAclEntry, VtcRole, list_acl_entries, store_acl_entry};
+use vtc_service::store::at_rest::AtRestStore;
 use vti_common::auth::jwt::JwtKeys;
 use vti_common::auth::session::{
     Session, SessionState, get_session_by_refresh, list_sessions, store_refresh_index,
@@ -185,7 +186,7 @@ impl VtaRecoveryProver for MockProver {
 struct Fixture {
     router: axum::Router,
     config: AppConfig,
-    store: Store,
+    store: AtRestStore,
     secret_store: Arc<InMemorySecretStore>,
     bundle: VtcKeyBundle,
     admin_did: String,
@@ -195,10 +196,40 @@ struct Fixture {
 async fn build_fixture(public_url: Option<&str>) -> Fixture {
     init_jwt_provider();
     let dir = tempfile::tempdir().expect("tempdir");
-    let store = Store::open(&StoreConfig {
+    let raw_store = Store::open(&StoreConfig {
         data_dir: dir.path().to_path_buf(),
     })
     .expect("open store");
+    let bundle = test_bundle();
+    let bundle_bytes = bundle.to_secret_store_bytes().unwrap();
+    let secret_store = Arc::new(InMemorySecretStore::new(Some(bundle_bytes)));
+    let ed25519_priv = bundle.ed25519_private_bytes().unwrap();
+
+    let jwt_seed = [0x42u8; 32];
+    let jwt_keys = Arc::new(JwtKeys::from_ed25519_bytes(&jwt_seed, "VTC").unwrap());
+
+    let public_url_toml = match public_url {
+        Some(url) => format!("public_url = \"{url}\""),
+        None => String::new(),
+    };
+    let config: AppConfig = toml::from_str(&format!(
+        r#"
+        vtc_did = "did:webvh:vtc.example.com:abc"
+        vta_did = "did:webvh:vta.example.com:xyz"
+        {public_url_toml}
+        [store]
+        data_dir = "{}"
+        "#,
+        dir.path().display(),
+    ))
+    .expect("parse config");
+
+    // The daemon opens every keyspace but `config` encrypted under the storage
+    // key derived from the bundle (SEC-4254); so does the fixture, and so does
+    // the emergency bootstrap it drives.
+    let store = AtRestStore::offline(raw_store, &config, &*secret_store)
+        .await
+        .expect("open at rest");
 
     let sessions_ks = store.keyspace("sessions").unwrap();
     let acl_ks = store.keyspace("acl").unwrap();
@@ -238,30 +269,6 @@ async fn build_fixture(public_url: Option<&str>) -> Fixture {
     let member_pushes_ks = store.keyspace("member_pushes").unwrap();
     let backup_bundles_ks = store.keyspace("backup_bundles").unwrap();
     let install_store = InstallTokenStore::new(install_ks.clone());
-
-    let bundle = test_bundle();
-    let bundle_bytes = bundle.to_secret_store_bytes().unwrap();
-    let secret_store = Arc::new(InMemorySecretStore::new(Some(bundle_bytes)));
-    let ed25519_priv = bundle.ed25519_private_bytes().unwrap();
-
-    let jwt_seed = [0x42u8; 32];
-    let jwt_keys = Arc::new(JwtKeys::from_ed25519_bytes(&jwt_seed, "VTC").unwrap());
-
-    let public_url_toml = match public_url {
-        Some(url) => format!("public_url = \"{url}\""),
-        None => String::new(),
-    };
-    let config: AppConfig = toml::from_str(&format!(
-        r#"
-        vtc_did = "did:webvh:vtc.example.com:abc"
-        vta_did = "did:webvh:vta.example.com:xyz"
-        {public_url_toml}
-        [store]
-        data_dir = "{}"
-        "#,
-        dir.path().display(),
-    ))
-    .expect("parse config");
 
     let webauthn = Some(Arc::new(build_webauthn(RP_ORIGIN).expect("build webauthn")));
 
@@ -508,7 +515,7 @@ async fn emergency_bootstrap_clears_all_sessions_and_their_refresh_index() {
 
     run_emergency_bootstrap_with_store(
         &fix.config,
-        &fix.store,
+        fix.store.store(),
         fix.secret_store.as_ref(),
         &ephemeral_key(),
         &MockProver::accept(),
@@ -540,7 +547,7 @@ async fn happy_path_clears_admin_via_vta_and_audits_on_restart() {
 
     let outcome: EmergencyBootstrapOutcome = run_emergency_bootstrap_with_store(
         &fix.config,
-        &fix.store,
+        fix.store.store(),
         fix.secret_store.as_ref(),
         &setup_key,
         &prover,
@@ -595,7 +602,7 @@ async fn vta_rejects_unauthorized_recovery_did_and_state_unchanged() {
 
     let err = run_emergency_bootstrap_with_store(
         &fix.config,
-        &fix.store,
+        fix.store.store(),
         fix.secret_store.as_ref(),
         &setup_key,
         &prover,
@@ -636,7 +643,7 @@ async fn fresh_install_url_works_for_claim_start_after_emergency_bootstrap() {
 
     let outcome = run_emergency_bootstrap_with_store(
         &fix.config,
-        &fix.store,
+        fix.store.store(),
         fix.secret_store.as_ref(),
         &setup_key,
         &MockProver::accept(),
@@ -713,7 +720,7 @@ async fn no_secret_in_store_yields_clean_config_error() {
     let setup_key = ephemeral_key();
     let err = run_emergency_bootstrap_with_store(
         &fix.config,
-        &fix.store,
+        fix.store.store(),
         fix.secret_store.as_ref(),
         &setup_key,
         &MockProver::accept(),
@@ -734,7 +741,7 @@ async fn outcome_install_url_falls_back_to_vtc_scheme_when_public_url_missing() 
     let fix = build_fixture(None).await;
     let outcome = run_emergency_bootstrap_with_store(
         &fix.config,
-        &fix.store,
+        fix.store.store(),
         fix.secret_store.as_ref(),
         &ephemeral_key(),
         &MockProver::accept(),

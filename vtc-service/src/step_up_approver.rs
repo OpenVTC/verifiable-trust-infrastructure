@@ -589,7 +589,7 @@ pub(crate) async fn invite_new_administrator(
 /// every offline writer it queues an `install:break_glass:*` marker, which the
 /// daemon audits at its next start (design note §6e).
 pub async fn mint_offline_invite(
-    store: &vti_common::store::Store,
+    store: &impl crate::store::at_rest::OpenKeyspace,
     public_url: &str,
     subject: &str,
     ttl: u64,

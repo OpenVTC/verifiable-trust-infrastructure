@@ -51,6 +51,8 @@ use vti_common::config::StoreConfig;
 use vti_common::error::AppError;
 use vti_common::store::Store;
 
+use crate::store::at_rest::AtRestStore;
+
 use vta_sdk::provision_client::{
     EphemeralSetupKey, OperatorMessages, ProvisionAsk, ProvisionError, VtaIntent, VtaReply,
     run_provision,
@@ -247,6 +249,10 @@ pub async fn run_emergency_bootstrap_with_store(
         )
         .await?;
 
+    // Encrypted keyspaces open under the storage key derived from the same
+    // bundle (SEC-4254), so what this writes the daemon reads back, and what
+    // it reads (the admins it wipes) is not ciphertext.
+    let store = AtRestStore::offline(store.clone(), config, secret_store).await?;
     let acl_ks = store.keyspace(keyspaces::ACL)?;
     let passkey_ks = store.keyspace(keyspaces::PASSKEY)?;
     let install_ks = store.keyspace(keyspaces::INSTALL)?;
