@@ -108,6 +108,7 @@ pub mod shares;
 pub mod store;
 pub mod stub;
 pub mod token;
+pub mod vc_evidence;
 pub mod vta_provider;
 
 #[cfg(test)]
@@ -146,6 +147,8 @@ mod revoke_tests;
 mod rules_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vc_evidence_tests;
 
 pub use check::{CategoryDemand, Demand, VerifiedGrant};
 pub use ctx::{HcpCtx, HcpKeys, ManagementAuthority, RequestOrigin, Transport, Vid};

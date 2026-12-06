@@ -32,7 +32,16 @@ vta-keyspaces = { path = "../vta-keyspaces", version = "0.54" }
 # The chained audit sink the `hcp.*` events are written to (hcp.md §7).
 vta-audit = { path = "../vta-audit", version = "0.52" }
 # `AuditLogEntry`, the flat audit row `events::rebuild_index` also reads.
-vta-sdk = { path = "../vta-sdk", version = "0.104" }
+# `proof-verify`: `trust_task_proof::PurposeVmResolver`, the DID resolution a
+# VC Evidence credential's verification method goes through (HCP 14.6).
+vta-sdk = { path = "../vta-sdk", version = "0.104", features = ["proof-verify"] }
+# The VC Evidence Profile (HCP 14, `vc_evidence`): `eddsa-rdfc-2022` over the
+# contexts bundled in `affinidi-rdf-encoding` (nothing fetched), the key type
+# check, and the Bitstring Status List decoder. All three are already
+# workspace dependencies.
+affinidi-data-integrity = { workspace = true }
+affinidi-secrets-resolver = { workspace = true }
+affinidi-status-list = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }

@@ -93,6 +93,47 @@ impl HcpKeys for CustodyHcpKeys {
     }
 }
 
+/// The VC Evidence Profile's status lists (HCP 14.7) through the vault's
+/// status-list resolver: the one hardened foreign-fetch client (HTTPS only,
+/// public addresses, no redirects, a finite timeout, a capped body), the
+/// list credential's own proof verified and its issuer bound to the
+/// credential's before anything is read. No second HTTP client.
+pub struct VaultStatusLists(pub Arc<dyn crate::vault::status::StatusListResolver>);
+
+#[async_trait]
+impl vta_hcp::vc_evidence::StatusLists for VaultStatusLists {
+    async fn fetch(
+        &self,
+        url: &str,
+        issuer: &str,
+    ) -> Result<vta_hcp::vc_evidence::StatusListDoc, String> {
+        let list = self
+            .0
+            .resolve(url, Some(issuer))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(vta_hcp::vc_evidence::StatusListDoc {
+            encoded_list: list.encoded_list,
+            size: list.size,
+            purpose: list.status_purpose.as_str().to_owned(),
+        })
+    }
+}
+
+/// What a VC Evidence credential is verified with (HCP 14.6, 14.7): the
+/// VTA's DID resolver, purpose-checked, and its status-list resolver where
+/// this build has one (without, a credential carrying `credentialStatus`
+/// fails closed).
+pub fn credential_sources(
+    vm: vti_common::auth::TrustTaskVmResolver,
+    status: Option<Arc<dyn crate::vault::status::StatusListResolver>>,
+) -> vta_hcp::vc_evidence::CredentialSources {
+    vta_hcp::vc_evidence::CredentialSources::new(
+        Arc::new(vm),
+        status.map(|s| Arc::new(VaultStatusLists(s)) as Arc<dyn vta_hcp::vc_evidence::StatusLists>),
+    )
+}
+
 /// The HCP provider as `AppState` holds it.
 #[derive(Clone)]
 pub struct HcpState {

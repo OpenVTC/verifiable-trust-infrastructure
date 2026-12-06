@@ -141,6 +141,11 @@ pub enum NotPermittedCause {
     /// `hcp/management-client/{get,set}` from an issuer that is not an
     /// administrator (`get`) or not one unrestricted in scope (`set`).
     NotAdministrator,
+    /// A write whose content is a credential from anyone but a Context
+    /// Client authenticated as the credential's issuer (HCP 3.7, 14.6): the
+    /// person's Management Client included, since a holder is not the
+    /// issuer. Attestation authorizations (HCP 14.10) are not built.
+    NotIssuer,
 }
 
 /// A failure of an HCP operation.

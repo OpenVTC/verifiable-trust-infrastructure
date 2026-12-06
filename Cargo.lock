@@ -11694,6 +11694,9 @@ dependencies = [
 name = "vta-hcp"
 version = "0.8.0"
 dependencies = [
+ "affinidi-data-integrity",
+ "affinidi-secrets-resolver",
+ "affinidi-status-list",
  "async-trait",
  "base64 0.23.1",
  "chrono",

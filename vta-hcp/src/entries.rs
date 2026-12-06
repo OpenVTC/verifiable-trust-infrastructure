@@ -4,17 +4,24 @@
 //! Requirements:
 //!
 //! - HCP 5.2.3, 15.1, hcp.md §6 and §11 decision 11: `person-declared`
-//!   entries only. A `model-inferred` write is refused `malformedRequest`
+//!   and, under the VC Evidence Profile (H3, [`crate::vc_evidence`]),
+//!   `issuer-attested` entries whose content is a verified credential. A
+//!   `model-inferred` write is refused `malformedRequest`
 //!   ([`MODEL_INFERRED_REFUSED`]): accepting one obliges the provider to claim
-//!   the Memory Manager Profile, which the VTA does not (V3). An
-//!   `issuer-attested` write is refused the same way
-//!   ([`PERSON_DECLARED_ONLY`]): the VTA verifies no content credential in V0.
+//!   the Memory Manager Profile, which the VTA does not (V3).
+//! - HCP 4.2.2, 14: `evidence` is accepted on create and revise
+//!   ([`crate::vc_evidence::shape`], [`crate::vc_evidence::verify_evidence`]):
+//!   a content credential is accepted only from a Context Client
+//!   authenticated as its issuer and only once verified (else
+//!   `credentialInvalid`); a supporting credential is verified and kept
+//!   whatever the outcome; each outcome is the item's `verification`. Import
+//!   still refuses evidence ([`check_write`]).
 //! - HCP 5.2.3: `confidence` is null or absent on a `person-declared` write;
 //!   `classification.permittedPurposes` is not a create member (question 7):
 //!   the generated `WriteClassification` keeps only declared members, so the
 //!   spine refuses it on the document as received
-//!   ([`PERMITTED_PURPOSES_REFUSED`]). Each is `malformedRequest`. So are `evidence` items and
-//!   `record.relationships`, which V0 neither verifies nor discloses: a write
+//!   ([`PERMITTED_PURPOSES_REFUSED`]). Each is `malformedRequest`. So is
+//!   `record.relationships`, which the VTA does not interpret: a write
 //!   carrying them is refused rather than stored half-understood.
 //! - HCP 5.2.3, the suite's question 56: a write with no `accessToken` is the
 //!   person's, through the Management Client (the spine builds the
@@ -65,6 +72,7 @@ use crate::model::{EntryAuthorRecord, EntryRecord, GrantId};
 use crate::policy::NO_ENDPOINT_USE_UNTIL;
 use crate::provider::EntryAuthor;
 use crate::refs::{disclosure_ref, entry_id_for_write};
+use crate::vc_evidence;
 use crate::wire::{entries_create, entries_create_0_2};
 
 /// The one `schema` an HCP 2.0-draft-3 create takes (HCP 4.2, 4.3).
@@ -120,9 +128,28 @@ pub fn disclosure_use_until(
     entry: &EntryRecord,
 ) -> DateTime<Utc> {
     let until = use_until(now, grant_expires);
-    match entry.write.assertion.valid_until {
-        Some(Some(valid)) => until.min(valid.with_nanosecond(0).unwrap_or(valid)),
-        _ => until,
+    match effective_valid_until(entry) {
+        Some(valid) => until.min(valid.with_nanosecond(0).unwrap_or(valid)),
+        None => until,
+    }
+}
+
+/// The last instant `entry` holds: the earlier of its `assertion.validUntil`
+/// and its content credential's `validUntil` (HCP 14.2, 14.6: an entry whose
+/// credential has expired is not disclosed to a Context Client).
+#[must_use]
+pub fn effective_valid_until(entry: &EntryRecord) -> Option<DateTime<Utc>> {
+    let asserted = match entry.write.assertion.valid_until {
+        Some(Some(valid)) => Some(valid),
+        _ => None,
+    };
+    let credential = serde_json::to_value(&entry.write).ok().and_then(|w| {
+        crate::vc_evidence::content_credential(&w)
+            .and_then(crate::vc_evidence::credential_valid_until)
+    });
+    match (asserted, credential) {
+        (Some(a), Some(c)) => Some(a.min(c)),
+        (a, c) => a.or(c),
     }
 }
 
@@ -132,9 +159,18 @@ pub fn disclosure_use_until(
 /// no Authorization Service here obtains the person's confirmation of a
 /// statement when it is written (HCP 3.7); and, for an imported entry, the
 /// exporting provider's record, unchanged (HCP 5.4.3, 3.11 invariant 15),
-/// `unverified` where that record names none.
+/// `unverified` where that record names none. An entry whose content
+/// credential this provider verified is `cryptographically-verified`
+/// (HCP 14.6): `verification` is only ever set by the provider.
 #[must_use]
 pub fn assurance(entry: &EntryRecord) -> String {
+    if !matches!(entry.author, EntryAuthorRecord::Imported { .. })
+        && serde_json::to_value(&entry.write)
+            .ok()
+            .is_some_and(|w| crate::vc_evidence::content_verified(&w))
+    {
+        return ASSURANCE_CRYPTOGRAPHICALLY_VERIFIED.to_owned();
+    }
     match &entry.author {
         EntryAuthorRecord::Person { .. } => ASSURANCE_AUTHENTICATED.to_owned(),
         EntryAuthorRecord::Imported { provenance, .. } => provenance
@@ -148,6 +184,10 @@ pub fn assurance(entry: &EntryRecord) -> String {
 
 /// The assurance of the person's own statement (HCP 3.6, 3.7).
 pub const ASSURANCE_AUTHENTICATED: &str = "authenticated";
+
+/// The assurance of an assertion whose credential proof the provider
+/// verified (HCP 3.6, 14.6).
+pub const ASSURANCE_CRYPTOGRAPHICALLY_VERIFIED: &str = "cryptographically-verified";
 
 /// The assurance of a statement attributed to the person that they have not
 /// been shown to have made (HCP 3.7).
@@ -196,8 +236,20 @@ fn read<T: serde::de::DeserializeOwned>(what: &str, v: Value) -> Result<T, HcpEr
 }
 
 /// What a write may not carry, checked on its JSON (the schema leaves each
-/// open). The first rule broken is the refusal.
+/// open), where it may carry no evidence (an import: a credential would be
+/// loaded unverified). The first rule broken is the refusal.
 pub(crate) fn check_write(write: &Value) -> Result<(), HcpError> {
+    check_rules(write, false)
+}
+
+/// [`check_write`] for a create or revision, which may carry `evidence` and
+/// be `issuer-attested` ([`crate::vc_evidence::shape`] holds the evidence
+/// rules).
+pub(crate) fn check_write_with_evidence(write: &Value) -> Result<(), HcpError> {
+    check_rules(write, true)
+}
+
+fn check_rules(write: &Value, evidence: bool) -> Result<(), HcpError> {
     if write.get("schema").and_then(Value::as_str) != Some(ENTRY_SCHEMA) {
         return Err(HcpError::Malformed(
             "schema is https://hcp.example/spec/entry/2.0",
@@ -206,6 +258,7 @@ pub(crate) fn check_write(write: &Value) -> Result<(), HcpError> {
     let assertion = write.get("assertion").cloned().unwrap_or(Value::Null);
     match assertion.get("declarationType").and_then(Value::as_str) {
         Some("person-declared") => {}
+        Some(crate::vc_evidence::ISSUER_ATTESTED) if evidence => {}
         Some("model-inferred") => return Err(HcpError::Malformed(MODEL_INFERRED_REFUSED)),
         _ => return Err(HcpError::Malformed(PERSON_DECLARED_ONLY)),
     }
@@ -214,7 +267,7 @@ pub(crate) fn check_write(write: &Value) -> Result<(), HcpError> {
             "confidence is null or absent unless declarationType is model-inferred",
         ));
     }
-    if write.get("evidence").is_some() {
+    if !evidence && write.get("evidence").is_some() {
         return Err(HcpError::Malformed(
             "this provider accepts no evidence items",
         ));
@@ -247,7 +300,7 @@ pub(crate) fn disclosure_json(
     if let (Some(within), Some(obj)) = (categories, classification.as_object_mut()) {
         obj.insert("categories".into(), json!(within));
     }
-    Ok(json!({
+    let mut out = json!({
         "ref": r#ref,
         "version": entry.version.get(),
         "content": write.get("content").cloned().unwrap_or(Value::Null),
@@ -258,7 +311,23 @@ pub(crate) fn disclosure_json(
         // (HCP 3.8).
         "standing": { "assurance": assurance(entry), "confirmed": entry.is_confirmed() },
         "useUntil": at(use_until),
-    }))
+    });
+    // The evidence as stored, each item's `verification` included (HCP 7.4,
+    // 14.8). An `eddsa-rdfc-2022` credential cannot be derived from and is
+    // disclosed whole (HCP 14.9); the grant alone decides who sees it
+    // (HCP 14.5).
+    if let (Some(evidence), Some(obj)) = (evidence_of(&write), out.as_object_mut()) {
+        obj.insert("evidence".into(), evidence);
+    }
+    Ok(out)
+}
+
+/// A write's `evidence`, where it carries any.
+fn evidence_of(write: &Value) -> Option<Value> {
+    write
+        .get("evidence")
+        .filter(|e| e.as_array().is_some_and(|a| !a.is_empty()))
+        .cloned()
 }
 
 /// A stored entry whole, with the provider-assigned members (HCP 4.2,
@@ -324,10 +393,19 @@ pub(crate) async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<
         .pointer("/record/provenance/source")
         .cloned()
         .unwrap_or(Value::Null);
+    // A person-declared entry is asserted by the Context Subject (HCP 5.2.3),
+    // with the assurance its writer earns it (HCP 3.7); one whose content is a
+    // credential by the credential's issuer (HCP 3.5, 14.3, 14.6).
+    let asserter = if crate::vc_evidence::content_credential(&write).is_some() {
+        write
+            .pointer("/record/provenance/assertedBy/id")
+            .cloned()
+            .unwrap_or(subject_id)
+    } else {
+        subject_id
+    };
     let mut provenance = json!({
-        // A person-declared entry is asserted by the Context Subject
-        // (HCP 5.2.3), with the assurance its writer earns it (HCP 3.7).
-        "assertedBy": { "id": subject_id, "assurance": assurance(entry) },
+        "assertedBy": { "id": asserter, "assurance": assurance(entry) },
         "assertedAt": asserted_at,
         "source": source,
         "submittedByClient": submitted_by,
@@ -354,7 +432,7 @@ pub(crate) async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<
 
 /// The HCP `Entry` for `entry`, its write, subject and provenance.
 fn entry_doc(entry: &EntryRecord, write: &Value, subject: Value, provenance: Value) -> Value {
-    json!({
+    let mut doc = json!({
         "schema": ENTRY_SCHEMA,
         "id": entry.id.as_str(),
         "type": [ENTRY_TYPE],
@@ -367,7 +445,11 @@ fn entry_doc(entry: &EntryRecord, write: &Value, subject: Value, provenance: Val
             "version": entry.version.get(),
             "provenance": provenance,
         },
-    })
+    });
+    if let (Some(evidence), Some(obj)) = (evidence_of(write), doc.as_object_mut()) {
+        obj.insert("evidence".into(), evidence);
+    }
+    doc
 }
 
 /// An imported entry's provenance: as exported, with any confirmation record
@@ -631,11 +713,18 @@ async fn create_at(
             .parse()
             .map_err(|e| HcpError::Internal(format!("person subject id: {e}")))?;
     }
-    let write_json = serde_json::to_value(&write)
+    let mut write_json = serde_json::to_value(&write)
         .map_err(|e| HcpError::Internal(format!("create payload: {e}")))?;
-    if let Err(e) = check_write(&write_json) {
+    if let Err(e) = check_write_with_evidence(&write_json) {
         return refuse(e).await;
     }
+    // The evidence rules, no I/O yet: every request `verification` dropped,
+    // `assertedBy.id` taken from a content credential's issuer (HCP 4.2.2,
+    // 14.6). Before the re-delivery comparison, which compares this form.
+    let shape = match vc_evidence::shape(&mut write_json) {
+        Ok(s) => s,
+        Err(e) => return refuse(e).await,
+    };
     if let Some(g) = &grant {
         let grant_subject = g.record().grant.subject.id.as_str();
         if write_json.pointer("/subject/id").and_then(Value::as_str) != Some(grant_subject) {
@@ -647,7 +736,11 @@ async fn create_at(
     let id = entry_id_for_write(&author_rec, ctx.origin().document_id());
     if let Some(existing) = ctx.stores().entry(&id).await? {
         let same = existing.author == author_rec
-            && serde_json::to_value(&existing.write).ok().as_ref() == Some(&write_json);
+            && serde_json::to_value(&existing.write)
+                .ok()
+                .map(vc_evidence::without_verification)
+                .as_ref()
+                == Some(&write_json);
         if !same {
             return refuse(HcpError::IdConflict).await;
         }
@@ -657,6 +750,23 @@ async fn create_at(
             redelivered: true,
         });
     }
+
+    // Verify the credentials and record each outcome (HCP 14.6, 14.8): a
+    // content credential that fails refuses the write, before anything is
+    // recorded as created.
+    let writer = match &grant {
+        Some(g) => vc_evidence::Writer::Client(g.client()),
+        None => vc_evidence::Writer::Person,
+    };
+    if let Err(e) = vc_evidence::verify_evidence(ctx, &mut write_json, &shape, writer).await {
+        return refuse(e).await;
+    }
+    let write: entries_create::Payload = match serde_json::from_value(write_json) {
+        Ok(w) => w,
+        Err(_) => {
+            return refuse(HcpError::Malformed("the write does not make a valid entry")).await;
+        }
+    };
 
     // Audit before the state change, failing closed (VTI-AUD-003).
     let record = EntryRecord::new(id.clone(), write, author_rec, ctx.now());
