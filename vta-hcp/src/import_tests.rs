@@ -423,3 +423,25 @@ async fn hcp_5_4_2_an_import_never_reinstates_an_erased_entry() {
         "the erased entry is not reinstated"
     );
 }
+
+/// An imported entry's `id` becomes a segment of its store keys: NUL or
+/// another control character in any one refuses the whole import, before
+/// anything is written or recorded.
+#[tokio::test]
+async fn a_control_character_in_an_imported_entry_id_refuses_the_whole_import() {
+    for bad in ["urn:uuid:bad\0id", "urn:uuid:bad\u{1b}id"] {
+        let (mut exported, kept, _) = exported_from_a_seeded_provider().await;
+        exported["entries"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "id": bad }));
+        let h = Harness::new();
+        let err = run(&h, json!({ "export": exported })).await.unwrap_err();
+        assert!(
+            matches!(err, HcpError::Malformed(m) if m == crate::entry_ops::ENTRY_ID_NOT_KEY_SAFE),
+            "{err:?}"
+        );
+        assert!(h.stores.entry(&EntryId::new(kept)).await.unwrap().is_none());
+        assert!(h.index().await.is_empty());
+    }
+}

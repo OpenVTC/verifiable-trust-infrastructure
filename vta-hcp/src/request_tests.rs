@@ -17,7 +17,9 @@ use crate::provider::{
     ConsentAsk, ConsentDecision, ConsentStatus, GrantRequest, GrantRequestOutcome, HcpProvider,
     IssuedGrant,
 };
-use crate::request::{EFFECT_KINDS, TASK_CONSENT_MODALITY, shown_client_name};
+use crate::request::{
+    EFFECT_KINDS, TASK_CONSENT_MODALITY, THREAD_ID_NOT_KEY_SAFE, shown_client_name,
+};
 use crate::tests::{
     AGENT, DeadSink, Harness, OTHER, PURPOSE, agent_origin, assert_permission_denied,
     request_payload,
@@ -861,32 +863,63 @@ async fn hcp_question_39_a_racing_resubmission_never_ends_a_hold_being_approved(
     assert_eq!(issued_rows(&h).await, 1);
 }
 
-/// The review's L3: a thread id that extends another's past a NUL shares its
-/// key prefix in `hcp_holds`, and must not block that thread as "another
-/// issuer on the thread" (rule 3).
+/// The review's L3: a thread id that extends another's past a NUL would share
+/// its key prefix in `hcp_holds` and block that thread as "another issuer on
+/// the thread" (rule 3). It is refused at the boundary (`malformedRequest`,
+/// audited), nothing is held, and the other thread stays its owner's.
 #[tokio::test]
 async fn hcp_grants_request_rule_3_a_nul_in_a_thread_id_does_not_block_another_thread() {
     let h = Harness::new();
     let now = Utc::now();
-    // An attacker holds "t-qr\0x" first.
-    held(
-        submit_with(
-            &h,
-            &origin_as(OTHER, "t-qr\0x"),
-            &request_payload(),
-            DIGEST,
-            ConsentStatus::NotRaised,
-            now,
-        )
-        .await
-        .unwrap(),
-    );
+    // An attacker tries to hold "t-qr\0x" first.
+    let err = submit_with(
+        &h,
+        &origin_as(OTHER, "t-qr\0x"),
+        &request_payload(),
+        DIGEST,
+        ConsentStatus::NotRaised,
+        now,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, HcpError::Malformed(m) if m == THREAD_ID_NOT_KEY_SAFE));
+    assert!(h.stores.holds().await.unwrap().is_empty());
     // The victim's thread "t-qr" is still its own.
     held(
         submit(&h, "t-qr", ConsentStatus::NotRaised, now)
             .await
             .unwrap(),
     );
+}
+
+/// A `threadId` keys the hold (`hold:<threadId>\0<issuer>`), whose segments
+/// are NUL-separated: NUL or any other ASCII control character in it is
+/// `malformedRequest`, with a denied `grant.issued` row, and nothing is held.
+#[tokio::test]
+async fn hcp_grants_request_a_control_character_in_a_thread_id_is_malformed() {
+    for thread in ["t-nul\0", "\0", "t-tab\tx", "t-us\u{1f}x", "t-del\u{7f}"] {
+        let h = Harness::new();
+        let err = submit(&h, thread, ConsentStatus::NotRaised, Utc::now())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, HcpError::Malformed(m) if m == THREAD_ID_NOT_KEY_SAFE),
+            "{thread:?}: {err:?}"
+        );
+        assert_eq!(
+            err.refusal(request_uri()).code(),
+            RefusalCode::Standard(StandardCode::MalformedRequest)
+        );
+        assert!(
+            denied_row(&h)
+                .await
+                .event
+                .refusal
+                .unwrap()
+                .contains("Malformed")
+        );
+        assert!(h.stores.holds().await.unwrap().is_empty());
+    }
 }
 
 // ---- forgetting ended threads (hcp.md §5.2, §10) -------------------------------

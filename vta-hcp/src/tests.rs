@@ -84,8 +84,11 @@ impl Harness {
         let dir = tempfile::tempdir().unwrap();
         let mut names: Vec<&str> = vta_keyspaces::HCP.to_vec();
         names.extend([vta_keyspaces::AUDIT, vta_keyspaces::AUDIT_KEY]);
-        let store =
-            vti_common::store::test_fixture::open_with_keyspaces(dir.path(), &names).unwrap();
+        let store = vti_common::store::test_fixture::open_with_keyspaces(dir.path(), &names)
+            .unwrap()
+            // The declared key layouts: in debug builds every key written
+            // and every scan prefix is checked against them (the census).
+            .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let stores = HcpStores::open(&store).unwrap();
         let audit_ks = store.keyspace(vta_keyspaces::AUDIT).unwrap();
         let audit = vta_audit::shared_chained_sink(

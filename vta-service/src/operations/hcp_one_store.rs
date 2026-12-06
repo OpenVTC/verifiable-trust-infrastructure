@@ -109,29 +109,48 @@ const ENTRY_ID_LEN: usize = "urn:uuid:00000000-0000-0000-0000-000000000000".len(
 /// The memory key cap (`vta/memory/put`).
 const MAX_KEY_BYTES: usize = 512;
 
+/// `s`, asserted fit to be one `\0`-separated key segment. A context id is
+/// validated where it enters the VTA (`vti_common::identifier`, and the
+/// setting names only a context the VTA holds); an entry id is minted here,
+/// or refused at the boundary by `vta_hcp::model::is_key_segment` (the
+/// Management Client's `entryId`, an import's `id`). So a NUL here is a bug,
+/// not input.
+fn seg(s: &str) -> &str {
+    debug_assert!(
+        vta_hcp::model::is_key_segment(s),
+        "hcp one store: a key segment holds a control character"
+    );
+    s
+}
+
 fn head_prefix(ctx: &str) -> String {
-    format!("{HEAD}{ctx}\0")
+    format!("{HEAD}{}\0", seg(ctx))
 }
 fn head_key(ctx: &str, id: &EntryId) -> String {
-    format!("{}{id}", head_prefix(ctx))
+    format!("{}{}", head_prefix(ctx), seg(id.as_str()))
 }
 fn version_prefix(ctx: &str, id: &EntryId) -> String {
-    format!("{VERSION}{ctx}\0{id}\0")
+    format!("{VERSION}{}\0{}\0", seg(ctx), seg(id.as_str()))
 }
 fn version_key(ctx: &str, id: &EntryId, version: u64) -> String {
     format!("{}{version:020}", version_prefix(ctx, id))
 }
+/// The memory key is the last segment (hidden to the end of the key), so only
+/// NUL would matter, and `vta/memory`'s key grammar already refuses it
+/// (`app_state`'s `key_is_valid`); other control characters are left to that
+/// grammar.
 fn item_key(ctx: &str, key: &str) -> String {
-    format!("{ITEM}{ctx}\0{key}")
+    debug_assert!(!key.contains('\0'), "hcp one store: a memory key holds NUL");
+    format!("{ITEM}{}\0{key}", seg(ctx))
 }
 fn id_key(id: &EntryId) -> String {
-    format!("{ID}{id}")
+    format!("{ID}{}", seg(id.as_str()))
 }
 fn erased_key(id: &EntryId) -> String {
-    format!("{ERASED}{id}")
+    format!("{ERASED}{}", seg(id.as_str()))
 }
 fn migrated_key(id: &EntryId) -> String {
-    format!("{MIGRATED}{id}")
+    format!("{MIGRATED}{}", seg(id.as_str()))
 }
 
 /// The sidecar head of one entry.

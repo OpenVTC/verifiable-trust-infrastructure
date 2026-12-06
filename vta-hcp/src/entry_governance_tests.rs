@@ -506,3 +506,20 @@ async fn hcp_5_4_2_a_carried_id_erases_an_entry_whose_marker_the_backup_lacks() 
     assert!(h.stores.entry(&id).await.unwrap().is_none());
     assert_eq!(h.stores.erased_ids().await.unwrap(), vec![id]);
 }
+
+/// Governance names its entry by `entryId`, a segment of the entry's store
+/// keys. The pinned schema holds it to `urn:uuid:`, so NUL or another control
+/// character never parses into the generated payload; `entry_governance`
+/// refuses one again before any read (defence in depth).
+#[test]
+fn a_control_character_in_a_governance_entry_id_never_parses() {
+    for bad in [
+        "urn:uuid:00000000-0000-4000-8000-000000000000\0",
+        "urn:uuid:00000000-0000-4000-8000-00000000000\n",
+    ] {
+        assert!(
+            serde_json::from_value::<entries_hard_delete::Payload>(json!({ "entryId": bad }))
+                .is_err()
+        );
+    }
+}

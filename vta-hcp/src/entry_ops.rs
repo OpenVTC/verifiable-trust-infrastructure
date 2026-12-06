@@ -62,7 +62,7 @@ use crate::entries::{
 };
 use crate::error::{HcpError, NotPermittedCause, OutsideGrantCause};
 use crate::events::{self, DisclosedEntry, EventOutcome, HcpEvent, HcpEventKind};
-use crate::model::{EntryAuthorRecord, EntryId, EntryRecord, EntryStatus};
+use crate::model::{EntryAuthorRecord, EntryId, EntryRecord, EntryStatus, is_key_segment};
 use crate::refs::resolve_disclosed;
 use crate::wire::{
     entries_get, entries_get_0_3, entries_revise, entries_revise_0_2, entries_revise_0_3,
@@ -73,6 +73,11 @@ use crate::{vc_evidence, vc_status};
 /// The `minimization.method` of a get: none, since the caller names one entry
 /// (HCP 5.2.2, 7.5).
 pub const GET_METHOD: &str = "none";
+
+/// The `message` refusing an `entryId` (or an imported entry's `id`) holding
+/// NUL or another control character: the id is a segment of the entry's store
+/// keys ([`crate::model::is_key_segment`]).
+pub const ENTRY_ID_NOT_KEY_SAFE: &str = "entryId must not contain control characters";
 
 /// The `message` refusing a request that names its entry by both `ref` and
 /// `entryId`, or by neither (the suite's question 6).
@@ -648,6 +653,7 @@ async fn mark_deleted(ctx: &HcpCtx<'_>, id: &EntryId) -> Result<(), HcpError> {
 /// no grant (the suite's question 6).
 fn named_id(r#ref: bool, entry_id: Option<&str>) -> Result<EntryId, HcpError> {
     match (r#ref, entry_id) {
+        (false, Some(id)) if !is_key_segment(id) => Err(HcpError::Malformed(ENTRY_ID_NOT_KEY_SAFE)),
         (false, Some(id)) => Ok(EntryId::new(id)),
         (true, None) => Err(HcpError::NotPermitted(
             NotPermittedCause::RefFromManagementClient,
@@ -926,4 +932,26 @@ async fn withdraw_managed_at(
             "respondedAt": at(ctx.now()),
         }),
     )
+}
+
+#[cfg(test)]
+mod named_id_tests {
+    use super::*;
+
+    /// The pinned schema holds `entryId` to `urn:uuid:`; this refusal is the
+    /// provider's own, should a payload ever reach it with NUL or another
+    /// control character (the id is a store key segment).
+    #[test]
+    fn a_control_character_in_an_entry_id_is_malformed() {
+        for bad in ["urn:uuid:x\0y", "urn:uuid:x\u{1f}y", "urn:uuid:x\u{7f}"] {
+            assert!(matches!(
+                named_id(false, Some(bad)),
+                Err(HcpError::Malformed(m)) if m == ENTRY_ID_NOT_KEY_SAFE
+            ));
+        }
+        assert_eq!(
+            named_id(false, Some("urn:uuid:ok")).unwrap(),
+            EntryId::new("urn:uuid:ok")
+        );
+    }
 }

@@ -871,3 +871,46 @@ async fn hcp_chunked_an_export_too_large_is_sent_as_declared() {
     );
     assert_eq!(reply.pointer("/payload/retryable"), Some(&json!(false)));
 }
+
+/// A transfer's binding row (`hcp-transfer:<bundleId>`) names its transfer in
+/// the value, so nothing has to decode the id from the key (which a store
+/// hiding its keys cannot give back); a row written before it did still has
+/// its transfer ended by a hard delete, the id then read from its key.
+#[tokio::test]
+async fn hcp_chunked_a_binding_row_names_its_transfer_and_an_old_row_still_reads() {
+    let vta = vta().await;
+    let id = keyring_creates(&vta).await;
+    let holding = export_transfer(&vta).await;
+    let bundle = holding["bundleId"].as_str().unwrap();
+    let key = format!("hcp-transfer:{bundle}");
+    let ks = &vta.state.hcp.transfers;
+
+    // A new row carries the bundle id in its value.
+    let mut row: Value = ks.get(key.clone()).await.unwrap().unwrap();
+    assert_eq!(row["bundle_id"], bundle, "{row}");
+
+    // Rewritten as a row from before the value named it: the id only in the key.
+    row.as_object_mut().unwrap().remove("bundle_id");
+    ks.insert(key.clone(), &row).await.unwrap();
+
+    let reply = ask(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
+        json!({ "entryId": id }),
+    )
+    .await;
+    assert!(code(&reply).is_none(), "hard-delete: {reply}");
+    let reply = ask(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_TRANSFER_GET_CHUNK_0_1,
+        json!({ "bundleId": bundle, "index": 0 }),
+    )
+    .await;
+    assert_eq!(
+        code(&reply),
+        Some("hcp/transfer/get-chunk:terminalState"),
+        "the old row's transfer still ended: {reply}"
+    );
+}

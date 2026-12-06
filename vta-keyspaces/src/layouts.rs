@@ -1742,7 +1742,7 @@ pub const HCP_TOMBSTONES_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     }],
 };
 
-/// [`HCP_HOLDS`]. Visible: the literal heads. A thread id is free text and may hold NUL; it is split at its first NUL, so a scan by a thread id holding one ends mid-segment (see the module docs).
+/// [`HCP_HOLDS`]. Visible: the literal heads. A thread id never holds NUL or another control character: vta-hcp refuses one at the boundary (`vta_hcp::model::is_key_segment`), so `\0` always ends the thread segment.
 pub const HCP_HOLDS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     keyspace: HCP_HOLDS,
     families: &[

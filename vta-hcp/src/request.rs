@@ -57,7 +57,7 @@ use crate::error::{HcpError, NotPermittedCause};
 use crate::events::{self, EventOutcome, HcpEvent, HcpEventKind};
 use crate::model::{
     ClientRegistration, ConsentEvidence, ElectionOutcome, ElectionRecord, GrantId, GrantRecord,
-    HoldEnd, HoldKey, HoldRecord, HoldState, TokenRecord,
+    HoldEnd, HoldKey, HoldRecord, HoldState, TokenRecord, is_key_segment,
 };
 use crate::policy::{
     APPROVAL_COLLECT_WINDOW, HcpPolicy, MAX_TEMPORARY_GRANT, NO_ENDPOINT_USE_UNTIL,
@@ -69,6 +69,11 @@ use crate::provider::{
 use crate::store::{HcpStores, Read};
 use crate::token::AccessToken;
 use crate::wire::{grants_elect, grants_request};
+
+/// The refusal of a `threadId` holding NUL or another control character
+/// (`malformedRequest`): it keys the hold (`hold:<threadId>\0<issuer>`), whose
+/// segments are separated by NUL ([`crate::model::is_key_segment`]).
+pub const THREAD_ID_NOT_KEY_SAFE: &str = "threadId must not contain control characters";
 
 /// The consent modality V0 records on `grant.issued` (HCP 6.1.6): Keyring's
 /// signed `task-consent/decision`.
@@ -626,6 +631,9 @@ pub async fn request_grant(
         )
         .await;
     };
+    if !is_key_segment(thread_id) {
+        return refuse(ctx, issuer, HcpError::Malformed(THREAD_ID_NOT_KEY_SAFE)).await;
+    }
     let key = HoldKey {
         thread_id: thread_id.to_owned(),
         issuer: issuer.clone(),
@@ -1148,6 +1156,9 @@ pub async fn elect(
     // The spine resolved the Management Client; an election is the person's
     // own act over their own requests (HCP 6.1).
     let _ = authority;
+    if !is_key_segment(payload.request_thread_id.as_str()) {
+        return Err(HcpError::Malformed(THREAD_ID_NOT_KEY_SAFE));
+    }
     let stores = ctx.stores();
     // Rule 3 of `hcp/grants/request` keeps one issuer per thread.
     let holds = stores
