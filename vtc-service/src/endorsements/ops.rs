@@ -269,6 +269,12 @@ fn check_community_vetted_claim(community_did: &str, claim: &JsonValue) -> Resul
     Ok(())
 }
 
+/// Whether two DID URLs name the same DID (any fragment or query dropped).
+fn same_did(a: &str, b: &str) -> bool {
+    let did = |s: &str| s.split(['#', '?']).next().unwrap_or(s).to_owned();
+    did(a) == did(b)
+}
+
 /// Issue a custom endorsement on behalf of `actor_did` — the operation behind
 /// the `vtc/endorsements/issue/0.1` Trust Task. Issuance has no bearer REST
 /// route: it is a signed document only, reached over TSP, DIDComm or HTTPS
@@ -315,6 +321,17 @@ pub(crate) async fn issue_inner(
     // `presented/1` by the observer (vtc/endorsements/issue/0.1,
     // Conformance 2).
     let community_check = endorsement_type == dtg_credentials::VETTED_V1;
+    // The community's identity check is about someone else. An issuer who
+    // names itself as the subject would be vetting itself with the
+    // community's signature, which the personhood policy then accepts as the
+    // community's own check (VTI-B130). The actor is the proven signer, never
+    // a request member.
+    if community_check && same_did(actor_did, subject_did) {
+        return Err(AppError::Forbidden(
+            "a community identity check cannot be issued by its own subject".into(),
+        )
+        .into());
+    }
     if !community_check
         && crate::credentials::task_context::requirement_for_predicate(Some(endorsement_type))
             == crate::credentials::task_context::Requirement::Required

@@ -17,16 +17,19 @@ pub(super) fn register(routes: Routes) -> Routes {
 /// `vtc/members/personhood/challenge/0.1` — mint the single-use nonce the
 /// assert presentation must carry.
 ///
-/// The caller must be a member of this community: over REST the route sits
-/// behind `AuthClaims`, and the membership check here is what that means on
-/// a transport with no session. The *subject* may be another member, which
-/// is the in-person ceremony — an administrator mints the challenge, reads
-/// the derived match code to the person in front of them, and that person's
-/// own client answers it.
+/// The caller must hold a current row in this community: over REST the route
+/// sits behind `AuthClaims`, and the row check here is what that means on a
+/// transport with no session. A member mints a challenge for **themselves**.
+/// The *subject* may be another member only when the caller holds
+/// `vtc.credentials.issue` — the in-person ceremony, where an administrator
+/// mints the challenge, reads the derived match code to the person in front of
+/// them, and that person's own client answers it.
 ///
-/// Minting for someone else confers nothing on its own. The nonce is bound
-/// to the subject DID, and the only thing that can spend it is a
-/// presentation signed by that DID's key.
+/// The nonce is bound to the subject DID and only a presentation signed by
+/// that DID's key can spend it, but a member minting for another member could
+/// still probe who is a member (a non-member subject is `notFound`) and stack
+/// challenge rows against a victim (VTI-B140), so that is refused before the
+/// subject is looked up.
 pub(super) async fn handle_personhood_challenge(
     state: &AppState,
     ctx: &JoinAuthCtx,
@@ -44,7 +47,27 @@ pub(super) async fn handle_personhood_challenge(
     // Membership check on the *caller*, standing in for the REST route's
     // session. A stranger who can reach the mediator is not a member.
     match crate::acl::get_acl_entry(&state.acl_ks, &caller).await {
-        Ok(Some(_)) => {}
+        Ok(Some(entry)) if entry.is_expired(chrono::Utc::now().timestamp().max(0) as u64) => {
+            return reject_with(
+                &doc,
+                RejectReason::PermissionDenied {
+                    reason: format!("ACL entry expired: {caller}"),
+                },
+            );
+        }
+        // Minting for oneself, or for another member as an administrator who
+        // may issue credentials. The subject is not looked up otherwise.
+        Ok(Some(entry))
+            if vta_sdk::did_scid::identity(&body.did) == vta_sdk::did_scid::identity(&caller)
+                || entry.can(crate::acl::Capability::CredentialsIssue, None) => {}
+        Ok(Some(_)) => {
+            return reject_with(
+                &doc,
+                RejectReason::PermissionDenied {
+                    reason: "a member mints a personhood challenge only for themselves".into(),
+                },
+            );
+        }
         Ok(None) => {
             return reject_with(
                 &doc,

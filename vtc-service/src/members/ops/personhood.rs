@@ -44,8 +44,10 @@
 //!
 //! ## Auth model
 //!
-//! - **Challenge**: any current member — the proof signer's ACL row. The
-//!   challenge is bound to the path-DID; downstream assert checks the bind.
+//! - **Challenge**: a current member for themselves, or a holder of
+//!   `vtc.credentials.issue` for another member (the in-person ceremony) —
+//!   the proof signer's ACL row (VTI-B140). The challenge is bound to the
+//!   subject DID; downstream assert checks the bind.
 //! - **Assert**: any current member. Both admin and the
 //!   subject member can mint a challenge + send the assert
 //!   (operators who want stricter "only admin can assert"
