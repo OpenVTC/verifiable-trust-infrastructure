@@ -462,6 +462,9 @@ room-host = { path = "../room-host", features = ["test-support"] }
 vti-witness = { path = "../vti-witness" }
 # The S3-shaped mock store, for the act-driven direct-upload test.
 vti-common = { path = "../vti-common", features = ["blob-presigned", "test-support"] }
+# A Bitstring Status List for the HCP one store's VC Evidence tests (a revoked
+# credential's status re-check); already a workspace dependency of `vta-hcp`.
+affinidi-status-list = { workspace = true }
 reqwest = { workspace = true }
 tempfile = { workspace = true }
 # The exact parser the DID-hosting server uses to read `alsoKnownAs` off a

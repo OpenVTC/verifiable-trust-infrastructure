@@ -12065,6 +12065,7 @@ dependencies = [
  "affinidi-rate-limit",
  "affinidi-sd-jwt",
  "affinidi-secrets-resolver",
+ "affinidi-status-list",
  "affinidi-tdk",
  "affinidi-tdk-common",
  "affinidi-vc",
