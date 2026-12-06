@@ -302,10 +302,20 @@ async fn purge_hcp_sidecars(ks: &KeyspaceHandle, context_id: &str) -> Result<(),
     let mut batch = vti_common::store::Batch::new();
     let mut any = false;
     let head = format!("hcpmeta:{context_id}\0");
-    for key in ks.prefix_keys(head.clone()).await? {
-        if let Some(id) = key.strip_prefix(head.as_bytes()) {
+    for (key, raw) in ks.prefix_iter_raw(head.clone()).await? {
+        // The entry id from the head's value (`entry.id`), never decoded
+        // from the key; a head that cannot be read falls back to the key.
+        let id = serde_json::from_slice::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/entry/id")
+                    .and_then(|i| i.as_str())
+                    .map(|i| i.as_bytes().to_vec())
+            })
+            .or_else(|| key.strip_prefix(head.as_bytes()).map(<[u8]>::to_vec));
+        if let Some(id) = id {
             let mut id_row = b"hcpid:".to_vec();
-            id_row.extend_from_slice(id);
+            id_row.extend_from_slice(&id);
             batch.remove(id_row);
         }
         batch.remove(key);

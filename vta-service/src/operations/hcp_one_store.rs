@@ -141,6 +141,11 @@ struct Head {
 /// with no address.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErasedMarker {
+    /// The erased entry's id: read from here, never decoded from the row's
+    /// key (a store may re-key or hide its keys). A marker written before it
+    /// was recorded falls back to the key, and the boot pass rewrites it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// When the entry was erased.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<DateTime<Utc>>,
@@ -156,11 +161,20 @@ pub struct ErasedMarker {
 }
 
 impl ErasedMarker {
-    fn now() -> Self {
+    fn now(id: &EntryId) -> Self {
         Self {
+            id: Some(id.as_str().to_owned()),
             at: Some(Utc::now()),
             ..Self::default()
         }
+    }
+
+    /// `self`, naming `id` where it named none.
+    fn naming(mut self, id: &EntryId) -> Self {
+        if self.id.is_none() {
+            self.id = Some(id.as_str().to_owned());
+        }
+        self
     }
 
     /// Whether it records where the content lived.
@@ -472,6 +486,7 @@ impl OneStore {
             up_to = Some(up_to.map_or(r.version, |v| v.max(r.version)));
         }
         Ok(ErasedMarker {
+            id: Some(id.as_str().to_owned()),
             at: Some(Utc::now()),
             context_id: Some(ctx.to_owned()),
             key: Some(head.key.clone()),
@@ -487,11 +502,17 @@ impl OneStore {
         id: &EntryId,
         marker: &ErasedMarker,
     ) -> Result<(), HcpError> {
+        let marker = marker.clone().naming(id);
         match self.marker(id).await? {
-            Some(held) if held.address().is_some() && marker.address().is_none() => {}
-            Some(held) if held == *marker => {}
+            Some(held)
+                if held.id.is_some() && held.address().is_some() && marker.address().is_none() => {}
+            Some(held) if held.address().is_some() && marker.address().is_none() => {
+                // Keep the address, and name the id the old marker left out.
+                batch.insert(erased_key(id), &held.naming(id))?;
+            }
+            Some(held) if held == marker => {}
             _ => {
-                batch.insert(erased_key(id), marker)?;
+                batch.insert(erased_key(id), &marker)?;
             }
         }
         Ok(())
@@ -513,7 +534,7 @@ impl OneStore {
         batch.remove(head_key(ctx, id)).remove(id_key(id));
         let marker = match head {
             Some(h) => self.address_of(ctx, id, h).await?,
-            None => ErasedMarker::now(),
+            None => ErasedMarker::now(id),
         };
         if let Some(h) = head
             && self.item_entry(ctx, &h.key).await?.as_ref() == Some(id)
@@ -765,11 +786,19 @@ impl OneStore {
     pub async fn erased_markers(&self) -> Result<Vec<(EntryId, ErasedMarker)>, HcpError> {
         let mut out = Vec::new();
         for (key, raw) in self.memory.prefix_iter_raw(ERASED).await? {
-            if let Some(id) = std::str::from_utf8(&key)
-                .ok()
-                .and_then(|k| k.strip_prefix(ERASED))
-            {
-                out.push((EntryId::new(id), ErasedMarker::read(&raw)));
+            let marker = ErasedMarker::read(&raw);
+            // The id the marker names; a marker from before it named one
+            // falls back to its key.
+            let id = marker.id.clone().or_else(|| {
+                std::str::from_utf8(&key)
+                    .ok()
+                    .and_then(|k| k.strip_prefix(ERASED))
+                    .map(str::to_owned)
+            });
+            if let Some(id) = id {
+                let id = EntryId::new(id);
+                let marker = marker.naming(&id);
+                out.push((id, marker));
             }
         }
         Ok(out)
@@ -839,6 +868,20 @@ impl OneStore {
                     .await?;
                 self.memory.apply_batch(batch).await?;
                 done += 1;
+            }
+        }
+        // A marker from before markers named their entry: rewritten naming it.
+        for (key, raw) in self.memory.prefix_iter_raw(ERASED).await? {
+            let marker = ErasedMarker::read(&raw);
+            if marker.id.is_none()
+                && let Some(id) = std::str::from_utf8(&key)
+                    .ok()
+                    .and_then(|k| k.strip_prefix(ERASED))
+            {
+                let id = EntryId::new(id);
+                self.memory
+                    .insert(erased_key(&id), &marker.naming(&id))
+                    .await?;
             }
         }
         done += self.erase_addresses(&self.erased_markers().await?).await?;
@@ -1341,12 +1384,19 @@ impl EntryBackend for OneStore {
             .into_iter()
             .map(|i| i.as_str().to_owned())
             .collect();
-        for key in self.memory.prefix_keys(ERASED).await? {
-            if let Some(id) = std::str::from_utf8(&key)
-                .ok()
-                .and_then(|k| k.strip_prefix(ERASED))
-            {
-                ids.insert(id.to_owned());
+        // From the markers' values; where they cannot be read (a store sealed
+        // under another storage key, before a restore), from their keys.
+        match self.erased_markers().await {
+            Ok(markers) => ids.extend(markers.into_iter().map(|(id, _)| id.as_str().to_owned())),
+            Err(_) => {
+                for key in self.memory.prefix_keys(ERASED).await? {
+                    if let Some(id) = std::str::from_utf8(&key)
+                        .ok()
+                        .and_then(|k| k.strip_prefix(ERASED))
+                    {
+                        ids.insert(id.to_owned());
+                    }
+                }
             }
         }
         Ok(ids.into_iter().map(EntryId::new).collect())
@@ -1358,7 +1408,7 @@ impl EntryBackend for OneStore {
             let Some(ctx) = self.locate(id).await? else {
                 if self.memory.get_raw(erased_key(id)).await?.is_none() {
                     self.memory
-                        .insert(erased_key(id), &ErasedMarker::now())
+                        .insert(erased_key(id), &ErasedMarker::now(id))
                         .await?;
                 }
                 continue;
@@ -1918,7 +1968,8 @@ mod tests {
         let legacy = stores.without_entry_backend();
         assert!(legacy.insert_entry(&old).await.unwrap());
         one.memory
-            .insert(erased_key(&old.id), &ErasedMarker::now())
+            // A marker as phase 2 first wrote it: a bare timestamp.
+            .insert(erased_key(&old.id), &Utc::now())
             .await
             .unwrap();
         assert!(stores.entry_managed(&old.id).await.unwrap().is_none());
@@ -1938,6 +1989,15 @@ mod tests {
 
         assert_eq!(one.finish_erasures().await.unwrap(), 2);
         assert!(legacy.entry(&old.id).await.unwrap().is_none());
+        // Every marker names its entry in its value now (keys may be re-keyed).
+        for (id, m) in one.erased_markers().await.unwrap() {
+            let raw = one.memory.get_raw(erased_key(&id)).await.unwrap().unwrap();
+            assert_eq!(
+                ErasedMarker::read(&raw).id.as_deref(),
+                Some(id.as_str()),
+                "{m:?}"
+            );
+        }
         assert!(one.locate(&rec.id).await.unwrap().is_none());
         assert_eq!(
             one.finish_erasures().await.unwrap(),
