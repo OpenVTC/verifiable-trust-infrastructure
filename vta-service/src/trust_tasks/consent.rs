@@ -30,8 +30,8 @@ use vti_common::auth::session::now_epoch;
 use vti_common::consent::{
     ApproverBinding, ConsentEffect, ConsentGrant, ConsentKind, ConsentRoute, ConsentScope,
     ConsentSubject, ConsumeConsent, consume_pending_consent, delete_consent_grant, get_approver,
-    get_consent_grant, list_approvers, list_consent_grants, new_pending_consent, store_approver,
-    store_consent_grant, store_pending_consent,
+    get_consent_grant, list_approvers, list_consent_grants, new_pending_consent,
+    peek_pending_consent, store_approver, store_consent_grant, store_pending_consent,
 };
 use vti_common::error::AppError;
 
@@ -563,9 +563,12 @@ pub(super) async fn handle_decision(
     };
     let now = now_epoch();
 
-    // Resolve + consume the pending request this decision answers (when echoed).
+    // Resolve the pending request this decision answers (when echoed). It is
+    // read, the issuer authorised against it, and only then consumed: consuming
+    // first let any DID that reached this handler burn another approver's
+    // pending request before the binding check refused it (VTI-B099).
     let (evidence, scope_default, context) = if let Some(challenge) = &payload.challenge {
-        match consume_pending_consent(&state.consent_ks, challenge.as_str(), now).await {
+        match peek_pending_consent(&state.consent_ks, challenge.as_str(), now).await {
             Ok(ConsumeConsent::Found(p)) => {
                 if p.subject != subject {
                     return app_error_to_reject(
@@ -617,6 +620,21 @@ pub(super) async fn handle_decision(
                         }
                         Err(e) => return app_error_to_reject(&doc, e),
                     }
+                }
+                // Authorised: spend the request. The take is atomic, so of two
+                // racing decisions one wins; the taken row must be the one just
+                // authorised against, or the decision answers nothing.
+                match consume_pending_consent(&state.consent_ks, challenge.as_str(), now).await {
+                    Ok(ConsumeConsent::Found(taken)) if *taken == *p => {}
+                    Ok(_) => {
+                        return app_error_to_reject(
+                            &doc,
+                            AppError::Validation(
+                                "consent/decision: no pending request matches the challenge".into(),
+                            ),
+                        );
+                    }
+                    Err(e) => return app_error_to_reject(&doc, e),
                 }
                 let evidence = if is_bridge {
                     "bridge-attested"
@@ -1078,6 +1096,97 @@ mod tests {
         assert!(v.get("routeHint").is_none());
         let list = serde_json::to_value(ApproverListResponse { approvers: vec![] }).unwrap();
         assert_eq!(list["approvers"], serde_json::json!([]));
+    }
+
+    /// VTI-B099: a DID that is not the bound approver cannot burn another
+    /// approver's pending request — its decision is refused and the request
+    /// stays live for the approver it was raised for.
+    #[tokio::test]
+    async fn unbound_issuer_cannot_consume_a_pending_consent() {
+        use crate::test_support::{build_signing_test_app_state, super_admin_claims};
+        let (state, _dir) = build_signing_test_app_state().await;
+        let subject = ConsentSubject {
+            platform: "signal".into(),
+            conversation_ref: "sig-1".into(),
+            kind: ConsentKind::Dm,
+            agent: "did:key:zAgent".into(),
+        };
+        store_approver(
+            &state.consent_approvers_ks,
+            &ApproverBinding {
+                platform: "signal".into(),
+                context: "ctx".into(),
+                approver: "did:key:zBound".into(),
+                route: None,
+                route_hint: None,
+            },
+        )
+        .await
+        .unwrap();
+        let pending = new_pending_consent(
+            subject.clone(),
+            ConsentScope::Converse,
+            "Q29uc2VudENoYWxsZW5nZQ",
+            "did:key:zBridge",
+            Some("ctx".into()),
+            600,
+        );
+        store_pending_consent(&state.consent_ks, &pending)
+            .await
+            .unwrap();
+
+        let decision_doc = || {
+            let uri: trust_tasks_rs::TypeUri = vta_sdk::trust_tasks::TASK_CONSENT_DECISION_1_0
+                .parse()
+                .unwrap();
+            TrustTask::new(
+                format!("urn:uuid:{}", Uuid::new_v4()),
+                uri,
+                serde_json::json!({
+                    "subject": {"platform":"signal","conversationRef":"sig-1","kind":"dm","agent":"did:key:zAgent"},
+                    "effect": "allow",
+                    "challenge": "Q29uc2VudENoYWxsZW5nZQ",
+                }),
+            )
+        };
+        let intruder = AuthClaims {
+            did: "did:key:zOtherApprover".into(),
+            ..super_admin_claims()
+        };
+        let out = handle_decision(&state, &intruder, decision_doc()).await;
+        assert_eq!(out.status, axum::http::StatusCode::FORBIDDEN);
+        assert!(
+            matches!(
+                vti_common::consent::peek_pending_consent(
+                    &state.consent_ks,
+                    "Q29uc2VudENoYWxsZW5nZQ",
+                    now_epoch()
+                )
+                .await
+                .unwrap(),
+                ConsumeConsent::Found(_)
+            ),
+            "the refused decision must leave the pending request in place"
+        );
+        assert!(
+            get_consent_grant(&state.consent_ks, &subject)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // The bound approver still decides it, once.
+        let bound = AuthClaims {
+            did: "did:key:zBound".into(),
+            ..super_admin_claims()
+        };
+        let out = handle_decision(&state, &bound, decision_doc()).await;
+        assert!(out.status.is_success(), "bound approver: {}", out.status);
+        let again = handle_decision(&state, &bound, decision_doc()).await;
+        assert!(
+            !again.status.is_success(),
+            "a pending request is single-use"
+        );
     }
 }
 

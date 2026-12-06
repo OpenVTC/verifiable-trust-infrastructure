@@ -65,8 +65,18 @@ async fn compute_delegated_contexts(
     let Some(ctx) = pending.subject_context.as_deref() else {
         return Vec::new();
     };
+    if count_conferrers(state, &pending.approvals, ctx, now).await >= pending.min_approvals {
+        vec![ctx.to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// How many of `approvers` hold authority to confer `ctx` *now*, against live
+/// ACL state.
+async fn count_conferrers(state: &AppState, approvers: &[String], ctx: &str, now: u64) -> u32 {
     let mut conferrers = 0u32;
-    for approver in &pending.approvals {
+    for approver in approvers {
         // A DID absent from the ACL (or expired) confers nothing — a random
         // approver device cannot grant authority.
         let Ok(Some(entry)) = get_acl_entry(&state.acl_ks, approver).await else {
@@ -79,11 +89,34 @@ async fn compute_delegated_contexts(
             conferrers += 1;
         }
     }
-    if conferrers >= pending.min_approvals {
-        vec![ctx.to_string()]
-    } else {
-        Vec::new()
+    conferrers
+}
+
+/// The delegated contexts a grant may still confer at the moment it is
+/// consumed (VTI-B108).
+///
+/// [`compute_delegated_contexts`] attenuates at grant time, but the grant is
+/// consumed minutes later: an approver whose admin or approve authority over
+/// the context was removed in between must not still widen the requester's
+/// authority. Each context is re-counted against live ACL state, over the
+/// approvers still valid for the current policy, and kept only if at least
+/// `min_approvals` of them can still confer it. A context dropped here is not a
+/// refusal of the task: execution then runs on the requester's own authority,
+/// which is what fails it.
+pub(super) async fn reconfirm_delegated_contexts(
+    state: &AppState,
+    approvers: &[String],
+    delegated: Vec<String>,
+    min_approvals: u32,
+    now: u64,
+) -> Vec<String> {
+    let mut kept = Vec::with_capacity(delegated.len());
+    for ctx in delegated {
+        if count_conferrers(state, approvers, &ctx, now).await >= min_approvals.max(1) {
+            kept.push(ctx);
+        }
     }
+    kept
 }
 
 /// The pending was read but is gone by the time the decision is recorded — it
