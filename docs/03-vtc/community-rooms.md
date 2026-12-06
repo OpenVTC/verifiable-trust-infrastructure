@@ -193,6 +193,15 @@ only these versions; an older VTC that does not serve them answers `unsupportedT
 - **The community's entry at its VTA needs `room-open`** for it (the profile tasks are custody
   tasks); without it every write is `pending` with a permission refusal, and the console's fix
   commands include it.
+- **The VTC writes as itself.** It signs in to its VTA as the community's DID and names that
+  same DID as the member to write as (`ext["org.openvtc.rooms"].member`). That DID is a
+  persona the VTA holds in `vta_context`, so the entry must cover that context (above). Its
+  role stays `initiator`. A narrower role than `admin` makes a caller a *delegate*, and a
+  delegate may not write as anybody else. The VTC is writing as its own DID, though, and the
+  specification refuses only a party writing for someone who delegated to it
+  (`rooms/keys/profile/write/0.1`, *Authorization*). A VTA before this change refused it
+  anyway, with "a delegate presents under its own identifier", and the profile stayed
+  `pending`; upgrade the VTA.
 
 The community's authority credential in every room it owns already confers `admin`, `write`
 and `curate` (create item 6), which is what the VTA requires to write and readers to accept
