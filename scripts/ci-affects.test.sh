@@ -22,12 +22,15 @@ out=$(mktemp)
 trap 'rm -f "$out"' EXIT
 
 # check <expected run> <head ref> <changed files, newline-separated> <ci-affects args...>
+# The PR author is $AUTHOR (default: an ordinary contributor); the release
+# identities are always `release-bot[bot]`.
 check() {
   local want=$1 head=$2 files=$3
   shift 3
   : > "$out"
   local why
   why=$(GITHUB_EVENT_NAME=pull_request GITHUB_HEAD_REF=$head GITHUB_OUTPUT=$out \
+    CI_AFFECTS_PR_AUTHOR="${AUTHOR:-contributor}" CI_AFFECTS_RELEASE_BOTS="release-bot[bot], other-bot" \
     GITHUB_STEP_SUMMARY='' CI_AFFECTS_TEST_CHANGED=$files \
     bash scripts/ci-affects.sh "$@" HEAD 2>/dev/null)
   local got
@@ -50,7 +53,23 @@ check true  "$br" "rust-toolchain.toml"                 vta-enclave
 check true  "$br" ".github/workflows/ci.yml"            vtc-service,vtc-client
 check true  "$br" "scripts/ci-affects.sh"               --any
 check true  "$br" "not-a-crate/file.rs"                 vta-mobile-core
-check false release-plz-2026-11-13T00-00-00Z "vta-sdk/src/lib.rs" vta-mobile-core
+
+# ── The Release PR exemption (VTI-B002): author AND paths, never the name ──
+rp=release-plz-2026-11-13T00-00-00Z
+rp_files=$'Cargo.lock\nvta-sdk/Cargo.toml\nvta-sdk/CHANGELOG.md'
+# Anyone can name a branch release-plz-*: that alone skips nothing.
+check true  "$rp" "vta-sdk/src/lib.rs"                  vta-mobile-core
+check true  "$rp" "$rp_files"                           vta-mobile-core
+# The release identity, versions only: skipped.
+AUTHOR='release-bot[bot]' check false "$rp" "$rp_files" vta-mobile-core
+AUTHOR=other-bot          check false "$rp" "$rp_files" --any
+# The release identity, but source changed too: built.
+AUTHOR='release-bot[bot]' check true "$rp" $'vta-sdk/Cargo.toml\nvta-sdk/src/lib.rs' vta-enclave
+AUTHOR='release-bot[bot]' check true "$rp" $'Cargo.lock\nscripts/x.sh' --any
+# The release identity on another branch name: the ordinary rules.
+AUTHOR='release-bot[bot]' check true "$br" "$rp_files"  vta-mobile-core
+# A name that merely contains the identity does not match it.
+AUTHOR='release-bot'      check true "$rp" "$rp_files"  vta-mobile-core
 
 # ── Prose ────────────────────────────────────────────────────────────────
 check false "$br" "docs/x.md"                           --any

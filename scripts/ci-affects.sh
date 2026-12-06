@@ -130,17 +130,6 @@ if [ "${GITHUB_EVENT_NAME:-pull_request}" != "pull_request" ]; then
   emit true "not a pull request — always builds"
 fi
 
-# The Release PR changes only versions, lockfile entries and changelogs. What it
-# releases is main as it stands, which CI already built and tested commit by
-# commit, and the merge of the Release PR is a push to main, so the whole graph
-# runs on it again. Rebuilding it here as well doubled a release's CI time and
-# left it waiting on test jobs that could only repeat main's results. The
-# release-specific checks (release bump, lockfile self-pins, lockfile resolves,
-# branch rules) do not go through this script and still run.
-case "${GITHUB_HEAD_REF:-}" in
-  release-plz-*) emit false "a Release PR — main's own CI covers what it releases" ;;
-esac
-
 if [ -z "$BASE" ]; then
   emit true "${BASE_NOTE:-no base ref} — running rather than guessing"
 fi
@@ -161,6 +150,39 @@ if [ -z "$CHANGED" ]; then
   emit true "no files changed against $BASE — running rather than guessing"
 fi
 echo "base: $BASE" >&2
+
+# The Release PR changes only versions, lockfile entries and changelogs. What it
+# releases is main as it stands, which CI already built and tested commit by
+# commit, and the merge of the Release PR is a push to main, so the whole graph
+# runs on it again. Rebuilding it here as well doubled a release's CI time and
+# left it waiting on test jobs that could only repeat main's results. The
+# release-specific checks (release bump, lockfile self-pins, lockfile resolves,
+# branch rules) do not go through this script and still run.
+#
+# Which PR is the Release PR is decided by what a contributor cannot choose
+# (VTI-B002): the PR's author must be one of the release identities the
+# repository names (`vars.RELEASE_BOT_LOGINS`, comma-separated, passed as
+# CI_AFFECTS_RELEASE_BOTS; the PR author as CI_AFFECTS_PR_AUTHOR), AND every
+# changed file must be a manifest, the lockfile or a changelog. The branch name
+# (`release-plz-*`) is still required, but it is never enough on its own: any
+# author picks it. Unset or unmatched, the PR is built like any other.
+is_release_bot() {
+  local bots=",${CI_AFFECTS_RELEASE_BOTS// /},"
+  [ -n "${CI_AFFECTS_PR_AUTHOR:-}" ] && [ "$bots" != ",," ] \
+    && [[ "$bots" == *",${CI_AFFECTS_PR_AUTHOR},"* ]]
+}
+RELEASE_FILES='^(Cargo\.lock|([^/]+/)*Cargo\.toml|([^/]+/)*CHANGELOG\.md)$'
+case "${GITHUB_HEAD_REF:-}" in
+  release-plz-*)
+    if ! is_release_bot; then
+      echo "a release-plz-* branch not opened by a release identity — building it" >&2
+    elif other=$(echo "$CHANGED" | grep -Ev "$RELEASE_FILES" | head -3) && [ -n "$other" ]; then
+      echo "a Release PR that changes more than versions: $(echo "$other" | tr '\n' ' ')— building it" >&2
+    else
+      emit false "a Release PR (by ${CI_AFFECTS_PR_AUTHOR}, versions only) — main's own CI covers what it releases"
+    fi
+    ;;
+esac
 
 if [ "$EXCEPT" = "--toolchain" ]; then
   # Any Cargo.toml (a member's too: a new dependency or its own rust-version),
