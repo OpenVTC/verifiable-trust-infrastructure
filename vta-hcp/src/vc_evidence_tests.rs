@@ -65,6 +65,20 @@ impl PurposeVmResolver for IssuerKeys {
             secret.get_public_bytes().to_vec(),
         ))
     }
+
+    async fn published_key_types(
+        &self,
+        did: &str,
+        purpose: ProofPurpose,
+    ) -> Result<Vec<KeyType>, DataIntegrityError> {
+        Ok(
+            if did == AGENT && purpose == ProofPurpose::AssertionMethod {
+                vec![KeyType::Ed25519]
+            } else {
+                Vec::new()
+            },
+        )
+    }
 }
 
 /// A status list with `revoked` set, for `purpose`.
