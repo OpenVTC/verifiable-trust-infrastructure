@@ -2485,6 +2485,12 @@ export interface components {
              *     not define, so no conforming client could find it.
              */
             credentials: components["schemas"]["RegisteredCredential"][];
+            /**
+             * @description `ext["org.openvtc.webauthn"].attestation`: what each credential's
+             *     registration recorded about its attestation, keyed by credential id
+             *     (see [`crate::webauthn::attestation_ext`]). Absent when none did.
+             */
+            ext?: Record<string, never> | null;
         };
         /**
          * @description PATCH response body. Lists which keys took effect immediately,

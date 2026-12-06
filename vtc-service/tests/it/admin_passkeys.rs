@@ -98,6 +98,7 @@ async fn build_fixture(with_audit: bool) -> Fixture {
         user_uuid,
         &vti_passkey::AuthenticatorName::for_did("did:key:zPlaceholder"),
         None,
+        vti_passkey::AttestationConveyance::None,
     )
     .unwrap();
     let (register_cred, _) = authenticator.register(&ccr, RP_ORIGIN);

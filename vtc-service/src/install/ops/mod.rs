@@ -332,7 +332,9 @@ pub(crate) async fn claim_start(
         .map_err(token_error(START_ERR_INVALID_TOKEN))?;
 
     // Item 3: exactly EdDSA and ES256, and (item 5) no DID in `user`.
-    let (ccr, reg_state) = crate::webauthn::start_install_passkey_registration(webauthn, jti)?;
+    let conveyance = state.config.read().await.webauthn.attestation.admin;
+    let (ccr, reg_state) =
+        crate::webauthn::start_install_passkey_registration(webauthn, jti, conveyance)?;
 
     // Item 4: a second fresh challenge, distinct from the creation one,
     // single-use and bound to this registration (its jti), for the one

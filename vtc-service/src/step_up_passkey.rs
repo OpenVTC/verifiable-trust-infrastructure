@@ -461,13 +461,12 @@ pub async fn admin_list(
     }
 
     let ks = &state.step_up_passkeys_ks;
-    let counters: std::collections::HashMap<String, u32> = get_passkey_user_by_did(ks, subject)
+    let held = get_passkey_user_by_did(ks, subject)
         .await?
         .map(|u| u.credentials)
-        .unwrap_or_default()
-        .iter()
-        .map(|p| (cred_hex(p), p.counter()))
-        .collect();
+        .unwrap_or_default();
+    let counters: std::collections::HashMap<String, u32> =
+        held.iter().map(|p| (cred_hex(p), p.counter())).collect();
     let mut metas = Vec::new();
     for (_, v) in ks.prefix_iter_raw(b"meta:".to_vec()).await? {
         if let Ok(meta) = serde_json::from_slice::<CredentialMeta>(&v)
@@ -497,11 +496,16 @@ pub async fn admin_list(
             })
         })
         .collect();
-    let response = json!({
+    let mut response = json!({
         "subject": subject,
         "purpose": "stepUp",
         "credentials": credentials,
     });
+    // What each registration recorded about its attestation, under `ext`
+    // (the response is `additionalProperties: false`).
+    if let Some(ext) = crate::webauthn::attestation_ext(&held) {
+        response["ext"] = ext;
+    }
     serde_json::from_value(response).map_err(|e| {
         TaskError::from(AppError::Internal(format!(
             "auth/passkey/admin-list response: {e}"
@@ -770,8 +774,14 @@ pub async fn redeem_start(
     let held: Vec<Passkey> = existing.map(|u| u.credentials).unwrap_or_default();
     let exclude = held.iter().map(|p| p.cred_id().clone()).collect::<Vec<_>>();
     let name = vti_passkey::AuthenticatorName::for_did(&subject);
-    let (ccr, reg_state) =
-        crate::webauthn::start_passkey_registration(webauthn, user_uuid, &name, Some(exclude))?;
+    let conveyance = state.config.read().await.webauthn.attestation.step_up;
+    let (ccr, reg_state) = crate::webauthn::start_passkey_registration(
+        webauthn,
+        user_uuid,
+        &name,
+        Some(exclude),
+        conveyance,
+    )?;
     let (uv_options, uv_state) = if held.is_empty() {
         (None, None)
     } else {

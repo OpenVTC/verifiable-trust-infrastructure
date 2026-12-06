@@ -22,8 +22,9 @@ repository.workspace = true
 # the `PasskeyState` trait belong to the services that run ceremonies, not to
 # everything that depends on vti-common.
 #
-# Only `vta-service` and `vtc-service` depend on it
-# (`scripts/check-cli-no-openssl.sh` keeps OpenSSL out of every binary).
+# `vta-service` and `vtc-service` depend on it, and `vta-config` for the
+# `[webauthn.attestation]` config types (`scripts/check-cli-no-openssl.sh`
+# keeps OpenSSL out of every binary).
 [dependencies]
 # `AppError`, `KeyspaceHandle` / `Batch`, and the `AuthState` trait
 # `PasskeyState` extends.
@@ -31,6 +32,14 @@ vti-common = { path = "../vti-common", version = "0.81" }
 # The relying party: ceremonies, options, the credential record.
 vti-webauthn = { path = "../vti-webauthn", version = "0.4" }
 url = { workspace = true }
+# The FIDO metadata fetch (`attestation`): the hardened foreign-fetch client
+# (`vta_sdk::http`), so the BLOB URL gets the workspace's SSRF guard, timeouts
+# and body cap rather than a bespoke client.
+vta-sdk = { path = "../vta-sdk", version = "0.105", default-features = false, features = ["http"] }
+# The metadata refresh task, its sleep and its shutdown signal.
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
+# Jitter on the refresh's retry backoff.
+rand = { workspace = true }
 # `AppError::RateLimited`'s status.
 axum = { workspace = true }
 hex = { workspace = true }

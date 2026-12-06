@@ -40,6 +40,7 @@ pub const MAX_AUTHENTICATOR_DATA_LEN: usize = 16 * 1024;
 /// The attested credential: id, key and its raw COSE encoding.
 #[derive(Debug, Clone)]
 pub(crate) struct AttestedCredential {
+    pub aaguid: [u8; 16],
     pub credential_id: Vec<u8>,
     pub key: CoseKey,
     pub algorithm: CoseAlgorithm,
@@ -92,6 +93,8 @@ impl AuthenticatorData {
                     "attested credential data truncated",
                 ));
             }
+            let mut aaguid = [0u8; 16];
+            aaguid.copy_from_slice(&rest[..16]);
             let len = usize::from(u16::from_be_bytes([rest[16], rest[17]]));
             if len == 0 {
                 return Err(WebauthnError::InvalidCredentialId("empty"));
@@ -108,6 +111,7 @@ impl AuthenticatorData {
             let (key, algorithm) = CoseKey::from_cbor(&cose)?;
             rest = &rest[id_end + used..];
             Some(AttestedCredential {
+                aaguid,
                 credential_id,
                 key,
                 algorithm,

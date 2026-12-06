@@ -16,11 +16,9 @@
 //! already registered but offered to none: [`DEFAULT_ALGORITHMS`] are ES256
 //! and EdDSA, and a registration finishes only with an algorithm its
 //! ceremony offered. Every ceremony requires user
-//! verification by default. Attestation is requested as `"none"` and there
-//! are no trust anchors: `none` is accepted, `packed` self-attestation is
-//! verified, a statement with a certificate chain (`packed` x5c, `fido-u2f`,
-//! `tpm`, `android-key`, `android-safetynet`, `apple`) is accepted unverified
-//! and recorded as no attestation, and an unknown format is refused.
+//! verification by default. Attestation is asked for as
+//! [`AttestationConveyance`] says (`"none"` unless a host asks otherwise),
+//! checked, and recorded — never required: see [Attestation](#attestation).
 //!
 //! ## What a finish checks
 //!
@@ -46,15 +44,51 @@
 //!
 //! ## Attestation
 //!
-//! Verification of attestation certificate chains against trust anchors
-//! (FIDO Metadata Service roots) is not done. It plugs in at one place:
-//! `attestation::verify`, called by the registration finish after every
-//! other check, which receives the parsed statement, the authenticator data
-//! and the client-data hash and returns what is recorded on the credential.
-//! The formats with an `x5c` chain are where the chain would be built and
-//! checked against configured anchors — anchors the [`RelyingParty`] would
-//! carry — with the recorded attestation then naming the verified chain.
-//! Nothing outside that function decides what an attestation proves.
+//! Every statement is checked per WebAuthn L3 §8 and what it established is
+//! recorded on the credential as an [`AttestationInfo`]
+//! ([`Passkey::attestation_info`]): the trust reached, the format and
+//! attestation type, the AAGUID, and — when the chain reaches a trusted
+//! root — the authenticator's description and FIDO certification status.
+//!
+//! Failures come in two kinds, and only one refuses the registration:
+//!
+//! - **(a) invalid** — the statement is cryptographically wrong or
+//!   inconsistent with the authenticator data (bad signature, a certificate
+//!   key that is not the credential's, a certificate AAGUID that is not the
+//!   authenticator data's, a TPM `certInfo` that does not hash what it
+//!   must, a wrong nonce or challenge, a malformed member):
+//!   [`WebauthnError::AttestationStatementInvalid`], refused. ECDAA is
+//!   refused as [`WebauthnError::AttestationNotSupported`].
+//! - **(b) unestablished** — the statement is valid but its chain reaches no
+//!   trusted root, there is no or no current FIDO metadata, its certificate
+//!   departs from the format's profile (a missing or extra subject
+//!   attribute, not version 3, a CA leaf, a critical AAGUID extension, a TPM
+//!   AIK without its TCG names), the statement algorithm is one not verified
+//!   here (TPM's SHA-1 `RS1`; an unrecognised `alg` skips the signature
+//!   check), or the format is deprecated (`android-safetynet`) or unknown
+//!   (`compound`): registered, recorded [`AttestationTrust::Unverified`]
+//!   with an [`UnverifiedReason`]. FIDO metadata reporting the authenticator
+//!   revoked or compromised records it [`AttestationTrust::Untrusted`] and
+//!   logs it — whichever root the chain reached — and it is still
+//!   registered.
+//!
+//! The per-format checks are tabled in `attestation/mod.rs`. Trust anchors
+//! come from an [`AttestationTrustStore`]
+//! ([`RelyingParty::with_attestation_trust`]): the FIDO Metadata Service
+//! BLOB ([`mds`], verified to the FIDO MDS3 root embedded as
+//! [`mds::FIDO_MDS_ROOT_DER`]) and operator-configured roots. Only the roots
+//! of the metadata entry for the authenticator's own AAGUID (or U2F key
+//! identifier) vouch for its chain.
+//!
+//! The legacy `attestation` member records keep (`{"data":"None",…}` or
+//! `"Self_"`) is written as before, so a record still loads in a release
+//! that predates [`AttestationInfo`]; the new information is a separate
+//! `fido_attestation` member, which such a release ignores on load (and drops
+//! if it writes the record back).
+//!
+//! Nothing here decides who may register. A host that later wants to, reads
+//! the same record: [`AttestationInfo::is_verified`],
+//! [`AttestationInfo::meets_certification`].
 //!
 //! ## Single use, enforced
 //!
@@ -92,9 +126,13 @@ mod client_data;
 mod cose;
 mod credential;
 mod error;
+pub mod mds;
 mod origin;
 mod state;
+mod trust;
 mod wire;
+
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -102,6 +140,10 @@ use url::Url;
 use uuid::Uuid;
 
 pub use attestation::MAX_ATTESTATION_OBJECT_LEN;
+pub use attestation::info::{
+    AttestationInfo, AttestationTrust, AttestationType, CertificationLevel, TrustSource,
+    UnverifiedReason,
+};
 pub use authenticator_data::{
     FLAG_AT, FLAG_BE, FLAG_BS, FLAG_ED, FLAG_UP, FLAG_UV, MAX_AUTHENTICATOR_DATA_LEN,
     MAX_CREDENTIAL_ID_LEN,
@@ -113,6 +155,7 @@ pub use credential::{AuthenticationResult, CredentialId, Passkey};
 pub use error::WebauthnError;
 pub use origin::RpOrigin;
 pub use state::{PasskeyAuthentication, PasskeyRegistration, UserVerificationPolicy};
+pub use trust::{AttestationTrustStore, ConfiguredRoot, MdsStatus, TrustRootError};
 pub use wire::{
     AuthenticatorAssertionResponseRaw, AuthenticatorAttestationResponseRaw,
     AuthenticatorSelectionCriteria, CreationChallengeResponse, PUBLIC_KEY, PubKeyCredParams,
@@ -153,6 +196,42 @@ pub struct RelyingParty {
     rp_id_hash: [u8; 32],
     rp_name: String,
     origin: RpOrigin,
+    attestation_trust: Option<Arc<AttestationTrustStore>>,
+}
+
+/// The attestation conveyance a registration asks for (WebAuthn L3 §5.4.7).
+///
+/// `Direct` asks the authenticator for its attestation statement as made.
+/// A browser then shows the user a consent prompt for a **roaming**
+/// authenticator (a security key) — Chrome's "see the make and model of your
+/// security key" — and may still anonymise or strip it if the user
+/// declines. **Platform passkeys** (iCloud Keychain, Google Password Manager,
+/// Windows Hello synced passkeys) almost always return `none` whatever is
+/// asked. `None` asks for nothing and shows no prompt.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum AttestationConveyance {
+    /// No attestation (the browser replaces any with `none`).
+    #[default]
+    None,
+    /// The client may anonymise the statement.
+    Indirect,
+    /// The authenticator's statement, as made.
+    Direct,
+}
+
+impl AttestationConveyance {
+    /// The WebAuthn `attestation` value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Indirect => "indirect",
+            Self::Direct => "direct",
+        }
+    }
 }
 
 impl RelyingParty {
@@ -182,7 +261,22 @@ impl RelyingParty {
             rp_id: rp,
             rp_name: rp_name.to_string(),
             origin: rp_origin,
+            attestation_trust: None,
         })
+    }
+
+    /// Verify attestation chains against `trust` (FIDO metadata and
+    /// configured roots). Without it every chain is recorded unverified
+    /// ([`UnverifiedReason::TrustNotConfigured`]); statements are checked
+    /// (and invalid ones refused) either way.
+    pub fn with_attestation_trust(mut self, trust: Arc<AttestationTrustStore>) -> Self {
+        self.attestation_trust = Some(trust);
+        self
+    }
+
+    /// The attestation trust this relying party verifies against.
+    pub fn attestation_trust(&self) -> Option<&Arc<AttestationTrustStore>> {
+        self.attestation_trust.as_ref()
     }
 
     /// The RP ID.
@@ -221,7 +315,8 @@ impl RelyingParty {
     }
 
     /// Start registering a passkey for `user_id`, offering `algorithms` in
-    /// that order. Only a credential of one of them can finish.
+    /// that order. Only a credential of one of them can finish. Asks for no
+    /// attestation; see [`Self::start_registration_with_attestation`].
     pub fn start_registration(
         &self,
         user_id: Uuid,
@@ -229,6 +324,28 @@ impl RelyingParty {
         display_name: &str,
         algorithms: &[CoseAlgorithm],
         exclude_credentials: Option<Vec<CredentialId>>,
+    ) -> Result<(CreationChallengeResponse, PasskeyRegistration), WebauthnError> {
+        self.start_registration_with_attestation(
+            user_id,
+            name,
+            display_name,
+            algorithms,
+            exclude_credentials,
+            AttestationConveyance::None,
+        )
+    }
+
+    /// [`Self::start_registration`], asking for attestation `conveyance`.
+    /// What is asked changes nothing at finish: any statement that arrives
+    /// is checked and recorded the same way.
+    pub fn start_registration_with_attestation(
+        &self,
+        user_id: Uuid,
+        name: &str,
+        display_name: &str,
+        algorithms: &[CoseAlgorithm],
+        exclude_credentials: Option<Vec<CredentialId>>,
+        conveyance: AttestationConveyance,
     ) -> Result<(CreationChallengeResponse, PasskeyRegistration), WebauthnError> {
         let challenge = fresh_challenge()?;
         let policy = UserVerificationPolicy::Required;
@@ -266,7 +383,7 @@ impl RelyingParty {
                 require_resident_key: false,
                 user_verification: Some(policy.as_str().to_string()),
             }),
-            attestation: Some("none".to_string()),
+            attestation: Some(conveyance.as_str().to_string()),
             extensions: Some(RequestRegistrationExtensions {
                 credential_protection_policy: Some("userVerificationRequired".to_string()),
                 enforce_credential_protection_policy: Some(false),
@@ -340,7 +457,16 @@ impl RelyingParty {
             return Err(WebauthnError::CredentialExcluded);
         }
 
-        let attestation = attestation::verify(&att, &auth_data, &client_data_hash)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let (attestation, info) = attestation::verify(
+            &att,
+            &auth_data,
+            &client_data_hash,
+            self.attestation_trust.as_deref(),
+            now,
+        )?;
         Ok(Passkey::new(
             cred.credential_id.clone(),
             cred.key.clone(),
@@ -351,6 +477,7 @@ impl RelyingParty {
             recorded_extensions(auth_data.extensions.as_ref()),
             attestation,
             &att.fmt,
+            &info,
         ))
     }
 

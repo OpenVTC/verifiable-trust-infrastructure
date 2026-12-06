@@ -37,6 +37,7 @@
 //! storage and [`PasskeyState`] belong to the two services that run
 //! ceremonies.
 
+pub mod attestation;
 pub mod store;
 
 use std::sync::Arc;
@@ -46,9 +47,10 @@ use uuid::Uuid;
 
 pub use vti_webauthn::rp as webauthn;
 pub use vti_webauthn::rp::{
-    AuthenticationResult, CoseAlgorithm, CreationChallengeResponse, CredentialId, Passkey,
-    PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
-    RelyingParty, RequestChallengeResponse, WebauthnError,
+    AttestationConveyance, AttestationInfo, AttestationTrustStore, AuthenticationResult,
+    CoseAlgorithm, CreationChallengeResponse, CredentialId, Passkey, PasskeyAuthentication,
+    PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, RelyingParty,
+    RequestChallengeResponse, WebauthnError,
 };
 
 use vti_common::auth::extractor::AuthState;
@@ -238,6 +240,40 @@ pub fn start_passkey_registration_with(
         algorithms,
         exclude_credentials,
     )
+}
+
+/// [`start_passkey_registration_with`], asking the authenticator for
+/// attestation `conveyance` (see [`AttestationConveyance`] for what a
+/// browser shows the user when it is `Direct`). `algorithms` `None` offers
+/// the relying party's defaults, as [`start_passkey_registration`] does.
+pub fn start_passkey_registration_attested(
+    webauthn: &RelyingParty,
+    user_unique_id: Uuid,
+    name: &AuthenticatorName,
+    algorithms: Option<&[CoseAlgorithm]>,
+    exclude_credentials: Option<Vec<CredentialId>>,
+    conveyance: AttestationConveyance,
+) -> Result<(CreationChallengeResponse, PasskeyRegistration), WebauthnError> {
+    webauthn.start_registration_with_attestation(
+        user_unique_id,
+        name.as_str(),
+        name.as_str(),
+        algorithms.unwrap_or(&webauthn::DEFAULT_ALGORITHMS),
+        exclude_credentials,
+        conveyance,
+    )
+}
+
+/// [`build_webauthn`], verifying attestation chains against `trust`.
+pub fn build_webauthn_with_trust(
+    public_url: &str,
+    trust: Option<Arc<AttestationTrustStore>>,
+) -> Result<RelyingParty, AppError> {
+    let rp = build_webauthn(public_url)?;
+    Ok(match trust {
+        Some(t) => rp.with_attestation_trust(t),
+        None => rp,
+    })
 }
 
 /// U+2026, three bytes in UTF-8.

@@ -33,6 +33,9 @@ vti-secrets = { path = "../vti-secrets", version = "0.54" }
 # Types only: the declarative approvals rule shape, so a config seed and the
 # runtime row are the same struct rather than two that must be kept in step.
 vta-sdk = { path = "../vta-sdk", version = "0.105", default-features = false }
+# Types only: `[webauthn.attestation]`'s FIDO metadata and trust-root
+# settings, the same structs the VTC's config uses.
+vti-passkey = { path = "../vti-passkey", version = "0.2" }
 serde = { workspace = true }
 toml = { workspace = true }
 serde_ignored = { workspace = true }

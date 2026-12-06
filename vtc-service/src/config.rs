@@ -177,8 +177,88 @@ pub struct AppConfig {
     /// release before this one declared. See [`CredentialsConfig`].
     #[serde(default, skip_serializing_if = "CredentialsConfig::is_default")]
     pub credentials: CredentialsConfig,
+    /// Passkey attestation (`[webauthn.attestation]`): what each ceremony
+    /// asks authenticators for, and the roots their attestation is verified
+    /// against. **Absent means the defaults** of [`WebauthnAttestationConfig`].
+    #[serde(default, skip_serializing_if = "WebauthnConfig::is_default")]
+    pub webauthn: WebauthnConfig,
     #[serde(skip)]
     pub config_path: PathBuf,
+}
+
+/// `[webauthn]`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebauthnConfig {
+    /// `[webauthn.attestation]`.
+    pub attestation: WebauthnAttestationConfig,
+}
+
+impl WebauthnConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// `[webauthn.attestation]`: passkey attestation.
+///
+/// Attestation is **recorded, never required**: a registration whose
+/// authenticator sends none, or one whose chain reaches no trusted root,
+/// still registers, recorded `none` / `unverified`. A statement that is
+/// cryptographically invalid is refused whatever is configured here. What
+/// is recorded shows in the passkey listings (`ext["org.openvtc.webauthn"]`
+/// on `auth/passkey/list` and `auth/passkey/admin-list`, `attestation` on
+/// the member portal's `GET /v1/member/passkeys`).
+///
+/// The three conveyance settings are `"none"`, `"indirect"` or `"direct"`.
+/// With `"direct"`, a browser registering a **security key** asks the user
+/// for consent to share its make and model (Chrome: "see the make and model
+/// of your security key"); **platform passkeys** (iCloud Keychain, Google
+/// Password Manager, Windows Hello) almost always return no attestation
+/// whatever is asked. `"none"` asks for nothing and shows no prompt.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebauthnAttestationConfig {
+    /// Administrator console passkeys and the first administrator's at
+    /// install. Default `"direct"`: provenance is wanted for the keys that
+    /// administer the community.
+    pub admin: vti_passkey::AttestationConveyance,
+    /// Step-up passkeys (administrators' and members' approval keys).
+    /// Default `"direct"`.
+    pub step_up: vti_passkey::AttestationConveyance,
+    /// Member-portal passkeys. Default `"none"`: members are not shown a
+    /// make-and-model prompt to sign in to a portal.
+    pub member: vti_passkey::AttestationConveyance,
+    /// `[webauthn.attestation.mds]`: the FIDO Metadata Service (on by
+    /// default; set `enabled = false` where the host has no egress, as in an
+    /// enclave, or to trust only `trust_roots`).
+    pub mds: vti_passkey::attestation::MdsConfig,
+    /// `[[webauthn.attestation.trust_roots]]`: further roots, for private or
+    /// enterprise authenticators.
+    pub trust_roots: Vec<vti_passkey::attestation::TrustRootConfig>,
+}
+
+impl Default for WebauthnAttestationConfig {
+    fn default() -> Self {
+        use vti_passkey::AttestationConveyance as C;
+        Self {
+            admin: C::Direct,
+            step_up: C::Direct,
+            member: C::None,
+            mds: Default::default(),
+            trust_roots: Vec::new(),
+        }
+    }
+}
+
+impl WebauthnAttestationConfig {
+    /// The trust half, as `vti_passkey` builds a store from it.
+    pub fn trust(&self) -> vti_passkey::attestation::AttestationTrustConfig {
+        vti_passkey::attestation::AttestationTrustConfig::new(
+            self.mds.clone(),
+            self.trust_roots.clone(),
+        )
+    }
 }
 
 /// The DTG credentials the community issues as itself (`[credentials]`).

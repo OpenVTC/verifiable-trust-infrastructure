@@ -281,7 +281,8 @@ fn an_unknown_key_shape_loads_and_round_trips() {
 }
 
 /// A record written by this crate has the same members, of the same types,
-/// as one the earlier code wrote for the same credential.
+/// as one the earlier code wrote for the same credential — plus one new
+/// member, `fido_attestation`, which the earlier code ignores on load.
 #[test]
 fn new_records_have_the_stored_shape() {
     for g in [
@@ -302,8 +303,64 @@ fn new_records_have_the_stored_shape() {
         let reg: RegisterPublicKeyCredential =
             serde_json::from_value(g["registrationResponse"].clone()).unwrap();
         let pk = common::finish_reg(&rp(), &reg, &state).unwrap();
-        assert_eq!(serde_json::to_value(&pk).unwrap(), g["passkey"]);
+        let mut v = serde_json::to_value(&pk).unwrap();
+        let added = v["cred"]
+            .as_object_mut()
+            .unwrap()
+            .remove("fido_attestation")
+            .expect("new records carry fido_attestation");
+        assert_eq!(v, g["passkey"]);
+        assert_eq!(added["trust"], "none");
+        assert_eq!(added["format"], "none");
+        assert_eq!(added["type"], "none");
+        assert!(added["evaluatedAt"].as_u64().unwrap() > 1_700_000_000);
     }
+}
+
+/// Records written before attestation was recorded have none; a record
+/// carrying one round-trips it unchanged, and one whose member a later
+/// release reshaped still loads (its attestation reads as absent).
+#[test]
+fn attestation_records_load_across_versions() {
+    for f in [
+        "passkey_ed25519.json",
+        "passkey_ed_packed_self.json",
+        "passkey_ed_packed_x5c.json",
+        "passkey_rs256.json",
+    ] {
+        let pk: Passkey = serde_json::from_value(fixture(f)).unwrap();
+        assert!(pk.attestation_info().is_none(), "{f}");
+    }
+    let mut v = fixture("passkey_ed25519.json");
+    v["cred"]["fido_attestation"] = json!({
+        "trust": "verified",
+        "format": "packed",
+        "type": "basicOrAttCa",
+        "aaguid": "0b4f3699-4016-4fa5-8e32-9948e0dce59c",
+        "description": "Some Key",
+        "certificationStatus": "FIDO_CERTIFIED_L2",
+        "trustSource": "fidoMds",
+        "mdsSerial": 306,
+        "evaluatedAt": 1_800_000_000u64,
+        "someFutureMember": [1, 2],
+    });
+    let pk: Passkey = serde_json::from_value(v.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&pk).unwrap(), v);
+    let i = pk.attestation_info().unwrap();
+    assert!(i.is_verified());
+    assert_eq!(i.certification_level(), Some(CertificationLevel::L2));
+    // A trust value this release does not know reads as unknown, not as
+    // verified.
+    v["cred"]["fido_attestation"]["trust"] = json!("quantumVerified");
+    let pk: Passkey = serde_json::from_value(v.clone()).unwrap();
+    let i = pk.attestation_info().unwrap();
+    assert_eq!(i.trust, AttestationTrust::Unknown);
+    assert!(!i.is_verified());
+    // Not an object at all: loads, attestation absent.
+    v["cred"]["fido_attestation"] = json!("garbage");
+    let pk: Passkey = serde_json::from_value(v.clone()).unwrap();
+    assert!(pk.attestation_info().is_none());
+    assert_eq!(serde_json::to_value(&pk).unwrap(), v);
 }
 
 // ── Complete ceremonies the earlier code accepted ───────────────────────

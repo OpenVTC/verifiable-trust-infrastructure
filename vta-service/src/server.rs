@@ -255,6 +255,10 @@ pub struct AppState {
     /// at finish.
     #[cfg(feature = "webvh")]
     pub passkey_vms_ks: KeyspaceHandle,
+    /// The roots a passkey verification method's attestation is verified
+    /// against (`[webauthn.attestation]`): FIDO metadata, kept current by the
+    /// background refresh `run` starts, and configured roots.
+    pub attestation_trust: Arc<vti_passkey::AttestationTrustStore>,
     /// Inbound-messaging consent store (grants + pending requests).
     pub consent_ks: KeyspaceHandle,
     /// Per-(platform, context) approver bindings for consent routing.
@@ -620,6 +624,16 @@ pub async fn build_app_state(
 
     let restart_gate = Arc::new(RestartGate::new(restart_tx));
 
+    // A configured attestation root that cannot be read fails the boot, like
+    // the IACA roots above; FIDO metadata being unreachable never does.
+    let attestation_trust = Arc::new(
+        config
+            .webauthn
+            .attestation
+            .build_store()
+            .map_err(|e| AppError::Config(e.to_string()))?,
+    );
+
     let keys_ks = store.keyspace(crate::keyspaces::KEYS)?;
     let sessions_ks = store.keyspace(crate::keyspaces::SESSIONS)?;
     let acl_ks = store.keyspace(crate::keyspaces::ACL)?;
@@ -836,6 +850,7 @@ pub async fn build_app_state(
         webs_ks,
         #[cfg(feature = "webvh")]
         passkey_vms_ks,
+        attestation_trust,
         consent_ks,
         consent_approvers_ks,
         issued_credentials_ks,
@@ -1552,6 +1567,31 @@ pub async fn run_with(
                     Err(e) => warn!(error = %e, "key custody scan failed"),
                 }
             });
+        }
+
+        // FIDO metadata for passkey attestation: the BLOB cached in the
+        // passkey-VM keyspace (excluded from backups), then a refresh on
+        // `[webauthn.attestation.mds]`'s interval. Fails open — see
+        // `vti_passkey::attestation`.
+        {
+            let mds = app_state
+                .config
+                .read()
+                .await
+                .webauthn
+                .attestation
+                .mds
+                .clone();
+            #[cfg(feature = "webvh")]
+            let cache = Some(app_state.passkey_vms_ks.clone());
+            #[cfg(not(feature = "webvh"))]
+            let cache = None;
+            let _ = vti_passkey::attestation::spawn_mds_refresh(
+                app_state.attestation_trust.clone(),
+                mds,
+                cache,
+                shutdown_rx.clone(),
+            );
         }
 
         // The did:scid version floors of every ACL subject, persisted as the

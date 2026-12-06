@@ -540,14 +540,28 @@ pub const WEBS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     }],
 };
 
-/// [`PASSKEY_VMS`]. Visible: the literal head.
+/// [`PASSKEY_VMS`]. Visible: the literal heads (and the fixed MDS cache key).
 pub const PASSKEY_VMS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     keyspace: PASSKEY_VMS,
-    families: &[Family {
-        name: "ceremony",
-        head: b"ceremony:",
-        segments: &[Segment::hidden_rest()],
-    }],
+    families: &[
+        Family {
+            name: "ceremony",
+            head: b"ceremony:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // A passkey VM's recorded FIDO attestation, keyed by VM id.
+        Family {
+            name: "attestation",
+            head: b"attestation:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // The cached FIDO MDS3 BLOB (`vti_passkey::attestation::MDS_CACHE_KEY`).
+        Family {
+            name: "fido_mds",
+            head: b"fido_mds:blob",
+            segments: &[],
+        },
+    ],
 };
 
 /// [`DRAINS`]. Visible: the literal head.

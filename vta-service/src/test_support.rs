@@ -154,6 +154,7 @@ pub fn test_app_config(data_dir: PathBuf) -> AppConfig {
         messaging: None,
         mediator_readiness: Default::default(),
         services: Default::default(),
+        webauthn: Default::default(),
         dids: Default::default(),
         auth: Default::default(),
         audit: Default::default(),
@@ -1618,6 +1619,8 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
         webs_ks: store.keyspace(crate::keyspaces::WEBS).unwrap(),
         #[cfg(feature = "webvh")]
         passkey_vms_ks,
+        // No FIDO metadata and no roots: attestation is recorded unverified.
+        attestation_trust: Arc::new(vti_passkey::AttestationTrustStore::new(false, vec![])),
         #[cfg(feature = "webvh")]
         drains_ks,
         #[cfg(feature = "webvh")]

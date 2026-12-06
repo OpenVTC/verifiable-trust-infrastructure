@@ -467,8 +467,39 @@ async fn audit_passkey(
 pub async fn list_passkeys(
     auth: MemberAuth,
     State(state): State<AppState>,
-) -> Result<Json<Vec<MemberPasskey>>, AppError> {
-    Ok(Json(load_meta(&state, &auth.did).await?.passkeys))
+) -> Result<Json<Vec<ListedMemberPasskey>>, AppError> {
+    let held = get_passkey_user_by_did(&state.member_passkey_ks, &auth.did)
+        .await?
+        .map(|u| u.credentials)
+        .unwrap_or_default();
+    let listed = load_meta(&state, &auth.did)
+        .await?
+        .passkeys
+        .into_iter()
+        .map(|passkey| {
+            let attestation = held
+                .iter()
+                .find(|p| hex::encode(p.cred_id().as_slice()) == passkey.credential_id)
+                .and_then(|p| p.attestation_info());
+            ListedMemberPasskey {
+                passkey,
+                attestation,
+            }
+        })
+        .collect();
+    Ok(Json(listed))
+}
+
+/// A member's passkey as `GET /v1/member/passkeys` lists it: the stored
+/// [`MemberPasskey`] and, when its registration recorded one, what was
+/// established about its attestation.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedMemberPasskey {
+    #[serde(flatten)]
+    pub passkey: MemberPasskey,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<vti_passkey::AttestationInfo>,
 }
 
 #[derive(Debug, Serialize)]
@@ -496,8 +527,10 @@ pub async fn register_start(
         None => (Uuid::new_v4(), None),
     };
     let name = vti_passkey::AuthenticatorName::for_did(&auth.did);
-    let (options, reg_state) =
-        crate::webauthn::start_passkey_registration(webauthn, user_uuid, &name, exclude)?;
+    let conveyance = state.config.read().await.webauthn.attestation.member;
+    let (options, reg_state) = crate::webauthn::start_passkey_registration(
+        webauthn, user_uuid, &name, exclude, conveyance,
+    )?;
     let registration_id = Uuid::new_v4().to_string();
     store_registration_state(
         &state.member_passkey_ks,

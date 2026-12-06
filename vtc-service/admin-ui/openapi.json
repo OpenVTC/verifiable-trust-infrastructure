@@ -4400,6 +4400,13 @@
               "$ref": "#/components/schemas/RegisteredCredential"
             },
             "description": "`credentials`, the name `auth/passkey/list/0.1` publishes. It was\n`passkeys` until #1112 — the same object under a name the schema does\nnot define, so no conforming client could find it."
+          },
+          "ext": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "`ext[\"org.openvtc.webauthn\"].attestation`: what each credential's\nregistration recorded about its attestation, keyed by credential id\n(see [`crate::webauthn::attestation_ext`]). Absent when none did."
           }
         }
       },
