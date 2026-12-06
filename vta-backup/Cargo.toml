@@ -34,9 +34,9 @@ vti-common = { path = "../vti-common", version = "0.82" }
 rand = { workspace = true }
 vta-sdk = { path = "../vta-sdk", version = "0.106" }
 vta-keyspaces = { path = "../vta-keyspaces", version = "0.56" }
-vta-keys = { path = "../vta-keys", version = "0.59" }
+vta-keys = { path = "../vta-keys", version = "0.60" }
 vta-config = { path = "../vta-config", version = "0.59", features = ["tee"] }
-vta-support = { path = "../vta-support", version = "0.56" }
+vta-support = { path = "../vta-support", version = "0.57" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
