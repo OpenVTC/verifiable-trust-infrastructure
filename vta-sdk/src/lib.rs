@@ -136,6 +136,9 @@ pub mod credentials;
 ))]
 pub mod data_integrity_suites;
 pub mod did_key;
+/// A throwaway `did:peer:2` reachable over TSP — see the module docs.
+#[cfg(feature = "session")]
+pub mod did_peer;
 /// Forcing a fresh resolution of a DID a verification failed against — see
 /// the module docs.
 #[cfg(feature = "proof-verify")]
