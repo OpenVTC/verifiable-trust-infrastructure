@@ -13,6 +13,39 @@ use zeroize::Zeroizing;
 
 use crate::error::AppError;
 
+/// What a key derived from the storage key is for. Closed: each purpose has
+/// its own derivation, domain-separated from the key's encryption use and from
+/// every other purpose, and nothing outside the store derives from the key
+/// itself (post-quantum-vta §5.8.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyPurpose {
+    /// The MAC key of the TEE integrity manifest
+    /// ([`crate::integrity::derive_mac_key`]).
+    IntegrityManifest,
+    /// The key a VTA's persona correlation index is blinded under:
+    /// `SHA-256("vta-persona/correlation-index/v1" ‖ storage key)`, over an
+    /// all-zero key on a store that is not sealed.
+    PersonaCorrelation,
+}
+
+impl KeyPurpose {
+    fn derive(self, storage_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+        match self {
+            Self::IntegrityManifest => {
+                Zeroizing::new(crate::integrity::derive_mac_key(storage_key))
+            }
+            Self::PersonaCorrelation => {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(b"vta-persona/correlation-index/v1");
+                h.update(storage_key);
+                Zeroizing::new(h.finalize().into())
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Sealing(Arc<OnceLock<Sealed>>);
 
@@ -54,6 +87,12 @@ impl Sealing {
     pub(crate) fn key_for(&self, name: &str) -> Option<[u8; 32]> {
         let sealed = self.0.get()?;
         (!sealed.bare.contains(&name)).then(|| *sealed.key)
+    }
+
+    /// The key for `purpose`, derived from the storage key; `None` when the
+    /// store is not sealed.
+    pub(crate) fn derive(&self, purpose: KeyPurpose) -> Option<Zeroizing<[u8; 32]>> {
+        self.0.get().map(|sealed| purpose.derive(&sealed.key))
     }
 
     pub(crate) fn is_sealed(&self) -> bool {

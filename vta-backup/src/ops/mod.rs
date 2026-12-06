@@ -1067,7 +1067,6 @@ pub(crate) mod tests {
     fn plain_target(ts: &crate::test_support::TestStore) -> BackupTarget<'_> {
         BackupTarget {
             store: &ts.store,
-            storage_key: None,
             environment: BackupEnvironment::Plain,
         }
     }

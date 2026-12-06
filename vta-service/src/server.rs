@@ -382,7 +382,6 @@ pub struct AppState {
     /// ones no request path holds a handle to — and a restore is staged into
     /// the unencrypted `bootstrap` keyspace; see [`Self::backup_target`].
     pub store: Store,
-    pub storage_encryption_key: Option<[u8; 32]>,
     pub did_resolver: Option<DIDCacheClient>,
     /// Live status-list resolver for the present path: when set, the holder
     /// **re-resolves** a credential's revocation status at present time rather
@@ -476,7 +475,6 @@ impl AppState {
     pub fn backup_access(&self) -> crate::restore::BackupAccess<'_> {
         crate::restore::BackupAccess {
             store: &self.store,
-            storage_key: self.storage_encryption_key,
             in_enclave: self.tee.is_some(),
             seed_store: self.seed_store.as_ref(),
             config: &self.config,
@@ -711,7 +709,7 @@ pub async fn build_app_state(
     let persona_ks = store.keyspace(crate::keyspaces::PERSONA)?;
     // Domain-separated from the at-rest key so that compromise of one does not
     // hand over the other.
-    let persona_correlation_key = crate::restore::persona_correlation_key(storage_encryption_key);
+    let persona_correlation_key = crate::restore::persona_correlation_key(store);
     let policy_ks = store.keyspace(crate::keyspaces::POLICY)?;
     let task_consent_ks = store.keyspace(crate::keyspaces::TASK_CONSENT)?;
     #[cfg(any(feature = "didcomm", feature = "tsp"))]
@@ -891,7 +889,6 @@ pub async fn build_app_state(
         config: Arc::new(RwLock::new(config)),
         seed_store,
         store: store.clone(),
-        storage_encryption_key,
         did_resolver: auth.did_resolver.clone(),
         status_list_resolver: crate::vault::status::default_status_resolver(auth.did_resolver),
         secrets_resolver: auth.secrets_resolver,
@@ -1142,7 +1139,7 @@ pub async fn run_with(
     // (i.e. a real TEE); a `None` key is the non-TEE path with no
     // untrusted-parent threat. Security-critical, so a failure aborts the boot.
     #[cfg(feature = "tee")]
-    if let Some(storage_key) = storage_encryption_key
+    if let Some(mac_key) = store.derived_key(vti_common::store::KeyPurpose::IntegrityManifest)
         && let Some(kms) = config.tee.kms.as_ref()
     {
         let enc = |name: &str| -> Result<KeyspaceHandle, AppError> { store.keyspace(name) };
@@ -1156,7 +1153,6 @@ pub async fn run_with(
         // anti-rollback version the restore reserved when it was committed.
         let restore_target = vta_backup::BackupTarget {
             store: &store,
-            storage_key: Some(storage_key),
             environment: vta_sdk::protocols::backup_management::types::BackupEnvironment::Tee,
         };
         if let Some(marker) = vta_backup::restore::read_rebaseline_marker(&restore_target).await? {
@@ -1175,7 +1171,7 @@ pub async fn run_with(
                 None => None,
             };
             let version = vti_common::integrity::rebaseline_after_restore(
-                vti_common::integrity::derive_mac_key(&storage_key),
+                *mac_key,
                 enc("keys")?,
                 store.keyspace(crate::keyspaces::BOOTSTRAP)?,
                 enc("acl")?,
@@ -1192,7 +1188,7 @@ pub async fn run_with(
             );
         }
         let outcome = vti_common::integrity::boot_verify_and_install(
-            vti_common::integrity::derive_mac_key(&storage_key),
+            *mac_key,
             enc("keys")?,
             store.keyspace(crate::keyspaces::BOOTSTRAP)?, // unencrypted, KMS-protected
             enc("acl")?,

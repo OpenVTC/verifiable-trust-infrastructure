@@ -303,7 +303,7 @@ async fn wipe(target: &BackupTarget<'_>) -> Result<(), AppError> {
         if *name == vta_keyspaces::BOOTSTRAP || *name == vta_keyspaces::INTERNAL_KEYS {
             continue;
         }
-        let ks = target.store.keyspace(name)?;
+        let ks = target.store.unsealed_keyspace(name)?;
         for key in ks.prefix_keys(Vec::<u8>::new()).await? {
             ks.remove(key).await?;
         }
@@ -404,7 +404,9 @@ async fn reconcile_internal_keys(target: &BackupTarget<'_>) -> Result<Vec<String
         }
     }
 
-    let bare = target.store.keyspace(vta_keyspaces::INTERNAL_KEYS)?;
+    let bare = target
+        .store
+        .unsealed_keyspace(vta_keyspaces::INTERNAL_KEYS)?;
     let sealed = target.keyspace(vta_keyspaces::INTERNAL_KEYS)?;
     let mut kept = std::collections::BTreeSet::new();
     for key in bare.prefix_keys(Vec::<u8>::new()).await? {

@@ -64,7 +64,9 @@ pub async fn migrate(store: &Store, storage_key: [u8; 32]) -> Result<usize, AppE
         if *name == vta_keyspaces::BOOTSTRAP {
             continue;
         }
-        let bare = store.keyspace(name)?;
+        // Bare whatever the store's state: a restore applied at this boot has
+        // already sealed it, and the move reads rows in every older form.
+        let bare = store.unsealed_keyspace(name)?;
         let moved = bare.migrate_to_hidden(storage_key).await?;
         if moved > 0 {
             tracing::info!(keyspace = %name, rows = moved, "store: moved rows to hidden keys");

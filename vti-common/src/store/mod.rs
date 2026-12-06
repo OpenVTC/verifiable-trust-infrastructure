@@ -23,6 +23,8 @@ pub(crate) mod generation;
 mod key_locks;
 #[cfg(feature = "encryption")]
 mod sealing;
+#[cfg(feature = "encryption")]
+pub use sealing::KeyPurpose;
 #[cfg(feature = "vsock-store")]
 pub mod vsock;
 #[cfg(any(feature = "vsock-store", test))]
@@ -471,11 +473,7 @@ impl Store {
     /// comes out encrypted under the storage key, unless `name` was declared
     /// bare; the caller never holds the key.
     pub fn keyspace(&self, name: &str) -> Result<KeyspaceHandle, AppError> {
-        let handle = match self {
-            Store::Local(s) => KeyspaceHandle::Local(s.keyspace(name)?),
-            #[cfg(feature = "vsock-store")]
-            Store::Vsock(s) => KeyspaceHandle::Vsock(s.keyspace(name)?),
-        };
+        let handle = self.unsealed_keyspace(name)?;
         #[cfg(feature = "encryption")]
         if let Some(key) = self.sealing().key_for(name) {
             return Ok(handle.with_encryption(key));
@@ -494,6 +492,46 @@ impl Store {
     #[cfg(feature = "encryption")]
     pub fn seal(&self, key: [u8; 32], bare: &'static [&'static str]) -> Result<(), AppError> {
         self.sealing().seal(key, bare)
+    }
+
+    /// A key derived from the storage key for one named purpose, or `None` on
+    /// a store that is not sealed. The storage key itself never leaves the
+    /// store; each purpose has its own domain-separated derivation.
+    #[cfg(feature = "encryption")]
+    pub fn derived_key(&self, purpose: KeyPurpose) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+        self.sealing().derive(purpose)
+    }
+
+    /// The keyspace `name` with no encryption and no key hiding, whether or not
+    /// the store is sealed: its rows exactly as they are on disk.
+    ///
+    /// For store maintenance that must reach rows whatever key they were
+    /// written under — moving rows into the encrypted or hidden form, and a
+    /// restore's wipe of rows a previous key sealed — and nothing else. Every
+    /// caller is listed in the workspace's store-key census.
+    pub fn unsealed_keyspace(&self, name: &str) -> Result<KeyspaceHandle, AppError> {
+        Ok(match self {
+            Store::Local(s) => KeyspaceHandle::Local(s.keyspace(name)?),
+            #[cfg(feature = "vsock-store")]
+            Store::Vsock(s) => KeyspaceHandle::Vsock(s.keyspace(name)?),
+        })
+    }
+
+    /// Test fixtures only: this store as a process restarted on the same data
+    /// directory sees it — the same database, not yet sealed. A restart is how
+    /// a store comes to be sealed under a different key (a restore that brought
+    /// another seed), and an in-process test cannot reopen the database.
+    #[cfg(all(any(test, feature = "test-support"), feature = "encryption"))]
+    pub fn restarted(&self) -> Store {
+        match self {
+            Store::Local(s) => {
+                let mut s = s.clone();
+                s.sealing = Default::default();
+                Store::Local(s)
+            }
+            #[cfg(feature = "vsock-store")]
+            other => other.clone(),
+        }
     }
 
     /// Whether [`Self::seal`] has been called on this store.
