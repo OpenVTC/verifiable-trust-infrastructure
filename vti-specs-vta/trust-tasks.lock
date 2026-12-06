@@ -555,6 +555,12 @@ type_uri = "https://trusttasks.org/spec/vta/dids/methods/list/0.1"
 digest = "sha256:2a891b42dcbc9752e8d998316dbc3d7553f8a2b33506683fefab0a55a3cab6e7"
 
 [[task]]
+slug = "vta/dids/resolve"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/dids/resolve/0.1"
+digest = "sha256:e96c55c6814842405c4316af530512f52c7e1cb31c7843472ab000cbc0264fbe"
+
+[[task]]
 slug = "vta/events/cancel"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/events/cancel/0.1"

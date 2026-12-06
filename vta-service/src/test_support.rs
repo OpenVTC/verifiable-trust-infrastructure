@@ -1562,6 +1562,7 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
         external_accounts_ks: store.keyspace(crate::keyspaces::EXTERNAL_ACCOUNTS).unwrap(),
         external_secrets_ks: store.keyspace(crate::keyspaces::EXTERNAL_SECRETS).unwrap(),
         external_rate: std::sync::Arc::new(vta_external::rate::BindingRateLimiter::new()),
+        did_resolve_rate: std::sync::Arc::new(crate::trust_tasks::ResolveRateLimiter::new()),
         #[cfg(feature = "hcp")]
         hcp: crate::operations::hcp::HcpState::build(
             |name| store.keyspace(name),

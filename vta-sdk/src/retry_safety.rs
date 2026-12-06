@@ -364,6 +364,8 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_DIDS_LIST_0_1, ReadOnly),
     (trust_tasks::TASK_VTA_DIDS_GET_0_1, ReadOnly),
     (trust_tasks::TASK_VTA_DIDS_METHODS_LIST_0_1, ReadOnly),
+    // Fetches public DID material and changes nothing the VTA keeps.
+    (trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1, ReadOnly),
     // The finding that opened all of this. Production callers use
     // `WebvhPathMode::AutoAssign`, so a retried create is assigned a *different*
     // path: the first DID stays published in the log with no local reference.

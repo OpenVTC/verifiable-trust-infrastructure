@@ -1,4 +1,4 @@
-//! Method-neutral DID client methods (`vta/dids/{list,get,methods/list}/0.1`):
+//! Method-neutral DID client methods (`vta/dids/{list,get,methods/list,resolve}/0.1`):
 //! what every identity a VTA holds is, whatever its method
 //! (`docs/05-design-notes/did-management.md`).
 //!
@@ -125,5 +125,30 @@ impl VtaClient {
             .dids_call(trust_tasks::TASK_VTA_DIDS_METHODS_LIST_0_1, json!({}))
             .await?;
         Ok(r.methods)
+    }
+
+    /// `vta/dids/resolve/0.1` — resolve **any** DID through this VTA, under its
+    /// public-hosts-only egress policy, as the W3C DID Resolution result.
+    ///
+    /// At most one of `version_time` (RFC 3339) and `version_id`; both is
+    /// `vta/dids/resolve:invalidDid`. A refusal arrives as
+    /// [`VtaError::Rejected`] carrying the specification's code;
+    /// `resolutionFailed` says nothing about why and is **not** evidence that
+    /// the DID does not exist.
+    pub async fn resolve_did_via_vta(
+        &self,
+        did: &str,
+        version_time: Option<&str>,
+        version_id: Option<&str>,
+    ) -> Result<dids::resolve::v0_1::Response, VtaError> {
+        let mut payload = json!({ "did": did });
+        if let Some(t) = version_time {
+            payload["versionTime"] = json!(t);
+        }
+        if let Some(v) = version_id {
+            payload["versionId"] = json!(v);
+        }
+        self.dids_call(trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1, payload)
+            .await
     }
 }

@@ -319,6 +319,14 @@ pub const TASK_VTA_DIDS_GET_0_1: &str =
 pub const TASK_VTA_DIDS_METHODS_LIST_0_1: &str =
     <vti_specs::vta::dids::methods::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `spec/vta/dids/resolve/0.1` — resolve **any** DID through the caller's own
+/// VTA, under its public-hosts-only egress policy, and get the W3C DID
+/// Resolution result back. For a client that cannot vet the address it
+/// connects to (a browser extension), so a DID whose host rebinds to a private
+/// address never turns it into a request forger. Auth: any authenticated.
+pub const TASK_VTA_DIDS_RESOLVE_0_1: &str =
+    <vti_specs::vta::dids::resolve::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 // ─── Keys slice (spec/vta/keys/*) ────────────────────────────────────────
 
 /// `spec/vta/keys/list/1.0` — list key records (paginated, filterable).
@@ -3510,6 +3518,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_LIST_0_1,
     TASK_VTA_DIDS_GET_0_1,
     TASK_VTA_DIDS_METHODS_LIST_0_1,
+    TASK_VTA_DIDS_RESOLVE_0_1,
     // Keys slice
     TASK_KEYS_LIST_0_2,
     TASK_KEYS_CREATE_0_1,

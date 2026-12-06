@@ -117,6 +117,10 @@ How to operate, deploy, and integrate against a VTA.
   unauthenticated routes (auth vs `did.jsonl`), `trust_xff_cidrs` and the
   proxy trap, tuning at runtime with `pnm config update`, and telling a
   VTA 429 from a mediator's or a proxy's.
+- **[DID resolution for holders](02-vta/did-resolve.md)** —
+  `vta/dids/resolve/0.1`: a wallet that cannot vet DNS answers (a browser
+  extension) resolves any DID through its VTA, under the public-hosts-only
+  egress policy; wire shape, error codes, rate and bounds.
 - **[Seal and unseal](02-vta/seal-and-unseal.md)** — what the
   seal is, when it's set, how `vta unseal` works.
 - **[Secret-storage backends](02-vta/secret-backends.md)** — AWS,

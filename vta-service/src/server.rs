@@ -273,6 +273,8 @@ pub struct AppState {
     pub external_secrets_ks: KeyspaceHandle,
     /// Per-binding issuance rate for `external/credentials/issue`.
     pub external_rate: Arc<vta_external::rate::BindingRateLimiter>,
+    /// Per-caller rate for `vta/dids/resolve` (its rule 15).
+    pub did_resolve_rate: Arc<crate::trust_tasks::ResolveRateLimiter>,
     /// The Human Context Protocol provider (feature `hcp`): its keyspaces, its
     /// custody-backed keys, and the provider the spine calls, `StubHcp` until
     /// the HCP task modules land (docs/05-design-notes/hcp.md).
@@ -849,6 +851,7 @@ pub async fn build_app_state(
         external_accounts_ks,
         external_secrets_ks,
         external_rate: Arc::new(vta_external::rate::BindingRateLimiter::new()),
+        did_resolve_rate: Arc::new(crate::trust_tasks::ResolveRateLimiter::new()),
         #[cfg(feature = "hcp")]
         hcp,
         operation_budget: Arc::new(
