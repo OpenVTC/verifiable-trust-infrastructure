@@ -81,3 +81,43 @@ async fn a_proof_set_verifies_and_every_proof_counts() {
             .is_err()
     );
 }
+
+/// A valid `eddsa-rdfc-2022` proof does not verify; the same document with an
+/// `eddsa-jcs-2022` proof does.
+#[tokio::test]
+async fn only_accepted_cryptosuites_verify() {
+    use affinidi_data_integrity::crypto_suites::CryptoSuite;
+    const VC_V2: &str = "https://www.w3.org/ns/credentials/v2";
+    const VC_EXAMPLES: &str = "https://www.w3.org/ns/credentials/examples/v2";
+
+    let ed = Secret::generate_ed25519(Some(&format!("{DID}#key-0")), Some(&[4; 32]));
+    let keys = Keys(HashMap::from([(
+        ed.id.clone(),
+        ed.get_public_bytes().to_vec(),
+    )]));
+    let doc = serde_json::json!({
+        "@context": [VC_V2, VC_EXAMPLES],
+        "type": ["VerifiableCredential"],
+        "issuer": DID,
+        "credentialSubject": { "id": "did:example:member" },
+    });
+    for (suite, accepted) in [
+        (CryptoSuite::EddsaRdfc2022, false),
+        (CryptoSuite::EddsaJcs2022, true),
+    ] {
+        let proof = DataIntegrityProof::sign(
+            &doc,
+            &ed,
+            SignOptions::new()
+                .with_cryptosuite(suite)
+                .with_context(vec![VC_V2.to_string(), VC_EXAMPLES.to_string()])
+                .with_proof_purpose("assertionMethod"),
+        )
+        .await
+        .unwrap();
+        let mut signed = doc.clone();
+        signed["proof"] = serde_json::to_value(&proof).unwrap();
+        let r = vti_vtn::verify::verify_document(&signed, DID, "assertionMethod", &keys).await;
+        assert_eq!(r.is_ok(), accepted, "{suite}: {r:?}");
+    }
+}

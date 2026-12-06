@@ -34,7 +34,9 @@
 //! [`verify_trust_task_proof`], whose `did:key`-only behaviour is unchanged for
 //! callers that want it.
 
-use affinidi_data_integrity::{DataIntegrityError, DataIntegrityProof, VerifyOptions};
+use affinidi_data_integrity::{DataIntegrityError, DataIntegrityProof};
+
+use crate::data_integrity_suites::verify_options;
 
 use super::purpose::{ProofPurpose, PurposeBound};
 use super::vm_resolver::TrustTaskVmResolver;
@@ -332,7 +334,7 @@ async fn verify_core(
     // VTI-KEY-022: the key must be one the signer authorised for the purpose
     // the proof declares, not merely a key its DID document lists.
     let bound = PurposeBound::for_proof(resolver, di).map_err(classify)?;
-    if let Err(first) = di.verify(unsigned, &bound, VerifyOptions::new()).await {
+    if let Err(first) = di.verify(unsigned, &bound, verify_options()).await {
         // Checked against a cached document, a failure may only mean the
         // signer rotated since it was cached — the key id kept, its material
         // replaced. Re-resolve once, fresh, and verify again; fail closed on
@@ -344,7 +346,7 @@ async fn verify_core(
         if !resolver.refresh_if_cached(&signer_did).await {
             return Err(classify(first));
         }
-        di.verify(unsigned, &bound, VerifyOptions::new())
+        di.verify(unsigned, &bound, verify_options())
             .await
             .map_err(classify)?;
     }
@@ -693,6 +695,62 @@ mod tests {
         // text is the same one an unauthenticated caller would have seen for
         // the resolver failure above.
         assert_eq!(err.to_string(), "proof verification failed");
+    }
+
+    /// A Trust Task proof in `eddsa-rdfc-2022` does not verify, though the
+    /// signature is valid; the same document with an `eddsa-jcs-2022` proof
+    /// does.
+    #[tokio::test]
+    async fn only_accepted_cryptosuites_verify() {
+        use affinidi_data_integrity::{SignOptions, VerifyOptions, crypto_suites::CryptoSuite};
+        use affinidi_secrets_resolver::secrets::Secret;
+
+        const VC_V2: &str = "https://www.w3.org/ns/credentials/v2";
+
+        const VC_EXAMPLES: &str = "https://www.w3.org/ns/credentials/examples/v2";
+        let probe = Secret::generate_ed25519(None, Some(&[0x37; 32]));
+        let mb = probe.get_public_keymultibase().expect("multibase");
+        let did = format!("did:key:{mb}");
+        let secret = Secret::generate_ed25519(Some(&format!("{did}#{mb}")), Some(&[0x37; 32]));
+
+        let doc = serde_json::json!({
+            "@context": [VC_V2, VC_EXAMPLES],
+            "id": "urn:uuid:44444444-4444-4444-8444-444444444444",
+            "type": "https://trusttasks.org/spec/vta/contexts/create/1.0",
+            "issuer": did,
+            "recipient": "did:key:z6MkVta",
+            "issuedAt": "2026-10-11T00:00:00Z",
+            "payload": { "label": "demo" },
+        });
+        let resolver = TrustTaskVmResolver::did_key_only();
+        for (suite, accepted) in [
+            (CryptoSuite::EddsaRdfc2022, false),
+            (CryptoSuite::EddsaJcs2022, true),
+        ] {
+            let proof = DataIntegrityProof::sign(
+                &doc,
+                &secret,
+                SignOptions::new()
+                    .with_cryptosuite(suite)
+                    .with_context(vec![VC_V2.to_string(), VC_EXAMPLES.to_string()]),
+            )
+            .await
+            .expect("sign");
+            proof
+                .verify_with_public_key(&doc, secret.get_public_bytes(), VerifyOptions::new())
+                .expect("the proof itself is valid");
+            let mut signed = doc.clone();
+            signed["proof"] = serde_json::to_value(&proof).expect("proof serialises");
+            let result = verify_trust_task_proof_value(&signed, &resolver).await;
+            if accepted {
+                assert_eq!(result.unwrap_or_else(|e| panic!("{suite}: {e:?}")), did);
+            } else {
+                assert!(
+                    matches!(result, Err(DiProofError::VerifyFailed(_))),
+                    "{suite}: {result:?}"
+                );
+            }
+        }
     }
 
     /// A P-256 `did:key` holder (`did:key:zDn…`) signs a Trust Task with

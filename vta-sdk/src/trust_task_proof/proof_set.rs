@@ -56,7 +56,7 @@
 
 use serde_json::Value as JsonValue;
 
-use affinidi_data_integrity::{DataIntegrityProof, VerifyOptions, crypto_suites::CryptoSuite};
+use affinidi_data_integrity::{DataIntegrityProof, crypto_suites::CryptoSuite};
 
 use super::purpose::{ProofPurpose, PurposeBound, PurposeVmResolver};
 
@@ -150,6 +150,8 @@ pub fn proof_signer_did(proof: &DataIntegrityProof) -> &str {
 /// The proof must declare that purpose, and its key is resolved for it, so a
 /// key its DID document lists only for another purpose — or only for key
 /// agreement — cannot make the proof.
+///
+/// Only the [accepted cryptosuites](crate::data_integrity_suites) verify.
 pub async fn verify_one<S>(
     proof: &DataIntegrityProof,
     doc: &S,
@@ -167,7 +169,7 @@ where
         ));
     }
     proof
-        .verify(doc, &bound, VerifyOptions::new())
+        .verify(doc, &bound, crate::data_integrity_suites::verify_options())
         .await
         .map_err(|e| e.to_string())
 }
@@ -535,6 +537,83 @@ mod tests {
         assert!(outcomes[0].1.is_ok(), "{:?}", outcomes[0].1);
         let err = accept_all(&outcomes).expect_err("one invalid proof refuses the set");
         assert!(err.contains("1 of 2 proofs"), "{err}");
+    }
+
+    // ─── Accepted cryptosuites ──────────────────────────────────────────
+
+    const VC_V2: &str = "https://www.w3.org/ns/credentials/v2";
+
+    const VC_EXAMPLES: &str = "https://www.w3.org/ns/credentials/examples/v2";
+
+    fn credential(issuer: &str) -> JsonValue {
+        json!({
+            "@context": [VC_V2, VC_EXAMPLES],
+            "type": ["VerifiableCredential"],
+            "issuer": issuer,
+            "credentialSubject": { "id": "did:example:s", "role": "member" },
+        })
+    }
+
+    async fn proof_in(suite: CryptoSuite, secret: &Secret, doc: &JsonValue) -> DataIntegrityProof {
+        DataIntegrityProof::sign(
+            doc,
+            secret,
+            SignOptions::new()
+                .with_cryptosuite(suite)
+                .with_context(vec![VC_V2.to_string(), VC_EXAMPLES.to_string()])
+                .with_proof_purpose("assertionMethod"),
+        )
+        .await
+        .expect("sign")
+    }
+
+    /// A valid `eddsa-rdfc-2022` proof — one the library verifies when no
+    /// suite is restricted — does not verify here; the same credential with an
+    /// `eddsa-jcs-2022` proof does.
+    #[tokio::test]
+    async fn only_accepted_cryptosuites_verify() {
+        let (vm, secret) = did_key_signer(0x36);
+        let did = vm.split('#').next().unwrap().to_string();
+        let doc = credential(&did);
+        let resolver = TrustTaskVmResolver::did_key_only();
+
+        let rdfc = proof_in(CryptoSuite::EddsaRdfc2022, &secret, &doc).await;
+        rdfc.verify_with_public_key(
+            &doc,
+            secret.get_public_bytes(),
+            affinidi_data_integrity::VerifyOptions::new(),
+        )
+        .expect("the proof itself is valid");
+        verify_one(&rdfc, &doc, &resolver, ProofPurpose::AssertionMethod)
+            .await
+            .expect_err("eddsa-rdfc-2022 is not accepted");
+        let mut signed = doc.clone();
+        signed["proof"] = serde_json::to_value(&rdfc).unwrap();
+        verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+            .await
+            .expect_err("eddsa-rdfc-2022 is not accepted in a proof set");
+
+        let jcs = proof_in(CryptoSuite::EddsaJcs2022, &secret, &doc).await;
+        verify_one(&jcs, &doc, &resolver, ProofPurpose::AssertionMethod)
+            .await
+            .expect("eddsa-jcs-2022 verifies");
+        signed["proof"] = serde_json::to_value(&jcs).unwrap();
+        assert_eq!(
+            verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+                .await
+                .expect("eddsa-jcs-2022 verifies")
+                .signer(),
+            did
+        );
+
+        // A JCS proof beside an RDFC one: the set is refused.
+        signed["proof"] = json!([
+            serde_json::to_value(&jcs).unwrap(),
+            serde_json::to_value(&rdfc).unwrap()
+        ]);
+        verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+            .await
+            .expect_err("every proof present must verify");
     }
 
     // ─── verify_proof_set over a hybrid (Ed25519 + ML-DSA-44) signer ────

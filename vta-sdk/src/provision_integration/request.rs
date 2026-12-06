@@ -12,9 +12,7 @@
 use std::collections::BTreeMap;
 
 use affinidi_crypto::did_key as did_key_helpers;
-use affinidi_data_integrity::{
-    DataIntegrityProof, SignOptions, VerifyOptions, crypto_suites::CryptoSuite,
-};
+use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite};
 use affinidi_secrets_resolver::secrets::Secret;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -384,7 +382,11 @@ impl BootstrapRequest {
         }
 
         proof
-            .verify_with_public_key(&signing_doc, &holder_ed_pub, VerifyOptions::new())
+            .verify_with_public_key(
+                &signing_doc,
+                &holder_ed_pub,
+                crate::data_integrity_suites::verify_options(),
+            )
             .map_err(|e| ProvisionIntegrationError::BadProof(format!("verify VP: {e}")))?;
 
         // Freshness (±5min skew).
