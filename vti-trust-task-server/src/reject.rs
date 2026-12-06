@@ -120,12 +120,11 @@ pub fn app_error_to_reject<P>(doc: &TrustTask<P>, err: &AppError) -> TrustTaskOu
         // NOT reveal consumer-internal state. The producer needs one fact — the
         // failure was not its document's doing — and the cause goes to the
         // operator's log.
-        other => {
-            tracing::error!(cause = %other, "trust task failed with an internal error");
-            RejectReason::InternalError {
-                reason: OPAQUE_INTERNAL_ERROR.to_string(),
-            }
-        }
+        // `reject_with` logs the cause under the error document's id and puts
+        // only that id and the opaque sentence on the wire.
+        other => RejectReason::InternalError {
+            reason: other.to_string(),
+        },
     };
     reject_with(doc, reason)
 }
@@ -290,15 +289,41 @@ fn bound_details(details: Option<Value>) -> Option<Value> {
 pub fn reject_with<P>(doc: &TrustTask<P>, reason: RejectReason) -> TrustTaskOutcome {
     // Bound `details` here: this is the funnel every `RejectReason`-shaped
     // refusal passes through.
+    let error_id = format!("urn:uuid:{}", Uuid::new_v4());
     let reason = match reason {
         RejectReason::TaskFailed { reason, details } => RejectReason::TaskFailed {
             reason,
             details: bound_details(details),
         },
+        // Framework 0.5.0, *What a `message` May Not Say*: an `internalError`
+        // MUST NOT reveal consumer-internal state. Whatever a handler wrote —
+        // a store error, a serde error naming a struct, a signing cause chain
+        // — goes to the operator's log under the error document's own id,
+        // which is also the correlation id the producer is told to quote.
+        RejectReason::InternalError { reason } => {
+            if reason != OPAQUE_INTERNAL_ERROR {
+                tracing::error!(
+                    correlation_id = %error_id,
+                    task = %doc.type_uri,
+                    cause = %reason,
+                    "trust task failed with an internal error"
+                );
+            }
+            RejectReason::InternalError {
+                reason: opaque_internal_reason(&error_id),
+            }
+        }
         other => other,
     };
-    let routed = doc.reject_with(format!("urn:uuid:{}", Uuid::new_v4()), reason);
+    let routed = doc.reject_with(error_id, reason);
     error_response(routed)
+}
+
+/// What an `internalError` says on the wire: [`OPAQUE_INTERNAL_ERROR`] and the
+/// correlation id the cause was logged under.
+#[must_use]
+pub fn opaque_internal_reason(correlation_id: &str) -> String {
+    format!("{OPAQUE_INTERNAL_ERROR} (correlation id {correlation_id})")
 }
 
 /// Refuse with an explicit [`TrustTaskCode`] and a `details` annex.
@@ -372,12 +397,35 @@ pub fn framework_error_type_uri() -> TypeUri {
 
 /// A framework error document for a body that did not parse as a Trust Task.
 /// Unrouted: the producer correlates on the response `id`.
+///
+/// This path runs before authentication, so whoever sent the body may be
+/// anyone (VTI-B103). The parser's verdict is kept — keyring VTI-09 requires
+/// the refusal to name what is missing (`missing field `id``), as the VTC's
+/// does — but without its position, bounded to [`MAX_PARSE_REASON_CHARS`] and
+/// with control characters escaped, so a crafted body can neither grow the
+/// refusal nor smuggle line breaks or terminal escapes into whatever renders
+/// it. The full parser text is logged at debug under a correlation id the
+/// producer is given.
 pub fn body_parse_error_response(reason: &str) -> TrustTaskOutcome {
+    let correlation_id = format!("urn:uuid:{}", Uuid::new_v4());
+    tracing::debug!(%correlation_id, parser = %reason, "{BODY_PARSE_ERROR}");
+    let verdict = reason
+        .rsplit_once(" at line ")
+        .map_or(reason, |(head, _)| head);
     let reject = RejectReason::MalformedRequest {
-        reason: format!("body did not parse as a Trust Task document: {reason}"),
+        reason: format!(
+            "{BODY_PARSE_ERROR}: {} (correlation id {correlation_id})",
+            vti_common::error::quote_untrusted(verdict, MAX_PARSE_REASON_CHARS)
+        ),
     };
     unrouted_error_response(reject.into())
 }
+
+/// What a body that is not a Trust Task document is told, before the verdict.
+pub const BODY_PARSE_ERROR: &str = "body did not parse as a Trust Task document";
+
+/// Longest parser verdict a body-parse refusal carries, in characters.
+pub const MAX_PARSE_REASON_CHARS: usize = 160;
 
 /// A refusal of a body that was never parsed into a document — so there is no
 /// issuer to name, no thread and no ceremony to carry forward.
@@ -483,6 +531,57 @@ mod tests {
         let body = String::from_utf8(out.body).expect("the reject body is UTF-8");
         assert!(!body.contains("keyring backend"), "{body}");
         assert!(body.contains(OPAQUE_INTERNAL_ERROR), "{body}");
+    }
+
+    /// VTI-B113 and kin: an `internalError` a handler builds by hand, with a
+    /// store error in its reason, leaves through the same funnel — the cause
+    /// stays in the log and the producer gets the opaque sentence and the
+    /// correlation id, which is the error document's own `id`.
+    #[test]
+    fn a_hand_built_internal_error_is_made_opaque_with_a_correlation_id() {
+        let cause = "step-up lookup: store error: io error at /var/lib/vta/fjall";
+        let out = reject_with(
+            &doc(),
+            RejectReason::InternalError {
+                reason: cause.into(),
+            },
+        );
+        let body: Value = serde_json::from_slice(&out.body).expect("error doc");
+        let text = body.to_string();
+        assert!(
+            !text.contains("fjall") && !text.contains("step-up lookup"),
+            "{text}"
+        );
+        let id = body["id"].as_str().expect("id");
+        let message = body["payload"]["message"].as_str().expect("message");
+        assert!(message.ends_with(&opaque_internal_reason(id)), "{message}");
+    }
+
+    /// VTI-B103: a body that does not parse is refused with the parser's
+    /// verdict only — no position, bounded, control characters escaped.
+    #[test]
+    fn a_body_parse_error_is_bounded_and_carries_no_position() {
+        let out = body_parse_error_response("missing field `id` at line 1 column 23");
+        let text = String::from_utf8(out.body).expect("utf-8");
+        assert!(text.contains("missing field `id`"), "{text}");
+        assert!(!text.contains("column 23"), "{text}");
+        assert!(text.contains("correlation id urn:uuid:"), "{text}");
+
+        let crafted = format!(
+            "invalid type: string \"a\r\nforged\u{1b}[2J{}\"",
+            "x".repeat(10_000)
+        );
+        let out = body_parse_error_response(&crafted);
+        let doc: Value = serde_json::from_slice(&out.body).expect("error doc");
+        let message = doc["payload"]["message"].as_str().expect("message");
+        assert!(
+            !message.contains('\r') && !message.contains('\n') && !message.contains('\u{1b}'),
+            "{message}"
+        );
+        assert!(
+            message.chars().count() < MAX_PARSE_REASON_CHARS + 200,
+            "{message}"
+        );
     }
 
     /// The caller-visible outcomes carry the marker a client reads back into a

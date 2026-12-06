@@ -2526,8 +2526,11 @@ pub(super) async fn handle_claim_types_list(
     // resolves from the core table exactly as it would have with no file, and
     // the operator's intended tightening is quietly not in force. A log line is
     // where that goes to be missed — this is where a person is looking.
-    let rejected = vta_persona::claim_types::rejected_extensions();
-    let file_error = vta_persona::claim_types::extension_file_error();
+    //
+    // Only to a super-admin: the report is about this deployment's operator
+    // configuration (the rejected tokens and why, and the file's failure),
+    // and `Reach::Any` admits every authenticated caller (VTI-B106). Everyone
+    // else gets the vocabulary, which is what the task is for.
     let mut body = json!({
         "registryVersion": l.registry_version,
         "entries": l.entries.iter().map(|r| {
@@ -2542,25 +2545,45 @@ pub(super) async fn handle_claim_types_list(
             "mask": l.strictness.mask.iter().map(|v| wire_name(*v)).collect::<Vec<_>>(),
         },
     });
-    if !rejected.is_empty() || file_error.is_some() {
-        let mut report = serde_json::Map::new();
-        if !rejected.is_empty() {
-            report.insert(
-                "rejected".into(),
-                json!(
-                    rejected
-                        .iter()
-                        .map(|r| json!({ "type": r.token, "reason": r.why }))
-                        .collect::<Vec<_>>()
-                ),
-            );
-        }
-        if let Some(e) = file_error {
-            report.insert("fileError".into(), json!(e));
-        }
+    if let Some(report) = claim_types_operator_report(
+        auth.is_super_admin(),
+        vta_persona::claim_types::rejected_extensions(),
+        vta_persona::claim_types::extension_file_error(),
+    ) {
         body["ext"] = json!({ "org.openvtc.claim-types": report });
     }
     success_response(&doc, body)
+}
+
+/// The `ext` report of rows this deployment declared and the agent refused,
+/// and of the extension file's own failure — `None` when there is nothing to
+/// report **or the caller is not a super-admin**. The report is about operator
+/// configuration, and `persona/claim-types/list` admits every authenticated
+/// caller (VTI-B106).
+fn claim_types_operator_report(
+    operator: bool,
+    rejected: &[vta_persona::claim_types::RejectedEntry],
+    file_error: Option<&str>,
+) -> Option<Value> {
+    if !operator || (rejected.is_empty() && file_error.is_none()) {
+        return None;
+    }
+    let mut report = serde_json::Map::new();
+    if !rejected.is_empty() {
+        report.insert(
+            "rejected".into(),
+            json!(
+                rejected
+                    .iter()
+                    .map(|r| json!({ "type": r.token, "reason": r.why }))
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    if let Some(e) = file_error {
+        report.insert("fileError".into(), json!(e));
+    }
+    Some(Value::Object(report))
 }
 
 // ─── Context-local surface ───────────────────────────────────────────────
@@ -4065,6 +4088,22 @@ pub(super) async fn handle_contact_lists_delete(
 mod tests {
     use super::*;
     use vti_common::acl::Role;
+
+    /// VTI-B106: the operator-configuration report — refused tokens, and the
+    /// extension file's failure — goes to a super-admin only.
+    #[test]
+    fn the_claim_type_operator_report_is_for_super_admins_only() {
+        let rejected = [vta_persona::claim_types::RejectedEntry {
+            token: "internal.payroll-id".into(),
+            why: "loosens a core axis".into(),
+        }];
+        let file_error = Some("the file VTA_CLAIM_TYPE_EXTENSIONS names: denied");
+        assert!(claim_types_operator_report(false, &rejected, file_error).is_none());
+        let report = claim_types_operator_report(true, &rejected, file_error).expect("report");
+        assert_eq!(report["rejected"][0]["type"], "internal.payroll-id");
+        assert!(report["fileError"].is_string());
+        assert!(claim_types_operator_report(true, &[], None).is_none());
+    }
 
     fn claims(role: Role, contexts: &[&str]) -> AuthClaims {
         AuthClaims {

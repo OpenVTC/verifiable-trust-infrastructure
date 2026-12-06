@@ -1706,7 +1706,9 @@ fn install_claim_type_extensions() {
                 "{CLAIM_TYPE_EXTENSIONS_ENV} names a file that cannot be read — this deployment's own \
                  claim types are NOT in force"
             );
-            vta_persona::claim_types::note_extension_file_error(format!("{path}: {e}"));
+            vta_persona::claim_types::note_extension_file_error(format!(
+                "the file {CLAIM_TYPE_EXTENSIONS_ENV} names: {e}"
+            ));
             return;
         }
     };
@@ -1719,7 +1721,9 @@ fn install_claim_type_extensions() {
                 "claim-type extension file could not be read as a table — this deployment's own \
                  claim types are NOT in force"
             );
-            vta_persona::claim_types::note_extension_file_error(format!("{path}: {e}"));
+            vta_persona::claim_types::note_extension_file_error(format!(
+                "the file {CLAIM_TYPE_EXTENSIONS_ENV} names: {e}"
+            ));
             return;
         }
     };

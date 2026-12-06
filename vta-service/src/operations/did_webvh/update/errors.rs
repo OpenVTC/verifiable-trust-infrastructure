@@ -142,14 +142,29 @@ impl UpdateDidWebvhError {
     }
 }
 
+/// What every "no such DID" and "not a DID you can reach" says on the wire,
+/// so the two cannot be told apart (CWE-204).
+pub const DID_NOT_REACHABLE: &str =
+    "no DID by that identifier is held in a context this caller can reach";
+
+/// Longest library rejection text forwarded to the caller, in characters.
+pub(crate) const MAX_REJECTION_CHARS: usize = 512;
+
 impl From<UpdateDidWebvhError> for AppError {
     fn from(err: UpdateDidWebvhError) -> Self {
         match err {
             // Both NotFound and Forbidden map to NotFound at the wire
             // boundary so an admin of context A can't probe whether a
             // DID exists in context B.
+            //
+            // The *message* is uniform too: the variants' own text names the
+            // context a DID lives in ("not an admin of context `payroll`") or
+            // differs between "absent" and "not yours", either of which would
+            // rebuild the oracle the status collapse removes. The detail goes
+            // to the log.
             UpdateDidWebvhError::NotFound(msg) | UpdateDidWebvhError::Forbidden(msg) => {
-                AppError::NotFound(msg)
+                tracing::debug!(detail = %msg, "webvh DID not reachable by this caller");
+                AppError::NotFound(DID_NOT_REACHABLE.into())
             }
             UpdateDidWebvhError::Conflict(msg) => AppError::Conflict(msg),
             UpdateDidWebvhError::InvalidDocument(msg)
@@ -169,9 +184,12 @@ impl From<UpdateDidWebvhError> for AppError {
             // refused their update and not just its complaint. The wording
             // mirrors the variant's `#[error]` attribute above, and the
             // `rejected_carries_the_reason_to_the_caller` test pins it.
-            UpdateDidWebvhError::Rejected(msg) => {
-                AppError::Validation(format!("webvh rejected this update: {msg}"))
-            }
+            // Bounded and control-escaped: the library's text is not ours,
+            // and nothing else caps how much of it reaches the caller.
+            UpdateDidWebvhError::Rejected(msg) => AppError::Validation(format!(
+                "webvh rejected this update: {}",
+                vti_common::error::quote_untrusted(&msg, MAX_REJECTION_CHARS)
+            )),
             // The transports' own refusal, passed through so the caller learns
             // both protocol sets and the SDK recovers its typed variant.
             UpdateDidWebvhError::NoMatchingProtocol { refusal, .. } => {

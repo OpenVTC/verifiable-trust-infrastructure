@@ -644,11 +644,17 @@ pub async fn receive(
              this format-agnostic entry point cannot supply"
                 .to_string(),
         )),
+        // The tag is the sender's: bounded and control-escaped before it is
+        // reflected, so it cannot forge a log line or grow the message.
         CredentialFormat::Other(tag) => Err(AppError::Validation(format!(
-            "unsupported credential format `{tag}`"
+            "unsupported credential format `{}`",
+            vti_common::error::quote_untrusted(tag, MAX_FORMAT_TAG_CHARS)
         ))),
     }
 }
+
+/// Longest sender-supplied format tag an error reflects, in characters.
+const MAX_FORMAT_TAG_CHARS: usize = 64;
 
 /// True iff `now` lies within a W3C VC 2.0 `validFrom`/`validUntil` window.
 /// Either bound may be absent; a malformed RFC-3339 bound is a hard error
@@ -1370,6 +1376,38 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+    }
+
+    /// VTI-B116: a sender's unknown format tag is reflected bounded and with
+    /// its control characters escaped.
+    #[tokio::test]
+    async fn an_unknown_format_tag_is_reflected_safely() {
+        let (_dir, _store, vault) = fresh_vault();
+        let tag = format!(
+            "evil\r\n2026-12-05 INFO forged\u{1b}[2J{}",
+            "x".repeat(4096)
+        );
+        let err = receive(
+            &vault,
+            "c1",
+            &CredentialFormat::Other(tag),
+            b"{}",
+            IssuerKey::None,
+            None,
+            Utc::now(),
+        )
+        .await
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+        assert!(
+            !message.contains('\r') && !message.contains('\n') && !message.contains('\u{1b}'),
+            "{message}"
+        );
+        assert!(
+            message.chars().count() < MAX_FORMAT_TAG_CHARS + 64,
+            "{message}"
+        );
     }
 
     #[tokio::test]

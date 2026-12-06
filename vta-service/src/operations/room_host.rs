@@ -124,11 +124,19 @@ pub fn read_reply_typed(doc: &Value, expected: &str, host: &str) -> Result<Value
         });
     }
 
-    Err(RoomTaskError::Unknown(AppError::Internal(format!(
-        "room host `{host}` answered `{doc_type}` where `{expected}` was expected; a reply that \
-         threads to our request but answers a different task is a contract break rather than a \
-         task failure"
-    ))))
+    // `doc_type` is the host's to choose: it goes to the log, bounded and
+    // escaped, under a correlation id — never into the caller's refusal
+    // (VTI-B094).
+    Err(RoomTaskError::Unknown(
+        vti_common::error::internal_with_correlation(
+            &format!(
+                "room host `{host}` answered a different task than `{expected}`; a reply that \
+                 threads to our request but answers a different task is a contract break \
+                 rather than a task failure"
+            ),
+            vti_common::error::quote_untrusted(doc_type, vti_common::error::MAX_REFLECTED_CHARS),
+        ),
+    ))
 }
 
 /// Room tasks that CHANGE a room, as opposed to reading one.
@@ -277,19 +285,14 @@ pub async fn send_room_task_typed(
     )
     .await
     .map_err(|e| {
-        // The cause, not just "signing failed" — every refusal worth acting on
-        // (an unknown key, a context the caller may not reach, a policy limit
-        // spent) lives in the source chain and `DataIntegrityError` renders
-        // only its own outer message.
-        let mut cause = String::new();
-        let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&e);
-        while let Some(inner) = src {
-            cause = format!("{cause}: {inner}");
-            src = inner.source();
-        }
-        RoomTaskError::Unknown(AppError::Internal(format!(
-            "sign the request to room host `{host}`: {e}{cause}"
-        )))
+        // Every refusal worth acting on (an unknown key, a context the caller
+        // may not reach, a policy limit spent) lives in the source chain, which
+        // `DataIntegrityError` does not render. The chain goes to the log under
+        // a correlation id the caller is given, not onto the wire (VTI-B094).
+        RoomTaskError::Unknown(vti_common::error::internal_with_correlation(
+            &format!("sign the request to room host `{host}` failed"),
+            vti_common::error::error_chain(&e),
+        ))
     })?;
     document["proof"] = serde_json::to_value(proof).map_err(|e| {
         RoomTaskError::Unknown(AppError::Internal(format!("serialise the proof: {e}")))
