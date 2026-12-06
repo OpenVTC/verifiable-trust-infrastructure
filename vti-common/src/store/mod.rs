@@ -809,11 +809,12 @@ impl KeyspaceHandle {
     /// check for a readiness probe (`vti_common::health`), never an fsync
     /// and never a write of its own.
     ///
-    /// - **Local**: the database root still holds fjall's version marker
-    ///   (a deleted or unmounted data directory goes unnoticed by an open
-    ///   database until its next flush), and the journal accepts a flush to
-    ///   OS buffers, which fails once fjall has poisoned the database after
-    ///   an I/O error.
+    /// - **Local**: the journal accepts a flush to OS buffers, which fails
+    ///   with `fjall::Error::Poisoned` once fjall has poisoned the database
+    ///   after an I/O error (checked first, so that answer is never masked),
+    ///   and the database root still holds fjall's version marker (a deleted
+    ///   or unmounted data directory goes unnoticed by an open database until
+    ///   its next flush).
     /// - **Vsock**: one read round trip through the parent's storage proxy.
     pub async fn probe(&self) -> Result<(), AppError> {
         match self {
@@ -1559,13 +1560,18 @@ impl LocalKeyspaceHandle {
         let db = self.db.clone();
         let data_dir = self.data_dir.clone();
         tokio::task::spawn_blocking(move || {
+            // The journal first: a poisoned database answers `Poisoned`
+            // here whatever became of its directory, and that is the one
+            // failure a restart cures (`vti_common::health` turns it into
+            // a failed liveness probe). Checked second, a deleted directory
+            // would mask it.
+            db.persist(PersistMode::Buffer)?;
             if !local_store_exists(&data_dir) {
                 return Err(AppError::Internal(format!(
                     "store directory {} no longer holds the database",
                     data_dir.display()
                 )));
             }
-            db.persist(PersistMode::Buffer)?;
             Ok(())
         })
         .await

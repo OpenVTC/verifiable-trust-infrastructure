@@ -514,8 +514,8 @@ async fn health_returns_ok_without_auth() {
     assert_eq!(body["status"], "ok");
 }
 
-/// The orchestrator probes answer without auth: `/livez` always, `/readyz`
-/// over a working store. The store-gone case is `vti_common::health`'s.
+/// The orchestrator probes answer without auth over a working store. The
+/// store-gone and poisoned cases are `vti_common::health`'s.
 #[tokio::test]
 async fn livez_and_readyz_answer_without_auth() {
     let (app, _ctx) = TestApp::new().await;
