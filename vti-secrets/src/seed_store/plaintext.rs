@@ -108,12 +108,23 @@ impl super::SeedStore for PlaintextSeedStore {
             Ok(())
         })
     }
+
+    fn holds_secret_in_cleartext(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::SeedStore;
     use super::*;
+
+    /// A service deriving its storage key from this secret warns on it.
+    #[test]
+    fn reports_that_it_holds_the_secret_in_cleartext() {
+        let store = PlaintextSeedStore::new(std::path::Path::new("/nonexistent"));
+        assert!(store.holds_secret_in_cleartext());
+    }
 
     /// Pin the owner-only file-mode invariant on Unix. A misconfigured
     /// dev VM with the plaintext backend (banner notwithstanding) is

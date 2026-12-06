@@ -742,6 +742,9 @@ pub async fn run(
         audit_key_ks.clone(),
     )
     .await?;
+    if let Some(warning) = cleartext_storage_key_warning(storage_key.is_some(), &*secret_store) {
+        warn!("{warning}");
+    }
 
     // The did:scid identities verified here before resolve by their bare DID
     // again, from the sources recorded when they were (VTI-KEY-162).
@@ -806,13 +809,22 @@ pub async fn run(
     if let Some(swiyu) = &config.oid4vp.swiyu_trust {
         swiyu.check().map_err(AppError::Config)?;
     }
-    let (install_ks, passkey_ks, audit_key_ks) = match storage_key {
+    // The outbox (VTI-B146) holds pending delivery payloads — DIDComm and TSP
+    // messages to members, Trust Task pushes — until the mediator confirms
+    // them, so it is encrypted like the other stores that hold content. Unlike
+    // the push records it predates encryption, so a store written by an older
+    // binary carries plaintext rows: they are converted in place, once, before
+    // the encrypted handle is built (an encrypted read of a plaintext row
+    // fails closed by design).
+    let (install_ks, passkey_ks, audit_key_ks, outbox_ks) = match storage_key {
         Some(key) => {
             let n_install = install_ks.migrate_to_encrypted(key).await?;
             let n_passkey = passkey_ks.migrate_to_encrypted(key).await?;
-            if n_install > 0 || n_passkey > 0 {
+            let (outbox_ks, n_outbox) = encrypt_outbox_at_rest(outbox_ks, key).await?;
+            if n_install > 0 || n_passkey > 0 || n_outbox > 0 {
                 info!(
-                    "encrypted {n_install} legacy install + {n_passkey} legacy passkey row(s) at rest"
+                    "encrypted {n_install} legacy install + {n_passkey} legacy passkey + \
+                     {n_outbox} legacy outbox row(s) at rest"
                 );
             }
             // `audit_key`'s on-disk rows were already migrated inside
@@ -822,9 +834,13 @@ pub async fn run(
                 install_ks.with_encryption(key),
                 passkey_ks.with_encryption(key),
                 audit_key_ks.with_encryption(key),
+                outbox_ks,
             )
         }
-        None => (install_ks, passkey_ks, audit_key_ks),
+        // Pre-setup only (no `vtc_did`, so no key material yet): nothing is
+        // sent, so the outbox is empty. The first boot after setup migrates
+        // whatever is there.
+        None => (install_ks, passkey_ks, audit_key_ks, outbox_ks),
     };
     let install_store = InstallTokenStore::new(install_ks.clone());
 
@@ -2579,10 +2595,21 @@ async fn init_auth(
     // and a stored root once the signing key can rotate, so a rotation does not
     // strand what is encrypted. Domain-separated from the install-token
     // (`vtc-install-jwt-key/v2`) and audit (`vtc-audit-key/v2`) derivations by
-    // its info string, so the same IKM yields three independent keys. `None`
-    // only on the (practically impossible) HKDF-expand failure, in which case
-    // keyspaces stay plaintext rather than the daemon refusing to boot.
-    let storage_key: Option<[u8; 32]> = derive_storage_key(&*derivation_root);
+    // its info string, so the same IKM yields three independent keys.
+    //
+    // The key is never random and never stored: it is re-derived from the
+    // bundle in the secret store at every boot, so a restart cannot orphan
+    // what it encrypted. A derivation failure (practically impossible for a
+    // 32-byte HKDF output) fails the boot rather than serving secret keyspaces
+    // in the clear (SEC-4254, VTI-B146).
+    let storage_key: Option<[u8; 32]> =
+        Some(derive_storage_key(&*derivation_root).ok_or_else(|| {
+            AppError::Internal(
+                "failed to derive the at-rest storage-encryption key; refusing to boot with \
+                 secret keyspaces unencrypted"
+                    .into(),
+            )
+        })?);
 
     // M2.9 credential signer — wraps the same 32-byte Ed25519
     // seed in a [`LocalSigner`] handle so VMC / VAC / status-list
@@ -2882,6 +2909,49 @@ pub(crate) async fn offline_storage_key(config: &AppConfig) -> Result<[u8; 32], 
     let own = crate::setup::bundle::own_key_material(vtc_did, &stored).map_err(AppError::Config)?;
     derive_storage_key(&*own.derivation_root)
         .ok_or_else(|| AppError::Internal("storage-key derivation failed".into()))
+}
+
+/// Convert the outbox's legacy plaintext rows to the `VAE1` format in place,
+/// then return the encrypted handle the daemon uses, and how many rows were
+/// converted (VTI-B146).
+///
+/// Idempotent and crash-safe (rows already encrypted are skipped), so it is
+/// one scan and no writes on every boot after the first. It must run on the
+/// bare handle: an encrypted handle refuses to read a plaintext row.
+pub(crate) async fn encrypt_outbox_at_rest(
+    outbox_ks: KeyspaceHandle,
+    key: [u8; 32],
+) -> Result<(KeyspaceHandle, usize), AppError> {
+    let migrated = outbox_ks.migrate_to_encrypted(key).await?;
+    Ok((outbox_ks.with_encryption(key), migrated))
+}
+
+/// The boot warning for a VTC whose at-rest storage key is only as safe as a
+/// cleartext file, or `None` when there is nothing to warn about.
+///
+/// The storage key is HKDF-derived from the key bundle in the secret store, so
+/// it is exactly as protected as that bundle. On the `plaintext` file or the
+/// inline `config` backend anyone who can read that one file can re-derive the
+/// key and decrypt every encrypted keyspace — the outbox, push records, OID4VP
+/// keys, passkey and install state. Logged at every boot until the bundle is
+/// moved. Moving it does not change the key (it is derived from the bundle,
+/// not from the backend), so nothing has to be re-encrypted.
+pub(crate) fn cleartext_storage_key_warning(
+    has_storage_key: bool,
+    secret_store: &dyn SecretStore,
+) -> Option<&'static str> {
+    (has_storage_key && secret_store.holds_secret_in_cleartext()).then_some(
+        "SECURITY: the at-rest storage-encryption key is derived from a VTC key bundle held in \
+         CLEARTEXT ([secrets] backend = \"plaintext\" or \"config\"). Anyone who can read that \
+         file or config.toml can re-derive the key and decrypt the encrypted keyspaces (outbox, \
+         member pushes, OpenID4VP keys, passkeys, install tokens), so at-rest encryption gives \
+         no protection against them. To fix it: write the same bundle into a protected backend \
+         (`keyring`, `encrypted-file`, `aws`, `gcp`, `azure`, `vault` or `k8s`), set [secrets] \
+         backend accordingly, then delete secret.plaintext or the [secrets] secret line. The \
+         storage key is derived from the bundle, not the backend, so existing data stays \
+         readable. See docs/03-vtc/non-interactive-setup.md, \"Choosing a secret-store \
+         backend\".",
+    )
 }
 
 pub(crate) fn derive_storage_key(root: &[u8]) -> Option<[u8; 32]> {
@@ -3380,4 +3450,188 @@ pub fn load_x509_trust_anchors(
         info!(file = %path.display(), certificates = added, "X.509 issuer trust anchors loaded");
     }
     Ok(anchors)
+}
+
+#[cfg(test)]
+mod outbox_at_rest_tests {
+    //! VTI-B146: the VTC outbox holds pending delivery payloads, so it is
+    //! encrypted under the storage key, a store written by an older binary is
+    //! converted on boot, and the key survives a restart.
+    use super::*;
+    use crate::keys::seed_store::PlaintextSecretStore;
+    use affinidi_messaging_delivery::{OutboxEntry, OutboxStore};
+    use std::future::Future;
+    use std::pin::Pin;
+    use vti_common::config::StoreConfig;
+    use vti_common::outbox_store::VtiOutboxStore;
+    use vti_common::store::Store;
+
+    /// A payload distinctive enough to find in the raw bytes on disk.
+    const PAYLOAD: &[u8] = b"PENDING-DELIVERY-PAYLOAD-FOR-BOB";
+    const ROOT: [u8; 32] = [7u8; 32];
+
+    fn open(dir: &std::path::Path) -> Store {
+        Store::open(&StoreConfig {
+            data_dir: dir.to_path_buf(),
+        })
+        .unwrap()
+    }
+
+    fn entry(key: &str) -> OutboxEntry {
+        OutboxEntry::new(key, "did:example:bob", PAYLOAD.to_vec(), 1_000, 61_000)
+    }
+
+    fn key() -> [u8; 32] {
+        derive_storage_key(&ROOT).expect("derive")
+    }
+
+    /// Every row on disk, raw: no payload in the clear, every value `VAE1`.
+    async fn assert_nothing_in_the_clear(store: &Store) {
+        let rows = store
+            .keyspace(keyspaces::OUTBOX)
+            .unwrap()
+            .prefix_iter_raw(Vec::<u8>::new())
+            .await
+            .unwrap();
+        assert!(!rows.is_empty(), "the test wrote rows");
+        for (k, v) in rows {
+            assert!(
+                v.starts_with(b"VAE1"),
+                "row {:?} is not encrypted at rest",
+                String::from_utf8_lossy(&k)
+            );
+            assert!(
+                !v.windows(PAYLOAD.len()).any(|w| w == PAYLOAD),
+                "payload readable on disk"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_entry_round_trips_and_is_encrypted_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let (ks, migrated) =
+            encrypt_outbox_at_rest(store.keyspace(keyspaces::OUTBOX).unwrap(), key())
+                .await
+                .unwrap();
+        assert_eq!(migrated, 0, "an empty outbox has nothing to convert");
+        let outbox = VtiOutboxStore::new(ks);
+        outbox.put(entry("k1")).await.unwrap();
+
+        let got = outbox.get("k1").await.unwrap().unwrap();
+        assert_eq!(got.packed, PAYLOAD);
+        assert_eq!(got.dest_did, "did:example:bob");
+        assert_nothing_in_the_clear(&store).await;
+    }
+
+    #[tokio::test]
+    async fn a_plaintext_outbox_from_an_older_binary_is_converted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        // What an older binary wrote: the bare handle.
+        let legacy = VtiOutboxStore::new(store.keyspace(keyspaces::OUTBOX).unwrap());
+        legacy.put(entry("queued-before-upgrade")).await.unwrap();
+        legacy.put(entry("second")).await.unwrap();
+
+        let (ks, migrated) =
+            encrypt_outbox_at_rest(store.keyspace(keyspaces::OUTBOX).unwrap(), key())
+                .await
+                .unwrap();
+        assert!(migrated >= 2, "both entries converted, got {migrated}");
+        assert_nothing_in_the_clear(&store).await;
+
+        let outbox = VtiOutboxStore::new(ks);
+        let got = outbox.get("queued-before-upgrade").await.unwrap().unwrap();
+        assert_eq!(got.packed, PAYLOAD, "queued work survives the upgrade");
+        assert_eq!(outbox.due(5_000).await.unwrap().len(), 2);
+
+        // The next boot finds nothing left to convert.
+        let (_, again) = encrypt_outbox_at_rest(store.keyspace(keyspaces::OUTBOX).unwrap(), key())
+            .await
+            .unwrap();
+        assert_eq!(again, 0);
+    }
+
+    #[tokio::test]
+    async fn the_key_is_rederived_across_a_restart_and_the_outbox_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = open(dir.path());
+            let (ks, _) = encrypt_outbox_at_rest(store.keyspace(keyspaces::OUTBOX).unwrap(), key())
+                .await
+                .unwrap();
+            VtiOutboxStore::new(ks)
+                .put(entry("persisted"))
+                .await
+                .unwrap();
+            store.persist().await.unwrap();
+        }
+        // A fresh process: the key comes from the same bundle, not from memory.
+        let store = open(dir.path());
+        let rederived = derive_storage_key(&ROOT).expect("derive");
+        assert_eq!(rederived, key(), "the storage key is deterministic");
+        let (ks, migrated) =
+            encrypt_outbox_at_rest(store.keyspace(keyspaces::OUTBOX).unwrap(), rederived)
+                .await
+                .unwrap();
+        assert_eq!(migrated, 0);
+        let got = VtiOutboxStore::new(ks).get("persisted").await.unwrap();
+        assert_eq!(got.unwrap().packed, PAYLOAD);
+    }
+
+    #[tokio::test]
+    async fn a_different_key_cannot_read_the_outbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let (ks, _) = encrypt_outbox_at_rest(store.keyspace(keyspaces::OUTBOX).unwrap(), key())
+            .await
+            .unwrap();
+        VtiOutboxStore::new(ks).put(entry("k1")).await.unwrap();
+
+        let other = derive_storage_key(&[8u8; 32]).expect("derive");
+        assert_ne!(other, key());
+        let wrong = VtiOutboxStore::new(
+            store
+                .keyspace(keyspaces::OUTBOX)
+                .unwrap()
+                .with_encryption(other),
+        );
+        assert!(
+            wrong.get("k1").await.is_err(),
+            "a wrong key must fail authentication, not return data"
+        );
+    }
+
+    /// A protected backend (keyring, cloud, encrypted file) in miniature.
+    struct ProtectedStore;
+    impl SecretStore for ProtectedStore {
+        fn get(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, AppError>> + Send + '_>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn set(&self, _: &[u8]) -> Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn a_cleartext_backend_gets_the_loud_storage_key_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let plaintext = PlaintextSecretStore::new(dir.path());
+        let warning = cleartext_storage_key_warning(true, &plaintext).expect("must warn");
+        assert!(warning.starts_with("SECURITY:"));
+        assert!(warning.contains("at-rest storage-encryption key"));
+        assert!(warning.contains("keyring"), "names where to move it");
+
+        assert!(
+            cleartext_storage_key_warning(true, &ProtectedStore).is_none(),
+            "a protected backend is not warned about"
+        );
+        assert!(
+            cleartext_storage_key_warning(false, &plaintext).is_none(),
+            "pre-setup there is no storage key to warn about"
+        );
+    }
 }

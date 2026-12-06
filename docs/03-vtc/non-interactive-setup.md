@@ -203,6 +203,19 @@ A backend selected on a binary built without its feature is a hard config
 error — never a silent fall-through to keyring/plaintext. (TEE-KMS is
 intentionally not a VTC backend; only the VTA runs in a TEE.)
 
+The backend also protects the **at-rest storage key**. The VTC derives it at
+every boot (HKDF-SHA256) from the key bundle in the secret store — it is never
+random and never written anywhere — and encrypts the keyspaces that hold
+secrets or content with it (AES-256-GCM, bound to each row's location): the
+delivery outbox, member pushes, notifications, OpenID4VP keys and sessions,
+passkeys, install tokens and the audit key. A store written by an older binary
+is converted in place on the first boot. With `plaintext` or `config` anyone
+who can read that one file can re-derive the key, so the daemon logs a
+`SECURITY:` warning at every boot. To clear it, write the same bundle into a
+protected backend, point `[secrets] backend` at it and delete
+`secret.plaintext` (or the `secret` line). The key is derived from the bundle,
+not the backend, so the existing store stays readable.
+
 `[secrets]` is flat here (e.g. `vault_addr`, `k8s_secret_name`), matching
 the runtime `config.toml` — the same table setup writes and the daemon
 reads back at boot. The one sub-table is `[secrets.encrypted_file]`:
