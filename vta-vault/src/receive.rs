@@ -1168,6 +1168,23 @@ mod tests {
                 .map(|(_, k)| k.clone())
                 .ok_or_else(|| DataIntegrityError::Resolver(format!("unknown method {vm}")))
         }
+
+        async fn published_key_types(
+            &self,
+            did: &str,
+            _purpose: ProofPurpose,
+        ) -> Result<
+            Vec<affinidi_secrets_resolver::secrets::KeyType>,
+            affinidi_data_integrity::DataIntegrityError,
+        > {
+            let mut out = Vec::new();
+            for (id, key) in self.0.iter().map(|(id, k)| (id, k)) {
+                if id.split('#').next() == Some(did) && !out.contains(&key.key_type) {
+                    out.push(key.key_type);
+                }
+            }
+            Ok(out)
+        }
     }
 
     fn di_vc_doc(valid_until: Option<&str>) -> Value {

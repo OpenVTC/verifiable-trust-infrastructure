@@ -1108,6 +1108,18 @@ mod tests {
                 bytes,
             ))
         }
+
+        async fn published_key_types(
+            &self,
+            _did: &str,
+            _purpose: vti_common::auth::ProofPurpose,
+        ) -> Result<
+            Vec<affinidi_secrets_resolver::secrets::KeyType>,
+            affinidi_data_integrity::DataIntegrityError,
+        > {
+            // One key per identity here: nothing for VTI-KEY-222 to require.
+            Ok(Vec::new())
+        }
     }
 
     /// In-memory status-list stub. Tests seed bits per URL.

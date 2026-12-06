@@ -247,6 +247,23 @@ mod tests {
                 Err(DataIntegrityError::Resolver(format!("{vm} not listed")))
             }
         }
+
+        async fn published_key_types(
+            &self,
+            did: &str,
+            _purpose: ProofPurpose,
+        ) -> Result<
+            Vec<affinidi_secrets_resolver::secrets::KeyType>,
+            affinidi_data_integrity::DataIntegrityError,
+        > {
+            let mut out = Vec::new();
+            for (id, key) in std::iter::once((&self.0, &self.1)) {
+                if id.split('#').next() == Some(did) && !out.contains(&key.key_type) {
+                    out.push(key.key_type);
+                }
+            }
+            Ok(out)
+        }
     }
 
     struct Issuer {
