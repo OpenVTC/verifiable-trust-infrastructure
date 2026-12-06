@@ -2,7 +2,7 @@
 name = "vti-passkey"
 description = "Shared WebAuthn passkey ceremonies and storage for the VTA and VTC"
 readme = "README.md"
-version = "0.1.1"
+version = "0.2.0"
 edition.workspace = true
 # Published, because `vta-service` and `vtc-service` are and depend on it — and
 # a crate cannot go to crates.io without its whole dependency closure there too.
