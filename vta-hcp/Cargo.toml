@@ -2,7 +2,7 @@
 name = "vta-hcp"
 description = "The VTA's Human Context Protocol provider: grants, tokens, holds, entries and notices, behind vta-service's hcp feature"
 readme = "README.md"
-version = "0.8.0"
+version = "0.9.0"
 edition.workspace = true
 # Published, because `vta-service` is and depends on it (optionally, behind its
 # `hcp` feature) — and a crate cannot go to crates.io without its whole
@@ -26,15 +26,15 @@ vti-specs-hcp = { path = "../vti-specs-hcp", version = "0.5" }
 # maps onto; the spine sends them.
 trust-tasks-rs = { workspace = true }
 # `KeyspaceHandle`, `Store` and `AppError`.
-vti-common = { path = "../vti-common", version = "0.80" }
+vti-common = { path = "../vti-common", version = "0.81" }
 # The keyspace names (`HCP_*`), so no keyspace is named by a literal here.
-vta-keyspaces = { path = "../vta-keyspaces", version = "0.54" }
+vta-keyspaces = { path = "../vta-keyspaces", version = "0.55" }
 # The chained audit sink the `hcp.*` events are written to (hcp.md §7).
 vta-audit = { path = "../vta-audit", version = "0.52" }
 # `AuditLogEntry`, the flat audit row `events::rebuild_index` also reads.
 # `proof-verify`: `trust_task_proof::PurposeVmResolver`, the DID resolution a
 # VC Evidence credential's verification method goes through (HCP 14.6).
-vta-sdk = { path = "../vta-sdk", version = "0.104", features = ["proof-verify"] }
+vta-sdk = { path = "../vta-sdk", version = "0.105", features = ["proof-verify"] }
 # The VC Evidence Profile (HCP 14, `vc_evidence`): `eddsa-rdfc-2022` over the
 # contexts bundled in `affinidi-rdf-encoding` (nothing fetched), the key type
 # check, and the Bitstring Status List decoder. All three are already
@@ -66,7 +66,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 # `store::test_fixture`, which opens a test store from a template.
-vti-common = { path = "../vti-common", version = "0.80", features = ["test-support"] }
+vti-common = { path = "../vti-common", version = "0.81", features = ["test-support"] }
 tempfile = { workspace = true }
 # Captures the abandonment counter in-process for the notice tests; matches the
 # `metrics 0.24` the crate records through.

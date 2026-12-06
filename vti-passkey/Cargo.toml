@@ -2,7 +2,7 @@
 name = "vti-passkey"
 description = "Shared WebAuthn passkey ceremonies and storage for the VTA and VTC"
 readme = "README.md"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 # Published, because `vta-service` and `vtc-service` are and depend on it — and
 # a crate cannot go to crates.io without its whole dependency closure there too.
@@ -27,7 +27,7 @@ repository.workspace = true
 [dependencies]
 # `AppError`, `KeyspaceHandle` / `Batch`, and the `AuthState` trait
 # `PasskeyState` extends.
-vti-common = { path = "../vti-common", version = "0.80" }
+vti-common = { path = "../vti-common", version = "0.81" }
 # The relying party: ceremonies, options, the credential record.
 vti-webauthn = { path = "../vti-webauthn", version = "0.4" }
 url = { workspace = true }

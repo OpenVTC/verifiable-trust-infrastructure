@@ -2,7 +2,7 @@
 name = "vtc-service"
 description = "Service for Verifiable Trust Communities"
 readme = "README.md"
-version = "0.45.0"
+version = "0.46.0"
 edition.workspace = true
 # Published, so an operator can install the VTC with `cargo install
 # vtc-service` (the `vtc` binary), the way `pnm-cli` and `cnm-cli` are installed.
@@ -189,7 +189,7 @@ vti-rooms = { path = "../vti-rooms", version = "0.51" }
 vti-rooms-dtg = { path = "../vti-rooms-dtg", version = "0.53" }
 # The `rooms/*` handlers, shared with room-host behind one `RoomHost` trait (#2575).
 vti-rooms-host = { path = "../vti-rooms-host", version = "0.16" }
-vti-common = { path = "../vti-common", version = "0.80", features = [
+vti-common = { path = "../vti-common", version = "0.81", features = [
   # `setup` gates the shared dialoguer-driven secrets-prompt helper
   # the wizard calls into.
   "setup",
@@ -247,8 +247,8 @@ png = "0.18"
 # Shared secret-store backend implementations (the VTC's `create_secret_store`
 # factory + `*SecretStore` names are a thin facade over these). Per-backend
 # features are activated by this crate's matching features above.
-vti-secrets = { path = "../vti-secrets", version = "0.53" }
-vta-sdk = { path = "../vta-sdk", version = "0.104", features = [
+vti-secrets = { path = "../vti-secrets", version = "0.54" }
+vta-sdk = { path = "../vta-sdk", version = "0.105", features = [
   "didcomm",
   "session",
   "config-session",
@@ -304,7 +304,7 @@ vti-vtn = { path = "../vti-vtn", version = "0.26", features = ["client", "resolv
 # The Trust Task receive pipeline (`crate::trust_tasks`'s spine): size,
 # freshness, recipient, spec policy, proof, sender binding, duplicate-id record,
 # dispatch and signed replies. Shared with the VTN service.
-vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.26" }
+vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.27" }
 # Wallet sign-in (`auth/oob/*`, `crate::trust_tasks::oob_tasks`): the request
 # store, clocks, long poll and check order. Shared with the VTN service.
 vti-oob-server = { path = "../vti-oob-server", version = "0.24" }
