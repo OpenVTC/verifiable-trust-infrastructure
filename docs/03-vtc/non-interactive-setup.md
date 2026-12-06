@@ -205,11 +205,22 @@ intentionally not a VTC backend; only the VTA runs in a TEE.)
 
 The backend also protects the **at-rest storage key**. The VTC derives it at
 every boot (HKDF-SHA256) from the key bundle in the secret store — it is never
-random and never written anywhere — and encrypts the keyspaces that hold
-secrets or content with it (AES-256-GCM, bound to each row's location): the
-delivery outbox, member pushes, notifications, OpenID4VP keys and sessions,
-passkeys, install tokens and the audit key. A store written by an older binary
-is converted in place on the first boot. With `plaintext` or `config` anyone
+random and never written anywhere — and encrypts **every keyspace except
+`config`** with it (AES-256-GCM, bound to each row's location): the ACL,
+members, join requests, relationships and TSP relationship state, sessions,
+passkeys, install tokens, rooms, the directory, elections, the outbox, the audit
+log and its key, and the rest. Values are encrypted; keys stay in the clear.
+`config` stays plaintext: it is read before the key exists (the
+interrupted-import check runs before anything rewrites a row, and
+`vtc admin discard-interrupted-import` runs without the secret store), and it
+holds operator settings only, never key material or member data. A store written by an older binary is converted in place on the first
+boot, or by the first offline `vtc` command that opens it — one scan and
+rewrite, after which each boot is a read-only scan. A conversion that fails, or
+a store encrypted under a key the bundle does not derive, fails the boot.
+Offline commands that read the store (`vtc acl`, `vtc status`,
+`vtc admin invite`, `vtc admin enrol-approver`, `vtc admin emergency-bootstrap`,
+`vtc sync-jobs`, `vtc create-did-key`) therefore need the secret store too.
+With `plaintext` or `config` anyone
 who can read that one file can re-derive the key, so the daemon logs a
 `SECURITY:` warning at every boot. To clear it, write the same bundle into a
 protected backend, point `[secrets] backend` at it and delete

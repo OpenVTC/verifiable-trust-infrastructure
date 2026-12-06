@@ -980,6 +980,10 @@ async fn run_invite_cli(
         }
         Err(e) => return Err(e.into()),
     };
+    // Encrypted keyspaces open under the storage key (SEC-4254), as the daemon
+    // opens them.
+    let store =
+        vtc_service::store::at_rest::AtRestStore::offline_from_config(store, &config).await?;
     let install_ks = store.keyspace(keyspaces::INSTALL)?;
     let install_store = InstallTokenStore::new(install_ks);
     let acl_ks = store.keyspace(keyspaces::ACL)?;
@@ -1159,6 +1163,9 @@ async fn run_enrol_approver_cli(
         }
         Err(e) => return Err(e.into()),
     };
+    // Encrypted keyspaces open under the storage key (SEC-4254).
+    let store =
+        vtc_service::store::at_rest::AtRestStore::offline_from_config(store, &config).await?;
     let minted = vtc_service::step_up_approver::mint_offline_invite(
         &store,
         &base_url,

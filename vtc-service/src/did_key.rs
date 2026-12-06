@@ -16,7 +16,13 @@ pub struct CreateDidKeyArgs {
 
 pub async fn run_create_did_key(args: CreateDidKeyArgs) -> Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::load(args.config_path)?;
-    let store = crate::store::offline::open_offline(&config.store)?;
+    // Encrypted keyspaces open under the storage key (SEC-4254), derived from
+    // the key bundle in the secret store, exactly as the daemon opens them.
+    let store = crate::store::at_rest::AtRestStore::offline_from_config(
+        crate::store::offline::open_offline(&config.store)?,
+        &config,
+    )
+    .await?;
 
     let (did, private_key_multibase, _) = vta_sdk::did_key::generate_did_key()?;
 
