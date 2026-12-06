@@ -431,6 +431,41 @@ impl Store {
         }
     }
 
+    /// Hide the keys of every keyspace opened from this store (or any clone
+    /// of it) from now on **and given an encryption key**
+    /// ([`KeyspaceHandle::with_encryption`]): keys are tokenised under
+    /// `k_idx` by the keyspace's declared layout, values written as `VAE2`.
+    /// A handle opened bare (the `bootstrap` keyspace) stays as it is.
+    ///
+    /// For a store whose encrypted keyspaces have all been migrated
+    /// ([`KeyspaceHandle::migrate_to_hidden`]): hiding reads only the hidden
+    /// form, never a mix. Needs [`Self::with_layouts`] first. Calling it
+    /// again with the same key is a no-op; with another key, an error.
+    /// Refused on a vsock (TEE) store, whose key hiding is deferred
+    /// (post-quantum-vta design note, D10).
+    #[cfg(feature = "encryption")]
+    pub fn enable_key_hiding(
+        &self,
+        k_idx: std::sync::Arc<key_layout::KeyIndexKey>,
+    ) -> Result<(), AppError> {
+        match self {
+            Store::Local(s) => s.enable_key_hiding(k_idx),
+            #[cfg(feature = "vsock-store")]
+            Store::Vsock(_) => Err(AppError::Internal(
+                "key hiding is not supported on a vsock (TEE) store".into(),
+            )),
+        }
+    }
+
+    /// Whether [`Self::enable_key_hiding`] has been called on this store.
+    pub fn hides_keys(&self) -> bool {
+        match self {
+            Store::Local(s) => s.hides_keys(),
+            #[cfg(feature = "vsock-store")]
+            Store::Vsock(_) => false,
+        }
+    }
+
     pub fn keyspace(&self, name: &str) -> Result<KeyspaceHandle, AppError> {
         match self {
             Store::Local(s) => Ok(KeyspaceHandle::Local(s.keyspace(name)?)),
@@ -656,6 +691,25 @@ impl KeyspaceHandle {
             migrated += 1;
         }
         Ok(migrated)
+    }
+
+    /// Move every row of this keyspace into the hidden form: keys tokenised
+    /// under `k_idx` by the keyspace's declared layout, values sealed as
+    /// `VAE2` under `enc_key`. See [`LocalKeyspaceHandle::migrate_to_hidden`].
+    /// Refused on a vsock (TEE) handle (D10).
+    #[cfg(feature = "encryption")]
+    pub async fn migrate_to_hidden(
+        &self,
+        enc_key: [u8; 32],
+        k_idx: std::sync::Arc<key_layout::KeyIndexKey>,
+    ) -> Result<usize, AppError> {
+        match self {
+            KeyspaceHandle::Local(h) => h.migrate_to_hidden(enc_key, k_idx).await,
+            #[cfg(feature = "vsock-store")]
+            KeyspaceHandle::Vsock(_) => Err(AppError::Internal(
+                "key hiding is not supported on a vsock (TEE) store".into(),
+            )),
+        }
     }
 
     /// Durably flush the store to disk (a write barrier).
@@ -1173,6 +1227,10 @@ pub struct LocalStore {
     _flusher: std::sync::Arc<flusher::Flusher>,
     /// Declared key layouts by keyspace name ([`Self::with_layouts`]).
     layouts: Option<&'static [key_layout::KeyspaceLayout]>,
+    /// Set once by [`Store::enable_key_hiding`]; shared by every clone, so a
+    /// handle opened from any of them afterwards hides its keys.
+    #[cfg(feature = "encryption")]
+    hiding: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<key_layout::KeyIndexKey>>>,
     /// Test fixtures only: something that must outlive the database, such as
     /// the guard that deletes a test's data directory ([`Store::holding`]).
     /// Declared after `_flusher`, so when the last holder drops, the
@@ -1317,6 +1375,8 @@ impl LocalStore {
             writes: generation::Generations::default(),
             _flusher: std::sync::Arc::new(flusher),
             layouts: None,
+            #[cfg(feature = "encryption")]
+            hiding: std::sync::Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             keep_alive: None,
         })
@@ -1336,6 +1396,38 @@ impl LocalStore {
         self
     }
 
+    /// See [`Store::enable_key_hiding`].
+    #[cfg(feature = "encryption")]
+    pub fn enable_key_hiding(
+        &self,
+        k_idx: std::sync::Arc<key_layout::KeyIndexKey>,
+    ) -> Result<(), AppError> {
+        if self.layouts.is_none() {
+            return Err(AppError::Internal(
+                "key hiding needs the store's key layouts (Store::with_layouts) first".into(),
+            ));
+        }
+        match self.hiding.set(k_idx.clone()) {
+            Ok(()) => Ok(()),
+            Err(_) if self.hiding.get().is_some_and(|k| k.same_as(&k_idx)) => Ok(()),
+            Err(_) => Err(AppError::Internal(
+                "key hiding is already enabled on this store under another key".into(),
+            )),
+        }
+    }
+
+    /// See [`Store::hides_keys`].
+    pub fn hides_keys(&self) -> bool {
+        #[cfg(feature = "encryption")]
+        {
+            self.hiding.get().is_some()
+        }
+        #[cfg(not(feature = "encryption"))]
+        {
+            false
+        }
+    }
+
     pub fn keyspace(&self, name: &str) -> Result<LocalKeyspaceHandle, AppError> {
         let keyspace = self.db.keyspace(name, KeyspaceCreateOptions::default)?;
         let write_lock = self
@@ -1346,11 +1438,23 @@ impl LocalStore {
             .or_default()
             .clone();
         let mut codec = codec::Codec::new(name);
-        if let Some(layout) = self
+        let layout = self
             .layouts
-            .and_then(|all| all.iter().find(|l| l.keyspace == name))
-        {
+            .and_then(|all| all.iter().find(|l| l.keyspace == name));
+        if let Some(layout) = layout {
             codec.set_layout(layout);
+        }
+        #[cfg(feature = "encryption")]
+        if let Some(k_idx) = self.hiding.get() {
+            // A hiding store tokenises every key it encrypts. A keyspace with
+            // no declared layout could only write its keys in clear, so it
+            // is refused rather than silently left visible.
+            if layout.is_none() {
+                return Err(AppError::Internal(format!(
+                    "keyspace `{name}`: this store hides its keys and no key layout is declared for it"
+                )));
+            }
+            codec.set_pending_hiding(k_idx.clone());
         }
         Ok(LocalKeyspaceHandle {
             keyspace,
@@ -1427,6 +1531,103 @@ impl LocalKeyspaceHandle {
     /// Whether this handle tokenises its keys.
     pub fn hides_keys(&self) -> bool {
         self.codec.hides_keys()
+    }
+
+    /// Rows moved per write batch by [`Self::migrate_to_hidden`]: one journal
+    /// record each, small enough to keep a batch's memory bounded.
+    #[cfg(feature = "encryption")]
+    const HIDE_PAGE: usize = 256;
+
+    /// Move every row of this keyspace into the hidden form.
+    ///
+    /// Called on a **bare** handle (no encryption) that carries the
+    /// keyspace's declared layout. A row may be in any of the three forms a
+    /// store has held: plaintext, `VAE1` (decrypted under `enc_key` with its
+    /// clear key as AAD) or already `VAE2` (left alone). Each moved row is
+    /// rewritten at its tokenised key and its clear-key row deleted **in one
+    /// fjall batch**, so a crash leaves every row in exactly one form and a
+    /// re-run finishes the job: the pass is idempotent and resumable at any
+    /// line (R2.1), with no marker of its own. Returns the rows moved.
+    ///
+    /// A key that no family declares is still moved (hidden whole, behind
+    /// [`key_layout::UNDECLARED_MARK`]): a migration moves what the store
+    /// holds, it does not run the census.
+    #[cfg(feature = "encryption")]
+    pub async fn migrate_to_hidden(
+        &self,
+        enc_key: [u8; 32],
+        k_idx: std::sync::Arc<key_layout::KeyIndexKey>,
+    ) -> Result<usize, AppError> {
+        if self.is_encrypted() {
+            return Err(AppError::Internal(
+                "migrate_to_hidden must be called on a bare (unencrypted) keyspace handle".into(),
+            ));
+        }
+        let mut old = self.codec.without_hiding();
+        old.set_encryption(enc_key);
+        let mut new = old.clone();
+        new.set_key_hiding(k_idx)?;
+
+        let mut moved = 0usize;
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let ks = self.keyspace.clone();
+            let db = self.db.clone();
+            let lock = self.write_lock.clone();
+            let write = self.writes.begin().known_on_drop();
+            let (old_c, new_c) = (old.clone(), new.clone());
+            let from = after.take();
+            let (n, last) = blocking_with_timeout(move || {
+                let _guard = lock_writes(&lock);
+                let _write = write;
+                let lower = match &from {
+                    Some(k) => std::ops::Bound::Excluded(k.clone()),
+                    None => std::ops::Bound::Unbounded,
+                };
+                let mut page = Vec::with_capacity(Self::HIDE_PAGE);
+                for guard in ks.range::<Vec<u8>, _>((lower, std::ops::Bound::Unbounded)) {
+                    let (k, v) = guard.into_inner()?;
+                    page.push((k.to_vec(), v.to_vec()));
+                    if page.len() == Self::HIDE_PAGE {
+                        break;
+                    }
+                }
+                let last = page.last().map(|(k, _)| k.clone());
+                let mut batch = db.batch();
+                let mut n = 0usize;
+                for (key, value) in page {
+                    if encryption::is_v2_encrypted(&value) {
+                        continue;
+                    }
+                    // The clear key is the logical key; VAE1 bound it as AAD.
+                    // A row in neither envelope is a plaintext row from
+                    // before the store was encrypted.
+                    let plain = if encryption::is_v1_encrypted(&value) {
+                        old_c.open_value(&key, &value)?
+                    } else {
+                        value
+                    };
+                    let disk = new_c.disk_key_unchecked(&key)?;
+                    let sealed = new_c.seal(&disk, &key, plain)?;
+                    batch.insert(&ks, disk.as_slice(), sealed);
+                    if disk != key {
+                        batch.remove(&ks, key.as_slice());
+                    }
+                    n += 1;
+                }
+                if n > 0 {
+                    batch.commit()?;
+                }
+                Ok((n, last))
+            })
+            .await?;
+            moved += n;
+            match last {
+                Some(k) => after = Some(k),
+                None => break,
+            }
+        }
+        Ok(moved)
     }
 
     /// Fsync the owning database's journal — see
@@ -2744,6 +2945,143 @@ mod tests {
         }
 
         const DID: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+
+        static ONE_LAYOUT: &[KeyspaceLayout] = std::slice::from_ref(&LAYOUT);
+        const ENC: [u8; 32] = [0x55; 32];
+
+        fn k_idx() -> std::sync::Arc<KeyIndexKey> {
+            std::sync::Arc::new(KeyIndexKey::derive(&ENC))
+        }
+
+        /// Every row on disk, raw.
+        async fn disk_rows(store: &Store) -> Vec<RawKvPair> {
+            let bare = store.keyspace("acl").unwrap();
+            let KeyspaceHandle::Local(h) = bare else {
+                unreachable!()
+            };
+            let ks = h.keyspace.clone();
+            tokio::task::spawn_blocking(move || {
+                ks.iter()
+                    .map(|g| {
+                        let (k, v) = g.into_inner().unwrap();
+                        (k.to_vec(), v.to_vec())
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap()
+        }
+
+        /// A store holding all three forms a row has had migrates to the
+        /// hidden form: plaintext and VAE1 rows move, and a second pass moves
+        /// nothing.
+        #[tokio::test]
+        async fn plaintext_and_vae1_rows_migrate_once() {
+            let (store, _dir) = temp_store();
+            let store = store.with_layouts(ONE_LAYOUT);
+            store
+                .keyspace("acl")
+                .unwrap()
+                .insert(format!("acl:{DID}"), &"plain")
+                .await
+                .unwrap();
+            store
+                .keyspace("acl")
+                .unwrap()
+                .with_encryption(ENC)
+                .insert("acl:did:key:zSecond", &"vae1")
+                .await
+                .unwrap();
+
+            let bare = store.keyspace("acl").unwrap();
+            assert_eq!(bare.migrate_to_hidden(ENC, k_idx()).await.unwrap(), 2);
+            assert_eq!(bare.migrate_to_hidden(ENC, k_idx()).await.unwrap(), 0);
+
+            let rows = disk_rows(&store).await;
+            assert_eq!(rows.len(), 2, "each row moved, none left behind");
+            for (k, v) in &rows {
+                assert!(!k.windows(8).any(|w| w == b"did:key:"), "{k:?}");
+                assert!(v.starts_with(b"VAE2"));
+            }
+
+            store.enable_key_hiding(k_idx()).unwrap();
+            let ks = store.keyspace("acl").unwrap().with_encryption(ENC);
+            assert!(ks.hides_keys());
+            assert_eq!(
+                ks.get::<String>(format!("acl:{DID}"))
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("plain")
+            );
+            assert_eq!(
+                ks.get::<String>("acl:did:key:zSecond")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("vae1")
+            );
+        }
+
+        /// A pass interrupted part-way leaves rows in both forms; the next
+        /// pass moves only what is left (R2.1).
+        #[tokio::test]
+        async fn an_interrupted_migration_resumes() {
+            let (store, _dir) = temp_store();
+            let store = store.with_layouts(ONE_LAYOUT);
+            let bare = store.keyspace("acl").unwrap();
+            bare.insert("acl:did:key:zOne", &1u8).await.unwrap();
+            assert_eq!(bare.migrate_to_hidden(ENC, k_idx()).await.unwrap(), 1);
+            // A row written in the old form after the first pass stopped.
+            bare.insert("acl:did:key:zTwo", &2u8).await.unwrap();
+            assert_eq!(bare.migrate_to_hidden(ENC, k_idx()).await.unwrap(), 1);
+
+            store.enable_key_hiding(k_idx()).unwrap();
+            let ks = store.keyspace("acl").unwrap().with_encryption(ENC);
+            assert_eq!(ks.get::<u8>("acl:did:key:zOne").await.unwrap(), Some(1));
+            assert_eq!(ks.get::<u8>("acl:did:key:zTwo").await.unwrap(), Some(2));
+            assert_eq!(disk_rows(&store).await.len(), 2);
+        }
+
+        /// More rows than one page all move.
+        #[tokio::test]
+        async fn a_migration_crosses_pages() {
+            let (store, _dir) = temp_store();
+            let store = store.with_layouts(ONE_LAYOUT);
+            let bare = store.keyspace("acl").unwrap();
+            let n = LocalKeyspaceHandle::HIDE_PAGE * 2 + 7;
+            for i in 0..n {
+                bare.insert(format!("acl:did:key:z{i:05}"), &i)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(bare.migrate_to_hidden(ENC, k_idx()).await.unwrap(), n);
+            store.enable_key_hiding(k_idx()).unwrap();
+            let ks = store.keyspace("acl").unwrap().with_encryption(ENC);
+            assert_eq!(ks.prefix_keys("acl:").await.unwrap().len(), n);
+        }
+
+        /// Enabling hiding is idempotent under one key and refused under
+        /// another; a hiding store refuses a keyspace with no layout, and a
+        /// bare handle (the bootstrap keyspace's) stays bare.
+        #[tokio::test]
+        async fn enabling_hiding_on_a_store() {
+            let (store, _dir) = temp_store();
+            assert!(store.enable_key_hiding(k_idx()).is_err(), "needs layouts");
+            let store = store.with_layouts(ONE_LAYOUT);
+            store.enable_key_hiding(k_idx()).unwrap();
+            store.enable_key_hiding(k_idx()).unwrap();
+            assert!(
+                store
+                    .enable_key_hiding(std::sync::Arc::new(KeyIndexKey::derive(&[1; 32])))
+                    .is_err()
+            );
+            assert!(store.hides_keys());
+            assert!(store.keyspace("undeclared").is_err());
+            let bare = store.keyspace("acl").unwrap();
+            assert!(!bare.hides_keys() && !bare.is_encrypted());
+            assert!(bare.with_encryption(ENC).hides_keys());
+        }
 
         fn hiding(store: &Store) -> KeyspaceHandle {
             store

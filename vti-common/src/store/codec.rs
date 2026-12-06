@@ -30,6 +30,10 @@ pub(crate) struct Codec {
     /// Set only together with `enc_key` and `layout`: hiding is on.
     #[cfg(feature = "encryption")]
     k_idx: Option<Arc<KeyIndexKey>>,
+    /// The store hides keys ([`super::Store::enable_key_hiding`]): hiding
+    /// turns on when this handle is given its encryption key.
+    #[cfg(feature = "encryption")]
+    pending_k_idx: Option<Arc<KeyIndexKey>>,
 }
 
 impl Codec {
@@ -45,6 +49,34 @@ impl Codec {
     #[cfg(feature = "encryption")]
     pub(crate) fn set_encryption(&mut self, key: [u8; 32]) {
         self.enc_key = Some(Arc::new(zeroize::Zeroizing::new(key)));
+        if self.layout.is_some()
+            && let Some(k_idx) = self.pending_k_idx.take()
+        {
+            self.k_idx = Some(k_idx);
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    pub(crate) fn set_pending_hiding(&mut self, k_idx: Arc<KeyIndexKey>) {
+        self.pending_k_idx = Some(k_idx);
+    }
+
+    /// This codec with encryption only: no hiding, pending or active. The
+    /// form a row had before [`super::LocalKeyspaceHandle::migrate_to_hidden`].
+    #[cfg(feature = "encryption")]
+    pub(crate) fn without_hiding(&self) -> Self {
+        Self {
+            k_idx: None,
+            pending_k_idx: None,
+            ..self.clone()
+        }
+    }
+
+    /// Tokenise a logical key with no census check: for a migration, which
+    /// must move whatever rows a store already holds.
+    #[cfg(feature = "encryption")]
+    pub(crate) fn disk_key_unchecked(&self, key: &[u8]) -> Result<Vec<u8>, AppError> {
+        self.disk_after(key)
     }
 
     pub(crate) fn is_encrypted(&self) -> bool {
