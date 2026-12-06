@@ -124,6 +124,11 @@ pub enum NotPermittedCause {
     /// A Context Client naming an entry by its `id` (the suite's question 6):
     /// it knows only the `ref`s disclosed to it.
     EntryIdFromContextClient,
+    /// An entry write with nowhere to go: no context source is set, so the
+    /// person's HCP context holds nothing (`hcp/context-sources/set`,
+    /// "Changing the setting" rule 6;
+    /// `docs/05-design-notes/hcp-memory-one-store.md` §4.1).
+    NoContextSource,
     /// A Management Client naming an entry by a `ref` (the suite's question
     /// 6): a `ref` is grant-scoped, and the Management Client holds no grant;
     /// it names entries by `id`.

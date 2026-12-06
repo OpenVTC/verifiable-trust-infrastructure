@@ -369,3 +369,21 @@ refusal test asserts the wire code, the typed error and the audit row. A3's
 are in `src/request_tests.rs`, A4's in `src/entries_tests.rs`, A5's in
 `src/revoke_tests.rs` and A6's in `src/audit_tests.rs`, on the harness in
 `src/tests.rs`.
+
+The one store's invariants (`docs/05-design-notes/hcp-memory-one-store.md`
+§9 phase 2): with an `EntryBackend` installed
+(`HcpStores::with_entry_backend`, `vta-service`'s `OneStore`), every entry
+read and write of `HcpStores` goes through it; without one, `hcp_entries` as
+before (every test in this crate). `entry`, `entries`, `entry_version` and
+`entry_versions` return only what a Context Client may be disclosed (never an
+`EntryAuthorRecord::Memory` version, the `model-inferred` write of a
+non-person through `vta/memory`); the Management Client's paths use
+`entry_managed` / `entries_managed` (`entry_ops::{get,revise,withdraw}_managed`,
+the import's collision check), and its get marks a withheld entry in
+`record.metadata.hiddenFromContextClients` (`entries::managed_entry_json`);
+export never carries one. `HcpStores::check_entry_write` is called before the
+audit row on every create, revise and import, so no source
+(`NotPermittedCause::NoContextSource`, `permissionDenied`) and content with no
+memory form (`malformedRequest`) never leave a success row behind.
+`EntryAuthorRecord::Memory` and `NotPermittedCause::NoContextSource` are
+additions to `#[non_exhaustive]` enums.

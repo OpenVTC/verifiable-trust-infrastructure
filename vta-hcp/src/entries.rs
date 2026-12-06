@@ -321,6 +321,46 @@ fn evidence_of(write: &Value) -> Option<Value> {
 /// 5.2.3): what the Management Client receives. For the person's own entry,
 /// `subject.id`, `assertedBy` and the Management Client's operator are the
 /// person's own id ([`person_subject_id`]), never the admin DID.
+///
+/// An entry withheld from every Context Client is marked so in
+/// `record.metadata.hiddenFromContextClients` (HCP 4.2: the implementation's
+/// own data), so the person's Management Client can show it: `model-inferred`
+/// for a write through `vta/memory` by anyone but the person
+/// (`docs/05-design-notes/hcp-memory-one-store.md` §5), `compromised-key` for
+/// a write by a key marked compromised that the person has not settled
+/// (question 82).
+pub(crate) async fn managed_entry_json(
+    ctx: &HcpCtx<'_>,
+    entry: &EntryRecord,
+) -> Result<Value, HcpError> {
+    let mut doc = entry_json(ctx, entry).await?;
+    let hidden = if matches!(entry.author, EntryAuthorRecord::Memory { .. }) {
+        Some(HIDDEN_MODEL_INFERRED)
+    } else {
+        let history = crate::management_client::key_history(ctx.stores()).await?;
+        crate::management_client::withheld_by_compromise(&history, entry)
+            .then_some(HIDDEN_COMPROMISED_KEY)
+    };
+    if let (Some(reason), Some(record)) = (hidden, doc.get_mut("record")) {
+        record["metadata"] = json!({ "hiddenFromContextClients": reason });
+    }
+    Ok(doc)
+}
+
+/// `record.metadata.hiddenFromContextClients` for a `model-inferred` write.
+pub const HIDDEN_MODEL_INFERRED: &str = "model-inferred";
+/// `record.metadata.hiddenFromContextClients` for a write by a compromised key.
+pub const HIDDEN_COMPROMISED_KEY: &str = "compromised-key";
+/// The `submittedByClient` name of a write through `vta/memory`.
+pub const MEMORY_WRITER_NAME: &str = "Agent memory (vta/memory)";
+/// The `authorizedUnder` of a write through `vta/memory`: no grant, the
+/// writer's ACL entry.
+pub const MEMORY_AUTHORIZED_UNDER: &str = "vta/memory";
+/// The id shown for a write whose writer was not recorded.
+pub const UNKNOWN_WRITER: &str = "urn:vti:memory:unknown-writer";
+
+/// [`managed_entry_json`] without the mark: what create, revise and export
+/// answer.
 pub(crate) async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<Value, HcpError> {
     let write = serde_json::to_value(&entry.write)
         .map_err(|e| HcpError::Internal(format!("stored entry: {e}")))?;
@@ -368,6 +408,17 @@ pub(crate) async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<
                 json!({ "id": person }),
                 imported_provenance(provenance, entry),
             ));
+        }
+        EntryAuthorRecord::Memory { writer } => {
+            let id = writer.as_ref().map_or(UNKNOWN_WRITER, |w| w.as_str());
+            (
+                json!({
+                    "id": id,
+                    "name": MEMORY_WRITER_NAME,
+                    "operator": { "id": id, "name": MEMORY_WRITER_NAME },
+                }),
+                MEMORY_AUTHORIZED_UNDER.to_owned(),
+            )
         }
         #[allow(unreachable_patterns)]
         _ => return Err(HcpError::Internal("unknown entry author".into())),
@@ -733,6 +784,11 @@ async fn create_at(
         Ok(s) => s,
         Err(e) => return refuse(e).await,
     };
+    // No source set, or content with no memory form: refused before anything
+    // is audited (hcp-memory-one-store.md §4.1, §7).
+    if let Err(e) = ctx.stores().check_entry_write(&write_json).await {
+        return refuse(e).await;
+    }
     if let Some(g) = &grant {
         let grant_subject = g.record().grant.subject.id.as_str();
         if write_json.pointer("/subject/id").and_then(Value::as_str) != Some(grant_subject) {

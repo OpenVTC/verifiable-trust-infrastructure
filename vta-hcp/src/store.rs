@@ -31,6 +31,9 @@
 //! revocation's time stands, and a repeat revoke finds it (`hcp/grants/revoke`,
 //! "Repeated requests").
 
+use std::sync::Arc;
+
+use async_trait::async_trait;
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle, Store};
 
@@ -164,6 +167,91 @@ pub struct Read<V> {
     pub record: V,
 }
 
+impl<V> Read<V> {
+    /// A row read by an [`EntryBackend`]: `raw` is what its compare-and-set
+    /// compares (the row as stored), `record` the record it holds.
+    #[must_use]
+    pub fn from_parts(raw: Vec<u8>, record: V) -> Self {
+        Self { raw, record }
+    }
+
+    /// The row as stored when it was read.
+    #[must_use]
+    pub fn raw(&self) -> &[u8] {
+        &self.raw
+    }
+}
+
+/// Where the entries live when the VTA keeps the person's HCP context in its
+/// agent memory (`docs/05-design-notes/hcp-memory-one-store.md` §3, §8): each
+/// entry a memory item of the source context, its HCP metadata in a sidecar
+/// beside it. `vta-service` implements it (this crate never reaches the
+/// memory store); with one installed ([`HcpStores::with_entry_backend`]),
+/// every entry read and write of [`HcpStores`] goes through it, so the
+/// handlers, the query ranking, export and import keep their shape.
+///
+/// Requirements on an implementation:
+/// - [`entry`](Self::entry) and [`entries`](Self::entries) with
+///   `managed: false` return only what a Context Client may be disclosed:
+///   never an entry whose current version was written by anyone but the
+///   person or a Context Client under a grant (design §5: `model-inferred`,
+///   withheld until the Memory Manager profile), never one whose key the
+///   setting in effect excludes or whose context is not a source. Failing
+///   closed is the default: a caller that forgets which view it wants gets
+///   the narrower one.
+/// - [`entry_version`](Self::entry_version) and
+///   [`entry_versions`](Self::entry_versions) never return a
+///   `model-inferred` version.
+/// - [`check_write`](Self::check_write) refuses, before anything is audited,
+///   a write that cannot be stored: no source set (`permissionDenied`), or
+///   content that has no memory form (not a string `value`, or over the
+///   memory value cap).
+/// - A hard delete erases the item's value, every prior version and the
+///   sidecar, and leaves an `erased:` marker in the same batch (HCP 5.4.2).
+#[async_trait]
+pub trait EntryBackend: Send + Sync {
+    /// Refuse a write that cannot be stored as a memory item, before it is
+    /// audited.
+    async fn check_write(&self, write: &serde_json::Value) -> Result<(), HcpError>;
+    /// An entry: `managed` includes those withheld from Context Clients.
+    async fn entry(&self, id: &EntryId, managed: bool) -> Result<Option<EntryRecord>, HcpError>;
+    /// Store a new entry; `false` if the id is taken.
+    async fn insert_entry(&self, rec: &EntryRecord) -> Result<bool, HcpError>;
+    /// An entry in any state, read for a compare-and-set.
+    async fn entry_for_update(&self, id: &EntryId) -> Result<Option<Read<EntryRecord>>, HcpError>;
+    /// [`HcpStores::replace_entry`].
+    async fn replace_entry(
+        &self,
+        read: &Read<EntryRecord>,
+        new: &EntryRecord,
+    ) -> Result<bool, HcpError>;
+    /// [`HcpStores::revise_entry`].
+    async fn revise_entry(
+        &self,
+        read: &Read<EntryRecord>,
+        new: &EntryRecord,
+    ) -> Result<bool, HcpError>;
+    /// [`HcpStores::entry_version`].
+    async fn entry_version(
+        &self,
+        id: &EntryId,
+        version: u64,
+    ) -> Result<Option<EntryRecord>, HcpError>;
+    /// [`HcpStores::entry_versions`].
+    async fn entry_versions(&self, id: &EntryId) -> Result<Vec<EntryRecord>, HcpError>;
+    /// [`HcpStores::hard_delete_entry`].
+    async fn hard_delete_entry(&self, read: &Read<EntryRecord>) -> Result<bool, HcpError>;
+    /// [`HcpStores::is_erased`].
+    async fn is_erased(&self, id: &EntryId) -> Result<bool, HcpError>;
+    /// [`HcpStores::erased_ids`].
+    async fn erased_ids(&self) -> Result<Vec<EntryId>, HcpError>;
+    /// [`HcpStores::erase_restored`].
+    async fn erase_restored(&self, ids: &[EntryId]) -> Result<usize, HcpError>;
+    /// Every entry, newest first: `managed` includes those withheld from
+    /// Context Clients.
+    async fn entries(&self, managed: bool) -> Result<Vec<EntryRecord>, HcpError>;
+}
+
 /// The HCP keyspace handles.
 #[derive(Clone)]
 pub struct HcpStores {
@@ -177,6 +265,9 @@ pub struct HcpStores {
     notices: KeyspaceHandle,
     audit_index: KeyspaceHandle,
     settings: KeyspaceHandle,
+    /// The one store, where installed: every entry read and write goes
+    /// through it instead of `hcp_entries`.
+    backend: Option<Arc<dyn EntryBackend>>,
 }
 
 impl HcpStores {
@@ -203,7 +294,44 @@ impl HcpStores {
             notices: open(vta_keyspaces::HCP_NOTICES)?,
             audit_index: open(vta_keyspaces::HCP_AUDIT_INDEX)?,
             settings: open(vta_keyspaces::HCP_SETTINGS)?,
+            backend: None,
         })
+    }
+
+    /// These stores with `backend` holding the entries
+    /// ([`EntryBackend`]; design hcp-memory-one-store.md §8).
+    #[must_use]
+    pub fn with_entry_backend(mut self, backend: Arc<dyn EntryBackend>) -> Self {
+        self.backend = Some(backend);
+        self
+    }
+
+    /// These stores reading and writing entries in `hcp_entries` alone: what
+    /// an [`EntryBackend`] uses for the entries recorded before the one store.
+    #[must_use]
+    pub fn without_entry_backend(&self) -> Self {
+        let mut s = self.clone();
+        s.backend = None;
+        s
+    }
+
+    /// Whether an [`EntryBackend`] holds the entries.
+    #[must_use]
+    pub fn has_entry_backend(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    /// Refuse, before it is audited, an entry write the store cannot hold
+    /// ([`EntryBackend::check_write`]); with no backend, every write fits.
+    pub async fn check_entry_write<W: serde::Serialize>(&self, write: &W) -> Result<(), HcpError> {
+        match &self.backend {
+            Some(b) => {
+                let v = serde_json::to_value(write)
+                    .map_err(|e| HcpError::Internal(format!("entry write: {e}")))?;
+                b.check_write(&v).await
+            }
+            None => Ok(()),
+        }
     }
 
     /// `hcp_directives`, the raw handle (kept for its existing callers; the
@@ -603,12 +731,32 @@ impl HcpStores {
     // ---- entries (`hcp_entries`) ------------------------------------------
 
     /// An entry.
+    ///
+    /// With an [`EntryBackend`], only an entry a Context Client may be
+    /// disclosed; the Management Client's paths use
+    /// [`entry_managed`](Self::entry_managed).
     pub async fn entry(&self, id: &EntryId) -> Result<Option<EntryRecord>, HcpError> {
+        if let Some(b) = &self.backend {
+            return b.entry(id, false).await;
+        }
+        Ok(self.entries.get(entry_key(id)).await?)
+    }
+
+    /// An entry, including one withheld from Context Clients (a
+    /// `model-inferred` write in the one store): the Management Client's
+    /// view.
+    pub async fn entry_managed(&self, id: &EntryId) -> Result<Option<EntryRecord>, HcpError> {
+        if let Some(b) = &self.backend {
+            return b.entry(id, true).await;
+        }
         Ok(self.entries.get(entry_key(id)).await?)
     }
 
     /// Store a new entry; `false` if the id is taken.
     pub async fn insert_entry(&self, rec: &EntryRecord) -> Result<bool, HcpError> {
+        if let Some(b) = &self.backend {
+            return b.insert_entry(rec).await;
+        }
         Ok(self
             .entries
             .insert_if_absent(entry_key(&rec.id), rec)
@@ -621,6 +769,9 @@ impl HcpStores {
         &self,
         id: &EntryId,
     ) -> Result<Option<Read<EntryRecord>>, HcpError> {
+        if let Some(b) = &self.backend {
+            return b.entry_for_update(id).await;
+        }
         Ok(read_raw(&self.entries, entry_key(id))
             .await?
             .map(|(raw, record)| Read { raw, record }))
@@ -633,6 +784,9 @@ impl HcpStores {
         read: &Read<EntryRecord>,
         new: &EntryRecord,
     ) -> Result<bool, HcpError> {
+        if let Some(b) = &self.backend {
+            return b.replace_entry(read, new).await;
+        }
         replace_if_unchanged(
             &self.entries,
             entry_key(&read.record.id),
@@ -651,6 +805,9 @@ impl HcpStores {
         read: &Read<EntryRecord>,
         new: &EntryRecord,
     ) -> Result<bool, HcpError> {
+        if let Some(b) = &self.backend {
+            return b.revise_entry(read, new).await;
+        }
         let prior = &read.record;
         let mut batch = Batch::new();
         batch
@@ -667,6 +824,9 @@ impl HcpStores {
         id: &EntryId,
         version: u64,
     ) -> Result<Option<EntryRecord>, HcpError> {
+        if let Some(b) = &self.backend {
+            return b.entry_version(id, version).await;
+        }
         match self.entry(id).await? {
             Some(current) if current.version.get() == version => Ok(Some(current)),
             Some(current) if version < current.version.get() => {
@@ -678,6 +838,9 @@ impl HcpStores {
 
     /// Every version a revision replaced, oldest first.
     pub async fn entry_versions(&self, id: &EntryId) -> Result<Vec<EntryRecord>, HcpError> {
+        if let Some(b) = &self.backend {
+            return b.entry_versions(id).await;
+        }
         let mut all: Vec<EntryRecord> = all_under(&self.entries, &version_prefix(id)).await?;
         all.retain(|v| &v.id == id);
         all.sort_by_key(|v| v.version);
@@ -691,6 +854,9 @@ impl HcpStores {
     /// entry's content: a `ref` is derived, never stored, and audit rows name
     /// the entry by id only (VTI-AUD-005).
     pub async fn hard_delete_entry(&self, read: &Read<EntryRecord>) -> Result<bool, HcpError> {
+        if let Some(b) = &self.backend {
+            return b.hard_delete_entry(read).await;
+        }
         let id = &read.record.id;
         let versions = self.entries.prefix_iter_raw(version_prefix(id)).await?;
         let mut batch = Batch::new();
@@ -709,6 +875,9 @@ impl HcpStores {
     /// `erased:` marker is held). An erased entry is never reinstated by any
     /// operation, an import included (HCP 5.4.2).
     pub async fn is_erased(&self, id: &EntryId) -> Result<bool, HcpError> {
+        if let Some(b) = &self.backend {
+            return b.is_erased(id).await;
+        }
         Ok(self.entries.get_raw(erased_key(id)).await?.is_some())
     }
 
@@ -716,6 +885,9 @@ impl HcpStores {
     /// the markers' keys (the keys are never encrypted, so this reads a store
     /// sealed under another key too).
     pub async fn erased_ids(&self) -> Result<Vec<EntryId>, HcpError> {
+        if let Some(b) = &self.backend {
+            return b.erased_ids().await;
+        }
         Ok(self
             .entries
             .prefix_keys(ERASED_PREFIX)
@@ -735,6 +907,9 @@ impl HcpStores {
     /// was taken survives restoring it (HCP 5.4.2). Idempotent; returns how
     /// many entries a restore had brought back.
     pub async fn erase_restored(&self, ids: &[EntryId]) -> Result<usize, HcpError> {
+        if let Some(b) = &self.backend {
+            return b.erase_restored(ids).await;
+        }
         let mut dropped = 0;
         for id in ids {
             let versions = self.entries.prefix_iter_raw(version_prefix(id)).await?;
@@ -755,8 +930,27 @@ impl HcpStores {
         Ok(dropped)
     }
 
-    /// Every entry, newest first.
+    /// Every entry, newest first. With an [`EntryBackend`], only those a
+    /// Context Client may be disclosed (and an export carries, design §7);
+    /// the Management Client's own reads use
+    /// [`entries_managed`](Self::entries_managed).
     pub async fn entries(&self) -> Result<Vec<EntryRecord>, HcpError> {
+        if let Some(b) = &self.backend {
+            return b.entries(false).await;
+        }
+        self.legacy_entries().await
+    }
+
+    /// Every entry, newest first, including those withheld from Context
+    /// Clients: the Management Client's view.
+    pub async fn entries_managed(&self) -> Result<Vec<EntryRecord>, HcpError> {
+        if let Some(b) = &self.backend {
+            return b.entries(true).await;
+        }
+        self.legacy_entries().await
+    }
+
+    async fn legacy_entries(&self) -> Result<Vec<EntryRecord>, HcpError> {
         let mut all: Vec<EntryRecord> = all_under(&self.entries, "entry:").await?;
         all.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         Ok(all)

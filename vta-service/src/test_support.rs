@@ -1522,6 +1522,7 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
     }
 
     let policy_ks = store.keyspace(crate::keyspaces::POLICY).unwrap();
+    let memory_locks = crate::operations::app_state::NamespaceLocks::default();
     let state = crate::server::AppState {
         // The chained sink, as `build_app_state` installs in production: a test
         // VTA that writes a flat, keyless trail cannot show what a real one
@@ -1571,6 +1572,7 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
             config.read().await.vta_did.clone(),
             &config.read().await.hcp,
             config.read().await.store.data_dir.join("hcp-transfers"),
+            memory_locks.clone(),
         )
         .unwrap(),
         operation_budget: std::sync::Arc::new(
@@ -1600,7 +1602,7 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
         // correlation index only needs a key that is stable within one run.
         persona_correlation_key: [0u8; 32],
         app_state_locks: crate::operations::app_state::NamespaceLocks::default(),
-        memory_locks: crate::operations::app_state::NamespaceLocks::default(),
+        memory_locks: memory_locks.clone(),
         policy_ks: policy_ks.clone(),
         policy_cache: std::sync::Arc::new(crate::policy::PolicyCache::new()),
         task_consent_ks: store.keyspace(crate::keyspaces::TASK_CONSENT).unwrap(),

@@ -409,6 +409,25 @@ impl Demo {
         mock.register_mediator_account(&keyring).await;
         mock.grant_super_admin(&keyring).await;
         mock.ctx.state.config.write().await.hcp.management_client = Some(keyring.clone());
+        // The person's HCP context (hcp-memory-one-store.md §4.1), as
+        // Keyring sets it with `hcp/context-sources/set`.
+        mock.ctx
+            .state
+            .hcp
+            .stores
+            .put_context_sources(&vta_hcp::context_sources::ContextSourcesRecord {
+                sources: vec![vta_hcp::context_sources::ContextSource {
+                    context_id: "general".into(),
+                    prefixes: Vec::new(),
+                    excluded_prefixes: None,
+                    default_category: "general_preferences".into(),
+                }],
+                set_by: keyring.clone(),
+                set_at: chrono::Utc::now(),
+                request: None,
+            })
+            .await
+            .unwrap();
 
         let agent = webvh(AGENT_SEED);
         let other_agent = webvh(OTHER_AGENT_SEED);

@@ -466,6 +466,11 @@ async fn revise_at(
         let e = HcpError::CredentialInvalid(vc_evidence::REVOKED_NEEDS_CREDENTIAL);
         return refused(ctx, kind, grant, e).await;
     }
+    // The one store holds what fits a memory item only; refused before
+    // anything is audited (hcp-memory-one-store.md §7).
+    if let Err(e) = ctx.stores().check_entry_write(&write_json).await {
+        return refused(ctx, kind, grant, e).await;
+    }
     let write = match serde_json::from_value(write_json) {
         Ok(w) => w,
         Err(_) => {
@@ -687,7 +692,7 @@ pub async fn get_managed(
         Ok(id) => id,
         Err(e) => return refused_managed(ctx, kind, None, e).await,
     };
-    let Some(current) = ctx.stores().entry(&id).await? else {
+    let Some(current) = ctx.stores().entry_managed(&id).await? else {
         let e = HcpError::OutsideGrant(OutsideGrantCause::UnknownEntry);
         return refused_managed(ctx, kind, Some(&id), e).await;
     };
@@ -701,7 +706,7 @@ pub async fn get_managed(
         },
         _ => current,
     };
-    let whole = entry_json(ctx, &entry).await?;
+    let whole = crate::entries::managed_entry_json(ctx, &entry).await?;
     let retrieval_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     let person = person_subject_id(ctx, by).await?;
 
@@ -783,7 +788,7 @@ async fn revise_managed_at(
         Ok(id) => id,
         Err(e) => return refused_managed(ctx, kind, None, e).await,
     };
-    let current = match ctx.stores().entry(&id).await? {
+    let current = match ctx.stores().entry_managed(&id).await? {
         Some(e) if e.is_active() => e,
         _ => {
             let e = HcpError::OutsideGrant(OutsideGrantCause::UnknownEntry);
@@ -803,6 +808,11 @@ async fn revise_managed_at(
         return refused_managed(ctx, kind, Some(&id), e).await;
     }
     if let Err(e) = vet_evidence(ctx, &mut write_json, vc_evidence::Writer::Person).await {
+        return refused_managed(ctx, kind, Some(&id), e).await;
+    }
+    // The one store holds what fits a memory item only; refused before
+    // anything is audited (hcp-memory-one-store.md §7).
+    if let Err(e) = ctx.stores().check_entry_write(&write_json).await {
         return refused_managed(ctx, kind, Some(&id), e).await;
     }
     let write = match serde_json::from_value(write_json) {
@@ -889,7 +899,7 @@ async fn withdraw_managed_at(
         Ok(id) => id,
         Err(e) => return refused_managed(ctx, kind, None, e).await,
     };
-    let Some(entry) = ctx.stores().entry(&id).await? else {
+    let Some(entry) = ctx.stores().entry_managed(&id).await? else {
         let e = HcpError::OutsideGrant(OutsideGrantCause::UnknownEntry);
         return refused_managed(ctx, kind, Some(&id), e).await;
     };
