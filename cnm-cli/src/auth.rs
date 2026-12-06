@@ -27,8 +27,10 @@ pub async fn login(
 ) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(feature = "config-session", not(feature = "keyring")))]
     eprintln!(
-        "Warning: sessions are stored unprotected on disk (~/.config/cnm/sessions.json).\n         \
-         Do not use config-session in production."
+        "Warning: this build stores sessions, including the admin private key, as plaintext \
+         JSON on disk (~/.config/cnm/sessions.json, mode 0600 in a 0700 directory).\n         \
+         Anyone who can read your account's files can read the key. Do not use \
+         config-session in production; build with the default `keyring` feature."
     );
 
     let result = store().login(credential, base_url, keyring_key).await?;

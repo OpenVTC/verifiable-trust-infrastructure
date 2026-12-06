@@ -53,6 +53,47 @@ pub fn restrict_file_to_owner(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Restrict `path` (a file) to its owner, and fail unless it ends up so.
+///
+/// For a secret-bearing file the process is about to *read*: the tightening
+/// is attempted, and then the result is checked. On Unix a file still
+/// readable or writable by group or others (`mode & 0o077 != 0`) is an
+/// [`std::io::ErrorKind::PermissionDenied`] error, whether or not the chmod
+/// itself reported failure — a filesystem that ignores the mode must not
+/// leave a private key world-readable behind a warning. A file the chmod
+/// could not touch but that is already owner-only passes. On Windows the
+/// DACL is applied and its failure is the error.
+///
+/// Unlike [`restrict_file_to_owner`], callers treat an error as fatal.
+pub fn ensure_file_owner_only(path: &Path) -> std::io::Result<()> {
+    let restricted = restrict_file_to_owner(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            let why = match &restricted {
+                Ok(()) => String::new(),
+                Err(e) => format!(" (chmod 0600 failed: {e})"),
+            };
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is accessible to other accounts (mode {:o}){why}; it holds secret \
+                     material, so it must be owner-only (chmod 600)",
+                    path.display(),
+                    mode & 0o777
+                ),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        restricted
+    }
+}
+
 /// Restrict `path` (a directory) so only the owner can traverse / read /
 /// write. On Unix: `0700`. On Windows: inheritance removed and DACL
 /// replaced with full control to the current user only.
@@ -269,5 +310,29 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert!(!target.exists(), "the symlink target must not be created");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod owner_only_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn ensure_file_owner_only_tightens_a_permissive_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret.json");
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        ensure_file_owner_only(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn ensure_file_owner_only_fails_on_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(ensure_file_owner_only(&dir.path().join("absent")).is_err());
     }
 }

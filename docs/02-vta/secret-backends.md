@@ -78,9 +78,18 @@ The same shadowing applies to any backend sitting below a configured
 one; prefer the explicit selector.
 
 If no secure-backend feature is compiled and no config is set, the
-service falls back to a plaintext file in the data directory and
-**logs a warning**. The plaintext backend exists for first-boot
-testing only — never use it in production.
+VTA refuses to start unless `secrets.allow_plaintext = true`, and then
+falls back to a plaintext file in the data directory and **logs a
+warning**. The VTC never falls back: it uses its plaintext file only when
+`backend = "plaintext"` is set, and otherwise refuses to start. The plaintext backend exists for first-boot testing only —
+never use it in production.
+
+**Hardened mode refuses cleartext seeds.** With `[hardened] enabled =
+true`, the VTA refuses to set up or start when the seed resolves to the
+plaintext file or to `[secrets] seed` (config-seed): the storage key and
+the JWT key are derived from that seed, so a cleartext seed gives both
+away. For local development only, set
+`VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND=1`.
 
 In TEE mode (`vta-enclave`), the KMS-backed bootstrap path provides
 the seed directly via attested decryption; the table above is

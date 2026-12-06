@@ -127,9 +127,12 @@ fast naming the missing field rather than falling through to session mode.
 `--vta` takes the slug from `pnm vta list`; `pnm` stores sessions as
 `vta:<slug>` and the prefix is added for you.
 
-Every flag has a `VTA_MCP_*` environment equivalent. Prefer the environment for
-`--agent-key` / `--holder-key`: command-line arguments are readable by every
-process on the machine, and the bridge warns when it sees one.
+Every flag has a `VTA_MCP_*` environment equivalent. Key material —
+`--agent-key`, `--holder-key`, `--hcp-client-key`, and inline JSON for
+`--agent-secrets` / `--hcp-client-secrets` — is accepted **only** from the
+environment (or, for the bundles, a file path): command-line arguments are
+readable by every account on the machine, and the bridge refuses to start when
+it sees one.
 
 ## Notes
 

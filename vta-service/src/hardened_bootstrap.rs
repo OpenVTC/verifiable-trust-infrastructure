@@ -101,6 +101,82 @@ pub const LEGACY_JWT_CT_KEY: &str = "hardened:jwt_ciphertext";
 /// alongside [`LEGACY_JWT_CT_KEY`] during the one-time move.
 pub const LEGACY_JWT_FINGERPRINT_KEY: &str = "hardened:jwt_fingerprint";
 
+/// Environment variable that lets a hardened VTA start on a seed backend that
+/// keeps the master seed in clear (the plaintext seed file, or `[secrets] seed`
+/// inlined in `config.toml`). For local development and tests only.
+pub const ALLOW_INSECURE_SEED_BACKEND_ENV: &str = "VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND";
+
+/// Which cleartext seed backend, if any, `secrets` resolves to.
+///
+/// Mirrors the factory's resolution order (`vti_secrets::create_seed_store`):
+/// an explicit `backend` wins; otherwise an inlined `seed` selects config-seed;
+/// otherwise, with no cloud selector set and no keyring compiled in, the
+/// factory falls through to the plaintext file.
+pub fn insecure_seed_backend(secrets: &vti_secrets::SecretsConfig) -> Option<&'static str> {
+    use vti_secrets::SecretBackend;
+    match secrets.backend {
+        Some(SecretBackend::Plaintext) => return Some("the plaintext seed file"),
+        Some(SecretBackend::ConfigSeed) => return Some("[secrets] seed inlined in config.toml"),
+        Some(_) => return None,
+        None => {}
+    }
+    if secrets.seed.is_some() {
+        return Some("[secrets] seed inlined in config.toml");
+    }
+    let any_selector = secrets.aws_secret_name.is_some()
+        || secrets.gcp_project.is_some()
+        || secrets.azure_vault_url.is_some()
+        || secrets.vault_addr.is_some()
+        || secrets.k8s_secret_name.is_some()
+        || secrets.encrypted_file.is_some();
+    if !any_selector && !cfg!(feature = "keyring") {
+        return Some("the plaintext seed file");
+    }
+    None
+}
+
+/// Refuse hardened configuration over a cleartext seed backend (SEC-4254).
+///
+/// The storage key and the JWT signing key are both derived from the master
+/// seed. With the seed in a plaintext file beside the store, or inlined in
+/// `config.toml`, anyone who can read that one file re-derives both, decrypts
+/// the whole store and forges any token: hardened mode would be providing no
+/// protection while claiming to. This used to be a log warning; it is now a
+/// startup refusal, with [`ALLOW_INSECURE_SEED_BACKEND_ENV`]` = 1` as the
+/// explicit development opt-in.
+pub fn check_seed_backend(config: &crate::config::AppConfig) -> Result<(), String> {
+    if !config.hardened.enabled {
+        return Ok(());
+    }
+    let allow = std::env::var(ALLOW_INSECURE_SEED_BACKEND_ENV).is_ok_and(|v| v == "1");
+    check_seed_backend_with(&config.secrets, allow)
+}
+
+fn check_seed_backend_with(
+    secrets: &vti_secrets::SecretsConfig,
+    allow_insecure: bool,
+) -> Result<(), String> {
+    let Some(which) = insecure_seed_backend(secrets) else {
+        return Ok(());
+    };
+    if allow_insecure {
+        tracing::warn!(
+            "SECURITY: hardened.enabled = true over {which}, allowed by \
+             {ALLOW_INSECURE_SEED_BACKEND_ENV}=1. Anyone who can read it re-derives the \
+             storage-encryption key and the JWT signing key; at-rest encryption is providing \
+             no protection. Development only."
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "hardened.enabled = true but the master seed is kept in {which}. The storage-encryption \
+         key and the JWT signing key are both derived from that seed, so anyone who can read it \
+         decrypts the whole store and forges any token. Move the seed to a secret-store backend \
+         (OS keyring, encrypted_file, aws, gcp, azure, vault, kubernetes), or for local \
+         development only set {ALLOW_INSECURE_SEED_BACKEND_ENV}=1"
+    ))
+}
+
 /// HKDF `info` for the storage-encryption key.
 ///
 /// Domain-separated from the VTC counterpart (`vtc-storage-key/v1`) so the
@@ -433,6 +509,53 @@ pub async fn load_boot_secrets(
         storage_key,
         jwt_key,
     })
+}
+
+#[cfg(test)]
+mod seed_backend_tests {
+    use super::*;
+    use vti_secrets::{SecretBackend, SecretsConfig};
+
+    #[test]
+    fn hardened_refuses_a_cleartext_seed_backend_without_the_opt_in() {
+        let mut plain = SecretsConfig::default();
+        plain.backend = Some(SecretBackend::Plaintext);
+        let err = check_seed_backend_with(&plain, false).unwrap_err();
+        assert!(err.contains(ALLOW_INSECURE_SEED_BACKEND_ENV), "{err}");
+
+        let mut inline = SecretsConfig::default();
+        inline.seed = Some("00".into());
+        assert!(check_seed_backend_with(&inline, false).is_err());
+
+        let mut explicit_seed = SecretsConfig::default();
+        explicit_seed.backend = Some(SecretBackend::ConfigSeed);
+        assert!(check_seed_backend_with(&explicit_seed, false).is_err());
+    }
+
+    #[test]
+    fn the_opt_in_and_a_real_backend_both_pass() {
+        let mut plain = SecretsConfig::default();
+        plain.backend = Some(SecretBackend::Plaintext);
+        check_seed_backend_with(&plain, true).unwrap();
+
+        let mut aws = SecretsConfig::default();
+        aws.backend = Some(SecretBackend::Aws);
+        aws.seed = Some("ignored".into());
+        check_seed_backend_with(&aws, false).unwrap();
+
+        let mut vault = SecretsConfig::default();
+        vault.vault_addr = Some("https://vault".into());
+        check_seed_backend_with(&vault, false).unwrap();
+    }
+
+    #[test]
+    fn the_implicit_default_is_cleartext_only_without_keyring() {
+        let none = SecretsConfig::default();
+        assert_eq!(
+            insecure_seed_backend(&none).is_some(),
+            !cfg!(feature = "keyring")
+        );
+    }
 }
 
 #[cfg(test)]
