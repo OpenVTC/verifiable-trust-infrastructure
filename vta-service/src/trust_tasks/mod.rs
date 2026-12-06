@@ -452,18 +452,24 @@ const UNSPECCED_DISPATCHED_URIS: &[&str] = &[
     //  specification.)
 ];
 
-/// A dispatched handler's future, on the heap. See `dispatch_typed`.
-type BoxedTask<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = TrustTaskOutcome> + Send + 'a>>;
+/// A future on the heap, built by [`boxed_task`].
+type BoxedFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
-/// Build a handler's future in this function's frame, not the caller's.
+/// A dispatched handler's future, on the heap. See `dispatch_typed`.
+type BoxedTask<'a> = BoxedFuture<'a, TrustTaskOutcome>;
+
+/// Build a future in this function's frame, not the caller's, and put it on
+/// the heap.
 ///
 /// `#[inline(never)]` is the point: inlined, the future's temporary lands back
-/// in `dispatch_typed`'s frame, one slot per arm in a debug build (VTI-08).
+/// in the caller's frame, one slot per call site in a debug build (VTI-08). The
+/// spine uses it for each handler's future and for the large futures it awaits
+/// on the way to one, so a debug build's stack holds a pointer where it held a
+/// state machine.
 #[inline(never)]
-fn boxed_task<'a, F>(make: impl FnOnce() -> F) -> BoxedTask<'a>
+fn boxed_task<'a, T, F>(make: impl FnOnce() -> F) -> BoxedFuture<'a, T>
 where
-    F: std::future::Future<Output = TrustTaskOutcome> + Send + 'a,
+    F: std::future::Future<Output = T> + Send + 'a,
 {
     Box::pin(make())
 }
@@ -524,17 +530,26 @@ macro_rules! dispatch_table {
             // layers sat on top of it. `boxed_task` builds the future inside its
             // own small frame, the match yields one `BoxedTask`, and there is a
             // single await. Do NOT inline the handler call back into the arm.
+            //
+            // The *closures*: each arm's closure is a temporary too, with its
+            // own slot, and one that captured the document by value was a
+            // `TrustTask<Value>` per arm — together some 300 KiB of this frame
+            // in a debug build, under every task's handler. The document is
+            // moved to the heap once, before the match, so a closure captures
+            // a pointer, and it is moved out again inside the closure, in
+            // `boxed_task`'s frame.
+            let doc = Box::new(doc);
             let task: BoxedTask<'_> = match type_uri.as_str() {
                 $(
                     $(#[$meta])*
-                    $($uri)|+ => boxed_task(move || $handler(state, auth, doc)),
+                    $($uri)|+ => boxed_task(move || $handler(state, auth, *doc)),
                 )+
                 // A client mistakenly sending a REST-routed URI through the
                 // envelope path gets `unsupported_type` here — correct from the
                 // dispatcher's POV; the operation lives elsewhere. A client on
                 // the wrong *version* of a family this dispatcher does own gets
                 // `unsupportedVersion` plus the served versions instead.
-                _ => return method_not_found(doc, &type_uri),
+                _ => return method_not_found(*doc, &type_uri),
             };
             task.await
         }
@@ -1411,6 +1426,22 @@ pub(crate) async fn accept_from_proven_sender(
     body: &[u8],
     confidentiality: transport::TransportConfidentiality,
 ) -> TrustTaskOutcome {
+    // On the heap, built in `boxed_task`'s frame (VTI-08). Inline, the
+    // classification, the sender binding, the ACL resolution and the refusals
+    // below sized this future to some 10 KiB, and every transport's future
+    // above it carried a copy — a debug build gives each await of one a stack
+    // slot of that size in its caller's frame.
+    boxed_task(|| accept_proven(state, sender_vid, body, confidentiality)).await
+}
+
+/// [`accept_from_proven_sender`]'s body, whose future lives on the heap.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+async fn accept_proven(
+    state: &AppState,
+    sender_vid: &str,
+    body: &[u8],
+    confidentiality: transport::TransportConfidentiality,
+) -> TrustTaskOutcome {
     use vta_sdk::inbound::{Inbound, classify};
 
     // Nothing goes back. Every transport already reads an empty body as "no
@@ -1437,10 +1468,13 @@ pub(crate) async fn accept_from_proven_sender(
     //
     // Released only to the peer the request went to: `deliver_reply` passes the
     // DID the document's own proof verifies as.
+    //
+    // On the heap (VTI-08): inline, this future and `hcp::notice_error`'s were
+    // the largest two this one awaited.
     let deliver = |state: &AppState, body: &[u8]| {
         let body = body.to_vec();
         let state = state.clone();
-        async move { deliver_reply(&state, &body).await }
+        boxed_task(move || async move { deliver_reply(&state, &body).await })
     };
 
     match kind {
@@ -1466,7 +1500,7 @@ pub(crate) async fn accept_from_proven_sender(
             // A client refusing an HCP revocation notice: a non-retryable
             // error ends its delivery as abandoned (hcp.md §8).
             #[cfg(feature = "hcp")]
-            if hcp::notice_error(state, sender_vid, body).await {
+            if boxed_task(|| hcp::notice_error(state, sender_vid, body)).await {
                 return silent();
             }
             if crate::messaging::mediator_wake::note_refusal(sender_vid) {
@@ -1561,8 +1595,14 @@ pub(crate) async fn accept_from_proven_sender(
                         },
                     };
                     match charged {
+                        // On the heap, built in `boxed_task`'s frame (VTI-08):
+                        // inline, the whole spine's future sat in this one,
+                        // and in every transport's future above it.
                         Ok(()) => {
-                            dispatch_verified_core(state, &auth, verified, confidentiality).await
+                            boxed_task(|| {
+                                dispatch_verified_core(state, &auth, verified, confidentiality)
+                            })
+                            .await
                         }
                         Err(refused) => over_budget(state, body, refused).await,
                     }
@@ -2327,7 +2367,7 @@ async fn dispatch_trust_task_validated(
             prior_response: None,
             in_flight: false,
         }) if reissued_on_redelivery(&doc.type_uri.for_routing().to_string()) => {
-            return dispatch_claimed(state, auth, doc).await;
+            return boxed_task(move || dispatch_claimed(state, auth, doc)).await;
         }
         Ok(Acceptance::Duplicate {
             prior_response,
@@ -2396,7 +2436,9 @@ async fn dispatch_trust_task_validated(
     };
 
     let type_uri = doc.type_uri.for_routing().to_string();
-    let outcome = dispatch_claimed(state, auth, doc).await;
+    // On the heap (VTI-08), as at the re-delivery above: the policy gate and
+    // the handler's dispatch make this the largest future on the spine.
+    let outcome = boxed_task(move || dispatch_claimed(state, auth, doc)).await;
 
     // Close out the claim, on **every** path out of `dispatch_claimed` — the
     // reason it is a function of its own. Before it was, a document refused
@@ -2636,7 +2678,7 @@ async fn dispatch_claimed(
     // to the VTA's own notice, so not gated by policy (hcp.md §8).
     #[cfg(feature = "hcp")]
     if hcp::is_notice_answer(&type_uri) {
-        return hcp::handle_notice_answer(state, auth, doc).await;
+        return boxed_task(move || hcp::handle_notice_answer(state, auth, doc)).await;
     }
 
     // Idempotency claim. Only bites when the document carries an
@@ -2673,24 +2715,27 @@ async fn dispatch_claimed(
     // unprivileged requester execute a task an approver blessed; the widening is
     // never written back to the session.
     let mut delegated_contexts: Vec<String> = Vec::new();
-    let outcome =
-        match policy_gate::policy_gate(state, auth, &type_uri, &doc, &mut delegated_contexts).await
-        {
-            Some(reject_outcome) => reject_outcome,
-            None => {
-                let delegated_auth = (!delegated_contexts.is_empty())
-                    .then(|| auth.with_delegated_authority(&delegated_contexts));
-                let auth = delegated_auth.as_ref().unwrap_or(auth);
-                if let Some(spec) = wire_v0_2::lookup_0_2(&type_uri) {
-                    let mut doc = doc;
-                    wire_v0_2::downconvert_request(&mut doc.payload, spec);
-                    let outcome = dispatch_typed(state, auth, doc).await;
-                    wire_v0_2::upconvert_response(outcome, spec)
-                } else {
-                    dispatch_typed(state, auth, doc).await
-                }
+    // The gate's future, the largest this one awaits, on the heap (VTI-08).
+    let gate = boxed_task(|| {
+        policy_gate::policy_gate(state, auth, &type_uri, &doc, &mut delegated_contexts)
+    })
+    .await;
+    let outcome = match gate {
+        Some(reject_outcome) => reject_outcome,
+        None => {
+            let delegated_auth = (!delegated_contexts.is_empty())
+                .then(|| auth.with_delegated_authority(&delegated_contexts));
+            let auth = delegated_auth.as_ref().unwrap_or(auth);
+            if let Some(spec) = wire_v0_2::lookup_0_2(&type_uri) {
+                let mut doc = doc;
+                wire_v0_2::downconvert_request(&mut doc.payload, spec);
+                let outcome = dispatch_typed(state, auth, doc).await;
+                wire_v0_2::upconvert_response(outcome, spec)
+            } else {
+                dispatch_typed(state, auth, doc).await
             }
-        };
+        }
+    };
 
     // Record what happened, so a retry carrying the same key converges on it.
     // A failed outcome *releases* the claim instead of recording it — the

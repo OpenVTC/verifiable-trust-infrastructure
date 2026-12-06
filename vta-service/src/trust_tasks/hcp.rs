@@ -533,7 +533,9 @@ async fn refuse(
     match event_kind(&type_uri) {
         Some(kind) => {
             let ev = HcpEvent::denied(kind, &err).with_client(ctx.origin().sender());
-            events::record_best_effort(ctx, &ev).await;
+            // On the heap (VTI-08): every handler awaits a refusal, and inline
+            // this one future was most of each handler's.
+            super::boxed_task(|| events::record_best_effort(ctx, &ev)).await;
         }
         None => {
             let refusal = err.refusal(bare(&type_uri));
@@ -1066,7 +1068,10 @@ async fn raise_consent(
     .await;
     match sent {
         Ok(requests) => {
-            super::consent_request::push_signed_requests(state, &requests).await;
+            // On the heap (VTI-08): the push resolves the approver's DID, the
+            // deepest stack on the hcp path.
+            super::boxed_task(|| super::consent_request::push_signed_requests(state, &requests))
+                .await;
             Ok(())
         }
         Err(e) => {
