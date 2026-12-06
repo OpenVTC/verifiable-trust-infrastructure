@@ -272,9 +272,13 @@ async fn the_fixture_is_read_and_checked_as_it_says() {
     // The push, and the grant response it carries.
     let push = &f["issued"];
     verified_by(push, vta).await;
-    let Push::Carries(response) = read_push(push, site, vta, read_at, &resolver).await else {
+    let mut read = push.clone();
+    let Push::Carries(response) = read_push(&mut read, site, vta, read_at, &resolver).await else {
         panic!("the push is read")
     };
+    assert_eq!(response, push["payload"]["response"]);
+    // Taken, not copied: no second copy of the token is left in the push.
+    assert_eq!(read["payload"]["response"], Value::Null);
     let response_type = format!("{request_type}#response");
     let thread = request["threadId"].as_str().unwrap();
     let holds = |thread: &'static str, handed_over: DateTime<Utc>| {

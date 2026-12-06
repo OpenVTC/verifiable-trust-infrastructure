@@ -89,6 +89,10 @@ pub enum EndReason {
     /// A one-scan code expired before the person's VTA fetched the request,
     /// so nothing was asked. Show a new code.
     CodeExpired,
+    /// A one-scan request was handed over, but no grant was pushed within
+    /// [`HANDED_OVER_LIFETIME`](crate::one_scan::HANDED_OVER_LIFETIME): the
+    /// person declined, or never decided. A decline pushes nothing.
+    NoPush,
 }
 
 impl fmt::Display for EndReason {
@@ -101,6 +105,7 @@ impl fmt::Display for EndReason {
             Self::Expired => f.write_str("expired"),
             Self::TokenRefused { code } => write!(f, "token refused ({code})"),
             Self::CodeExpired => f.write_str("the code expired before the VTA fetched the request"),
+            Self::NoPush => f.write_str("no grant was pushed for the request handed over"),
         }
     }
 }

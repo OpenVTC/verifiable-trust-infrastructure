@@ -81,7 +81,8 @@
 //! 2. [`HcpClient::offer_by_code`] opens the session, then answers the code to
 //!    show ([`FetchCode`]).
 //! 3. When the person scans it, their VTA fetches the request; the client
-//!    checks the fetch and hands the signed request over, once.
+//!    checks the fetch and hands the signed request over, on the offer's one
+//!    thread (again, if the VTA fetches again while the code is valid).
 //! 4. When the person approves, the VTA pushes the grant; the client checks
 //!    it, **records it, and only then acknowledges it**, so a lost
 //!    acknowledgement never loses a grant ([`HcpClient::wait_for_pushed_grant`]

@@ -56,6 +56,11 @@ pub const MAX_PUSH_WAIT: Duration = Duration::from_secs(600);
 /// The oldest a fetch may be when it arrives. The specification states no
 /// window; the VTA sends a fetch at once, inside its own 30 second bound.
 pub const LEG_B_MAX_AGE: Duration = Duration::from_secs(300);
+/// How long a handed-over offer waits for its push before the handle ends:
+/// past the VTA's hold (300 s by default), the persistence election after it
+/// (300 s) and the hour in which a grant may still be collected or re-pushed,
+/// with some margin. A push after that answers no request of this client's.
+pub const HANDED_OVER_LIFETIME: Duration = Duration::from_secs(75 * 60);
 /// The allowance for clocks apart on every `issuedAt` checked here.
 pub const CLOCK_SKEW: Duration = Duration::from_secs(60);
 /// The longest a code's link may be, in characters (what a phone's reader takes).
@@ -339,10 +344,11 @@ pub(crate) enum LegB {
 /// What a push (`hcp/grants/issued`) carries, once its envelope is checked.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Push {
-    /// Not addressed to this site, or with no usable `issuedAt`: no answer.
+    /// Not provably a push from the VTA to this site (wrong recipient or
+    /// issuer, a proof that does not verify, no usable `issuedAt`): no answer,
+    /// as for a fetch. Nothing unproven is answered, so a forged push cannot
+    /// make the site sign anything.
     Ignore(&'static str),
-    /// Not provably from the VTA: answered `permissionDenied`.
-    Deny(&'static str),
     /// From the VTA, but the payload is not exactly `{ response }`.
     Malformed,
     /// The grant response it carries, still to be checked.
@@ -410,9 +416,11 @@ pub(crate) async fn read_leg_b(
     }
 }
 
-/// Read a push's envelope, addressed to `site` from `vta`, at `now`.
+/// Read a push's envelope, addressed to `site` from `vta`, at `now`. The
+/// carried response is taken out of `doc`, not copied, so the token in it has
+/// one copy to zero.
 pub(crate) async fn read_push(
-    doc: &Value,
+    doc: &mut Value,
     site: &str,
     vta: &str,
     now: DateTime<Utc>,
@@ -422,23 +430,23 @@ pub(crate) async fn read_push(
         return Push::Ignore("not addressed to this site");
     }
     if doc.get("issuer").and_then(Value::as_str) != Some(vta) {
-        return Push::Deny("The request is not authorized.");
+        return Push::Ignore("not from this client's VTA");
     }
     if !proven_by(doc, vta, resolver).await {
-        return Push::Deny("The proof does not verify.");
+        return Push::Ignore("the proof does not verify as the VTA's");
     }
     match issued_at(doc) {
         Some(t) if t <= now + delta(CLOCK_SKEW) => {}
         _ => return Push::Ignore("no issuedAt, or one in the future"),
     }
     match doc
-        .get("payload")
-        .and_then(Value::as_object)
+        .get_mut("payload")
+        .and_then(Value::as_object_mut)
         .filter(|p| p.len() == 1)
-        .and_then(|p| p.get("response"))
+        .and_then(|p| p.get_mut("response"))
         .filter(|r| r.is_object())
     {
-        Some(response) => Push::Carries(response.clone()),
+        Some(response) => Push::Carries(response.take()),
         None => Push::Malformed,
     }
 }

@@ -24,7 +24,9 @@ const PEER_TSP_SERVICE: &str = "tsp";
 /// that mediator.
 ///
 /// The keys are returned only in the bundle; the caller keeps them in memory,
-/// or wherever it keeps secrets.
+/// or wherever it keeps secrets. The generator's `Secret`s zero themselves on
+/// drop and each private key is moved, not copied, into the bundle; the
+/// bundle's `SecretEntry` holds it as a plain `String`, as every bundle does.
 pub fn mint_tsp_peer(mediator_did: &str) -> Result<DidSecretsBundle, DidKeyError> {
     if !mediator_did.starts_with("did:") {
         return Err(DidKeyError::SecretConstruction(format!(

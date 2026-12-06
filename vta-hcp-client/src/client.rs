@@ -476,10 +476,11 @@ impl HcpClient {
         request_type: &str,
         expected_thread: &str,
     ) -> Result<Reply, HcpError> {
-        // The SDK matches a TSP reply to its waiter only when it comes from the
-        // peer the request was sent to (vta-sdk #3081). The issuer, thread and
-        // type are checked here as well, over the document itself, so a reply
-        // is bound to the request whatever the transport did.
+        // The issuer, thread and type are checked here as well, for
+        // consistency: they are claims in the document, not proof of who sent
+        // it. The sender binding itself is the transport's — on the TSP leg the
+        // SDK matches a reply only from the peer the request went to (vta-sdk
+        // #3081).
         match reply.get("issuer").and_then(Value::as_str) {
             Some(issuer) if issuer == self.vta_did => {}
             Some(issuer) => {
@@ -678,16 +679,22 @@ impl HcpClient {
     ) -> Result<GrantStatus, HcpError> {
         let (status, event) = {
             let mut state = self.state.lock().await;
-            // A concurrent call may have settled this handle already; never undo a grant.
-            if let Some(slot @ Slot::Granted { .. }) = state.slots.get(handle) {
-                return Ok(describe(handle, slot));
-            }
-            // Nor bring an ended handle back.
-            if let Some(Slot::Ended { reason, .. }) = state.slots.get(handle) {
-                return Err(HcpError::GrantEnded {
-                    handle: handle.to_string(),
-                    reason: reason.clone(),
-                });
+            // A concurrent call may have settled this handle already; never
+            // undo a grant, nor bring an ended handle back. A token in the
+            // reply that is not taken is zeroed as it is dropped.
+            if let Some(slot @ (Slot::Granted { .. } | Slot::Ended { .. })) =
+                state.slots.get(handle)
+            {
+                if let Reply::Response(mut response) = reply {
+                    drop(take_token(&mut response));
+                }
+                return match slot {
+                    Slot::Ended { reason, .. } => Err(HcpError::GrantEnded {
+                        handle: handle.to_string(),
+                        reason: reason.clone(),
+                    }),
+                    _ => Ok(describe(handle, slot)),
+                };
             }
             match reply {
                 Reply::Held { retry_after } => {
@@ -813,7 +820,7 @@ impl HcpClient {
                 persistent,
                 ..
             }) = state.slots.get(handle)
-                && (grant_expired(grant.get("expiresAt"))
+                && (grant_expired(grant.get("expiresAt"), *persistent)
                     || (!*persistent && instant_passed(token_expires_at)))
             {
                 let grant_id = grant
@@ -1230,7 +1237,7 @@ impl HcpClient {
         self.grants().await.into_iter().find_map(|s| match s {
             GrantStatus::Granted(info)
                 if !info.token_expired()
-                    && !grant_expired(info.grant.get("expiresAt"))
+                    && !grant_expired(info.grant.get("expiresAt"), info.persistent)
                     && info.covers(action, categories, purpose) =>
             {
                 Some(info)
@@ -1268,6 +1275,7 @@ impl HcpClient {
     }
 
     async fn handle_inbound_at(self: &Arc<Self>, doc: Value, now: chrono::DateTime<chrono::Utc>) {
+        self.prune_offers(now).await;
         match doc.get("type").and_then(Value::as_str) {
             Some(REVOKED) => self.on_revoked(doc).await,
             Some(FETCH_REQUEST) => self.on_fetch(doc, now).await,
@@ -1516,14 +1524,15 @@ fn instant_passed(at: &str) -> bool {
     chrono::DateTime::parse_from_rfc3339(at).map_or(true, |t| t <= chrono::Utc::now())
 }
 
-/// Whether a grant's `expiresAt` has passed. Absent or `null` is no expiry —
-/// a persistent grant's, which the specification sends as `null` (HCP 6.1.4,
-/// 6.1.5). Anything else that is not a readable instant counts as passed.
-fn grant_expired(expires_at: Option<&Value>) -> bool {
-    match expires_at {
-        None | Some(Value::Null) => false,
-        Some(Value::String(at)) => instant_passed(at),
-        Some(_) => true,
+/// Whether a grant's `expiresAt` has passed. It is required; `null` means
+/// no expiry, and only for a persistent grant (HCP 6.1.4, 6.1.5). Absent,
+/// `null` on a temporary grant, or anything that is not a readable instant
+/// counts as passed: an expiry check fails closed.
+fn grant_expired(expires_at: Option<&Value>, persistent: bool) -> bool {
+    match (expires_at, persistent) {
+        (Some(Value::Null), true) => false,
+        (Some(Value::String(at)), _) => instant_passed(at),
+        _ => true,
     }
 }
 

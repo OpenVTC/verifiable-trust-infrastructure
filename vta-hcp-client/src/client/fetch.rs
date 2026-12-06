@@ -9,7 +9,9 @@
 //! [`HcpClient::request_access`].
 
 use super::*;
-use crate::one_scan::{self, FetchCode, LegB, MAX_PUSH_WAIT, NOT_OFFERED, Push};
+use crate::one_scan::{
+    self, FetchCode, HANDED_OVER_LIFETIME, LegB, MAX_PUSH_WAIT, NOT_OFFERED, Push,
+};
 
 /// How long one wait for a push sleeps before it looks at the clock again,
 /// when nothing wakes it sooner.
@@ -50,7 +52,7 @@ enum Found {
         thread: String,
         payload: Value,
     },
-    /// Already handed over: a second fetch is not answered.
+    /// Handed over and the code has expired: a fetch is not answered.
     Again,
     /// No open offer under the id.
     Nothing,
@@ -82,6 +84,7 @@ impl HcpClient {
         lifetime: Duration,
     ) -> Result<Offer, HcpError> {
         check_request(&payload)?;
+        self.prune_offers(chrono::Utc::now()).await;
         if !self.did.starts_with("did:peer:") {
             return Err(HcpError::Identity(format!(
                 "a one-scan code names a did:peer site, and this client is {}; \
@@ -115,10 +118,12 @@ impl HcpClient {
     /// Wait, at most `max_wait` (capped at [`MAX_PUSH_WAIT`]), for the grant
     /// of a one-scan offer to be pushed. Answers the grant
     /// ([`GrantStatus::Granted`]); [`EndReason::CodeExpired`] when the code
-    /// expired with no fetch; or [`GrantStatus::Offered`] when `max_wait`
-    /// passed first — call again to keep waiting. A decline pushes nothing,
-    /// so it shows as a wait that runs out. Nothing is sent: the push is the
-    /// VTA's, and its listener takes it.
+    /// expired with no fetch; [`EndReason::NoPush`] when the request was
+    /// handed over and nothing was pushed within [`HANDED_OVER_LIFETIME`]; or
+    /// [`GrantStatus::Offered`] when `max_wait` passed first — call again to
+    /// keep waiting. A decline pushes nothing, so it shows as waits that run
+    /// out, then `NoPush`. Nothing is sent: the push is the VTA's, and its
+    /// listener takes it.
     pub async fn wait_for_pushed_grant(
         self: &Arc<Self>,
         handle: &str,
@@ -130,40 +135,18 @@ impl HcpClient {
             let notified = self.pushed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let now = chrono::Utc::now().timestamp();
-            let expired = {
-                let mut state = self.state.lock().await;
+            self.prune_offers(chrono::Utc::now()).await;
+            {
+                let state = self.state.lock().await;
                 match state.slots.get(handle) {
                     None => return Err(unknown_handle(handle)),
-                    Some(Slot::Offered {
-                        handed_over: None,
-                        expires_at,
-                        ..
-                    }) if now >= *expires_at => {
-                        let slot = Slot::Ended {
-                            grant_id: None,
-                            reason: EndReason::CodeExpired,
-                        };
-                        let status = describe(handle, &slot);
-                        state.slots.insert(handle.to_string(), slot);
-                        Some(status)
-                    }
                     Some(slot @ Slot::Offered { .. }) => {
                         if Instant::now() >= deadline {
                             return Ok(describe(handle, slot));
                         }
-                        None
                     }
                     Some(slot) => return Ok(describe(handle, slot)),
                 }
-            };
-            if let Some(status) = expired {
-                self.emit(HcpEvent::Ended {
-                    handle: handle.to_string(),
-                    grant_id: None,
-                    reason: EndReason::CodeExpired,
-                });
-                return Ok(status);
             }
             let step = deadline
                 .saturating_duration_since(Instant::now())
@@ -172,8 +155,65 @@ impl HcpClient {
         }
     }
 
-    /// A fetch (leg B): checked, then answered with the offered request —
-    /// once — or refused.
+    /// End the offers whose time is up at `now`: one never fetched by its
+    /// code's expiry ([`EndReason::CodeExpired`]), and one handed over more
+    /// than [`HANDED_OVER_LIFETIME`] ago with no push ([`EndReason::NoPush`]).
+    /// Their payloads and thread reservations go with them, and waiters wake.
+    pub(super) async fn prune_offers(&self, now: chrono::DateTime<chrono::Utc>) {
+        let lifetime =
+            chrono::TimeDelta::from_std(HANDED_OVER_LIFETIME).unwrap_or(chrono::TimeDelta::MAX);
+        let ended: Vec<(String, EndReason)> = {
+            let mut state = self.state.lock().await;
+            let mut ended = Vec::new();
+            for (handle, slot) in state.slots.iter() {
+                let Slot::Offered {
+                    expires_at,
+                    handed_over,
+                    ..
+                } = slot
+                else {
+                    continue;
+                };
+                let reason = match handed_over {
+                    None if now.timestamp() >= *expires_at => EndReason::CodeExpired,
+                    Some(at) if now >= *at + lifetime => EndReason::NoPush,
+                    _ => continue,
+                };
+                ended.push((handle.clone(), reason));
+            }
+            for (handle, reason) in &ended {
+                if let Some(thread) = state.slots.get(handle).and_then(Slot::thread) {
+                    let thread = thread.to_string();
+                    state.threads.remove(&thread);
+                }
+                state.slots.insert(
+                    handle.clone(),
+                    Slot::Ended {
+                        grant_id: None,
+                        reason: reason.clone(),
+                    },
+                );
+            }
+            ended
+        };
+        if ended.is_empty() {
+            return;
+        }
+        for (handle, reason) in ended {
+            tracing::info!(handle, %reason, "hcp client: a one-scan offer ended");
+            self.emit(HcpEvent::Ended {
+                handle,
+                grant_id: None,
+                reason,
+            });
+        }
+        self.pushed.notify_waiters();
+    }
+
+    /// A fetch (leg B): checked, then answered with the offered request, or
+    /// refused. While the code is valid a fetch is answered every time, on
+    /// the offer's one thread (an answer may have been lost); after it, only
+    /// an offer already handed over is waited on, and a fetch is not answered.
     pub(super) async fn on_fetch(self: &Arc<Self>, doc: Value, now: chrono::DateTime<chrono::Utc>) {
         let read =
             one_scan::read_leg_b(&doc, &self.did, &self.vta_did, now, self.resolver().await).await;
@@ -211,13 +251,16 @@ impl HcpClient {
                 if !one_scan::same_id(request_id, &id) {
                     continue;
                 }
-                found = if handed_over.is_some() {
-                    Found::Again
-                } else if now.timestamp() >= *expires_at {
-                    Found::Nothing
+                found = if now.timestamp() >= *expires_at {
+                    if handed_over.is_some() {
+                        Found::Again
+                    } else {
+                        Found::Nothing
+                    }
                 } else {
-                    // Marked before the answer goes, so it is handed over once.
-                    *handed_over = Some(now);
+                    // Marked before the answer goes; the first hand-over's
+                    // time is kept, as the oldest a pushed response may be.
+                    handed_over.get_or_insert(now);
                     Found::HandOver {
                         handle: handle.clone(),
                         thread: thread.clone(),
@@ -235,7 +278,9 @@ impl HcpClient {
                     .await;
             }
             Found::Again => {
-                tracing::info!("hcp client: a second fetch of a handed-over offer — not answered");
+                tracing::info!(
+                    "hcp client: a fetch of a handed-over offer after its code expired — not answered"
+                );
             }
             Found::HandOver {
                 handle,
@@ -248,7 +293,9 @@ impl HcpClient {
     /// Answer the fetch `leg_b` with the request offered under `handle`: the
     /// request signed by this client for the VTA on the offer's thread,
     /// inside this client's signed `fetch-request#response` on the fetch's
-    /// thread. When it cannot be sent the offer is open again.
+    /// thread. When the send fails the offer stays handed over — the VTA may
+    /// have had the frame, and may push — and a fetch while the code is valid
+    /// is answered again.
     async fn hand_over(
         self: &Arc<Self>,
         leg_b: &Value,
@@ -281,12 +328,7 @@ impl HcpClient {
                 });
             }
             Err(e) => {
-                tracing::warn!(error = %e, "hcp client: the request was not handed over");
-                if let Some(Slot::Offered { handed_over, .. }) =
-                    self.state.lock().await.slots.get_mut(&handle)
-                {
-                    *handed_over = None;
-                }
+                tracing::warn!(error = %e, handle, "hcp client: the hand-over may not have been sent");
             }
         }
     }
@@ -295,34 +337,30 @@ impl HcpClient {
     /// then acknowledged; or refused.
     pub(super) async fn on_issued(
         self: &Arc<Self>,
-        doc: Value,
+        mut doc: Value,
         now: chrono::DateTime<chrono::Utc>,
     ) {
         let resolver = self.resolver().await;
-        let response = match one_scan::read_push(&doc, &self.did, &self.vta_did, now, resolver)
-            .await
-        {
-            Push::Ignore(why) => {
-                tracing::info!(why, "hcp client: a grant push was ignored");
-                return;
-            }
-            Push::Deny(message) => {
-                tracing::warn!("hcp client: a grant push not provably from the VTA was refused");
-                self.refuse(&doc, "permissionDenied", message, true).await;
-                return;
-            }
-            Push::Malformed => {
-                self.refuse(
-                    &doc,
-                    "malformedRequest",
-                    "The payload is not { response }.",
-                    false,
-                )
-                .await;
-                return;
-            }
-            Push::Carries(response) => response,
-        };
+        let response =
+            match one_scan::read_push(&mut doc, &self.did, &self.vta_did, now, resolver).await {
+                Push::Ignore(why) => {
+                    tracing::info!(why, "hcp client: a grant push was ignored");
+                    zero_carried(&mut doc);
+                    return;
+                }
+                Push::Malformed => {
+                    zero_carried(&mut doc);
+                    self.refuse(
+                        &doc,
+                        "malformedRequest",
+                        "The payload is not { response }.",
+                        false,
+                    )
+                    .await;
+                    return;
+                }
+                Push::Carries(response) => response,
+            };
         let Some(thread) = response
             .get("threadId")
             .and_then(Value::as_str)
@@ -497,6 +535,13 @@ impl HcpClient {
         if let Err(e) = sent {
             tracing::warn!(error = %e, code, "hcp client: a refusal was not sent");
         }
+    }
+}
+
+/// Zero the token of a grant response still inside a push that is not read.
+fn zero_carried(push: &mut Value) {
+    if let Some(response) = push.pointer_mut("/payload/response") {
+        drop_token(response.take());
     }
 }
 
