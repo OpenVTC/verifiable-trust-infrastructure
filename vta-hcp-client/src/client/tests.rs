@@ -57,12 +57,26 @@ impl FakeVta {
 #[async_trait::async_trait]
 impl HcpWire for FakeVta {
     async fn exchange(&self, document: Value) -> Result<Value, VtaError> {
+        // Thread each scripted answer to what was sent, as the VTA does
+        // (SPEC §4.9), unless the script set a thread of its own.
+        let thread = document
+            .get("threadId")
+            .or_else(|| document.get("id"))
+            .cloned()
+            .unwrap_or(Value::Null);
         self.sent.lock().unwrap().push(document);
-        self.replies
+        let mut answer = self
+            .replies
             .lock()
             .unwrap()
             .pop_front()
-            .expect("a scripted reply")
+            .expect("a scripted reply");
+        if let Ok(reply) = answer.as_mut()
+            && reply.get("threadId").is_none()
+        {
+            reply["threadId"] = thread;
+        }
+        answer
     }
     async fn send(&self, document: Value) -> Result<(), VtaError> {
         self.acks.lock().unwrap().push(document);
@@ -229,7 +243,7 @@ async fn a_next_step_is_read_by_the_sdks_reader() {
     let c = client(&vta);
 
     // The hint on another task's entry is not this request's.
-    let other = reply(
+    let mut other = reply(
         &vta_did,
         "https://trusttasks.org/spec/trust-task-next-step/0.1",
         json!({
@@ -240,18 +254,23 @@ async fn a_next_step_is_read_by_the_sdks_reader() {
             ],
         }),
     );
-    match c.read_reply(&other, REQUEST).unwrap() {
+    other["threadId"] = json!("urn:uuid:t");
+    match c.read_reply(&other, REQUEST, "urn:uuid:t").unwrap() {
         Reply::Held { retry_after } => assert_eq!(retry_after, 7),
         _ => panic!("a resubmit next step is a hold"),
     }
 
     // `proceed` does not ask for the request again.
-    let proceed = reply(
+    let mut proceed = reply(
         &vta_did,
         "https://trusttasks.org/spec/trust-task-next-step/0.1",
         json!({ "continuation": "proceed", "expects": [{ "typeUri": "https://trusttasks.org/spec/task-consent/decision/0.2" }] }),
     );
-    let err = c.read_reply(&proceed, REQUEST).err().expect("not a hold");
+    proceed["threadId"] = json!("urn:uuid:t");
+    let err = c
+        .read_reply(&proceed, REQUEST, "urn:uuid:t")
+        .err()
+        .expect("not a hold");
     assert!(matches!(err, HcpError::UnexpectedReply(_)), "{err}");
 }
 
@@ -939,4 +958,94 @@ async fn grant_covering_finds_a_grant_by_what_it_permits() {
             .await
             .is_none()
     );
+}
+
+/// A reply is the VTA's only when it names the VTA as issuer, answers the
+/// thread that was sent, and is this request's response, an error or a next
+/// step. On the TSP leg nothing below the client checks the sender, so a
+/// forged grant must be refused here.
+#[tokio::test]
+async fn a_reply_not_bound_to_the_request_is_refused() {
+    let forged: Vec<(&str, Box<dyn Fn(&str) -> Value>)> = vec![
+        (
+            "no issuer",
+            Box::new(|vta: &str| {
+                let mut r = granted(vta);
+                r.as_object_mut().unwrap().remove("issuer");
+                r
+            }),
+        ),
+        (
+            "another issuer",
+            Box::new(|_vta: &str| granted("did:key:z6MkOther")),
+        ),
+        (
+            "another thread",
+            Box::new(|vta: &str| {
+                let mut r = granted(vta);
+                r["threadId"] = json!("urn:uuid:not-the-request");
+                r
+            }),
+        ),
+        (
+            "another request's response",
+            Box::new(|vta: &str| {
+                let mut r = granted(vta);
+                r["type"] = json!(format!("{QUERY}#response"));
+                r
+            }),
+        ),
+    ];
+    for (what, make) in forged {
+        let vta = FakeVta::new();
+        let reply = make(&vta.did);
+        vta.script([reply]);
+        let c = client(&vta);
+        let err = c.request_access(request()).await.unwrap_err();
+        assert!(
+            matches!(err, HcpError::UnexpectedReply(_)),
+            "{what}: {err:?}"
+        );
+    }
+}
+
+/// A thread is reserved before its request goes, and never used again once
+/// a request on it has ended, so a refused request's thread cannot carry
+/// another one.
+#[tokio::test]
+async fn an_ended_thread_is_not_used_again() {
+    let vta = FakeVta::new();
+    vta.script([refused(&vta.did, "access_denied", "no")]);
+    let c = client(&vta);
+    let _ = c.request_access_on(request(), "urn:uuid:shown").await;
+    let err = c
+        .request_access_on(request(), "urn:uuid:shown")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, HcpError::ThreadInUse { .. }), "{err:?}");
+    assert_eq!(vta.sent().len(), 1, "the second request never left");
+}
+
+#[tokio::test]
+async fn a_thread_with_a_control_character_is_refused() {
+    let vta = FakeVta::new();
+    let c = client(&vta);
+    let err = c
+        .request_access_on(request(), "urn:uuid:a\nb")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, HcpError::InvalidArguments(_)), "{err:?}");
+    assert!(vta.sent().is_empty());
+}
+
+/// A wait too long to add to the clock is a wait with no deadline, not a
+/// panic.
+#[tokio::test]
+async fn an_unbounded_wait_does_not_panic() {
+    let vta = FakeVta::new();
+    vta.script([granted(&vta.did)]);
+    let c = client(&vta);
+    let handle = granted_handle(&c).await;
+    let status = c.wait_for_grant(&handle, Duration::MAX).await.unwrap();
+    assert!(matches!(status, GrantStatus::Granted(_)), "{status:?}");
 }

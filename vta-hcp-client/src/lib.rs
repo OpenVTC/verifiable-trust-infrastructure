@@ -22,8 +22,9 @@
 //!   answered without its `accessToken`, and every answer is scrubbed of the
 //!   member and of the token's text ([`scrub`]). Neither [`HcpEvent`] nor
 //!   [`HcpError`] has anywhere to put one.
-//! - The token is never logged: it has no `Debug` that prints it, and is
-//!   zeroed when dropped.
+//! - The token is never logged: it has no `Debug` that prints it, and the
+//!   copy this crate keeps is zeroed when dropped. The bytes the transport
+//!   received and parsed it from are the SDK's and are not.
 //! - The token never leaves for anywhere but the VTA: the only documents that
 //!   carry it are the requests under a grant this crate signs and sends
 //!   (`hcp/entries/{query,get,revise,withdraw}`, `hcp/shares/report`,
@@ -88,3 +89,8 @@ pub use uris::{
     RENEW, REQUEST, REVOKED, SHARES_REPORT,
 };
 pub use wire::{HcpWire, Leg, choose_leg};
+
+/// The `vta-sdk` this crate's API is written in (`SessionStore`, `VtaError`,
+/// `SessionHub`), so a host names the same version. This crate's minor moves
+/// whenever the `vta-sdk` floor's minor does.
+pub use vta_sdk;

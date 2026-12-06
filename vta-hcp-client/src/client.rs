@@ -218,6 +218,10 @@ impl Slot {
 #[derive(Default)]
 struct State {
     slots: HashMap<String, Slot>,
+    /// Every thread a request has gone out on, ended or not. A thread is
+    /// reserved here, under the lock, before its request is sent, so two
+    /// calls cannot share one and an ended thread is never used again.
+    threads: std::collections::HashSet<String>,
 }
 
 /// What the VTA answered.
@@ -346,9 +350,13 @@ impl HcpClient {
     async fn resolver(&self) -> &TrustTaskVmResolver {
         self.resolver
             .get_or_init(|| async {
-                TrustTaskVmResolver::from_optional(
-                    vta_sdk::resolver::shared_did_resolver_from_env().await.ok(),
-                )
+                // The host's resolver when it gave one, as for the VTA's own
+                // document; the environment's otherwise.
+                let resolver = match &self.config.resolver {
+                    Some(r) => Some(r.clone()),
+                    None => vta_sdk::resolver::shared_did_resolver_from_env().await.ok(),
+                };
+                TrustTaskVmResolver::from_optional(resolver)
             })
             .await
     }
@@ -390,13 +398,23 @@ impl HcpClient {
         token: Option<&str>,
     ) -> Result<Reply, HcpError> {
         let doc = self.document(type_uri, payload, thread).await?;
+        // SPEC §4.9: the answer names the thread it was sent on, or this
+        // document's id when it starts one.
+        let expected_thread = match thread {
+            Some(t) => t.to_string(),
+            None => doc
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        };
         let wire = self.wire().await?;
         let reply = wire
             .exchange(doc)
             .await
             // A transport error can quote what was sent; never let it carry the token.
             .map_err(|e| HcpError::NoAnswer(scrub_text(&e.to_string(), token)))?;
-        self.read_reply(&reply, type_uri)
+        self.read_reply(&reply, type_uri, &expected_thread)
     }
 
     /// Classify a reply to a request of `request_type`: held, answered or
@@ -406,15 +424,45 @@ impl HcpClient {
     /// `retryAfter` only from the `expects` entry naming this request and only
     /// within the hint's definition (1–3600 seconds), and a next step that does
     /// not ask for this request to be resubmitted is not a hold to follow.
-    fn read_reply(&self, reply: &Value, request_type: &str) -> Result<Reply, HcpError> {
-        if let Some(issuer) = reply.get("issuer").and_then(Value::as_str)
-            && issuer != self.vta_did
+    fn read_reply(
+        &self,
+        reply: &Value,
+        request_type: &str,
+        expected_thread: &str,
+    ) -> Result<Reply, HcpError> {
+        // The reply is bound here, not by the transport: on the TSP leg the SDK
+        // pairs a frame with its waiter by thread alone, so a frame from anyone
+        // who knows the thread would otherwise be read as the VTA's answer.
+        match reply.get("issuer").and_then(Value::as_str) {
+            Some(issuer) if issuer == self.vta_did => {}
+            Some(issuer) => {
+                return Err(HcpError::UnexpectedReply(format!(
+                    "a reply came from {issuer}, not the VTA"
+                )));
+            }
+            None => {
+                return Err(HcpError::UnexpectedReply(
+                    "a reply named no issuer".to_string(),
+                ));
+            }
+        }
+        if expected_thread.is_empty()
+            || reply.get("threadId").and_then(Value::as_str) != Some(expected_thread)
         {
-            return Err(HcpError::UnexpectedReply(format!(
-                "a reply came from {issuer}, not the VTA"
-            )));
+            return Err(HcpError::UnexpectedReply(
+                "a reply did not answer the request's thread".to_string(),
+            ));
         }
         let typ = reply.get("type").and_then(Value::as_str).unwrap_or("");
+        let response_type = format!("{request_type}#response");
+        if typ != response_type
+            && !typ.starts_with(ERROR)
+            && !vta_sdk::next_step::NextStep::is_next_step(reply)
+        {
+            return Err(HcpError::UnexpectedReply(format!(
+                "the VTA answered with an unexpected document type `{typ}`"
+            )));
+        }
         let payload = reply.get("payload").cloned().unwrap_or(Value::Null);
         if let Some(step) = vta_sdk::next_step::NextStep::from_document(reply, request_type) {
             if !step.asks_resubmission_of(request_type) {
@@ -427,7 +475,7 @@ impl HcpClient {
                 .map_or(DEFAULT_RETRY_AFTER_SECS, |d| d.as_secs());
             return Ok(Reply::Held { retry_after });
         }
-        if typ.ends_with("#response") {
+        if typ == response_type {
             return Ok(Reply::Response(payload));
         }
         if typ.starts_with(ERROR) {
@@ -481,6 +529,11 @@ impl HcpClient {
         if thread.trim().is_empty() {
             return Err(HcpError::InvalidArguments("the thread id is empty".into()));
         }
+        if thread.chars().any(char::is_control) {
+            return Err(HcpError::InvalidArguments(
+                "the thread id has a control character".into(),
+            ));
+        }
         if let Err(e) = vta_sdk::schema_cache::check_payload::<
             vta_sdk::specs::hcp::grants::request::v0_3::Payload,
         >(&payload)
@@ -490,20 +543,30 @@ impl HcpClient {
                 detail: e.to_string(),
             });
         }
-        if self
-            .state
-            .lock()
-            .await
-            .slots
-            .values()
-            .any(|s| s.thread() == Some(thread.as_str()))
         {
-            return Err(HcpError::ThreadInUse { thread_id: thread });
+            let mut state = self.state.lock().await;
+            if state.threads.contains(&thread)
+                || state
+                    .slots
+                    .values()
+                    .any(|s| s.thread() == Some(thread.as_str()))
+            {
+                return Err(HcpError::ThreadInUse { thread_id: thread });
+            }
+            state.threads.insert(thread.clone());
         }
         let handle = format!("hcp-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-        let reply = self
+        let reply = match self
             .send(REQUEST, payload.clone(), Some(&thread), None)
-            .await?;
+            .await
+        {
+            Ok(reply) => reply,
+            Err(e) => {
+                // Nothing was settled on it, so the host may send on it again.
+                self.state.lock().await.threads.remove(&thread);
+                return Err(e);
+            }
+        };
         self.settle(&handle, thread, payload, reply).await
     }
 
@@ -554,13 +617,17 @@ impl HcpClient {
         handle: &str,
         max_wait: Duration,
     ) -> Result<GrantStatus, HcpError> {
-        let deadline = Instant::now() + max_wait;
+        // A wait too long to represent is a wait with no deadline.
+        let deadline = Instant::now().checked_add(max_wait);
         loop {
             let status = self.access_status(handle).await?;
             let GrantStatus::Pending { retry_after, .. } = &status else {
                 return Ok(status);
             };
-            if Instant::now() + *retry_after > deadline {
+            let next = Instant::now().checked_add(*retry_after);
+            if let Some(deadline) = deadline
+                && next.is_none_or(|next| next > deadline)
+            {
                 return Ok(status);
             }
             tokio::time::sleep(*retry_after).await;
@@ -1196,11 +1263,13 @@ fn refusal(operation: Operation, code: &str, message: &str, token: Option<&str>)
 }
 
 /// Take the `accessToken` out of a grant or renewal response.
+/// The string is moved into the token, not copied, so no unzeroed copy is
+/// left behind when the response is dropped.
 fn take_token(response: &mut Value) -> Option<Token> {
-    response
-        .as_object_mut()
-        .and_then(|o| o.remove("accessToken"))
-        .and_then(|v| v.as_str().map(Token::new))
+    match response.as_object_mut()?.remove("accessToken")? {
+        Value::String(text) => Some(Token::new(text)),
+        _ => None,
+    }
 }
 
 /// A handle's state: never its token.
