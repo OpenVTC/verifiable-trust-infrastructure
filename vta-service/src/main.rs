@@ -2820,6 +2820,7 @@ async fn run_hardened_rotate_jwt(
     let enc_key = cli_store::load_storage_key_for_cli(&config)
         .await?
         .ok_or("hardened: storage key unavailable")?;
+    vta_support::store_format::apply(&store).await?;
     let keys_ks = store
         .keyspace(crate::keyspaces::KEYS)?
         .with_encryption(enc_key);
@@ -2899,7 +2900,16 @@ async fn check_seal(config_path: &Option<PathBuf>) {
     // emitted instead of an opaque JSON-parse failure.
     let acl_ks = match store.keyspace(crate::keyspaces::ACL) {
         Ok(ks) => match cli_store::load_storage_key_for_cli(&config).await {
-            Ok(Some(key)) => ks.with_encryption(key),
+            Ok(Some(key)) => {
+                if vta_support::store_format::apply(&store).await.is_err() {
+                    return; // let the actual command surface the error
+                }
+                // Reopened: a handle takes hiding when it is given its key.
+                match store.keyspace(crate::keyspaces::ACL) {
+                    Ok(ks) => ks.with_encryption(key),
+                    Err(_) => return,
+                }
+            }
             Ok(None) => ks,
             Err(_) => return, // seed unavailable — let the actual command surface the error
         },
@@ -3101,7 +3111,10 @@ async fn auth_sign_challenge(
 
     let store = store::Store::open(&config.store)?.with_layouts(crate::keyspaces::layouts::LAYOUTS);
     let keys_ks = match cli_store::load_storage_key_for_cli(config).await {
-        Ok(Some(key)) => store.keyspace(crate::keyspaces::KEYS)?.with_encryption(key),
+        Ok(Some(key)) => {
+            vta_support::store_format::apply(&store).await?;
+            store.keyspace(crate::keyspaces::KEYS)?.with_encryption(key)
+        }
         Ok(None) => store.keyspace(crate::keyspaces::KEYS)?,
         Err(e) => return Err(format!("hardened: {e}").into()),
     };

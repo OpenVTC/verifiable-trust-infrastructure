@@ -473,6 +473,44 @@ async fn a_restore_into_a_hardened_vta_is_sealed_under_the_restored_seed() {
     );
 }
 
+/// Hidden → hidden across a storage-key change: a backup of a store with
+/// hidden keys carries logical keys, and the restore writes them hidden under
+/// the key the restored seed yields — tokens and values under one key, so the
+/// next boot reads them (post-quantum-vta design note, §5.1.1).
+#[tokio::test]
+async fn a_hidden_store_round_trips_into_a_hidden_store_under_a_new_key() {
+    let source = open_test_store().await;
+    let source_key = storage_key_for(BackupEnvironment::Hardened, &SOURCE_SEED).unwrap();
+    vta_support::store_format::migrate(&source.store, source_key)
+        .await
+        .unwrap();
+    let mut config = test_app_config(source.data_dir.clone());
+    config.vta_did = Some("did:example:restored".into());
+    config.auth.jwt_signing_key = Some(BASE64.encode([0x33u8; 32]));
+    let src = target_for(&source, BackupEnvironment::Hardened, &SOURCE_SEED);
+    let src_acl = src.keyspace(vta_keyspaces::ACL).unwrap();
+    assert!(src_acl.hides_keys());
+    put(&src_acl, "acl:did:example:admin", b"{}").await;
+    let payload = export_from(&source, BackupEnvironment::Hardened, &config).await;
+
+    let target = open_test_store().await;
+    let target_key = storage_key_for(BackupEnvironment::Hardened, &TARGET_SEED).unwrap();
+    vta_support::store_format::migrate(&target.store, target_key)
+        .await
+        .unwrap();
+    let (after, _config, _) =
+        restore_into(&target, BackupEnvironment::Hardened, payload, None, false).await;
+
+    let acl = after.keyspace(vta_keyspaces::ACL).unwrap();
+    assert!(acl.hides_keys());
+    assert!(get(&acl, "acl:did:example:admin").await.is_some());
+    assert_eq!(
+        acl.prefix_keys("acl:").await.unwrap(),
+        vec![b"acl:did:example:admin".to_vec()],
+        "a scan returns logical keys"
+    );
+}
+
 /// Anything → enclave: the identity is written where an enclave's boot reads
 /// it (the store, not the parent-delivered config), the Mode-B carve-out is
 /// closed, and the manifest re-baseline carries the anchor reservation.

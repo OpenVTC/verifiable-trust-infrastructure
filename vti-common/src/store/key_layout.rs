@@ -235,13 +235,6 @@ impl KeyIndexKey {
         Self(out)
     }
 
-    /// Constant-time equality, so a second enable can be told from a
-    /// conflicting one without a timing side channel on the key.
-    pub(crate) fn same_as(&self, other: &Self) -> bool {
-        use subtle::ConstantTimeEq;
-        self.0.ct_eq(&other.0).into()
-    }
-
     #[cfg(test)]
     pub(crate) fn from_bytes(bytes: [u8; 48]) -> Self {
         Self(bytes)

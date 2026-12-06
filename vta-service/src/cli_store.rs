@@ -103,6 +103,13 @@ impl CliStore {
         let store = crate::store::Store::open(&config.store)
             .map_err(|e| format!("failed to open store: {e}"))?
             .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        // Read the store in the form the server left it: hidden keys once
+        // the store says it has moved (`vta_support::store_format`).
+        if enc_key.is_some() {
+            vta_support::store_format::apply(&store)
+                .await
+                .map_err(|e| format!("failed to read the store's format: {e}"))?;
+        }
         Ok(Self::from_store(store, enc_key))
     }
 
@@ -110,7 +117,8 @@ impl CliStore {
     /// encryption key.  Use this when the store open needs a custom error
     /// handler (e.g. `status.rs` which returns early if the daemon is
     /// running) and the enc_key has been pre-loaded with
-    /// [`load_storage_key_for_cli`].
+    /// [`load_storage_key_for_cli`]. The caller applies the store's format
+    /// first (`vta_support::store_format::apply`), as [`Self::open`] does.
     pub fn from_store(store: crate::store::Store, enc_key: Option<[u8; 32]>) -> Self {
         Self {
             store,

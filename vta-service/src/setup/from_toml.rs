@@ -1017,6 +1017,11 @@ pub async fn apply_inputs(
     // 4. Wrap every keyspace with encryption when in hardened configuration.
     //    In hardened configuration all writes are encrypted from the first byte — no
     //    plaintext window exists on disk.
+    // A new store starts in the hidden form (or, re-run over an existing
+    // one, finishes moving it): no key is ever written in clear.
+    if let Some(key) = setup_storage_key {
+        vta_support::store_format::migrate(&store, key).await?;
+    }
 
     let maybe_encrypt = |ks: KeyspaceHandle| -> KeyspaceHandle {
         match setup_storage_key {

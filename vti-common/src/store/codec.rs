@@ -31,9 +31,10 @@ pub(crate) struct Codec {
     #[cfg(feature = "encryption")]
     k_idx: Option<Arc<KeyIndexKey>>,
     /// The store hides keys ([`super::Store::enable_key_hiding`]): hiding
-    /// turns on when this handle is given its encryption key.
+    /// turns on when this handle is given its encryption key, under the
+    /// key-index key derived from it.
     #[cfg(feature = "encryption")]
-    pending_k_idx: Option<Arc<KeyIndexKey>>,
+    pending_hiding: bool,
 }
 
 impl Codec {
@@ -49,16 +50,15 @@ impl Codec {
     #[cfg(feature = "encryption")]
     pub(crate) fn set_encryption(&mut self, key: [u8; 32]) {
         self.enc_key = Some(Arc::new(zeroize::Zeroizing::new(key)));
-        if self.layout.is_some()
-            && let Some(k_idx) = self.pending_k_idx.take()
-        {
-            self.k_idx = Some(k_idx);
+        if self.pending_hiding && self.layout.is_some() {
+            self.pending_hiding = false;
+            self.k_idx = Some(Arc::new(KeyIndexKey::derive(&key)));
         }
     }
 
     #[cfg(feature = "encryption")]
-    pub(crate) fn set_pending_hiding(&mut self, k_idx: Arc<KeyIndexKey>) {
-        self.pending_k_idx = Some(k_idx);
+    pub(crate) fn set_pending_hiding(&mut self) {
+        self.pending_hiding = true;
     }
 
     /// This codec with encryption only: no hiding, pending or active. The
@@ -67,7 +67,7 @@ impl Codec {
     pub(crate) fn without_hiding(&self) -> Self {
         Self {
             k_idx: None,
-            pending_k_idx: None,
+            pending_hiding: false,
             ..self.clone()
         }
     }
