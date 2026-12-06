@@ -1255,14 +1255,24 @@ impl Outbound<'_> {
 
 /// Apply `trust` to a reply.
 ///
-/// An **error document is exempt from the proof requirement**, whichever
-/// trust level applies. A refusal's `type` resolves to the framework's
-/// `trust-task-error` specification, whose own proof requirement is
-/// RECOMMENDED rather than REQUIRED (SPEC §8.1) — demanding one would make
-/// every conforming refusal unreadable, including the ones whose entire
-/// purpose is to carry a reason back to an operator. A refusal is believed
-/// only to the extent of being a refusal; it confers nothing and grants
-/// nothing, which is why the framework asks less of it.
+/// **A refusal is held to the same rule as a result** under
+/// [`ReplyTrust::SignedByRecipient`]. A refusal's `type` resolves to the
+/// framework's `trust-task-error` specification, whose own proof requirement is
+/// only RECOMMENDED (SPEC §8.1), and it used to be exempt here on the reasoning
+/// that a refusal "confers nothing". It does: a caller acts on it — a room
+/// owner discards a pending epoch advance on a host's refusal
+/// (`room_host::RoomTaskError::Refused`) — so an unsigned one let anyone who
+/// could reach the reply path rewrite this agent's state and show the operator
+/// a forged reason (SEC-4254 VTI-B086).
+///
+/// Every service in this workspace signs its refusals (the VTA since #1740,
+/// the VTC through `vti-trust-task-server`, `room-host` since #2463 — which
+/// before that signed nothing, so its successes were refused already). An
+/// unsigned refusal is therefore refused here as "not believed"; that is still
+/// a failure, so nothing a peer denied becomes allowed — what changes is that
+/// the outcome reads as *unknown* rather than as the peer's answer. A peer
+/// outside this workspace that leaves its refusals unsigned has them reported
+/// that way, with the code it claimed named for the operator.
 ///
 /// A free function rather than a method: verifying a reply needs the resolver
 /// and nothing else, and a method would have made every test of this property
@@ -1281,16 +1291,23 @@ pub(crate) async fn verify_reply(
         .and_then(Value::as_str)
         .unwrap_or_default();
     if doc_type.starts_with("https://trusttasks.org/spec/trust-task-error/") {
-        return Ok(());
+        // Not parsed as a full document: a refusal issued before the peer could
+        // read the request may lack members a result always has. Its proof, when
+        // present, is checked below over the value as received.
+        if reply.get("proof").is_none_or(Value::is_null) {
+            return Err(AppError::Forbidden(unsigned_refusal_message(
+                recipient, reply,
+            )));
+        }
+    } else {
+        let _doc: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(reply.clone())
+            .map_err(|e| {
+                bad_gateway_error(format!(
+                    "`{recipient}` sent a reply this agent cannot read as a Trust-Task \
+                     document: {e}"
+                ))
+            })?;
     }
-
-    let _doc: trust_tasks_rs::TrustTask<Value> =
-        serde_json::from_value(reply.clone()).map_err(|e| {
-            bad_gateway_error(format!(
-                "`{recipient}` sent a reply this agent cannot read as a Trust-Task \
-                 document: {e}"
-            ))
-        })?;
 
     // Over the reply as received, never a re-serialisation of `_doc` (VTI-45).
     let vm_resolver = vti_common::auth::TrustTaskVmResolver::from_optional(Some(resolver.clone()));
@@ -1335,6 +1352,33 @@ pub(crate) async fn verify_reply(
         )));
     }
     Ok(())
+}
+
+/// Why an unsigned refusal from `recipient` was not believed.
+///
+/// Still a `Forbidden` and not a 5xx, for the reason an unsigned result is: the
+/// SDK retries a 5xx under the caller's idempotency key. The claimed `code` is
+/// named only when it is a plain token — the text is the unauthenticated
+/// party's — and the claimed message is not repeated.
+fn unsigned_refusal_message(recipient: &str, reply: &Value) -> String {
+    let claimed = reply
+        .get("payload")
+        .and_then(|p| p.get("code"))
+        .and_then(Value::as_str)
+        .filter(|c| {
+            !c.is_empty()
+                && c.len() <= 64
+                && c.chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ":._-/".contains(ch))
+        })
+        .map(|c| format!(" (claimed code `{c}`)"))
+        .unwrap_or_default();
+    format!(
+        "a refusal claiming to come from `{recipient}`{claimed} is unsigned, so it is not \
+         believed — an unsigned refusal could have been written by anyone on the reply path. \
+         Whether the request took effect at `{recipient}` is unknown: check its state before \
+         sending it again"
+    )
 }
 
 #[cfg(test)]
@@ -1473,24 +1517,81 @@ mod tests {
         .expect("a resolver for tests")
     }
 
-    /// A refusal is exempt, and deliberately: `trust-task-error` declares its
-    /// proof RECOMMENDED, so demanding one would make every conforming refusal
-    /// unreadable — including the `hostRefused` whose whole job is to carry the
-    /// host's reason back.
+    /// SEC-4254 VTI-B086: an unsigned refusal is not believed. It used to be
+    /// read as the host's answer, so anyone who could reach the reply path
+    /// could make an owner discard a pending epoch advance.
     #[tokio::test]
-    async fn a_refusal_is_read_without_a_proof() {
+    async fn an_unsigned_refusal_is_not_believed() {
         let reply = serde_json::json!({
             "type": "https://trusttasks.org/spec/trust-task-error/0.5",
-            "payload": { "code": "notAMember", "reason": "no" }
+            "payload": { "code": "notAMember", "reason": "forged reason" }
         });
-        verify_reply(
+        let err = verify_reply(
             &test_resolver().await,
             &reply,
             "did:example:host",
             ReplyTrust::SignedByRecipient,
         )
         .await
-        .expect("a refusal needs no proof");
+        .expect_err("an unsigned refusal must not be believed");
+        assert!(matches!(err, AppError::Forbidden(_)), "not a 5xx: {err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("`notAMember`"),
+            "names the claimed code: {msg}"
+        );
+        assert!(!msg.contains("forged reason"), "does not repeat it: {msg}");
+    }
+
+    /// A refusal the host signed is its answer, read as before.
+    #[tokio::test]
+    async fn a_signed_refusal_is_believed() {
+        let (recipient, _vm) = crate::test_support::did_for_seed(14);
+        let mut doc: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(serde_json::json!({
+            "id": "urn:uuid:00000000-0000-4000-8000-000000000004",
+            "type": "https://trusttasks.org/spec/trust-task-error/0.5",
+            "issuer": recipient,
+            "recipient": "did:key:zAgent",
+            "issuedAt": "2026-01-01T00:00:00Z",
+            "payload": { "code": "notAMember", "message": "no" }
+        }))
+        .expect("well-formed refusal");
+        crate::test_support::sign_as(14, &mut doc);
+        let reply = serde_json::to_value(&doc).expect("doc serialises");
+        verify_reply(
+            &test_resolver().await,
+            &reply,
+            &recipient,
+            ReplyTrust::SignedByRecipient,
+        )
+        .await
+        .expect("a refusal signed by the host verifies");
+    }
+
+    /// A refusal signed by somebody other than the host addressed is refused.
+    #[tokio::test]
+    async fn a_refusal_signed_by_another_party_is_not_believed() {
+        let (recipient, _) = crate::test_support::did_for_seed(15);
+        let (other, _) = crate::test_support::did_for_seed(16);
+        let mut doc: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(serde_json::json!({
+            "id": "urn:uuid:00000000-0000-4000-8000-000000000005",
+            "type": "https://trusttasks.org/spec/trust-task-error/0.5",
+            "issuer": other,
+            "recipient": "did:key:zAgent",
+            "issuedAt": "2026-01-01T00:00:00Z",
+            "payload": { "code": "notAMember", "message": "no" }
+        }))
+        .expect("well-formed refusal");
+        crate::test_support::sign_as(16, &mut doc);
+        let reply = serde_json::to_value(&doc).expect("doc serialises");
+        verify_reply(
+            &test_resolver().await,
+            &reply,
+            &recipient,
+            ReplyTrust::SignedByRecipient,
+        )
+        .await
+        .expect_err("another party's refusal is not the host's");
     }
 
     /// A reply signed by a DID method this resolver cannot resolve fails at

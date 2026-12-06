@@ -1950,30 +1950,30 @@ mod tests {
                             Err(("unsupportedTask", "stub"))
                         }
                     };
-                    let doc = match answer {
-                        Err((code, msg)) => serde_json::json!({
-                            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-                            "type": "https://trusttasks.org/spec/trust-task-error/0.5",
-                            "payload": { "code": code, "message": msg },
-                        }),
-                        Ok(payload) => {
-                            let mut doc: trust_tasks_rs::TrustTask<Value> =
-                                serde_json::from_value(serde_json::json!({
-                                    "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-                                    "type": format!("{task}#response"),
-                                    "issuer": host_did,
-                                    "recipient": vta_did,
-                                    "issuedAt": Utc::now().to_rfc3339(),
-                                    "threadId": req["id"],
-                                    "payload": payload,
-                                }))
-                                .unwrap();
-                            vta_sdk::trust_task_sign::sign_in_place(&mut doc, &host_did, &secret)
-                                .await
-                                .unwrap();
-                            serde_json::to_value(doc).unwrap()
-                        }
+                    // Refusals are signed as the host like results: a member's VTA
+                    // does not believe an unsigned refusal (SEC-4254 VTI-B086).
+                    let (ty, payload) = match answer {
+                        Err((code, msg)) => (
+                            "https://trusttasks.org/spec/trust-task-error/0.5".to_string(),
+                            serde_json::json!({ "code": code, "message": msg }),
+                        ),
+                        Ok(payload) => (format!("{task}#response"), payload),
                     };
+                    let mut doc: trust_tasks_rs::TrustTask<Value> =
+                        serde_json::from_value(serde_json::json!({
+                            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                            "type": ty,
+                            "issuer": host_did,
+                            "recipient": vta_did,
+                            "issuedAt": Utc::now().to_rfc3339(),
+                            "threadId": req["id"],
+                            "payload": payload,
+                        }))
+                        .unwrap();
+                    vta_sdk::trust_task_sign::sign_in_place(&mut doc, &host_did, &secret)
+                        .await
+                        .unwrap();
+                    let doc = serde_json::to_value(doc).unwrap();
                     (axum::http::StatusCode::OK, doc.to_string())
                 }
             }),

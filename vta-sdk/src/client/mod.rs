@@ -238,6 +238,9 @@ impl std::fmt::Display for SurfaceTransport {
     }
 }
 
+/// The `type` prefix of the framework's refusal document, at any version.
+const TRUST_TASK_ERROR_TYPE_PREFIX: &str = "https://trusttasks.org/spec/trust-task-error/";
+
 /// HTTP/DIDComm client for the VTA service API.
 ///
 /// **Requires the `client` feature.** Without it the struct and all
@@ -2192,10 +2195,9 @@ impl VtaClient {
     /// code and message and drops the rest.
     ///
     /// The request is the same document on every transport, signed by this
-    /// client's identity. A `#response` document is verified exactly as
-    /// `dispatch_trust_task` verifies it; a `trust-task-error` document is
-    /// returned as received (as `dispatch_trust_task` reads one unverified).
-    /// Transport failures and a reply that is not a Trust Task document are
+    /// client's identity. The reply — a `#response` or a `trust-task-error`
+    /// document alike — is verified exactly as `dispatch_trust_task` verifies
+    /// it. Transport failures and a reply that is not a Trust Task document are
     /// still errors.
     pub async fn dispatch_trust_task_document(
         &self,
@@ -2218,8 +2220,8 @@ impl VtaClient {
     }
 
     /// Sign `payload` as a `type_uri` document, send it on this client's
-    /// transport, and answer the reply document — verified when it is a
-    /// `#response`, as received when it is a `trust-task-error`.
+    /// transport, and answer the reply document, verified (a refusal as much
+    /// as a result).
     async fn exchange_trust_task(
         &self,
         type_uri: &str,
@@ -2311,11 +2313,15 @@ impl VtaClient {
                     // A refusal document is the reply: the caller reads it (the
                     // payload extraction makes the same typed error of it that
                     // was made here before).
+                    //
+                    // Verified like any other reply (SEC-4254 VTI-B053): a refusal
+                    // decides what the caller does next — a consent prompt, a
+                    // "not found" branch — so it must be the agent's own.
                     if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text)
                         && let Some(payload) = doc.get("payload")
                         && Self::trust_task_error(payload).is_some()
                     {
-                        return Ok(doc);
+                        return self.verified_reply(doc).await;
                     }
                     if status == reqwest::StatusCode::CONFLICT {
                         return Err(VtaError::Conflict(text));
@@ -2530,13 +2536,24 @@ impl VtaClient {
     /// refused at the agent for a missing `recipient` — so there is nothing to
     /// verify against and nothing worth verifying.
     ///
-    /// # What is exempt
+    /// # Refusals are verified too
     ///
-    /// An error document. Its `type` resolves to the framework's
-    /// `trust-task-error` specification, whose own proof requirement is
-    /// RECOMMENDED rather than REQUIRED (SPEC §8.1), so demanding one would make
-    /// every conforming refusal unreadable. A refusal confers nothing, which is
-    /// why the framework asks less of it.
+    /// An error document's `type` resolves to the framework's
+    /// `trust-task-error` specification, whose own proof requirement is only
+    /// RECOMMENDED (SPEC §8.1). It used to be exempt here on that basis — "a
+    /// refusal confers nothing". It does confer something: the SDK turns its
+    /// `code` and `details.reason` into typed outcomes ([`VtaError::ConsentRequired`],
+    /// [`VtaError::NotFound`], …) that steer the caller, so an unsigned refusal
+    /// let anyone on the path choose the caller's next branch (SEC-4254
+    /// VTI-B053).
+    ///
+    /// Every VTA since OpenVTC/verifiable-trust-infrastructure#1740 signs its
+    /// refusals, early ones included, so a refusal is held to the same rule as a
+    /// result: a present proof must verify and be the agent's, and an absent
+    /// one is refused as [`VtaError::UnsignedReply`] unless
+    /// [`trusting_unsigned_replies`](Self::trusting_unsigned_replies) — the
+    /// staging control for an older agent — is set. A refusal that is refused
+    /// is still a failure: nothing that was denied becomes allowed.
     async fn verified_reply(&self, doc: serde_json::Value) -> Result<serde_json::Value, VtaError> {
         self.verify_reply(&doc).await?;
         Ok(doc)
@@ -2550,20 +2567,28 @@ impl VtaClient {
             .get("type")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        if doc_type.starts_with("https://trusttasks.org/spec/trust-task-error/") {
-            return Ok(());
-        }
+        let has_proof = if doc_type.starts_with(TRUST_TASK_ERROR_TYPE_PREFIX) {
+            // Not parsed as a full Trust-Task document: a refusal issued before
+            // the request could be read may lack members a result always has,
+            // and the proof check below reads the value as received anyway.
+            doc.get("proof").is_some_and(|p| !p.is_null())
+        } else {
+            let parsed: trust_tasks_rs::TrustTask<serde_json::Value> =
+                serde_json::from_value(doc.clone()).map_err(|e| {
+                    VtaError::Protocol(format!("reply is not a Trust-Task document: {e}"))
+                })?;
+            parsed.proof.is_some()
+        };
 
-        let parsed: trust_tasks_rs::TrustTask<serde_json::Value> =
-            serde_json::from_value(doc.clone()).map_err(|e| {
-                VtaError::Protocol(format!("reply is not a Trust-Task document: {e}"))
-            })?;
-
-        if parsed.proof.is_none()
-            && !self.require_signed_replies
-            && !Self::reply_proof_is_load_bearing(doc_type)
-        {
-            return Ok(());
+        if !has_proof {
+            if !self.require_signed_replies && !Self::reply_proof_is_load_bearing(doc_type) {
+                return Ok(());
+            }
+            return Err(VtaError::UnsignedReply(Self::unsigned_reply_message(
+                &identity.vta_did,
+                doc_type,
+                doc,
+            )));
         }
 
         let resolver = self
@@ -2620,10 +2645,53 @@ impl VtaClient {
     /// `keys/import-wrapping-key`: a wrapping key an intermediary substituted
     /// would read every private key sealed to it, and only the VTA's proof
     /// detects the substitution (the task's own producer rule 2).
+    ///
+    /// `provision/integration`: the reply carries the sealed bundle that
+    /// installs an admin (and integration) key, and the `digestMultibase` that
+    /// pins it travels in the same reply — so whoever can rewrite the reply can
+    /// substitute the bundle *and* recompute its pin. The VTA's proof over the
+    /// reply is the only anchor the holder has (SEC-4254 VTI-B060).
     fn reply_proof_is_load_bearing(doc_type: &str) -> bool {
-        doc_type
-            .strip_suffix("#response")
-            .is_some_and(|uri| uri == crate::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1)
+        doc_type.strip_suffix("#response").is_some_and(|uri| {
+            uri == crate::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1
+                || uri == crate::trust_tasks::TASK_PROVISION_INTEGRATION_0_3
+        })
+    }
+
+    /// The explanation an [`VtaError::UnsignedReply`] carries.
+    ///
+    /// A refusal's claimed `code` is named so an operator can see what the
+    /// unverified answer said, but only when it is a plain token: the text is
+    /// the unauthenticated party's, and a message field is not repeated.
+    fn unsigned_reply_message(vta_did: &str, doc_type: &str, doc: &serde_json::Value) -> String {
+        if doc_type.starts_with(TRUST_TASK_ERROR_TYPE_PREFIX) {
+            let claimed = doc
+                .get("payload")
+                .and_then(|p| p.get("code"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|c| {
+                    !c.is_empty()
+                        && c.len() <= 64
+                        && c.chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ":._-/".contains(ch))
+                })
+                .map(|c| format!(" (claimed code `{c}`)"))
+                .unwrap_or_default();
+            format!(
+                "a refusal claiming to come from `{vta_did}`{claimed} is unsigned, so it is not \
+                 believed: an unsigned refusal could have been written by anyone on the path, \
+                 and acting on it would let them choose this client's next step. The request \
+                 may or may not have been refused; an agent since #1740 signs its refusals, so \
+                 check that you are talking to the agent you meant, or, for an older agent, \
+                 upgrade it (`trusting_unsigned_replies` is the staging control meanwhile)"
+            )
+        } else {
+            format!(
+                "the reply from `{vta_did}` is unsigned. An unsigned answer is bytes, not \
+                 evidence — every specification that requires a proof on its request requires \
+                 one on its response too (SPEC §7.3 item 7)"
+            )
+        }
     }
 
     /// Pull `payload` out of a framework trust-task response document. A success
@@ -3691,12 +3759,54 @@ mod tests {
             .expect("staging accepts an unsigned reply");
     }
 
-    /// A refusal is exempt whatever the setting: `trust-task-error` declares its
-    /// proof RECOMMENDED, so requiring one would make every conforming refusal
-    /// unreadable — including the ones carrying the reason a caller needs.
+    /// SEC-4254 VTI-B053: an unsigned refusal is refused, with a typed error,
+    /// rather than turned into the typed outcome its `code` names. A forged
+    /// `consentRequired` or `notFound` would otherwise steer the caller.
     #[tokio::test]
-    async fn an_error_document_needs_no_proof() {
+    async fn an_unsigned_refusal_is_refused_by_default() {
         let client = signed_reply_client();
+        let doc = serde_json::json!({
+            "type": "https://trusttasks.org/spec/trust-task-error/0.6",
+            "payload": {
+                "code": "taskFailed",
+                "message": "consent required",
+                "details": { "reason": "auth:consent_required" }
+            }
+        });
+        let err = client
+            .verify_reply(&doc)
+            .await
+            .expect_err("an unsigned refusal must not be believed");
+        let VtaError::UnsignedReply(msg) = &err else {
+            panic!("expected UnsignedReply, got {err:?}");
+        };
+        assert!(
+            msg.contains("`taskFailed`"),
+            "names the claimed code: {msg}"
+        );
+        assert!(
+            !msg.contains("consent required"),
+            "the unauthenticated message text is not repeated: {msg}"
+        );
+    }
+
+    /// A claimed code that is not a plain token is not echoed.
+    #[tokio::test]
+    async fn an_unsigned_refusal_does_not_echo_an_odd_code() {
+        let client = signed_reply_client();
+        let doc = serde_json::json!({
+            "type": "https://trusttasks.org/spec/trust-task-error/0.6",
+            "payload": { "code": "x\u{1b}[31m spoof", "message": "no" }
+        });
+        let err = client.verify_reply(&doc).await.expect_err("unsigned");
+        assert!(!err.to_string().contains("spoof"), "{err}");
+    }
+
+    /// The staging control covers a refusal as it covers a result: an agent
+    /// that predates refusal signing stays readable while it is upgraded.
+    #[tokio::test]
+    async fn an_unsigned_refusal_is_accepted_when_staging() {
+        let client = signed_reply_client().trusting_unsigned_replies();
         let doc = serde_json::json!({
             "type": "https://trusttasks.org/spec/trust-task-error/0.6",
             "payload": { "code": "taskFailed", "message": "no" }
@@ -3704,7 +3814,73 @@ mod tests {
         client
             .verify_reply(&doc)
             .await
-            .expect("a refusal needs no proof");
+            .expect("staging accepts an unsigned refusal");
+    }
+
+    /// A refusal signed by the agent is believed.
+    #[tokio::test]
+    async fn a_signed_refusal_is_believed() {
+        let (vta_did, secret_mb) = did_key_from_seed(21);
+        let client = signed_reply_client_named(&vta_did);
+        let signed = crate::trust_task_sign::build_signed(
+            "https://trusttasks.org/spec/trust-task-error/0.6",
+            serde_json::json!({ "code": "notFound", "message": "no such context" }),
+            &vta_did,
+            &secret_mb,
+            "did:key:zClient",
+        )
+        .await
+        .expect("sign a refusal");
+        let doc: serde_json::Value = serde_json::from_str(&signed).expect("parses");
+        client
+            .verify_reply(&doc)
+            .await
+            .expect("a refusal signed by the agent verifies");
+    }
+
+    /// A refusal signed by somebody else is refused even when staging: a
+    /// present proof is always checked and always bound to the agent.
+    #[tokio::test]
+    async fn a_refusal_signed_by_another_party_is_refused_even_when_staging() {
+        let (vta_did, _) = did_key_from_seed(22);
+        let (other_did, other_mb) = did_key_from_seed(23);
+        let client = signed_reply_client_named(&vta_did).trusting_unsigned_replies();
+        let signed = crate::trust_task_sign::build_signed(
+            "https://trusttasks.org/spec/trust-task-error/0.6",
+            serde_json::json!({ "code": "notFound", "message": "no" }),
+            &other_did,
+            &other_mb,
+            "did:key:zClient",
+        )
+        .await
+        .expect("sign a refusal");
+        let doc: serde_json::Value = serde_json::from_str(&signed).expect("parses");
+        let err = client
+            .verify_reply(&doc)
+            .await
+            .expect_err("a refusal by another signer is not the agent's");
+        assert!(matches!(err, VtaError::Protocol(_)), "{err:?}");
+    }
+
+    /// SEC-4254 VTI-B060: the provision reply carries the sealed bundle *and*
+    /// the digest that pins it, so the VTA's proof is the only anchor. Its
+    /// absence is refused even under the staging control.
+    #[tokio::test]
+    async fn an_unsigned_provision_reply_is_refused_even_when_staging() {
+        let client = signed_reply_client().trusting_unsigned_replies();
+        let doc = serde_json::json!({
+            "id": "urn:uuid:00000000-0000-4000-8000-000000000003",
+            "type": format!("{}#response", crate::trust_tasks::TASK_PROVISION_INTEGRATION_0_3),
+            "issuer": "did:key:zAgent",
+            "recipient": "did:key:zClient",
+            "issuedAt": "2026-01-01T00:00:00Z",
+            "payload": { "bundle": "x", "summary": {} }
+        });
+        let err = client
+            .verify_reply(&doc)
+            .await
+            .expect_err("an unsigned provision reply must not be believed");
+        assert!(matches!(err, VtaError::UnsignedReply(_)), "{err:?}");
     }
 
     /// A client whose identity names the agent it talks to, so a reply has
