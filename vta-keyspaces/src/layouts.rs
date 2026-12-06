@@ -190,7 +190,7 @@ pub const ACL_LAYOUT: KeyspaceLayout = KeyspaceLayout {
         // `uv-key-change-spent:<device DID>` — the taken-once marker of a
         // remote UV-key change decision (#3059).
         Family {
-            name: "uv_key_change_spent",
+            name: "uv_change_spent",
             head: b"uv-key-change-spent:",
             segments: &[Segment::hidden_rest()],
         },
@@ -621,6 +621,12 @@ pub const BOOTSTRAP_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"tee:did_log",
             segments: &[],
         },
+        // vta-hcp's erased-marker carry across a restore (#3051).
+        Family {
+            name: "hcp_erased_carry",
+            head: b"hcp:erased-marker-carry",
+            segments: &[],
+        },
         // Legacy: removed at boot.
         Family {
             name: "admin_cred",
@@ -753,6 +759,51 @@ pub const MEMORY_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             name: "mem",
             head: b"mem:",
             segments: &[Segment::hidden(b':'), Segment::hidden_rest()],
+        },
+        // HCP one-store rows (vta-hcp, #3051). `\0` separates; `<ctx>` is the
+        // context-source id, `<id>` the entry id.
+        // `hcpmeta:<ctx>\0<id>`, scanned by `hcpmeta:<ctx>\0` and whole.
+        Family {
+            name: "hcpmeta",
+            head: b"hcpmeta:",
+            segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
+        },
+        // `hcpver:<ctx>\0<id>\0<version:020>`, scanned by `hcpver:<ctx>\0<id>\0`;
+        // the reader sorts, so the version is hidden.
+        Family {
+            name: "hcpver",
+            head: b"hcpver:",
+            segments: &[
+                Segment::hidden(b'\0'),
+                Segment::hidden(b'\0'),
+                Segment::hidden_rest(),
+            ],
+        },
+        // `hcpkey:<ctx>\0<memory key>`: point reads and whole-family scans.
+        Family {
+            name: "hcpkey",
+            head: b"hcpkey:",
+            segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
+        },
+        Family {
+            name: "hcpid",
+            head: b"hcpid:",
+            segments: &[Segment::hidden_rest()],
+        },
+        Family {
+            name: "hcperased",
+            head: b"hcperased:",
+            segments: &[Segment::hidden_rest()],
+        },
+        Family {
+            name: "hcpmig",
+            head: b"hcpmig:",
+            segments: &[Segment::hidden_rest()],
+        },
+        Family {
+            name: "hcpdone",
+            head: b"hcpdone:migration",
+            segments: &[],
         },
         // The list-cursor signing key (`vti_common::pagination::CursorKey`).
         Family {
