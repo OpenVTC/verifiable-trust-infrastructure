@@ -2,6 +2,249 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.105.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.104.0...vta-sdk-v0.105.0) — 2026-12-06
+
+
+### Added
+
+- **vta-sdk**: Require a proof under every published attestation algorithm (VTI-KEY-222) ([#3066](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3066))
+
+* feat(vta-sdk)!: require a proof under every published attestation algorithm (VTI-KEY-222)
+
+  Where a signer's DID document binds attestation keys of more than one
+  algorithm, verify_proof_set now requires a verifying proof under each
+  one whose cryptosuite this build implements. A hybrid Ed25519 +
+  ML-DSA-44 set with either proof stripped is refused, although the
+  remaining proof verifies.
+
+  PurposeVmResolver gains a required `published_key_types` method (the
+  breaking change): TrustTaskVmResolver reads it from the resolved DID
+  document (did:key publishes one algorithm), and the vault, VTC and
+  witness resolvers delegate to it. A single-algorithm signer is
+  unaffected.
+
+- **vta-service**: Vta/dids/resolve trust task (SEC-4254) ([#3060](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3060))
+
+Serves vta/dids/resolve/0.1 (trustoverip/dtgwg-trust-tasks-tf #1508): an
+  authenticated holder resolves any DID through its VTA, under the VTA's
+  public-hosts-only egress policy, so a browser wallet that cannot vet DNS
+  answers never fetches a DID host itself (SSRF through DNS rebinding).
+
+
+
+### Security
+
+- Close remaining low findings in wipe, vault retry, room head, auth challenge and counters (SEC-4254) ([#3080](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3080))
+
+- VTI-B029: memory wipe re-lists after each delete pass (at most 4 passes)
+    and fails naming the survivors if the context is still not empty.
+  - VTI-B062: vault/upsert/0.4 is classified Keyed, not RetrySafe, so it is
+    never blind-resent after a lost reply and is deduped on the idempotency key.
+  - VTI-B158: the room head scan is validated against the head row (the
+    room's sequence lock) and rescanned if a write landed during it.
+  - VTI-B142: the unenrolled-challenge warning is bounded by a process-wide
+    windowed budget, with a summary line per window.
+  - VTI-B143: unenrolled subjects take the per-DID cap lock, make the same
+    pending-challenge read and an empty take_session claim, so both paths do
+    equivalent store work. Nothing is persisted.
+  - VTI-B191: counter allocation locks per counter key (weak-reference map)
+    instead of one process-wide mutex, with concurrency tests.
+  - cnm-cli: the config-session warning prints sessions_path(), which fixes
+    the dead-code clippy failure and the wrong path on macOS.
+
+- Close check-then-act races with atomic store writes (SEC-4254) ([#3074](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3074))
+
+Replace read-then-write sequences with the store's existing atomic
+  primitives (insert_if_absent, move_if_unchanged, conditional batches) or,
+  where none fits, a per-key serialisation, and add concurrency tests that
+  race the operations.
+
+  - VTI-B083: internal key create. vta-keys `internal::generate` stores the
+    secret with insert_raw_if_absent; the KeyRecord write is insert_if_absent.
+    Concurrent creates of one id no longer overwrite the winner's secret.
+  - VTI-B098: acl/swap-key checks newSubject against the verified holder
+    inside the operation (new `swap_acl_to`) before anything is written, and
+    the rotation is one move_acl_entry_if_unchanged instead of store+delete.
+  - VTI-B173: acl create is one conditional batch: subject absent and the
+    granter's own row unchanged since its authority was checked.
+  - VTI-B064: the SDK's file session backend replaces sessions.json by
+    temp file + fsync + rename under an exclusive lock file, and refuses to
+    overwrite a file that does not parse.
+  - VTI-B125: member departure re-checks "nothing left to remove" under the
+    executor's lock, so a racing second removal is notFound rather than a
+    second departure, audit row and notice.
+  - VTI-B132 (and B183): join submit is serialised per applicant from the
+    open-request check to the store, so one applicant cannot hold two open
+    requests.
+  - VTI-B147: every write of a room row is a compare-and-set (update_room),
+    so an epoch prune and a record write cannot roll back each other's
+    next_version / epoch_floor; advance_epoch is atomic too, and
+    create_room uses insert_if_absent.
+  - VTI-B155: put_record and curate_record make the record write
+    conditional on the row they checked, so expected_version / create-only
+    hold without relying on the caller's lock.
+  - VTI-B091: room anchor publish pins expected_version_id to the log head
+    its witness check read.
+
+- **secrets**: Refuse argv keys and cleartext seed backends (SEC-4254) ([#3071](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3071))
+
+Secrets at rest and key handling batch (VTI-B008, B011, B016, B019, B023,
+  B039, B040, B067, B159, B169, B184).
+
+  - vta-mcp / vtc-mcp refuse key material on argv (--agent-key, --holder-key,
+    --hcp-client-key, inline --agent-secrets / --hcp-client-secrets JSON) and
+    name the env var or file path to use instead.
+  - A hardened VTA refuses to set up or start over a plaintext or config-seed
+    master seed; VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND=1 is the dev opt-in.
+  - Non-interactive hardened setup mints a random storage_key_salt when omitted.
+  - The VTC no longer falls back to a plaintext secret file implicitly; set
+    backend = "plaintext" explicitly.
+  - room-host needs --secrets, or --allow-plaintext-identity, when it holds an
+    identity; the mirror config is refused unless owner-only
+    (vti_common::secure_file::ensure_file_owner_only).
+  - The SDK file session backend re-hardens sessions.json before reading it and
+    refuses one it cannot make owner-only.
+  - The seed cache wipes an expired seed at expiry, not at the next read.
+  - .gitignore excepts only /deploy/nitro/config.toml, not deploy/**.
+
+- Refuse unsigned refusals and fail closed in authorization gates (SEC-4254) ([#3070](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3070))
+
+A refusal the counterparty is expected to sign is held to the same rule as a
+  result, and a store error inside an authorization gate denies.
+
+  - VTI-B053 (vta-sdk): trust-task-error replies are verified like results,
+    including the REST non-2xx path; an absent proof is the new typed
+    VtaError::UnsignedReply unless trusting_unsigned_replies is set.
+  - VTI-B060 (Medium): provision/integration replies are load-bearing - an
+    unsigned one is refused even under trusting_unsigned_replies. The in-band
+    digestMultibase cannot anchor the bundle; the reply proof is the anchor.
+  - VTI-B058: the provision authorization probe verifies first and labels any
+    finding read from an unsigned answer as unverified.
+  - VTI-B086 (vta-service): outbound verify_reply refuses unsigned refusals
+    under SignedByRecipient, so a forged hostRefused cannot discard a pending
+    epoch advance.
+  - VTI-B160 (vti-trust-task-server): a success the configured signer cannot
+    sign is withheld as 500 internalError (not retryable), as the VTA does.
+  - VTI-B092: refuse_if_caught refuses the write when the root history cannot
+    be read.
+  - VTI-B187 (vtc-service): member and role lookup failures in room creation
+    governance are faults, not a stranger with no role.
+
+- Sanitize untrusted text before printing or logging (SEC-4254) ([#3064](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3064))
+
+Add one shared helper, vta_sdk::untrusted_text::sanitize_display (and
+  sanitize_display_bounded / is_unsafe_display_char): escapes control
+  characters (C0, DEL, C1, so ANSI CSI/OSC and CR/LF) and Unicode format
+  characters (bidi overrides and isolates, zero-width) visibly, and bounds
+  the length with a marker naming what was dropped. It lives in vta-sdk so
+  the SDK, vti-common, the CLIs, vta-service and vta-mobile-core all reach it.
+
+  Applied at every print and tracing field the report flagged:
+  - VTI-B012 cnm backup import/export: envelope fields, VTC message and
+    keyspace counts (counts list capped at 64 lines).
+  - VTI-B030 pnm memory recall/plant output.
+  - VTI-B032 consent approval prompt (approver set, fallback digest).
+  - VTI-B054 trust-task error message bounded and escaped on parse.
+  - VTI-B043 consent display_hint escaped and bounded in the mobile core.
+  - VTI-B074 device rename log; a heartbeat display name carrying control or
+    format characters is now ignored like any other malformed name.
+  - VTI-B100 consent.revoke / consent.approver-set audit detail recorded as a
+    JSON object instead of key=value text a value could extend.
+  - VTI-B144 unauthenticated DID in the auth-challenge warning (128 chars).
+  - VTI-B178 approver VIDs with whitespace or control characters are refused
+    at approver-set; consent and step-up push logs escape approver/mediator.
+  - VTI-B017 enclave-proxy escapes and bounds enclave log lines before
+    printing them on the parent (local mirror: the crate is standalone).
+  cnm's terminal_safe now uses the shared character predicate.
+
+  Plaintext hops to DID- or operator-named hosts:
+  - VTI-B018 pnm refuses a ws:// resolver URL to a non-loopback host, at
+    `pnm config resolver-url` and when loading a hand-edited config.
+  - VTI-B163 enclave-proxy refuses a ws:// or http:// mediator endpoint from
+    a DID document unless the host is loopback.
+
+- **vta-sdk**: Accept only the cryptosuites VTI verifies policy for ([#3065](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3065))
+
+Data Integrity verification across the workspace now restricts the proof cryptosuite to the JCS suites (eddsa-jcs-2022, ecdsa-jcs-2019, mldsa44-jcs-2024), listed once in vta_sdk::data_integrity_suites. Proofs in other suites, including RDFC-canonicalized ones, no longer verify. The vault records a received DI credential's format from its verified proof suites.
+
+- Declare rustls prefer-post-quantum so self-built providers prefer the hybrid ([#3061](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3061))
+
+Clients that build their own rustls provider rather than use the process
+  default call aws_lc_rs::default_provider(). The AWS SDK's
+  aws-smithy-http-client is one of them: it serves the Secrets Manager seed
+  store, discovery and the TEE KMS/DynamoDB paths, and its custom-provider
+  hook sits behind the aws_sdk_unstable cfg. That provider offers
+  X25519MLKEM768 first only with rustls's prefer-post-quantum feature.
+
+  The workspace received that feature by accident of unification. It now
+  declares it on the workspace rustls dependency, and a test pins that the
+  library default provider prefers the hybrid (post-quantum-vta design
+  note, section 5.5).
+
+- **vta-service**: Replacing a UV key needs the current key's approval (SEC-4254) ([#3059](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3059))
+
+The UV key is the second factor for signing a grant. The transport key that
+  authenticates `device/heartbeat` is the first. Until now a heartbeat could
+  replace a `hardwareKey`, `prfSealedKey`, `webauthn` or `remoteApprover` UV
+  key with the transport key alone. Whoever held a copied browser profile
+  could swap the second factor for one they controlled and then have grants
+  signed for the member. Only `vtaPin` required the current factor.
+
+  A heartbeat that replaces a UV key of any kind, with a key of any kind, must
+  now carry the current key's approval under
+  `ext["org.openvtc.uv-key-change"]`. Enrolling where there is no UV key needs
+  nothing extra.
+
+  - `vtaPin`: `{ pinProof }`, as before.
+  - `hardwareKey`, `prfSealedKey`: `{ decision }`, a `task-consent/decision/0.2`
+    signed by the current key.
+  - `webauthn`: `{ decision }` signed by the transport key, with a
+    user-verified assertion from the enrolled passkey as evidence.
+  - `remoteApprover`: `{ decision }` signed by the enrolled approver's
+    `did:key`, or `{ "remote": true }` to have the VTA ask the phone.
+
+  The decision is addressed to this VTA, has `issuedAt` within five minutes,
+  and approves `payloadDigest == challenge ==` SHA-256 over
+  `org.openvtc.uv-key-change/v1|` followed by the JCS form of the new
+  enrolment exactly as sent. The domain prefix means no grant decision can
+  authorise a key change. A decision's `id` is spent when it authorises a
+  change, so it is single use. Refusals ride `details.code`:
+  `device:uvKeyChangeProofRequired` / `device:uvKeyChangeProofInvalid`. Every
+  replacement and every refused replacement writes a `device.uv-key.replace`
+  audit row and logs at `warn` with `security_alert = true`.
+
+  Remote flow (`operations::uv_key_change`): a browser cannot sign as its
+  phone, so it sends `{ "remote": true }`. The VTA raises a task-consent
+  request bound to the enrolled approver, with one `uvKeyChange` effect
+  showing `before` and `after`. It answers `device:uvKeyChangePending` with
+  the match code and `expiresAt` (180 s). The browser polls with the same
+  heartbeat. When the phone's ordinary decision arrives, the next poll takes
+  it, verifies it exactly as an inline decision is verified, and applies the
+  change. Further refusal codes: `uvKeyChangeDeclined`, `uvKeyChangeExpired`,
+  `uvKeyChangeTooMany` (two in flight per device) and `uvKeyChangeBusy`.
+
+- **vta-sdk**: Prefer the X25519MLKEM768 hybrid key exchange on outbound TLS ([#3057](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3057))
+
+install_default_crypto_provider now installs the aws-lc-rs provider with
+  its key-exchange groups set explicitly: X25519MLKEM768 (RFC 10024) first,
+  then X25519, P-256 and P-384. Previously the order depended on rustls's
+  prefer-post-quantum feature. This workspace receives that feature only
+  through feature unification, and without it rustls 0.23.46 offers the
+  hybrid last.
+
+  reqwest and every client built through ClientConfig::builder() take
+  their groups from the process default. That covers the VTA's REST
+  transports and the foreign-fetch client, and the Vault, GCP and Azure
+  secret backends. A server that supports the hybrid now always negotiates
+  it, so a recorded session cannot be decrypted later by a quantum-capable
+  adversary (post-quantum-vta design note, section 5.5).
+
+  The AWS SDK builds its own provider and is not covered. It needs its own
+  HTTP client, together with the strict profile for secret links, in a
+  follow-up.
+
+
+
 ## [0.104.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.103.0...vta-sdk-v0.104.0) — 2026-12-05
 
 

@@ -2,6 +2,46 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.58.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.57.0...vta-backup-v0.58.0) — 2026-12-06
+
+
+### Added
+
+- **vta**: Move a hardened VTA's store to hidden keys at boot ([#3076](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3076))
+
+* feat(vti-common): switch a store to hidden keys and migrate rows into the hidden form
+
+- **vta-keyspaces**: Declare every VTA keyspace's key layout and attach it at store open ([#3068](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3068))
+
+* feat(vti-common): attach declared key layouts by keyspace name
+
+
+
+### Changed
+
+- **vta**: Backup, restore and AppState stop carrying the storage key ([#3087](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3087))
+
+Second step of "only the store holds the storage key" (post-quantum-vta
+  design note §5.8.2).
+
+  - `vta_backup::BackupTarget` loses `storage_key`: a target's store is
+    sealed under the deployment's key, so its handles come out encrypted and
+    the key never passes through the crate. A restore applied at boot seals
+    the store first (`restore::apply_pending_restore`); the embedded VTA
+    seals right after its boot preparation, so an export cannot race the
+    server thread.
+  - `AppState.storage_encryption_key` and `VtaState.storage_encryption_key`
+    are removed; `BackupAccess` reads the environment off the store.
+  - Keys derived from the storage key come from the store for one named
+    purpose (`Store::derived_key(KeyPurpose::…)`): the persona correlation
+    key and the TEE integrity-manifest MAC key, each derived exactly as
+    before, so existing indexes and manifests verify unchanged.
+  - `Store::unsealed_keyspace` is the one way to reach rows whatever key wrote
+    them, for store maintenance only: a restore's wipe, and its reconcile of
+    `internal_keys` rows a previous key sealed.
+
+
+
 ## [0.57.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-backup-v0.56.0...vta-backup-v0.57.0) — 2026-12-05
 
 
