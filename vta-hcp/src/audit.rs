@@ -99,7 +99,9 @@ fn initiator(row: &IndexRow, by: &ManagementAuthority, provider: &str) -> Value 
     if row.actor.is_empty() {
         let e = &row.event;
         let role = match e.kind {
-            HcpEventKind::RevocationNotified => "hcp-provider",
+            HcpEventKind::RevocationNotified | HcpEventKind::ContextCredentialStatus => {
+                "hcp-provider"
+            }
             HcpEventKind::ContextRead | HcpEventKind::ContextShared => "context-client",
             HcpEventKind::ContextCreated
             | HcpEventKind::ContextRevised
@@ -360,6 +362,17 @@ pub(crate) async fn event_json(
             .change
             .as_ref()
             .map(|c| json!({ "from": c.from, "to": c.to })),
+        // HCP 14.7, 8.2: `context.credentialStatus` records the evidence
+        // item, its role, the status and the entry's status after; never
+        // the status list or the index.
+        HcpEventKind::ContextCredentialStatus => e.credential_status.as_ref().map(|c| {
+            json!({
+                "evidence": c.evidence,
+                "role": c.role,
+                "status": c.status,
+                "entryStatus": c.entry_status,
+            })
+        }),
         // HCP 8.1, 8.2: `rule.set` and `rule.removed` record `ruleId`,
         // `operators`, `requires`, `categories` and `setBy`.
         HcpEventKind::RuleSet | HcpEventKind::RuleRemoved => e.rule.as_ref().map(|r| {

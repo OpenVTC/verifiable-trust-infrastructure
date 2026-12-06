@@ -1787,6 +1787,42 @@ pub(crate) async fn expire_notices(state: &AppState) {
     }
 }
 
+/// Re-check the status of every VC Evidence credential an entry rests on,
+/// refreshing the cached lists and recording `context.credentialStatus` for
+/// each change (HCP 14.7, [`vta_hcp::vc_status::refresh_statuses`]). Run on
+/// the HCP sweep, as the provider; a failure is logged and the next pass
+/// tries again (an entry whose list ages out is withheld meanwhile).
+pub(crate) async fn refresh_credential_statuses(state: &AppState) {
+    let vta_did = state
+        .config
+        .read()
+        .await
+        .vta_did
+        .clone()
+        .unwrap_or_default();
+    let origin = RequestOrigin::new(
+        Vid::new(vta_did.clone()),
+        Some(Vid::new(vta_did)),
+        Transport::Didcomm,
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        None,
+    );
+    let policy = live_policy(state).await;
+    let ctx = ctx(state, &policy, &origin);
+    match vta_hcp::vc_status::refresh_statuses(&ctx).await {
+        Ok(o) if o.changed == 0 && o.unknown == 0 => {}
+        Ok(o) => tracing::info!(
+            checked = o.checked,
+            changed = o.changed,
+            unknown = o.unknown,
+            "hcp credential statuses re-checked"
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "hcp credential statuses not re-checked; retrying next pass")
+        }
+    }
+}
+
 /// Record a `grant.revoked` for each grant a restore ended and has none yet
 /// ([`vta_hcp::revoke::record_restore_revocations`]). Run on every boot once
 /// the audit sink exists, since the restore itself runs before there is one;

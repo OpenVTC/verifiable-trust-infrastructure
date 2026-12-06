@@ -52,7 +52,7 @@ This crate must never depend on `vta-service`, which depends on it
 | A Context Client's `person-declared` write is recorded `unverified`, the person's own `authenticated`, an import's as exported (HCP 3.7, 5.4.3) | `entries::assurance`, used by `entries::disclosure_json` (`standing`) and `entries::entry_json` (`assertedBy`) |
 | VC Evidence (HCP 14): a content credential makes the entry `issuer-attested` and is accepted only from a Context Client whose VID is its issuer (else `NotPermitted(NotIssuer)`), only once verified (`eddsa-rdfc-2022` only, pinned bundled contexts, never a context fetched, the issuer DID's `assertionMethod` key, validity, Bitstring Status List through the vault's hardened resolver), else `hcp:credentialInvalid` naming the check and nothing stored; a supporting credential is verified and kept, `verified` or `failed`; the provider sets every `verification` and strips a request's; a verified content credential records `cryptographically-verified` and `assertedBy.id` the issuer; `evidence` is disclosed as stored; a credential past `validUntil` is not a query result | `vc_evidence::{shape, verify_evidence, verify_credential}`, called from `entries::create_at` and `entry_ops::{revise_at, revise_managed_at}`; `entries::{assurance, effective_valid_until, disclosure_json, entry_json}`; `HcpCtx::with_credentials`, which `vta-service`'s `trust_tasks::hcp::ctx` gives `operations::hcp::credential_sources` (the DID resolver and `VaultStatusLists`); without it a credential fails closed |
 | A client's create records the `useUntil` of the copy it is answered with on `context.created`, so `lastUseUntil` and the summary count it | `entries::create_at` |
-| `person-declared` entries, and `issuer-attested` only with a content credential (`vc_evidence::ISSUER_ATTESTED_NEEDS_CREDENTIAL`): `model-inferred` is `malformedRequest` naming HCP 15.1; `confidence` and relationships are refused, and evidence on import; `classification.permittedPurposes` is refused by the spine on the document as received | `entries::{check_write, check_write_with_evidence}` (`MODEL_INFERRED_REFUSED`, `PERSON_DECLARED_ONLY`); `vta-service`'s `trust_tasks::hcp::handle_entries_create` (`PERMITTED_PURPOSES_REFUSED`) |
+| `person-declared` entries, and `issuer-attested` only with a content credential (`vc_evidence::ISSUER_ATTESTED_NEEDS_CREDENTIAL`): `model-inferred` is `malformedRequest` naming HCP 15.1; `confidence` and relationships are refused; an import's credentials are re-verified (`vc_evidence::reverify_imported`), a failed content credential `rejected`; `classification.permittedPurposes` is refused by the spine on the document as received | `entries::check_write_with_evidence` (`MODEL_INFERRED_REFUSED`, `PERSON_DECLARED_ONLY`); `vta-service`'s `trust_tasks::hcp::handle_entries_create` (`PERMITTED_PURPOSES_REFUSED`) |
 | A client's create needs `write` on every category (the spine's check) and the grant's subject; the Management Client gets the whole `Entry`, a Context Client a `Disclosure` | `entries::create`, `entries::entry_json` |
 | The person's own `subject.id` is `HcpKeys::pairwise_subject_id` of the Management Client's DID (HCP 3.4, hcp.md §4.4): a tokenless create is stored, asserted (`assertedBy`, the operator) and audited (`HcpEvent::subject`, `participants.authorizingPrincipal`) under it whatever `subject.id` it carried (ignored, not checked, so Keyring learns it from the first answer); never the admin DID, which is only the actor | `entries::person_subject_id`, `entries::create` (substituted before the re-delivery comparison), `entries::entry_json`, `audit::event_json` |
 | A re-delivered create (same document `id`) gets the original `ref`/`id` and `version` and no second `context.created`; other content under the same `id` is `idConflict` | `refs::entry_id_for_write` (the id derived from author and document), `entries::create` |
@@ -220,7 +220,7 @@ never a generated type; the whole export is read before anything is written
 (a rule with neither `operators` nor `requires` is `malformedRequest`);
 nothing held is ever overwritten (an exact duplicate is `skipped`, other
 content under the `id` `rejected` with a `reason` that says only that); a
-`deleted` entry is never reinstated (`skipped`); only an entry `check_write`
+`deleted` entry is never reinstated (`skipped`); only an entry `check_write_with_evidence`
 accepts, whose record renders as a valid `Entry` (`import::answerable`), is
 held; an imported entry keeps its exported provenance in
 `EntryAuthorRecord::Imported`, which `entries::entry_json` shows unchanged
@@ -290,7 +290,29 @@ JSON members, so `check_terms` refuses any key that is not a plain term or
 `credentialStatus`), any `null`, any empty array and any nested `@context`:
 never loosen it without reading the members from the canonical dataset
 instead. Only the recorded issuer revises an `issuer-attested` entry
-(`check_reviser`, HCP 3.7, 4.2.6). `NotPermittedCause::NotIssuer` is an addition to a
+(`check_reviser`, HCP 3.7, 4.2.6).
+
+VC Evidence status after ingest (HCP 14.7, `vc_status`): a disclosure to a
+Context Client (`query`, `entry_ops::get`) reads the status cache only
+(`vc_status::disclosable` over `vc_evidence::status_established`), never
+fetching, so no fetch is timed to a disclosure; never add a fetch on that
+path. Only `vc_status::refresh_statuses` (the spine's HCP sweep, as the
+provider) fetches after ingest, re-reading a list once it is half the
+policy's `credential_status_interval` old, and it records
+`context.credentialStatus` before the compare-and-set that changes an
+entry's status or a supporting credential's `verification`. `revoked` is
+terminal for the sweep; a revision leaves `revoked` or `suspended` only with
+a content credential that verified now (`REVOKED_NEEDS_CREDENTIAL`).
+`expired` is shown, never stored (`entries::entry_json`). The cache
+(`StatusCache`) is bounded, holds its lock across no await, and is one per
+process (`vta-service`'s `operations::hcp::status_cache`). The vault's
+resolver refuses a list credential outside its own validity period. Adding
+`HcpEventKind::ContextCredentialStatus` changed the type of
+`HcpEventKind::ALL`, so this is a breaking change to `vta-hcp`;
+`EntryStatus::{Revoked, Suspended, Expired}`,
+`OutsideGrantCause::{CredentialStatus, Expired}`, `HcpEvent::credential_status`
+and `HcpPolicy::credential_status_interval` are additions to
+`#[non_exhaustive]` types. `NotPermittedCause::NotIssuer` is an addition to a
 `#[non_exhaustive]` enum and `HcpCtx::with_credentials` a new method over a
 private field, so the profile is not a breaking change.
 

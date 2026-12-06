@@ -132,6 +132,19 @@ pub fn credential_sources(
         Arc::new(vm),
         status.map(|s| Arc::new(VaultStatusLists(s)) as Arc<dyn vta_hcp::vc_evidence::StatusLists>),
     )
+    .with_cache(status_cache())
+}
+
+/// The process's one cache of status lists (HCP 14.7): filled at ingest and
+/// by the sweep, read by every disclosure, which never fetches. Bounded
+/// (`vc_evidence::MAX_CACHED_LISTS`); not persisted, so after a restart an
+/// entry resting on a list is withheld until the first sweep re-reads it.
+fn status_cache() -> Arc<vta_hcp::vc_evidence::StatusCache> {
+    static CACHE: std::sync::OnceLock<Arc<vta_hcp::vc_evidence::StatusCache>> =
+        std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| Arc::new(vta_hcp::vc_evidence::StatusCache::new()))
+        .clone()
 }
 
 /// The HCP provider as `AppState` holds it.
@@ -252,6 +265,19 @@ pub fn policy_from(
             })?;
         policy.renewal_horizon = horizon;
     }
+    if let Some(secs) = config.credential_status_interval_secs {
+        let interval = std::time::Duration::from_secs(secs);
+        if !(vta_hcp::policy::MIN_CREDENTIAL_STATUS_INTERVAL
+            ..=vta_hcp::policy::MAX_CREDENTIAL_STATUS_INTERVAL)
+            .contains(&interval)
+        {
+            return Err(AppError::Config(format!(
+                "[hcp] credential_status_interval_secs = {secs} is outside 60..=86400 \
+                 (one minute to 24 hours, HCP 14.7)"
+            )));
+        }
+        policy.credential_status_interval = interval;
+    }
     if policy.client_operator.is_none() {
         // HCP 3.2.8: the person must be shown an operator they can
         // recognise. Without one configured, every grant names the client's
@@ -296,6 +322,9 @@ pub async fn sweep_holds(state: &crate::server::AppState) {
         Err(e) => tracing::warn!(error = %e, "hcp token sweep failed; retrying next pass"),
     }
     apply_due_removals(state, chrono::Utc::now()).await;
+    // VC Evidence: keep the status lists fresh and move entries between
+    // active, suspended and revoked (HCP 14.7).
+    crate::trust_tasks::hcp::refresh_credential_statuses(state).await;
     // Chunked transfers: expiry, retention, and the bindings of the ones gone.
     crate::trust_tasks::hcp::transfer::sweep(state).await;
 }
@@ -648,6 +677,33 @@ mod tests {
             config.renewal_horizon_days = Some(days);
             let err = policy_from(&config, None).unwrap_err().to_string();
             assert!(err.contains("renewal_horizon_days"), "{days}: {err}");
+        }
+    }
+
+    /// `[hcp] credential_status_interval_secs` (HCP 14.7): unset is one hour,
+    /// in range it is used, and out of range refuses to start (HCP 14.7 caps
+    /// it at 24 hours), never clamped.
+    #[test]
+    fn hcp_14_7_credential_status_interval_is_configurable_within_bounds() {
+        let mut config = crate::config::HcpConfig::default();
+        let p = policy_from(&config, None).unwrap();
+        assert_eq!(
+            p.credential_status_interval(),
+            vta_hcp::policy::DEFAULT_CREDENTIAL_STATUS_INTERVAL
+        );
+        config.credential_status_interval_secs = Some(900);
+        let p = policy_from(&config, None).unwrap();
+        assert_eq!(
+            p.credential_status_interval(),
+            std::time::Duration::from_secs(900)
+        );
+        for secs in [0, 59, 86_401, u64::MAX] {
+            config.credential_status_interval_secs = Some(secs);
+            let err = policy_from(&config, None).unwrap_err().to_string();
+            assert!(
+                err.contains("credential_status_interval_secs"),
+                "{secs}: {err}"
+            );
         }
     }
 }

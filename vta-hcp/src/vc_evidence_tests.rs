@@ -22,12 +22,14 @@ use vta_sdk::trust_task_proof::{ProofPurpose, PurposeVmResolver, TrustTaskVmReso
 use crate::check::{Demand, verify_grant};
 use crate::ctx::{ManagementAuthority, RequestOrigin, Transport, Vid};
 use crate::error::{HcpError, NotPermittedCause, RefusalCode};
+use crate::model::EntryStatus;
 use crate::provider::{EntryAuthor, HcpProvider};
 use crate::tests::{ADMIN, AGENT, Harness, OTHER, PURPOSE, agent_origin, issue};
 use crate::vc_evidence::{
-    Budget, CredentialSources, Failure, StatusListDoc, StatusLists, VC_EVIDENCE_PROFILE,
-    verify_credential, verify_credential_within, verify_proof,
+    Budget, CredentialSources, Failure, StatusCache, StatusListDoc, StatusLists,
+    VC_EVIDENCE_PROFILE, verify_credential, verify_credential_within, verify_proof,
 };
+use crate::vc_status::{RefreshOutcome, refresh_statuses};
 use crate::wire::entries_create;
 use crate::{VtaHcp, entries};
 
@@ -1168,4 +1170,449 @@ async fn hcp_4_2_6_only_the_issuer_revises_an_issuer_attested_entry() {
         "{err:?}"
     );
     assert_eq!(h.stores.entries().await.unwrap()[0].version.get(), 1);
+}
+
+// ---- status after ingest (HCP 14.7) -------------------------------------
+
+/// A status list whose set bit and purpose a test changes between passes.
+struct Switch {
+    state: std::sync::Mutex<(Option<usize>, &'static str)>,
+}
+
+impl Switch {
+    fn new(purpose: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new((None, purpose)),
+        })
+    }
+
+    fn set(&self, bit: Option<usize>) {
+        self.state.lock().unwrap().0 = bit;
+    }
+}
+
+#[async_trait]
+impl StatusLists for Switch {
+    async fn fetch(&self, url: &str, issuer: &str) -> Result<StatusListDoc, String> {
+        let (revoked, purpose) = *self.state.lock().unwrap();
+        Lists { revoked, purpose }.fetch(url, issuer).await
+    }
+}
+
+fn cached_sources(lists: &Arc<Switch>, cache: &Arc<StatusCache>) -> CredentialSources {
+    CredentialSources::new(
+        Arc::new(IssuerKeys),
+        Some(lists.clone() as Arc<dyn StatusLists>),
+    )
+    .with_cache(cache.clone())
+}
+
+/// The provider's own origin, as the spine's sweep acts.
+fn provider_origin() -> RequestOrigin {
+    let id = crate::entries::provider_id(&Harness::new().ctx(&agent_origin("p"), Utc::now()));
+    RequestOrigin::new(
+        Vid::new(id.clone()),
+        Some(Vid::new(id)),
+        Transport::Didcomm,
+        "urn:uuid:00000000-0000-4000-8000-0000000000cc",
+        None,
+    )
+}
+
+/// The issuer's credential with a status entry at index 7 of `purpose`'s
+/// list, created as an entry through `sources`; the grant and the `ref`.
+async fn create_with_status(
+    h: &Harness,
+    purpose: &str,
+    sources: CredentialSources,
+    now: DateTime<Utc>,
+) -> (crate::provider::IssuedGrant, Value) {
+    let issued = issue(h, "t-st", now).await;
+    let subject = issued.grant.subject.id.as_str().to_owned();
+    let mut cred = with_status(now, "7", purpose);
+    cred["credentialSubject"]["id"] = json!(subject);
+    let cred = signed(cred, now).await;
+    let origin = agent_origin("t-st");
+    let ctx = h.ctx(&origin, now).with_credentials(sources);
+    let grant = verify_grant(&ctx, &issued.token, &Demand::write("preferences"))
+        .await
+        .unwrap();
+    let doc = entry_body(&subject, issued.token.expose(), json!([content_item(cred)]));
+    let r = VtaHcp
+        .create_entry(
+            &ctx,
+            EntryAuthor::Grant(Box::new(grant)),
+            serde_json::from_value(doc).unwrap(),
+        )
+        .await
+        .unwrap();
+    let r#ref = serde_json::to_value(r).unwrap()["entry"]["ref"].clone();
+    (issued, r#ref)
+}
+
+/// How many entries the issuer's query discloses at `now`.
+async fn disclosed(
+    h: &Harness,
+    issued: &crate::provider::IssuedGrant,
+    sources: CredentialSources,
+    now: DateTime<Utc>,
+) -> usize {
+    let origin = agent_origin("t-st");
+    let ctx = h.ctx(&origin, now).with_credentials(sources);
+    let grant = verify_grant(&ctx, &issued.token, &Demand::read(None, PURPOSE))
+        .await
+        .unwrap();
+    let q: crate::wire::entries_query::Payload = serde_json::from_value(json!({
+        "accessToken": issued.token.expose(), "purpose": PURPOSE, "query": "member",
+    }))
+    .unwrap();
+    let r = serde_json::to_value(VtaHcp.query_entries(&ctx, &grant, &q).await.unwrap()).unwrap();
+    r["entries"].as_array().unwrap().len()
+}
+
+/// The issuer's get of `ref` at `now`.
+async fn get(
+    h: &Harness,
+    issued: &crate::provider::IssuedGrant,
+    r#ref: &Value,
+    sources: CredentialSources,
+    now: DateTime<Utc>,
+) -> Result<Value, HcpError> {
+    let origin = agent_origin("t-st");
+    let ctx = h.ctx(&origin, now).with_credentials(sources);
+    let grant = verify_grant(&ctx, &issued.token, &Demand::read(None, PURPOSE)).await?;
+    let p: crate::wire::entries_get::Payload = serde_json::from_value(json!({
+        "accessToken": issued.token.expose(), "purpose": PURPOSE, "ref": r#ref,
+    }))
+    .unwrap();
+    Ok(serde_json::to_value(VtaHcp.get_entry(&ctx, &grant, &p).await?).unwrap())
+}
+
+async fn sweep(h: &Harness, sources: CredentialSources, now: DateTime<Utc>) -> RefreshOutcome {
+    let origin = provider_origin();
+    refresh_statuses(&h.ctx(&origin, now).with_credentials(sources))
+        .await
+        .unwrap()
+}
+
+/// `context.credentialStatus` rows, as `hcp/audit/read` answers them.
+async fn status_events(h: &Harness) -> Vec<Value> {
+    let origin = crate::tests::admin_origin();
+    let ctx = h.ctx(&origin, Utc::now());
+    let by = ManagementAuthority::from_enrolled_admin(&origin, &Vid::new(ADMIN)).unwrap();
+    let mut out = Vec::new();
+    for row in crate::events::index_rows(&h.stores).await.unwrap() {
+        if row.event.kind == crate::events::HcpEventKind::ContextCredentialStatus {
+            out.push(crate::audit::event_json(&ctx, &by, &row).await.unwrap());
+        }
+    }
+    out
+}
+
+/// HCP 14.7, "Before disclosure": a disclosure reads the cached list only,
+/// never fetching; a list older than `credential_status_interval` withholds
+/// the entry from query and get until the sweep re-reads it; no cache at all
+/// withholds it too.
+#[tokio::test]
+async fn hcp_14_7_a_disclosure_needs_a_list_cached_within_the_interval() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let lists = Switch::new("revocation");
+    let cache = Arc::new(StatusCache::new());
+    let src = || cached_sources(&lists, &cache);
+    let (issued, r#ref) = create_with_status(&h, "revocation", src(), now).await;
+    assert_eq!(cache.len(), 1, "ingest fills the cache");
+
+    assert_eq!(disclosed(&h, &issued, src(), now).await, 1);
+    get(&h, &issued, &r#ref, src(), now).await.unwrap();
+
+    // With no cache, a credential with a status is never disclosed.
+    let bare = || {
+        sources(Some(Lists {
+            revoked: None,
+            purpose: "revocation",
+        }))
+    };
+    assert_eq!(disclosed(&h, &issued, bare(), now).await, 0);
+
+    // Past the interval (one hour by default) with no sweep: withheld.
+    let later = now + Duration::minutes(90);
+    assert_eq!(disclosed(&h, &issued, src(), later).await, 0);
+    let err = get(&h, &issued, &r#ref, src(), later).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            HcpError::OutsideGrant(crate::error::OutsideGrantCause::CredentialStatus)
+        ),
+        "{err:?}"
+    );
+
+    // The sweep re-reads the list; disclosed again.
+    let o = sweep(&h, src(), later).await;
+    assert_eq!((o.checked, o.changed, o.unknown), (1, 0, 0));
+    assert_eq!(disclosed(&h, &issued, src(), later).await, 1);
+
+    // A list that cannot be fetched changes nothing and ages out.
+    let failing = Switch::new("refresh");
+    let o = sweep(
+        &h,
+        cached_sources(&failing, &cache),
+        later + Duration::minutes(40),
+    )
+    .await;
+    assert_eq!(o.unknown, 1);
+    assert_eq!(
+        h.stores.entries().await.unwrap()[0].status,
+        EntryStatus::Active
+    );
+}
+
+/// HCP 14.7, "Resting states": revocation moves the entry to `revoked`,
+/// recorded as `context.credentialStatus` before it is stored; a revoked
+/// entry is never disclosed and is left only by a revision carrying a new
+/// credential that verifies.
+#[tokio::test]
+async fn hcp_14_7_a_revoked_credential_revokes_its_entry() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let lists = Switch::new("revocation");
+    let cache = Arc::new(StatusCache::new());
+    let src = || cached_sources(&lists, &cache);
+    let (issued, r#ref) = create_with_status(&h, "revocation", src(), now).await;
+
+    // Within half the interval the sweep reads the cache: no change seen yet.
+    lists.set(Some(7));
+    let o = sweep(&h, src(), now + Duration::minutes(10)).await;
+    assert_eq!(o.changed, 0);
+    let t = now + Duration::minutes(40);
+    let o = sweep(&h, src(), t).await;
+    assert_eq!(o.changed, 1);
+    assert_eq!(
+        h.stores.entries().await.unwrap()[0].status,
+        EntryStatus::Revoked
+    );
+    assert_eq!(disclosed(&h, &issued, src(), t).await, 0);
+    assert!(get(&h, &issued, &r#ref, src(), t).await.is_err());
+
+    let events = status_events(&h).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["eventType"], "context.credentialStatus");
+    assert_eq!(
+        events[0]["data"],
+        json!({ "evidence": 0, "role": "content", "status": "revoked", "entryStatus": "revoked" })
+    );
+    assert_eq!(
+        events[0]["participants"]["initiator"]["role"],
+        "hcp-provider"
+    );
+    assert!(
+        !events[0].to_string().contains(STATUS_URL),
+        "never the list or the index"
+    );
+
+    // Revoked is terminal for the sweep.
+    lists.set(None);
+    let o = sweep(&h, src(), t + Duration::hours(1)).await;
+    assert_eq!(o.changed, 0);
+
+    // The issuer revises: the revoked credential again is refused, a new
+    // one (no status) returns the entry to `active`.
+    let origin = agent_origin("t-st");
+    let ctx = h.ctx(&origin, t).with_credentials(src());
+    let grant = verify_grant(&ctx, &issued.token, &Demand::write_any())
+        .await
+        .unwrap();
+    let revise = |cred: Value| {
+        serde_json::from_value::<crate::wire::entries_revise::Payload>(json!({
+            "accessToken": issued.token.expose(),
+            "ref": r#ref,
+            "expectedVersion": 1,
+            "reason": "reissued",
+            "content": { "profile": VC_EVIDENCE_PROFILE, "evidence": 0 },
+            "evidence": [content_item(cred)],
+        }))
+        .unwrap()
+    };
+    let subject = issued.grant.subject.id.as_str().to_owned();
+    lists.set(Some(7));
+    let mut old = with_status(now, "7", "revocation");
+    old["credentialSubject"]["id"] = json!(subject);
+    let old = signed(old, now).await;
+    let err = VtaHcp
+        .revise_entry(&ctx, &grant, &revise(old))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, HcpError::CredentialInvalid("status")),
+        "{err:?}"
+    );
+    let fresh = signed(credential(&subject, now), now).await;
+    VtaHcp
+        .revise_entry(&ctx, &grant, &revise(fresh))
+        .await
+        .unwrap();
+    let stored = &h.stores.entries().await.unwrap()[0];
+    assert_eq!(stored.status, EntryStatus::Active);
+    assert_eq!(stored.version.get(), 2);
+}
+
+/// HCP 14.7: a suspension moves the entry to `suspended` and back to
+/// `active` once lifted, each change recorded.
+#[tokio::test]
+async fn hcp_14_7_a_suspension_is_reversible() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let lists = Switch::new("suspension");
+    let cache = Arc::new(StatusCache::new());
+    let src = || cached_sources(&lists, &cache);
+    let (issued, _) = create_with_status(&h, "suspension", src(), now).await;
+
+    lists.set(Some(7));
+    let t1 = now + Duration::minutes(31);
+    assert_eq!(sweep(&h, src(), t1).await.changed, 1);
+    assert_eq!(
+        h.stores.entries().await.unwrap()[0].status,
+        EntryStatus::Suspended
+    );
+    assert_eq!(disclosed(&h, &issued, src(), t1).await, 0);
+
+    lists.set(None);
+    let t2 = t1 + Duration::minutes(31);
+    assert_eq!(sweep(&h, src(), t2).await.changed, 1);
+    assert_eq!(
+        h.stores.entries().await.unwrap()[0].status,
+        EntryStatus::Active
+    );
+    assert_eq!(disclosed(&h, &issued, src(), t2).await, 1);
+
+    let statuses: Vec<(Value, Value)> = status_events(&h)
+        .await
+        .iter()
+        .map(|e| {
+            (
+                e["data"]["status"].clone(),
+                e["data"]["entryStatus"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        statuses,
+        vec![
+            (json!("suspended"), json!("suspended")),
+            (json!("valid"), json!("active")),
+        ]
+    );
+}
+
+/// HCP 14.6: an entry whose content credential has expired reads as
+/// `expired` to the Management Client and is disclosed by neither query nor
+/// get.
+#[tokio::test]
+async fn hcp_14_6_an_expired_credential_expires_its_entry() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let origin = agent_origin("t-st");
+    let issued = issue(&h, "t-st", now).await;
+    let subject = issued.grant.subject.id.as_str().to_owned();
+    let mut cred = credential(&subject, now);
+    cred["validUntil"] = json!(ts(now + Duration::hours(1)));
+    let cred = signed(cred, now).await;
+    let ctx = h.ctx(&origin, now).with_credentials(sources(None));
+    let grant = verify_grant(&ctx, &issued.token, &Demand::write("preferences"))
+        .await
+        .unwrap();
+    let doc = entry_body(&subject, issued.token.expose(), json!([content_item(cred)]));
+    let r = VtaHcp
+        .create_entry(
+            &ctx,
+            EntryAuthor::Grant(Box::new(grant)),
+            serde_json::from_value(doc).unwrap(),
+        )
+        .await
+        .unwrap();
+    let r#ref = serde_json::to_value(r).unwrap()["entry"]["ref"].clone();
+    get(&h, &issued, &r#ref, sources(None), now).await.unwrap();
+
+    let later = now + Duration::hours(2);
+    assert_eq!(disclosed(&h, &issued, sources(None), later).await, 0);
+    let err = get(&h, &issued, &r#ref, sources(None), later)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            HcpError::OutsideGrant(crate::error::OutsideGrantCause::Expired)
+        ),
+        "{err:?}"
+    );
+    let admin = crate::tests::admin_origin();
+    let stored = &h.stores.entries().await.unwrap()[0];
+    let whole = entries::entry_json(&h.ctx(&admin, later), stored)
+        .await
+        .unwrap();
+    assert_eq!(whole["record"]["status"], "expired");
+    let whole = entries::entry_json(&h.ctx(&admin, now), stored)
+        .await
+        .unwrap();
+    assert_eq!(whole["record"]["status"], "active");
+}
+
+/// HCP 5.4.3: an imported entry's credentials are verified again; one that
+/// fails is rejected as credential invalid, naming no check.
+#[tokio::test]
+async fn hcp_5_4_3_an_import_re_verifies_its_credentials() {
+    let h = Harness::new();
+    let now = Utc::now();
+    let issued = issue(&h, "t-st", now).await;
+    let subject = issued.grant.subject.id.as_str().to_owned();
+    let cred = signed(credential(&subject, now), now).await;
+    let origin = agent_origin("t-st");
+    let ctx = h.ctx(&origin, now).with_credentials(sources(None));
+    let grant = verify_grant(&ctx, &issued.token, &Demand::write("preferences"))
+        .await
+        .unwrap();
+    let doc = entry_body(&subject, issued.token.expose(), json!([content_item(cred)]));
+    VtaHcp
+        .create_entry(
+            &ctx,
+            EntryAuthor::Grant(Box::new(grant)),
+            serde_json::from_value(doc).unwrap(),
+        )
+        .await
+        .unwrap();
+    let admin = crate::tests::admin_origin();
+    let by = ManagementAuthority::from_enrolled_admin(&admin, &Vid::new(ADMIN)).unwrap();
+    let ex: crate::wire::export::Payload = serde_json::from_value(json!({})).unwrap();
+    let exported =
+        serde_json::to_value(VtaHcp.export(&h.ctx(&admin, now), &by, &ex).await.unwrap()).unwrap()
+            ["export"]
+            .clone();
+
+    let fresh = Harness::new();
+    let o = import_one(&fresh, exported.clone(), now).await;
+    assert_eq!(o["outcome"], "imported", "{o}");
+    let held = &fresh.stores.entries().await.unwrap()[0];
+    let write = serde_json::to_value(&held.write).unwrap();
+    assert_eq!(write["evidence"][0]["verification"]["result"], "verified");
+    assert_eq!(write["evidence"][0]["verification"]["at"], entries::at(now));
+
+    let mut tampered = exported;
+    tampered["entries"][0]["evidence"][0]["credential"]["credentialSubject"]["name"] =
+        json!("Changed");
+    let other = Harness::new();
+    let o = import_one(&other, tampered, now).await;
+    assert_eq!(o["outcome"], "rejected");
+    assert_eq!(o["reason"], "entry not accepted: credential invalid");
+    assert!(other.stores.entries().await.unwrap().is_empty());
+}
+
+/// Import `export` into `h` as the Management Client; the first outcome.
+async fn import_one(h: &Harness, export: Value, now: DateTime<Utc>) -> Value {
+    let admin = crate::tests::admin_origin();
+    let received = json!({ "export": export });
+    let payload: crate::wire::import::Payload = serde_json::from_value(received.clone()).unwrap();
+    let ctx = h.ctx(&admin, now).with_credentials(sources(None));
+    let by = ManagementAuthority::from_enrolled_admin(&admin, &Vid::new(ADMIN)).unwrap();
+    let r = VtaHcp.import(&ctx, &by, &payload, &received).await.unwrap();
+    serde_json::to_value(&r.response).unwrap()["outcomes"][0].clone()
 }

@@ -100,11 +100,13 @@ pub enum HcpEventKind {
     RuleSet,
     /// `rule.removed` (HCP 6.3, 8.1).
     RuleRemoved,
+    /// `context.credentialStatus` (HCP 14.7, 8.1).
+    ContextCredentialStatus,
 }
 
 impl HcpEventKind {
     /// Every kind, in HCP 8.1's order.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::GrantIssued,
         Self::ContextRead,
         Self::ContextCreated,
@@ -123,6 +125,7 @@ impl HcpEventKind {
         Self::DirectiveRemoved,
         Self::RuleSet,
         Self::RuleRemoved,
+        Self::ContextCredentialStatus,
     ];
 
     /// The HCP 8.1 name, as `hcp/audit/read` reports it (`eventType`).
@@ -147,6 +150,7 @@ impl HcpEventKind {
             Self::DirectiveRemoved => "directive.removed",
             Self::RuleSet => "rule.set",
             Self::RuleRemoved => "rule.removed",
+            Self::ContextCredentialStatus => "context.credentialStatus",
         }
     }
 
@@ -172,6 +176,7 @@ impl HcpEventKind {
             Self::DirectiveRemoved => "hcp.directive.removed",
             Self::RuleSet => "hcp.rule.set",
             Self::RuleRemoved => "hcp.rule.removed",
+            Self::ContextCredentialStatus => "hcp.context.credentialStatus",
         }
     }
 
@@ -331,6 +336,11 @@ pub struct HcpEvent {
     /// 4.2.6, 8.2). References only, never content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<ChangeFacts>,
+    /// A credential's change of status (`context.credentialStatus`, HCP 14.7,
+    /// 8.2): the evidence item, its role, the status and the entry's status
+    /// after. Never the status list or the index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_status: Option<CredentialStatusFacts>,
     /// The standing rule concerned (`rule.set`, `rule.removed`, HCP 8.1,
     /// 8.2): its id, `operators`, `requires` and `setBy`; its categories are
     /// in [`categories`](Self::categories).
@@ -384,6 +394,7 @@ impl HcpEvent {
             imported: Vec::new(),
             disposition: None,
             change: None,
+            credential_status: None,
             rule: None,
             relinquished: false,
             refusal: None,
@@ -563,6 +574,13 @@ impl HcpEvent {
         self
     }
 
+    /// With a credential's change of status (`context.credentialStatus`).
+    #[must_use]
+    pub fn with_credential_status(mut self, facts: CredentialStatusFacts) -> Self {
+        self.credential_status = Some(facts);
+        self
+    }
+
     /// Marked as the client giving up its own grant (`grant.revoked`).
     #[must_use]
     pub fn relinquished(mut self) -> Self {
@@ -602,6 +620,34 @@ impl HcpEvent {
 /// lists of categories (`context.recategorized`) or of purpose codes, `None`
 /// where there was or is no narrowing (`context.restricted`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct CredentialStatusFacts {
+    /// The evidence item's index.
+    pub evidence: usize,
+    /// Its role, `content` or `supports`.
+    pub role: String,
+    /// `revoked`, `suspended` or `valid`.
+    pub status: String,
+    /// The entry's status after the change.
+    pub entry_status: String,
+}
+
+impl CredentialStatusFacts {
+    /// The facts of one change.
+    #[must_use]
+    pub fn new(evidence: usize, role: &str, status: &str, entry_status: &str) -> Self {
+        Self {
+            evidence,
+            role: role.to_owned(),
+            status: status.to_owned(),
+            entry_status: entry_status.to_owned(),
+        }
+    }
+}
+
+/// `from`/`to` of a change (`context.recategorized`, `context.restricted`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct ChangeFacts {

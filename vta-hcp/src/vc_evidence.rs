@@ -115,6 +115,12 @@ pub const ISSUER_ATTESTED: &str = "issuer-attested";
 pub const ISSUER_ATTESTED_NEEDS_CREDENTIAL: &str =
     "this provider accepts issuer-attested entries only with a content credential";
 
+/// The `message` refusing a revision of a `revoked` or `suspended` entry
+/// that carries no verified content credential: a revision leaves either
+/// state only with a new credential (HCP 4.2.4, 14.7).
+pub const REVOKED_NEEDS_CREDENTIAL: &str =
+    "a revoked or suspended entry is revised only with a new content credential";
+
 /// A status list as the VTA's resolver hands it over, its own proof already
 /// verified and its issuer bound to the credential's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +155,7 @@ pub trait StatusLists: Send + Sync {
 pub struct CredentialSources {
     vm: Arc<dyn PurposeVmResolver>,
     status: Option<Arc<dyn StatusLists>>,
+    cache: Option<Arc<StatusCache>>,
 }
 
 impl CredentialSources {
@@ -156,7 +163,121 @@ impl CredentialSources {
     /// `status`.
     #[must_use]
     pub fn new(vm: Arc<dyn PurposeVmResolver>, status: Option<Arc<dyn StatusLists>>) -> Self {
-        Self { vm, status }
+        Self {
+            vm,
+            status,
+            cache: None,
+        }
+    }
+
+    /// The same sources, keeping each status list fetched in `cache`, which
+    /// disclosure reads (HCP 14.7). Without one, no entry whose content
+    /// credential carries a status is disclosed (fail closed).
+    #[must_use]
+    pub fn with_cache(mut self, cache: Arc<StatusCache>) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    /// The status-list cache, where one is kept.
+    #[must_use]
+    pub fn cache(&self) -> Option<&StatusCache> {
+        self.cache.as_deref()
+    }
+}
+
+/// The most status lists the cache holds; the oldest fetched is dropped
+/// first. Each is at most [`MAX_STATUS_LIST_BITS`] bits (512 KiB).
+pub const MAX_CACHED_LISTS: usize = 128;
+
+/// One status list as fetched, decoded, with whose it is and when it was
+/// fetched.
+#[derive(Clone)]
+struct CachedList {
+    issuer: String,
+    purpose: String,
+    bits: Arc<BitstringStatusList>,
+    fetched_at: DateTime<Utc>,
+}
+
+/// The status lists the provider holds (HCP 14.7): each fetched whole, its
+/// proof verified by the [`StatusLists`] implementation, decoded, and kept
+/// by URL. Disclosure reads only this cache, never the network, so no fetch
+/// is timed to a disclosure; the provider's status sweep
+/// ([`refresh_statuses`]) and ingest fill it. Bounded at
+/// [`MAX_CACHED_LISTS`]. The lock is never held across an await.
+#[derive(Default)]
+pub struct StatusCache {
+    lists: std::sync::Mutex<std::collections::HashMap<String, CachedList>>,
+}
+
+impl std::fmt::Debug for StatusCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatusCache").finish_non_exhaustive()
+    }
+}
+
+impl StatusCache {
+    /// An empty cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, url: &str) -> Option<CachedList> {
+        self.lists.lock().ok()?.get(url).cloned()
+    }
+
+    fn put(&self, url: &str, list: CachedList) {
+        let Ok(mut lists) = self.lists.lock() else {
+            return;
+        };
+        if !lists.contains_key(url) && lists.len() >= MAX_CACHED_LISTS {
+            let oldest = lists
+                .iter()
+                .min_by_key(|(_, l)| l.fetched_at)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                lists.remove(&k);
+            }
+        }
+        lists.insert(url.to_owned(), list);
+    }
+
+    /// How many lists are held.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.lists.lock().map_or(0, |l| l.len())
+    }
+
+    /// Whether no list is held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// A credential's status, as its status lists say (HCP 14.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CredentialState {
+    /// No status entry has its bit set.
+    Valid,
+    /// A `suspension` entry has its bit set (and no `revocation` one).
+    Suspended,
+    /// A `revocation` entry has its bit set.
+    Revoked,
+}
+
+impl CredentialState {
+    /// The `context.credentialStatus` `status` value (HCP 8.2).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Valid => "valid",
+            Self::Suspended => "suspended",
+            Self::Revoked => "revoked",
+        }
     }
 }
 
@@ -612,39 +733,171 @@ fn status_entries(status: &Value) -> Result<Vec<StatusEntry<'_>>, Failure> {
 async fn check_status(
     credential: &Value,
     issuer: &str,
-    status: Option<&dyn StatusLists>,
+    sources: &CredentialSources,
+    now: DateTime<Utc>,
     budget: &mut Budget,
 ) -> Result<(), Failure> {
-    let Some(value) = credential.get("credentialStatus") else {
-        return Ok(());
-    };
-    let entries = status_entries(value)?;
-    let status = status.ok_or(Failure::Status)?;
-    for entry in entries {
-        let list = budget
-            .list(status, entry.url, issuer)
-            .await
-            .ok_or(Failure::Status)?;
-        if list.purpose != entry.purpose
-            || list.size == 0
-            || list.size > MAX_STATUS_LIST_BITS
-            || entry.index >= list.size
-            || list.encoded_list.is_empty()
-            || list.encoded_list.len() > MAX_ENCODED_LIST_CHARS
-        {
-            return Err(Failure::Status);
-        }
-        let purpose = match entry.purpose {
-            "revocation" => StatusPurpose::Revocation,
-            _ => StatusPurpose::Suspension,
-        };
-        let bits = BitstringStatusList::decode(&list.encoded_list, list.size, purpose)
-            .map_err(|_| Failure::Status)?;
-        if bits.get(entry.index).map_err(|_| Failure::Status)? {
-            return Err(Failure::Status);
-        }
+    match credential_state_within(
+        credential,
+        issuer,
+        sources,
+        Some(INGEST_LIST_REUSE),
+        now,
+        budget,
+    )
+    .await?
+    {
+        CredentialState::Valid => Ok(()),
+        _ => Err(Failure::Status),
     }
-    Ok(())
+}
+
+/// Fetch the list at `url` through `sources` (verified by the
+/// implementation), decode it within bounds, and keep it in the cache.
+async fn fetch_list(
+    url: &str,
+    issuer: &str,
+    sources: &CredentialSources,
+    now: DateTime<Utc>,
+    budget: &mut Budget,
+) -> Result<CachedList, Failure> {
+    let status = sources.status.as_deref().ok_or(Failure::Status)?;
+    let list = budget
+        .list(status, url, issuer)
+        .await
+        .ok_or(Failure::Status)?;
+    if list.size == 0
+        || list.size > MAX_STATUS_LIST_BITS
+        || list.encoded_list.is_empty()
+        || list.encoded_list.len() > MAX_ENCODED_LIST_CHARS
+    {
+        return Err(Failure::Status);
+    }
+    let purpose = match list.purpose.as_str() {
+        "revocation" => StatusPurpose::Revocation,
+        "suspension" => StatusPurpose::Suspension,
+        _ => return Err(Failure::Status),
+    };
+    let bits = BitstringStatusList::decode(&list.encoded_list, list.size, purpose)
+        .map_err(|_| Failure::Status)?;
+    let cached = CachedList {
+        issuer: issuer.to_owned(),
+        purpose: list.purpose.clone(),
+        bits: Arc::new(bits),
+        fetched_at: now,
+    };
+    if let Some(cache) = sources.cache() {
+        cache.put(url, cached.clone());
+    }
+    Ok(cached)
+}
+
+/// The bit `entry` names in `list`, checked against the entry's purpose and
+/// the credential's issuer.
+fn read_bit(entry: &StatusEntry<'_>, issuer: &str, list: &CachedList) -> Result<bool, Failure> {
+    if list.purpose != entry.purpose || list.issuer != issuer || entry.index >= list.bits.size() {
+        return Err(Failure::Status);
+    }
+    list.bits.get(entry.index).map_err(|_| Failure::Status)
+}
+
+/// The fold of each entry's bit into one state: revoked over suspended over
+/// valid.
+fn fold_state(state: CredentialState, purpose: &str, set: bool) -> CredentialState {
+    match (state, purpose, set) {
+        (_, _, false) | (CredentialState::Revoked, _, _) => state,
+        (_, "revocation", true) => CredentialState::Revoked,
+        _ => CredentialState::Suspended,
+    }
+}
+
+/// `credential`'s status (HCP 14.7), every status list read from the cache
+/// where fetched within `fresh_within`, fetched (and cached) otherwise; with
+/// `fresh_within` `None`, always fetched (ingest reuses one fetched within
+/// [`INGEST_LIST_REUSE`]). A credential with no
+/// `credentialStatus` is [`CredentialState::Valid`]; one whose status cannot
+/// be established is [`Failure::Status`].
+pub async fn credential_state(
+    credential: &Value,
+    issuer: &str,
+    sources: &CredentialSources,
+    fresh_within: Option<Duration>,
+    now: DateTime<Utc>,
+) -> Result<CredentialState, Failure> {
+    credential_state_within(
+        credential,
+        issuer,
+        sources,
+        fresh_within,
+        now,
+        &mut Budget::new(),
+    )
+    .await
+}
+
+/// How long a cached list is reused at ingest rather than fetched again, so
+/// that a burst of writes naming one list fetches it once.
+pub const INGEST_LIST_REUSE: Duration = Duration::minutes(5);
+
+/// [`credential_state`], spending from `budget`.
+async fn credential_state_within(
+    credential: &Value,
+    issuer: &str,
+    sources: &CredentialSources,
+    fresh_within: Option<Duration>,
+    now: DateTime<Utc>,
+    budget: &mut Budget,
+) -> Result<CredentialState, Failure> {
+    let Some(value) = credential.get("credentialStatus") else {
+        return Ok(CredentialState::Valid);
+    };
+    let mut state = CredentialState::Valid;
+    for entry in status_entries(value)? {
+        let cached = fresh_within.and_then(|max_age| {
+            sources
+                .cache()
+                .and_then(|c| c.get(entry.url))
+                .filter(|l| now - l.fetched_at <= max_age && l.issuer == issuer)
+        });
+        let list = match cached {
+            Some(l) => l,
+            None => fetch_list(entry.url, issuer, sources, now, budget).await?,
+        };
+        state = fold_state(state, entry.purpose, read_bit(&entry, issuer, &list)?);
+    }
+    Ok(state)
+}
+
+/// Whether `write`'s content credential may be disclosed at `now` as far as
+/// its status goes (HCP 14.7, "Before disclosure"): it carries no
+/// `credentialStatus`, or every list it names is in `cache`, fetched within
+/// `interval`, and none has its bit set. Reads the cache only: a disclosure
+/// never fetches. With no cache, a credential with a status is withheld.
+#[must_use]
+pub fn status_established(
+    write: &Value,
+    cache: Option<&StatusCache>,
+    interval: Duration,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(credential) = content_credential(write) else {
+        return true;
+    };
+    let Some(value) = credential.get("credentialStatus") else {
+        return true;
+    };
+    let (Some(cache), Some(issuer)) = (cache, credential_issuer(credential)) else {
+        return false;
+    };
+    let Ok(entries) = status_entries(value) else {
+        return false;
+    };
+    entries.iter().all(|entry| {
+        cache
+            .get(entry.url)
+            .filter(|l| now - l.fetched_at <= interval)
+            .is_some_and(|l| read_bit(entry, issuer, &l) == Ok(false))
+    })
 }
 
 /// Verify `credential` whole, as the VC Evidence Profile requires of a
@@ -671,7 +924,7 @@ pub async fn verify_credential_within(
     let issuer = check_form(credential, now)?;
     let sources = sources.ok_or(Failure::VerificationMethod)?;
     verify_proof_within(credential, &issuer, &*sources.vm, now, budget).await?;
-    check_status(credential, &issuer, sources.status.as_deref(), budget).await?;
+    check_status(credential, &issuer, sources, now, budget).await?;
     Ok(VerifiedCredential {
         subject_id: credential
             .pointer("/credentialSubject/id")
@@ -901,6 +1154,56 @@ pub(crate) fn check_reviser(
         (Some(issuer), Writer::Client(vid)) if vid.as_str() == issuer => Ok(()),
         _ => Err(HcpError::NotPermitted(NotPermittedCause::NotIssuer)),
     }
+}
+
+/// Re-verify the credentials an imported entry carries (HCP 5.4.3: a
+/// credential that fails re-verification is rejected as credential invalid;
+/// 14.8): `record`'s write is shaped as a create's (every `verification`
+/// dropped), its content credential verified whole ([`verify_credential`])
+/// and stamped `verified`, each supporting credential stamped `verified` or
+/// `failed`. No issuer rule (the person imports their own export) and no
+/// subject binding (the exporter's `subject.id` is pairwise to it). `Err`
+/// names the content credential's failed check; nothing is changed then.
+pub(crate) async fn reverify_imported(
+    ctx: &HcpCtx<'_>,
+    record: &mut crate::model::EntryRecord,
+) -> Result<(), HcpError> {
+    let mut write = serde_json::to_value(&record.write)
+        .map_err(|e| HcpError::Internal(format!("entry write: {e}")))?;
+    if write.get("evidence").is_none_or(Value::is_null) {
+        return Ok(());
+    }
+    let shape = shape(&mut write)?;
+    let now = ctx.now();
+    let sources = ctx.credentials();
+    let mut budget = Budget::new();
+    let stamp =
+        |result: &str| json!({ "result": result, "at": crate::entries::at(now), "by": "provider" });
+    if let Some((i, _)) = &shape.content {
+        let credential = write["evidence"][*i]["credential"].clone();
+        verify_credential_within(&credential, sources, now, &mut budget)
+            .await
+            .map_err(|f| HcpError::CredentialInvalid(f.detail()))?;
+        write["evidence"][*i]["verification"] = stamp("verified");
+    }
+    for i in &shape.supports {
+        let credential = write["evidence"][*i]
+            .get("credential")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let result = if verify_credential_within(&credential, sources, now, &mut budget)
+            .await
+            .is_ok()
+        {
+            "verified"
+        } else {
+            "failed"
+        };
+        write["evidence"][*i]["verification"] = stamp(result);
+    }
+    record.write = serde_json::from_value(write)
+        .map_err(|_| HcpError::Malformed("the imported entry does not make a valid entry"))?;
+    Ok(())
 }
 
 /// Verify the credentials [`shape`] found in `write` and record each outcome

@@ -109,6 +109,7 @@ pub mod store;
 pub mod stub;
 pub mod token;
 pub mod vc_evidence;
+pub mod vc_status;
 pub mod vta_provider;
 
 #[cfg(test)]
