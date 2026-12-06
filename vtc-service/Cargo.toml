@@ -189,7 +189,7 @@ vti-rooms = { path = "../vti-rooms", version = "0.52" }
 vti-rooms-dtg = { path = "../vti-rooms-dtg", version = "0.54" }
 # The `rooms/*` handlers, shared with room-host behind one `RoomHost` trait (#2575).
 vti-rooms-host = { path = "../vti-rooms-host", version = "0.17" }
-vti-common = { path = "../vti-common", version = "0.81", features = [
+vti-common = { path = "../vti-common", version = "0.82", features = [
   # `setup` gates the shared dialoguer-driven secrets-prompt helper
   # the wizard calls into.
   "setup",
@@ -248,7 +248,7 @@ png = "0.18"
 # factory + `*SecretStore` names are a thin facade over these). Per-backend
 # features are activated by this crate's matching features above.
 vti-secrets = { path = "../vti-secrets", version = "0.54" }
-vta-sdk = { path = "../vta-sdk", version = "0.105", features = [
+vta-sdk = { path = "../vta-sdk", version = "0.106", features = [
   "didcomm",
   "session",
   "config-session",
@@ -311,7 +311,7 @@ vti-oob-server = { path = "../vti-oob-server", version = "0.25" }
 # Passkey ceremonies and storage (install, admin and member sign-in, step-up),
 # shared with the VTA; the relying party underneath is `vti_webauthn::rp`
 # (aws-lc-rs, no OpenSSL).
-vti-passkey = { path = "../vti-passkey", version = "0.2" }
+vti-passkey = { path = "../vti-passkey", version = "0.3" }
 # JSON Schema validation of issued credentials against their credentialSchema.
 jsonschema = { workspace = true }
 # DCQL (via OpenID4VP) — the schema store's Accepts criterion is a DCQL query.

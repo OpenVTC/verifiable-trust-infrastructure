@@ -2,6 +2,31 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.79.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.78.0...vta-cli-common-v0.79.0) — 2026-12-06
+
+
+### Added
+
+- **cli**: Bootstrap requests ask for sealed transfer v2 ([#3092](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3092))
+
+`pnm`/`cnm`/`vta bootstrap request` now write version 2 requests: the
+  consumer's X-Wing key, derived from its stored seed and bound to its
+  did:key, so producers seal under the post-quantum suite (design note §5.3).
+
+  - The seed of a v2 request is stored as `<bundle_id>.v2.key`; that name is
+    the record that this host asked for v2, and `bootstrap open` refuses a v1
+    bundle for it (a relay could have stripped the key), naming the fix: send
+    the producer the request file, not its did:key and nonce.
+  - Producers (`SealedRecipient`, `vta bootstrap seal`) seal to what
+    `BootstrapRequest::recipient()` names, after it checks the key binding.
+    `--recipient-did` / `--recipient-nonce` stays v1.
+  - `OpenedArmored::verify_producer` verifies a producer assertion under the
+    bundle's version (v2 binds the KEM key).
+  - `pnm bootstrap request --classical` makes a v1 request for the TEE
+    mnemonic export, whose task carries only clientDid and nonce.
+
+
+
 ## [0.78.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.77.0...vta-cli-common-v0.78.0) — 2026-12-06
 
 

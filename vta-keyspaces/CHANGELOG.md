@@ -2,6 +2,41 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.55.0...vta-keyspaces-v0.56.0) — 2026-12-06
+
+
+### Added
+
+- **webauthn**: Verify and record FIDO passkey attestation ([#3075](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3075))
+
+* feat(webauthn)!: verify and record FIDO passkey attestation
+
+  Check attestation statements per WebAuthn L3 section 8 (packed, fido-u2f,
+  tpm, android-key, apple; android-safetynet recorded unverified as
+  deprecated), verify certificate chains against the FIDO Metadata Service
+  (MDS3 BLOB verified to the embedded GlobalSign Root CA - R3) and
+  operator-configured roots, and record the result beside each passkey.
+
+  An invalid statement refuses the registration. Missing provenance (no
+  trusted root, no metadata, MDS unavailable) registers the passkey and
+  records it unverified. MDS compromise statuses record it untrusted and log
+  a security alert.
+
+  The VTC and VTA fetch the BLOB in the background through the hardened
+  foreign-fetch client, cache it in the passkey keyspace, and fail open.
+  Conveyance is configurable per VTC ceremony (admin and step-up default to
+  direct, member to none). Results appear in the existing passkey listings.
+
+
+
+### Fixed
+
+- **hcp**: Refuse control characters in key-forming ids and name ids in row values ([#3077](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3077))
+
+Refuse NUL and ASCII control characters where HCP ids form store keys (threadId, requestThreadId, imported and governed entry ids), name each entry in the erased:, consent: and hcp-transfer: row values with a key fallback for older rows, and run vta-hcp's tests under the key-layout census.
+
+
+
 ## [0.55.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.54.0...vta-keyspaces-v0.55.0) — 2026-12-06
 
 

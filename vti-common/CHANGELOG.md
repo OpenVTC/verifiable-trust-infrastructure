@@ -2,6 +2,41 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.82.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.81.0...vti-common-v0.82.0) — 2026-12-06
+
+
+### Changed
+
+- **vta**: The session-token key never passes through config ([#3098](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3098))
+
+The VTA's session-token key lives in the encrypted KEYS row
+  (`hardened:jwt_key`). Boot used to copy it, base64-encoded, into
+  `config.auth.jwt_signing_key`, a struct that is cloned, reloaded across
+  restarts and serialised for views, and the server rebuilt it from there.
+
+  - `vti_common::auth::jwt::SessionTokenKey`: the one object holding the
+    secret, with no Clone, Debug or Serialize, zeroized on drop.
+    `JwtKeys::from_session_key` builds from it; `from_base64_seed` goes
+    through it.
+  - `server::init_auth` reads the key from the sealed KEYS row into a
+    `SessionTokenKey`. Config is the fallback only where no row exists (the
+    TEE enclave, whose KMS-sealed key is injected at boot, deferred with
+    the TEE work).
+  - The hardened boot (daemon and embedded) no longer writes the key into
+    config, and `HardenedBootSecrets` no longer carries it.
+  - `tests/it/session_key_census.rs` pins every remaining
+    `jwt_signing_key = Some(` write with its reason.
+
+  Post-quantum design note §5.8.4. Breaking: `HardenedBootSecrets` loses
+  `jwt_key`.
+
+
+
+### Security
+
+- **vtc**: Encrypt the delivery outbox at rest and warn when the storage key is cleartext (SEC-4254) ([#3096](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3096))
+
+
 ## [0.81.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.80.0...vti-common-v0.81.0) — 2026-12-06
 
 

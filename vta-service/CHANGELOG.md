@@ -2,6 +2,144 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.99.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.98.0...vta-service-v0.99.0) — 2026-12-06
+
+
+### Added
+
+- **webauthn**: Verify and record FIDO passkey attestation ([#3075](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3075))
+
+* feat(webauthn)!: verify and record FIDO passkey attestation
+
+  Check attestation statements per WebAuthn L3 section 8 (packed, fido-u2f,
+  tpm, android-key, apple; android-safetynet recorded unverified as
+  deprecated), verify certificate chains against the FIDO Metadata Service
+  (MDS3 BLOB verified to the embedded GlobalSign Root CA - R3) and
+  operator-configured roots, and record the result beside each passkey.
+
+  An invalid statement refuses the registration. Missing provenance (no
+  trusted root, no metadata, MDS unavailable) registers the passkey and
+  records it unverified. MDS compromise statuses record it untrusted and log
+  a security alert.
+
+  The VTC and VTA fetch the BLOB in the background through the hardened
+  foreign-fetch client, cache it in the passkey keyspace, and fail open.
+  Conveyance is configurable per VTC ceremony (admin and step-up default to
+  direct, member to none). Results appear in the existing passkey listings.
+
+- **cli**: Bootstrap requests ask for sealed transfer v2 ([#3092](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3092))
+
+`pnm`/`cnm`/`vta bootstrap request` now write version 2 requests: the
+  consumer's X-Wing key, derived from its stored seed and bound to its
+  did:key, so producers seal under the post-quantum suite (design note §5.3).
+
+  - The seed of a v2 request is stored as `<bundle_id>.v2.key`; that name is
+    the record that this host asked for v2, and `bootstrap open` refuses a v1
+    bundle for it (a relay could have stripped the key), naming the fix: send
+    the producer the request file, not its did:key and nonce.
+  - Producers (`SealedRecipient`, `vta bootstrap seal`) seal to what
+    `BootstrapRequest::recipient()` names, after it checks the key binding.
+    `--recipient-did` / `--recipient-nonce` stays v1.
+  - `OpenedArmored::verify_producer` verifies a producer assertion under the
+    bundle's version (v2 binds the KEM key).
+  - `pnm bootstrap request --classical` makes a v1 request for the TEE
+    mnemonic export, whose task carries only clientDid and nonce.
+
+- **vta-sdk**: Sealed transfer v2 over X-Wing (MLKEM768-X25519) ([#3090](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3090))
+
+A second sealed-transfer suite, its own protocol: X-Wing (HPKE KEM 0x647a),
+  HKDF-SHA256, ChaCha20-Poly1305 under the info string
+  `vta-sealed-transfer/v2`, so a bundle recorded today stays confidential
+  against a later quantum computer while X25519 still holds if ML-KEM falls
+  (post-quantum design note §5.3).
+
+  - The consumer's request names the suite. A version 2 `BootstrapRequest`
+    carries `kem_key`, the X-Wing key derived from the consumer's Ed25519 seed
+    (1216 bytes, too large for a did:key), and `kem_key_proof`, the client_did
+    key's signature over the key and the request nonce.
+    `BootstrapRequest::recipient()` checks the binding; producers seal with
+    `seal_payload_to(&Recipient, ...)`.
+  - The armor's `Version` header (1 or 2) is in every chunk's AAD.
+  - `open_bundle_v2` refuses a v1 bundle (`SealedTransferError::Downgrade`), so a
+    relay cannot strip the key and have the bundle sealed under X25519 alone.
+  - A v2 `DidSigned` assertion signs under `vta-sealed-transfer/v2\0` and binds
+    SHA-256 of the consumer's KEM key (`verify_producer_assertion_v2_with_pubkey`).
+  - v1 is unchanged and stays openable.
+
+
+
+### Changed
+
+- **vta**: The session-token key never passes through config ([#3098](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3098))
+
+The VTA's session-token key lives in the encrypted KEYS row
+  (`hardened:jwt_key`). Boot used to copy it, base64-encoded, into
+  `config.auth.jwt_signing_key`, a struct that is cloned, reloaded across
+  restarts and serialised for views, and the server rebuilt it from there.
+
+  - `vti_common::auth::jwt::SessionTokenKey`: the one object holding the
+    secret, with no Clone, Debug or Serialize, zeroized on drop.
+    `JwtKeys::from_session_key` builds from it; `from_base64_seed` goes
+    through it.
+  - `server::init_auth` reads the key from the sealed KEYS row into a
+    `SessionTokenKey`. Config is the fallback only where no row exists (the
+    TEE enclave, whose KMS-sealed key is injected at boot, deferred with
+    the TEE work).
+  - The hardened boot (daemon and embedded) no longer writes the key into
+    config, and `HardenedBootSecrets` no longer carries it.
+  - `tests/it/session_key_census.rs` pins every remaining
+    `jwt_signing_key = Some(` write with its reason.
+
+  Post-quantum design note §5.8.4. Breaking: `HardenedBootSecrets` loses
+  `jwt_key`.
+
+
+
+### Fixed
+
+- **hcp**: Box the spine's large futures so the hcp tests keep stack headroom ([#3097](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3097))
+
+Boxes the largest futures on the Trust Task spine and the HCP request path so their state lives on the heap: the document once before dispatch_typed's match, accept_from_proven_sender's body, dispatch_claimed's call sites and policy gate, the hcp refusal recorder and consent push, and vta-hcp's request_grant steps. hcp_a_compromised_keys_writes_are_withheld_until_confirmed now needs about 616 KiB of stack, down from about 2003 KiB. Behaviour is unchanged.
+
+- **hcp**: Refuse control characters in key-forming ids and name ids in row values ([#3077](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3077))
+
+Refuse NUL and ASCII control characters where HCP ids form store keys (threadId, requestThreadId, imported and governed entry ids), name each entry in the erased:, consent: and hcp-transfer: row values with a key fallback for older rows, and run vta-hcp's tests under the key-layout census.
+
+
+
+### Security
+
+- **vtc**: Encrypt the delivery outbox at rest and warn when the storage key is cleartext (SEC-4254) ([#3096](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3096))
+- **room-host**: Bind host DID before serving (SEC-4254) ([#3095](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3095))
+
+room-host bound its DID (set_host_did) only inside the spawned mediator
+  task. An HTTP-only host, or one with --vta-did but no --mediator-did,
+  never bound it, and a host with a mediator served HTTP for a window
+  before the task did. Either way the spine skipped the recipient binding
+  (framework SPEC 7.2 item 5), so a hostile host could forward a signed
+  room task it had been sent and have it executed here within the
+  freshness window.
+
+  - main binds the identity from every source (--vta-did, mediator
+    identity) before the mediator task is spawned and before the HTTP
+    listener is opened.
+  - New serving_router binds the DID as part of building the HTTP router,
+    so the surface cannot exist unbound.
+  - didcomm::bind_identity binds DID and answer signer together; serve()
+    calls it again idempotently.
+  - A host with no identity from any source keeps the documented plain
+    HTTP mode (nothing to compare recipient against) and now logs a
+    startup warning saying so.
+  - Tests: an HTTP-only host with an identity refuses a document
+    addressed to another DID; the DID is bound before the first request.
+
+  Also reword vta-service room_group/room_read comments: the presentation
+  is an unsigned credential bundle, and the host is bound through the
+  signed document's recipient plus issuer-equals-leaf-subject in
+  vti-rooms authz (VTI-B110/B112).
+
+
+
 ## [0.98.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.97.0...vta-service-v0.98.0) — 2026-12-06
 
 

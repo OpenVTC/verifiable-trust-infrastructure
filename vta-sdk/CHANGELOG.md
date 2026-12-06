@@ -2,6 +2,81 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.106.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.105.0...vta-sdk-v0.106.0) — 2026-12-06
+
+
+### Added
+
+- **webauthn**: Verify and record FIDO passkey attestation ([#3075](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3075))
+
+* feat(webauthn)!: verify and record FIDO passkey attestation
+
+  Check attestation statements per WebAuthn L3 section 8 (packed, fido-u2f,
+  tpm, android-key, apple; android-safetynet recorded unverified as
+  deprecated), verify certificate chains against the FIDO Metadata Service
+  (MDS3 BLOB verified to the embedded GlobalSign Root CA - R3) and
+  operator-configured roots, and record the result beside each passkey.
+
+  An invalid statement refuses the registration. Missing provenance (no
+  trusted root, no metadata, MDS unavailable) registers the passkey and
+  records it unverified. MDS compromise statuses record it untrusted and log
+  a security alert.
+
+  The VTC and VTA fetch the BLOB in the background through the hardened
+  foreign-fetch client, cache it in the passkey keyspace, and fail open.
+  Conveyance is configurable per VTC ceremony (admin and step-up default to
+  direct, member to none). Results appear in the existing passkey listings.
+
+- **vta-hcp-client**: One-scan site support ([#3030](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3030)) ([#3094](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3094))
+
+Adds the one-scan site flow to vta-hcp-client: a per-run did:peer:2 site identity (vta-sdk did_peer::mint_tsp_peer), the /vti/flow/hcp-fetch/0.1 code, handling of fetch-request and issued pushes, the pushed grant recorded before the ack, bounded offers and waits, and fail-closed expiry checks. Ports the vta-agent-memory one-scan cases and vendors its hcp-fetch.json vector with its source.
+
+- **vta-sdk**: Sealed transfer v2 over X-Wing (MLKEM768-X25519) ([#3090](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3090))
+
+A second sealed-transfer suite, its own protocol: X-Wing (HPKE KEM 0x647a),
+  HKDF-SHA256, ChaCha20-Poly1305 under the info string
+  `vta-sealed-transfer/v2`, so a bundle recorded today stays confidential
+  against a later quantum computer while X25519 still holds if ML-KEM falls
+  (post-quantum design note §5.3).
+
+  - The consumer's request names the suite. A version 2 `BootstrapRequest`
+    carries `kem_key`, the X-Wing key derived from the consumer's Ed25519 seed
+    (1216 bytes, too large for a did:key), and `kem_key_proof`, the client_did
+    key's signature over the key and the request nonce.
+    `BootstrapRequest::recipient()` checks the binding; producers seal with
+    `seal_payload_to(&Recipient, ...)`.
+  - The armor's `Version` header (1 or 2) is in every chunk's AAD.
+  - `open_bundle_v2` refuses a v1 bundle (`SealedTransferError::Downgrade`), so a
+    relay cannot strip the key and have the bundle sealed under X25519 alone.
+  - A v2 `DidSigned` assertion signs under `vta-sealed-transfer/v2\0` and binds
+    SHA-256 of the consumer's KEM key (`verify_producer_assertion_v2_with_pubkey`).
+  - v1 is unchanged and stays openable.
+
+
+
+### Security
+
+- **vta-sdk**: Match a TSP reply only from the peer the request was sent to ([#3081](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3081))
+
+TSP request/response correlation matched a reply on its threadId, or an
+  echoed nonce, alone. Replies are now matched only when the sender VID the
+  TSP unpack proved is the peer the request was addressed to, as DIDComm
+  replies already are in affinidi-messaging-delivery.
+
+  - TspDemux::register records the peer; route takes the proven sender and
+    requires it to match (new tsp_demux::from_peer, comparing DID identities
+    without fragment or did:scid src).
+  - DIDCommSession's TSP leg passes the inbound frame's sender when the
+    transport marks it verified; TspSession passes the unpacked
+    Application sender; TspPingSession::ping checks the pong's sender.
+  - A matching document from another sender is handled like any other
+    uncorrelated frame (parked or returned as a push), so pushes still
+    reach receive_next_tsp / receive.
+
+  No public API change: TspDemux is crate-private.
+
+
+
 ## [0.105.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.104.0...vta-sdk-v0.105.0) — 2026-12-06
 
 
