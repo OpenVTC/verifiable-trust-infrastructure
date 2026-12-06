@@ -69,7 +69,7 @@ use serde_json::{Value, json};
 
 use crate::ctx::{HcpCtx, ManagementAuthority};
 use crate::directives::SET_BY_CONTEXT_SUBJECT;
-use crate::entries::{check_write, person_subject_id};
+use crate::entries::{check_write_with_evidence, person_subject_id};
 use crate::error::{HcpError, NotPermittedCause};
 use crate::events::{
     self, ChangeFacts, DirectiveFacts, EventOutcome, HcpEvent, HcpEventKind, ImportedEntryFacts,
@@ -118,6 +118,10 @@ impl Outcome {
 const ERASED_BY_HARD_DELETE: &str = "entry not accepted: a hard delete erased it here";
 
 const HELD_WITH_OTHER_CONTENT: &str = "id held with different content";
+
+/// The `reason` for an entry whose credential fails re-verification
+/// (HCP 5.4.3): it names no check, list or index.
+const CREDENTIAL_INVALID: &str = "entry not accepted: credential invalid";
 
 /// One entry of the export, as this provider would hold it.
 struct Planned {
@@ -398,8 +402,8 @@ async fn plan_entry(
     }
     let Some((record, recategorized)) = record_for(by, entry, id, category_map, now) else {
         return Ok(skip(Outcome::Rejected(
-            "entry not accepted: this provider loads entry 2.0, person-declared, \
-             without evidence or relationships",
+            "entry not accepted: this provider loads entry 2.0, person-declared or \
+             issuer-attested with a content credential, without relationships",
         )));
     };
     // Held only if it can be answered: the entry as this provider renders it
@@ -424,6 +428,15 @@ async fn plan_entry(
         } else {
             Outcome::Rejected(HELD_WITH_OTHER_CONTENT)
         }));
+    }
+    // Every credential it carries is verified again here, as at a write
+    // (HCP 5.4.3, 14.6, 14.8); a content credential that fails is rejected.
+    let mut record = record;
+    if crate::vc_evidence::reverify_imported(ctx, &mut record)
+        .await
+        .is_err()
+    {
+        return Ok(skip(Outcome::Rejected(CREDENTIAL_INVALID)));
     }
     Ok(Planned {
         id: id.to_owned(),
@@ -498,7 +511,7 @@ fn record_for(
     if let Some(evidence) = entry.get("evidence") {
         write["evidence"] = evidence.clone();
     }
-    check_write(&write).ok()?;
+    check_write_with_evidence(&write).ok()?;
     let write: entries_create::Payload = serde_json::from_value(write).ok()?;
 
     let version = entry

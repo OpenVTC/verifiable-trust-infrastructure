@@ -83,6 +83,13 @@ pub enum OutsideGrantCause {
     /// A category, or an entry with a category, that a standing rule denies to
     /// the grant's Client Operator (HCP 6.3).
     StandingRule,
+    /// An entry whose content credential's status is not established within
+    /// the policy's `credential_status_interval`, or whose credential is
+    /// suspended or revoked (HCP 14.7).
+    CredentialStatus,
+    /// An entry past its `assertion.validUntil` or its content credential's
+    /// `validUntil` (HCP 14.6, `expired`).
+    Expired,
 }
 
 /// Why a request is not permitted, other than a grant's scope or a token's

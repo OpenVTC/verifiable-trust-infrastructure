@@ -14,8 +14,8 @@
 //!   a content credential is accepted only from a Context Client
 //!   authenticated as its issuer and only once verified (else
 //!   `credentialInvalid`); a supporting credential is verified and kept
-//!   whatever the outcome; each outcome is the item's `verification`. Import
-//!   still refuses evidence ([`check_write`]).
+//!   whatever the outcome; each outcome is the item's `verification`. An import
+//!   re-verifies every credential (`vc_evidence::reverify_imported`).
 //! - HCP 5.2.3: `confidence` is null or absent on a `person-declared` write;
 //!   `classification.permittedPurposes` is not a create member (question 7):
 //!   the generated `WriteClassification` keeps only declared members, so the
@@ -68,7 +68,7 @@ use crate::check::VerifiedGrant;
 use crate::ctx::{HcpCtx, ManagementAuthority, Vid};
 use crate::error::{HcpError, OutsideGrantCause};
 use crate::events::{self, EventOutcome, HcpEvent, HcpEventKind};
-use crate::model::{EntryAuthorRecord, EntryRecord, GrantId};
+use crate::model::{EntryAuthorRecord, EntryRecord, EntryStatus, GrantId};
 use crate::policy::NO_ENDPOINT_USE_UNTIL;
 use crate::provider::EntryAuthor;
 use crate::refs::{disclosure_ref, entry_id_for_write};
@@ -235,21 +235,13 @@ fn read<T: serde::de::DeserializeOwned>(what: &str, v: Value) -> Result<T, HcpEr
     serde_json::from_value(v).map_err(|e| HcpError::Internal(format!("{what}: {e}")))
 }
 
-/// What a write may not carry, checked on its JSON (the schema leaves each
-/// open), where it may carry no evidence (an import: a credential would be
-/// loaded unverified). The first rule broken is the refusal.
-pub(crate) fn check_write(write: &Value) -> Result<(), HcpError> {
-    check_rules(write, false)
-}
-
-/// [`check_write`] for a create or revision, which may carry `evidence` and
-/// be `issuer-attested` ([`crate::vc_evidence::shape`] holds the evidence
-/// rules).
+/// What a write (a create, a revision or an imported entry) may not carry,
+/// checked on its JSON (the schema leaves each open). It may carry
+/// `evidence` and be `issuer-attested`: [`crate::vc_evidence::shape`] holds
+/// the evidence rules, and every credential is verified before anything is
+/// stored (`vc_evidence::{verify_evidence, reverify_imported}`). The first
+/// rule broken is the refusal.
 pub(crate) fn check_write_with_evidence(write: &Value) -> Result<(), HcpError> {
-    check_rules(write, true)
-}
-
-fn check_rules(write: &Value, evidence: bool) -> Result<(), HcpError> {
     if write.get("schema").and_then(Value::as_str) != Some(ENTRY_SCHEMA) {
         return Err(HcpError::Malformed(
             "schema is https://hcp.example/spec/entry/2.0",
@@ -258,18 +250,13 @@ fn check_rules(write: &Value, evidence: bool) -> Result<(), HcpError> {
     let assertion = write.get("assertion").cloned().unwrap_or(Value::Null);
     match assertion.get("declarationType").and_then(Value::as_str) {
         Some("person-declared") => {}
-        Some(crate::vc_evidence::ISSUER_ATTESTED) if evidence => {}
+        Some(crate::vc_evidence::ISSUER_ATTESTED) => {}
         Some("model-inferred") => return Err(HcpError::Malformed(MODEL_INFERRED_REFUSED)),
         _ => return Err(HcpError::Malformed(PERSON_DECLARED_ONLY)),
     }
     if assertion.get("confidence").is_some_and(|c| !c.is_null()) {
         return Err(HcpError::Malformed(
             "confidence is null or absent unless declarationType is model-inferred",
-        ));
-    }
-    if !evidence && write.get("evidence").is_some() {
-        return Err(HcpError::Malformed(
-            "this provider accepts no evidence items",
         ));
     }
     if write
@@ -375,6 +362,7 @@ pub(crate) async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<
             // is the exporting provider's record, shown as exported.
             let person = author_subject_id(ctx, admin).await?;
             return Ok(entry_doc(
+                ctx.now(),
                 entry,
                 &write,
                 json!({ "id": person }),
@@ -427,11 +415,31 @@ pub(crate) async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<
                 .collect::<Vec<_>>()
         );
     }
-    Ok(entry_doc(entry, &write, subject, provenance))
+    Ok(entry_doc(ctx.now(), entry, &write, subject, provenance))
+}
+
+/// The status shown for `entry` at `now`: its own, except that an `active`
+/// entry whose content credential is past its `validUntil` is `expired`
+/// (HCP 14.6, 4.2.4); kept, as the person may still read it.
+fn shown_status(now: DateTime<Utc>, entry: &EntryRecord, write: &Value) -> &'static str {
+    let lapsed = crate::vc_evidence::content_credential(write)
+        .and_then(crate::vc_evidence::credential_valid_until)
+        .is_some_and(|v| v <= now);
+    if entry.is_active() && lapsed {
+        EntryStatus::Expired.as_str()
+    } else {
+        entry.status.as_str()
+    }
 }
 
 /// The HCP `Entry` for `entry`, its write, subject and provenance.
-fn entry_doc(entry: &EntryRecord, write: &Value, subject: Value, provenance: Value) -> Value {
+fn entry_doc(
+    now: DateTime<Utc>,
+    entry: &EntryRecord,
+    write: &Value,
+    subject: Value,
+    provenance: Value,
+) -> Value {
     let mut doc = json!({
         "schema": ENTRY_SCHEMA,
         "id": entry.id.as_str(),
@@ -441,7 +449,7 @@ fn entry_doc(entry: &EntryRecord, write: &Value, subject: Value, provenance: Val
         "assertion": write.get("assertion").cloned().unwrap_or(Value::Null),
         "classification": classification_json(entry, write),
         "record": {
-            "status": entry.status.as_str(),
+            "status": shown_status(now, entry, write),
             "version": entry.version.get(),
             "provenance": provenance,
         },

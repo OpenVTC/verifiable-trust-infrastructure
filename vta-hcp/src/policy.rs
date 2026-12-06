@@ -125,7 +125,20 @@ pub struct HcpPolicy {
     /// (`removalDelaySeconds`, trust-tasks-tf #1506): 24 hours by default,
     /// within [`MIN_REMOVAL_DELAY`]..=[`MAX_REMOVAL_DELAY`].
     pub removal_delay: Duration,
+    /// The most a content credential's cached status may age before an
+    /// entry resting on it is withheld from Context Clients
+    /// (`credential_status_interval`, HCP 14.7, 19): one hour by default,
+    /// within [`MIN_CREDENTIAL_STATUS_INTERVAL`]..=[`MAX_CREDENTIAL_STATUS_INTERVAL`]
+    /// (HCP 14.7 caps it at 24 hours).
+    pub credential_status_interval: Duration,
 }
+
+/// The shortest credential-status interval a provider may set (one minute).
+pub const MIN_CREDENTIAL_STATUS_INTERVAL: Duration = Duration::from_secs(60);
+/// The longest credential-status interval (24 hours, HCP 14.7).
+pub const MAX_CREDENTIAL_STATUS_INTERVAL: Duration = Duration::from_secs(86_400);
+/// The credential-status interval unless configured otherwise (one hour).
+pub const DEFAULT_CREDENTIAL_STATUS_INTERVAL: Duration = Duration::from_secs(3_600);
 
 /// The shortest removal delay a provider may set (one hour).
 pub const MIN_REMOVAL_DELAY: Duration = Duration::from_secs(3600);
@@ -139,6 +152,15 @@ impl HcpPolicy {
     #[must_use]
     pub fn renewal_horizon(&self) -> Duration {
         self.renewal_horizon.min(MAX_RENEWAL_HORIZON)
+    }
+
+    /// The credential-status interval, held within its bounds.
+    #[must_use]
+    pub fn credential_status_interval(&self) -> Duration {
+        self.credential_status_interval.clamp(
+            MIN_CREDENTIAL_STATUS_INTERVAL,
+            MAX_CREDENTIAL_STATUS_INTERVAL,
+        )
     }
 
     /// The removal delay, held within its bounds.
@@ -163,6 +185,7 @@ impl Default for HcpPolicy {
             election_window: DEFAULT_ELECTION_WINDOW,
             renewal_horizon: DEFAULT_RENEWAL_HORIZON,
             removal_delay: DEFAULT_REMOVAL_DELAY,
+            credential_status_interval: DEFAULT_CREDENTIAL_STATUS_INTERVAL,
         }
     }
 }

@@ -282,12 +282,14 @@ credential is accepted only from its issuer and only once verified
 Status List), else `hcp:credentialInvalid`; supporting credentials are
 verified and kept; outcomes are recorded as `verification` and the entry as
 `cryptographically-verified`; evidence is disclosed under the grant. Tested
-with the W3C vc-di-eddsa B.1 vector. Remaining before the profile can be
-claimed: status before each disclosure from a cached list
-(`credential_status_interval`), the `revoked`/`suspended` resting states and
-`context.credentialStatus` (HCP 14.7), `expired` on get, import's
-re-verification, attestation authorizations (HCP 14.10), and `vc_securing`
-in a discovery document.
+with the W3C vc-di-eddsa B.1 vector. Status after ingest is built too
+(`vta_hcp::vc_status`): each disclosure reads a cached list no older than
+`credential_status_interval` (configurable, one hour by default), the sweep
+keeps lists fresh and moves entries to `revoked`/`suspended` and back with
+`context.credentialStatus` (HCP 14.7), expired entries read `expired` and
+are kept from get as well as query, and import re-verifies every credential
+(HCP 5.4.3). Remaining before the profile can be claimed: attestation
+authorizations (HCP 14.10) and `vc_securing` in a discovery document.
 | H4, Provider Interop | The OAuth sidecar ([hcp.md](hcp.md) §9): authorize with PKCE, PAR and RAR, token, metadata, registration, device flow, RFC 7009; the VTA's internal API; a separate image and deployment variant; external security review | Another organisation's agent connects through OAuth | Provider Interop; First-Party dropped |
 | H5, Agent Interop | MCP over Streamable HTTP from `vta-mcp`, MCP authorization onto HCP 13.5 | Any MCP host, without the plugin | Agent Interop |
 
