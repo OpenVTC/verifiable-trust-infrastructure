@@ -28,6 +28,7 @@ use serde_json::json;
 use vta_sdk::prelude::*;
 use vta_sdk::protocols::memory::{MemoryItem, MemoryListResponse};
 use vta_sdk::specs::vta::memory::{get::v0_2 as get_spec, list::v0_3 as list_spec};
+use vta_sdk::untrusted_text::{sanitize_display, sanitize_display_bounded};
 
 /// The page size `recall` and `wipe` ask for while reading a whole context.
 const PAGE: u64 = 500;
@@ -63,7 +64,10 @@ pub async fn cmd_memory_plant(
     println!(
         "{GREEN}\u{2713}{RESET} Planted {BOLD}{key}{RESET} in context '{context}' (version {version})."
     );
-    println!("  {DIM}{value}{RESET}");
+    println!(
+        "  {DIM}{}{RESET}",
+        sanitize_display_bounded(value, MAX_VALUE_DISPLAY_CHARS)
+    );
     Ok(())
 }
 
@@ -111,10 +115,25 @@ pub async fn cmd_memory_recall(
     println!("{BOLD}Memory for context '{context}'{RESET}");
     println!();
     for item in &items {
-        println!("  {CYAN}{}{RESET}  {}", item.key, item.value);
+        println!("{}", recall_line(&item.key, &item.value));
     }
     println!();
     Ok(())
+}
+
+/// How much of a memory value the human output shows. Values are free text a
+/// context writer chose; `--json` carries the whole of it.
+const MAX_VALUE_DISPLAY_CHARS: usize = 4096;
+
+/// One line of `recall`'s human output. Key and value were written by whoever
+/// holds MemoryWrite in the context, so control characters (ANSI/OSC escapes,
+/// CR/LF) and bidi overrides are escaped and the length bounded (VTI-B030).
+fn recall_line(key: &str, value: &str) -> String {
+    format!(
+        "  {CYAN}{}{RESET}  {}",
+        sanitize_display(key),
+        sanitize_display_bounded(value, MAX_VALUE_DISPLAY_CHARS)
+    )
 }
 
 /// `delete` (hidden alias `forget`) → `vta/memory/delete/0.2` for one key.
@@ -322,6 +341,18 @@ fn count_memories(n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VTI-B030: a stored value cannot drive the operator's terminal.
+    #[test]
+    fn recall_line_escapes_stored_control_sequences() {
+        let line = recall_line("k\u{202e}", "v\u{1b}]0;pwned\u{7}\nforged");
+        let body = line
+            .replace(&CYAN.to_string(), "")
+            .replace(&RESET.to_string(), "");
+        assert!(!body.chars().any(char::is_control), "{body:?}");
+        assert!(!body.contains('\u{202e}'), "{body:?}");
+        assert!(body.contains("\\nforged"), "{body:?}");
+    }
 
     #[test]
     fn wipe_yes_always_proceeds() {

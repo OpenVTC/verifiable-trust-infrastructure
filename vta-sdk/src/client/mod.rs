@@ -2672,6 +2672,9 @@ impl VtaClient {
         Err(VtaError::Protocol(format!("trust task rejected: {reason}")))
     }
 
+    /// The most characters of a Trust-Task error `message` kept in a [`VtaError`].
+    const MAX_TRUST_TASK_ERROR_MESSAGE_CHARS: usize = 2048;
+
     /// Recognise a trust-task error envelope carried inside `payload`.
     ///
     /// Requires **both** `code` and `message` to be strings: `code` alone is a
@@ -2679,7 +2682,15 @@ impl VtaClient {
     /// a successful response from being mistaken for a failure.
     fn trust_task_error(payload: &serde_json::Value) -> Option<VtaError> {
         let code = payload.get("code")?.as_str()?;
-        let message = payload.get("message")?.as_str()?;
+        // The message is the peer's free text and ends up in CLI output and
+        // logs: escape control characters (ANSI/OSC, CR/LF) and bidi overrides
+        // and bound it, as the unparseable-body branch already bounds raw text
+        // (VTI-B054).
+        let message = crate::untrusted_text::sanitize_display_bounded(
+            payload.get("message")?.as_str()?,
+            Self::MAX_TRUST_TASK_ERROR_MESSAGE_CHARS,
+        );
+        let message = message.as_str();
 
         // A consent refusal is not a dead end — it is a question the caller can
         // answer — so it gets a variant carrying what answering requires. The
@@ -3277,6 +3288,32 @@ mod tests {
                 assert!(exclude_requester, "the two-device posture must be reported");
             }
             other => panic!("expected ConsentRequired, got {other:?}"),
+        }
+    }
+
+    /// VTI-B054: a peer's error message is escaped and bounded on parse.
+    #[test]
+    fn a_trust_task_error_message_is_sanitised_and_bounded() {
+        let long = "x".repeat(VtaClient::MAX_TRUST_TASK_ERROR_MESSAGE_CHARS + 100);
+        for (msg, check) in [
+            (
+                "denied\u{1b}[2J\nforged \u{202e}line".to_string(),
+                Box::new(|m: &str| m == "denied\\u{1b}[2J\\nforged \\u{202e}line")
+                    as Box<dyn Fn(&str) -> bool>,
+            ),
+            (
+                long,
+                Box::new(|m: &str| {
+                    m.chars().count() < VtaClient::MAX_TRUST_TASK_ERROR_MESSAGE_CHARS + 32
+                        && m.ends_with("…[+100 chars]")
+                }),
+            ),
+        ] {
+            let payload = serde_json::json!({ "code": "permissionDenied", "message": msg });
+            match VtaClient::trust_task_error(&payload) {
+                Some(VtaError::Forbidden(m)) => assert!(check(&m), "{m:?}"),
+                other => panic!("expected Forbidden, got {other:?}"),
+            }
         }
     }
 

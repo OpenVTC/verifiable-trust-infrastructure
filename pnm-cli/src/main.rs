@@ -149,8 +149,19 @@ async fn main() {
     //
     // Respects any value the operator set in their environment — only
     // sets from config when the env var is absent (or empty).
+    //
+    // A config value that fails the `pnm config resolver-url` check (a
+    // hand-edited `ws://` to a remote host) is not used: resolution stays
+    // in-process rather than going out in plaintext (VTI-B018).
     if let Some(url) = pnm_config.resolver_url.as_deref()
         && !url.is_empty()
+        && match commands::config::check_resolver_url(url) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("warning: ignoring [resolver_url]: {e}");
+                false
+            }
+        }
         && std::env::var_os("PNM_RESOLVER_URL")
             .map(|v| v.is_empty())
             .unwrap_or(true)
