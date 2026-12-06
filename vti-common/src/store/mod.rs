@@ -1403,7 +1403,7 @@ impl LocalKeyspaceHandle {
         value: &V,
     ) -> Result<(), AppError> {
         let logical = checked_key(key)?;
-        let key = self.codec.disk_key(&logical);
+        let key = self.codec.disk_key(&logical)?;
         let bytes = serde_json::to_vec(value)?;
         let bytes = self.codec.seal(&key, &logical, bytes)?;
         self.locked_write(move |ks| Ok(ks.insert(key, bytes)?))
@@ -1414,7 +1414,7 @@ impl LocalKeyspaceHandle {
         &self,
         key: impl Into<Vec<u8>>,
     ) -> Result<Option<V>, AppError> {
-        let key = self.codec.disk_key(&checked_key(key)?);
+        let key = self.codec.disk_key(&checked_key(key)?)?;
         let ks = self.keyspace.clone();
         let codec = self.codec.clone();
         let db = self.db.clone();
@@ -1430,7 +1430,7 @@ impl LocalKeyspaceHandle {
     }
 
     pub async fn remove(&self, key: impl Into<Vec<u8>>) -> Result<(), AppError> {
-        let key = self.codec.disk_key(&checked_key(key)?);
+        let key = self.codec.disk_key(&checked_key(key)?)?;
         self.locked_write(move |ks| Ok(ks.remove(key)?)).await
     }
 
@@ -1471,7 +1471,7 @@ impl LocalKeyspaceHandle {
     /// close the rotation TOCTOU: a leaked refresh token can be
     /// presented exactly once even under concurrent retries.
     pub async fn take_raw(&self, key: impl Into<Vec<u8>>) -> Result<Option<Vec<u8>>, AppError> {
-        let key = self.codec.disk_key(&checked_key(key)?);
+        let key = self.codec.disk_key(&checked_key(key)?)?;
         let ks = self.keyspace.clone();
         let lock = self.write_lock.clone();
         let write = self.writes.begin().known_on_drop();
@@ -1498,14 +1498,14 @@ impl LocalKeyspaceHandle {
         value: impl Into<Vec<u8>>,
     ) -> Result<(), AppError> {
         let logical = checked_key(key)?;
-        let key = self.codec.disk_key(&logical);
+        let key = self.codec.disk_key(&logical)?;
         let value = self.codec.seal(&key, &logical, value.into())?;
         self.locked_write(move |ks| Ok(ks.insert(key, value)?))
             .await
     }
 
     pub async fn get_raw(&self, key: impl Into<Vec<u8>>) -> Result<Option<Vec<u8>>, AppError> {
-        let key = self.codec.disk_key(&checked_key(key)?);
+        let key = self.codec.disk_key(&checked_key(key)?)?;
         let ks = self.keyspace.clone();
         let codec = self.codec.clone();
         let db = self.db.clone();
@@ -1545,7 +1545,7 @@ impl LocalKeyspaceHandle {
         &self,
         from: impl Into<Vec<u8>>,
     ) -> Result<Vec<RawKvPair>, AppError> {
-        let from = self.codec.disk_after(&from.into());
+        let from = self.codec.disk_after(&from.into())?;
         let ks = self.keyspace.clone();
         let db = self.db.clone();
         let codec = self.codec.clone();
@@ -1593,7 +1593,10 @@ impl LocalKeyspaceHandle {
     /// verifier would report as tampering.
     pub async fn scan_raw(&self, mut opts: ScanOpts) -> Result<Vec<RawKvPair>, AppError> {
         opts.prefix = self.codec.disk_prefix(&opts.prefix)?;
-        opts.after = opts.after.map(|after| self.codec.disk_after(&after));
+        opts.after = opts
+            .after
+            .map(|after| self.codec.disk_after(&after))
+            .transpose()?;
         let ks = self.keyspace.clone();
         let db = self.db.clone();
         let codec = self.codec.clone();
@@ -1629,9 +1632,9 @@ impl LocalKeyspaceHandle {
         new_key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<bool, AppError> {
-        let old_key = self.codec.disk_key(&checked_key(old_key)?);
+        let old_key = self.codec.disk_key(&checked_key(old_key)?)?;
         let new_logical = checked_key(new_key)?;
-        let new_key = self.codec.disk_key(&new_logical);
+        let new_key = self.codec.disk_key(&new_logical)?;
         let bytes = serde_json::to_vec(value)?;
         // The value lands at `new_key`, so bind the AAD to `new_key`.
         let bytes = self.codec.seal(&new_key, &new_logical, bytes)?;
@@ -1665,9 +1668,9 @@ impl LocalKeyspaceHandle {
         new_key: impl Into<Vec<u8>>,
         value: &V,
     ) -> Result<MoveOutcome, AppError> {
-        let old_key = self.codec.disk_key(&checked_key(old_key)?);
+        let old_key = self.codec.disk_key(&checked_key(old_key)?)?;
         let new_logical = checked_key(new_key)?;
-        let new_key = self.codec.disk_key(&new_logical);
+        let new_key = self.codec.disk_key(&new_logical)?;
         let bytes = serde_json::to_vec(value)?;
         let bytes = self.codec.seal(&new_key, &new_logical, bytes)?;
         let db = self.db.clone();
@@ -1727,7 +1730,7 @@ impl LocalKeyspaceHandle {
         logical: Vec<u8>,
         bytes: Vec<u8>,
     ) -> Result<bool, AppError> {
-        let key = self.codec.disk_key(&logical);
+        let key = self.codec.disk_key(&logical)?;
         let bytes = self.codec.seal(&key, &logical, bytes)?;
         let ks = self.keyspace.clone();
         let lock = self.write_lock.clone();
@@ -1753,21 +1756,23 @@ impl LocalKeyspaceHandle {
         let Batch { checks, writes } = batch;
         let checks: Vec<Check> = checks
             .into_iter()
-            .map(|c| match c {
-                Check::Absent(k) => Check::Absent(self.codec.disk_key(&k)),
-                Check::Present(k) => Check::Present(self.codec.disk_key(&k)),
-                Check::Unchanged(k, v) => Check::Unchanged(self.codec.disk_key(&k), v),
+            .map(|c| {
+                Ok(match c {
+                    Check::Absent(k) => Check::Absent(self.codec.disk_key(&k)?),
+                    Check::Present(k) => Check::Present(self.codec.disk_key(&k)?),
+                    Check::Unchanged(k, v) => Check::Unchanged(self.codec.disk_key(&k)?, v),
+                })
             })
-            .collect();
+            .collect::<Result<_, AppError>>()?;
         let writes = writes
             .into_iter()
             .map(|w| match w {
                 Write::Put(logical, v) => {
-                    let k = self.codec.disk_key(&logical);
+                    let k = self.codec.disk_key(&logical)?;
                     let v = self.codec.seal(&k, &logical, v)?;
                     Ok(Write::Put(k, v))
                 }
-                Write::Delete(k) => Ok(Write::Delete(self.codec.disk_key(&k))),
+                Write::Delete(k) => Ok(Write::Delete(self.codec.disk_key(&k)?)),
             })
             .collect::<Result<Vec<_>, AppError>>()?;
         let db = self.db.clone();
@@ -2666,8 +2671,38 @@ mod tests {
                     head: b"log:",
                     segments: &[Segment::hidden(b':'), Segment::order_rest()],
                 },
+                Family {
+                    name: "grow",
+                    head: b"grow:",
+                    segments: &[
+                        Segment::hidden(b':'),
+                        Segment::hidden(b':'),
+                        Segment::hidden(b':'),
+                        Segment::order_rest(),
+                    ],
+                },
             ],
         };
+
+        /// Hiding lengthens a key whose hidden segments are shorter than a
+        /// token, so a logical key at the limit can map to a disk key past
+        /// it. The engine asserts on such a key; the handle refuses it.
+        #[tokio::test]
+        async fn a_key_hiding_lengthens_past_the_limit_is_refused() {
+            let (store, _dir) = temp_store();
+            let ks = hiding(&store);
+            let head = b"grow:a:b:c:";
+            let mut key = head.to_vec();
+            key.resize(MAX_KEY_LEN, b'0');
+            let err = ks.insert(key.clone(), &1u8).await.unwrap_err();
+            assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+            let err = ks.get::<u8>(key.clone()).await.unwrap_err();
+            assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+            let mut batch = Batch::default();
+            batch.insert_raw(key, vec![1]);
+            let err = ks.apply_batch(batch).await.unwrap_err();
+            assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+        }
 
         const DID: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
 

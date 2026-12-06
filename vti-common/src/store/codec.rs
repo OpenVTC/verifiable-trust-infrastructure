@@ -110,24 +110,33 @@ impl Codec {
     }
 
     /// The on-disk key for a logical key.
-    pub(crate) fn disk_key(&self, key: &[u8]) -> Vec<u8> {
+    ///
+    /// Hiding can lengthen a key (a short hidden segment becomes a
+    /// [`key_layout::TOKEN_LEN`]-byte token), so the store's key limits are
+    /// checked again on the key that reaches disk: a logical key within
+    /// [`super::MAX_KEY_LEN`] is refused, not asserted on by the engine.
+    pub(crate) fn disk_key(&self, key: &[u8]) -> Result<Vec<u8>, AppError> {
         self.census_key(key);
         #[cfg(feature = "encryption")]
         if let (Some(k_idx), Some(layout)) = (&self.k_idx, self.layout) {
-            return key_layout::tokenise_key(k_idx, layout, key);
+            let disk = key_layout::tokenise_key(k_idx, layout, key);
+            super::check_key(&disk)?;
+            return Ok(disk);
         }
-        key.to_vec()
+        Ok(key.to_vec())
     }
 
     /// The on-disk resume key of a scan. Unlike [`Self::disk_key`] it is not
     /// a census check: a resume key is one the store returned, or one built
     /// by a family's own key function.
-    pub(crate) fn disk_after(&self, key: &[u8]) -> Vec<u8> {
+    pub(crate) fn disk_after(&self, key: &[u8]) -> Result<Vec<u8>, AppError> {
         #[cfg(feature = "encryption")]
         if let (Some(k_idx), Some(layout)) = (&self.k_idx, self.layout) {
-            return key_layout::tokenise_key(k_idx, layout, key);
+            let disk = key_layout::tokenise_key(k_idx, layout, key);
+            super::check_key(&disk)?;
+            return Ok(disk);
         }
-        key.to_vec()
+        Ok(key.to_vec())
     }
 
     /// The on-disk prefix for a logical scan prefix.
