@@ -155,6 +155,7 @@ mod room_read_marker;
 mod seeds;
 #[cfg(test)]
 mod spec_pin_census;
+mod strict_unspecced;
 // No dispatched response carrying a token, secret or code member is kept in
 // the duplicate-execution record unless it is listed as harmless.
 #[cfg(test)]
@@ -752,6 +753,12 @@ async fn validate_payload(
                     ),
                 },
             ));
+        }
+        // The destructive and key tasks among them refuse unknown members
+        // regardless (VTI-B104): with no schema, a member the handler does not
+        // read would otherwise be dropped without a word.
+        if let Some(reason) = strict_unspecced::refuse_unknown_members(type_uri, doc) {
+            return Some(helpers::reject_with(doc, reason));
         }
         tracing::debug!(
             type_uri,
@@ -2516,7 +2523,12 @@ async fn dispatch_claimed(
     // case `validate_payload` has already decided about, per
     // `policy.require_payload_schema`. Deciding it a second time here, with a
     // different default, would make one of the two answers unreachable.
+    //
+    // The one exception is the unspecced destructive and key tasks
+    // (`strict_unspecced`, VTI-B105): they fail closed, held to the §7.2
+    // requirements a spec for them would declare.
     if let Some(policy) = vti_specs::schema_index::spec_policy_for(&type_uri)
+        .or_else(|| strict_unspecced::fallback_spec_policy(&type_uri))
         && let Err(reason) = policy.enforce(&doc)
     {
         tracing::info!(
