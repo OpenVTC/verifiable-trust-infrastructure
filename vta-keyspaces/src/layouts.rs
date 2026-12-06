@@ -187,6 +187,13 @@ pub const SESSIONS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
 pub const ACL_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     keyspace: ACL,
     families: &[
+        // `uv-key-change-spent:<device DID>` — the taken-once marker of a
+        // remote UV-key change decision (#3059).
+        Family {
+            name: "uv_key_change_spent",
+            head: b"uv-key-change-spent:",
+            segments: &[Segment::hidden_rest()],
+        },
         // `acl:<DID>`.
         Family {
             name: "acl",
@@ -1080,6 +1087,13 @@ pub const TASK_CONSENT_LAYOUT: KeyspaceLayout = KeyspaceLayout {
         Family {
             name: "bound",
             head: b"bound:",
+            segments: &[Segment::hidden(b':'), Segment::hidden_rest()],
+        },
+        // `bdecision:<digest>:<requester DID>` — an approver's own decision
+        // on a bound request, taken single-use (#3059).
+        Family {
+            name: "bound_decision",
+            head: b"bdecision:",
             segments: &[Segment::hidden(b':'), Segment::hidden_rest()],
         },
         Family {
