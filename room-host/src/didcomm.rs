@@ -319,6 +319,29 @@ fn services(mediator_did: &str) -> Vec<affinidi_tdk::dids::PeerService> {
     ]
 }
 
+/// Bind `state` to `identity`: its DID becomes the `recipient` every document must carry
+/// (framework SPEC §7.2 item 5), and its key signs every answer (SPEC §7.3 item 7,
+/// VTI-KEY-106) — over DIDComm, TSP and HTTP alike.
+///
+/// Called by the binary **before** the HTTP listener or the mediator task starts, so no
+/// carrier ever answers while the host is unbound; [`serve`] calls it again, which is a
+/// no-op for the same identity and refused for a different one.
+pub fn bind_identity(
+    state: &HostState,
+    identity: &HostIdentity,
+) -> Result<(), vti_common::error::AppError> {
+    state.set_host_did(&identity.did)?;
+    match AnswerSigner::from_identity(identity) {
+        Some(signer) => state.set_answer_signer(Arc::new(signer)),
+        None => tracing::warn!(
+            host_did = %identity.did,
+            "this host's identity holds no Ed25519 key of its own DID, so its answers go \
+             unsigned — and a caller that acts only on signed answers will refuse them"
+        ),
+    }
+    Ok(())
+}
+
 /// Connect to `mediator_did` as this host, and serve Trust Tasks until the process ends.
 ///
 /// One socket, both protocols: a mediator permits one websocket per DID and sniffs the TSP
@@ -331,19 +354,9 @@ pub async fn serve(
     identity: HostIdentity,
     mediator_did: String,
 ) -> anyhow::Result<()> {
-    // Reachable by DID from here on, so a document must be addressed to this DID
-    // (framework SPEC §7.2 item 5) — over this socket and over HTTP alike.
-    state.set_host_did(&identity.did)?;
-    // And every answer is signed as it, over this socket and over HTTP alike: a caller acts
-    // only on an answer signed by the host it addressed (SPEC §7.3 item 7, VTI-KEY-106).
-    match AnswerSigner::from_identity(&identity) {
-        Some(signer) => state.set_answer_signer(Arc::new(signer)),
-        None => tracing::warn!(
-            host_did = %identity.did,
-            "this host's identity holds no Ed25519 key of its own DID, so its answers go \
-             unsigned — and a caller that acts only on signed answers will refuse them"
-        ),
-    }
+    // Normally already done by the binary before any listener started; idempotent for the
+    // same identity, and refused for a different one.
+    bind_identity(&state, &identity)?;
 
     let tdk = TDKSharedState::new(TDKConfig::builder().build()?).await?;
     for secret in &identity.secrets {

@@ -299,10 +299,14 @@ async fn read(
     };
 
     // `read`, and only `read`, granted to the principal and sent as the principal
-    // (*What the recipient presents, and to whom*). The caller-named host is not bound into
-    // the presentation: what makes naming one safe is that the leaf grants to the principal,
-    // usable only by a party that can sign as the principal. What it gains is sight of the
-    // credentials, which is a disclosure rather than an escalation.
+    // (*What the recipient presents, and to whom*). The presentation is an unsigned
+    // credential bundle; the caller-named host is bound through the signed Trust Task
+    // document it travels in, whose `recipient` is that host's DID and is enforced by the
+    // receiving spine (framework SPEC §7.2 item 5, §4.8.2), plus `vti-rooms` authz requiring
+    // the document's issuer to equal the leaf credential's subject — so the leaf, granted to
+    // the principal, is usable only by a party that can sign as the principal. What the
+    // host gains is sight of the credentials, which is a disclosure rather than an
+    // escalation.
     let named = match named_member(doc) {
         Ok(n) => n,
         Err(resp) => return resp,
