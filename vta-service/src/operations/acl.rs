@@ -276,18 +276,28 @@ fn not_manageable(auth: &AuthClaims, entry: &AclEntry, did: &str, verb: &str) ->
 /// bound is the node's whole authority. Refusing it here refused the admin
 /// grant of every offline `vta bootstrap provision-integration`.
 async fn caller_entry(acl_ks: &KeyspaceHandle, auth: &AuthClaims) -> Result<AclEntry, AppError> {
+    Ok(caller_entry_with_bytes(acl_ks, auth).await?.0)
+}
+
+/// [`caller_entry`], with the stored bytes of the caller's row for a write
+/// conditional on it — `None` for the local CLI principal, which has no row.
+async fn caller_entry_with_bytes(
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+) -> Result<(AclEntry, Option<Vec<u8>>), AppError> {
     if auth.is_local_cli_principal() {
-        return Ok(
-            AclEntry::new(&auth.did, Role::Admin, &auth.did).with_approve_scope(ApproveScope::All)
-        );
+        return Ok((
+            AclEntry::new(&auth.did, Role::Admin, &auth.did).with_approve_scope(ApproveScope::All),
+            None,
+        ));
     }
-    match get_acl_entry(acl_ks, &auth.did).await? {
-        Some(entry) if entry.is_expired(now_epoch()) => Err(AppError::Forbidden(format!(
+    match vti_common::acl::get_acl_entry_with_bytes(acl_ks, &auth.did).await? {
+        Some((entry, _)) if entry.is_expired(now_epoch()) => Err(AppError::Forbidden(format!(
             "your ACL entry ({}) has expired; an expired entry confers no authority to grant \
              (VTI-ACL-004)",
             auth.did
         ))),
-        Some(entry) => Ok(entry),
+        Some((entry, bytes)) => Ok((entry, Some(bytes))),
         None => Err(AppError::Forbidden(format!(
             "{} has no ACL entry of its own, so there is no authority to bound this change by \
              (VTI-ACL-001, VTI-ACL-053)",
@@ -1004,7 +1014,7 @@ pub async fn create_acl(
     // axis. The checks above bound role and contexts from the token; this
     // bounds the rest from the caller's own row (VTI-ACL-053), and its
     // purposes from the caller's (VTI-ACL-107).
-    let me = caller_entry(acl_ks, auth).await?;
+    let (me, me_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
     validate_within_caller(auth, &me, &entry)?;
     validate_purposes_within_caller(&me, &entry.purposes)?;
     let entry = if handoff {
@@ -1013,7 +1023,32 @@ pub async fn create_acl(
         entry
     };
 
-    store_acl_entry(acl_ks, &entry).await?;
+    // One conditional write: the subject still has no entry, and the caller's
+    // row is still the one its authority was checked against above. A plain
+    // write let a create land after the caller was demoted or revoked, bounded
+    // by authority it no longer held, and let two creates of one DID both pass
+    // the absence check (VTI-B173).
+    match vti_common::acl::create_acl_entry_if_absent(
+        acl_ks,
+        &entry,
+        me_bytes.map(|b| (auth.did.as_str(), b)),
+    )
+    .await?
+    {
+        Ok(()) => {}
+        Err(vti_common::acl::CreateRefused::Exists) => {
+            return Err(AppError::Conflict(format!(
+                "ACL entry already exists for DID: {did}"
+            )));
+        }
+        Err(vti_common::acl::CreateRefused::GranterChanged) => {
+            return Err(AppError::Conflict(
+                "your own ACL entry changed while this grant was prepared; re-check your \
+                 authority and retry"
+                    .into(),
+            ));
+        }
+    }
 
     info!(channel, caller = %auth.did, did = %entry.did, role = %entry.role, "ACL entry created");
     audit!(
@@ -1553,15 +1588,44 @@ pub async fn delete_acl(
 /// Self-service by design: no `require_manage()` — the caller only moves their
 /// *own* authorization to a new key, copying the entry exactly (VTI-CLT-029),
 /// so there's no privilege escalation. The new DID is proven (VP-JWT) rather than
-/// asserted, and the audience is bound to this VTA. Ordering is create-new →
-/// delete-old, so a failure after the first write leaves the old DID valid
-/// (never a lockout).
+/// asserted, and the audience is bound to this VTA. The move is one atomic
+/// compare-and-move, so a failure leaves the old DID valid (never a lockout)
+/// and a concurrent change to the entry refuses the rotation.
 #[allow(clippy::too_many_arguments)]
 pub async fn swap_acl(
     acl_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     presentation: &str,
+    did_resolver: &DIDCacheClient,
+    vta_did: &str,
+    channel: &str,
+) -> Result<CreateAclResultBody, AppError> {
+    swap_acl_to(
+        acl_ks,
+        audit,
+        auth,
+        presentation,
+        None,
+        did_resolver,
+        vta_did,
+        channel,
+    )
+    .await
+}
+
+/// [`swap_acl`], refusing before anything is written unless the verified VP
+/// holder is `expected_subject` — the `newSubject` an `acl/swap-key` request
+/// declares. The check used to run in the handler after the entry had moved,
+/// so a mismatch was reported as a refusal of a rotation already committed
+/// (VTI-B098).
+#[allow(clippy::too_many_arguments)]
+pub async fn swap_acl_to(
+    acl_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    presentation: &str,
+    expected_subject: Option<&str>,
     did_resolver: &DIDCacheClient,
     vta_did: &str,
     channel: &str,
@@ -1584,6 +1648,14 @@ pub async fn swap_acl(
         .map_err(|e| AppError::Authentication(format!("swap presentation: {e}")))?;
     let new_did = verified.holder().to_string();
 
+    if let Some(expected) = expected_subject
+        && expected != new_did
+    {
+        return Err(AppError::Validation(format!(
+            "newSubject {expected} does not match verified VP holder {new_did}"
+        )));
+    }
+
     if new_did == auth.did {
         return Err(AppError::Conflict(
             "new DID equals current DID; nothing to swap".into(),
@@ -1593,7 +1665,7 @@ pub async fn swap_acl(
     // The caller's own entry is what gets moved — and only while it is live.
     // An expired entry confers nothing (VTI-ACL-004), so it has nothing to
     // move; renaming it would resurrect it under a fresh subject.
-    let old = get_acl_entry(acl_ks, &auth.did)
+    let (old, old_bytes) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, &auth.did)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("no ACL entry for caller: {}", auth.did)))?;
     if old.is_expired(now) {
@@ -1628,10 +1700,31 @@ pub async fn swap_acl(
     // new subject would re-set it (VTI-ACL-054). Dropping it only narrows.
     entry.handoff = None;
 
-    // Create new before deleting old: a crash between the two leaves the old
-    // DID authoritative (stale, not locked out).
-    store_acl_entry(acl_ks, &entry).await?;
-    delete_acl_entry(acl_ks, &auth.did).await?;
+    // One compare-and-move: the new row appears and the old one goes together,
+    // and only while the old row is still exactly the entry checked above and
+    // the new DID still has none. Two writes let a concurrent rotation, revoke
+    // or update land between the read and the move — a revoked entry was
+    // re-created under the new DID, or two rotations both moved it.
+    match vti_common::acl::move_acl_entry_if_unchanged(acl_ks, &auth.did, old_bytes, &entry).await?
+    {
+        crate::store::MoveOutcome::Moved => {}
+        crate::store::MoveOutcome::SourceMissing => {
+            return Err(AppError::NotFound(format!(
+                "no ACL entry for caller: {}",
+                auth.did
+            )));
+        }
+        crate::store::MoveOutcome::SourceChanged => {
+            return Err(AppError::Conflict(
+                "the caller's ACL entry changed while the rotation was prepared; retry".into(),
+            ));
+        }
+        crate::store::MoveOutcome::TargetExists => {
+            return Err(AppError::Conflict(format!(
+                "ACL entry already exists for DID: {new_did}"
+            )));
+        }
+    }
 
     info!(
         channel,
@@ -3916,6 +4009,180 @@ mod tests {
             moved.handoff.is_none(),
             "a rotation must not carry the hand-off marker (VTI-ACL-054)"
         );
+    }
+
+    /// VTI-B173: concurrent creates of one DID. Each passed the absence check
+    /// before either wrote, and the last write won; the create is one
+    /// conditional write now, so exactly one lands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn vti_b173_concurrent_creates_of_one_did_land_once() {
+        let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        seed_contexts(&contexts_ks, &["ctx-a"]).await;
+        let granter = seeded(&acl_ks, super_admin("did:key:zGranterB173")).await;
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let racers: Vec<_> = (0..8)
+            .map(|i| {
+                let (acl_ks, audit, contexts_ks, granter, barrier) = (
+                    acl_ks.clone(),
+                    audit.clone(),
+                    contexts_ks.clone(),
+                    granter.clone(),
+                    barrier.clone(),
+                );
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    create_acl(
+                        &acl_ks,
+                        &audit,
+                        &contexts_ks,
+                        &granter,
+                        CreateAclParams {
+                            did: "did:key:zCreatedOnce".into(),
+                            role: Role::Reader,
+                            label: Some(format!("racer {i}")),
+                            allowed_contexts: vec!["ctx-a".into()],
+                            ..Default::default()
+                        },
+                        "test",
+                    )
+                    .await
+                })
+            })
+            .collect();
+        let mut created = Vec::new();
+        for r in racers {
+            match r.await.unwrap() {
+                Ok(body) => created.push(body.label),
+                Err(AppError::Conflict(_)) => {}
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
+        assert_eq!(created.len(), 1, "exactly one create lands");
+        let stored = get_acl_entry(&acl_ks, "did:key:zCreatedOnce")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.label, created[0], "the stored entry is the winner's");
+    }
+
+    /// A swap presentation for the DID of `seed`, bound to `vta_did`.
+    fn swap_presentation_for(seed: u8, vta_did: &str) -> (String, String) {
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let (did, _) = crate::test_support::did_for_seed(seed);
+        let pres = vta_sdk::protocols::acl_management::swap::build_swap_presentation(
+            &sk,
+            &did,
+            vta_did,
+            now_epoch(),
+            300,
+            None,
+        );
+        (did, pres)
+    }
+
+    /// VTI-B098: a declared newSubject that is not the verified holder is
+    /// refused before the entry moves. It used to be refused after the move,
+    /// so the caller was told "no" about a rotation already committed.
+    #[tokio::test]
+    async fn vti_b098_a_mismatched_new_subject_is_refused_before_the_entry_moves() {
+        use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
+        let (_store, acl_ks, audit, _contexts_ks, _dir) = fresh_store().await;
+        let (old_did, _) = crate::test_support::did_for_seed(0xD1);
+        store_acl_entry(
+            &acl_ks,
+            &AclEntry::new(old_did.clone(), Role::Admin, "did:key:zEnroller")
+                .with_contexts(vec!["ctx".into()]),
+        )
+        .await
+        .unwrap();
+        let auth = ctx_admin(&old_did, &["ctx"]);
+        let vta_did = "did:key:zThisVta";
+        let (new_did, pres) = swap_presentation_for(0xD2, vta_did);
+        let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+
+        let err = swap_acl_to(
+            &acl_ks,
+            &audit,
+            &auth,
+            &pres,
+            Some("did:key:zSomebodyElse"),
+            &resolver,
+            vta_did,
+            "test",
+        )
+        .await
+        .expect_err("a newSubject that is not the holder is refused");
+        assert!(matches!(err, AppError::Validation(_)), "got {err:?}");
+        assert!(
+            get_acl_entry(&acl_ks, &old_did).await.unwrap().is_some(),
+            "the caller's entry has not moved"
+        );
+        assert!(
+            get_acl_entry(&acl_ks, &new_did).await.unwrap().is_none(),
+            "nothing was written for the verified holder"
+        );
+    }
+
+    /// VTI-B098: two rotations of one entry raced. The move is one
+    /// compare-and-move, so exactly one lands and the entry exists once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn vti_b098_concurrent_rotations_of_one_entry_move_it_once() {
+        use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
+        let (_store, acl_ks, audit, _contexts_ks, _dir) = fresh_store().await;
+        let (old_did, _) = crate::test_support::did_for_seed(0xD3);
+        store_acl_entry(
+            &acl_ks,
+            &AclEntry::new(old_did.clone(), Role::Admin, "did:key:zEnroller")
+                .with_contexts(vec!["ctx".into()]),
+        )
+        .await
+        .unwrap();
+        let auth = ctx_admin(&old_did, &["ctx"]);
+        let vta_did = "did:key:zThisVta";
+        let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        let candidates: Vec<(String, String)> = (0xD4..0xDC)
+            .map(|seed| swap_presentation_for(seed, vta_did))
+            .collect();
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(candidates.len()));
+        let racers: Vec<_> = candidates
+            .iter()
+            .map(|(_, pres)| {
+                let (acl_ks, audit, auth, resolver, pres, barrier) = (
+                    acl_ks.clone(),
+                    audit.clone(),
+                    auth.clone(),
+                    resolver.clone(),
+                    pres.clone(),
+                    barrier.clone(),
+                );
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    swap_acl(&acl_ks, &audit, &auth, &pres, &resolver, vta_did, "test").await
+                })
+            })
+            .collect();
+        let mut moved = 0;
+        for r in racers {
+            match r.await.unwrap() {
+                Ok(_) => moved += 1,
+                Err(AppError::NotFound(_) | AppError::Conflict(_)) => {}
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
+        assert_eq!(moved, 1, "exactly one rotation lands");
+        assert!(get_acl_entry(&acl_ks, &old_did).await.unwrap().is_none());
+        let mut held = 0;
+        for (did, _) in &candidates {
+            if get_acl_entry(&acl_ks, did).await.unwrap().is_some() {
+                held += 1;
+            }
+        }
+        assert_eq!(held, 1, "the entry exists under exactly one new DID");
     }
 
     // ── one-time hand-off (VTI-ACL-054 – VTI-ACL-058) ──────────────────
