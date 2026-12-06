@@ -44,6 +44,18 @@ use syn::{Attribute, Fields, GenericArgument, Item, Meta, PathArguments, Type};
 /// *holds*; "it is awkward to redact" is never one.
 const NOT_SECRET: &[(&str, &str, &str, &str)] = &[
     (
+        "vta-sdk/src/sealed_transfer/request.rs",
+        "BootstrapRequest",
+        "kem_key",
+        "the consumer's public X-Wing encapsulation key, sent so the producer can seal to it; the decapsulation key never leaves the consumer",
+    ),
+    (
+        "vta-sdk/src/sealed_transfer/request.rs",
+        "BootstrapRequest",
+        "kem_key_proof",
+        "a public Ed25519 signature binding `kem_key` to `client_did`; anyone holding the request may verify it",
+    ),
+    (
         "vti-oob-server/src/record.rs",
         "OobRequest",
         "start_key",
@@ -181,7 +193,7 @@ const NOT_SECRET: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// The size of [`NOT_SECRET`], asserted so the list cannot grow quietly.
-const NOT_SECRET_COUNT: usize = 21;
+const NOT_SECRET_COUNT: usize = 23;
 
 /// Field names that are exactly one of these are record or index keys, not
 /// key material.
