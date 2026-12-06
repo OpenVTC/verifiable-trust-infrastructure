@@ -546,8 +546,8 @@ const MAX_LOG_LINE_CHARS: usize = 8192;
 
 /// An enclave log line made safe for the parent console (VTI-B017).
 ///
-/// The line comes over vsock from the enclave, or from any local peer that
-/// reaches the port, so control characters (ANSI/OSC escapes, a CR that
+/// The line comes over vsock from the enclave (the receiver refuses any other
+/// peer CID, but a compromised enclave is still untrusted), so control characters (ANSI/OSC escapes, a CR that
 /// rewrites the `[vta]` prefix) and Unicode format characters (bidi overrides,
 /// zero-width) are escaped and the length bounded. This crate is standalone
 /// (no workspace dependencies), so it mirrors
@@ -608,7 +608,12 @@ fn is_format_char(c: char) -> bool {
 /// Each line is printed with a `[vta]` prefix so enclave logs are clearly
 /// distinguishable from the proxy's own tracing output. The listener
 /// accepts connections in a loop so the enclave can reconnect after restarts.
-pub(crate) async fn run_log_receiver(vsock_port: u32) {
+///
+/// Only the enclave may write to the parent console (VTI-B017): a connection
+/// from any other vsock CID (the parent itself, another enclave on the host)
+/// is dropped before a byte is read, so no other local peer can forge `[vta]`
+/// lines.
+pub(crate) async fn run_log_receiver(vsock_port: u32, enclave_cid: u32) {
     let listener = match VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, vsock_port)) {
         Ok(l) => l,
         Err(e) => {
@@ -619,13 +624,22 @@ pub(crate) async fn run_log_receiver(vsock_port: u32) {
     info!("[logs] listening on vsock:{vsock_port} for enclave log stream");
 
     loop {
-        let (stream, _peer) = match listener.accept().await {
+        let (stream, peer) = match listener.accept().await {
             Ok(s) => s,
             Err(e) => {
                 warn!("[logs] accept error: {e}");
                 continue;
             }
         };
+        if !log_peer_allowed(peer.cid(), enclave_cid) {
+            warn!(
+                security_alert = true,
+                "[logs] refused log stream from vsock CID {} (only the enclave, CID {enclave_cid}, may log)",
+                peer.cid()
+            );
+            drop(stream);
+            continue;
+        }
         info!("[logs] enclave log stream connected");
 
         // The VTA sends a heartbeat every 15 seconds when idle.
@@ -663,6 +677,11 @@ pub(crate) async fn run_log_receiver(vsock_port: u32) {
         }
         warn!("[logs] enclave log stream disconnected — waiting for reconnect");
     }
+}
+
+/// Whether a log-stream connection from `peer_cid` comes from the enclave.
+fn log_peer_allowed(peer_cid: u32, enclave_cid: u32) -> bool {
+    peer_cid == enclave_cid
 }
 
 // ---------------------------------------------------------------------------
@@ -769,7 +788,24 @@ pub async fn run_config_server(vsock_port: u32, envelope_path: std::path::PathBu
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_LOG_LINE_CHARS, sanitize_log_line};
+    use super::{MAX_LOG_LINE_CHARS, log_peer_allowed, sanitize_log_line};
+    use tokio_vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VMADDR_CID_HYPERVISOR};
+
+    /// VTI-B017: only the enclave's CID may stream logs to the parent console.
+    #[test]
+    fn log_stream_is_refused_from_any_cid_but_the_enclave() {
+        assert!(log_peer_allowed(16, 16));
+        for other in [
+            17,
+            15,
+            VMADDR_CID_HOST,
+            VMADDR_CID_HYPERVISOR,
+            1,
+            VMADDR_CID_ANY,
+        ] {
+            assert!(!log_peer_allowed(other, 16), "CID {other} must be refused");
+        }
+    }
 
     /// VTI-B017: an enclave log line cannot drive the parent console.
     #[test]
