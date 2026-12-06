@@ -818,7 +818,7 @@ pub async fn run_keys_bundle(
         #[cfg(feature = "webvh")]
         webvh_ks: &state.webvh_ks,
         webs_ks: &state.webs_ks,
-        seed_store: &state.seed_store,
+        engine: &state.key_engine,
     };
     let bundle = build_did_secrets_bundle(
         &deps,
@@ -1352,7 +1352,7 @@ pub async fn run_context_reprovision(
         #[cfg(feature = "webvh")]
         webvh_ks: &state.webvh_ks,
         webs_ks: &state.webs_ks,
-        seed_store: &state.seed_store,
+        engine: &state.key_engine,
     };
 
     let bundle = build_context_provision_bundle(

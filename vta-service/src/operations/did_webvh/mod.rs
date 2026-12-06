@@ -73,7 +73,6 @@ use vta_sdk::webvh::{WebvhDidRecord, WebvhServerRecord};
 use crate::auth::AuthClaims;
 use crate::config::AppConfig;
 use crate::error::AppError;
-use crate::keys::imported;
 use crate::keys::seed_store::SeedStore;
 use crate::keys::seeds::{get_active_seed_id, load_seed_bytes};
 use crate::keys::{self, KeyType as SdkKeyType, encode_private_multibase};
@@ -247,6 +246,8 @@ pub struct CreateDidWebvhDeps<'a> {
     /// server publish. Only touched on the non-serverless path.
     pub audit: &'a vta_audit::SharedAuditSink,
     pub seed_store: &'a dyn SeedStore,
+    /// Derivation through the custody doors, for a caller-named key.
+    pub key_engine: &'a crate::keys::engine::KeyEngine,
     pub config: &'a AppConfig,
     pub did_resolver: &'a DIDCacheClient,
     pub didcomm_bridge: &'a Arc<DIDCommBridge>,
@@ -289,6 +290,7 @@ impl<'a> CreateDidWebvhDeps<'a> {
             did_templates_ks: &s.did_templates_ks,
             audit: &s.audit_sink,
             seed_store: &*s.seed_store,
+            key_engine: &s.key_engine,
             config,
             did_resolver,
             #[cfg(any(feature = "didcomm", feature = "tsp"))]
@@ -317,6 +319,7 @@ impl<'a> CreateDidWebvhDeps<'a> {
             did_templates_ks: &s.did_templates_ks,
             audit: &s.audit_sink,
             seed_store: &*s.seed_store,
+            key_engine: &s.key_engine,
             config,
             did_resolver,
             #[cfg(any(feature = "didcomm", feature = "tsp"))]
@@ -744,7 +747,7 @@ async fn load_key_as_secret(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     key_id: &str,
     expected_type: KeyType,
@@ -805,17 +808,9 @@ async fn load_key_as_secret(
             )));
         }
         KeyOrigin::Imported => {
-            let seed = load_seed_bytes(keys_ks, seed_store, None)
-                .await
-                .map_err(|e| AppError::Internal(format!("{e}")))?;
-            let mut secret_bytes = imported::load_secret(
-                imported_ks,
-                keys_ks,
-                &seed,
-                key_id,
-                &record.key_type.to_string(),
-            )
-            .await?;
+            let mut secret_bytes = engine
+                .imported_secret(imported_ks, keys_ks, key_id, &record.key_type.to_string())
+                .await?;
             let priv_mb = encode_private_multibase(&record.key_type, &secret_bytes);
             secret_bytes.zeroize();
             priv_mb
@@ -827,7 +822,7 @@ async fn load_key_as_secret(
             let key = crate::operations::key_custody::derive_record_key(
                 contexts_ks,
                 keys_ks,
-                seed_store,
+                engine,
                 audit,
                 &auth.did,
                 &record,
@@ -993,6 +988,7 @@ pub async fn create_did_webvh(
         did_templates_ks,
         audit,
         seed_store,
+        key_engine,
         config,
         did_resolver,
         didcomm_bridge,
@@ -1294,7 +1290,7 @@ pub async fn create_did_webvh(
             keys_ks,
             imported_ks,
             contexts_ks,
-            seed_store,
+            key_engine,
             audit,
             signing_key_id,
             KeyType::Ed25519,
@@ -1314,7 +1310,7 @@ pub async fn create_did_webvh(
                     keys_ks,
                     imported_ks,
                     contexts_ks,
-                    seed_store,
+                    key_engine,
                     audit,
                     ka_key_id,
                     KeyType::X25519,

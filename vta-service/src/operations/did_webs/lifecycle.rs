@@ -197,7 +197,7 @@ async fn signer_for(
     let derived = crate::operations::key_custody::derive_record_key(
         deps.contexts_ks,
         deps.keys_ks,
-        deps.seed_store,
+        deps.key_engine,
         deps.audit,
         &auth.did,
         &key,

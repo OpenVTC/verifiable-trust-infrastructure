@@ -425,7 +425,7 @@ async fn main() {
     // (VTI-KEY-009).
     if let Err(e) = vta_service::tee_webs::maybe_generate_webs_vta_did(
         &mut config,
-        &*seed_store,
+        &seed_store,
         &store,
         storage_encryption_key,
     )

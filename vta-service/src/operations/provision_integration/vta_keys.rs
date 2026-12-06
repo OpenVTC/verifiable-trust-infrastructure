@@ -45,7 +45,7 @@ async fn load_vta_key_as_secret(
         &state.keys_ks,
         &state.imported_ks,
         &state.contexts_ks,
-        &*state.seed_store,
+        &state.key_engine,
         &state.audit,
         authority,
         &key_id,

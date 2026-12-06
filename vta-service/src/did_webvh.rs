@@ -87,7 +87,9 @@ pub async fn run_create_did_webvh(
         .to_string();
 
     // Build base DID document using shared helper (without services)
-    let seed_store = create_seed_store(&config)?;
+    let seed_store: Arc<dyn crate::keys::seed_store::SeedStore> =
+        Arc::from(create_seed_store(&config)?);
+    let key_engine = crate::keys::engine::KeyEngine::new(seed_store.clone());
     let seed = crate::keys::seeds::load_seed_bytes(
         &keys_ks,
         &*seed_store,
@@ -187,6 +189,7 @@ pub async fn run_create_did_webvh(
         did_templates_ks: &did_templates_ks,
         audit: &audit,
         seed_store: &*seed_store,
+        key_engine: &key_engine,
         config: &config,
         did_resolver: &did_resolver,
         didcomm_bridge: &no_bridge,
@@ -284,7 +287,7 @@ pub async fn run_create_did_webvh(
             &imported_ks,
             &contexts_ks,
             &acl_ks,
-            &Arc::from(seed_store),
+            &key_engine,
             &audit,
             &auth,
             &result.signing_key_id,
@@ -305,7 +308,7 @@ pub async fn run_create_did_webvh(
                 &imported_ks,
                 &contexts_ks,
                 &acl_ks,
-                &Arc::from(create_seed_store(&config)?),
+                &key_engine,
                 &audit,
                 &auth,
                 &result.ka_key_id,
@@ -795,7 +798,8 @@ mod tests {
         let audit_ks = store.keyspace(crate::keyspaces::AUDIT).unwrap();
         let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
         let audit: vta_audit::SharedAuditSink = vta_audit::shared_keyspace_sink(audit_ks.clone());
-        let seed_store = Arc::from(create_seed_store(&config).unwrap());
+        let key_engine =
+            crate::keys::engine::KeyEngine::new(Arc::from(create_seed_store(&config).unwrap()));
         let auth = cli_super_admin();
 
         let did = entry
@@ -811,7 +815,7 @@ mod tests {
             &imported_ks,
             &contexts_ks,
             &acl_ks,
-            &seed_store,
+            &key_engine,
             &audit,
             &auth,
             &key_id,
@@ -897,7 +901,9 @@ mod tests {
         let audit_ks = store.keyspace(crate::keyspaces::AUDIT).unwrap();
         let audit: vta_audit::SharedAuditSink = vta_audit::shared_keyspace_sink(audit_ks.clone());
         let did_templates_ks = store.keyspace(crate::keyspaces::DID_TEMPLATES).unwrap();
-        let seed_store = create_seed_store(&config).unwrap();
+        let seed_store: Arc<dyn crate::keys::seed_store::SeedStore> =
+            Arc::from(create_seed_store(&config).unwrap());
+        let key_engine = crate::keys::engine::KeyEngine::new(seed_store.clone());
 
         let ctx = crate::contexts::get_context(&contexts_ks, "test-ctx")
             .await
@@ -935,6 +941,7 @@ mod tests {
             did_templates_ks: &did_templates_ks,
             audit: &audit,
             seed_store: &*seed_store,
+            key_engine: &key_engine,
             config: &config,
             did_resolver: &did_resolver,
             didcomm_bridge: &no_bridge,
@@ -983,7 +990,7 @@ mod tests {
             &imported_ks,
             &contexts_ks,
             &store.keyspace(crate::keyspaces::ACL).unwrap(),
-            &Arc::from(create_seed_store(&config).unwrap()),
+            &crate::keys::engine::KeyEngine::new(Arc::from(create_seed_store(&config).unwrap())),
             &audit,
             &cli_super_admin(),
             &format!("{}#key-0", result.did),
@@ -1036,7 +1043,9 @@ mod tests {
         let audit_ks = store.keyspace(crate::keyspaces::AUDIT).unwrap();
         let audit: vta_audit::SharedAuditSink = vta_audit::shared_keyspace_sink(audit_ks.clone());
         let did_templates_ks = store.keyspace(crate::keyspaces::DID_TEMPLATES).unwrap();
-        let seed_store = create_seed_store(config).unwrap();
+        let seed_store: Arc<dyn crate::keys::seed_store::SeedStore> =
+            Arc::from(create_seed_store(config).unwrap());
+        let key_engine = crate::keys::engine::KeyEngine::new(seed_store.clone());
 
         let did_resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
             .await
@@ -1051,6 +1060,7 @@ mod tests {
             did_templates_ks: &did_templates_ks,
             audit: &audit,
             seed_store: &*seed_store,
+            key_engine: &key_engine,
             config,
             did_resolver: &did_resolver,
             didcomm_bridge: &no_bridge,

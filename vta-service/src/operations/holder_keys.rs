@@ -11,8 +11,6 @@
 //! This reuses the **exact** ACL gate ([`AuthClaims::require_context`]) and
 //! BIP-32 derivation the signing oracle uses — the boundary is not reinvented.
 
-use std::sync::Arc;
-
 use affinidi_sd_jwt::error::SdJwtError;
 use affinidi_secrets_resolver::secrets::Secret;
 use base64::Engine;
@@ -23,7 +21,6 @@ use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
 use zeroize::Zeroizing;
 
 use crate::auth::AuthClaims;
-use crate::keys::seed_store::SeedStore;
 use crate::store::KeyspaceHandle;
 use vti_common::error::AppError;
 
@@ -108,7 +105,7 @@ pub struct HolderKeys {
 pub async fn resolve_holder_keys(
     keys_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     subject_did: &str,
@@ -128,16 +125,7 @@ pub async fn resolve_holder_keys(
             ))
         })?;
 
-    keys_for_record(
-        keys_ks,
-        contexts_ks,
-        seed_store,
-        audit,
-        auth,
-        &record,
-        key_id,
-    )
-    .await
+    keys_for_record(keys_ks, contexts_ks, engine, audit, auth, &record, key_id).await
 }
 
 /// The holder keys for a persona subject — a `did:webvh` or `did:peer` this VTA
@@ -151,7 +139,7 @@ pub async fn resolve_holder_keys(
 pub async fn resolve_persona_holder_keys(
     stores: crate::operations::persona::PersonaStores<'_>,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     subject_did: &str,
@@ -177,7 +165,7 @@ pub async fn resolve_persona_holder_keys(
     keys_for_record(
         stores.keys_ks,
         contexts_ks,
-        seed_store,
+        engine,
         audit,
         auth,
         &record,
@@ -191,7 +179,7 @@ pub async fn resolve_persona_holder_keys(
 async fn keys_for_record(
     keys_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     record: &KeyRecord,
@@ -225,7 +213,7 @@ async fn keys_for_record(
     let key = crate::operations::key_custody::derive_record_key(
         contexts_ks,
         keys_ks,
-        &**seed_store,
+        engine,
         audit,
         &auth.did,
         record,
@@ -272,6 +260,7 @@ mod tests {
     use crate::acl::Role;
     use affinidi_sd_jwt::signer::JwtSigner;
     use chrono::Utc;
+    use std::sync::Arc;
     use vti_common::config::StoreConfig;
     use vti_common::slip10::{DerivationPath, ExtendedSigningKey};
     use vti_common::store::Store;
@@ -335,8 +324,9 @@ mod tests {
         }
 
         let seed = vec![42u8; 64];
-        let seed_store: Arc<dyn SeedStore> =
-            Arc::new(crate::test_support::TestSeedStore(seed.clone()));
+        let engine = crate::keys::engine::KeyEngine::new(Arc::new(
+            crate::test_support::TestSeedStore(seed.clone()),
+        ));
 
         let path = "m/26'/2'/0'/0'";
         let bip32 = ExtendedSigningKey::from_seed(&seed).unwrap();
@@ -386,7 +376,7 @@ mod tests {
             keys_ks,
             contexts_ks,
             audit,
-            seed_store,
+            engine,
             subject_did,
         }
     }
@@ -397,7 +387,7 @@ mod tests {
         keys_ks: KeyspaceHandle,
         contexts_ks: KeyspaceHandle,
         audit: vta_audit::SharedAuditSink,
-        seed_store: Arc<dyn SeedStore>,
+        engine: crate::keys::engine::KeyEngine,
         subject_did: String,
     }
 
@@ -413,7 +403,7 @@ mod tests {
         resolve_holder_keys(
             &f.keys_ks,
             &f.contexts_ks,
-            &f.seed_store,
+            &f.engine,
             &f.audit,
             auth,
             subject,
@@ -536,7 +526,7 @@ pub struct MdocHolderKeys {
 pub async fn resolve_mdoc_device_keys(
     keys_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     key_id: &str,
@@ -578,7 +568,7 @@ pub async fn resolve_mdoc_device_keys(
     let p256_secret = crate::operations::key_custody::derive_record_key(
         contexts_ks,
         keys_ks,
-        &**seed_store,
+        engine,
         audit,
         &auth.did,
         &record,

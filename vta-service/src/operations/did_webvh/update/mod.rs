@@ -864,6 +864,9 @@ mod pre_rotation_e2e_tests {
         pre_rotation_count: u32,
     ) -> Result<vta_sdk::protocols::did_management::create::CreateDidWebvhResultBody, AppError>
     {
+        // The same store the caller's `seed_store` reads (`ts.data_dir`).
+        let key_engine =
+            crate::keys::engine::KeyEngine::new(Arc::new(PlaintextSeedStore::new(&ts.data_dir)));
         let deps = CreateDidWebvhDeps {
             keys_ks: &ts.keys_ks,
             imported_ks: &ts.imported_ks,
@@ -872,6 +875,7 @@ mod pre_rotation_e2e_tests {
             did_templates_ks: &ts.did_templates_ks,
             audit: &ts.audit,
             seed_store,
+            key_engine: &key_engine,
             config: cfg,
             did_resolver: resolver,
             didcomm_bridge: bridge,
@@ -3051,7 +3055,7 @@ mod pre_rotation_e2e_tests {
                 &ts.internal_ks,
                 &ts.contexts_ks,
                 &ts.acl_ks,
-                &seed_arc,
+                &crate::keys::engine::KeyEngine::new(seed_arc.clone()),
                 &ts.audit,
                 &admin_auth(),
                 &key_id,

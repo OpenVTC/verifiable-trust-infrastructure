@@ -44,15 +44,12 @@
 //! the one the document names — and where they have come apart, the credential minted here
 //! simply fails to verify. Loudly, and at first use.
 
-use std::sync::Arc;
-
 use affinidi_data_integrity::DataIntegrityProof;
 use affinidi_data_integrity::signer::Signer;
 use affinidi_secrets_resolver::secrets::KeyType;
 use vta_sdk::protocols::key_management::sign::{SignAlgorithm, SigningDomain};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
-use vti_secrets::SeedStore;
 
 use crate::auth::AuthClaims;
 
@@ -68,7 +65,7 @@ pub struct SigningContext<'a> {
     pub internal_ks: &'a KeyspaceHandle,
     pub contexts_ks: &'a KeyspaceHandle,
     pub acl_ks: &'a KeyspaceHandle,
-    pub seed_store: &'a Arc<dyn SeedStore>,
+    pub engine: &'a crate::keys::engine::KeyEngine,
     /// Where the oracle's `keys.sign` row goes. Travels with the rest for the
     /// same reason: a signer assembled without it would sign unrecorded.
     pub audit: &'a vta_audit::SharedAuditSink,
@@ -125,7 +122,7 @@ impl Signer for RoomKeySigner<'_> {
             self.ctx.internal_ks,
             self.ctx.contexts_ks,
             self.ctx.acl_ks,
-            self.ctx.seed_store,
+            self.ctx.engine,
             self.ctx.audit,
             self.ctx.auth,
             &self.key_id,
@@ -239,6 +236,7 @@ pub async fn sign_as_room(
 mod tests {
     use super::*;
     use chrono::Utc;
+    use vti_secrets::SeedStore;
 
     /// The property the whole module exists for: a credential signed through the oracle
     /// verifies as the room's, with the secret never leaving the key store.
@@ -252,13 +250,14 @@ mod tests {
         let seed: std::sync::Arc<dyn SeedStore> =
             std::sync::Arc::new(crate::test_support::TestSeedStore(vec![7u8; 32]));
         let auth = crate::test_support::super_admin_claims();
+        let engine = crate::keys::engine::KeyEngine::new(seed.clone());
         let ctx = || SigningContext {
             keys_ks: &ts.keys_ks,
             imported_ks: &ts.imported_ks,
             internal_ks: &ts.internal_ks,
             contexts_ks: &ts.contexts_ks,
             acl_ks: &ts.acl_ks,
-            seed_store: &seed,
+            engine: &engine,
             audit: &ts.audit,
             auth: &auth,
         };
@@ -337,13 +336,14 @@ mod tests {
         let seed: std::sync::Arc<dyn SeedStore> =
             std::sync::Arc::new(crate::test_support::TestSeedStore(vec![7u8; 32]));
         let auth = crate::test_support::super_admin_claims();
+        let engine = crate::keys::engine::KeyEngine::new(seed.clone());
         let ctx = || SigningContext {
             keys_ks: &ts.keys_ks,
             imported_ks: &ts.imported_ks,
             internal_ks: &ts.internal_ks,
             contexts_ks: &ts.contexts_ks,
             acl_ks: &ts.acl_ks,
-            seed_store: &seed,
+            engine: &engine,
             audit: &ts.audit,
             auth: &auth,
         };

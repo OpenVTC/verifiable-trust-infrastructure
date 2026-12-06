@@ -1113,6 +1113,7 @@ pub async fn apply_inputs(
     wizard_config.dids = inputs.dids.clone();
     let wizard_seed_store: Arc<dyn SeedStore> =
         Arc::from(create_seed_store(&wizard_config).map_err(|e| format!("{e}"))?);
+    let wizard_engine = crate::keys::engine::KeyEngine::new(wizard_seed_store.clone());
 
     // 10. Messaging.
     let messaging = match &inputs.messaging {
@@ -1212,6 +1213,7 @@ pub async fn apply_inputs(
                 &audit,
                 &did_templates_ks,
                 &*wizard_seed_store,
+                &wizard_engine,
                 &wizard_config,
             )
             .await?;
@@ -1266,6 +1268,7 @@ pub async fn apply_inputs(
                 &store.keyspace(crate::keyspaces::WEBS)?,
                 &audit,
                 &*wizard_seed_store,
+                &wizard_engine,
                 &wizard_config,
                 ui,
             )
@@ -1361,6 +1364,7 @@ pub async fn apply_inputs(
                 &audit,
                 &did_templates_ks,
                 &*wizard_seed_store,
+                &wizard_engine,
                 &wizard_config,
             )
             .await?;
@@ -1377,6 +1381,7 @@ pub async fn apply_inputs(
                     &service_state_ks,
                     &audit,
                     &*wizard_seed_store,
+                    &wizard_engine,
                     ui,
                 )
                 .await?;
@@ -1398,6 +1403,7 @@ pub async fn apply_inputs(
     //     the admin-seeding step (which reopens the store) would deadlock
     //     if these handles were still alive.
     store.persist().await?;
+    drop(wizard_engine);
     drop(wizard_seed_store);
     drop(keys_ks);
     drop(imported_ks);
@@ -2329,6 +2335,7 @@ async fn register_vta_did_on_host(
     service_state_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
     seed_store: &dyn SeedStore,
+    key_engine: &crate::keys::engine::KeyEngine,
     ui: &dyn SetupUi,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (domain, _) = hosting_slot(url)?;
@@ -2360,7 +2367,7 @@ async fn register_vta_did_on_host(
             contexts_ks,
             Some(webvh_ks),
             None,
-            seed_store,
+            key_engine,
             audit,
         )
         .await
@@ -2469,6 +2476,7 @@ async fn create_simple_webvh_did(
     audit: &vta_audit::SharedAuditSink,
     did_templates_ks: &KeyspaceHandle,
     seed_store: &dyn SeedStore,
+    key_engine: &crate::keys::engine::KeyEngine,
     config: &AppConfig,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let parsed = Url::parse(url).map_err(|e| format!("invalid DID URL {url:?}: {e}"))?;
@@ -2530,6 +2538,7 @@ async fn create_simple_webvh_did(
         did_templates_ks,
         audit,
         seed_store,
+        key_engine,
         config,
         did_resolver: &did_resolver,
         didcomm_bridge: &no_bridge,
@@ -2602,6 +2611,7 @@ async fn create_vta_did_webs(
     webs_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
     seed_store: &dyn SeedStore,
+    key_engine: &crate::keys::engine::KeyEngine,
     config: &AppConfig,
     ui: &dyn SetupUi,
 ) -> Result<String, Box<dyn std::error::Error>> {
@@ -2617,6 +2627,7 @@ async fn create_vta_did_webs(
         acl_ks: None,
         audit,
         seed_store,
+        key_engine,
         config,
         did_resolver: &did_resolver,
     };

@@ -88,6 +88,7 @@ struct Fixture {
     config: AppConfig,
     audit: vta_audit::SharedAuditSink,
     seed_store: PlaintextSeedStore,
+    key_engine: crate::keys::engine::KeyEngine,
     resolver: DIDCacheClient,
 }
 
@@ -110,6 +111,9 @@ impl Fixture {
         Self {
             audit: vta_audit::shared_keyspace_sink(ts.audit_ks.clone()),
             seed_store: PlaintextSeedStore::new(&ts.data_dir),
+            key_engine: crate::keys::engine::KeyEngine::new(std::sync::Arc::new(
+                PlaintextSeedStore::new(&ts.data_dir),
+            )),
             ts,
             config,
             resolver,
@@ -126,6 +130,7 @@ impl Fixture {
             acl_ks: Some(&self.ts.acl_ks),
             audit: &self.audit,
             seed_store: &self.seed_store,
+            key_engine: &self.key_engine,
             config: &self.config,
             did_resolver: &self.resolver,
         }
@@ -1259,8 +1264,9 @@ async fn a_did_webs_persona_signs_a_trust_task_a_verifier_accepts() {
     let host = RecordingHost::default();
     let c = created(&f, &host).await;
     let acme = admin_claims_for_context("acme");
-    let seed_store: std::sync::Arc<dyn crate::keys::seed_store::SeedStore> =
-        std::sync::Arc::new(PlaintextSeedStore::new(&f.ts.data_dir));
+    let engine = crate::keys::engine::KeyEngine::new(std::sync::Arc::new(PlaintextSeedStore::new(
+        &f.ts.data_dir,
+    )));
 
     // What a verifier sees: the document derived from the stream the host holds.
     async fn verifier_for(did: &str, stream: &str) -> TrustTaskVmResolver {
@@ -1275,7 +1281,7 @@ async fn a_did_webs_persona_signs_a_trust_task_a_verifier_accepts() {
 
     async fn sign_and_verify(
         f: &Fixture,
-        seed_store: &std::sync::Arc<dyn crate::keys::seed_store::SeedStore>,
+        engine: &crate::keys::engine::KeyEngine,
         acme: &AuthClaims,
         did: &str,
         verifier: &TrustTaskVmResolver,
@@ -1303,7 +1309,7 @@ async fn a_did_webs_persona_signs_a_trust_task_a_verifier_accepts() {
                 internal_ks: &f.ts.internal_ks,
                 contexts_ks: &f.ts.contexts_ks,
                 acl_ks: &f.ts.acl_ks,
-                seed_store,
+                engine,
                 audit: &f.audit,
                 auth: acme,
             },
@@ -1328,7 +1334,7 @@ async fn a_did_webs_persona_signs_a_trust_task_a_verifier_accepts() {
     let verifier = verifier_for(&c.did, &host.last_stream()).await;
     let signer = sign_and_verify(
         &f,
-        &seed_store,
+        &engine,
         &acme,
         &c.did,
         &verifier,
@@ -1347,7 +1353,7 @@ async fn a_did_webs_persona_signs_a_trust_task_a_verifier_accepts() {
     assert_eq!(
         sign_and_verify(
             &f,
-            &seed_store,
+            &engine,
             &acme,
             &c.did,
             &rotated,
@@ -1362,7 +1368,7 @@ async fn a_did_webs_persona_signs_a_trust_task_a_verifier_accepts() {
     assert!(
         sign_and_verify(
             &f,
-            &seed_store,
+            &engine,
             &acme,
             &c.did,
             &verifier,
@@ -1558,8 +1564,8 @@ async fn a_did_webs_persona_sends_and_receives_didcomm_through_its_mediator() {
     let doc = document(&c.did, &host.last_stream());
 
     // The persona's secrets, as the VTA exports them for the DID's context.
-    let seed_store: Arc<dyn crate::keys::seed_store::SeedStore> =
-        Arc::new(PlaintextSeedStore::new(&f.ts.data_dir));
+    let engine =
+        crate::keys::engine::KeyEngine::new(Arc::new(PlaintextSeedStore::new(&f.ts.data_dir)));
     let bundle = crate::operations::export::build_did_secrets_bundle(
         &crate::operations::export::ExportDeps {
             keys_ks: &f.ts.keys_ks,
@@ -1570,7 +1576,7 @@ async fn a_did_webs_persona_sends_and_receives_didcomm_through_its_mediator() {
             #[cfg(feature = "webvh")]
             webvh_ks: &f.ts.webvh_ks,
             webs_ks: &f.ts.webs_ks,
-            seed_store: &seed_store,
+            engine: &engine,
         },
         &crate::test_support::super_admin_claims(),
         "acme",

@@ -46,7 +46,7 @@ use crate::keys::seed_store::SeedStore;
 /// reached only through key custody").
 pub struct CustodyHcpKeys {
     keys_ks: KeyspaceHandle,
-    seed_store: Arc<dyn SeedStore>,
+    engine: crate::keys::engine::KeyEngine,
 }
 
 impl CustodyHcpKeys {
@@ -55,14 +55,14 @@ impl CustodyHcpKeys {
     pub fn new(keys_ks: KeyspaceHandle, seed_store: Arc<dyn SeedStore>) -> Self {
         Self {
             keys_ks,
-            seed_store,
+            engine: crate::keys::engine::KeyEngine::new(seed_store),
         }
     }
 
     /// HMAC-SHA256 of `parts`, each length-prefixed, under `which`. The key is
     /// derived for this call and dropped (zeroized) before it returns.
     async fn mac(&self, which: InstanceSecret, parts: &[&[u8]]) -> Result<String, HcpError> {
-        let key = derive_instance_secret(&self.keys_ks, &*self.seed_store, which)
+        let key = derive_instance_secret(&self.keys_ks, &self.engine, which)
             .await
             .map_err(|e| HcpError::Internal(format!("hcp instance secret: {e}")))?;
         let mut mac = <hmac::Hmac<Sha256> as KeyInit>::new_from_slice(key.as_slice())

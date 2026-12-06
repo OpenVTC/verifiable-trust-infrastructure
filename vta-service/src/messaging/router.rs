@@ -111,6 +111,8 @@ pub struct VtaState {
     /// regardless of which transport posted the inbound event.
     pub telemetry: vti_common::telemetry::SharedTelemetrySink,
     pub seed_store: Arc<dyn SeedStore>,
+    /// Mirrored from `AppState::key_engine`.
+    pub key_engine: Arc<crate::keys::engine::KeyEngine>,
     pub config: Arc<RwLock<AppConfig>>,
     pub did_resolver: Option<DIDCacheClient>,
     /// DIDComm bridge for outbound WebVH server communication.
@@ -169,6 +171,7 @@ impl From<&VtaState> for crate::operations::provision_integration::ProvisionInte
             webs_ks: state.webs_ks.clone(),
             sealed_nonces_ks: state.sealed_nonces_ks.clone(),
             seed_store: state.seed_store.clone(),
+            key_engine: state.key_engine.clone(),
             config: state.config.clone(),
             did_resolver: state.did_resolver.clone(),
             didcomm_bridge: state.didcomm_bridge.clone(),
@@ -214,6 +217,7 @@ impl From<&AppState> for VtaState {
             drain_sweeper: Arc::clone(&state.drain_sweeper),
             telemetry: Arc::clone(&state.telemetry),
             seed_store: state.seed_store.clone(),
+            key_engine: Arc::clone(&state.key_engine),
             config: Arc::clone(&state.config),
             did_resolver: state.did_resolver.clone(),
             didcomm_bridge: Arc::clone(&state.didcomm_bridge),

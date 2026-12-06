@@ -381,6 +381,10 @@ pub struct AppState {
     pub wrapping_cache: crate::keys::wrapping::WrappingKeyCache,
     pub config: Arc<RwLock<AppConfig>>,
     pub seed_store: Arc<dyn SeedStore>,
+    /// The key engine over `seed_store`: the custody doors
+    /// (`operations::key_custody`) derive through it, never from the seed
+    /// store directly.
+    pub key_engine: Arc<crate::keys::engine::KeyEngine>,
     /// The store every keyspace handle above is opened from, and the at-rest
     /// key they are sealed under. A backup reads *every* keyspace — including
     /// ones no request path holds a handle to — and a restore is staged into
@@ -897,6 +901,7 @@ pub async fn build_app_state(
         wrapping_cache: crate::keys::wrapping::WrappingKeyCache::new(),
         mdoc_trust,
         config: Arc::new(RwLock::new(config)),
+        key_engine: Arc::new(crate::keys::engine::KeyEngine::new(seed_store.clone())),
         seed_store,
         store: store.clone(),
         did_resolver: auth.did_resolver.clone(),

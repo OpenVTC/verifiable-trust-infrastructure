@@ -192,6 +192,9 @@ pub fn test_deps(ts: &TestStore) -> ProvisionIntegrationDeps {
         webs_ks: ts.webs_ks.clone(),
         sealed_nonces_ks: ts.sealed_nonces_ks.clone(),
         seed_store: Arc::new(PlaintextSeedStore::new(&ts.data_dir)),
+        key_engine: Arc::new(crate::keys::engine::KeyEngine::new(Arc::new(
+            PlaintextSeedStore::new(&ts.data_dir),
+        ))),
         config: Arc::new(RwLock::new(test_app_config(ts.data_dir.clone()))),
         did_resolver: None,
         didcomm_bridge: Arc::new(DIDCommBridge::placeholder()),
@@ -624,6 +627,9 @@ pub async fn bootstrap_test_vta(ts: &TestStore) -> (String, ProvisionIntegration
         webs_ks: ts.webs_ks.clone(),
         sealed_nonces_ks: ts.sealed_nonces_ks.clone(),
         seed_store: Arc::new(PlaintextSeedStore::new(&ts.data_dir)),
+        key_engine: Arc::new(crate::keys::engine::KeyEngine::new(Arc::new(
+            PlaintextSeedStore::new(&ts.data_dir),
+        ))),
         config: Arc::new(RwLock::new(config)),
         did_resolver: Some(resolver),
         didcomm_bridge: Arc::new(DIDCommBridge::placeholder()),
@@ -886,7 +892,7 @@ impl TestAppContext {
             &self.keys_ks,
             &self.state.imported_ks,
             &self.contexts_ks,
-            &*self.state.seed_store,
+            &self.state.key_engine,
             &self.state.audit_sink,
             &vm_id,
         )
@@ -1633,6 +1639,7 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
         telemetry,
         wrapping_cache: crate::keys::wrapping::WrappingKeyCache::new(),
         config: config.clone(),
+        key_engine: Arc::new(crate::keys::engine::KeyEngine::new(seed_store.clone())),
         seed_store,
         store: store.clone(),
         did_resolver,
