@@ -27,7 +27,7 @@ test-support = []
 # session's one socket; `acl-setup` sets this identity's mediator ACL on
 # connect, without which the mediator may drop the revocation notices the VTA
 # pushes to it.
-vta-sdk = { path = "../vta-sdk", version = "0.105", features = ["session", "tsp", "acl-setup"] }
+vta-sdk = { path = "../vta-sdk", version = "0.106", features = ["session", "tsp", "acl-setup"] }
 trust-tasks-rs = { workspace = true }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 async-trait = { workspace = true }
