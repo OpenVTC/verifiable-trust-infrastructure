@@ -578,7 +578,6 @@ pub async fn run_provision_integration(
     let cs = CliStore::open(&app_config)
         .await
         .map_err(|e| format!("{e}"))?;
-    let enc_key = cs.enc_key();
     let seed_store = crate::keys::seed_store::create_seed_store(&app_config)
         .map_err(|e| format!("create seed store: {e}"))?;
     let (restart_tx, _restart_rx) = watch::channel(false);
@@ -586,7 +585,6 @@ pub async fn run_provision_integration(
         app_config,
         &cs,
         seed_store.into(),
-        enc_key,
         None,
         restart_tx,
         crate::server::AppStateParts::default(),
@@ -802,7 +800,6 @@ pub async fn run_keys_bundle(
     let cs = CliStore::open(&app_config)
         .await
         .map_err(|e| format!("{e}"))?;
-    let enc_key = cs.enc_key();
     let seed_store = crate::keys::seed_store::create_seed_store(&app_config)
         .map_err(|e| format!("create seed store: {e}"))?;
     let (restart_tx, _restart_rx) = watch::channel(false);
@@ -810,7 +807,6 @@ pub async fn run_keys_bundle(
         app_config,
         &cs,
         seed_store.into(),
-        enc_key,
         None,
         restart_tx,
         crate::server::AppStateParts::default(),
@@ -1295,7 +1291,6 @@ pub async fn run_context_reprovision(
     let cs = CliStore::open(&app_config)
         .await
         .map_err(|e| format!("{e}"))?;
-    let enc_key = cs.enc_key();
     let vta_did = app_config
         .vta_did
         .clone()
@@ -1308,7 +1303,6 @@ pub async fn run_context_reprovision(
         app_config,
         &cs,
         seed_store.into(),
-        enc_key,
         None,
         restart_tx,
         crate::server::AppStateParts::default(),

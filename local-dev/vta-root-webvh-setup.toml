@@ -11,6 +11,10 @@
 # Loopback DIDs need an explicit opt-in:
 #   export VTA_ALLOW_PRIVATE_ENDPOINTS=1
 #
+# The store is always encrypted under a key derived from the seed, so the
+# plaintext seed file below is refused without a development opt-in:
+#   export VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND=1
+#
 # This setup mints `did:webvh:{SCID}:localhost%3A3000`. Since `didwebvh-rs` 0.7
 # (`affinidi-did-resolver-cache-sdk` 0.8.37), resolving a did:webvh or did:web
 # DID whose host is loopback, private, link-local or a single-label name is

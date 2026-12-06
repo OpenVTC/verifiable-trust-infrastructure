@@ -184,26 +184,15 @@ impl SetupUi for InteractiveUi<'_> {
 // Prompt helpers — each returns a piece of WizardInputs
 // ---------------------------------------------------------------------------
 
-/// Prompt whether to enable hardened configuration.
-///
-/// When enabled, a fresh random `storage_key_salt` is minted for this VTA and
-/// written to `config.toml`. The field is documented as a permanent per-VTA
-/// constant, so setup makes it one rather than leaving every install on the
-/// shared compatibility default. Operators who need a specific value still use
-/// `--from <toml>`.
-fn prompt_hardened(p: &dyn Prompter) -> Result<HardenedConfig, DynErr> {
-    let enabled = p.confirm(
-        "Enable hardened configuration? (encrypts the fjall store and seals the JWT signing key \
-          in the bootstrap keyspace — protects against direct disk access)",
-        false,
-    )?;
-
-    if !enabled {
-        return Ok(HardenedConfig::default());
-    }
-
+/// The hardened configuration of a new VTA. Not a question: a VTA's store is
+/// always encrypted (D8, post-quantum-vta design note §5.1). A fresh random
+/// `storage_key_salt` is minted for this VTA and written to `config.toml`:
+/// the field is a permanent per-VTA constant, so setup makes it one rather
+/// than leaving every install on the shared compatibility default. Operators
+/// who need a specific value still use `--from <toml>`.
+fn prompt_hardened(_p: &dyn Prompter) -> Result<HardenedConfig, DynErr> {
     eprintln!();
-    eprintln!("  \x1b[2mHardened configuration enabled.\x1b[0m");
+    eprintln!("  \x1b[2mThe store is encrypted (always, for every VTA).\x1b[0m");
     eprintln!(
         "  \x1b[2mA random storage_key_salt has been generated and written to config.toml.\x1b[0m"
     );
@@ -1627,7 +1616,6 @@ mod tests {
             // Label, not index: the backend menu grows with features (config-seed etc.).
             Answer::Label("OS keyring"),
             text("golden-keyring"),                    // keyring service
-            Answer::Bool(false),                       // hardened configuration? no
             Answer::Index(1),                          // messaging = create mediator
             text("mediator"),                          // mediator context
             text("https://mediator.example.com"),      // mediator DIDComm url
@@ -1685,7 +1673,12 @@ mod tests {
             [vta_did]
             kind = "create_did_key"
         "#;
-        let from_toml: WizardInputs = toml::from_str(toml_str).expect("equivalent TOML parses");
+        let mut from_toml: WizardInputs = toml::from_str(toml_str).expect("equivalent TOML parses");
+        // The wizard always encrypts and mints a random per-VTA salt (D8);
+        // a TOML file names its own. Compare everything else.
+        assert!(gathered.hardened.enabled && from_toml.hardened.enabled);
+        assert_ne!(gathered.hardened.storage_key_salt, "vta-storage-v1");
+        from_toml.hardened.storage_key_salt = gathered.hardened.storage_key_salt.clone();
 
         let a = serde_json::to_value(&gathered).unwrap();
         let b = serde_json::to_value(&from_toml).unwrap();
@@ -1726,7 +1719,6 @@ mod tests {
             Answer::Bool(false),                                    // advanced server opts? no
             Answer::Label("OS keyring"), // label, not index: menu grows with features
             text("vta"),                 // keyring service
-            Answer::Bool(false),         // hardened configuration? no
             Answer::Index(1),            // VTA DID = did:key
         ];
         let gathered = gather_inputs(&ScriptedPrompter::new(answers), None)
@@ -1814,7 +1806,6 @@ mod tests {
                 Answer::Index(choice),              // reuse / delete
                 Answer::Label("OS keyring"),        // label, not index: menu grows with features
                 text("vta"),                        // keyring service
-                Answer::Bool(false),                // hardened configuration? no
                 Answer::Index(2),                   // messaging = skip
                 Answer::Index(1),                   // VTA DID = did:key
             ];
@@ -1848,8 +1839,7 @@ mod tests {
             Answer::Bool(false),           // advanced server opts? no
             // Label, not index: the backend menu grows with features (config-seed etc.).
             Answer::Label("OS keyring"),
-            text("vta"),         // keyring service
-            Answer::Bool(false), // hardened configuration? no
+            text("vta"), // keyring service
             // messaging skipped (REST only)
             Answer::Index(0),                       // VTA DID = create_webvh
             text("https://t.example.com/dids/vta"), // webvh url
@@ -2030,10 +2020,9 @@ mod tests {
             text("28"),       // audit retention
             text(dir.path().join("data").to_str().unwrap()), // data dir (fresh)
             Answer::Label("OS keyring"),
-            text("vta"),         // keyring service
-            Answer::Bool(false), // hardened configuration? no
-            Answer::Index(2),    // messaging = skip
-            Answer::Index(1),    // VTA DID = did:key
+            text("vta"),      // keyring service
+            Answer::Index(2), // messaging = skip
+            Answer::Index(1), // VTA DID = did:key
         ];
         let gathered = gather_inputs(&ScriptedPrompter::new(answers), None)
             .await

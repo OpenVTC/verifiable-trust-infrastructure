@@ -99,7 +99,6 @@ a committed restore; restore KMS reachability and boot again.
   (keyring, a cloud secret manager, Vault, Kubernetes). A restore into one that
   cannot is refused before anything changes.
 - A restore is applied only by the same kind of deployment it was committed on.
-  Do not change `[hardened] enabled` or move to an enclave between the import and
-  the restart.
+  Do not move to an enclave between the import and the restart.
 
 Design and rationale: [backup-restore-portability.md](../05-design-notes/backup-restore-portability.md).

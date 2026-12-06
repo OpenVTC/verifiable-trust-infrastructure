@@ -38,27 +38,22 @@ use vti_common::store::{KeyspaceHandle, Store};
 
 /// The store a backup is read from, or a restore staged into, and how it is
 /// protected at rest.
+///
+/// The store is [sealed](Store::seal) under the deployment's storage key
+/// before it is a target (an unsealed one is a plain store): its keyspace
+/// handles come out encrypted, and the key never passes through this crate
+/// (post-quantum-vta §5.8.2).
 #[derive(Clone, Copy)]
 pub struct BackupTarget<'a> {
     pub store: &'a Store,
-    /// The at-rest key every keyspace except `bootstrap` is encrypted under,
-    /// or `None` for a plain store.
-    pub storage_key: Option<[u8; 32]>,
     pub environment: BackupEnvironment,
 }
 
 impl BackupTarget<'_> {
-    /// Open `name` the way the running VTA does: encrypted under
-    /// [`Self::storage_key`] when there is one.
-    ///
-    /// Never use this for `bootstrap`, which is unencrypted in every
-    /// deployment — open that with `store.keyspace` directly.
+    /// Open `name` the way the running VTA does: encrypted under the store's
+    /// storage key when it is sealed.
     pub fn keyspace(&self, name: &str) -> Result<KeyspaceHandle, AppError> {
-        let ks = self.store.keyspace(name)?;
-        Ok(match self.storage_key {
-            Some(key) => ks.with_encryption(key),
-            None => ks,
-        })
+        self.store.keyspace(name)
     }
 
     /// The unencrypted `bootstrap` keyspace.

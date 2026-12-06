@@ -2,6 +2,85 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.72.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.71.0...cnm-cli-v0.72.0) — 2026-12-06
+
+
+### Security
+
+- Close remaining low findings in wipe, vault retry, room head, auth challenge and counters (SEC-4254) ([#3080](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3080))
+
+- VTI-B029: memory wipe re-lists after each delete pass (at most 4 passes)
+    and fails naming the survivors if the context is still not empty.
+  - VTI-B062: vault/upsert/0.4 is classified Keyed, not RetrySafe, so it is
+    never blind-resent after a lost reply and is deduped on the idempotency key.
+  - VTI-B158: the room head scan is validated against the head row (the
+    room's sequence lock) and rescanned if a write landed during it.
+  - VTI-B142: the unenrolled-challenge warning is bounded by a process-wide
+    windowed budget, with a summary line per window.
+  - VTI-B143: unenrolled subjects take the per-DID cap lock, make the same
+    pending-challenge read and an empty take_session claim, so both paths do
+    equivalent store work. Nothing is persisted.
+  - VTI-B191: counter allocation locks per counter key (weak-reference map)
+    instead of one process-wide mutex, with concurrency tests.
+  - cnm-cli: the config-session warning prints sessions_path(), which fixes
+    the dead-code clippy failure and the wrong path on macOS.
+
+- **secrets**: Refuse argv keys and cleartext seed backends (SEC-4254) ([#3071](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3071))
+
+Secrets at rest and key handling batch (VTI-B008, B011, B016, B019, B023,
+  B039, B040, B067, B159, B169, B184).
+
+  - vta-mcp / vtc-mcp refuse key material on argv (--agent-key, --holder-key,
+    --hcp-client-key, inline --agent-secrets / --hcp-client-secrets JSON) and
+    name the env var or file path to use instead.
+  - A hardened VTA refuses to set up or start over a plaintext or config-seed
+    master seed; VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND=1 is the dev opt-in.
+  - Non-interactive hardened setup mints a random storage_key_salt when omitted.
+  - The VTC no longer falls back to a plaintext secret file implicitly; set
+    backend = "plaintext" explicitly.
+  - room-host needs --secrets, or --allow-plaintext-identity, when it holds an
+    identity; the mirror config is refused unless owner-only
+    (vti_common::secure_file::ensure_file_owner_only).
+  - The SDK file session backend re-hardens sessions.json before reading it and
+    refuses one it cannot make owner-only.
+  - The seed cache wipes an expired seed at expiry, not at the next read.
+  - .gitignore excepts only /deploy/nitro/config.toml, not deploy/**.
+
+- Sanitize untrusted text before printing or logging (SEC-4254) ([#3064](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3064))
+
+Add one shared helper, vta_sdk::untrusted_text::sanitize_display (and
+  sanitize_display_bounded / is_unsafe_display_char): escapes control
+  characters (C0, DEL, C1, so ANSI CSI/OSC and CR/LF) and Unicode format
+  characters (bidi overrides and isolates, zero-width) visibly, and bounds
+  the length with a marker naming what was dropped. It lives in vta-sdk so
+  the SDK, vti-common, the CLIs, vta-service and vta-mobile-core all reach it.
+
+  Applied at every print and tracing field the report flagged:
+  - VTI-B012 cnm backup import/export: envelope fields, VTC message and
+    keyspace counts (counts list capped at 64 lines).
+  - VTI-B030 pnm memory recall/plant output.
+  - VTI-B032 consent approval prompt (approver set, fallback digest).
+  - VTI-B054 trust-task error message bounded and escaped on parse.
+  - VTI-B043 consent display_hint escaped and bounded in the mobile core.
+  - VTI-B074 device rename log; a heartbeat display name carrying control or
+    format characters is now ignored like any other malformed name.
+  - VTI-B100 consent.revoke / consent.approver-set audit detail recorded as a
+    JSON object instead of key=value text a value could extend.
+  - VTI-B144 unauthenticated DID in the auth-challenge warning (128 chars).
+  - VTI-B178 approver VIDs with whitespace or control characters are refused
+    at approver-set; consent and step-up push logs escape approver/mediator.
+  - VTI-B017 enclave-proxy escapes and bounds enclave log lines before
+    printing them on the parent (local mirror: the crate is standalone).
+  cnm's terminal_safe now uses the shared character predicate.
+
+  Plaintext hops to DID- or operator-named hosts:
+  - VTI-B018 pnm refuses a ws:// resolver URL to a non-loopback host, at
+    `pnm config resolver-url` and when loading a hand-edited config.
+  - VTI-B163 enclave-proxy refuses a ws:// or http:// mediator endpoint from
+    a DID document unless the host is loopback.
+
+
+
 ## [0.71.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.70.0...cnm-cli-v0.71.0) — 2026-12-05
 
 

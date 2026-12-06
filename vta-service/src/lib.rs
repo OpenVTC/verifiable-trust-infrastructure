@@ -88,6 +88,8 @@ pub mod routes;
 /// Durable did:scid version floors for the identities this VTA authorises
 /// (VTI-KEY-162).
 pub mod scid_floors;
+/// Moving a cleartext master seed to a protected backend at boot (D7).
+pub mod seed_move;
 pub use vta_support::seal;
 pub use vta_support::sealed_nonce_store;
 pub mod server;

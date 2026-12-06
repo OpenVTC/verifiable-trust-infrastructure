@@ -260,7 +260,7 @@ mod tests {
         })
         .expect("open store")
         .with_layouts(crate::keyspaces::layouts::LAYOUTS);
-        let cs = CliStore::from_store(store, Some([0x5Au8; 32]));
+        let cs = CliStore::from_store(store, Some([0x5Au8; 32])).unwrap();
         let ks = cs
             .keyspace(crate::keyspaces::RELATIONSHIPS)
             .expect("keyspace");

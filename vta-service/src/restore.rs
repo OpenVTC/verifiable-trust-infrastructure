@@ -17,7 +17,7 @@ use vta_backup::{
 };
 use vta_sdk::protocols::backup_management::types::BackupEnvironment;
 use vti_common::error::AppError;
-use vti_common::store::Store;
+use vti_common::store::{KeyPurpose, Store};
 
 use crate::config::AppConfig;
 use crate::server::AppState;
@@ -35,16 +35,22 @@ pub fn environment_of(storage_key: Option<[u8; 32]>, in_enclave: bool) -> Backup
     }
 }
 
-/// The key the persona correlation index is blinded under. Derived from the
-/// at-rest key (all-zero input on a plain store), domain-separated so the
-/// compromise of one does not hand over the other.
+/// The key the persona correlation index is blinded under: derived by the
+/// store from its storage key for that one purpose
+/// ([`KeyPurpose::PersonaCorrelation`]), over an all-zero key on a plain
+/// store, so the compromise of one does not hand over the other.
 #[must_use]
-pub fn persona_correlation_key(storage_key: Option<[u8; 32]>) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(b"vta-persona/correlation-index/v1");
-    h.update(storage_key.unwrap_or([0u8; 32]));
-    h.finalize().into()
+pub fn persona_correlation_key(store: &Store) -> [u8; 32] {
+    match store.derived_key(KeyPurpose::PersonaCorrelation) {
+        Some(key) => *key,
+        None => {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(b"vta-persona/correlation-index/v1");
+            h.update([0u8; 32]);
+            h.finalize().into()
+        }
+    }
 }
 
 // ── Boot ────────────────────────────────────────────────────────────────
@@ -65,11 +71,15 @@ pub async fn apply_pending_restore(
     seed: &[u8],
     config: &mut AppConfig,
 ) -> Result<Option<RestoreProvenance>, AppError> {
-    let target = BackupTarget {
-        store,
-        storage_key,
-        environment,
-    };
+    // The stage was written by a server reading the store's current form:
+    // read it, and restore into it, in that form (hidden keys once moved).
+    if let Some(key) = storage_key {
+        vta_support::store_format::apply(store).await?;
+        // The store holds the key from here: the restore, and everything the
+        // boot opens after it, gets encrypted handles without it.
+        store.seal(key, crate::hardened_bootstrap::MIGRATION_EXCLUDED_KEYSPACES)?;
+    }
+    let target = BackupTarget { store, environment };
     let ready = match vta_backup::restore::load_pending(&target, seed).await? {
         PendingRestore::None | PendingRestore::Discarded { .. } => return Ok(None),
         PendingRestore::Ready(ready) => ready,
@@ -87,7 +97,7 @@ pub async fn apply_pending_restore(
     // re-run the restore rather than leave the indexes empty for good.
     vta_persona::PersonaStore::new(
         target.keyspace(crate::keyspaces::PERSONA)?,
-        persona_correlation_key(storage_key),
+        persona_correlation_key(store),
     )
     .rebuild_blinded_indexes()
     .await?;
@@ -218,8 +228,8 @@ pub fn reexec() -> ! {
 /// What a backup or restore needs from a running VTA, whichever transport's
 /// state the request arrived on.
 pub struct BackupAccess<'a> {
+    /// The running VTA's store, sealed under its storage key unless plain.
     pub store: &'a Store,
-    pub storage_key: Option<[u8; 32]>,
     pub in_enclave: bool,
     pub seed_store: &'a dyn crate::keys::seed_store::SeedStore,
     pub config: &'a tokio::sync::RwLock<AppConfig>,
@@ -231,8 +241,7 @@ impl<'a> BackupAccess<'a> {
     pub fn target(&self) -> BackupTarget<'a> {
         BackupTarget {
             store: self.store,
-            storage_key: self.storage_key,
-            environment: environment_of(self.storage_key, self.in_enclave),
+            environment: environment_of(self.store.is_sealed().then_some([0; 32]), self.in_enclave),
         }
     }
 
@@ -522,7 +531,7 @@ mod tests {
         // two attributes — reuse the correlation index exists to see.
         let persona = vta_persona::PersonaStore::new(
             source.keyspace(crate::keyspaces::PERSONA).unwrap(),
-            persona_correlation_key(None),
+            persona_correlation_key(&source),
         );
         let phone = |v: &str| {
             vta_persona::store::new_attribute(
@@ -542,7 +551,6 @@ mod tests {
         let envelope = vta_backup::ops::export_backup(
             &BackupTarget {
                 store: &source,
-                storage_key: None,
                 environment: BackupEnvironment::Plain,
             },
             &seed_store,
@@ -559,9 +567,17 @@ mod tests {
         let (td, target) = open();
         let target_seed_store = vta_backup_test_seed(&[0x22u8; 32]);
         let key_for = |seed: &[u8]| *crate::hardened_bootstrap::derive_storage_key(seed, "salt");
+        // The running VTA's view of the store: sealed under its own key. The
+        // boot below sees the same database afresh, as a restarted process.
+        let running = target.restarted();
+        running
+            .seal(
+                key_for(&[0x22u8; 32]),
+                crate::hardened_bootstrap::MIGRATION_EXCLUDED_KEYSPACES,
+            )
+            .unwrap();
         let before = BackupTarget {
-            store: &target,
-            storage_key: Some(key_for(&[0x22u8; 32])),
+            store: &running,
             environment: BackupEnvironment::Hardened,
         };
         let mut config: AppConfig = toml::from_str("").unwrap();
@@ -607,12 +623,13 @@ mod tests {
             Some("did:example:restored")
         );
 
+        assert!(
+            target.is_sealed(),
+            "the boot sealed the store under {key:?}"
+        );
         let restored = vta_persona::PersonaStore::new(
-            target
-                .keyspace(crate::keyspaces::PERSONA)
-                .unwrap()
-                .with_encryption(key),
-            persona_correlation_key(storage_key),
+            target.keyspace(crate::keyspaces::PERSONA).unwrap(),
+            persona_correlation_key(&target),
         );
         assert_eq!(
             restored
@@ -703,7 +720,6 @@ mod tests {
         let envelope = vta_backup::ops::export_backup(
             &BackupTarget {
                 store: &source,
-                storage_key: None,
                 environment: BackupEnvironment::Plain,
             },
             &seed_store,
@@ -719,7 +735,6 @@ mod tests {
         let (td, target) = open();
         let before = BackupTarget {
             store: &target,
-            storage_key: None,
             environment: BackupEnvironment::Plain,
         };
         config.config_path = td.path().join("config.toml");
@@ -781,7 +796,6 @@ mod tests {
         let seed = [0x33u8; 32];
         let target = BackupTarget {
             store: &store,
-            storage_key: None,
             environment: BackupEnvironment::Plain,
         };
         let entries = store.keyspace(crate::keyspaces::HCP_ENTRIES).unwrap();

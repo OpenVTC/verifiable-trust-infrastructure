@@ -2,6 +2,75 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.58.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.57.0...vta-config-v0.58.0) — 2026-12-06
+
+
+### Added
+
+- **vta**: A VTA's store is always encrypted (D8) ([#3084](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3084))
+
+* feat(vta)!: a VTA's store is always encrypted (D8)
+
+  [hardened] enabled defaults to true and false is refused, with the fix
+  named, by the daemon, the embedded VTA, setup and the offline CLI. The
+  setup wizard no longer asks; it mints a per-VTA salt. The enclave drops
+  its now-meaningless warning.
+
+  A VTA set up with hardened off moves its plaintext store to the encrypted,
+  hidden-key form on its next boot ([#3076](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3076)). Because hardened is now always on,
+  the existing refusal of cleartext seed backends (the plaintext seed file and
+  an inlined [secrets] seed) applies to every non-TEE VTA; an upgraded VTA on
+  one of them stops at boot naming the backends to move to, until the
+  automatic seed move lands.
+
+  Docs say the same throughout. Offline-CLI, setup and embedded tests run
+  against an encrypted store, from an inlined test seed, the mock keyring or
+  a passphrase-keyed encrypted seed file.
+
+- **vta**: Move a hardened VTA's store to hidden keys at boot ([#3076](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3076))
+
+* feat(vti-common): switch a store to hidden keys and migrate rows into the hidden form
+
+- **hcp**: Re-check VC Evidence status before disclosure, credential states and import (H3) ([#3063](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3063))
+
+HCP 14.7, 14.6, 5.4.3 on top of the H3 ingest verifier:
+
+  - Every status list goes into one bounded process-wide cache. A disclosure to
+    a Context Client (query and get) reads only that cache, never fetching, and
+    withholds an entry whose lists are not cached within the policy's
+    credential_status_interval ([hcp] credential_status_interval_secs, 60 to
+    86400, default 3600; out of range refuses to start).
+  - The HCP sweep re-reads each list in use at half the interval and moves
+    entries to revoked (terminal for the sweep) or suspended and back, flipping
+    revoked or suspended supporting credentials to failed. Each change records
+    the new context.credentialStatus event before its compare-and-set. A revoked
+    or suspended entry is left by the issuer's revision only with a new
+    credential.
+  - An active entry whose credential has expired reads expired to the
+    Management Client and is kept from get as well as query.
+  - Import re-verifies every credential; a failed content credential is rejected
+    as credential invalid.
+  - The vault's status-list resolver refuses a list credential outside its own
+    validity period.
+
+- **hcp**: Keyring follow-ups: unverified requesting party in consent, configurable C9 windows, idempotent key sweep, revoke on unknownRequest, per-grant relinquish budget ([#3045](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3045))
+
+- Consent: with no Client Operator configured, the hcpClient summary names
+    the request's requestingParty, marked as stated by the agent and not
+    verified; detail carries requestingParty and requestingPartyVerified=false.
+  - [hcp] election_window_secs (60..=3600) and renewal_horizon_days (1..=365),
+    refused at boot outside range; defaults unchanged.
+  - pnm hcp: one shared print_json_or_human helper for --json output.
+  - Management Client: writers serialised in-process; apply_due never
+    re-audits a removal it already audited with the same outcome. Key history
+    pruning documented as not safely possible here.
+  - hcp/grants/issued:unknownRequest: the provider revokes the unused grant
+    through the one revocation path ([#3030](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3030)).
+  - hcp/grants/relinquish with a verifying token is budgeted per grant, never
+    to the shared unauthenticated budget (question 62, trust-tasks-tf #1481).
+
+
+
 ## [0.57.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.56.0...vta-config-v0.57.0) — 2026-12-05
 
 

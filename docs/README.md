@@ -109,8 +109,8 @@ How to operate, deploy, and integrate against a VTA.
   scripted VTA provisioning via `vta setup --from <file>` for CI,
   sealed images, unattended bootstrap.
 - **[Hardened configuration](02-vta/non-interactive-setup.md#hardened-configuration)** —
-  enable storage encryption and sealed JWT key management for
-  self-hosted (non-TEE) deployments (`[hardened] enabled = true`).
+  storage encryption and sealed JWT key management for self-hosted
+  (non-TEE) deployments — always on.
 - **[Running under launchd (macOS)](02-vta/macos-launchd.md)** — run a
   VTA as a LaunchAgent that starts at login and restarts after a crash;
   why not a LaunchDaemon (Keychain), absolute paths, logs, upgrades.

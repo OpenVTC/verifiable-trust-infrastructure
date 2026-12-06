@@ -2,6 +2,108 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.9.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-v0.8.0...vta-hcp-v0.9.0) — 2026-12-06
+
+
+### Added
+
+- **vta-sdk**: Require a proof under every published attestation algorithm (VTI-KEY-222) ([#3066](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3066))
+
+* feat(vta-sdk)!: require a proof under every published attestation algorithm (VTI-KEY-222)
+
+  Where a signer's DID document binds attestation keys of more than one
+  algorithm, verify_proof_set now requires a verifying proof under each
+  one whose cryptosuite this build implements. A hybrid Ed25519 +
+  ML-DSA-44 set with either proof stripped is refused, although the
+  remaining proof verifies.
+
+  PurposeVmResolver gains a required `published_key_types` method (the
+  breaking change): TrustTaskVmResolver reads it from the resolved DID
+  document (did:key publishes one algorithm), and the vault, VTC and
+  witness resolvers delegate to it. A single-algorithm signer is
+  unaffected.
+
+- **hcp**: HCP reads and writes the person's context through the one store ([#3051](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3051))
+
+* feat(hcp)!: HCP reads and writes the person's context through the one store
+
+  Phase 2 of docs/05-design-notes/hcp-memory-one-store.md. An HCP entry is a
+  memory item of the source context with HCP's metadata in a sidecar in the
+  memory keyspace, written in one batch under the namespace lock vta/memory
+  takes. vta-hcp gains the EntryBackend seam behind the same HcpStores methods;
+  vta-service's OneStore implements it, and vta/memory writes into a source go
+  through the same path (an overwrite is a new HCP version, a delete a
+  withdrawal). Categories freeze when an item becomes an entry; a vta/memory
+  write by anyone but a Management Client key in effect is model-inferred and
+  withheld from every Context Client and from export, marked for the
+  Management Client in record.metadata.hiddenFromContextClients. A create with
+  no source is permissionDenied. Entries in hcp_entries are still served until
+  phase 3 migrates them.
+
+- **hcp**: Re-check VC Evidence status before disclosure, credential states and import (H3) ([#3063](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3063))
+
+HCP 14.7, 14.6, 5.4.3 on top of the H3 ingest verifier:
+
+  - Every status list goes into one bounded process-wide cache. A disclosure to
+    a Context Client (query and get) reads only that cache, never fetching, and
+    withholds an entry whose lists are not cached within the policy's
+    credential_status_interval ([hcp] credential_status_interval_secs, 60 to
+    86400, default 3600; out of range refuses to start).
+  - The HCP sweep re-reads each list in use at half the interval and moves
+    entries to revoked (terminal for the sweep) or suspended and back, flipping
+    revoked or suspended supporting credentials to failed. Each change records
+    the new context.credentialStatus event before its compare-and-set. A revoked
+    or suspended entry is left by the issuer's revision only with a new
+    credential.
+  - An active entry whose credential has expired reads expired to the
+    Management Client and is kept from get as well as query.
+  - Import re-verifies every credential; a failed content credential is rejected
+    as credential invalid.
+  - The vault's status-list resolver refuses a list credential outside its own
+    validity period.
+
+- **hcp**: Verify VC Evidence credentials on entry create and revise (H3) ([#3040](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3040))
+
+* feat(hcp): verify VC Evidence credentials on entry create and revise (H3)
+
+  The VC Evidence Profile's ingest (HCP 14.5-14.8). hcp/entries/create and
+  hcp/entries/revise accept `evidence`. A content credential makes the entry
+  issuer-attested and is accepted only from a Context Client authenticated as
+  its issuer (HCP 3.7, 14.6), only once verified: an embedded
+  eddsa-rdfc-2022 Data Integrity proof by the issuer DID's assertionMethod key
+  (VTI-KEY-022), JSON-LD contexts pinned to the bundled VCDM 2.0 and Data
+  Integrity 2.0 contexts (never fetched), its validity period, and a Bitstring
+  Status List entry through the vault's hardened status-list resolver.
+  Otherwise hcp:credentialInvalid naming the check, and nothing is stored.
+  Supporting credentials are verified and kept as verified or failed. The
+  provider sets each item's verification, a verified content credential records
+  the entry cryptographically-verified with assertedBy the issuer, and evidence
+  is disclosed under the grant. A revision replaces evidence whole.
+
+  Uses existing workspace dependencies only (affinidi-data-integrity,
+  affinidi-secrets-resolver, affinidi-status-list). Tested against the W3C
+  vc-di-eddsa B.1 vector; adds fuzz_hcp_vc_evidence. Disclosure-time status,
+  resting states, import re-verification and attestation authorizations
+  remain, so the profile is not claimed.
+
+- **hcp**: Keyring follow-ups: unverified requesting party in consent, configurable C9 windows, idempotent key sweep, revoke on unknownRequest, per-grant relinquish budget ([#3045](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3045))
+
+- Consent: with no Client Operator configured, the hcpClient summary names
+    the request's requestingParty, marked as stated by the agent and not
+    verified; detail carries requestingParty and requestingPartyVerified=false.
+  - [hcp] election_window_secs (60..=3600) and renewal_horizon_days (1..=365),
+    refused at boot outside range; defaults unchanged.
+  - pnm hcp: one shared print_json_or_human helper for --json output.
+  - Management Client: writers serialised in-process; apply_due never
+    re-audits a removal it already audited with the same outcome. Key history
+    pruning documented as not safely possible here.
+  - hcp/grants/issued:unknownRequest: the provider revokes the unused grant
+    through the one revocation path ([#3030](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3030)).
+  - hcp/grants/relinquish with a verifying token is budgeted per grant, never
+    to the shared unauthenticated budget (question 62, trust-tasks-tf #1481).
+
+
+
 ## [0.8.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-v0.7.0...vta-hcp-v0.8.0) — 2026-12-05
 
 

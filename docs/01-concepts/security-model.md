@@ -4,9 +4,9 @@
 
 The VTA implements a defense-in-depth security model with eight layers of
 protection when deployed in TEE mode. Standard (non-TEE) deployments use
-layers 4-8 by default. Enabling **hardened configuration** (`[hardened]
-enabled = true` in `config.toml`) brings layer 3 equivalent protection
-to non-TEE deployments — the master seed is loaded from an external secret
+layers 4-8, and **hardened configuration** — always on since storage
+encryption stopped being optional — brings layer 3 equivalent protection
+to them — the master seed is loaded from an external secret
 store, the storage-encryption key is HKDF-derived from it, and the JWT
 signing key is randomly generated and AES-GCM sealed — without requiring a
 Nitro Enclave. TEE deployments add hardware isolation, KMS-backed secrets,
@@ -51,8 +51,7 @@ For the non-TEE hardened configuration, see
 - Each value: `[4-byte magic "VAE1"][12-byte random nonce][ciphertext + 16-byte GCM tag]`, AEAD-bound (AAD) to its `(keyspace, key)` location
 
 > **Non-TEE equivalent (hardened configuration):** The same VAE1
-> AES-256-GCM per-value encryption activates for non-TEE deployments
-> when `[hardened] enabled = true`. The storage key is HKDF-derived from
+> AES-256-GCM per-value encryption is always on for non-TEE deployments. The storage key is HKDF-derived from
 > the master seed loaded from the external secret store (OS keyring, AWS
 > SM, GCP SM, …). See [hardened configuration](../02-vta/non-interactive-setup.md#hardened-configuration).
 

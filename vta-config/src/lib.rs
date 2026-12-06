@@ -1714,7 +1714,7 @@ fn default_hardened_storage_key_salt() -> String {
 /// **Enabling on an existing VTA is handled automatically.** The first boot
 /// after setting this flag converts the existing plaintext rows to the
 /// encrypted format before anything reads them
-/// (`hardened_bootstrap::migrate_store_to_encrypted`). The pass is idempotent
+/// (`hardened_bootstrap::migrate_store`). The pass is idempotent
 /// and crash-safe, so it costs one prefix scan per keyspace on later boots and
 /// an interrupted run is finished by the next one.
 ///
@@ -1734,9 +1734,11 @@ pub struct HardenedConfig {
     ///   It is injected into memory only — `[auth] jwt_signing_key` in
     ///   `config.toml` is absent and ignored.
     ///
-    /// Default `false` (standard non-TEE behaviour — plaintext fjall, JWT key
-    /// in `config.toml`).
-    #[serde(default)]
+    /// Default `true`, and **`false` is refused** (D8, post-quantum-vta
+    /// design note §5.1): a VTA's store is always encrypted. The field stays
+    /// so a config that says `true` keeps parsing; one that says `false`
+    /// fails to load with an error naming the fix ([`HardenedConfig::check`]).
+    #[serde(default = "default_hardened_enabled")]
     pub enabled: bool,
 
     /// Salt for the HKDF storage-key derivation.
@@ -1748,10 +1750,30 @@ pub struct HardenedConfig {
     pub storage_key_salt: String,
 }
 
+fn default_hardened_enabled() -> bool {
+    true
+}
+
+impl HardenedConfig {
+    /// Refuse `enabled = false`: a VTA's store is always encrypted (D8).
+    pub fn check(&self) -> Result<(), String> {
+        if self.enabled {
+            return Ok(());
+        }
+        Err(
+            "`[hardened] enabled = false` is no longer supported: a VTA's store is always \
+             encrypted. Remove the line (or set it to true); the next start moves an \
+             existing plaintext store to the encrypted form automatically. Take a backup \
+             first (`pnm backup export`)."
+                .into(),
+        )
+    }
+}
+
 impl Default for HardenedConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             storage_key_salt: default_hardened_storage_key_salt(),
         }
     }

@@ -71,6 +71,7 @@ Layer 2 (longest internal chain 2):
   vta-sdk                → vta-signing, vti-specs
 
 Layer 3 (longest internal chain 3):
+  vta-hcp-client         → vta-sdk
   vta-mobile-core        → vta-sdk, vti-specs
   vti-common             → vta-sdk
   vti-vetting-pcs        → vta-sdk
@@ -148,8 +149,8 @@ Layer 9 (longest internal chain 9):
   vta-test-support       → vta-sdk, vta-service, vti-common, vti-specs
 
 Layer 10 (longest internal chain 10):
-  vta-mcp                → vta-hcp, vta-sdk, vta-service, vta-test-support,
-                           vti-mcp-common
+  vta-mcp                → vta-hcp, vta-hcp-client, vta-sdk, vta-service,
+                           vta-test-support, vti-mcp-common
 ```
 <!-- crate-map:end -->
 
@@ -177,6 +178,7 @@ Layer 10 (longest internal chain 10):
 | `vta-external` | **External accounts** (`external/*`): identities the VTA holds at clouds and third-party services, issuing short-lived downscoped credentials. Design: `docs/05-design-notes/vta-external-accounts.md` |
 | `vta-webvh` | WebVH hosting infrastructure for the `did:webvh` lifecycle and its other consumers |
 | `vta-hcp` | **The Human Context Protocol provider**: the VTA as HCP Provider and Authorization Service (grants, token hashes, tombstones, holds, entries, directives, notices) behind `vta-service`'s `hcp` feature, off by default: the `HcpProvider` contract, the per-request check and `VerifiedGrant`, hashed tokens, the stores, the `hcp.*` audit vocabulary and the fixture `StubHcp` (A2); never depends on `vta-service` (detail: `vta-hcp/CLAUDE.md`). Design: `docs/05-design-notes/hcp.md` |
+| `vta-hcp-client` | **The HCP Context Client** — the other end of `vta-hcp`: asks the person's VTA for a grant, holds the access token out of every return value, log and event (HCP 10.5), and reads and writes under it through grant handles; its own identity (handed in, or kept in a `vta-sdk` session store under `hcp:<vta_did>`), one `vta-sdk` mediator session on the leg the VTA's DID document chooses (TSP > DIDComm, never REST), held requests resubmitted on their thread (not a retry), persistent-grant renewal, verified revocation notices, and an observer for grant decisions, revocations and directives. Shared by `vta-mcp` and by hosts outside the workspace (detail: `vta-hcp-client/CLAUDE.md`) |
 | `vta-policy` | Policy subsystem: the regorus (Rego) engine + default bundle, the DTTE consent model, decision evaluators, policy storage |
 | `vta-tee` | TEE bootstrap: attestation providers (Nitro / SEV-SNP / simulated), KMS attest/decrypt, storage-key derivation, CMS unwrap, the DynamoDB anti-rollback anchor MAC, Mode-B admin bootstrap + carve-out, the mnemonic-export guard. Behind the `tee` feature — keeps the AWS SDK stack out of the default build graph |
 | `vta-backup` | Encrypted full-state export and staged, boot-applied restore, portable between plain / hardened / TEE VTAs. Transfer plumbing is node-neutral in `vti_common::backup_transfer`; seed adoption is injected via `RestoreCommitter` |
@@ -504,10 +506,18 @@ sealed via `vta_sdk::sealed_transfer` — HPKE-encrypted to a consumer-supplied
 (`PinnedOnly` / `DidSigned` / `Attested`) + out-of-band SHA-256 digest.
 
 Invariants (do not relax):
-- HPKE suite is hardcoded: X25519-HKDF-SHA256 KEM, HKDF-SHA256 KDF,
-  ChaCha20-Poly1305 AEAD. Not negotiable.
-- Info string is domain-bound: `b"vta-sealed-transfer/v1"`. New protocol →
-  new info string, not a version parameter.
+- HPKE suites are hardcoded, one per wire version: v1 X25519-HKDF-SHA256,
+  v2 X-Wing (MLKEM768-X25519); both HKDF-SHA256 and ChaCha20-Poly1305. Not
+  negotiable: the consumer's request names the suite
+  (`BootstrapRequest::recipient`), and a consumer that asked for v2 refuses
+  v1 (`open_bundle_v2`) so a relay cannot downgrade it.
+- Info string is domain-bound: `b"vta-sealed-transfer/v1"`,
+  `b"vta-sealed-transfer/v2"`. New protocol → new info string, not a version
+  parameter.
+- A v2 recipient's X-Wing key (1216 bytes) is too large for a DID, so it rides
+  beside the Ed25519 `client_did`, bound to it by that key's signature — the
+  one recorded exception to "DIDs for public keys"; the binding identity is
+  still a DID.
 - `SealedPayloadV1` is tagged with `#[serde(rename_all = "snake_case")]` and
   new variants are **additive**. Never reshape an existing variant — you
   break every existing opener. Add a new variant and let consumers migrate.
@@ -515,8 +525,9 @@ Invariants (do not relax):
   exists only as an explicit opt-out with a warning. (`pnm bootstrap connect`
   is not a sealed transfer since #2066 — no bundle, no digest; its anchor is
   `--expect-pcr0`. See *TEE Mode B bootstrap* in `vta-service/CLAUDE.md`.)
-- `DID_SIGNED_DOMAIN_TAG = b"vta-sealed-transfer/v1\0"` prefixes the bytes
-  that Ed25519 signs. Don't reuse this tag elsewhere.
+- `DID_SIGNED_DOMAIN_TAG = b"vta-sealed-transfer/v1\0"` (v2:
+  `DID_SIGNED_DOMAIN_TAG_V2`, binding the consumer's KEM key too) prefixes the
+  bytes that Ed25519 signs. Don't reuse these tags elsewhere.
 
 If you find yourself emitting plaintext JSON containing private keys, stop
 and wrap it in a `SealedPayloadV1` variant instead.
@@ -589,6 +600,13 @@ These are load-bearing — know they exist before adjusting nearby code.
   `vta-service/tests/it/key_custody_census.rs` pins every raw `load_seed_bytes` /
   `from_seed` / `seed_store.get()` call site. Rules: `vta_keys::custody`
   module docs; rationale: `docs/05-design-notes/key-custody.md`.
+- **Only the store holds the storage key.** A VTA's store is sealed once at
+  boot (`Store::seal`) and hands out encrypted keyspace handles; offline
+  commands seal through `vta_support::store_format::seal` (or `CliStore`).
+  Keys derived from the storage key come from `Store::derived_key(KeyPurpose)`.
+  Never pass the key to code that opens keyspaces, and never reach for
+  `with_encryption` or `unsealed_keyspace` outside the store layer:
+  `vta-service/tests/it/storage_key_census.rs` pins every site.
 - **Rate limit** on all unauth routes, per source IP, in separate buckets
   (`vta-service/src/routes/rate_limit.rs`, `docs/02-vta/rate-limiting.md`);
   keep JWT-gated routes off the limiter — auth is the gate. **An interval is
@@ -668,7 +686,7 @@ Mechanics: [`RELEASING.md`](RELEASING.md).
   baseline resolves without a lockfile. Read what
   `scripts/semver-build-failure.py` attributes it to before blaming our crate
   (#1667).
-- **43 of 54 crates publish**; the eleven that do not set `publish = false`
+- **44 of 55 crates publish**; the eleven that do not set `publish = false`
   with a comment saying why. `vtc-service` publishes as a binary with pre-built web
   bundles — a new `include_dir!` / `include_str!` outside tests must sit inside
   its `include` list. `vta-service` publishes because `openvtc-core`

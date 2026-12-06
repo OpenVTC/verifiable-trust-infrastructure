@@ -218,6 +218,13 @@ pub(super) async fn handle_dids_create(
         Err(resp) => return resp,
     };
     let config = state.config.read().await;
+    // VTI-B075: a caller's `additionalServices` may not claim the VTA's own
+    // `#tsp` / `#vta-didcomm` / `#vta-rest` entry with an endpoint of its own.
+    if let Some(services) = body.additional_services.as_deref()
+        && let Err(e) = operations::did_webvh::check_caller_services(services, &config)
+    {
+        return app_error_to_reject(&doc, e);
+    }
     let did_resolver = match state.did_resolver.as_ref() {
         Some(r) => r,
         None => {

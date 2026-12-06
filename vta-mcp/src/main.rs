@@ -561,10 +561,7 @@ fn hcp_client(args: &Args) -> Result<Option<Arc<hcp::HcpClient>>, String> {
         &args.hcp_client_secrets,
     ) {
         (None, None, None) => return Ok(None),
-        (Some(did), Some(key), None) => hcp::ClientSecrets::DidKey {
-            did: did.clone(),
-            key_multibase: key.clone(),
-        },
+        (Some(did), Some(key), None) => hcp::ClientSecrets::did_key(did.clone(), key.clone()),
         (None, None, Some(raw)) => {
             let json = if std::path::Path::new(raw).exists() {
                 std::fs::read_to_string(raw)
@@ -613,13 +610,9 @@ fn hcp_client(args: &Args) -> Result<Option<Arc<hcp::HcpClient>>, String> {
         ));
     }
     tracing::info!(client_did = client.did(), "HCP client configured");
-    hcp::HcpClient::new(hcp::HcpConfig {
-        client,
-        vta_did: vta_did.clone(),
-        mediator_did: args.mediator_did.clone(),
-        hub: None,
-        resolver: None,
-    })
+    hcp::HcpClient::new(
+        hcp::HcpConfig::new(client, vta_did.clone()).with_mediator_did(args.mediator_did.clone()),
+    )
     .map(Some)
 }
 

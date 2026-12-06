@@ -395,7 +395,7 @@ The entry point `server::run()` accepts five parameters:
 | `config` | `AppConfig` | Loaded from TOML + env var overrides |
 | `store` | `Store` | `Store::Local(...)` for fjall, `Store::Vsock(...)` for vsock proxy |
 | `seed_store` | `Arc<dyn SeedStore>` | Where the master seed lives — see [`secret-backends.md`](../02-vta/secret-backends.md) |
-| `storage_encryption_key` | `Option<[u8; 32]>` | AES-256-GCM key for at-rest encryption (None = unencrypted) |
+| `storage_encryption_key` | `Option<[u8; 32]>` | AES-256-GCM key for at-rest encryption (None = unencrypted). `run` seals the store with it ([`Store::seal`]) and nothing downstream receives it: keyspace handles come out of the store encrypted, and keys derived from it come from the store for one named purpose |
 | `tee_context` | `Option<TeeContext>` | TEE attestation provider + mnemonic guard (None = no TEE) |
 
 Your front-end's job is to **construct these values** using whatever

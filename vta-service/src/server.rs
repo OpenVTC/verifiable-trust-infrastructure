@@ -386,7 +386,6 @@ pub struct AppState {
     /// ones no request path holds a handle to — and a restore is staged into
     /// the unencrypted `bootstrap` keyspace; see [`Self::backup_target`].
     pub store: Store,
-    pub storage_encryption_key: Option<[u8; 32]>,
     pub did_resolver: Option<DIDCacheClient>,
     /// Live status-list resolver for the present path: when set, the holder
     /// **re-resolves** a credential's revocation status at present time rather
@@ -480,7 +479,6 @@ impl AppState {
     pub fn backup_access(&self) -> crate::restore::BackupAccess<'_> {
         crate::restore::BackupAccess {
             store: &self.store,
-            storage_key: self.storage_encryption_key,
             in_enclave: self.tee.is_some(),
             seed_store: self.seed_store.as_ref(),
             config: &self.config,
@@ -608,7 +606,6 @@ pub async fn build_app_state(
     config: AppConfig,
     store: &Store,
     seed_store: Arc<dyn SeedStore>,
-    storage_encryption_key: Option<[u8; 32]>,
     tee_context: Option<TeeContext>,
     restart_tx: watch::Sender<bool>,
     parts: AppStateParts,
@@ -621,13 +618,9 @@ pub async fn build_app_state(
         &config.vault.mdoc_iaca_trust_anchors,
     )?);
 
-    let apply_encryption = |ks: KeyspaceHandle| -> KeyspaceHandle {
-        if let Some(key) = storage_encryption_key {
-            ks.with_encryption(key)
-        } else {
-            ks
-        }
-    };
+    // `store` comes in sealed under the storage key (`run_with`, the offline
+    // CLI's `CliStore`), or plain in tests: its handles come out encrypted
+    // and nothing here holds the key (post-quantum-vta §5.8.2).
 
     let restart_gate = Arc::new(RestartGate::new(restart_tx));
 
@@ -641,32 +634,32 @@ pub async fn build_app_state(
             .map_err(|e| AppError::Config(e.to_string()))?,
     );
 
-    let keys_ks = apply_encryption(store.keyspace(crate::keyspaces::KEYS)?);
-    let sessions_ks = apply_encryption(store.keyspace(crate::keyspaces::SESSIONS)?);
-    let acl_ks = apply_encryption(store.keyspace(crate::keyspaces::ACL)?);
-    let contexts_ks = apply_encryption(store.keyspace(crate::keyspaces::CONTEXTS)?);
-    let did_templates_ks = apply_encryption(store.keyspace(crate::keyspaces::DID_TEMPLATES)?);
-    let audit_ks = apply_encryption(store.keyspace(crate::keyspaces::AUDIT)?);
-    let audit_key_ks = apply_encryption(store.keyspace(crate::keyspaces::AUDIT_KEY)?);
-    let audit_checkpoint_ks = apply_encryption(store.keyspace(crate::keyspaces::AUDIT_CHECKPOINT)?);
-    let imported_ks = apply_encryption(store.keyspace(crate::keyspaces::IMPORTED_SECRETS)?);
-    let internal_ks = apply_encryption(store.keyspace(crate::keyspaces::INTERNAL_KEYS)?);
-    let vault_ks = apply_encryption(store.keyspace(crate::keyspaces::VAULT)?);
+    let keys_ks = store.keyspace(crate::keyspaces::KEYS)?;
+    let sessions_ks = store.keyspace(crate::keyspaces::SESSIONS)?;
+    let acl_ks = store.keyspace(crate::keyspaces::ACL)?;
+    let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS)?;
+    let did_templates_ks = store.keyspace(crate::keyspaces::DID_TEMPLATES)?;
+    let audit_ks = store.keyspace(crate::keyspaces::AUDIT)?;
+    let audit_key_ks = store.keyspace(crate::keyspaces::AUDIT_KEY)?;
+    let audit_checkpoint_ks = store.keyspace(crate::keyspaces::AUDIT_CHECKPOINT)?;
+    let imported_ks = store.keyspace(crate::keyspaces::IMPORTED_SECRETS)?;
+    let internal_ks = store.keyspace(crate::keyspaces::INTERNAL_KEYS)?;
+    let vault_ks = store.keyspace(crate::keyspaces::VAULT)?;
     // Persistent runtime state for service enable/disable. Encrypted because
     // a couple of bool records are cheap and the keyspace may grow.
-    let service_state_ks = apply_encryption(store.keyspace(crate::keyspaces::SERVICE_STATE)?);
+    let service_state_ks = store.keyspace(crate::keyspaces::SERVICE_STATE)?;
     // Sealed-transfer anti-replay store. Bundle_ids are not secret and the
     // row is a one-byte sentinel, so the keyspace is intentionally
     // unencrypted — saves a decrypt hop on every request.
-    let sealed_nonces_ks = apply_encryption(store.keyspace(crate::keyspaces::SEALED_NONCES)?);
+    let sealed_nonces_ks = store.keyspace(crate::keyspaces::SEALED_NONCES)?;
     // Trust-Task idempotency records. Encrypted like every other keyspace that
     // may hold response bodies — a `Keyed` record carries the original response
     // verbatim, which is caller data even when it is not secret material.
-    let idempotency_ks = apply_encryption(store.keyspace(crate::keyspaces::IDEMPOTENCY)?);
+    let idempotency_ks = store.keyspace(crate::keyspaces::IDEMPOTENCY)?;
     // The accepted-document-id record. Encrypted for the same reason: a row
     // carries the first execution's response.
-    let accepted_ids_ks = apply_encryption(store.keyspace(crate::keyspaces::ACCEPTED_IDS)?);
-    let backup_bundles_ks = apply_encryption(store.keyspace(crate::keyspaces::BACKUP_BUNDLES)?);
+    let accepted_ids_ks = store.keyspace(crate::keyspaces::ACCEPTED_IDS)?;
+    let backup_bundles_ks = store.keyspace(crate::keyspaces::BACKUP_BUNDLES)?;
     // Stage `.vtabak` blobs under `{data_dir}/backups`. Created lazily
     // by the op layer at first `initiate-*` call (so a VTA that never
     // does backups doesn't get an empty directory). See
@@ -674,34 +667,31 @@ pub async fn build_app_state(
     // machine" for the file-system layout.
     let backup_blob_dir = config.store.data_dir.join("backups");
     #[cfg(feature = "webvh")]
-    let webvh_ks = apply_encryption(store.keyspace(crate::keyspaces::WEBVH)?);
-    let webs_ks = apply_encryption(store.keyspace(crate::keyspaces::WEBS)?);
+    let webvh_ks = store.keyspace(crate::keyspaces::WEBVH)?;
+    let webs_ks = store.keyspace(crate::keyspaces::WEBS)?;
     #[cfg(feature = "webvh")]
-    let passkey_vms_ks = apply_encryption(store.keyspace(crate::keyspaces::PASSKEY_VMS)?);
-    let consent_ks = apply_encryption(store.keyspace(crate::keyspaces::CONSENT)?);
-    let consent_approvers_ks =
-        apply_encryption(store.keyspace(crate::keyspaces::CONSENT_APPROVERS)?);
-    let issued_credentials_ks =
-        apply_encryption(store.keyspace(crate::keyspaces::ISSUED_CREDENTIALS)?);
-    let memory_ks = apply_encryption(store.keyspace(crate::keyspaces::MEMORY)?);
-    let external_accounts_ks =
-        apply_encryption(store.keyspace(crate::keyspaces::EXTERNAL_ACCOUNTS)?);
+    let passkey_vms_ks = store.keyspace(crate::keyspaces::PASSKEY_VMS)?;
+    let consent_ks = store.keyspace(crate::keyspaces::CONSENT)?;
+    let consent_approvers_ks = store.keyspace(crate::keyspaces::CONSENT_APPROVERS)?;
+    let issued_credentials_ks = store.keyspace(crate::keyspaces::ISSUED_CREDENTIALS)?;
+    let memory_ks = store.keyspace(crate::keyspaces::MEMORY)?;
+    let external_accounts_ks = store.keyspace(crate::keyspaces::EXTERNAL_ACCOUNTS)?;
     // Provider secrets, wrapped under the seed-derived KEK on top of the
     // keyspace's own at-rest encryption.
-    let external_secrets_ks = apply_encryption(store.keyspace(crate::keyspaces::EXTERNAL_SECRETS)?);
+    let external_secrets_ks = store.keyspace(crate::keyspaces::EXTERNAL_SECRETS)?;
     // PCS engine state: wrapped under the seed-derived KEK, like the provider
     // secrets above, on top of the keyspace's own at-rest encryption.
-    let pcs_engine_ks = apply_encryption(store.keyspace(crate::keyspaces::PCS_ENGINE)?);
+    let pcs_engine_ks = store.keyspace(crate::keyspaces::PCS_ENGINE)?;
     // Witnessed sessions: a session record holds the session document, which names
     // both relationship DIDs — encrypted at rest like the rest of the vault's state.
-    let witness_sessions_ks = apply_encryption(store.keyspace(crate::keyspaces::WITNESS_SESSIONS)?);
+    let witness_sessions_ks = store.keyspace(crate::keyspaces::WITNESS_SESSIONS)?;
     // Held notifications: each names who the principal belongs to, so it is
     // encrypted at rest like the vault.
-    let notifications_ks = apply_encryption(store.keyspace(crate::keyspaces::NOTIFICATIONS)?);
-    let collection_ks = apply_encryption(store.keyspace(crate::keyspaces::COLLECTION)?);
+    let notifications_ks = store.keyspace(crate::keyspaces::NOTIFICATIONS)?;
+    let collection_ks = store.keyspace(crate::keyspaces::COLLECTION)?;
     // The calendar: which communities the principal belongs to and what they registered for,
     // encrypted at rest like the notifications.
-    let calendar_ks = apply_encryption(store.keyspace(crate::keyspaces::CALENDAR)?);
+    let calendar_ks = store.keyspace(crate::keyspaces::CALENDAR)?;
     // One set of memory namespace locks, shared by `vta/memory` and the HCP
     // one store (`operations::hcp_one_store`).
     let memory_locks = crate::operations::app_state::NamespaceLocks::default();
@@ -709,7 +699,7 @@ pub async fn build_app_state(
     // person's context — encrypted at rest like the vault.
     #[cfg(feature = "hcp")]
     let hcp = crate::operations::hcp::HcpState::build(
-        |name| Ok(apply_encryption(store.keyspace(name)?)),
+        |name| store.keyspace(name),
         keys_ks.clone(),
         seed_store.clone(),
         config.vta_did.clone(),
@@ -718,29 +708,27 @@ pub async fn build_app_state(
         memory_locks.clone(),
     )?;
     // Watches: each record holds its address's private keys.
-    let room_key_watches_ks = apply_encryption(store.keyspace(crate::keyspaces::ROOM_KEY_WATCHES)?);
+    let room_key_watches_ks = store.keyspace(crate::keyspaces::ROOM_KEY_WATCHES)?;
     // Encrypted alongside the key store where a TEE deployment provides a storage key: a
     // group snapshot decrypts every record its room holds, which is the same class of
     // material as a derived key and deserves the same treatment.
-    let room_groups_ks = apply_encryption(store.keyspace(crate::keyspaces::ROOM_GROUPS)?);
-    let room_invitations_ks = apply_encryption(store.keyspace(crate::keyspaces::ROOM_INVITATIONS)?);
-    let app_state_ks = apply_encryption(store.keyspace(crate::keyspaces::APP_STATE)?);
-    let persona_ks = apply_encryption(store.keyspace(crate::keyspaces::PERSONA)?);
+    let room_groups_ks = store.keyspace(crate::keyspaces::ROOM_GROUPS)?;
+    let room_invitations_ks = store.keyspace(crate::keyspaces::ROOM_INVITATIONS)?;
+    let app_state_ks = store.keyspace(crate::keyspaces::APP_STATE)?;
+    let persona_ks = store.keyspace(crate::keyspaces::PERSONA)?;
     // Domain-separated from the at-rest key so that compromise of one does not
     // hand over the other.
-    let persona_correlation_key = crate::restore::persona_correlation_key(storage_encryption_key);
-    let policy_ks = apply_encryption(store.keyspace(crate::keyspaces::POLICY)?);
-    let task_consent_ks = apply_encryption(store.keyspace(crate::keyspaces::TASK_CONSENT)?);
+    let persona_correlation_key = crate::restore::persona_correlation_key(store);
+    let policy_ks = store.keyspace(crate::keyspaces::POLICY)?;
+    let task_consent_ks = store.keyspace(crate::keyspaces::TASK_CONSENT)?;
     #[cfg(any(feature = "didcomm", feature = "tsp"))]
-    let trust_task_pushes_ks =
-        apply_encryption(store.keyspace(crate::keyspaces::TRUST_TASK_PUSHES)?);
+    let trust_task_pushes_ks = store.keyspace(crate::keyspaces::TRUST_TASK_PUSHES)?;
     #[cfg(any(feature = "didcomm", feature = "tsp"))]
-    let outbox_ks = apply_encryption(store.keyspace(crate::keyspaces::OUTBOX)?);
+    let outbox_ks = store.keyspace(crate::keyspaces::OUTBOX)?;
     #[cfg(feature = "webvh")]
-    let drains_ks = apply_encryption(store.keyspace(crate::keyspaces::DRAINS)?);
+    let drains_ks = store.keyspace(crate::keyspaces::DRAINS)?;
     #[cfg(feature = "webvh")]
-    let snapshot_ks =
-        apply_encryption(store.keyspace(crate::operations::protocol::snapshot::KEYSPACE_NAME)?);
+    let snapshot_ks = store.keyspace(crate::operations::protocol::snapshot::KEYSPACE_NAME)?;
 
     // Finish any key rotation a crash interrupted between its log write and its
     // promotion — before the VTA loads its own keys, which a rotation of its own
@@ -911,7 +899,6 @@ pub async fn build_app_state(
         config: Arc::new(RwLock::new(config)),
         seed_store,
         store: store.clone(),
-        storage_encryption_key,
         did_resolver: auth.did_resolver.clone(),
         status_list_resolver: crate::vault::status::default_status_resolver(auth.did_resolver),
         secrets_resolver: auth.secrets_resolver,
@@ -937,7 +924,7 @@ pub async fn build_app_state(
         )),
         #[cfg(feature = "tsp")]
         tsp_relationships: vti_common::relationship_store::build_relationship_store(
-            apply_encryption(store.keyspace(crate::keyspaces::RELATIONSHIPS)?),
+            store.keyspace(crate::keyspaces::RELATIONSHIPS)?,
         ),
         #[cfg(feature = "tsp")]
         tsp_idle_reinvites: Default::default(),
@@ -1069,19 +1056,20 @@ pub async fn run_with(
     // service that passes a port-liveness check but can't function (P0.9).
     config.validate()?;
 
+    // From here the store holds the storage key and every keyspace handle
+    // comes out of it encrypted — `bootstrap` excepted, by design. No handle
+    // below is given the key (post-quantum-vta §5.8.2).
+    if let Some(key) = storage_encryption_key {
+        store.seal(key, crate::hardened_bootstrap::MIGRATION_EXCLUDED_KEYSPACES)?;
+    }
+
     // Refuse to boot on a store an older build left half-imported (P0.5). That
     // import rewrote the live store in place behind this sentinel. Imports now
     // stage the restore and apply it at boot — the stage is its own crash marker
     // (`vta_support::restore_stage`) — but a store written by the old path must
     // still not be served.
     {
-        let keys_ks_boot = {
-            let ks = store.keyspace(crate::keyspaces::KEYS)?;
-            match storage_encryption_key {
-                Some(key) => ks.with_encryption(key),
-                None => ks,
-            }
-        };
+        let keys_ks_boot = store.keyspace(crate::keyspaces::KEYS)?;
         if keys_ks_boot
             .get_raw(crate::operations::backup::IMPORT_IN_PROGRESS_KEY)
             .await?
@@ -1100,13 +1088,7 @@ pub async fn run_with(
     // below can read it (and the migration can seed it from the legacy
     // `[services]` block on first boot post-upgrade). Same encryption policy
     // as the rest of the keyspaces.
-    let boot_service_state_ks = {
-        let ks = store.keyspace(crate::keyspaces::SERVICE_STATE)?;
-        match storage_encryption_key {
-            Some(key) => ks.with_encryption(key),
-            None => ks,
-        }
-    };
+    let boot_service_state_ks = store.keyspace(crate::keyspaces::SERVICE_STATE)?;
     // Runtime-state-to-fjall migration + read-back lives in
     // `operations::protocol`, which is `#[cfg(feature = "webvh")]`-
     // gated (the protocol-management surface that owns service
@@ -1152,13 +1134,7 @@ pub async fn run_with(
     // per process, before the restart loop. Failure is non-fatal — log and
     // continue (a stale/legacy archive is still readable via the load path).
     {
-        let keys_ks_boot = {
-            let ks = store.keyspace(crate::keyspaces::KEYS)?;
-            match storage_encryption_key {
-                Some(key) => ks.with_encryption(key),
-                None => ks,
-            }
-        };
+        let keys_ks_boot = store.keyspace(crate::keyspaces::KEYS)?;
         match crate::keys::seeds::reconcile_archive(&keys_ks_boot, &*seed_store).await {
             Ok(0) => {}
             Ok(n) => info!(rewritten = n, "seed archive reconciled at boot"),
@@ -1173,12 +1149,10 @@ pub async fn run_with(
     // (i.e. a real TEE); a `None` key is the non-TEE path with no
     // untrusted-parent threat. Security-critical, so a failure aborts the boot.
     #[cfg(feature = "tee")]
-    if let Some(storage_key) = storage_encryption_key
+    if let Some(mac_key) = store.derived_key(vti_common::store::KeyPurpose::IntegrityManifest)
         && let Some(kms) = config.tee.kms.as_ref()
     {
-        let enc = |name: &str| -> Result<KeyspaceHandle, AppError> {
-            Ok(store.keyspace(name)?.with_encryption(storage_key))
-        };
+        let enc = |name: &str| -> Result<KeyspaceHandle, AppError> { store.keyspace(name) };
         // Build the external counter when configured. It is keyed by the VTA
         // DID; without an identity there is nothing to key on, so fall back to
         // manifest-only (P0.2a) with a warning.
@@ -1189,7 +1163,6 @@ pub async fn run_with(
         // anti-rollback version the restore reserved when it was committed.
         let restore_target = vta_backup::BackupTarget {
             store: &store,
-            storage_key: Some(storage_key),
             environment: vta_sdk::protocols::backup_management::types::BackupEnvironment::Tee,
         };
         if let Some(marker) = vta_backup::restore::read_rebaseline_marker(&restore_target).await? {
@@ -1208,7 +1181,7 @@ pub async fn run_with(
                 None => None,
             };
             let version = vti_common::integrity::rebaseline_after_restore(
-                vti_common::integrity::derive_mac_key(&storage_key),
+                *mac_key,
                 enc("keys")?,
                 store.keyspace(crate::keyspaces::BOOTSTRAP)?,
                 enc("acl")?,
@@ -1225,7 +1198,7 @@ pub async fn run_with(
             );
         }
         let outcome = vti_common::integrity::boot_verify_and_install(
-            vti_common::integrity::derive_mac_key(&storage_key),
+            *mac_key,
             enc("keys")?,
             store.keyspace(crate::keyspaces::BOOTSTRAP)?, // unencrypted, KMS-protected
             enc("acl")?,
@@ -1349,26 +1322,20 @@ pub async fn run_with(
         // the drain set (webvh — needed for boot replay + the sweeper, which
         // are built before `AppState` exists). Every other keyspace is opened
         // by `build_app_state`, the single `AppState` constructor (P1.1).
-        let apply_encryption = |ks: KeyspaceHandle| -> KeyspaceHandle {
-            match storage_encryption_key {
-                Some(key) => ks.with_encryption(key),
-                None => ks,
-            }
-        };
-        let sessions_ks = apply_encryption(store.keyspace(crate::keyspaces::SESSIONS)?);
-        let acl_ks = apply_encryption(store.keyspace(crate::keyspaces::ACL)?);
-        let audit_ks = apply_encryption(store.keyspace(crate::keyspaces::AUDIT)?);
-        let audit_key_ks = apply_encryption(store.keyspace(crate::keyspaces::AUDIT_KEY)?);
-        let consent_ks = apply_encryption(store.keyspace(crate::keyspaces::CONSENT)?);
-        let idempotency_ks = apply_encryption(store.keyspace(crate::keyspaces::IDEMPOTENCY)?);
-        let task_consent_ks = apply_encryption(store.keyspace(crate::keyspaces::TASK_CONSENT)?);
-        let vault_ks = apply_encryption(store.keyspace(crate::keyspaces::VAULT)?);
-        let backup_bundles_ks = apply_encryption(store.keyspace(crate::keyspaces::BACKUP_BUNDLES)?);
+        let sessions_ks = store.keyspace(crate::keyspaces::SESSIONS)?;
+        let acl_ks = store.keyspace(crate::keyspaces::ACL)?;
+        let audit_ks = store.keyspace(crate::keyspaces::AUDIT)?;
+        let audit_key_ks = store.keyspace(crate::keyspaces::AUDIT_KEY)?;
+        let consent_ks = store.keyspace(crate::keyspaces::CONSENT)?;
+        let idempotency_ks = store.keyspace(crate::keyspaces::IDEMPOTENCY)?;
+        let task_consent_ks = store.keyspace(crate::keyspaces::TASK_CONSENT)?;
+        let vault_ks = store.keyspace(crate::keyspaces::VAULT)?;
+        let backup_bundles_ks = store.keyspace(crate::keyspaces::BACKUP_BUNDLES)?;
         let backup_blob_dir = config.store.data_dir.join("backups");
         // Read by the DIDComm drain machinery only; a TSP-only build has no
         // drain window, so it never opens the keyspace.
         #[cfg(all(feature = "webvh", feature = "didcomm"))]
-        let drains_ks = apply_encryption(store.keyspace(crate::keyspaces::DRAINS)?);
+        let drains_ks = store.keyspace(crate::keyspaces::DRAINS)?;
 
         // Pluggable telemetry sink + multi-mediator listener registry.
         // The registry holds active/drain state and the per-mediator
@@ -1469,19 +1436,15 @@ pub async fn run_with(
         let storage_acl_ks = acl_ks.clone();
         let storage_consent_ks = consent_ks.clone();
         let storage_idempotency_ks = idempotency_ks.clone();
-        let storage_accepted_ids_ks =
-            apply_encryption(store.keyspace(crate::keyspaces::ACCEPTED_IDS)?);
+        let storage_accepted_ids_ks = store.keyspace(crate::keyspaces::ACCEPTED_IDS)?;
         let storage_task_consent_ks = task_consent_ks.clone();
         let storage_vault_ks = vault_ks.clone();
-        let storage_witness_sessions_ks =
-            apply_encryption(store.keyspace(crate::keyspaces::WITNESS_SESSIONS)?);
-        let storage_notifications_ks =
-            apply_encryption(store.keyspace(crate::keyspaces::NOTIFICATIONS)?);
+        let storage_witness_sessions_ks = store.keyspace(crate::keyspaces::WITNESS_SESSIONS)?;
+        let storage_notifications_ks = store.keyspace(crate::keyspaces::NOTIFICATIONS)?;
         let storage_notifications_retain_days = config.notifications.retain_lapsed_days;
-        let storage_room_groups_ks =
-            apply_encryption(store.keyspace(crate::keyspaces::ROOM_GROUPS)?);
-        let storage_pcs_engine_ks = apply_encryption(store.keyspace(crate::keyspaces::PCS_ENGINE)?);
-        let storage_app_state_ks = apply_encryption(store.keyspace(crate::keyspaces::APP_STATE)?);
+        let storage_room_groups_ks = store.keyspace(crate::keyspaces::ROOM_GROUPS)?;
+        let storage_pcs_engine_ks = store.keyspace(crate::keyspaces::PCS_ENGINE)?;
+        let storage_app_state_ks = store.keyspace(crate::keyspaces::APP_STATE)?;
         let storage_app_state_retention_days = config.app_state.tombstone_retention_days;
         let storage_backup_bundles_ks = backup_bundles_ks.clone();
         let storage_backup_blob_dir = backup_blob_dir.clone();
@@ -1520,7 +1483,6 @@ pub async fn run_with(
                 config.clone(),
                 &store,
                 seed_store.clone(),
-                storage_encryption_key,
                 tee_context.clone(),
                 restart_tx.clone(),
                 parts,
@@ -1946,9 +1908,8 @@ pub async fn run_with(
                     // Compute the outbox keyspace here (it needs `?`), then hand
                     // the whole gate + connect + reconnect loop to the background
                     // supervisor.
-                    let outbox_ks = apply_encryption(store.keyspace(crate::keyspaces::OUTBOX)?);
-                    let relationships_ks =
-                        apply_encryption(store.keyspace(crate::keyspaces::RELATIONSHIPS)?);
+                    let outbox_ks = store.keyspace(crate::keyspaces::OUTBOX)?;
+                    let relationships_ks = store.keyspace(crate::keyspaces::RELATIONSHIPS)?;
                     // D8: counter the SDK gate increments on every §7.2.2 drop.
                     // Created here so build_messaging can inject it into the ATM
                     // and a startup task can sample it into telemetry.

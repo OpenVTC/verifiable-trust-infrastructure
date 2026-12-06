@@ -25,12 +25,15 @@ pub async fn login(
     base_url: &str,
     keyring_key: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Names the file the SDK's file backend actually writes (`config_dir()`
+    // differs per OS, so a hard-coded `~/.config/...` was wrong on macOS).
     #[cfg(all(feature = "config-session", not(feature = "keyring")))]
     eprintln!(
         "Warning: this build stores sessions, including the admin private key, as plaintext \
-         JSON on disk (~/.config/cnm/sessions.json, mode 0600 in a 0700 directory).\n         \
+         JSON on disk ({}, mode 0600 in a 0700 directory).\n         \
          Anyone who can read your account's files can read the key. Do not use \
-         config-session in production; build with the default `keyring` feature."
+         config-session in production; build with the default `keyring` feature.",
+        crate::config::sessions_path()?.display()
     );
 
     let result = store().login(credential, base_url, keyring_key).await?;

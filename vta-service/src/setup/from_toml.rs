@@ -855,6 +855,17 @@ pub async fn run_setup_from_file(file_path: PathBuf) -> Result<(), Box<dyn std::
 /// DID's `did.jsonl` — are delegated to `ui` ([`SetupUi`]). The non-interactive
 /// path passes [`SilentUi`] (no display, canonical log path); the interactive
 /// wizard passes an impl that prompts.
+/// Setup refused over a store that already holds a VTA.
+fn already_initialized(data_dir: &Path) -> String {
+    format!(
+        "data directory {} already holds an initialized VTA (master seed generation 0) — \
+         refusing to re-run setup over it, which would mint a new master seed and orphan \
+         every existing key. Use the existing install, or set data_dir_exists = \"delete\" \
+         to start over.",
+        data_dir.display()
+    )
+}
+
 pub async fn apply_inputs(
     inputs: WizardInputs,
     ui: &dyn SetupUi,
@@ -939,6 +950,25 @@ pub async fn apply_inputs(
         }
     }
 
+    // 3.4. Open the store, and fail closed if it already holds an initialized
+    //      VTA — before anything below generates a seed and stores it in the
+    //      secrets backend, where it would replace the existing VTA's seed.
+    //      Any row in `keys` means initialized: the check reads raw rows, so
+    //      it holds whether the store is plain, encrypted or hidden (step 4a
+    //      keeps the generation-0 check as well).
+    let store = Store::open(&StoreConfig {
+        data_dir: inputs.data_dir.clone(),
+    })?
+    .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+    if !store
+        .keyspace(crate::keyspaces::KEYS)?
+        .scan_raw(vti_common::store::ScanOpts::new(Vec::<u8>::new(), 1))
+        .await?
+        .is_empty()
+    {
+        return Err(already_initialized(&inputs.data_dir).into());
+    }
+
     // 3.5. Hardened configuration: generate the mnemonic + store the seed BEFORE the fjall
     //     store is opened. Deriving the storage key requires the seed, and having
     //     the key before the first store write means all keyspace handles are
@@ -949,6 +979,8 @@ pub async fn apply_inputs(
     let pre_generated_seed: Option<[u8; 64]>;
     let early_secrets_config: Option<SecretsConfig>;
 
+    // A VTA's store is always encrypted (D8).
+    inputs.hardened.check()?;
     if inputs.hardened.enabled {
         let mnemonic = generate_mnemonic_silent()?;
         ui.confirm_mnemonic(&mnemonic)?;
@@ -984,22 +1016,18 @@ pub async fn apply_inputs(
         early_secrets_config = None;
     }
 
-    // 4. Open store and wrap every keyspace with encryption when in hardened configuration.
+    // 4. Wrap every keyspace with encryption when in hardened configuration.
     //    In hardened configuration all writes are encrypted from the first byte — no
     //    plaintext window exists on disk.
-    let store = Store::open(&StoreConfig {
-        data_dir: inputs.data_dir.clone(),
-    })?
-    .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+    // A new store starts in the hidden form (or, re-run over an existing
+    // one, finishes moving it): no key is ever written in clear.
+    // The store then holds the key: every handle below comes out encrypted.
+    if let Some(key) = setup_storage_key {
+        vta_support::store_format::migrate(&store, key).await?;
+        store.seal(key, vta_keyspaces::UNENCRYPTED)?;
+    }
 
-    let maybe_encrypt = |ks: KeyspaceHandle| -> KeyspaceHandle {
-        match setup_storage_key {
-            Some(key) => ks.with_encryption(key),
-            None => ks,
-        }
-    };
-
-    let keys_ks = maybe_encrypt(store.keyspace(crate::keyspaces::KEYS)?);
+    let keys_ks = store.keyspace(crate::keyspaces::KEYS)?;
 
     // 4a. Fail closed if the store already holds an initialized VTA. Setup
     //     mints a fresh master seed and writes it as generation 0 (step 8),
@@ -1008,21 +1036,14 @@ pub async fn apply_inputs(
     //     `delete` that did not actually clear (an odd mount, a partial
     //     failure) — so the check guards every policy, not just `reuse`.
     if get_seed_record(&keys_ks, 0).await?.is_some() {
-        return Err(format!(
-            "data directory {} already holds an initialized VTA (master seed generation 0) — \
-             refusing to re-run setup over it, which would mint a new master seed and orphan \
-             every existing key. Use the existing install, or set data_dir_exists = \"delete\" \
-             to start over.",
-            inputs.data_dir.display()
-        )
-        .into());
+        return Err(already_initialized(&inputs.data_dir).into());
     }
-    let imported_ks = maybe_encrypt(store.keyspace(crate::keyspaces::IMPORTED_SECRETS)?);
-    let contexts_ks = maybe_encrypt(store.keyspace(crate::keyspaces::CONTEXTS)?);
-    let webvh_ks = maybe_encrypt(store.keyspace(crate::keyspaces::WEBVH)?);
-    let audit_ks = maybe_encrypt(store.keyspace(crate::keyspaces::AUDIT)?);
+    let imported_ks = store.keyspace(crate::keyspaces::IMPORTED_SECRETS)?;
+    let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS)?;
+    let webvh_ks = store.keyspace(crate::keyspaces::WEBVH)?;
+    let audit_ks = store.keyspace(crate::keyspaces::AUDIT)?;
     let audit: vta_audit::SharedAuditSink = vta_audit::shared_keyspace_sink(audit_ks.clone());
-    let did_templates_ks = maybe_encrypt(store.keyspace(crate::keyspaces::DID_TEMPLATES)?);
+    let did_templates_ks = store.keyspace(crate::keyspaces::DID_TEMPLATES)?;
 
     let mut vta_ctx = create_seed_context(&contexts_ks, "vta", "Verifiable Trust Agent").await?;
     say!(ui, "  Created application context: vta");
@@ -1242,7 +1263,7 @@ pub async fn apply_inputs(
                 &keys_ks,
                 &contexts_ks,
                 &webvh_ks,
-                &maybe_encrypt(store.keyspace(crate::keyspaces::WEBS)?),
+                &store.keyspace(crate::keyspaces::WEBS)?,
                 &audit,
                 &*wizard_seed_store,
                 &wizard_config,
@@ -1344,8 +1365,7 @@ pub async fn apply_inputs(
             )
             .await?;
             if let Some(h) = hosting {
-                let service_state_ks =
-                    maybe_encrypt(store.keyspace(crate::keyspaces::SERVICE_STATE)?);
+                let service_state_ks = store.keyspace(crate::keyspaces::SERVICE_STATE)?;
                 register_vta_did_on_host(
                     &did,
                     url,
@@ -2633,11 +2653,10 @@ async fn seed_initial_admin(
         data_dir: data_dir.to_path_buf(),
     })?
     .with_layouts(crate::keyspaces::layouts::LAYOUTS);
-    let acl_ks_raw = store.keyspace(crate::keyspaces::ACL)?;
-    let acl_ks = match storage_key {
-        Some(key) => acl_ks_raw.with_encryption(key),
-        None => acl_ks_raw,
-    };
+    if let Some(key) = storage_key {
+        vta_support::store_format::seal(&store, key).await?;
+    }
+    let acl_ks = store.keyspace(crate::keyspaces::ACL)?;
 
     if let Some(existing) = seal::get_seal(&acl_ks).await? {
         return Err(format!(
@@ -2684,15 +2703,11 @@ async fn seed_staff(
         data_dir: data_dir.to_path_buf(),
     })?
     .with_layouts(crate::keyspaces::layouts::LAYOUTS);
-    let contexts_ks_raw = store.keyspace(crate::keyspaces::CONTEXTS)?;
-    let acl_ks_raw = store.keyspace(crate::keyspaces::ACL)?;
-    let (contexts_ks, acl_ks) = match storage_key {
-        Some(key) => (
-            contexts_ks_raw.with_encryption(key),
-            acl_ks_raw.with_encryption(key),
-        ),
-        None => (contexts_ks_raw, acl_ks_raw),
-    };
+    if let Some(key) = storage_key {
+        vta_support::store_format::seal(&store, key).await?;
+    }
+    let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS)?;
+    let acl_ks = store.keyspace(crate::keyspaces::ACL)?;
 
     for s in staff {
         let name = s.label.clone().unwrap_or_else(|| s.context.clone());
@@ -2975,19 +2990,35 @@ mod tests {
         }
     }
 
+    /// The store a setup under `root` wrote, as the CLI opens it: the storage
+    /// key from the configured seed backend (the mock keyring), and the
+    /// store's format applied. A VTA's store is always encrypted (D8).
+    #[cfg(feature = "keyring")]
+    async fn open_setup_store(root: &Path) -> (Store, [u8; 32]) {
+        let config = AppConfig::load(Some(root.join("config.toml"))).expect("config");
+        let key = crate::cli_store::load_storage_key_for_cli(&config)
+            .await
+            .expect("storage key")
+            .expect("always encrypted");
+        let store = Store::open(&config.store)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        vta_support::store_format::apply(&store)
+            .await
+            .expect("store format");
+        (store, key)
+    }
+
     /// The master seed as the store on disk sees it — the seed *record* for
     /// generation 0. Used to prove a wipe produced fresh key material and
     /// that a refusal left the existing material alone.
     #[cfg(feature = "keyring")]
     async fn seed_record_created_at(data_dir: &Path) -> chrono::DateTime<Utc> {
-        let store = Store::open(&StoreConfig {
-            data_dir: data_dir.to_path_buf(),
-        })
-        .expect("open store")
-        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        let (store, key) = open_setup_store(data_dir.parent().expect("setup root")).await;
         let keys_ks = store
             .keyspace(crate::keyspaces::KEYS)
-            .expect("keys keyspace");
+            .expect("keys keyspace")
+            .with_encryption(key);
         get_seed_record(&keys_ks, 0)
             .await
             .expect("read seed record")
@@ -3020,14 +3051,19 @@ mod tests {
         );
         assert!(config.dids.webs_enabled);
 
-        let store = Store::open(&StoreConfig {
-            data_dir: dir.path().join("data"),
-        })
-        .expect("open store")
-        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
-        let webs_ks = store.keyspace(crate::keyspaces::WEBS).unwrap();
-        let webvh_ks = store.keyspace(crate::keyspaces::WEBVH).unwrap();
-        let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
+        let (store, key) = open_setup_store(dir.path()).await;
+        let webs_ks = store
+            .keyspace(crate::keyspaces::WEBS)
+            .unwrap()
+            .with_encryption(key);
+        let webvh_ks = store
+            .keyspace(crate::keyspaces::WEBVH)
+            .unwrap()
+            .with_encryption(key);
+        let contexts_ks = store
+            .keyspace(crate::keyspaces::CONTEXTS)
+            .unwrap()
+            .with_encryption(key);
         let record = crate::webs_store::get(&webs_ks, &vta_did)
             .await
             .unwrap()
@@ -3091,6 +3127,46 @@ mod tests {
             "the store must have been created in the pre-existing directory"
         );
         assert!(dir.path().join("config.toml").is_file(), "config written");
+    }
+
+    /// Hardened: re-running setup over an initialized VTA is refused before a
+    /// new seed is generated, so the existing VTA's seed in the secrets
+    /// backend is left as it was. It used to be replaced first, and the
+    /// refusal came after — leaving a VTA whose store no seed could open.
+    #[cfg(feature = "keyring")]
+    #[tokio::test]
+    async fn a_hardened_rerun_leaves_the_backend_seed_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hardened = || {
+            let mut inputs = offline_inputs(dir.path(), "vta-test-hardened-rerun");
+            inputs.hardened = crate::config::HardenedConfig {
+                enabled: true,
+                storage_key_salt: "rerun-salt".into(),
+            };
+            inputs
+        };
+        apply_inputs(hardened(), &SilentUi)
+            .await
+            .expect("first setup succeeds");
+        let config = AppConfig::load(Some(dir.path().join("config.toml"))).expect("config");
+        let seed_store = crate::keys::seed_store::create_seed_store(&config).expect("seed store");
+        let before = seed_store.get().await.expect("get").expect("seed");
+
+        let mut again = hardened();
+        again.data_dir_exists = ExistingDataDirPolicy::Reuse;
+        again.overwrite_config = true;
+        let err = apply_inputs(again, &SilentUi)
+            .await
+            .expect_err("re-running setup over an initialized VTA must fail");
+        assert!(
+            err.to_string().contains("already holds an initialized VTA"),
+            "got: {err}"
+        );
+        assert_eq!(
+            seed_store.get().await.expect("get").expect("seed"),
+            before,
+            "the refusal must come before a new seed reaches the backend"
+        );
     }
 
     #[cfg(feature = "keyring")]

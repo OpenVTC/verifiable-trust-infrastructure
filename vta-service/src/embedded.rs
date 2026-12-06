@@ -52,7 +52,6 @@ struct BackupHandles {
     store: Store,
     seed_store: Arc<dyn SeedStore>,
     config: AppConfig,
-    storage_encryption_key: Option<[u8; 32]>,
 }
 
 impl EmbeddedVta {
@@ -96,12 +95,16 @@ impl EmbeddedVta {
         };
 
         let storage_encryption_key = prepare_boot(&mut config, &store, &*seed_store).await?;
+        // Sealed here, not only in the server thread, so a backup taken the
+        // moment this returns already reads through the sealed store.
+        if let Some(key) = storage_encryption_key {
+            store.seal(key, crate::hardened_bootstrap::MIGRATION_EXCLUDED_KEYSPACES)?;
+        }
         #[cfg(feature = "setup")]
         let backup = BackupHandles {
             store: store.clone(),
             seed_store: seed_store.clone(),
             config: config.clone(),
-            storage_encryption_key,
         };
 
         let shutdown = CancellationToken::new();
@@ -158,8 +161,7 @@ impl EmbeddedVta {
         let handles = &self.backup;
         let target = vta_backup::BackupTarget {
             store: &handles.store,
-            storage_key: handles.storage_encryption_key,
-            environment: if handles.storage_encryption_key.is_some() {
+            environment: if handles.store.is_sealed() {
                 BackupEnvironment::Hardened
             } else {
                 BackupEnvironment::Plain
@@ -245,9 +247,8 @@ async fn prepare_boot(
         let _ = storage_key;
     }
 
-    if !config.hardened.enabled {
-        return Ok(None);
-    }
+    // A VTA's store is always encrypted (D8).
+    config.hardened.check().map_err(AppError::Config)?;
     let boot = crate::hardened_bootstrap::load_boot_secrets(config, seed_store, store)
         .await
         .map_err(|e| AppError::Internal(format!("hardened boot: {e}")))?;

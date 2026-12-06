@@ -695,7 +695,6 @@ pub async fn build_signing_test_app_state_with_sink(
         &store,
         seed_store,
         None,
-        None,
         restart_tx,
         // `..Default::default()` rather than default-then-assign: this is the
         // same crate, so the non-exhaustive struct literal is available here
@@ -1635,7 +1634,6 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
         config: config.clone(),
         seed_store,
         store: store.clone(),
-        storage_encryption_key: None,
         did_resolver,
         status_list_resolver: None,
         secrets_resolver: transport.secrets_resolver,

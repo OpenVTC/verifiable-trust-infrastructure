@@ -247,13 +247,15 @@ async fn run(over_tsp: bool) {
         .add_did_document(&vta_did, serde_json::from_value(vta_document).unwrap())
         .await;
 
-    let hcp = HcpClient::new(HcpConfig {
-        client: ClientSecrets::Bundle(webvh_bundle(AGENT_SEED)),
-        vta_did: vta_did.clone(),
-        mediator_did: Some(mediator.clone()),
-        hub: Some(hub.clone()),
-        resolver: Some(vta_resolver),
-    })
+    let hcp = HcpClient::new(
+        HcpConfig::new(
+            ClientSecrets::Bundle(webvh_bundle(AGENT_SEED)),
+            vta_did.clone(),
+        )
+        .with_mediator_did(Some(mediator.clone()))
+        .with_hub(hub.clone())
+        .with_resolver(vta_resolver),
+    )
     .expect("the HCP client");
 
     let session = DIDCommSession::connect(&keyring, &keyring_key, &vta_did, &mediator)
@@ -334,16 +336,7 @@ async fn run(over_tsp: bool) {
     .await;
     assert!(code(&created).is_none(), "created: {created}");
     let answer = hcp
-        .query(
-            &handle,
-            QueryArgs {
-                query: "seat".into(),
-                purpose: PURPOSE.into(),
-                categories: None,
-                max_entries: None,
-                purpose_description: None,
-            },
-        )
+        .query(&handle, QueryArgs::new("seat", PURPOSE))
         .await
         .expect("the query is answered");
     assert_eq!(

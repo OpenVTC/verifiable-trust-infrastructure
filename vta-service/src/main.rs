@@ -2545,6 +2545,25 @@ async fn main() {
             init_tracing(&config);
             hardening.log("vta");
 
+            // A seed kept in the clear (the plaintext file, or inlined in
+            // config.toml) moves to a protected backend before anything opens
+            // the seed store: the store is always encrypted under a key derived
+            // from it (D7, VTI-OPR-011). Where no unattended protected backend
+            // exists the VTA stops here and names the ones to configure.
+            match vta_service::seed_move::move_cleartext_seed(&mut config).await {
+                Ok(Some(moved)) => tracing::warn!(
+                    "SECURITY: moved the master seed from {} to {}; config.toml now names \
+                     the new backend",
+                    moved.from,
+                    moved.to
+                ),
+                Ok(None) => vta_service::seed_move::remove_stale_plaintext_seed(&config).await,
+                Err(e) => {
+                    tracing::error!("{e}");
+                    std::process::exit(1);
+                }
+            }
+
             let store = store::Store::open_with(&config.store, &config.fjall)
                 .expect("failed to open store")
                 .with_layouts(crate::keyspaces::layouts::LAYOUTS);
@@ -2588,6 +2607,11 @@ async fn main() {
             // signing key from the master seed so neither secret lives in
             // config.toml or on disk.  Mirrors what `vta-enclave` does inside a
             // Nitro enclave without requiring KMS.  See `hardened_bootstrap.rs`.
+            // A VTA's store is always encrypted (D8): `enabled = false` stops here.
+            if let Err(e) = config.hardened.check() {
+                tracing::error!("{e}");
+                std::process::exit(1);
+            }
             let storage_encryption_key = if config.hardened.enabled {
                 // Gap 4: if VTA_AUTH_JWT_SIGNING_KEY is set in the environment, its
                 // value would sit in /proc/<pid>/environ visible to root even though
@@ -2820,9 +2844,8 @@ async fn run_hardened_rotate_jwt(
     let enc_key = cli_store::load_storage_key_for_cli(&config)
         .await?
         .ok_or("hardened: storage key unavailable")?;
-    let keys_ks = store
-        .keyspace(crate::keyspaces::KEYS)?
-        .with_encryption(enc_key);
+    vta_support::store_format::seal(&store, enc_key).await?;
+    let keys_ks = store.keyspace(crate::keyspaces::KEYS)?;
     // Legacy rows, if this VTA has not yet booted since the key moved.
     let bootstrap_ks = store.keyspace(crate::keyspaces::BOOTSTRAP)?;
 
@@ -2899,7 +2922,16 @@ async fn check_seal(config_path: &Option<PathBuf>) {
     // emitted instead of an opaque JSON-parse failure.
     let acl_ks = match store.keyspace(crate::keyspaces::ACL) {
         Ok(ks) => match cli_store::load_storage_key_for_cli(&config).await {
-            Ok(Some(key)) => ks.with_encryption(key),
+            Ok(Some(key)) => {
+                if vta_support::store_format::seal(&store, key).await.is_err() {
+                    return; // let the actual command surface the error
+                }
+                // Reopened: a handle opened after the seal is encrypted.
+                match store.keyspace(crate::keyspaces::ACL) {
+                    Ok(ks) => ks,
+                    Err(_) => return,
+                }
+            }
             Ok(None) => ks,
             Err(_) => return, // seed unavailable — let the actual command surface the error
         },
@@ -3101,7 +3133,10 @@ async fn auth_sign_challenge(
 
     let store = store::Store::open(&config.store)?.with_layouts(crate::keyspaces::layouts::LAYOUTS);
     let keys_ks = match cli_store::load_storage_key_for_cli(config).await {
-        Ok(Some(key)) => store.keyspace(crate::keyspaces::KEYS)?.with_encryption(key),
+        Ok(Some(key)) => {
+            vta_support::store_format::seal(&store, key).await?;
+            store.keyspace(crate::keyspaces::KEYS)?
+        }
         Ok(None) => store.keyspace(crate::keyspaces::KEYS)?,
         Err(e) => return Err(format!("hardened: {e}").into()),
     };

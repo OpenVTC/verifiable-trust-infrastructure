@@ -37,10 +37,21 @@ fn storage_key_for(env: BackupEnvironment, seed: &[u8]) -> Option<[u8; 32]> {
     }
 }
 
+/// The store as a deployment booted on `seed` sees it: the test store's
+/// database, sealed under the storage key that seed yields (a plain store is
+/// not sealed). Each call is a fresh "boot", so a restore that brings another
+/// seed is sealed under that seed's key.
 fn target_for<'a>(ts: &'a TestStore, env: BackupEnvironment, seed: &[u8]) -> BackupTarget<'a> {
+    let store = ts.store.restarted();
+    if let Some(key) = storage_key_for(env, seed) {
+        store
+            .seal(key, &[vta_keyspaces::BOOTSTRAP])
+            .expect("seal the test store");
+    }
     BackupTarget {
-        store: &ts.store,
-        storage_key: storage_key_for(env, seed),
+        // Leaked so the target can borrow it for the test's lifetime, as a
+        // booted VTA's target borrows the store it runs on.
+        store: Box::leak(Box::new(store)),
         environment: env,
     }
 }
@@ -429,11 +440,13 @@ async fn a_restore_into_a_hardened_vta_is_sealed_under_the_restored_seed() {
     let (after, config, applied) =
         restore_into(&target, BackupEnvironment::Hardened, payload, None, false).await;
 
-    assert_eq!(
-        after.storage_key,
-        storage_key_for(BackupEnvironment::Hardened, &SOURCE_SEED),
-        "the next boot derives its storage key from the restored seed"
-    );
+    after
+        .store
+        .seal(
+            storage_key_for(BackupEnvironment::Hardened, &SOURCE_SEED).unwrap(),
+            &[vta_keyspaces::BOOTSTRAP],
+        )
+        .expect("the next boot derives its storage key from the restored seed");
     let keys = after.keyspace(vta_keyspaces::KEYS).unwrap();
     assert_eq!(
         get(&keys, restore::HARDENED_JWT_KEY).await,
@@ -470,6 +483,44 @@ async fn a_restore_into_a_hardened_vta_is_sealed_under_the_restored_seed() {
     assert_eq!(
         applied.provenance.source_environment,
         Some(BackupEnvironment::Plain)
+    );
+}
+
+/// Hidden → hidden across a storage-key change: a backup of a store with
+/// hidden keys carries logical keys, and the restore writes them hidden under
+/// the key the restored seed yields — tokens and values under one key, so the
+/// next boot reads them (post-quantum-vta design note, §5.1.1).
+#[tokio::test]
+async fn a_hidden_store_round_trips_into_a_hidden_store_under_a_new_key() {
+    let source = open_test_store().await;
+    let source_key = storage_key_for(BackupEnvironment::Hardened, &SOURCE_SEED).unwrap();
+    vta_support::store_format::migrate(&source.store, source_key)
+        .await
+        .unwrap();
+    let mut config = test_app_config(source.data_dir.clone());
+    config.vta_did = Some("did:example:restored".into());
+    config.auth.jwt_signing_key = Some(BASE64.encode([0x33u8; 32]));
+    let src = target_for(&source, BackupEnvironment::Hardened, &SOURCE_SEED);
+    let src_acl = src.keyspace(vta_keyspaces::ACL).unwrap();
+    assert!(src_acl.hides_keys());
+    put(&src_acl, "acl:did:example:admin", b"{}").await;
+    let payload = export_from(&source, BackupEnvironment::Hardened, &config).await;
+
+    let target = open_test_store().await;
+    let target_key = storage_key_for(BackupEnvironment::Hardened, &TARGET_SEED).unwrap();
+    vta_support::store_format::migrate(&target.store, target_key)
+        .await
+        .unwrap();
+    let (after, _config, _) =
+        restore_into(&target, BackupEnvironment::Hardened, payload, None, false).await;
+
+    let acl = after.keyspace(vta_keyspaces::ACL).unwrap();
+    assert!(acl.hides_keys());
+    assert!(get(&acl, "acl:did:example:admin").await.is_some());
+    assert_eq!(
+        acl.prefix_keys("acl:").await.unwrap(),
+        vec![b"acl:did:example:admin".to_vec()],
+        "a scan returns logical keys"
     );
 }
 

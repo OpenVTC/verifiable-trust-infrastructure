@@ -286,9 +286,17 @@ pub struct VsockStore {
     /// cache over one handle sees writes through any other — see
     /// `super::generation`.
     writes: super::generation::Generations,
+    /// The storage key, once given (`Store::seal`); shared by every clone.
+    #[cfg(feature = "encryption")]
+    sealing: super::sealing::Sealing,
 }
 
 impl VsockStore {
+    #[cfg(feature = "encryption")]
+    pub(super) fn sealing(&self) -> &super::sealing::Sealing {
+        &self.sealing
+    }
+
     /// Connect to the parent's storage proxy.
     pub async fn connect(port: Option<u32>) -> Result<Self, AppError> {
         let port = port.unwrap_or(DEFAULT_STORAGE_PORT);
@@ -315,6 +323,8 @@ impl VsockStore {
             locks: Arc::new(KeyLocks::default()),
             caps: Arc::new(Capabilities::new(caps, REPROBE_AFTER)),
             writes: Default::default(),
+            #[cfg(feature = "encryption")]
+            sealing: Default::default(),
         })
     }
 

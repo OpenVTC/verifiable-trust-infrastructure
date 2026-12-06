@@ -2,6 +2,379 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.81.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.80.0...vti-common-v0.81.0) — 2026-12-06
+
+
+### Added
+
+- **vta**: Move a hardened VTA's store to hidden keys at boot ([#3076](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3076))
+
+* feat(vti-common): switch a store to hidden keys and migrate rows into the hidden form
+
+- **vta-keyspaces**: Declare every VTA keyspace's key layout and attach it at store open ([#3068](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3068))
+
+* feat(vti-common): attach declared key layouts by keyspace name
+
+- **vti-common**: Store key layouts, a key-hiding codec and the VAE2 envelope ([#3055](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3055))
+
+* feat(vti-common): store key layouts, a key-hiding codec and the VAE2 envelope
+
+  The machinery for hiding the VTA's store keys (post-quantum-vta design
+  note, section 5.1.1). Nothing is switched on yet: no keyspace declares a
+  layout, and nothing enables hiding.
+
+  - store::key_layout: per-keyspace key families, each a literal head
+    followed by segments that are hidden, order or literal. A hidden
+    segment becomes a 16-byte token, HMAC-SHA-384(k_idx, keyspace,
+    family, output so far, segment), chained so that equal segments under
+    different parents do not link. Order segments stay plaintext so
+    ordered scans keep working. A key that matches no family is hidden
+    whole, behind 0xFF. A scan prefix must end on a segment boundary or
+    inside an order segment. k_idx = HKDF-SHA-384(storage key,
+    "vti-store-key-index/v1").
+  - encryption: VAE2 = nonce || AES-256-GCM(len || logical key || value)
+    with AAD = keyspace || on-disk key. A hiding keyspace reads only VAE2,
+    so there is no downgrade path.
+  - store::codec: every local read and write now goes through one codec,
+    which maps logical keys and values to disk in three modes: plain,
+    encrypted (VAE1) and hiding (tokenised keys, VAE2). Scans give callers
+    back logical keys, so the store API does not change.
+  - with_layout attaches a keyspace's layout. In debug builds every key
+    written and every scan prefix is then checked against it: the census.
+    with_key_hiding turns hiding on. It needs an encryption key and a
+    layout, and is refused on a vsock (TEE) handle (D10).
+
+
+
+### Changed
+
+- **vta**: Backup, restore and AppState stop carrying the storage key ([#3087](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3087))
+
+Second step of "only the store holds the storage key" (post-quantum-vta
+  design note §5.8.2).
+
+  - `vta_backup::BackupTarget` loses `storage_key`: a target's store is
+    sealed under the deployment's key, so its handles come out encrypted and
+    the key never passes through the crate. A restore applied at boot seals
+    the store first (`restore::apply_pending_restore`); the embedded VTA
+    seals right after its boot preparation, so an export cannot race the
+    server thread.
+  - `AppState.storage_encryption_key` and `VtaState.storage_encryption_key`
+    are removed; `BackupAccess` reads the environment off the store.
+  - Keys derived from the storage key come from the store for one named
+    purpose (`Store::derived_key(KeyPurpose::…)`): the persona correlation
+    key and the TEE integrity-manifest MAC key, each derived exactly as
+    before, so existing indexes and manifests verify unchanged.
+  - `Store::unsealed_keyspace` is the one way to reach rows whatever key wrote
+    them, for store maintenance only: a restore's wipe, and its reconcile of
+    `internal_keys` rows a previous key sealed.
+
+- **vta**: The store holds the storage key and opens encrypted keyspaces ([#3086](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3086))
+
+* refactor(vta): the store holds the storage key and opens encrypted keyspaces
+
+  First step of "only the store holds the storage key" (post-quantum-vta
+  design note §5.8.2). `Store::seal(key, bare)` gives a store its storage
+  key once; from then on `Store::keyspace` hands out handles already
+  encrypted under it, except the keyspaces declared bare (`bootstrap`), and
+  every clone of the store shares it. Sealing again with the same key is a
+  no-op; with a different one it is refused.
+
+  The VTA seals its store at the top of `server::run_with`, so the runtime's
+  keyspace handles — 64 sites in server.rs and the TSP relationship store in
+  the messaging collector — no longer receive the key at all.
+
+  Giving a hiding handle the key a second time used to clear its pending
+  hiding flag and fall back to keys in clear; the codec now keeps hiding on
+  across a re-key, deriving the index key from the new key. Reachable only
+  once a sealed store's handle is given the key again, as a backup does.
+
+  Backup/restore, the offline CLI store, setup and the TEE paths still pass
+  the key and move in later steps, with the census that pins the result.
+
+- **vta-service**: Page listings by storage order, scan key records by family ([#3043](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3043))
+
+Prerequisites for hiding store keys (post-quantum-vta design note,
+  section 5.1.1). A store that tokenises its keys segment by segment can
+  scan only on a declared segment boundary, and it orders rows by token.
+
+  - The did:key engine scanned the "key:did:key:" prefix, which ends
+    inside a key id. It now scans the "key:" family and filters on the
+    logical key before parsing.
+  - keys/list and vault paging compared key ids against the cursor, which
+    assumed storage order is id order. Both now resume after the cursor's
+    row in whatever order the store keeps. keys/list/0.2 promises only
+    "the custodian's own order". A row whose record names another id is
+    skipped, since resuming after it would land somewhere else. The #2627
+    range read is unchanged.
+
+  Issued-credential listing already sorts in memory, and the HCP audit
+  index orders by its time and event id, so neither changes.
+
+
+
+### Security
+
+- Close remaining low findings in wipe, vault retry, room head, auth challenge and counters (SEC-4254) ([#3080](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3080))
+
+- VTI-B029: memory wipe re-lists after each delete pass (at most 4 passes)
+    and fails naming the survivors if the context is still not empty.
+  - VTI-B062: vault/upsert/0.4 is classified Keyed, not RetrySafe, so it is
+    never blind-resent after a lost reply and is deduped on the idempotency key.
+  - VTI-B158: the room head scan is validated against the head row (the
+    room's sequence lock) and rescanned if a write landed during it.
+  - VTI-B142: the unenrolled-challenge warning is bounded by a process-wide
+    windowed budget, with a summary line per window.
+  - VTI-B143: unenrolled subjects take the per-DID cap lock, make the same
+    pending-challenge read and an empty take_session claim, so both paths do
+    equivalent store work. Nothing is persisted.
+  - VTI-B191: counter allocation locks per counter key (weak-reference map)
+    instead of one process-wide mutex, with concurrency tests.
+  - cnm-cli: the config-session warning prints sessions_path(), which fixes
+    the dead-code clippy failure and the wrong path on macOS.
+
+- Close check-then-act races with atomic store writes (SEC-4254) ([#3074](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3074))
+
+Replace read-then-write sequences with the store's existing atomic
+  primitives (insert_if_absent, move_if_unchanged, conditional batches) or,
+  where none fits, a per-key serialisation, and add concurrency tests that
+  race the operations.
+
+  - VTI-B083: internal key create. vta-keys `internal::generate` stores the
+    secret with insert_raw_if_absent; the KeyRecord write is insert_if_absent.
+    Concurrent creates of one id no longer overwrite the winner's secret.
+  - VTI-B098: acl/swap-key checks newSubject against the verified holder
+    inside the operation (new `swap_acl_to`) before anything is written, and
+    the rotation is one move_acl_entry_if_unchanged instead of store+delete.
+  - VTI-B173: acl create is one conditional batch: subject absent and the
+    granter's own row unchanged since its authority was checked.
+  - VTI-B064: the SDK's file session backend replaces sessions.json by
+    temp file + fsync + rename under an exclusive lock file, and refuses to
+    overwrite a file that does not parse.
+  - VTI-B125: member departure re-checks "nothing left to remove" under the
+    executor's lock, so a racing second removal is notFound rather than a
+    second departure, audit row and notice.
+  - VTI-B132 (and B183): join submit is serialised per applicant from the
+    open-request check to the store, so one applicant cannot hold two open
+    requests.
+  - VTI-B147: every write of a room row is a compare-and-set (update_room),
+    so an epoch prune and a record write cannot roll back each other's
+    next_version / epoch_floor; advance_epoch is atomic too, and
+    create_room uses insert_if_absent.
+  - VTI-B155: put_record and curate_record make the record write
+    conditional on the row they checked, so expected_version / create-only
+    hold without relying on the caller's lock.
+  - VTI-B091: room anchor publish pins expected_version_id to the log head
+    its witness check read.
+
+- **vta**: Close consent, issuance-list and role-default authorization gaps (SEC-4254) ([#3072](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3072))
+- **secrets**: Refuse argv keys and cleartext seed backends (SEC-4254) ([#3071](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3071))
+
+Secrets at rest and key handling batch (VTI-B008, B011, B016, B019, B023,
+  B039, B040, B067, B159, B169, B184).
+
+  - vta-mcp / vtc-mcp refuse key material on argv (--agent-key, --holder-key,
+    --hcp-client-key, inline --agent-secrets / --hcp-client-secrets JSON) and
+    name the env var or file path to use instead.
+  - A hardened VTA refuses to set up or start over a plaintext or config-seed
+    master seed; VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND=1 is the dev opt-in.
+  - Non-interactive hardened setup mints a random storage_key_salt when omitted.
+  - The VTC no longer falls back to a plaintext secret file implicitly; set
+    backend = "plaintext" explicitly.
+  - room-host needs --secrets, or --allow-plaintext-identity, when it holds an
+    identity; the mirror config is refused unless owner-only
+    (vti_common::secure_file::ensure_file_owner_only).
+  - The SDK file session backend re-hardens sessions.json before reading it and
+    refuses one it cannot make owner-only.
+  - The seed cache wipes an expired seed at expiry, not at the next read.
+  - .gitignore excepts only /deploy/nitro/config.toml, not deploy/**.
+
+- Opaque internal errors with correlation ids, uniform not-found answers, capped listings (SEC-4254) ([#3069](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3069))
+
+Fixes a batch of Low findings from the SEC-4254 review. Each falls under one of
+  two themes.
+
+  Errors and existence oracles
+  - Every routed `internalError` passes through one funnel
+    (vti-trust-task-server `reject_with`). The cause a handler wrote is logged
+    under the error document's id. The wire carries the opaque sentence plus
+    "(correlation id urn:uuid:...)" (B113 and every hand-built reason like it).
+  - REST: `AppError`'s internal-fault variants (Internal, Config, Io, Store,
+    Serialization, SecretStore, Secrets, Vsock) answer 500 with
+    `{"error": "internal error (correlation id ...)", "correlationId": ...}`.
+    The cause is logged under the same id.
+  - The rooms signing and oracle paths keep source chains, serde errors and
+    host-chosen reply types in the log, not the message (B094, B095, B176).
+  - A body-parse refusal keeps the parser's verdict, which keyring VTI-09
+    requires. It drops the line and column, is capped at 160 chars, escapes
+    control characters and carries a correlation id (B103).
+  - webvh: "absent" and "in a context you cannot reach" now give the same 404
+    message, and that message names no context (B114, plus the agent-name
+    lookup).
+  - keys show, rename, revoke and set-exportable use
+    `load_record_in_caller_scope`, so absent and out-of-scope keys get the same
+    answer. The internal-key refusal comes after the scope check (B085).
+  - persona/claim-types/list sends its operator report (rejected rows, file
+    error) to super-admins only. The file error no longer names a path (B106).
+  - Reflected peer text is bounded and control-escaped with the new
+    `vti_common::error::quote_untrusted`. This covers webvh library rejections
+    (B081) and vault format tags (B116).
+
+  Caps
+  - `vti_common::pagination::clamp_limit` (default and max, saturating).
+    keys/list clamps to 200 instead of accepting a `u64::MAX` limit (B082).
+  - rooms/epoch/chain applies `fromEpoch` and `limit` in a descending store
+    scan. An absent limit means 500, the schema maximum (B149, B193).
+  - vtc/rooms/list pages by keyset in the store
+    (`vti_rooms::storage::list_rooms_page`) instead of loading and sorting
+    every room per call. The cursor is now `k<base64url room id>`, and an old
+    offset cursor is refused as foreign (B157, B199).
+  - A presentation may carry at most 16 witness statements, because each one
+    scans every relationship (B128, which also bounds B129).
+
+- Sanitize untrusted text before printing or logging (SEC-4254) ([#3064](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3064))
+
+Add one shared helper, vta_sdk::untrusted_text::sanitize_display (and
+  sanitize_display_bounded / is_unsafe_display_char): escapes control
+  characters (C0, DEL, C1, so ANSI CSI/OSC and CR/LF) and Unicode format
+  characters (bidi overrides and isolates, zero-width) visibly, and bounds
+  the length with a marker naming what was dropped. It lives in vta-sdk so
+  the SDK, vti-common, the CLIs, vta-service and vta-mobile-core all reach it.
+
+  Applied at every print and tracing field the report flagged:
+  - VTI-B012 cnm backup import/export: envelope fields, VTC message and
+    keyspace counts (counts list capped at 64 lines).
+  - VTI-B030 pnm memory recall/plant output.
+  - VTI-B032 consent approval prompt (approver set, fallback digest).
+  - VTI-B054 trust-task error message bounded and escaped on parse.
+  - VTI-B043 consent display_hint escaped and bounded in the mobile core.
+  - VTI-B074 device rename log; a heartbeat display name carrying control or
+    format characters is now ignored like any other malformed name.
+  - VTI-B100 consent.revoke / consent.approver-set audit detail recorded as a
+    JSON object instead of key=value text a value could extend.
+  - VTI-B144 unauthenticated DID in the auth-challenge warning (128 chars).
+  - VTI-B178 approver VIDs with whitespace or control characters are refused
+    at approver-set; consent and step-up push logs escape approver/mediator.
+  - VTI-B017 enclave-proxy escapes and bounds enclave log lines before
+    printing them on the parent (local mirror: the crate is standalone).
+  cnm's terminal_safe now uses the shared character predicate.
+
+  Plaintext hops to DID- or operator-named hosts:
+  - VTI-B018 pnm refuses a ws:// resolver URL to a non-loopback host, at
+    `pnm config resolver-url` and when loading a hand-edited config.
+  - VTI-B163 enclave-proxy refuses a ws:// or http:// mediator endpoint from
+    a DID document unless the host is loopback.
+
+- **vta-sdk**: Accept only the cryptosuites VTI verifies policy for ([#3065](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3065))
+
+Data Integrity verification across the workspace now restricts the proof cryptosuite to the JCS suites (eddsa-jcs-2022, ecdsa-jcs-2019, mldsa44-jcs-2024), listed once in vta_sdk::data_integrity_suites. Proofs in other suites, including RDFC-canonicalized ones, no longer verify. The vault records a received DI credential's format from its verified proof suites.
+
+- **vti-common**: Wipe the audit HMAC key when an AuditKey is dropped ([#3062](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3062))
+
+AuditKey holds the 32-byte HMAC key that hashes audit actors. Copies of it
+  live in the store's decoded row, the key store's cache and every clone
+  handed to a hasher, and each copy was left in freed memory. AuditKey now
+  zeroizes its key on drop (post-quantum-vta design note, section 5.8.5).
+
+- **vta-service**: Replacing a UV key needs the current key's approval (SEC-4254) ([#3059](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3059))
+
+The UV key is the second factor for signing a grant. The transport key that
+  authenticates `device/heartbeat` is the first. Until now a heartbeat could
+  replace a `hardwareKey`, `prfSealedKey`, `webauthn` or `remoteApprover` UV
+  key with the transport key alone. Whoever held a copied browser profile
+  could swap the second factor for one they controlled and then have grants
+  signed for the member. Only `vtaPin` required the current factor.
+
+  A heartbeat that replaces a UV key of any kind, with a key of any kind, must
+  now carry the current key's approval under
+  `ext["org.openvtc.uv-key-change"]`. Enrolling where there is no UV key needs
+  nothing extra.
+
+  - `vtaPin`: `{ pinProof }`, as before.
+  - `hardwareKey`, `prfSealedKey`: `{ decision }`, a `task-consent/decision/0.2`
+    signed by the current key.
+  - `webauthn`: `{ decision }` signed by the transport key, with a
+    user-verified assertion from the enrolled passkey as evidence.
+  - `remoteApprover`: `{ decision }` signed by the enrolled approver's
+    `did:key`, or `{ "remote": true }` to have the VTA ask the phone.
+
+  The decision is addressed to this VTA, has `issuedAt` within five minutes,
+  and approves `payloadDigest == challenge ==` SHA-256 over
+  `org.openvtc.uv-key-change/v1|` followed by the JCS form of the new
+  enrolment exactly as sent. The domain prefix means no grant decision can
+  authorise a key change. A decision's `id` is spent when it authorises a
+  change, so it is single use. Refusals ride `details.code`:
+  `device:uvKeyChangeProofRequired` / `device:uvKeyChangeProofInvalid`. Every
+  replacement and every refused replacement writes a `device.uv-key.replace`
+  audit row and logs at `warn` with `security_alert = true`.
+
+  Remote flow (`operations::uv_key_change`): a browser cannot sign as its
+  phone, so it sends `{ "remote": true }`. The VTA raises a task-consent
+  request bound to the enrolled approver, with one `uvKeyChange` effect
+  showing `before` and `after`. It answers `device:uvKeyChangePending` with
+  the match code and `expiresAt` (180 s). The browser polls with the same
+  heartbeat. When the phone's ordinary decision arrives, the next poll takes
+  it, verifies it exactly as an inline decision is verified, and applies the
+  change. Further refusal codes: `uvKeyChangeDeclined`, `uvKeyChangeExpired`,
+  `uvKeyChangeTooMany` (two in flight per device) and `uvKeyChangeBusy`.
+
+- **trust-task-server**: Refuse unusable document ids and store keys (SEC-4254) ([#3046](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3046))
+
+One Trust Task with `"id": ""` could take a node down for good. The
+  duplicate-id record (VTI-OPS-025) keys a store row by the document's `id`,
+  and `lsm-tree` under fjall asserts that a key is non-empty and at most
+  65,535 bytes. A key outside those bounds panicked inside the store, the
+  panic poisoned the database for every later request, and the failed write
+  was replayed at startup, so the node did not come back either.
+
+  What changes:
+
+  - The spine refuses a document whose `id` is not a usable identifier as
+    `malformedRequest`, right after parsing, on every path (signed or not),
+    before anything keys a record by it or echoes it as a `threadId`. A usable
+    id is 1 to 256 bytes of printable ASCII with no whitespace
+    (`vti_common::trust_task::acceptance::is_acceptable_document_id`), which
+    holds every form Trust Tasks SPEC 4.2.1 names: UUIDs, URNs, DID URLs and
+    content addresses. `StoreAcceptedIds` and `InMemoryAcceptedIds` apply the
+    same check, as the new `AcceptedIdsError::InvalidId`.
+  - `vti_common::store` refuses an empty key or one longer than
+    `MAX_KEY_LEN` (65,535 bytes) as `AppError::Validation` on every key-taking
+    `KeyspaceHandle` / `LocalKeyspaceHandle` method and in `Batch::validate`,
+    before the key reaches fjall or the vsock proxy (`store::check_key`).
+    Prefixes and range bounds are not keys and are not checked.
+  - The Nitro enclave proxy checks keys again on its side of vsock, so the
+    parent's store does not depend on the enclave's framing to stay alive.
+  - `vti_trust_task_server::http::routes` now holds `POST /v1/trust-tasks` to
+    a request rate across all callers: by default 200 requests a second, bursts
+    of 400 (`RequestLimit::DEFAULT`). It refuses the excess before reading the
+    body, as a retryable `unavailable` with `Retry-After`. A service changes or
+    disables it with `TrustTaskService::request_limit`. It is a backstop
+    against floods, not a fairness policy. The new `BudgetCharge::charge_unsigned`
+    lets a service charge unsigned documents to its operation budget
+    (VTI-TRN-029). Its default admits everything, as before.
+
+- **vti-common**: HS384 session tokens, with an EdDSA upgrade window ([#3041](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3041))
+
+Access tokens move from EdDSA (Ed25519) to HS384: an HMAC-SHA-384 under
+  a 48-byte key derived by HKDF-SHA-384 (info "vti-session-token/hs384/v1")
+  from the existing 32-byte session secret. Only the issuing service ever
+  verifies its own tokens, so a MAC is enough. Unlike the Ed25519 signature
+  it does not fall to a quantum-capable forger, and it is cheaper to verify
+  (post-quantum-vta design note, section 5.2).
+
+  The stored secret, its backups and the TEE JWT key fingerprint are
+  unchanged, because the MAC key is derived rather than stored.
+
+  Decode selects a fixed (key, algorithm) pair from the untrusted header,
+  and each pair validates only its own algorithm. HS256/HS512 under the
+  same key, alg=none and anything else are refused.
+
+  Tokens from the previous version stay valid during the upgrade. An EdDSA
+  token is accepted for 24 hours after process start, and only if it was
+  issued before start and expires inside that window.
+
+
+
 ## [0.80.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.79.0...vti-common-v0.80.0) — 2026-12-05
 
 

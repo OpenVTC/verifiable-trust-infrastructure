@@ -11,6 +11,19 @@ use vti_common::store::Store;
 
 const GATEWAY: &str = "did:key:z6MkgAnvkP45uNxwCKeNdt6wrYkEjpYX4f7Nrd8MQqFL8Fbn";
 
+/// The test VTA's seed, inlined (`[secrets] seed`): a VTA's store is always
+/// encrypted (D8), so the offline CLI derives its storage key from this.
+const SEED: [u8; 64] = [0x42; 64];
+
+fn seed_hex() -> String {
+    SEED.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The storage key the `vta` binary derives from [`SEED`] (default salt).
+fn storage_key() -> [u8; 32] {
+    *vta_service::hardened_bootstrap::derive_storage_key(&SEED, "vta-storage-v1")
+}
+
 fn write_config(dir: &Path) -> std::path::PathBuf {
     let data_dir = dir.join("data");
     std::fs::create_dir_all(&data_dir).expect("data dir");
@@ -28,8 +41,12 @@ data_dir = "{}"
 
 [auth]
 jwt_signing_key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[secrets]
+seed = "{}"
 "#,
-            data_dir.display()
+            data_dir.display(),
+            seed_hex()
         ),
     )
     .expect("write config");
@@ -55,7 +72,10 @@ async fn audit_rows(dir: &Path) -> Vec<(String, String, String, String, String)>
     })
     .expect("open store")
     .with_layouts(vta_service::keyspaces::layouts::LAYOUTS);
-    let ks = store.keyspace(vta_keyspaces::AUDIT).expect("audit ks");
+    let ks = store
+        .keyspace(vta_keyspaces::AUDIT)
+        .expect("audit ks")
+        .with_encryption(storage_key());
     let mut rows = Vec::new();
     for (key, value) in ks.prefix_iter_raw("log:").await.expect("scan") {
         if String::from_utf8_lossy(&key).contains("chain") {
@@ -129,7 +149,10 @@ async fn assert_chain_verifies(dir: &Path) {
     })
     .expect("open store")
     .with_layouts(vta_service::keyspaces::layouts::LAYOUTS);
-    let ks = store.keyspace(vta_keyspaces::AUDIT).expect("audit ks");
+    let ks = store
+        .keyspace(vta_keyspaces::AUDIT)
+        .expect("audit ks")
+        .with_encryption(storage_key());
     let report = vta_service::operations::audit::verify_audit_chain(&ks)
         .await
         .expect("verify");

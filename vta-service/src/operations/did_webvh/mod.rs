@@ -28,7 +28,9 @@ pub(crate) use host::{
 pub(crate) use concurrency::{RaceDetected, RecordSnapshot};
 
 pub use document::{build_did_document, build_vta_did_document_with_sealed_transfer};
-pub(crate) use document::{build_did_document_with_options, with_tsp_service};
+pub(crate) use document::{
+    build_did_document_with_options, check_caller_services, with_tsp_service,
+};
 pub use lifecycle::{get_did_webvh, list_dids_webvh};
 pub use realign::{RealignDidKeysResultBody, RealignedKey, realign_did_key_records};
 pub use register_server::{

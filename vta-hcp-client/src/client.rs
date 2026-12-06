@@ -1,0 +1,1435 @@
+//! The client: grant handles, the token behind each, and every operation under
+//! one.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value, json};
+use tokio::sync::{Mutex, OnceCell};
+use vta_sdk::trust_task_proof::TrustTaskVmResolver;
+use vta_sdk::trust_task_sign::HolderKey;
+
+use crate::config::HcpConfig;
+use crate::error::{EndReason, HcpError, Operation};
+use crate::observe::HcpEvent;
+use crate::token::{Token, scrub, scrub_text};
+use crate::uris::{
+    ENTRIES_GET, ENTRIES_REVISE, ENTRIES_WITHDRAW, GRANTS_READ_OWN, GRANTS_RELINQUISH, QUERY,
+    RENEW, REQUEST, REVOKED, SHARES_REPORT,
+};
+use crate::wire::HcpWire;
+
+/// Every `trust-task-error` version; the next step is read by
+/// [`vta_sdk::next_step::NextStep`], the reader `vta-sdk`'s own clients use.
+const ERROR: &str = vta_sdk::inbound::TRUST_TASK_ERROR_PREFIX;
+/// `retryAfter` when a next step names none.
+const DEFAULT_RETRY_AFTER_SECS: u64 = 30;
+/// A persistent grant's token is renewed when it has less than this left, so a
+/// query never leaves with a token about to lapse.
+const RENEW_MARGIN: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
+/// How long the notice listener waits for one push before checking whether it
+/// should stop.
+const LISTEN_SECS: u64 = 20;
+
+// ─── What a host sees ─────────────────────────────────────────────────────
+
+/// Where a grant handle stands. Never carries its token.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum GrantStatus {
+    /// Held while the person decides; may be resubmitted after `retry_after`.
+    Pending {
+        /// The handle.
+        handle: String,
+        /// The request's thread, which every resubmission carries.
+        thread_id: String,
+        /// How long before it may be resubmitted.
+        retry_after: Duration,
+    },
+    /// Approved: the grant is held.
+    Granted(GrantInfo),
+    /// Over: refused, declined, revoked or relinquished. Its token is gone.
+    Ended {
+        /// The handle.
+        handle: String,
+        /// The grant's id, when one was issued.
+        grant_id: Option<String>,
+        /// Why.
+        reason: EndReason,
+    },
+}
+
+impl GrantStatus {
+    /// The handle.
+    pub fn handle(&self) -> &str {
+        match self {
+            Self::Pending { handle, .. } | Self::Ended { handle, .. } => handle,
+            Self::Granted(info) => &info.handle,
+        }
+    }
+}
+
+/// A grant this client holds, as the VTA described it: what a host needs to
+/// bind it to its own records (the grant's id and the request's thread) and to
+/// choose a grant for a query ([`GrantInfo::covers`]). Never its token.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct GrantInfo {
+    /// The handle.
+    pub handle: String,
+    /// The thread the request was made on.
+    pub thread_id: String,
+    /// The grant as the VTA answered it (`hcp/grants/request`'s `grant`).
+    pub grant: Value,
+    /// The person elected persistence: the token is renewed when it runs out.
+    pub persistent: bool,
+    /// When the current token runs out (RFC 3339).
+    pub token_expires_at: String,
+}
+
+impl GrantInfo {
+    /// The grant's id.
+    pub fn grant_id(&self) -> Option<&str> {
+        self.grant.get("grantId").and_then(Value::as_str)
+    }
+
+    /// Whether the token has run out with no renewal to come: a temporary
+    /// grant past its `tokenExpiresAt`. A persistent grant's token is renewed
+    /// on its next use, so it never counts as expired.
+    pub fn token_expired(&self) -> bool {
+        !self.persistent
+            && chrono::DateTime::parse_from_rfc3339(&self.token_expires_at)
+                .is_ok_and(|t| t <= chrono::Utc::now())
+    }
+
+    /// Whether one of the grant's access details permits `action` on every one
+    /// of `categories` for the purpose `purpose`. Exact matches only: the VTA
+    /// is the authority, and a query it refuses is refused there.
+    pub fn covers(&self, action: &str, categories: &[&str], purpose: &str) -> bool {
+        let strs = |v: &Value, key: &str| -> Vec<String> {
+            v.get(key)
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        self.grant
+            .get("access")
+            .and_then(Value::as_array)
+            .is_some_and(|access| {
+                access.iter().any(|detail| {
+                    let actions = strs(detail, "actions");
+                    let granted = strs(detail, "categories");
+                    let purposes = detail.get("purposes").and_then(Value::as_array);
+                    actions.iter().any(|a| a == action)
+                        && categories.iter().all(|c| granted.iter().any(|g| g == c))
+                        && purposes.is_some_and(|ps| {
+                            ps.iter()
+                                .any(|p| p.get("code").and_then(Value::as_str) == Some(purpose))
+                        })
+                })
+            })
+    }
+}
+
+/// What the VTA answered under a grant, scrubbed of the token.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Answer {
+    /// The handle it was asked under.
+    pub handle: String,
+    /// The response payload, every `accessToken` member and every string
+    /// quoting the token removed.
+    pub payload: Value,
+}
+
+/// The query asked under a grant.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct QueryArgs {
+    /// What the agent wants to know, in the person's terms.
+    pub query: String,
+    /// The purpose IRI, one the grant names.
+    pub purpose: String,
+    /// Narrow to these categories (each within the grant).
+    pub categories: Option<Vec<String>>,
+    /// At most this many entries (the VTA caps it).
+    pub max_entries: Option<u64>,
+    /// A human-readable account of the purpose.
+    pub purpose_description: Option<String>,
+}
+
+impl QueryArgs {
+    /// Ask `query` for `purpose`.
+    pub fn new(query: impl Into<String>, purpose: impl Into<String>) -> Self {
+        Self {
+            query: query.into(),
+            purpose: purpose.into(),
+            categories: None,
+            max_entries: None,
+            purpose_description: None,
+        }
+    }
+}
+
+// ─── State ────────────────────────────────────────────────────────────────
+
+/// One grant handle.
+enum Slot {
+    /// Held while the person decides: resubmit `payload` on `thread`, not
+    /// before `retry_at`.
+    Pending {
+        thread: String,
+        payload: Value,
+        retry_at: Instant,
+    },
+    /// Approved: the grant as the VTA described it and its token.
+    Granted {
+        thread: String,
+        grant: Value,
+        token: Token,
+        token_expires_at: String,
+        /// The person elected persistence: the token is renewed, not lost,
+        /// when it runs out.
+        persistent: bool,
+    },
+    /// Over. Its token is gone.
+    Ended {
+        grant_id: Option<String>,
+        reason: EndReason,
+    },
+}
+
+impl Slot {
+    fn thread(&self) -> Option<&str> {
+        match self {
+            Self::Pending { thread, .. } | Self::Granted { thread, .. } => Some(thread),
+            Self::Ended { .. } => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    slots: HashMap<String, Slot>,
+    /// Every thread a request has gone out on, ended or not. A thread is
+    /// reserved here, under the lock, before its request is sent, so two
+    /// calls cannot share one and an ended thread is never used again.
+    threads: std::collections::HashSet<String>,
+    /// The grants a verified notice revoked. A grant answer naming one, even
+    /// one that arrives after the notice, is refused and its token never used.
+    revoked: std::collections::HashSet<String>,
+}
+
+/// What the VTA answered.
+enum Reply {
+    /// The request is held: try again after this many seconds.
+    Held { retry_after: u64 },
+    /// A `#response`: its payload.
+    Response(Value),
+    /// A `trust-task-error`: its code and message.
+    Refused { code: String, message: String },
+}
+
+/// The token to present under a handle, and the grant it is for.
+struct Presented {
+    token: Token,
+    grant_id: Option<String>,
+}
+
+// ─── The client ───────────────────────────────────────────────────────────
+
+/// The HCP Context Client. One per identity per process: the mediator permits
+/// one socket per DID, so two clients for one identity duel.
+pub struct HcpClient {
+    did: String,
+    vta_did: String,
+    key: HolderKey,
+    config: HcpConfig,
+    wire: OnceCell<Arc<dyn HcpWire>>,
+    resolver: OnceCell<TrustTaskVmResolver>,
+    state: Mutex<State>,
+    stopping: AtomicBool,
+}
+
+impl HcpClient {
+    /// A client that connects on first use (or on [`connect`](Self::connect)).
+    pub fn new(config: HcpConfig) -> Result<Arc<Self>, HcpError> {
+        let key = config.client.holder_key()?;
+        Ok(Arc::new(Self {
+            did: config.client.did().to_string(),
+            vta_did: config.vta_did.clone(),
+            key,
+            config,
+            wire: OnceCell::new(),
+            resolver: OnceCell::new(),
+            state: Mutex::default(),
+            stopping: AtomicBool::new(false),
+        }))
+    }
+
+    /// A client on a wire that is already open, for tests of a host built on
+    /// this crate. Notices are verified with a `did:key`-only resolver.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_wire(config: HcpConfig, wire: Arc<dyn HcpWire>) -> Result<Arc<Self>, HcpError> {
+        let key = config.client.holder_key()?;
+        Ok(Arc::new(Self {
+            did: config.client.did().to_string(),
+            vta_did: config.vta_did.clone(),
+            key,
+            config,
+            wire: OnceCell::new_with(Some(wire)),
+            resolver: OnceCell::new_with(Some(TrustTaskVmResolver::did_key_only())),
+            state: Mutex::default(),
+            stopping: AtomicBool::new(false),
+        }))
+    }
+
+    /// Let a held request be resubmitted now, whatever its `retryAfter`, for
+    /// tests that cannot wait the VTA's hint out.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn ready_now(&self, handle: &str) {
+        if let Some(Slot::Pending { retry_at, .. }) = self.state.lock().await.slots.get_mut(handle)
+        {
+            *retry_at = Instant::now();
+        }
+    }
+
+    /// The client's DID.
+    pub fn did(&self) -> &str {
+        &self.did
+    }
+
+    /// The VTA's DID.
+    pub fn vta_did(&self) -> &str {
+        &self.vta_did
+    }
+
+    /// The transport the documents go over (`tsp`, `didcomm`), once connected.
+    pub fn transport(&self) -> Option<&'static str> {
+        self.wire.get().map(|w| w.transport())
+    }
+
+    /// Connect now rather than on first use, and start listening for the
+    /// notices the VTA pushes. Idempotent.
+    pub async fn connect(self: &Arc<Self>) -> Result<(), HcpError> {
+        self.wire().await.map(drop)
+    }
+
+    /// Close the connection and stop listening for notices.
+    pub async fn shutdown(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        if let Some(wire) = self.wire.get() {
+            wire.shutdown().await;
+        }
+    }
+
+    fn emit(&self, event: HcpEvent) {
+        if let Some(observer) = &self.config.observer {
+            observer.on_event(&event);
+        }
+    }
+
+    /// The open wire, connecting (and starting the notice listener) on first use.
+    async fn wire(self: &Arc<Self>) -> Result<Arc<dyn HcpWire>, HcpError> {
+        let wire = self
+            .wire
+            .get_or_try_init(|| async {
+                let wire = self.config.connect().await?;
+                spawn_notice_listener(Arc::downgrade(self), wire.clone());
+                Ok::<_, vta_sdk::error::VtaError>(wire)
+            })
+            .await
+            .map_err(HcpError::Connect)?;
+        Ok(wire.clone())
+    }
+
+    async fn resolver(&self) -> &TrustTaskVmResolver {
+        self.resolver
+            .get_or_init(|| async {
+                // The host's resolver when it gave one, as for the VTA's own
+                // document; the environment's otherwise.
+                let resolver = match &self.config.resolver {
+                    Some(r) => Some(r.clone()),
+                    None => vta_sdk::resolver::shared_did_resolver_from_env().await.ok(),
+                };
+                TrustTaskVmResolver::from_optional(resolver)
+            })
+            .await
+    }
+
+    /// A signed `type_uri` document from this client to the VTA.
+    async fn document(
+        &self,
+        type_uri: &str,
+        payload: Value,
+        thread: Option<&str>,
+    ) -> Result<Value, HcpError> {
+        let mut doc = json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": type_uri,
+            "issuer": self.did,
+            "recipient": self.vta_did,
+            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "payload": payload,
+        });
+        if let Some(thread) = thread {
+            doc["threadId"] = json!(thread);
+        }
+        let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(doc)
+            .map_err(|e| HcpError::Internal(format!("building the document: {e}")))?;
+        vta_sdk::trust_task_sign::sign_in_place_with(&mut typed, &self.key)
+            .await
+            .map_err(|e| HcpError::Internal(format!("signing the document: {e}")))?;
+        serde_json::to_value(&typed)
+            .map_err(|e| HcpError::Internal(format!("serialising the document: {e}")))
+    }
+
+    /// Sign and send one request; read the VTA's answer. A transport failure
+    /// is returned, never resent: retry has one owner, and it is not here.
+    async fn send(
+        self: &Arc<Self>,
+        type_uri: &str,
+        payload: Value,
+        thread: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<Reply, HcpError> {
+        let doc = self.document(type_uri, payload, thread).await?;
+        // SPEC §4.9: the answer names the thread it was sent on, or this
+        // document's id when it starts one.
+        let expected_thread = match thread {
+            Some(t) => t.to_string(),
+            None => doc
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        };
+        let wire = self.wire().await?;
+        let reply = wire
+            .exchange(doc)
+            .await
+            // A transport error can quote what was sent; never let it carry the token.
+            .map_err(|e| HcpError::NoAnswer(scrub_text(&e.to_string(), token)))?;
+        self.read_reply(&reply, type_uri, &expected_thread)
+    }
+
+    /// Classify a reply to a request of `request_type`: held, answered or
+    /// refused. A reply from anyone but the VTA is not one.
+    ///
+    /// A next step is read by `vta-sdk`'s [`NextStep`](vta_sdk::next_step::NextStep):
+    /// `retryAfter` only from the `expects` entry naming this request and only
+    /// within the hint's definition (1–3600 seconds), and a next step that does
+    /// not ask for this request to be resubmitted is not a hold to follow.
+    fn read_reply(
+        &self,
+        reply: &Value,
+        request_type: &str,
+        expected_thread: &str,
+    ) -> Result<Reply, HcpError> {
+        // The reply is bound here, not by the transport: on the TSP leg the SDK
+        // pairs a frame with its waiter by thread alone, so a frame from anyone
+        // who knows the thread would otherwise be read as the VTA's answer.
+        match reply.get("issuer").and_then(Value::as_str) {
+            Some(issuer) if issuer == self.vta_did => {}
+            Some(issuer) => {
+                return Err(HcpError::UnexpectedReply(format!(
+                    "a reply came from {issuer}, not the VTA"
+                )));
+            }
+            None => {
+                return Err(HcpError::UnexpectedReply(
+                    "a reply named no issuer".to_string(),
+                ));
+            }
+        }
+        if expected_thread.is_empty()
+            || reply.get("threadId").and_then(Value::as_str) != Some(expected_thread)
+        {
+            return Err(HcpError::UnexpectedReply(
+                "a reply did not answer the request's thread".to_string(),
+            ));
+        }
+        let typ = reply.get("type").and_then(Value::as_str).unwrap_or("");
+        let response_type = format!("{request_type}#response");
+        if typ != response_type
+            && !typ.starts_with(ERROR)
+            && !vta_sdk::next_step::NextStep::is_next_step(reply)
+        {
+            return Err(HcpError::UnexpectedReply(format!(
+                "the VTA answered with an unexpected document type `{typ}`"
+            )));
+        }
+        let payload = reply.get("payload").cloned().unwrap_or(Value::Null);
+        if let Some(step) = vta_sdk::next_step::NextStep::from_document(reply, request_type) {
+            if !step.asks_resubmission_of(request_type) {
+                return Err(HcpError::UnexpectedReply(format!(
+                    "the VTA answered with a next step this client cannot follow: {step}"
+                )));
+            }
+            let retry_after = step
+                .retry_after
+                .map_or(DEFAULT_RETRY_AFTER_SECS, |d| d.as_secs());
+            return Ok(Reply::Held { retry_after });
+        }
+        if typ == response_type {
+            return Ok(Reply::Response(payload));
+        }
+        if typ.starts_with(ERROR) {
+            return Ok(Reply::Refused {
+                code: payload
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string(),
+                message: payload
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            });
+        }
+        Err(HcpError::UnexpectedReply(format!(
+            "the VTA answered with an unexpected document type `{typ}`"
+        )))
+    }
+
+    // ─── Asking for a grant ───────────────────────────────────────────────
+
+    /// Ask the person, through their VTA, for access (`hcp/grants/request`),
+    /// on a new thread.
+    ///
+    /// `payload` is the request as the specification defines it (`access`,
+    /// optionally `expiresIn`, `grantType`, `requestingParty`,
+    /// `subjectHint`). It never carries a token. The first answer is usually
+    /// [`GrantStatus::Pending`]: the person decides on their own device.
+    pub async fn request_access(self: &Arc<Self>, payload: Value) -> Result<GrantStatus, HcpError> {
+        let thread = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+        self.request_access_on(payload, thread).await
+    }
+
+    /// [`request_access`](Self::request_access) on a thread the host chose
+    /// — one it showed the person (in a link, or as the input of a code they
+    /// confirm on their device) before the request went. The VTA matches a
+    /// resubmission on the thread, so it must not carry another request.
+    pub async fn request_access_on(
+        self: &Arc<Self>,
+        payload: Value,
+        thread_id: impl Into<String>,
+    ) -> Result<GrantStatus, HcpError> {
+        let thread = thread_id.into();
+        if !payload.is_object() {
+            return Err(HcpError::InvalidArguments(
+                "the request is a JSON object with at least `access`".into(),
+            ));
+        }
+        if thread.trim().is_empty() {
+            return Err(HcpError::InvalidArguments("the thread id is empty".into()));
+        }
+        if thread.chars().any(char::is_control) {
+            return Err(HcpError::InvalidArguments(
+                "the thread id has a control character".into(),
+            ));
+        }
+        if let Err(e) = vta_sdk::schema_cache::check_payload::<
+            vta_sdk::specs::hcp::grants::request::v0_3::Payload,
+        >(&payload)
+        {
+            return Err(HcpError::InvalidRequest {
+                task: Operation::Request.task(),
+                detail: e.to_string(),
+            });
+        }
+        {
+            let mut state = self.state.lock().await;
+            if state.threads.contains(&thread)
+                || state
+                    .slots
+                    .values()
+                    .any(|s| s.thread() == Some(thread.as_str()))
+            {
+                return Err(HcpError::ThreadInUse { thread_id: thread });
+            }
+            state.threads.insert(thread.clone());
+        }
+        let handle = format!("hcp-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let reply = match self
+            .send(REQUEST, payload.clone(), Some(&thread), None)
+            .await
+        {
+            Ok(reply) => reply,
+            Err(e) => {
+                // Nothing was settled on it, so the host may send on it again.
+                self.state.lock().await.threads.remove(&thread);
+                return Err(e);
+            }
+        };
+        self.settle(&handle, thread, payload, reply).await
+    }
+
+    /// Where a request stands. A held one is resubmitted once `retryAfter`
+    /// has passed — a new document on its own thread with its own payload, as
+    /// the VTA's next step asks; never before.
+    ///
+    /// Resubmission is not a retry: it answers a reply that arrived and asked
+    /// for the request again. A transport failure is returned at once.
+    pub async fn access_status(self: &Arc<Self>, handle: &str) -> Result<GrantStatus, HcpError> {
+        let resubmit = {
+            let state = self.state.lock().await;
+            match state.slots.get(handle) {
+                None => return Err(unknown_handle(handle)),
+                Some(Slot::Pending {
+                    thread,
+                    payload,
+                    retry_at,
+                }) => {
+                    let now = Instant::now();
+                    if now < *retry_at {
+                        return Ok(GrantStatus::Pending {
+                            handle: handle.to_string(),
+                            thread_id: thread.clone(),
+                            retry_after: retry_at.duration_since(now),
+                        });
+                    }
+                    (thread.clone(), payload.clone())
+                }
+                Some(slot) => return Ok(describe(handle, slot)),
+            }
+        };
+        // The lock is not held across the round trip (R1.3).
+        let (thread, payload) = resubmit;
+        let reply = self
+            .send(REQUEST, payload.clone(), Some(&thread), None)
+            .await?;
+        self.settle(handle, thread, payload, reply).await
+    }
+
+    /// Follow a held request until the person decides or `max_wait` has
+    /// passed: wait each next step's `retryAfter`, then resubmit
+    /// ([`access_status`](Self::access_status)). Answers the grant, or
+    /// [`GrantStatus::Pending`] once the next resubmission would fall past
+    /// `max_wait`; a refusal or a transport failure ends it at once.
+    pub async fn wait_for_grant(
+        self: &Arc<Self>,
+        handle: &str,
+        max_wait: Duration,
+    ) -> Result<GrantStatus, HcpError> {
+        // A wait too long to represent is a wait with no deadline.
+        let deadline = Instant::now().checked_add(max_wait);
+        loop {
+            let status = self.access_status(handle).await?;
+            let GrantStatus::Pending { retry_after, .. } = &status else {
+                return Ok(status);
+            };
+            let next = Instant::now().checked_add(*retry_after);
+            if let Some(deadline) = deadline
+                && next.is_none_or(|next| next > deadline)
+            {
+                return Ok(status);
+            }
+            tokio::time::sleep(*retry_after).await;
+        }
+    }
+
+    /// Record what the VTA answered a grant request, and say so without the token.
+    async fn settle(
+        &self,
+        handle: &str,
+        thread: String,
+        payload: Value,
+        reply: Reply,
+    ) -> Result<GrantStatus, HcpError> {
+        let (status, event) = {
+            let mut state = self.state.lock().await;
+            // A concurrent call may have settled this handle already; never undo a grant.
+            if let Some(slot @ Slot::Granted { .. }) = state.slots.get(handle) {
+                return Ok(describe(handle, slot));
+            }
+            // Nor bring an ended handle back.
+            if let Some(Slot::Ended { reason, .. }) = state.slots.get(handle) {
+                return Err(HcpError::GrantEnded {
+                    handle: handle.to_string(),
+                    reason: reason.clone(),
+                });
+            }
+            match reply {
+                Reply::Held { retry_after } => {
+                    let wait = Duration::from_secs(retry_after.clamp(1, 3600));
+                    state.slots.insert(
+                        handle.to_string(),
+                        Slot::Pending {
+                            thread: thread.clone(),
+                            payload,
+                            retry_at: Instant::now() + wait,
+                        },
+                    );
+                    let event = HcpEvent::Held {
+                        handle: handle.to_string(),
+                        thread_id: thread.clone(),
+                        retry_after: wait,
+                    };
+                    let status = GrantStatus::Pending {
+                        handle: handle.to_string(),
+                        thread_id: thread,
+                        retry_after: wait,
+                    };
+                    (Ok(status), event)
+                }
+                Reply::Response(mut response) => {
+                    let Some(token) = take_token(&mut response) else {
+                        return Err(HcpError::UnexpectedReply(
+                            "the VTA granted access but sent no access token".into(),
+                        ));
+                    };
+                    scrub(&mut response, Some(token.expose()));
+                    let grant = response.get("grant").cloned().unwrap_or(Value::Null);
+                    if let Some(grant_id) = grant.get("grantId").and_then(Value::as_str)
+                        && state.revoked.contains(grant_id)
+                    {
+                        // A grant answer that lost the race with its revocation:
+                        // the token is dropped (and zeroed) here, never presented.
+                        let reason = EndReason::Revoked;
+                        state.slots.insert(
+                            handle.to_string(),
+                            Slot::Ended {
+                                grant_id: Some(grant_id.to_string()),
+                                reason: reason.clone(),
+                            },
+                        );
+                        drop(state);
+                        self.emit(HcpEvent::Ended {
+                            handle: handle.to_string(),
+                            grant_id: Some(grant_id.to_string()),
+                            reason: reason.clone(),
+                        });
+                        return Err(HcpError::GrantEnded {
+                            handle: handle.to_string(),
+                            reason,
+                        });
+                    }
+                    let slot = Slot::Granted {
+                        thread,
+                        persistent: is_persistent(&response, &grant),
+                        grant,
+                        token_expires_at: response
+                            .get("tokenExpiresAt")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        token,
+                    };
+                    let status = describe(handle, &slot);
+                    state.slots.insert(handle.to_string(), slot);
+                    let GrantStatus::Granted(info) = &status else {
+                        unreachable!("a granted slot describes as granted")
+                    };
+                    let event = HcpEvent::Granted {
+                        handle: handle.to_string(),
+                        thread_id: info.thread_id.clone(),
+                        grant_id: info.grant_id().map(str::to_string),
+                        persistent: info.persistent,
+                        token_expires_at: info.token_expires_at.clone(),
+                    };
+                    (Ok(status), event)
+                }
+                Reply::Refused { code, message } => {
+                    let reason = EndReason::Refused { code: code.clone() };
+                    state.slots.insert(
+                        handle.to_string(),
+                        Slot::Ended {
+                            grant_id: None,
+                            reason: reason.clone(),
+                        },
+                    );
+                    let event = HcpEvent::Ended {
+                        handle: handle.to_string(),
+                        grant_id: None,
+                        reason,
+                    };
+                    (
+                        Err(refusal(Operation::Request, &code, &message, None)),
+                        event,
+                    )
+                }
+            }
+        };
+        self.emit(event);
+        status
+    }
+
+    // ─── Under a grant ────────────────────────────────────────────────────
+
+    /// The token to present under `handle`, renewed first when it is a
+    /// persistent grant's and about to run out. The lock is not held across
+    /// the renewal's round trip (R1.3).
+    async fn grant_token(self: &Arc<Self>, handle: &str) -> Result<Presented, HcpError> {
+        let (presented, renew) = {
+            let mut state = self.state.lock().await;
+            // A token past its end is never presented (HCP: a temporary
+            // grant's token is not renewed; no grant is used at its expiresAt).
+            if let Some(Slot::Granted {
+                grant,
+                token_expires_at,
+                persistent,
+                ..
+            }) = state.slots.get(handle)
+                && (passed(grant.get("expiresAt").and_then(Value::as_str))
+                    || (!*persistent && passed(Some(token_expires_at))))
+            {
+                let grant_id = grant
+                    .get("grantId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let reason = EndReason::Expired;
+                state.slots.insert(
+                    handle.to_string(),
+                    Slot::Ended {
+                        grant_id: grant_id.clone(),
+                        reason: reason.clone(),
+                    },
+                );
+                drop(state);
+                self.emit(HcpEvent::Ended {
+                    handle: handle.to_string(),
+                    grant_id,
+                    reason: reason.clone(),
+                });
+                return Err(HcpError::GrantEnded {
+                    handle: handle.to_string(),
+                    reason,
+                });
+            }
+            match state.slots.get(handle) {
+                None => return Err(unknown_handle(handle)),
+                Some(Slot::Granted {
+                    token,
+                    token_expires_at,
+                    persistent,
+                    grant,
+                    ..
+                }) => {
+                    let grant_id = grant
+                        .get("grantId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let renew = (*persistent && runs_out_soon(token_expires_at))
+                        .then(|| grant_id.clone())
+                        .flatten();
+                    (
+                        Presented {
+                            token: token.duplicate(),
+                            grant_id,
+                        },
+                        renew,
+                    )
+                }
+                Some(Slot::Pending { .. }) => {
+                    return Err(HcpError::NotGranted {
+                        handle: handle.to_string(),
+                    });
+                }
+                Some(Slot::Ended { reason, .. }) => {
+                    return Err(HcpError::GrantEnded {
+                        handle: handle.to_string(),
+                        reason: reason.clone(),
+                    });
+                }
+            }
+        };
+        match renew {
+            Some(grant_id) => Ok(Presented {
+                token: self.renew(handle, &grant_id).await?,
+                grant_id: Some(grant_id),
+            }),
+            None => Ok(presented),
+        }
+    }
+
+    /// End a granted handle now, dropping (and zeroing) its token, and say so.
+    async fn forget(&self, handle: &str, reason: EndReason) {
+        let grant_id = {
+            let mut state = self.state.lock().await;
+            let Some(Slot::Granted { grant, .. }) = state.slots.get(handle) else {
+                return;
+            };
+            let grant_id = grant
+                .get("grantId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            state.slots.insert(
+                handle.to_string(),
+                Slot::Ended {
+                    grant_id: grant_id.clone(),
+                    reason: reason.clone(),
+                },
+            );
+            grant_id
+        };
+        self.emit(HcpEvent::Ended {
+            handle: handle.to_string(),
+            grant_id,
+            reason,
+        });
+    }
+
+    /// Report the directives an answer under a grant carried.
+    fn report_directives(&self, handle: &str, grant_id: Option<&str>, payload: &Value) {
+        if let Some(directives) = payload.get("directives").and_then(Value::as_array) {
+            self.emit(HcpEvent::Directives {
+                handle: handle.to_string(),
+                grant_id: grant_id.map(str::to_string),
+                directives: directives.clone(),
+            });
+        }
+    }
+
+    /// Query the person's context under a grant (`hcp/entries/query`).
+    pub async fn query(
+        self: &Arc<Self>,
+        handle: &str,
+        args: QueryArgs,
+    ) -> Result<Answer, HcpError> {
+        let presented = self.grant_token(handle).await?;
+        let token = presented.token.expose();
+        let mut payload = Map::new();
+        payload.insert("query".into(), json!(args.query));
+        payload.insert("purpose".into(), json!(args.purpose));
+        payload.insert("accessToken".into(), json!(token));
+        if let Some(categories) = args.categories.filter(|c| !c.is_empty()) {
+            payload.insert("categories".into(), json!(categories));
+        }
+        if let Some(max) = args.max_entries {
+            payload.insert("maxEntries".into(), json!(max));
+        }
+        if let Some(description) = args.purpose_description {
+            payload.insert("purposeDescription".into(), json!(description));
+        }
+        let reply = self
+            .send(QUERY, Value::Object(payload), None, Some(token))
+            .await?;
+        self.answered(handle, &presented, Operation::Query, reply)
+            .await
+    }
+
+    /// Turn the reply to a request under a grant into its answer.
+    async fn answered(
+        &self,
+        handle: &str,
+        presented: &Presented,
+        operation: Operation,
+        reply: Reply,
+    ) -> Result<Answer, HcpError> {
+        let token = presented.token.expose();
+        match reply {
+            Reply::Response(mut response) => {
+                scrub(&mut response, Some(token));
+                self.report_directives(handle, presented.grant_id.as_deref(), &response);
+                Ok(Answer {
+                    handle: handle.to_string(),
+                    payload: response,
+                })
+            }
+            Reply::Refused { code, message } => {
+                if refuses_the_token(&code) {
+                    self.forget(handle, EndReason::TokenRefused { code: code.clone() })
+                        .await;
+                }
+                Err(refusal(operation, &code, &message, Some(token)))
+            }
+            Reply::Held { .. } => Err(HcpError::UnexpectedReply(format!(
+                "the VTA answered {operation} with a next step"
+            ))),
+        }
+    }
+
+    /// Send `request` (the task's payload, without a token) under the grant
+    /// `handle`: the token is added here, the payload checked against the
+    /// pinned schema of `P`, and the answer returned scrubbed of the token.
+    async fn under_grant<P: trust_tasks_rs::Payload>(
+        self: &Arc<Self>,
+        handle: &str,
+        type_uri: &str,
+        operation: Operation,
+        request: Value,
+    ) -> Result<Answer, HcpError> {
+        let Value::Object(mut payload) = request else {
+            return Err(HcpError::InvalidArguments(format!(
+                "the {} request is a JSON object",
+                operation.task()
+            )));
+        };
+        if payload.contains_key("accessToken") {
+            return Err(HcpError::TokenInRequest);
+        }
+        let presented = self.grant_token(handle).await?;
+        let token = presented.token.expose();
+        payload.insert("accessToken".into(), json!(token));
+        let payload = Value::Object(payload);
+        if let Err(e) = vta_sdk::schema_cache::check_payload::<P>(&payload) {
+            return Err(HcpError::InvalidRequest {
+                task: operation.task(),
+                detail: scrub_text(&e.to_string(), Some(token)),
+            });
+        }
+        let reply = self.send(type_uri, payload, None, Some(token)).await?;
+        self.answered(handle, &presented, operation, reply).await
+    }
+
+    /// Read one entry under a grant (`hcp/entries/get/0.3`), by `entryId` or
+    /// `ref`, for a `purpose` the grant names.
+    pub async fn get_entry(
+        self: &Arc<Self>,
+        handle: &str,
+        request: Value,
+    ) -> Result<Answer, HcpError> {
+        self.under_grant::<vta_sdk::specs::hcp::entries::get::v0_3::Payload>(
+            handle,
+            ENTRIES_GET,
+            Operation::GetEntry,
+            request,
+        )
+        .await
+    }
+
+    /// Write the next version of an entry under a grant
+    /// (`hcp/entries/revise/0.3`).
+    pub async fn revise_entry(
+        self: &Arc<Self>,
+        handle: &str,
+        request: Value,
+    ) -> Result<Answer, HcpError> {
+        self.under_grant::<vta_sdk::specs::hcp::entries::revise::v0_3::Payload>(
+            handle,
+            ENTRIES_REVISE,
+            Operation::ReviseEntry,
+            request,
+        )
+        .await
+    }
+
+    /// Withdraw an entry under a grant (`hcp/entries/withdraw/0.3`).
+    pub async fn withdraw_entry(
+        self: &Arc<Self>,
+        handle: &str,
+        request: Value,
+    ) -> Result<Answer, HcpError> {
+        self.under_grant::<vta_sdk::specs::hcp::entries::withdraw::v0_3::Payload>(
+            handle,
+            ENTRIES_WITHDRAW,
+            Operation::WithdrawEntry,
+            request,
+        )
+        .await
+    }
+
+    /// Report, under a grant, that the agent told an organization what
+    /// entries said (`hcp/shares/report/0.1`).
+    pub async fn report_share(
+        self: &Arc<Self>,
+        handle: &str,
+        request: Value,
+    ) -> Result<Answer, HcpError> {
+        self.under_grant::<vta_sdk::specs::hcp::shares::report::v0_1::Payload>(
+            handle,
+            SHARES_REPORT,
+            Operation::ReportShare,
+            request,
+        )
+        .await
+    }
+
+    /// The grant `handle` stands for, as the VTA holds it now, and the
+    /// directives that apply (`hcp/grants/read-own/0.1`).
+    pub async fn read_grant(self: &Arc<Self>, handle: &str) -> Result<Answer, HcpError> {
+        self.under_grant::<vta_sdk::specs::hcp::grants::read_own::v0_1::Payload>(
+            handle,
+            GRANTS_READ_OWN,
+            Operation::ReadGrant,
+            json!({}),
+        )
+        .await
+    }
+
+    /// Give up the grant `handle` stands for (`hcp/grants/relinquish/0.1`);
+    /// its token is forgotten once the VTA confirms.
+    pub async fn relinquish(self: &Arc<Self>, handle: &str) -> Result<Answer, HcpError> {
+        let grant_id = {
+            let state = self.state.lock().await;
+            match state.slots.get(handle) {
+                Some(Slot::Granted { grant, .. }) => grant
+                    .get("grantId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                _ => None,
+            }
+        };
+        let Some(grant_id) = grant_id else {
+            // Not granted: `grant_token` says why (unknown, pending, ended).
+            self.grant_token(handle).await?;
+            return Err(HcpError::UnexpectedReply(format!(
+                "{handle} holds no grant id to relinquish"
+            )));
+        };
+        let out = self
+            .under_grant::<vta_sdk::specs::hcp::grants::relinquish::v0_1::Payload>(
+                handle,
+                GRANTS_RELINQUISH,
+                Operation::Relinquish,
+                json!({ "grantId": grant_id }),
+            )
+            .await?;
+        // Dropping the slot's token zeroes it.
+        self.state.lock().await.slots.insert(
+            handle.to_string(),
+            Slot::Ended {
+                grant_id: Some(grant_id.clone()),
+                reason: EndReason::Relinquished,
+            },
+        );
+        self.emit(HcpEvent::Ended {
+            handle: handle.to_string(),
+            grant_id: Some(grant_id),
+            reason: EndReason::Relinquished,
+        });
+        Ok(out)
+    }
+
+    /// Renew a persistent grant's token (`hcp/grants/renew`), keep the new one
+    /// and answer it. A refusal ends the handle: the VTA refuses a renewal only
+    /// for a grant revoked, expired or past its renewal horizon, and none of
+    /// those is retryable.
+    async fn renew(self: &Arc<Self>, handle: &str, grant_id: &str) -> Result<Token, HcpError> {
+        let reply = self
+            .send(RENEW, json!({ "grantId": grant_id }), None, None)
+            .await?;
+        let (result, event) = {
+            let mut state = self.state.lock().await;
+            match reply {
+                Reply::Response(mut response) => {
+                    let Some(token) = take_token(&mut response) else {
+                        return Err(HcpError::UnexpectedReply(
+                            "the VTA renewed the grant but sent no access token".into(),
+                        ));
+                    };
+                    let expires = response
+                        .get("tokenExpiresAt")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if let Some(Slot::Granted {
+                        token: held,
+                        token_expires_at,
+                        ..
+                    }) = state.slots.get_mut(handle)
+                    {
+                        *held = token.duplicate();
+                        *token_expires_at = expires.clone();
+                    }
+                    let event = HcpEvent::Renewed {
+                        handle: handle.to_string(),
+                        grant_id: grant_id.to_string(),
+                        token_expires_at: expires,
+                    };
+                    (Ok(token), event)
+                }
+                Reply::Refused { code, message } => {
+                    let reason = EndReason::RenewalRefused { code: code.clone() };
+                    state.slots.insert(
+                        handle.to_string(),
+                        Slot::Ended {
+                            grant_id: Some(grant_id.to_string()),
+                            reason: reason.clone(),
+                        },
+                    );
+                    let event = HcpEvent::Ended {
+                        handle: handle.to_string(),
+                        grant_id: Some(grant_id.to_string()),
+                        reason,
+                    };
+                    (Err(refusal(Operation::Renew, &code, &message, None)), event)
+                }
+                Reply::Held { .. } => {
+                    return Err(HcpError::UnexpectedReply(
+                        "the VTA answered a renewal with a next step".into(),
+                    ));
+                }
+            }
+        };
+        self.emit(event);
+        result
+    }
+
+    // ─── What the client holds ────────────────────────────────────────────
+
+    /// Where `handle` stands, from what this client holds: nothing is sent.
+    pub async fn status(&self, handle: &str) -> Option<GrantStatus> {
+        let state = self.state.lock().await;
+        state.slots.get(handle).map(|slot| describe(handle, slot))
+    }
+
+    /// Every handle this client holds, by handle, and where it stands.
+    pub async fn grants(&self) -> Vec<GrantStatus> {
+        let state = self.state.lock().await;
+        let mut handles: Vec<&String> = state.slots.keys().collect();
+        handles.sort();
+        handles
+            .into_iter()
+            .map(|h| describe(h, &state.slots[h]))
+            .collect()
+    }
+
+    /// A held grant, usable now, that permits `action` on `categories` for
+    /// `purpose` ([`GrantInfo::covers`]): for a host choosing which grant a
+    /// request goes under. The first by handle when several do.
+    pub async fn grant_covering(
+        &self,
+        action: &str,
+        categories: &[&str],
+        purpose: &str,
+    ) -> Option<GrantInfo> {
+        self.grants().await.into_iter().find_map(|s| match s {
+            GrantStatus::Granted(info)
+                if !info.token_expired() && info.covers(action, categories, purpose) =>
+            {
+                Some(info)
+            }
+            _ => None,
+        })
+    }
+
+    // ─── What the VTA pushes ──────────────────────────────────────────────
+
+    /// One document the VTA pushed: a `hcp/grants/revoked` notice is verified,
+    /// applied once per `noticeId`, and acknowledged on every attempt. Anything
+    /// else is ignored. The client's own listener calls this; a host reading
+    /// the inbox itself may too.
+    pub async fn handle_inbound(self: &Arc<Self>, doc: Value) {
+        if doc.get("type").and_then(Value::as_str) != Some(REVOKED) {
+            let kind = doc.get("type").and_then(|v| v.as_str()).unwrap_or("-");
+            tracing::debug!(
+                document_type = kind,
+                "hcp client: ignoring an inbound document it does not handle"
+            );
+            return;
+        }
+        if doc.get("issuer").and_then(Value::as_str) != Some(self.vta_did.as_str()) {
+            tracing::warn!("hcp client: a revocation notice not issued by the VTA — ignored");
+            self.emit(HcpEvent::NoticeIgnored { reason: "issuer" });
+            return;
+        }
+        match vta_sdk::trust_task_proof::verify_trust_task_proof_value(&doc, self.resolver().await)
+            .await
+        {
+            Ok(signer) if signer == self.vta_did => {}
+            Ok(signer) => {
+                tracing::warn!(%signer, "hcp client: a revocation notice signed by someone else — ignored");
+                self.emit(HcpEvent::NoticeIgnored { reason: "signer" });
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "hcp client: a revocation notice failed verification — ignored");
+                self.emit(HcpEvent::NoticeIgnored { reason: "proof" });
+                return;
+            }
+        }
+        let payload = &doc["payload"];
+        let (Some(notice_id), Some(grant_id)) = (
+            payload.get("noticeId").and_then(Value::as_str),
+            payload.get("grantId").and_then(Value::as_str),
+        ) else {
+            tracing::warn!("hcp client: a revocation notice with no noticeId or grantId — ignored");
+            self.emit(HcpEvent::NoticeIgnored {
+                reason: "malformed",
+            });
+            return;
+        };
+        let first = {
+            let mut state = self.state.lock().await;
+            let log = &self.config.notice_log;
+            if log.seen(notice_id) {
+                None
+            } else {
+                let mut handles = Vec::new();
+                for (handle, slot) in state.slots.iter_mut() {
+                    let matches = matches!(
+                        slot,
+                        Slot::Granted { grant, .. }
+                            if grant.get("grantId").and_then(Value::as_str) == Some(grant_id)
+                    );
+                    if matches {
+                        // Dropping the slot drops (and zeroes) its token: stop and purge.
+                        *slot = Slot::Ended {
+                            grant_id: Some(grant_id.to_string()),
+                            reason: EndReason::Revoked,
+                        };
+                        handles.push(handle.clone());
+                    }
+                }
+                log.record(notice_id, grant_id);
+                state.revoked.insert(grant_id.to_string());
+                handles.sort();
+                tracing::info!(
+                    grant_id,
+                    purged = handles.len(),
+                    "hcp client: grant revoked; its token is forgotten"
+                );
+                Some(handles)
+            }
+        };
+        // Acknowledge every attempt: the acknowledgement is what stops the repeats.
+        self.acknowledge(&doc, notice_id).await;
+        // Told after the acknowledgement, so a host that stops on it never cuts it off.
+        if let Some(handles) = first {
+            self.emit(HcpEvent::Revoked {
+                notice_id: notice_id.to_string(),
+                grant_id: grant_id.to_string(),
+                handles,
+            });
+        }
+    }
+
+    async fn acknowledge(self: &Arc<Self>, notice: &Value, notice_id: &str) {
+        let thread = notice
+            .get("threadId")
+            .and_then(Value::as_str)
+            .unwrap_or(notice_id)
+            .to_string();
+        let ack = match self
+            .document(&format!("{REVOKED}#response"), json!({}), Some(&thread))
+            .await
+        {
+            Ok(ack) => ack,
+            Err(e) => {
+                tracing::warn!(error = %e, "hcp client: could not sign the acknowledgement");
+                return;
+            }
+        };
+        match self.wire().await {
+            Ok(wire) => {
+                if let Err(e) = wire.send(ack).await {
+                    tracing::warn!(error = %e, "hcp client: the acknowledgement was not sent; the VTA will repeat the notice");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "hcp client: no wire for the acknowledgement")
+            }
+        }
+    }
+}
+
+/// Read what the VTA pushes to the client until the client is dropped or shut down.
+fn spawn_notice_listener(client: Weak<HcpClient>, wire: Arc<dyn HcpWire>) {
+    tokio::spawn(async move {
+        loop {
+            let Some(c) = client.upgrade() else { break };
+            if c.stopping.load(Ordering::SeqCst) {
+                break;
+            }
+            drop(c);
+            match wire.next_inbound(LISTEN_SECS).await {
+                Ok(Some(doc)) => {
+                    let Some(c) = client.upgrade() else { break };
+                    c.handle_inbound(doc).await;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "hcp client: reading the inbox failed");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+        }
+    });
+}
+
+fn unknown_handle(handle: &str) -> HcpError {
+    HcpError::UnknownHandle {
+        handle: handle.to_string(),
+    }
+}
+
+/// A VTA refusal, its message scrubbed of `token` (a message can quote the
+/// request it refuses).
+fn refusal(operation: Operation, code: &str, message: &str, token: Option<&str>) -> HcpError {
+    HcpError::Refused {
+        operation,
+        code: code.to_string(),
+        message: scrub_text(message, token),
+    }
+}
+
+/// Take the `accessToken` out of a grant or renewal response.
+/// The string is moved into the token, not copied, so no unzeroed copy is
+/// left behind when the response is dropped.
+fn take_token(response: &mut Value) -> Option<Token> {
+    match response.as_object_mut()?.remove("accessToken")? {
+        Value::String(text) => Some(Token::new(text)),
+        _ => None,
+    }
+}
+
+/// A handle's state: never its token.
+fn describe(handle: &str, slot: &Slot) -> GrantStatus {
+    match slot {
+        Slot::Pending {
+            thread, retry_at, ..
+        } => GrantStatus::Pending {
+            handle: handle.to_string(),
+            thread_id: thread.clone(),
+            retry_after: retry_at.saturating_duration_since(Instant::now()),
+        },
+        Slot::Granted {
+            thread,
+            grant,
+            token_expires_at,
+            persistent,
+            ..
+        } => GrantStatus::Granted(GrantInfo {
+            handle: handle.to_string(),
+            thread_id: thread.clone(),
+            grant: grant.clone(),
+            persistent: *persistent,
+            token_expires_at: token_expires_at.clone(),
+        }),
+        Slot::Ended { grant_id, reason } => GrantStatus::Ended {
+            handle: handle.to_string(),
+            grant_id: grant_id.clone(),
+            reason: reason.clone(),
+        },
+    }
+}
+
+/// Whether a grant response is for a persistent grant: the person elected it
+/// (`election`, request 0.2) or the grant says so.
+fn is_persistent(response: &Value, grant: &Value) -> bool {
+    response.get("election").and_then(Value::as_str) == Some("persistent")
+        || grant.get("grantType").and_then(Value::as_str) == Some("persistent")
+}
+
+/// Whether a token expiring at `expires_at` has less than [`RENEW_MARGIN`] left.
+/// An instant that does not parse counts as run out.
+/// Whether a refusal says the token itself is dead: the VTA answers
+/// `hcp:invalidToken` for a token it no longer honours (revoked, expired or
+/// unknown) and `grantRevoked` for a revoked grant. Either ends the grant here.
+fn refuses_the_token(code: &str) -> bool {
+    code.ends_with("invalidToken") || code.ends_with("grantRevoked")
+}
+
+/// Whether an RFC 3339 instant is now or past. Absent or unreadable is not.
+fn passed(at: Option<&str>) -> bool {
+    at.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .is_some_and(|t| t <= chrono::Utc::now())
+}
+
+fn runs_out_soon(expires_at: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(expires_at)
+        .map_or(true, |t| t <= chrono::Utc::now() + RENEW_MARGIN)
+}
+
+#[cfg(test)]
+mod tests;
