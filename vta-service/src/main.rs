@@ -2663,11 +2663,10 @@ async fn main() {
                     .await
                     .expect("failed to persist hardened boot state");
 
-                // Encode jwt_key into in-memory config — never written to config.toml.
-                // The raw [u8;32] in boot_secrets is zeroized when it drops below.
-                config.auth.jwt_signing_key = Some(BASE64.encode(boot_secrets.jwt_key));
+                // The session-token key stays in the encrypted KEYS row;
+                // `server` reads it from there, so config never holds it.
                 let storage_key_copy = boot_secrets.storage_key;
-                // boot_secrets drops here → jwt_key and storage_key are zeroized.
+                // boot_secrets drops here → storage_key is zeroized.
 
                 Some(storage_key_copy)
             } else {

@@ -11,7 +11,7 @@ use affinidi_tdk::secrets_resolver::{SecretsResolver, ThreadedSecretsResolver};
 use vti_common::slip10::ExtendedSigningKey;
 
 use crate::auth::AuthState;
-use crate::auth::jwt::JwtKeys;
+use crate::auth::jwt::{JwtKeys, SessionTokenKey};
 use crate::auth::session::cleanup_expired_sessions;
 use crate::config::{AppConfig, AuthConfig};
 #[cfg(any(feature = "didcomm", feature = "tsp"))]
@@ -3376,9 +3376,25 @@ async fn init_auth(
         }
     }
 
-    // 3. JWT signing key from config (random key, not BIP-32 derived)
-    let jwt_keys = match &config.auth.jwt_signing_key {
-        Some(b64) => match JwtKeys::from_base64_seed(b64, "VTA") {
+    // 3. The session-token key (random, not BIP-32 derived), read here from
+    //    the encrypted `KEYS` row the hardened boot established — never
+    //    carried through config (post-quantum design note §5.8.4). Config is
+    //    the source only where no row exists: a TEE enclave, whose key is
+    //    sealed under KMS and injected at boot (deferred, D10).
+    let session_key = match keys_ks
+        .get_raw(crate::hardened_bootstrap::HARDENED_JWT_KEY)
+        .await
+    {
+        Ok(Some(bytes)) => Some(SessionTokenKey::from_bytes(&zeroize::Zeroizing::new(bytes))),
+        Ok(None) => config
+            .auth
+            .jwt_signing_key
+            .as_deref()
+            .map(SessionTokenKey::from_base64),
+        Err(e) => Some(Err(e)),
+    };
+    let jwt_keys = match session_key {
+        Some(key) => match key.and_then(|k| JwtKeys::from_session_key(&k, "VTA")) {
             Ok(k) => k,
             Err(e) => {
                 warn!("failed to load JWT signing key: {e} — auth endpoints will not work");
@@ -3393,7 +3409,7 @@ async fn init_auth(
         },
         None => {
             warn!(
-                "auth.jwt_signing_key not configured — auth endpoints will not work (run setup first)"
+                "no session-token key (the KEYS row, or auth.jwt_signing_key) — auth endpoints will not work (run setup first)"
             );
             return AuthInit {
                 did_resolver: Some(did_resolver),
