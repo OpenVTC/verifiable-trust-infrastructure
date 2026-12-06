@@ -2,6 +2,72 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.55.0...vta-support-v0.56.0) — 2026-12-06
+
+
+### Added
+
+- **vta**: Move a hardened VTA's store to hidden keys at boot ([#3076](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3076))
+
+* feat(vti-common): switch a store to hidden keys and migrate rows into the hidden form
+
+- **vta-keyspaces**: Declare every VTA keyspace's key layout and attach it at store open ([#3068](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3068))
+
+* feat(vti-common): attach declared key layouts by keyspace name
+
+
+
+### Changed
+
+- **vta**: The offline CLI, setup and the hardened boot seal the store ([#3088](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3088))
+
+Third step of "only the store holds the storage key" (post-quantum-vta
+  design note §5.8.2): every non-TEE path that held the key to wrap keyspace
+  handles now gives it to the store once and opens handles from it.
+
+  - `vta_support::store_format::seal(store, key)`: read the store in its
+    on-disk form, then seal it — what an offline command does before it
+    opens a keyspace. `vta_keyspaces::UNENCRYPTED` names the keyspaces a
+    sealed store leaves bare (`bootstrap`).
+  - `CliStore` seals its store and keeps no copy of the key: `from_store`
+    seals (and returns a `Result`), `enc_key()` and the wrapping `keyspace()`
+    are gone (`Deref` gives the store's own), and the zeroize-on-drop moves
+    with the key into the store.
+  - `server::build_app_state` loses its key parameter: the store comes in
+    sealed (`run_with`, `CliStore`) or plain (tests).
+  - `hardened_bootstrap::load_boot_secrets` seals after the boot migration;
+    `vta hardened rotate-jwt`, the seal check and `vta auth sign-challenge`,
+    `vta setup` (and its admin and staff seeding), and seal/unseal all seal
+    through `store_format::seal`.
+
+  Setup's admin and staff seeding opened a fresh store without reading its
+  format, so on a hidden store they wrote their ACL and context rows under
+  clear keys, left for the next boot's migration to move. Sealing through
+  `store_format::seal` reads the format first, so they are written hidden.
+
+- **vta**: Backup, restore and AppState stop carrying the storage key ([#3087](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3087))
+
+Second step of "only the store holds the storage key" (post-quantum-vta
+  design note §5.8.2).
+
+  - `vta_backup::BackupTarget` loses `storage_key`: a target's store is
+    sealed under the deployment's key, so its handles come out encrypted and
+    the key never passes through the crate. A restore applied at boot seals
+    the store first (`restore::apply_pending_restore`); the embedded VTA
+    seals right after its boot preparation, so an export cannot race the
+    server thread.
+  - `AppState.storage_encryption_key` and `VtaState.storage_encryption_key`
+    are removed; `BackupAccess` reads the environment off the store.
+  - Keys derived from the storage key come from the store for one named
+    purpose (`Store::derived_key(KeyPurpose::…)`): the persona correlation
+    key and the TEE integrity-manifest MAC key, each derived exactly as
+    before, so existing indexes and manifests verify unchanged.
+  - `Store::unsealed_keyspace` is the one way to reach rows whatever key wrote
+    them, for store maintenance only: a restore's wipe, and its reconcile of
+    `internal_keys` rows a previous key sealed.
+
+
+
 ## [0.55.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-support-v0.54.0...vta-support-v0.55.0) — 2026-12-05
 
 

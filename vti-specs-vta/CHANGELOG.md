@@ -2,6 +2,20 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.18.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vta-v0.18.0...vti-specs-vta-v0.18.1) — 2026-12-06
+
+
+### Added
+
+- **vta-service**: Vta/dids/resolve trust task (SEC-4254) ([#3060](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3060))
+
+Serves vta/dids/resolve/0.1 (trustoverip/dtgwg-trust-tasks-tf #1508): an
+  authenticated holder resolves any DID through its VTA, under the VTA's
+  public-hosts-only egress policy, so a browser wallet that cannot vet DNS
+  answers never fetches a DID host itself (SSRF through DNS rebinding).
+
+
+
 ## [0.18.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vta-v0.17.0...vti-specs-vta-v0.18.0) — 2026-12-05
 
 

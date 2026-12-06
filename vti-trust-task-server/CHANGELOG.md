@@ -2,6 +2,134 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.27.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-trust-task-server-v0.26.0...vti-trust-task-server-v0.27.0) — 2026-12-06
+
+
+### Added
+
+- **hcp**: Keyring follow-ups: unverified requesting party in consent, configurable C9 windows, idempotent key sweep, revoke on unknownRequest, per-grant relinquish budget ([#3045](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3045))
+
+- Consent: with no Client Operator configured, the hcpClient summary names
+    the request's requestingParty, marked as stated by the agent and not
+    verified; detail carries requestingParty and requestingPartyVerified=false.
+  - [hcp] election_window_secs (60..=3600) and renewal_horizon_days (1..=365),
+    refused at boot outside range; defaults unchanged.
+  - pnm hcp: one shared print_json_or_human helper for --json output.
+  - Management Client: writers serialised in-process; apply_due never
+    re-audits a removal it already audited with the same outcome. Key history
+    pruning documented as not safely possible here.
+  - hcp/grants/issued:unknownRequest: the provider revokes the unused grant
+    through the one revocation path ([#3030](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3030)).
+  - hcp/grants/relinquish with a verifying token is budgeted per grant, never
+    to the shared unauthenticated budget (question 62, trust-tasks-tf #1481).
+
+
+
+### Security
+
+- Refuse unsigned refusals and fail closed in authorization gates (SEC-4254) ([#3070](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3070))
+
+A refusal the counterparty is expected to sign is held to the same rule as a
+  result, and a store error inside an authorization gate denies.
+
+  - VTI-B053 (vta-sdk): trust-task-error replies are verified like results,
+    including the REST non-2xx path; an absent proof is the new typed
+    VtaError::UnsignedReply unless trusting_unsigned_replies is set.
+  - VTI-B060 (Medium): provision/integration replies are load-bearing - an
+    unsigned one is refused even under trusting_unsigned_replies. The in-band
+    digestMultibase cannot anchor the bundle; the reply proof is the anchor.
+  - VTI-B058: the provision authorization probe verifies first and labels any
+    finding read from an unsigned answer as unverified.
+  - VTI-B086 (vta-service): outbound verify_reply refuses unsigned refusals
+    under SignedByRecipient, so a forged hostRefused cannot discard a pending
+    epoch advance.
+  - VTI-B160 (vti-trust-task-server): a success the configured signer cannot
+    sign is withheld as 500 internalError (not retryable), as the VTA does.
+  - VTI-B092: refuse_if_caught refuses the write when the root history cannot
+    be read.
+  - VTI-B187 (vtc-service): member and role lookup failures in room creation
+    governance are faults, not a stranger with no role.
+
+- Opaque internal errors with correlation ids, uniform not-found answers, capped listings (SEC-4254) ([#3069](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3069))
+
+Fixes a batch of Low findings from the SEC-4254 review. Each falls under one of
+  two themes.
+
+  Errors and existence oracles
+  - Every routed `internalError` passes through one funnel
+    (vti-trust-task-server `reject_with`). The cause a handler wrote is logged
+    under the error document's id. The wire carries the opaque sentence plus
+    "(correlation id urn:uuid:...)" (B113 and every hand-built reason like it).
+  - REST: `AppError`'s internal-fault variants (Internal, Config, Io, Store,
+    Serialization, SecretStore, Secrets, Vsock) answer 500 with
+    `{"error": "internal error (correlation id ...)", "correlationId": ...}`.
+    The cause is logged under the same id.
+  - The rooms signing and oracle paths keep source chains, serde errors and
+    host-chosen reply types in the log, not the message (B094, B095, B176).
+  - A body-parse refusal keeps the parser's verdict, which keyring VTI-09
+    requires. It drops the line and column, is capped at 160 chars, escapes
+    control characters and carries a correlation id (B103).
+  - webvh: "absent" and "in a context you cannot reach" now give the same 404
+    message, and that message names no context (B114, plus the agent-name
+    lookup).
+  - keys show, rename, revoke and set-exportable use
+    `load_record_in_caller_scope`, so absent and out-of-scope keys get the same
+    answer. The internal-key refusal comes after the scope check (B085).
+  - persona/claim-types/list sends its operator report (rejected rows, file
+    error) to super-admins only. The file error no longer names a path (B106).
+  - Reflected peer text is bounded and control-escaped with the new
+    `vti_common::error::quote_untrusted`. This covers webvh library rejections
+    (B081) and vault format tags (B116).
+
+  Caps
+  - `vti_common::pagination::clamp_limit` (default and max, saturating).
+    keys/list clamps to 200 instead of accepting a `u64::MAX` limit (B082).
+  - rooms/epoch/chain applies `fromEpoch` and `limit` in a descending store
+    scan. An absent limit means 500, the schema maximum (B149, B193).
+  - vtc/rooms/list pages by keyset in the store
+    (`vti_rooms::storage::list_rooms_page`) instead of loading and sorting
+    every room per call. The cursor is now `k<base64url room id>`, and an old
+    offset cursor is refused as foreign (B157, B199).
+  - A presentation may carry at most 16 witness statements, because each one
+    scans every relationship (B128, which also bounds B129).
+
+- **trust-task-server**: Refuse unusable document ids and store keys (SEC-4254) ([#3046](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3046))
+
+One Trust Task with `"id": ""` could take a node down for good. The
+  duplicate-id record (VTI-OPS-025) keys a store row by the document's `id`,
+  and `lsm-tree` under fjall asserts that a key is non-empty and at most
+  65,535 bytes. A key outside those bounds panicked inside the store, the
+  panic poisoned the database for every later request, and the failed write
+  was replayed at startup, so the node did not come back either.
+
+  What changes:
+
+  - The spine refuses a document whose `id` is not a usable identifier as
+    `malformedRequest`, right after parsing, on every path (signed or not),
+    before anything keys a record by it or echoes it as a `threadId`. A usable
+    id is 1 to 256 bytes of printable ASCII with no whitespace
+    (`vti_common::trust_task::acceptance::is_acceptable_document_id`), which
+    holds every form Trust Tasks SPEC 4.2.1 names: UUIDs, URNs, DID URLs and
+    content addresses. `StoreAcceptedIds` and `InMemoryAcceptedIds` apply the
+    same check, as the new `AcceptedIdsError::InvalidId`.
+  - `vti_common::store` refuses an empty key or one longer than
+    `MAX_KEY_LEN` (65,535 bytes) as `AppError::Validation` on every key-taking
+    `KeyspaceHandle` / `LocalKeyspaceHandle` method and in `Batch::validate`,
+    before the key reaches fjall or the vsock proxy (`store::check_key`).
+    Prefixes and range bounds are not keys and are not checked.
+  - The Nitro enclave proxy checks keys again on its side of vsock, so the
+    parent's store does not depend on the enclave's framing to stay alive.
+  - `vti_trust_task_server::http::routes` now holds `POST /v1/trust-tasks` to
+    a request rate across all callers: by default 200 requests a second, bursts
+    of 400 (`RequestLimit::DEFAULT`). It refuses the excess before reading the
+    body, as a retryable `unavailable` with `Retry-After`. A service changes or
+    disables it with `TrustTaskService::request_limit`. It is a backstop
+    against floods, not a fairness policy. The new `BudgetCharge::charge_unsigned`
+    lets a service charge unsigned documents to its operation budget
+    (VTI-TRN-029). Its default admits everything, as before.
+
+
+
 ## [0.26.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-trust-task-server-v0.25.0...vti-trust-task-server-v0.26.0) — 2026-12-05
 
 

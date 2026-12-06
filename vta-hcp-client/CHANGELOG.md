@@ -1,0 +1,81 @@
+# Changelog
+
+Notable changes to the published crates. Generated from conventional commits by
+[git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.1.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/releases/tag/vta-hcp-client-v0.1.0) — 2026-12-06
+
+
+### Added
+
+- **vta-hcp-client**: A published HCP Context Client library
+
+Extract the Human Context Protocol Context Client out of vta-mcp into its
+  own published crate, so every host that asks a person's VTA for a grant
+  shares one client instead of hand-rolling one: vta-mcp's hcp_* tools now,
+  and the vta-agent-memory Claude Code plugin, which drops its own copy.
+
+  It is the other end of vta-hcp (the provider), so it is vta-hcp-client. A
+  separate crate rather than a vta-sdk feature: the SDK's VtaClient::hcp_*
+  methods are stateless typed calls, while this is a stateful component with
+  its own lifecycle (grant handles, token custody, a notice listener) and its
+  own consumers; keeping it out of vta-sdk keeps the SDK's API smaller and
+  lets the client move at its own version. Its closure is vta-sdk and below,
+  all published.
+
+  What moved, unchanged in behaviour: the token (zeroized, never printed),
+  scrub, grant handles, held-request resubmission on the request's own thread
+  and payload never before retryAfter (read by vta_sdk::next_step::NextStep),
+  persistent-grant renewal, revocation notices (verified as the VTA's, applied
+  once, acknowledged every time), and choose_leg: one vta-sdk DIDCommSession,
+  TSP > DIDComm from the VTA's DID document by service type, NoMatchingProtocol
+  rather than REST (hcp.md 4.2), TSP on the session's one socket. A transport
+  failure is returned (HcpError::NoAnswer), never resent: retry has one owner.
+
+  The library returns typed results (GrantStatus, GrantInfo, Answer) and
+  errors (HcpError with Operation and EndReason); wording is the host's.
+
+  Added for hosts outside vta-mcp:
+  - ClientSecrets::load_or_create / stored / store: the client identity kept
+    in a vta-sdk SessionStore under hcp:<vta_did>, minted on first use; a
+    stored session for another VTA, or not an Ed25519 did:key, is refused.
+  - HcpObserver / HcpEvent: held, granted, ended, renewed, revoked (told after
+    the acknowledgement), notice ignored, and the directives an answer carried.
+    No event can carry a token.
+  - NoticeLog: a durable record of handled notices, so one re-delivered after
+    a restart is acknowledged but not handled again (MemNoticeLog by default).
+  - request_access_on: a request on a thread the host chose and showed the
+    person first; wait_for_grant: follow a hold up to a limit (resubmission,
+    not retry); grant_covering / GrantInfo::covers; connect(); status().
+  - Transport errors are scrubbed of the token they carried.
+
+
+
+### Documentation
+
+- **vta-hcp-client**: Record where the client came from
+
+The crate started from vta-mcp's HCP client and the one written for the vta-agent-memory plugin (OpenVTC/vta-agent-memory#72). Say so in its README and crate docs, as that plugin's authors asked.
+
+
+
+### Fixed
+
+- **vta-hcp-client**: The cases the vta-agent-memory client settled: late grants, dead tokens, relinquish
+
+Port the grant, notice, read-own and relinquish cases Brendan A. Miller and Alberto Leon settled against a fake VTA in vta-agent-memory (tests/hcp_a9.rs, tests/hcp_v1.rs), each test naming its case, and fix what they found:
+
+  - A grant answer naming a grant a verified notice already revoked is refused, and its token never used; an ended handle is never brought back by a late answer.
+  - A temporary grant's token past tokenExpiresAt, and any grant past its expiresAt, is not presented: the handle ends as Expired.
+  - hcp:invalidToken or grantRevoked on a request under a grant forgets the grant at once (EndReason::TokenRefused).
+  - A refused purpose and an unavailable relinquish keep the grant.
+
+- **vta-hcp-client**: Review follow-ups to reply handling, threads, the token and the resolver
+
+- A reply is read only when it names the VTA as issuer, answers the thread the request was sent on, and is that request's response, an error or a next step.
+  - A thread is reserved under the lock before its request goes, and an ended thread is not used again; a thread id with a control character is refused.
+  - wait_for_grant takes any max_wait without overflowing the clock.
+  - The access token's string is moved into the zeroizing token, not copied, and the docs say exactly what is zeroed.
+  - Notices are verified with the host's resolver when it gave one.
+  - Re-export vta_sdk, whose types the API uses.
+
+
