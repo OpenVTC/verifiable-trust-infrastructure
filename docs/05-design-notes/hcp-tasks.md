@@ -1,11 +1,11 @@
 # The Human Context Protocol in the VTA: V0 task checklist
 
-**Status:** all 15 V0 tasks done (X0, X0b, X1, X2, X3, X4, X5's VTA half, A1–A6, A8, A9), and everything VTI can show of CHECKPOINT V0 is green. **The one remaining exit item is the tunnelled lab run with the client team's agent client and Keyring** (CHECKPOINT V0, last item).
+**Status:** all 15 V0 tasks done (X0, X0b, X1, X2, X3, X4, X5's VTA half, A1–A6, A8, A9), and everything VTI can show of CHECKPOINT V0 is green. **The one remaining exit item is the tunnelled lab run with the client team's agent client and Keyring** (CHECKPOINT V0, last item). The work landed on `main` after V0, and what is still open, is listed under "After V0" below.
 **Companion to:** [hcp.md](hcp.md) (the design) and
 [hcp-plan.md](hcp-plan.md) (the plan this is generated from). The demo week
 is [tasks/hcp-demo-plan.md](../../tasks/hcp-demo-plan.md).
 **Owner:** Brendan Miller, Alberto Leon
-**Last updated:** 2026-11-28
+**Last updated:** 2026-12-06
 
 V0 is task-level here; V1, V2 and V3 are milestone-level in
 [hcp-plan.md](hcp-plan.md) §3.4 and get their own pass when they start. Only
@@ -333,7 +333,8 @@ by raising a count or growing an allowlist.
     `vti-mcp-common/src/guard.rs`.
   - Breaking: `HcpState` gains two public fields and `HcpState::build` a
     parameter (`vta-service`).
-  - Deps: export, import; trust-tasks-tf #1486 (pinned from its branch).
+  - Deps: export, import; trust-tasks-tf #1486 (merged 2026-12-03; the
+    pinned bundles are the ones trusttasks.org publishes).
 
 
 - [x] **Grant and directive lists — `hcp/grants/list/0.1`,
@@ -355,7 +356,8 @@ by raising a count or growing an allowlist.
     `permissionDenied`. Neither list records an event (HCP 6.1.5, 8.1).
   - Not served: delegates (HCP 17.4), so `setBy` is always
     `context-subject` and every grant is the person's own; a grant's
-    `onwardSharing.notTo` is as issued, since no standing rules are held.
+    `onwardSharing.notTo` is as issued, since the VTA issues no
+    `onwardSharing` for a standing rule to extend ([hcp.md](hcp.md) §6).
 - [x] **H1 (part) — the context plane's six tasks and version history.** *(V1, 2026-12-01. `vta_hcp::{entry_ops,own_grant,shares}`; tests in `vta-hcp/src/{entry_ops_tests,own_grant_tests}.rs` and the spine's `hcp_tests.rs`.)*
   - Acceptance: `hcp/entries/get` answers a `Disclosure` of an entry the
     client was disclosed under the same grant, named by its `ref`
@@ -387,7 +389,8 @@ by raising a count or growing an allowlist.
     response_record_census}.rs`, `vta-sdk/src/{trust_tasks,retry_safety}.rs`,
     `vti-mcp-common/src/guard.rs`.
   - Not done: the HTTP carriage (A10, dropped — no client needs it). Not yet: purpose IRIs from the registry,
-    persistent grants, a notice service on the agent's DID, Go interop. The
+    a notice service on the agent's DID, Go interop. Persistent grants are
+    done (C9, below). The
     Management Client's `entryId` path is 0.2 with no token (below), and
     with a management token at either version (H0, [hcp.md](hcp.md) §4.4).
   - Deps: A2, A4, A5, A7, A8.
@@ -455,7 +458,8 @@ by raising a count or growing an allowlist.
     (seven since A7, thirteen since H1, fourteen with export, seventeen with the
     three 0.2 entry tasks, eighteen with `entries/get/0.3`, twenty-two with
     the four entry governance tasks, and four more with HCP 324c4ee's
-    `entries/create/0.2`, `entries/{revise,withdraw}/0.3` and `import/0.2`)
+    `entries/create/0.2`, `entries/{revise,withdraw}/0.3` and `import/0.2`;
+    49 served versions on `main` now, with the work under "After V0")
     tasks, and without it none; `hcp/grants/revoked` has a `TASK_*` const and
     is not served; `hcp/*` over REST is refused; a missing proof is refused;
     the agent-sent tasks are admitted with no ACL entry only through
@@ -502,6 +506,62 @@ by raising a count or growing an allowlist.
     reach a path-only dev-dependency). CI: *Feature combos (mediator-backed)*.
   - Files: `vta-service/tests/it/hcp_demo.rs`.
   - Deps: A3–A6, A8.
+
+## After V0
+
+Landed on `main` after the V0 checklist, each detailed in [hcp.md](hcp.md)
+and in `vta-service/CLAUDE.md` ("HCP provider"):
+
+- [x] **C9 — persistent grants by election, and renewal** (#3022;
+  trust-tasks-tf #1497): `hcp/grants/request/0.2`, `hcp/grants/elect/0.1`,
+  `hcp/grants/renew/0.1` ([hcp.md](hcp.md) §4.1).
+- [x] **Management Client tasks** (#3029; trust-tasks-tf #1501):
+  `hcp/management-client/{get,set}/0.1`, `hcp/grants/request/0.3` and
+  `hcp/disclosures/summary/0.2` with a per-grant `notice`; the Management
+  Client as a list of keys, with delayed removal (#3034; trust-tasks-tf
+  #1505, #1506) ([hcp.md](hcp.md) §4.4, §8).
+- [x] **One-scan start** (#3030): `hcp/grants/fetch-request/0.1` served,
+  `hcp/grants/issued/0.1` sent ([hcp.md](hcp.md) §5.3).
+- [x] **The one store** ([hcp-memory-one-store.md](hcp-memory-one-store.md)
+  §9): the writer record on every memory item (#3028, phase 1);
+  `hcp/context-sources/{set,get}/0.1` with the `credential/` provider
+  exclusion (#3031; trust-tasks-tf #1503); HCP reads and writes through the
+  person's context source (#3051, phase 2) and the migration of
+  `hcp_entries` (#3054, phase 3); VC Evidence entries held in it (#3104).
+  Phase 4, removing `hcp_entries`, waits a named release.
+- [x] **VC Evidence (H3, part)**: verified on create and revise (#3040); the
+  status re-check before disclosure, credential states and re-verification on
+  import (#3063). Attestation authorizations (HCP 14.10) are not built.
+- [x] **Keyring follow-ups** (#3045): the unverified requesting party in the
+  consent, configurable C9 windows, an idempotent key sweep, revoke on
+  `unknownRequest`, a per-grant relinquish budget.
+- [x] **Hardening**: answered pushes planned by the transport a peer last
+  spoke, in rounds (#3025), and a TSP attempt resent when its recipient comes
+  back on TSP (#3032); TSP replies matched only from the peer asked (#3081);
+  Data Integrity proofs verified only under the JCS suites
+  (`vta_sdk::data_integrity_suites`, #3065); control characters refused in
+  key-forming ids, and ids named in row values (#3077); the spine's large
+  futures boxed for stack headroom (#3097).
+- [x] **`pnm hcp` governance commands** (#3042), on the `vta-sdk` methods.
+- [x] **`vta-hcp-client`** (#3079, #3083, #3094): the published Context
+  Client, used by `vta-mcp`, with one-scan site support.
+
+Still open:
+
+- [ ] The lab run with the client team (CHECKPOINT V0, below).
+- [ ] For the HCP editors: the discovery document, the conformance suite and
+  the First-Party claim ([hcp-plan.md](hcp-plan.md) §3.4, V2).
+- [ ] The DTG registry's review of the purpose IRIs (X5).
+- [ ] X1's drafts filed with dtgwg-vti-spec.
+- [ ] Decisions D1–D4 in [hcp-mcp-binding.md](hcp-mcp-binding.md).
+- [ ] An HCP task that issues a Management Client token: none does yet
+  ([hcp.md](hcp.md) §4.4).
+- [ ] Delegations (HCP 17): none are held.
+- [ ] A hard delete against a redelivery of a response that carried the
+  entry: to raise with the suite ([hcp.md](hcp.md) §12).
+- [ ] Whether a `vta/memory` delete withdraws the entry: under discussion.
+- [ ] `vta-hcp-client` follow-ups, among them proving the one-scan site
+  support against a live VTA and mediator.
 
 ## Docs and the gate
 

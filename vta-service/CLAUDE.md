@@ -1482,7 +1482,7 @@ When adding a flow, add it here and a line to the root index.
   A5's `revoke`/`notify`, A6's `audit`/`disclosures`, A7's `directives`,
   H1's `entry_ops`/`own_grant`/`shares`, `export`, `import`, `entry_governance`, `grant_list` and `rules` modules, configured
   by `[hcp]`; nothing is answered from `StubHcp`'s fixtures); `trust_tasks/hcp.rs` is the
-  spine's half: it authenticates, the provider decides. Forty-seven task versions are served
+  spine's half: it authenticates, the provider decides. Forty-nine task versions are served
   behind the feature (`grants/request`, `entries/{query,create}`,
   `grants/revoke`, `audit/read`, `disclosures/summary`, `directives/set`,
   H1's `entries/{get,revise,withdraw}`, `grants/{read-own,relinquish}`,

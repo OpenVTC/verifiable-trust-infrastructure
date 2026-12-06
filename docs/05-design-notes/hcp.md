@@ -3,14 +3,19 @@
 **Status:** V0 is on `main` (tasks A1–A6, A8, A9, X0–X4 of
 [hcp-tasks.md](hcp-tasks.md)); the provider answers every task from its own
 modules (§2.1). V0's remaining exit item is the tunnelled lab run with the
-client team's agent client and Keyring. The gate this note set,
+client team's agent client and Keyring. Since V0, `main` serves 49 `hcp/*`
+task versions (V1's, V2's tasks, C9, the Management Client tasks, the
+one-scan start and context sources), keeps entries in the one store
+([hcp-memory-one-store.md](hcp-memory-one-store.md)), and verifies VC
+Evidence (H3, part); [hcp-tasks.md](hcp-tasks.md) "After V0" lists it, and
+what is still open. The gate this note set,
 no HCP code on `main` before the `hcp/*` suite's first release, is met: the
 suite was released on 2026-11-27 (see below and [hcp-plan.md](hcp-plan.md) §5).
 **Companion to:** [hcp-plan.md](hcp-plan.md) (the milestones and work
 packages), [hcp-tasks.md](hcp-tasks.md) (the demo-milestone checklist) and
 [tasks/hcp-demo-plan.md](../../tasks/hcp-demo-plan.md) (the demo week).
 **Owner:** Brendan Miller, Alberto Leon
-**Last updated:** 2026-11-28
+**Last updated:** 2026-12-06
 
 **Normative sources:**
 - **HCP 2.0-draft-3**, the Human Context Protocol
@@ -26,9 +31,10 @@ packages), [hcp-tasks.md](hcp-tasks.md) (the demo-milestone checklist) and
   (#1380, with the declared unchecked rules in #1381 and the demos in
   `examples/hcp-demo{,-ts,-go,-dart}` in #1382), published at trusttasks.org,
   and released in `trust-tasks-rs` 0.42.0, `trust-tasks-build` 0.3.0 and
-  `@openvtc/trust-tasks` 0.31.10. VTI pins the 0.43 stack (#2849);
-  `trust-tasks` 0.44.x is published upstream, and the library's replay
-  exclusion (dtgwg-trust-tasks-tf #1423) ships in its next release. A `draft` may change without a version bump,
+  `@openvtc/trust-tasks` 0.31.10. VTI pinned the 0.43 stack (#2849) and now
+  pins `trust-tasks-*` 0.44 or later with `trust-tasks-build` 0.3.1; the
+  library's replay exclusion (dtgwg-trust-tasks-tf #1423) acts only inside its
+  own consume pipelines ([hcp-plan.md](hcp-plan.md) §5). A `draft` may change without a version bump,
   so V0 still pins the bundles by digest at X0 ([hcp-plan.md](hcp-plan.md)
   §3.1). Two shared documents state what every task relies on:
   [`specs/hcp/_shared/0.1/CONVENTIONS.md`](https://github.com/trustoverip/dtgwg-trust-tasks-tf/blob/main/specs/hcp/_shared/0.1/CONVENTIONS.md)
@@ -43,7 +49,7 @@ packages), [hcp-tasks.md](hcp-tasks.md) (the demo-milestone checklist) and
 - **Transport:** the Trust Tasks TSP binding `tsp/0.3`
   (`bindings/tsp/0.3/spec.md`), which requires TSP 1.0 (version code
   `YTSP-BAA`) and refuses a TSP draft. The VTA speaks TSP 1.0
-  (`affinidi-tsp` 0.5) and pins `trust-tasks-tsp` 0.43 (#2849), whose binding
+  (`affinidi-tsp` 0.5) and pins `trust-tasks-tsp` 0.45 (first 0.43, #2849), whose binding
   refuses a draft as `tsp/0.3` §2.2 requires ([hcp-plan.md](hcp-plan.md) §5). An
   agent client on `@openvtc/trust-tasks-tsp` older than 0.2.0 speaks only the
   Rev 2 draft and cannot exchange a message with the VTA.
@@ -83,7 +89,10 @@ extension point for bindings (HCP A.1, A.3), and every `hcp/*` specification
 says a provider MUST NOT claim the carriage in `conformsTo` and advertises the
 tasks through `trust-task-discovery` instead (question 1). So the plan
 builds the **HTTP Binding beside the Trust Task handlers**, over the same
-handlers, and makes the conformance claim on the HTTP side.
+handlers, and makes the conformance claim on the HTTP side. *(Dropped on
+2026-12-01 with the client team's agreement, A10 and the full binding with
+it: no client needs plain HTTP, and `hcp/*` over REST stays
+`permissionDenied`; [hcp-plan.md](hcp-plan.md) §3.4.)*
 
 The two paths share one set of handlers, one grant store and one audit trail;
 read the diagram as "the claim attaches only to the right-hand side":
@@ -133,7 +142,7 @@ in more detail; `vta-service/CLAUDE.md` ("HCP provider") keeps the spine's.
 
 | Task | Invariant | Held in |
 |---|---|---|
-| A1 | The seven `hcp/*` 0.1 bundles are pinned byte for byte, by digest | `vti-specs-hcp/trust-tasks.lock`; `trust-tasks -C vti-specs-hcp check`; the build checks every bundle against the lock |
+| A1 | The `hcp/*` bundles (V0's seven 0.1 bundles; 51 versions now) are pinned byte for byte, by digest | `vti-specs-hcp/trust-tasks.lock`; `trust-tasks -C vti-specs-hcp check`; the build checks every bundle against the lock |
 | A2 | Only the per-request check builds a `VerifiedGrant`; its order is proof, token, grant, binding (client = sender = proven issuer), tombstone, expiry, scope (§4.2) | `vta-hcp/src/check.rs` (`verify_grant`, private fields, a `compile_fail` doctest) |
 | A2 | Revoked, expired and unknown tokens answer `hcp:invalidToken`; outside the grant, `permissionDenied` with one fixed message; a wrong-VID token, `permissionDenied` and a security alert; never `scope-denied` or `invalid-token` (decision 20) | `vta-hcp/src/error.rs` (`HcpError::refusal`, `PERMISSION_DENIED_MESSAGE`); `tests::hcp_decision_20_*` |
 | A2 | Tokens are 256-bit, stored only as SHA-256, `Zeroizing`, with a redacting `Debug`; `tokenExpiresAt` = the grant's `expiresAt` (decisions 5, 21) | `vta-hcp/src/token.rs`; `store::HcpStores::insert_token`; `provider::IssuedGrant` |
@@ -152,7 +161,7 @@ in more detail; `vta-service/CLAUDE.md` ("HCP provider") keeps the spine's.
 | A8 | Governance and a tokenless `entries/create` answer only a key on the Management Client list; a held request is put to its primary (§4.4, decision 7) | `trust_tasks::hcp::{management_authority, enrolled, management_client}`; `ManagementAuthority::from_listed_key` |
 | A8 | `hcp/*` over REST is `permissionDenied`; a missing proof is refused before any HCP code (decision 5, question 53) | `trust_tasks::hcp::refuse_unbound`; the spine's specification-policy check |
 | A8 | No token in the duplicate-execution record, the idempotency cache or a log | `trust_tasks::hcp::{response_carries_token, reissued_on_redelivery, carries_token}`; `vta_sdk::retry_safety`; `hcp_token_census` |
-| A8 | Discovery lists the seven served tasks (six in V0, `directives/set` with A7) with the feature and none without; `vta_call` refuses `hcp/*` (§9.4) | `trust_tasks::hcp_tests::hcp_9_4_*`; `vti_mcp_common::guard::never_bridged` |
+| A8 | Discovery lists the served tasks (six in V0, seven with A7's `directives/set`, 49 versions now) with the feature and none without; `vta_call` refuses `hcp/*` (§9.4) | `trust_tasks::hcp_tests::hcp_9_4_*`; `vti_mcp_common::guard::never_bridged` |
 | entry governance | `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}` (pulled forward from V2) from the Management Client only, by `entryId`, in any status; a hard delete erases the entry and every version, never returned again, a second one the same `permissionDenied` as an unknown entry; confirm, set-categories and restrict-purposes make no new version, `hcp:versionConflict` on a stale `expectedVersion` after the authorization checks; the person's purpose narrowing honoured with the asserter's list by query and get; each event before the change, failing closed (HCP 5.4.2, 3.8, 4.2.1, 4.2.6) | `vta_hcp::entry_governance`; `trust_tasks::hcp::handle_entries_{hard_delete,confirm,set_categories,restrict_purposes}` |
 | import | `hcp/import` (pulled forward from V2) from the Management Client only; the whole export read first (a rule with neither `operators` nor `requires` refuses it); one outcome per entry, never overwriting; provenance as exported; `categoryMap` replacements as `context.recategorized`; rules and directives applied as the person's own; `context.imported` and the rest before anything is written, failing closed; a dry run changes nothing (HCP 5.4.3) | `vta_hcp::import::import`; `trust_tasks::hcp::handle_import` |
 | chunked export and import | `hcp/export/initiate`, `hcp/import/initiate`, `hcp/transfer/{get-chunk,put-chunk,end}`, `hcp/import/finalize` (trust-tasks-tf #1486): the backup family's chunks; the export's document and the import's run exactly those of `hcp/export` and `hcp/import`; bound to the opening VID and its authority (`notFound` to anyone else, `terminalState` once the authority ends); never backed up; ended by a hard delete of an entry its bytes name | `vti_common::backup_transfer::chunked`; `vta_hcp::export::export_document`; `trust_tasks::hcp::transfer` |
@@ -163,6 +172,10 @@ in more detail; `vta-service/CLAUDE.md` ("HCP provider") keeps the spine's.
 | A4 | A query returns at most min(`maxEntries`, 20) of the grant's entries for its purpose, never padded, in lexical relevance order with recency breaking ties, each a `Disclosure` under a grant-scoped `ref` with its own `useUntil` = min(+1 h, the grant's `expiresAt`, the entry's `validUntil`, which applies first, HCP 7.6 item 1); `context.read` recorded first, failing closed (§6, question 58) | `vta_hcp::query::query`, `vta_hcp::refs::disclosure_ref`, `vta_hcp::entries::disclosure_use_until` |
 | A4 | A create is `person-declared` only (`model-inferred` refused `malformedRequest`, HCP 15.1); under a token it needs `write` on every category and the grant's subject; with none it is stored, asserted and audited under the person's own id, the Management Client's pairwise id, whatever `subject.id` it carried (§4.4); no token is stored; a re-delivered document gets the original answer and no second `context.created` | `vta_hcp::entries::create`, `vta_hcp::refs::entry_id_for_write`; `trust_tasks::hcp::handle_entries_create` (the write check, `permittedPurposes`) |
 | A6 | The audit log and the disclosure summary answer only the Management Client (a Context Client is refused both), are read from the HCP index (the chain's projection) and append no HCP event; the log is HCP 8.2 events, entries by id, references only; the summary is per client with the notice state from the client's last notice (question 59); paging by an opaque server-side cursor, absent on the last page (§7) | `vta_hcp::audit::read`, `vta_hcp::disclosures::summary`, `vta_hcp::cursor`; `trust_tasks::hcp::{governance, record_read}` |
+| C9 | A persistent grant only by the person's election (`hcp/grants/elect`, governance), never pre-selected; `hcp/grants/renew` by the client's own proof, no token presented; a token-carrying response never recorded (§4.1) | `trust_tasks::hcp::{handle_grants_elect, handle_grants_renew}`, `RequestVersion`; `vta_hcp::request::elect`, `vta_hcp::renew::renew` |
+| Management Client | `hcp/management-client/{get,set}`; a list of keys, any listed key governing, a held request put to the primary; removal of another key delayed (§4.4) | `trust_tasks::hcp::{handle_management_client_get, handle_management_client_set, enrolled, management_client}`; `vta_hcp::management_client` |
+| one-scan | `hcp/grants/fetch-request` only from the Management Client in effect, over TSP or DIDComm; the fetched request verified as received and held as the site's; `hcp/grants/issued` pushed once per approval, no token kept (§5.3) | `trust_tasks::hcp_fetch`; `vta_hcp::model::FetchedRequest` |
+| one store | `hcp/context-sources/{set,get}` by the Management Client; every entry read and write a memory item of the source with an `hcp*` sidecar, under the `vta/memory` namespace lock; `hcp_entries` migrated, never written ([hcp-memory-one-store.md](hcp-memory-one-store.md)) | `vta-service/src/operations/hcp_one_store.rs` (`OneStore`); `vta_hcp::context_sources`; `trust_tasks::hcp::handle_context_sources_{set,get}` |
 
 ## 3. Roles and components
 
@@ -283,8 +296,8 @@ purposes, whether it is temporary or persistent, and when it expires.
   approves the grant as asked or declines it; a client still reads what was
   granted from `grant.access`, never from its request. A narrower grant
   afterwards comes from governance tasks: in V0,
-  revoke and let the client ask again for less; from V2, `hcp/rules/*` and
-  `hcp/entries/restrict-purposes`. Carrying choices in the decision would need
+  revoke and let the client ask again for less; now also `hcp/rules/*` and
+  `hcp/entries/restrict-purposes` (pulled forward from V2). Carrying choices in the decision would need
   a new `task-consent/decision` version, and none is planned.
 - **A grant belongs to the client VID it was issued to.** A new identity is a
   new client, with a new grant. `acl/swap-key` moves an ACL entry to a new key
@@ -1040,10 +1053,11 @@ the provider, not a site.
   reinstated) and for an exact duplicate of one held; `rejected` for an `id`
   held with other content (never overwritten, and the `reason` says only
   that) and for an entry this VTA does not accept (entry 2.0 only, so no v1
-  conversion and never `converted`; `person-declared` only (import does not
-  yet re-verify a credential, HCP 5.4.3); no evidence or
-  relationships, so a content credential is never loaded unverified; and a
-  record that would not render as a complete `Entry`); `imported` otherwise.
+  conversion and never `converted`; `person-declared`, or `issuer-attested`
+  with a content credential, which is verified again (VC Evidence, above;
+  HCP 5.4.3); no relationships; a record that would not render as a complete
+  `Entry`; and, under the one store, an entry with no context source set or
+  content it cannot hold); `imported` otherwise.
   An imported entry keeps its version, assertion and exported provenance,
   confirmation records included (`EntryAuthorRecord::Imported`); its
   `subject` is the person as this Management Client sees them, and an
@@ -1091,24 +1105,28 @@ the provider, not a site.
 - **Entry governance** (HCP 5.4.2, 3.8, 4.2.1, 4.2.6) is served with
   `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}`,
   pulled forward from V2, for the Management Client only. A hard delete
-  removes the entry and every version from `hcp_entries` in one batch; no
-  other `hcp_*` row holds its content (a `ref` is derived, audit rows name it
+  removes the entry and every version from the one store in one batch (its
+  memory item and sidecar rows, leaving an `hcperased:<entryId>` marker;
+  [hcp-memory-one-store.md](hcp-memory-one-store.md) §10 item 11), then
+  any copy `hcp_entries` still holds from before the migration; no
+  other row holds its content (a `ref` is derived, audit rows name it
   by id). Confirmations are kept per version and reset by a revision; the
   person's purpose narrowing is kept on the entry, applied with the
   asserter's list wherever an entry is disclosed, and kept by a revision. The
   VTA holds no conflicts (person-declared entries only, no relationships), so
   HCP 4.7.3's other-entry transitions and `conflict.resolved` never arise.
 - **`vta/memory/*` is the one content store, and HCP the access layer over
-  it** (decided 2026-12-05, [hcp-memory-one-store.md](hcp-memory-one-store.md)).
-  Until that lands, V0 keeps the two stores separate: nothing is copied
-  between them, and a Context Client with a grant sees only `hcp_entries`.
-  The note sets the data model (HCP's metadata in a side record beside each
+  it** (decided 2026-12-05, [hcp-memory-one-store.md](hcp-memory-one-store.md)),
+  built through its phase 3: HCP reads and writes the person's context
+  source (#3051), `hcp_entries` is migrated into it and never written
+  (#3054), and VC Evidence entries are held there too (#3104); removing
+  `hcp_entries` (phase 4) waits a named release. The note sets the data model (HCP's metadata in a side record beside each
   memory item), the provenance rule (only the Management Client's writes are
   `person-declared`), the single write path and the migration of
   `hcp_entries`.
 - **Same handlers on every path.** HTTP routes and Trust Task handlers call one
   `vta-hcp` operation each, so parity is by construction and a parity test
-  proves it (V1).
+  proves it (V1). *(No HTTP routes are built: A10 was dropped, §1.)*
 
 ## 7. Audit
 
@@ -1195,7 +1213,11 @@ notice (HCP 6.2.2, 6.2.3).
   no transport) is queued again by that sweep through the same engine: a
   notice still pending inside its 24 hours that no unsettled push carries
   (`notify::unsent`, `trust_tasks::hcp::requeue_notices`); the 24 hours still
-  run from the first attempt.
+  run from the first attempt. The engine runs such a push in rounds of
+  `answer_backoff`, every attempt of a round fitting inside it, and plans
+  each by the transport the client last spoke (TSP first when that was TSP);
+  a TSP attempt handed off with no evidence is resent once when its
+  recipient comes back on TSP (#3025, #3032).
 - **Fresh document per attempt, stable `noticeId`.** Each attempt is re-signed
   with a new `id` and `issuedAt` (`PushReissuer`, on every scheduled attempt
   of such a push, not only past the acceptance window), so the
@@ -1369,7 +1391,7 @@ these are recommendations:
 |---|---|
 | HTTP Binding | **Keep in the VTA, behind its own feature.** It is the resource-server surface the conformance claim rests on, and every request needs the per-request check against VTA state; a façade would only proxy |
 | MCP over Streamable HTTP | **Extend the separate `vta-mcp` process; nothing in the VTA.** HCP 10.5 already makes a bridge a client of the provider |
-| `vta-mcp` today (stdio) | **A client bridge, not a provider front end** (HCP 10.5; question 44, N1, on which the suite takes no assumption yet). Work listed for V1 ([hcp-plan.md](hcp-plan.md) §3.4): `vta-sdk` handles held replies (it sets a `threadId`, never returns a `trust-task-next-step` as the result, and resubmits per its continuation or gives up); `vta-mcp`'s dedicated HCP tools (`hcp_request_access`, `hcp_access_status`, `hcp_query`, `hcp_list_grants`; docs/02-vta/vta-mcp.md §1.2) hold the token in the bridge under an HCP client identity of its own, over TSP > DIDComm as the VTA's document advertises, and `vta_call` still refuses `hcp/*` |
+| `vta-mcp` today (stdio) | **A client bridge, not a provider front end** (HCP 10.5; question 44, N1, on which the suite takes no assumption yet). Work listed for V1 ([hcp-plan.md](hcp-plan.md) §3.4): `vta-sdk` handles held replies (it sets a `threadId`, never returns a `trust-task-next-step` as the result, and resubmits per its continuation or gives up); `vta-mcp`'s dedicated HCP tools (the `hcp_*` tools, built on the published `vta-hcp-client` crate; docs/02-vta/vta-mcp.md §1.2) hold the token in the bridge under an HCP client identity of its own, over TSP > DIDComm as the VTA's document advertises, and `vta_call` still refuses `hcp/*` |
 | SETs over RFC 8935 | **Keep in the VTA as another `PushReissuer` channel**: one retry owner, and the SET is signed with VTA keys. Needs an SSRF guard on outbound HTTP |
 | Discovery | **The `hcp/*` tasks through `trust-task-discovery/0.4` from V0**, reflecting the served, feature-gated tasks, never in an HCP `conformsTo`. The agent client holds no ACL entry, so discovery 0.4 is admitted for it beside the context-client tasks (`hcp::is_context_client_discovery`, on the same zero-authority claim), and a caller the ACL does not know is told only the `hcp/*` tasks, discovery and the public tasks (`hcp::stranger_may_invoke`); an ACL holder is told every served task (H0). **No HCP discovery document until V2**: HCP's schema needs at least one HCP binding in `conformsTo`, which the carriage cannot be (questions 1, 36), so until the HTTP Binding is claimed a client's trust anchor for the VTA is the VID it got from the person's pairing (the QR), as every `hcp/*` specification's "Parties" rule allows. From V2 the HCP discovery document is **in the VTA**, and the VTA's DID document lists it as a service, or the document names the VID, the binding those rules require a client to check. **OAuth metadata in the sidecar**, with a census over both |
 | Device and login pages | **In the sidecar; consent stays in Keyring** |
@@ -1387,7 +1409,7 @@ purge declared. No bare keyspace literals.
 | `hcp_tokens` | SHA-256 of each token → grant, until the grant ends (revoked, or past `expiresAt`), when the VTA's sweep forgets it (`vta_hcp::check::sweep_ended_tokens`, `operations::hcp::sweep_loop`); a forgotten token answers `hcp:invalidToken` as an unknown one does | Excluded: never restored |
 | `hcp_tombstones` | Revoked grant ids; never removed within one store | Backed up. A revocation made after the backup was taken survives its restore: the restore tombstones every restored grant not already tombstoned or expired, naming `urn:openvtc:hcp:restore` as the revoker, with no notice (it is not the person's act). The first boot with an audit sink records one `grant.revoked` per grant it ended, as the VTA, so `hcp/audit/read` and `hcp/disclosures/summary` show the client disconnected (`vta_hcp::revoke::record_restore_revocations`); a failed row is retried on the next boot, never recorded twice |
 | `hcp_holds` | Held `grants/request` by (`threadId`, `issuer`), with a `fetched:` row beside each request the provider fetched for the Management Client (§5.3: its push state, forgotten with its hold), and ended threads for as long as a resubmission on them would be accepted (§5.2): until the hold's 300 seconds, the approval's 600-second collection window and the one-hour resubmission window have passed (`vta_hcp::request::remembered_until`), when the VTA's sweep forgets the hold and its `consent:` row (`operations::hcp::sweep_loop`); a request on the thread after that is a new request | Excluded |
-| `hcp_entries` | Entries, with linear versions | Backed up |
+| `hcp_entries` | Entries written before the one store, with linear versions: migrated into the person's context source (`memory`, with `hcp*` sidecar rows) and never written again; removed in the one store's phase 4 ([hcp-memory-one-store.md](hcp-memory-one-store.md) §9) | Backed up |
 | `hcp_directives` | Directives (A7) | Backed up |
 | `hcp_notices` | The notice schedule per `noticeId`, with its delivery (attempts, the last attempt's time and settled evidence) for `hcp/disclosures/summary` 0.2 | Backed up |
 | `hcp_settings` | The Management Client list kept through `hcp/management-client/set` (§4.4): the keys with who added each and when, the primary, the person's anchor, the key history with compromise marks (never deleted), the pending removals, and the signed request of the last change | Backed up: a restored value is used only while it is still a candidate |
@@ -1424,7 +1446,7 @@ carries it.
 | 9 | **Purpose IRIs in the Trust Over IP DTG registry** (`trustoverip/dtgwg-vsc-registry`), at `https://registry.trustoverip.org/dtg/purpose/<name>/<n>`; the entries are drafts in the registry's review; the VTA reads them from configuration | A shared, governed vocabulary beside the registry's `/dtg/vsc/`; a rename in review is a configuration change |
 | 10 | **Register the client at the person's first approval**; operator from VTA configuration; the `issuer` VID recorded as its notice VID | The smallest reading that keeps the agent out of the ACL; no new wire specification. It departs from `hcp/grants/request`'s MUST refuse an unregistered `issuer`, a divergence the suite records as the demo's (question 52) |
 | 11 | **`person-declared` entries only** until the Memory Manager Profile | Accepting `model-inferred` obliges the profile (HCP 15.1) |
-| 12 | **The HTTP Binding beside the handlers from V1**, the full binding and the First-Party claim in V2 | The carriage cannot be claimed (§1); building HTTP beside each handler costs less than a retrofit |
+| 12 | **The HTTP Binding beside the handlers from V1**, the full binding and the First-Party claim in V2. *Dropped 2026-12-01 with the client team's agreement ([hcp-plan.md](hcp-plan.md) §3.4)* | The carriage cannot be claimed (§1); building HTTP beside each handler costs less than a retrofit |
 | 13 | **MCP is not a shortcut** | HCP 10.5 makes a stdio bridge such as `vta-mcp` a client, and MCP over Streamable HTTP maps onto OAuth (HCP 10.1) |
 | 14 | **The OAuth Authorization Service is a sidecar** (V3); the VTA is the sole owner of the token store and mints each token against a one-time ticket; mTLS between them | §9 |
 | 15 | **The demo's client answers deterministically**, citing entries and purposes | Repeatable, and no disclosure to a model provider |
