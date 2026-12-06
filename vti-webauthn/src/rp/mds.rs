@@ -30,10 +30,10 @@
 //! held (`no`) is the holder's question: see
 //! [`AttestationTrustStore::load_blob`](super::AttestationTrustStore::load_blob).
 //!
-//! **Not done:** checking the signing chain's revocation (MDS3 §3.1.7 step 4
-//! asks for its CRLs). Fetching them would widen the network surface beyond
-//! the one BLOB URL; the chain is short-lived TLS-grade certificates and the
-//! BLOB itself is re-fetched on a schedule.
+//! The signing chain's revocation (MDS3 §3.1.7 step 4: its CRLs) is checked
+//! by the host before it hands a BLOB to the store: [`super::crl`] reads the
+//! chain ([`AttestationTrustStore::mds_signing_chain`](super::AttestationTrustStore::mds_signing_chain))
+//! and judges each certificate against its issuer's CRL.
 //!
 //! ## The embedded root
 //!
@@ -389,6 +389,41 @@ fn names_signer(leaf: &x509_parser::certificate::X509Certificate<'_>, signer: &s
         .iter_common_name()
         .filter_map(|c| c.as_str().ok())
         .any(is)
+}
+
+/// The `x5c` chain of a BLOB's protected header, decoded (leaf first), and
+/// nothing else of it: the header is checked as [`MdsBlob::verify`] checks
+/// it, but neither the chain nor the signature is verified here.
+pub(crate) fn header_x5c(jws: &[u8]) -> Result<Vec<Vec<u8>>, MdsError> {
+    if jws.len() > MAX_BLOB_LEN {
+        return Err(MdsError::TooLarge);
+    }
+    let start = jws
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(jws.len());
+    let rest = &jws[start..];
+    let end = rest
+        .iter()
+        .position(|b| *b == b'.')
+        .ok_or(MdsError::Malformed("not a compact JWS"))?;
+    let header_bytes = URL_SAFE_NO_PAD
+        .decode(&rest[..end])
+        .map_err(|_| MdsError::Malformed("header is not base64url"))?;
+    let header: Header = serde_json::from_slice(&header_bytes)
+        .map_err(|_| MdsError::Malformed("header is not the expected JSON"))?;
+    if header.crit.is_some() {
+        return Err(MdsError::Malformed("header carries crit"));
+    }
+    if header.x5c.is_empty() || header.x5c.len() > x509::MAX_CHAIN_LEN {
+        return Err(MdsError::Malformed("header x5c missing or too long"));
+    }
+    header
+        .x5c
+        .iter()
+        .map(|c| decode_cert(c))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(MdsError::Malformed("x5c certificate is not base64 DER"))
 }
 
 fn decode_cert(s: &str) -> Option<Vec<u8>> {

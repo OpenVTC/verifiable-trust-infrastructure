@@ -1,6 +1,8 @@
 //! The verifier against a real MDS3 BLOB, when one is given
 //! (`VTI_MDS_BLOB=/path/to/blob.jwt`). Skipped otherwise: the BLOB is 11 MB
-//! and changes monthly, so it is not a fixture.
+//! and changes monthly, so it is not a fixture. With `VTI_MDS_CRLS` (a
+//! directory of the chain's CRLs, as fetched from the URLs the test prints),
+//! the signing chain's revocation is checked against them too.
 
 use vti_webauthn::rp::AttestationTrustStore;
 use vti_webauthn::rp::mds::{DEFAULT_MDS_SIGNER, FIDO_MDS_ROOT_DER, MdsBlob};
@@ -37,6 +39,22 @@ fn a_real_blob_verifies_when_given() {
         );
     }
     let store = AttestationTrustStore::new(true, vec![]);
+    let chain = store
+        .mds_signing_chain(&jws, now)
+        .expect("the chain validates");
+    for i in 0..chain.len() {
+        eprintln!("certificate {i}: CRLs {:?}", chain.crl_urls(i));
+    }
+    if let Ok(dir) = std::env::var("VTI_MDS_CRLS") {
+        let mut crls = Vec::new();
+        for f in std::fs::read_dir(dir).unwrap() {
+            let bytes = std::fs::read(f.unwrap().path()).unwrap();
+            crls.extend(vti_webauthn::rp::crl::crls_from_bytes(&bytes).unwrap());
+        }
+        chain
+            .check_revocation(&crls, now)
+            .expect("the live chain is not revoked");
+    }
     assert_eq!(store.load_blob(&jws, now).unwrap(), blob.serial());
     // A tampered payload fails.
     let mut bad = jws.clone();

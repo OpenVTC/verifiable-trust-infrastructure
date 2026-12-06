@@ -28,6 +28,9 @@ use super::attestation::info::{
     AttestationInfo, AttestationTrust, AttestationType, TrustSource, UnverifiedReason,
 };
 use super::attestation::x509;
+
+// The MDS BLOB's revocation hooks (`super::crl`).
+mod mds_revocation;
 use super::mds::{DEFAULT_MDS_SIGNER, FIDO_MDS_ROOT_DER, MdsBlob, MdsEntry, MdsError};
 
 /// A root the operator configured.

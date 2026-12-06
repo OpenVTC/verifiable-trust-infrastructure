@@ -630,13 +630,7 @@ pub async fn build_app_state(
 
     // A configured attestation root that cannot be read fails the boot, like
     // the IACA roots above; FIDO metadata being unreachable never does.
-    let attestation_trust = Arc::new(
-        config
-            .webauthn
-            .attestation
-            .build_store()
-            .map_err(|e| AppError::Config(e.to_string()))?,
-    );
+    let attestation_trust = Arc::new(attestation_trust_store(&config.webauthn.attestation)?);
 
     let keys_ks = store.keyspace(crate::keyspaces::KEYS)?;
     let sessions_ks = store.keyspace(crate::keyspaces::SESSIONS)?;
@@ -4472,6 +4466,23 @@ mod rest_ingress_tests {
     }
 }
 
+/// Whether FIDO metadata (`[webauthn.attestation.mds]`) is used when
+/// `enabled` is unset: off in an enclave (TEE) build, which has no general
+/// egress — metadata there comes from `mds.blob_file`, set with `enabled =
+/// true` — and on otherwise. The `tee` feature of this crate is what marks an
+/// enclave build (`vta-enclave` turns it on; `vta-config/tee` is always on
+/// and cannot tell).
+pub(crate) const MDS_DEFAULT_ENABLED: bool = !cfg!(feature = "tee");
+
+/// The attestation trust store `[webauthn.attestation]` describes, with
+/// this build's metadata default ([`MDS_DEFAULT_ENABLED`]).
+pub(crate) fn attestation_trust_store(
+    cfg: &vti_passkey::attestation::AttestationTrustConfig,
+) -> Result<vti_passkey::AttestationTrustStore, AppError> {
+    cfg.build_store_with_mds_default(MDS_DEFAULT_ENABLED)
+        .map_err(|e| AppError::Config(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4986,5 +4997,43 @@ mod unenforced_policy_tests {
         assert!(msg.contains("`enforcement = true`"), "{msg}");
         assert!(msg.contains("[policy]"), "{msg}");
         assert!(msg.contains("restart"), "{msg}");
+    }
+}
+
+#[cfg(test)]
+mod mds_default_tests {
+    use super::{MDS_DEFAULT_ENABLED, attestation_trust_store};
+
+    fn attestation(toml_text: &str) -> vti_passkey::attestation::AttestationTrustConfig {
+        let cfg: vta_config::WebauthnConfig = toml::from_str(toml_text).unwrap();
+        cfg.attestation
+    }
+
+    /// An enclave (`tee`) build leaves FIDO metadata off unless the config
+    /// turns it on; every other build has it on unless turned off. CI's
+    /// `tee_` test step runs this under `tee`.
+    #[test]
+    fn mds_default_follows_the_tee_build() {
+        assert_eq!(MDS_DEFAULT_ENABLED, !cfg!(feature = "tee"));
+        let unset = attestation("[attestation.mds]\nrefresh_hours = 12\n");
+        assert_eq!(
+            attestation_trust_store(&unset).unwrap().mds_enabled(),
+            !cfg!(feature = "tee")
+        );
+        let none = attestation("");
+        assert_eq!(
+            attestation_trust_store(&none).unwrap().mds_enabled(),
+            !cfg!(feature = "tee")
+        );
+    }
+
+    #[test]
+    fn an_explicit_mds_setting_overrides_the_tee_default() {
+        let on = attestation(
+            "[attestation.mds]\nenabled = true\nblob_file = \"/var/lib/vta/mds.jwt\"\n",
+        );
+        assert!(attestation_trust_store(&on).unwrap().mds_enabled());
+        let off = attestation("[attestation.mds]\nenabled = false\n");
+        assert!(!attestation_trust_store(&off).unwrap().mds_enabled());
     }
 }

@@ -81,8 +81,11 @@ step_up = "direct"   # step-up (approval) passkeys
 member = "none"      # member-portal passkeys
 
 [webauthn.attestation.mds]
-enabled = true                              # use the FIDO Metadata Service
+enabled = true                              # use the FIDO Metadata Service (default: on;
+                                            # off in an enclave VTA build)
 url = "https://mds3.fidoalliance.org/"      # the BLOB's URL (https, public host)
+# blob_file = "/var/lib/vta/fido-mds.jwt"   # read the BLOB from a file instead (no fetching)
+# crl_files = ["/var/lib/vta/mds-crls.pem"] # with blob_file: the signing chain's CRLs
 signer_name = "mds.fidoalliance.org"        # the name its signing certificate must carry
 discard_cache = false                       # true for one start: ignore the cached BLOB
 refresh_hours = 24
@@ -124,7 +127,8 @@ wallet's authenticator sends.
 
 ### FIDO metadata
 
-With `mds.enabled` (the default) the service fetches the FIDO Metadata
+With `mds.enabled` (the default, except in an enclave VTA build: see
+below) the service fetches the FIDO Metadata
 Service BLOB in the background — at startup and every `refresh_hours` — and
 verifies its signature chain to the FIDO-published root built into the
 binary (GlobalSign Root CA - R3, SHA-256
@@ -162,13 +166,112 @@ replaces it. Then unset the key.
   `unverified` (`metadataUnavailable`) until a fetch succeeds. Failures are
   logged at `warn`.
 
-Set `enabled = false` where the host has **no egress** — a VTA in a Nitro
-Enclave, an air-gapped community — or to trust only `trust_roots`. Nothing
-is fetched then, and only configured roots verify.
+At startup the service logs one `info` line saying whether metadata is on and
+where the BLOB comes from (the URL, or `file <path>`), and, each time a BLOB
+with a new serial is loaded, one line with its serial and `nextUpdate`.
 
-Certificate revocation lists are not checked, for the metadata chain or the
-attestation chains: revocation of an authenticator model reaches the service
+Set `enabled = false` to trust only `trust_roots`. Nothing is fetched then,
+and only configured roots verify.
+
+#### Revocation of the signing chain
+
+FIDO MDS3 requires the BLOB's signing chain to be checked for revocation.
+Before a BLOB is used — fetched, or loaded from the cache at startup — the
+service fetches the CRL of each certificate in its chain (the signing leaf
+and each intermediate; the root is a trust anchor and is not checked) from
+the certificate's own CRL distribution points. They are plain `http` URLs,
+as GlobalSign publishes them (`crl.globalsign.com`, a few KB each); a CRL is
+trusted because it verifies under the issuing certificate's key, not because
+of its transport. The fetch uses the same hardened client as the BLOB: public
+addresses only, redirects re-checked, a 30-second timeout (or `timeout_secs`
+if shorter), a 4 MiB cap, and the same backoff on failure. A CRL is used only
+if its issuer is the certificate's issuer, its signature verifies (by the
+same algorithm allowlist as certificates), its `thisUpdate` has come and its
+`nextUpdate` has not passed, and it carries no critical extension other than
+an issuing distribution point that covers the certificate (delta, indirect
+and reason-partitioned CRLs are not used). CRLs are kept in memory until
+their `nextUpdate`.
+
+- **A revoked certificate** in the chain: the BLOB is refused, and the BLOB
+  held is dropped too (it may be signed by the same certificate).
+  Attestation is recorded `unverified` (`metadataUnavailable`) until a BLOB
+  whose chain is not revoked is accepted.
+- **Status undetermined** (a CRL unreachable, invalid, expired, or missing):
+  the BLOB is refused, as an unreachable metadata service is; the BLOB held
+  stays until its `nextUpdate`. Registrations and startup never wait on it.
+
+The CRLs are not cached in the store. A restart without network therefore
+holds the cached BLOB back until its CRLs can be fetched, and attestation is
+recorded `unverified` meanwhile.
+
+Attestation chains (the authenticator's own certificates) are not checked
+against CRLs: revocation of an authenticator model reaches the service
 through the metadata's status reports.
+
+#### Hosts without egress: `blob_file`
+
+A host that cannot reach the metadata service — an air-gapped community, or
+a VTA in an enclave — can be given the BLOB as a file. Download it elsewhere
+(`curl -L -o fido-mds.jwt https://mds3.fidoalliance.org/`), copy it to the
+host, and set:
+
+```toml
+[webauthn.attestation.mds]
+enabled = true                              # needed in an enclave build (off by default there)
+blob_file = "/var/lib/vta/fido-mds.jwt"
+crl_files = ["/var/lib/vta/mds-crls.pem"]   # see below
+refresh_hours = 24
+```
+
+- The file is verified **exactly as a fetched BLOB**: signature, root,
+  `signer_name`, `nextUpdate` (at most 90 days ahead) and the serial floor,
+  and it is read only up to `max_bytes`.
+- It is **re-read every `refresh_hours`**, so replacing the file is how the
+  BLOB is updated. The BLOB is published about monthly and is refused once
+  past its `nextUpdate`: refresh the file before then.
+- `blob_file` and fetching are **exclusive**: with `blob_file` set, `url` must
+  be left at its default and nothing is fetched — neither the BLOB nor CRLs —
+  and the store's BLOB cache is neither read nor written. `crl_files` without
+  `blob_file` is a configuration error.
+- A file that is **missing, unreadable, too large or does not verify** does
+  not fail startup or any registration: it is logged at `warn`, recorded in
+  the metadata status, and attestation is recorded `unverified`
+  (`metadataUnavailable`), as with an unreachable metadata service.
+
+**`crl_files`** lists the signing chain's CRLs, DER or PEM (`X509 CRL`
+blocks, several per file allowed), downloaded from the URLs the chain's
+certificates name (today `http://crl.globalsign.com/gsgccr46evtlsca2025.crl`,
+`…/rootr46.crl` and `…/root-r3.crl`; the warning logged when `crl_files`
+is not set lists them). They are re-read with the BLOB and verified as
+fetched CRLs are, so they need refreshing too: the leaf's CRL is reissued
+weekly. Every certificate in the chain must be covered by a current CRL, or
+the BLOB is not used.
+
+**Without `crl_files`**, revocation is not checked in file mode: a warning is
+logged once and the BLOB is used. This is a trade-off. The operator who copies
+the BLOB vouches for where it came from, and the BLOB is still signed and
+named; what is lost is the protection against a BLOB signed with a stolen
+key whose certificate has been revoked since. Supply the CRLs where that
+matters.
+
+#### Enclave builds
+
+In an enclave VTA build (`vta-enclave`, the `tee` feature), `mds.enabled`
+defaults to `false`: an enclave has no general egress, so the default VTA
+behaviour would only log fetch failures. Set `enabled = true` with
+`blob_file` to use metadata there (the file must be in the image or the
+enclave's store path), or `enabled = true` alone if the enclave does have a
+route out. An explicit `enabled` always wins, in either direction, and
+every other build keeps the default `true`.
+
+#### When the root expires
+
+The embedded root, GlobalSign Root CA - R3, expires on 2029-03-18. A test in
+`vti-webauthn` (`tests/mds_root_expiry.rs`) starts failing 365 days before
+that, saying what to do: embed the root the FIDO Alliance then names for
+MDS3, update its fingerprint and this page, and check a live BLOB verifies.
+A binary built with the old root stops accepting BLOBs when it expires, and
+attestation is then recorded `unverified` (`metadataUnavailable`).
 
 ## Using it later
 

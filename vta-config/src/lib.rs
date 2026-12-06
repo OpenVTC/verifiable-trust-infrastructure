@@ -814,8 +814,10 @@ where
 #[non_exhaustive]
 pub struct WebauthnConfig {
     /// `[webauthn.attestation]`: `[webauthn.attestation.mds]` (the FIDO
-    /// Metadata Service; set `enabled = false` where the VTA has no egress,
-    /// as in an enclave) and `[[webauthn.attestation.trust_roots]]`.
+    /// Metadata Service: on by default, off by default in an enclave build,
+    /// which has no general egress — there set `enabled = true` with
+    /// `blob_file`, a BLOB the operator supplies) and
+    /// `[[webauthn.attestation.trust_roots]]`.
     ///
     /// Attestation is recorded, never required: a passkey verification
     /// method whose authenticator sent none, or whose chain reaches no

@@ -125,6 +125,7 @@ pub mod ceremony;
 mod client_data;
 mod cose;
 mod credential;
+pub mod crl;
 mod error;
 pub mod mds;
 mod origin;

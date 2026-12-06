@@ -39,7 +39,9 @@
 //! ends the walk too (FIDO metadata lists some attestation certificates
 //! themselves as roots). Trust anchors are not checked for validity — an
 //! anchor is a name and a key (RFC 5280 §6.1.1(d)). Revocation (CRLs, OCSP)
-//! is not checked: it would mean fetching from URLs the certificates name.
+//! of an attestation chain is not checked: it would mean fetching from URLs
+//! the certificates name. The MDS BLOB's signing chain is checked by CRL,
+//! in [`crate::rp::crl`].
 
 use aws_lc_rs::signature::{self, UnparsedPublicKey, VerificationAlgorithm};
 use x509_parser::certificate::X509Certificate;
@@ -278,11 +280,30 @@ pub(crate) fn spki(cert: &X509Certificate<'_>) -> Option<Spki> {
 
 /// Verify `cert`'s own signature under `issuer`'s key.
 pub(crate) fn verify_issued_by(cert: &X509Certificate<'_>, issuer: &Spki) -> Result<(), SigError> {
-    // RFC 5280 §4.1.1.2: the outer algorithm is the one in the TBS.
-    if cert.tbs_certificate.signature != cert.signature_algorithm {
+    verify_signed(
+        cert.tbs_certificate.as_ref(),
+        &cert.tbs_certificate.signature,
+        &cert.signature_algorithm,
+        &cert.signature_value,
+        issuer,
+    )
+}
+
+/// Verify a signed X.509 structure (a certificate or a CRL): `sig` over the
+/// DER `tbs` under `issuer`'s key, by `outer_alg`, which must equal the
+/// algorithm the TBS names (`tbs_alg`; RFC 5280 §4.1.1.2, §5.1.1.2). The
+/// algorithms of the table in this module's documentation, nothing else.
+pub(crate) fn verify_signed(
+    tbs: &[u8],
+    tbs_alg: &x509_parser::x509::AlgorithmIdentifier<'_>,
+    outer_alg: &x509_parser::x509::AlgorithmIdentifier<'_>,
+    sig: &x509_parser::asn1_rs::BitString<'_>,
+    issuer: &Spki,
+) -> Result<(), SigError> {
+    if tbs_alg != outer_alg {
         return Err(SigError::Invalid);
     }
-    let alg = cert.signature_algorithm.algorithm.as_bytes();
+    let alg = outer_alg.algorithm.as_bytes();
     let hash = if alg == oid(ECDSA_SHA256) || alg == oid(RSA_SHA256) {
         256
     } else if alg == oid(ECDSA_SHA384) || alg == oid(RSA_SHA384) {
@@ -314,11 +335,10 @@ pub(crate) fn verify_issued_by(cert: &X509Certificate<'_>, issuer: &Spki) -> Res
         (Spki::Ed25519(_), 0, false) => &signature::ED25519,
         _ => return Err(SigError::KeyMismatch),
     };
-    let sig = &cert.signature_value;
     if sig.unused_bits != 0 {
         return Err(SigError::Invalid);
     }
-    issuer.verify_with(algorithm, cert.tbs_certificate.as_ref(), &sig.data)
+    issuer.verify_with(algorithm, tbs, &sig.data)
 }
 
 /// Why a chain did not validate.
@@ -347,6 +367,18 @@ pub(crate) fn validate_chain(
     anchors: &[&[u8]],
     now: i64,
 ) -> Result<usize, ChainError> {
+    validate_chain_path(chain, anchors, now).map(|(a, _)| a)
+}
+
+/// [`validate_chain`], also returning how many of `chain`'s certificates
+/// the path runs through below the anchor: `chain[..n]`, each issued by the
+/// next and the last by the anchor. Certificates after them are not part of
+/// the path.
+pub(crate) fn validate_chain_path(
+    chain: &[Vec<u8>],
+    anchors: &[&[u8]],
+    now: i64,
+) -> Result<(usize, usize), ChainError> {
     if chain.is_empty() || chain.len() > MAX_CHAIN_LEN {
         return Err(ChainError::Malformed);
     }
@@ -369,7 +401,7 @@ pub(crate) fn validate_chain(
 
     for (i, cert) in certs.iter().enumerate() {
         if let Some(a) = anchors.iter().position(|a| *a == chain[i].as_slice()) {
-            return Ok(a);
+            return Ok((a, i));
         }
         if !cert.validity().is_valid_at(now) {
             return Err(ChainError::NotValidNow);
@@ -384,7 +416,7 @@ pub(crate) fn validate_chain(
                 && check_issuer(anchor, i, true).is_ok()
                 && verify_issued_by(cert, key).is_ok()
             {
-                return Ok(*ai);
+                return Ok((*ai, i + 1));
             }
         }
         let Some(next) = certs.get(i + 1) else {
