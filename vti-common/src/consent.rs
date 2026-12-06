@@ -194,6 +194,27 @@ pub async fn consume_pending_consent(
     Ok(ConsumeConsent::Found(Box::new(pending)))
 }
 
+/// Read the pending consent matching `challenge` **without** consuming it.
+///
+/// For a caller that must authorise the responder against the pending row
+/// before spending it: an unauthorised response must not be able to destroy a
+/// live request (VTI-B099). Peek, authorise, then [`consume_pending_consent`]
+/// and check the taken row is the one that was authorised.
+pub async fn peek_pending_consent(
+    ks: &KeyspaceHandle,
+    challenge: &str,
+    now: u64,
+) -> Result<ConsumeConsent, AppError> {
+    let Some(bytes) = ks.get_raw(pending_key(challenge)).await? else {
+        return Ok(ConsumeConsent::NotFound);
+    };
+    let pending: PendingConsent = serde_json::from_slice(&bytes)?;
+    if now >= pending.expires_at {
+        return Ok(ConsumeConsent::Expired);
+    }
+    Ok(ConsumeConsent::Found(Box::new(pending)))
+}
+
 /// Build a pending consent expiring `ttl_secs` from now.
 pub fn new_pending_consent(
     subject: ConsentSubject,
