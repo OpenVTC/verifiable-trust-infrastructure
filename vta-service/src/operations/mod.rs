@@ -134,6 +134,8 @@ mod sign_characterization_tests;
 /// The byte strings `keys/sign-jws` and `keys/sign-csr` sign: a JWS signing
 /// input and a PKCS#10 `CertificationRequestInfo`, built here and nowhere else.
 pub mod sign_formats;
+/// Replacing a `remoteApprover` UV key with the phone's remotely-asked approval.
+pub mod uv_key_change;
 /// The guess limit behind a `vtaPin` user-verification key.
 pub mod uv_pin;
 pub mod vault;

@@ -110,6 +110,8 @@ pub fn device_name_ext(display_name: &str) -> Value {
 /// closed schemas (`additionalProperties: false`) and the registry has no UV
 /// key member yet. A replacement is accepted on heartbeat only, which the
 /// device's transport key authenticates: no other caller can reach that row.
+/// Replacing an existing key also needs the current key's approval
+/// ([`EXT_UV_KEY_CHANGE`]).
 // TODO: replace with generated trust-tasks types once device/* carries a UV key.
 pub const EXT_UV_KEY: &str = "org.openvtc.uv-key";
 
@@ -129,11 +131,42 @@ pub const EXT_UV_KEY: &str = "org.openvtc.uv-key";
 // carries a consent member.
 pub const EXT_UV_CONSENT: &str = "org.openvtc.uv-consent";
 
-/// Extension member of a `device/heartbeat` payload that authorises replacing a
-/// [`UvKeyMaterial::VtaPin`] UV key: `{ "pinProof": "<base64url signature>" }` over
-/// [`uv_pin_change_message`] of the new enrolment, made with the **current**
-/// PIN. Counted against the same guess limit as a sign-in approval.
+/// Extension member of a `device/heartbeat` payload that authorises replacing
+/// the device's current UV key. Required to replace a key of **any** kind
+/// (enrolling where there is none needs nothing); its value depends on the
+/// **current** key's kind:
+///
+/// - [`UvKeyMaterial::VtaPin`]: `{ "pinProof": "<base64url signature>" }` over
+///   [`UV_PIN_CHANGE_PREFIX`] and the new enrolment's digest, made with the
+///   current PIN. Counted against the same guess limit as a sign-in approval.
+/// - any other kind: `{ "decision": <signed task-consent/decision/0.2> }`
+///   approving the new enrolment: `payloadDigest` and `challenge` are the
+///   `DigestMultibase` of SHA-256 over [`UV_KEY_CHANGE_DOMAIN`] followed by
+///   the RFC 8785 (JCS) form of the new enrolment exactly as sent under
+///   [`EXT_UV_KEY`]. It is signed as the current key approves a grant — by the
+///   `hardwareKey` / `prfSealedKey` itself; by the transport key carrying a
+///   user-verified assertion from the enrolled passkey for `webauthn`; by the
+///   enrolled approver's `did:key` for `remoteApprover` — and addressed to the
+///   VTA, with `issuedAt` within five minutes.
+///
+/// Without it the transport key alone — which a copied profile carries — could
+/// replace the second factor it is meant to be checked against.
 pub const EXT_UV_KEY_CHANGE: &str = "org.openvtc.uv-key-change";
+
+/// Domain prefix hashed before the new enrolment in the digest a
+/// [`EXT_UV_KEY_CHANGE`] `decision` approves, so that a decision made for a UV
+/// key change can never match one made for a grant.
+pub const UV_KEY_CHANGE_DOMAIN: &str = "org.openvtc.uv-key-change/v1|";
+
+/// The `ext` members that replace the current UV key with `enrolment`, carrying
+/// `decision` — the current key's approval (see [`EXT_UV_KEY_CHANGE`]).
+#[must_use]
+pub fn uv_key_change_ext(enrolment: &UvKeyEnrolment, decision: Value) -> Value {
+    serde_json::json!({
+        EXT_UV_KEY: enrolment,
+        EXT_UV_KEY_CHANGE: { "decision": decision },
+    })
+}
 
 /// Extension member of a `device/heartbeat` payload asking which DIDs this
 /// device may name as a [`UvKeyMaterial::RemoteApprover`]. Its value is `{}`;
@@ -783,6 +816,7 @@ mod tests {
     fn the_pin_messages_are_the_contracts() {
         assert_eq!(uv_pin_grant_message("zAbc"), "org.openvtc.uv-pin/v2|zAbc");
         assert_eq!(UV_PIN_CHANGE_PREFIX, "org.openvtc.uv-pin/v2|change|");
+        assert_eq!(UV_KEY_CHANGE_DOMAIN, "org.openvtc.uv-key-change/v1|");
     }
 
     #[test]

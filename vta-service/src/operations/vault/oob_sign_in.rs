@@ -1200,6 +1200,162 @@ async fn verify_uv_decision(
     })
 }
 
+/// Verify the `task-consent/decision/0.2` by which a device's **current** UV
+/// key `current` approves replacing itself with the enrolment whose
+/// [`crate::operations::device::uv_key_change_digest`] is `expected` — the
+/// proof `device/heartbeat` demands before a non-PIN UV key is replaced
+/// (`docs/02-vta/wallet-sign-in-uv-keys.md`, "Replacing a UV key"). Without
+/// it the transport key — the first factor, which a copied profile carries —
+/// could rewrite the second.
+///
+/// The decision is checked as a grant's is ([`verify_uv_decision`]): a
+/// decision document addressed to this VTA, fresh, approving, its
+/// `payloadDigest` and `challenge` that digest, its proof verified under
+/// `did:key` only, and signed as the current key's kind requires:
+///
+/// - `hardwareKey`, `prfSealedKey`: by that key, with no evidence;
+/// - `webauthn`: by the device's transport key, carrying a user-verified
+///   assertion from the enrolled passkey over the digest;
+/// - `remoteApprover`: by the enrolled approver's own `did:key`, with no
+///   evidence — the phone approves its own replacement.
+///
+/// `vtaPin` is not handled here: its `pinProof` is counted against the PIN's
+/// guess limit by the caller. Returns the kind that approved, for the audit
+/// row; the error is the refusal's reason.
+pub(crate) async fn verify_uv_key_change_decision(
+    device_did: &str,
+    current: &UvKey,
+    decision: &Value,
+    expected: &[u8; 32],
+    vta_did: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<&'static str, String> {
+    let obj = decision
+        .as_object()
+        .ok_or("the change decision is not a document")?;
+    let expected_type =
+        TypeUri::canonical(DECISION_SLUG, 0, 2).map_err(|e| format!("decision type: {e}"))?;
+    let is_decision = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(|t| t.parse::<TypeUri>().ok())
+        .is_some_and(|t| t == expected_type);
+    if !is_decision {
+        return Err("the change decision must be a task-consent/decision/0.2 document".into());
+    }
+    if obj
+        .get("id")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return Err("the change decision has no id".into());
+    }
+    if let Some(vta) = vta_did
+        && obj.get("recipient").and_then(Value::as_str) != Some(vta)
+    {
+        return Err("the change decision must be addressed to this VTA".into());
+    }
+    let issued_at = obj
+        .get("issuedAt")
+        .and_then(Value::as_str)
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .ok_or("the change decision needs an RFC 3339 issuedAt")?;
+    if (now - issued_at.with_timezone(&chrono::Utc))
+        .num_seconds()
+        .abs()
+        > MAX_SKEW_SECS
+    {
+        return Err("the change decision is stale".into());
+    }
+    if let Some(exp) = obj.get("expiresAt") {
+        let ok = exp
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|t| t > now);
+        if !ok {
+            return Err("the change decision has expired".into());
+        }
+    }
+    let payload: decision_spec::Payload = serde_json::from_value(
+        obj.get("payload").cloned().unwrap_or(Value::Null),
+    )
+    .map_err(|_| "the change decision's payload is not a task-consent/decision/0.2 payload")?;
+    if payload.decision != decision_spec::Decision::Approve {
+        return Err("the change decision does not approve the change".into());
+    }
+    let digest_str = payload.payload_digest.as_str();
+    if sha256_from_digest_multibase(digest_str) != Some(*expected) {
+        return Err("payloadDigest is not the digest of this new UV key".into());
+    }
+    let challenge = payload.challenge.as_str();
+    if challenge != digest_str {
+        return Err("challenge must equal payloadDigest".into());
+    }
+    let signer = vti_common::auth::verify_approval_proof_value(
+        decision,
+        &vti_common::auth::TrustTaskVmResolver::did_key_only(),
+    )
+    .await
+    .map_err(|e| {
+        tracing::info!(cause = ?e.cause(), "uv-key change: decision proof refused");
+        "the change decision's proof does not verify".to_string()
+    })?;
+    if obj.get("issuer").and_then(Value::as_str) != Some(signer.as_str()) {
+        return Err("the change decision's issuer did not sign it".into());
+    }
+
+    match &current.enrolment.key {
+        UvKeyMaterial::HardwareKey { did } | UvKeyMaterial::PrfSealedKey { did } => {
+            if &signer != did {
+                return Err("the change decision is not signed by the current UV key".into());
+            }
+            if payload.evidence.is_some() {
+                return Err("this change decision carries no evidence".into());
+            }
+            Ok(match current.enrolment.key {
+                UvKeyMaterial::HardwareKey { .. } => "hardwareKey",
+                _ => "prfSealedKey",
+            })
+        }
+        UvKeyMaterial::Webauthn {
+            credential_id,
+            public_key_multibase,
+            rp_id,
+            origin,
+        } => {
+            if signer != device_did {
+                return Err(
+                    "a passkey change decision must be signed by the device's transport key".into(),
+                );
+            }
+            let Some(decision_spec::Evidence::Webauthn { assertion }) = &payload.evidence else {
+                return Err("a passkey change decision must carry webauthn evidence".into());
+            };
+            verify_passkey(
+                assertion,
+                challenge,
+                credential_id,
+                public_key_multibase,
+                rp_id,
+                origin,
+                device_did,
+            )
+            .await?;
+            Ok("webauthn")
+        }
+        UvKeyMaterial::RemoteApprover { approver } => {
+            if &signer != approver {
+                return Err("the change decision is not signed by the enrolled approver".into());
+            }
+            if payload.evidence.is_some() {
+                return Err("this change decision carries no evidence".into());
+            }
+            Ok("remoteApprover")
+        }
+        _ => Err("a UV key of this kind is not replaced by a decision".into()),
+    }
+}
+
 /// Check a `vtaPin` proof over `message`, auditing a refusal.
 async fn check_pin(
     deps: &OobDeps<'_>,

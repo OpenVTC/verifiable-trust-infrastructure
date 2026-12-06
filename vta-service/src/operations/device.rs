@@ -42,7 +42,7 @@ use vti_specs::device::register::v0_2 as register_spec;
 // untouched, and no new binding can be claimed this way.
 use vta_sdk::protocols::device_management::EXT_DEVICE_NAME;
 use vta_sdk::protocols::device_management::{
-    EXT_UV_KEY, EXT_UV_KEY_CHANGE, UvKeyEnrolment, UvKeyMaterial,
+    EXT_UV_KEY, EXT_UV_KEY_CHANGE, UV_KEY_CHANGE_DOMAIN, UvKeyEnrolment, UvKeyMaterial,
 };
 use vti_common::acl::UvKey;
 
@@ -221,12 +221,13 @@ pub async fn heartbeat_device(
     platform: Option<String>,
     ext: Option<&heartbeat_spec::Ext>,
 ) -> Result<Value, AppError> {
-    heartbeat_device_checked(
+    heartbeat_device_addressed(
         acl_ks,
         audit,
         auth,
         platform,
         ext,
+        None,
         chrono::Utc::now().timestamp(),
     )
     .await
@@ -238,7 +239,8 @@ pub async fn heartbeat_device(
 #[non_exhaustive]
 pub enum HeartbeatError {
     App(AppError),
-    /// Replacing a `vtaPin` UV key was refused for want of the current PIN.
+    /// Replacing a UV key was refused for want of proof from the current one
+    /// (the current PIN, or a decision by the current key).
     /// `code` is the `device:*` code, `details` the refusal's machine-readable
     /// member (`code`, and `attemptsRemaining` or `lockedUntil`).
     UvKeyChange {
@@ -265,22 +267,67 @@ impl From<HeartbeatError> for AppError {
     }
 }
 
-/// [`heartbeat_device`], with the clock `now` (unix seconds) the PIN guess
-/// limit reads, and a typed refusal for a `vtaPin` change.
-///
-/// Replacing a `vtaPin` UV key — with any new key — needs
-/// `ext["org.openvtc.uv-key-change"].pinProof`, an HMAC by the **current**
-/// PIN over the new enrolment ([`uv_pin::change_message`]), counted against the
-/// same guess limit as a sign-in. Without it, a copied browser profile (which
-/// holds the transport key that authenticates this call) could swap the PIN
-/// for one it chose and so walk around the limit. Enrolling where there is no
-/// key, or replacing a key of another kind, needs nothing extra.
+/// [`heartbeat_device_addressed`] without this VTA's DID: a UV key change
+/// decision's `recipient` is not checked. Kept for existing callers; the
+/// Trust Task handler uses [`heartbeat_device_addressed`].
 pub async fn heartbeat_device_checked(
     acl_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     platform: Option<String>,
     ext: Option<&heartbeat_spec::Ext>,
+    now: i64,
+) -> Result<Value, HeartbeatError> {
+    heartbeat_device_addressed(acl_ks, audit, auth, platform, ext, None, now).await
+}
+
+/// [`heartbeat_device`], with the clock `now` (unix seconds) the PIN guess
+/// limit reads, this VTA's DID `vta_did` (a change decision addressed
+/// elsewhere is refused; `None` skips that check), and a typed refusal for a
+/// UV key change.
+///
+/// Replacing a UV key of **any** kind — with any new key — needs proof from
+/// the **current** key under `ext["org.openvtc.uv-key-change"]`:
+///
+/// - a `vtaPin`: `pinProof`, a signature by the current PIN's seed over the new
+///   enrolment ([`uv_pin::change_message`]), counted against the same guess
+///   limit as a sign-in;
+/// - any other kind: `decision`, a `task-consent/decision/0.2` approving
+///   [`uv_key_change_digest`] of the new enrolment, made by the current key as
+///   its kind approves a grant
+///   ([`super::vault::oob_sign_in::verify_uv_key_change_decision`]).
+///
+/// Without it a copied browser profile (which holds the transport key that
+/// authenticates this call) could swap the UV key — the second factor — for
+/// one it chose, and so have grants signed for the member. Enrolling where
+/// there is no key needs nothing extra. A replacement is audited as
+/// `device.uv-key.replace` and logged as a security alert either way.
+pub async fn heartbeat_device_addressed(
+    acl_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    platform: Option<String>,
+    ext: Option<&heartbeat_spec::Ext>,
+    vta_did: Option<&str>,
+    now: i64,
+) -> Result<Value, HeartbeatError> {
+    heartbeat_device_with_remote(acl_ks, audit, auth, platform, ext, vta_did, None, now).await
+}
+
+/// [`heartbeat_device_addressed`], with the service's side of a **remote** UV
+/// key change: a `remoteApprover` key replaced with
+/// `ext["org.openvtc.uv-key-change"] = { "remote": true }`, which puts the
+/// change to the phone and applies it once the phone has approved
+/// ([`super::uv_key_change`]). `remote: None` refuses that form.
+#[allow(clippy::too_many_arguments)]
+pub async fn heartbeat_device_with_remote(
+    acl_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    platform: Option<String>,
+    ext: Option<&heartbeat_spec::Ext>,
+    vta_did: Option<&str>,
+    remote: Option<&dyn super::uv_key_change::RemoteKeyChange>,
     now: i64,
 ) -> Result<Value, HeartbeatError> {
     // Read (and refuse) a UV key replacement before touching the row, so a bad
@@ -297,11 +344,16 @@ pub async fn heartbeat_device_checked(
             .flat_map(|e| e.iter().map(|(k, v)| (k.as_str(), v))),
     )?;
     let sent_uv_key = ext_member(EXT_UV_KEY).unwrap_or(Value::Null);
-    let change_proof: Option<String> = ext_member(EXT_UV_KEY_CHANGE).and_then(|v| {
+    let change_member = ext_member(EXT_UV_KEY_CHANGE);
+    let change_proof: Option<String> = change_member.as_ref().and_then(|v| {
         v.get("pinProof")
             .and_then(Value::as_str)
             .map(str::to_string)
     });
+    let change_decision: Option<Value> = change_member
+        .as_ref()
+        .and_then(|v| v.get("decision"))
+        .cloned();
     let did = auth.did.clone();
     let mut entry = get_acl_entry(acl_ks, &did).await?.ok_or_else(|| {
         AppError::NotFound(format!(
@@ -342,19 +394,44 @@ pub async fn heartbeat_device_checked(
                 ))
                 .into());
             }
-            if let Some(current) = binding.uv_key.as_ref()
-                && matches!(current.enrolment.key, UvKeyMaterial::VtaPin { .. })
-            {
-                authorize_pin_change(
-                    acl_ks,
-                    audit,
-                    &did,
-                    current,
-                    &sent_uv_key,
-                    change_proof.as_deref(),
-                    now,
-                )
-                .await?;
+            if let Some(current) = binding.uv_key.as_ref() {
+                if matches!(current.enrolment.key, UvKeyMaterial::VtaPin { .. }) {
+                    authorize_pin_change(
+                        acl_ks,
+                        audit,
+                        &did,
+                        current,
+                        &sent_uv_key,
+                        change_proof.as_deref(),
+                        now,
+                    )
+                    .await?;
+                } else if super::uv_key_change::wants_remote(change_member.as_ref()) {
+                    super::uv_key_change::authorize_remote(
+                        remote,
+                        acl_ks,
+                        audit,
+                        &did,
+                        &binding.display_name,
+                        current,
+                        &sent_uv_key,
+                        vta_did,
+                        now,
+                    )
+                    .await?;
+                } else {
+                    authorize_uv_key_change(
+                        acl_ks,
+                        audit,
+                        &did,
+                        current,
+                        &sent_uv_key,
+                        change_decision.as_ref(),
+                        vta_did,
+                        now,
+                    )
+                    .await?;
+                }
             }
             let replaced = binding.uv_key.is_some();
             let key = UvKey {
@@ -376,7 +453,19 @@ pub async fn heartbeat_device_checked(
     };
     store_acl_entry(acl_ks, &entry).await?;
     if let Some((replaced, detail)) = uv_detail {
-        info!(did = %did, replaced, "device enrolled a UV key");
+        if replaced {
+            // A replaced second factor is what a stolen transport key would
+            // aim for, so it is surfaced for alerting, not only audited.
+            tracing::warn!(
+                audit = true,
+                security_alert = true,
+                did = %did,
+                action = "device.uv-key.replace",
+                "device replaced its UV key"
+            );
+        } else {
+            info!(did = %did, "device enrolled a UV key");
+        }
         crate::audit::record_with_detail_best_effort(
             audit,
             if replaced {
@@ -406,6 +495,119 @@ pub async fn heartbeat_device_checked(
         out["ext"] = json!({ EXT_UV_KEY: summary });
     }
     Ok(out)
+}
+
+/// The digest a change decision approves: SHA-256 over
+/// [`UV_KEY_CHANGE_DOMAIN`] followed by the RFC 8785 (JCS) form of the new
+/// enrolment as sent under `org.openvtc.uv-key`. The domain keeps a decision
+/// made for a key change from ever matching one made for a grant.
+pub fn uv_key_change_digest_bytes(new_enrolment: &Value) -> Result<[u8; 32], AppError> {
+    use sha2::{Digest, Sha256};
+    let canonical = serde_json_canonicalizer::to_string(new_enrolment)
+        .map_err(|e| AppError::Internal(format!("uv-key JCS canonicalization failed: {e}")))?;
+    let mut h = Sha256::new();
+    h.update(UV_KEY_CHANGE_DOMAIN.as_bytes());
+    h.update(canonical.as_bytes());
+    Ok(h.finalize().into())
+}
+
+/// [`uv_key_change_digest_bytes`] as the `DigestMultibase` (`z…`) a decision's
+/// `payloadDigest` and `challenge` carry.
+pub fn uv_key_change_digest(new_enrolment: &Value) -> Result<String, AppError> {
+    Ok(
+        vta_sdk::protocols::backup_management::chunked::sha256_digest_multibase(
+            &uv_key_change_digest_bytes(new_enrolment)?,
+        ),
+    )
+}
+
+/// Check the `decision` that authorises replacing the non-PIN UV key `current`
+/// with the enrolment `sent`, auditing (and alerting on) a refusal.
+#[allow(clippy::too_many_arguments)]
+async fn authorize_uv_key_change(
+    acl_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    did: &str,
+    current: &UvKey,
+    sent: &Value,
+    decision: Option<&Value>,
+    vta_did: Option<&str>,
+    now: i64,
+) -> Result<(), HeartbeatError> {
+    let refuse = |code: &'static str, message: String| HeartbeatError::UvKeyChange {
+        code,
+        message,
+        details: json!({ "code": code }),
+    };
+    let outcome = match decision {
+        None => Err(refuse(
+            "device:uvKeyChangeProofRequired",
+            "replacing this device's UV key needs \
+             ext.org.openvtc.uv-key-change.decision approved by the current UV key"
+                .into(),
+        )),
+        Some(decision) => {
+            let expected = uv_key_change_digest_bytes(sent)?;
+            let at = chrono::DateTime::from_timestamp(now, 0).unwrap_or_else(chrono::Utc::now);
+            match super::vault::oob_sign_in::verify_uv_key_change_decision(
+                did, current, decision, &expected, vta_did, at,
+            )
+            .await
+            {
+                Err(why) => Err(refuse("device:uvKeyChangeProofInvalid", why)),
+                // A decision approves one change, once: its id is spent, so
+                // the same document cannot be presented again (inline, or
+                // after the phone left it for a remote change).
+                Ok(_) => {
+                    let id = decision
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if super::uv_key_change::spend_decision_id(acl_ks, did, id, now).await? {
+                        Ok(())
+                    } else {
+                        Err(refuse(
+                            "device:uvKeyChangeProofInvalid",
+                            "the change decision was already used".into(),
+                        ))
+                    }
+                }
+            }
+        }
+    };
+    if let Err(HeartbeatError::UvKeyChange { code, message, .. }) = &outcome {
+        audit_refused_change(audit, did, code, message).await;
+    }
+    outcome
+}
+
+/// Audit (and alert on) a refused UV key replacement.
+pub(crate) async fn audit_refused_change(
+    audit: &vta_audit::SharedAuditSink,
+    did: &str,
+    code: &str,
+    message: &str,
+) {
+    tracing::warn!(
+        audit = true,
+        security_alert = true,
+        did = %did,
+        action = "device.uv-key.replace",
+        code = code,
+        reason = %message,
+        "UV key replacement refused"
+    );
+    crate::audit::record_with_detail_best_effort(
+        audit,
+        "device.uv-key.replace",
+        did,
+        Some(did),
+        "denied",
+        None,
+        None,
+        Some(code),
+    )
+    .await;
 }
 
 /// Check the `pinProof` that authorises replacing the `vtaPin` key `current`

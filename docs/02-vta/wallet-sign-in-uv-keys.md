@@ -129,8 +129,8 @@ counts against the same limit. Refusals ride `details`:
 `device:uvKeyChangeProofRequired` (no proof), `device:uvPinWrong`
 (`attemptsRemaining`), `device:uvKeyLocked` (`lockedUntil`),
 `device:uvKeyChangeProofInvalid` (malformed, not counted). Enrolling a PIN
-where there is no UV key, or replacing a key of another kind, needs nothing
-extra.
+where there is no UV key needs nothing extra; replacing a key of another kind
+with a PIN needs that key's approval ([Replacing a UV key](#replacing-a-uv-key)).
 
 **A forgotten PIN** is not recoverable by design: a manager disables or wipes
 the device (`device/disable`, `device/wipe`) and the browser registers again
@@ -230,14 +230,102 @@ compromised browser cannot approve on its own. What it can do is ask: the
 phone shows the origin, the browser's name and the match code, and the person
 compares the code with the one the browser shows.
 
-## A known gap shared by the older kinds
+## Replacing a UV key
 
-`device/heartbeat` lets a device replace a `hardwareKey`, `prfSealedKey`,
-`webauthn` or `remoteApprover` UV key with no proof from the current one: the
-transport key alone authorises it. Whoever holds a copied profile can
-therefore swap such a key for one it controls. Only `vtaPin` requires the
-current factor (`org.openvtc.uv-key-change`), because without that the PIN's
-guess limit would be trivially sidestepped.
+The UV key is the second factor for signing a grant; the transport key that
+authenticates `device/heartbeat` is the first. A factor the first factor could
+rewrite would not be a second factor, so a heartbeat that **replaces** a UV key
+of any kind — with a key of any kind — must carry the **current** key's
+approval under `ext["org.openvtc.uv-key-change"]` (enrolling where there is no
+UV key needs nothing extra):
+
+| Current kind | `org.openvtc.uv-key-change` |
+|---|---|
+| `vtaPin` | `{ pinProof }` — see [Changing or removing a PIN](#vtapin--a-pin-the-vta-checks) |
+| `hardwareKey`, `prfSealedKey` | `{ decision }`, signed by the current UV key, no evidence |
+| `webauthn` | `{ decision }`, signed by the transport key, with a user-verified assertion from the enrolled passkey as `evidence` |
+| `remoteApprover` | `{ decision }`, signed by the enrolled approver's `did:key` (the phone), no evidence — or `{ "remote": true }` to have the VTA ask the phone ([below](#replacing-a-remoteapprover-key-asking-the-phone)) |
+
+`decision` is a `task-consent/decision/0.2` addressed to the VTA, with
+`issuedAt` within five minutes, `decision: approve`, and
+
+```text
+payloadDigest == challenge == multibase(sha2-256 multihash(
+    utf8("org.openvtc.uv-key-change/v1|") ‖ JCS(new enrolment)))
+```
+
+where the new enrolment is the `org.openvtc.uv-key` value exactly as sent
+(`vta_service::operations::device::uv_key_change_digest`;
+`vta_sdk::protocols::device_management::UV_KEY_CHANGE_DOMAIN` and
+`uv_key_change_ext`). The domain prefix means no grant decision can ever
+authorise a key change. Refusals ride `details.code`:
+`device:uvKeyChangeProofRequired` (no approval) and
+`device:uvKeyChangeProofInvalid` (the approval does not verify, is stale, is
+for another key, or is by the wrong signer).
+
+Every replacement — and every refused one — writes a `device.uv-key.replace`
+audit row (`success` / `denied`) and logs at `warn` with
+`security_alert = true`, so an operator's log pipeline can alert on it.
+
+**A lost UV key** (a lost phone, a deleted passkey) cannot approve its own
+replacement: a manager disables or wipes the device (`device/disable`,
+`device/wipe`) and it registers again as a new device, as for a forgotten
+PIN.
+
+### Replacing a `remoteApprover` key: asking the phone
+
+A browser cannot sign as its phone, so for a current `remoteApprover` it may
+instead send `ext["org.openvtc.uv-key-change"] = { "remote": true }` beside
+the new enrolment (`vta_service::operations::uv_key_change`):
+
+1. The VTA re-checks that the enrolled approver is still one the browser may
+   name, then raises a task-consent request **bound to that approver** whose
+   `challenge` and `payloadDigest` are both the key-change digest above —
+   **not salted**: the phone recomputes it from the effect's `after` and
+   signs exactly that. The VTA-signed `task-consent/request/0.1` carries
+   `taskType` `device/heartbeat/0.3`, `requester` the browser,
+   `approverSet` `org.openvtc.uv-key-change`, `subject` the browser's display
+   name, and exactly one effect:
+   `{ "kind": "uvKeyChange", "path": "org.openvtc.uv-key", "before": <current
+   enrolment>, "after": <new enrolment exactly as sent>, "summary": … }`.
+   The heartbeat is refused `device:uvKeyChangePending` with
+   `details.matchCode` (`vta_sdk::task_consent::match_code` of the digest,
+   what the phone shows) and `details.expiresAt` (unix seconds; 180 s).
+2. The browser polls by sending the same heartbeat. A poll never raises the
+   request again or rings the phone again.
+3. The phone answers with its ordinary `task-consent/decision/0.2`, signed by
+   its `did:key`, addressed to the VTA. The decision handler accepts it only
+   from the bound approver and only with `challenge == payloadDigest ==` the
+   request's digest, and keeps the **whole signed decision** for that device
+   and that new key (for 120 s). A denial marks the request declined.
+4. The next poll with the **same** enrolment takes the decision (single use),
+   checks it exactly as an inline `decision` is checked — signer, digest,
+   this VTA as `recipient`, `issuedAt` within five minutes — and applies the
+   change (`device.uv-key.replace`, `security_alert`). A different enrolment
+   is a different request.
+
+A change decision's `id` is spent when it authorises a change, whichever way
+it arrived (inline or left by the phone), so one decision never authorises a
+second change.
+
+| Refusal (`details.code`) | When |
+|---|---|
+| `device:uvKeyChangePending` | asked, not yet answered (`matchCode`, `expiresAt`) |
+| `device:uvKeyChangeDeclined` | the phone declined this change |
+| `device:uvKeyChangeExpired` | the request lapsed, or the decision was not collected in time; after a further 60 s the same change may be asked for again |
+| `device:uvKeyChangeTooMany` | two requests from this device are already awaiting the phone |
+| `device:uvKeyChangeBusy` | another device has a request for an identical enrolment in flight (the digest is unsalted); retry shortly |
+| `device:uvKeyChangeProofInvalid` | the approver is no longer designated, or the phone's decision did not verify or was already used |
+
+The request shows the new enrolment to the phone in full; for a new `vtaPin`
+that includes the PIN's public verifier, which otherwise never leaves the VTA.
+It travels only to the member's own approver, inside the signed request.
+
+**Client work.** The wallet must build the decision with the current key
+before sending the new enrolment; for a `remoteApprover` it sends
+`{ "remote": true }` and polls as above, showing the match code. The phone
+app (iOS) answers key-change requests from a dedicated, always
+owner-authenticated screen.
 
 ## See also
 

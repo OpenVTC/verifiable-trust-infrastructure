@@ -363,6 +363,50 @@ pub(super) async fn handle_decision(
         );
     }
 
+    // A remote UV key change (`operations::uv_key_change`): the approval is
+    // not a grant this VTA mints but the phone's own signed decision, which
+    // the browser's next heartbeat presents and which is verified again there
+    // (signer, digest, recipient, freshness) and spent once. Kept whole, as
+    // received, for exactly this device and this request.
+    if pending.approver_set == crate::operations::uv_key_change::UV_KEY_CHANGE_APPROVER_SET
+        && pending.bound_approver.is_some()
+    {
+        // The request's challenge *is* the digest of the new key; a decision
+        // that does not echo it as both is not for this change.
+        if *payload.challenge != *payload.payload_digest.as_str() {
+            return reject_with(
+                &doc,
+                RejectReason::PermissionDenied {
+                    reason: "challenge does not match the pending request".into(),
+                },
+            );
+        }
+        let received = super::received::document_as_received(&doc);
+        let keep_until = now + crate::operations::uv_key_change::DECISION_KEEP_SECS;
+        match consent::approve_bound_pending_with_decision(
+            ks, &pending, &approver, received, keep_until,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => return pending_vanished(state, &doc, &approver, &pending.type_uri).await,
+            Err(e) => return app_error_to_reject(&doc, e),
+        }
+        crate::audit::record_consent(
+            &state.audit_sink,
+            "consent.decision",
+            &approver,
+            &pending.type_uri,
+            "success:approve",
+            Some(&format!("digest={}; uv-key-change", pending.digest)),
+        )
+        .await;
+        return success_response(
+            &doc,
+            json!({ "status": "granted", "payloadDigest": payload.payload_digest }),
+        );
+    }
+
     // Accumulate the approval; at the threshold, issue a single-use grant.
     let updated = match consent::add_approval(ks, &pending.digest, &approver, now).await {
         Ok(Some(p)) => p,
