@@ -11,9 +11,18 @@
 //! hands the proof to another library's verifier (one that builds its own
 //! options) checks [`is_accepted`] on the proof's suite first.
 //!
+//! **Retiring a suite without a software change** (VTI-KEY-013): a node
+//! names the suites it no longer accepts in configuration and calls
+//! [`retire`] once at boot. [`verify_options`] and [`is_accepted`] then leave
+//! them out, so every verifier that goes through this module refuses a proof
+//! in a retired suite — the moment the operator decides, not when a release
+//! ships.
+//!
 //! `slhdsa128-jcs-2024` is a JCS suite too, but this workspace builds
 //! `affinidi-data-integrity` without SLH-DSA, so it is not listed; a proof in
 //! it is set aside as unimplemented, the same as before.
+
+use std::sync::RwLock;
 
 use affinidi_data_integrity::{VerifyOptions, crypto_suites::CryptoSuite};
 
@@ -25,17 +34,73 @@ pub const ACCEPTED_CRYPTOSUITES: &[CryptoSuite] = &[
     CryptoSuite::MlDsa44Jcs2024,
 ];
 
-/// `VerifyOptions` restricted to [`ACCEPTED_CRYPTOSUITES`] — the options
+/// The suites this process has retired ([`retire`]). Empty until a node's
+/// configuration names one.
+static RETIRED: RwLock<Vec<CryptoSuite>> = RwLock::new(Vec::new());
+
+/// Retire the named suites for this process (VTI-KEY-013): from here on no
+/// verifier that goes through this module accepts a proof in one of them.
+///
+/// Names are the suites' Data Integrity names (`ecdsa-jcs-2019`). Refused,
+/// leaving the set unchanged: a name that is not one of
+/// [`ACCEPTED_CRYPTOSUITES`] (retiring what is not accepted is a typo that
+/// would otherwise look like a retirement), or a list that retires every
+/// accepted suite (nothing would verify). Replaces any earlier retirement, so
+/// a configuration reload is applied as written.
+pub fn retire(names: &[String]) -> Result<(), String> {
+    let mut suites = Vec::with_capacity(names.len());
+    for name in names {
+        let suite = CryptoSuite::try_from(name.as_str())
+            .ok()
+            .filter(|s| ACCEPTED_CRYPTOSUITES.contains(s))
+            .ok_or_else(|| {
+                format!(
+                    "cannot retire cryptosuite '{name}': it is not one this build accepts ({})",
+                    ACCEPTED_CRYPTOSUITES
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })?;
+        if !suites.contains(&suite) {
+            suites.push(suite);
+        }
+    }
+    if ACCEPTED_CRYPTOSUITES.iter().all(|s| suites.contains(s)) {
+        return Err("retiring every accepted cryptosuite would leave nothing that verifies".into());
+    }
+    *RETIRED.write().unwrap_or_else(|e| e.into_inner()) = suites;
+    Ok(())
+}
+
+/// The suites accepted now: [`ACCEPTED_CRYPTOSUITES`] less any [`retire`]d.
+#[must_use]
+pub fn accepted() -> Vec<CryptoSuite> {
+    let retired = RETIRED.read().unwrap_or_else(|e| e.into_inner());
+    ACCEPTED_CRYPTOSUITES
+        .iter()
+        .filter(|s| !retired.contains(s))
+        .copied()
+        .collect()
+}
+
+/// `VerifyOptions` restricted to the suites [`accepted`] now — the options
 /// every VTI Data Integrity verification starts from.
 #[must_use]
 pub fn verify_options() -> VerifyOptions {
-    VerifyOptions::new().with_allowed_suites(ACCEPTED_CRYPTOSUITES.to_vec())
+    VerifyOptions::new().with_allowed_suites(accepted())
 }
 
-/// Whether `suite` is one of [`ACCEPTED_CRYPTOSUITES`].
+/// Whether `suite` is accepted now: one of [`ACCEPTED_CRYPTOSUITES`] and not
+/// [`retire`]d.
 #[must_use]
 pub fn is_accepted(suite: &CryptoSuite) -> bool {
     ACCEPTED_CRYPTOSUITES.contains(suite)
+        && !RETIRED
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(suite)
 }
 
 #[cfg(test)]
@@ -50,6 +115,35 @@ mod tests {
         for suite in [CryptoSuite::EddsaRdfc2022, CryptoSuite::MlDsa44Rdfc2024] {
             assert!(!is_accepted(&suite), "{suite} is accepted");
         }
+    }
+
+    /// One test, because retirement is process-wide: it would race any other
+    /// test in this binary that read the set at the same moment.
+    #[test]
+    fn vti_key_013_a_suite_is_retired_by_configuration() {
+        assert_eq!(verify_options().allowed_suites, ACCEPTED_CRYPTOSUITES);
+
+        retire(&["ecdsa-jcs-2019".into()]).unwrap();
+        assert!(!is_accepted(&CryptoSuite::EcdsaJcs2019));
+        assert!(is_accepted(&CryptoSuite::EddsaJcs2022));
+        assert!(
+            !verify_options()
+                .allowed_suites
+                .contains(&CryptoSuite::EcdsaJcs2019)
+        );
+
+        // Refused, and the earlier retirement stands.
+        assert!(retire(&["eddsa-rdfc-2022".into()]).is_err());
+        assert!(retire(&["no-such-suite".into()]).is_err());
+        let all: Vec<String> = ACCEPTED_CRYPTOSUITES
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(retire(&all).is_err());
+        assert!(!is_accepted(&CryptoSuite::EcdsaJcs2019));
+
+        // A reload with none retired restores the full set.
+        retire(&[]).unwrap();
         assert_eq!(verify_options().allowed_suites, ACCEPTED_CRYPTOSUITES);
     }
 }

@@ -53,6 +53,7 @@ fn cfg_with(routing: RoutingConfig, cors: CorsConfig) -> AppConfig {
         trust_tasks: Default::default(),
         acl: Default::default(),
         did_cache: Default::default(),
+        crypto: Default::default(),
         geoip: Default::default(),
         rooms: Default::default(),
         oid4vp: Default::default(),
