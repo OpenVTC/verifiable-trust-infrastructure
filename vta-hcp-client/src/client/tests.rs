@@ -1170,6 +1170,138 @@ async fn a_grant_is_not_used_at_its_expires_at() {
     assert_eq!(vta.sent().len(), 1);
 }
 
+/// Expiry fails closed: a temporary grant whose `expiresAt` or
+/// `tokenExpiresAt` is present but unreadable, or whose `tokenExpiresAt` is
+/// missing (every grant response carries it), is never presented under.
+#[tokio::test]
+async fn an_unreadable_or_missing_expiry_counts_as_passed() {
+    let unreadable_grant = |v: &str| granted_until(v, "not a time", "2099-01-01T00:00:00Z");
+    let wrong_type = |v: &str| {
+        let mut r = granted(v);
+        r["payload"]["grant"]["expiresAt"] = json!(4_102_444_800_u64);
+        r
+    };
+    let unreadable_token = |v: &str| granted_until(v, "2099-01-01T00:00:00Z", "soon");
+    let missing_token = |v: &str| {
+        let mut r = granted(v);
+        r["payload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("tokenExpiresAt");
+        r
+    };
+    // The case, the answer, and whether the token itself shows expired.
+    let cases: [(&str, &dyn Fn(&str) -> Value, bool); 4] = [
+        ("an unreadable expiresAt", &unreadable_grant, false),
+        ("an expiresAt that is not a string", &wrong_type, false),
+        ("an unreadable tokenExpiresAt", &unreadable_token, true),
+        ("no tokenExpiresAt", &missing_token, true),
+    ];
+    for (case, answer, token_shows_expired) in cases {
+        let vta = FakeVta::new();
+        vta.script([answer(&vta.did)]);
+        let c = client(&vta);
+        let status = c.request_access(request()).await.unwrap();
+        let GrantStatus::Granted(info) = &status else {
+            panic!("{case}: granted: {status:?}")
+        };
+        assert_eq!(info.token_expired(), token_shows_expired, "{case}");
+        assert!(
+            c.grant_covering("read", &["preferences"], PURPOSE)
+                .await
+                .is_none(),
+            "{case}: not offered for a query"
+        );
+        let err = c.query(status.handle(), query_args()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                HcpError::GrantEnded {
+                    reason: EndReason::Expired,
+                    ..
+                }
+            ),
+            "{case}: {err:?}"
+        );
+        assert_eq!(vta.sent().len(), 1, "{case}: nothing sent under it");
+    }
+}
+
+/// A persistent grant's `expiresAt` is `null` (HCP 6.1.4, 6.1.5) — or, from a
+/// provider that leaves it out, absent — and that is no expiry: the grant is
+/// used. A missing or unreadable `tokenExpiresAt` on it is renewed before the
+/// query, not treated as the grant's end.
+#[tokio::test]
+async fn a_persistent_grant_with_no_expiry_is_used_and_an_unreadable_token_end_renewed() {
+    const RENEWED: &str = "hcp_at_renewed_ffeeddccbbaa99887766554433221100";
+    let renewed = |v: &str| {
+        reply(
+            v,
+            &format!("{RENEW}#response"),
+            json!({
+                "accessToken": RENEWED,
+                "tokenExpiresAt": "2099-01-01T00:00:00Z",
+                "renewableUntil": "2099-01-31T00:00:00Z",
+            }),
+        )
+    };
+
+    // `expiresAt: null` and a readable token end: used as it is.
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    vta.script([
+        granted_persistent(&v, "2099-01-01T00:00:00Z"),
+        query_answer(&v),
+    ]);
+    let c = client(&vta);
+    let handle = granted_handle(&c).await;
+    c.query(&handle, query_args()).await.unwrap();
+    assert_eq!(vta.sent()[1]["type"], QUERY);
+
+    // `expiresAt` absent: still no expiry.
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    let mut answer = granted_persistent(&v, "2099-01-01T00:00:00Z");
+    answer["payload"]["grant"]
+        .as_object_mut()
+        .unwrap()
+        .remove("expiresAt");
+    vta.script([answer, query_answer(&v)]);
+    let c = client(&vta);
+    let handle = granted_handle(&c).await;
+    c.query(&handle, query_args()).await.unwrap();
+
+    // An unreadable or missing token end on a persistent grant: renewed first.
+    for token_end in [Some("soon"), None] {
+        let vta = FakeVta::new();
+        let v = vta.did.clone();
+        let mut answer = granted_persistent(&v, "x");
+        match token_end {
+            Some(t) => answer["payload"]["tokenExpiresAt"] = json!(t),
+            None => {
+                answer["payload"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("tokenExpiresAt");
+            }
+        }
+        vta.script([answer, renewed(&v), query_answer_echoing(&v, RENEWED)]);
+        let c = client(&vta);
+        let status = c.request_access(request()).await.unwrap();
+        let GrantStatus::Granted(info) = &status else {
+            panic!("granted: {status:?}")
+        };
+        assert!(
+            !info.token_expired(),
+            "{token_end:?}: a persistent token is renewed, not expired"
+        );
+        c.query(status.handle(), query_args()).await.unwrap();
+        let sent = vta.sent();
+        assert_eq!(sent[1]["type"], RENEW, "{token_end:?}");
+        assert_eq!(sent[2]["payload"]["accessToken"], RENEWED, "{token_end:?}");
+    }
+}
+
 /// From `a_revoked_grants_token_is_hcp_invalid_token_and_the_client_forgets_the_grant_at_once`.
 #[tokio::test]
 async fn an_invalid_token_answer_forgets_the_grant_at_once() {

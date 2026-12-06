@@ -96,12 +96,12 @@ impl GrantInfo {
     }
 
     /// Whether the token has run out with no renewal to come: a temporary
-    /// grant past its `tokenExpiresAt`. A persistent grant's token is renewed
-    /// on its next use, so it never counts as expired.
+    /// grant past its `tokenExpiresAt`, or one whose `tokenExpiresAt` is
+    /// missing or unreadable (every grant response carries it, so a token with
+    /// no readable end is not presented). A persistent grant's token is
+    /// renewed on its next use, so it never counts as expired.
     pub fn token_expired(&self) -> bool {
-        !self.persistent
-            && chrono::DateTime::parse_from_rfc3339(&self.token_expires_at)
-                .is_ok_and(|t| t <= chrono::Utc::now())
+        !self.persistent && instant_passed(&self.token_expires_at)
     }
 
     /// Whether one of the grant's access details permits `action` on every one
@@ -433,9 +433,10 @@ impl HcpClient {
         request_type: &str,
         expected_thread: &str,
     ) -> Result<Reply, HcpError> {
-        // The reply is bound here, not by the transport: on the TSP leg the SDK
-        // pairs a frame with its waiter by thread alone, so a frame from anyone
-        // who knows the thread would otherwise be read as the VTA's answer.
+        // The SDK matches a TSP reply to its waiter only when it comes from the
+        // peer the request was sent to (vta-sdk #3081). The issuer, thread and
+        // type are checked here as well, over the document itself, so a reply
+        // is bound to the request whatever the transport did.
         match reply.get("issuer").and_then(Value::as_str) {
             Some(issuer) if issuer == self.vta_did => {}
             Some(issuer) => {
@@ -773,14 +774,17 @@ impl HcpClient {
             let mut state = self.state.lock().await;
             // A token past its end is never presented (HCP: a temporary
             // grant's token is not renewed; no grant is used at its expiresAt).
+            // Both fail closed: an end that cannot be read counts as passed.
+            // A persistent grant's token is renewed instead (`runs_out_soon`,
+            // which fails closed the same way).
             if let Some(Slot::Granted {
                 grant,
                 token_expires_at,
                 persistent,
                 ..
             }) = state.slots.get(handle)
-                && (passed(grant.get("expiresAt").and_then(Value::as_str))
-                    || (!*persistent && passed(Some(token_expires_at))))
+                && (grant_expired(grant.get("expiresAt"))
+                    || (!*persistent && instant_passed(token_expires_at)))
             {
                 let grant_id = grant
                     .get("grantId")
@@ -1195,7 +1199,9 @@ impl HcpClient {
     ) -> Option<GrantInfo> {
         self.grants().await.into_iter().find_map(|s| match s {
             GrantStatus::Granted(info)
-                if !info.token_expired() && info.covers(action, categories, purpose) =>
+                if !info.token_expired()
+                    && !grant_expired(info.grant.get("expiresAt"))
+                    && info.covers(action, categories, purpose) =>
             {
                 Some(info)
             }
@@ -1411,8 +1417,6 @@ fn is_persistent(response: &Value, grant: &Value) -> bool {
         || grant.get("grantType").and_then(Value::as_str) == Some("persistent")
 }
 
-/// Whether a token expiring at `expires_at` has less than [`RENEW_MARGIN`] left.
-/// An instant that does not parse counts as run out.
 /// Whether a refusal says the token itself is dead: the VTA answers
 /// `hcp:invalidToken` for a token it no longer honours (revoked, expired or
 /// unknown) and `grantRevoked` for a revoked grant. Either ends the grant here.
@@ -1420,12 +1424,26 @@ fn refuses_the_token(code: &str) -> bool {
     code.ends_with("invalidToken") || code.ends_with("grantRevoked")
 }
 
-/// Whether an RFC 3339 instant is now or past. Absent or unreadable is not.
-fn passed(at: Option<&str>) -> bool {
-    at.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .is_some_and(|t| t <= chrono::Utc::now())
+/// Whether an RFC 3339 instant is now or past. One that does not read
+/// (empty, because the response left it out, or malformed) counts as passed:
+/// an expiry check fails closed.
+fn instant_passed(at: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(at).map_or(true, |t| t <= chrono::Utc::now())
 }
 
+/// Whether a grant's `expiresAt` has passed. Absent or `null` is no expiry —
+/// a persistent grant's, which the specification sends as `null` (HCP 6.1.4,
+/// 6.1.5). Anything else that is not a readable instant counts as passed.
+fn grant_expired(expires_at: Option<&Value>) -> bool {
+    match expires_at {
+        None | Some(Value::Null) => false,
+        Some(Value::String(at)) => instant_passed(at),
+        Some(_) => true,
+    }
+}
+
+/// Whether a token expiring at `expires_at` has less than [`RENEW_MARGIN`] left.
+/// An instant that does not parse counts as run out.
 fn runs_out_soon(expires_at: &str) -> bool {
     chrono::DateTime::parse_from_rfc3339(expires_at)
         .map_or(true, |t| t <= chrono::Utc::now() + RENEW_MARGIN)
