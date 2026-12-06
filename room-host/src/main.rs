@@ -58,7 +58,7 @@ fn parse_secrets_file(text: &str) -> anyhow::Result<(SecretsFile, Vec<String>)> 
     Ok((file, unknown_keys))
 }
 
-use room_host::{FilesConfig, open_state_with_files, router_with_origins};
+use room_host::{FilesConfig, open_state_with_files};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -578,6 +578,23 @@ async fn main() -> anyhow::Result<()> {
         },
     };
 
+    // This host's identity, from whichever source gives it one, bound before *any* carrier
+    // serves (framework SPEC §7.2 item 5). It used to be bound only inside the spawned
+    // mediator task, so a host on `--listen` with `--vta-did` and no mediator never bound
+    // it, and one with a mediator served HTTP for a moment before it did — either way
+    // accepting a document addressed to any `recipient`, which a hostile host could replay
+    // here within the freshness window.
+    #[cfg_attr(
+        not(any(feature = "didcomm", feature = "onboarding")),
+        allow(unused_mut)
+    )]
+    let mut host_did: Option<String> = None;
+    #[cfg(feature = "onboarding")]
+    if let Some(vta) = &vta_identity {
+        state.set_host_did(&vta.did)?;
+        host_did = Some(vta.did.clone());
+    }
+
     // Before the listener, for the same reason mirrors start first: a host that is going to
     // be reachable at a mediator should be reachable *by the time* it starts answering, and
     // an identity that will not load is a startup failure rather than something discovered
@@ -609,6 +626,10 @@ async fn main() -> anyhow::Result<()> {
         // Printed, not only logged. It is this host's *address* — the thing a member puts
         // after `?at=` — and an operator has to be able to copy it out of a terminal.
         println!("host DID: {}", identity.did);
+        // Bound here, before the task is spawned and before the listener below exists, so
+        // neither carrier answers a single request unbound.
+        room_host::didcomm::bind_identity(&state, &identity)?;
+        host_did = Some(identity.did.clone());
         let state = state.clone();
         mediator_task = Some(tokio::spawn(async move {
             if let Err(e) = room_host::didcomm::serve(state, identity, mediator_did).await {
@@ -659,6 +680,19 @@ async fn main() -> anyhow::Result<()> {
         );
     };
 
+    // The router is built — and with it the DID bound — before the socket is opened, so the
+    // first request this listener accepts is already held to the binding.
+    let app = room_host::serving_router(state, &args.allow_origin, host_did.as_deref())?;
+    if host_did.is_none() {
+        // The documented plain HTTP mode: no identity from any source, so nothing for a
+        // document's `recipient` to be compared against. Said once, so an operator who
+        // expected the binding learns at startup that this host does not have it.
+        tracing::warn!(
+            "this host has no DID, so it cannot hold a document's `recipient` to one \
+             (framework SPEC §7.2 item 5). Give it an identity (--vta-did or \
+             --mediator-did) to refuse documents addressed to another host"
+        );
+    }
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     tracing::info!(
         listen = %listen,
@@ -666,7 +700,7 @@ async fn main() -> anyhow::Result<()> {
         network_resolution = args.resolve_dids,
         "room host ready — storing records for rooms it does not govern"
     );
-    axum::serve(listener, router_with_origins(state, &args.allow_origin)).await?;
+    axum::serve(listener, app).await?;
     Ok(())
 }
 

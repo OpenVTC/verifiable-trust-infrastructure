@@ -104,9 +104,11 @@ pub struct HostState {
     /// resolving over the network for an unauthenticated caller is not.
     resolver: vti_common::auth::TrustTaskVmResolver,
     /// This host's own DID, once it has one — the `recipient` a document addressed to it
-    /// must carry (framework SPEC §7.2 items 4–5). Set when the host becomes reachable by
-    /// DID ([`HostState::set_host_did`]); an HTTP-only host with no identity has nothing to
-    /// compare against, exactly as a VTC with no DID configured skips the check.
+    /// must carry (framework SPEC §7.2 items 4–5). Bound before any carrier serves, from
+    /// whatever source gives this host an identity (`--vta-did`, `--mediator-did`): see
+    /// [`serving_router`], which will not build an HTTP surface without binding it first.
+    /// A host with no identity at all has nothing to compare against, exactly as a VTC with
+    /// no DID configured skips the check.
     host_did: Arc<std::sync::OnceLock<String>>,
     /// Whether an `open` room's `message` or `reaction` takes a new version only from its
     /// original author (`rooms/records/put/0.5` Host item 15, a MAY). On unless the operator
@@ -845,6 +847,31 @@ pub fn router(state: Arc<HostState>) -> Router {
         .route("/trust-tasks", post(trust_task))
         .route("/health", axum::routing::get(|| async { "ok" }))
         .with_state(state)
+}
+
+/// The HTTP surface a host actually serves: [`router_with_origins`], built only once this
+/// host's DID — when it has one — is bound ([`HostState::set_host_did`]).
+///
+/// Binding here rather than leaving it to whichever carrier happens to start first is what
+/// closes the window in which a listener answered before the host knew who it was. A host
+/// that served while unbound accepted a document addressed to *any* `recipient` (framework
+/// SPEC §7.2 item 5 skipped), so a hostile host could forward a signed room task it had
+/// been sent to this one inside the freshness window and have it executed here. With the
+/// binding taken before the router exists, the first request this surface ever answers is
+/// already held to it.
+///
+/// `host_did` is `None` only for a host with no identity from any source — the plain HTTP
+/// mode, where there is no DID to compare against (see [`HostState::host_did`]). A DID that
+/// conflicts with one already bound is refused rather than served under.
+pub fn serving_router(
+    state: Arc<HostState>,
+    allowed_origins: &[String],
+    host_did: Option<&str>,
+) -> Result<Router, AppError> {
+    if let Some(did) = host_did {
+        state.set_host_did(did)?;
+    }
+    Ok(router_with_origins(state, allowed_origins))
 }
 
 /// [`router`], reachable from a browser at the named origins.
@@ -2160,6 +2187,59 @@ mod tests {
                 "{why}: a routed refusal: {body}"
             );
         }
+    }
+
+    /// An HTTP-only host that has an identity — from `--vta-did`, say, with no mediator —
+    /// holds a document to it (framework SPEC §7.2 item 5): one addressed to another DID is
+    /// refused `wrongRecipient`, which is the replay a hostile host forwarding a signed
+    /// room task it was sent would otherwise get executed here.
+    #[tokio::test]
+    async fn an_http_only_host_with_an_identity_refuses_a_document_for_another_did() {
+        let (_d, st) = state();
+        let app = serving_router(st, &[], Some("did:key:zHost")).expect("serve as zHost");
+        let f = RoomFixture::new(Visibility::Open).await;
+        register(&app, &f).await;
+
+        let ok = list_doc(&f, &f.owner, |_| {}).await;
+        let (status, body) = post_raw(&app, &ok).await;
+        assert_eq!(status, StatusCode::OK, "addressed to this host: {body}");
+
+        let forwarded = list_doc(&f, &f.owner, |d| {
+            d.recipient = Some("did:key:zSomeOtherHost".into());
+        })
+        .await;
+        let (status, body) = post_raw(&app, &forwarded).await;
+        assert!(status.is_client_error(), "got {status}: {body}");
+        assert_eq!(body["code"], "wrongRecipient", "{body}");
+    }
+
+    /// No pre-bind window: the HTTP surface does not exist until the DID is bound, so the
+    /// very first request it answers — before anything else has touched the state, and
+    /// before any mediator task could have bound it — is already held to the binding.
+    #[tokio::test]
+    async fn the_host_did_is_bound_before_the_http_surface_serves() {
+        let (_d, st) = state();
+        assert_eq!(st.host_did(), None);
+        let app = serving_router(st.clone(), &[], Some("did:key:zHost")).expect("serve");
+        assert_eq!(
+            st.host_did(),
+            Some("did:key:zHost"),
+            "bound by building the router, before any request is served"
+        );
+
+        // The first request this surface ever answers is a misaddressed one.
+        let f = RoomFixture::new(Visibility::Open).await;
+        let first = list_doc(&f, &f.owner, |d| {
+            d.recipient = Some("did:key:zSomeOtherHost".into());
+        })
+        .await;
+        let (status, body) = post_raw(&app, &first).await;
+        assert_eq!(body["code"], "wrongRecipient", "got {status}: {body}");
+
+        // And a carrier that later binds a different identity is refused, not swapped in.
+        assert!(st.set_host_did("did:key:zImpostor").is_err());
+        assert!(serving_router(st.clone(), &[], Some("did:key:zImpostor")).is_err());
+        assert_eq!(st.host_did(), Some("did:key:zHost"));
     }
 
     /// A document whose proof verifies under a key its `issuer` does not control is

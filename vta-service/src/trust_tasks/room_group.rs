@@ -764,12 +764,17 @@ async fn backfill_at(
     // written earlier are the same act, so they take the same grant; asking for
     // more would hand the host authority the operation never needed.
     //
-    // The caller-named `host` is not bound into the presentation. What makes a
-    // caller-named host safe is that the leaf grants to the principal and is
-    // usable only by a party that can sign as the principal: a host of the
-    // caller's choosing receives something it cannot act with. What it does gain
-    // is sight of the principal's credentials, which is a disclosure rather than
-    // an escalation — see `rooms/keys/backfill/0.2`.
+    // The presentation is an unsigned credential bundle; it does not carry, and
+    // is not what binds, the caller-named `host`. The host is bound through the
+    // signed Trust Task document this request goes out in: its `recipient` is the
+    // host's DID, enforced by the receiving spine (framework SPEC §7.2 item 5,
+    // §4.8.2), so a host cannot replay it to another. And `vti-rooms` authz
+    // requires the document's issuer to equal the leaf credential's subject, so
+    // the leaf — granted to the principal — is usable only by a party that can
+    // sign as the principal: a host of the caller's choosing receives something
+    // it cannot act with. What it does gain is sight of the principal's
+    // credentials, which is a disclosure rather than an escalation — see
+    // `rooms/keys/backfill/0.2`.
     let named = match named_member(&doc) {
         Ok(n) => n,
         Err(resp) => return resp,
