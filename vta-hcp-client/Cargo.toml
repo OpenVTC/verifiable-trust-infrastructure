@@ -1,0 +1,46 @@
+[package]
+name = "vta-hcp-client"
+description = "The Human Context Protocol Context Client: asks a person's VTA for a grant, holds its access token out of every log and model context, and reads and writes under it"
+readme = "README.md"
+version = "0.1.0"
+edition.workspace = true
+# Published: the client is shared by `vta-mcp` (in this workspace) and by
+# consumers outside it — the `vta-agent-memory` Claude Code plugin depends on
+# it from crates.io rather than keeping its own copy. Its whole closure
+# (`vta-sdk` and below) is published. See RELEASING.md ("What gets published").
+publish.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Hooks for tests of a host built on this crate: a client over a scripted
+# wire, and a held request made resubmittable at once. Never for a build that
+# talks to a real VTA — `ready_now` steps past a `retryAfter` the provider set.
+test-support = []
+
+[dependencies]
+# `session` is the mediator session (`DIDCommSession`) and the session store
+# the client identity may be kept in; `tsp` is the TSP leg multiplexed on that
+# session's one socket; `acl-setup` sets this identity's mediator ACL on
+# connect, without which the mediator may drop the revocation notices the VTA
+# pushes to it.
+vta-sdk = { path = "../vta-sdk", version = "0.104", features = ["session", "tsp", "acl-setup"] }
+trust-tasks-rs = { workspace = true }
+affinidi-did-resolver-cache-sdk = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+vta-sdk = { path = "../vta-sdk", features = ["session", "tsp", "acl-setup", "test-support"] }
+
+[lints]
+workspace = true

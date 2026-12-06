@@ -101,7 +101,9 @@ The Human Context Protocol (`hcp/*`, the VTA's `hcp` feature,
 of their personal context and query it under the grant they give. Every HCP
 request carries an **access token**, a bearer secret, and HCP 10.5 keeps it out
 of the model's context and out of every tool result. So `vta_call` refuses
-`hcp/*` whatever the flags, and dedicated tools do the work instead:
+`hcp/*` whatever the flags, and dedicated tools do the work instead. The
+client behind them is the published `vta-hcp-client` crate, which any other
+host (an agent memory plugin, say) uses the same way:
 
 1. `hcp_request_access` with the `hcp/grants/request/0.2` payload (`access`:
    the categories, actions and purposes asked for; `grantType: persistent` to
