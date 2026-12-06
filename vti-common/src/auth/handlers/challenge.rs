@@ -8,14 +8,16 @@
 //! 3. Mint 32-byte challenge (OS RNG, hex-encoded).
 //! 4. Optional TEE attestation (backend hook, default
 //!    not-attested).
-//! 5. For an enrolled subject, hold the per-DID cap — its outstanding
+//! 5. For every subject, take the per-DID cap lock. For an enrolled
+//!    subject, hold the per-DID cap — its outstanding
 //!    `ChallengeSent` sessions stay at the backend's cap by evicting
 //!    the oldest, never by refusing (see `make_room_for_challenge`) —
 //!    and persist a `ChallengeSent` session
 //!    with `tee_attested` set from the attestation outcome and
 //!    `amr`/`acr` empty — populated when the session transitions
 //!    to `Authenticated` by [`super::handle_authenticate`]. For
-//!    any other subject, persist nothing.
+//!    any other subject, make the same pending read and an empty
+//!    claim of the minted session id, and persist nothing.
 //! 6. Return the canonical `ChallengeResponse` either way.
 //!
 //! # Why an unenrolled subject is answered, not refused
@@ -38,11 +40,20 @@
 //! does not control never has.
 //!
 //! What this deliberately does not spend: an unenrolled subject
-//! costs one RNG draw and no write, so the endpoint cannot be
-//! used to fill the session store with identifiers nobody
-//! enrolled. The residual signal is timing — a persisted session
-//! is a store round-trip that a decoy is not — and closing that
-//! belongs with the store, not here.
+//! writes nothing, so the endpoint cannot be used to fill the
+//! session store with identifiers nobody enrolled.
+//!
+//! What it does spend is the same work as an enrolled subject, so
+//! timing does not separate them either (VTI-B143): both take the
+//! per-DID cap lock and read the subject's pending challenges, and
+//! where the enrolled path stores its session the unenrolled one
+//! claims the session id it just minted (`take_session`) — on the
+//! keyspace store a pass through the same write lock, finding
+//! nothing. Store failures surface the same way on both paths.
+//!
+//! The per-request log line an unenrolled subject leaves is bounded
+//! by a process-wide windowed budget (VTI-B142); the request rate is
+//! bounded by the per-address limits every transport applies.
 //!
 //! Implements VTI-SES-006 and VTI-SES-007 of the VTI
 //! specification (<https://trustoverip.github.io/dtgwg-vti-spec/>).
@@ -101,21 +112,24 @@ pub async fn handle_challenge<B: AuthBackend>(
         not_after: None,
     };
 
+    // Both subjects take the per-DID cap lock and read the subject's pending
+    // challenges; neither the lock wait nor the read depends on enrolment, so
+    // neither tells a prober which it was (VTI-B143). The lock makes listing,
+    // evicting and storing one step per subject, so two concurrent requests
+    // cannot both see room for one more (VTI-SES-005).
+    let limit = backend.max_pending_challenges_per_did();
+    let cap = cap_lock(&session.did);
+    let _cap = tokio::time::timeout(CAP_LOCK_WAIT, cap.lock())
+        .await
+        .map_err(|_| {
+            AuthError::Internal(format!(
+                "the per-DID challenge cap stayed busy for {CAP_LOCK_WAIT:?}"
+            ))
+        })?;
+
     if enrolled {
         // The cap counts persisted sessions, so it only bites where there
-        // are any: an unenrolled subject writes nothing to be limited. The
-        // lock makes listing, evicting and storing one step per subject, so
-        // two concurrent requests cannot both see room for one more
-        // (VTI-SES-005).
-        let limit = backend.max_pending_challenges_per_did();
-        let cap = cap_lock(&session.did);
-        let _cap = tokio::time::timeout(CAP_LOCK_WAIT, cap.lock())
-            .await
-            .map_err(|_| {
-                AuthError::Internal(format!(
-                    "the per-DID challenge cap stayed busy for {CAP_LOCK_WAIT:?}"
-                ))
-            })?;
+        // are any: an unenrolled subject writes nothing to be limited.
         if limit > 0 {
             make_room_for_challenge(backend, &session.did, limit).await?;
         }
@@ -130,18 +144,22 @@ pub async fn handle_challenge<B: AuthBackend>(
             session_id: &session_id,
         });
     } else {
-        // Not an audit event: nothing was granted, and an operator paging
-        // through `ChallengeIssued` rows should not find entries for
-        // subjects that hold no authority. It is a warning because a run of
-        // these is what identifier probing looks like.
-        //
-        // The DID is unauthenticated caller input: escaped and bounded so it
-        // cannot forge a log line or inflate the record (VTI-B144).
-        tracing::warn!(
-            did = %vta_sdk::untrusted_text::sanitize_display_bounded(&session.did, 128),
-            "auth challenge requested for a subject with no effective ACL entry — \
-             answered with an unusable challenge, nothing persisted"
-        );
+        // Equivalent work, nothing persisted (VTI-B143). The same pending
+        // read the enrolled path's cap makes, then a claim of the session id
+        // just minted: on the keyspace store that is a pass through the same
+        // write lock `store_session` takes, and it finds nothing, because a
+        // fresh v4 UUID names no row. Store errors surface exactly as they do
+        // on the enrolled path, so an outage is not an oracle either.
+        if limit > 0 {
+            read_pending_challenges(backend, &session.did).await?;
+        }
+        backend
+            .sessions()
+            .take_session(&session_id)
+            .await
+            .map_err(|e| AuthError::Internal(format!("take_session failed: {e:?}")))?;
+
+        warn_unenrolled(&session.did);
     }
 
     Ok(ChallengeResponse {
@@ -150,6 +168,120 @@ pub async fn handle_challenge<B: AuthBackend>(
         expires_at: epoch_to_rfc3339(created_at.saturating_add(backend.challenge_ttl())),
         tee_attestation: attestation.report,
     })
+}
+
+/// The enrolled path's pending-challenge read, with the result discarded: an
+/// unenrolled subject pays for the same read (VTI-B143) and evicts nothing.
+async fn read_pending_challenges<B: AuthBackend>(backend: &B, did: &str) -> Result<(), B::Error> {
+    let sessions = backend.sessions();
+    let listed = sessions
+        .pending_challenges(did)
+        .await
+        .map_err(|e| AuthError::Internal(format!("pending_challenges failed: {e:?}")))?;
+    if listed.is_none() {
+        sessions
+            .count_pending_challenges(did)
+            .await
+            .map_err(|e| AuthError::Internal(format!("count_pending_challenges failed: {e:?}")))?;
+    }
+    Ok(())
+}
+
+/// Window over which [`UNENROLLED_WARNINGS`] counts, in seconds.
+const UNENROLLED_WARN_WINDOW_SECS: u64 = 60;
+
+/// Unenrolled-subject warnings logged one by one per window; the rest of the
+/// window's are counted and reported in one line when it closes (VTI-B142).
+const UNENROLLED_WARN_BUDGET: u32 = 32;
+
+/// Process-wide budget for the one thing an unenrolled challenge leaves
+/// behind: its log line (VTI-B142).
+///
+/// It bounds the log, not the answer. Refusing an unenrolled subject past a cap
+/// would answer it differently from an enrolled one, which is the enumeration
+/// oracle the module docs close (VTI-B143); the per-address budgets on every
+/// transport (REST `Limiter::Auth`, DIDComm/TSP
+/// `operation_rate_limit_unauthenticated_per_sec`) bound the request rate, and
+/// an unenrolled challenge persists nothing to grow.
+static UNENROLLED_WARNINGS: std::sync::Mutex<WarnBudget> = std::sync::Mutex::new(WarnBudget {
+    window_start: 0,
+    logged: 0,
+    suppressed: 0,
+});
+
+/// A fixed-window log budget: `budget` admitted per window, the rest counted.
+#[derive(Debug)]
+struct WarnBudget {
+    window_start: u64,
+    logged: u32,
+    suppressed: u64,
+}
+
+/// What [`WarnBudget::admit`] decided for one event.
+#[derive(Debug, PartialEq, Eq)]
+struct WarnDecision {
+    /// Log this event on its own line.
+    log: bool,
+    /// Events the window that just closed suppressed, to report once.
+    closed_window_suppressed: u64,
+}
+
+impl WarnBudget {
+    fn admit(&mut self, now: u64, window: u64, budget: u32) -> WarnDecision {
+        let mut closed_window_suppressed = 0;
+        if now.saturating_sub(self.window_start) >= window || now < self.window_start {
+            closed_window_suppressed = self.suppressed;
+            self.window_start = now;
+            self.logged = 0;
+            self.suppressed = 0;
+        }
+        let log = self.logged < budget;
+        if log {
+            self.logged += 1;
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+        }
+        WarnDecision {
+            log,
+            closed_window_suppressed,
+        }
+    }
+}
+
+/// Log a challenge for a subject with no effective ACL entry, within
+/// [`UNENROLLED_WARNINGS`]' budget.
+///
+/// Not an audit event: nothing was granted, and an operator paging through
+/// `ChallengeIssued` rows should not find entries for subjects that hold no
+/// authority. It is a warning because a run of these is what identifier
+/// probing looks like — which the windowed summary still shows, at one line
+/// per window rather than one per request.
+fn warn_unenrolled(did: &str) {
+    let decision = UNENROLLED_WARNINGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .admit(
+            now_epoch(),
+            UNENROLLED_WARN_WINDOW_SECS,
+            UNENROLLED_WARN_BUDGET,
+        );
+    if decision.closed_window_suppressed > 0 {
+        tracing::warn!(
+            suppressed = decision.closed_window_suppressed,
+            window_secs = UNENROLLED_WARN_WINDOW_SECS,
+            "further auth challenges for subjects with no effective ACL entry were answered \
+             in the last window and not logged individually"
+        );
+    }
+    if decision.log {
+        // The DID is unauthenticated caller input: escaped and bounded so it
+        // cannot forge a log line or inflate the record (VTI-B144).
+        tracing::warn!(
+            did = %vta_sdk::untrusted_text::sanitize_display_bounded(did, 128),
+            "auth challenge requested for a subject with no effective ACL entry — \
+             answered with an unusable challenge, nothing persisted"
+        );
+    }
 }
 
 /// Locks serialising the per-DID cap, one per subject while it is in use.
@@ -265,6 +397,10 @@ mod tests {
     #[derive(Default)]
     struct RecordingStore {
         stored: Mutex<Vec<Session>>,
+        /// Pending-challenge reads, in either form.
+        pending_reads: std::sync::atomic::AtomicUsize,
+        /// Session ids claimed with `take_session`.
+        claimed: Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -287,7 +423,13 @@ mod tests {
             unreachable!()
         }
         async fn count_pending_challenges(&self, _: &str) -> Result<usize, AppError> {
+            self.pending_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self.stored.lock().unwrap().len())
+        }
+        async fn take_session(&self, id: &str) -> Result<Option<Session>, AppError> {
+            self.claimed.lock().unwrap().push(id.to_owned());
+            Ok(None)
         }
     }
 
@@ -448,6 +590,89 @@ mod tests {
 
         assert_eq!(resp.challenge.len(), 64);
         assert!(b.store.stored.lock().unwrap().is_empty());
+    }
+
+    /// VTI-B143: an unenrolled subject does the enrolled path's store work —
+    /// the same pending read, and a store pass in place of the session write
+    /// (an empty claim of the id it was handed) — and still persists nothing.
+    #[tokio::test]
+    async fn vti_b143_an_unenrolled_subject_does_equivalent_store_work() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let enrolled = backend(Acl::Present);
+        handle_challenge(&enrolled, input("did:key:zEnrolled"))
+            .await
+            .unwrap();
+        let stranger = backend(Acl::Absent);
+        let resp = handle_challenge(&stranger, input("did:key:zStranger"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            enrolled.store.pending_reads.load(SeqCst),
+            stranger.store.pending_reads.load(SeqCst),
+            "the same pending-challenge read on both paths"
+        );
+        assert_eq!(stranger.store.pending_reads.load(SeqCst), 1);
+        assert_eq!(
+            *stranger.store.claimed.lock().unwrap(),
+            vec![resp.session_id],
+            "the store pass in place of the write claims the minted id"
+        );
+        assert!(stranger.store.stored.lock().unwrap().is_empty());
+        assert!(enrolled.store.claimed.lock().unwrap().is_empty());
+    }
+
+    /// VTI-B143: a claim on the keyspace store finds nothing for the fresh id,
+    /// so the decoy pass leaves the store as it found it.
+    #[tokio::test]
+    async fn vti_b143_the_decoy_pass_leaves_the_keyspace_store_empty() {
+        let (b, _dir) = keyspace_backend(Acl::Absent);
+        let resp = handle_challenge(&b, input("did:key:zStranger"))
+            .await
+            .unwrap();
+        assert!(
+            b.store
+                .get_session(&resp.session_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(outstanding(&b, "did:key:zStranger").await.is_empty());
+    }
+
+    /// VTI-B142: the unenrolled-subject log is bounded per window, and the
+    /// window that closes reports what it held back exactly once.
+    #[test]
+    fn vti_b142_unenrolled_warnings_are_budgeted_per_window() {
+        let mut budget = WarnBudget {
+            window_start: 0,
+            logged: 0,
+            suppressed: 0,
+        };
+        let admitted = (0..10).filter(|_| budget.admit(1_000, 60, 3).log).count();
+        assert_eq!(admitted, 3, "only the budget is logged one by one");
+        assert_eq!(budget.suppressed, 7);
+
+        // Still inside the window: nothing to report yet, still suppressed.
+        assert_eq!(
+            budget.admit(1_059, 60, 3),
+            WarnDecision {
+                log: false,
+                closed_window_suppressed: 0
+            }
+        );
+        // The next window opens: the closed one's count is reported once, and
+        // the budget is fresh.
+        assert_eq!(
+            budget.admit(1_060, 60, 3),
+            WarnDecision {
+                log: true,
+                closed_window_suppressed: 8
+            }
+        );
+        assert_eq!(budget.admit(1_061, 60, 3).closed_window_suppressed, 0);
+        // A clock that steps back opens a window rather than wedging the budget.
+        assert!(budget.admit(10, 60, 3).log);
     }
 
     // ── Per-DID cap (VTI-SES-003, VTI-SES-005, VTI-SES-007) ─────────
