@@ -1706,9 +1706,10 @@ fn validate_inputs(inputs: &WizardInputs) -> Result<(), Box<dyn std::error::Erro
         ..
     } = &inputs.vta_did
     {
-        if *pre_rotation_count > 32 {
+        if *pre_rotation_count > crate::operations::did_webvh::MAX_PRE_ROTATION_COUNT {
             errors.push(format!(
-                "vta_did.pre_rotation_count = {pre_rotation_count} is unreasonably large (max 32)"
+                "vta_did.pre_rotation_count = {pre_rotation_count} is unreasonably large (max {})",
+                crate::operations::did_webvh::MAX_PRE_ROTATION_COUNT
             ));
         }
         // The advanced modes are mutually exclusive — each selects a different

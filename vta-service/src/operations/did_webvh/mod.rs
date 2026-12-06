@@ -919,6 +919,29 @@ pub(crate) fn hide_unreachable(
     }
 }
 
+/// The most pre-rotation keys one `did:webvh` log entry may commit to.
+///
+/// Every key counted here is derived (BIP-32 + Ed25519), hashed and, in an
+/// executing update or create, persisted before anything else can refuse the
+/// request — and a plan derives them too, before any approval. A caller-chosen
+/// count therefore needs a ceiling, enforced where a request enters (create,
+/// update, setup's TOML) rather than trusted to the derivation below. 32 is the
+/// figure setup already enforced and the bound `delete` sweeps.
+pub const MAX_PRE_ROTATION_COUNT: u32 = 32;
+
+/// Refuse a caller-supplied pre-rotation count above
+/// [`MAX_PRE_ROTATION_COUNT`]. The message names the field in its wire
+/// spelling, since that is what the caller sent.
+pub(crate) fn check_pre_rotation_count(count: u32) -> Result<(), String> {
+    if count > MAX_PRE_ROTATION_COUNT {
+        Err(format!(
+            "preRotationCount {count} exceeds the maximum of {MAX_PRE_ROTATION_COUNT}"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 pub(crate) async fn ensure_may_mint(
     acl_ks: Option<&KeyspaceHandle>,
     auth: &AuthClaims,
@@ -989,6 +1012,9 @@ pub async fn create_did_webvh(
     // defaulted on: only an explicit request may refuse a document it cannot be
     // added to.
     let tsp_requested = params.add_tsp_service == Some(true);
+
+    // A bound on caller-chosen work, checked before anything derives a key.
+    check_pre_rotation_count(params.pre_rotation_count).map_err(AppError::Validation)?;
 
     // `KeyMint` decides *whether*; the context check below still bounds *where*.
     ensure_may_mint(acl_ks, auth).await?;
