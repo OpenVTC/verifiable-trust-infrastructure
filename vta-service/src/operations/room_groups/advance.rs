@@ -1136,3 +1136,67 @@ mod readmission_tests {
         assert_eq!(joined_epoch(&r.ks, &r.bob).await.unwrap(), Some(2));
     }
 }
+
+#[cfg(test)]
+mod at_rest_tests {
+    //! VTI-B154: a member's group state (the OpenMLS provider store as a
+    //! `GroupSnapshot`, its signature private key included) is base64 JSON at
+    //! the application layer. What keeps it off the disk in the clear is the
+    //! store: a VTA's store is always sealed under the storage key (D8), and
+    //! `ROOM_GROUPS` is not one of the keyspaces a sealed store leaves bare.
+    //! This pins that, so the keyspace cannot quietly become unencrypted.
+    use super::*;
+    use vti_common::config::StoreConfig;
+    use vti_common::store::Store;
+
+    const ROOM: &str = "did:webvh:example.com:rooms:northwind";
+    const BOB: &str = "did:key:zBob";
+
+    #[tokio::test]
+    async fn group_state_is_never_on_disk_in_the_clear_on_a_sealed_vta() {
+        assert!(
+            !vta_keyspaces::UNENCRYPTED.contains(&crate::keyspaces::ROOM_GROUPS),
+            "ROOM_GROUPS holds MLS secrets and must be sealed"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        store.seal([9u8; 32], vta_keyspaces::UNENCRYPTED).unwrap();
+        let ks = store.keyspace(crate::keyspaces::ROOM_GROUPS).unwrap();
+        assert!(
+            ks.is_encrypted(),
+            "a sealed store hands out encrypted handles"
+        );
+
+        // Bob mints a KeyPackage (its signature key goes into group state) and
+        // joins on the owner's Welcome (the whole group snapshot is stored).
+        let bob = Member::new(ROOM, BOB).unwrap();
+        let mut alice = SealedRoom::new(ROOM, RoomGroup::create("did:key:zAlice").unwrap());
+        let pending = mint_key_package(&ks, &bob, 3600, 0).await.unwrap();
+        let (added, _) = alice
+            .add_member(&B64.decode(&pending.key_package).unwrap())
+            .unwrap();
+        join(&ks, &bob, &added.welcome.unwrap(), 1).await.unwrap();
+
+        let rows = store
+            .unsealed_keyspace(crate::keyspaces::ROOM_GROUPS)
+            .unwrap()
+            .prefix_iter_raw(Vec::<u8>::new())
+            .await
+            .unwrap();
+        assert!(!rows.is_empty(), "joining wrote group state");
+        for (_, value) in rows {
+            assert!(
+                value.starts_with(b"VAE1"),
+                "a ROOM_GROUPS row is on disk unencrypted"
+            );
+            assert!(
+                !value.windows(9).any(|w| w == b"\"entries\""),
+                "a GroupSnapshot is readable on disk"
+            );
+        }
+    }
+}

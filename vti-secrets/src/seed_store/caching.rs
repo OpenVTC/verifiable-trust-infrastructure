@@ -217,6 +217,11 @@ impl SeedStore for CachingSeedStore {
         // Getting this wrong would let seed rotation proceed on a TEE store.
         self.inner.set_persists_across_restart()
     }
+
+    fn holds_secret_in_cleartext(&self) -> bool {
+        // Also a property of the backing store: caching does not protect it.
+        self.inner.holds_secret_in_cleartext()
+    }
 }
 
 #[cfg(test)]
@@ -402,5 +407,25 @@ mod tests {
             !store.set_persists_across_restart(),
             "the wrapper must not claim durability the backend disclaims"
         );
+    }
+
+    /// A cache in front of the plaintext file still holds a cleartext secret:
+    /// the at-rest storage-key warning must see through the wrapper.
+    #[tokio::test(start_paused = true)]
+    async fn cleartext_flag_is_delegated_to_the_backend() {
+        let plaintext = super::super::PlaintextSeedStore::new(std::path::Path::new("/nonexistent"));
+        let store = CachingSeedStore::new(Box::new(plaintext), Duration::from_secs(60));
+        assert!(store.holds_secret_in_cleartext());
+        struct Protected;
+        impl SeedStore for Protected {
+            fn get(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, AppError>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn set(&self, _: &[u8]) -> BoxFuture<'_, Result<(), AppError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let protected = CachingSeedStore::new(Box::new(Protected), Duration::from_secs(60));
+        assert!(!protected.holds_secret_in_cleartext());
     }
 }
