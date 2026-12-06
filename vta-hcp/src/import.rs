@@ -76,7 +76,7 @@ use crate::events::{
 };
 use crate::model::{
     DirectiveId, DirectiveRecord, EntryAuthorRecord, EntryId, EntryRecord, EntryStatus, RuleId,
-    RuleRecord,
+    RuleRecord, is_key_segment,
 };
 use crate::provider::NoticePlan;
 use crate::wire::{directives_set, entries_create, entries_get_0_3, import, rules_set};
@@ -174,6 +174,15 @@ pub async fn import(
         None | Some(Value::Null) => Vec::new(),
         Some(_) => array(export, "directives")?,
     };
+    // An entry's id becomes a segment of its store keys: one holding NUL or
+    // another control character refuses the whole import.
+    if entries
+        .iter()
+        .filter_map(|e| e.get("id").and_then(Value::as_str))
+        .any(|id| !is_key_segment(id))
+    {
+        return Err(HcpError::Malformed(crate::entry_ops::ENTRY_ID_NOT_KEY_SAFE));
+    }
     for rule in &rules {
         // HCP 6.3: a standing rule carries `operators`, `requires`, or both.
         if rule.get("operators").is_none() && rule.get("requires").is_none() {

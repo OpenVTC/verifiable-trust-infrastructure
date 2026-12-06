@@ -555,3 +555,29 @@ impl Vta {
         self.state.hcp.stores.fetched_requests().await.unwrap()
     }
 }
+
+/// The fetched request's `threadId` keys its hold (`hold:<threadId>\0
+/// <issuer>`): one holding NUL or another control character is
+/// `invalidRequest`, and nothing is held or asked.
+#[tokio::test]
+async fn hcp_question_77_a_fetched_request_whose_thread_id_holds_a_control_character_is_invalid() {
+    const SITE: u8 = 0xDA;
+    let vta = vta().await;
+    for thread in [
+        "urn:uuid:thread-fetch\0nul",
+        "urn:uuid:thread-fetch\u{1}soh",
+    ] {
+        serve(&vta, SITE, site_request(&vta, SITE, SITE, thread, |_| {}));
+        let reply = ask(&vta, SITE).await;
+        assert_eq!(
+            code(&reply),
+            Some("hcp/grants/fetch-request:invalidRequest"),
+            "{thread:?}: {reply}"
+        );
+        // Not `nothing_held`: a scan by this thread is what must never run.
+        assert!(consent_requests(&vta, thread).is_empty());
+        let stores = &vta.state.hcp.stores;
+        assert!(stores.holds().await.unwrap().is_empty());
+        assert!(stores.fetched_requests().await.unwrap().is_empty());
+    }
+}

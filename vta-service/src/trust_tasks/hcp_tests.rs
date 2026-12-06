@@ -4175,8 +4175,18 @@ async fn hcp_5_4_2_a_redelivery_after_a_hard_delete_returns_no_content() {
     let first = didcomm(&vta, ADMIN, &get).await;
     assert!(first.to_string().contains("Vegetarian"), "get: {first}");
     let again = didcomm(&vta, ADMIN, &get).await;
+    // The replayed response is signed afresh, so its proof's `created` can
+    // tick over a second boundary; everything else is the original.
+    let unsigned = |v: &Value| {
+        let mut v = v.clone();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("proof");
+        }
+        v
+    };
     assert_eq!(
-        again, first,
+        unsigned(&again),
+        unsigned(&first),
         "before the delete a redelivery gets the original"
     );
 
@@ -4214,6 +4224,29 @@ async fn hcp_5_4_2_a_redelivery_after_a_hard_delete_returns_no_content() {
             .unwrap()
             .is_none()
     );
+}
+
+/// Through the spine: a `hcp/grants/request` whose `threadId` holds NUL or
+/// another control character is `malformedRequest` at every version served,
+/// and nothing is held or put to the person (the thread keys the hold,
+/// `hold:<threadId>\0<issuer>`).
+#[tokio::test]
+async fn hcp_grants_request_a_control_character_in_the_thread_id_is_malformed() {
+    let vta = vta().await;
+    for (n, uri) in [
+        uris::TASK_HCP_GRANTS_REQUEST_0_1,
+        uris::TASK_HCP_GRANTS_REQUEST_0_3,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let thread = format!("urn:uuid:thread-nul-{n}\0x");
+        let doc = document(&vta, AGENT, uri, grant_request(), Some(&thread));
+        let reply = tsp(&vta, AGENT, &doc).await;
+        assert_eq!(code(&reply), Some("malformedRequest"), "{uri}: {reply}");
+        assert!(consent_requests(&vta, &thread).is_empty());
+        assert!(vta.state.hcp.stores.holds().await.unwrap().is_empty());
+    }
 }
 
 /// Chunked export and import (trust-tasks-tf #1486).

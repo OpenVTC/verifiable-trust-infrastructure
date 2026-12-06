@@ -394,6 +394,13 @@ async fn hold_fetched(
 ) -> Result<String, Refused> {
     let doc = fetched.doc;
     let thread = doc.thread_id.clone().unwrap_or_default();
+    // The thread keys the hold (`hold:<threadId>\0<issuer>`): NUL or another
+    // control character in it would move a key segment boundary.
+    if !vta_hcp::model::is_key_segment(&thread) {
+        return Err(
+            HcpError::FetchedRequestInvalid("its threadId holds a control character").into(),
+        );
+    }
     let stores = &state.hcp.stores;
     // "Its threadId is fresh": a request already held, from the site or
     // anyone, is never put to the person twice.
