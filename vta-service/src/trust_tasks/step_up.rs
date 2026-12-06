@@ -1098,7 +1098,9 @@ pub(super) async fn push_to_device_with(
         Ok(push) => push,
         Err(e) => {
             tracing::warn!(
-                error = %e, recipient = %recipient, mediator = %mediator,
+                error = %e,
+                recipient = %vta_sdk::untrusted_text::sanitize_display(recipient),
+                mediator = %vta_sdk::untrusted_text::sanitize_display(&mediator),
                 "could not queue the push to the device; relay fallback applies"
             );
             return DevicePush::Refused;
@@ -1140,11 +1142,13 @@ async fn maybe_push_step_up(
     .await
     {
         DevicePush::Queued { push, mediator } => tracing::info!(
-            approver = %recipient, mediator = %mediator, push = %push,
+            approver = %vta_sdk::untrusted_text::sanitize_display(recipient),
+            mediator = %vta_sdk::untrusted_text::sanitize_display(&mediator),
+            push = %push,
             "delegated step-up approve-request queued for the approver"
         ),
         DevicePush::NoRoute { .. } => tracing::debug!(
-            approver = %recipient,
+            approver = %vta_sdk::untrusted_text::sanitize_display(recipient),
             "no mediator route for delegated approver; relying on the relay fallback"
         ),
         DevicePush::Refused => {}

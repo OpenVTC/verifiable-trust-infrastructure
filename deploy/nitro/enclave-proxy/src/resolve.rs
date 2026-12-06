@@ -163,7 +163,31 @@ fn parse_endpoint_url(url: &str) -> Result<MediatorEndpoint, String> {
         return Err(format!("empty host in endpoint URL: {url}"));
     }
 
+    // The endpoint comes from the mediator's DID document, so its scheme is
+    // whatever that document says. Plaintext is only acceptable on a hop that
+    // never leaves this host; anywhere else it hands the frames to whoever is
+    // on the path (VTI-B163).
+    if !tls && !is_loopback_host(&host) {
+        return Err(format!(
+            "refusing plaintext mediator endpoint {url}: ws:// and http:// are allowed \
+             only for a loopback host; publish a wss:// or https:// endpoint"
+        ));
+    }
+
     Ok(MediatorEndpoint { host, port, tls })
+}
+
+/// `localhost`, or an IPv4/IPv6 loopback literal (brackets allowed).
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 #[cfg(test)]
@@ -192,6 +216,19 @@ mod tests {
         assert_eq!(ep.host, "localhost");
         assert_eq!(ep.port, 4443);
         assert!(!ep.tls);
+    }
+
+    #[test]
+    fn plaintext_to_a_non_loopback_host_is_refused() {
+        for url in [
+            "ws://mediator.example.com/ws",
+            "http://10.0.0.5:8080/didcomm",
+            "ws://127.0.0.1.evil.example/ws",
+        ] {
+            let err = parse_endpoint_url(url).unwrap_err();
+            assert!(err.contains("refusing plaintext"), "{url}: {err}");
+        }
+        assert!(!parse_endpoint_url("ws://127.0.0.1:4443").unwrap().tls);
     }
 
     #[test]

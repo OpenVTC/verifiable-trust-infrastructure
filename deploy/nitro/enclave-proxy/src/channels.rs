@@ -541,6 +541,68 @@ pub async fn run_resolver(vsock_port: u32, resolver_port: u16) {
 // [7] Log receiver: vsock → stdout (enclave logs → parent console)
 // ---------------------------------------------------------------------------
 
+/// The most characters of one enclave log line printed to the console.
+const MAX_LOG_LINE_CHARS: usize = 8192;
+
+/// An enclave log line made safe for the parent console (VTI-B017).
+///
+/// The line comes over vsock from the enclave, or from any local peer that
+/// reaches the port, so control characters (ANSI/OSC escapes, a CR that
+/// rewrites the `[vta]` prefix) and Unicode format characters (bidi overrides,
+/// zero-width) are escaped and the length bounded. This crate is standalone
+/// (no workspace dependencies), so it mirrors
+/// `vta_sdk::untrusted_text::sanitize_display_bounded` rather than calling it;
+/// keep the two in step.
+fn sanitize_log_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len().min(MAX_LOG_LINE_CHARS));
+    for (kept, c) in line.chars().enumerate() {
+        if kept == MAX_LOG_LINE_CHARS {
+            let dropped = line.chars().count() - kept;
+            out.push_str(&format!("…[+{dropped} chars]"));
+            break;
+        }
+        if c.is_control() || is_format_char(c) {
+            match c {
+                '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                '\n' => out.push_str("\\n"),
+                c => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Unicode general category Cf (Format), as of Unicode 16.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
 /// Receive log lines from the enclave over vsock and print them to stdout.
 ///
 /// Each line is printed with a `[vta]` prefix so enclave logs are clearly
@@ -578,7 +640,7 @@ pub(crate) async fn run_log_receiver(vsock_port: u32) {
                 Ok(Ok(Some(line))) => {
                     // Filter out heartbeat lines — don't print them
                     if line != "__heartbeat__" {
-                        println!("[vta] {line}");
+                        println!("[vta] {}", sanitize_log_line(&line));
                     }
                 }
                 Ok(Ok(None)) => {
@@ -707,6 +769,18 @@ pub async fn run_config_server(vsock_port: u32, envelope_path: std::path::PathBu
 
 #[cfg(test)]
 mod tests {
+    use super::{MAX_LOG_LINE_CHARS, sanitize_log_line};
+
+    /// VTI-B017: an enclave log line cannot drive the parent console.
+    #[test]
+    fn enclave_log_lines_are_escaped_and_bounded() {
+        let out = sanitize_log_line("ok\r[vta] forged\u{1b}]0;t\u{7}\u{202e}");
+        assert_eq!(out, "ok\\r[vta] forged\\u{1b}]0;t\\u{7}\\u{202e}");
+        let long = "x".repeat(MAX_LOG_LINE_CHARS + 3);
+        assert!(sanitize_log_line(&long).ends_with("…[+3 chars]"));
+        assert_eq!(sanitize_log_line("plain"), "plain");
+    }
+
     #[test]
     fn parse_connect_target() {
         // Verify host:port parsing logic used in handle_connect_request

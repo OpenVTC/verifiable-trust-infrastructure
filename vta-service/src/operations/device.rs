@@ -8,6 +8,7 @@
 use serde_json::{Value, json};
 use tracing::info;
 use uuid::Uuid;
+use vta_sdk::untrusted_text::sanitize_display;
 
 use crate::acl::{
     AclEntry, Capability, CompanionFormFactor, ConsumerKind, DeviceBinding, ServiceKind,
@@ -91,6 +92,15 @@ fn extension_display_name(ext: Option<&heartbeat_spec::Ext>) -> Option<String> {
             len = name.chars().count(),
             "ignoring a heartbeat display name outside 1..={MAX_DISPLAY_NAME_CHARS} characters"
         );
+        return None;
+    }
+    // A display name is one line of human text. CR/LF would forge a log line
+    // and an escape or bidi override would spoof the device list (VTI-B074).
+    if name
+        .chars()
+        .any(vta_sdk::untrusted_text::is_unsafe_display_char)
+    {
+        tracing::debug!("ignoring a heartbeat display name carrying control or format characters");
         return None;
     }
     Some(name.to_string())
@@ -376,8 +386,9 @@ pub async fn heartbeat_device_with_remote(
     {
         info!(
             did = %did,
-            from = %binding.display_name,
-            to = %renamed,
+            // The stored name predates the control-character check above.
+            from = %sanitize_display(&binding.display_name),
+            to = %sanitize_display(&renamed),
             "device corrected its display name"
         );
         binding.display_name = renamed;
@@ -2100,6 +2111,22 @@ mod tests {
         let over = "x".repeat(MAX_DISPLAY_NAME_CHARS + 1);
         assert!(extension_display_name(Some(&name_ext(&over))).is_none());
         assert!(extension_display_name(None).is_none());
+    }
+
+    /// VTI-B074: a heartbeat name that could forge a log line or spoof the
+    /// device list is ignored like any other malformed name.
+    #[test]
+    fn a_name_with_control_or_format_characters_is_ignored() {
+        for bad in ["Laptop\nINFO forged", "Phone\u{1b}[2J", "pay\u{202e}lap"] {
+            assert!(
+                extension_display_name(Some(&name_ext(bad))).is_none(),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            extension_display_name(Some(&name_ext("Glenn’s Mäc"))).as_deref(),
+            Some("Glenn’s Mäc")
+        );
     }
 
     #[tokio::test]

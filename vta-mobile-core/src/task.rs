@@ -142,6 +142,10 @@ pub async fn parse_step_up_request(
 /// Type URI of the consent prompt this approver renders.
 const CONSENT_REQUEST_0_1: &str = "https://trusttasks.org/spec/consent/approve-request/0.1";
 
+/// The most characters of a consent request's `display_hint` the core passes
+/// to the native layer.
+const MAX_DISPLAY_HINT_CHARS: usize = 256;
+
 /// The fields of a `consent/approve-request` the native consent UI needs.
 ///
 /// Every one of these comes out of the **verified** document. That is not a
@@ -175,7 +179,9 @@ pub struct ConsentRequest {
     /// Human-readable label for the conversation — "Signal group 'Family'".
     ///
     /// **Chosen by the requesting party, so the native layer MUST treat it as
-    /// untrusted text**: escape it, bound its length, and never let it displace
+    /// untrusted text**. The core has already escaped control and bidi
+    /// characters and bounded it to [`MAX_DISPLAY_HINT_CHARS`]; the native layer
+    /// still escapes it for its own markup, and never lets it displace
     /// `agent` / `platform` / `conversation_ref` as the basis of the decision.
     /// It is here because `conversation_ref` is opaque by design, and an
     /// approver asked to decide about an identifier that means nothing to them
@@ -254,7 +260,11 @@ pub async fn parse_consent_request(
         kind: p.subject.kind.to_string(),
         scope: p.scope.to_string(),
         challenge: p.challenge.to_string(),
-        display_hint: p.display_hint.map(|h| h.to_string()),
+        // Untrusted text bound for a consent card: escaped and bounded here so
+        // every native layer gets the same floor (VTI-B043).
+        display_hint: p
+            .display_hint
+            .map(|h| vta_sdk::untrusted_text::sanitize_display_bounded(&h, MAX_DISPLAY_HINT_CHARS)),
         first_message_digest: p.first_message_digest.map(|d| d.to_string()),
     })
 }
@@ -371,6 +381,24 @@ mod tests {
         assert_eq!(r.challenge, "Q29uc2VudENoYWxsZW5nZVhZ");
         assert_eq!(r.display_hint.as_deref(), Some("Signal group 'Family'"));
         assert_eq!(r.first_message_digest.as_deref(), Some("zQmFakeDigest"));
+    }
+
+    /// VTI-B043: the core escapes the requester-chosen hint before
+    /// any native consent card sees it.
+    #[tokio::test]
+    async fn a_hostile_display_hint_is_escaped() {
+        // The schema bounds the hint at 256 characters (`maxLength`), so the
+        // core's own bound is a backstop; what it adds is the escaping.
+        let hostile = "Family\\u202e\\u001b[2J\\u000aforged";
+        let doc = CONSENT_REQUEST.replace("Signal group 'Family'", hostile);
+        let json = issued_by(&doc, EXECUTOR, Some(EXECUTOR)).await;
+        let r = parse_consent_request(json, enrolled(), APPROVER.to_string())
+            .await
+            .unwrap();
+        let hint = r.display_hint.unwrap();
+        assert!(hint.starts_with("Family\\u{202e}\\u{1b}[2J"), "{hint:?}");
+        assert!(!hint.chars().any(char::is_control), "{hint:?}");
+        assert!(hint.ends_with("\\nforged"), "{hint:?}");
     }
 
     #[tokio::test]

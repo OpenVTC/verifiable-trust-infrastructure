@@ -125,6 +125,34 @@ use vti_specs::consent::{
     revoke::v1_0 as revoke,
 };
 
+/// The `consent.revoke` audit detail. `platform` and `agent` are caller-chosen,
+/// so they are recorded as a JSON object rather than interpolated into
+/// `key=value` text a value could extend with members of its own (VTI-B100).
+fn revoke_audit_detail(platform: &str, agent: &str) -> String {
+    serde_json::json!({ "platform": platform, "agent": agent }).to_string()
+}
+
+/// An approver is a VID (a DID): one token, no whitespace, no control or
+/// format characters. It is logged on every consent push, so a value that
+/// could split a log line is refused when it is stored (VTI-B178).
+fn check_approver_vid(approver: &str) -> Result<(), AppError> {
+    if approver
+        .chars()
+        .any(|c| c.is_whitespace() || vta_sdk::untrusted_text::is_unsafe_display_char(c))
+    {
+        return Err(AppError::Validation(
+            "approver must be a VID without whitespace or control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The `consent.approver-set` audit detail, structured for the same reason as
+/// [`revoke_audit_detail`].
+fn approver_audit_detail(platform: &str, approver: &str, route: &str) -> String {
+    serde_json::json!({ "platform": platform, "approver": approver, "route": route }).to_string()
+}
+
 /// A generated subject's members as the store's [`ConsentSubject`]. Each
 /// `consent/*` module generates its own subject type; they agree member for
 /// member, and the closed `kind` enum is read by its wire value.
@@ -738,10 +766,7 @@ pub(super) async fn handle_revoke(
         "success",
         Some(TRANSPORT_TRUST_TASK),
         None,
-        Some(&format!(
-            "platform={} agent={}",
-            subject.platform, subject.agent
-        )),
+        Some(&revoke_audit_detail(&subject.platform, &subject.agent)),
     )
     .await
     {
@@ -823,6 +848,9 @@ pub(super) async fn handle_approver_set(
     if let Err(e) = auth.require_context(&payload.context) {
         return app_error_to_reject(&doc, e);
     }
+    if let Err(e) = check_approver_vid(&payload.approver) {
+        return app_error_to_reject(&doc, e);
+    }
     let binding = ApproverBinding {
         platform: payload.platform.to_string(),
         context: payload.context.to_string(),
@@ -830,9 +858,10 @@ pub(super) async fn handle_approver_set(
         route,
         route_hint: payload.route_hint,
     };
-    let audit_detail = format!(
-        "platform={} approver={} route={:?}",
-        binding.platform, binding.approver, binding.route
+    let audit_detail = approver_audit_detail(
+        &binding.platform,
+        &binding.approver,
+        &format!("{:?}", binding.route),
     );
     let audit_context = binding.context.clone();
     if let Err(e) = store_approver(&state.consent_approvers_ks, &binding).await {
@@ -902,6 +931,37 @@ pub(super) async fn handle_approver_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VTI-B178: an approver that could split a log line is never stored.
+    #[test]
+    fn approver_vid_with_whitespace_or_controls_is_refused() {
+        for bad in [
+            "did:key:z\nINFO forged",
+            "did:key:z x",
+            "did:key:\u{1b}[2J",
+            "did:\u{202e}x",
+        ] {
+            assert!(check_approver_vid(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_approver_vid("did:webvh:Qm123:example.com%3A8080:alice").is_ok());
+    }
+
+    /// VTI-B100: a caller-chosen value cannot add members to the audit detail.
+    #[test]
+    fn audit_detail_values_cannot_forge_extra_members() {
+        let d = revoke_audit_detail("x approver=did:example:victim", "a\nb\"c");
+        let v: Value = serde_json::from_str(&d).unwrap();
+        let obj = v.as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+        assert_eq!(obj["platform"], "x approver=did:example:victim");
+        assert_eq!(obj["agent"], "a\nb\"c");
+        assert!(!d.contains('\n'));
+
+        let d = approver_audit_detail("p\" ,\"approver\":\"evil", "did:key:z", "Push");
+        let v: Value = serde_json::from_str(&d).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 3);
+        assert_eq!(v["approver"], "did:key:z");
+    }
 
     #[test]
     fn wire_subject_parses_camelcase_and_maps() {

@@ -555,42 +555,13 @@ fn shell_word(s: &str) -> String {
 pub(crate) fn terminal_safe(s: &str) -> String {
     s.chars()
         .map(|c| {
-            if c.is_control() || is_format_char(c) {
+            if vta_sdk::untrusted_text::is_unsafe_display_char(c) {
                 '?'
             } else {
                 c
             }
         })
         .collect()
-}
-
-/// Unicode general category Cf (Format), as of Unicode 16. `std` has no
-/// category lookup; the set is small and changes rarely.
-fn is_format_char(c: char) -> bool {
-    matches!(
-        u32::from(c),
-        0x00AD
-            | 0x0600..=0x0605
-            | 0x061C
-            | 0x06DD
-            | 0x070F
-            | 0x0890..=0x0891
-            | 0x08E2
-            | 0x180E
-            | 0x200B..=0x200F
-            | 0x202A..=0x202E
-            | 0x2060..=0x2064
-            | 0x2066..=0x206F
-            | 0xFEFF
-            | 0xFFF9..=0xFFFB
-            | 0x110BD
-            | 0x110CD
-            | 0x13430..=0x1343F
-            | 0x1BCA0..=0x1BCA3
-            | 0x1D173..=0x1D17A
-            | 0xE0001
-            | 0xE0020..=0xE007F
-    )
 }
 
 fn guidance(code: &str, message: &str, did: &str) -> String {
@@ -2078,6 +2049,11 @@ async fn run_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unicode Cf (format) characters: unsafe for display but not controls.
+    fn is_format_char(c: char) -> bool {
+        vta_sdk::untrusted_text::is_unsafe_display_char(c) && !c.is_control()
+    }
 
     #[test]
     fn an_elevated_refusal_says_a_community_administrator_is_needed() {
