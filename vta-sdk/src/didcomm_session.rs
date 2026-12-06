@@ -1312,6 +1312,10 @@ impl DIDCommSession {
     ///   `crate::tsp_demux::correlates` — `threadId`, falling back to an echoed
     ///   `nonce`. The mediator inbox is durable and flushes on connect, so an
     ///   uncorrelated read can hand back a reply from a *previous process run*.
+    /// - **Only from `recipient_did`.** A document counts as the reply only
+    ///   when its TSP-proven sender is the party the request was sent to, as
+    ///   for a DIDComm reply ([`send_and_wait`](Self::send_and_wait)). A
+    ///   matching document from anyone else is treated as unsolicited.
     /// - **Concurrent.** Several requests may be in flight; whichever holds the
     ///   stream pumps for all of them.
     /// - **Pushes survive.** A frame matching no in-flight request is parked for
@@ -1329,7 +1333,11 @@ impl DIDCommSession {
     ) -> Result<String, VtaError> {
         let (request_id, nonce) =
             crate::tsp_demux::TspDemux::request_keys(document).map_err(VtaError::TspTransport)?;
-        let mut rx = self.tsp.demux.register(request_id.clone(), nonce).await;
+        let mut rx = self
+            .tsp
+            .demux
+            .register(request_id.clone(), recipient_did.to_string(), nonce)
+            .await;
 
         // Registered *before* sending: a reply can land while the send is still
         // returning, and a waiter registered afterwards would miss it.
@@ -1508,9 +1516,17 @@ impl DIDCommSession {
             };
             let json = String::from_utf8(document)
                 .map_err(|e| format!("TSP payload was not UTF-8: {e}"))?;
+            // The sender VID the TSP unpack proved. A reply is matched to a
+            // request only when it comes from the request's peer, so a sender
+            // the transport did not verify is passed as none.
+            let sender = inbound
+                .message
+                .verified
+                .then_some(inbound.message.sender.as_deref())
+                .flatten();
 
             // One correlation rule for every TSP session — see `tsp_demux`.
-            return Ok(match self.tsp.demux.route(json).await {
+            return Ok(match self.tsp.demux.route(json, sender).await {
                 crate::tsp_demux::Routed::Delivered => TspPump::Delivered,
                 crate::tsp_demux::Routed::Uncorrelated(doc) => TspPump::Uncorrelated(doc),
             });
