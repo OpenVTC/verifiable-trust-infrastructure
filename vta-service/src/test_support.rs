@@ -694,7 +694,6 @@ pub async fn build_signing_test_app_state_with_sink(
         &store,
         seed_store,
         None,
-        None,
         restart_tx,
         // `..Default::default()` rather than default-then-assign: this is the
         // same crate, so the non-exhaustive struct literal is available here

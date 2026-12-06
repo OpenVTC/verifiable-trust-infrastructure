@@ -204,7 +204,7 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
         eprintln!();
         eprintln!("  {YELLOW}Note:{RESET} Could not read the store's format ({e}).");
     }
-    let cs = CliStore::from_store(store, enc_key);
+    let cs = CliStore::from_store(store, enc_key)?;
 
     // 7. Trust-ping to mediator (needs key records from store)
     if let (Some(vta_did), Some(mediator)) = (&config.vta_did, mediator_did) {

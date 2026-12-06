@@ -2844,10 +2844,8 @@ async fn run_hardened_rotate_jwt(
     let enc_key = cli_store::load_storage_key_for_cli(&config)
         .await?
         .ok_or("hardened: storage key unavailable")?;
-    vta_support::store_format::apply(&store).await?;
-    let keys_ks = store
-        .keyspace(crate::keyspaces::KEYS)?
-        .with_encryption(enc_key);
+    vta_support::store_format::seal(&store, enc_key).await?;
+    let keys_ks = store.keyspace(crate::keyspaces::KEYS)?;
     // Legacy rows, if this VTA has not yet booted since the key moved.
     let bootstrap_ks = store.keyspace(crate::keyspaces::BOOTSTRAP)?;
 
@@ -2925,12 +2923,12 @@ async fn check_seal(config_path: &Option<PathBuf>) {
     let acl_ks = match store.keyspace(crate::keyspaces::ACL) {
         Ok(ks) => match cli_store::load_storage_key_for_cli(&config).await {
             Ok(Some(key)) => {
-                if vta_support::store_format::apply(&store).await.is_err() {
+                if vta_support::store_format::seal(&store, key).await.is_err() {
                     return; // let the actual command surface the error
                 }
-                // Reopened: a handle takes hiding when it is given its key.
+                // Reopened: a handle opened after the seal is encrypted.
                 match store.keyspace(crate::keyspaces::ACL) {
-                    Ok(ks) => ks.with_encryption(key),
+                    Ok(ks) => ks,
                     Err(_) => return,
                 }
             }
@@ -3136,8 +3134,8 @@ async fn auth_sign_challenge(
     let store = store::Store::open(&config.store)?.with_layouts(crate::keyspaces::layouts::LAYOUTS);
     let keys_ks = match cli_store::load_storage_key_for_cli(config).await {
         Ok(Some(key)) => {
-            vta_support::store_format::apply(&store).await?;
-            store.keyspace(crate::keyspaces::KEYS)?.with_encryption(key)
+            vta_support::store_format::seal(&store, key).await?;
+            store.keyspace(crate::keyspaces::KEYS)?
         }
         Ok(None) => store.keyspace(crate::keyspaces::KEYS)?,
         Err(e) => return Err(format!("hardened: {e}").into()),

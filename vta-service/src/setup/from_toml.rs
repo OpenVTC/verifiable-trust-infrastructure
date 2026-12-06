@@ -1021,18 +1021,13 @@ pub async fn apply_inputs(
     //    plaintext window exists on disk.
     // A new store starts in the hidden form (or, re-run over an existing
     // one, finishes moving it): no key is ever written in clear.
+    // The store then holds the key: every handle below comes out encrypted.
     if let Some(key) = setup_storage_key {
         vta_support::store_format::migrate(&store, key).await?;
+        store.seal(key, vta_keyspaces::UNENCRYPTED)?;
     }
 
-    let maybe_encrypt = |ks: KeyspaceHandle| -> KeyspaceHandle {
-        match setup_storage_key {
-            Some(key) => ks.with_encryption(key),
-            None => ks,
-        }
-    };
-
-    let keys_ks = maybe_encrypt(store.keyspace(crate::keyspaces::KEYS)?);
+    let keys_ks = store.keyspace(crate::keyspaces::KEYS)?;
 
     // 4a. Fail closed if the store already holds an initialized VTA. Setup
     //     mints a fresh master seed and writes it as generation 0 (step 8),
@@ -1043,12 +1038,12 @@ pub async fn apply_inputs(
     if get_seed_record(&keys_ks, 0).await?.is_some() {
         return Err(already_initialized(&inputs.data_dir).into());
     }
-    let imported_ks = maybe_encrypt(store.keyspace(crate::keyspaces::IMPORTED_SECRETS)?);
-    let contexts_ks = maybe_encrypt(store.keyspace(crate::keyspaces::CONTEXTS)?);
-    let webvh_ks = maybe_encrypt(store.keyspace(crate::keyspaces::WEBVH)?);
-    let audit_ks = maybe_encrypt(store.keyspace(crate::keyspaces::AUDIT)?);
+    let imported_ks = store.keyspace(crate::keyspaces::IMPORTED_SECRETS)?;
+    let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS)?;
+    let webvh_ks = store.keyspace(crate::keyspaces::WEBVH)?;
+    let audit_ks = store.keyspace(crate::keyspaces::AUDIT)?;
     let audit: vta_audit::SharedAuditSink = vta_audit::shared_keyspace_sink(audit_ks.clone());
-    let did_templates_ks = maybe_encrypt(store.keyspace(crate::keyspaces::DID_TEMPLATES)?);
+    let did_templates_ks = store.keyspace(crate::keyspaces::DID_TEMPLATES)?;
 
     let mut vta_ctx = create_seed_context(&contexts_ks, "vta", "Verifiable Trust Agent").await?;
     say!(ui, "  Created application context: vta");
@@ -1268,7 +1263,7 @@ pub async fn apply_inputs(
                 &keys_ks,
                 &contexts_ks,
                 &webvh_ks,
-                &maybe_encrypt(store.keyspace(crate::keyspaces::WEBS)?),
+                &store.keyspace(crate::keyspaces::WEBS)?,
                 &audit,
                 &*wizard_seed_store,
                 &wizard_config,
@@ -1370,8 +1365,7 @@ pub async fn apply_inputs(
             )
             .await?;
             if let Some(h) = hosting {
-                let service_state_ks =
-                    maybe_encrypt(store.keyspace(crate::keyspaces::SERVICE_STATE)?);
+                let service_state_ks = store.keyspace(crate::keyspaces::SERVICE_STATE)?;
                 register_vta_did_on_host(
                     &did,
                     url,
@@ -2657,11 +2651,10 @@ async fn seed_initial_admin(
         data_dir: data_dir.to_path_buf(),
     })?
     .with_layouts(crate::keyspaces::layouts::LAYOUTS);
-    let acl_ks_raw = store.keyspace(crate::keyspaces::ACL)?;
-    let acl_ks = match storage_key {
-        Some(key) => acl_ks_raw.with_encryption(key),
-        None => acl_ks_raw,
-    };
+    if let Some(key) = storage_key {
+        vta_support::store_format::seal(&store, key).await?;
+    }
+    let acl_ks = store.keyspace(crate::keyspaces::ACL)?;
 
     if let Some(existing) = seal::get_seal(&acl_ks).await? {
         return Err(format!(
@@ -2708,15 +2701,11 @@ async fn seed_staff(
         data_dir: data_dir.to_path_buf(),
     })?
     .with_layouts(crate::keyspaces::layouts::LAYOUTS);
-    let contexts_ks_raw = store.keyspace(crate::keyspaces::CONTEXTS)?;
-    let acl_ks_raw = store.keyspace(crate::keyspaces::ACL)?;
-    let (contexts_ks, acl_ks) = match storage_key {
-        Some(key) => (
-            contexts_ks_raw.with_encryption(key),
-            acl_ks_raw.with_encryption(key),
-        ),
-        None => (contexts_ks_raw, acl_ks_raw),
-    };
+    if let Some(key) = storage_key {
+        vta_support::store_format::seal(&store, key).await?;
+    }
+    let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS)?;
+    let acl_ks = store.keyspace(crate::keyspaces::ACL)?;
 
     for s in staff {
         let name = s.label.clone().unwrap_or_else(|| s.context.clone());

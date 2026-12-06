@@ -53,6 +53,15 @@ pub async fn apply(store: &Store) -> Result<bool, AppError> {
     Ok(true)
 }
 
+/// Give `store` its storage key as the daemon holds it: read the store in
+/// the form it is on disk ([`apply`]), then [seal](Store::seal) it, so every
+/// keyspace but `bootstrap` comes out encrypted and no caller holds the key.
+/// What an offline command does before it opens a keyspace.
+pub async fn seal(store: &Store, storage_key: [u8; 32]) -> Result<(), AppError> {
+    apply(store).await?;
+    store.seal(storage_key, vta_keyspaces::UNENCRYPTED)
+}
+
 /// Move every encrypted keyspace into the hidden form, write the marker and
 /// turn hiding on. Returns the rows moved (0 on every boot after the first).
 ///

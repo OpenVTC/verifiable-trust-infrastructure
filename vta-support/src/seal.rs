@@ -124,14 +124,10 @@ pub(crate) async fn read_unseal_state(
     enc_key: Option<[u8; 32]>,
 ) -> Result<UnsealChallenge, AppError> {
     let store = Store::open(store_config)?.with_layouts(vta_keyspaces::layouts::LAYOUTS);
-    if enc_key.is_some() {
-        crate::store_format::apply(&store).await?;
+    if let Some(key) = enc_key {
+        crate::store_format::seal(&store, key).await?;
     }
-    let acl_ks_raw = store.keyspace(vta_keyspaces::ACL)?;
-    let acl_ks = match enc_key {
-        Some(key) => acl_ks_raw.with_encryption(key),
-        None => acl_ks_raw,
-    };
+    let acl_ks = store.keyspace(vta_keyspaces::ACL)?;
 
     let seal = get_seal(&acl_ks)
         .await?
@@ -168,14 +164,10 @@ pub(crate) async fn remove_seal_marker(
     enc_key: Option<[u8; 32]>,
 ) -> Result<bool, AppError> {
     let store = Store::open(store_config)?.with_layouts(vta_keyspaces::layouts::LAYOUTS);
-    if enc_key.is_some() {
-        crate::store_format::apply(&store).await?;
+    if let Some(key) = enc_key {
+        crate::store_format::seal(&store, key).await?;
     }
-    let acl_ks_raw = store.keyspace(vta_keyspaces::ACL)?;
-    let acl_ks = match enc_key {
-        Some(key) => acl_ks_raw.with_encryption(key),
-        None => acl_ks_raw,
-    };
+    let acl_ks = store.keyspace(vta_keyspaces::ACL)?;
     if get_seal(&acl_ks).await?.is_none() {
         return Ok(false);
     }
