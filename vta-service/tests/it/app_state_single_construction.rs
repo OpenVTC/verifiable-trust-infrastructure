@@ -30,7 +30,6 @@ async fn build_state() -> (AppConfig, vta_service::server::AppState, tempfile::T
         &store,
         seed_store,
         None,
-        None,
         restart_tx,
         AppStateParts::default(),
     )

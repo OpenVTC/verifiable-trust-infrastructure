@@ -602,7 +602,6 @@ pub async fn build_app_state(
     config: AppConfig,
     store: &Store,
     seed_store: Arc<dyn SeedStore>,
-    storage_encryption_key: Option<[u8; 32]>,
     tee_context: Option<TeeContext>,
     restart_tx: watch::Sender<bool>,
     parts: AppStateParts,
@@ -615,13 +614,9 @@ pub async fn build_app_state(
         &config.vault.mdoc_iaca_trust_anchors,
     )?);
 
-    // The store holds the storage key from here on and hands out encrypted
-    // handles; nothing below passes the key (post-quantum-vta §5.8.2). `run`
-    // has normally sealed it already; sealing again with the same key is a
-    // no-op.
-    if let Some(key) = storage_encryption_key {
-        store.seal(key, crate::hardened_bootstrap::MIGRATION_EXCLUDED_KEYSPACES)?;
-    }
+    // `store` comes in sealed under the storage key (`run_with`, the offline
+    // CLI's `CliStore`), or plain in tests: its handles come out encrypted
+    // and nothing here holds the key (post-quantum-vta §5.8.2).
 
     let restart_gate = Arc::new(RestartGate::new(restart_tx));
 
@@ -1473,7 +1468,6 @@ pub async fn run_with(
                 config.clone(),
                 &store,
                 seed_store.clone(),
-                storage_encryption_key,
                 tee_context.clone(),
                 restart_tx.clone(),
                 parts,

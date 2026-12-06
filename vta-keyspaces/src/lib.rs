@@ -146,6 +146,9 @@ pub const DRAINS: &str = "drains";
 pub const SNAPSHOT: &str = "service_prev_config";
 /// KMS-protected, unencrypted boot keyspace (TEE integrity manifest, etc.).
 pub const BOOTSTRAP: &str = "bootstrap";
+/// The keyspaces a sealed store leaves unencrypted (`Store::seal`): only
+/// [`BOOTSTRAP`], which holds what is needed to derive the storage key.
+pub const UNENCRYPTED: &[&str] = &[BOOTSTRAP];
 /// Inbound-messaging consent: durable grants + TTL'd pending requests
 /// (`vti_common::consent`). The VTA is the first gate for bridged conversations.
 pub const CONSENT: &str = "consent";

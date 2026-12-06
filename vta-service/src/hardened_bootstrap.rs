@@ -78,7 +78,7 @@ use crate::store::{KeyspaceHandle, Store};
 /// through a *bare* handle, so wrapping it in a `VAE1` envelope would make the
 /// next boot's [`aes_gcm_open`] fail on what looks like a tampered ciphertext —
 /// i.e. an unbootable VTA whose error message points at the wrong cause.
-pub const MIGRATION_EXCLUDED_KEYSPACES: &[&str] = &[vta_keyspaces::BOOTSTRAP];
+pub const MIGRATION_EXCLUDED_KEYSPACES: &[&str] = vta_keyspaces::UNENCRYPTED;
 
 /// `KEYS`-keyspace row holding the JWT signing key.
 ///
@@ -425,10 +425,14 @@ pub async fn load_boot_secrets(
         .await
         .map_err(|e| format!("hardened: store migration failed: {e}"))?;
 
+    // The store holds the key from here; `server::run` seals it with the
+    // same key again, a no-op.
+    store
+        .seal(storage_key, vta_keyspaces::UNENCRYPTED)
+        .map_err(|e| format!("hardened: seal the store: {e}"))?;
     let keys_ks = store
         .keyspace(vta_keyspaces::KEYS)
-        .map_err(|e| format!("hardened: open KEYS keyspace: {e}"))?
-        .with_encryption(storage_key);
+        .map_err(|e| format!("hardened: open KEYS keyspace: {e}"))?;
     // Bare on purpose: the legacy row predates VAE1 and the keyspace is never
     // migrated. See MIGRATION_EXCLUDED_KEYSPACES.
     let bootstrap_ks = store
