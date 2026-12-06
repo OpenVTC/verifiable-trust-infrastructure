@@ -24,13 +24,18 @@ use vta_sdk::tee_bootstrap::{FirstBootAck, FirstBootClaim, FirstBootClaimInfo};
 use crate::auth;
 use crate::config;
 
-/// `pnm bootstrap request --out <PATH> [--label <NAME>]`
+/// `pnm bootstrap request --out <PATH> [--label <NAME>] [--classical]`
 pub async fn run_request(
     out: PathBuf,
     label: Option<String>,
+    classical: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config_dir = config::config_dir()?;
-    let created = vta_cli_common::sealed_consumer::create_bootstrap_request(&config_dir, label)?;
+    let created = if classical {
+        vta_cli_common::sealed_consumer::create_bootstrap_request_classical(&config_dir, label)?
+    } else {
+        vta_cli_common::sealed_consumer::create_bootstrap_request(&config_dir, label)?
+    };
     let json = serde_json::to_string_pretty(&created.request)?;
     fs::write(&out, json.as_bytes())?;
 
@@ -39,8 +44,22 @@ pub async fn run_request(
     println!("  Bundle-Id:  {}", created.bundle_id_hex);
     println!("  Client DID: {}", created.request.client_did);
     println!("  Seed saved: {}", created.secret_path.display());
+    println!(
+        "  Suite:      {}",
+        if classical {
+            "version 1 (X25519 only, not post-quantum)"
+        } else {
+            "version 2 (X-Wing, post-quantum)"
+        }
+    );
     println!();
-    println!("Hand the request to the producer. They will return an armored bundle.");
+    if classical {
+        println!("Hand the Client DID and Bundle-Id to the producer.");
+    } else {
+        println!("Hand the request file itself to the producer (it carries the post-quantum key;");
+        println!("the Client DID and Bundle-Id alone are not enough).");
+    }
+    println!("They will return an armored bundle.");
     println!("Verify the SHA-256 digest they print to you out-of-band, then run:");
     println!("  pnm bootstrap open --bundle <file> --expect-digest <hex>");
     Ok(())

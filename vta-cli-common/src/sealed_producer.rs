@@ -26,12 +26,13 @@
 use std::path::Path;
 
 use vta_sdk::sealed_transfer::{
-    AssertionProof, BootstrapRequest, InMemoryNonceStore, ProducerAssertion, SealedPayloadV1,
-    armor, bundle_digest, generate_ed25519_keypair, seal_payload,
+    AssertionProof, BootstrapRequest, InMemoryNonceStore, ProducerAssertion, Recipient,
+    SealedPayloadV1, armor, bundle_digest, generate_ed25519_keypair, seal_payload_to,
 };
 
-/// Recipient of a sealed bundle — the X25519 pubkey the AEAD encrypts to
-/// (derived from the consumer's `did:key`), plus the bundle id (the
+/// Recipient of a sealed bundle — the key the bundle is sealed to, which
+/// names the suite (the X-Wing key of a version 2 request, or the X25519 key
+/// derived from the consumer's `did:key`), plus the bundle id (the
 /// recipient's nonce) that anchors anti-replay.
 ///
 /// Construct via [`Self::from_file`] (standard path: consumer ran
@@ -39,7 +40,7 @@ use vta_sdk::sealed_transfer::{
 /// consumer pasted did:key / nonce over chat, no file transfer available).
 #[derive(Debug)]
 pub struct SealedRecipient {
-    pub pubkey: [u8; 32],
+    pub recipient: Recipient,
     pub bundle_id: [u8; 16],
     pub label: Option<String>,
 }
@@ -59,19 +60,23 @@ impl SealedRecipient {
     pub fn from_json_str(json: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let request: BootstrapRequest =
             serde_json::from_str(json).map_err(|e| format!("parse BootstrapRequest: {e}"))?;
-        if request.version != 1 {
-            return Err(
-                format!("unsupported BootstrapRequest version: {}", request.version).into(),
-            );
-        }
+        // Checks the version and, for version 2, that the X-Wing key is
+        // bound to `client_did` — never a key read off the request by hand.
+        let recipient = request
+            .recipient()
+            .map_err(|e| format!("BootstrapRequest version {}: {e}", request.version))?;
         Ok(Self {
-            pubkey: request.decode_client_x25519_pub()?,
+            recipient,
             bundle_id: request.decode_nonce()?,
             label: request.label,
         })
     }
 
     /// Construct from an inline `did:key` (Ed25519) and hex nonce.
+    ///
+    /// Seals under the version 1 (X25519-only) suite: a did:key cannot carry
+    /// the 1216-byte X-Wing key. A consumer that asked for version 2 refuses
+    /// the result, so prefer the request file ([`Self::from_file`]).
     ///
     /// `nonce_hex` must be 32 hex characters (16 bytes). Accepts either case.
     /// The `did:key` is decoded to an Ed25519 pubkey and converted to the
@@ -89,7 +94,7 @@ impl SealedRecipient {
             .try_into()
             .map_err(|_| "recipient nonce must be 16 bytes (32 hex chars)".to_string())?;
         Ok(Self {
-            pubkey,
+            recipient: Recipient::X25519(pubkey),
             bundle_id,
             label: None,
         })
@@ -152,8 +157,8 @@ pub async fn seal_for_recipient(
         proof: AssertionProof::PinnedOnly,
     };
     let nonce_store = InMemoryNonceStore::new();
-    let bundle = seal_payload(
-        &recipient.pubkey,
+    let bundle = seal_payload_to(
+        &recipient.recipient,
         recipient.bundle_id,
         producer,
         payload,
@@ -371,7 +376,7 @@ mod tests {
         let r = SealedRecipient::from_inline(&did, nonce_hex).unwrap();
         // Recipient-side pubkey is the derived X25519, not the raw Ed25519.
         let expected_x = affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(&ed_pub).unwrap();
-        assert_eq!(r.pubkey, expected_x);
+        assert!(matches!(r.recipient, Recipient::X25519(x) if x == expected_x));
         assert_eq!(
             r.bundle_id,
             [
@@ -399,7 +404,7 @@ mod tests {
         let recip_sk = ed25519_seed_to_x25519_secret(&recip_seed);
         let bundle_id: [u8; 16] = rand::random();
         let recipient = SealedRecipient {
-            pubkey: recip_pk,
+            recipient: Recipient::X25519(recip_pk),
             bundle_id,
             label: Some("test".into()),
         };
@@ -461,5 +466,48 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("version"), "unexpected error: {err}");
+    }
+
+    /// A version 2 request file seals v2, opened with the X-Wing key the
+    /// consumer's seed derives.
+    #[tokio::test]
+    async fn a_v2_request_file_seals_v2() {
+        use vta_sdk::sealed_transfer::{
+            PinnedOnlyPolicy, VERSION_V2, derive_xwing_keypair, open_bundle_v2,
+        };
+
+        let (seed, _) = generate_ed25519_keypair();
+        let bundle_id: [u8; 16] = rand::random();
+        let request = BootstrapRequest::new_v2(&seed, bundle_id, None);
+        let recipient =
+            SealedRecipient::from_json_str(&serde_json::to_string(&request).unwrap()).unwrap();
+        assert_eq!(recipient.recipient.version(), VERSION_V2);
+        let sealed = seal_for_recipient(&recipient, &sample_payload())
+            .await
+            .unwrap();
+        assert!(sealed.armored.contains("Version: 2"));
+        let parsed = armor::decode(&sealed.armored).unwrap();
+        let (sk, _) = derive_xwing_keypair(&seed);
+        let opened = open_bundle_v2(
+            &sk,
+            &parsed[0],
+            Some(&sealed.digest),
+            PinnedOnlyPolicy::RequireOobDigest,
+        )
+        .unwrap();
+        assert_eq!(opened.bundle_id, bundle_id);
+    }
+
+    /// A version 2 request whose X-Wing key was swapped in transit is refused
+    /// before anything is sealed.
+    #[test]
+    fn a_v2_request_with_a_substituted_key_is_refused() {
+        use base64::Engine;
+        let (seed, _) = generate_ed25519_keypair();
+        let mut request = BootstrapRequest::new_v2(&seed, [1u8; 16], None);
+        let (_, theirs) = vta_sdk::sealed_transfer::generate_xwing_keypair();
+        request.kem_key =
+            Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(theirs.as_bytes()));
+        assert!(SealedRecipient::from_json_str(&serde_json::to_string(&request).unwrap()).is_err());
     }
 }

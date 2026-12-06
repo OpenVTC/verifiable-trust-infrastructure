@@ -3390,10 +3390,14 @@ pub(crate) enum ClaimDidCommands {
 pub(crate) enum BootstrapCommands {
     /// Generate an ephemeral keypair and emit a BootstrapRequest for the producer.
     ///
-    /// The X25519 secret is stored on disk under
-    /// `~/.config/pnm/bootstrap-secrets/<bundle_id>.key` (mode 0600). The
-    /// emitted JSON file contains only the public key, a fresh nonce, and an
+    /// The Ed25519 seed is stored on disk under
+    /// `~/.config/pnm/bootstrap-secrets/<bundle_id>.v2.key` (mode 0600). The
+    /// emitted JSON file contains only public keys, a fresh nonce, and an
     /// optional label — no secrets cross the boundary.
+    ///
+    /// The request is version 2: it carries a post-quantum (X-Wing) key the
+    /// producer seals to, and `bootstrap open` refuses a bundle sealed
+    /// without it.
     Request {
         /// Output path for the BootstrapRequest JSON.
         #[arg(long)]
@@ -3401,6 +3405,11 @@ pub(crate) enum BootstrapCommands {
         /// Optional human-readable label visible to the operator.
         #[arg(long)]
         label: Option<String>,
+        /// Make a version 1 (X25519-only) request, for a producer that takes
+        /// only a did:key and a nonce — today the TEE mnemonic export
+        /// (`vta/attestation/mnemonic-export/1.1`). Not post-quantum.
+        #[arg(long)]
+        classical: bool,
     },
     /// Open an armored sealed bundle returned by the producer.
     ///

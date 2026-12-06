@@ -8,6 +8,13 @@
 //!
 //! The pnm-cli and cnm-cli bootstrap subcommands both route through this
 //! module — the only per-CLI concern is which `config_dir` to use.
+//!
+//! **Requests are version 2 by default** (X-Wing, post-quantum design note
+//! §5.3): the seed of a v2 request is stored as `<bundle_id>.v2.key`, and the
+//! name is the record that this host asked for v2 — a bundle for it that
+//! arrives as v1 is refused, so whoever relays the request cannot downgrade
+//! it. [`create_bootstrap_request_classical`] still makes a v1 request
+//! (`<bundle_id>.key`) for a producer that cannot seal v2 yet.
 
 use std::fs;
 use std::io::Write;
@@ -16,10 +23,14 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use vta_sdk::credentials::CredentialBundle;
-use vta_sdk::sealed_transfer::verify::{VerifiedAssertion, verify_producer_assertion_with_pubkey};
+use vta_sdk::sealed_transfer::verify::{
+    VerifiedAssertion, verify_producer_assertion_v2_with_pubkey,
+    verify_producer_assertion_with_pubkey,
+};
 use vta_sdk::sealed_transfer::{
-    AssertionProof, BootstrapRequest, SealedPayloadV1, armor, bundle_digest,
-    ed25519_seed_to_x25519_secret, generate_ed25519_keypair, open_bundle,
+    AssertionProof, BootstrapRequest, PinnedOnlyPolicy, SealedPayloadV1, SealedTransferError,
+    XWingPublicKey, armor, bundle_digest, derive_xwing_keypair, ed25519_seed_to_x25519_secret,
+    generate_ed25519_keypair, open_bundle, open_bundle_v2,
 };
 
 const SECRETS_SUBDIR: &str = "bootstrap-secrets";
@@ -47,6 +58,15 @@ fn secret_path(
     bundle_id_hex: &str,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     Ok(secrets_dir(config_dir)?.join(format!("{bundle_id_hex}.key")))
+}
+
+/// Where a version 2 request's seed is stored. A seed here means this host
+/// asked for v2, so only a v2 bundle opens with it.
+fn secret_path_v2(
+    config_dir: &Path,
+    bundle_id_hex: &str,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    Ok(secrets_dir(config_dir)?.join(format!("{bundle_id_hex}.v2.key")))
 }
 
 fn write_secret(path: &Path, secret: &[u8; 32]) -> Result<(), Box<dyn std::error::Error>> {
@@ -129,14 +149,36 @@ pub struct CreatedRequest {
     pub secret_path: PathBuf,
 }
 
-/// Generate a fresh Ed25519 keypair + nonce, persist the **seed** (not the
-/// derived X25519 secret) under `config_dir`, and return a
-/// [`BootstrapRequest`] ready to hand to the producer.
+/// Generate a fresh Ed25519 keypair + nonce, persist the **seed** (not a
+/// derived secret) under `config_dir`, and return a version 2
+/// [`BootstrapRequest`] ready to hand to the producer: it carries the X-Wing
+/// key derived from the seed, so the producer seals under the post-quantum
+/// suite, and the bundle that comes back must be v2.
 ///
-/// Persisting the Ed25519 seed (rather than the X25519 secret) means the
-/// same stored material can later be reused as a signing identity without
-/// regenerating.
+/// Persisting the Ed25519 seed means the same stored material derives both
+/// the X-Wing key that opens the bundle and, if wanted, a signing identity.
 pub fn create_bootstrap_request(
+    config_dir: &Path,
+    label: Option<String>,
+) -> Result<CreatedRequest, Box<dyn std::error::Error>> {
+    let (seed, _) = generate_ed25519_keypair();
+    let nonce: [u8; 16] = rand::random();
+    let bundle_id_hex = hex_lower(&nonce);
+    let sp = secret_path_v2(config_dir, &bundle_id_hex)?;
+    write_secret(&sp, &seed)?;
+    let request = BootstrapRequest::new_v2(&seed, nonce, label);
+    Ok(CreatedRequest {
+        request,
+        bundle_id_hex,
+        secret_path: sp,
+    })
+}
+
+/// [`create_bootstrap_request`] as a version 1 (X25519-only) request, for a
+/// producer that takes only a `did:key` and a nonce and so cannot seal v2 —
+/// today the TEE mnemonic export (`vta/attestation/mnemonic-export/1.1`),
+/// until its task carries the v2 key.
+pub fn create_bootstrap_request_classical(
     config_dir: &Path,
     label: Option<String>,
 ) -> Result<CreatedRequest, Box<dyn std::error::Error>> {
@@ -172,6 +214,34 @@ pub struct OpenedArmored {
     /// into
     /// [`vta_sdk::sealed_transfer::verify::verify_producer_assertion_with_pubkey`].
     pub client_x25519_pub: [u8; 32],
+    /// The X-Wing key the bundle was sealed to, when it is a v2 bundle: a v2
+    /// `DidSigned` assertion binds it.
+    pub kem_key: Option<XWingPublicKey>,
+}
+
+impl OpenedArmored {
+    /// Dispatch the producer assertion under the rules of the bundle's
+    /// version — v1's domain tag, or v2's, which also binds [`Self::kem_key`].
+    pub fn verify_producer(
+        &self,
+        producer_ed25519_pubkey: Option<&[u8; 32]>,
+    ) -> Result<VerifiedAssertion<'_>, SealedTransferError> {
+        match &self.kem_key {
+            Some(kem_key) => verify_producer_assertion_v2_with_pubkey(
+                &self.producer,
+                &self.client_x25519_pub,
+                kem_key,
+                &self.bundle_id,
+                producer_ed25519_pubkey,
+            ),
+            None => verify_producer_assertion_with_pubkey(
+                &self.producer,
+                &self.client_x25519_pub,
+                &self.bundle_id,
+                producer_ed25519_pubkey,
+            ),
+        }
+    }
 }
 
 /// Read an armored sealed bundle from `bundle_path`, load the corresponding
@@ -233,17 +303,21 @@ pub fn open_armored_bundle_keeping_secret(
     let bundle = &bundles[0];
     let bundle_id_hex = hex_lower(&bundle.bundle_id);
 
-    let sp = secret_path(config_dir, &bundle_id_hex)?;
-    if !sp.exists() {
+    let sp_v2 = secret_path_v2(config_dir, &bundle_id_hex)?;
+    let sp_v1 = secret_path(config_dir, &bundle_id_hex)?;
+    let (sp, asked_v2) = if sp_v2.exists() {
+        (sp_v2, true)
+    } else if sp_v1.exists() {
+        (sp_v1, false)
+    } else {
         return Err(format!(
             "no stored secret for bundle_id {bundle_id_hex} (expected at {}). \
              Did you run `bootstrap request` on this host?",
-            sp.display()
+            sp_v2.display()
         )
         .into());
-    }
+    };
     let ed_seed = read_secret(&sp)?;
-    let x_secret = ed25519_seed_to_x25519_secret(&ed_seed);
 
     // Derive the consumer's X25519 pubkey — the producer signed over
     // this in its DidSigned assertion. Derived here (while we still
@@ -260,7 +334,33 @@ pub fn open_armored_bundle_keeping_secret(
     };
 
     let digest = bundle_digest(bundle);
-    let opened = open_bundle(&x_secret, bundle, expect_digest)?;
+    let (opened, kem_key) = if asked_v2 {
+        let (sk, pk) = derive_xwing_keypair(&ed_seed);
+        let opened = open_bundle_v2(
+            &sk,
+            bundle,
+            expect_digest,
+            PinnedOnlyPolicy::RequireOobDigest,
+        )
+        .map_err(|e| -> Box<dyn std::error::Error> {
+            match e {
+                SealedTransferError::Downgrade { got, .. } => format!(
+                    "this host asked for a post-quantum (version 2) bundle, but {} holds a \
+                         version {got} one; refusing it, since a relay could have stripped the \
+                         request's v2 key. Send the producer the request file itself \
+                         (`--recipient <file>`), not its did:key and nonce, and have them seal \
+                         again",
+                    bundle_path.display()
+                )
+                .into(),
+                other => other.into(),
+            }
+        })?;
+        (opened, Some(pk))
+    } else {
+        let x_secret = ed25519_seed_to_x25519_secret(&ed_seed);
+        (open_bundle(&x_secret, bundle, expect_digest)?, None)
+    };
 
     Ok((
         OpenedArmored {
@@ -270,6 +370,7 @@ pub fn open_armored_bundle_keeping_secret(
             bundle_id_hex,
             digest,
             client_x25519_pub,
+            kem_key,
         },
         sp,
     ))
@@ -581,12 +682,7 @@ pub fn verify_admin_bundle(
         _ => None,
     };
 
-    let verdict = verify_producer_assertion_with_pubkey(
-        producer,
-        &opened.client_x25519_pub,
-        &opened.bundle_id,
-        producer_pubkey.as_ref(),
-    )?;
+    let verdict = opened.verify_producer(producer_pubkey.as_ref())?;
 
     // Exhaustive, so a new assertion kind has to be decided on here rather
     // than being accepted by default.
@@ -923,13 +1019,14 @@ mod tests {
         producer: ProducerAssertion,
         payload: &SealedPayloadV1,
     ) -> (PathBuf, String) {
-        let client_x = created.request.decode_client_x25519_pub().unwrap();
+        let recipient = created.request.recipient().unwrap();
         let bundle_id = created.request.decode_nonce().unwrap();
         let store = vta_sdk::sealed_transfer::InMemoryNonceStore::new();
-        let bundle =
-            vta_sdk::sealed_transfer::seal_payload(&client_x, bundle_id, producer, payload, &store)
-                .await
-                .unwrap();
+        let bundle = vta_sdk::sealed_transfer::seal_payload_to(
+            &recipient, bundle_id, producer, payload, &store,
+        )
+        .await
+        .unwrap();
         let path = dir.join("bundle.armor");
         fs::write(&path, armor::encode(&bundle)).unwrap();
         (path, bundle_digest(&bundle))
@@ -950,9 +1047,14 @@ mod tests {
         let key_did = affinidi_crypto::did_key::ed25519_pub_to_did_key(&public);
         let did = producer_did.unwrap_or(&key_did).to_string();
 
-        let mut msg = vta_sdk::sealed_transfer::verify::DID_SIGNED_DOMAIN_TAG.to_vec();
-        msg.extend_from_slice(&created.request.decode_client_x25519_pub().unwrap());
-        msg.extend_from_slice(&created.request.decode_nonce().unwrap());
+        let client_x = created.request.decode_client_x25519_pub().unwrap();
+        let nonce = created.request.decode_nonce().unwrap();
+        let msg = match created.request.recipient().unwrap() {
+            vta_sdk::sealed_transfer::Recipient::XWing(kem) => {
+                vta_sdk::sealed_transfer::verify::did_signed_message_v2(&client_x, &kem, &nonce)
+            }
+            _ => vta_sdk::sealed_transfer::verify::did_signed_message(&client_x, &nonce),
+        };
         let sig = ed25519_dalek::SigningKey::from_bytes(&seed).sign(&msg);
 
         let assertion = ProducerAssertion {
@@ -1093,5 +1195,50 @@ mod tests {
             normalize_expected_digest(&"AB".repeat(32)).unwrap(),
             "ab".repeat(32)
         );
+    }
+
+    /// A host that asked for version 2 refuses a v1 bundle for the request —
+    /// what a producer given only the did:key and nonce would seal — and says
+    /// how to get a v2 one. The seed survives, so a resealed bundle opens.
+    #[tokio::test]
+    async fn a_v1_bundle_for_a_v2_request_is_refused() {
+        let tmp = tmp_dir();
+        let created = create_bootstrap_request(&tmp, None).unwrap();
+        let nonce_hex = hex_lower(&created.request.decode_nonce().unwrap());
+        let downgraded =
+            SealedRecipient::from_inline(&created.request.client_did, &nonce_hex).unwrap();
+        let sealed = seal_for_recipient(&downgraded, &admin_payload("did:key:z6MkVTA"))
+            .await
+            .unwrap();
+        let path = tmp.join("bundle.armor");
+        fs::write(&path, sealed.armored.as_bytes()).unwrap();
+        let err = open_armored_bundle(&path, &tmp, Some(&sealed.digest), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("version 2"), "{err}");
+        assert!(err.contains("--recipient <file>"), "{err}");
+        assert!(created.secret_path.exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A classical (version 1) request still round-trips, for producers that
+    /// take only a did:key and a nonce.
+    #[tokio::test]
+    async fn a_classical_request_round_trips_as_v1() {
+        let tmp = tmp_dir();
+        let created = create_bootstrap_request_classical(&tmp, None).unwrap();
+        assert_eq!(created.request.version, vta_sdk::sealed_transfer::VERSION);
+        assert!(created.secret_path.to_string_lossy().ends_with(".key"));
+        let recipient =
+            SealedRecipient::from_json_str(&serde_json::to_string(&created.request).unwrap())
+                .unwrap();
+        let sealed = seal_for_recipient(&recipient, &admin_payload("did:key:z6MkVTA"))
+            .await
+            .unwrap();
+        let path = tmp.join("bundle.armor");
+        fs::write(&path, sealed.armored.as_bytes()).unwrap();
+        let opened = open_armored_bundle(&path, &tmp, Some(&sealed.digest), false).unwrap();
+        assert!(opened.kem_key.is_none());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

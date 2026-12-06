@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use vta_sdk::provision_integration::http::AdminScope;
 use vta_sdk::sealed_transfer::{
     AssertionProof, BootstrapRequest, ProducerAssertion, SealedPayloadV1, armor, bundle_digest,
-    generate_ed25519_keypair, seal_payload,
+    generate_ed25519_keypair, seal_payload_to,
 };
 
 use crate::cli_store::CliStore;
@@ -53,11 +53,11 @@ pub async fn run_seal(
         .map_err(|e| format!("read {}: {e}", request_path.display()))?;
     let request: BootstrapRequest =
         serde_json::from_str(&request_json).map_err(|e| format!("parse BootstrapRequest: {e}"))?;
-    if request.version != 1 {
-        return Err(format!("unsupported request version: {}", request.version).into());
-    }
-
-    let recipient_pk = request.decode_client_x25519_pub()?;
+    // The request names the suite: X25519 for version 1, the bound X-Wing
+    // key for version 2 (checked here, before anything is sealed).
+    let recipient = request
+        .recipient()
+        .map_err(|e| format!("BootstrapRequest version {}: {e}", request.version))?;
     let bundle_id = request.decode_nonce()?;
 
     let payload_json = std::fs::read_to_string(&payload_path)
@@ -81,7 +81,7 @@ pub async fn run_seal(
     let cs_seal = CliStore::open(&config_store).await?;
     let nonce_ks = cs_seal.keyspace(crate::keyspaces::SEALED_NONCES)?;
     let nonce_store = PersistentNonceStore::new(nonce_ks);
-    let bundle = seal_payload(&recipient_pk, bundle_id, producer, &payload, &nonce_store).await?;
+    let bundle = seal_payload_to(&recipient, bundle_id, producer, &payload, &nonce_store).await?;
     cs_seal.persist().await?;
 
     let armored = armor::encode(&bundle);
@@ -448,9 +448,7 @@ fn verify_template_bundle(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use vta_sdk::provision_integration::template_verify::verify_template_bootstrap;
     use vta_sdk::sealed_transfer::AssertionProof;
-    use vta_sdk::sealed_transfer::verify::{
-        VerifiedAssertion, verify_producer_assertion_with_pubkey,
-    };
+    use vta_sdk::sealed_transfer::verify::VerifiedAssertion;
 
     // VC + claim verification against pinned DID. Runs first so the
     // trust anchor is established before we authenticate the producer
@@ -480,12 +478,7 @@ fn verify_template_bundle(
         None
     };
 
-    let verdict = verify_producer_assertion_with_pubkey(
-        &opened.producer,
-        &opened.client_x25519_pub,
-        &opened.bundle_id,
-        producer_pubkey.as_ref(),
-    )?;
+    let verdict = opened.verify_producer(producer_pubkey.as_ref())?;
 
     // Exhaustively match so that a future variant addition forces this
     // code site to make an explicit decision rather than silently
