@@ -959,6 +959,38 @@ async fn the_community_records_its_own_identity_check_as_a_vetted_statement() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// VTI-B130: an issuer cannot have the community vouch for its own identity —
+/// a `vetted/1` naming the signer as its subject is refused and nothing is
+/// minted.
+#[tokio::test]
+async fn an_issuer_cannot_issue_a_community_identity_check_about_itself() {
+    let fix = build().await;
+    // A member, so the refusal is the self-check rule and not an unknown subject.
+    store_member(&fix._vtc.state.members_ks, &Member::fresh(&fix.issuer.did))
+        .await
+        .unwrap();
+    let (status, body) = signed_task(
+        &fix,
+        &fix.issuer,
+        ISSUE_TASK,
+        json!({
+            "subjectDid": fix.issuer.did,
+            "typeUri": dtg_credentials::VETTED_V1,
+            "claim": community_check_claim(vtc_service::test_support::TEST_VTC_DID)
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        fix.endorsements_ks
+            .prefix_iter_raw(Vec::new())
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing may be minted"
+    );
+}
+
 /// The community records only its own checks, and carries none of the
 /// vetter-only members: a claim naming another community, carrying any of
 /// `identityCommitment`, `cardDigestMultibase` or `declaredRelationship`, or
