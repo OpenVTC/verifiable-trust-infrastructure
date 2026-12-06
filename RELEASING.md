@@ -85,7 +85,7 @@ that branch. See [RELEASES.md](RELEASES.md#what-goes-on-a-release-branch).
 
 ## What gets published
 
-**43 of 54 crates publish.** This is the authoritative count: the eleven
+**44 of 55 crates publish.** This is the authoritative count: the eleven
 workspace members that stay internal set `publish = false` in their own
 `Cargo.toml`, each with a comment saying why, and are listed here —
 `scripts/check-docs.py` fails CI when this list, or any "N of M" count in
@@ -107,6 +107,7 @@ The fuzz crate (`vti-fuzz`, under `fuzz/`) is not a workspace member and is
 | `vti-secrets` | trust-registry, cierge, enm, message-bridge |
 | `vta-cli-common` | enm |
 | `vtc-client` | enm |
+| `vta-hcp-client` | `vta-mcp`, and the `vta-agent-memory` Claude Code plugin — the HCP Context Client |
 | `pnm-cli`, `cnm-cli` | operator binaries, `cargo install` |
 | `vtc-service` | the VTC binary (`vtc`), `cargo install vtc-service` — see below |
 | `vta-test-support` | **openvtc-core**, as a dev-dependency — `MockVta` (until #2570, `vta_service::test_support::MockVta`) |

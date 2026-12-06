@@ -1,0 +1,25 @@
+//! The Type URIs the client sends, and the one it answers. Each is the pinned
+//! version `vta-sdk` names, never a literal.
+
+use vta_sdk::trust_tasks as t;
+
+/// `hcp/grants/request/0.3` — asking for a grant, and resubmitting a held one.
+pub const REQUEST: &str = t::TASK_HCP_GRANTS_REQUEST_0_3;
+/// `hcp/grants/renew/0.1` — sent first when a persistent grant's token has run out.
+pub const RENEW: &str = t::TASK_HCP_GRANTS_RENEW_0_1;
+/// `hcp/entries/query/0.1`.
+pub const QUERY: &str = t::TASK_HCP_ENTRIES_QUERY_0_1;
+/// `hcp/grants/revoked/0.1` — the notice the VTA pushes; answered, never sent.
+pub const REVOKED: &str = t::TASK_HCP_GRANTS_REVOKED_0_1;
+/// `hcp/entries/get/0.3`.
+pub const ENTRIES_GET: &str = t::TASK_HCP_ENTRIES_GET_0_3;
+/// `hcp/entries/revise/0.3`.
+pub const ENTRIES_REVISE: &str = t::TASK_HCP_ENTRIES_REVISE_0_3;
+/// `hcp/entries/withdraw/0.3`.
+pub const ENTRIES_WITHDRAW: &str = t::TASK_HCP_ENTRIES_WITHDRAW_0_3;
+/// `hcp/shares/report/0.1`.
+pub const SHARES_REPORT: &str = t::TASK_HCP_SHARES_REPORT_0_1;
+/// `hcp/grants/read-own/0.1`.
+pub const GRANTS_READ_OWN: &str = t::TASK_HCP_GRANTS_READ_OWN_0_1;
+/// `hcp/grants/relinquish/0.1`.
+pub const GRANTS_RELINQUISH: &str = t::TASK_HCP_GRANTS_RELINQUISH_0_1;

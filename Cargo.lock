@@ -11807,6 +11807,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "vta-hcp-client"
+version = "0.1.0"
+dependencies = [
+ "affinidi-did-resolver-cache-sdk",
+ "async-trait",
+ "chrono",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "trust-tasks-rs",
+ "uuid",
+ "vta-sdk",
+ "zeroize",
+]
+
+[[package]]
 name = "vta-keys"
 version = "0.58.0"
 dependencies = [
@@ -11854,7 +11871,6 @@ dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-tdk",
  "anyhow",
- "async-trait",
  "chrono",
  "clap",
  "ed25519-dalek 3.0.0",
@@ -11868,12 +11884,12 @@ dependencies = [
  "trust-tasks-rs",
  "uuid",
  "vta-hcp",
+ "vta-hcp-client",
  "vta-sdk",
  "vta-service",
  "vta-test-support",
  "vti-mcp-common",
  "x25519-dalek 3.0.0",
- "zeroize",
 ]
 
 [[package]]

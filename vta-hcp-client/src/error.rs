@@ -1,0 +1,175 @@
+//! What an HCP client operation fails with.
+//!
+//! Typed, so a host words the failure for its own audience (a tool result for
+//! a model, a line on a terminal) without parsing a message. No variant carries
+//! an access token: a refusal's message and a transport error's text are
+//! scrubbed of it before they are put here.
+
+use std::fmt;
+
+use vta_sdk::error::VtaError;
+
+/// The operation a refusal answered, so a host can say what to do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Operation {
+    /// `hcp/grants/request` — asking for, or re-asking after a hold, a grant.
+    Request,
+    /// `hcp/grants/renew` — renewing a persistent grant's token.
+    Renew,
+    /// `hcp/entries/query`.
+    Query,
+    /// `hcp/entries/get`.
+    GetEntry,
+    /// `hcp/entries/revise`.
+    ReviseEntry,
+    /// `hcp/entries/withdraw`.
+    WithdrawEntry,
+    /// `hcp/shares/report`.
+    ReportShare,
+    /// `hcp/grants/read-own`.
+    ReadGrant,
+    /// `hcp/grants/relinquish`.
+    Relinquish,
+}
+
+impl Operation {
+    /// The task's slug and version, as the specification names it.
+    pub fn task(self) -> &'static str {
+        match self {
+            Self::Request => "hcp/grants/request/0.3",
+            Self::Renew => "hcp/grants/renew/0.1",
+            Self::Query => "hcp/entries/query/0.1",
+            Self::GetEntry => "hcp/entries/get/0.3",
+            Self::ReviseEntry => "hcp/entries/revise/0.3",
+            Self::WithdrawEntry => "hcp/entries/withdraw/0.3",
+            Self::ReportShare => "hcp/shares/report/0.1",
+            Self::ReadGrant => "hcp/grants/read-own/0.1",
+            Self::Relinquish => "hcp/grants/relinquish/0.1",
+        }
+    }
+}
+
+impl fmt::Display for Operation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.task())
+    }
+}
+
+/// Why a grant handle ended. Its token is gone in every case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EndReason {
+    /// The VTA refused the request, the person declined it, or it was held
+    /// too long (the VTA answers all three alike).
+    Refused {
+        /// The refusal's code.
+        code: String,
+    },
+    /// The VTA refused to renew a persistent grant's token: revoked, expired
+    /// or past its renewal horizon. Never retryable.
+    RenewalRefused {
+        /// The refusal's code.
+        code: String,
+    },
+    /// The person revoked the grant (a verified `hcp/grants/revoked` notice).
+    Revoked,
+    /// This client gave the grant up (`hcp/grants/relinquish`).
+    Relinquished,
+}
+
+impl fmt::Display for EndReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused { code } => write!(f, "refused ({code})"),
+            Self::RenewalRefused { code } => write!(f, "renewal refused ({code})"),
+            Self::Revoked => f.write_str("revoked by the person"),
+            Self::Relinquished => f.write_str("relinquished"),
+        }
+    }
+}
+
+/// An HCP client operation's failure.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum HcpError {
+    /// No grant handle by that name in this client.
+    #[error("no grant handle `{handle}`")]
+    UnknownHandle {
+        /// The handle asked for.
+        handle: String,
+    },
+    /// The handle's request is still held while the person decides.
+    #[error("{handle} is still waiting for the person's decision")]
+    NotGranted {
+        /// The handle asked for.
+        handle: String,
+    },
+    /// The handle has ended; nothing more is sent under it.
+    #[error("{handle} has ended: {reason}")]
+    GrantEnded {
+        /// The handle asked for.
+        handle: String,
+        /// Why it ended.
+        reason: EndReason,
+    },
+    /// The arguments are not the shape the operation takes.
+    #[error("{0}")]
+    InvalidArguments(String),
+    /// A request under a grant named its own `accessToken`: the client adds
+    /// the grant's, and nothing else may.
+    #[error("the request names an `accessToken`: the client adds the grant's own")]
+    TokenInRequest,
+    /// A thread a request was asked to start on is already another handle's.
+    #[error("the thread {thread_id} already carries another request")]
+    ThreadInUse {
+        /// The thread.
+        thread_id: String,
+    },
+    /// The payload does not match the pinned schema of `task`; nothing was sent.
+    #[error("the request does not match {task}: {detail}")]
+    InvalidRequest {
+        /// The task's slug and version.
+        task: &'static str,
+        /// What the schema check said, scrubbed of the token.
+        detail: String,
+    },
+    /// The VTA refused (a `trust-task-error`).
+    #[error("the VTA refused {operation} ({code}): {message}")]
+    Refused {
+        /// What it refused.
+        operation: Operation,
+        /// The refusal's code.
+        code: String,
+        /// Its message, scrubbed of the token.
+        message: String,
+    },
+    /// The VTA answered with something this client cannot use: a reply from
+    /// another party, a next step it cannot follow, a grant with no token.
+    #[error("{0}")]
+    UnexpectedReply(String),
+    /// The exchange failed on the transport: no answer came. Not retried here
+    /// — retry has one owner — and the text is scrubbed of the token.
+    #[error("the VTA did not answer: {0}")]
+    NoAnswer(String),
+    /// The client could not connect to the VTA. [`VtaError::NoMatchingProtocol`]
+    /// when the VTA advertises neither TSP nor DIDComm (`hcp/*` is refused
+    /// over REST).
+    #[error("connecting the HCP client: {0}")]
+    Connect(VtaError),
+    /// The client's identity cannot be used: secrets that name no signing key,
+    /// a stored session for another VTA.
+    #[error("the HCP client's identity: {0}")]
+    Identity(String),
+    /// Building, signing or serialising a document failed.
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl HcpError {
+    /// Whether this is a connect failure because the VTA advertises no
+    /// transport the client speaks.
+    pub fn is_no_matching_protocol(&self) -> bool {
+        matches!(self, Self::Connect(VtaError::NoMatchingProtocol { .. }))
+    }
+}

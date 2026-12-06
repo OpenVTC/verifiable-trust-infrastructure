@@ -27,6 +27,9 @@ members = [
   # The Human Context Protocol provider (docs/05-design-notes/hcp.md): a
   # subsystem crate behind `vta-service`'s `hcp` feature, off by default.
   "vta-hcp",
+  # The HCP Context Client (the other end of `vta-hcp`): published, shared by
+  # `vta-mcp` and by hosts outside the workspace.
+  "vta-hcp-client",
   "vta-service",
   "vta-test-support",
   "vta-enclave",
@@ -103,6 +106,7 @@ default-members = [
   "vta-webvh",
   "vta-persona",
   "vta-hcp",
+  "vta-hcp-client",
   "vta-enclave",
   "vtc-audit",
   "vtc-client",

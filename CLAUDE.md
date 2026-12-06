@@ -71,6 +71,7 @@ Layer 2 (longest internal chain 2):
   vta-sdk                → vta-signing, vti-specs
 
 Layer 3 (longest internal chain 3):
+  vta-hcp-client         → vta-sdk
   vta-mobile-core        → vta-sdk, vti-specs
   vti-common             → vta-sdk
   vti-vetting-pcs        → vta-sdk
@@ -148,8 +149,8 @@ Layer 9 (longest internal chain 9):
   vta-test-support       → vta-sdk, vta-service, vti-common, vti-specs
 
 Layer 10 (longest internal chain 10):
-  vta-mcp                → vta-hcp, vta-sdk, vta-service, vta-test-support,
-                           vti-mcp-common
+  vta-mcp                → vta-hcp, vta-hcp-client, vta-sdk, vta-service,
+                           vta-test-support, vti-mcp-common
 ```
 <!-- crate-map:end -->
 
@@ -177,6 +178,7 @@ Layer 10 (longest internal chain 10):
 | `vta-external` | **External accounts** (`external/*`): identities the VTA holds at clouds and third-party services, issuing short-lived downscoped credentials. Design: `docs/05-design-notes/vta-external-accounts.md` |
 | `vta-webvh` | WebVH hosting infrastructure for the `did:webvh` lifecycle and its other consumers |
 | `vta-hcp` | **The Human Context Protocol provider**: the VTA as HCP Provider and Authorization Service (grants, token hashes, tombstones, holds, entries, directives, notices) behind `vta-service`'s `hcp` feature, off by default: the `HcpProvider` contract, the per-request check and `VerifiedGrant`, hashed tokens, the stores, the `hcp.*` audit vocabulary and the fixture `StubHcp` (A2); never depends on `vta-service` (detail: `vta-hcp/CLAUDE.md`). Design: `docs/05-design-notes/hcp.md` |
+| `vta-hcp-client` | **The HCP Context Client** — the other end of `vta-hcp`: asks the person's VTA for a grant, holds the access token out of every return value, log and event (HCP 10.5), and reads and writes under it through grant handles; its own identity (handed in, or kept in a `vta-sdk` session store under `hcp:<vta_did>`), one `vta-sdk` mediator session on the leg the VTA's DID document chooses (TSP > DIDComm, never REST), held requests resubmitted on their thread (not a retry), persistent-grant renewal, verified revocation notices, and an observer for grant decisions, revocations and directives. Shared by `vta-mcp` and by hosts outside the workspace (detail: `vta-hcp-client/CLAUDE.md`) |
 | `vta-policy` | Policy subsystem: the regorus (Rego) engine + default bundle, the DTTE consent model, decision evaluators, policy storage |
 | `vta-tee` | TEE bootstrap: attestation providers (Nitro / SEV-SNP / simulated), KMS attest/decrypt, storage-key derivation, CMS unwrap, the DynamoDB anti-rollback anchor MAC, Mode-B admin bootstrap + carve-out, the mnemonic-export guard. Behind the `tee` feature — keeps the AWS SDK stack out of the default build graph |
 | `vta-backup` | Encrypted full-state export and staged, boot-applied restore, portable between plain / hardened / TEE VTAs. Transfer plumbing is node-neutral in `vti_common::backup_transfer`; seed adoption is injected via `RestoreCommitter` |
@@ -668,7 +670,7 @@ Mechanics: [`RELEASING.md`](RELEASING.md).
   baseline resolves without a lockfile. Read what
   `scripts/semver-build-failure.py` attributes it to before blaming our crate
   (#1667).
-- **43 of 54 crates publish**; the eleven that do not set `publish = false`
+- **44 of 55 crates publish**; the eleven that do not set `publish = false`
   with a comment saying why. `vtc-service` publishes as a binary with pre-built web
   bundles — a new `include_dir!` / `include_str!` outside tests must sit inside
   its `include` list. `vta-service` publishes because `openvtc-core`
