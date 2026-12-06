@@ -1,13 +1,18 @@
 # The Human Context Protocol in the VTA: implementation plan
 
-**Status:** plan, step 0 of 6. Nothing is built; this note and
-[hcp.md](hcp.md) are step 0.
+**Status:** step 0 done. V0 is on `main`; its one open exit item is the
+lab run with the client team ([hcp-tasks.md](hcp-tasks.md), CHECKPOINT V0).
+V1's VTI work is on `main` except the H0 and H1 items still open in §3.4
+(X1 filed among them); V2's
+tasks are served, and the rest of V2 is dropped or blocked (§3.4). H3's VC
+Evidence is built short of attestation authorizations; H4 and H5 are not
+built.
 **Companion to:** [hcp.md](hcp.md) (the design: why, the model, the
 decisions), [hcp-tasks.md](hcp-tasks.md) (the V0 checklist, generated from
 §3) and [tasks/hcp-demo-plan.md](../../tasks/hcp-demo-plan.md) (the demo
 week).
 **Owner:** Brendan Miller, Alberto Leon
-**Last updated:** 2026-11-26
+**Last updated:** 2026-12-06
 
 This plan turns the design into runnable milestones, says what can run in
 parallel, lists the risks, and fixes the check at each milestone boundary.
@@ -72,7 +77,7 @@ conformance claim each milestone leaves the VTA able to make.
 | Milestone | Keyring side (companion) | VTI side | Runnable demo | Conformance at the end |
 |---|---|---|---|---|
 | **V0** (P0 HCP increment) | Connect by QR and a typed number; approve with the HCP 6.1.6 checklist; a temporary 4-hour grant; purposes shown by their IRIs' descriptions; add a memory; revoke with the live notice state | X0–X5, A1–A6, A8, A9 | `agent-connect-p0-hcp`: the CLI shows a QR and a number → the person approves in Keyring ("For 4 hours") → the agent answers from context → the person adds "I'm vegetarian" and the next answer uses it → revoke: "was told at <time>", the CLI prints the notice, the next query is refused | Aligned pilot |
-| **P0 rest** | C9: the HCP grant model on Keyring's base connect path (temporary by default, persistent as its own act, never pre-selected). Spec: trust-tasks-tf #1497 (`hcp/grants/elect` 0.1, `hcp/grants/renew` 0.1, `hcp/grants/request` 0.2); VTA: the election hold, elect, renew and the persistent lifecycle (hcp.md §4.1) | none | P0's exit gains two rows: the demo script passes with the flags on; with them off, P0 is unchanged | — |
+| **P0 rest** | C9: the HCP grant model on Keyring's base connect path (temporary by default, persistent as its own act, never pre-selected). Spec: trust-tasks-tf #1497 (`hcp/grants/elect` 0.1, `hcp/grants/renew` 0.1, `hcp/grants/request` 0.2); VTA: the election hold, elect, renew and the persistent lifecycle (hcp.md §4.1), done (#3022) | none | P0's exit gains two rows: the demo script passes with the flags on; with them off, P0 is unchanged | — |
 | **V1** (P1 HCP increment) | C4 "What my agent saw", C5 "Answers on", C10 memories on HCP, C11 rooms with onward sharing, C12 the two connect paths merged, C13; plugin B5, B7–B9 | A7, then H0 and H1 (A10 dropped) | `agent-connect-p1` with HCP rows: the agent is added to a room with onward sharing elected, a share is reported and shown in "What my agent saw", an "Answers on" directive is applied by the plugin, Delete memory withdraws entries | Aligned pilot |
 | **V2** (P2 HCP increment) | Each separable, with its own exit: C14 governance screens, C15 "Also delete what it remembered", C16; plugin B10 over the HTTP Binding | H2 | Per step: `agent-connect-p2-hcp-governance`, `agent-connect-p2-wipe`, `agent-connect-p2-first-party` (the conformance run passes and the claim is published on that instance) | **First-Party package** on one deployment |
 | **V3** (after P2) | none; Keyring's "present to a third party" can use H4 once built | H3, H4, H5, each runnable alone | Per phase (§3.4) | + profiles; Provider Interop; Agent Interop |
@@ -150,8 +155,8 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   merging):** `hcp/export/initiate`, `hcp/import/initiate`,
   `hcp/transfer/{get-chunk,put-chunk,end}` and `hcp/import/finalize`, so an
   export or import too large for one document moves in the backup family's
-  chunks. Pinned from the PR branch; re-pin from trusttasks.org once it
-  publishes.
+  chunks. #1486 merged on 2026-12-03; the pinned bundles are the ones
+  trusttasks.org publishes.
 - **Entry governance (done, pulled forward from V2):**
   `hcp/entries/{hard-delete,confirm,set-categories,restrict-purposes}` for the
   Management Client: erasure of an entry and every version, the person's
@@ -186,12 +191,12 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   `import/0.2` — a required write `purpose`, checked for a client and recorded
   for the Management Client (question 70), and the completion-only result,
   never a replayed disclosure past its `useUntil` (question 71) — served
-  beside their predecessors (done, pinned from trust-tasks-tf #1492's branch;
-  re-pin from trusttasks.org once it merges); the suite's first release and the Rust presence fix (both
+  beside their predecessors (done; #1492 merged on 2026-12-03, and the
+  pinned bundles are the ones trusttasks.org publishes); the suite's first release and the Rust presence fix (both
   first in `trust-tasks-rs` 0.42.0 and `trust-tasks-build` 0.3.0) are already
   adopted: VTI pins the 0.43 stack and `trust-tasks-build` 0.3.0 (#2849), with
   `trust-tasks-tsp` 0.43 refusing a TSP draft (`tsp/0.3`); the 0.44 adoption
-  is done: VTI pins `trust-tasks-*` 0.44 and `trust-tasks-build` 0.3.1, whose
+  is done: VTI pins `trust-tasks-*` 0.44 or later and `trust-tasks-build` 0.3.1, whose
   anyOf fix (dtgwg-trust-tasks-tf #1421) lets the SDK read a whole `Entry` from
   `hcp/entries/{create,get,revise,query}`. The library's replay exclusion
   (#1423, `Delivery::withhold_response`) acts only inside its own consume
@@ -201,10 +206,11 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   semantics — the token-bearing response is never recorded
   (`hcp::response_carries_token`) and a re-delivery reaches the handler again
   (`hcp::reissued_on_redelivery`); SDK client methods (done: `VtaClient::hcp_*`, one per served task, on
-  the generated types) and `pnm` commands with `--json` (done for
-  `pnm hcp management-client`, printing the task's answer unchanged through
-  `vta_cli_common::commands::hcp::print_json_or_human`, which every further `pnm hcp` command
-  uses; commands for the other tasks not yet); held replies
+  the generated types) and `pnm` commands with `--json` (done:
+  `pnm hcp management-client`, and the person's governance commands in
+  `vta_cli_common::commands::hcp_governance` (#3042): grants, audit,
+  disclosures, directives, rules, entry governance, export and import, in
+  chunks when large, and context sources); held replies
   in `vta-sdk` (done: a `threadId` on every `hcp/*` request, a
   `trust-task-next-step` never returned as the result — `VtaError::NextStep` —
   and resubmission per its continuation, honouring `hint.retryAfter`, in
@@ -212,7 +218,7 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   HCP tool in `vta-mcp` that keeps the token out of the model's context (HCP
   10.5; [hcp.md](hcp.md) §9.4) — done: the `hcp_*` tools, with `vta_call`
   still refusing `hcp/*`; a fuzz target
-  for the admission parser; the demo branch rebased onto `main` with a map of
+  for the admission parser (done: `fuzz/fuzz_targets/fuzz_hcp_admission.rs`); the demo branch rebased onto `main` with a map of
   old to new commits.
 - **H1, context plane:** `hcp/entries/{get,revise,withdraw}`,
   `hcp/grants/{read-own,relinquish}`, `hcp/shares/report` (`context.shared`)
@@ -220,8 +226,22 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   reviewed; persistent grants as a separate act; a notice service on the
   agent's DID; Go-client interoperability. *The six tasks and version
   history are served over TSP and DIDComm ([hcp-tasks.md](hcp-tasks.md) H1);
-  there is no HTTP carriage (A10 dropped), and the rest of H1 (purpose IRIs,
-  persistent grants, the notice service, Go interop) is still to do.*
+  there is no HTTP carriage (A10 dropped). Persistent grants are done (C9,
+  #3022). Purpose IRIs from the registry (waiting on the DTG registry's
+  review), the notice service and Go interop are still open.*
+- **Done on `main` since, beside V1** ([hcp-tasks.md](hcp-tasks.md), "After
+  V0"): the Management Client tasks, `hcp/grants/request/0.3` and per-grant
+  notice delivery (#3029), with several Management Client keys and delayed
+  removal (#3034); the one-scan start, `hcp/grants/{fetch-request,issued}`
+  (#3030); context sources and the `credential/` exclusion (#3031); the
+  writer record on every memory item (#3028) and the one store with its
+  migration (#3051, #3054; [hcp-memory-one-store.md](hcp-memory-one-store.md));
+  the relinquish budget and the election and renewal settings (#3045);
+  answered pushes in rounds and a TSP resend on reconnect (#3025, #3032);
+  and the published `vta-hcp-client` crate, the Context Client `vta-mcp`
+  uses, with one-scan site support (#3079, #3083, #3094), whose follow-ups
+  are open. Still open: an HCP task that issues a Management Client token
+  (none does yet, [hcp.md](hcp.md) §4.4), and delegations.
 - Outside: C4, C5, C7 (its P1 part), C10–C13; B5, B7–B9; D5 (image and lab for
   rooms); X6.
 
@@ -237,8 +257,8 @@ checkpoints; the HCP 20.2 test hook on lab builds only; the conformance run;
 the First-Party claim published on one lab or fleet instance whose operator
 runs Keyring and the agent client. Outside: C14–C16, B10, D6, X7.
 
-*Where V2 stands (2026-12-02).* Every `hcp/*` task V2 names is served over the
-Trust Task carriage (`hcp/import` is the last, in review), and signed audit
+*Where V2 stands (2026-12-06).* Every `hcp/*` task V2 names is served over the
+Trust Task carriage, and signed audit
 checkpoints are built (`vta_audit::checkpoint`, HCP 8.7's
 `signed-checkpoints`). The rest is not buildable as V2 was written:
 
@@ -288,8 +308,11 @@ with the W3C vc-di-eddsa B.1 vector. Status after ingest is built too
 keeps lists fresh and moves entries to `revoked`/`suspended` and back with
 `context.credentialStatus` (HCP 14.7), expired entries read `expired` and
 are kept from get as well as query, and import re-verifies every credential
-(HCP 5.4.3). Remaining before the profile can be claimed: attestation
-authorizations (HCP 14.10) and `vc_securing` in a discovery document.
+(HCP 5.4.3) (#3040, #3063). The one store holds a credential-backed entry
+as a memory item of the person's context (#3104). Remaining before the
+profile can be claimed: attestation authorizations (HCP 14.10) and
+`vc_securing` in a discovery document. Delegated Authorization and the
+Memory Manager profile are not started.
 | H4, Provider Interop | The OAuth sidecar ([hcp.md](hcp.md) §9): authorize with PKCE, PAR and RAR, token, metadata, registration, device flow, RFC 7009; the VTA's internal API; a separate image and deployment variant; external security review | Another organisation's agent connects through OAuth | Provider Interop; First-Party dropped |
 | H5, Agent Interop | MCP over Streamable HTTP from `vta-mcp`, MCP authorization onto HCP 13.5 | Any MCP host, without the plugin | Agent Interop |
 
@@ -409,9 +432,11 @@ P2 items are separable and ship on their own exits.
 - **Exact wire members** beyond what the `hcp/*` specifications fix.
 - **`vta/memory/*` and the HCP entry store** are now decided: one content
   store, `vta/memory`, with HCP as the access layer
-  ([hcp-memory-one-store.md](hcp-memory-one-store.md), 2026-12-05). The
-  slot that becomes the HCP context, the prefix-to-category map and how an
-  agent's memory is adopted remain open there (§10).
+  ([hcp-memory-one-store.md](hcp-memory-one-store.md), 2026-12-05), and
+  built through its phase 3 (#3028, #3031, #3051, #3054, #3104). The slot
+  and adoption are decided there; the prefix-to-category map is still
+  Keyring's to supply, and the other questions in its §10 not marked
+  decided remain open.
 - **Narrowing at approval.** The suite allows a narrower grant than asked;
   V0 approves as asked and narrows with governance tasks; a decision that
   carries choices would be a new `task-consent/decision` version and is not
