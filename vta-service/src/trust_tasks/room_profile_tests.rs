@@ -101,6 +101,14 @@ async fn start_host_refusing(contend: bool, refused: &'static [&'static str]) ->
                         format!("urn:uuid:{}", uuid::Uuid::new_v4()),
                         trust_tasks_rs::RejectReason::UnsupportedType { type_uri: task },
                     );
+                    // Signed as the host: a member's VTA does not believe an
+                    // unsigned refusal (SEC-4254 VTI-B086).
+                    let mut refused = serde_json::to_value(&refused).unwrap();
+                    refused["issuer"] = json!(host_did);
+                    let mut refused: TrustTask<Value> = serde_json::from_value(refused).unwrap();
+                    vta_sdk::trust_task_sign::sign_in_place(&mut refused, &host_did, &secret)
+                        .await
+                        .unwrap();
                     return (
                         axum::http::StatusCode::OK,
                         serde_json::to_string(&refused).unwrap(),
@@ -141,10 +149,16 @@ async fn start_host_refusing(contend: bool, refused: &'static [&'static str]) ->
                 }
                 let answer = room_host::dispatch(&shared, &body).await;
                 let mut doc = answer.document;
-                if doc["type"]
-                    .as_str()
-                    .is_some_and(|t| t.ends_with("#response"))
+                // A refusal is signed as the host too: a member's VTA does not
+                // believe an unsigned one (SEC-4254 VTI-B086).
+                if doc["type"].as_str().is_some_and(|t| {
+                    t.ends_with("#response")
+                        || t.starts_with("https://trusttasks.org/spec/trust-task-error/")
+                }) && doc.get("proof").is_none()
                 {
+                    if doc.get("issuer").is_none() {
+                        doc["issuer"] = json!(host_did);
+                    }
                     let mut typed: TrustTask<Value> = serde_json::from_value(doc).unwrap();
                     vta_sdk::trust_task_sign::sign_in_place(&mut typed, &host_did, &secret)
                         .await

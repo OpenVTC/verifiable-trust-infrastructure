@@ -232,12 +232,29 @@ async fn govern_creation(
     // Membership is the member row; the role is the ACL entry beside it — the same split
     // `ceremony::assemble` uses, so a rooms policy branches on the same two facts every
     // other purpose does.
+    //
+    // A lookup that *fails* is not "no row" (SEC-4254 VTI-B187). Coercing it to
+    // `None` handed the policy a stranger with no role: a misleading refusal
+    // for most policies, and an admission for any that admits strangers while
+    // refusing by role. The fault is answered as one, before the policy runs.
     let member = crate::members::storage::get_member(&state.members_ks, authorized.owner_did())
         .await
-        .unwrap_or(None);
+        .map_err(|e| {
+            tracing::error!(error = %e, room = %authorized.room_id(), "member lookup failed");
+            vti_common::error::AppError::Internal(
+                "room creation could not be decided: the creator's membership could not be \
+                 read"
+                    .into(),
+            )
+        })?;
     let role = crate::ceremony::assemble::load_actor_role(state, authorized.owner_did())
         .await
-        .unwrap_or(None);
+        .map_err(|e| {
+            tracing::error!(error = %e, room = %authorized.room_id(), "role lookup failed");
+            vti_common::error::AppError::Internal(
+                "room creation could not be decided: the creator's role could not be read".into(),
+            )
+        })?;
 
     let verified = room_policy::VerifiedRoomCreation::assemble(room_policy::RoomCreationFacts {
         now: chrono::Utc::now(),
@@ -814,6 +831,52 @@ mod tests {
         .await;
         assert!(out.status.is_success(), "get: {}", payload_of(&out));
         assert_eq!(payload_of(&out)["list"], list, "served back unaltered");
+    }
+
+    /// SEC-4254 VTI-B187: a member row that cannot be read is a fault, not a
+    /// stranger. The registration fails as a server error and nothing is
+    /// stored; the policy never sees `member: false`.
+    #[tokio::test]
+    async fn an_unreadable_member_row_fails_closed_as_a_fault() {
+        let tv = build_test_vtc().await;
+        let state = &tv.state;
+        let f = RoomFixture::new(Visibility::Open).await;
+        seed_creator(state, &f).await;
+        let mut key = crate::members::storage::MEMBERS_PREFIX.to_vec();
+        key.extend_from_slice(f.room.owner_did.as_bytes());
+        state
+            .members_ks
+            .insert_raw(key, b"\xffnot a member row".to_vec())
+            .await
+            .expect("overwrite the row");
+        let out = handle_create(
+            state,
+            doc(
+                state,
+                vti_rooms::wire::ROOMS_CREATE_V2_TYPE,
+                json!({
+                    "roomId": f.room.room_id,
+                    "visibility": f.room.visibility,
+                    "ownerDid": f.room.owner_did,
+                }),
+                &f.owner.did,
+                &f.owner.secret_multibase,
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            out.status.is_server_error(),
+            "a lookup fault is a 5xx, not a policy answer: {} {}",
+            out.status,
+            payload_of(&out)
+        );
+        assert!(
+            vti_rooms::storage::get_room(&state.rooms_ks, &f.room.room_id)
+                .await
+                .is_err(),
+            "nothing was registered"
+        );
     }
 
     #[tokio::test]

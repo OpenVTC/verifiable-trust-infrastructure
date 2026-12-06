@@ -418,6 +418,9 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
             VtaError::Protocol(msg) => {
                 eprintln!("{RED}\u{2717}{RESET} Protocol error: {msg}");
             }
+            VtaError::UnsignedReply(msg) => {
+                eprintln!("{RED}\u{2717}{RESET} Unverified reply: {msg}");
+            }
             VtaError::Rejected { code, message, .. } => {
                 eprintln!("{RED}\u{2717}{RESET} Refused [{code}]: {message}");
                 if let Some(fix) = vta_sdk::client::webs_refusal_fix(vta_err) {

@@ -102,6 +102,19 @@ pub enum VtaError {
     #[error("protocol error: {0}")]
     Protocol(String),
 
+    /// A reply the peer was expected to sign arrived with no proof — a
+    /// success or a refusal alike — and was not believed.
+    ///
+    /// Typed rather than folded into [`Self::Protocol`] because it is the one
+    /// verification failure a caller may legitimately react to: an agent that
+    /// predates reply signing sends exactly this, and the staging control
+    /// [`crate::client::VtaClient::trusting_unsigned_replies`] exists for it.
+    /// A *present* proof that does not verify, or one by the wrong signer,
+    /// stays a [`Self::Protocol`] error — that is a rewritten reply, never an
+    /// old agent. The message is the whole explanation.
+    #[error("{0}")]
+    UnsignedReply(String),
+
     /// The peer refused a Trust Task with a code no more specific variant
     /// covers — a task's own declared error (`persona/profile/delete:bound`,
     /// `…:versionConflict`) or a framework code such as `taskFailed` with no
@@ -889,6 +902,7 @@ impl VtaError {
             Self::NotFound(_)
             | Self::DidcommRemote { .. }
             | Self::Protocol(_)
+            | Self::UnsignedReply(_)
             | Self::Rejected { .. }
             | Self::Serialization(_)
             | Self::Other(_) => None,

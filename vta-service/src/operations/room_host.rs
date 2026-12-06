@@ -174,9 +174,12 @@ const MUTATING_ROOM_TASKS: &[&str] = &[
 /// agent is broken — and a detection attributed to the wrong party is worse than
 /// no detection.
 ///
-/// A conflict this agent cannot read is not a host that behaved: a storage
-/// failure answers `Ok`, because refusing every write on an unreadable history
-/// would turn a local fault into an accusation.
+/// A history this agent cannot read is not evidence that the host behaved, so
+/// a storage failure **refuses the write** (SEC-4254 VTI-B092) — it used to
+/// allow it, which sent writes to a host already caught equivocating whenever
+/// the local store faulted. The refusal is worded as this agent's own fault,
+/// not as an accusation, and is retryable once the store reads again; reads
+/// are untouched.
 pub async fn refuse_if_caught(
     groups: &vti_common::store::KeyspaceHandle,
     member: &crate::operations::room_groups::Member,
@@ -192,10 +195,15 @@ pub async fn refuse_if_caught(
             tracing::error!(
                 room = %room_id,
                 error = %e,
-                "could not read this agent's root history; allowing the write rather than \
-                 turning a local fault into an accusation"
+                "could not read this agent's root history; refusing the write until it can \
+                 be read"
             );
-            return Ok(());
+            return Err(AppError::Internal(format!(
+                "this agent could not read its own record of `{room_id}` to check the host \
+                 before writing to it, so the write was not sent. This is a fault in this \
+                 agent's storage, not a finding about the host; reading the room still \
+                 works, and the write can be retried once storage recovers."
+            )));
         }
     };
     if let Some(caught) = history.caught_at {
@@ -765,7 +773,33 @@ mod write_gate_tests {
         );
     }
 
-    /// A local storage fault is not a host that misbehaved.
+    /// SEC-4254 VTI-B092: a history this agent cannot read refuses the write
+    /// — never "allowed because unknown" — and says the fault is local; reads
+    /// are still served.
+    #[tokio::test]
+    async fn an_unreadable_history_refuses_writes_and_still_serves_reads() {
+        let (_d, ks) = open().await;
+        // `room-roots/<room>/<persona>`: bytes that are not a history.
+        ks.insert_raw(
+            format!("room-roots/{ROOM}/did:key:zAlice"),
+            b"\xffnot json".to_vec(),
+        )
+        .await
+        .unwrap();
+        let refused = refuse_if_caught(&ks, &member(), vti_rooms::wire::ROOMS_RECORDS_PUT_V3_TYPE)
+            .await
+            .expect_err("an unreadable history must not let the write through");
+        let said = refused.to_string();
+        assert!(
+            said.contains("not a finding about the host"),
+            "worded as a local fault: {said}"
+        );
+        refuse_if_caught(&ks, &member(), vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE)
+            .await
+            .expect("reads never consult the history");
+    }
+
+    /// Nothing observed is not something caught.
     #[tokio::test]
     async fn a_room_with_no_history_at_all_is_written_to() {
         let (_d, ks) = open().await;

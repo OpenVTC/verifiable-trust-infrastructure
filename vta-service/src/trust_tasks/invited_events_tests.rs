@@ -129,18 +129,22 @@ async fn start_host(behaviour: Behaviour) -> Host {
                 log.lock().unwrap().push(got.clone());
                 let ty = got["type"].as_str().unwrap_or_default().to_string();
                 let event_id = got["payload"]["eventId"].as_str().unwrap_or_default();
+                // Signed as the host, like every answer: a member's VTA does not
+                // believe an unsigned refusal (SEC-4254 VTI-B086).
                 let refuse = |code: &str| {
                     json!({
                         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
                         "type": "https://trusttasks.org/spec/trust-task-error/0.6",
+                        "issuer": host_did,
+                        "recipient": got["issuer"],
                         "threadId": got["id"],
+                        "issuedAt": stamp(Utc::now()),
                         "payload": { "code": code, "message": "the host says no" },
                     })
-                    .to_string()
                 };
                 let answer = if ty == uris::TASK_VTA_EVENTS_INVITEE_SHOW_0_1 {
                     if behaviour.refuse_show.iter().any(|e| e == event_id) {
-                        return refuse("vta/events/invitee/show:notFound");
+                        return signed(refuse("vta/events/invitee/show:notFound"), &host_did, &secret).await;
                     }
                     json!({ "event": view(event_id, &host_did) })
                 } else if ty == uris::TASK_VTA_EVENTS_INVITEE_REGISTER_0_1 {
@@ -168,9 +172,9 @@ async fn start_host(behaviour: Behaviour) -> Host {
                     })
                 } else if ty == uris::TASK_VTA_EVENTS_INVITEE_WITHDRAW_0_1 && behaviour.refuse_withdraw
                 {
-                    return refuse("vta/events/invitee/withdraw:notFound");
+                    return signed(refuse("vta/events/invitee/withdraw:notFound"), &host_did, &secret).await;
                 } else {
-                    return refuse("unsupportedType");
+                    return signed(refuse("unsupportedType"), &host_did, &secret).await;
                 };
                 let mut reply: TrustTask<Value> = serde_json::from_value(json!({
                     "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
@@ -571,4 +575,13 @@ async fn vti_pev_034_no_common_transport_and_an_unreachable_host() {
     assert_eq!(code(&out), "vta/events/invited/show:hostUnreachable");
     let out = handle_respond(&state, &auth, respond(&gone.did, EVENT, "going")).await;
     assert_eq!(code(&out), "vta/events/invited/respond:hostUnreachable");
+}
+
+/// `doc`, signed in place as `host_did`, serialised.
+async fn signed(doc: Value, host_did: &str, secret: &str) -> String {
+    let mut doc: TrustTask<Value> = serde_json::from_value(doc).unwrap();
+    vta_sdk::trust_task_sign::sign_in_place(&mut doc, host_did, secret)
+        .await
+        .unwrap();
+    serde_json::to_string(&doc).unwrap()
 }

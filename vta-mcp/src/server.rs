@@ -170,6 +170,11 @@ fn to_tool(e: VtaError) -> ToolError {
         }
         VtaError::Server { .. } => ToolError::new("serverError", message)
             .with_next("the VTA failed internally; its operator's logs say why. Retry later."),
+        VtaError::UnsignedReply(_) => ToolError::new("unverifiedReply", message).with_next(
+            "the VTA's answer carried no proof, so it was not believed; whether the request took \
+             effect is unknown. Check the bridge is pointed at the VTA you meant, and its state \
+             before retrying a change.",
+        ),
         VtaError::Protocol(_) | VtaError::Serialization(_) => ToolError::new("protocol", message)
             .with_next(
                 "the request or the VTA's answer did not have the expected shape. Check the \
