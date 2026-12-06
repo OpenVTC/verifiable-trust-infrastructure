@@ -67,6 +67,7 @@ impl Gesturer {
             user_uuid,
             &vti_passkey::AuthenticatorName::for_did(did),
             None,
+            vti_passkey::AttestationConveyance::None,
         )
         .unwrap();
         let (cred, _) = self.authenticator.register(&ccr, &origin);

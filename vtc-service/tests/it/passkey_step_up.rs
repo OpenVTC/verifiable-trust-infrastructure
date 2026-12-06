@@ -91,6 +91,7 @@ async fn build_fixture() -> (Fixture, String) {
             user_uuid,
             &vti_passkey::AuthenticatorName::for_did("did:key:zPlaceholder"),
             None,
+            vti_passkey::AttestationConveyance::None,
         )
         .unwrap();
         let (register_cred, ed25519_pub) = authenticator.register(&ccr, RP_ORIGIN);

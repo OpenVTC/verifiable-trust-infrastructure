@@ -85,6 +85,12 @@ pub struct ListResponse {
     /// `passkeys` until #1112 — the same object under a name the schema does
     /// not define, so no conforming client could find it.
     pub credentials: Vec<RegisteredCredential>,
+    /// `ext["org.openvtc.webauthn"].attestation`: what each credential's
+    /// registration recorded about its attestation, keyed by credential id
+    /// (see [`crate::webauthn::attestation_ext`]). Absent when none did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub ext: Option<Value>,
 }
 
 /// The wire view of a passkey, as `auth/passkey/list/0.1` publishes it.
@@ -239,13 +245,19 @@ pub(crate) const REVOKE_TARGET_PREFIX: &str = "revoke_target:";
 /// itself about whether anything had gone wrong.
 pub(crate) async fn list(state: &AppState, did: &str) -> Result<ListResponse, TaskError> {
     let entry = get_admin_entry(&state.passkey_ks, did).await?;
-    Ok(ListResponse {
-        credentials: entry
-            .iter()
-            .flat_map(|e| e.passkeys.iter())
-            .map(Into::into)
-            .collect(),
-    })
+    let credentials: Vec<RegisteredCredential> = entry
+        .iter()
+        .flat_map(|e| e.passkeys.iter())
+        .map(Into::into)
+        .collect();
+    let ext = match get_passkey_user_by_did(&state.passkey_ks, did).await? {
+        Some(u) => crate::webauthn::attestation_ext(u.credentials.iter().filter(|p| {
+            let id = hex::encode(p.cred_id().as_slice());
+            credentials.iter().any(|c| c.credential_id == id)
+        })),
+        None => None,
+    };
+    Ok(ListResponse { credentials, ext })
 }
 
 // ---------------------------------------------------------------------------
@@ -292,8 +304,9 @@ pub(crate) async fn register_start(
         .collect();
     let user_uuid = pk_user.user_uuid;
     let name = vti_passkey::AuthenticatorName::for_did(did);
+    let conveyance = state.config.read().await.webauthn.attestation.admin;
     let (register_options, reg_state) =
-        start_passkey_registration(webauthn, user_uuid, &name, Some(exclude))?;
+        start_passkey_registration(webauthn, user_uuid, &name, Some(exclude), conveyance)?;
 
     let registration_id = Uuid::new_v4().to_string();
     store_registration_state(&state.passkey_ks, &registration_id, Some(did), &reg_state).await?;

@@ -85,14 +85,14 @@ Layer 4 (longest internal chain 4):
   vta-vault              → vta-sdk, vti-common
   vta-webvh              → vta-sdk, vti-common
   vtc-audit              → vti-common
-  vti-passkey            → vti-common, vti-webauthn
+  vti-passkey            → vta-sdk, vti-common, vti-webauthn
   vti-rooms              → vti-common, vti-specs-rooms
   vti-secrets            → vta-sdk, vti-common
   vti-trust-task-server  → vta-sdk, vti-common
   vti-voting             → vti-specs, vti-vetting-pcs
 
 Layer 5 (longest internal chain 5):
-  vta-config             → vta-sdk, vti-common, vti-secrets
+  vta-config             → vta-sdk, vti-common, vti-passkey, vti-secrets
   vta-hcp                → vta-audit, vta-keyspaces, vta-sdk, vti-common,
                            vti-specs-hcp
   vta-sweepers           → vta-audit, vta-vault, vti-common
@@ -202,8 +202,8 @@ Layer 10 (longest internal chain 10):
 | `vti-rooms-host` | **The `rooms/*` handler layer**, written once for both hosts: one `AsyncDispatcher` over a small object-safe `RoomHost` trait (keyspaces, verifier resolver, audit sink, charge hook, registration governance, limits); `served_uris` and `is_consequential` are read off the registrations. `room-host` and `vtc-service` each implement `RoomHost` and receive through their own `Spine` (#2575) |
 | `vti-rooms-wasm` | A data room's member half for the browser — MLS group custody, record sealing, the epoch key chain — compiled to WebAssembly (`publish = false`; built by `scripts/build-rooms-wasm-npm.sh`) |
 | `room-host` | A host service that stores data-room records for rooms it does not govern — a delivery service, not a community (`publish = false`) |
-| `vti-webauthn` | WebAuthn: `rp`, the passkey relying party (registration and authentication ceremonies, browser options, the stored credential record; Ed25519 / ES256 offered, RS256 still verified for credentials registered before, over aws-lc-rs, no OpenSSL; single use of a ceremony's state enforced by `rp::ceremony`; it replaced webauthn-rs 0.5, wire and storage compatible), and the DID-VM-resolved assertion verifier (the `webauthn-vti-v1` cryptosuite), used by `vta-service` |
-| `vti-passkey` | **Passkey ceremonies and storage** the VTA and VTC share (`PasskeyState`, `build_webauthn`, `start_passkey_registration`, enrolment / user / credential / ceremony-state storage, and the finishes that take a ceremony's state atomically: `store::finish_registration` / `finish_authentication`, `KeyspaceCeremonies` for a host's own records) over `vti_webauthn::rp`, re-exported as `vti_passkey::webauthn`. Formerly `vti-common`'s `passkey` feature, split out when the relying party was webauthn-rs 0.5 and linked OpenSSL. Nothing links OpenSSL now; `scripts/check-cli-no-openssl.sh` keeps it out of the CLIs and both services |
+| `vti-webauthn` | WebAuthn: `rp`, the passkey relying party (registration and authentication ceremonies, browser options, the stored credential record; Ed25519 / ES256 offered, RS256 still verified for credentials registered before, over aws-lc-rs, no OpenSSL; single use of a ceremony's state enforced by `rp::ceremony`; attestation statements checked per WebAuthn §8 and recorded, never required — chains verified against FIDO MDS3 (`rp::mds`, the root embedded) and configured roots by `rp::AttestationTrustStore`; it replaced webauthn-rs 0.5, wire and storage compatible), and the DID-VM-resolved assertion verifier (the `webauthn-vti-v1` cryptosuite), used by `vta-service` |
+| `vti-passkey` | **Passkey ceremonies and storage** the VTA and VTC share (`PasskeyState`, `build_webauthn`, `start_passkey_registration`, enrolment / user / credential / ceremony-state storage, and the finishes that take a ceremony's state atomically: `store::finish_registration` / `finish_authentication`, `KeyspaceCeremonies` for a host's own records; `attestation`: the `[webauthn.attestation]` config and the FIDO metadata background refresh, failing open) over `vti_webauthn::rp`, re-exported as `vti_passkey::webauthn`. Formerly `vti-common`'s `passkey` feature, split out when the relying party was webauthn-rs 0.5 and linked OpenSSL. Nothing links OpenSSL now; `scripts/check-cli-no-openssl.sh` keeps it out of the CLIs and both services |
 | `vta-mobile-core` | UniFFI engine for the VTA mobile agent (Android / iOS): DIDComm, Trust Tasks, AAL step-up. Not a default member; cross-compiled by the mobile CI job (`publish = false`) |
 
 ## Default to DIDs wherever we handle public keys

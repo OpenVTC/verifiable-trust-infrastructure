@@ -32,6 +32,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 
+use super::attestation::info::AttestationInfo;
 use super::base64url::Base64UrlData;
 use super::cose::{CoseAlgorithm, CoseKey};
 
@@ -66,6 +67,11 @@ pub(crate) struct CredentialRecord {
     pub attestation: Value,
     #[serde(default)]
     pub attestation_format: Value,
+    /// What the registration recorded about its attestation
+    /// ([`AttestationInfo`]); absent on records written before it was.
+    /// Kept as JSON, so a shape a later release writes round-trips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fido_attestation: Option<Value>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -215,6 +221,7 @@ impl Passkey {
         extensions: Value,
         attestation: Value,
         attestation_format: &str,
+        info: &AttestationInfo,
     ) -> Self {
         Self {
             cred: CredentialRecord {
@@ -229,6 +236,7 @@ impl Passkey {
                 extensions,
                 attestation,
                 attestation_format: json!(attestation_format),
+                fido_attestation: serde_json::to_value(info).ok(),
                 other: Map::new(),
             },
         }
@@ -261,6 +269,16 @@ impl Passkey {
     /// The highest signature counter seen.
     pub fn counter(&self) -> u32 {
         self.cred.counter
+    }
+
+    /// What the registration recorded about its attestation: `None` for a
+    /// record written before attestation was recorded (or one whose member
+    /// does not read as an [`AttestationInfo`]).
+    pub fn attestation_info(&self) -> Option<AttestationInfo> {
+        self.cred
+            .fido_attestation
+            .as_ref()
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
     }
 
     /// Whether the registration was user-verified.

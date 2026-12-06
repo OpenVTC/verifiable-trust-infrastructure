@@ -32,6 +32,11 @@ async-trait = { workspace = true }
 base64 = { workspace = true }
 # CBOR of attestation objects, authenticator data and COSE keys (`rp`).
 ciborium = { workspace = true }
+# Diagnostics of attestation trust (a compromised authenticator).
+tracing = { workspace = true }
+# Attestation certificates and the MDS BLOB signing chain (structure only:
+# every signature is verified here with aws-lc-rs).
+x509-parser = { workspace = true }
 multibase = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -55,6 +60,9 @@ serde_json_canonicalizer = {workspace = true}                # RFC 8785 (author:
 unsigned-varint = "0.8"                         # multicodec varint prefix decode.
 
 [dev-dependencies]
+# Test certificate authorities and attestation certificates (already in the
+# lockfile through vtc-service / vta-sdk); aws-lc-rs as its crypto, no ring.
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
 tokio = { workspace = true }
 vti-webauthn = { path = ".", features = ["test-store"] }
 

@@ -161,6 +161,7 @@ pub(super) async fn handle_enroll_submit(
         req,
         vta_did.as_deref(),
         &config,
+        Some(state.attestation_trust.clone()),
         TRANSPORT_TRUST_TASK,
     )
     .await
@@ -181,7 +182,14 @@ pub(super) async fn handle_list(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match operations::passkey_vms::list_passkeys(&state.webvh_ks, auth, &req.did).await {
+    match operations::passkey_vms::list_passkeys(
+        &state.webvh_ks,
+        &state.passkey_vms_ks,
+        auth,
+        &req.did,
+    )
+    .await
+    {
         Ok(body) => success_response(&doc, body),
         Err(e) => passkey_vm_reject(&doc, e),
     }
@@ -212,6 +220,7 @@ pub(super) async fn handle_revoke(
     let deps = operations::did_webvh::WebvhDeps::from_app_state(state, did_resolver);
     match operations::passkey_vms::revoke_passkey(
         &deps,
+        &state.passkey_vms_ks,
         auth,
         &req.did,
         &req.fragment,

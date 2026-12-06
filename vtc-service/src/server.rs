@@ -31,7 +31,7 @@ use tower_http::trace::TraceLayer;
 use tracing::{debug, error, info, warn};
 use vtc_audit::{AuditKeyStore, AuditWriter};
 use vti_passkey::RelyingParty;
-use vti_passkey::{PasskeyState, build_webauthn};
+use vti_passkey::{PasskeyState, build_webauthn_with_trust};
 
 /// Default enrolment-invite TTL surfaced by `PasskeyState::enrollment_ttl`.
 /// Admin-invite enrolment lands in M0.6; until then this constant is the
@@ -832,8 +832,20 @@ pub async fn run(
     // a serverless / pre-setup deployment has no public URL yet and
     // the install + admin-passkey routes will 503 until one is set.
     let public_url = config.public_url.clone();
+    // Attestation trust (`[webauthn.attestation]`): FIDO metadata, refreshed
+    // in the background once the shutdown channel exists, and configured
+    // roots. A root that cannot be read is a startup error — the operator
+    // named it; metadata being unreachable never is.
+    let attestation_trust = Arc::new(
+        config
+            .webauthn
+            .attestation
+            .trust()
+            .build_store()
+            .map_err(|e| AppError::Config(e.to_string()))?,
+    );
     let webauthn = match &public_url {
-        Some(url) => match build_webauthn(url) {
+        Some(url) => match build_webauthn_with_trust(url, Some(attestation_trust.clone())) {
             Ok(w) => Some(Arc::new(w)),
             Err(e) => {
                 warn!(
@@ -1294,6 +1306,18 @@ pub async fn run(
     // the next await?" question to every change. One clone, read
     // many times.
     let boot_cfg = state.config.read().await.clone();
+    // FIDO metadata for passkey attestation: load the cached BLOB, then
+    // refresh on `[webauthn.attestation.mds]`'s interval. Fails open — see
+    // `vti_passkey::attestation`.
+    if state.webauthn.is_some() {
+        let _ = vti_passkey::attestation::spawn_mds_refresh(
+            attestation_trust.clone(),
+            boot_cfg.webauthn.attestation.mds.clone(),
+            Some(state.passkey_ks.clone()),
+            shutdown_rx.clone(),
+        );
+    }
+
     if let Some(vtc_did) = boot_cfg.vtc_did.clone()
         && crate::community::load_profile(&state.community_ks)
             .await

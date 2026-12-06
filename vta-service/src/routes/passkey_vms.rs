@@ -121,6 +121,7 @@ pub async fn enroll_submit_handler(
         body,
         vta_did.as_deref(),
         &config,
+        Some(state.attestation_trust.clone()),
         "rest",
     )
     .await?;
@@ -143,7 +144,13 @@ pub async fn list_passkeys_handler(
     State(state): State<AppState>,
     Query(q): Query<PasskeyVmDidQuery>,
 ) -> Result<Json<ListPasskeyVmsResponse>, AppError> {
-    let result = operations::passkey_vms::list_passkeys(&state.webvh_ks, &auth.0, &q.did).await?;
+    let result = operations::passkey_vms::list_passkeys(
+        &state.webvh_ks,
+        &state.passkey_vms_ks,
+        &auth.0,
+        &q.did,
+    )
+    .await?;
     Ok(Json(result))
 }
 
@@ -176,6 +183,7 @@ pub async fn revoke_passkey_handler(
     let deps = operations::did_webvh::WebvhDeps::from_app_state(&state, did_resolver);
     operations::passkey_vms::revoke_passkey(
         &deps,
+        &state.passkey_vms_ks,
         &auth.0,
         &q.did,
         &fragment,
