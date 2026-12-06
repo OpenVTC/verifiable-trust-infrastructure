@@ -74,6 +74,8 @@ pub struct WebsDeps<'a> {
     pub acl_ks: Option<&'a KeyspaceHandle>,
     pub audit: &'a vta_audit::SharedAuditSink,
     pub seed_store: &'a dyn SeedStore,
+    /// Derivation through the custody doors, for a caller-named key.
+    pub key_engine: &'a crate::keys::engine::KeyEngine,
     pub config: &'a AppConfig,
     pub did_resolver: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
 }
@@ -94,6 +96,7 @@ impl<'a> WebsDeps<'a> {
             acl_ks: Some(&s.acl_ks),
             audit: &s.audit_sink,
             seed_store: &*s.seed_store,
+            key_engine: &s.key_engine,
             config,
             did_resolver,
         }

@@ -497,7 +497,7 @@ pub(super) async fn member_seed(
     Ok(super::key_custody::derive_pcs_member_seed(
         &state.contexts_ks,
         &state.keys_ks,
-        &*state.seed_store,
+        &state.key_engine,
         &state.audit_sink,
         caller.did,
         context_id,
@@ -1056,7 +1056,7 @@ pub async fn vetter_recover(
     let outcome = super::key_custody::search_pcs_member_keys(
         &state.contexts_ks,
         &state.keys_ks,
-        &*state.seed_store,
+        &state.key_engine,
         &state.audit_sink,
         caller.did,
         context_id,

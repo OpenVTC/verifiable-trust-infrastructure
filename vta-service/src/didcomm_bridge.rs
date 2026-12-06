@@ -176,7 +176,7 @@ impl DIDCommBridge {
         webvh_ks: Option<&crate::store::KeyspaceHandle>,
         // A did:webs VTA's key event log, for the same purpose.
         webs_ks: Option<&crate::store::KeyspaceHandle>,
-        seed_store: &dyn crate::keys::seed_store::SeedStore,
+        engine: &crate::keys::engine::KeyEngine,
         audit: &vta_audit::SharedAuditSink,
     ) -> Result<Self, AppError> {
         let bridge = Self::placeholder();
@@ -190,7 +190,7 @@ impl DIDCommBridge {
             keys_ks,
             imported_ks,
             contexts_ks,
-            seed_store,
+            engine,
             audit,
             &self_keys.authentication,
             "cli-did-management",
@@ -707,7 +707,7 @@ mod tests {
             &state.contexts_ks,
             Some(&state.webvh_ks),
             Some(&state.webs_ks),
-            &*state.seed_store,
+            &state.key_engine,
             &state.audit_sink,
         )
         .await

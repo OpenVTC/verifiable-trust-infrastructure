@@ -43,9 +43,10 @@ async fn offline_signing_bridge(
     contexts_ks: &crate::store::KeyspaceHandle,
     webvh_ks: &crate::store::KeyspaceHandle,
     webs_ks: Option<&crate::store::KeyspaceHandle>,
-    seed_store: &dyn crate::keys::seed_store::SeedStore,
+    seed_store: &Arc<dyn crate::keys::seed_store::SeedStore>,
     audit: &vta_audit::SharedAuditSink,
 ) -> Arc<DIDCommBridge> {
+    let engine = crate::keys::engine::KeyEngine::new(seed_store.clone());
     match DIDCommBridge::signing_only(
         config.vta_did.as_deref(),
         keys_ks,
@@ -53,7 +54,7 @@ async fn offline_signing_bridge(
         contexts_ks,
         Some(webvh_ks),
         webs_ks,
-        seed_store,
+        &engine,
         audit,
     )
     .await
@@ -280,10 +281,11 @@ pub async fn run_create_did(
         &contexts_ks,
         &webvh_ks,
         cs.keyspace(crate::keyspaces::WEBS).ok().as_ref(),
-        &*seed_store,
+        &seed_store,
         &audit,
     )
     .await;
+    let key_engine = crate::keys::engine::KeyEngine::new(seed_store.clone());
     let deps = operations::did_webvh::CreateDidWebvhDeps {
         keys_ks: &keys_ks,
         imported_ks: &imported_ks,
@@ -292,6 +294,7 @@ pub async fn run_create_did(
         did_templates_ks: &did_templates_ks,
         audit: &audit,
         seed_store: &*seed_store,
+        key_engine: &key_engine,
         config: &config,
         did_resolver: &did_resolver,
         didcomm_bridge: &signing_bridge,
@@ -457,7 +460,7 @@ pub async fn run_delete_did(
         &contexts_ks,
         &webvh_ks,
         cs.keyspace(crate::keyspaces::WEBS).ok().as_ref(),
-        &*seed_store,
+        &seed_store,
         &audit,
     )
     .await;
@@ -608,7 +611,7 @@ pub async fn run_edit_did(
         &contexts_ks,
         &webvh_ks,
         cs.keyspace(crate::keyspaces::WEBS).ok().as_ref(),
-        &*seed_store,
+        &seed_store,
         &audit,
     )
     .await;
@@ -869,7 +872,7 @@ pub async fn run_register_did(
         &contexts_ks,
         &webvh_ks,
         cs.keyspace(crate::keyspaces::WEBS).ok().as_ref(),
-        &*seed_store,
+        &seed_store,
         &audit,
     )
     .await;

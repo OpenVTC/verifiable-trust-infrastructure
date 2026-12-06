@@ -362,7 +362,7 @@ fn signing_context<'a>(state: &'a AppState, auth: &'a AuthClaims) -> SigningCont
         internal_ks: &state.internal_ks,
         contexts_ks: &state.contexts_ks,
         acl_ks: &state.acl_ks,
-        seed_store: &state.seed_store,
+        engine: &state.key_engine,
         audit: &state.audit_sink,
         auth,
     }

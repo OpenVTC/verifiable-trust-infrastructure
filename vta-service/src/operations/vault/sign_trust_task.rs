@@ -21,7 +21,6 @@ use vti_common::auth::ProofPurpose;
 use vti_common::vault::VaultSecret;
 
 use crate::error::AppError;
-use crate::keys::seed_store::SeedStore;
 use crate::store::KeyspaceHandle;
 
 /// A signed envelope + the principal DID it was signed as (for the route's
@@ -80,7 +79,7 @@ pub async fn sign_envelope(
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
-    seed_store: &dyn SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
     persona: crate::operations::persona::PersonaStores<'_>,
     entry_context_id: &str,
     secret: &VaultSecret,
@@ -187,7 +186,7 @@ pub async fn sign_envelope(
         keys_ks,
         imported_ks,
         contexts_ks,
-        seed_store,
+        engine,
         audit,
         &signing_key_id,
         entry_context_id,

@@ -49,7 +49,7 @@ use crate::tee::did_autogen::VTA_DID_STORE_KEY;
 /// the create's refusal otherwise.
 pub async fn maybe_generate_webs_vta_did(
     config: &mut AppConfig,
-    seed_store: &dyn SeedStore,
+    seed_store: &std::sync::Arc<dyn SeedStore>,
     store: &Store,
     storage_encryption_key: Option<[u8; 32]>,
 ) -> Result<(), AppError> {
@@ -80,7 +80,7 @@ pub async fn maybe_generate_webs_vta_did(
 async fn mint(
     config: &AppConfig,
     spec: &vta_config::TeeWebsIdentityConfig,
-    seed_store: &dyn SeedStore,
+    seed_store: &std::sync::Arc<dyn SeedStore>,
     store: &Store,
     storage_encryption_key: Option<[u8; 32]>,
 ) -> Result<String, AppError> {
@@ -96,6 +96,7 @@ async fn mint(
     let keys_ks = with_enc(store.keyspace(crate::keyspaces::KEYS)?);
     let webs_ks = with_enc(store.keyspace(crate::keyspaces::WEBS)?);
 
+    let key_engine = crate::keys::engine::KeyEngine::new(seed_store.clone());
     let did = match own_identity_in_progress(&webs_ks).await? {
         Some(did) => {
             info!(did = %did, "adopting the did:webs identity an earlier first boot minted");
@@ -136,7 +137,8 @@ async fn mint(
                 did_templates_ks: None,
                 acl_ks: None,
                 audit: &audit,
-                seed_store,
+                seed_store: &**seed_store,
+                key_engine: &key_engine,
                 config,
                 did_resolver: &did_resolver,
             };
@@ -169,7 +171,7 @@ async fn mint(
 async fn mint(
     _config: &AppConfig,
     _spec: &vta_config::TeeWebsIdentityConfig,
-    _seed_store: &dyn SeedStore,
+    _seed_store: &std::sync::Arc<dyn SeedStore>,
     _store: &Store,
     _storage_encryption_key: Option<[u8; 32]>,
 ) -> Result<String, AppError> {
@@ -237,7 +239,7 @@ mod tests {
     struct Enclave {
         _dir: tempfile::TempDir,
         store: Store,
-        seed: TestSeedStore,
+        seed: std::sync::Arc<dyn SeedStore>,
         config: AppConfig,
     }
 
@@ -258,7 +260,7 @@ mod tests {
             Self {
                 _dir: dir,
                 store,
-                seed: TestSeedStore(vec![7; 64]),
+                seed: std::sync::Arc::new(TestSeedStore(vec![7; 64])),
                 config,
             }
         }
@@ -286,7 +288,8 @@ mod tests {
         /// config as delivered (no `vta_did`).
         async fn boot(&self) -> Result<AppConfig, AppError> {
             let mut config = self.config.clone();
-            maybe_generate_vta_did(&mut config, &self.seed, &self.store, Some(STORAGE_KEY)).await?;
+            maybe_generate_vta_did(&mut config, &*self.seed, &self.store, Some(STORAGE_KEY))
+                .await?;
             maybe_generate_webs_vta_did(&mut config, &self.seed, &self.store, Some(STORAGE_KEY))
                 .await?;
             Ok(config)

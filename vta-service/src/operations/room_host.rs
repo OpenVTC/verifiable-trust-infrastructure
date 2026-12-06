@@ -420,6 +420,7 @@ mod tests {
     struct Fixture {
         ts: crate::test_support::TestStore,
         seed: std::sync::Arc<dyn vti_secrets::SeedStore>,
+        engine: crate::keys::engine::KeyEngine,
     }
 
     impl Fixture {
@@ -433,6 +434,9 @@ mod tests {
             Self {
                 ts,
                 seed: std::sync::Arc::new(crate::test_support::TestSeedStore(vec![7u8; 32])),
+                engine: crate::keys::engine::KeyEngine::new(std::sync::Arc::new(
+                    crate::test_support::TestSeedStore(vec![7u8; 32]),
+                )),
             }
         }
 
@@ -453,7 +457,7 @@ mod tests {
                 internal_ks: &self.ts.internal_ks,
                 contexts_ks: &self.ts.contexts_ks,
                 acl_ks: &self.ts.acl_ks,
-                seed_store: &self.seed,
+                engine: &self.engine,
                 audit: &self.ts.audit,
                 auth,
             }

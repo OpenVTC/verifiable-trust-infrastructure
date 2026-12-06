@@ -1850,7 +1850,7 @@ pub async fn collection_secrets(
             &state.keys_ks,
             &state.imported_ks,
             &state.contexts_ks,
-            &*state.seed_store,
+            &state.key_engine,
             &state.audit_sink,
             super::internal_authority::InternalAuthority::new("collection"),
             &vm_id,

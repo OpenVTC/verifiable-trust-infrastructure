@@ -230,7 +230,7 @@ impl World {
             internal_ks: &self.state.internal_ks,
             contexts_ks: &self.state.contexts_ks,
             acl_ks: &self.state.acl_ks,
-            seed_store: &self.state.seed_store,
+            engine: &self.state.key_engine,
             audit: &self.state.audit_sink,
             auth: &self.auth,
         }

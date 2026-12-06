@@ -170,7 +170,7 @@ async fn events_seed(
     Ok(super::key_custody::derive_pcs_events_seed(
         &state.contexts_ks,
         &state.keys_ks,
-        &*state.seed_store,
+        &state.key_engine,
         &state.audit_sink,
         caller.did,
         context_id,
