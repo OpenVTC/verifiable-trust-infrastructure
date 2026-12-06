@@ -76,6 +76,41 @@ impl ClientSecrets {
         Ok(Self::DidKey { did, key_multibase })
     }
 
+    /// A fresh `did:peer:2` for a one-scan site, held in memory only: an
+    /// Ed25519 key (`#key-1`, which signs), an X25519 key (`#key-2`), and one
+    /// TSP service naming `mediator_did`, which is where the VTA reaches the
+    /// site. Mint one per code shown; it is never stored. The mediator is the
+    /// one the VTA advertises for TSP ([`ClientSecrets::mint_site_for`] looks
+    /// it up).
+    pub fn mint_site(mediator_did: &str) -> Result<Self, HcpError> {
+        vta_sdk::did_peer::mint_tsp_peer(mediator_did)
+            .map(Self::Bundle)
+            .map_err(|e| HcpError::Identity(format!("minting a did:peer: {e}")))
+    }
+
+    /// [`ClientSecrets::mint_site`] at the mediator `vta_did` advertises for
+    /// TSP, read from its DID document (with `resolver` when given, the
+    /// environment's otherwise). A VTA that advertises no TSP service is
+    /// [`VtaError::NoMatchingProtocol`]: a one-scan site is reached over TSP
+    /// only.
+    pub async fn mint_site_for(
+        vta_did: &str,
+        resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+    ) -> Result<Self, HcpError> {
+        let document = resolve_document(vta_did, resolver)
+            .await
+            .map_err(HcpError::Connect)?;
+        let theirs = vta_sdk::protocol::matching::ServiceCapabilities::from_did_document(&document);
+        match choose_leg(vta_did, &document).map_err(HcpError::Connect)? {
+            (crate::wire::Leg::Tsp, mediator) => Self::mint_site(&mediator),
+            _ => Err(HcpError::Connect(VtaError::NoMatchingProtocol {
+                counterparty_did: vta_did.to_string(),
+                ours: vec![vta_sdk::protocol::matching::Protocol::Tsp],
+                theirs: theirs.advertised(),
+            })),
+        }
+    }
+
     /// The identity for `vta_did` kept in `store` under [`session_key`], if
     /// one is. A stored session for another VTA is refused, never used.
     pub fn stored(store: &SessionStore, vta_did: &str) -> Result<Option<Self>, HcpError> {
@@ -240,26 +275,31 @@ impl std::fmt::Debug for HcpConfig {
     }
 }
 
+/// The VTA's DID document, through `resolver` or the environment's.
+async fn resolve_document(
+    vta_did: &str,
+    resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+) -> Result<Value, VtaError> {
+    let shared;
+    let resolver = match resolver {
+        Some(r) => r,
+        None => {
+            shared = vta_sdk::resolver::shared_did_resolver_from_env()
+                .await
+                .map_err(|e| VtaError::Protocol(format!("DID resolver: {e}")))?;
+            &shared
+        }
+    };
+    let resolved = resolver.resolve(vta_did).await.map_err(|e| {
+        VtaError::Protocol(format!("the VTA's DID {vta_did} does not resolve: {e}"))
+    })?;
+    serde_json::to_value(&resolved.doc)
+        .map_err(|e| VtaError::Protocol(format!("the VTA's DID document: {e}")))
+}
+
 impl HcpConfig {
     async fn vta_document(&self) -> Result<Value, VtaError> {
-        let shared;
-        let resolver = match &self.resolver {
-            Some(r) => r,
-            None => {
-                shared = vta_sdk::resolver::shared_did_resolver_from_env()
-                    .await
-                    .map_err(|e| VtaError::Protocol(format!("DID resolver: {e}")))?;
-                &shared
-            }
-        };
-        let resolved = resolver.resolve(&self.vta_did).await.map_err(|e| {
-            VtaError::Protocol(format!(
-                "the VTA's DID {} does not resolve: {e}",
-                self.vta_did
-            ))
-        })?;
-        serde_json::to_value(&resolved.doc)
-            .map_err(|e| VtaError::Protocol(format!("the VTA's DID document: {e}")))
+        resolve_document(&self.vta_did, self.resolver.as_ref()).await
     }
 
     /// Open the client's one mediator session, on the leg the VTA's DID
@@ -417,6 +457,24 @@ mod tests {
             .store_direct(&session_key(VTA), "did:webvh:x:host", "zKEY", VTA)
             .unwrap();
         assert!(ClientSecrets::stored(&store, VTA).is_err());
+    }
+
+    /// A site identity is a did:peer that signs as itself, kept in memory and
+    /// never in the session store, and never printed.
+    #[test]
+    fn a_minted_site_is_a_did_peer_that_signs_and_is_not_stored() {
+        let site = ClientSecrets::mint_site("did:web:mediator.example").unwrap();
+        assert!(site.did().starts_with("did:peer:2"), "{}", site.did());
+        let key = site.holder_key().unwrap();
+        assert!(key.verification_method().ends_with("#key-1"));
+        let ClientSecrets::Bundle(bundle) = &site else {
+            panic!("a bundle")
+        };
+        for entry in &bundle.secrets {
+            assert!(!format!("{site:?}").contains(&entry.private_key_multibase));
+        }
+        assert!(site.store(&store(), VTA).is_err());
+        assert!(ClientSecrets::mint_site("https://mediator.example").is_err());
     }
 
     #[test]

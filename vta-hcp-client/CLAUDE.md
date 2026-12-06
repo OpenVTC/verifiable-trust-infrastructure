@@ -48,11 +48,40 @@ Design: `docs/05-design-notes/hcp.md` (§4.2, §4.3, §5.2, §8, §9.4).
 - **Wording belongs to the host.** Errors and statuses are typed; a host words
   them for its own audience (`vta-mcp/src/hcp.rs` maps them to tool errors with
   a `next` step). Do not put tool names or model instructions here.
+- **One-scan.** A site runs as a fresh `did:peer:2` (`ClientSecrets::mint_site`,
+  over `vta_sdk::did_peer::mint_tsp_peer`) with one TSP service at the VTA's
+  mediator, in memory only. `offer_by_code` connects first, then shows a code;
+  nothing goes to the VTA until it fetches. A fetch is read only from this
+  client's VTA, with a verifying `authentication` proof, inside the window
+  (`one_scan::read_leg_b`); anything unprovable gets no answer — a push too
+  (`one_scan::read_push`): the site signs nothing for an unproven sender. The
+  request goes on the offer's one thread; while the code is valid a re-fetch
+  is answered again on it (an answer may have been lost), and after that a
+  fetch is not answered. The offer is marked handed over before the answer
+  is sent and stays so if the send fails. A push's carried response must be
+  the VTA's signed answer on a handed-over thread, not older than the first
+  hand-over (`one_scan::carried_response_holds`); it is taken out of the
+  push, never copied, and a token not taken is zeroed. **The grant is
+  recorded before the acknowledgement goes** (`settle`, then
+  `acknowledge_push`), so a lost acknowledgement never loses a grant; a
+  re-push is acknowledged again and keeps the grant held. Offers end on time
+  (`prune_offers`): unfetched at the code's expiry (`CodeExpired`), handed
+  over with no push within `HANDED_OVER_LIFETIME` (`NoPush`). The wait is
+  bounded (`MAX_PUSH_WAIT`) and sends nothing.
+- **One-scan is not proven live.** The code cannot settle three things, and no
+  test here does: the mediator accepting a TSP sign-in from a `did:peer`; the
+  TSP layer accepting the VTA's relationship invite to a `did:peer`; and the
+  VTA's TSP and proof resolvers handling `did:peer:2`. Say so wherever it is
+  offered, until an end-to-end run against a real VTA and mediator covers it.
 - `hcp/entries/create` is not offered: the VTA admits the agent client only for
   the tasks `is_context_client_task` lists, and create is not one of them.
 
 ## Tests
 
-Unit tests run the client over a scripted wire (`src/client/tests.rs`). End to
-end over both transports against a real VTA and mediator:
-`cargo test -p vta-mcp --features hcp-e2e -- hcp_e2e`.
+Unit tests run the client over a scripted wire (`src/client/tests.rs`). The
+one-scan code and readers are tested in `src/one_scan/tests.rs`, against the
+vendored vector `tests/fixtures/hcp-fetch.json` too — do not edit that file;
+`tests/fixtures/README.md` says where it comes from. End to end over both
+transports against a real VTA and mediator:
+`cargo test -p vta-mcp --features hcp-e2e -- hcp_e2e` (it does not cover
+one-scan).

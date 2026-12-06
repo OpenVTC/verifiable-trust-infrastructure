@@ -16,8 +16,8 @@ use crate::error::{EndReason, HcpError, Operation};
 use crate::observe::HcpEvent;
 use crate::token::{Token, scrub, scrub_text};
 use crate::uris::{
-    ENTRIES_GET, ENTRIES_REVISE, ENTRIES_WITHDRAW, GRANTS_READ_OWN, GRANTS_RELINQUISH, QUERY,
-    RENEW, REQUEST, REVOKED, SHARES_REPORT,
+    ENTRIES_GET, ENTRIES_REVISE, ENTRIES_WITHDRAW, FETCH_REQUEST, GRANTS_READ_OWN,
+    GRANTS_RELINQUISH, ISSUED, QUERY, RENEW, REQUEST, REVOKED, SHARES_REPORT,
 };
 use crate::wire::HcpWire;
 
@@ -48,6 +48,21 @@ pub enum GrantStatus {
         /// How long before it may be resubmitted.
         retry_after: Duration,
     },
+    /// A one-scan offer ([`HcpClient::offer_by_code`]): waiting for the
+    /// person's VTA to fetch the request (`fetched: false`), then, once it is
+    /// handed over, for the grant to be pushed. Nothing is resubmitted.
+    Offered {
+        /// The handle.
+        handle: String,
+        /// The thread the request is handed over on.
+        thread_id: String,
+        /// Whether the VTA has fetched the request.
+        fetched: bool,
+        /// When the code stops working, in seconds since the epoch. After a
+        /// fetch it no longer matters: the grant is pushed whenever the person
+        /// approves.
+        code_expires_at: i64,
+    },
     /// Approved: the grant is held.
     Granted(GrantInfo),
     /// Over: refused, declined, revoked or relinquished. Its token is gone.
@@ -65,7 +80,9 @@ impl GrantStatus {
     /// The handle.
     pub fn handle(&self) -> &str {
         match self {
-            Self::Pending { handle, .. } | Self::Ended { handle, .. } => handle,
+            Self::Pending { handle, .. }
+            | Self::Offered { handle, .. }
+            | Self::Ended { handle, .. } => handle,
             Self::Granted(info) => &info.handle,
         }
     }
@@ -96,12 +113,12 @@ impl GrantInfo {
     }
 
     /// Whether the token has run out with no renewal to come: a temporary
-    /// grant past its `tokenExpiresAt`. A persistent grant's token is renewed
-    /// on its next use, so it never counts as expired.
+    /// grant past its `tokenExpiresAt`, or one whose `tokenExpiresAt` is
+    /// missing or unreadable (every grant response carries it, so a token with
+    /// no readable end is not presented). A persistent grant's token is
+    /// renewed on its next use, so it never counts as expired.
     pub fn token_expired(&self) -> bool {
-        !self.persistent
-            && chrono::DateTime::parse_from_rfc3339(&self.token_expires_at)
-                .is_ok_and(|t| t <= chrono::Utc::now())
+        !self.persistent && instant_passed(&self.token_expires_at)
     }
 
     /// Whether one of the grant's access details permits `action` on every one
@@ -189,6 +206,16 @@ enum Slot {
         payload: Value,
         retry_at: Instant,
     },
+    /// A one-scan offer: `payload` is handed over on `thread` to the VTA
+    /// that fetches `request_id` before `expires_at` (epoch seconds), once;
+    /// `handed_over` is when.
+    Offered {
+        thread: String,
+        payload: Value,
+        request_id: String,
+        expires_at: i64,
+        handed_over: Option<chrono::DateTime<chrono::Utc>>,
+    },
     /// Approved: the grant as the VTA described it and its token.
     Granted {
         thread: String,
@@ -209,7 +236,9 @@ enum Slot {
 impl Slot {
     fn thread(&self) -> Option<&str> {
         match self {
-            Self::Pending { thread, .. } | Self::Granted { thread, .. } => Some(thread),
+            Self::Pending { thread, .. }
+            | Self::Offered { thread, .. }
+            | Self::Granted { thread, .. } => Some(thread),
             Self::Ended { .. } => None,
         }
     }
@@ -256,6 +285,8 @@ pub struct HcpClient {
     resolver: OnceCell<TrustTaskVmResolver>,
     state: Mutex<State>,
     stopping: AtomicBool,
+    /// Woken when a pushed grant is taken, or a one-scan handle ends.
+    pushed: tokio::sync::Notify,
 }
 
 impl HcpClient {
@@ -271,6 +302,7 @@ impl HcpClient {
             resolver: OnceCell::new(),
             state: Mutex::default(),
             stopping: AtomicBool::new(false),
+            pushed: tokio::sync::Notify::new(),
         }))
     }
 
@@ -288,6 +320,7 @@ impl HcpClient {
             resolver: OnceCell::new_with(Some(TrustTaskVmResolver::did_key_only())),
             state: Mutex::default(),
             stopping: AtomicBool::new(false),
+            pushed: tokio::sync::Notify::new(),
         }))
     }
 
@@ -371,6 +404,11 @@ impl HcpClient {
         payload: Value,
         thread: Option<&str>,
     ) -> Result<Value, HcpError> {
+        self.sign(self.unsigned(type_uri, payload, thread)).await
+    }
+
+    /// An unsigned `type_uri` document from this client to the VTA.
+    fn unsigned(&self, type_uri: &str, payload: Value, thread: Option<&str>) -> Value {
         let mut doc = json!({
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": type_uri,
@@ -382,6 +420,11 @@ impl HcpClient {
         if let Some(thread) = thread {
             doc["threadId"] = json!(thread);
         }
+        doc
+    }
+
+    /// `doc`, signed by this client.
+    async fn sign(&self, doc: Value) -> Result<Value, HcpError> {
         let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(doc)
             .map_err(|e| HcpError::Internal(format!("building the document: {e}")))?;
         vta_sdk::trust_task_sign::sign_in_place_with(&mut typed, &self.key)
@@ -433,9 +476,11 @@ impl HcpClient {
         request_type: &str,
         expected_thread: &str,
     ) -> Result<Reply, HcpError> {
-        // The reply is bound here, not by the transport: on the TSP leg the SDK
-        // pairs a frame with its waiter by thread alone, so a frame from anyone
-        // who knows the thread would otherwise be read as the VTA's answer.
+        // The issuer, thread and type are checked here as well, for
+        // consistency: they are claims in the document, not proof of who sent
+        // it. The sender binding itself is the transport's — on the TSP leg the
+        // SDK matches a reply only from the peer the request went to (vta-sdk
+        // #3081).
         match reply.get("issuer").and_then(Value::as_str) {
             Some(issuer) if issuer == self.vta_did => {}
             Some(issuer) => {
@@ -524,11 +569,7 @@ impl HcpClient {
         thread_id: impl Into<String>,
     ) -> Result<GrantStatus, HcpError> {
         let thread = thread_id.into();
-        if !payload.is_object() {
-            return Err(HcpError::InvalidArguments(
-                "the request is a JSON object with at least `access`".into(),
-            ));
-        }
+        check_request(&payload)?;
         if thread.trim().is_empty() {
             return Err(HcpError::InvalidArguments("the thread id is empty".into()));
         }
@@ -536,15 +577,6 @@ impl HcpClient {
             return Err(HcpError::InvalidArguments(
                 "the thread id has a control character".into(),
             ));
-        }
-        if let Err(e) = vta_sdk::schema_cache::check_payload::<
-            vta_sdk::specs::hcp::grants::request::v0_3::Payload,
-        >(&payload)
-        {
-            return Err(HcpError::InvalidRequest {
-                task: Operation::Request.task(),
-                detail: e.to_string(),
-            });
         }
         {
             let mut state = self.state.lock().await;
@@ -647,16 +679,22 @@ impl HcpClient {
     ) -> Result<GrantStatus, HcpError> {
         let (status, event) = {
             let mut state = self.state.lock().await;
-            // A concurrent call may have settled this handle already; never undo a grant.
-            if let Some(slot @ Slot::Granted { .. }) = state.slots.get(handle) {
-                return Ok(describe(handle, slot));
-            }
-            // Nor bring an ended handle back.
-            if let Some(Slot::Ended { reason, .. }) = state.slots.get(handle) {
-                return Err(HcpError::GrantEnded {
-                    handle: handle.to_string(),
-                    reason: reason.clone(),
-                });
+            // A concurrent call may have settled this handle already; never
+            // undo a grant, nor bring an ended handle back. A token in the
+            // reply that is not taken is zeroed as it is dropped.
+            if let Some(slot @ (Slot::Granted { .. } | Slot::Ended { .. })) =
+                state.slots.get(handle)
+            {
+                if let Reply::Response(mut response) = reply {
+                    drop(take_token(&mut response));
+                }
+                return match slot {
+                    Slot::Ended { reason, .. } => Err(HcpError::GrantEnded {
+                        handle: handle.to_string(),
+                        reason: reason.clone(),
+                    }),
+                    _ => Ok(describe(handle, slot)),
+                };
             }
             match reply {
                 Reply::Held { retry_after } => {
@@ -773,14 +811,17 @@ impl HcpClient {
             let mut state = self.state.lock().await;
             // A token past its end is never presented (HCP: a temporary
             // grant's token is not renewed; no grant is used at its expiresAt).
+            // Both fail closed: an end that cannot be read counts as passed.
+            // A persistent grant's token is renewed instead (`runs_out_soon`,
+            // which fails closed the same way).
             if let Some(Slot::Granted {
                 grant,
                 token_expires_at,
                 persistent,
                 ..
             }) = state.slots.get(handle)
-                && (passed(grant.get("expiresAt").and_then(Value::as_str))
-                    || (!*persistent && passed(Some(token_expires_at))))
+                && (grant_expired(grant.get("expiresAt"), *persistent)
+                    || (!*persistent && instant_passed(token_expires_at)))
             {
                 let grant_id = grant
                     .get("grantId")
@@ -829,7 +870,7 @@ impl HcpClient {
                         renew,
                     )
                 }
-                Some(Slot::Pending { .. }) => {
+                Some(Slot::Pending { .. } | Slot::Offered { .. }) => {
                     return Err(HcpError::NotGranted {
                         handle: handle.to_string(),
                     });
@@ -1195,7 +1236,9 @@ impl HcpClient {
     ) -> Option<GrantInfo> {
         self.grants().await.into_iter().find_map(|s| match s {
             GrantStatus::Granted(info)
-                if !info.token_expired() && info.covers(action, categories, purpose) =>
+                if !info.token_expired()
+                    && !grant_expired(info.grant.get("expiresAt"), info.persistent)
+                    && info.covers(action, categories, purpose) =>
             {
                 Some(info)
             }
@@ -1205,19 +1248,48 @@ impl HcpClient {
 
     // ─── What the VTA pushes ──────────────────────────────────────────────
 
-    /// One document the VTA pushed: a `hcp/grants/revoked` notice is verified,
-    /// applied once per `noticeId`, and acknowledged on every attempt. Anything
-    /// else is ignored. The client's own listener calls this; a host reading
-    /// the inbox itself may too.
+    /// One document the VTA pushed or asked:
+    ///
+    /// - a `hcp/grants/revoked` notice is verified, applied once per
+    ///   `noticeId`, and acknowledged on every attempt;
+    /// - a one-scan fetch (`hcp/grants/fetch-request`) is checked and answered
+    ///   with the offered request, handed over once;
+    /// - a one-scan push (`hcp/grants/issued`) is checked, its grant recorded,
+    ///   and then acknowledged.
+    ///
+    /// Anything else is ignored. The client's own listener calls this; a host
+    /// reading the inbox itself may too.
     pub async fn handle_inbound(self: &Arc<Self>, doc: Value) {
-        if doc.get("type").and_then(Value::as_str) != Some(REVOKED) {
-            let kind = doc.get("type").and_then(|v| v.as_str()).unwrap_or("-");
-            tracing::debug!(
-                document_type = kind,
-                "hcp client: ignoring an inbound document it does not handle"
-            );
-            return;
+        self.handle_inbound_at(doc, chrono::Utc::now()).await;
+    }
+
+    /// [`handle_inbound`](Self::handle_inbound) as if read at `now`, for the
+    /// freshness checks of a one-scan fetch and push.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn handle_inbound_as_of(
+        self: &Arc<Self>,
+        doc: Value,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        self.handle_inbound_at(doc, now).await;
+    }
+
+    async fn handle_inbound_at(self: &Arc<Self>, doc: Value, now: chrono::DateTime<chrono::Utc>) {
+        self.prune_offers(now).await;
+        match doc.get("type").and_then(Value::as_str) {
+            Some(REVOKED) => self.on_revoked(doc).await,
+            Some(FETCH_REQUEST) => self.on_fetch(doc, now).await,
+            Some(ISSUED) => self.on_issued(doc, now).await,
+            kind => {
+                tracing::debug!(
+                    document_type = kind.unwrap_or("-"),
+                    "hcp client: ignoring an inbound document it does not handle"
+                );
+            }
         }
+    }
+
+    async fn on_revoked(self: &Arc<Self>, doc: Value) {
         if doc.get("issuer").and_then(Value::as_str) != Some(self.vta_did.as_str()) {
             tracing::warn!("hcp client: a revocation notice not issued by the VTA — ignored");
             self.emit(HcpEvent::NoticeIgnored { reason: "issuer" });
@@ -1347,6 +1419,22 @@ fn spawn_notice_listener(client: Weak<HcpClient>, wire: Arc<dyn HcpWire>) {
     });
 }
 
+/// A grant request's payload, as `hcp/grants/request/0.3` defines it.
+fn check_request(payload: &Value) -> Result<(), HcpError> {
+    if !payload.is_object() {
+        return Err(HcpError::InvalidArguments(
+            "the request is a JSON object with at least `access`".into(),
+        ));
+    }
+    vta_sdk::schema_cache::check_payload::<vta_sdk::specs::hcp::grants::request::v0_3::Payload>(
+        payload,
+    )
+    .map_err(|e| HcpError::InvalidRequest {
+        task: Operation::Request.task(),
+        detail: e.to_string(),
+    })
+}
+
 fn unknown_handle(handle: &str) -> HcpError {
     HcpError::UnknownHandle {
         handle: handle.to_string(),
@@ -1383,6 +1471,17 @@ fn describe(handle: &str, slot: &Slot) -> GrantStatus {
             thread_id: thread.clone(),
             retry_after: retry_at.saturating_duration_since(Instant::now()),
         },
+        Slot::Offered {
+            thread,
+            expires_at,
+            handed_over,
+            ..
+        } => GrantStatus::Offered {
+            handle: handle.to_string(),
+            thread_id: thread.clone(),
+            fetched: handed_over.is_some(),
+            code_expires_at: *expires_at,
+        },
         Slot::Granted {
             thread,
             grant,
@@ -1411,8 +1510,6 @@ fn is_persistent(response: &Value, grant: &Value) -> bool {
         || grant.get("grantType").and_then(Value::as_str) == Some("persistent")
 }
 
-/// Whether a token expiring at `expires_at` has less than [`RENEW_MARGIN`] left.
-/// An instant that does not parse counts as run out.
 /// Whether a refusal says the token itself is dead: the VTA answers
 /// `hcp:invalidToken` for a token it no longer honours (revoked, expired or
 /// unknown) and `grantRevoked` for a revoked grant. Either ends the grant here.
@@ -1420,16 +1517,34 @@ fn refuses_the_token(code: &str) -> bool {
     code.ends_with("invalidToken") || code.ends_with("grantRevoked")
 }
 
-/// Whether an RFC 3339 instant is now or past. Absent or unreadable is not.
-fn passed(at: Option<&str>) -> bool {
-    at.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .is_some_and(|t| t <= chrono::Utc::now())
+/// Whether an RFC 3339 instant is now or past. One that does not read
+/// (empty, because the response left it out, or malformed) counts as passed:
+/// an expiry check fails closed.
+fn instant_passed(at: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(at).map_or(true, |t| t <= chrono::Utc::now())
 }
 
+/// Whether a grant's `expiresAt` has passed. It is required; `null` means
+/// no expiry, and only for a persistent grant (HCP 6.1.4, 6.1.5). Absent,
+/// `null` on a temporary grant, or anything that is not a readable instant
+/// counts as passed: an expiry check fails closed.
+fn grant_expired(expires_at: Option<&Value>, persistent: bool) -> bool {
+    match (expires_at, persistent) {
+        (Some(Value::Null), true) => false,
+        (Some(Value::String(at)), _) => instant_passed(at),
+        _ => true,
+    }
+}
+
+/// Whether a token expiring at `expires_at` has less than [`RENEW_MARGIN`] left.
+/// An instant that does not parse counts as run out.
 fn runs_out_soon(expires_at: &str) -> bool {
     chrono::DateTime::parse_from_rfc3339(expires_at)
         .map_or(true, |t| t <= chrono::Utc::now() + RENEW_MARGIN)
 }
+
+mod fetch;
+pub use fetch::Offer;
 
 #[cfg(test)]
 mod tests;

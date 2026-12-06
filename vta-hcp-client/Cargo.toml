@@ -31,6 +31,9 @@ vta-sdk = { path = "../vta-sdk", version = "0.105", features = ["session", "tsp"
 trust-tasks-rs = { workspace = true }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 async-trait = { workspace = true }
+# The one-scan code's request id: 32 bytes from the OS CSPRNG, base64url.
+base64 = { workspace = true }
+getrandom = { workspace = true }
 chrono = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

@@ -11812,7 +11812,9 @@ version = "0.1.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "async-trait",
+ "base64 0.23.1",
  "chrono",
+ "getrandom 0.4.3",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",

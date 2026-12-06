@@ -28,6 +28,8 @@ struct FakeVta {
     replies: StdMutex<VecDeque<Result<Value, VtaError>>>,
     sent: StdMutex<Vec<Value>>,
     acks: StdMutex<Vec<Value>>,
+    /// One-way sends fail while this is set (a lost acknowledgement).
+    failing_sends: std::sync::atomic::AtomicBool,
 }
 
 impl FakeVta {
@@ -39,6 +41,7 @@ impl FakeVta {
             replies: StdMutex::default(),
             sent: StdMutex::default(),
             acks: StdMutex::default(),
+            failing_sends: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -79,6 +82,9 @@ impl HcpWire for FakeVta {
         answer
     }
     async fn send(&self, document: Value) -> Result<(), VtaError> {
+        if self.failing_sends.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(VtaError::DidcommTransport("the socket is gone".into()));
+        }
         self.acks.lock().unwrap().push(document);
         Ok(())
     }
@@ -1170,6 +1176,170 @@ async fn a_grant_is_not_used_at_its_expires_at() {
     assert_eq!(vta.sent().len(), 1);
 }
 
+/// Expiry fails closed: a grant whose `expiresAt` or `tokenExpiresAt` is
+/// present but unreadable, whose `expiresAt` is missing (it is required) or
+/// `null` on a temporary grant, or whose `tokenExpiresAt` is missing (every
+/// grant response carries it), is never presented under.
+#[tokio::test]
+async fn an_unreadable_or_missing_expiry_counts_as_passed() {
+    let unreadable_grant = |v: &str| granted_until(v, "not a time", "2099-01-01T00:00:00Z");
+    let wrong_type = |v: &str| {
+        let mut r = granted(v);
+        r["payload"]["grant"]["expiresAt"] = json!(4_102_444_800_u64);
+        r
+    };
+    let unreadable_token = |v: &str| granted_until(v, "2099-01-01T00:00:00Z", "soon");
+    let missing_token = |v: &str| {
+        let mut r = granted(v);
+        r["payload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("tokenExpiresAt");
+        r
+    };
+    // `null` means no expiry only for a persistent grant.
+    let null_on_temporary = |v: &str| {
+        let mut r = granted(v);
+        r["payload"]["grant"]["expiresAt"] = Value::Null;
+        r
+    };
+    let missing_expiry = |v: &str| {
+        let mut r = granted(v);
+        r["payload"]["grant"]
+            .as_object_mut()
+            .unwrap()
+            .remove("expiresAt");
+        r
+    };
+    // The case, the answer, and whether the token itself shows expired.
+    let cases: [(&str, &dyn Fn(&str) -> Value, bool); 6] = [
+        ("an unreadable expiresAt", &unreadable_grant, false),
+        ("an expiresAt that is not a string", &wrong_type, false),
+        (
+            "a temporary grant's null expiresAt",
+            &null_on_temporary,
+            false,
+        ),
+        ("no expiresAt", &missing_expiry, false),
+        ("an unreadable tokenExpiresAt", &unreadable_token, true),
+        ("no tokenExpiresAt", &missing_token, true),
+    ];
+    for (case, answer, token_shows_expired) in cases {
+        let vta = FakeVta::new();
+        vta.script([answer(&vta.did)]);
+        let c = client(&vta);
+        let status = c.request_access(request()).await.unwrap();
+        let GrantStatus::Granted(info) = &status else {
+            panic!("{case}: granted: {status:?}")
+        };
+        assert_eq!(info.token_expired(), token_shows_expired, "{case}");
+        assert!(
+            c.grant_covering("read", &["preferences"], PURPOSE)
+                .await
+                .is_none(),
+            "{case}: not offered for a query"
+        );
+        let err = c.query(status.handle(), query_args()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                HcpError::GrantEnded {
+                    reason: EndReason::Expired,
+                    ..
+                }
+            ),
+            "{case}: {err:?}"
+        );
+        assert_eq!(vta.sent().len(), 1, "{case}: nothing sent under it");
+    }
+}
+
+/// A persistent grant's `expiresAt` is `null` (HCP 6.1.4, 6.1.5), and that
+/// is no expiry: the grant is used. Absent is not the same: it is refused. A missing or unreadable `tokenExpiresAt` on it is renewed before the
+/// query, not treated as the grant's end.
+#[tokio::test]
+async fn a_persistent_grant_with_a_null_expiry_is_used_and_an_unreadable_token_end_renewed() {
+    const RENEWED: &str = "hcp_at_renewed_ffeeddccbbaa99887766554433221100";
+    let renewed = |v: &str| {
+        reply(
+            v,
+            &format!("{RENEW}#response"),
+            json!({
+                "accessToken": RENEWED,
+                "tokenExpiresAt": "2099-01-01T00:00:00Z",
+                "renewableUntil": "2099-01-31T00:00:00Z",
+            }),
+        )
+    };
+
+    // `expiresAt: null` and a readable token end: used as it is.
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    vta.script([
+        granted_persistent(&v, "2099-01-01T00:00:00Z"),
+        query_answer(&v),
+    ]);
+    let c = client(&vta);
+    let handle = granted_handle(&c).await;
+    c.query(&handle, query_args()).await.unwrap();
+    assert_eq!(vta.sent()[1]["type"], QUERY);
+
+    // `expiresAt` absent: it is required (null for a persistent grant), so a
+    // grant without it is not used, persistent or not.
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    let mut answer = granted_persistent(&v, "2099-01-01T00:00:00Z");
+    answer["payload"]["grant"]
+        .as_object_mut()
+        .unwrap()
+        .remove("expiresAt");
+    vta.script([answer]);
+    let c = client(&vta);
+    let handle = granted_handle(&c).await;
+    let err = c.query(&handle, query_args()).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            HcpError::GrantEnded {
+                reason: EndReason::Expired,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(vta.sent().len(), 1, "nothing sent under it");
+
+    // An unreadable or missing token end on a persistent grant: renewed first.
+    for token_end in [Some("soon"), None] {
+        let vta = FakeVta::new();
+        let v = vta.did.clone();
+        let mut answer = granted_persistent(&v, "x");
+        match token_end {
+            Some(t) => answer["payload"]["tokenExpiresAt"] = json!(t),
+            None => {
+                answer["payload"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("tokenExpiresAt");
+            }
+        }
+        vta.script([answer, renewed(&v), query_answer_echoing(&v, RENEWED)]);
+        let c = client(&vta);
+        let status = c.request_access(request()).await.unwrap();
+        let GrantStatus::Granted(info) = &status else {
+            panic!("granted: {status:?}")
+        };
+        assert!(
+            !info.token_expired(),
+            "{token_end:?}: a persistent token is renewed, not expired"
+        );
+        c.query(status.handle(), query_args()).await.unwrap();
+        let sent = vta.sent();
+        assert_eq!(sent[1]["type"], RENEW, "{token_end:?}");
+        assert_eq!(sent[2]["payload"]["accessToken"], RENEWED, "{token_end:?}");
+    }
+}
+
 /// From `a_revoked_grants_token_is_hcp_invalid_token_and_the_client_forgets_the_grant_at_once`.
 #[tokio::test]
 async fn an_invalid_token_answer_forgets_the_grant_at_once() {
@@ -1275,4 +1445,647 @@ async fn an_unavailable_relinquish_keeps_the_grant() {
         c.status(&handle).await,
         Some(GrantStatus::Granted(_))
     ));
+}
+
+// ─── One-scan: the offer, the fetch, the push ─────────────────────────────
+//
+// Ported from the one-scan cases Brendan A. Miller and Alberto Leon wrote
+// against a fake VTA in vta-agent-memory (`tests/hcp_await_fetch.rs` on its
+// `integration/agent-connect` branch, 78dfc30; archived at the tag
+// `archive/agent-connect-with-hcp-2026-12-06` on bmiller59/vta-agent-memory).
+// Each test names the case it came from.
+
+const MEDIATOR: &str = "did:web:mediator.example.org";
+
+/// A one-scan site on `vta`: a fresh did:peer naming the mediator for TSP.
+fn site(vta: &Arc<FakeVta>) -> (Arc<HcpClient>, Arc<Recorder>) {
+    let recorder = Arc::new(Recorder::default());
+    let config = HcpConfig::new(ClientSecrets::mint_site(MEDIATOR).unwrap(), vta.did.clone())
+        .with_observer(recorder.clone());
+    (HcpClient::with_wire(config, vta.clone()).unwrap(), recorder)
+}
+
+fn now_text() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+async fn signed(doc: Value, by: &(String, String)) -> Value {
+    let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(doc).unwrap();
+    vta_sdk::trust_task_sign::sign_in_place_with(&mut typed, &holder(by))
+        .await
+        .unwrap();
+    serde_json::to_value(&typed).unwrap()
+}
+
+/// The VTA's fetch of `request_id` from `site`.
+async fn fetch(vta: &FakeVta, site: &HcpClient, request_id: &str) -> Value {
+    signed(
+        json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": FETCH_REQUEST,
+            "issuer": vta.did,
+            "recipient": site.did(),
+            "threadId": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "issuedAt": now_text(),
+            "payload": { "requestId": request_id },
+        }),
+        &vta.key,
+    )
+    .await
+}
+
+/// The VTA's grant response to the request on `thread`, issued at `issued`,
+/// signed by `by` as `issuer`.
+async fn grant_response(
+    site: &HcpClient,
+    thread: &str,
+    issuer: &str,
+    by: &(String, String),
+    issued: &str,
+) -> Value {
+    let mut granted = granted(issuer)["payload"].clone();
+    granted["grant"]["client"] = json!({ "id": site.did() });
+    signed(
+        json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": format!("{REQUEST}#response"),
+            "issuer": issuer,
+            "recipient": site.did(),
+            "threadId": thread,
+            "issuedAt": issued,
+            "payload": granted,
+        }),
+        by,
+    )
+    .await
+}
+
+/// A push of `payload` to `site` on a fresh push thread, signed by `by` as `issuer`.
+async fn push(site: &HcpClient, issuer: &str, by: &(String, String), payload: Value) -> Value {
+    signed(
+        json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": ISSUED,
+            "issuer": issuer,
+            "recipient": site.did(),
+            "threadId": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "issuedAt": now_text(),
+            "payload": payload,
+        }),
+        by,
+    )
+    .await
+}
+
+fn acks(vta: &FakeVta) -> Vec<Value> {
+    vta.acks.lock().unwrap().clone()
+}
+
+async fn verifies_as(doc: &Value, did: &str) {
+    let resolver = TrustTaskVmResolver::did_key_only();
+    let signer = vta_sdk::trust_task_proof::verify_trust_task_proof_value(doc, &resolver)
+        .await
+        .unwrap_or_else(|e| panic!("{e}: {doc}"));
+    assert_eq!(signer, did);
+}
+
+/// An offer, fetched and handed over: the site, the VTA, the handle, and the
+/// request's thread.
+async fn handed_over() -> (Arc<FakeVta>, Arc<HcpClient>, Arc<Recorder>, String, String) {
+    let vta = FakeVta::new();
+    let (site, events) = site(&vta);
+    let offer = site
+        .offer_by_code(request(), "Test site", Duration::from_secs(600))
+        .await
+        .unwrap();
+    site.handle_inbound(fetch(&vta, &site, &offer.code.request_id).await)
+        .await;
+    let Some(GrantStatus::Offered {
+        thread_id,
+        fetched: true,
+        ..
+    }) = site.status(&offer.handle).await
+    else {
+        panic!("handed over: {:?}", site.status(&offer.handle).await)
+    };
+    (vta, site, events, offer.handle, thread_id)
+}
+
+/// From `the_peer_identity_signs_as_itself_and_names_its_mediator_for_tsp`:
+/// the site's code names its own did:peer, and what it hands over is signed
+/// as that did:peer.
+#[tokio::test]
+async fn the_peer_identity_signs_as_itself_and_names_its_mediator_for_tsp() {
+    let vta = FakeVta::new();
+    let (site, _) = site(&vta);
+    assert!(site.did().starts_with("did:peer:2"));
+    let offer = site
+        .offer_by_code(request(), "", Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(offer.code.site_did, site.did());
+    assert_eq!(
+        crate::FetchCode::parse(&offer.code.link().unwrap()).unwrap(),
+        offer.code
+    );
+    site.handle_inbound(fetch(&vta, &site, &offer.code.request_id).await)
+        .await;
+    let answer = &acks(&vta)[0];
+    verifies_as(answer, site.did()).await;
+    assert!(
+        answer["proof"]["verificationMethod"]
+            .as_str()
+            .unwrap()
+            .ends_with("#key-1")
+    );
+
+    // A client that is not a did:peer cannot offer by code.
+    let err = client(&vta)
+        .offer_by_code(request(), "", Duration::from_secs(60))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, HcpError::Identity(_)), "{err:?}");
+}
+
+/// From `a_fetch_hands_the_request_over_and_the_pushed_grant_is_acknowledged_and_used`:
+/// the code, the VTA's fetch, the request handed over (signed by the site,
+/// addressed to the VTA, on the offer's thread), the push recorded and
+/// acknowledged, and reads under the grant as after any grant.
+#[tokio::test]
+async fn a_fetch_hands_the_request_over_and_the_pushed_grant_is_acknowledged_and_used() {
+    let vta = FakeVta::new();
+    let (site, events) = site(&vta);
+    let offer = site
+        .offer_by_code(request(), "Test site", Duration::from_secs(600))
+        .await
+        .unwrap();
+    assert!(matches!(
+        site.status(&offer.handle).await,
+        Some(GrantStatus::Offered { fetched: false, .. })
+    ));
+    // Nothing is sent to the VTA before it fetches; and nothing is presented.
+    assert!(vta.sent().is_empty() && acks(&vta).is_empty());
+    assert!(matches!(
+        site.query(&offer.handle, query_args()).await,
+        Err(HcpError::NotGranted { .. })
+    ));
+
+    let leg_b = fetch(&vta, &site, &offer.code.request_id).await;
+    site.handle_inbound(leg_b.clone()).await;
+    let answers = acks(&vta);
+    assert_eq!(answers.len(), 1);
+    let answer = &answers[0];
+    verifies_as(answer, site.did()).await;
+    assert_eq!(answer["type"], format!("{FETCH_REQUEST}#response"));
+    assert_eq!(answer["threadId"], leg_b["threadId"]);
+    assert_eq!(answer["recipient"], json!(vta.did));
+    let request_doc = &answer["payload"]["request"];
+    verifies_as(request_doc, site.did()).await;
+    assert_eq!(request_doc["type"], REQUEST);
+    assert_eq!(request_doc["recipient"], json!(vta.did));
+    assert_eq!(request_doc["payload"], request());
+    let thread = request_doc["threadId"].as_str().unwrap().to_string();
+    assert_ne!(
+        json!(thread),
+        leg_b["threadId"],
+        "the request has its own thread"
+    );
+    assert!(events.events().iter().any(|e| matches!(
+        e,
+        HcpEvent::HandedOver { handle, thread_id } if *handle == offer.handle && *thread_id == thread
+    )));
+
+    // A second fetch while the code is valid (an answer may have been lost)
+    // is answered again, on the same request thread.
+    site.handle_inbound(fetch(&vta, &site, &offer.code.request_id).await)
+        .await;
+    let answers = acks(&vta);
+    assert_eq!(answers.len(), 2);
+    assert_eq!(answers[1]["payload"]["request"]["threadId"], json!(thread));
+    vta.acks.lock().unwrap().pop();
+
+    // The push: recorded, then acknowledged on the push's own thread.
+    let waiting = {
+        let (site, handle) = (site.clone(), offer.handle.clone());
+        tokio::spawn(async move {
+            site.wait_for_pushed_grant(&handle, Duration::from_secs(30))
+                .await
+        })
+    };
+    let response = grant_response(&site, &thread, &vta.did, &vta.key, &now_text()).await;
+    let pushed = push(&site, &vta.did, &vta.key, json!({ "response": response })).await;
+    site.handle_inbound(pushed.clone()).await;
+    let answers = acks(&vta);
+    assert_eq!(answers.len(), 2);
+    let ack = &answers[1];
+    verifies_as(ack, site.did()).await;
+    assert_eq!(ack["type"], format!("{ISSUED}#response"));
+    assert_eq!(ack["threadId"], pushed["threadId"]);
+    assert_eq!(ack["payload"], json!({ "grantId": GRANT_ID }));
+
+    let status = waiting.await.unwrap().unwrap();
+    let GrantStatus::Granted(info) = &status else {
+        panic!("granted: {status:?}")
+    };
+    assert_eq!(info.thread_id, thread);
+    assert_eq!(info.grant_id(), Some(GRANT_ID));
+
+    // A normal handle: a query carries the pushed token; nothing shows it.
+    vta.script([query_answer(&vta.did)]);
+    site.query(&offer.handle, query_args()).await.unwrap();
+    assert_eq!(vta.sent()[0]["payload"]["accessToken"], TOKEN);
+    vta.script([reply(
+        &vta.did,
+        &format!("{GRANTS_RELINQUISH}#response"),
+        json!({ "grantId": GRANT_ID }),
+    )]);
+    site.relinquish(&offer.handle).await.unwrap();
+    let shown = format!("{status:?}{:?}{:?}", site.grants().await, events.events());
+    assert!(!shown.contains(TOKEN), "{shown}");
+}
+
+/// From `a_push_for_no_request_of_ours_is_refused_and_not_used`: a push
+/// answering no request of the site's is refused
+/// `hcp/grants/issued:unknownRequest`; one whose payload is not
+/// `{ response }` is `malformedRequest`. One not provably from the VTA is
+/// ignored with no answer (the plugin answered `permissionDenied`; the site
+/// signs nothing for an unproven sender). None is taken into use.
+#[tokio::test]
+async fn a_push_for_no_request_of_ours_is_refused_and_not_used() {
+    let (vta, site, _, handle, _) = handed_over().await;
+    let base = acks(&vta).len();
+
+    let foreign = grant_response(&site, "urn:uuid:not-ours", &vta.did, &vta.key, &now_text()).await;
+    site.handle_inbound(push(&site, &vta.did, &vta.key, json!({ "response": foreign })).await)
+        .await;
+    let malformed = push(&site, &vta.did, &vta.key, json!({})).await;
+    site.handle_inbound(malformed.clone()).await;
+    // Claiming the VTA, signed by another key; and another issuer signing as
+    // itself. Neither is provable, so neither is answered: a forged push
+    // cannot make the site sign anything.
+    let other = did_key();
+    let forged = push(&site, &vta.did, &other, json!({ "response": {} })).await;
+    site.handle_inbound(forged).await;
+    let elsewhere = push(&site, &other.0, &other, json!({ "response": {} })).await;
+    site.handle_inbound(elsewhere).await;
+
+    let answers = &acks(&vta)[base..];
+    assert_eq!(answers.len(), 2);
+    assert_eq!(
+        answers[0]["payload"]["code"],
+        "hcp/grants/issued:unknownRequest"
+    );
+    assert_eq!(answers[0]["payload"]["retryable"], false);
+    assert!(answers[0].get("proof").is_some());
+    assert_eq!(answers[1]["payload"]["code"], "malformedRequest");
+    assert_eq!(answers[1]["threadId"], malformed["threadId"]);
+    assert_eq!(answers[1]["payload"]["inResponseTo"]["typeUri"], ISSUED);
+    for a in answers {
+        assert!(
+            a["type"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://trusttasks.org/spec/trust-task-error/")
+        );
+        assert_eq!(a["recipient"], json!(vta.did));
+    }
+    assert!(matches!(
+        site.status(&handle).await,
+        Some(GrantStatus::Offered { fetched: true, .. })
+    ));
+
+    // A push addressed to someone else is not answered at all.
+    let mut elsewhere = push(&site, &vta.did, &vta.key, json!({ "response": {} })).await;
+    elsewhere["recipient"] = json!("did:peer:2.someone-else");
+    site.handle_inbound(elsewhere).await;
+    assert_eq!(acks(&vta).len(), base + 2);
+}
+
+/// From `a_declined_fetch_pushes_nothing_and_the_wait_ends_not_approved`: a
+/// decline pushes nothing, so the wait runs out with the offer still
+/// fetched and nothing held.
+#[tokio::test]
+async fn a_declined_fetch_pushes_nothing_and_the_wait_ends_not_approved() {
+    let (_vta, site, _, handle, _) = handed_over().await;
+    let status = site
+        .wait_for_pushed_grant(&handle, Duration::from_millis(50))
+        .await
+        .unwrap();
+    assert!(
+        matches!(status, GrantStatus::Offered { fetched: true, .. }),
+        "{status:?}"
+    );
+    assert!(
+        site.grant_covering("read", &["preferences"], PURPOSE)
+            .await
+            .is_none()
+    );
+}
+
+/// From `a_fetch_for_another_request_is_refused_and_silence_expires_the_code`:
+/// a fetch for another request id is refused `permissionDenied` with the one
+/// fixed message, signed, while the wait goes on; with no fetch the code
+/// expires and the handle ends. A fetch after the code expired is refused the
+/// same way.
+#[tokio::test]
+async fn a_fetch_for_another_request_is_refused_and_silence_expires_the_code() {
+    let vta = FakeVta::new();
+    let (site, events) = site(&vta);
+    let offer = site
+        .offer_by_code(request(), "", Duration::from_secs(1))
+        .await
+        .unwrap();
+    let wrong = fetch(&vta, &site, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").await;
+    site.handle_inbound(wrong.clone()).await;
+    let refused = &acks(&vta)[0];
+    assert_eq!(refused["payload"]["code"], "permissionDenied");
+    assert_eq!(
+        refused["payload"]["message"],
+        "No request is offered under that id."
+    );
+    assert_eq!(refused["threadId"], wrong["threadId"]);
+    assert_eq!(refused["payload"]["inResponseTo"]["id"], wrong["id"]);
+    verifies_as(refused, site.did()).await;
+
+    let status = site
+        .wait_for_pushed_grant(&offer.handle, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &status,
+            GrantStatus::Ended {
+                reason: EndReason::CodeExpired,
+                ..
+            }
+        ),
+        "{status:?}"
+    );
+    assert!(events.events().iter().any(|e| matches!(
+        e,
+        HcpEvent::Ended {
+            reason: EndReason::CodeExpired,
+            ..
+        }
+    )));
+
+    // A fetch of an expired offer: refused, nothing handed over.
+    let vta = FakeVta::new();
+    let (site, _) = self::site(&vta);
+    let offer = site
+        .offer_by_code(request(), "", Duration::from_secs(1))
+        .await
+        .unwrap();
+    let late = fetch(&vta, &site, &offer.code.request_id).await;
+    site.handle_inbound_as_of(late, chrono::Utc::now() + chrono::TimeDelta::seconds(2))
+        .await;
+    assert_eq!(acks(&vta)[0]["payload"]["code"], "permissionDenied");
+    assert_eq!(acks(&vta).len(), 1, "nothing handed over");
+    assert_eq!(
+        ended_by(&site.status(&offer.handle).await),
+        Some(EndReason::CodeExpired)
+    );
+}
+
+/// A fetch from the VTA whose payload is not exactly `{ requestId }` is
+/// refused `malformedRequest`, unsigned; one that is not provably the VTA's
+/// is not answered.
+#[tokio::test]
+async fn a_malformed_fetch_is_refused_unsigned_and_an_unprovable_one_ignored() {
+    let vta = FakeVta::new();
+    let (site, _) = site(&vta);
+    let offer = site
+        .offer_by_code(request(), "", Duration::from_secs(60))
+        .await
+        .unwrap();
+    let mut doc = fetch(&vta, &site, &offer.code.request_id).await;
+    doc.as_object_mut().unwrap().remove("proof");
+    doc["payload"]["extra"] = json!(true);
+    let doc = signed(doc, &vta.key).await;
+    site.handle_inbound(doc).await;
+    let refused = &acks(&vta)[0];
+    assert_eq!(refused["payload"]["code"], "malformedRequest");
+    assert!(refused.get("proof").is_none());
+
+    let other = did_key();
+    let mut forged = fetch(&vta, &site, &offer.code.request_id).await;
+    forged.as_object_mut().unwrap().remove("proof");
+    site.handle_inbound(signed(forged, &other).await).await;
+    assert_eq!(acks(&vta).len(), 1, "an unprovable fetch is not answered");
+    assert!(matches!(
+        site.status(&offer.handle).await,
+        Some(GrantStatus::Offered { fetched: false, .. })
+    ));
+}
+
+/// From `a_failed_acknowledgement_keeps_the_grant_and_a_repush_is_acknowledged`:
+/// the acknowledgement fails to send, the grant is kept and used, and the
+/// VTA's re-push — the same document, or a later attempt with a fresh token —
+/// is acknowledged again without replacing the grant held.
+#[tokio::test]
+async fn a_failed_acknowledgement_keeps_the_grant_and_a_repush_is_acknowledged() {
+    let (vta, site, _, handle, thread) = handed_over().await;
+    let base = acks(&vta).len();
+    vta.failing_sends
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let response = grant_response(&site, &thread, &vta.did, &vta.key, &now_text()).await;
+    let pushed = push(&site, &vta.did, &vta.key, json!({ "response": response })).await;
+    site.handle_inbound(pushed.clone()).await;
+    assert_eq!(acks(&vta).len(), base, "the acknowledgement was lost");
+    assert!(matches!(
+        site.status(&handle).await,
+        Some(GrantStatus::Granted(_))
+    ));
+
+    vta.failing_sends
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    site.handle_inbound(pushed.clone()).await;
+    let mut fresh = grant_response(&site, &thread, &vta.did, &vta.key, &now_text()).await;
+    fresh.as_object_mut().unwrap().remove("proof");
+    fresh["payload"]["accessToken"] = json!("hcp_at_a_later_attempt_0000000000000000");
+    let fresh = signed(fresh, &vta.key).await;
+    let later = push(&site, &vta.did, &vta.key, json!({ "response": fresh })).await;
+    site.handle_inbound(later.clone()).await;
+    let answers = &acks(&vta)[base..];
+    assert_eq!(answers.len(), 2);
+    assert_eq!(answers[0]["threadId"], pushed["threadId"]);
+    assert_eq!(answers[1]["threadId"], later["threadId"]);
+    for a in answers {
+        assert_eq!(a["type"], format!("{ISSUED}#response"));
+        assert_eq!(a["payload"], json!({ "grantId": GRANT_ID }));
+    }
+    vta.script([query_answer(&vta.did)]);
+    site.query(&handle, query_args()).await.unwrap();
+    assert_eq!(vta.sent()[0]["payload"]["accessToken"], TOKEN);
+}
+
+/// From `a_stale_or_wrong_issuer_response_on_a_handed_over_thread_is_refused`:
+/// a carried response signed by the VTA but older than the hand-over, or one
+/// that names another issuer, is refused `unknownRequest` and takes no grant.
+#[tokio::test]
+async fn a_stale_or_wrong_issuer_response_on_a_handed_over_thread_is_refused() {
+    let (vta, site, _, handle, thread) = handed_over().await;
+    let base = acks(&vta).len();
+    let an_hour_ago = (chrono::Utc::now() - chrono::TimeDelta::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let old = grant_response(&site, &thread, &vta.did, &vta.key, &an_hour_ago).await;
+    site.handle_inbound(push(&site, &vta.did, &vta.key, json!({ "response": old })).await)
+        .await;
+    let other = did_key();
+    let foreign = grant_response(&site, &thread, &other.0, &other, &now_text()).await;
+    site.handle_inbound(push(&site, &vta.did, &vta.key, json!({ "response": foreign })).await)
+        .await;
+    // The VTA's issuer named, but signed by another key.
+    let mut claimed = grant_response(&site, &thread, &vta.did, &vta.key, &now_text()).await;
+    claimed.as_object_mut().unwrap().remove("proof");
+    let claimed = signed(claimed, &other).await;
+    site.handle_inbound(push(&site, &vta.did, &vta.key, json!({ "response": claimed })).await)
+        .await;
+
+    let answers = &acks(&vta)[base..];
+    assert_eq!(answers.len(), 3);
+    for a in answers {
+        assert_eq!(a["payload"]["code"], "hcp/grants/issued:unknownRequest");
+    }
+    assert!(matches!(
+        site.status(&handle).await,
+        Some(GrantStatus::Offered { fetched: true, .. })
+    ));
+}
+
+/// A fetch of a handed-over offer after its code expired is not answered;
+/// the offer still waits for its push.
+#[tokio::test]
+async fn a_fetch_after_the_code_expired_is_not_answered_once_handed_over() {
+    let (vta, site, _, handle, _) = handed_over().await;
+    let base = acks(&vta).len();
+    let code = {
+        let state = site.state.lock().await;
+        match state.slots.get(&handle) {
+            Some(Slot::Offered { request_id, .. }) => request_id.clone(),
+            _ => panic!("offered"),
+        }
+    };
+    let late = fetch(&vta, &site, &code).await;
+    site.handle_inbound_as_of(late, chrono::Utc::now() + chrono::TimeDelta::seconds(601))
+        .await;
+    assert_eq!(acks(&vta).len(), base, "not answered");
+    assert!(matches!(
+        site.status(&handle).await,
+        Some(GrantStatus::Offered { fetched: true, .. })
+    ));
+}
+
+/// A hand-over whose send fails stays handed over (the VTA may have had the
+/// frame and may push); a fetch while the code is valid is answered again,
+/// and a push on the thread is taken.
+#[tokio::test]
+async fn a_failed_hand_over_stays_handed_over_and_a_refetch_answers_again() {
+    let vta = FakeVta::new();
+    let (site, _) = site(&vta);
+    let offer = site
+        .offer_by_code(request(), "", Duration::from_secs(600))
+        .await
+        .unwrap();
+    vta.failing_sends
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    site.handle_inbound(fetch(&vta, &site, &offer.code.request_id).await)
+        .await;
+    let Some(GrantStatus::Offered {
+        fetched: true,
+        thread_id,
+        ..
+    }) = site.status(&offer.handle).await
+    else {
+        panic!("still handed over")
+    };
+    assert!(acks(&vta).is_empty());
+
+    vta.failing_sends
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    site.handle_inbound(fetch(&vta, &site, &offer.code.request_id).await)
+        .await;
+    let answers = acks(&vta);
+    assert_eq!(answers.len(), 1);
+    assert_eq!(
+        answers[0]["payload"]["request"]["threadId"],
+        json!(thread_id)
+    );
+
+    let response = grant_response(&site, &thread_id, &vta.did, &vta.key, &now_text()).await;
+    site.handle_inbound(push(&site, &vta.did, &vta.key, json!({ "response": response })).await)
+        .await;
+    assert!(matches!(
+        site.status(&offer.handle).await,
+        Some(GrantStatus::Granted(_))
+    ));
+}
+
+/// A handed-over offer waits at most `HANDED_OVER_LIFETIME` for its push:
+/// then the handle ends `NoPush`, a wait returns, its payload and thread
+/// reservation are gone, and a late push answers no request of the site's.
+/// A code that expires unfetched releases its thread the same way.
+#[tokio::test]
+async fn a_handed_over_offer_ends_when_no_push_comes_in_time() {
+    let (vta, site, events, handle, thread) = handed_over().await;
+    let later = chrono::Utc::now()
+        + chrono::TimeDelta::from_std(crate::one_scan::HANDED_OVER_LIFETIME).unwrap()
+        + chrono::TimeDelta::seconds(1);
+    // Any inbound document, read at that time, sweeps the offers.
+    site.handle_inbound_as_of(json!({ "type": "urn:example:nothing" }), later)
+        .await;
+    assert_eq!(
+        ended_by(&site.status(&handle).await),
+        Some(EndReason::NoPush)
+    );
+    assert!(!site.state.lock().await.threads.contains(&thread));
+    assert!(events.events().iter().any(|e| matches!(
+        e,
+        HcpEvent::Ended {
+            reason: EndReason::NoPush,
+            ..
+        }
+    )));
+    let status = site
+        .wait_for_pushed_grant(&handle, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            status,
+            GrantStatus::Ended {
+                reason: EndReason::NoPush,
+                ..
+            }
+        ),
+        "{status:?}"
+    );
+
+    let base = acks(&vta).len();
+    let response = grant_response(&site, &thread, &vta.did, &vta.key, &now_text()).await;
+    site.handle_inbound(push(&site, &vta.did, &vta.key, json!({ "response": response })).await)
+        .await;
+    assert_eq!(
+        acks(&vta)[base]["payload"]["code"],
+        "hcp/grants/issued:unknownRequest"
+    );
+
+    // Unfetched and expired: CodeExpired, and the thread is released.
+    let offer = site
+        .offer_by_code(request(), "", Duration::from_secs(1))
+        .await
+        .unwrap();
+    let Some(GrantStatus::Offered { thread_id, .. }) = site.status(&offer.handle).await else {
+        panic!("offered")
+    };
+    site.handle_inbound_as_of(
+        json!({ "type": "urn:example:nothing" }),
+        chrono::Utc::now() + chrono::TimeDelta::seconds(2),
+    )
+    .await;
+    assert_eq!(
+        ended_by(&site.status(&offer.handle).await),
+        Some(EndReason::CodeExpired)
+    );
+    assert!(!site.state.lock().await.threads.contains(&thread_id));
 }

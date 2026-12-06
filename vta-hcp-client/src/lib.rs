@@ -70,23 +70,50 @@
 //! listener verifies it came from the VTA, forgets the grant's token once per
 //! `noticeId` ([`NoticeLog`]), answers every attempt with the empty
 //! `#response`, and then tells the host ([`HcpObserver`]).
+//!
+//! # One-scan starts
+//!
+//! A site can start without sending a request first
+//! (`hcp/grants/fetch-request/0.1`, `hcp/grants/issued/0.1`; [`one_scan`]):
+//!
+//! 1. It runs as a fresh `did:peer:2` held in memory, whose one TSP service
+//!    names the VTA's mediator ([`ClientSecrets::mint_site_for`]).
+//! 2. [`HcpClient::offer_by_code`] opens the session, then answers the code to
+//!    show ([`FetchCode`]).
+//! 3. When the person scans it, their VTA fetches the request; the client
+//!    checks the fetch and hands the signed request over, on the offer's one
+//!    thread (again, if the VTA fetches again while the code is valid).
+//! 4. When the person approves, the VTA pushes the grant; the client checks
+//!    it, **records it, and only then acknowledges it**, so a lost
+//!    acknowledgement never loses a grant ([`HcpClient::wait_for_pushed_grant`]
+//!    waits for it, bounded).
+//!
+//! The pushed grant is an ordinary handle, used with [`HcpClient::query`],
+//! [`HcpClient::read_grant`], [`HcpClient::relinquish`] and the rest.
+//!
+//! **Not proven live.** Three things the code cannot settle are untested
+//! against a real VTA and mediator: the mediator accepting a TSP sign-in from
+//! a `did:peer`; the TSP layer accepting the VTA's relationship invite to a
+//! `did:peer`; and the VTA resolving `did:peer:2` for TSP and for proofs.
 
 mod client;
 mod config;
 mod error;
 mod observe;
+pub mod one_scan;
 mod token;
 pub mod uris;
 mod wire;
 
-pub use client::{Answer, GrantInfo, GrantStatus, HcpClient, QueryArgs};
+pub use client::{Answer, GrantInfo, GrantStatus, HcpClient, Offer, QueryArgs};
 pub use config::{ClientSecrets, HcpConfig, session_key};
 pub use error::{EndReason, HcpError, Operation};
 pub use observe::{HcpEvent, HcpObserver, MemNoticeLog, NoticeLog};
+pub use one_scan::FetchCode;
 pub use token::scrub;
 pub use uris::{
-    ENTRIES_GET, ENTRIES_REVISE, ENTRIES_WITHDRAW, GRANTS_READ_OWN, GRANTS_RELINQUISH, QUERY,
-    RENEW, REQUEST, REVOKED, SHARES_REPORT,
+    ENTRIES_GET, ENTRIES_REVISE, ENTRIES_WITHDRAW, FETCH_REQUEST, GRANTS_READ_OWN,
+    GRANTS_RELINQUISH, ISSUED, QUERY, RENEW, REQUEST, REVOKED, SHARES_REPORT,
 };
 pub use wire::{HcpWire, Leg, choose_leg};
 

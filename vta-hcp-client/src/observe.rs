@@ -54,6 +54,15 @@ pub enum HcpEvent {
         /// Why.
         reason: EndReason,
     },
+    /// The person's VTA fetched a one-scan offer and the request was handed
+    /// over: the person decides on their own device now, and the grant is
+    /// pushed when they approve.
+    HandedOver {
+        /// The handle.
+        handle: String,
+        /// The request's thread.
+        thread_id: String,
+    },
     /// A persistent grant's token was renewed.
     Renewed {
         /// The handle.
