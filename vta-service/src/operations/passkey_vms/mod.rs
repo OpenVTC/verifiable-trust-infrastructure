@@ -51,8 +51,9 @@ use uuid::Uuid;
 
 use std::sync::Arc;
 use vta_sdk::protocols::did_management::passkey_vms::{
-    EnrollPasskeyChallengeResponse, EnrollPasskeySubmitBody, EnrollPasskeySubmitResponse,
-    ListPasskeyVmsResponse, PasskeyVerificationMethod as ApiVerificationMethod,
+    AttestationConveyancePreference, EnrollPasskeyChallengeResponse, EnrollPasskeySubmitBody,
+    EnrollPasskeySubmitResponse, ListPasskeyVmsResponse,
+    PasskeyVerificationMethod as ApiVerificationMethod,
 };
 
 use vti_passkey::store::KeyspaceCeremonies;
@@ -61,7 +62,7 @@ use vti_passkey::webauthn::{AuthenticatorAttestationResponseRaw, PUBLIC_KEY};
 use vti_passkey::{
     AttestationInfo, AttestationTrustStore, AuthenticatorName, PasskeyRegistration,
     RegisterPublicKeyCredential, build_webauthn, build_webauthn_with_trust,
-    start_passkey_registration,
+    start_passkey_registration_attested,
 };
 
 use crate::auth::AuthClaims;
@@ -231,8 +232,14 @@ pub async fn start_enrollment(
     // 64 bytes (a YubiKey 5 refuses more), while `userHandle` above is the
     // unbounded DID-derived binding. The operator's label wins when given.
     let name = AuthenticatorName::for_did_or_label(did, label.as_deref());
-    let (ccr, registration) = start_passkey_registration(&webauthn, user_uuid, &name, None)
-        .map_err(|e| PasskeyVmError::Internal(format!("start_passkey_registration: {e}")))?;
+    // The configured conveyance (`[webauthn.attestation] passkey_vm`). A
+    // preference only: `finish_enrollment` verifies whatever statement comes
+    // back and enrols one weaker than asked, or `none` — attestation is
+    // recorded, never required.
+    let conveyance = config.webauthn.attestation.passkey_vm;
+    let (ccr, registration) =
+        start_passkey_registration_attested(&webauthn, user_uuid, &name, None, None, conveyance)
+            .map_err(|e| PasskeyVmError::Internal(format!("start_passkey_registration: {e}")))?;
 
     // Persist ceremony state. Use a fresh UUID as the ceremony id
     // separate from the user handle — handle is DID-stable, ceremony
@@ -259,6 +266,12 @@ pub async fn start_enrollment(
         user_name: public.user.name,
         user_display_name: public.user.display_name,
         timeout_ms: public.timeout,
+        // What the relying party's own options ask for, so the wallet is
+        // told exactly what this ceremony requested.
+        attestation: public
+            .attestation
+            .as_deref()
+            .and_then(|a| a.parse::<AttestationConveyancePreference>().ok()),
     })
 }
 
@@ -803,6 +816,7 @@ fn remove_vm_from_document(current: &Value, vm_id: &str) -> Result<Value, Passke
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vti_passkey::start_passkey_registration;
 
     // ── The published VM comes from the verified credential ────────────
 

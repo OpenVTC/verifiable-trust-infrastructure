@@ -74,8 +74,8 @@ Both services read a `[webauthn.attestation]` section. Every key is optional.
 
 ```toml
 [webauthn.attestation]
-# VTC only — what each ceremony asks the authenticator for:
-# "none", "indirect" or "direct".
+# What each ceremony asks the authenticator for: "none", "indirect" or
+# "direct". The VTC's three ceremonies; the VTA's is `passkey_vm` (below).
 admin = "direct"     # console passkeys, and the first administrator's at install
 step_up = "direct"   # step-up (approval) passkeys
 member = "none"      # member-portal passkeys
@@ -117,10 +117,20 @@ almost always return no attestation whatever is asked, so they record
 to it to remove the prompt.
 
 On the **VTA**, passkey verification methods are enrolled by the wallet,
-which builds the creation options itself (`vta/passkey-vms/enroll-challenge`
-carries no conveyance), so the wallet's own choice applies; there is no VTA
-conveyance setting. The VTA verifies and records whatever statement the
-wallet's authenticator sends.
+which builds the creation options from the VTA's challenge. The VTA states
+its preference there: `vta/passkey-vms/enroll-challenge/0.2` (and the REST
+challenge route) carry `attestation`, set by `passkey_vm` — `"direct"` by
+default — for the wallet to pass to `navigator.credentials.create`. A wallet
+still on `enroll-challenge/0.1` gets no conveyance (that version's response
+has no member for it) and chooses its own. Either way the VTA verifies and
+records whatever statement the wallet's authenticator sends, and enrols a
+passkey whose statement is weaker than asked, or `none`: the setting is a
+request, never a requirement.
+
+```toml
+[webauthn.attestation]
+passkey_vm = "direct"   # VTA only: passkey verification methods; "none" to ask for nothing
+```
 
 ### FIDO metadata
 

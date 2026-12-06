@@ -876,7 +876,13 @@ digest = "sha256:f860f47fa062396b6d6dde0aef10843dcf34eacf93198aba651077b08f6aee7
 slug = "vta/passkey-vms/enroll-challenge"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vta/passkey-vms/enroll-challenge/0.1"
-digest = "sha256:efc2fd65bba98ab6e784bc8f54df1af390a7325ea11dd2a69ac32f4457fff406"
+digest = "sha256:a668bcbe62dc457b60533ec9e1c3547ebc4faa6dc28cc00620738c56ab0e09ce"
+
+[[task]]
+slug = "vta/passkey-vms/enroll-challenge"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vta/passkey-vms/enroll-challenge/0.2"
+digest = "sha256:79fd048b955f927c777c65d6f7d9aca69a705c11d2cf7f1076727c7b7430c11f"
 
 [[task]]
 slug = "vta/passkey-vms/enroll-submit"

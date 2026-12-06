@@ -1760,23 +1760,33 @@ pub const TASK_METRICS_SHOW_0_1: &str =
 // the dispatcher's `KNOWN_FEATURE_GATED_URIS` allowlist tracks them
 // for builds where the features are off.
 //
-// Versioning: the canonical registry publishes this family at `0.1`
-// (framework 0.2). The `…/1.0` URIs predate the published spec; they
-// are retained for a deprecation window so the browser plugin (still
-// on `/1.0`) keeps working. Payload/response shapes are byte-identical
-// across the two versions — only the URI version label differs — so
-// the VTA dual-accepts both and replies under whichever version the
-// request used (`success_response` echoes the request type). Prefer
-// the `…_0_1` constants in new code. Retirement plan: drop the `…_1_0`
-// URIs once the plugin has cut over to `…/0.1`.
+// Versioning: `enroll-challenge` is served at 0.2 (its response states the
+// VTA's attestation conveyance) and at the 0.1 it supersedes, `enroll-submit`
+// at 0.2, `list` and `revoke` at 0.1. The VTA replies under whichever version
+// the request used (`success_response` echoes the request type). The pre-spec
+// `…/1.0` URIs are gone.
 
 /// `spec/vta/passkey-vms/enroll-challenge/0.1` — request a fresh
-/// WebAuthn registration challenge for a DID (canonical version).
+/// WebAuthn registration challenge for a DID. Superseded by
+/// [`TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2`], whose response also carries
+/// the VTA's attestation conveyance preference; still served, with no
+/// `attestation` in its response (the 0.1 response schema has no member for
+/// it). Payload:
+/// [`crate::protocols::did_management::passkey_vms::EnrollPasskeyChallengeBody`].
+/// Auth: Admin role on the DID's context.
+#[allow(deprecated)] // superseded by 0.2, and still served for wallets not yet moved
+pub const TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1: &str =
+    <vti_specs::vta::passkey_vms::enroll_challenge::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/passkey-vms/enroll-challenge/0.2` — request a fresh
+/// WebAuthn registration challenge for a DID (canonical version). The
+/// request is 0.1's; the response adds `attestation`, the conveyance the
+/// wallet passes to `navigator.credentials.create` (`extends: "0.1"`).
 /// Payload:
 /// [`crate::protocols::did_management::passkey_vms::EnrollPasskeyChallengeBody`].
 /// Auth: Admin role on the DID's context.
-pub const TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1: &str =
-    "https://trusttasks.org/spec/vta/passkey-vms/enroll-challenge/0.1";
+pub const TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2: &str =
+    <vti_specs::vta::passkey_vms::enroll_challenge::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/vta/passkey-vms/enroll-submit/0.2` — finalise enrolment with
 /// the browser-supplied attestation bundle (canonical version).
@@ -3602,6 +3612,7 @@ pub const ALL_URIS: &[&str] = &[
     // Passkey-VMs slice (feature-gated: webvh + didcomm). Dual-accept
     // canonical 0.1 + retained pre-spec 1.0.
     TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1,
+    TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2,
     TASK_PASSKEY_VMS_ENROLL_SUBMIT_0_2,
     TASK_PASSKEY_VMS_LIST_0_1,
     TASK_PASSKEY_VMS_REVOKE_0_1,
