@@ -3,8 +3,9 @@
 **Status:** accepted 2026-12-05. Phase 1 (writer records) and phase 2 (the
 setting, `hcp/context-sources/{set,get}/0.1`, with classification and the
 provider exclusions; the sidecar, the one write path and HCP reads from
-items, `vta-service`'s `operations::hcp_one_store`) are built; phase 3 (the
-migration of `hcp_entries`) is not. It reverses
+items, `vta-service`'s `operations::hcp_one_store`) and phase 3 (the
+migration of `hcp_entries`, `OneStore::migrate_legacy`) are built; phase 4
+waits a named release. It reverses
 [hcp.md](hcp.md) decision 24 ("`vta/memory/*` stays beside HCP in V0; a bridge
 is deferred") and settles the item [hcp-plan.md](hcp-plan.md) §8 left open. The
 questions in §10 are still open, except those marked decided.
@@ -439,6 +440,27 @@ Each surface keeps its own gate, and neither widens the other.
     read and written there until phase 3 moves them; an id the one store holds
     or erased is never served from `hcp_entries`, and a hard delete of such an
     id erases both copies.
+18. **The migration** (decided, phase 3). Run at boot and after each changed
+    setting, before items are materialized. With no source set nothing moves
+    and `hcp_entries` keeps serving; the first set moves it. Each entry moves
+    in one batch (item, sidecar, prior versions, `hcpid:`, and a
+    `hcpmig:<entryId>` marker), so a crash re-runs harmlessly; an id with a
+    `hcpmig:` or `hcperased:` marker is never served from `hcp_entries` again,
+    whatever became of it since (a context purge does not bring the old copy
+    back). A withdrawn entry moves as a sidecar holding its content, with no
+    item. An entry whose content has no memory form, or whose key a live item
+    already holds, stays in `hcp_entries` and is served from there, logged.
+    `erased:` markers are copied to `hcperased:`; `hcp_entries` is never
+    written, except that a hard delete of a moved entry erases its old copy
+    too (HCP 5.4.2: every copy), which the rollback in §9 accepts.
+    Concurrency (security review): each entry is re-read and moved under a
+    lock for `hcp_entries` and then the source's namespace lock, always in
+    that order; a revision, withdrawal or hard delete of an `hcp_entries`
+    copy takes the first and re-checks that the entry was neither moved nor
+    erased, so it is either moved with the entry or refused as a stale read.
+    Boot runs the migration before anything is served. A run that leaves
+    nothing to move writes `hcpdone:migration`, and later runs stop there; the run
+    before a set changes the setting does not migrate (the run after does).
 19. **Where an erased entry lived** (decided, security review). The
     hard-delete marker `hcperased:<entryId>` records the source context, the
     item key and the highest item version that held the content (a withdrawn
