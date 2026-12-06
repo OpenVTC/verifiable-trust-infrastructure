@@ -616,6 +616,12 @@ pub const BOOTSTRAP_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"tee:integrity-manifest",
             segments: &[],
         },
+        // The store's on-disk format (`vta_support::store_format`).
+        Family {
+            name: "store_format",
+            head: b"store:format",
+            segments: &[],
+        },
         Family {
             name: "did_log",
             head: b"tee:did_log",

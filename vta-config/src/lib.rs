@@ -1684,7 +1684,7 @@ fn default_hardened_storage_key_salt() -> String {
 /// **Enabling on an existing VTA is handled automatically.** The first boot
 /// after setting this flag converts the existing plaintext rows to the
 /// encrypted format before anything reads them
-/// (`hardened_bootstrap::migrate_store_to_encrypted`). The pass is idempotent
+/// (`hardened_bootstrap::migrate_store`). The pass is idempotent
 /// and crash-safe, so it costs one prefix scan per keyspace on later boots and
 /// an interrupted run is finished by the next one.
 ///

@@ -45,9 +45,10 @@
 //!
 //! Two one-time conversions run automatically at boot, in this order:
 //!
-//! 1. **Store**: rows written before `[hardened] enabled = true` are converted
-//!    to `VAE1` ([`migrate_store_to_encrypted`]). Without this the flag makes
-//!    every pre-existing row unreadable, including the ACL keyspace.
+//! 1. **Store**: rows written before `[hardened] enabled = true`, and rows from
+//!    before key hiding, are moved to encrypted values under hidden keys
+//!    ([`migrate_store`]). Without this the flag makes every pre-existing row
+//!    unreadable, including the ACL keyspace.
 //! 2. **JWT key**: a key held under the retired `bootstrap:hardened:jwt_ciphertext`
 //!    seal is opened, rewritten into the encrypted `KEYS` keyspace, and the two
 //!    legacy rows deleted. The key itself is carried across unchanged, so live
@@ -65,7 +66,7 @@ use zeroize::Zeroizing;
 use crate::store::{KeyspaceHandle, Store};
 
 /// Keyspaces deliberately left **unencrypted** by the storage layer, and so
-/// excluded from [`migrate_store_to_encrypted`].
+/// excluded from [`migrate_store`].
 ///
 /// `bootstrap` is the only one. `server::run` opens it bare (see the
 /// "unencrypted, KMS-protected" call site in `server.rs`) because its contents
@@ -345,75 +346,24 @@ pub async fn load_or_generate_jwt_key(
     Ok(key)
 }
 
-/// Convert any still-plaintext rows in the encrypted keyspaces to the `VAE1`
-/// format, so a VTA that ran before `[hardened] enabled = true` stays readable.
+/// Move the store to its current on-disk form — encrypted values and hidden
+/// keys — and turn key hiding on for every encrypted handle opened from
+/// `store` afterwards ([`vta_support::store_format::migrate`]).
 ///
-/// # Why this has to exist
+/// Rows written before `[hardened] enabled = true` (plaintext) and rows from
+/// before key hiding (`VAE1` under a clear key) are both moved; rows already
+/// moved are left alone, so the steady-state cost on every later boot is one
+/// scan per keyspace and zero writes. Each row moves in one batch with the
+/// deletion of its old form, so an interrupted run leaves no row in two
+/// forms and the next boot completes it. `bootstrap` is never moved (see
+/// [`MIGRATION_EXCLUDED_KEYSPACES`]).
 ///
-/// The store is deliberately **fail-closed**: `KeyspaceHandle`'s decrypt path
-/// has no lenient "maybe it's plaintext" fallback, because that would reopen
-/// the cut-and-paste downgrade hole the `VAE1` AAD binding closes. The
-/// consequence is that flipping `hardened.enabled` on a VTA that already has
-/// data makes *every* pre-existing row fail to read — including the ACL
-/// keyspace, which locks the operator out of their own VTA. The data is intact
-/// but unreachable through the only handle the daemon will open.
-///
-/// So the flag cannot be a pure config change; something has to convert the
-/// existing rows. This runs that conversion at boot, before `server::run` opens
-/// anything, mirroring what `vtc-service` already does for its own at-rest
-/// encryption.
-///
-/// # Properties
-///
-/// - **Idempotent.** `migrate_to_encrypted` skips rows already in `VAE1`
-///   format, so the steady-state cost on every subsequent boot is one prefix
-///   scan per keyspace and zero writes.
-/// - **Crash-safe.** An interrupted run leaves a mix of encrypted and plaintext
-///   rows, which the next boot completes. There is no half-converted state that
-///   needs manual repair.
-/// - **Bare handles only.** Each keyspace is opened without encryption, which
-///   is what `migrate_to_encrypted` requires — it reads raw bytes, decides per
-///   row, and writes back through an encrypted handle.
-/// - **Skips `bootstrap`**, for the reason on [`MIGRATION_EXCLUDED_KEYSPACES`].
-///
-/// Returns the total number of rows converted (0 on a fresh install, and on
-/// every boot after the first migrating one).
-pub async fn migrate_store_to_encrypted(
+/// Returns the total number of rows moved.
+pub async fn migrate_store(
     store: &Store,
     key: [u8; 32],
 ) -> Result<usize, vti_common::error::AppError> {
-    let mut total = 0usize;
-
-    for name in vta_keyspaces::ALL {
-        if MIGRATION_EXCLUDED_KEYSPACES.contains(name) {
-            continue;
-        }
-        // Bare handle: migrate_to_encrypted refuses an already-encrypted one,
-        // and needs raw reads to tell converted rows from legacy ones.
-        let bare = store.keyspace(name)?;
-        let migrated = bare.migrate_to_encrypted(key).await?;
-        if migrated > 0 {
-            tracing::info!(
-                keyspace = %name,
-                rows = migrated,
-                "hardened: converted plaintext rows to encrypted storage"
-            );
-            total += migrated;
-        }
-    }
-
-    if total > 0 {
-        // The conversion is the only thing standing between this boot and an
-        // unreadable store; make it durable before anything else runs.
-        store.persist().await?;
-        tracing::warn!(
-            rows = total,
-            "hardened: migrated a pre-existing plaintext store to encrypted at rest — \
-             this is a one-time conversion; take a backup if you have not already"
-        );
-    }
-
-    Ok(total)
+    vta_support::store_format::migrate(store, key).await
 }
 
 /// Transient secrets derived from the master seed during hardened-mode daemon
@@ -470,8 +420,8 @@ pub async fn load_boot_secrets(
     // seed is zeroized here when Zeroizing<Vec<u8>> drops.
     drop(seed);
 
-    // Step 2 — before any encrypted read.
-    migrate_store_to_encrypted(store, storage_key)
+    // Step 2 — before any encrypted read. Turns key hiding on for `store`.
+    migrate_store(store, storage_key)
         .await
         .map_err(|e| format!("hardened: store migration failed: {e}"))?;
 
@@ -867,7 +817,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // migrate_store_to_encrypted — the flip-the-flag-on-an-existing-VTA path.
+    // migrate_store — the flip-the-flag-on-an-existing-VTA path.
     // -----------------------------------------------------------------------
 
     /// The core guarantee: rows written before hardened mode was enabled stay
@@ -896,14 +846,18 @@ mod tests {
              encrypted handle — that would be the downgrade hole"
         );
 
-        let migrated = migrate_store_to_encrypted(&store, key)
-            .await
-            .expect("migration");
+        let migrated = migrate_store(&store, key).await.expect("migration");
         assert!(
             migrated >= 1,
             "expected at least the ACL row, got {migrated}"
         );
 
+        // A handle opened after the migration hides its keys.
+        let enc_acl = store
+            .keyspace(crate::keyspaces::ACL)
+            .expect("acl")
+            .with_encryption(key);
+        assert!(enc_acl.hides_keys());
         let value = enc_acl
             .get_raw("acl:did:key:zLegacy")
             .await
@@ -926,13 +880,9 @@ mod tests {
             .await
             .expect("seed row");
 
-        let first = migrate_store_to_encrypted(&store, key)
-            .await
-            .expect("first");
+        let first = migrate_store(&store, key).await.expect("first");
         assert!(first >= 1);
-        let second = migrate_store_to_encrypted(&store, key)
-            .await
-            .expect("second");
+        let second = migrate_store(&store, key).await.expect("second");
         assert_eq!(second, 0, "already-encrypted rows must be skipped");
 
         let value = store
@@ -955,7 +905,7 @@ mod tests {
     async fn migration_leaves_bootstrap_keyspace_bare() {
         let (store, _dir) = temp_bootstrap_ks();
         let storage_key = [0x93u8; 32];
-        let (keys_ks, bs_ks) = jwt_handles(&store, storage_key);
+        let (_, bs_ks) = jwt_handles(&store, storage_key);
 
         // A parent-readable row, and a legacy sealed JWT row.
         bs_ks
@@ -971,9 +921,8 @@ mod tests {
             .await
             .expect("write legacy ciphertext");
 
-        migrate_store_to_encrypted(&store, storage_key)
-            .await
-            .expect("migration");
+        migrate_store(&store, storage_key).await.expect("migration");
+        let (keys_ks, bs_ks) = jwt_handles(&store, storage_key);
 
         // Still plaintext for a reader with no storage key.
         assert_eq!(

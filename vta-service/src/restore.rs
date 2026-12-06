@@ -65,6 +65,11 @@ pub async fn apply_pending_restore(
     seed: &[u8],
     config: &mut AppConfig,
 ) -> Result<Option<RestoreProvenance>, AppError> {
+    // The stage was written by a server reading the store's current form:
+    // read it, and restore into it, in that form (hidden keys once moved).
+    if storage_key.is_some() {
+        vta_support::store_format::apply(store).await?;
+    }
     let target = BackupTarget {
         store,
         storage_key,

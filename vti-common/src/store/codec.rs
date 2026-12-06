@@ -20,16 +20,32 @@ use crate::error::AppError;
 #[cfg(feature = "encryption")]
 use std::sync::Arc;
 
+/// A handle's keys, behind one pointer.
+///
+/// One `Arc`, not two `Option<Arc>` fields, on purpose: every keyspace handle
+/// carries a `Codec`, application state holds dozens of handles, and a debug
+/// build keeps many copies of that state live across the nested futures of a
+/// dispatch. A word more per handle measured as ~47 KiB more stack on the
+/// deepest Trust Task test, enough to overflow a 2 MiB test thread on Linux.
+#[cfg(feature = "encryption")]
+struct CodecKeys {
+    enc_key: zeroize::Zeroizing<[u8; 32]>,
+    /// Set only with a layout: hiding is on.
+    k_idx: Option<Arc<KeyIndexKey>>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Codec {
     #[cfg(feature = "encryption")]
     name: Arc<str>,
     #[cfg(feature = "encryption")]
-    enc_key: Option<Arc<zeroize::Zeroizing<[u8; 32]>>>,
+    keys: Option<Arc<CodecKeys>>,
     layout: Option<&'static KeyspaceLayout>,
-    /// Set only together with `enc_key` and `layout`: hiding is on.
+    /// The store hides keys ([`super::Store::enable_key_hiding`]): hiding
+    /// turns on when this handle is given its encryption key, under the
+    /// key-index key derived from it.
     #[cfg(feature = "encryption")]
-    k_idx: Option<Arc<KeyIndexKey>>,
+    pending_hiding: bool,
 }
 
 impl Codec {
@@ -43,14 +59,58 @@ impl Codec {
     }
 
     #[cfg(feature = "encryption")]
+    fn enc_key(&self) -> Option<&[u8; 32]> {
+        self.keys.as_deref().map(|k| &*k.enc_key)
+    }
+
+    #[cfg(feature = "encryption")]
+    fn k_idx(&self) -> Option<&KeyIndexKey> {
+        self.keys.as_deref().and_then(|k| k.k_idx.as_deref())
+    }
+
+    #[cfg(feature = "encryption")]
     pub(crate) fn set_encryption(&mut self, key: [u8; 32]) {
-        self.enc_key = Some(Arc::new(zeroize::Zeroizing::new(key)));
+        let k_idx = (self.pending_hiding && self.layout.is_some())
+            .then(|| Arc::new(KeyIndexKey::derive(&key)));
+        self.pending_hiding = false;
+        self.keys = Some(Arc::new(CodecKeys {
+            enc_key: zeroize::Zeroizing::new(key),
+            k_idx,
+        }));
+    }
+
+    #[cfg(feature = "encryption")]
+    pub(crate) fn set_pending_hiding(&mut self) {
+        self.pending_hiding = true;
+    }
+
+    /// This codec with encryption only: no hiding, pending or active. The
+    /// form a row had before [`super::LocalKeyspaceHandle::migrate_to_hidden`].
+    #[cfg(feature = "encryption")]
+    pub(crate) fn without_hiding(&self) -> Self {
+        Self {
+            keys: self.keys.as_ref().map(|k| {
+                Arc::new(CodecKeys {
+                    enc_key: k.enc_key.clone(),
+                    k_idx: None,
+                })
+            }),
+            pending_hiding: false,
+            ..self.clone()
+        }
+    }
+
+    /// Tokenise a logical key with no census check: for a migration, which
+    /// must move whatever rows a store already holds.
+    #[cfg(feature = "encryption")]
+    pub(crate) fn disk_key_unchecked(&self, key: &[u8]) -> Result<Vec<u8>, AppError> {
+        self.disk_after(key)
     }
 
     pub(crate) fn is_encrypted(&self) -> bool {
         #[cfg(feature = "encryption")]
         {
-            self.enc_key.is_some()
+            self.keys.is_some()
         }
         #[cfg(not(feature = "encryption"))]
         {
@@ -70,13 +130,16 @@ impl Codec {
 
     #[cfg(feature = "encryption")]
     pub(crate) fn set_key_hiding(&mut self, k_idx: Arc<KeyIndexKey>) -> Result<(), AppError> {
-        if self.enc_key.is_none() || self.layout.is_none() {
+        let (Some(keys), Some(_)) = (&self.keys, self.layout) else {
             return Err(AppError::Internal(format!(
                 "keyspace `{}`: key hiding needs an encryption key and a declared layout",
                 self.name
             )));
-        }
-        self.k_idx = Some(k_idx);
+        };
+        self.keys = Some(Arc::new(CodecKeys {
+            enc_key: keys.enc_key.clone(),
+            k_idx: Some(k_idx),
+        }));
         Ok(())
     }
 
@@ -84,7 +147,7 @@ impl Codec {
     pub(crate) fn hides_keys(&self) -> bool {
         #[cfg(feature = "encryption")]
         {
-            self.k_idx.is_some()
+            self.k_idx().is_some()
         }
         #[cfg(not(feature = "encryption"))]
         {
@@ -118,7 +181,7 @@ impl Codec {
     pub(crate) fn disk_key(&self, key: &[u8]) -> Result<Vec<u8>, AppError> {
         self.census_key(key);
         #[cfg(feature = "encryption")]
-        if let (Some(k_idx), Some(layout)) = (&self.k_idx, self.layout) {
+        if let (Some(k_idx), Some(layout)) = (self.k_idx(), self.layout) {
             let disk = key_layout::tokenise_key(k_idx, layout, key);
             super::check_key(&disk)?;
             return Ok(disk);
@@ -131,7 +194,7 @@ impl Codec {
     /// by a family's own key function.
     pub(crate) fn disk_after(&self, key: &[u8]) -> Result<Vec<u8>, AppError> {
         #[cfg(feature = "encryption")]
-        if let (Some(k_idx), Some(layout)) = (&self.k_idx, self.layout) {
+        if let (Some(k_idx), Some(layout)) = (self.k_idx(), self.layout) {
             let disk = key_layout::tokenise_key(k_idx, layout, key);
             super::check_key(&disk)?;
             return Ok(disk);
@@ -142,7 +205,7 @@ impl Codec {
     /// The on-disk prefix for a logical scan prefix.
     pub(crate) fn disk_prefix(&self, prefix: &[u8]) -> Result<Vec<u8>, AppError> {
         #[cfg(feature = "encryption")]
-        if let (Some(k_idx), Some(layout)) = (&self.k_idx, self.layout) {
+        if let (Some(k_idx), Some(layout)) = (self.k_idx(), self.layout) {
             return key_layout::tokenise_prefix(k_idx, layout, prefix)
                 .map_err(|e| AppError::Internal(e.to_string()));
         }
@@ -166,8 +229,8 @@ impl Codec {
         value: Vec<u8>,
     ) -> Result<Vec<u8>, AppError> {
         #[cfg(feature = "encryption")]
-        if let Some(enc_key) = &self.enc_key {
-            return if self.k_idx.is_some() {
+        if let Some(enc_key) = self.enc_key() {
+            return if self.k_idx().is_some() {
                 super::encryption::encrypt_value_v2(enc_key, &self.name, disk_key, key, &value)
             } else {
                 super::encryption::encrypt_value(enc_key, &self.name, disk_key, &value)
@@ -184,8 +247,8 @@ impl Codec {
         bytes: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>), AppError> {
         #[cfg(feature = "encryption")]
-        if let Some(enc_key) = &self.enc_key {
-            if self.k_idx.is_some() {
+        if let Some(enc_key) = self.enc_key() {
+            if self.k_idx().is_some() {
                 return super::encryption::decrypt_value_v2(enc_key, &self.name, disk_key, bytes);
             }
             let value =
