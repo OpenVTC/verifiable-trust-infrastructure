@@ -270,6 +270,16 @@ pub async fn open_credential(
         )));
     }
 
+    // `verify_proof_with_public_key` builds its own verify options, so the
+    // accepted cryptosuites are checked here, before it.
+    if !vti_common::auth::data_integrity_suites::is_accepted(&proof.cryptosuite) {
+        tracing::warn!(cryptosuite = %proof.cryptosuite,
+            "room credential proof uses a cryptosuite this verifier does not accept");
+        return Err(AppError::Validation(format!(
+            "{what} could not be verified"
+        )));
+    }
+
     let key = keys
         .public_key(&proof.verification_method, ProofPurpose::AssertionMethod)
         .await
@@ -345,7 +355,7 @@ pub async fn verify_room_signed(
         .verify_with_public_key(
             &unsigned,
             &key,
-            affinidi_data_integrity::VerifyOptions::new(),
+            vti_common::auth::data_integrity_suites::verify_options(),
         )
         .map_err(|_| refuse("signature does not verify"))?;
     Ok(())
@@ -773,6 +783,48 @@ mod signed {
             vta_sdk::did_key::decode_ed25519_public_key_multibase(multibase)
                 .map(|k| k.to_vec())
                 .map_err(|e| AppError::NotFound(format!("decode {did}: {e}")))
+        }
+    }
+
+    /// A room-signed document with a valid `eddsa-rdfc-2022` proof does not verify; the
+    /// same document with an `eddsa-jcs-2022` proof does.
+    #[tokio::test]
+    async fn a_room_signed_document_verifies_only_in_an_accepted_cryptosuite() {
+        use affinidi_data_integrity::{
+            DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite,
+        };
+        use affinidi_tdk::secrets_resolver::secrets::Secret;
+        const VC_V2: &str = "https://www.w3.org/ns/credentials/v2";
+        const VC_EXAMPLES: &str = "https://www.w3.org/ns/credentials/examples/v2";
+
+        let probe = Secret::generate_ed25519(None, Some(&[0x39; 32]));
+        let mb = probe.get_public_keymultibase().expect("multibase");
+        let room_id = format!("did:key:{mb}");
+        let secret = Secret::generate_ed25519(Some(&format!("{room_id}#{mb}")), Some(&[0x39; 32]));
+        let doc = serde_json::json!({
+            "@context": [VC_V2, VC_EXAMPLES],
+            "type": ["RevocationList"],
+            "issuer": room_id,
+            "sequence": 1,
+        });
+        for (suite, accepted) in [
+            (CryptoSuite::EddsaRdfc2022, false),
+            (CryptoSuite::EddsaJcs2022, true),
+        ] {
+            let proof = DataIntegrityProof::sign(
+                &doc,
+                &secret,
+                SignOptions::new()
+                    .with_cryptosuite(suite)
+                    .with_context(vec![VC_V2.to_string(), VC_EXAMPLES.to_string()])
+                    .with_proof_purpose("assertionMethod"),
+            )
+            .await
+            .expect("sign");
+            let mut signed = doc.clone();
+            signed["proof"] = serde_json::to_value(&proof).unwrap();
+            let r = verify_room_signed(&signed, &room_id, &DidKeyResolver).await;
+            assert_eq!(r.is_ok(), accepted, "{suite}: {r:?}");
         }
     }
 

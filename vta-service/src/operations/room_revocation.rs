@@ -259,7 +259,7 @@ fn signed_by_room(document: &Value, room_id: &str, public_key: &[u8]) -> bool {
         .verify_with_public_key(
             &unsigned,
             public_key,
-            affinidi_data_integrity::VerifyOptions::new(),
+            vta_sdk::data_integrity_suites::verify_options(),
         )
         .is_ok()
 }

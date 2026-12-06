@@ -12,7 +12,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use affinidi_data_integrity::{DataIntegrityProof, SignOptions, VerifyOptions};
+use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
 use affinidi_secrets_resolver::secrets::Secret;
 use affinidi_vc::{CredentialBuilder, SubjectValue, VerifiableCredential};
 use chrono::{DateTime, Duration, Utc};
@@ -227,7 +227,7 @@ pub fn verify_vta_authorization_credential(
         .verify_with_public_key(
             &vc_without_proof,
             issuer_public_key_bytes,
-            VerifyOptions::new(),
+            crate::data_integrity_suites::verify_options(),
         )
         .map_err(|e| ProvisionIntegrationError::BadProof(format!("verify VC: {e}")))?;
 

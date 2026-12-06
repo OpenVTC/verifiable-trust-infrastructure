@@ -9,7 +9,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use affinidi_data_integrity::{DataIntegrityProof, VerifyOptions};
+use affinidi_data_integrity::{DataIntegrityProof, VerifyOptions, crypto_suites::CryptoSuite};
 use chrono::{DateTime, Utc};
 use dtg_credentials::{DTGCredential, DTGCredentialType, digests_match};
 use serde_json::Value;
@@ -17,6 +17,16 @@ use serde_json::Value;
 use crate::did_key::did_of_verification_method;
 use crate::error::{Result, VtnError};
 use crate::vocab::REPUDIATES_V1;
+
+/// The cryptosuites a proof may use: the ones VTI verifies policy for. A proof in any other
+/// suite does not verify. The same list as
+/// `vta_sdk::data_integrity_suites::ACCEPTED_CRYPTOSUITES`, kept here because this crate
+/// depends on `vta-sdk` only with its `client` or `resolve` feature.
+const ACCEPTED_CRYPTOSUITES: &[CryptoSuite] = &[
+    CryptoSuite::EddsaJcs2022,
+    CryptoSuite::EcdsaJcs2019,
+    CryptoSuite::MlDsa44Jcs2024,
+];
 
 /// The proof purpose a credential's proof must carry.
 pub const ASSERTION_METHOD: &str = "assertionMethod";
@@ -107,7 +117,11 @@ async fn verify_proofs(
 ) -> Result<()> {
     for proof in proofs {
         let key = signer_key(proof, expected_signer, purpose, resolver).await?;
-        proof.verify_with_public_key(unsigned, &key, VerifyOptions::new())?;
+        proof.verify_with_public_key(
+            unsigned,
+            &key,
+            VerifyOptions::new().with_allowed_suites(ACCEPTED_CRYPTOSUITES.to_vec()),
+        )?;
     }
     Ok(())
 }
@@ -230,4 +244,15 @@ pub async fn verify_repudiation(
     Err(VtnError::Rejected(
         "repudiation names neither this entry's listing nor its grant".into(),
     ))
+}
+
+#[cfg(all(test, feature = "resolve"))]
+mod tests {
+    #[test]
+    fn accepted_cryptosuites_match_the_sdk() {
+        assert_eq!(
+            super::ACCEPTED_CRYPTOSUITES,
+            vta_sdk::data_integrity_suites::ACCEPTED_CRYPTOSUITES
+        );
+    }
 }

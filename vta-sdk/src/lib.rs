@@ -124,6 +124,14 @@ pub mod context_policy;
 pub mod context_provision;
 pub mod contexts;
 pub mod credentials;
+/// The Data Integrity cryptosuites a VTI verifier accepts.
+#[cfg(any(
+    feature = "proof-verify",
+    feature = "client",
+    feature = "provision-integration",
+    feature = "vp"
+))]
+pub mod data_integrity_suites;
 pub mod did_key;
 /// Forcing a fresh resolution of a DID a verification failed against — see
 /// the module docs.

@@ -64,8 +64,18 @@
 //!   key from a convincingly-wrong one. That is the resolver's job, and it is why the
 //!   parameter exists rather than this module growing an HTTP client it could not use.
 
+use affinidi_data_integrity::crypto_suites::CryptoSuite;
 use chrono::Utc;
 use dtg_credentials::{DTGCredential, DTGCredentialType};
+
+/// The cryptosuites an invitation's proof may use: the ones VTI verifies policy for. The same
+/// list as `vta_sdk::data_integrity_suites::ACCEPTED_CRYPTOSUITES`, kept here because this
+/// crate compiles for the browser without `vta-sdk`.
+const ACCEPTED_CRYPTOSUITES: &[CryptoSuite] = &[
+    CryptoSuite::EddsaJcs2022,
+    CryptoSuite::EcdsaJcs2019,
+    CryptoSuite::MlDsa44Jcs2024,
+];
 
 /// What a verified invitation yields: the id to record as spent, and nothing else worth
 /// carrying. Constructible only by [`verify`], so a caller cannot reach the spending step
@@ -230,6 +240,15 @@ pub fn verify(
             "the invitation says room `{}` issued it but is signed by `{vm_controller}` — a \
              proof that verifies only means somebody signed it, not that the issuer did",
             credential.issuer()
+        ));
+    }
+
+    // `verify_proof_with_public_key` builds its own verify options, so the accepted
+    // cryptosuites are checked here, before it.
+    if !ACCEPTED_CRYPTOSUITES.contains(&proof.cryptosuite) {
+        return Err(format!(
+            "the invitation's proof uses cryptosuite {}, which this verifier does not accept",
+            proof.cryptosuite
         ));
     }
 

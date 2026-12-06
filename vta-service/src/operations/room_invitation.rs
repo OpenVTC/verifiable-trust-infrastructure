@@ -158,6 +158,15 @@ pub async fn verify(
             "the invitation could not be verified".into(),
         ));
     }
+    // `verify_proof_with_public_key` builds its own verify options, so the
+    // accepted cryptosuites are checked here, before it.
+    if !vta_sdk::data_integrity_suites::is_accepted(&proof.cryptosuite) {
+        tracing::warn!(cryptosuite = %proof.cryptosuite,
+            "an invitation's proof uses a cryptosuite this verifier does not accept");
+        return Err(AppError::Validation(
+            "the invitation could not be verified".into(),
+        ));
+    }
     let key = keys
         .public_key(
             &proof.verification_method,

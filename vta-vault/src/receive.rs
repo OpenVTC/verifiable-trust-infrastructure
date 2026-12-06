@@ -364,6 +364,8 @@ pub async fn receive_di_vc(
     // Temporal validity over W3C VC 2.0 `validFrom` / `validUntil`.
     di_temporal_valid(&vc, now)?;
 
+    let format = di_format(&vc)?;
+
     // --- map verified VC → StoredCredential envelope ---
     let types = extract_types(&vc);
     let subject_did = vc
@@ -388,7 +390,7 @@ pub async fn receive_di_vc(
 
     let cred = StoredCredential {
         id: id.to_string(),
-        format: CredentialFormat::EddsaJcs2022,
+        format,
         types,
         schema_id: None,
         community_did: None,
@@ -411,6 +413,32 @@ pub async fn receive_di_vc(
 
     storage::put(vault, &cred).await?;
     Ok(cred)
+}
+
+/// The format a verified Data-Integrity VC is stored under, read from the
+/// cryptosuites of its proofs (every one of which has verified):
+/// [`CredentialFormat::EddsaJcs2022`] when one of them is `eddsa-jcs-2022`,
+/// otherwise the first proof's suite name.
+fn di_format(vc: &Value) -> Result<CredentialFormat, AppError> {
+    use affinidi_data_integrity::crypto_suites::CryptoSuite;
+
+    let proofs = vc
+        .get("proof")
+        .ok_or_else(|| AppError::Validation("Data-Integrity credential has no `proof`".into()))
+        .and_then(|p| {
+            vta_sdk::trust_task_proof::proof_set(p)
+                .map_err(|e| AppError::Validation(format!("unreadable Data-Integrity proof: {e}")))
+        })?;
+    if proofs
+        .iter()
+        .any(|p| p.cryptosuite == CryptoSuite::EddsaJcs2022)
+    {
+        return Ok(CredentialFormat::EddsaJcs2022);
+    }
+    proofs
+        .first()
+        .map(|p| CredentialFormat::Other(p.cryptosuite.to_string()))
+        .ok_or_else(|| AppError::Validation("Data-Integrity credential has no proof".into()))
 }
 
 /// Receive an ISO/IEC 18013-5 **mdoc** into the vault: verify, map, and store.
@@ -1331,6 +1359,75 @@ mod tests {
             )
             .await
             .is_err()
+        );
+    }
+
+    /// A valid `eddsa-rdfc-2022` proof does not verify on receive, and nothing
+    /// is stored; the same credential with an `eddsa-jcs-2022` proof is.
+    #[tokio::test]
+    async fn di_vc_with_an_rdfc_proof_is_refused() {
+        let (_dir, _store, vault) = fresh_vault();
+        let (ed, _) = hybrid_issuer_keys();
+        let contexts = vec![
+            "https://www.w3.org/ns/credentials/v2".to_string(),
+            "https://www.w3.org/ns/credentials/examples/v2".to_string(),
+        ];
+        let mut vc = di_vc_doc(None);
+        vc["@context"] = json!(contexts);
+        for (id, suite, accepted) in [
+            ("c1", Suite::EddsaRdfc2022, false),
+            ("c2", Suite::EddsaJcs2022, true),
+        ] {
+            let proof = DiProof::sign(
+                &vc,
+                &ed,
+                SignOptions::new()
+                    .with_proof_purpose("assertionMethod")
+                    .with_cryptosuite(suite)
+                    .with_context(contexts.clone()),
+            )
+            .await
+            .unwrap();
+            let mut signed = vc.clone();
+            signed["proof"] = serde_json::to_value(&proof).unwrap();
+            let r = receive_di_vc(
+                &vault,
+                id,
+                &serde_json::to_vec(&signed).unwrap(),
+                &FixedKeys::of(&[&ed]),
+                None,
+                Utc::now(),
+            )
+            .await;
+            assert_eq!(r.is_ok(), accepted, "{suite}: {r:?}");
+            assert_eq!(
+                crate::storage::get(&vault, id).await.unwrap().is_some(),
+                accepted
+            );
+        }
+    }
+
+    /// The stored format follows the proof's cryptosuite: a credential whose
+    /// one proof is `mldsa44-jcs-2024` is not recorded as `eddsa-jcs-2022`.
+    #[tokio::test]
+    async fn di_vc_format_follows_the_proof_suite() {
+        let (_dir, _store, vault) = fresh_vault();
+        let (_, pq) = hybrid_issuer_keys();
+        let mut vc = di_vc_doc(None);
+        vc["proof"] = proof_set_over(&vc, &[&pq]).await[0].clone();
+        let cred = receive_di_vc(
+            &vault,
+            "c1",
+            &serde_json::to_vec(&vc).unwrap(),
+            &FixedKeys::of(&[&pq]),
+            None,
+            Utc::now(),
+        )
+        .await
+        .expect("an ML-DSA-44 proof verifies");
+        assert_eq!(
+            cred.format,
+            CredentialFormat::Other("mldsa44-jcs-2024".into())
         );
     }
 

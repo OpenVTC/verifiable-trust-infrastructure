@@ -84,6 +84,45 @@ mod tests {
         json!({ "type": ["VerifiableCredential"], "credentialSubject": { "id": "did:example:s" } })
     }
 
+    /// `verify_issued` — the invitation, recognition and join-criterion
+    /// reading — refuses a valid `eddsa-rdfc-2022` proof, and accepts the same
+    /// credential with an `eddsa-jcs-2022` proof.
+    #[tokio::test]
+    async fn verify_issued_accepts_only_accepted_cryptosuites() {
+        use affinidi_data_integrity::crypto_suites::CryptoSuite;
+        const VC_V2: &str = "https://www.w3.org/ns/credentials/v2";
+        const VC_EXAMPLES: &str = "https://www.w3.org/ns/credentials/examples/v2";
+
+        let (vm, secret) = did_key_signer(0x38);
+        let issuer = vm.split('#').next().unwrap().to_string();
+        let vc = json!({
+            "@context": [VC_V2, VC_EXAMPLES],
+            "type": ["VerifiableCredential"],
+            "issuer": issuer,
+            "credentialSubject": { "id": "did:example:s", "role": "member" },
+        });
+        let resolver = DidVmResolver::new(None);
+        for (suite, accepted) in [
+            (CryptoSuite::EddsaRdfc2022, false),
+            (CryptoSuite::EddsaJcs2022, true),
+        ] {
+            let proof = DataIntegrityProof::sign(
+                &vc,
+                &secret,
+                SignOptions::new()
+                    .with_cryptosuite(suite)
+                    .with_context(vec![VC_V2.to_string(), VC_EXAMPLES.to_string()])
+                    .with_proof_purpose("assertionMethod"),
+            )
+            .await
+            .expect("sign");
+            let mut signed = vc.clone();
+            signed["proof"] = serde_json::to_value(&proof).unwrap();
+            let r = verify_issued(&signed, &issuer, &resolver).await;
+            assert_eq!(r.is_ok(), accepted, "{suite}: {r:?}");
+        }
+    }
+
     /// did:key's one key is authorised for both purposes, as did:key defines.
     #[tokio::test]
     async fn a_did_key_proof_verifies_for_both_purposes() {
