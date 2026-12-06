@@ -25,6 +25,9 @@ pub mod external;
 pub mod findtime;
 /// The person's HCP Management Client (`hcp/management-client/*`).
 pub mod hcp;
+/// The person's governance of their HCP context (`hcp/*` grants, audit,
+/// directives, rules, entries, export/import, context sources).
+pub mod hcp_governance;
 pub mod keys;
 pub mod memory;
 pub mod memory_history;

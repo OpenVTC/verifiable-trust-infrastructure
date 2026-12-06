@@ -516,6 +516,126 @@ mod tests {
         Cli::try_parse_from(args).expect("should parse")
     }
 
+    /// Every `pnm hcp` governance command parses, `--json` included, and
+    /// the context-sources flags hold together.
+    #[test]
+    fn hcp_governance_commands_parse() {
+        for args in [
+            &[
+                "pnm", "hcp", "grants", "list", "--status", "revoked", "--json",
+            ][..],
+            &["pnm", "hcp", "grants", "revoke", "urn:uuid:g"],
+            &[
+                "pnm",
+                "hcp",
+                "audit",
+                "--client",
+                "did:example:c",
+                "--event-type",
+                "context.read",
+            ],
+            &["pnm", "hcp", "disclosures", "--limit", "10"],
+            &["pnm", "hcp", "directives", "list"],
+            &["pnm", "hcp", "directives", "remove", "urn:uuid:d"],
+            &[
+                "pnm",
+                "hcp",
+                "rules",
+                "set",
+                "--operator",
+                "example.org",
+                "--category",
+                "health_context",
+            ],
+            &["pnm", "hcp", "rules", "list"],
+            &["pnm", "hcp", "rules", "remove", "urn:uuid:r"],
+            &["pnm", "hcp", "entries", "hard-delete", "urn:uuid:e"],
+            &[
+                "pnm",
+                "hcp",
+                "entries",
+                "confirm",
+                "urn:uuid:e",
+                "--version",
+                "2",
+                "--reject",
+            ],
+            &[
+                "pnm",
+                "hcp",
+                "entries",
+                "set-categories",
+                "urn:uuid:e",
+                "--version",
+                "2",
+                "--category",
+                "a",
+            ],
+            &[
+                "pnm",
+                "hcp",
+                "entries",
+                "restrict-purposes",
+                "urn:uuid:e",
+                "--version",
+                "2",
+            ],
+            &["pnm", "hcp", "export", "--out", "x.json", "--include-audit"],
+            &[
+                "pnm",
+                "hcp",
+                "import",
+                "--file",
+                "x.json",
+                "--dry-run",
+                "--chunked",
+            ],
+            &["pnm", "hcp", "context-sources", "get"],
+            &[
+                "pnm",
+                "hcp",
+                "context-sources",
+                "set",
+                "--context",
+                "c",
+                "--default-category",
+                "general_preferences",
+                "--map",
+                "health/=health_context",
+            ],
+            &["pnm", "hcp", "context-sources", "set", "--clear"],
+        ] {
+            Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        }
+        for bad in [
+            &["pnm", "hcp", "context-sources", "set"][..],
+            &[
+                "pnm",
+                "hcp",
+                "context-sources",
+                "set",
+                "--clear",
+                "--context",
+                "c",
+            ],
+            &[
+                "pnm",
+                "hcp",
+                "entries",
+                "set-categories",
+                "urn:uuid:e",
+                "--version",
+                "2",
+            ],
+            &["pnm", "hcp", "grants", "list", "--status", "lapsed"],
+        ] {
+            assert!(
+                Cli::try_parse_from(bad).is_err(),
+                "{bad:?} should not parse"
+            );
+        }
+    }
+
     /// Every `pnm` command an operator-facing error or help string tells the
     /// operator to run must parse: a remediation that is itself a parse error
     /// is worse than none (root CLAUDE.md, "Operator errors should suggest the
