@@ -1049,3 +1049,230 @@ async fn an_unbounded_wait_does_not_panic() {
     let status = c.wait_for_grant(&handle, Duration::MAX).await.unwrap();
     assert!(matches!(status, GrantStatus::Granted(_)), "{status:?}");
 }
+
+// ─── Cases settled by the vta-agent-memory HCP client ─────────────────────
+//
+// Ported from the grant, notice and `read-own`/`relinquish` cases Brendan A.
+// Miller and Alberto Leon wrote against a fake VTA in vta-agent-memory
+// (`tests/hcp_a9.rs` and `tests/hcp_v1.rs` on its `integration/agent-connect`
+// branch, 78dfc30; archived at the tag
+// `archive/agent-connect-with-hcp-2026-12-06` on bmiller59/vta-agent-memory).
+// Each test names the case it came from.
+
+fn granted_until(vta: &str, expires_at: &str, token_expires_at: &str) -> Value {
+    let mut r = granted(vta);
+    r["payload"]["grant"]["expiresAt"] = json!(expires_at);
+    r["payload"]["tokenExpiresAt"] = json!(token_expires_at);
+    r
+}
+
+fn ended_by(status: &Option<GrantStatus>) -> Option<EndReason> {
+    match status {
+        Some(GrantStatus::Ended { reason, .. }) => Some(reason.clone()),
+        _ => None,
+    }
+}
+
+/// From `a_grant_answer_after_its_revocation_notice_is_refused_and_its_token_not_used`.
+#[tokio::test]
+async fn a_grant_answer_after_its_revocation_notice_is_refused() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    vta.script([held(&v, 1)]);
+    let c = client(&vta);
+    let handle = c
+        .request_access(request())
+        .await
+        .unwrap()
+        .handle()
+        .to_string();
+
+    // The person approves and revokes before the resubmission is answered.
+    let notice = notice(
+        &vta,
+        &c,
+        "urn:uuid:7a1b2c3d-0000-4000-8000-000000000001",
+        &vta.key,
+    )
+    .await;
+    c.handle_inbound(notice).await;
+    c.ready_now(&handle).await;
+    vta.script([granted(&v)]);
+
+    let err = c.access_status(&handle).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            HcpError::GrantEnded {
+                reason: EndReason::Revoked,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(ended_by(&c.status(&handle).await), Some(EndReason::Revoked));
+    let err = c.query(&handle, query_args()).await.unwrap_err();
+    assert!(matches!(err, HcpError::GrantEnded { .. }), "{err:?}");
+    assert_eq!(
+        vta.sent().len(),
+        2,
+        "the revoked grant's token was never sent"
+    );
+}
+
+/// From `a_token_past_its_token_expires_at_is_not_presented_the_host_resubmits_for_a_fresh_one`.
+#[tokio::test]
+async fn a_token_past_its_token_expires_at_is_not_presented() {
+    let vta = FakeVta::new();
+    vta.script([granted_until(
+        &vta.did,
+        "2099-01-01T00:00:00Z",
+        "2000-01-01T00:00:00Z",
+    )]);
+    let c = client(&vta);
+    let handle = granted_handle(&c).await;
+    let err = c.query(&handle, query_args()).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            HcpError::GrantEnded {
+                reason: EndReason::Expired,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(vta.sent().len(), 1, "nothing was sent under the dead token");
+}
+
+/// From `a_grant_is_not_used_at_its_expires_at_d42`.
+#[tokio::test]
+async fn a_grant_is_not_used_at_its_expires_at() {
+    let vta = FakeVta::new();
+    vta.script([granted_until(
+        &vta.did,
+        "2000-01-01T00:00:00Z",
+        "2099-01-01T00:00:00Z",
+    )]);
+    let c = client(&vta);
+    let handle = granted_handle(&c).await;
+    let err = c.query(&handle, query_args()).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            HcpError::GrantEnded {
+                reason: EndReason::Expired,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(vta.sent().len(), 1);
+}
+
+/// From `a_revoked_grants_token_is_hcp_invalid_token_and_the_client_forgets_the_grant_at_once`.
+#[tokio::test]
+async fn an_invalid_token_answer_forgets_the_grant_at_once() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    vta.script([
+        granted(&v),
+        refused(&v, "hcp:invalidToken", "no such token"),
+    ]);
+    let (c, events) = observed(&vta);
+    let handle = granted_handle(&c).await;
+    let err = c.query(&handle, query_args()).await.unwrap_err();
+    assert!(matches!(err, HcpError::Refused { .. }), "{err:?}");
+    assert!(!err.to_string().contains(TOKEN));
+    assert!(
+        matches!(ended_by(&c.status(&handle).await), Some(EndReason::TokenRefused { code }) if code == "hcp:invalidToken")
+    );
+    let err = c.query(&handle, query_args()).await.unwrap_err();
+    assert!(matches!(err, HcpError::GrantEnded { .. }), "{err:?}");
+    assert_eq!(vta.sent().len(), 2, "the forgotten token is not sent again");
+    assert!(events.events().iter().any(|e| matches!(
+        e,
+        HcpEvent::Ended {
+            reason: EndReason::TokenRefused { .. },
+            ..
+        }
+    )));
+}
+
+/// From `refused_a_purpose_the_grant_does_not_cover_is_permission_denied_the_grant_is_kept`.
+#[tokio::test]
+async fn a_refused_purpose_keeps_the_grant() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    vta.script([
+        granted(&v),
+        refused(&v, "permissionDenied", "not for that purpose"),
+        query_answer(&v),
+    ]);
+    let c = client(&vta);
+    let handle = granted_handle(&c).await;
+    let err = c.query(&handle, query_args()).await.unwrap_err();
+    assert!(matches!(err, HcpError::Refused { .. }), "{err:?}");
+    assert!(matches!(
+        c.status(&handle).await,
+        Some(GrantStatus::Granted(_))
+    ));
+    c.query(&handle, query_args()).await.unwrap();
+}
+
+/// From `read_own_of_a_revoked_grant_is_invalid_token_and_the_grant_is_forgotten`.
+#[tokio::test]
+async fn read_own_of_a_revoked_grant_forgets_it() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    vta.script([granted(&v), refused(&v, "hcp:invalidToken", "revoked")]);
+    let c = client(&vta);
+    let handle = granted_handle(&c).await;
+    c.read_grant(&handle).await.unwrap_err();
+    assert!(matches!(
+        ended_by(&c.status(&handle).await),
+        Some(EndReason::TokenRefused { .. })
+    ));
+}
+
+/// From `relinquish_ends_the_grant_at_the_vta_forgets_it_here_and_sends_no_notice`.
+#[tokio::test]
+async fn relinquish_ends_the_grant_and_forgets_it() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    vta.script([
+        granted(&v),
+        reply(
+            &v,
+            &format!("{GRANTS_RELINQUISH}#response"),
+            json!({ "grantId": GRANT_ID }),
+        ),
+    ]);
+    let c = client(&vta);
+    let handle = granted_handle(&c).await;
+    c.relinquish(&handle).await.unwrap();
+    assert_eq!(
+        ended_by(&c.status(&handle).await),
+        Some(EndReason::Relinquished)
+    );
+    assert_eq!(vta.sent()[1]["payload"]["grantId"], GRANT_ID);
+    assert!(
+        vta.acks.lock().unwrap().is_empty(),
+        "no notice, no acknowledgement"
+    );
+}
+
+/// From `an_unavailable_relinquish_is_retryable_not_a_refusal_and_keeps_the_grant`.
+#[tokio::test]
+async fn an_unavailable_relinquish_keeps_the_grant() {
+    let vta = FakeVta::new();
+    let v = vta.did.clone();
+    vta.script([granted(&v), refused(&v, "unavailable", "try later")]);
+    let c = client(&vta);
+    let handle = granted_handle(&c).await;
+    c.relinquish(&handle).await.unwrap_err();
+    assert!(matches!(
+        c.status(&handle).await,
+        Some(GrantStatus::Granted(_))
+    ));
+}

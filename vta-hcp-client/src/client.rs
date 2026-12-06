@@ -222,6 +222,9 @@ struct State {
     /// reserved here, under the lock, before its request is sent, so two
     /// calls cannot share one and an ended thread is never used again.
     threads: std::collections::HashSet<String>,
+    /// The grants a verified notice revoked. A grant answer naming one, even
+    /// one that arrives after the notice, is refused and its token never used.
+    revoked: std::collections::HashSet<String>,
 }
 
 /// What the VTA answered.
@@ -648,6 +651,13 @@ impl HcpClient {
             if let Some(slot @ Slot::Granted { .. }) = state.slots.get(handle) {
                 return Ok(describe(handle, slot));
             }
+            // Nor bring an ended handle back.
+            if let Some(Slot::Ended { reason, .. }) = state.slots.get(handle) {
+                return Err(HcpError::GrantEnded {
+                    handle: handle.to_string(),
+                    reason: reason.clone(),
+                });
+            }
             match reply {
                 Reply::Held { retry_after } => {
                     let wait = Duration::from_secs(retry_after.clamp(1, 3600));
@@ -679,6 +689,30 @@ impl HcpClient {
                     };
                     scrub(&mut response, Some(token.expose()));
                     let grant = response.get("grant").cloned().unwrap_or(Value::Null);
+                    if let Some(grant_id) = grant.get("grantId").and_then(Value::as_str)
+                        && state.revoked.contains(grant_id)
+                    {
+                        // A grant answer that lost the race with its revocation:
+                        // the token is dropped (and zeroed) here, never presented.
+                        let reason = EndReason::Revoked;
+                        state.slots.insert(
+                            handle.to_string(),
+                            Slot::Ended {
+                                grant_id: Some(grant_id.to_string()),
+                                reason: reason.clone(),
+                            },
+                        );
+                        drop(state);
+                        self.emit(HcpEvent::Ended {
+                            handle: handle.to_string(),
+                            grant_id: Some(grant_id.to_string()),
+                            reason: reason.clone(),
+                        });
+                        return Err(HcpError::GrantEnded {
+                            handle: handle.to_string(),
+                            reason,
+                        });
+                    }
                     let slot = Slot::Granted {
                         thread,
                         persistent: is_persistent(&response, &grant),
@@ -736,7 +770,41 @@ impl HcpClient {
     /// the renewal's round trip (R1.3).
     async fn grant_token(self: &Arc<Self>, handle: &str) -> Result<Presented, HcpError> {
         let (presented, renew) = {
-            let state = self.state.lock().await;
+            let mut state = self.state.lock().await;
+            // A token past its end is never presented (HCP: a temporary
+            // grant's token is not renewed; no grant is used at its expiresAt).
+            if let Some(Slot::Granted {
+                grant,
+                token_expires_at,
+                persistent,
+                ..
+            }) = state.slots.get(handle)
+                && (passed(grant.get("expiresAt").and_then(Value::as_str))
+                    || (!*persistent && passed(Some(token_expires_at))))
+            {
+                let grant_id = grant
+                    .get("grantId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let reason = EndReason::Expired;
+                state.slots.insert(
+                    handle.to_string(),
+                    Slot::Ended {
+                        grant_id: grant_id.clone(),
+                        reason: reason.clone(),
+                    },
+                );
+                drop(state);
+                self.emit(HcpEvent::Ended {
+                    handle: handle.to_string(),
+                    grant_id,
+                    reason: reason.clone(),
+                });
+                return Err(HcpError::GrantEnded {
+                    handle: handle.to_string(),
+                    reason,
+                });
+            }
             match state.slots.get(handle) {
                 None => return Err(unknown_handle(handle)),
                 Some(Slot::Granted {
@@ -783,6 +851,33 @@ impl HcpClient {
         }
     }
 
+    /// End a granted handle now, dropping (and zeroing) its token, and say so.
+    async fn forget(&self, handle: &str, reason: EndReason) {
+        let grant_id = {
+            let mut state = self.state.lock().await;
+            let Some(Slot::Granted { grant, .. }) = state.slots.get(handle) else {
+                return;
+            };
+            let grant_id = grant
+                .get("grantId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            state.slots.insert(
+                handle.to_string(),
+                Slot::Ended {
+                    grant_id: grant_id.clone(),
+                    reason: reason.clone(),
+                },
+            );
+            grant_id
+        };
+        self.emit(HcpEvent::Ended {
+            handle: handle.to_string(),
+            grant_id,
+            reason,
+        });
+    }
+
     /// Report the directives an answer under a grant carried.
     fn report_directives(&self, handle: &str, grant_id: Option<&str>, payload: &Value) {
         if let Some(directives) = payload.get("directives").and_then(Value::as_array) {
@@ -819,10 +914,11 @@ impl HcpClient {
             .send(QUERY, Value::Object(payload), None, Some(token))
             .await?;
         self.answered(handle, &presented, Operation::Query, reply)
+            .await
     }
 
     /// Turn the reply to a request under a grant into its answer.
-    fn answered(
+    async fn answered(
         &self,
         handle: &str,
         presented: &Presented,
@@ -840,6 +936,10 @@ impl HcpClient {
                 })
             }
             Reply::Refused { code, message } => {
+                if refuses_the_token(&code) {
+                    self.forget(handle, EndReason::TokenRefused { code: code.clone() })
+                        .await;
+                }
                 Err(refusal(operation, &code, &message, Some(token)))
             }
             Reply::Held { .. } => Err(HcpError::UnexpectedReply(format!(
@@ -878,7 +978,7 @@ impl HcpClient {
             });
         }
         let reply = self.send(type_uri, payload, None, Some(token)).await?;
-        self.answered(handle, &presented, operation, reply)
+        self.answered(handle, &presented, operation, reply).await
     }
 
     /// Read one entry under a grant (`hcp/entries/get/0.3`), by `entryId` or
@@ -1172,6 +1272,7 @@ impl HcpClient {
                     }
                 }
                 log.record(notice_id, grant_id);
+                state.revoked.insert(grant_id.to_string());
                 handles.sort();
                 tracing::info!(
                     grant_id,
@@ -1312,6 +1413,19 @@ fn is_persistent(response: &Value, grant: &Value) -> bool {
 
 /// Whether a token expiring at `expires_at` has less than [`RENEW_MARGIN`] left.
 /// An instant that does not parse counts as run out.
+/// Whether a refusal says the token itself is dead: the VTA answers
+/// `hcp:invalidToken` for a token it no longer honours (revoked, expired or
+/// unknown) and `grantRevoked` for a revoked grant. Either ends the grant here.
+fn refuses_the_token(code: &str) -> bool {
+    code.ends_with("invalidToken") || code.ends_with("grantRevoked")
+}
+
+/// Whether an RFC 3339 instant is now or past. Absent or unreadable is not.
+fn passed(at: Option<&str>) -> bool {
+    at.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .is_some_and(|t| t <= chrono::Utc::now())
+}
+
 fn runs_out_soon(expires_at: &str) -> bool {
     chrono::DateTime::parse_from_rfc3339(expires_at)
         .map_or(true, |t| t <= chrono::Utc::now() + RENEW_MARGIN)

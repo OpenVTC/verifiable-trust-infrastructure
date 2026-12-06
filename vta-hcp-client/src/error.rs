@@ -76,6 +76,16 @@ pub enum EndReason {
     Revoked,
     /// This client gave the grant up (`hcp/grants/relinquish`).
     Relinquished,
+    /// The token ran out with no renewal to come (a temporary grant past its
+    /// `tokenExpiresAt`), or the grant passed its `expiresAt`. Nothing more is
+    /// presented under it; ask again for a fresh grant.
+    Expired,
+    /// The VTA no longer honours the token (`hcp:invalidToken` or
+    /// `grantRevoked` on a request under it), so the grant is forgotten at once.
+    TokenRefused {
+        /// The refusal's code.
+        code: String,
+    },
 }
 
 impl fmt::Display for EndReason {
@@ -85,6 +95,8 @@ impl fmt::Display for EndReason {
             Self::RenewalRefused { code } => write!(f, "renewal refused ({code})"),
             Self::Revoked => f.write_str("revoked by the person"),
             Self::Relinquished => f.write_str("relinquished"),
+            Self::Expired => f.write_str("expired"),
+            Self::TokenRefused { code } => write!(f, "token refused ({code})"),
         }
     }
 }
