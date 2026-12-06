@@ -2998,7 +2998,7 @@ impl TspPingSession {
             // of "is this frame the reply to that request", shared with
             // `TspSession::request`. Anything else is someone else's traffic or
             // a leftover: skip it and keep waiting within the caller's budget.
-            let Ok((payload, _sender)) = self
+            let Ok((payload, sender)) = self
                 .identity
                 .hub
                 .atm()
@@ -3020,7 +3020,10 @@ impl TspPingSession {
                 continue; // not a Trust-Task document
             };
 
-            if crate::tsp_demux::correlates(&doc, &id, Some(&nonce)) {
+            // A pong counts only from the VTA it was sent to.
+            if crate::tsp_demux::from_peer(Some(&sender), vta_did)
+                && crate::tsp_demux::correlates(&doc, &id, Some(&nonce))
+            {
                 return Ok(start.elapsed().as_millis());
             }
             tracing::debug!(
@@ -3569,7 +3572,10 @@ impl TspSession {
         use std::time::Instant;
 
         let (request_id, nonce) = crate::tsp_demux::TspDemux::request_keys(document)?;
-        let mut rx = self.demux.register(request_id.clone(), nonce).await;
+        let mut rx = self
+            .demux
+            .register(request_id.clone(), vta_did.to_string(), nonce)
+            .await;
 
         // Registered *before* sending: a reply can land while `send_routed` is
         // still returning, and a waiter registered afterwards would miss it.
@@ -3852,7 +3858,7 @@ impl TspSession {
             //
             // Same defect as affinidi-tdk-rs#800 fixed in the mediator adapter;
             // this is the second path that had it.
-            let payload = match self
+            let (payload, sender) = match self
                 .identity
                 .hub
                 .atm()
@@ -3860,7 +3866,7 @@ impl TspSession {
                 .unpack_message(&self.identity.profile, &frame)
                 .await
             {
-                Ok(InboundTsp::Application { payload, .. }) => payload,
+                Ok(InboundTsp::Application { payload, sender }) => (payload, sender),
                 Ok(InboundTsp::Control {
                     control, sender, ..
                 }) => {
@@ -3901,7 +3907,9 @@ impl TspSession {
                 .map_err(|e| SocketFault::Other(format!("TSP payload was not UTF-8: {e}")))?;
 
             // One correlation rule for every TSP session — see `tsp_demux`.
-            return Ok(match self.demux.route(json).await {
+            // `sender` is the VID the unpack proved: a reply counts only when
+            // it comes from the peer its request was sent to.
+            return Ok(match self.demux.route(json, Some(&sender)).await {
                 crate::tsp_demux::Routed::Delivered => PumpOutcome::Delivered,
                 crate::tsp_demux::Routed::Uncorrelated(doc) => PumpOutcome::Uncorrelated(doc),
             });
