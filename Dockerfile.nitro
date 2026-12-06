@@ -162,6 +162,7 @@ COPY vta-sweepers/ vta-sweepers/
 COPY vta-vault/ vta-vault/
 COPY vta-external/ vta-external/
 COPY vta-hcp/ vta-hcp/
+COPY vta-hcp-client/ vta-hcp-client/
 COPY vta-webvh/ vta-webvh/
 COPY vta-service/ vta-service/
 COPY vta-test-support/ vta-test-support/
