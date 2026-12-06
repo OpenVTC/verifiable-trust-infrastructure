@@ -1581,13 +1581,10 @@ impl VtaMcp {
             Ok(call) => call,
             Err(refused) => return *refused,
         };
-        let args = crate::hcp::QueryArgs {
-            query: p.query,
-            purpose: p.purpose,
-            categories: p.categories,
-            max_entries: p.max_entries,
-            purpose_description: p.purpose_description,
-        };
+        let mut args = crate::hcp::QueryArgs::new(p.query, p.purpose);
+        args.categories = p.categories;
+        args.max_entries = p.max_entries;
+        args.purpose_description = p.purpose_description;
         let result = match self.hcp_client() {
             Ok(hcp) => hcp.query(&p.handle, args).await,
             Err(e) => Err(e),

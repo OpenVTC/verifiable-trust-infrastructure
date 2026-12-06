@@ -49,9 +49,15 @@ hand-written description. What `vta_call` produces for a community
 `hcp_request_access`, `hcp_access_status`, `hcp_query`, `hcp_list_grants`,
 and the context-plane tools `hcp_get_entry`, `hcp_revise_entry`,
 `hcp_withdraw_entry`, `hcp_report_share`, `hcp_read_grant` and
-`hcp_relinquish` (`src/hcp.rs`) are the HCP Context Client: they build, sign and send their own
+`hcp_relinquish` are the HCP Context Client: they build, sign and send their own
 `hcp/*` documents so the access token never leaves this process (HCP 10.5,
-`docs/05-design-notes/hcp.md` §9.4). Rules: never return, log or record the
+`docs/05-design-notes/hcp.md` §9.4). The client itself — token custody,
+transport, holds, renewal, notices — is the published `vta-hcp-client` crate
+(its `CLAUDE.md` has the rules), shared with hosts outside the workspace; a
+fix to any of that goes there, never into a copy here. `src/hcp.rs` is its
+tool side only: each typed answer as the tool's JSON with its `next` step,
+each `HcpError` as a `ToolError` whose kind is kept stable once shipped
+(`library_failures_keep_their_tool_kinds`). Rules: never return, log or record the
 token (`Token` has no printing `Debug`; every reply goes through `scrub`; the
 recorder sees the handle and the question only); gate them with
 `begin_dedicated` (`Guard::decide_dedicated`), never by opening `hcp/*` to

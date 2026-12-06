@@ -34,6 +34,11 @@ hcp-e2e = [
   "dep:ed25519-dalek",
   "dep:x25519-dalek",
   "dep:multibase",
+  "dep:trust-tasks-rs",
+  "dep:uuid",
+  "dep:chrono",
+  "dep:affinidi-did-resolver-cache-sdk",
+  "vta-hcp-client/test-support",
 ]
 
 [dependencies]
@@ -58,15 +63,17 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 clap = { workspace = true, features = ["env"] }
-# The HCP Context Client (`src/hcp.rs`): it builds, signs and sends its own
-# `hcp/*` documents so the access token never leaves this process (HCP 10.5).
-trust-tasks-rs = { workspace = true }
-async-trait = { workspace = true }
-uuid = { workspace = true }
-chrono = { workspace = true }
-zeroize = { workspace = true }
-# Resolves the VTA's DID document, which chooses the HCP client's transport.
-affinidi-did-resolver-cache-sdk = { workspace = true }
+# The HCP Context Client behind the `hcp_*` tools (`src/hcp.rs` is its tool
+# side): it builds, signs and sends its own `hcp/*` documents so the access
+# token never leaves this process (HCP 10.5). Shared with hosts outside the
+# workspace, so it lives in its own crate.
+vta-hcp-client = { path = "../vta-hcp-client", version = "0.1" }
+# Feature `hcp-e2e` only: the end-to-end test builds and signs the person's
+# side of the exchange itself.
+trust-tasks-rs = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+affinidi-did-resolver-cache-sdk = { workspace = true, optional = true }
 # Feature `hcp-e2e` only (see above).
 vta-test-support = { path = "../vta-test-support", version = "0.16", optional = true }
 vta-service = { path = "../vta-service", version = "0.97", optional = true, default-features = false }
