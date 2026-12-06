@@ -26,8 +26,9 @@
 //!     an exact duplicate of an entry held.
 //!   - `rejected`: an `id` held with different content (never overwritten),
 //!     and an entry this provider does not accept (the entry 2.0 schema only,
-//!     so no v1 conversion; `person-declared` only; no evidence or
-//!     relationships, so a content credential is never loaded unverified).
+//!     so no v1 conversion; no relationships; an `issuer-attested` entry only
+//!     when its credential verifies again here, so a content credential is
+//!     never loaded unverified).
 //!     A `reason` never shows what is held under the `id` (HCP 5.5).
 //!   - `imported`: everything else, loaded as exported.
 //!   - `converted` never arises: this provider accepts no v1 entry schema.
