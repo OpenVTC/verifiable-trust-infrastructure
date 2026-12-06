@@ -37,4 +37,16 @@ client.shutdown().await;
 - **Revocation notices** are verified, applied once, acknowledged every time,
   and reported to the observer.
 
+## Origin
+
+This crate started from two HCP clients: the one behind `vta-mcp`'s `hcp_*`
+tools, and the one Brendan A. Miller and Alberto Leon wrote for the
+`vta-agent-memory` Claude Code plugin
+([OpenVTC/vta-agent-memory#72](https://github.com/OpenVTC/vta-agent-memory/pull/72),
+kept at the tag `archive/agent-connect-with-hcp-2026-12-06` on
+`bmiller59/vta-agent-memory`). Their test vectors and live-test findings, which
+settled how grants, holds and notices behave, are coming in as this crate's
+tests, each with a note of where it came from. Commits that draw on their code
+credit them as co-authors.
+
 License: Apache-2.0.

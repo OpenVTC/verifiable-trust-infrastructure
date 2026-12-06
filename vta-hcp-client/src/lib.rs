@@ -7,6 +7,10 @@
 //! (its `hcp_*` tools) and by hosts outside the workspace, such as the
 //! `vta-agent-memory` Claude Code plugin, so each does not keep a copy.
 //!
+//! It started from `vta-mcp`'s HCP client and the one Brendan A. Miller and
+//! Alberto Leon wrote for that plugin (OpenVTC/vta-agent-memory#72); see the
+//! README's "Origin".
+//!
 //! # The token
 //!
 //! An HCP request under a grant carries the client's `accessToken`, a bearer
