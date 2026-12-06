@@ -2478,6 +2478,66 @@ export interface components {
             /** Format: int64 */
             totalEstimate?: number | null;
         };
+        /**
+         * @description What a passkey's registration recorded about its attestation
+         *     ([`vti_passkey::AttestationInfo`]). Data only: it decides nothing.
+         */
+        PasskeyAttestation: {
+            /** @description The authenticator model's AAGUID, when it sent one. */
+            aaguid?: string | null;
+            /** @description SHA-256 of the attestation certificate, hex. */
+            certificateSha256?: string | null;
+            /** @description The FIDO certification status (`FIDO_CERTIFIED_L2`, …). */
+            certificationStatus?: string | null;
+            /**
+             * @description The model's name, from FIDO metadata or the configured root; only when
+             *     verified. Third-party text: display it as text.
+             */
+            description?: string | null;
+            /**
+             * Format: int64
+             * @description When this was evaluated, Unix seconds.
+             */
+            evaluatedAt: number;
+            /** @description The attestation statement format (`packed`, `tpm`, `none`, …). */
+            format: string;
+            /** @description The latest FIDO metadata status report of any kind. */
+            latestStatus?: string | null;
+            /**
+             * Format: int64
+             * @description The serial number of the FIDO metadata BLOB consulted.
+             */
+            mdsSerial?: number | null;
+            reason?: components["schemas"]["PasskeyAttestationReason"] | null;
+            /** @description How far the attestation was verified. */
+            trust: components["schemas"]["PasskeyAttestationTrust"];
+            trustSource?: components["schemas"]["PasskeyAttestationTrustSource"] | null;
+            /** @description The attestation type. */
+            type: components["schemas"]["PasskeyAttestationType"];
+        };
+        /**
+         * @description [`vti_passkey::webauthn::UnverifiedReason`]: why an attestation is
+         *     `unverified` or `untrusted`.
+         * @enum {string}
+         */
+        PasskeyAttestationReason: "noTrustAnchor" | "chainNotTrusted" | "metadataUnavailable" | "unsupportedAlgorithm" | "deprecatedFormat" | "statusCompromised" | "trustNotConfigured" | "nonConformingCertificate" | "unsupportedFormat" | "unknown";
+        /**
+         * @description [`vti_passkey::AttestationTrust`]: `none` (no attestation sent),
+         *     `selfAttested`, `verified`, `unverified`, `untrusted` (revoked or
+         *     compromised), or `unknown` (a value a later release wrote).
+         * @enum {string}
+         */
+        PasskeyAttestationTrust: "none" | "selfAttested" | "verified" | "unverified" | "untrusted" | "unknown";
+        /**
+         * @description Where the root a verified chain reached came from.
+         * @enum {string}
+         */
+        PasskeyAttestationTrustSource: "fidoMds" | "configured" | "unknown";
+        /**
+         * @description The attestation type (WebAuthn L3 §6.5.4).
+         * @enum {string}
+         */
+        PasskeyAttestationType: "none" | "self" | "basicOrAttCa" | "anonCa" | "unknown";
         PasskeyListResponse: {
             /**
              * @description `credentials`, the name `auth/passkey/list/0.1` publishes. It was
@@ -2485,12 +2545,22 @@ export interface components {
              *     not define, so no conforming client could find it.
              */
             credentials: components["schemas"]["RegisteredCredential"][];
+            ext?: components["schemas"]["PasskeyListingExt"] | null;
+        };
+        /** @description `ext` on a passkey listing (`auth/passkey/list`, `auth/passkey/admin-list`). */
+        PasskeyListingExt: {
+            "org.openvtc.webauthn"?: components["schemas"]["PasskeyListingWebauthnExt"] | null;
+        };
+        /** @description `ext["org.openvtc.webauthn"]` on a passkey listing. */
+        PasskeyListingWebauthnExt: {
             /**
-             * @description `ext["org.openvtc.webauthn"].attestation`: what each credential's
-             *     registration recorded about its attestation, keyed by credential id
-             *     (see [`crate::webauthn::attestation_ext`]). Absent when none did.
+             * @description What each listed credential's registration recorded about its
+             *     attestation, keyed by credential id (hex). A credential registered
+             *     before attestation was recorded has no entry.
              */
-            ext?: Record<string, never> | null;
+            attestation?: {
+                [key: string]: components["schemas"]["PasskeyAttestation"];
+            } | null;
         };
         /**
          * @description PATCH response body. Lists which keys took effect immediately,

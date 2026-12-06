@@ -89,7 +89,7 @@ pub struct ListResponse {
     /// registration recorded about its attestation, keyed by credential id
     /// (see [`crate::webauthn::attestation_ext`]). Absent when none did.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = Option<Object>)]
+    #[schema(value_type = Option<crate::passkey_attestation::PasskeyListingExt>)]
     pub ext: Option<Value>,
 }
 

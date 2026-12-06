@@ -40,6 +40,15 @@ Where it shows:
 
 Passkeys registered before this release show no record.
 
+The VTC's screens show it on each passkey: the console's *My passkeys* page
+and a member's *Step-up passkeys* card, and the member portal's *Passkeys*
+card. Each names the device (the `description`, or "Unknown device"), gives
+the trust in words — *Verified* with its FIDO certification level, *Unverified*
+with its reason, *Untrusted* as a warning, *No attestation* neutrally (the usual
+case for phone and password-manager passkeys) — and puts the format, AAGUID and
+the rest under *Attestation details*. A passkey with no record shows *Not
+recorded*. The OpenAPI document describes the record as `PasskeyAttestation`.
+
 ## What is refused
 
 A statement that is **cryptographically invalid or inconsistent** with the

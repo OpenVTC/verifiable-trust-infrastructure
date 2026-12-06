@@ -9,6 +9,8 @@ import { useConfirm } from "@/components/ConfirmDialog";
 import { memberFetch, type MemberPasskey } from "./api";
 import { addPasskey, passkeysSupported } from "./auth";
 import { formatDate } from "@/lib/format";
+import { PasskeyDevice } from "@/components/PasskeyDevice";
+import { readAttestation } from "@/lib/passkey-attestation";
 
 function shortId(id: string): string {
   return id.length > 16 ? `${id.slice(0, 8)}…${id.slice(-6)}` : id;
@@ -93,6 +95,21 @@ export function Passkeys({ canManage }: { canManage: boolean }) {
                   · added {formatDate(p.registeredAt)} ·{" "}
                   <code>{shortId(p.credentialId)}</code>
                 </span>
+                <PasskeyDevice
+                  attestation={readAttestation(p.attestation)}
+                  requirement={
+                    typeof p.meetsRequirement === "boolean"
+                      ? { met: p.meetsRequirement, role: "member" }
+                      : undefined
+                  }
+                  name={p.label || undefined}
+                />
+                {p.meetsRequirement === false && (
+                  <p className="muted">
+                    This community no longer accepts this passkey for signing in. Add one that
+                    meets its requirement, then remove this one.
+                  </p>
+                )}
               </div>
               {canManage && (
                 <button

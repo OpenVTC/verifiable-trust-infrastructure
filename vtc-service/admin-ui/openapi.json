@@ -4388,6 +4388,151 @@
           }
         }
       },
+      "PasskeyAttestation": {
+        "type": "object",
+        "description": "What a passkey's registration recorded about its attestation\n([`vti_passkey::AttestationInfo`]). Data only: it decides nothing.",
+        "required": [
+          "trust",
+          "format",
+          "type",
+          "evaluatedAt"
+        ],
+        "properties": {
+          "aaguid": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The authenticator model's AAGUID, when it sent one."
+          },
+          "certificateSha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "SHA-256 of the attestation certificate, hex."
+          },
+          "certificationStatus": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The FIDO certification status (`FIDO_CERTIFIED_L2`, …)."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The model's name, from FIDO metadata or the configured root; only when\nverified. Third-party text: display it as text."
+          },
+          "evaluatedAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When this was evaluated, Unix seconds.",
+            "minimum": 0
+          },
+          "format": {
+            "type": "string",
+            "description": "The attestation statement format (`packed`, `tpm`, `none`, …)."
+          },
+          "latestStatus": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The latest FIDO metadata status report of any kind."
+          },
+          "mdsSerial": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The serial number of the FIDO metadata BLOB consulted.",
+            "minimum": 0
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PasskeyAttestationReason",
+                "description": "Why it is `unverified` or `untrusted`, when it is."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "trust": {
+            "$ref": "#/components/schemas/PasskeyAttestationTrust",
+            "description": "How far the attestation was verified."
+          },
+          "trustSource": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PasskeyAttestationTrustSource",
+                "description": "Which root the chain reached, when it reached one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "type": {
+            "$ref": "#/components/schemas/PasskeyAttestationType",
+            "description": "The attestation type."
+          }
+        },
+        "additionalProperties": false
+      },
+      "PasskeyAttestationReason": {
+        "type": "string",
+        "description": "[`vti_passkey::webauthn::UnverifiedReason`]: why an attestation is\n`unverified` or `untrusted`.",
+        "enum": [
+          "noTrustAnchor",
+          "chainNotTrusted",
+          "metadataUnavailable",
+          "unsupportedAlgorithm",
+          "deprecatedFormat",
+          "statusCompromised",
+          "trustNotConfigured",
+          "nonConformingCertificate",
+          "unsupportedFormat",
+          "unknown"
+        ]
+      },
+      "PasskeyAttestationTrust": {
+        "type": "string",
+        "description": "[`vti_passkey::AttestationTrust`]: `none` (no attestation sent),\n`selfAttested`, `verified`, `unverified`, `untrusted` (revoked or\ncompromised), or `unknown` (a value a later release wrote).",
+        "enum": [
+          "none",
+          "selfAttested",
+          "verified",
+          "unverified",
+          "untrusted",
+          "unknown"
+        ]
+      },
+      "PasskeyAttestationTrustSource": {
+        "type": "string",
+        "description": "Where the root a verified chain reached came from.",
+        "enum": [
+          "fidoMds",
+          "configured",
+          "unknown"
+        ]
+      },
+      "PasskeyAttestationType": {
+        "type": "string",
+        "description": "The attestation type (WebAuthn L3 §6.5.4).",
+        "enum": [
+          "none",
+          "self",
+          "basicOrAttCa",
+          "anonCa",
+          "unknown"
+        ]
+      },
       "PasskeyListResponse": {
         "type": "object",
         "required": [
@@ -4402,11 +4547,52 @@
             "description": "`credentials`, the name `auth/passkey/list/0.1` publishes. It was\n`passkeys` until #1112 — the same object under a name the schema does\nnot define, so no conforming client could find it."
           },
           "ext": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PasskeyListingExt",
+                "description": "`ext[\"org.openvtc.webauthn\"].attestation`: what each credential's\nregistration recorded about its attestation, keyed by credential id\n(see [`crate::webauthn::attestation_ext`]). Absent when none did."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "PasskeyListingExt": {
+        "type": "object",
+        "description": "`ext` on a passkey listing (`auth/passkey/list`, `auth/passkey/admin-list`).",
+        "properties": {
+          "org.openvtc.webauthn": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PasskeyListingWebauthnExt",
+                "description": "This service's WebAuthn extension (`ATTESTATION_EXT`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "PasskeyListingWebauthnExt": {
+        "type": "object",
+        "description": "`ext[\"org.openvtc.webauthn\"]` on a passkey listing.",
+        "properties": {
+          "attestation": {
             "type": [
               "object",
               "null"
             ],
-            "description": "`ext[\"org.openvtc.webauthn\"].attestation`: what each credential's\nregistration recorded about its attestation, keyed by credential id\n(see [`crate::webauthn::attestation_ext`]). Absent when none did."
+            "description": "What each listed credential's registration recorded about its\nattestation, keyed by credential id (hex). A credential registered\nbefore attestation was recorded has no entry.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PasskeyAttestation"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       },

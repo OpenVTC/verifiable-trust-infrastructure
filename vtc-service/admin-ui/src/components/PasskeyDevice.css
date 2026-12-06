@@ -1,0 +1,120 @@
+/* A passkey's device and attestation (`PasskeyDevice.tsx`). Imported by the
+ * component, so the console and the member portal both get it; reads only
+ * `tokens.css`, which both bundles load. Every state carries words and an
+ * icon as well as its colour. */
+
+.pk-device {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pk-device-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.pk-device-name {
+  overflow-wrap: anywhere;
+}
+
+.pk-device-name.muted {
+  color: var(--text-muted);
+}
+
+.pk-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.pk-badge-verified {
+  color: var(--success);
+  border-color: color-mix(in srgb, var(--success) 50%, var(--border-strong));
+}
+
+.pk-badge-unverified {
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 50%, var(--border-strong));
+  cursor: help;
+}
+
+.pk-badge-untrusted {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  border-color: var(--danger);
+  font-weight: 600;
+}
+
+.pk-device-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  padding: 4px 8px;
+  border-left: 3px solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+  color: var(--danger);
+  font-size: 0.8rem;
+  font-weight: 500;
+}
+
+.pk-device-alert svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.pk-device-details > summary {
+  cursor: pointer;
+  width: fit-content;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}
+
+.pk-device-details > p {
+  margin: 4px 0;
+  font-size: 0.8rem;
+}
+
+.pk-device-details dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 12px;
+  margin: 4px 0 0;
+  font-size: 0.8rem;
+}
+
+.pk-device-details dl > div {
+  display: contents;
+}
+
+.pk-device-details dt {
+  color: var(--text-muted);
+}
+
+.pk-device-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.pk-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}

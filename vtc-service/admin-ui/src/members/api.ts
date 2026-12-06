@@ -6,6 +6,7 @@
 // share an origin, and keeping their clients apart is what keeps one from
 // ever sending the other's credentials (`crate::member_portal`).
 
+import type { PasskeyAttestation } from "@/lib/passkey-attestation";
 import { guardPreviewRequest, isThemePreview } from "@/lib/theme-preview";
 import { previewMemberResponse } from "./preview";
 
@@ -135,6 +136,12 @@ export interface MemberPasskey {
   credentialId: string;
   label?: string | null;
   registeredAt: string;
+  /** What its registration recorded about its attestation (the generated
+   *  `PasskeyAttestation`); absent for a passkey registered before. */
+  attestation?: PasskeyAttestation;
+  /** Whether it meets the community's member passkey requirement; absent when
+   *  none is configured, or from a daemon that does not report it. */
+  meetsRequirement?: boolean;
 }
 
 /** This VTC's own DID, which the wallet's SIOP `id_token` is addressed to. */
