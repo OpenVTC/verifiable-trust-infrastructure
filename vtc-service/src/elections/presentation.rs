@@ -155,6 +155,17 @@ impl PurposeVmResolver for Noting<'_> {
         }
         out
     }
+
+    async fn published_key_types(
+        &self,
+        did: &str,
+        purpose: ProofPurpose,
+    ) -> Result<
+        Vec<affinidi_secrets_resolver::secrets::KeyType>,
+        affinidi_data_integrity::DataIntegrityError,
+    > {
+        self.inner.published_key_types(did, purpose).await
+    }
 }
 
 /// `did` without its fragment.

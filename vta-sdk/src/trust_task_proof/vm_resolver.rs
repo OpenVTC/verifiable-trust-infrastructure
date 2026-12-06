@@ -336,7 +336,7 @@ pub(crate) fn key_of(
 /// `get_public_key_bytes` cannot answer this — it decodes the multikey and
 /// returns the payload, dropping the prefix that names the algorithm — so the
 /// multibase string is read directly.
-fn declared_key_type(
+pub(crate) fn declared_key_type(
     entry: &affinidi_did_common::verification_method::VerificationMethod,
     _vm: &str,
 ) -> Result<KeyType, DataIntegrityError> {
@@ -446,6 +446,48 @@ impl PurposeVmResolver for TrustTaskVmResolver {
         purpose: ProofPurpose,
     ) -> Result<ResolvedKey, DataIntegrityError> {
         self.resolve(vm, purpose).await
+    }
+
+    async fn published_key_types(
+        &self,
+        did: &str,
+        purpose: ProofPurpose,
+    ) -> Result<Vec<KeyType>, DataIntegrityError> {
+        // A did:key is one key, so it publishes one algorithm and no proof
+        // set requirement follows from it.
+        if did.starts_with("did:key:") {
+            return Ok(Vec::new());
+        }
+        let doc = if did.starts_with("did:peer:") {
+            use affinidi_did_common::DID;
+            use affinidi_did_resolver_traits::{PeerResolver, Resolver};
+            let parsed = DID::try_from(did).map_err(|e| {
+                DataIntegrityError::Resolver(format!("the signer's DID is not well-formed: {e}"))
+            })?;
+            PeerResolver
+                .resolve(&parsed)
+                .ok_or_else(|| {
+                    DataIntegrityError::Resolver(
+                        "the signer's did:peer is not one this build resolves".to_string(),
+                    )
+                })?
+                .map_err(|e| {
+                    DataIntegrityError::Resolver(format!("the signer's DID did not resolve: {e}"))
+                })?
+        } else {
+            let resolver = self.resolver.as_ref().ok_or_else(|| {
+                unretrievable(
+                    "reading the signer's published keys needs a DID resolver, but this \
+                     verifier is configured for did:key only",
+                )
+            })?;
+            resolver
+                .resolve(did)
+                .await
+                .map_err(|e| unretrievable(format_args!("the signer's DID did not resolve: {e}")))?
+                .doc
+        };
+        Ok(super::purpose::published_key_types(&doc, did, purpose))
     }
 }
 

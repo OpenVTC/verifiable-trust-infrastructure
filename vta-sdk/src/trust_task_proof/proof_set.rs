@@ -289,7 +289,51 @@ pub async fn verify_proof_set(
         outcomes.push((did, r));
     }
     let signer = accept_all(&outcomes).map_err(ProofSetError::NotVerified)?;
+
+    // VTI-KEY-222: an attestation artefact must carry a verifying proof under
+    // every algorithm its signer publishes for attestation that this build
+    // implements, so a proof stripped from a hybrid set is refused.
+    if expected == ProofPurpose::AssertionMethod {
+        let published = resolver
+            .published_key_types(&signer, expected)
+            .await
+            .map_err(|e| {
+                ProofSetError::NotVerified(format!(
+                    "the signer's published attestation keys could not be read: {e}"
+                ))
+            })?;
+        require_published_algorithms(&proofs, &published).map_err(ProofSetError::NotVerified)?;
+    }
     Ok(VerifiedProofSet { signer, proofs })
+}
+
+/// VTI-KEY-222 over a verified set: where `published` names more than one
+/// algorithm, each one this build implements a cryptosuite for must be the
+/// algorithm of at least one proof in `proofs` (which [`accept_all`] has
+/// already required to verify).
+pub fn require_published_algorithms(
+    proofs: &[DataIntegrityProof],
+    published: &[affinidi_secrets_resolver::secrets::KeyType],
+) -> Result<(), String> {
+    if published.len() < 2 {
+        return Ok(());
+    }
+    for algorithm in published {
+        if CryptoSuite::default_for_key_type(*algorithm).is_none() {
+            continue;
+        }
+        let carried = proofs
+            .iter()
+            .any(|p| p.cryptosuite.compatible_key_types().contains(algorithm));
+        if !carried {
+            return Err(format!(
+                "the signer publishes a {algorithm:?} attestation key and this verifier \
+                 implements its cryptosuite, but the document carries no proof under it \
+                 (VTI-KEY-222: a proof stripped from a hybrid set is refused)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -637,6 +681,23 @@ mod tests {
                 .map(|(_, k)| k.clone())
                 .ok_or_else(|| DataIntegrityError::Resolver(format!("unknown method {vm}")))
         }
+
+        async fn published_key_types(
+            &self,
+            did: &str,
+            _purpose: ProofPurpose,
+        ) -> Result<
+            Vec<affinidi_secrets_resolver::secrets::KeyType>,
+            affinidi_data_integrity::DataIntegrityError,
+        > {
+            let mut out = Vec::new();
+            for (id, key) in self.0.iter().map(|(id, k)| (id, k)) {
+                if id.split('#').next() == Some(did) && !out.contains(&key.key_type) {
+                    out.push(key.key_type);
+                }
+            }
+            Ok(out)
+        }
     }
 
     fn key_of(secret: &Secret) -> (String, ResolvedKey) {
@@ -720,6 +781,71 @@ mod tests {
             verify_proof_set(&altered, ProofPurpose::AssertionMethod, &resolver)
                 .await
                 .is_err()
+        );
+    }
+
+    /// VTI-KEY-222: a signer publishing Ed25519 and ML-DSA-44 attestation keys
+    /// must prove under both; the classical proof alone, with the ML-DSA
+    /// proof stripped, is refused although it verifies.
+    #[tokio::test]
+    async fn vti_key_222_a_stripped_pq_proof_is_refused() {
+        let (ed, pq) = hybrid_keys();
+        let resolver = FixedKeys(vec![key_of(&ed), key_of(&pq)]);
+        let mut signed = sign_set(doc(), &[&ed, &pq], "assertionMethod").await;
+        let classical = signed["proof"][0].clone();
+        signed["proof"] = json!([classical]);
+        let err = verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+            .await
+            .expect_err("a proof was stripped from the hybrid set");
+        assert!(
+            matches!(&err, ProofSetError::NotVerified(d) if d.contains("VTI-KEY-222")),
+            "{err:?}"
+        );
+
+        // The classical proof stripped instead is refused the same way.
+        let mut signed = sign_set(doc(), &[&ed, &pq], "assertionMethod").await;
+        let pq_only = signed["proof"][1].clone();
+        signed["proof"] = pq_only;
+        assert!(
+            verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+                .await
+                .is_err()
+        );
+    }
+
+    /// VTI-KEY-222 binds only where more than one algorithm is published: a
+    /// classical-only signer's single proof is unaffected.
+    #[tokio::test]
+    async fn vti_key_222_a_single_algorithm_signer_is_unaffected() {
+        let (ed, _) = hybrid_keys();
+        let resolver = FixedKeys(vec![key_of(&ed)]);
+        let signed = sign_set(doc(), &[&ed], "assertionMethod").await;
+        verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+            .await
+            .expect("one algorithm published, one proof");
+    }
+
+    /// The rule over published algorithms, without signatures.
+    #[test]
+    fn vti_key_222_require_published_algorithms() {
+        use affinidi_secrets_resolver::secrets::KeyType;
+        let proof = |suite: &str| -> DataIntegrityProof {
+            let mut p = a_proof("did:example:alice#k");
+            p["cryptosuite"] = json!(suite);
+            serde_json::from_value(p).unwrap()
+        };
+        let both = [KeyType::Ed25519, KeyType::MlDsa44];
+        assert!(require_published_algorithms(&[proof("eddsa-jcs-2022")], &both).is_err());
+        assert!(require_published_algorithms(&[proof("mldsa44-jcs-2024")], &both).is_err());
+        assert!(
+            require_published_algorithms(
+                &[proof("eddsa-jcs-2022"), proof("mldsa44-jcs-2024")],
+                &both
+            )
+            .is_ok()
+        );
+        assert!(
+            require_published_algorithms(&[proof("eddsa-jcs-2022")], &[KeyType::Ed25519]).is_ok()
         );
     }
 

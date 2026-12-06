@@ -39,6 +39,7 @@ use affinidi_data_integrity::{
 };
 use affinidi_did_common::Document;
 use affinidi_did_common::verification_method::{VerificationMethod, VerificationRelationship};
+use affinidi_secrets_resolver::secrets::KeyType;
 
 /// A verification relationship a signature can be made under — the values a
 /// proof's `proofPurpose` may take. `keyAgreement` is deliberately absent.
@@ -159,6 +160,66 @@ pub trait PurposeVmResolver: Send + Sync {
         vm: &str,
         purpose: ProofPurpose,
     ) -> Result<ResolvedKey, DataIntegrityError>;
+
+    /// The key algorithms `did`'s current document binds to `purpose`, each
+    /// once (VTI-KEY-222).
+    ///
+    /// Where a document binds `assertionMethod` keys of more than one
+    /// algorithm, those keys are its publication of the cryptosuites its
+    /// attestation artefacts carry (VTI-KEY-105), and
+    /// [`verify_proof_set`](super::proof_set::verify_proof_set) requires a
+    /// verifying proof under each one this build implements — so a proof
+    /// stripped from a hybrid set is refused rather than unnoticed.
+    ///
+    /// Required, with no default: a resolver that answered "nothing
+    /// published" by default would switch the policy off silently. One that
+    /// serves fixed keys returns their algorithms; one whose identities each
+    /// hold a single key may return that one.
+    async fn published_key_types(
+        &self,
+        did: &str,
+        purpose: ProofPurpose,
+    ) -> Result<Vec<KeyType>, DataIntegrityError>;
+}
+
+/// The key algorithms `doc` binds to `purpose` for `did`, each once: the
+/// methods listed under that relationship (by reference or embedded) whose
+/// controller is `did`. A method whose algorithm this build cannot read is
+/// left out — no requirement can be stated for a suite it does not implement.
+pub fn published_key_types(doc: &Document, did: &str, purpose: ProofPurpose) -> Vec<KeyType> {
+    let did = crate::did_scid::strip_src(did);
+    let did = did.as_ref();
+    if doc.id.as_str() != did {
+        return Vec::new();
+    }
+    let mut out: Vec<KeyType> = Vec::new();
+    for r in relationship(doc, purpose) {
+        let method = match r {
+            VerificationRelationship::Reference(id) => {
+                let absolute = match id.strip_prefix('#') {
+                    Some(fragment) => format!("{did}#{fragment}"),
+                    None => id.clone(),
+                };
+                doc.verification_method
+                    .iter()
+                    .find(|m| m.id.as_str() == absolute)
+                    .cloned()
+            }
+            VerificationRelationship::VerificationMethod(m) => Some((**m).clone()),
+            _ => None,
+        };
+        let Some(method) = method else { continue };
+        if method.controller.as_str() != did {
+            continue;
+        }
+        let id = method.id.as_str().to_string();
+        if let Ok(kt) = super::vm_resolver::declared_key_type(&method, &id)
+            && !out.contains(&kt)
+        {
+            out.push(kt);
+        }
+    }
+    out
 }
 
 #[async_trait::async_trait]
@@ -170,6 +231,14 @@ impl<R: PurposeVmResolver + ?Sized> PurposeVmResolver for &R {
     ) -> Result<ResolvedKey, DataIntegrityError> {
         (**self).resolve_vm_for_purpose(vm, purpose).await
     }
+
+    async fn published_key_types(
+        &self,
+        did: &str,
+        purpose: ProofPurpose,
+    ) -> Result<Vec<KeyType>, DataIntegrityError> {
+        (**self).published_key_types(did, purpose).await
+    }
 }
 
 #[async_trait::async_trait]
@@ -180,6 +249,14 @@ impl<R: PurposeVmResolver + ?Sized> PurposeVmResolver for std::sync::Arc<R> {
         purpose: ProofPurpose,
     ) -> Result<ResolvedKey, DataIntegrityError> {
         (**self).resolve_vm_for_purpose(vm, purpose).await
+    }
+
+    async fn published_key_types(
+        &self,
+        did: &str,
+        purpose: ProofPurpose,
+    ) -> Result<Vec<KeyType>, DataIntegrityError> {
+        (**self).published_key_types(did, purpose).await
     }
 }
 

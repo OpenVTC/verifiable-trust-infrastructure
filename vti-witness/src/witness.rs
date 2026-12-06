@@ -479,6 +479,19 @@ impl PurposeVmResolver for ObservedResolver<'_> {
         }
         r
     }
+
+    async fn published_key_types(
+        &self,
+        did: &str,
+        purpose: ProofPurpose,
+    ) -> Result<Vec<affinidi_secrets_resolver::secrets::KeyType>, DataIntegrityError> {
+        let r = self.inner.published_key_types(did, purpose).await;
+        if r.as_ref().is_err_and(is_unretrievable) {
+            self.failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        r
+    }
 }
 
 /// Count a failed submission against the session on `thread` with `challenge`
@@ -928,6 +941,15 @@ mediator_did = "did:webvh:QmM:m.example"
                     "verification method is not listed under assertionMethod".into(),
                 )
             })
+        }
+
+        async fn published_key_types(
+            &self,
+            _did: &str,
+            _purpose: ProofPurpose,
+        ) -> Result<Vec<affinidi_secrets_resolver::secrets::KeyType>, DataIntegrityError> {
+            // One key per identity here: nothing for VTI-KEY-222 to require.
+            Ok(Vec::new())
         }
     }
 
