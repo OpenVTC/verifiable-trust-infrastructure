@@ -86,8 +86,11 @@ pub struct ListResponse {
     /// not define, so no conforming client could find it.
     pub credentials: Vec<RegisteredCredential>,
     /// `ext["org.openvtc.webauthn"].attestation`: what each credential's
-    /// registration recorded about its attestation, keyed by credential id
-    /// (see [`crate::webauthn::attestation_ext`]). Absent when none did.
+    /// registration recorded about its attestation, keyed by credential id;
+    /// and, when `[webauthn.attestation.require] admin` is set,
+    /// `.requirement` (`role`, `level`, and `met`: whether each credential
+    /// meets it now). See [`crate::webauthn::attestation_ext_with`]. Absent
+    /// when there is neither.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     pub ext: Option<Value>,
@@ -250,11 +253,20 @@ pub(crate) async fn list(state: &AppState, did: &str) -> Result<ListResponse, Ta
         .flat_map(|e| e.passkeys.iter())
         .map(Into::into)
         .collect();
+    let cfg = state.config.read().await.webauthn.attestation.clone();
+    let requirement = crate::webauthn::RoleRequirement::new(
+        &cfg,
+        crate::config::PasskeyRole::Admin,
+        state.webauthn.as_deref(),
+    );
     let ext = match get_passkey_user_by_did(&state.passkey_ks, did).await? {
-        Some(u) => crate::webauthn::attestation_ext(u.credentials.iter().filter(|p| {
-            let id = hex::encode(p.cred_id().as_slice());
-            credentials.iter().any(|c| c.credential_id == id)
-        })),
+        Some(u) => crate::webauthn::attestation_ext_with(
+            u.credentials.iter().filter(|p| {
+                let id = hex::encode(p.cred_id().as_slice());
+                credentials.iter().any(|c| c.credential_id == id)
+            }),
+            Some(&requirement),
+        ),
         None => None,
     };
     Ok(ListResponse { credentials, ext })
@@ -304,7 +316,13 @@ pub(crate) async fn register_start(
         .collect();
     let user_uuid = pk_user.user_uuid;
     let name = vti_passkey::AuthenticatorName::for_did(did);
-    let conveyance = state.config.read().await.webauthn.attestation.admin;
+    let conveyance = state
+        .config
+        .read()
+        .await
+        .webauthn
+        .attestation
+        .conveyance(crate::config::PasskeyRole::Admin);
     let (register_options, reg_state) =
         start_passkey_registration(webauthn, user_uuid, &name, Some(exclude), conveyance)?;
 
@@ -415,6 +433,22 @@ pub(crate) async fn register_finish(
             AppError::Conflict("that credential is already registered with this community".into()),
         ));
     }
+    // `[webauthn.attestation.require] admin`: refused before anything is
+    // bound, naming the requirement only.
+    crate::webauthn::passkey_meets_requirement(
+        state,
+        crate::config::PasskeyRole::Admin,
+        &new_passkey,
+        did,
+        "register",
+    )
+    .await
+    .map_err(|m| {
+        TaskError::declared(
+            enroll_finish::error_codes::ATTESTATION_INVALID.code,
+            AppError::Forbidden(m),
+        )
+    })?;
     let new_cred_id_hex = passkey_cred_id_hex(&new_passkey);
 
     // Append the credential to the PasskeyUser used by login.

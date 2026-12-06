@@ -997,3 +997,73 @@ async fn a_passkey_sign_in_finishes_once() {
     let (status, doc, _) = login_leg(&fix, "finish", body).await;
     assert_ne!(status, StatusCode::OK, "replay: {doc}");
 }
+
+// ---------------------------------------------------------------------------
+// `[webauthn.attestation.require] admin`
+// ---------------------------------------------------------------------------
+
+async fn require_admin(fix: &Fixture, level: &str) {
+    fix.vtc
+        .state
+        .config
+        .write()
+        .await
+        .webauthn
+        .attestation
+        .require
+        .admin = serde_json::from_value(json!(level)).unwrap();
+}
+
+/// A new console passkey that does not meet the admin requirement (the soft
+/// authenticator sends no attestation) is refused with the one generic
+/// refusal, and nothing is bound. The ceremony asked for `direct`
+/// attestation. The step-up gesture from the existing, non-qualifying
+/// passkey is still accepted: it is how an administrator moves to a
+/// qualifying key.
+#[tokio::test]
+async fn register_is_refused_when_the_passkey_does_not_meet_the_attestation_requirement() {
+    let mut fix = build_fixture(true).await;
+    require_admin(&fix, "attested").await;
+    let (status, start) = call(&fix.vtc, &fix.admin, ENROLL_START_TASK, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "start: {start}");
+    assert_eq!(payload(&start)["options"]["attestation"], "direct");
+
+    let (status, doc) = enrol_second(&mut fix, "phone").await;
+    assert_ne!(status, StatusCode::OK, "{doc}");
+    assert_eq!(
+        error_code(&doc),
+        Some("auth/passkey/enroll/finish:attestationInvalid"),
+        "{doc}"
+    );
+    assert!(
+        doc.to_string().contains(
+            "does not meet the attestation requirement for administrator passkeys (attested)"
+        ),
+        "{doc}"
+    );
+    let admin_entry = get_admin_entry(&fix.vtc.state.passkey_ks, &fix.admin.did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(admin_entry.passkeys.len(), 1, "nothing was bound");
+}
+
+/// The listing says, per passkey, whether it meets the requirement now —
+/// and says nothing about it when nothing is required.
+#[tokio::test]
+async fn list_shows_whether_each_passkey_meets_the_requirement() {
+    let fix = build_fixture(true).await;
+    let (_, doc) = call(&fix.vtc, &fix.admin, LIST_TASK, json!({})).await;
+    let ns = &payload(&doc)["ext"]["org.openvtc.webauthn"];
+    assert!(ns.get("requirement").is_none(), "{doc}");
+
+    require_admin(&fix, "certified").await;
+    let (status, doc) = call(&fix.vtc, &fix.admin, LIST_TASK, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let body = payload(&doc);
+    let id = body["credentials"][0]["credentialId"].as_str().unwrap();
+    let req = &body["ext"]["org.openvtc.webauthn"]["requirement"];
+    assert_eq!(req["role"], "admin", "{doc}");
+    assert_eq!(req["level"], "certified");
+    assert_eq!(req["met"][id], false);
+}

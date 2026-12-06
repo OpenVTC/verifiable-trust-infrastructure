@@ -108,7 +108,7 @@ fn ceremony_key(id: &str) -> String {
 /// The row recording a passkey VM's attestation ([`AttestationInfo`]),
 /// keyed by the VM id. In this keyspace, which backups exclude: a restored
 /// VTA lists its passkey VMs with no attestation recorded.
-fn attestation_key(vm_id: &str) -> String {
+pub(crate) fn attestation_key(vm_id: &str) -> String {
     format!("attestation:{vm_id}")
 }
 

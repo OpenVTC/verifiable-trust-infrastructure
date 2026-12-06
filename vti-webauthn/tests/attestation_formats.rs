@@ -1665,3 +1665,179 @@ fn conveyance_is_what_the_options_ask() {
     }
     let _ = ORIGIN;
 }
+
+// ---------------------------------------------------------------- requirements
+
+/// A key registered verified through metadata (certified L2), then the
+/// metadata held is replaced: what a requirement check says now.
+fn registered_then(later: Value) -> (Arc<AttestationTrustStore>, AttestationInfo) {
+    let mds = MdsPki::new();
+    let root = ca("Vendor Root");
+    let store = mds.store();
+    store
+        .load_blob(
+            &mds.blob(
+                10,
+                &soon(),
+                packed_entry(
+                    &root,
+                    json!([{"status": "FIDO_CERTIFIED_L2", "effectiveDate": "2023-01-01"}]),
+                ),
+            ),
+            now(),
+        )
+        .unwrap();
+    let cred = KeyPair::generate().unwrap();
+    let pk = register(
+        Some(store.clone()),
+        &cred,
+        &AAGUID,
+        "packed",
+        packed(&root, packed_params()),
+    )
+    .unwrap();
+    let i = info(&pk);
+    assert_eq!(
+        check_requirement(
+            AttestationRequirement::Certified,
+            CertificationLevel::L2,
+            Some(&i),
+            Some(&store),
+            now()
+        ),
+        Ok(())
+    );
+    store
+        .load_blob(&mds.blob(11, &soon(), packed_entry(&root, later)), now())
+        .unwrap();
+    (store, i)
+}
+
+fn check_now(
+    r: AttestationRequirement,
+    i: &AttestationInfo,
+    store: &AttestationTrustStore,
+) -> Result<(), Unmet> {
+    check_requirement(r, CertificationLevel::L1, Some(i), Some(store), now())
+}
+
+#[test]
+fn requirement_a_model_revoked_since_registration_stops_qualifying() {
+    let (store, i) = registered_then(json!([
+        {"status": "FIDO_CERTIFIED_L2", "effectiveDate": "2023-01-01"},
+        {"status": "REVOKED", "effectiveDate": "2024-06-01"},
+    ]));
+    assert!(matches!(
+        store.recheck(&i, now()),
+        MetadataRecheck::Compromised(s) if s == "REVOKED"
+    ));
+    for r in [
+        AttestationRequirement::Attested,
+        AttestationRequirement::Certified,
+    ] {
+        assert_eq!(check_now(r, &i, &store), Err(Unmet::Compromised), "{r}");
+    }
+    // `any` asks nothing.
+    assert_eq!(check_now(AttestationRequirement::Any, &i, &store), Ok(()));
+}
+
+#[test]
+fn requirement_a_withdrawn_certification_stops_qualifying_for_certified_only() {
+    let (store, i) = registered_then(json!([
+        {"status": "FIDO_CERTIFIED_L2", "effectiveDate": "2023-01-01"},
+        {"status": "NOT_FIDO_CERTIFIED", "effectiveDate": "2024-06-01"},
+    ]));
+    assert_eq!(
+        check_now(AttestationRequirement::Certified, &i, &store),
+        Err(Unmet::NotCertified)
+    );
+    assert_eq!(
+        check_now(AttestationRequirement::Attested, &i, &store),
+        Ok(())
+    );
+}
+
+#[test]
+fn requirement_a_key_compromise_of_another_certificate_does_not_apply() {
+    let other = ca("Some Other Attestation Certificate");
+    let (store, i) = registered_then(json!([
+        {"status": "FIDO_CERTIFIED_L2", "effectiveDate": "2023-01-01"},
+        {"status": "ATTESTATION_KEY_COMPROMISE", "effectiveDate": "2024-06-01",
+         "certificate": STANDARD.encode(&other.der)},
+    ]));
+    assert!(matches!(
+        store.recheck(&i, now()),
+        MetadataRecheck::Clear { .. }
+    ));
+    assert_eq!(
+        check_now(AttestationRequirement::Certified, &i, &store),
+        Ok(())
+    );
+}
+
+/// Metadata that cannot answer (disabled, none held, no entry) leaves the
+/// stored record to decide: an outage must not lock out verified keys.
+#[test]
+fn requirement_without_current_metadata_the_stored_record_stands() {
+    let (_, i) = registered_then(json!([]));
+    let mds = MdsPki::new();
+    let empty = mds.store();
+    let disabled = AttestationTrustStore::new(false, vec![]);
+    let no_entry = mds.store();
+    no_entry
+        .load_blob(
+            &mds.blob(
+                1,
+                &soon(),
+                json!([{"aaguid": "00000000-0000-0000-0000-000000000009"}]),
+            ),
+            now(),
+        )
+        .unwrap();
+    for store in [&*empty, &disabled, &*no_entry] {
+        assert_eq!(store.recheck(&i, now()), MetadataRecheck::NoInformation);
+        assert_eq!(
+            check_now(AttestationRequirement::Certified, &i, store),
+            Ok(())
+        );
+    }
+}
+
+#[test]
+fn requirement_levels_against_real_registrations() {
+    use AttestationRequirement as R;
+    // A configured root: attested and configured, never certified.
+    let root = ca("Corporate Root");
+    let store = configured(&root, "Corporate key");
+    let cred = KeyPair::generate().unwrap();
+    let pk = register(
+        Some(store.clone()),
+        &cred,
+        &AAGUID,
+        "packed",
+        packed(&root, packed_params()),
+    )
+    .unwrap();
+    let i = info(&pk);
+    assert_eq!(check_now(R::Attested, &i, &store), Ok(()));
+    assert_eq!(check_now(R::Configured, &i, &store), Ok(()));
+    assert_eq!(
+        check_now(R::Certified, &i, &store),
+        Err(Unmet::WrongTrustSource)
+    );
+    // An unknown root: recorded unverified, meets nothing above `any`.
+    let stranger = ca("Unknown Root");
+    let pk = register(
+        Some(store.clone()),
+        &cred,
+        &AAGUID,
+        "packed",
+        packed(&stranger, packed_params()),
+    )
+    .unwrap();
+    let i = info(&pk);
+    for r in [R::Attested, R::Configured, R::Certified] {
+        assert_eq!(check_now(r, &i, &store), Err(Unmet::NotVerified), "{r}");
+    }
+    assert_eq!(check_now(R::Any, &i, &store), Ok(()));
+}

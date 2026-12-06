@@ -28,6 +28,7 @@ use vti_passkey::{
 
 use vti_passkey::{AttestationConveyance, AuthenticatorName};
 
+use crate::config::PasskeyRole;
 use crate::error::AppError;
 
 /// COSE algorithm identifier for EdDSA.
@@ -289,23 +290,233 @@ pub const ATTESTATION_EXT: &str = "org.openvtc.webauthn";
 /// registered before attestation was recorded), so a listing of only those
 /// is unchanged.
 ///
-/// Data only: nothing here decides what a passkey may do. A later policy
-/// reads the same [`vti_passkey::AttestationInfo`] (`is_verified`,
-/// `meets_certification`).
+/// Data only: what a passkey may do is decided by
+/// [`passkey_meets_requirement`]; [`attestation_ext_with`] adds its answer.
 pub fn attestation_ext<'a>(
     passkeys: impl IntoIterator<Item = &'a Passkey>,
 ) -> Option<serde_json::Value> {
-    let map: serde_json::Map<String, serde_json::Value> = passkeys
-        .into_iter()
-        .filter_map(|p| {
-            let info = p.attestation_info()?;
-            Some((
-                hex::encode(p.cred_id().as_slice()),
-                serde_json::to_value(info).ok()?,
-            ))
-        })
-        .collect();
-    (!map.is_empty()).then(|| serde_json::json!({ ATTESTATION_EXT: { "attestation": map } }))
+    attestation_ext_with(passkeys, None)
+}
+
+/// [`attestation_ext`], and — when `requirement` is one above `any` — whether
+/// each passkey meets it now, beside the records:
+/// `"requirement": {"role": "admin", "level": "certified", "met":
+/// {<credentialIdHex>: bool}}`. Every listed passkey appears in `met`,
+/// including one with no record (which never meets a requirement).
+pub fn attestation_ext_with<'a>(
+    passkeys: impl IntoIterator<Item = &'a Passkey>,
+    requirement: Option<&RoleRequirement<'_>>,
+) -> Option<serde_json::Value> {
+    let requirement = requirement.filter(|r| r.requirement.is_required());
+    let mut records = serde_json::Map::new();
+    let mut met = serde_json::Map::new();
+    for p in passkeys {
+        let id = hex::encode(p.cred_id().as_slice());
+        if let Some(r) = requirement {
+            met.insert(id.clone(), serde_json::Value::Bool(r.check(p).is_ok()));
+        }
+        if let Some(v) = p
+            .attestation_info()
+            .and_then(|info| serde_json::to_value(info).ok())
+        {
+            records.insert(id, v);
+        }
+    }
+    let mut ns = serde_json::Map::new();
+    if !records.is_empty() {
+        ns.insert("attestation".into(), serde_json::Value::Object(records));
+    }
+    if let Some(r) = requirement {
+        ns.insert(
+            "requirement".into(),
+            serde_json::json!({
+                "role": r.role.key(),
+                "level": r.requirement.as_str(),
+                "met": met,
+            }),
+        );
+    }
+    (!ns.is_empty()).then(|| serde_json::json!({ ATTESTATION_EXT: ns }))
+}
+
+// ---------------------------------------------------------------------------
+// Attestation requirements (`[webauthn.attestation.require]`)
+// ---------------------------------------------------------------------------
+
+/// One role's attestation requirement as configured now, with the trust
+/// store its re-check reads.
+pub struct RoleRequirement<'a> {
+    /// Whose passkeys.
+    pub role: PasskeyRole,
+    /// What they must establish.
+    pub requirement: vti_passkey::AttestationRequirement,
+    /// The lowest certification `certified` accepts.
+    pub floor: vti_passkey::CertificationFloor,
+    /// The relying party's trust store (FIDO metadata held now).
+    pub trust: Option<&'a vti_passkey::AttestationTrustStore>,
+}
+
+impl<'a> RoleRequirement<'a> {
+    /// `role`'s requirement in `cfg`, re-checked against `webauthn`'s trust
+    /// store.
+    pub fn new(
+        cfg: &crate::config::WebauthnAttestationConfig,
+        role: PasskeyRole,
+        webauthn: Option<&'a RelyingParty>,
+    ) -> Self {
+        Self {
+            role,
+            requirement: cfg.requirement(role),
+            floor: cfg.require.certification_level,
+            trust: webauthn
+                .and_then(|w| w.attestation_trust())
+                .map(|t| t.as_ref()),
+        }
+    }
+
+    /// Whether `passkey` meets it now ([`vti_passkey::attestation::passkey_meets`]).
+    pub fn check(&self, passkey: &Passkey) -> Result<(), vti_passkey::webauthn::Unmet> {
+        vti_passkey::attestation::passkey_meets(self.requirement, self.floor, passkey, self.trust)
+    }
+
+    /// The refusal a caller is told: the requirement, not which check failed.
+    pub fn refusal(&self) -> String {
+        vti_passkey::attestation::requirement_refusal(self.role.label(), self.requirement)
+    }
+}
+
+/// Whether `passkey`, held by `subject`, meets `role`'s configured
+/// requirement now. `Err` carries the one message a caller is told (naming
+/// the requirement only); why it failed is logged here, with
+/// `security_alert` when the model is reported compromised. `at` names the
+/// door (`register`, `signIn`, `stepUp`, …) for the log.
+///
+/// Fails closed: a passkey with no attestation record meets nothing above
+/// `any`. FIDO metadata that cannot answer leaves the stored record to
+/// decide (see `vti_webauthn::rp::check_requirement`).
+pub async fn passkey_meets_requirement(
+    state: &crate::server::AppState,
+    role: PasskeyRole,
+    passkey: &Passkey,
+    subject: &str,
+    at: &'static str,
+) -> Result<(), String> {
+    let cfg = state.config.read().await.webauthn.attestation.clone();
+    let requirement = RoleRequirement::new(&cfg, role, state.webauthn.as_deref());
+    match requirement.check(passkey) {
+        Ok(()) => Ok(()),
+        Err(why) => {
+            let credential_id = hex::encode(passkey.cred_id().as_slice());
+            if why == vti_passkey::webauthn::Unmet::Compromised {
+                tracing::warn!(
+                    security_alert = true,
+                    did = %subject, role = role.key(), requirement = %requirement.requirement,
+                    reason = %why, at, %credential_id,
+                    "passkey refused: FIDO metadata reports its authenticator revoked or compromised"
+                );
+            } else {
+                tracing::warn!(
+                    did = %subject, role = role.key(), requirement = %requirement.requirement,
+                    reason = %why, at, %credential_id,
+                    "passkey refused: it does not meet the role's attestation requirement"
+                );
+            }
+            Err(requirement.refusal())
+        }
+    }
+}
+
+/// How many administrators can sign in to the console with a passkey that
+/// meets `[webauthn.attestation.require] admin`: the lockout check.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdminPasskeyCoverage {
+    /// Live (unexpired) administrators.
+    pub admins: usize,
+    /// Those holding at least one console passkey that meets the
+    /// requirement now.
+    pub qualifying: usize,
+    /// The DIDs of the others (no passkey, or none that qualifies).
+    pub lacking: Vec<String>,
+}
+
+/// Count the administrators who hold a qualifying console passkey under
+/// the configured `admin` requirement. `None` when nothing is required.
+pub async fn admin_passkey_coverage(
+    state: &crate::server::AppState,
+) -> Result<Option<AdminPasskeyCoverage>, AppError> {
+    let cfg = state.config.read().await.webauthn.attestation.clone();
+    let requirement = RoleRequirement::new(&cfg, PasskeyRole::Admin, state.webauthn.as_deref());
+    if !requirement.requirement.is_required() {
+        return Ok(None);
+    }
+    let mut coverage = AdminPasskeyCoverage::default();
+    for entry in crate::acl::list_authority_entries(&state.acl_ks).await? {
+        // `is_administrator` is what console sign-in admits (and false for
+        // an expired entry).
+        if !entry.is_administrator() {
+            continue;
+        }
+        coverage.admins += 1;
+        let held = vti_passkey::store::get_passkey_user_by_did(&state.passkey_ks, &entry.did)
+            .await?
+            .map(|u| u.credentials)
+            .unwrap_or_default();
+        if held.iter().any(|p| requirement.check(p).is_ok()) {
+            coverage.qualifying += 1;
+        } else {
+            coverage.lacking.push(entry.did);
+        }
+    }
+    Ok(Some(coverage))
+}
+
+/// The lockout guard, run at startup (the only time the requirement can
+/// change: `[webauthn]` is read from the config file and is not runtime
+/// patchable).
+///
+/// - Every administrator without a qualifying console passkey is named in
+///   one warning (the count, and their DIDs, as sign-in logs already do):
+///   they can no longer sign in with a passkey until they register one that
+///   qualifies.
+/// - When administrators exist and **none** qualifies, the service refuses
+///   to start: enforcing the requirement would leave nobody able to sign in
+///   to the console with a passkey, so nobody could register a qualifying
+///   one either. The error names the fix (register a qualifying key first
+///   with the requirement at `"any"`, or lower it).
+/// - No administrator at all (a community not yet installed) is not a
+///   lockout: the install claim registers the first one under the same
+///   requirement.
+pub async fn guard_admin_lockout(state: &crate::server::AppState) -> Result<(), AppError> {
+    let Some(c) = admin_passkey_coverage(state).await? else {
+        return Ok(());
+    };
+    let level = state.config.read().await.webauthn.attestation.require.admin;
+    if c.admins > 0 && c.qualifying == 0 {
+        return Err(AppError::Config(format!(
+            "[webauthn.attestation.require] admin = \"{level}\" would lock every administrator \
+             out of the console: none of the {} holds a passkey that meets it. Set it to \"any\", \
+             restart, register a qualifying security key, then set it \
+             again. See docs/04-reference/passkey-attestation.md (Lockout and recovery)",
+            c.admins
+        )));
+    }
+    if !c.lacking.is_empty() {
+        tracing::warn!(
+            requirement = %level,
+            admins = c.admins,
+            without_qualifying_passkey = c.lacking.len(),
+            dids = ?c.lacking,
+            "administrators without a passkey that meets [webauthn.attestation.require] admin \
+             cannot sign in to the console with a passkey until they register one that does"
+        );
+    } else {
+        tracing::info!(
+            requirement = %level,
+            admins = c.admins,
+            "every administrator holds a passkey that meets the admin attestation requirement"
+        );
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

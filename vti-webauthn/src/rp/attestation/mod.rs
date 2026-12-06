@@ -61,6 +61,7 @@ mod apple;
 mod fido_u2f;
 pub(crate) mod info;
 mod packed;
+pub(crate) mod requirement;
 mod tpm;
 
 use ciborium::Value;

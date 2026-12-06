@@ -4406,7 +4406,7 @@
               "object",
               "null"
             ],
-            "description": "`ext[\"org.openvtc.webauthn\"].attestation`: what each credential's\nregistration recorded about its attestation, keyed by credential id\n(see [`crate::webauthn::attestation_ext`]). Absent when none did."
+            "description": "`ext[\"org.openvtc.webauthn\"].attestation`: what each credential's\nregistration recorded about its attestation, keyed by credential id;\nand, when `[webauthn.attestation.require] admin` is set,\n`.requirement` (`role`, `level`, and `met`: whether each credential\nmeets it now). See [`crate::webauthn::attestation_ext_with`]. Absent\nwhen there is neither."
           }
         }
       },

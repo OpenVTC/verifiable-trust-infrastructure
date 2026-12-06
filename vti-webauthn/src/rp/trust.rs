@@ -147,6 +147,25 @@ pub struct MdsStatus {
     pub configured_roots: usize,
 }
 
+/// What the FIDO metadata held **now** says about the authenticator a
+/// stored [`AttestationInfo`] names ([`AttestationTrustStore::recheck`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MetadataRecheck {
+    /// Nothing current to check against: metadata disabled, not loaded or
+    /// past its `nextUpdate`, no AAGUID recorded (`fido-u2f`), or no entry
+    /// for it. The stored record stands.
+    NoInformation,
+    /// The metadata reports a compromise that applies (the status).
+    Compromised(String),
+    /// The entry reports no compromise that applies; its current
+    /// certification status.
+    Clear {
+        /// The latest certification status (`FIDO_CERTIFIED_L2`, …).
+        certification_status: Option<String>,
+    },
+}
+
 #[derive(Default)]
 struct State {
     blob: Option<Arc<MdsBlob>>,
@@ -319,6 +338,30 @@ impl AttestationTrustStore {
             last_error: st.last_error.clone(),
             consecutive_failures: st.consecutive_failures,
             configured_roots: self.configured.len(),
+        }
+    }
+
+    /// Re-check a stored record's authenticator against the metadata held
+    /// at `now`: a model revoked (or its attestation key compromised) since
+    /// the record was made is [`MetadataRecheck::Compromised`], whichever root
+    /// its chain reached. When there is nothing current to ask — see
+    /// [`MetadataRecheck::NoInformation`] — the stored record stands; a
+    /// metadata outage never turns a verified record into a refusal.
+    pub fn recheck(&self, info: &AttestationInfo, now: u64) -> MetadataRecheck {
+        let Some(blob) = self.current_blob(now) else {
+            return MetadataRecheck::NoInformation;
+        };
+        let Some(aaguid) = info.aaguid.as_deref().and_then(super::mds::parse_aaguid) else {
+            return MetadataRecheck::NoInformation;
+        };
+        let Some(entry) = blob.by_aaguid(&aaguid) else {
+            return MetadataRecheck::NoInformation;
+        };
+        if let Some(status) = entry.compromise_of_leaf(info.certificate_sha256.as_deref()) {
+            return MetadataRecheck::Compromised(status.to_string());
+        }
+        MetadataRecheck::Clear {
+            certification_status: entry.certification_status().map(str::to_string),
         }
     }
 

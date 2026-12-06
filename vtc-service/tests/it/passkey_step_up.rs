@@ -633,3 +633,169 @@ async fn a_login_finish_refuses_alike_for_enrolled_unenrolled_and_unknown_ceremo
     assert_eq!(answers[0], answers[1], "enrolled vs stand-in");
     assert_eq!(answers[0], answers[2], "enrolled vs no ceremony");
 }
+
+// ---------------------------------------------------------------------------
+// `[webauthn.attestation.require] admin`
+// ---------------------------------------------------------------------------
+
+async fn require_admin(fix: &Fixture, level: &str) {
+    fix.state
+        .config
+        .write()
+        .await
+        .webauthn
+        .attestation
+        .require
+        .admin = serde_json::from_value(json!(level)).unwrap();
+}
+
+/// A console passkey whose attestation does not meet the admin requirement
+/// (the soft authenticator sends none) no longer signs in, and is told the
+/// requirement — not which check failed. Nothing is minted.
+#[tokio::test]
+async fn attestation_requirement_refuses_a_console_sign_in() {
+    let (mut fix, _other) = build_fixture().await;
+    require_admin(&fix, "attested").await;
+    let (status, body) = request(
+        &fix.router,
+        "/v1/auth/passkey-login/start",
+        START_TASK,
+        None,
+        Some(json!({ "subject": fix.admin_did.clone() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "start: {body}");
+    let auth_id = body["authId"].as_str().unwrap().to_string();
+    let options: RequestChallengeResponse = wrap_options(&body["options"]);
+    let assertion = fix.authenticator.authenticate(&options, RP_ORIGIN);
+    let (status, body) = request(
+        &fix.router,
+        "/v1/auth/passkey-login/finish",
+        FINISH_TASK,
+        None,
+        Some(json!({ "auth_id": auth_id, "credential": assertion })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "finish: {body}");
+    assert!(
+        body.to_string().contains(
+            "does not meet the attestation requirement for administrator passkeys (attested)"
+        ),
+        "{body}"
+    );
+    assert!(body.get("tokens").is_none(), "{body}");
+
+    // At `any` the same passkey signs in.
+    require_admin(&fix, "any").await;
+    let (_, body) = request(
+        &fix.router,
+        "/v1/auth/passkey-login/start",
+        START_TASK,
+        None,
+        Some(json!({ "subject": fix.admin_did.clone() })),
+    )
+    .await;
+    let auth_id = body["authId"].as_str().unwrap().to_string();
+    let options: RequestChallengeResponse = wrap_options(&body["options"]);
+    let assertion = fix.authenticator.authenticate(&options, RP_ORIGIN);
+    let (status, body) = request(
+        &fix.router,
+        "/v1/auth/passkey-login/finish",
+        FINISH_TASK,
+        None,
+        Some(json!({ "auth_id": auth_id, "credential": assertion })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "finish at any: {body}");
+}
+
+/// A console step-up with a passkey below the admin requirement leaves no
+/// elevation behind.
+#[tokio::test]
+async fn attestation_requirement_refuses_a_console_step_up() {
+    let (mut fix, _other) = build_fixture().await;
+    let (session_id, token) = session_for(&fix, &fix.admin_did.clone()).await;
+    require_admin(&fix, "certified").await;
+    let (status, body) = step_up_start(&fix, Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "start: {body}");
+    let auth_id = body["authId"].as_str().unwrap().to_string();
+    let options: RequestChallengeResponse = wrap_options(&body["options"]);
+    let assertion = fix.authenticator.authenticate(&options, RP_ORIGIN);
+    let (status, body) = request(
+        &fix.router,
+        "/v1/auth/passkey-login/finish",
+        FINISH_TASK,
+        Some(&token),
+        Some(json!({ "auth_id": auth_id, "credential": assertion })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "finish: {body}");
+    let session = get_session(&fix.state.sessions_ks, &session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.acr_expires_at, None, "no elevation");
+}
+
+/// The lockout guard: with administrators and none holding a qualifying
+/// passkey, the requirement refuses to apply (startup fails); with nothing
+/// required, or no administrator yet (the install claim is still to come),
+/// it does not. A passkey with no attestation record at all (registered
+/// before #3075) counts as not qualifying.
+#[tokio::test]
+async fn attestation_requirement_lockout_guard_refuses_zero_qualifying_admins() {
+    use vtc_service::webauthn::{admin_passkey_coverage, guard_admin_lockout};
+
+    let (fix, _other) = build_fixture().await;
+    assert_eq!(admin_passkey_coverage(&fix.state).await.unwrap(), None);
+    guard_admin_lockout(&fix.state).await.unwrap();
+
+    // Strip the record from one admin's passkey, as a pre-#3075 row reads.
+    let mut user =
+        vti_passkey::store::get_passkey_user_by_did(&fix.state.passkey_ks, &fix.admin_did)
+            .await
+            .unwrap()
+            .unwrap();
+    let mut raw = serde_json::to_value(&user.credentials[0]).unwrap();
+    raw["cred"]
+        .as_object_mut()
+        .unwrap()
+        .remove("fido_attestation");
+    user.credentials[0] = serde_json::from_value(raw).unwrap();
+    assert!(user.credentials[0].attestation_info().is_none());
+    store_passkey_user(&fix.state.passkey_ks, &user)
+        .await
+        .unwrap();
+
+    require_admin(&fix, "attested").await;
+    let c = admin_passkey_coverage(&fix.state).await.unwrap().unwrap();
+    assert_eq!((c.admins, c.qualifying, c.lacking.len()), (2, 0, 2));
+    assert!(c.lacking.contains(&fix.admin_did));
+    let e = guard_admin_lockout(&fix.state)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("would lock every administrator out"), "{e}");
+    assert!(e.contains("\"any\""), "the error names the fix: {e}");
+}
+
+#[tokio::test]
+async fn attestation_requirement_lockout_guard_allows_a_community_not_yet_installed() {
+    let vtc = TestVtc::builder().with_public_url(RP_ORIGIN).build().await;
+    vtc.state
+        .config
+        .write()
+        .await
+        .webauthn
+        .attestation
+        .require
+        .admin = vti_passkey::AttestationRequirement::Certified;
+    let c = vtc_service::webauthn::admin_passkey_coverage(&vtc.state)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((c.admins, c.qualifying), (0, 0));
+    vtc_service::webauthn::guard_admin_lockout(&vtc.state)
+        .await
+        .unwrap();
+}

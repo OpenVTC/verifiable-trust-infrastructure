@@ -261,6 +261,18 @@ pub async fn passkey_login_finish(
             .await
             .map_err(|e| refuse(&format!("assertion verification failed: {e}")))?;
 
+    // 5a. `[webauthn.require]`: the verification method that answered must
+    //     meet the requirement for the subject's role, re-checked now. Told
+    //     only to a caller who has just proved possession of the passkey.
+    crate::operations::passkey_requirement::passkey_vm_meets_requirement(
+        &state,
+        &session.did,
+        &req.verification_method,
+        "signIn",
+    )
+    .await
+    .map_err(AppError::Forbidden)?;
+
     // 6. Mint tokens through the single canonical authenticate path
     //    (`handle_authenticate_with_aal`) rather than re-deriving the
     //    session/JWT/refresh-token logic here (P1.4). The one factor proven
@@ -455,5 +467,75 @@ mod tests {
             );
         }
         assert_eq!(seen[0], seen[1]);
+    }
+
+    /// `[webauthn.require]`: an administrator's passkey verification method
+    /// with no attestation record (not enrolled at this VTA, so none was
+    /// kept) does not meet `attested`, and signs in once the requirement is
+    /// back at `any`. The refusal names the requirement, nothing else.
+    #[tokio::test]
+    async fn passkey_login_is_refused_below_the_roles_attestation_requirement() {
+        const RP_ID: &str = "vta.test";
+        const ORIGIN: &str = "https://vta.test";
+
+        let (app, ctx) = build_test_app().await;
+        {
+            let mut cfg = ctx.state.config.write().await;
+            cfg.services.webauthn = true;
+            cfg.public_url = Some(ORIGIN.into());
+            cfg.webauthn.require = toml::from_str("admin = \"attested\"").unwrap();
+        }
+        let (did, _) = did_for_seed(44);
+        ctx.ensure_acl_entry(&did, "admin", vec![]).await;
+        let mut resolver = ctx.state.did_resolver.clone().expect("resolver configured");
+        let authenticator = SoftAuthenticator::new(0x73);
+        let vm = format!("{did}#passkey-x");
+        let doc = json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": did,
+            "verificationMethod": [{
+                "id": vm, "type": "Multikey", "controller": did,
+                "publicKeyMultibase":
+                    authenticator.register(RP_ID, ORIGIN, "unused").public_key_multibase,
+            }],
+            "authentication": [vm],
+        });
+        resolver
+            .add_did_document(&did, serde_json::from_value(doc).unwrap())
+            .await;
+
+        let sign_in = || async {
+            let (status, started) =
+                post(&app, "/auth/passkey-login/start", json!({ "subject": did })).await;
+            assert_eq!(status, StatusCode::OK, "{started}");
+            let challenge = started["challenge"].as_str().unwrap();
+            let a = authenticator.assert(RP_ID, ORIGIN, &URL_SAFE_NO_PAD.encode(challenge), true);
+            post(
+                &app,
+                "/auth/passkey-login/finish",
+                json!({
+                    "sessionId": started["sessionId"],
+                    "credentialId": a.credential_id,
+                    "authenticatorData": a.authenticator_data,
+                    "clientDataJSON": a.client_data_json,
+                    "signature": a.signature,
+                    "verificationMethod": vm,
+                }),
+            )
+            .await
+        };
+        let (status, body) = sign_in().await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body.to_string().contains(
+                "does not meet the attestation requirement for admin passkeys (attested)"
+            ),
+            "{body}"
+        );
+        assert!(body["tokens"].is_null(), "{body}");
+
+        ctx.state.config.write().await.webauthn.require = Default::default();
+        let (status, body) = sign_in().await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 }

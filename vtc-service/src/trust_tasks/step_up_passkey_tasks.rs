@@ -1129,6 +1129,111 @@ mod tests {
         assert!(held.is_empty());
     }
 
+    /// Set `[webauthn.attestation.require]` for `role` on the running service.
+    async fn require(fix: &Fixture, role: crate::config::PasskeyRole, level: &str) {
+        let level: vti_passkey::AttestationRequirement =
+            serde_json::from_value(json!(level)).unwrap();
+        let mut cfg = fix.vtc.state.config.write().await;
+        let r = &mut cfg.webauthn.attestation.require;
+        match role {
+            crate::config::PasskeyRole::Admin => r.admin = level,
+            crate::config::PasskeyRole::StepUp => r.step_up = level,
+            crate::config::PasskeyRole::Member => r.member = level,
+        }
+    }
+
+    /// `[webauthn.attestation.require] step_up`: a passkey whose attestation
+    /// does not meet it (the soft authenticator sends none) is refused at
+    /// redemption with the one generic refusal, and nothing is bound.
+    #[tokio::test]
+    async fn a_step_up_passkey_not_meeting_the_attestation_requirement_is_refused_at_redeem() {
+        let mut fix = fixture().await;
+        let member = fix.member.did.clone();
+        require(&fix, crate::config::PasskeyRole::StepUp, "attested").await;
+        let issued = invite_over(&mut fix, JoinTransport::Rest, &member).await;
+        let finish = redemption(&mut fix, JoinTransport::Rest, &issued, &[0x44; 16]).await;
+        let out = send(
+            &fix,
+            JoinTransport::Rest,
+            &fix.member,
+            REDEEM_FINISH_TYPE,
+            finish,
+        )
+        .await;
+        assert_code(
+            &out,
+            "auth/passkey/enroll/redeem/finish:attestationInvalid",
+            "an unattested step-up passkey",
+        );
+        let body = String::from_utf8_lossy(&out.body);
+        assert!(
+            body.contains(
+                "does not meet the attestation requirement for step-up passkeys (attested)"
+            ),
+            "{body}"
+        );
+        assert!(
+            crate::step_up_passkey::credentials_of(&fix.vtc.state, &member)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Raised after registration, the requirement is enforced at use: the
+    /// member's step-up passkey no longer answers a bound step-up, and the
+    /// administrator's console passkey no longer gives the invite gesture.
+    #[tokio::test]
+    async fn a_step_up_answer_from_a_passkey_not_meeting_the_requirement_is_refused() {
+        let mut fix = fixture().await;
+        let member = fix.member.did.clone();
+        let issued = invite_over(&mut fix, JoinTransport::Rest, &member).await;
+        redeem_over(&mut fix, JoinTransport::Rest, &issued).await;
+
+        require(&fix, crate::config::PasskeyRole::StepUp, "certified").await;
+        let request = bound_request(&fix, &member).await;
+        let assertion = fix
+            .member_key
+            .authenticate(&request_options(&request["webauthn"]), RP_ORIGIN);
+        let out = approve(&fix, JoinTransport::Rest, &fix.member, &request, &assertion).await;
+        assert_code(
+            &out,
+            "auth/step-up/approve-response:assertionInvalid",
+            "a step-up passkey below the requirement",
+        );
+        let gate = bound_step_up::redeem_or_request(
+            &fix.vtc.state,
+            &member,
+            BREAK_GLASS,
+            &break_glass(),
+            "break the glass",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(gate, Gate::Required(_)), "nothing was recorded");
+
+        // The administrator's session passkey, under `require.admin`.
+        require(&fix, crate::config::PasskeyRole::Admin, "attested").await;
+        let other = fix.other.did.clone();
+        let doc = signed(
+            &fix.admin,
+            INVITE_TYPE,
+            json!({ "subject": other, "purpose": "stepUp" }),
+        )
+        .await;
+        let first = dispatch_doc(&fix, JoinTransport::Rest, &fix.admin, &doc).await;
+        let request = step_up_request(&first);
+        let assertion = fix
+            .admin_key
+            .authenticate(&request_options(&request["webauthn"]), RP_ORIGIN);
+        let out = approve(&fix, JoinTransport::Rest, &fix.admin, &request, &assertion).await;
+        assert_code(
+            &out,
+            "auth/step-up/approve-response:assertionInvalid",
+            "a console passkey below the admin requirement",
+        );
+    }
+
     /// A finished revocation cannot be finished again.
     #[tokio::test]
     async fn a_finished_revocation_cannot_be_replayed() {

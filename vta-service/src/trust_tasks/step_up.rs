@@ -246,10 +246,17 @@ async fn verify_webauthn_gate(
         verification_method: vm_url,
     };
 
+    let vm_url = payload.verification_method.clone();
     verify_passkey_login(&payload, challenge.as_bytes(), &resolver, &config)
         .await
-        .map(|_| ())
-        .map_err(|_| invalid())
+        .map_err(|_| invalid())?;
+    // `[webauthn.require]`, for the approver's role: a passkey below it does
+    // not answer, re-checked now (a model revoked since enrolment stops).
+    crate::operations::passkey_requirement::passkey_vm_meets_requirement(
+        state, approver, &vm_url, "stepUp",
+    )
+    .await
+    .map_err(|_| invalid())
 }
 
 /// Handler for `auth/step-up/approve-response/0.7`.
