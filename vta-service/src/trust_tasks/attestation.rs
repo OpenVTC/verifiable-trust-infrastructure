@@ -288,6 +288,10 @@ pub(super) async fn handle_mnemonic_export(
         client_did,
         nonce: payload.nonce.to_string(),
         label: payload.label.map(|l| l.to_string()),
+        // `vta/attestation/mnemonic-export/1.1` carries no v2 key yet; a
+        // TEE-path change, deferred with the rest of the TEE work (D10).
+        kem_key: None,
+        kem_key_proof: None,
     };
     match operations::attestation::export_mnemonic_sealed(
         state,

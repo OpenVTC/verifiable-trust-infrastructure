@@ -300,6 +300,9 @@ pub struct ProducerAssertion {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct SealedBundle {
+    /// Wire-format version, the armor's `Version` header: [`super::chunk::VERSION`]
+    /// (X25519) or [`super::chunk::VERSION_V2`] (X-Wing).
+    pub version: u8,
     pub bundle_id: [u8; 16],
     pub digest_algo: String,
     pub chunks: Vec<ArmoredChunk>,

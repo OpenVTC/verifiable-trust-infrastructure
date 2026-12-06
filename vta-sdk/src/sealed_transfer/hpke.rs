@@ -1,18 +1,25 @@
 //! HPKE (RFC 9180) wiring.
 //!
-//! Suite: `0x0020, 0x0001, 0x0003`
-//!   - KEM: DHKEM(X25519, HKDF-SHA256)
-//!   - KDF: HKDF-SHA256
-//!   - AEAD: ChaCha20-Poly1305
+//! Two suites, each a protocol of its own (a new suite is a new info string,
+//! never a parameter):
+//!
+//! - **v1** — `0x0020, 0x0001, 0x0003`: DHKEM(X25519, HKDF-SHA256),
+//!   HKDF-SHA256, ChaCha20-Poly1305; info `vta-sealed-transfer/v1`.
+//! - **v2** — `0x647a, 0x0001, 0x0003`: X-Wing (MLKEM768-X25519), HKDF-SHA256,
+//!   ChaCha20-Poly1305; info `vta-sealed-transfer/v2`. The hybrid KEM keeps a
+//!   recorded bundle confidential against a later quantum computer while
+//!   X25519 still stands if ML-KEM falls (post-quantum design note §5.3). It
+//!   is byte-for-byte the TSP Rev 3 PQ suite.
 //!
 //! Single-shot, base mode (no PSK, no auth-mode KEM). The chunk header is
 //! bound as AEAD AAD by the caller.
 
 use hpke::{
     Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305,
-    kdf::HkdfSha256, kem::X25519HkdfSha256, single_shot_open, single_shot_seal,
+    kdf::HkdfSha256, kem::X25519HkdfSha256, kem::XWing, single_shot_open, single_shot_seal,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::error::SealedTransferError;
@@ -20,6 +27,19 @@ use super::error::SealedTransferError;
 /// HPKE `info` string. Binds the suite to its purpose so a ciphertext for one
 /// purpose cannot be replayed against another.
 const HPKE_INFO: &[u8] = b"vta-sealed-transfer/v1";
+
+/// HPKE `info` string of the v2 (X-Wing) suite.
+const HPKE_INFO_V2: &[u8] = b"vta-sealed-transfer/v2";
+
+/// Length of an X-Wing encapsulation (public) key.
+pub const XWING_PUBLIC_KEY_LEN: usize = 1216;
+
+/// Length of an X-Wing encapsulated key, the KEM half of every v2 chunk.
+pub const XWING_ENCAP_LEN: usize = 1120;
+
+/// Domain separation for [`derive_xwing_keypair`]: the Ed25519 seed is never
+/// fed to the KEM's derivation as it is.
+const XWING_FROM_ED25519_TAG: &[u8] = b"vta-sealed-transfer/v2/kem-from-ed25519\0";
 
 // Randomness note: the `single_shot_seal` / `gen_keypair` calls below are
 // `hpke`'s OS-CSPRNG variants — internally `UnwrapErr(getrandom::SysRng)`.
@@ -116,6 +136,190 @@ pub fn generate_keypair() -> (Zeroizing<[u8; 32]>, [u8; 32]) {
     (Zeroizing::new(sk_bytes), pk_bytes)
 }
 
+/// A v2 recipient's X-Wing decapsulation key (its 32-byte seed).
+///
+/// Zeroized on drop; `Debug` never prints it.
+#[derive(Clone)]
+pub struct XWingSecret(Zeroizing<[u8; 32]>);
+
+impl XWingSecret {
+    /// The 32 secret bytes, for a consumer that persists the key itself.
+    pub fn expose_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Rebuild from the 32 bytes [`Self::expose_bytes`] returned.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+}
+
+impl std::fmt::Debug for XWingSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("XWingSecret(<redacted>)")
+    }
+}
+
+/// A v2 recipient's X-Wing encapsulation key.
+///
+/// 1216 bytes, too large for a `did:key` under the 1,000-byte DID limit, so a
+/// consumer sends it beside its Ed25519 `client_did`, bound to that DID by a
+/// signature ([`crate::sealed_transfer::request::BootstrapRequest::new_v2`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct XWingPublicKey(Box<[u8; XWING_PUBLIC_KEY_LEN]>);
+
+impl XWingPublicKey {
+    /// Parse and check the encoding of an encapsulation key.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SealedTransferError> {
+        let arr: [u8; XWING_PUBLIC_KEY_LEN] = bytes.try_into().map_err(|_| {
+            SealedTransferError::Wire(format!(
+                "X-Wing public key must be {XWING_PUBLIC_KEY_LEN} bytes, got {}",
+                bytes.len()
+            ))
+        })?;
+        <XWing as KemTrait>::PublicKey::from_bytes(&arr).map_err(SealedTransferError::hpke)?;
+        Ok(Self(Box::new(arr)))
+    }
+
+    /// The encoded key.
+    pub fn as_bytes(&self) -> &[u8; XWING_PUBLIC_KEY_LEN] {
+        &self.0
+    }
+
+    /// SHA-256 of the encoded key — what a signature binds rather than the
+    /// whole key.
+    pub fn digest(&self) -> [u8; 32] {
+        Sha256::digest(self.0.as_slice()).into()
+    }
+}
+
+impl std::fmt::Debug for XWingPublicKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "XWingPublicKey(sha256:{})",
+            crate::hex::lower(&self.digest())
+        )
+    }
+}
+
+/// Wire layout for one v2 (X-Wing) sealed chunk, CBOR-encoded into
+/// `ArmoredChunk.sealed_bytes`. Both fields are CBOR byte strings, unlike
+/// [`HpkeSealed`]'s integer arrays: the 1120-byte encapsulation would
+/// otherwise cost up to twice that.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HpkeSealedV2 {
+    /// The X-Wing encapsulated key (1120 bytes).
+    #[serde(with = "cbor_bytes")]
+    pub kem_encap: Vec<u8>,
+    /// AEAD-sealed bytes (ciphertext || tag).
+    #[serde(with = "cbor_bytes")]
+    pub aead_ciphertext: Vec<u8>,
+}
+
+/// Seal a plaintext to an X-Wing recipient under the v2 suite, binding `aad`.
+pub fn seal_v2(
+    recipient: &XWingPublicKey,
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<HpkeSealedV2, SealedTransferError> {
+    let pk = <XWing as KemTrait>::PublicKey::from_bytes(recipient.as_bytes())
+        .map_err(SealedTransferError::hpke)?;
+    let (encap, ciphertext) =
+        single_shot_seal::<Aead, Kdf, XWing>(&OpModeS::Base, &pk, HPKE_INFO_V2, plaintext, aad)
+            .map_err(SealedTransferError::hpke)?;
+    Ok(HpkeSealedV2 {
+        kem_encap: encap.to_bytes().to_vec(),
+        aead_ciphertext: ciphertext,
+    })
+}
+
+/// Open an [`HpkeSealedV2`] with the recipient's X-Wing secret.
+pub fn open_v2(
+    recipient: &XWingSecret,
+    sealed: &HpkeSealedV2,
+    aad: &[u8],
+) -> Result<Vec<u8>, SealedTransferError> {
+    if sealed.kem_encap.len() != XWING_ENCAP_LEN {
+        return Err(SealedTransferError::Hpke(format!(
+            "X-Wing encapsulation must be {XWING_ENCAP_LEN} bytes, got {}",
+            sealed.kem_encap.len()
+        )));
+    }
+    let sk = <XWing as KemTrait>::PrivateKey::from_bytes(recipient.expose_bytes())
+        .map_err(SealedTransferError::hpke)?;
+    let encap = <XWing as KemTrait>::EncappedKey::from_bytes(&sealed.kem_encap)
+        .map_err(SealedTransferError::hpke)?;
+    single_shot_open::<Aead, Kdf, XWing>(
+        &OpModeR::Base,
+        &sk,
+        &encap,
+        HPKE_INFO_V2,
+        &sealed.aead_ciphertext,
+        aad,
+    )
+    .map_err(SealedTransferError::hpke)
+}
+
+/// Generate a fresh X-Wing keypair.
+pub fn generate_xwing_keypair() -> (XWingSecret, XWingPublicKey) {
+    xwing_pair(<XWing as KemTrait>::gen_keypair())
+}
+
+/// Derive the X-Wing keypair that pairs with a consumer's Ed25519 seed, so a
+/// consumer keeps one secret for both suites exactly as v1 derives its X25519
+/// key from the same seed.
+///
+/// The seed is domain-separated before the KEM's own labelled derivation, so
+/// no other use of the seed can produce or reveal this key.
+pub fn derive_xwing_keypair(ed25519_seed: &[u8; 32]) -> (XWingSecret, XWingPublicKey) {
+    let mut ikm = Zeroizing::new([0u8; 32]);
+    let mut h = Sha256::new();
+    h.update(XWING_FROM_ED25519_TAG);
+    h.update(ed25519_seed);
+    ikm.copy_from_slice(h.finalize().as_slice());
+    xwing_pair(<XWing as KemTrait>::derive_keypair(ikm.as_slice()))
+}
+
+fn xwing_pair(
+    (sk, pk): (
+        <XWing as KemTrait>::PrivateKey,
+        <XWing as KemTrait>::PublicKey,
+    ),
+) -> (XWingSecret, XWingPublicKey) {
+    let mut sk_bytes = Zeroizing::new([0u8; 32]);
+    sk_bytes.copy_from_slice(sk.to_bytes().as_slice());
+    let mut pk_bytes = [0u8; XWING_PUBLIC_KEY_LEN];
+    pk_bytes.copy_from_slice(pk.to_bytes().as_slice());
+    (XWingSecret(sk_bytes), XWingPublicKey(Box::new(pk_bytes)))
+}
+
+/// `Vec<u8>` as a CBOR byte string (no `serde_bytes` in the tree).
+mod cbor_bytes {
+    use serde::{Deserializer, Serializer, de};
+
+    pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(v)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct V;
+        impl<'de> de::Visitor<'de> for V {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a byte string")
+            }
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+                Ok(v.to_vec())
+            }
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+                Ok(v)
+            }
+        }
+        d.deserialize_bytes(V)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +383,55 @@ mod tests {
         sealed.kem_encap[0] ^= 0x01;
         let err = open(&sk, &sealed, b"aad").expect_err("KEM-encap tampering must fail to open");
         assert!(matches!(err, SealedTransferError::Hpke(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn v2_seal_open_round_trip() {
+        let (sk, pk) = generate_xwing_keypair();
+        let sealed = seal_v2(&pk, b"payload", b"aad").expect("seal");
+        assert_eq!(sealed.kem_encap.len(), XWING_ENCAP_LEN);
+        assert_eq!(open_v2(&sk, &sealed, b"aad").expect("open"), b"payload");
+    }
+
+    #[test]
+    fn v2_wrong_secret_wrong_aad_and_tampered_encap_rejected() {
+        let (sk, pk) = generate_xwing_keypair();
+        let (other, _) = generate_xwing_keypair();
+        let sealed = seal_v2(&pk, b"payload", b"aad").expect("seal");
+        assert!(open_v2(&other, &sealed, b"aad").is_err());
+        assert!(open_v2(&sk, &sealed, b"other").is_err());
+        let mut tampered = sealed.clone();
+        tampered.kem_encap[0] ^= 1;
+        assert!(open_v2(&sk, &tampered, b"aad").is_err());
+        let mut short = sealed;
+        short.kem_encap.pop();
+        assert!(open_v2(&sk, &short, b"aad").is_err());
+    }
+
+    /// The same seed gives the same key, a different seed a different one,
+    /// and the key is not the raw seed fed to the KEM.
+    #[test]
+    fn xwing_key_derives_from_the_ed25519_seed() {
+        let (a1_sk, a1) = derive_xwing_keypair(&[7u8; 32]);
+        let (_, a2) = derive_xwing_keypair(&[7u8; 32]);
+        let (_, b) = derive_xwing_keypair(&[8u8; 32]);
+        assert_eq!(a1, a2);
+        assert_ne!(a1, b);
+        assert_ne!(a1_sk.expose_bytes(), &[7u8; 32]);
+        let (_, raw) = xwing_pair(<XWing as KemTrait>::derive_keypair(&[7u8; 32]));
+        assert_ne!(a1, raw);
+    }
+
+    /// v2 is its own protocol, never v1 with a parameter changed.
+    #[test]
+    fn v2_is_domain_separated_from_v1() {
+        assert_ne!(HPKE_INFO, HPKE_INFO_V2);
+    }
+
+    #[test]
+    fn xwing_public_key_rejects_wrong_length() {
+        assert!(XWingPublicKey::from_bytes(&[0u8; 32]).is_err());
+        let (_, pk) = generate_xwing_keypair();
+        assert_eq!(XWingPublicKey::from_bytes(pk.as_bytes()).unwrap(), pk);
     }
 }

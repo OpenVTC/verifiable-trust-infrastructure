@@ -18,10 +18,11 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 
 use super::bundle::{AssertionProof, DidSignedAssertion, ProducerAssertion};
 use super::error::SealedTransferError;
+use super::hpke::XWingPublicKey;
 
 /// Domain tag bound into every `DidSigned` signature. Matches the
 /// producer-side constant at
@@ -32,6 +33,40 @@ use super::error::SealedTransferError;
 /// VTA's `{vta_did}#key-0` key — a signature produced for a VC or a
 /// DIDComm envelope can never be replayed as a producer assertion.
 pub const DID_SIGNED_DOMAIN_TAG: &[u8] = b"vta-sealed-transfer/v1\0";
+
+/// Domain tag of a `DidSigned` assertion on a v2 (X-Wing) bundle. A v2
+/// signature also binds the digest of the consumer's X-Wing key, so it cannot
+/// be replayed onto a bundle sealed to another v2 key of the same consumer, nor
+/// onto a v1 bundle.
+///
+/// Still a single Ed25519 signature: the ML-DSA-65 member of the proof set
+/// follows once the producer holds post-quantum keys (design note §5.3, §6).
+pub const DID_SIGNED_DOMAIN_TAG_V2: &[u8] = b"vta-sealed-transfer/v2\0";
+
+/// The bytes a v1 `DidSigned` assertion signs.
+pub fn did_signed_message(client_x25519_pub: &[u8; 32], bundle_id: &[u8; 16]) -> Vec<u8> {
+    let mut msg =
+        Vec::with_capacity(DID_SIGNED_DOMAIN_TAG.len() + client_x25519_pub.len() + bundle_id.len());
+    msg.extend_from_slice(DID_SIGNED_DOMAIN_TAG);
+    msg.extend_from_slice(client_x25519_pub);
+    msg.extend_from_slice(bundle_id);
+    msg
+}
+
+/// The bytes a v2 `DidSigned` assertion signs:
+/// `DID_SIGNED_DOMAIN_TAG_V2 || client_x25519_pub || SHA-256(kem_key) || bundle_id`.
+pub fn did_signed_message_v2(
+    client_x25519_pub: &[u8; 32],
+    kem_key: &XWingPublicKey,
+    bundle_id: &[u8; 16],
+) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(DID_SIGNED_DOMAIN_TAG_V2.len() + 32 + 32 + 16);
+    msg.extend_from_slice(DID_SIGNED_DOMAIN_TAG_V2);
+    msg.extend_from_slice(client_x25519_pub);
+    msg.extend_from_slice(&kem_key.digest());
+    msg.extend_from_slice(bundle_id);
+    msg
+}
 
 /// Verify a [`DidSignedAssertion`] given the producer's Ed25519
 /// public-key bytes.
@@ -53,6 +88,20 @@ pub fn verify_did_signed_assertion_with_pubkey(
     client_x25519_pub: &[u8; 32],
     bundle_id: &[u8; 16],
 ) -> Result<(), SealedTransferError> {
+    verify_did_signed_over(
+        assertion,
+        expected_producer_did,
+        producer_ed25519_pubkey,
+        &did_signed_message(client_x25519_pub, bundle_id),
+    )
+}
+
+fn verify_did_signed_over(
+    assertion: &DidSignedAssertion,
+    expected_producer_did: &str,
+    producer_ed25519_pubkey: &[u8; 32],
+    msg: &[u8],
+) -> Result<(), SealedTransferError> {
     if assertion.did != expected_producer_did {
         return Err(SealedTransferError::AssertionVerification(format!(
             "DidSigned assertion DID '{}' does not match bundle producer_did '{}'",
@@ -73,13 +122,7 @@ pub fn verify_did_signed_assertion_with_pubkey(
     let vk = VerifyingKey::from_bytes(producer_ed25519_pubkey)
         .map_err(|e| SealedTransferError::AssertionVerification(format!("pubkey shape: {e}")))?;
 
-    let mut msg =
-        Vec::with_capacity(DID_SIGNED_DOMAIN_TAG.len() + client_x25519_pub.len() + bundle_id.len());
-    msg.extend_from_slice(DID_SIGNED_DOMAIN_TAG);
-    msg.extend_from_slice(client_x25519_pub);
-    msg.extend_from_slice(bundle_id);
-
-    vk.verify(&msg, &signature).map_err(|e| {
+    vk.verify_strict(msg, &signature).map_err(|e| {
         SealedTransferError::AssertionVerification(format!(
             "signature does not verify against producer pubkey: {e}"
         ))
@@ -135,6 +178,37 @@ pub fn verify_producer_assertion_with_pubkey<'a>(
     bundle_id: &[u8; 16],
     producer_ed25519_pubkey: Option<&[u8; 32]>,
 ) -> Result<VerifiedAssertion<'a>, SealedTransferError> {
+    dispatch(
+        producer,
+        producer_ed25519_pubkey,
+        &did_signed_message(client_x25519_pub, bundle_id),
+    )
+}
+
+/// [`verify_producer_assertion_with_pubkey`] for a v2 (X-Wing) bundle: a
+/// `DidSigned` proof verifies under [`DID_SIGNED_DOMAIN_TAG_V2`] and binds the
+/// consumer's `kem_key`. Call it on an
+/// [`OpenedBundle`](super::OpenedBundle) whose `version` is
+/// [`VERSION_V2`](super::VERSION_V2).
+pub fn verify_producer_assertion_v2_with_pubkey<'a>(
+    producer: &'a ProducerAssertion,
+    client_x25519_pub: &[u8; 32],
+    kem_key: &XWingPublicKey,
+    bundle_id: &[u8; 16],
+    producer_ed25519_pubkey: Option<&[u8; 32]>,
+) -> Result<VerifiedAssertion<'a>, SealedTransferError> {
+    dispatch(
+        producer,
+        producer_ed25519_pubkey,
+        &did_signed_message_v2(client_x25519_pub, kem_key, bundle_id),
+    )
+}
+
+fn dispatch<'a>(
+    producer: &'a ProducerAssertion,
+    producer_ed25519_pubkey: Option<&[u8; 32]>,
+    did_signed_msg: &[u8],
+) -> Result<VerifiedAssertion<'a>, SealedTransferError> {
     match &producer.proof {
         AssertionProof::PinnedOnly => Ok(VerifiedAssertion::PinnedOnlyAcknowledged(producer)),
         AssertionProof::DidSigned(a) => {
@@ -145,13 +219,7 @@ pub fn verify_producer_assertion_with_pubkey<'a>(
                         .into(),
                 )
             })?;
-            verify_did_signed_assertion_with_pubkey(
-                a,
-                &producer.producer_did,
-                pubkey,
-                client_x25519_pub,
-                bundle_id,
-            )?;
+            verify_did_signed_over(a, &producer.producer_did, pubkey, did_signed_msg)?;
             Ok(VerifiedAssertion::DidSignedVerified(producer))
         }
         AssertionProof::Attested(_) => Ok(VerifiedAssertion::AttestedNeedsNitroCheck(producer)),
@@ -354,6 +422,40 @@ mod tests {
         assert!(
             matches!(err, SealedTransferError::AssertionVerification(_)),
             "got: {err:?}",
+        );
+    }
+
+    /// A v2 signature verifies only as v2, only for the KEM key it names: a
+    /// v1 signature over the same bundle id does not pass as v2, nor a v2 one
+    /// as v1.
+    #[test]
+    fn v2_assertions_are_bound_to_their_version_and_kem_key() {
+        let (seed, pub_bytes) = generate_ed25519_keypair();
+        let signing = SigningKey::from_bytes(&seed);
+        let client_x = [0xAAu8; 32];
+        let bundle_id = [0x55u8; 16];
+        let (_, kem) = crate::sealed_transfer::generate_xwing_keypair();
+        let (_, other_kem) = crate::sealed_transfer::generate_xwing_keypair();
+        let assertion = |msg: &[u8]| ProducerAssertion {
+            producer_did: "did:key:zP".into(),
+            proof: AssertionProof::DidSigned(DidSignedAssertion {
+                did: "did:key:zP".into(),
+                signature_b64: B64URL.encode(signing.sign(msg).to_bytes()),
+                verification_method: "did:key:zP#k".into(),
+            }),
+        };
+        let v2 = assertion(&did_signed_message_v2(&client_x, &kem, &bundle_id));
+        let v1 = assertion(&did_signed_message(&client_x, &bundle_id));
+        let ok = |p, k| {
+            verify_producer_assertion_v2_with_pubkey(p, &client_x, k, &bundle_id, Some(&pub_bytes))
+                .is_ok()
+        };
+        assert!(ok(&v2, &kem));
+        assert!(!ok(&v2, &other_kem));
+        assert!(!ok(&v1, &kem));
+        assert!(
+            verify_producer_assertion_with_pubkey(&v2, &client_x, &bundle_id, Some(&pub_bytes))
+                .is_err()
         );
     }
 }
