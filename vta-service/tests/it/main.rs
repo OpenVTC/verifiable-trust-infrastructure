@@ -50,6 +50,7 @@ mod security;
 mod session_jti_pin;
 mod sessions_list_trust_task;
 mod step_up_approve_response;
+mod storage_key_census;
 mod trust_task_admin;
 mod trust_task_did_management;
 mod tsp_mediator_account_acl;

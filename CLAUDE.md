@@ -591,6 +591,13 @@ These are load-bearing — know they exist before adjusting nearby code.
   `vta-service/tests/it/key_custody_census.rs` pins every raw `load_seed_bytes` /
   `from_seed` / `seed_store.get()` call site. Rules: `vta_keys::custody`
   module docs; rationale: `docs/05-design-notes/key-custody.md`.
+- **Only the store holds the storage key.** A VTA's store is sealed once at
+  boot (`Store::seal`) and hands out encrypted keyspace handles; offline
+  commands seal through `vta_support::store_format::seal` (or `CliStore`).
+  Keys derived from the storage key come from `Store::derived_key(KeyPurpose)`.
+  Never pass the key to code that opens keyspaces, and never reach for
+  `with_encryption` or `unsealed_keyspace` outside the store layer:
+  `vta-service/tests/it/storage_key_census.rs` pins every site.
 - **Rate limit** on all unauth routes, per source IP, in separate buckets
   (`vta-service/src/routes/rate_limit.rs`, `docs/02-vta/rate-limiting.md`);
   keep JWT-gated routes off the limiter — auth is the gate. **An interval is
