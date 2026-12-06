@@ -766,8 +766,19 @@ jobs:
     # job exists to overrule. A crate whose proposed version is already a
     # breaking bump over crates.io is not checked (no finding can ask for
     # more), and the output lists it; see scripts/semver-report.sh.
+    #
+    # When it runs is not left to a branch name alone (VTI-B005, VTI-B006): it
+    # runs for a `release-plz-*` or `release-claim/*` head — the only heads the
+    # required `branch rules` check lets change a crate's `version =` on main,
+    # so every PR that can move a published version is covered — and for any
+    # PR the release identity opened, whatever its branch is called.
     name: release bump is large enough
-    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-plz-')
+    if: >-
+      github.event_name == 'pull_request'
+      && (startsWith(github.head_ref, 'release-plz-')
+          || startsWith(github.head_ref, 'release-claim/')
+          || (vars.RELEASE_BOT_LOGINS != ''
+              && contains(format(',{0},', vars.RELEASE_BOT_LOGINS), format(',{0},', github.event.pull_request.user.login))))
     runs-on: ubuntu-latest
     # 90, not 45: semver-checks over every bumped crate. A Release PR that moves
     # vta-sdk and vti-common to breaking versions bumps most of the workspace, and
@@ -1606,6 +1617,13 @@ jobs:
     name: which builds this change can affect
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # The Release PR exemption is decided by its author and what it changes,
+    # not its branch name (VTI-B002; see ci-affects.sh). RELEASE_BOT_LOGINS is a
+    # repository variable naming the identities release-plz opens the Release
+    # PR as; unset, no PR is exempt.
+    env:
+      CI_AFFECTS_PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+      CI_AFFECTS_RELEASE_BOTS: ${{ vars.RELEASE_BOT_LOGINS }}
     outputs:
       mobile: ${{ steps.mobile.outputs.run }}
       enclave: ${{ steps.enclave.outputs.run }}

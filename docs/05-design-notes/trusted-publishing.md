@@ -41,9 +41,9 @@ owner. Do this once for each of the nine crates above:
    - **Repository owner**: `OpenVTC`
    - **Repository name**: `verifiable-trust-infrastructure`
    - **Workflow filename**: `publish.yml`
-   - **Environment name**: *(leave blank)* — the workflow does not use a
-     GitHub Environment. If you later add one for protection rules
-     (see below), set it here too; the two must match.
+   - **Environment name**: `release` — the publishing job runs in that
+     GitHub Environment (see below), and naming it here means crates.io
+     mints a token for no other job of the workflow.
 4. Save.
 
 Repeat for: `vta-sdk`, `vti-webauthn`, `vti-common`, `vti-secrets`,
@@ -69,11 +69,38 @@ minted token. A pass skips every crate already on crates.io, so a retry
 resumes where the previous token ran out. A failure that is not the token
 fails every pass the same way and fails the job.
 
-## Optional hardening: a GitHub Environment
+## The `release` GitHub Environment (VTI-B001)
 
-For a manual approval gate or to scope the OIDC claim further, create a
-GitHub Environment (e.g. `release`) with required reviewers, add
-`environment: release` to the `publish` job, and set the same **Environment
-name** in each crate's Trusted Publishing config. Note this makes
-publishing wait for approval rather than running hands-off on every push to
-`main`.
+The publishing job (`release-plz-release`) is the only job with
+`id-token: write`, and it runs in the GitHub Environment `release`, behind a
+ref guard (`main` or `release/**`; a `workflow_dispatch` from any other ref is
+skipped). Everything it needs that does not need the token — whether a
+release is pending (`scripts/release-pending.py`) and the VTC web bundles'
+`npm ci` — runs first in `release-plz-prepare`, which has no `id-token`, so no
+npm lifecycle script ever runs where an OIDC token can be requested.
+
+The job runs only when a published crate's version is not on crates.io yet
+(in practice, the merged Release PR) or on a recovery dispatch, so an
+ordinary feature merge asks nobody for approval. A release that only
+introduces a new crate is published by dispatching with `package`.
+
+**Set up in GitHub (Settings → Environments → New environment `release`):**
+
+- **Required reviewers**: the release maintainers (at least one, and enable
+  "Prevent self-review").
+- **Deployment branches and tags**: "Selected branches" — `main` and
+  `release/*`.
+
+Then set **Environment name** `release` on every crate's Trusted Publisher
+config (above). Order: create the environment first (the workflow fails to
+start the job without it), then update crates.io — a blank environment name
+on crates.io accepts the job's token either way, a named one accepts only
+that environment.
+
+**What still shares the token's job.** release-plz packages, verify-builds and
+publishes each crate in one command, in dependency order, waiting for each to
+reach the index before the next — so the verify build (every dependency's
+build script) runs with `CARGO_REGISTRY_TOKEN` in its environment. Splitting
+packaging out would mean re-implementing release-plz's ordering and resume
+logic; the environment's reviewer, the ref guard and `Cargo.lock` (every
+dependency pinned and reviewed in a PR) are what bound that step.
