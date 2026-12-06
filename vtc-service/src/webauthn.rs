@@ -307,7 +307,7 @@ pub fn attestation_ext_with<'a>(
     passkeys: impl IntoIterator<Item = &'a Passkey>,
     requirement: Option<&RoleRequirement<'_>>,
 ) -> Option<serde_json::Value> {
-    let requirement = requirement.filter(|r| r.requirement.is_required());
+    let requirement = requirement.filter(|r| r.is_required());
     let mut records = serde_json::Map::new();
     let mut met = serde_json::Map::new();
     for p in passkeys {
@@ -350,6 +350,9 @@ pub struct RoleRequirement<'a> {
     pub role: PasskeyRole,
     /// What they must establish.
     pub requirement: vti_passkey::AttestationRequirement,
+    /// A second requirement the passkey must meet as well: the `admin` one,
+    /// for a step-up passkey held by an administrator ([`Self::and_admin`]).
+    pub also: Option<(PasskeyRole, vti_passkey::AttestationRequirement)>,
     /// The lowest certification `certified` accepts.
     pub floor: vti_passkey::CertificationFloor,
     /// The relying party's trust store (FIDO metadata held now).
@@ -367,6 +370,7 @@ impl<'a> RoleRequirement<'a> {
         Self {
             role,
             requirement: cfg.requirement(role),
+            also: None,
             floor: cfg.require.certification_level,
             trust: webauthn
                 .and_then(|w| w.attestation_trust())
@@ -374,9 +378,45 @@ impl<'a> RoleRequirement<'a> {
         }
     }
 
+    /// Also require `admin`'s level: a step-up passkey held by an
+    /// administrator authorises administrative acts, so it must meet the
+    /// stricter of `step_up` and `admin` (both). Promoting a member to
+    /// administrator tightens their step-up passkeys from that moment.
+    pub fn and_admin(mut self, cfg: &crate::config::WebauthnAttestationConfig) -> Self {
+        let admin = cfg.requirement(PasskeyRole::Admin);
+        if self.role != PasskeyRole::Admin && admin.is_required() {
+            self.also = Some((PasskeyRole::Admin, admin));
+        }
+        self
+    }
+
+    /// Whether anything above `any` is required.
+    pub fn is_required(&self) -> bool {
+        self.requirement.is_required() || self.also.is_some()
+    }
+
     /// Whether `passkey` meets it now ([`vti_passkey::attestation::passkey_meets`]).
     pub fn check(&self, passkey: &Passkey) -> Result<(), vti_passkey::webauthn::Unmet> {
-        vti_passkey::attestation::passkey_meets(self.requirement, self.floor, passkey, self.trust)
+        self.check_naming(passkey).map_err(|(_, _, why)| why)
+    }
+
+    /// [`Self::check`], naming the role and level that were not met.
+    fn check_naming(
+        &self,
+        passkey: &Passkey,
+    ) -> Result<
+        (),
+        (
+            PasskeyRole,
+            vti_passkey::AttestationRequirement,
+            vti_passkey::webauthn::Unmet,
+        ),
+    > {
+        for (role, requirement) in std::iter::once((self.role, self.requirement)).chain(self.also) {
+            vti_passkey::attestation::passkey_meets(requirement, self.floor, passkey, self.trust)
+                .map_err(|why| (role, requirement, why))?;
+        }
+        Ok(())
     }
 
     /// The refusal a caller is told: the requirement, not which check failed.
@@ -385,9 +425,41 @@ impl<'a> RoleRequirement<'a> {
     }
 }
 
+/// Whether `did` is a live administrator now (an unreadable entry is not).
+async fn holder_is_administrator(state: &crate::server::AppState, did: &str) -> bool {
+    match crate::acl::get_acl_entry(&state.acl_ks, did).await {
+        Ok(entry) => entry.is_some_and(|e| e.is_administrator()),
+        Err(e) => {
+            tracing::warn!(%did, error = %e, "reading an ACL entry for the attestation requirement failed");
+            false
+        }
+    }
+}
+
+/// `role`'s requirement for a passkey held by `subject`: for a step-up
+/// passkey of an administrator, the `admin` requirement as well
+/// ([`RoleRequirement::and_admin`]).
+pub async fn requirement_for_holder<'a>(
+    state: &'a crate::server::AppState,
+    cfg: &crate::config::WebauthnAttestationConfig,
+    role: PasskeyRole,
+    subject: &str,
+) -> RoleRequirement<'a> {
+    let r = RoleRequirement::new(cfg, role, state.webauthn.as_deref());
+    if role == PasskeyRole::StepUp
+        && cfg.requirement(PasskeyRole::Admin).is_required()
+        && holder_is_administrator(state, subject).await
+    {
+        r.and_admin(cfg)
+    } else {
+        r
+    }
+}
+
 /// Whether `passkey`, held by `subject`, meets `role`'s configured
-/// requirement now. `Err` carries the one message a caller is told (naming
-/// the requirement only); why it failed is logged here, with
+/// requirement now — and, for a step-up passkey held by an administrator,
+/// the `admin` requirement too. `Err` carries the one message a caller is
+/// told (naming the requirement only); why it failed is logged here, with
 /// `security_alert` when the model is reported compromised. `at` names the
 /// door (`register`, `signIn`, `stepUp`, …) for the log.
 ///
@@ -402,32 +474,35 @@ pub async fn passkey_meets_requirement(
     at: &'static str,
 ) -> Result<(), String> {
     let cfg = state.config.read().await.webauthn.attestation.clone();
-    let requirement = RoleRequirement::new(&cfg, role, state.webauthn.as_deref());
-    match requirement.check(passkey) {
+    let requirement = requirement_for_holder(state, &cfg, role, subject).await;
+    match requirement.check_naming(passkey) {
         Ok(()) => Ok(()),
-        Err(why) => {
+        Err((failed_role, level, why)) => {
             let credential_id = hex::encode(passkey.cred_id().as_slice());
             if why == vti_passkey::webauthn::Unmet::Compromised {
                 tracing::warn!(
                     security_alert = true,
-                    did = %subject, role = role.key(), requirement = %requirement.requirement,
-                    reason = %why, at, %credential_id,
+                    did = %subject, role = role.key(), requirement_of = failed_role.key(),
+                    requirement = %level, reason = %why, at, %credential_id,
                     "passkey refused: FIDO metadata reports its authenticator revoked or compromised"
                 );
             } else {
                 tracing::warn!(
-                    did = %subject, role = role.key(), requirement = %requirement.requirement,
-                    reason = %why, at, %credential_id,
+                    did = %subject, role = role.key(), requirement_of = failed_role.key(),
+                    requirement = %level, reason = %why, at, %credential_id,
                     "passkey refused: it does not meet the role's attestation requirement"
                 );
             }
-            Err(requirement.refusal())
+            Err(vti_passkey::attestation::requirement_refusal(
+                failed_role.label(),
+                level,
+            ))
         }
     }
 }
 
 /// How many administrators can sign in to the console with a passkey that
-/// meets `[webauthn.attestation.require] admin`: the lockout check.
+/// meets `[webauthn.attestation.require] admin`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AdminPasskeyCoverage {
     /// Live (unexpired) administrators.
@@ -470,53 +545,91 @@ pub async fn admin_passkey_coverage(
     Ok(Some(coverage))
 }
 
-/// The lockout guard, run at startup (the only time the requirement can
-/// change: `[webauthn]` is read from the config file and is not runtime
-/// patchable).
+/// Report, at startup, which administrators cannot sign in to the console
+/// with a passkey under `[webauthn.attestation.require] admin` (the only
+/// time it can change: `[webauthn]` is read from the config file and is not
+/// runtime patchable).
 ///
-/// - Every administrator without a qualifying console passkey is named in
-///   one warning (the count, and their DIDs, as sign-in logs already do):
-///   they can no longer sign in with a passkey until they register one that
-///   qualifies.
-/// - When administrators exist and **none** qualifies, the service refuses
-///   to start: enforcing the requirement would leave nobody able to sign in
-///   to the console with a passkey, so nobody could register a qualifying
-///   one either. The error names the fix (register a qualifying key first
-///   with the requirement at `"any"`, or lower it).
-/// - No administrator at all (a community not yet installed) is not a
-///   lockout: the install claim registers the first one under the same
-///   requirement.
-pub async fn guard_admin_lockout(state: &crate::server::AppState) -> Result<(), AppError> {
-    let Some(c) = admin_passkey_coverage(state).await? else {
-        return Ok(());
+/// Never refuses to start: an administrator can always sign in with a
+/// wallet or `cnm` (DID authentication is not subject to the passkey
+/// requirement), so a community whose administrators sign in that way — or
+/// have not yet registered a qualifying key — is not locked out. Instead,
+/// at error level: the count and DIDs of administrators without a
+/// qualifying console passkey, and a separate line when none qualifies.
+/// Reading the ACL failing is logged and does not stop startup either.
+pub async fn report_admin_passkey_coverage(state: &crate::server::AppState) {
+    let c = match admin_passkey_coverage(state).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::error!(error = %e, "could not check administrators' passkeys against the admin attestation requirement");
+            return;
+        }
     };
     let level = state.config.read().await.webauthn.attestation.require.admin;
-    if c.admins > 0 && c.qualifying == 0 {
-        return Err(AppError::Config(format!(
-            "[webauthn.attestation.require] admin = \"{level}\" would lock every administrator \
-             out of the console: none of the {} holds a passkey that meets it. Set it to \"any\", \
-             restart, register a qualifying security key, then set it \
-             again. See docs/04-reference/passkey-attestation.md (Lockout and recovery)",
-            c.admins
-        )));
-    }
     if !c.lacking.is_empty() {
-        tracing::warn!(
+        tracing::error!(
             requirement = %level,
             admins = c.admins,
             without_qualifying_passkey = c.lacking.len(),
             dids = ?c.lacking,
             "administrators without a passkey that meets [webauthn.attestation.require] admin \
-             cannot sign in to the console with a passkey until they register one that does"
+             cannot sign in to the console with a passkey until they register one that does; \
+             wallet and cnm sign-in still work"
         );
-    } else {
+    }
+    if c.admins > 0 && c.qualifying == 0 {
+        tracing::error!(
+            requirement = %level,
+            admins = c.admins,
+            "NO administrator can sign in to the console with a passkey under \
+             [webauthn.attestation.require] admin: sign in with a wallet or cnm and register a \
+             qualifying security key, or lower the requirement. See \
+             docs/04-reference/passkey-attestation.md (Lockout and recovery)"
+        );
+    } else if c.lacking.is_empty() {
         tracing::info!(
             requirement = %level,
             admins = c.admins,
             "every administrator holds a passkey that meets the admin attestation requirement"
         );
     }
-    Ok(())
+}
+
+/// The runtime half of the lockout guard: whether revoking console passkey
+/// `cred_id_hex` of `did` would leave **no** administrator holding a console
+/// passkey that meets the `admin` requirement, while one above `any` is set.
+/// The revocation is refused then: it is the last qualifying console passkey
+/// of the last administrator holding one.
+pub async fn revoke_strands_admins(
+    state: &crate::server::AppState,
+    did: &str,
+    cred_id_hex: &str,
+) -> Result<bool, AppError> {
+    let cfg = state.config.read().await.webauthn.attestation.clone();
+    let requirement = RoleRequirement::new(&cfg, PasskeyRole::Admin, state.webauthn.as_deref());
+    if !requirement.requirement.is_required() {
+        return Ok(false);
+    }
+    let mut remaining = 0usize;
+    let mut this_one_counts = false;
+    for entry in crate::acl::list_authority_entries(&state.acl_ks).await? {
+        if !entry.is_administrator() {
+            continue;
+        }
+        let held = vti_passkey::store::get_passkey_user_by_did(&state.passkey_ks, &entry.did)
+            .await?
+            .map(|u| u.credentials)
+            .unwrap_or_default();
+        for p in held.iter().filter(|p| requirement.check(p).is_ok()) {
+            if entry.did == did && hex::encode(p.cred_id().as_slice()) == cred_id_hex {
+                this_one_counts = true;
+            } else {
+                remaining += 1;
+            }
+        }
+    }
+    Ok(this_one_counts && remaining == 0)
 }
 
 // ---------------------------------------------------------------------------

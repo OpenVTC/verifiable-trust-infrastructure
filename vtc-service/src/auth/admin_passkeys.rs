@@ -542,6 +542,14 @@ pub(crate) async fn revoke_start(
         ));
     }
 
+    // The attestation lockout guard: refused before any challenge, and
+    // re-checked at finish under the lock.
+    if crate::webauthn::revoke_strands_admins(state, did, &credential_id).await? {
+        return Err(strands_admins(
+            revoke_start::error_codes::LAST_CREDENTIAL.code,
+        ));
+    }
+
     let pk_user = get_passkey_user_by_did(&state.passkey_ks, did)
         .await?
         .ok_or_else(|| AppError::Internal("PasskeyUser missing for admin".into()))?;
@@ -661,6 +669,13 @@ pub(crate) async fn revoke_finish(
         ));
     }
 
+    // **Attestation lockout guard**, under the same lock: never remove the
+    // last console passkey meeting `[webauthn.attestation.require] admin`
+    // held by any administrator.
+    if crate::webauthn::revoke_strands_admins(state, did, &target_cred_id).await? {
+        return Err(strands_admins(codes::LAST_CREDENTIAL.code));
+    }
+
     admin_entry
         .passkeys
         .retain(|p| p.credential_id != target_cred_id);
@@ -707,6 +722,21 @@ pub(crate) async fn revoke_finish(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// The refusal when revoking would leave no administrator holding a console
+/// passkey that meets `[webauthn.attestation.require] admin`.
+fn strands_admins(code: &'static str) -> TaskError {
+    TaskError::declared(
+        code,
+        AppError::Conflict(
+            "this is the last console passkey of any administrator that meets the \
+             administrator attestation requirement; revoking it would leave no administrator \
+             able to sign in to the console with a passkey. Register another qualifying \
+             security key first, or lower the requirement"
+                .into(),
+        ),
+    )
+}
 
 /// Whether `credential_id` is one of `did`'s own **session** (login)
 /// passkeys — how `auth/passkey/revoke/start/0.2` tells the two purposes

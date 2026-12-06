@@ -188,6 +188,19 @@ pub struct AttestationInfo {
     /// SHA-256 of the attestation (leaf) certificate, hex.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate_sha256: Option<String>,
+    /// SHA-256 of the configured root the chain reached, hex, when
+    /// [`Self::trust_source`] is [`TrustSource::Configured`]. A requirement
+    /// counts the record only while that root is still configured. Absent
+    /// from records made before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_root_sha256: Option<String>,
+    /// The attestation certificate's key identifiers (hex SHA-1 of its
+    /// public key, as FIDO metadata's `attestationCertificateKeyIdentifiers`
+    /// names it), for an authenticator without an AAGUID (`fido-u2f`): how
+    /// the metadata is asked about it again later. Empty otherwise, and in
+    /// records made before it was kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_identifiers: Vec<String>,
     /// When this was evaluated, Unix seconds.
     pub evaluated_at: u64,
 }
@@ -211,6 +224,8 @@ impl AttestationInfo {
             trust_source: None,
             mds_serial: None,
             certificate_sha256: None,
+            configured_root_sha256: None,
+            key_identifiers: Vec::new(),
             evaluated_at,
         }
     }

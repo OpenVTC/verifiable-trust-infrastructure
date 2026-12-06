@@ -619,6 +619,7 @@ impl MockVta {
             operation_rate_limit_per_sec: None,
             operation_rate_limit_per_subject_per_sec: None,
             operation_budget_clock: None,
+            attestation_trust: None,
             data_dir: None,
         };
         let mut mock = Self::serve(build_test_app_with(opts).await).await;

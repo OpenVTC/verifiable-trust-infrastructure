@@ -201,6 +201,15 @@ record at all — every passkey registered before attestation was recorded.
 root carries no FIDO certification, and a FIDO-certified key does not chain
 to your root.
 
+**A configured root counts only while it is configured.** A record verified
+through one of your `trust_roots` keeps that root's SHA-256 fingerprint, and
+meets `attested` or `configured` only while a root with that fingerprint is
+still configured. Removing a root from `trust_roots` (and restarting)
+withdraws every key it vouched for: they stop signing in for any role that
+requires more than `any`. A configured-root record made before the
+fingerprint was kept does not name its root, and does not qualify either;
+re-register the key (or lower the requirement) after upgrading.
+
 **Phone and platform passkeys usually cannot meet `attested`.** iCloud
 Keychain, Google Password Manager, Windows Hello synced passkeys and password
 managers (1Password, Bitwarden, …) almost always send no attestation, or a
@@ -214,8 +223,8 @@ Tell the people holding that role before you turn it on.
 | Key | Governs | Enforced at |
 |---|---|---|
 | `admin` | administrator console passkeys | registering one (console, and the **install claim** — the first administrator's passkey is held to it too); console sign-in; console step-up; a console passkey answering an operation-bound step-up or a decision's `webauthn` evidence |
-| `step_up` | step-up (approval) passkeys | redeeming a step-up passkey invite; every assertion with one (an operation-bound step-up, a decision's `webauthn` evidence) |
-| `member` | member-portal passkeys | registering one; portal sign-in |
+| `step_up` | step-up (approval) passkeys | redeeming a step-up passkey invite; every assertion with one (an operation-bound step-up, a decision's `webauthn` evidence). **For a holder who is an administrator, `admin` applies as well** (the stricter of the two: both must be met), so `admin` cannot be bypassed through a step-up passkey. Promoting a member to administrator tightens their step-up passkeys from that moment. |
+| `member` | member-portal passkeys | registering one; portal sign-in (checked after membership, so a non-member is told only that they are not a member, never the configured level) |
 
 - **Unknown values fail startup** — a level, a key, a `certification_level`.
 - **Conveyance follows the requirement.** A role with a requirement asks for
@@ -227,7 +236,8 @@ Tell the people holding that role before you turn it on.
   message naming the role and the level — *"this passkey does not meet the
   attestation requirement for administrator passkeys (certified)"* — and
   never which check failed. The reason (`notRecorded`, `notVerified`,
-  `compromised`, `wrongTrustSource`, `notCertified`) is logged at `warn` with
+  `compromised`, `wrongTrustSource`, `notCertified`, `rootNotConfigured`) is
+  logged at `warn` with
   the DID and credential id; `compromised` is logged with
   `security_alert = true`. At registration nothing is bound; at sign-in or
   step-up nothing is minted or elevated.
@@ -235,7 +245,14 @@ Tell the people holding that role before you turn it on.
   existing passkey gives to add another (console enrolment's `uvCredential`,
   a further step-up passkey's gesture). Both stay possible with a passkey that
   no longer qualifies, so a holder can always move to a qualifying key and
-  retire the old one.
+  retire the old one. (Revocation has its own guard: see "Lockout and
+  recovery".)
+- **Sessions run to their expiry.** The requirement is checked when a
+  passkey signs in or answers a step-up. A session it minted records no
+  credential, so a refresh does not re-check it: a session minted before the
+  requirement was raised, or before the passkey's model was revoked, lasts
+  until its refresh token expires (`[auth] refresh_token_expiry`). Sign the
+  holder out (or revoke their sessions) to end it sooner.
 - **Listings say whether each passkey qualifies.** `auth/passkey/list` and
   `auth/passkey/admin-list` add, when the role has a requirement,
   `ext["org.openvtc.webauthn"].requirement`: `{"role": "admin", "level":
@@ -258,7 +275,10 @@ certification_level = "L1"
 
 Enforced where a passkey verification method authenticates: passkey login
 (`/auth/passkey-login/finish`) and the `webauthn` gate of
-`auth/step-up/approve-response` (by the approver's role). The method's
+`auth/step-up/approve-response`. At the gate the approver's passkey must meet
+**both** the approver's role requirement and the subject's (the stricter):
+in a delegated step-up a lower-role approver cannot answer an
+administrator's step-up with a passkey the administrator could not use. The method's
 record from its enrolment here is checked; a method with no record — enrolled
 before records were kept, restored from a backup (records are not backed
 up), or not enrolled at this VTA — does not qualify. It is a separate table
@@ -269,13 +289,26 @@ Not enforced at enrolment: the wallet builds the creation options and chooses
 the conveyance (`vta/passkey-vms/enroll-challenge` carries none), so the VTA
 cannot ask for `"direct"`; a method that does not qualify enrols, is listed
 with its record, and cannot sign in for a role that requires more. A VTA has
-no passkey lockout to guard: every ACL subject can still authenticate with
-its DID key.
+no passkey lockout: every ACL subject can still authenticate with its DID
+key, and step-up never strands one either. Once a subject has a passkey
+method, step-up normally offers only the `webauthn` gate (passkey-only
+step-up); a subject none of whose passkey methods meets its requirement is
+offered the gates of a subject with none — `didSigned` beside `webauthn` —
+and a warning is logged saying so.
+
+**Backup and restore.** Attestation records are not part of a VTA backup.
+After a restore every passkey method has no record, so none meets a
+requirement above `any`: passkey login is refused for those roles, and
+step-up falls back to `didSigned` as above. Re-enrol the passkeys (or lower
+the requirement) after restoring.
 
 ### Re-checked at every sign-in
 
 A record says what was true at registration. Each sign-in and step-up also
-asks the FIDO metadata **held now** about the record's AAGUID:
+asks the FIDO metadata **held now** about the record's authenticator — by its
+AAGUID, or for a `fido-u2f` key (which has none) by the attestation
+certificate's key identifier (hex SHA-1 of its public key, as metadata's
+`attestationCertificateKeyIdentifiers` lists it), which the record keeps:
 
 - a compromise status published since (`REVOKED`,
   `ATTESTATION_KEY_COMPROMISE` of that attestation certificate,
@@ -287,8 +320,9 @@ asks the FIDO metadata **held now** about the record's AAGUID:
   one, so a withdrawn certification stops qualifying.
 
 **A metadata outage never locks anyone out.** When the metadata cannot answer
-— disabled, not yet fetched, past its `nextUpdate`, no entry for the AAGUID,
-or no AAGUID (`fido-u2f` keys) — the stored record decides: a passkey
+— disabled, not yet fetched, past its `nextUpdate`, no entry, or a record
+that kept neither an AAGUID nor a key identifier (`fido-u2f` keys recorded
+before key identifiers were kept) — the stored record decides: a passkey
 recorded `verified` still qualifies. "No current revocation information" is
 not evidence of a revocation, and failing closed on it would let an
 unreachable `mds3.fidoalliance.org` lock out every administrator at once.
@@ -302,17 +336,22 @@ re-check. A model-wide status (`REVOKED`, the `USER_*` statuses) always is.
 
 ### Lockout and recovery (VTC)
 
-At startup the VTC counts its live administrators and those holding a
-console passkey that meets `require.admin` (from the stored records: FIDO
-metadata is not loaded yet, and an outage must not decide a lockout).
+The VTC never refuses to start because of the requirement: administrators
+can always sign in with a wallet or DI-signed `cnm`, which are not passkeys,
+so a community whose administrators sign in that way (or have yet to
+register a qualifying key) is not locked out. Instead:
 
-- Every administrator without one is named in **one warning** (the count and
-  their DIDs): they cannot sign in with a passkey until they register one
-  that qualifies.
-- If administrators exist and **none** holds a qualifying passkey, the VTC
-  **refuses to start**, naming the setting and the fix. Applying the
-  requirement would leave nobody able to sign in with a passkey, and so
-  nobody able to register a qualifying one.
+- **At startup** it counts its live administrators and those holding a
+  console passkey that meets `require.admin` (from the stored records: FIDO
+  metadata is not loaded yet, and an outage must not decide this). Every
+  administrator without one is named at **error** level (the count and their
+  DIDs); when **none** qualifies, a separate error line says so and names
+  the fix.
+- **At runtime** it refuses to **revoke** a console passkey when that is the
+  last passkey meeting `require.admin` held by any administrator, while
+  `require.admin` is above `any` (`auth/passkey/revoke/start` and `finish`,
+  `lastCredential`, with a message saying why). Register another qualifying
+  key first, or lower the requirement.
 - A community not yet installed (no administrator) starts: the install claim
   registers the first administrator's passkey under the same requirement. If
   it is `certified`, the FIDO metadata must have been fetched before the claim
@@ -321,14 +360,14 @@ metadata is not loaded yet, and an outage must not decide a lockout).
   your own root.
 
 The requirement is read from the configuration file only (it is not a
-`config/patch` key), so it changes only at a restart, and the guard runs on
+`config/patch` key), so it changes only at a restart, and the report runs on
 every one.
 
 **Turning it on without stranding anyone:** leave it at `"any"`, have each
 administrator register a qualifying security key (the console's passkey
 enrolment asks for `"direct"` attestation by default) and check the
 listing's attestation record, then set the requirement and restart. Read
-the startup warning for anyone still without one.
+the startup error lines for anyone still without one.
 
 **Recovery**, from least to most drastic:
 

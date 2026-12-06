@@ -176,6 +176,7 @@ fn gate_err_to_reject(e: GateError) -> RejectReason {
 async fn verify_webauthn_gate(
     state: &AppState,
     #[cfg_attr(not(feature = "webvh"), allow(unused))] approver: &str,
+    subject: &str,
     challenge: &str,
     assertion: &approve_response::AssertionResponse,
 ) -> Result<(), RejectReason> {
@@ -250,10 +251,12 @@ async fn verify_webauthn_gate(
     verify_passkey_login(&payload, challenge.as_bytes(), &resolver, &config)
         .await
         .map_err(|_| invalid())?;
-    // `[webauthn.require]`, for the approver's role: a passkey below it does
-    // not answer, re-checked now (a model revoked since enrolment stops).
-    crate::operations::passkey_requirement::passkey_vm_meets_requirement(
-        state, approver, &vm_url, "stepUp",
+    // `[webauthn.require]`, for both the approver's role and the subject's
+    // (the stricter): a delegated approver of a lower role cannot answer an
+    // administrator's step-up with a passkey below the administrator's
+    // requirement. Re-checked now (a model revoked since enrolment stops).
+    crate::operations::passkey_requirement::approver_passkey_meets_requirement(
+        state, approver, subject, &vm_url, "stepUp",
     )
     .await
     .map_err(|_| invalid())
@@ -481,7 +484,7 @@ pub(super) async fn handle_approve_response(
             // The assertion is the gate, by a passkey of the issuer's own DID
             // (the approver, authorized above), with user verification. Any
             // proof beside it was verified in 2a.
-            match verify_webauthn_gate(state, &issuer, &challenge, assertion).await {
+            match verify_webauthn_gate(state, &issuer, &subject, &challenge, assertion).await {
                 Ok(()) => "passkey",
                 Err(reason) => return reject_with(&doc, reason),
             }
@@ -706,17 +709,15 @@ async fn load_step_up_signing_secret(state: &AppState, vta_did: &str) -> Result<
 /// Drives passkey-only step-up (security decision): once true for the
 /// approver a step-up will be answered by, `mint_pending_step_up` stops
 /// offering `did-signed` and `handle_approve_response` stops accepting it.
+///
+/// Only a method that meets `did`'s `[webauthn.require]` counts
+/// ([`has_qualifying_passkey_vm`](crate::operations::passkey_requirement::has_qualifying_passkey_vm)):
+/// a subject whose passkeys all fall below its requirement — or whose
+/// attestation records were lost to a restore — gets the gates of a subject
+/// with none, instead of a `webauthn`-only offer it cannot answer.
 #[cfg(feature = "webvh")]
 async fn subject_has_passkey(state: &AppState, did: &str) -> bool {
-    crate::operations::passkey_vms::has_passkey_vm(&state.webvh_ks, did)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(
-                did = %did, error = %e,
-                "could not determine passkey enrolment for step-up gating; treating as none"
-            );
-            false
-        })
+    crate::operations::passkey_requirement::has_qualifying_passkey_vm(state, did).await
 }
 
 #[cfg(not(feature = "webvh"))]
@@ -2121,6 +2122,270 @@ mod tests {
             .unwrap();
         assert_eq!(session.acr, "aal2");
         assert!(session.amr.iter().any(|m| m == "did"));
+    }
+
+    /// Seed a passkey verification method `#passkey-x` for `did` from
+    /// `authenticator` — in the local WebVH store (what gate choice and the
+    /// credential lookup read) and the resolver cache (what the signature
+    /// check resolves). No attestation record is kept for it.
+    #[cfg(feature = "webvh")]
+    async fn seed_passkey_vm(
+        state: &AppState,
+        did: &str,
+        authenticator: &crate::test_support::SoftAuthenticator,
+    ) {
+        let registration = authenticator.register("vta.test", "https://vta.test", "unused");
+        let vm = format!("{did}#passkey-x");
+        let doc_json = json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": did,
+            "verificationMethod": [{
+                "id": vm,
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": registration.public_key_multibase,
+                "webauthnCredentialId": registration.credential_id,
+            }],
+            "authentication": [vm],
+        });
+        let log_line = json!({
+            "versionId": "1-test",
+            "versionTime": "2026-05-06T00:00:00Z",
+            "parameters": {},
+            "state": doc_json,
+        });
+        crate::webvh_store::store_did_log(
+            &state.webvh_ks,
+            did,
+            &serde_json::to_string(&log_line).unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut resolver = state.did_resolver.clone().expect("resolver configured");
+        resolver
+            .add_did_document(did, serde_json::from_value(doc_json).unwrap())
+            .await;
+    }
+
+    /// A `webauthn` approve-response over `challenge` by `authenticator`,
+    /// signed by `sk` (verification method `vm`) as `issuer`.
+    #[cfg(feature = "webvh")]
+    fn webauthn_response(
+        authenticator: &crate::test_support::SoftAuthenticator,
+        sk: &SigningKey,
+        issuer: &str,
+        vm: &str,
+        subject: &str,
+        session_id: &str,
+        challenge: &str,
+    ) -> TrustTask<Value> {
+        let a = authenticator.assert(
+            "vta.test",
+            "https://vta.test",
+            &general_purpose::URL_SAFE_NO_PAD.encode(challenge.as_bytes()),
+            true,
+        );
+        signed_approve_response(
+            sk,
+            issuer,
+            vm,
+            json!({
+                "subject": subject,
+                "sessionId": session_id,
+                "challenge": challenge,
+                "decision": "approved",
+                "grantedAcr": "aal2",
+                "evidence": {
+                    "kind": "webauthn",
+                    "assertion": {
+                        "id": a.credential_id,
+                        "rawId": a.credential_id,
+                        "type": "public-key",
+                        "response": {
+                            "authenticatorData": a.authenticator_data,
+                            "clientDataJSON": a.client_data_json,
+                            "signature": a.signature,
+                        },
+                    },
+                },
+            }),
+        )
+    }
+
+    /// `[webauthn.require]` at the step-up `webauthn` gate, and passkey-only
+    /// step-up's fallback: a subject whose only passkey method does not meet
+    /// its role's requirement is offered `didSigned` beside `webauthn` (as if
+    /// it had none), its passkey's answer is refused (`assertionInvalid`),
+    /// and its DID-signed answer elevates — so the requirement never
+    /// strands it.
+    #[cfg(feature = "webvh")]
+    #[tokio::test]
+    async fn a_passkey_below_the_requirement_is_refused_and_did_signed_remains() {
+        use crate::acl::{AclEntry, Role, store_acl_entry};
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let sk = SigningKey::from_bytes(&[71u8; 32]);
+        let (subject_did, mb) = did_key(&sk);
+        let vm = format!("{subject_did}#{mb}");
+        store_acl_entry(
+            &state.acl_ks,
+            &AclEntry::new(&subject_did, Role::Admin, "test"),
+        )
+        .await
+        .unwrap();
+        let authenticator = crate::test_support::SoftAuthenticator::new(0x71);
+        seed_passkey_vm(&state, &subject_did, &authenticator).await;
+
+        assert!(subject_has_passkey(&state, &subject_did).await, "at any");
+        state.config.write().await.webauthn.require =
+            toml::from_str("admin = \"attested\"").unwrap();
+        let has = subject_has_passkey(&state, &subject_did).await;
+        assert!(!has, "no qualifying passkey: treated as none");
+
+        let session_id = "sess-below";
+        vti_common::auth::session::store_session(
+            &state.sessions_ks,
+            &fresh_session(session_id, &subject_did),
+        )
+        .await
+        .unwrap();
+        let auth = auth_claims_for(&subject_did, session_id);
+        let sk2 = SigningKey::from_bytes(&[72u8; 32]);
+        let (vta_did2, mb2) = did_key(&sk2);
+        let secret2 = issuer_secret(&sk2, &format!("{vta_did2}#{mb2}"));
+        let mint = || {
+            mint_pending_step_up(
+                &state.sessions_ks,
+                &vta_did2,
+                &secret2,
+                &subject_did,
+                &subject_did,
+                false,
+                session_id,
+                "reason",
+                None,
+                None,
+                has,
+            )
+        };
+
+        let req = mint().await.unwrap();
+        assert_eq!(req["payload"]["accepts"], json!(["didSigned", "webauthn"]));
+        let challenge = req["payload"]["challenge"].as_str().unwrap().to_string();
+        let doc = webauthn_response(
+            &authenticator,
+            &sk,
+            &subject_did,
+            &vm,
+            &subject_did,
+            session_id,
+            &challenge,
+        );
+        let body = body_text(&handle_approve_response(&state, &auth, doc).await);
+        assert!(body.contains("assertionInvalid"), "{body}");
+        let session = vti_common::auth::session::get_session(&state.sessions_ks, session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.acr, "aal1", "nothing elevated");
+
+        let req = mint().await.unwrap();
+        let challenge = req["payload"]["challenge"].as_str().unwrap().to_string();
+        let doc = signed_approve_response(
+            &sk,
+            &subject_did,
+            &vm,
+            json!({
+                "subject": subject_did,
+                "sessionId": session_id,
+                "challenge": challenge,
+                "decision": "approved",
+                "grantedAcr": "aal2",
+            }),
+        );
+        let body = body_text(&handle_approve_response(&state, &auth, doc).await);
+        assert!(
+            body.contains("\"elevated\""),
+            "did-signed still elevates: {body}"
+        );
+    }
+
+    /// Delegated step-up: the approver's passkey must meet the subject's
+    /// role requirement as well as its own. A `reader` approver (nothing
+    /// required) answering an `admin` subject's step-up (`attested`) with an
+    /// unattested passkey is refused; with the admin requirement lowered it
+    /// elevates.
+    #[cfg(feature = "webvh")]
+    #[tokio::test]
+    async fn a_delegated_approver_must_meet_the_subjects_requirement_too() {
+        use crate::acl::{AclEntry, Role, store_acl_entry};
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let subject_sk = SigningKey::from_bytes(&[73u8; 32]);
+        let (subject_did, _) = did_key(&subject_sk);
+        let approver_sk = SigningKey::from_bytes(&[74u8; 32]);
+        let (approver_did, approver_mb) = did_key(&approver_sk);
+        let approver_vm = format!("{approver_did}#{approver_mb}");
+        store_acl_entry(
+            &state.acl_ks,
+            &AclEntry::new(&subject_did, Role::Admin, "test"),
+        )
+        .await
+        .unwrap();
+        store_acl_entry(
+            &state.acl_ks,
+            &AclEntry::new(&approver_did, Role::Reader, "test"),
+        )
+        .await
+        .unwrap();
+        let authenticator = crate::test_support::SoftAuthenticator::new(0x74);
+        seed_passkey_vm(&state, &approver_did, &authenticator).await;
+        state.config.write().await.webauthn.require =
+            toml::from_str("admin = \"attested\"").unwrap();
+
+        let session_id = "sess-delegated";
+        vti_common::auth::session::store_session(
+            &state.sessions_ks,
+            &fresh_session(session_id, &subject_did),
+        )
+        .await
+        .unwrap();
+        let auth = auth_claims_for(&approver_did, "sess-approver");
+        let sk2 = SigningKey::from_bytes(&[75u8; 32]);
+        let (vta_did2, mb2) = did_key(&sk2);
+        let secret2 = issuer_secret(&sk2, &format!("{vta_did2}#{mb2}"));
+        let answer = || async {
+            let req = mint_pending_step_up(
+                &state.sessions_ks,
+                &vta_did2,
+                &secret2,
+                &subject_did,
+                &approver_did,
+                false,
+                session_id,
+                "reason",
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            let challenge = req["payload"]["challenge"].as_str().unwrap().to_string();
+            let doc = webauthn_response(
+                &authenticator,
+                &approver_sk,
+                &approver_did,
+                &approver_vm,
+                &subject_did,
+                session_id,
+                &challenge,
+            );
+            body_text(&handle_approve_response(&state, &auth, doc).await)
+        };
+
+        let body = answer().await;
+        assert!(body.contains("assertionInvalid"), "{body}");
+        state.config.write().await.webauthn.require = Default::default();
+        let body = answer().await;
+        assert!(body.contains("\"elevated\""), "{body}");
     }
 
     #[cfg(feature = "webvh")]

@@ -1322,11 +1322,12 @@ pub async fn run(
     // the next await?" question to every change. One clone, read
     // many times.
     let boot_cfg = state.config.read().await.clone();
-    // `[webauthn.attestation.require] admin`: refuse to start when it would
-    // leave no administrator able to sign in with a passkey, and name those
-    // who cannot. Read from the stored records (FIDO metadata is not loaded
+    // `[webauthn.attestation.require] admin`: name, at error level, the
+    // administrators who cannot sign in with a passkey under it (never a
+    // refusal to start: wallet and cnm sign-in remain). Read from the stored
+    // records (FIDO metadata is not loaded
     // yet, and an outage must not decide a lockout).
-    crate::webauthn::guard_admin_lockout(&state).await?;
+    crate::webauthn::report_admin_passkey_coverage(&state).await;
     // FIDO metadata for passkey attestation: load the cached BLOB, then
     // refresh on `[webauthn.attestation.mds]`'s interval. Fails open — see
     // `vti_passkey::attestation`.

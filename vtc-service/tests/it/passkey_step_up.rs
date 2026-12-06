@@ -27,16 +27,13 @@ use vtc_service::acl::{AdminAuthority, VtcAclEntry, VtcRole, store_acl_entry};
 use vti_common::auth::jwt::JwtKeys;
 use vti_common::auth::session::{Session, SessionState, get_session, now_epoch, store_session};
 use vti_passkey::RelyingParty;
+use vti_passkey::store::{PasskeyUser, store_credential_mapping, store_passkey_user};
 use vti_passkey::webauthn::RequestChallengeResponse;
-use vti_passkey::{
-    build_webauthn,
-    store::{PasskeyUser, store_credential_mapping, store_passkey_user},
-};
 
 use vtc_service::server::AppState;
 use vtc_service::test_support::TestVtc;
 
-use crate::common::webauthn_harness::SoftEd25519Authenticator;
+use crate::common::webauthn_harness::{AttestationCa, SoftEd25519Authenticator};
 
 /// Re-wrap the inner WebAuthn options as the relying party's `{publicKey: …}`.
 ///
@@ -66,22 +63,32 @@ struct Fixture {
 /// drive, plus a second enrolled admin used to prove that *someone else's*
 /// passkey cannot satisfy a step-up.
 async fn build_fixture() -> (Fixture, String) {
+    build_fixture_with(None).await
+}
+
+/// [`build_fixture`]; with `ca`, the relying party trusts `ca`'s root and
+/// both administrators' passkeys carry a packed attestation under it.
+async fn build_fixture_with(ca: Option<&AttestationCa>) -> (Fixture, String) {
     // Signers + the default policy bundle: a promotion is the role-change
     // ceremony, which decides against `role_change.rego` and re-mints the
     // subject's role VAC. Without them this suite could only assert that the
     // gate opened, not that the operation it gates completed.
-    let vtc = TestVtc::builder()
+    let mut builder = TestVtc::builder()
         .with_public_url(RP_ORIGIN)
-        .with_signers(true)
-        .build()
-        .await;
+        .with_signers(true);
+    if let Some(ca) = ca {
+        builder = builder.with_attestation_trust(ca.trust_store());
+    }
+    let vtc = builder.build().await;
     vtc_service::policy::default::install_defaults(
         &vtc.state.policies_ks,
         &vtc.state.active_policies_ks,
     )
     .await
     .expect("install default policies");
-    let webauthn: RelyingParty = build_webauthn(RP_ORIGIN).expect("webauthn builder");
+    let webauthn: RelyingParty =
+        vti_passkey::build_webauthn_with_trust(RP_ORIGIN, ca.map(AttestationCa::trust_store))
+            .expect("webauthn builder");
     let mut authenticator = SoftEd25519Authenticator::new();
 
     let enrol = |authenticator: &mut SoftEd25519Authenticator| {
@@ -94,7 +101,10 @@ async fn build_fixture() -> (Fixture, String) {
             vti_passkey::AttestationConveyance::None,
         )
         .unwrap();
-        let (register_cred, ed25519_pub) = authenticator.register(&ccr, RP_ORIGIN);
+        let (register_cred, ed25519_pub) = match ca {
+            Some(ca) => authenticator.register_packed(&ccr, RP_ORIGIN, ca),
+            None => authenticator.register(&ccr, RP_ORIGIN),
+        };
         let passkey = vtc_service::webauthn::finish_passkey_registration(
             &webauthn,
             &register_cred,
@@ -737,18 +747,17 @@ async fn attestation_requirement_refuses_a_console_step_up() {
     assert_eq!(session.acr_expires_at, None, "no elevation");
 }
 
-/// The lockout guard: with administrators and none holding a qualifying
-/// passkey, the requirement refuses to apply (startup fails); with nothing
-/// required, or no administrator yet (the install claim is still to come),
-/// it does not. A passkey with no attestation record at all (registered
-/// before #3075) counts as not qualifying.
+/// The boot report: with administrators and none holding a qualifying
+/// passkey, startup is **not** refused (wallet and cnm sign-in remain) — the
+/// coverage is reported instead. A passkey with no attestation record at all
+/// (registered before #3075) counts as not qualifying.
 #[tokio::test]
-async fn attestation_requirement_lockout_guard_refuses_zero_qualifying_admins() {
-    use vtc_service::webauthn::{admin_passkey_coverage, guard_admin_lockout};
+async fn attestation_requirement_boot_report_never_refuses_to_start() {
+    use vtc_service::webauthn::{admin_passkey_coverage, report_admin_passkey_coverage};
 
     let (fix, _other) = build_fixture().await;
     assert_eq!(admin_passkey_coverage(&fix.state).await.unwrap(), None);
-    guard_admin_lockout(&fix.state).await.unwrap();
+    report_admin_passkey_coverage(&fix.state).await;
 
     // Strip the record from one admin's passkey, as a pre-#3075 row reads.
     let mut user =
@@ -771,16 +780,12 @@ async fn attestation_requirement_lockout_guard_refuses_zero_qualifying_admins() 
     let c = admin_passkey_coverage(&fix.state).await.unwrap().unwrap();
     assert_eq!((c.admins, c.qualifying, c.lacking.len()), (2, 0, 2));
     assert!(c.lacking.contains(&fix.admin_did));
-    let e = guard_admin_lockout(&fix.state)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("would lock every administrator out"), "{e}");
-    assert!(e.contains("\"any\""), "the error names the fix: {e}");
+    // Reports; returns nothing to refuse with.
+    report_admin_passkey_coverage(&fix.state).await;
 }
 
 #[tokio::test]
-async fn attestation_requirement_lockout_guard_allows_a_community_not_yet_installed() {
+async fn attestation_requirement_boot_report_on_a_community_not_yet_installed() {
     let vtc = TestVtc::builder().with_public_url(RP_ORIGIN).build().await;
     vtc.state
         .config
@@ -795,7 +800,50 @@ async fn attestation_requirement_lockout_guard_allows_a_community_not_yet_instal
         .unwrap()
         .unwrap();
     assert_eq!((c.admins, c.qualifying), (0, 0));
-    vtc_service::webauthn::guard_admin_lockout(&vtc.state)
+    vtc_service::webauthn::report_admin_passkey_coverage(&vtc.state).await;
+}
+
+/// The passing case at the host: console passkeys with a packed attestation
+/// chaining to a configured root meet `configured` and `attested`, sign in,
+/// and count in the coverage.
+#[tokio::test]
+async fn attestation_requirement_accepts_a_qualifying_console_sign_in() {
+    let ca = AttestationCa::new("Corporate");
+    let (mut fix, _other) = build_fixture_with(Some(&ca)).await;
+    for level in ["configured", "attested"] {
+        require_admin(&fix, level).await;
+        let (status, body) = request(
+            &fix.router,
+            "/v1/auth/passkey-login/start",
+            START_TASK,
+            None,
+            Some(json!({ "subject": fix.admin_did.clone() })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "start: {body}");
+        let auth_id = body["authId"].as_str().unwrap().to_string();
+        let options: RequestChallengeResponse = wrap_options(&body["options"]);
+        let assertion = fix.authenticator.authenticate(&options, RP_ORIGIN);
+        let (status, body) = request(
+            &fix.router,
+            "/v1/auth/passkey-login/finish",
+            FINISH_TASK,
+            None,
+            Some(json!({ "auth_id": auth_id, "credential": assertion })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "finish at {level}: {body}");
+    }
+    let c = vtc_service::webauthn::admin_passkey_coverage(&fix.state)
         .await
+        .unwrap()
         .unwrap();
+    assert_eq!((c.admins, c.qualifying), (2, 2));
+    // `certified` needs FIDO metadata, which a configured root never is.
+    require_admin(&fix, "certified").await;
+    let c = vtc_service::webauthn::admin_passkey_coverage(&fix.state)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.qualifying, 0);
 }

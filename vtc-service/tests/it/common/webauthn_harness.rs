@@ -398,6 +398,52 @@ impl SoftEd25519Authenticator {
         }
     }
 
+    /// [`Self::register`] (an Ed25519 credential), but with a **packed**
+    /// attestation statement (WebAuthn L3 §8.2): full attestation by `ca`'s
+    /// attestation certificate, which chains to `ca`'s root. A relying party
+    /// that trusts that root records the attestation `verified`.
+    #[allow(dead_code)]
+    pub fn register_packed(
+        &mut self,
+        ccr: &CreationChallengeResponse,
+        origin: &str,
+        ca: &AttestationCa,
+    ) -> (RegisterPublicKeyCredential, [u8; 32]) {
+        let (mut credential, public_key) = self.register(ccr, origin);
+        let auth_data = authenticator_data_of(credential.response.attestation_object.as_ref());
+        let client_data_hash = Sha256::digest(credential.response.client_data_json.as_ref());
+        let sig = ca.sign(&[&auth_data[..], &client_data_hash[..]].concat());
+        let stmt = ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text("alg".into()),
+                ciborium::Value::Integer(COSE_ALG_ES256.into()),
+            ),
+            (
+                ciborium::Value::Text("sig".into()),
+                ciborium::Value::Bytes(sig),
+            ),
+            (
+                ciborium::Value::Text("x5c".into()),
+                ciborium::Value::Array(vec![ciborium::Value::Bytes(ca.leaf_der.clone())]),
+            ),
+        ]);
+        let object = ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text("fmt".into()),
+                ciborium::Value::Text("packed".into()),
+            ),
+            (ciborium::Value::Text("attStmt".into()), stmt),
+            (
+                ciborium::Value::Text("authData".into()),
+                ciborium::Value::Bytes(auth_data),
+            ),
+        ]);
+        let mut out = Vec::new();
+        ciborium::into_writer(&object, &mut out).expect("CBOR encode");
+        credential.response.attestation_object = Base64UrlData::from(out);
+        (credential, public_key)
+    }
+
     /// The possession assertion `vtc/install/claim/passkey/finish/0.1`
     /// requires: one `navigator.credentials.get()` by `credential` (just
     /// registered here) over the `assertionOptions` start answered, as the
@@ -577,4 +623,140 @@ fn client_data_json(type_: &str, challenge_bytes: &[u8], origin: &str) -> Vec<u8
         "crossOrigin": false,
     }))
     .expect("static JSON serialises")
+}
+
+/// `authData` out of an attestation object this harness made.
+fn authenticator_data_of(attestation_object: &[u8]) -> Vec<u8> {
+    let v: ciborium::Value = ciborium::from_reader(attestation_object).expect("CBOR");
+    v.as_map()
+        .and_then(|m| {
+            m.iter()
+                .find(|(k, _)| k.as_text() == Some("authData"))
+                .and_then(|(_, v)| v.as_bytes().cloned())
+        })
+        .expect("authData")
+}
+
+/// A P-256 key `rcgen` signs certificates with (the service's `rcgen` has
+/// no crypto backend of its own).
+struct RcgenP256 {
+    key: p256::ecdsa::SigningKey,
+    point: Vec<u8>,
+}
+
+impl RcgenP256 {
+    fn new(seed: &[u8]) -> Self {
+        let scalar: [u8; 32] = Sha256::digest(seed).into();
+        let key = p256::ecdsa::SigningKey::from_slice(&scalar).expect("a valid scalar");
+        let point = {
+            use p256::elliptic_curve::sec1::ToSec1Point as _;
+            p256::PublicKey::from(key.verifying_key())
+                .to_sec1_point(false)
+                .as_bytes()
+                .to_vec()
+        };
+        Self { key, point }
+    }
+
+    fn sign_der(&self, msg: &[u8]) -> Vec<u8> {
+        use p256::ecdsa::signature::Signer as _;
+        let sig: p256::ecdsa::Signature = self.key.sign(msg);
+        sig.to_der().as_bytes().to_vec()
+    }
+}
+
+impl rcgen::PublicKeyData for RcgenP256 {
+    fn der_bytes(&self) -> &[u8] {
+        &self.point
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ECDSA_P256_SHA256
+    }
+}
+
+impl rcgen::SigningKey for RcgenP256 {
+    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        Ok(self.sign_der(msg))
+    }
+}
+
+/// A test attestation PKI: a self-signed P-256 root, and an attestation
+/// certificate under it shaped as packed attestation requires (WebAuthn L3
+/// §8.2.1: version 3; subject C, O, `OU=Authenticator Attestation`, CN;
+/// CA=false; no AAGUID extension, so it fits any authenticator).
+#[allow(dead_code)]
+pub struct AttestationCa {
+    /// The root, DER — what a relying party's trust store configures.
+    pub root_der: Vec<u8>,
+    leaf_der: Vec<u8>,
+    leaf_key: RcgenP256,
+}
+
+#[allow(dead_code)]
+impl AttestationCa {
+    /// Deterministic from `name`.
+    pub fn new(name: &str) -> Self {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer,
+            KeyUsagePurpose,
+        };
+        let root_key = RcgenP256::new(format!("{name}/root").as_bytes());
+        let mut root = CertificateParams::default();
+        root.distinguished_name = DistinguishedName::new();
+        root.distinguished_name
+            .push(DnType::CommonName, format!("{name} Root"));
+        root.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        // No crypto backend: rcgen can neither draw a serial nor hash a key
+        // identifier itself.
+        root.serial_number = Some(rcgen::SerialNumber::from(vec![0x01, 0x23]));
+        root.key_identifier_method =
+            rcgen::KeyIdMethod::PreSpecified(Sha256::digest(&root_key.point)[..20].to_vec());
+        root.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let root_der = root.self_signed(&root_key).expect("root").der().to_vec();
+        let issuer = Issuer::new(root, root_key);
+
+        let leaf_key = RcgenP256::new(format!("{name}/leaf").as_bytes());
+        let mut leaf = CertificateParams::default();
+        leaf.distinguished_name = DistinguishedName::new();
+        leaf.distinguished_name.push(DnType::CountryName, "SE");
+        leaf.distinguished_name
+            .push(DnType::OrganizationName, "Test Authenticators");
+        leaf.distinguished_name
+            .push(DnType::OrganizationalUnitName, "Authenticator Attestation");
+        leaf.distinguished_name
+            .push(DnType::CommonName, format!("{name} Key"));
+        leaf.is_ca = IsCa::ExplicitNoCa;
+        leaf.serial_number = Some(rcgen::SerialNumber::from(vec![0x01, 0x24]));
+        leaf.key_identifier_method =
+            rcgen::KeyIdMethod::PreSpecified(Sha256::digest(&leaf_key.point)[..20].to_vec());
+        let leaf_der = leaf
+            .signed_by(&leaf_key, &issuer)
+            .expect("leaf")
+            .der()
+            .to_vec();
+        Self {
+            root_der,
+            leaf_der,
+            leaf_key,
+        }
+    }
+
+    /// A trust store configuring this root only (no FIDO metadata).
+    pub fn trust_store(&self) -> std::sync::Arc<vti_passkey::AttestationTrustStore> {
+        let root = vti_passkey::webauthn::ConfiguredRoot::from_der(
+            self.root_der.clone(),
+            Some("Test attestation root".into()),
+            &[],
+        )
+        .expect("a usable root");
+        std::sync::Arc::new(vti_passkey::AttestationTrustStore::new(false, vec![root]))
+    }
+
+    fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        self.leaf_key.sign_der(msg)
+    }
 }

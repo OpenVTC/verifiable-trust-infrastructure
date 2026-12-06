@@ -33,11 +33,22 @@
 //!   recorded one, so a model whose certification was withdrawn stops
 //!   qualifying.
 //!
-//! When the metadata cannot answer — disabled, not loaded, past its
-//! `nextUpdate`, no entry for the AAGUID, or no AAGUID (`fido-u2f`) — the
-//! stored record decides. This is deliberate: metadata being unreachable
+//! The metadata is asked by AAGUID, or — for `fido-u2f`, which has none — by
+//! the attestation certificate's key identifier the record kept. When it
+//! cannot answer — disabled, not loaded, past its `nextUpdate`, no entry, or
+//! a record that kept neither (U2F records made before key identifiers were
+//! kept) — the stored record decides. This is deliberate: metadata being unreachable
 //! must not lock out every holder of a verified key, and "no current
 //! revocation information" is not evidence of a revocation.
+//!
+//! ## Configured roots are re-checked too
+//!
+//! A record verified through a configured root names that root
+//! ([`AttestationInfo::configured_root_sha256`]). It meets `attested` or
+//! `configured` only while a root with that fingerprint is still configured:
+//! removing a root withdraws every key it vouched for. A configured-root
+//! record that does not name its root (made before the fingerprint was kept),
+//! or a check made with no trust store, does not qualify.
 
 use serde::{Deserialize, Serialize};
 
@@ -140,6 +151,9 @@ pub enum Unmet {
     /// Not FIDO-certified at or above the floor (now, when the metadata
     /// held can say).
     NotCertified,
+    /// Verified through a configured root that is no longer configured (or
+    /// a record that does not say which root it was).
+    RootNotConfigured,
 }
 
 impl Unmet {
@@ -151,6 +165,7 @@ impl Unmet {
             Self::Compromised => "compromised",
             Self::WrongTrustSource => "wrongTrustSource",
             Self::NotCertified => "notCertified",
+            Self::RootNotConfigured => "rootNotConfigured",
         }
     }
 }
@@ -188,6 +203,20 @@ pub fn check_requirement(
         return Err(Unmet::Compromised);
     }
     let source = info.trust_source;
+    // A configured root counts only while the operator still configures it:
+    // removing a root withdraws the keys it vouched for. A record that does
+    // not name its root, or a check with no trust store to ask, fails closed.
+    if source == Some(TrustSource::Configured)
+        && !info
+            .configured_root_sha256
+            .as_deref()
+            .is_some_and(|fp| trust.is_some_and(|t| t.has_configured_root(fp)))
+    {
+        return Err(match requirement {
+            AttestationRequirement::Certified => Unmet::WrongTrustSource,
+            _ => Unmet::RootNotConfigured,
+        });
+    }
     match requirement {
         AttestationRequirement::Any => Ok(()),
         AttestationRequirement::Attested => match source {
@@ -232,6 +261,9 @@ mod tests {
             "aaguid": "0b4f3699-4016-4fa5-8e32-9948e0dce59c",
             "trustSource": source, "evaluatedAt": 1,
         });
+        if source == "configured" {
+            v["configuredRootSha256"] = json!(root_fp());
+        }
         if let Some(c) = cert {
             v["certificationStatus"] = json!(c);
         }
@@ -239,7 +271,23 @@ mod tests {
     }
 
     fn check(r: AttestationRequirement, i: Option<&AttestationInfo>) -> Result<(), Unmet> {
-        check_requirement(r, CertificationLevel::L1, i, None, 0)
+        check_requirement(r, CertificationLevel::L1, i, Some(&store()), 0)
+    }
+
+    /// A store configuring one root (the FIDO MDS root's DER stands in for
+    /// any certificate); MDS disabled, so the re-check has no information.
+    fn store() -> AttestationTrustStore {
+        let root = crate::rp::trust::ConfiguredRoot::from_der(
+            crate::rp::mds::FIDO_MDS_ROOT_DER.to_vec(),
+            None,
+            &[],
+        )
+        .unwrap();
+        AttestationTrustStore::new(false, vec![root])
+    }
+
+    fn root_fp() -> String {
+        crate::rp::attestation::x509::fingerprint(crate::rp::mds::FIDO_MDS_ROOT_DER)
     }
 
     use AttestationRequirement as R;
@@ -304,11 +352,46 @@ mod tests {
     }
 
     #[test]
+    fn a_configured_root_counts_only_while_it_is_configured() {
+        let mine = verified("configured", None);
+        for r in [R::Attested, R::Configured] {
+            assert_eq!(check(r, Some(&mine)), Ok(()), "{r}");
+            // The root removed: the same record no longer counts.
+            let none = AttestationTrustStore::new(false, vec![]);
+            assert_eq!(
+                check_requirement(r, CertificationLevel::L1, Some(&mine), Some(&none), 0),
+                Err(Unmet::RootNotConfigured),
+                "{r}"
+            );
+            // No trust store to ask: fails closed.
+            assert_eq!(
+                check_requirement(r, CertificationLevel::L1, Some(&mine), None, 0),
+                Err(Unmet::RootNotConfigured),
+                "{r}"
+            );
+            // A record that does not name its root (made before it was kept).
+            let mut old = mine.clone();
+            old.configured_root_sha256 = None;
+            assert_eq!(check(r, Some(&old)), Err(Unmet::RootNotConfigured), "{r}");
+            // Another root's fingerprint.
+            let mut other = mine.clone();
+            other.configured_root_sha256 = Some("00".repeat(32));
+            assert_eq!(check(r, Some(&other)), Err(Unmet::RootNotConfigured), "{r}");
+        }
+    }
+
+    #[test]
     fn certified_needs_metadata_and_the_floor() {
         let l2 = verified("fidoMds", Some("FIDO_CERTIFIED_L2"));
         assert_eq!(check(R::Certified, Some(&l2)), Ok(()));
         assert_eq!(
-            check_requirement(R::Certified, CertificationLevel::L3, Some(&l2), None, 0),
+            check_requirement(
+                R::Certified,
+                CertificationLevel::L3,
+                Some(&l2),
+                Some(&store()),
+                0
+            ),
             Err(Unmet::NotCertified)
         );
         for status in [None, Some("NOT_FIDO_CERTIFIED"), Some("REVOKED")] {

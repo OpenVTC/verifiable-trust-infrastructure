@@ -538,4 +538,205 @@ mod tests {
         let (status, body) = sign_in().await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
+
+    /// A test attestation PKI: a root, and a packed-profile attestation
+    /// certificate under it (WebAuthn L3 §8.2.1; no AAGUID extension).
+    #[cfg(feature = "webvh")]
+    struct AttestationCa {
+        root_der: Vec<u8>,
+        leaf_der: Vec<u8>,
+        leaf_key: rcgen::KeyPair,
+    }
+
+    #[cfg(feature = "webvh")]
+    impl AttestationCa {
+        fn new() -> Self {
+            use rcgen::{
+                BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer,
+                KeyPair, KeyUsagePurpose,
+            };
+            let root_key = KeyPair::generate().unwrap();
+            let mut root = CertificateParams::default();
+            root.distinguished_name = DistinguishedName::new();
+            root.distinguished_name
+                .push(DnType::CommonName, "Corporate Root");
+            root.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            root.key_usages = vec![
+                KeyUsagePurpose::KeyCertSign,
+                KeyUsagePurpose::DigitalSignature,
+            ];
+            let root_der = root.self_signed(&root_key).unwrap().der().to_vec();
+            let issuer = Issuer::new(root, root_key);
+            let leaf_key = KeyPair::generate().unwrap();
+            let mut leaf = CertificateParams::default();
+            leaf.distinguished_name = DistinguishedName::new();
+            leaf.distinguished_name.push(DnType::CountryName, "SE");
+            leaf.distinguished_name
+                .push(DnType::OrganizationName, "Test Authenticators");
+            leaf.distinguished_name
+                .push(DnType::OrganizationalUnitName, "Authenticator Attestation");
+            leaf.distinguished_name
+                .push(DnType::CommonName, "Corporate Key");
+            leaf.is_ca = IsCa::ExplicitNoCa;
+            let leaf_der = leaf.signed_by(&leaf_key, &issuer).unwrap().der().to_vec();
+            Self {
+                root_der,
+                leaf_der,
+                leaf_key,
+            }
+        }
+
+        fn trust_store(&self) -> std::sync::Arc<vti_passkey::AttestationTrustStore> {
+            let root =
+                vti_passkey::webauthn::ConfiguredRoot::from_der(self.root_der.clone(), None, &[])
+                    .unwrap();
+            std::sync::Arc::new(vti_passkey::AttestationTrustStore::new(false, vec![root]))
+        }
+
+        /// `reg`'s `none` attestation object, re-made as a packed full
+        /// attestation by this CA's attestation certificate.
+        fn packed(&self, reg: &crate::test_support::SoftRegistration) -> String {
+            use ciborium::value::Value as C;
+            use sha2::{Digest, Sha256};
+            let auth_data = URL_SAFE_NO_PAD.decode(&reg.authenticator_data).unwrap();
+            let client_data = URL_SAFE_NO_PAD.decode(&reg.client_data_json).unwrap();
+            let signed = [&auth_data[..], &Sha256::digest(&client_data)[..]].concat();
+            // DER ECDSA, as X.509 and packed `sig` both carry it.
+            let sig = rcgen::SigningKey::sign(&self.leaf_key, &signed).unwrap();
+            let object = C::Map(vec![
+                (C::Text("fmt".into()), C::Text("packed".into())),
+                (
+                    C::Text("attStmt".into()),
+                    C::Map(vec![
+                        (C::Text("alg".into()), C::Integer((-7).into())),
+                        (C::Text("sig".into()), C::Bytes(sig)),
+                        (
+                            C::Text("x5c".into()),
+                            C::Array(vec![C::Bytes(self.leaf_der.clone())]),
+                        ),
+                    ]),
+                ),
+                (C::Text("authData".into()), C::Bytes(auth_data)),
+            ]);
+            let mut out = Vec::new();
+            ciborium::ser::into_writer(&object, &mut out).unwrap();
+            URL_SAFE_NO_PAD.encode(out)
+        }
+    }
+
+    /// The passing case: a passkey verification method whose enrolment
+    /// carried a packed attestation chaining to a configured root meets
+    /// `configured` (and `attested`) and signs in; the same method under a
+    /// trust store that no longer configures the root does not.
+    #[cfg(feature = "webvh")]
+    #[tokio::test]
+    async fn passkey_login_accepts_a_passkey_attested_under_a_configured_root() {
+        const RP_ID: &str = "vta.test";
+        const ORIGIN: &str = "https://vta.test";
+
+        let ca = AttestationCa::new();
+        let (app, ctx) =
+            crate::test_support::build_test_app_with(crate::test_support::TestAppOptions {
+                attestation_trust: Some(ca.trust_store()),
+                ..Default::default()
+            })
+            .await;
+        {
+            let mut cfg = ctx.state.config.write().await;
+            cfg.services.webauthn = true;
+            cfg.public_url = Some(ORIGIN.into());
+            cfg.webauthn.require = toml::from_str("admin = \"configured\"").unwrap();
+        }
+        let (did, _) = did_for_seed(45);
+        ctx.ensure_acl_entry(&did, "admin", vec![]).await;
+        let authenticator = SoftAuthenticator::new(0x74);
+        let vm = format!("{did}#passkey-x");
+
+        // The enrolment ceremony's registration, verified by a relying party
+        // trusting the CA's root — what `passkey_vms` records for the method.
+        let rp = vti_passkey::build_webauthn_with_trust(ORIGIN, Some(ca.trust_store())).unwrap();
+        let (ccr, reg_state) = vti_passkey::start_passkey_registration(
+            &rp,
+            uuid::Uuid::new_v4(),
+            &vti_passkey::AuthenticatorName::for_did(&did),
+            None,
+        )
+        .unwrap();
+        let challenge = URL_SAFE_NO_PAD.encode(ccr.public_key.challenge.as_slice());
+        let reg = authenticator.register(RP_ID, ORIGIN, &challenge);
+        let credential: vti_passkey::RegisterPublicKeyCredential = serde_json::from_value(json!({
+            "id": reg.credential_id,
+            "rawId": reg.credential_id,
+            "type": "public-key",
+            "response": {
+                "attestationObject": ca.packed(&reg),
+                "clientDataJSON": reg.client_data_json,
+            },
+            "clientExtensionResults": {},
+        }))
+        .unwrap();
+        let passkey = rp
+            .finish_registration(
+                vti_passkey::webauthn::ceremony::MemoryStore::taken(&reg_state),
+                &credential,
+            )
+            .result
+            .expect("the packed registration verifies");
+        let info = passkey.attestation_info().expect("recorded").clone();
+        assert_eq!(
+            info.trust,
+            vti_passkey::webauthn::AttestationTrust::Verified
+        );
+        ctx.state
+            .passkey_vms_ks
+            .insert(crate::operations::passkey_vms::attestation_key(&vm), &info)
+            .await
+            .unwrap();
+
+        let mut resolver = ctx.state.did_resolver.clone().expect("resolver configured");
+        let doc = json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": did,
+            "verificationMethod": [{
+                "id": vm, "type": "Multikey", "controller": did,
+                "publicKeyMultibase": reg.public_key_multibase,
+            }],
+            "authentication": [vm],
+        });
+        resolver
+            .add_did_document(&did, serde_json::from_value(doc).unwrap())
+            .await;
+
+        let sign_in = || async {
+            let (status, started) =
+                post(&app, "/auth/passkey-login/start", json!({ "subject": did })).await;
+            assert_eq!(status, StatusCode::OK, "{started}");
+            let challenge = started["challenge"].as_str().unwrap();
+            let a = authenticator.assert(RP_ID, ORIGIN, &URL_SAFE_NO_PAD.encode(challenge), true);
+            post(
+                &app,
+                "/auth/passkey-login/finish",
+                json!({
+                    "sessionId": started["sessionId"],
+                    "credentialId": a.credential_id,
+                    "authenticatorData": a.authenticator_data,
+                    "clientDataJSON": a.client_data_json,
+                    "signature": a.signature,
+                    "verificationMethod": vm,
+                }),
+            )
+            .await
+        };
+        let (status, body) = sign_in().await;
+        assert_eq!(status, StatusCode::OK, "configured: {body}");
+        ctx.state.config.write().await.webauthn.require =
+            toml::from_str("admin = \"attested\"").unwrap();
+        let (status, body) = sign_in().await;
+        assert_eq!(status, StatusCode::OK, "attested: {body}");
+        // `certified` needs FIDO metadata.
+        ctx.state.config.write().await.webauthn.require =
+            toml::from_str("admin = \"certified\"").unwrap();
+        let (status, body) = sign_in().await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "certified: {body}");
+    }
 }

@@ -504,11 +504,14 @@ pub async fn admin_list(
     // What each registration recorded about its attestation, under `ext`
     // (the response is `additionalProperties: false`).
     let cfg = state.config.read().await.webauthn.attestation.clone();
-    let requirement = crate::webauthn::RoleRequirement::new(
+    // For an administrator's step-up passkeys, `admin`'s level as well.
+    let requirement = crate::webauthn::requirement_for_holder(
+        state,
         &cfg,
         crate::config::PasskeyRole::StepUp,
-        state.webauthn.as_deref(),
-    );
+        subject,
+    )
+    .await;
     if let Some(ext) = crate::webauthn::attestation_ext_with(&held, Some(&requirement)) {
         response["ext"] = ext;
     }

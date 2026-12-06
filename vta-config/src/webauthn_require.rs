@@ -9,7 +9,9 @@
 //! (`/auth/passkey-login/finish`) and the `webauthn` gate of
 //! `auth/step-up/approve-response`. The method's stored attestation record
 //! (written when it was enrolled here) is checked against the signer's
-//! role, and re-checked against the FIDO metadata held now. A method with
+//! role — at the step-up gate, against the subject's role as well (a
+//! delegated approver's passkey must meet both) — and re-checked against the
+//! FIDO metadata held now. A method with
 //! no record — enrolled before records were kept, restored from a backup
 //! (records are not backed up), or one this VTA did not enrol — meets
 //! nothing above `any`.
@@ -18,7 +20,9 @@
 //! wallet's choice (`vta/passkey-vms/enroll-challenge` carries no
 //! conveyance), and a method that does not qualify simply cannot sign in
 //! for a role that requires one. A VTA has no passkey lockout: every ACL
-//! subject can still authenticate with its DID key.
+//! subject can still authenticate with its DID key, and a subject none of
+//! whose passkey methods qualifies is offered `didSigned` step-up as if it
+//! had none.
 
 use serde::{Deserialize, Serialize};
 use vti_common::acl::Role;

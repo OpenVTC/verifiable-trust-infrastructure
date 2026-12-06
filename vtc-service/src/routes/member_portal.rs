@@ -629,7 +629,8 @@ pub async fn register_finish(
             "that credential is already registered with this community".into(),
         ));
     }
-    // `[webauthn.attestation.require] member`.
+    // `[webauthn.attestation.require] member` (the `MemberAuth` extractor
+    // has already required an active member).
     crate::webauthn::passkey_meets_requirement(
         &state,
         crate::config::PasskeyRole::Member,
@@ -776,7 +777,11 @@ pub async fn passkey_login_finish(
     }
     store_passkey_user(&state.member_passkey_ks, &user).await?;
 
-    // `[webauthn.attestation.require] member`, re-checked at every sign-in.
+    // The passkey proves who; membership is decided now, not at enrolment.
+    require_active_member(&state, &user.did).await?;
+
+    // `[webauthn.attestation.require] member`, re-checked at every sign-in —
+    // after membership, so a non-member never learns the configured level.
     let used = user
         .credentials
         .iter()
@@ -791,9 +796,6 @@ pub async fn passkey_login_finish(
     )
     .await
     .map_err(AppError::Forbidden)?;
-
-    // The passkey proves who; membership is decided now, not at enrolment.
-    require_active_member(&state, &user.did).await?;
 
     let backend = MemberAuthBackend::from_state(&state).await?;
     let session_id = Uuid::new_v4().to_string();

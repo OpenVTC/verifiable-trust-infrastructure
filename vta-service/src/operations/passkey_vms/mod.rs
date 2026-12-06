@@ -587,7 +587,7 @@ pub async fn list_passkeys(
 /// and it should not fail closed on a chain-validation defect elsewhere in
 /// the log history that has nothing to do with whether a passkey VM is on
 /// the current document.
-async fn passkey_vms_of(
+pub(crate) async fn passkey_vms_of(
     webvh_ks: &KeyspaceHandle,
     did: &str,
 ) -> Result<Vec<Value>, PasskeyVmError> {

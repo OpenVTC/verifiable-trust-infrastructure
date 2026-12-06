@@ -936,6 +936,53 @@ async fn webauthn_evidence_is_verified_against_the_approvers_passkey() {
     );
 }
 
+/// `[webauthn.attestation.require] admin`: an approver's passkey that does
+/// not meet it is refused as a decision's `webauthn` evidence, and the
+/// approval does not count.
+#[tokio::test]
+async fn webauthn_evidence_below_the_attestation_requirement_is_refused() {
+    let mut fix = fixture().await;
+    let a = requester(&mut fix).await;
+    let b = admin(&fix).await;
+    let mut approver_keys = Gesturer::new();
+    approver_keys.enrol(&fix.vtc, &b.did).await;
+    let subject = Party::new();
+    let id = park(
+        &mut fix,
+        &a,
+        &signed(&a, GRANT, grant_unrestricted(&subject.did)).await,
+    )
+    .await;
+    let bs = action(&fix, &b, &id).await;
+    let challenge = bs["challenge"].as_str().unwrap();
+    fix.vtc
+        .state
+        .config
+        .write()
+        .await
+        .webauthn
+        .attestation
+        .require
+        .admin = vti_passkey::AttestationRequirement::Attested;
+
+    let mut decision = decision_payload(&bs, "approve");
+    decision["evidence"] = json!({
+        "kind": "webauthn",
+        "assertion": approver_keys.assert_over(&fix.vtc, challenge.as_bytes()).await,
+    });
+    let (_, reply) = post(&fix.vtc, &signed(&b, DECISION_V0_2, decision).await).await;
+    assert_eq!(
+        tt_error_code(&reply),
+        Some("task-consent/decision:evidenceInvalid"),
+        "{reply}"
+    );
+    assert_eq!(
+        reply["payload"]["details"]["reason"],
+        "credentialNotAccepted"
+    );
+    assert_eq!(action(&fix, &a, &id).await["status"], "open");
+}
+
 // ─── abuse limits (§7a.1) ────────────────────────────────────────────────
 
 /// Open actions per requester are capped; the refusal comes before any

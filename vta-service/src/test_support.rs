@@ -1097,6 +1097,10 @@ pub struct TestAppOptions {
     /// so no token refills while it runs and it moves time itself.
     pub operation_budget_clock: Option<crate::trust_tasks::operation_budget::BudgetClock>,
 
+    /// The passkey attestation trust store (`[webauthn.attestation]`).
+    /// `None` (the default): no FIDO metadata and no roots.
+    pub attestation_trust: Option<Arc<vti_passkey::AttestationTrustStore>>,
+
     /// A store directory the caller owns and keeps, for a test that builds the
     /// app twice over the same disk — a restart (#2402). `None` (the default)
     /// is a fresh temporary directory owned by the returned context, as every
@@ -1620,7 +1624,10 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
         #[cfg(feature = "webvh")]
         passkey_vms_ks,
         // No FIDO metadata and no roots: attestation is recorded unverified.
-        attestation_trust: Arc::new(vti_passkey::AttestationTrustStore::new(false, vec![])),
+        attestation_trust: opts
+            .attestation_trust
+            .clone()
+            .unwrap_or_else(|| Arc::new(vti_passkey::AttestationTrustStore::new(false, vec![]))),
         #[cfg(feature = "webvh")]
         drains_ks,
         #[cfg(feature = "webvh")]

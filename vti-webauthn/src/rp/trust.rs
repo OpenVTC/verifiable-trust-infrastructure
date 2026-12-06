@@ -351,10 +351,19 @@ impl AttestationTrustStore {
         let Some(blob) = self.current_blob(now) else {
             return MetadataRecheck::NoInformation;
         };
-        let Some(aaguid) = info.aaguid.as_deref().and_then(super::mds::parse_aaguid) else {
-            return MetadataRecheck::NoInformation;
-        };
-        let Some(entry) = blob.by_aaguid(&aaguid) else {
+        // By AAGUID, or — for a U2F authenticator, which has none — by the
+        // attestation certificate's key identifier, as at registration.
+        let entry = info
+            .aaguid
+            .as_deref()
+            .and_then(super::mds::parse_aaguid)
+            .and_then(|a| blob.by_aaguid(&a).cloned())
+            .or_else(|| {
+                info.key_identifiers
+                    .iter()
+                    .find_map(|k| blob.by_key_identifier(k).cloned())
+            });
+        let Some(entry) = entry else {
             return MetadataRecheck::NoInformation;
         };
         if let Some(status) = entry.compromise_of_leaf(info.certificate_sha256.as_deref()) {
@@ -363,6 +372,16 @@ impl AttestationTrustStore {
         MetadataRecheck::Clear {
             certification_status: entry.certification_status().map(str::to_string),
         }
+    }
+
+    /// Whether a root with this SHA-256 fingerprint (hex, as
+    /// [`AttestationInfo::configured_root_sha256`] records it) is configured
+    /// now. A record whose root has since been removed no longer counts
+    /// toward a requirement.
+    pub fn has_configured_root(&self, sha256: &str) -> bool {
+        self.configured
+            .iter()
+            .any(|c| x509::fingerprint(&c.der).eq_ignore_ascii_case(sha256))
     }
 
     /// The current BLOB, if MDS is enabled and the one held is current.
@@ -389,6 +408,7 @@ impl AttestationTrustStore {
         );
         info.aaguid = ev.aaguid.filter(|a| *a != [0; 16]).map(fmt_uuid);
         info.certificate_sha256 = ev.chain.first().map(|c| x509::fingerprint(c));
+        info.key_identifiers = ev.key_identifiers.clone();
 
         let blob = self.current_blob(now);
         let entry: Option<Arc<MdsEntry>> = blob.as_ref().and_then(|b| {
@@ -436,6 +456,7 @@ impl AttestationTrustStore {
         };
         let (_, source, configured) = anchors[i];
         info.trust_source = Some(source);
+        info.configured_root_sha256 = configured.map(|c| x509::fingerprint(&c.der));
         // A compromise the metadata reports for this model (or this
         // attestation certificate) applies whichever root the chain reached:
         // a configured root does not make a revoked model trustworthy.
