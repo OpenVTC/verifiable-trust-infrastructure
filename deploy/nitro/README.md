@@ -1396,7 +1396,11 @@ curl -s http://localhost:8443/attestation/mnemonic \
 # Over DIDComm or TSP: on the offline machine that will hold the backup, mint
 # an ephemeral key and nonce, and send the payload
 # {"clientDid": <client_did from req.json>, "nonce": <nonce from req.json>}.
-pnm bootstrap request --out req.json
+# `--classical` makes a version 1 (X25519) request: the export task carries
+# only clientDid and nonce, so it cannot seal to the post-quantum key a
+# default (version 2) request names, and `pnm bootstrap open` refuses a v1
+# bundle for a v2 request.
+pnm bootstrap request --classical --out req.json
 #
 # At first boot, before the VTA is reachable over DIDComm or TSP, POST the
 # signed document to /trust-tasks over HTTPS instead. This path is allowed

@@ -22,9 +22,11 @@ pub(crate) async fn run_offline(
     pnm_config: &mut PnmConfig,
 ) -> Option<Result<(), Box<dyn std::error::Error>>> {
     match command {
-        BootstrapCommands::Request { out, label } => {
-            Some(bootstrap::run_request(out.clone(), label.clone()).await)
-        }
+        BootstrapCommands::Request {
+            out,
+            label,
+            classical,
+        } => Some(bootstrap::run_request(out.clone(), label.clone(), *classical).await),
         BootstrapCommands::Open {
             bundle,
             out,
