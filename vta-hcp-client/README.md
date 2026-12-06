@@ -44,9 +44,11 @@ tools, and the one Brendan A. Miller and Alberto Leon wrote for the
 `vta-agent-memory` Claude Code plugin
 ([OpenVTC/vta-agent-memory#72](https://github.com/OpenVTC/vta-agent-memory/pull/72),
 kept at the tag `archive/agent-connect-with-hcp-2026-12-06` on
-`bmiller59/vta-agent-memory`). Their test vectors and live-test findings, which
-settled how grants, holds and notices behave, are coming in as this crate's
-tests, each with a note of where it came from. Commits that draw on their code
-credit them as co-authors.
+`bmiller59/vta-agent-memory`). Their grant, notice, `read-own` and `relinquish`
+cases, which settled how a late grant answer, an expired or refused token and a
+relinquishment behave, are this crate's tests under "Cases settled by the
+vta-agent-memory HCP client", each naming the case it came from. Their one-scan
+vector (`hcp-fetch.json`) comes in with the one-scan site support. Commits that
+draw on their code credit them as co-authors.
 
 License: Apache-2.0.
