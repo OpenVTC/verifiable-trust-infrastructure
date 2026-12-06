@@ -741,9 +741,26 @@ pub async fn verify_embedded_credentials(
     };
 
     let mut out = Vec::new();
+    // Each witness statement resolved costs a scan of every stored
+    // relationship; past the cap the rest count for nothing (VTI-B128).
+    let mut witnesses_resolved = 0usize;
     for vc in vcs.iter().filter(|v| v.is_object()) {
         match verify_one_credential(vc, applicant_did, &resolver, &fetcher, now).await {
+            Ok((issuer, _))
+                if crate::credentials::witness::is_witness_statement(vc)
+                    && witnesses_resolved
+                        >= crate::credentials::witness::MAX_WITNESS_STATEMENTS_PER_PRESENTATION =>
+            {
+                warn!(
+                    applicant = %applicant_did,
+                    witness = %issuer,
+                    cap = crate::credentials::witness::MAX_WITNESS_STATEMENTS_PER_PRESENTATION,
+                    "presented witness credential past the per-presentation cap — it meets no \
+                     join criterion"
+                );
+            }
             Ok((issuer, concrete)) if crate::credentials::witness::is_witness_statement(vc) => {
+                witnesses_resolved += 1;
                 let verdict =
                     crate::credentials::witness::assess_or_unresolved(&witness_ctx, &issuer, vc)
                         .await;

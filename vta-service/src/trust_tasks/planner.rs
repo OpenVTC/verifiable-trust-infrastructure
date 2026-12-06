@@ -285,9 +285,13 @@ mod tests {
             "SCID did:webvh:QmNope:example.com:agent not found".into(),
         ));
         assert!(matches!(err, AppError::NotFound(_)), "{err:?}");
-        // The cause survives the reframing — that string is the whole
-        // diagnostic value of the error.
-        assert!(err.to_string().contains("QmNope"), "{err}");
+        // Uniform with an out-of-scope DID (no existence oracle), still framed
+        // as the dry-run's answer.
+        assert!(
+            err.to_string()
+                .contains(crate::operations::did_webvh::DID_NOT_REACHABLE),
+            "{err}"
+        );
         assert!(err.to_string().contains("dry-run"), "{err}");
     }
 

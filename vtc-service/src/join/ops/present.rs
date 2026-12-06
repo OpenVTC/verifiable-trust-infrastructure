@@ -380,6 +380,10 @@ async fn presentation_from_verified_set(
         resolver: &vm_resolver,
     };
 
+    // Refused before any of them is resolved: each witness statement costs a
+    // scan of every stored relationship (VTI-B128).
+    witness::refuse_excess_witness_statements(set.presentations.iter().map(|p| &p.claims))?;
+
     let mut credentials = Vec::with_capacity(set.presentations.len());
     for p in &set.presentations {
         if let Some(predicate) = crate::credentials::ingress::statement_predicate(&p.claims)

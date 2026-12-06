@@ -354,6 +354,18 @@ impl IntoResponse for AppError {
             AppError::Vsock { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         };
 
+        // A fault inside this service answers with an opaque body and a
+        // correlation id; the cause — store paths, serde field names, a
+        // signing error's source chain — goes to the operator's log under the
+        // same id, never onto the wire (CWE-209).
+        if let Some(correlation_id) = self.is_internal_fault().then(new_correlation_id) {
+            warn!(status = %status.as_u16(), %correlation_id, error = %self, "server error");
+            let body = serde_json::json!({
+                "error": format!("{OPAQUE_SERVER_ERROR} (correlation id {correlation_id})"),
+                "correlationId": correlation_id,
+            });
+            return (status, axum::Json(body)).into_response();
+        }
         if status.is_server_error() {
             warn!(status = %status.as_u16(), error = %self, "server error");
         } else {
@@ -420,6 +432,87 @@ impl IntoResponse for AppError {
             _ => serde_json::json!({ "error": self.to_string() }),
         };
         (status, axum::Json(body)).into_response()
+    }
+}
+
+/// What a REST caller reads in place of an internal fault's cause.
+pub const OPAQUE_SERVER_ERROR: &str = "internal error";
+
+/// A fresh correlation id (`urn:uuid:…`) tying an opaque error a caller saw to
+/// the log line that carries its cause.
+#[must_use]
+pub fn new_correlation_id() -> String {
+    format!("urn:uuid:{}", uuid::Uuid::new_v4())
+}
+
+/// An [`AppError::Internal`] whose message carries only `context` and a fresh
+/// correlation id; `detail` — a source chain, a serde error naming stored
+/// structures, a peer-supplied value — is logged under that id and goes no
+/// further. For a fault whose message may be interpolated into a
+/// caller-visible refusal before any boundary can make it opaque.
+pub fn internal_with_correlation(context: &str, detail: impl std::fmt::Display) -> AppError {
+    let correlation_id = new_correlation_id();
+    tracing::error!(%correlation_id, %detail, "{context}");
+    AppError::Internal(format!("{context} (correlation id {correlation_id})"))
+}
+
+/// The `Display` of `err` followed by its whole `source()` chain, for a log
+/// line: an error that renders only its outer message hides the refusal worth
+/// acting on.
+#[must_use]
+pub fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = err.to_string();
+    let mut src = err.source();
+    while let Some(inner) = src {
+        out.push_str(": ");
+        out.push_str(&inner.to_string());
+        src = inner.source();
+    }
+    out
+}
+
+/// Longest untrusted value [`quote_untrusted`] reflects, in characters.
+pub const MAX_REFLECTED_CHARS: usize = 128;
+
+/// `value`, safe to reflect into an error message: control characters
+/// (CR/LF, ANSI escapes, NUL…) escaped, and cut to `max_chars` characters with
+/// an ellipsis. For a caller- or peer-supplied string that an error names, so
+/// it can neither forge a log line or terminal output nor grow the message
+/// without bound (CWE-117, CWE-770).
+#[must_use]
+pub fn quote_untrusted(value: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, c) in value.chars().enumerate() {
+        if i == max_chars {
+            out.push('…');
+            break;
+        }
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+impl AppError {
+    /// Whether this is a fault inside the service — storage, I/O,
+    /// serialisation, secrets, configuration, an internal invariant — whose
+    /// cause the caller has no use for and must not be shown.
+    #[must_use]
+    pub fn is_internal_fault(&self) -> bool {
+        matches!(
+            self,
+            AppError::Config(_)
+                | AppError::Io(_)
+                | AppError::Store(_)
+                | AppError::Serialization(_)
+                | AppError::Internal(_)
+                | AppError::SecretStore(_)
+                | AppError::Secrets(_)
+                | AppError::Vsock { .. }
+        )
     }
 }
 
@@ -556,5 +649,81 @@ mod gone_tests {
         let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("body");
         let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
         assert_eq!(body["error"], "gone: carve-out closed");
+    }
+}
+
+#[cfg(test)]
+mod opaque_fault_tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    async fn body_of(err: AppError) -> (StatusCode, serde_json::Value) {
+        let resp = err.into_response();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        (status, serde_json::from_slice(&bytes).expect("json body"))
+    }
+
+    /// An internal fault answers 500 with an opaque message and a correlation
+    /// id; its cause stays in the log.
+    #[tokio::test]
+    async fn an_internal_fault_does_not_send_its_cause() {
+        for err in [
+            AppError::Internal("stored authority credential: missing field `proof`".into()),
+            AppError::Config("vtc_did not configured at /etc/vtc/config.toml".into()),
+            AppError::SecretStore("keyring backend unavailable at /run/user/1000".into()),
+        ] {
+            let (status, body) = body_of(err).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            let text = body.to_string();
+            for leak in ["proof", "/etc/vtc", "keyring"] {
+                assert!(!text.contains(leak), "{text}");
+            }
+            let id = body["correlationId"].as_str().expect("correlation id");
+            assert!(id.starts_with("urn:uuid:"), "{id}");
+            let message = body["error"].as_str().expect("error");
+            assert!(message.starts_with(OPAQUE_SERVER_ERROR), "{message}");
+            assert!(message.contains(id), "{message}");
+        }
+    }
+
+    /// A caller-visible error keeps its message.
+    #[tokio::test]
+    async fn a_client_error_keeps_its_message() {
+        let (status, body) = body_of(AppError::Validation("limit must be positive".into())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("limit must be positive")
+        );
+        assert!(body.get("correlationId").is_none());
+    }
+
+    #[test]
+    fn internal_with_correlation_keeps_the_detail_out_of_the_message() {
+        let err =
+            internal_with_correlation("sign as room", "key store: no key `vta-7` in ctx `payroll`");
+        let message = err.to_string();
+        assert!(matches!(err, AppError::Internal(_)), "{err:?}");
+        assert!(message.contains("sign as room"), "{message}");
+        assert!(message.contains("correlation id urn:uuid:"), "{message}");
+        assert!(!message.contains("payroll"), "{message}");
+    }
+
+    #[test]
+    fn quote_untrusted_escapes_controls_and_bounds_length() {
+        assert_eq!(quote_untrusted("jwt_vc", 16), "jwt_vc");
+        let q = quote_untrusted("a\r\nFAKE LOG\u{1b}[31m", 64);
+        assert!(
+            !q.contains('\r') && !q.contains('\n') && !q.contains('\u{1b}'),
+            "{q}"
+        );
+        assert!(q.contains("\\r\\n"), "{q}");
+        let long = "x".repeat(1000);
+        let q = quote_untrusted(&long, MAX_REFLECTED_CHARS);
+        assert_eq!(q.chars().count(), MAX_REFLECTED_CHARS + 1);
+        assert!(q.ends_with('…'));
     }
 }

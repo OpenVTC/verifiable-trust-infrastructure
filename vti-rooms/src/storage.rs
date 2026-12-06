@@ -41,7 +41,7 @@
 
 use vti_common::error::AppError;
 use vti_common::identifier::validate_did;
-use vti_common::store::KeyspaceHandle;
+use vti_common::store::{KeyspaceHandle, ScanOpts};
 
 use super::{Record, RecordStatus, Room};
 
@@ -318,6 +318,59 @@ pub async fn servable_epoch_links(
         .into_iter()
         .filter(|l| l.epoch > floor)
         .collect())
+}
+
+/// The servable rungs of `room`'s chain, **highest epoch first**, at or below
+/// `from_epoch` when given, and at most `limit` of them.
+///
+/// What `rooms/epoch/chain` serves, read the way it serves it: a descending
+/// scan that starts at `from_epoch` and stops at the floor or at `limit`, so a
+/// request for one rung reads one rung rather than loading, reversing and
+/// truncating the whole chain (VTI-B149, VTI-B193). Epoch keys are zero-padded,
+/// so key order is epoch order.
+pub async fn servable_epoch_links_descending(
+    links: &KeyspaceHandle,
+    room: &Room,
+    from_epoch: Option<u32>,
+    limit: usize,
+) -> Result<Vec<EpochLink>, AppError> {
+    /// Rungs per storage page: a link is a few hundred bytes.
+    const PAGE: usize = 64;
+    let floor = room.epoch_floor.unwrap_or(0);
+    let room_id = &room.room_id;
+    let mut opts = ScanOpts::newest_first(epoch_link_prefix(room_id), PAGE.min(limit.max(1)));
+    // `after` is exclusive in the scan's direction: resuming after
+    // `from_epoch + 1` yields `from_epoch` and below.
+    if let Some(from) = from_epoch
+        && let Some(above) = from.checked_add(1)
+    {
+        opts = opts.after(epoch_link_key(room_id, above));
+    }
+    let mut pages = links.scan_pager(opts);
+    let mut out = Vec::new();
+    'scan: while out.len() < limit {
+        let page = pages.next_page().await?;
+        if page.is_empty() {
+            break;
+        }
+        for (_k, v) in page {
+            let link: EpochLink = serde_json::from_slice(&v).map_err(|e| {
+                AppError::Internal(format!("decode epoch link in `{room_id}`: {e}"))
+            })?;
+            if link.epoch <= floor {
+                // Descending: everything after this is below the floor too.
+                break 'scan;
+            }
+            if from_epoch.is_some_and(|from| link.epoch > from) {
+                continue;
+            }
+            out.push(link);
+            if out.len() == limit {
+                break 'scan;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Store a rung for `room`, refusing one numbered at or below the room's epoch floor
@@ -1045,6 +1098,57 @@ pub async fn list_rooms(rooms: &KeyspaceHandle) -> Result<Vec<Room>, AppError> {
     }
     out.sort_by(|a, b| a.room_id.cmp(&b.room_id));
     Ok(out)
+}
+
+/// One page of the rooms this host stores that `keep` admits, in storage order,
+/// resuming strictly after the room `after` names; with the room id to resume
+/// after when more may follow.
+///
+/// A range read that stops once one more admitted room than the page has been
+/// seen — not every room decoded and sorted per page, which made walking the
+/// listing quadratic in the number of rooms (VTI-B157, VTI-B199). Storage order
+/// is room-id order while keys are stored in clear; a store that hides its keys
+/// orders rows by token, and paging stays exact either way because the store
+/// resumes after the cursor's own row.
+pub async fn list_rooms_page(
+    rooms: &KeyspaceHandle,
+    after: Option<&str>,
+    limit: usize,
+    mut keep: impl FnMut(&Room) -> bool,
+) -> Result<(Vec<Room>, Option<String>), AppError> {
+    /// Rows per storage page.
+    const SCAN_PAGE: usize = 128;
+    let limit = limit.max(1);
+    let mut opts = ScanOpts::new(ROOMS_PREFIX, SCAN_PAGE);
+    if let Some(after) = after {
+        opts = opts.after(room_key(after));
+    }
+    let mut pages = rooms.scan_pager(opts);
+    let mut out = Vec::new();
+    'scan: loop {
+        let page = pages.next_page().await?;
+        if page.is_empty() {
+            break;
+        }
+        for (k, v) in page {
+            let room: Room = serde_json::from_slice(&v).map_err(|e| {
+                let which = String::from_utf8_lossy(&k).to_string();
+                AppError::Internal(format!("decode room at `{which}`: {e}"))
+            })?;
+            if keep(&room) {
+                out.push(room);
+                if out.len() > limit {
+                    break 'scan;
+                }
+            }
+        }
+    }
+    let more = out.len() > limit;
+    out.truncate(limit);
+    let next = more
+        .then(|| out.last().map(|r| r.room_id.clone()))
+        .flatten();
+    Ok((out, next))
 }
 
 /// List a room's records, optionally filtered by key prefix and a `since_version`
@@ -3188,6 +3292,44 @@ mod tests {
         );
     }
 
+    /// The chain read the way `rooms/epoch/chain` serves it: descending, from
+    /// `from_epoch`, above the floor, at most `limit`.
+    #[tokio::test]
+    async fn servable_links_descend_from_a_bound_and_stop_at_the_limit() {
+        let (_d, links) = open_links().await;
+        for e in 2u32..=12 {
+            put_epoch_link(&links, "r1", &link(e)).await.expect("put");
+        }
+        let mut room = room("r1", Visibility::Open);
+        room.epoch_floor = Some(4);
+        let epochs = |v: Vec<EpochLink>| v.into_iter().map(|l| l.epoch).collect::<Vec<_>>();
+
+        let all = servable_epoch_links_descending(&links, &room, None, 500)
+            .await
+            .expect("all");
+        assert_eq!(epochs(all), (5..=12).rev().collect::<Vec<_>>());
+
+        let top = servable_epoch_links_descending(&links, &room, None, 1)
+            .await
+            .expect("top");
+        assert_eq!(epochs(top), vec![12]);
+
+        let mid = servable_epoch_links_descending(&links, &room, Some(9), 3)
+            .await
+            .expect("mid");
+        assert_eq!(epochs(mid), vec![9, 8, 7]);
+
+        let to_floor = servable_epoch_links_descending(&links, &room, Some(6), 10)
+            .await
+            .expect("to floor");
+        assert_eq!(epochs(to_floor), vec![6, 5]);
+
+        let none = servable_epoch_links_descending(&links, &room, Some(u32::MAX), 2)
+            .await
+            .expect("max bound");
+        assert_eq!(epochs(none), vec![12, 11]);
+    }
+
     /// A second link for one epoch is a replay or a re-pointing of the room's history,
     /// and the members who already walked the original would never see the difference.
     #[tokio::test]
@@ -3297,6 +3439,44 @@ mod tests {
             vec!["r1", "r2", "r3"],
             "an operator's list is stable, or two reads disagree about nothing"
         );
+    }
+
+    /// The listing pages by keyset: every admitted room once, at most `limit` a page,
+    /// and a filter that admits none ends without a cursor.
+    #[tokio::test]
+    async fn listing_rooms_pages_by_keyset_under_a_filter() {
+        let (_d, rooms, _r) = open().await;
+        for i in 0..7 {
+            let vis = if i % 2 == 0 {
+                Visibility::Open
+            } else {
+                Visibility::Attributed
+            };
+            create_room(&rooms, &room(&format!("r{i}"), vis))
+                .await
+                .expect("create");
+        }
+        let open_only = |r: &Room| r.visibility == Visibility::Open;
+        let mut seen = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let (page, next) = list_rooms_page(&rooms, after.as_deref(), 2, open_only)
+                .await
+                .expect("page");
+            assert!(page.len() <= 2);
+            seen.extend(page.into_iter().map(|r| r.room_id));
+            match next {
+                Some(n) => after = Some(n),
+                None => break,
+            }
+        }
+        seen.sort();
+        assert_eq!(seen, vec!["r0", "r2", "r4", "r6"]);
+
+        let (none, next) = list_rooms_page(&rooms, None, 2, |_| false)
+            .await
+            .expect("none");
+        assert!(none.is_empty() && next.is_none());
     }
 
     /// The scan is prefix-bound to the rooms keyspace, so nothing else it may share a

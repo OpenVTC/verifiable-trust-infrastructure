@@ -216,18 +216,16 @@ pub async fn sign_as_room(
     )
     .await
     .map_err(|e| {
-        // Surface the cause, not just "signing failed". Every refusal worth acting on is
-        // in the source chain — an unknown key, a context the caller may not reach, a
-        // policy that forbids this key, a daily quota spent — and `DataIntegrityError`
-        // renders only its own outer message. An operator told "signing failed" learns
-        // nothing about which of those it was.
-        let mut cause = String::new();
-        let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&e);
-        while let Some(inner) = src {
-            cause = format!("{cause}: {inner}");
-            src = inner.source();
-        }
-        AppError::Internal(format!("sign as room `{room_did}`: {e}{cause}"))
+        // Every refusal worth acting on is in the source chain — an unknown key, a
+        // context the caller may not reach, a policy that forbids this key, a daily
+        // quota spent — and `DataIntegrityError` renders only its own outer message.
+        // The whole chain goes to the operator's log under a correlation id the
+        // caller is given; it names key ids, contexts and policy state, so it does
+        // not go on the wire (VTI-B176).
+        vti_common::error::internal_with_correlation(
+            &format!("sign as room `{room_did}` failed"),
+            vti_common::error::error_chain(&e),
+        )
     })?;
     credential.credential_mut().proof = Some(proof);
 
@@ -365,9 +363,11 @@ mod tests {
         .await
         .expect_err("an unknown key must not sign");
 
-        assert!(
-            format!("{err}").contains("not found"),
-            "expected the oracle's own refusal, got: {err}"
-        );
+        // Refused, and the oracle's own refusal (which names the key and the
+        // store's verdict) is in the log under the correlation id the caller
+        // is given — not in the error the caller reads (VTI-B176).
+        let message = err.to_string();
+        assert!(message.contains("correlation id urn:uuid:"), "{message}");
+        assert!(!message.contains("a-key-that-does-not-exist"), "{message}");
     }
 }
