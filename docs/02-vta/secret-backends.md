@@ -88,8 +88,10 @@ never use it in production.
 on, so the VTA refuses to set up or start when the seed resolves to the
 plaintext file or to `[secrets] seed` (config-seed): the storage key and
 the JWT key are derived from that seed, so a cleartext seed gives both
-away. For local development only, set
-`VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND=1`.
+away. An existing VTA on one of them has its seed **moved automatically** at
+its next boot, to the TPM, a systemd credential or the keyring — see
+[upgrading over a cleartext seed](non-interactive-setup.md#hardened-configuration).
+For local development only, set `VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND=1`.
 
 In TEE mode (`vta-enclave`), the KMS-backed bootstrap path provides
 the seed directly via attested decryption; the table above is

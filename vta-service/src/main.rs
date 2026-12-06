@@ -2545,6 +2545,25 @@ async fn main() {
             init_tracing(&config);
             hardening.log("vta");
 
+            // A seed kept in the clear (the plaintext file, or inlined in
+            // config.toml) moves to a protected backend before anything opens
+            // the seed store: the store is always encrypted under a key derived
+            // from it (D7, VTI-OPR-011). Where no unattended protected backend
+            // exists the VTA stops here and names the ones to configure.
+            match vta_service::seed_move::move_cleartext_seed(&mut config).await {
+                Ok(Some(moved)) => tracing::warn!(
+                    "SECURITY: moved the master seed from {} to {}; config.toml now names \
+                     the new backend",
+                    moved.from,
+                    moved.to
+                ),
+                Ok(None) => vta_service::seed_move::remove_stale_plaintext_seed(&config).await,
+                Err(e) => {
+                    tracing::error!("{e}");
+                    std::process::exit(1);
+                }
+            }
+
             let store = store::Store::open_with(&config.store, &config.fjall)
                 .expect("failed to open store")
                 .with_layouts(crate::keyspaces::layouts::LAYOUTS);
