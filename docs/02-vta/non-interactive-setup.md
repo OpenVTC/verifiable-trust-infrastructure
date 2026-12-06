@@ -387,6 +387,17 @@ between two flusher checks and for the rest of the process (connections,
 in-flight requests, the DID cache) — a common starting point is to keep the
 store's share at 40–60% of the container's memory `limit`.
 
+**What the flusher logs.** Two lines help when a volume fills or memory
+climbs. At start and every hour, `store disk use by keyspace` names each
+keyspace with fjall's numeric id (the number in fjall's own log lines and in
+`keyspaces/<id>/` on disk), its disk use and table count, largest first, plus
+the journal's size and file count. And if unflushed writes stay at or over
+`write_buffer` for a minute, `flusher: flushes are not finishing` is logged at
+`error` with the queued flushes and journal files (and a `warn` when they
+finish again): the backlog is then held in memory and in the journal, which
+grows on disk, usually because the disk has stalled or a failed flush has
+poisoned the store (see [Health probes](../04-reference/health-probes.md)).
+
 **What a restart costs.** On startup fjall replays the journal, but since
 3.1.13 (fjall-rs/fjall#332) only the writes no keyspace had flushed yet: the
 writes it had already flushed are skipped. A clean shutdown, or one after the

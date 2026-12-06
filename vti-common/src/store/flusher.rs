@@ -25,7 +25,24 @@
 //! when a keyspace is created and reads it back on every open, so changing
 //! it only affects keyspaces created afterwards.
 //!
-//! The fjall calls used here (`write_buffer_size`, `rotate_memtable`) are
+//! Two things the flusher reports, because nothing else can see them:
+//!
+//! - **A stalled flush.** fjall frees unflushed bytes only when a flush
+//!   worker *finishes*. If flushes stop finishing (a stalled disk, or a
+//!   worker that failed and poisoned the database) every later pass seals
+//!   nothing new and the backlog sits in memory and in the journal. Once
+//!   unflushed bytes have stayed at or over the limit for
+//!   [`FlushPolicy::stall_after`] the flusher logs it at `error`, with the
+//!   queued flushes and journal files, and logs again when it clears. On the
+//!   VTA Farm a store reached 24.49 MiB unflushed against a 16 MiB limit
+//!   before it was poisoned, and the only sign was the replay at restart.
+//! - **Where the disk goes.** fjall logs keyspaces by numeric id only. At
+//!   start and every [`FlushPolicy::report_every`] the flusher logs one line
+//!   naming each keyspace with its id, disk use and table count, plus the
+//!   journal's, so a full volume can be traced to a keyspace from the logs.
+//!
+//! The fjall calls used here (`write_buffer_size`, `rotate_memtable`,
+//! `outstanding_flushes`, `Keyspace::id`, `journal_disk_space`) are
 //! public but `#[doc(hidden)]`. Re-check this module when bumping fjall:
 //! if upstream starts enforcing the write-buffer limit itself, it can go.
 
@@ -51,6 +68,15 @@ pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
 /// restart replays little.
 pub const DEFAULT_MAX_IDLE: Duration = Duration::from_secs(300);
 
+/// How long unflushed bytes may stay at or over the limit before the
+/// flusher reports flushes as stalled. A healthy flush of a few MiB takes
+/// well under a second and the flusher seals every [`DEFAULT_INTERVAL`], so
+/// a minute over the limit means flushes are not finishing.
+pub const DEFAULT_STALL_AFTER: Duration = Duration::from_secs(60);
+
+/// How often the flusher logs each keyspace's disk use.
+pub const DEFAULT_REPORT_EVERY: Duration = Duration::from_secs(60 * 60);
+
 /// Longest [`Flusher`]'s `Drop` waits for the thread to stop. A seal only
 /// queues work for fjall's own flush workers, so the thread normally stops
 /// at once; this bounds shutdown if a disk stalls mid-call.
@@ -66,6 +92,11 @@ pub struct FlushPolicy {
     pub write_buffer_limit: u64,
     /// Flush anything still unflushed after this long.
     pub max_idle: Duration,
+    /// Report flushes as stalled once unflushed bytes have stayed at or
+    /// over `write_buffer_limit` this long.
+    pub stall_after: Duration,
+    /// Log each keyspace's disk use this often (and once at start).
+    pub report_every: Duration,
 }
 
 impl Default for FlushPolicy {
@@ -74,6 +105,8 @@ impl Default for FlushPolicy {
             interval: DEFAULT_INTERVAL,
             write_buffer_limit: DEFAULT_WRITE_BUFFER_LIMIT,
             max_idle: DEFAULT_MAX_IDLE,
+            stall_after: DEFAULT_STALL_AFTER,
+            report_every: DEFAULT_REPORT_EVERY,
         }
     }
 }
@@ -97,6 +130,132 @@ impl FlushPolicy {
         self.max_idle = max_idle;
         self
     }
+
+    pub fn with_stall_after(mut self, stall_after: Duration) -> Self {
+        self.stall_after = stall_after;
+        self
+    }
+
+    pub fn with_report_every(mut self, report_every: Duration) -> Self {
+        self.report_every = report_every;
+        self
+    }
+}
+
+/// What [`StallWatch::observe`] saw change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stall {
+    /// Unflushed bytes have stayed at or over the limit for `for_`.
+    Began { for_: Duration },
+    /// They came back under the limit after a reported stall lasting `for_`.
+    Cleared { for_: Duration },
+}
+
+/// Tracks how long unflushed bytes have stayed at or over the limit, and
+/// says once when that becomes a stall and once when it clears.
+#[derive(Debug, Default)]
+struct StallWatch {
+    over_since: Option<Instant>,
+    reported: bool,
+}
+
+impl StallWatch {
+    fn observe(&mut self, now: Instant, over_limit: bool, stall_after: Duration) -> Option<Stall> {
+        if !over_limit {
+            let since = self.over_since.take()?;
+            return std::mem::take(&mut self.reported).then(|| Stall::Cleared {
+                for_: now.saturating_duration_since(since),
+            });
+        }
+        let since = *self.over_since.get_or_insert(now);
+        let for_ = now.saturating_duration_since(since);
+        if !self.reported && for_ >= stall_after {
+            self.reported = true;
+            return Some(Stall::Began { for_ });
+        }
+        None
+    }
+}
+
+/// One keyspace's line in a [`SizeReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KeyspaceSize {
+    pub name: String,
+    /// fjall's internal id: the number its own log lines and on-disk paths
+    /// (`keyspaces/<id>/`) use.
+    pub id: u64,
+    pub disk_bytes: u64,
+    pub tables: usize,
+}
+
+/// The database's disk use, by keyspace and journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SizeReport {
+    /// Largest first.
+    pub keyspaces: Vec<KeyspaceSize>,
+    pub journal_bytes: u64,
+    pub journal_files: usize,
+}
+
+impl SizeReport {
+    pub fn total_bytes(&self) -> u64 {
+        self.journal_bytes + self.keyspaces.iter().map(|k| k.disk_bytes).sum::<u64>()
+    }
+}
+
+/// Read the database's disk use. The loop is over the database's own
+/// keyspaces, as in [`flush_all`]; a keyspace that cannot be opened is
+/// left out.
+pub fn size_report(db: &Database) -> SizeReport {
+    let mut keyspaces: Vec<KeyspaceSize> = db
+        .list_keyspace_names()
+        .into_iter()
+        .filter_map(|name| {
+            let name: &str = &name;
+            let ks = db.keyspace(name, KeyspaceCreateOptions::default).ok()?;
+            Some(KeyspaceSize {
+                name: name.to_string(),
+                id: ks.id(),
+                disk_bytes: ks.disk_space(),
+                tables: ks.table_count(),
+            })
+        })
+        .collect();
+    keyspaces.sort_by(|a, b| b.disk_bytes.cmp(&a.disk_bytes).then(a.name.cmp(&b.name)));
+    SizeReport {
+        keyspaces,
+        // Fails only if the journal writer's lock was poisoned by a panic;
+        // the report is advisory, so it then reads as zero.
+        journal_bytes: db.journal_disk_space().unwrap_or(0),
+        journal_files: db.journal_count(),
+    }
+}
+
+fn log_sizes(db: &Database) {
+    let report = size_report(db);
+    let keyspaces = report
+        .keyspaces
+        .iter()
+        .map(|k| {
+            format!(
+                "{}#{} {} ({} tables)",
+                k.name,
+                k.id,
+                crate::config::human_bytes(k.disk_bytes),
+                k.tables
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    info!(
+        total = %crate::config::human_bytes(report.total_bytes()),
+        journal = %crate::config::human_bytes(report.journal_bytes),
+        journal_files = report.journal_files,
+        %keyspaces,
+        "store disk use by keyspace"
+    );
 }
 
 /// What one [`flush_all`] pass did.
@@ -211,6 +370,10 @@ impl Drop for Flusher {
 }
 
 fn run(db: &Database, policy: FlushPolicy, stopped: &mpsc::Receiver<()>) {
+    log_sizes(db);
+    let mut last_report = Instant::now();
+    let mut stall = StallWatch::default();
+
     // Startup: whatever the journal replay put back in memory goes to disk.
     let replayed = db.write_buffer_size();
     let mut failing_passes: u64 = 0;
@@ -232,7 +395,22 @@ fn run(db: &Database, policy: FlushPolicy, stopped: &mpsc::Receiver<()>) {
             _ => return,
         }
 
+        if last_report.elapsed() >= policy.report_every {
+            log_sizes(db);
+            last_report = Instant::now();
+        }
+
         let unflushed = db.write_buffer_size();
+        note_stall(
+            stall.observe(
+                Instant::now(),
+                unflushed >= policy.write_buffer_limit,
+                policy.stall_after,
+            ),
+            db,
+            unflushed,
+            policy.write_buffer_limit,
+        );
         if unflushed == 0 {
             dirty_since = None;
             continue;
@@ -251,6 +429,26 @@ fn run(db: &Database, policy: FlushPolicy, stopped: &mpsc::Receiver<()>) {
             note_failures(pass, &mut failing_passes);
             dirty_since = None;
         }
+    }
+}
+
+fn note_stall(stall: Option<Stall>, db: &Database, unflushed: u64, limit: u64) {
+    match stall {
+        Some(Stall::Began { for_ }) => error!(
+            unflushed = %crate::config::human_bytes(unflushed),
+            limit = %crate::config::human_bytes(limit),
+            over_limit_secs = for_.as_secs(),
+            queued_flushes = db.outstanding_flushes(),
+            journal_files = db.journal_count(),
+            "flusher: flushes are not finishing; unflushed writes stay in memory and the \
+             journal keeps growing (a stalled disk, or a failed flush that poisoned the store)"
+        ),
+        Some(Stall::Cleared { for_ }) => warn!(
+            unflushed = %crate::config::human_bytes(unflushed),
+            after_secs = for_.as_secs(),
+            "flusher: flushes are finishing again"
+        ),
+        None => {}
     }
 }
 
@@ -388,6 +586,114 @@ mod tests {
         )
         .unwrap();
         assert!(wait_until(|| db.write_buffer_size() == 0));
+    }
+
+    #[test]
+    fn a_stall_is_reported_once_after_the_threshold_and_once_when_it_clears() {
+        let after = Duration::from_secs(60);
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let mut w = StallWatch::default();
+        assert_eq!(w.observe(at(0), true, after), None);
+        assert_eq!(w.observe(at(59), true, after), None);
+        assert_eq!(
+            w.observe(at(60), true, after),
+            Some(Stall::Began {
+                for_: Duration::from_secs(60)
+            })
+        );
+        // Reported once, not on every pass while it lasts.
+        assert_eq!(w.observe(at(120), true, after), None);
+        assert_eq!(
+            w.observe(at(125), false, after),
+            Some(Stall::Cleared {
+                for_: Duration::from_secs(125)
+            })
+        );
+        assert_eq!(w.observe(at(130), false, after), None);
+    }
+
+    #[test]
+    fn a_short_spell_over_the_limit_is_no_stall() {
+        let after = Duration::from_secs(60);
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let mut w = StallWatch::default();
+        assert_eq!(w.observe(at(0), true, after), None);
+        // Drained before the threshold: nothing to report either way.
+        assert_eq!(w.observe(at(5), false, after), None);
+        // A new spell starts its own clock.
+        assert_eq!(w.observe(at(10), true, after), None);
+        assert_eq!(w.observe(at(65), true, after), None);
+        assert!(matches!(
+            w.observe(at(70), true, after),
+            Some(Stall::Began { .. })
+        ));
+    }
+
+    /// The case the stall report exists for: once a flush fails (here into
+    /// a removed directory) fjall never frees those bytes, so unflushed
+    /// writes stay over the limit however often the flusher seals.
+    #[test]
+    fn a_failed_flush_leaves_unflushed_bytes_over_the_limit() {
+        let parent = tempfile::tempdir().unwrap();
+        let data = parent.path().join("db");
+        let db = Database::builder(&data).open().unwrap();
+        let kss: Vec<_> = (0..4)
+            .map(|i| {
+                db.keyspace(&format!("ks{i}"), KeyspaceCreateOptions::default)
+                    .unwrap()
+            })
+            .collect();
+        let _flusher = Flusher::spawn(
+            db.clone(),
+            FlushPolicy::from_write_buffer(Some(1024 * 1024))
+                .with_interval(Duration::from_millis(50)),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&data).unwrap();
+        let value = vec![7u8; 1024];
+        'write: for n in 0..1_000u32 {
+            for ks in &kss {
+                if ks.insert(n.to_be_bytes(), &value).is_err() {
+                    break 'write;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(db.write_buffer_size() >= 1024 * 1024);
+    }
+
+    #[test]
+    fn the_size_report_names_every_keyspace_with_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::builder(dir.path()).open().unwrap();
+        let kss = write_spread(&db, 3, 500);
+        for ks in &kss {
+            ks.rotate_memtable_and_wait().unwrap();
+        }
+        let report = size_report(&db);
+        let mut names: Vec<_> = report.keyspaces.iter().map(|k| k.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["ks0", "ks1", "ks2"]);
+        for (i, ks) in kss.iter().enumerate() {
+            let line = report
+                .keyspaces
+                .iter()
+                .find(|k| k.name == format!("ks{i}"))
+                .unwrap();
+            assert_eq!(line.id, ks.id());
+            assert!(line.disk_bytes > 0, "{} reported no disk use", line.name);
+            assert!(line.tables > 0);
+        }
+        assert!(report.total_bytes() >= report.keyspaces.iter().map(|k| k.disk_bytes).sum());
+        // Largest first.
+        assert!(
+            report
+                .keyspaces
+                .windows(2)
+                .all(|w| w[0].disk_bytes >= w[1].disk_bytes)
+        );
     }
 
     #[test]
