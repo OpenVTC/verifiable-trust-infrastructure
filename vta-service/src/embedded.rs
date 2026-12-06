@@ -245,9 +245,8 @@ async fn prepare_boot(
         let _ = storage_key;
     }
 
-    if !config.hardened.enabled {
-        return Ok(None);
-    }
+    // A VTA's store is always encrypted (D8).
+    config.hardened.check().map_err(AppError::Config)?;
     let boot = crate::hardened_bootstrap::load_boot_secrets(config, seed_store, store)
         .await
         .map_err(|e| AppError::Internal(format!("hardened boot: {e}")))?;

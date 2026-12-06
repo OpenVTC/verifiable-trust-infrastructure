@@ -954,8 +954,8 @@ pub async fn apply_inputs(
     //      VTA — before anything below generates a seed and stores it in the
     //      secrets backend, where it would replace the existing VTA's seed.
     //      Any row in `keys` means initialized: the check reads raw rows, so
-    //      it holds whether the store is plain or encrypted (step 4a keeps the
-    //      generation-0 check as well).
+    //      it holds whether the store is plain, encrypted or hidden (step 4a
+    //      keeps the generation-0 check as well).
     let store = Store::open(&StoreConfig {
         data_dir: inputs.data_dir.clone(),
     })?
@@ -979,6 +979,8 @@ pub async fn apply_inputs(
     let pre_generated_seed: Option<[u8; 64]>;
     let early_secrets_config: Option<SecretsConfig>;
 
+    // A VTA's store is always encrypted (D8).
+    inputs.hardened.check()?;
     if inputs.hardened.enabled {
         let mnemonic = generate_mnemonic_silent()?;
         ui.confirm_mnemonic(&mnemonic)?;
@@ -2997,19 +2999,35 @@ mod tests {
         }
     }
 
+    /// The store a setup under `root` wrote, as the CLI opens it: the storage
+    /// key from the configured seed backend (the mock keyring), and the
+    /// store's format applied. A VTA's store is always encrypted (D8).
+    #[cfg(feature = "keyring")]
+    async fn open_setup_store(root: &Path) -> (Store, [u8; 32]) {
+        let config = AppConfig::load(Some(root.join("config.toml"))).expect("config");
+        let key = crate::cli_store::load_storage_key_for_cli(&config)
+            .await
+            .expect("storage key")
+            .expect("always encrypted");
+        let store = Store::open(&config.store)
+            .expect("open store")
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        vta_support::store_format::apply(&store)
+            .await
+            .expect("store format");
+        (store, key)
+    }
+
     /// The master seed as the store on disk sees it — the seed *record* for
     /// generation 0. Used to prove a wipe produced fresh key material and
     /// that a refusal left the existing material alone.
     #[cfg(feature = "keyring")]
     async fn seed_record_created_at(data_dir: &Path) -> chrono::DateTime<Utc> {
-        let store = Store::open(&StoreConfig {
-            data_dir: data_dir.to_path_buf(),
-        })
-        .expect("open store")
-        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        let (store, key) = open_setup_store(data_dir.parent().expect("setup root")).await;
         let keys_ks = store
             .keyspace(crate::keyspaces::KEYS)
-            .expect("keys keyspace");
+            .expect("keys keyspace")
+            .with_encryption(key);
         get_seed_record(&keys_ks, 0)
             .await
             .expect("read seed record")
@@ -3042,14 +3060,19 @@ mod tests {
         );
         assert!(config.dids.webs_enabled);
 
-        let store = Store::open(&StoreConfig {
-            data_dir: dir.path().join("data"),
-        })
-        .expect("open store")
-        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
-        let webs_ks = store.keyspace(crate::keyspaces::WEBS).unwrap();
-        let webvh_ks = store.keyspace(crate::keyspaces::WEBVH).unwrap();
-        let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
+        let (store, key) = open_setup_store(dir.path()).await;
+        let webs_ks = store
+            .keyspace(crate::keyspaces::WEBS)
+            .unwrap()
+            .with_encryption(key);
+        let webvh_ks = store
+            .keyspace(crate::keyspaces::WEBVH)
+            .unwrap()
+            .with_encryption(key);
+        let contexts_ks = store
+            .keyspace(crate::keyspaces::CONTEXTS)
+            .unwrap()
+            .with_encryption(key);
         let record = crate::webs_store::get(&webs_ks, &vta_did)
             .await
             .unwrap()

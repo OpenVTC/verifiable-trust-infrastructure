@@ -84,8 +84,8 @@ warning**. The VTC never falls back: it uses its plaintext file only when
 `backend = "plaintext"` is set, and otherwise refuses to start. The plaintext backend exists for first-boot testing only —
 never use it in production.
 
-**Hardened mode refuses cleartext seeds.** With `[hardened] enabled =
-true`, the VTA refuses to set up or start when the seed resolves to the
+**The VTA refuses cleartext seeds.** Hardened configuration is always
+on, so the VTA refuses to set up or start when the seed resolves to the
 plaintext file or to `[secrets] seed` (config-seed): the storage key and
 the JWT key are derived from that seed, so a cleartext seed gives both
 away. For local development only, set
@@ -760,8 +760,8 @@ only as a sealed-image / CI bridge.
 | Extra infra required | cloud SM | cloud SM | cloud KV | Vault | none (in-cluster) | KMS | none | none (TPM optional) | none | none |
 | Production-ready | ✅ | ✅ | ✅ | ✅ | ✅ (with etcd enc.) | ✅ | dev only | single host | dev only | never |
 
-> **Hardened configuration and secret-store backends.** When
-> `[hardened] enabled = true`, the same secret backend that holds the
+> **Hardened configuration and secret-store backends.** Hardened
+> configuration is always on: the same secret backend that holds the
 > master seed is also used to derive the **storage-encryption key** (via
 > HKDF-SHA256) and to unseal the **JWT signing key** on every daemon
 > boot. This means the backend you choose here determines the trust anchor

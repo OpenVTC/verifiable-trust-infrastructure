@@ -10,10 +10,14 @@ use vta_service::embedded::EmbeddedVta;
 use vta_service::setup::{SilentUi, WizardInputs, apply_inputs};
 
 /// Set up a personal VTA with `admin` as its owner: a REST-only, `did:key` VTA
-/// whose seed sits in a plaintext file under the data directory (the test
-/// stand-in for the host application's own protected storage).
+/// whose seed sits in an encrypted file under the data directory, keyed by a
+/// passphrase file (the test stand-in for the host application's own protected
+/// storage; a cleartext seed is refused, since the store is always encrypted
+/// under a key derived from it).
 async fn set_up(root: &std::path::Path, admin: &str) -> AppConfig {
     let config_path = root.join("config.toml");
+    let passphrase = root.join("seed-passphrase");
+    std::fs::write(&passphrase, "embedded test passphrase").expect("passphrase file");
     let inputs: WizardInputs = toml::from_str(&format!(
         r#"
         config_path = {config:?}
@@ -29,7 +33,8 @@ async fn set_up(root: &std::path::Path, admin: &str) -> AppConfig {
         didcomm = false
 
         [secrets]
-        backend = "plaintext"
+        backend = "encrypted_file"
+        kek = {{ source = "passphrase", file = {passphrase:?} }}
 
         [messaging]
         kind = "skip"
@@ -39,6 +44,7 @@ async fn set_up(root: &std::path::Path, admin: &str) -> AppConfig {
         "#,
         config = config_path.display().to_string(),
         data = root.join("data").display().to_string(),
+        passphrase = passphrase.display().to_string(),
     ))
     .expect("setup inputs");
     apply_inputs(inputs, &SilentUi).await.expect("setup");

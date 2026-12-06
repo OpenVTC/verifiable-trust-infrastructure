@@ -24,9 +24,8 @@ use crate::store::KeyspaceHandle;
 pub async fn load_storage_key_for_cli(
     config: &crate::config::AppConfig,
 ) -> Result<Option<[u8; 32]>, Box<dyn std::error::Error>> {
-    if !config.hardened.enabled {
-        return Ok(None);
-    }
+    // A VTA's store is always encrypted (D8).
+    config.hardened.check()?;
     let seed_store = crate::keys::seed_store::create_seed_store(config)
         .map_err(|e| format!("hardened: failed to create seed store: {e}"))?;
     let seed = zeroize::Zeroizing::new(
