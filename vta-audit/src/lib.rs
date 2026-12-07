@@ -474,6 +474,77 @@ pub async fn cleanup_logs_before(audit_ks: &KeyspaceHandle, cutoff: u64) -> Resu
     Ok(removed)
 }
 
+/// When the oldest entry still in the log was written, in Unix seconds, read
+/// from its storage key (`log:{seconds:020}:…`). `None` when the log is empty.
+///
+/// One row read, so cheap enough for every sweep's log line. It is what tells
+/// an operator why a sweep removed nothing: a log whose oldest entry is newer
+/// than the retention period has nothing to remove yet.
+pub async fn oldest_entry_secs(audit_ks: &KeyspaceHandle) -> Result<Option<u64>, AppError> {
+    let first = audit_ks
+        .scan_raw(vti_common::store::ScanOpts::new("log:", 1))
+        .await?;
+    Ok(first.first().and_then(|(key, _)| {
+        let key = std::str::from_utf8(key).ok()?;
+        key.strip_prefix("log:")?.split(':').next()?.parse().ok()
+    }))
+}
+
+/// Run [`cleanup_expired_logs`] and log what it did, so an operator can see
+/// from the logs that retention is running. Returns the number of entries
+/// removed, or `None` when the sweep failed.
+///
+/// A sweep that removed entries logs at `info`: how many, the total pruned so
+/// far (the watermark's count) and when the oldest surviving entry was
+/// written. A sweep that removed nothing logs at `info` only when
+/// `report_nothing` is set (the caller sets it for the first sweep after
+/// start, so every process says once where retention stands) and at `debug`
+/// otherwise. A failure logs at `warn`; the next pass retries it.
+pub async fn sweep_expired_logged(
+    audit_ks: &KeyspaceHandle,
+    retention_days: u32,
+    report_nothing: bool,
+) -> Option<u64> {
+    let removed = match cleanup_expired_logs(audit_ks, retention_days).await {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(
+                retention_days,
+                error = %e,
+                "audit retention: sweep failed; expired entries stay until the next pass"
+            );
+            return None;
+        }
+    };
+    if removed == 0 && !report_nothing {
+        tracing::debug!(
+            retention_days,
+            "audit retention: nothing older than the retention period"
+        );
+        return Some(0);
+    }
+    // Both reads are advisory: a failure leaves the field out of the line.
+    let pruned_total = prune_watermark(audit_ks)
+        .await
+        .ok()
+        .flatten()
+        .map(|w| w.pruned_entries);
+    let oldest_entry = oldest_entry_secs(audit_ks)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|secs| chrono::DateTime::from_timestamp(i64::try_from(secs).ok()?, 0))
+        .map(|at| at.to_rfc3339());
+    tracing::info!(
+        removed,
+        retention_days,
+        pruned_total = pruned_total.unwrap_or(0),
+        oldest_entry = oldest_entry.as_deref().unwrap_or("none"),
+        "audit retention: swept entries older than the retention period"
+    );
+    Some(removed)
+}
+
 /// How many entries one retention batch removes. Bounds the batch (and the
 /// keyspace write lock it holds) while keeping a sweep of a large backlog to a
 /// handful of journal records.
@@ -649,6 +720,7 @@ mod best_effort {
         let subscriber = Registry::default().with(Capture(Arc::clone(&events)));
         tracing::subscriber::with_default(subscriber, || {
             tokio::runtime::Builder::new_current_thread()
+                .enable_all()
                 .build()
                 .expect("a current-thread runtime")
                 .block_on(f);
@@ -743,6 +815,127 @@ mod best_effort {
                 .iter()
                 .any(|(target, ..)| target == AUDIT_WRITE_FAILURE_TARGET),
             "nothing failed, so nothing should be reported: {events:?}"
+        );
+    }
+
+    /// A plain-keyspace store with rows at the given Unix seconds; the plain
+    /// sink keys rows by the entry's own timestamp, so old rows can be made.
+    fn store_with_rows_at(dir: &std::path::Path, at: &[u64]) -> KeyspaceHandle {
+        let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.to_path_buf(),
+        })
+        .expect("store")
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
+        let audit = store.keyspace("audit").expect("audit");
+        let sink = KeyspaceAuditSink::new(audit.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        for (i, secs) in at.iter().enumerate() {
+            rt.block_on(sink.record(&AuditLogEntry {
+                id: format!("row-{i}"),
+                timestamp: *secs,
+                action: "op".to_string(),
+                actor: "did:key:z6MkA".to_string(),
+                resource: None,
+                outcome: "success".to_string(),
+                channel: None,
+                context_id: None,
+                detail: None,
+            }))
+            .expect("record");
+        }
+        audit
+    }
+
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn sweep_lines(events: &[(String, tracing::Level, String)]) -> Vec<(tracing::Level, String)> {
+        events
+            .iter()
+            .filter(|(.., fields)| fields.contains("audit retention"))
+            .map(|(_, level, fields)| (*level, fields.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn the_oldest_entry_is_read_from_its_key() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty = store_with_rows_at(empty_dir.path(), &[]);
+        assert_eq!(rt.block_on(oldest_entry_secs(&empty)).unwrap(), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let audit = store_with_rows_at(dir.path(), &[1_700_000_500, 1_700_000_100]);
+        assert_eq!(
+            rt.block_on(oldest_entry_secs(&audit)).unwrap(),
+            Some(1_700_000_100)
+        );
+    }
+
+    #[test]
+    fn a_sweep_that_removes_entries_says_how_many_at_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_secs();
+        let audit = store_with_rows_at(dir.path(), &[1_000, 2_000, 3_000, now]);
+        let removed = Arc::new(Mutex::new(None));
+        let events = captured({
+            let removed = Arc::clone(&removed);
+            let audit = audit.clone();
+            async move {
+                *removed.lock().unwrap() = sweep_expired_logged(&audit, 28, false).await;
+            }
+        });
+        assert_eq!(*removed.lock().unwrap(), Some(3));
+        let lines = sweep_lines(&events);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let (level, fields) = &lines[0];
+        assert_eq!(*level, tracing::Level::INFO);
+        assert!(fields.contains("removed=3"), "{fields}");
+        assert!(fields.contains("retention_days=28"), "{fields}");
+        let oldest = chrono::DateTime::from_timestamp(now as i64, 0)
+            .unwrap()
+            .to_rfc3339();
+        assert!(
+            fields.contains(&oldest),
+            "the line names the oldest surviving entry: {fields}"
+        );
+    }
+
+    #[test]
+    fn a_sweep_with_nothing_to_remove_reports_once_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit = store_with_rows_at(dir.path(), &[now_secs()]);
+
+        let events = captured({
+            let audit = audit.clone();
+            async move {
+                assert_eq!(sweep_expired_logged(&audit, 28, true).await, Some(0));
+            }
+        });
+        let lines = sweep_lines(&events);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].0, tracing::Level::INFO);
+        assert!(lines[0].1.contains("removed=0"), "{}", lines[0].1);
+
+        let events = captured(async move {
+            assert_eq!(sweep_expired_logged(&audit, 28, false).await, Some(0));
+        });
+        let lines = sweep_lines(&events);
+        assert!(
+            lines
+                .iter()
+                .all(|(level, _)| *level == tracing::Level::DEBUG),
+            "an empty sweep after the first is not news: {lines:?}"
         );
     }
 }
