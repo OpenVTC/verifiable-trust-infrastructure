@@ -418,26 +418,17 @@ fn cap_places(shared: &mut Vec<SharedWith>) -> bool {
 impl crate::PersonaStore {
     /// Every verifier each (context, persona, claim type) has presented to.
     ///
-    /// One pass over the whole disclosure log, across every context — which is
-    /// exactly why this is reachable only from a holder-authorized task. The
-    /// same scan `disclosure/history` performs, and it sits behind the same
-    /// gate.
+    /// Read from the disclosure-reach index, one row per distinct edge, rather
+    /// than a pass over the append-only disclosure log, which grew the cost
+    /// of every analysis without bound (VTI-B046). Across every context, which
+    /// is why this is reachable only from a holder-authorized task.
     async fn disclosure_index(&self) -> Result<DisclosureIndex, vti_common::error::AppError> {
         let mut index = DisclosureIndex::new();
-        for record in self
-            .disclosure_history(&crate::HistoryQuery::default())
-            .await?
-        {
-            for claim in &record.claims {
-                index
-                    .entry((
-                        record.context_id.clone(),
-                        record.persona_did.clone(),
-                        claim.r#type.clone(),
-                    ))
-                    .or_default()
-                    .insert(record.verifier_did.clone());
-            }
+        for reach in self.disclosure_reaches().await? {
+            index
+                .entry((reach.context_id, reach.persona_did, reach.claim_type))
+                .or_default()
+                .insert(reach.verifier_did);
         }
         Ok(index)
     }
