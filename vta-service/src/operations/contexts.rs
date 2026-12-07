@@ -1492,18 +1492,64 @@ async fn purge_context_resources(
     // the time a context is purged it has none left. Deleting the record here
     // as well would be a second, weaker implementation of the same step — the
     // one that left host copies published.
-    for did in &preview.acl_entries_removed {
-        crate::acl::delete_acl_entry(ks.acl, did).await?;
-    }
-    for did in &preview.acl_entries_updated {
-        if let Some(mut entry) = crate::acl::get_acl_entry(ks.acl, did).await? {
-            entry.allowed_contexts.retain(|c| c != context_id);
-            crate::acl::store_acl_entry(ks.acl, &entry).await?;
-        }
+    // Both buckets go through the same conditional step, judged on the entry
+    // as it stands when the write lands rather than as the preview found it:
+    // a concurrent purge of another context may have removed the entry's
+    // other scope meanwhile, and removing this one from what is left must
+    // delete the entry, never store it with no context.
+    for did in preview
+        .acl_entries_removed
+        .iter()
+        .chain(&preview.acl_entries_updated)
+    {
+        drop_context_from_entry(ks.acl, did, context_id).await?;
     }
     crate::did_templates::delete_all_context_templates(ks.did_templates, context_id).await?;
 
     Ok(preview)
+}
+
+/// Take `context_id` out of `did`'s entry: delete the entry when it is the
+/// last context the entry holds, otherwise remove just that one. Conditional on
+/// the row as read (retried on a lost race, under the entry's in-process lock),
+/// and decided on that read — so two purges of an entry's two contexts, each
+/// believing the other context remains, cannot both remove theirs and leave
+/// the entry with an empty list. An empty list on an admin entry is
+/// unrestricted (a super-admin), so it is never written here.
+pub(crate) async fn drop_context_from_entry(
+    acl: &KeyspaceHandle,
+    did: &str,
+    context_id: &str,
+) -> Result<(), AppError> {
+    let _lock = vti_common::acl::lock_acl_entry(did).await;
+    let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
+    loop {
+        let Some((mut entry, bytes)) = vti_common::acl::get_acl_entry_with_bytes(acl, did).await?
+        else {
+            return Ok(());
+        };
+        if !entry.allowed_contexts.iter().any(|c| c == context_id) {
+            return Ok(());
+        }
+        entry.allowed_contexts.retain(|c| c != context_id);
+        // The stored list itself, not `act_scope`: whatever the role, a list
+        // this removal emptied means the entry's last scope is gone with the
+        // context, and so is the entry.
+        #[cfg(test)]
+        super::acl::write_hook::run().await;
+        let written = if entry.allowed_contexts.is_empty() {
+            vti_common::acl::delete_acl_entry_if_unchanged(acl, did, bytes, None).await?
+        } else {
+            entry.version = entry.version.saturating_add(1);
+            vti_common::acl::replace_acl_entry_if_unchanged(acl, bytes, &entry, None).await?
+        };
+        if written {
+            return Ok(());
+        }
+        if !retry.another() {
+            return Err(retry.exhausted(did));
+        }
+    }
 }
 
 /// The keyspaces [`delete_context`] purges a deleted context's rows from — the
@@ -4177,5 +4223,90 @@ mod tests {
             );
             assert!(has_sidecar(&ks, "general").await);
         }
+    }
+
+    // ── Purging a context from an entry never leaves it with no context ───
+
+    fn purge_acl_ks() -> (KeyspaceHandle, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(&StoreConfig {
+            data_dir: dir.path().into(),
+        })
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        (store.keyspace(crate::keyspaces::ACL).unwrap(), dir)
+    }
+
+    async fn seed_admin(acl: &KeyspaceHandle, did: &str, contexts: &[&str]) {
+        crate::acl::store_acl_entry(
+            acl,
+            &crate::acl::AclEntry::new(did, Role::Admin, "seed")
+                .with_contexts(contexts.iter().map(|c| c.to_string()).collect()),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Two purges of an admin entry's only two contexts, at once: the entry
+    /// ends deleted, never stored with an empty list (which an admin entry
+    /// reads as unrestricted).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_purges_of_an_entrys_two_contexts_delete_it() {
+        let (acl, _dir) = purge_acl_ks();
+        for round in 0..20 {
+            let did = format!("did:key:zTwoScopes{round}");
+            seed_admin(&acl, &did, &["ctx-a", "ctx-b"]).await;
+            let (a, b) = tokio::join!(
+                drop_context_from_entry(&acl, &did, "ctx-a"),
+                drop_context_from_entry(&acl, &did, "ctx-b"),
+            );
+            a.unwrap();
+            b.unwrap();
+            assert!(
+                crate::acl::get_acl_entry(&acl, &did)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "round {round}: the entry is deleted, not left with no context"
+            );
+        }
+    }
+
+    /// The same race against a writer outside this process's lock: the other
+    /// purge removes `ctx-b` between this purge's read and its write. This
+    /// purge re-reads, finds `ctx-a` the last context, and deletes the entry.
+    #[tokio::test]
+    async fn a_purge_racing_another_outside_the_lock_deletes_rather_than_empties() {
+        let (acl, _dir) = purge_acl_ks();
+        let did = "did:key:zTwoScopes";
+        seed_admin(&acl, did, &["ctx-a", "ctx-b"]).await;
+        let ks = acl.clone();
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook: super::super::acl::write_hook::Hook = std::sync::Arc::new(move || {
+            let first = !fired.swap(true, std::sync::atomic::Ordering::SeqCst);
+            let ks = ks.clone();
+            Box::pin(async move {
+                if first {
+                    seed_admin(&ks, did, &["ctx-a"]).await;
+                }
+            })
+        });
+        super::super::acl::write_hook::BEFORE_WRITE
+            .scope(hook, drop_context_from_entry(&acl, did, "ctx-a"))
+            .await
+            .unwrap();
+        assert!(
+            crate::acl::get_acl_entry(&acl, did)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // With a third context left, the entry stays, scoped to it.
+        seed_admin(&acl, did, &["ctx-a", "ctx-b", "ctx-c"]).await;
+        drop_context_from_entry(&acl, did, "ctx-a").await.unwrap();
+        drop_context_from_entry(&acl, did, "ctx-b").await.unwrap();
+        let left = crate::acl::get_acl_entry(&acl, did).await.unwrap().unwrap();
+        assert_eq!(left.allowed_contexts, vec!["ctx-c".to_string()]);
     }
 }

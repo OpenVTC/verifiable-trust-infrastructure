@@ -1390,13 +1390,239 @@ pub async fn create_acl_entry_if_absent(
     Ok(Ok(()))
 }
 
+/// How many times [`modify_acl_entry`] reads, changes and conditionally writes
+/// an entry before it gives up with [`AppError::Conflict`].
+pub const ACL_ENTRY_WRITE_ATTEMPTS: usize = 8;
+
+/// How long a privilege-reducing write keeps retrying a lost race before it
+/// gives up ([`AclWriteRetry::privilege_reducing`]).
+pub const PRIVILEGE_REDUCING_WRITE_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long an ACL read-modify-write keeps re-reading and re-applying after
+/// losing a race, before it fails closed with [`AppError::Conflict`].
+#[derive(Debug, Clone, Copy)]
+pub struct AclWriteRetry {
+    started: std::time::Instant,
+    attempts: usize,
+    budget: Option<std::time::Duration>,
+}
+
+impl AclWriteRetry {
+    /// [`ACL_ENTRY_WRITE_ATTEMPTS`] attempts.
+    pub fn attempts() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            attempts: 0,
+            budget: None,
+        }
+    }
+
+    /// For a write that takes authority away (a disable, a wipe, a narrowing,
+    /// a revoke): at least [`ACL_ENTRY_WRITE_ATTEMPTS`] attempts, and further
+    /// ones until [`PRIVILEGE_REDUCING_WRITE_BUDGET`] has passed, so a stream
+    /// of other writes to the entry cannot hold it off.
+    pub fn privilege_reducing() -> Self {
+        Self {
+            budget: Some(PRIVILEGE_REDUCING_WRITE_BUDGET),
+            ..Self::attempts()
+        }
+    }
+
+    /// Count an attempt; whether there may be another after it.
+    pub fn another(&mut self) -> bool {
+        self.attempts += 1;
+        self.attempts < ACL_ENTRY_WRITE_ATTEMPTS
+            || self.budget.is_some_and(|b| self.started.elapsed() < b)
+    }
+
+    /// The refusal once no attempt is left: nothing was written.
+    pub fn exhausted(&self, did: &str) -> AppError {
+        AppError::Conflict(format!(
+            "the ACL entry for {did} kept changing while it was being updated; nothing was \
+             written — re-read it and retry"
+        ))
+    }
+}
+
+/// One in-process lock per DID, so read-modify-writes of an entry made by this
+/// process take turns instead of racing each other. Writers in another process
+/// (an offline CLI, a second node on a shared store) are not held by it; the
+/// compare-and-set every write still makes is what keeps them from losing one
+/// another's changes.
+static ACL_ENTRY_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Held while a read-modify-write of one DID's entry runs. See
+/// [`lock_acl_entry`].
+pub struct AclEntryLock {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl fmt::Debug for AclEntryLock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AclEntryLock")
+    }
+}
+
+/// Take this process's lock on `did`'s entry, for a read-modify-write that
+/// cannot go through [`modify_acl_entry`] (one that awaits between its read
+/// and its write). Never take it while holding it already for the same DID:
+/// it is not re-entrant.
+pub async fn lock_acl_entry(did: &str) -> AclEntryLock {
+    let mutex = {
+        let mut locks = ACL_ENTRY_LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match locks.get(did).and_then(std::sync::Weak::upgrade) {
+            Some(m) => m,
+            None => {
+                if locks.len() >= 1024 {
+                    locks.retain(|_, w| w.strong_count() > 0);
+                }
+                let m = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(did.to_string(), std::sync::Arc::downgrade(&m));
+                m
+            }
+        }
+    };
+    AclEntryLock {
+        _guard: mutex.lock_owned().await,
+    }
+}
+
+/// Another row a conditional ACL write is bound to: the caller's own entry,
+/// as it was read when its authority was checked. The write applies only while
+/// that row too is still exactly those bytes, so a caller demoted or revoked
+/// meanwhile does not act on the authority it no longer holds.
+pub type BoundRow<'a> = Option<(&'a str, Vec<u8>)>;
+
+/// Replace `entry.did`'s row with `entry`, only while the row still holds
+/// exactly `expected` — the bytes [`get_acl_entry_with_bytes`] returned with
+/// the entry `entry` was made from — and, when `bound` is given, while that
+/// row is unchanged too. `Ok(false)` when either has changed or gone since:
+/// nothing is written, and the caller re-reads and re-applies its change.
+/// `entry` is written as given; its `version` is the caller's to set.
+pub async fn replace_acl_entry_if_unchanged(
+    acl: &KeyspaceHandle,
+    expected: Vec<u8>,
+    entry: &AclEntry,
+    bound: BoundRow<'_>,
+) -> Result<bool, AppError> {
+    let key = acl_key(&entry.did);
+    let mut batch = Batch::new();
+    batch.require_unchanged(key.clone(), expected);
+    if let Some((did, bytes)) = bound {
+        batch.require_unchanged(acl_key(did), bytes);
+    }
+    batch.insert(key, entry)?;
+    if !acl.apply_batch(batch).await?.is_applied() {
+        return Ok(false);
+    }
+    crate::integrity::reseal_if_active().await?; // P0.2a
+    Ok(true)
+}
+
+/// Delete `did`'s entry only while its row still holds exactly `expected`
+/// (and `bound`, when given, is unchanged too). `Ok(false)` when either
+/// changed or went meanwhile; nothing is deleted.
+pub async fn delete_acl_entry_if_unchanged(
+    acl: &KeyspaceHandle,
+    did: &str,
+    expected: Vec<u8>,
+    bound: BoundRow<'_>,
+) -> Result<bool, AppError> {
+    let key = acl_key(did);
+    let mut batch = Batch::new();
+    batch.require_unchanged(key.clone(), expected);
+    if let Some((other, bytes)) = bound {
+        batch.require_unchanged(acl_key(other), bytes);
+    }
+    batch.remove(key);
+    if !acl.apply_batch(batch).await?.is_applied() {
+        return Ok(false);
+    }
+    crate::integrity::reseal_if_active().await?; // P0.2a
+    Ok(true)
+}
+
+/// Read-modify-write of `did`'s entry as one compare-and-set, with
+/// [`AclWriteRetry::attempts`]. See [`modify_acl_entry_with`].
+pub async fn modify_acl_entry<T, F>(
+    acl: &KeyspaceHandle,
+    did: &str,
+    apply: F,
+) -> Result<Option<(AclEntry, T)>, AppError>
+where
+    F: FnMut(&mut AclEntry) -> Result<T, AppError>,
+{
+    modify_acl_entry_with(acl, did, AclWriteRetry::attempts(), apply).await
+}
+
+/// Read-modify-write of `did`'s entry as one compare-and-set.
+///
+/// Runs under this process's lock on `did` ([`lock_acl_entry`]). `apply`
+/// changes the entry as read; the result is written only while the row still
+/// holds exactly the bytes that were read. When another writer got there
+/// first, the entry is read again and `apply` runs again on the fresh one, for
+/// as long as `retry` allows. So `apply` must set only the fields its caller
+/// owns, and re-check on the entry it is given whatever its change depends on:
+/// it never writes back a field as an earlier read had it. A plain read,
+/// change and store let a writer holding an older read put back what an
+/// administrator had just narrowed, and the administrator was told it worked.
+///
+/// - `Ok(None)`: `did` has no entry (or it was deleted meanwhile); nothing is
+///   written.
+/// - `Ok(Some((entry, t)))`: `entry` is what is stored now and `t` is what the
+///   last `apply` returned. When `apply` left the entry as it was, nothing is
+///   written.
+/// - An error from `apply` is returned as is, with nothing written.
+/// - [`AppError::Conflict`] when every attempt lost the race; nothing was
+///   written. It never falls back to an unconditional write.
+///
+/// An `apply` that removes contexts must never leave `allowed_contexts` empty:
+/// an empty list on an admin entry is unrestricted. Remove the entry with
+/// [`delete_acl_entry_if_unchanged`] instead.
+pub async fn modify_acl_entry_with<T, F>(
+    acl: &KeyspaceHandle,
+    did: &str,
+    mut retry: AclWriteRetry,
+    mut apply: F,
+) -> Result<Option<(AclEntry, T)>, AppError>
+where
+    F: FnMut(&mut AclEntry) -> Result<T, AppError>,
+{
+    let _lock = lock_acl_entry(did).await;
+    loop {
+        let Some((mut entry, expected)) = get_acl_entry_with_bytes(acl, did).await? else {
+            return Ok(None);
+        };
+        let before = serde_json::to_vec(&entry)?;
+        let out = apply(&mut entry)?;
+        if entry.did != did {
+            return Err(AppError::Internal(format!(
+                "an ACL entry update may not change the entry's DID ({did})"
+            )));
+        }
+        if serde_json::to_vec(&entry)? == before {
+            return Ok(Some((entry, out)));
+        }
+        if replace_acl_entry_if_unchanged(acl, expected, &entry, None).await? {
+            return Ok(Some((entry, out)));
+        }
+        if !retry.another() {
+            return Err(retry.exhausted(did));
+        }
+    }
+}
+
 /// Store (create or overwrite) an ACL entry.
 ///
-/// Unconditional write — no version check. Use
-/// [`update_acl_entry_versioned`] in route handlers that accept
-/// an `If-Match` precondition; this raw store is for bootstrap
-/// paths (admin import, initial seed, sweeper) where there's no
-/// concurrent-edit risk.
+/// Unconditional write — no check of what is stored. Never use it to write
+/// back an entry that was read and changed: that is [`modify_acl_entry`] (or
+/// [`replace_acl_entry_if_unchanged`]), so a change made meanwhile is not
+/// overwritten. This raw store is for writing a new entry whole (admin
+/// import, initial seed, bootstrap).
 pub async fn store_acl_entry(acl: &KeyspaceHandle, entry: &AclEntry) -> Result<(), AppError> {
     // A batch rather than a plain insert, so it is ordered against
     // `update_acl_entry_versioned`'s conditional write: a plain insert could
@@ -1410,6 +1636,13 @@ pub async fn store_acl_entry(acl: &KeyspaceHandle, entry: &AclEntry) -> Result<(
 }
 
 /// Optimistic-concurrency-checked write.
+///
+/// **Deprecated, kept because it is public API of a published crate** (removing
+/// it is a breaking change). Nothing in the workspace calls it. It compares only
+/// `version`, and most writers (`store_acl_entry`, a device heartbeat) do not
+/// move the version, so a change one of them made after the caller's read is
+/// overwritten. Use [`modify_acl_entry`] or [`replace_acl_entry_if_unchanged`],
+/// which compare the stored bytes.
 ///
 /// `expected_version` is the version the caller observed on
 /// their read; the function refuses to overwrite if the stored
@@ -1426,6 +1659,9 @@ pub async fn store_acl_entry(acl: &KeyspaceHandle, entry: &AclEntry) -> Result<(
 /// observed the same version exactly one succeeds and every other gets
 /// `Conflict`. A plain read-check-write let two of them both pass the check,
 /// and the later write silently discarded the earlier one's edits.
+#[deprecated(
+    note = "compares only `version`, which most writers do not move, so it can overwrite a             change made meanwhile; use `modify_acl_entry` or `replace_acl_entry_if_unchanged`"
+)]
 pub async fn update_acl_entry_versioned(
     acl: &KeyspaceHandle,
     mut new_entry: AclEntry,
@@ -2745,6 +2981,7 @@ mod tests {
                 tasks.push(tokio::spawn(async move {
                     let entry = sample_entry(did, Role::Reader).with_label(Some(format!("w{i}")));
                     barrier.wait().await;
+                    #[allow(deprecated)]
                     update_acl_entry_versioned(&ks, entry, observed)
                         .await
                         .is_ok()
@@ -2760,6 +2997,258 @@ mod tests {
                 observed + 1
             );
         }
+    }
+
+    /// Run `fut` to completion from inside a synchronous `modify_acl_entry`
+    /// closure — the window between its read and its conditional write.
+    fn interleave<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(fut))
+    }
+
+    /// An administrator's narrowing that lands between a writer's read and its
+    /// write is kept: the writer re-reads and applies only its own change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_landing_between_read_and_write_survives() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let did = "did:key:zRaced";
+        store_acl_entry(&ks, &sample_entry(did, Role::Admin))
+            .await
+            .unwrap();
+
+        let mut calls = 0;
+        let (stored, ()) = modify_acl_entry(&ks, did, |e| {
+            calls += 1;
+            if calls == 1 {
+                // The administrator narrows the entry after this read.
+                interleave(async {
+                    let mut narrowed = get_acl_entry(&ks, did).await.unwrap().unwrap();
+                    narrowed.role = Role::Reader;
+                    narrowed.expires_at = Some(1_900_000_000);
+                    store_acl_entry(&ks, &narrowed).await.unwrap();
+                });
+            }
+            e.label = Some("own change".into());
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(calls, 2, "the lost race is re-read and re-applied");
+        let row = get_acl_entry(&ks, did).await.unwrap().unwrap();
+        assert_eq!(row.role, Role::Reader, "the narrowing is not undone");
+        assert_eq!(row.expires_at, Some(1_900_000_000));
+        assert_eq!(row.label.as_deref(), Some("own change"));
+        assert_eq!(
+            serde_json::to_vec(&row).unwrap(),
+            serde_json::to_vec(&stored).unwrap(),
+            "what is returned is what is stored"
+        );
+    }
+
+    /// Concurrent read-modify-writes of one entry, each changing something of
+    /// its own, all land.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_modifications_keep_every_change() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let did = "did:key:zConcurrent";
+        store_acl_entry(&ks, &sample_entry(did, Role::Reader))
+            .await
+            .unwrap();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(6));
+        let mut tasks = Vec::new();
+        for i in 0..6 {
+            let (ks, barrier) = (ks.clone(), barrier.clone());
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                modify_acl_entry(&ks, did, |e| {
+                    e.allowed_contexts.push(format!("ctx-{i}"));
+                    Ok(())
+                })
+                .await
+            }));
+        }
+        let mut written = 0;
+        for t in tasks {
+            // A writer may exhaust its attempts under this much contention;
+            // what it must never do is drop another's change.
+            if t.await.unwrap().is_ok() {
+                written += 1;
+            }
+        }
+        let mut contexts = get_acl_entry(&ks, did)
+            .await
+            .unwrap()
+            .unwrap()
+            .allowed_contexts;
+        contexts.sort();
+        assert_eq!(
+            contexts.len(),
+            written,
+            "every write that succeeded is kept"
+        );
+        assert_eq!(
+            written, 6,
+            "in-process writers take turns on the entry's lock, so none runs out of attempts"
+        );
+    }
+
+    /// When every attempt loses the race, the update fails closed with a
+    /// conflict and writes nothing — never a blind overwrite.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exhausted_attempts_are_a_conflict_and_write_nothing() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let did = "did:key:zContended";
+        store_acl_entry(&ks, &sample_entry(did, Role::Reader))
+            .await
+            .unwrap();
+
+        let mut calls = 0;
+        let result = modify_acl_entry(&ks, did, |e| {
+            calls += 1;
+            let n = calls;
+            interleave(async {
+                let mut other = get_acl_entry(&ks, did).await.unwrap().unwrap();
+                other.label = Some(format!("other writer {n}"));
+                store_acl_entry(&ks, &other).await.unwrap();
+            });
+            e.role = Role::Admin;
+            Ok(())
+        })
+        .await;
+
+        assert!(matches!(result, Err(AppError::Conflict(_))), "{result:?}");
+        assert_eq!(calls, ACL_ENTRY_WRITE_ATTEMPTS);
+        let row = get_acl_entry(&ks, did).await.unwrap().unwrap();
+        assert_eq!(
+            row.role,
+            Role::Reader,
+            "nothing of the failed update is written"
+        );
+        assert_eq!(
+            row.label,
+            Some(format!("other writer {ACL_ENTRY_WRITE_ATTEMPTS}"))
+        );
+    }
+
+    /// A privilege-reducing write keeps retrying past the attempt count while
+    /// its time budget lasts; an ordinary one gives up after the count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_privilege_reducing_write_outlasts_a_stream_of_other_writes() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let did = "did:key:zStreamed";
+        store_acl_entry(&ks, &sample_entry(did, Role::Admin))
+            .await
+            .unwrap();
+        let interfere = |n: usize| {
+            interleave(async {
+                let mut other = get_acl_entry(&ks, did).await.unwrap().unwrap();
+                other.label = Some(format!("other {n}"));
+                store_acl_entry(&ks, &other).await.unwrap();
+            })
+        };
+        let streak = ACL_ENTRY_WRITE_ATTEMPTS + 4;
+
+        let mut calls = 0;
+        let ordinary = modify_acl_entry(&ks, did, |e| {
+            calls += 1;
+            interfere(calls);
+            e.role = Role::Reader;
+            Ok(())
+        })
+        .await;
+        assert!(matches!(ordinary, Err(AppError::Conflict(_))));
+
+        let mut calls = 0;
+        modify_acl_entry_with(&ks, did, AclWriteRetry::privilege_reducing(), |e| {
+            calls += 1;
+            if calls <= streak {
+                interfere(calls);
+            }
+            e.role = Role::Reader;
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(calls, streak + 1);
+        let row = get_acl_entry(&ks, did).await.unwrap().unwrap();
+        assert_eq!(row.role, Role::Reader);
+        assert_eq!(row.label, Some(format!("other {streak}")));
+    }
+
+    /// A write bound to the caller's row is refused when that row changed
+    /// after it was read: the authority checked is the authority still held.
+    #[tokio::test]
+    async fn a_write_bound_to_the_callers_row_is_refused_when_it_changed() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let (caller, target) = ("did:key:zCaller", "did:key:zTarget");
+        store_acl_entry(&ks, &sample_entry(caller, Role::Admin))
+            .await
+            .unwrap();
+        store_acl_entry(&ks, &sample_entry(target, Role::Reader))
+            .await
+            .unwrap();
+        let (_, caller_bytes) = get_acl_entry_with_bytes(&ks, caller)
+            .await
+            .unwrap()
+            .unwrap();
+        let (mut entry, target_bytes) = get_acl_entry_with_bytes(&ks, target)
+            .await
+            .unwrap()
+            .unwrap();
+        // The caller is demoted between the check and the write.
+        store_acl_entry(&ks, &sample_entry(caller, Role::Reader))
+            .await
+            .unwrap();
+        entry.role = Role::Initiator;
+        let bound = Some((caller, caller_bytes));
+        assert!(
+            !replace_acl_entry_if_unchanged(&ks, target_bytes.clone(), &entry, bound.clone())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !delete_acl_entry_if_unchanged(&ks, target, target_bytes, bound)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            get_acl_entry(&ks, target).await.unwrap().unwrap().role,
+            Role::Reader,
+            "neither the update nor the delete landed"
+        );
+    }
+
+    /// A conditional delete refuses a row changed since it was read.
+    #[tokio::test]
+    async fn a_conditional_delete_refuses_a_changed_row() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let did = "did:key:zExtended";
+        store_acl_entry(&ks, &sample_entry(did, Role::Reader))
+            .await
+            .unwrap();
+        let (mut entry, bytes) = get_acl_entry_with_bytes(&ks, did).await.unwrap().unwrap();
+        entry.expires_at = Some(4_000_000_000);
+        store_acl_entry(&ks, &entry).await.unwrap();
+        assert!(
+            !delete_acl_entry_if_unchanged(&ks, did, bytes, None)
+                .await
+                .unwrap()
+        );
+        let (_, now) = get_acl_entry_with_bytes(&ks, did).await.unwrap().unwrap();
+        assert!(
+            delete_acl_entry_if_unchanged(&ks, did, now, None)
+                .await
+                .unwrap()
+        );
+        assert!(get_acl_entry(&ks, did).await.unwrap().is_none());
     }
 
     #[tokio::test]

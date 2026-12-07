@@ -68,9 +68,7 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
-use crate::acl::{
-    Capability, Role, delete_acl_entry, get_acl_entry, store_acl_entry, without_persona_signing,
-};
+use crate::acl::{Capability, Role, delete_acl_entry, get_acl_entry, without_persona_signing};
 use crate::audit::{self, audit};
 use crate::auth::AuthClaims;
 use crate::config::AppConfig;
@@ -1397,19 +1395,24 @@ async fn carry_additive_capabilities(
     }
     // The successor was written a moment ago by `create_acl`; a rollover whose
     // successor is missing is a bug elsewhere, not something to paper over.
-    let Some(mut successor) = get_acl_entry(&state.acl_ks, admin_did).await? else {
+    // Adds the carried capabilities and nothing else, on the successor as it
+    // stands when the write lands (compare-and-set, re-applied on a lost race).
+    let carried = vti_common::acl::modify_acl_entry(&state.acl_ks, admin_did, |successor| {
+        let added = additive_to_carry(&ephemeral.capabilities, &successor.capabilities);
+        successor.capabilities.extend(added.iter().copied());
+        Ok(added)
+    })
+    .await?;
+    let Some((_, added)) = carried else {
         warn!(
             admin_did = %admin_did,
             "rollover successor has no ACL row — additive capabilities not carried"
         );
         return Ok(());
     };
-    let added = additive_to_carry(&ephemeral.capabilities, &successor.capabilities);
     if added.is_empty() {
         return Ok(());
     }
-    successor.capabilities.extend(added.iter().copied());
-    store_acl_entry(&state.acl_ks, &successor).await?;
     info!(
         from = %ephemeral.did,
         to = %admin_did,

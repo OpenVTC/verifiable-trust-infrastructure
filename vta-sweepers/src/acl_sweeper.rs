@@ -12,7 +12,7 @@
 use tracing::{debug, info, warn};
 
 use vta_audit::SharedAuditSink;
-use vti_common::acl::{AclEntry, delete_acl_entry};
+use vti_common::acl::{AclEntry, delete_acl_entry_if_unchanged};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -63,7 +63,12 @@ pub async fn sweep_expired(
             let role = entry.role.to_string();
             let expired_at = entry.expires_at;
 
-            delete_acl_entry(acl_ks, &did).await?;
+            // Only while the row is still the expired entry just read: an
+            // administrator who extended the expiry meanwhile keeps the entry.
+            if !delete_acl_entry_if_unchanged(acl_ks, &did, value.to_vec(), None).await? {
+                debug!(did = %did, "sweeper: acl entry changed since it was read; left");
+                continue;
+            }
             pruned += 1;
 
             info!(
