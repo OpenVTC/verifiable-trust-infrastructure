@@ -228,30 +228,20 @@ pub(super) async fn sign_payload_bytes(
             vta_keys::internal::sign(internal_ks, key_id, payload).await?
         }
         KeyOrigin::Imported => {
-            // Decrypt imported secret and sign
-            let mut secret_bytes = engine
-                .imported_secret(imported_ks, keys_ks, key_id, &record.key_type.to_string())
-                .await?;
-
-            let secret = match (algorithm, &record.key_type) {
-                (SignAlgorithm::EdDSA, KeyType::Ed25519) => {
-                    vta_signing::SigningSecret::ed25519_from_slice(&secret_bytes)
-                        .map_err(|e| AppError::Internal(format!("invalid Ed25519 key: {e}")))
-                }
-                (SignAlgorithm::ES256, KeyType::P256) => {
-                    vta_signing::SigningSecret::p256_from_slice(&secret_bytes)
-                        .map_err(|e| AppError::Internal(format!("invalid P-256 key: {e}")))
-                }
-                _ => {
-                    secret_bytes.zeroize();
-                    return Err(AppError::Validation(format!(
-                        "algorithm {} incompatible with key type {}",
-                        algorithm, record.key_type
-                    )));
-                }
-            };
-            secret_bytes.zeroize();
-            secret?.sign_message(payload)
+            if !matches!(
+                (algorithm, &record.key_type),
+                (SignAlgorithm::EdDSA, KeyType::Ed25519) | (SignAlgorithm::ES256, KeyType::P256)
+            ) {
+                return Err(AppError::Validation(format!(
+                    "algorithm {} incompatible with key type {}",
+                    algorithm, record.key_type
+                )));
+            }
+            // Unwrapped and signed inside the key engine: only the signature
+            // comes back.
+            engine
+                .sign_with_imported(imported_ks, keys_ks, key_id, &record.key_type, payload)
+                .await?
         }
         // Through key custody: a record whose path lies outside its context's
         // base is refused before anything is signed (`vta_keys::custody` rule 6).
@@ -276,21 +266,9 @@ pub(super) async fn sign_payload_bytes(
                 channel,
             )
             .await?;
-            match record.key_type {
-                // Both built without a plain copy of the secret: the P-256
-                // key from the secret key itself, the Ed25519 seed copied
-                // from zeroizing memory into zeroizing memory.
-                KeyType::P256 => {
-                    vta_signing::SigningSecret::from_p256_secret(&key.p256_secret()?.secret_key)
-                        .sign_message(payload)
-                }
-                _ => {
-                    let bytes = key.ed25519_signing_key_bytes()?;
-                    vta_signing::SigningSecret::ed25519_from_slice(bytes.as_slice())
-                        .map_err(|e| AppError::Internal(format!("invalid Ed25519 key: {e}")))?
-                        .sign_message(payload)
-                }
-            }
+            // Signed inside key custody's record key: only the signature
+            // comes back.
+            key.sign_message(payload)?
         }
     };
 
