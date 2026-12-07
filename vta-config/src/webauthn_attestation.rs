@@ -35,11 +35,10 @@ pub struct WebauthnAttestationConfig {
     /// always return no attestation whatever is asked. `"none"` asks for
     /// nothing and shows no prompt.
     pub passkey_vm: AttestationConveyance,
-    /// `[webauthn.attestation.mds]`: the FIDO Metadata Service. Unset,
-    /// `enabled` is on, except in an enclave (TEE) VTA build, which has no
-    /// general egress: there it is off unless `blob_file` (a BLOB the
-    /// operator supplies) is set. Set `enabled = false` to trust only
-    /// `trust_roots`.
+    /// `[webauthn.attestation.mds]`: the FIDO Metadata Service. Off by
+    /// default: nothing is fetched unless `enabled = true` is set, and a
+    /// `blob_file` (a BLOB the operator supplies) turns it on without any
+    /// network access. Off, only `trust_roots` are trusted.
     pub mds: MdsConfig,
     /// `[[webauthn.attestation.trust_roots]]`: further roots, for private or
     /// enterprise authenticators.
@@ -63,10 +62,8 @@ impl WebauthnAttestationConfig {
     }
 
     /// The trust store this configuration describes (no BLOB loaded yet),
-    /// metadata on when `enabled` is unset. A configured root that cannot be
-    /// read is an error. The VTA itself builds it with its build's default
-    /// (off in an enclave build) through
-    /// [`AttestationTrustConfig::build_store_with_mds_default`].
+    /// metadata off unless `enabled = true` or a `blob_file` is set. A
+    /// configured root that cannot be read is an error.
     pub fn build_store(&self) -> Result<AttestationTrustStore, AttestationConfigError> {
         self.trust().build_store()
     }

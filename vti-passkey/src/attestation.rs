@@ -84,11 +84,11 @@ pub const RETRY_MAX: Duration = Duration::from_secs(6 * 3600);
 #[non_exhaustive]
 pub struct MdsConfig {
     /// Use FIDO metadata. Off, only `trust_roots` are trusted and nothing
-    /// is fetched. Unset, it is on when [`Self::blob_file`] is set, and
-    /// otherwise the host's default applies: on, except in an enclave (TEE)
-    /// VTA build, which has no general egress — there it is off. An explicit
-    /// setting always wins (`false` with a `blob_file` reads nothing). See
-    /// [`AttestationTrustConfig::build_store_with_mds_default`].
+    /// is fetched. Unset, it is on only when [`Self::blob_file`] is set:
+    /// **no host fetches anything from the network by default**. `true`
+    /// without a `blob_file` fetches the BLOB from [`Self::url`] and its
+    /// CRLs from their distribution points. An explicit setting always wins
+    /// (`false` with a `blob_file` reads nothing).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     /// The BLOB's URL. Must be `https` on a public host. Not used, and must
@@ -152,11 +152,18 @@ impl Default for MdsConfig {
 }
 
 impl MdsConfig {
-    /// Whether metadata is used: [`Self::enabled`]; when it is unset, on if
-    /// [`Self::blob_file`] is set (naming a BLOB file is asking for it, in an
-    /// enclave build too), and `default` otherwise.
-    pub fn enabled_or(&self, default: bool) -> bool {
-        self.enabled.unwrap_or(default || self.blob_file.is_some())
+    /// Whether metadata is used: [`Self::enabled`]; when it is unset, on
+    /// only if [`Self::blob_file`] is set (naming a BLOB file is asking for
+    /// it). Off by default, so nothing is fetched unless an operator sets
+    /// `enabled = true`.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(self.blob_file.is_some())
+    }
+
+    /// Whether the BLOB (and its CRLs) are fetched over the network: metadata
+    /// is on and no [`Self::blob_file`] is set.
+    pub fn fetches_online(&self) -> bool {
+        self.is_enabled() && self.blob_file.is_none()
     }
 
     /// Where the BLOB comes from, for logs: the URL, or `file <path>`.
@@ -216,19 +223,10 @@ impl AttestationTrustConfig {
     }
 
     /// The trust store this configuration describes (no BLOB loaded yet),
-    /// metadata on unless `mds.enabled` says otherwise.
+    /// metadata on only as [`MdsConfig::is_enabled`] says: off unless a
+    /// `blob_file` or `enabled = true` is set.
     pub fn build_store(&self) -> Result<AttestationTrustStore, AttestationConfigError> {
-        self.build_store_with_mds_default(true)
-    }
-
-    /// [`Self::build_store`], with metadata on or off by `mds_default` when
-    /// `mds.enabled` is unset: a host whose build has no general egress (an
-    /// enclave VTA) passes `false`. An explicit `mds.enabled` always wins.
-    pub fn build_store_with_mds_default(
-        &self,
-        mds_default: bool,
-    ) -> Result<AttestationTrustStore, AttestationConfigError> {
-        let mds_enabled = self.mds.enabled_or(mds_default);
+        let mds_enabled = self.mds.is_enabled();
         let mut roots = Vec::new();
         for (i, r) in self.trust_roots.iter().enumerate() {
             let pem = match (&r.pem, &r.pem_file) {
@@ -314,6 +312,44 @@ pub fn effective_conveyance(
              setting (a requirement asks for \"direct\") or set require.{setting} = \"any\""
         ))),
         _ => Ok(AttestationConveyance::Direct),
+    }
+}
+
+/// Why no passkey registered from now on can meet `requirement` under
+/// `trust`, or `None` when one can. `setting` names the requirement in the
+/// host's config (`"[webauthn.require] admin"`), for the message.
+///
+/// FIDO metadata is off unless the operator turns it on, so a `certified`
+/// requirement (or `attested` with no configured root) left over from a
+/// configuration that relied on it would otherwise go unnoticed: existing
+/// passkeys keep qualifying on their stored records, and only the next
+/// registration finds that nothing can. Hosts log this at startup; it never
+/// refuses a boot, since passkeys already held may still qualify.
+pub fn requirement_unmeetable(
+    setting: &str,
+    requirement: vti_webauthn::rp::AttestationRequirement,
+    trust: &AttestationTrustConfig,
+) -> Option<String> {
+    use vti_webauthn::rp::AttestationRequirement as R;
+    let mds = trust.mds.is_enabled();
+    let roots = !trust.trust_roots.is_empty();
+    const TURN_ON: &str = "set `blob_file` (a BLOB you supply, no network) or `enabled = true` \
+                           (fetched online) under [webauthn.attestation.mds]";
+    match requirement {
+        R::Certified if !mds => Some(format!(
+            "{setting} = \"certified\" needs FIDO metadata, which is off: no passkey \
+             registered now can meet it. To meet it, {TURN_ON}"
+        )),
+        R::Attested if !mds && !roots => Some(format!(
+            "{setting} = \"attested\" needs FIDO metadata or a configured trust root, and \
+             neither is set: no passkey registered now can meet it. To meet it, {TURN_ON}, \
+             or add [[webauthn.attestation.trust_roots]]"
+        )),
+        R::Configured if !roots => Some(format!(
+            "{setting} = \"configured\" needs a configured trust root, and none is set: no \
+             passkey registered now can meet it. Add [[webauthn.attestation.trust_roots]]"
+        )),
+        _ => None,
     }
 }
 
@@ -740,7 +776,7 @@ fn log_startup(enabled: bool, cfg: &MdsConfig) {
 /// the same interval, and `cache` is not used. Logs one line saying whether
 /// metadata is on and its source, and returns `None` (spawning nothing) when
 /// it is off — as the store says: build it with
-/// [`AttestationTrustConfig::build_store_with_mds_default`].
+/// [`AttestationTrustConfig::build_store`].
 pub fn spawn_mds_refresh(
     store: Arc<AttestationTrustStore>,
     cfg: MdsConfig,
@@ -810,12 +846,13 @@ mod tests {
         assert_eq!(c.mds.url, "https://mds3.fidoalliance.org/");
         assert!(c.trust_roots.is_empty());
         let s = c.build_store().unwrap();
-        assert!(s.mds_enabled());
+        assert!(!s.mds_enabled(), "off by default: nothing is fetched");
     }
 
     #[test]
     fn refuses_bad_settings() {
         let mut c = AttestationTrustConfig::default();
+        c.mds.enabled = Some(true);
         c.mds.url = "http://mds.example.com/".into();
         assert!(c.build_store().is_err());
         c.mds.url = "https://127.0.0.1/".into();
@@ -825,6 +862,7 @@ mod tests {
         assert!(c.build_store().is_ok());
 
         let mut c = AttestationTrustConfig::default();
+        c.mds.enabled = Some(true);
         c.mds.max_bytes = MAX_BLOB_LEN + 1;
         assert!(c.build_store().is_err());
 
@@ -841,6 +879,30 @@ mod tests {
             ..Default::default()
         };
         assert!(c.build_store().is_err());
+    }
+
+    #[test]
+    fn a_requirement_nothing_can_meet_is_named() {
+        use vti_webauthn::rp::AttestationRequirement as R;
+        let off = AttestationTrustConfig::default();
+        for r in [R::Attested, R::Configured, R::Certified] {
+            assert!(requirement_unmeetable("x", r, &off).is_some(), "{r}");
+        }
+        assert!(requirement_unmeetable("x", R::Any, &off).is_none());
+
+        let mut file = AttestationTrustConfig::default();
+        file.mds.blob_file = Some("/b.jwt".into());
+        assert!(requirement_unmeetable("x", R::Certified, &file).is_none());
+        assert!(requirement_unmeetable("x", R::Attested, &file).is_none());
+        assert!(requirement_unmeetable("x", R::Configured, &file).is_some());
+
+        let roots = AttestationTrustConfig {
+            trust_roots: vec![TrustRootConfig::default()],
+            ..Default::default()
+        };
+        assert!(requirement_unmeetable("x", R::Attested, &roots).is_none());
+        assert!(requirement_unmeetable("x", R::Configured, &roots).is_none());
+        assert!(requirement_unmeetable("x", R::Certified, &roots).is_some());
     }
 
     #[test]

@@ -105,9 +105,8 @@ member = "any"
 certification_level = "L1"   # the floor for "certified"
 
 [webauthn.attestation.mds]
-enabled = true                              # use the FIDO Metadata Service (default: on;
-                                            # off in an enclave VTA build unless
-                                            # blob_file is set)
+# enabled = true                            # fetch the FIDO Metadata Service online
+                                            # (default: off — on only with blob_file)
 url = "https://mds3.fidoalliance.org/"      # the BLOB's URL (https, public host)
 # blob_file = "/var/lib/vta/fido-mds.jwt"   # read the BLOB from a file instead (no fetching)
 # crl_files = ["/var/lib/vta/mds-crls.pem"] # with blob_file: the signing chain's CRLs
@@ -162,7 +161,20 @@ passkey_vm = "direct"   # VTA only: passkey verification methods; "none" to ask 
 
 ### FIDO metadata
 
-> **Upgrade note — CRL egress.** From this release, fetching the BLOB also
+> **Upgrade note — metadata is off by default.** No VTA or VTC fetches
+> anything from the network for attestation unless the operator asks.
+> FIDO metadata is used only with `blob_file` (a BLOB you supply, read
+> from disk) or `enabled = true` (fetched online, with its CRLs). A host
+> that relied on the earlier default of fetching online must now set
+> `enabled = true`, or attestation of new passkeys is recorded
+> `unverified` (`trustNotConfigured`) and the BLOB cached in the store is
+> not used. Passkeys already registered keep their records. A
+> `[webauthn.require]` / `[webauthn.attestation.require]` level that
+> nothing could meet without metadata — `certified`, or `attested` with no
+> `trust_roots` — is named in a startup log line saying which setting to
+> add.
+>
+> **Upgrade note — CRL egress.** With `enabled = true`, fetching the BLOB also
 > means fetching the CRLs of its signing chain, over **plain `http`** (port
 > 80) from **`crl.globalsign.com`**, as GlobalSign publishes them. A host
 > whose egress allows only HTTPS to `mds3.fidoalliance.org` must also allow
@@ -179,8 +191,7 @@ passkey_vm = "direct"   # VTA only: passkey verification methods; "none" to ask 
 > serialises differently and its attested config digest changes once, on
 > upgrade.
 
-With `mds.enabled` (the default, except in an enclave VTA build: see
-below) the service fetches the FIDO Metadata
+With `enabled = true` (and no `blob_file`) the service fetches the FIDO Metadata
 Service BLOB in the background — at startup and every `refresh_hours` — and
 verifies its signature chain to the FIDO-published root built into the
 binary (GlobalSign Root CA - R3, SHA-256
@@ -222,8 +233,9 @@ At startup the service logs one `info` line saying whether metadata is on and
 where the BLOB comes from (the URL, or `file <path>`), and, each time a BLOB
 with a new serial is loaded, one line with its serial and `nextUpdate`.
 
-Set `enabled = false` to trust only `trust_roots`. Nothing is fetched then,
-and only configured roots verify.
+Metadata is **off by default**: with neither `enabled = true` nor
+`blob_file`, nothing is fetched or read, and only `trust_roots` verify. An
+explicit `enabled = false` keeps it off even with a `blob_file`.
 
 #### Revocation of the signing chain
 
@@ -316,14 +328,11 @@ matters.
 
 #### Enclave builds
 
-In an enclave VTA build (`vta-enclave`, the `tee` feature), `mds.enabled`
-defaults to `false`: an enclave has no general egress, so the default VTA
-behaviour would only log fetch failures. Setting `blob_file` turns it on
-(naming a BLOB file is asking for metadata); the file must be in the image or
-the enclave's store path. Set `enabled = true` alone if the enclave does have
-a route out (including plain `http` to `crl.globalsign.com`). An explicit
-`enabled` always wins, in either direction — `enabled = false` with a
-`blob_file` reads nothing — and every other build keeps the default `true`.
+An enclave VTA (`vta-enclave`) has no general egress, and with metadata off
+by default it fetches nothing. Give it the BLOB with `blob_file` (in the
+image or the enclave's store path), or set `enabled = true` if the enclave
+does have a route out (including plain `http` to `crl.globalsign.com`).
+Every build has the same default; there is no enclave-specific one.
 
 #### When the root expires
 
@@ -511,8 +520,8 @@ register a qualifying key) is not locked out. Instead:
   registers the first administrator's passkey under the same requirement. If
   it is `certified`, the FIDO metadata must have been fetched before the claim
   (it is fetched at startup; retry the claim if it was refused for want of
-  it). With metadata disabled (an enclave, no egress), use `configured` with
-  your own root.
+  it). Metadata is off by default: set `blob_file` or
+  `enabled = true` first, or use `configured` with your own root.
 
 The requirement is read from the configuration file only (it is not a
 `config/patch` key), so it changes only at a restart, and the report runs on

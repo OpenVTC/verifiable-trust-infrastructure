@@ -211,37 +211,20 @@ fn file_cfg(dir: &tempfile::TempDir, blob: &[u8], crls: &[(&str, Vec<u8>)]) -> M
 // ------------------------------------------------------------ the default
 
 #[test]
-fn an_enclave_build_defaults_metadata_off_and_an_explicit_setting_wins() {
+fn metadata_is_off_by_default_and_an_explicit_setting_wins() {
+    // No host fetches anything unless the operator asks.
     let unset = AttestationTrustConfig::default();
-    assert!(
-        unset
-            .build_store_with_mds_default(true)
-            .unwrap()
-            .mds_enabled()
-    );
-    assert!(
-        !unset
-            .build_store_with_mds_default(false)
-            .unwrap()
-            .mds_enabled()
-    );
-    // `build_store` is the default-on host's (the VTC's, a plain VTA's).
-    assert!(unset.build_store().unwrap().mds_enabled());
+    assert!(!unset.mds.is_enabled());
+    assert!(!unset.mds.fetches_online());
+    assert!(!unset.build_store().unwrap().mds_enabled());
 
     let on: AttestationTrustConfig =
         serde_json::from_value(json!({ "mds": { "enabled": true } })).unwrap();
-    assert!(
-        on.build_store_with_mds_default(false)
-            .unwrap()
-            .mds_enabled()
-    );
+    assert!(on.mds.fetches_online());
+    assert!(on.build_store().unwrap().mds_enabled());
     let off: AttestationTrustConfig =
         serde_json::from_value(json!({ "mds": { "enabled": false } })).unwrap();
-    assert!(
-        !off.build_store_with_mds_default(true)
-            .unwrap()
-            .mds_enabled()
-    );
+    assert!(!off.build_store().unwrap().mds_enabled());
 
     // Unset is not serialised, so a config round-trips to "unset".
     let v = serde_json::to_value(&unset).unwrap();
@@ -251,11 +234,7 @@ fn an_enclave_build_defaults_metadata_off_and_an_explicit_setting_wins() {
 #[tokio::test]
 async fn nothing_is_spawned_when_metadata_is_off() {
     let (_tx, rx) = watch::channel(false);
-    let store = Arc::new(
-        AttestationTrustConfig::default()
-            .build_store_with_mds_default(false)
-            .unwrap(),
-    );
+    let store = Arc::new(AttestationTrustConfig::default().build_store().unwrap());
     assert!(spawn_mds_refresh(store, MdsConfig::default(), None, rx).is_none());
 }
 
@@ -654,18 +633,11 @@ fn a_fifo_in_place_of_a_blob_file_does_not_hang() {
 fn a_blob_file_turns_metadata_on_unless_disabled() {
     let file: AttestationTrustConfig =
         serde_json::from_value(json!({ "mds": { "blob_file": "/b.jwt" } })).unwrap();
-    // In an enclave build too: naming the file is asking for metadata.
-    assert!(
-        file.build_store_with_mds_default(false)
-            .unwrap()
-            .mds_enabled()
-    );
+    // Naming the file is asking for metadata, and nothing is fetched.
+    assert!(file.build_store().unwrap().mds_enabled());
+    assert!(!file.mds.fetches_online());
     let off: AttestationTrustConfig =
         serde_json::from_value(json!({ "mds": { "blob_file": "/b.jwt", "enabled": false } }))
             .unwrap();
-    assert!(
-        !off.build_store_with_mds_default(true)
-            .unwrap()
-            .mds_enabled()
-    );
+    assert!(!off.build_store().unwrap().mds_enabled());
 }
