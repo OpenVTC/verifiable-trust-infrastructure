@@ -257,7 +257,11 @@ async fn verify_webauthn_gate(
     // administrator's step-up with a passkey below the administrator's
     // requirement. Re-checked now (a model revoked since enrolment stops).
     crate::operations::passkey_requirement::approver_passkey_meets_requirement(
-        state, approver, subject, &vm_url, "stepUp",
+        &crate::operations::passkey_requirement::PasskeyRequirementDeps::of(state).await,
+        approver,
+        subject,
+        &vm_url,
+        "stepUp",
     )
     .await
     .map_err(|_| invalid())
@@ -754,7 +758,11 @@ async fn load_step_up_signing_secret(state: &AppState, vta_did: &str) -> Result<
 /// with none, instead of a `webauthn`-only offer it cannot answer.
 #[cfg(feature = "webvh")]
 async fn subject_has_passkey(state: &AppState, did: &str) -> bool {
-    crate::operations::passkey_requirement::has_qualifying_passkey_vm(state, did).await
+    crate::operations::passkey_requirement::has_qualifying_passkey_vm(
+        &crate::operations::passkey_requirement::PasskeyRequirementDeps::of(state).await,
+        did,
+    )
+    .await
 }
 
 #[cfg(not(feature = "webvh"))]
