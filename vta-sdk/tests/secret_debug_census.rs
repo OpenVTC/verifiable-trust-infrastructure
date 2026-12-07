@@ -315,6 +315,11 @@ fn holds_raw(ty: &Type) -> bool {
 }
 
 fn derives_debug(attrs: &[Attribute]) -> bool {
+    derives(attrs, "Debug")
+}
+
+/// Whether `attrs` derive `trait_name` (directly or under `cfg_attr`).
+fn derives(attrs: &[Attribute], trait_name: &str) -> bool {
     attrs.iter().any(|attr| {
         let tokens = match &attr.meta {
             Meta::List(list) if attr.path().is_ident("derive") => list.tokens.to_string(),
@@ -323,7 +328,7 @@ fn derives_debug(attrs: &[Attribute]) -> bool {
         };
         tokens
             .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .any(|w| w == "Debug")
+            .any(|w| w == trait_name)
             && (attr.path().is_ident("derive") || tokens.contains("derive"))
     })
 }
@@ -357,19 +362,19 @@ fn check_fields(fields: &Fields, file: &str, ty: &str, out: &mut Vec<Found>) {
     }
 }
 
-fn walk(items: &[Item], file: &str, inspected: &mut usize, out: &mut Vec<Found>) {
+fn walk(items: &[Item], file: &str, derive: &str, inspected: &mut usize, out: &mut Vec<Found>) {
     for item in items {
         match item {
             Item::Mod(m) if !is_cfg_test(&m.attrs) => {
                 if let Some((_, inner)) = &m.content {
-                    walk(inner, file, inspected, out);
+                    walk(inner, file, derive, inspected, out);
                 }
             }
-            Item::Struct(s) if !is_cfg_test(&s.attrs) && derives_debug(&s.attrs) => {
+            Item::Struct(s) if !is_cfg_test(&s.attrs) && derives(&s.attrs, derive) => {
                 *inspected += 1;
                 check_fields(&s.fields, file, &s.ident.to_string(), out);
             }
-            Item::Enum(e) if !is_cfg_test(&e.attrs) && derives_debug(&e.attrs) => {
+            Item::Enum(e) if !is_cfg_test(&e.attrs) && derives(&e.attrs, derive) => {
                 *inspected += 1;
                 for variant in &e.variants {
                     check_fields(&variant.fields, file, &e.ident.to_string(), out);
@@ -415,6 +420,12 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn census() -> (usize, Vec<Found>) {
+    census_of("Debug")
+}
+
+/// Every field naming a secret and holding raw material, in a type deriving
+/// `derive`.
+fn census_of(derive: &str) -> (usize, Vec<Found>) {
     let root = workspace_root();
     let mut inspected = 0;
     let mut found = Vec::new();
@@ -436,7 +447,7 @@ fn census() -> (usize, Vec<Found>) {
                 .map(|c| c.as_os_str().to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/");
-            walk(&parsed.items, &rel, &mut inspected, &mut found);
+            walk(&parsed.items, &rel, derive, &mut inspected, &mut found);
         }
     }
     found.sort();
@@ -614,4 +625,274 @@ fn types_holding_secrets_by_role_never_derive_debug() {
             Some(false) => {}
         }
     }
+}
+
+// ── Clone and Serialize (post-quantum-vta design note, §5.8.5) ─────────────
+//
+// A type holding secret material should derive none of `Debug`, `Clone` or
+// `Serialize`. `Debug` is enforced above. A derived `Clone` copies the secret
+// into memory nothing zeroizes or accounts for, and a derived `Serialize`
+// writes it wherever the value is serialized: a log, an error body, a cache.
+//
+// Unlike `Debug`, many of these types exist to carry a secret: a sealed
+// payload, a wire body inside an authenticated channel, a TOML config, a
+// stored record the store encrypts. Removing the derive there is a redesign,
+// type by type, of a published crate's API. So the types that derive them
+// today are frozen in the baselines below, which only shrink: a new type
+// deriving `Clone` or `Serialize` over a secret fails, and so does a baseline
+// entry whose field has gone (remove it). Shrink a baseline by holding the
+// secret in a type that does not derive the trait (`Zeroizing`, `SecretBox`, a
+// custody handle) or, for a field that is not a secret, by adding it to
+// `NOT_SECRET` with what it holds.
+
+/// `file :: Type.field` deriving `Clone` over secret material, when this census
+/// was extended (2026-12-07). Only shrinks.
+const CLONE_BASELINE: &[&str] = &[
+    "room-host/src/mirror.rs :: MirroredRoom.signer_key_multibase",
+    "vta-config/src/builtin_oauth_clients.rs :: BuiltinClient.client_secret",
+    "vta-config/src/lib.rs :: OAuthClientConfig.client_secret",
+    "vta-config/src/lib.rs :: OAuthProviderConfig.client_secret",
+    "vta-keys/src/seeds.rs :: SeedRecord.seed_enc",
+    "vta-keys/src/seeds.rs :: SeedRecord.seed_hex",
+    "vta-mcp/src/server.rs :: HolderIdentity.key_multibase",
+    "vta-mobile-core/src/didcomm.rs :: HolderKeys.key_agreement_private_x25519",
+    "vta-mobile-core/src/holder_secrets.rs :: HolderSecret.private_key_multibase",
+    "vta-mobile-core/src/push.rs :: PushRegistration.token",
+    "vta-mobile-core/src/push.rs :: PushRegistration.token",
+    "vta-mobile-core/src/session.rs :: AuthTokens.access_token",
+    "vta-mobile-core/src/session.rs :: AuthTokens.refresh_token",
+    "vta-sdk/src/agent_connect.rs :: AgentConnect.agent_key",
+    "vta-sdk/src/agent_connect.rs :: AgentConnect.agent_secrets",
+    "vta-sdk/src/agent_connect.rs :: AgentConnect.session_key",
+    "vta-sdk/src/agent_connect.rs :: AgentConnect.token",
+    "vta-sdk/src/agent_session.rs :: AgentConfig.private_key_multibase",
+    "vta-sdk/src/auth_light.rs :: AuthResult.access_token",
+    "vta-sdk/src/auth_light.rs :: AuthResult.refresh_token",
+    "vta-sdk/src/client/auto_connect.rs :: AutoConnect.private_key_multibase",
+    "vta-sdk/src/client/mod.rs :: AuthCredential.private_key_multibase",
+    "vta-sdk/src/client/mod.rs :: ClientIdentity.private_key_multibase",
+    "vta-sdk/src/credentials.rs :: CredentialBundle.private_key_multibase",
+    "vta-sdk/src/did_secrets.rs :: SecretEntry.private_key_multibase",
+    "vta-sdk/src/protocols/auth.rs :: TokenBundle.access_token",
+    "vta-sdk/src/protocols/auth.rs :: TokenBundle.refresh_token",
+    "vta-sdk/src/protocols/backup_management/descriptors.rs :: BundleDescriptor.transport_token",
+    "vta-sdk/src/protocols/backup_management/descriptors.rs :: FinalizeImportBody.password",
+    "vta-sdk/src/protocols/backup_management/descriptors.rs :: InitiateExportBody.password",
+    "vta-sdk/src/protocols/context_management/secrets.rs :: ContextSecretEntry.private_key_multibase",
+    "vta-sdk/src/protocols/did_management/create.rs :: CreateDidWebvhResultBody.mnemonic",
+    "vta-sdk/src/protocols/key_management/create.rs :: CreateKeyBody.mnemonic",
+    "vta-sdk/src/protocols/key_management/import.rs :: ImportKeyBody.private_key_jwe",
+    "vta-sdk/src/protocols/key_management/import.rs :: ImportKeyBody.private_key_multibase",
+    "vta-sdk/src/protocols/key_management/import.rs :: ImportKeyBody.private_key_sealed",
+    "vta-sdk/src/protocols/key_management/secret.rs :: GetKeySecretResultBody.private_key_multibase",
+    "vta-sdk/src/protocols/seed_management/rotate.rs :: RotateSeedBody.mnemonic",
+    "vta-sdk/src/provision_client/intent.rs :: AdminCredentialReply.admin_private_key_mb",
+    "vta-sdk/src/sealed_transfer/bundle.rs :: LabeledKey.key_b64",
+    "vta-sdk/src/sealed_transfer/bundle.rs :: RawPrivateKey.key_bytes_b64",
+    "vta-sdk/src/sealed_transfer/bundle.rs :: SeedMnemonicBundle.mnemonic",
+    "vta-sdk/src/sealed_transfer/calendar.rs :: CalendarCredentialPayload.password",
+    "vta-sdk/src/sealed_transfer/external.rs :: ExternalCredentialPayload.secret_access_key",
+    "vta-sdk/src/sealed_transfer/external.rs :: ExternalCredentialPayload.session_token",
+    "vta-sdk/src/sealed_transfer/external.rs :: ExternalCredentialPayload.token",
+    "vta-sdk/src/sealed_transfer/external.rs :: ExternalSecretPayload.secret",
+    "vta-sdk/src/sealed_transfer/template_bootstrap.rs :: KeyPair.private_key_multibase",
+    "vta-sdk/src/sealed_transfer/template_bootstrap.rs :: SlotKeyPair.private_key_multibase",
+    "vta-sdk/src/session.rs :: Session.access_token",
+    "vta-sdk/src/session.rs :: Session.private_key",
+    "vta-sdk/src/session.rs :: SessionInfo.private_key_multibase",
+    "vta-sdk/src/session.rs :: TokenResult.access_token",
+    "vta-sdk/src/trust_task_sign.rs :: HolderKey.private_key_multibase",
+    "vta-service/src/operations/calendar_connectors/provider.rs :: Endpoints.google_token_endpoint",
+    "vta-service/src/operations/room_groups/custody.rs :: RepairTarget.signature_key",
+    "vta-service/src/server.rs :: AppState.persona_correlation_key",
+    "vta-service/src/setup/from_toml.rs :: HostingRegistrationInput.invite_token",
+    "vta-service/src/webvh_host.rs :: AccountAdmission.token",
+    "vtc-service/src/backup/mod.rs :: BackupConfig.jwt_signing_key",
+    "vtc-service/src/backup/mod.rs :: BackupPayload.key_bundle_hex",
+    "vtc-service/src/badges/share.rs :: Shared.token",
+    "vtc-service/src/config.rs :: SecretsConfig.k8s_secret_key",
+    "vtc-service/src/config.rs :: SecretsConfig.secret",
+    "vtc-service/src/config.rs :: SecretsConfig.vault_approle_secret_id",
+    "vtc-service/src/config.rs :: SecretsConfig.vault_secret_key",
+    "vtc-service/src/config.rs :: SecretsConfig.vault_token",
+    "vtc-service/src/install/state_machine.rs :: InstallTokenState.ephemeral_signing_key",
+    "vtc-service/src/oid4vp/mod.rs :: VerifierIdentityRecord.private_key_multibase",
+    "vtc-service/src/oid4vp/session.rs :: WalletSession.response_key",
+    "vtc-service/src/oid4vp/trust_statement.rs :: CheckedStatement.jwt",
+    "vtc-service/src/setup/bundle.rs :: AdditionalSigningKey.private_key_multibase",
+    "vti-common/src/auth/backend.rs :: RefreshInput.refresh_token",
+    "vti-common/src/auth/session.rs :: Session.refresh_token",
+    "vti-common/src/config.rs :: AuthConfig.jwt_signing_key",
+    "vti-common/src/store/vsock.rs :: VsockKeyspaceHandle.encryption_key",
+    "vti-common/src/vault/mod.rs :: TotpSeed.secret",
+    "vti-common/src/vault/mod.rs :: VaultSecret.access_token",
+    "vti-common/src/vault/mod.rs :: VaultSecret.passphrase",
+    "vti-common/src/vault/mod.rs :: VaultSecret.password",
+    "vti-common/src/vault/mod.rs :: VaultSecret.private_key",
+    "vti-common/src/vault/mod.rs :: VaultSecret.private_key",
+    "vti-common/src/vault/mod.rs :: VaultSecret.refresh_token",
+    "vti-common/src/vault/mod.rs :: VaultSecret.token",
+    "vti-mcp-common/src/listen.rs :: Gate.token",
+    "vti-rooms/src/files.rs :: FileManifest.file_key",
+    "vti-secrets/src/config.rs :: SecretsConfig.k8s_secret_key",
+    "vti-secrets/src/config.rs :: SecretsConfig.seed",
+    "vti-secrets/src/config.rs :: SecretsConfig.vault_approle_secret_id",
+    "vti-secrets/src/config.rs :: SecretsConfig.vault_secret_key",
+    "vti-secrets/src/config.rs :: SecretsConfig.vault_token",
+    "vti-secrets/src/seed_store/vault.rs :: VaultAuth.secret_id",
+    "vti-secrets/src/seed_store/vault.rs :: VaultAuth.token",
+    "vti-voting/src/service/mod.rs :: Admitted.receipt_token",
+    "vti-webauthn/src/rp/attestation/info.rs :: AttestationInfo.key_identifiers",
+    "vti-webauthn/src/rp/mds.rs :: MdsEntry.key_identifiers",
+];
+
+/// `file :: Type.field` deriving `Serialize` over secret material, when this
+/// census was extended (2026-12-07). Only shrinks.
+const SERIALIZE_BASELINE: &[&str] = &[
+    "room-host/src/mirror.rs :: MirroredRoom.signer_key_multibase",
+    "vta-config/src/lib.rs :: OAuthClientConfig.client_secret",
+    "vta-config/src/lib.rs :: OAuthProviderConfig.client_secret",
+    "vta-keys/src/internal.rs :: StoredInternalSecret.secret",
+    "vta-keys/src/seeds.rs :: SeedRecord.seed_enc",
+    "vta-keys/src/seeds.rs :: SeedRecord.seed_hex",
+    "vta-sdk/src/client/types.rs :: CreateKeyRequest.mnemonic",
+    "vta-sdk/src/client/types.rs :: ImportKeyRequest.private_key_jwe",
+    "vta-sdk/src/client/types.rs :: ImportKeyRequest.private_key_multibase",
+    "vta-sdk/src/client/types.rs :: ImportKeyRequest.private_key_sealed",
+    "vta-sdk/src/client/types.rs :: RotateSeedRequest.mnemonic",
+    "vta-sdk/src/credentials.rs :: CredentialBundle.private_key_multibase",
+    "vta-sdk/src/did_secrets.rs :: SecretEntry.private_key_multibase",
+    "vta-sdk/src/protocols/auth.rs :: TokenBundle.access_token",
+    "vta-sdk/src/protocols/auth.rs :: TokenBundle.refresh_token",
+    "vta-sdk/src/protocols/backup_management/descriptors.rs :: BundleDescriptor.transport_token",
+    "vta-sdk/src/protocols/backup_management/descriptors.rs :: FinalizeImportBody.password",
+    "vta-sdk/src/protocols/backup_management/descriptors.rs :: InitiateExportBody.password",
+    "vta-sdk/src/protocols/backup_management/types.rs :: BackupPayload.active_seed_hex",
+    "vta-sdk/src/protocols/backup_management/types.rs :: BackupPayload.jwt_signing_key",
+    "vta-sdk/src/protocols/backup_management/types.rs :: ImportedSecretBackup.private_key_hex",
+    "vta-sdk/src/protocols/backup_management/types.rs :: SeedRecordBackup.seed_enc",
+    "vta-sdk/src/protocols/backup_management/types.rs :: SeedRecordBackup.seed_hex",
+    "vta-sdk/src/protocols/context_management/secrets.rs :: ContextSecretEntry.private_key_multibase",
+    "vta-sdk/src/protocols/did_management/create.rs :: CreateDidWebvhResultBody.mnemonic",
+    "vta-sdk/src/protocols/key_management/create.rs :: CreateKeyBody.mnemonic",
+    "vta-sdk/src/protocols/key_management/import.rs :: ImportKeyBody.private_key_jwe",
+    "vta-sdk/src/protocols/key_management/import.rs :: ImportKeyBody.private_key_multibase",
+    "vta-sdk/src/protocols/key_management/import.rs :: ImportKeyBody.private_key_sealed",
+    "vta-sdk/src/protocols/key_management/secret.rs :: GetKeySecretResultBody.private_key_multibase",
+    "vta-sdk/src/protocols/seed_management/rotate.rs :: RotateSeedBody.mnemonic",
+    "vta-sdk/src/provision_client/setup_key.rs :: PersistedKey.private_key_multibase",
+    "vta-sdk/src/sealed_transfer/bundle.rs :: LabeledKey.key_b64",
+    "vta-sdk/src/sealed_transfer/bundle.rs :: RawPrivateKey.key_bytes_b64",
+    "vta-sdk/src/sealed_transfer/bundle.rs :: SeedMnemonicBundle.mnemonic",
+    "vta-sdk/src/sealed_transfer/calendar.rs :: CalendarCredentialPayload.password",
+    "vta-sdk/src/sealed_transfer/external.rs :: ExternalCredentialPayload.secret_access_key",
+    "vta-sdk/src/sealed_transfer/external.rs :: ExternalCredentialPayload.session_token",
+    "vta-sdk/src/sealed_transfer/external.rs :: ExternalCredentialPayload.token",
+    "vta-sdk/src/sealed_transfer/external.rs :: ExternalSecretPayload.secret",
+    "vta-sdk/src/sealed_transfer/template_bootstrap.rs :: KeyPair.private_key_multibase",
+    "vta-sdk/src/sealed_transfer/template_bootstrap.rs :: SlotKeyPair.private_key_multibase",
+    "vta-sdk/src/session.rs :: Session.access_token",
+    "vta-sdk/src/session.rs :: Session.private_key",
+    "vta-service/src/operations/pcs_member.rs :: FormHold.verification_key",
+    "vta-service/src/operations/pcs_member.rs :: MemberState.verification_key",
+    "vta-service/src/operations/pcs_trustee.rs :: TrusteeState.key_share",
+    "vta-service/src/setup/from_toml.rs :: HostingRegistrationInput.invite_token",
+    "vta-service/src/setup/from_toml.rs :: SecretsBackendInput.approle_secret_id",
+    "vta-service/src/setup/from_toml.rs :: SecretsBackendInput.secret_key",
+    "vta-service/src/setup/from_toml.rs :: SecretsBackendInput.secret_key",
+    "vta-service/src/setup/from_toml.rs :: SecretsBackendInput.token",
+    "vta-tee/src/kms_bootstrap.rs :: RestoredSecretsRow.data_key_ciphertext",
+    "vta-tee/src/kms_bootstrap.rs :: RestoredSecretsRow.jwt_ciphertext",
+    "vta-tee/src/kms_bootstrap.rs :: RestoredSecretsRow.seed_ciphertext",
+    "vtc-service/src/backup/mod.rs :: BackupConfig.jwt_signing_key",
+    "vtc-service/src/backup/mod.rs :: BackupPayload.key_bundle_hex",
+    "vtc-service/src/badges/share.rs :: Shared.token",
+    "vtc-service/src/config.rs :: SecretsConfig.k8s_secret_key",
+    "vtc-service/src/config.rs :: SecretsConfig.secret",
+    "vtc-service/src/config.rs :: SecretsConfig.vault_approle_secret_id",
+    "vtc-service/src/config.rs :: SecretsConfig.vault_secret_key",
+    "vtc-service/src/config.rs :: SecretsConfig.vault_token",
+    "vtc-service/src/install/state_machine.rs :: InstallTokenState.ephemeral_signing_key",
+    "vtc-service/src/oid4vp/mod.rs :: VerifierIdentityRecord.private_key_multibase",
+    "vtc-service/src/oid4vp/session.rs :: WalletSession.response_key",
+    "vtc-service/src/recognition/recognise.rs :: RecogniseData.access_token",
+    "vtc-service/src/setup/bundle.rs :: AdditionalSigningKey.private_key_multibase",
+    "vtc-service/src/step_up_approver.rs :: RedeemCeremony.invite_key",
+    "vtc-service/src/step_up_passkey.rs :: RedeemCeremony.invite_key",
+    "vti-common/src/auth/session.rs :: Session.refresh_token",
+    "vti-common/src/config.rs :: AuthConfig.jwt_signing_key",
+    "vti-common/src/outbox_store.rs :: LiveMeta.ordering_key",
+    "vti-common/src/vault/mod.rs :: TotpSeed.secret",
+    "vti-common/src/vault/mod.rs :: VaultSecret.access_token",
+    "vti-common/src/vault/mod.rs :: VaultSecret.passphrase",
+    "vti-common/src/vault/mod.rs :: VaultSecret.password",
+    "vti-common/src/vault/mod.rs :: VaultSecret.private_key",
+    "vti-common/src/vault/mod.rs :: VaultSecret.private_key",
+    "vti-common/src/vault/mod.rs :: VaultSecret.refresh_token",
+    "vti-common/src/vault/mod.rs :: VaultSecret.token",
+    "vti-passkey/src/store.rs :: Enrollment.token",
+    "vti-rooms-wasm/src/identity.rs :: IdentityFile.seed",
+    "vti-rooms/src/files.rs :: FileManifest.file_key",
+    "vti-secrets/src/config.rs :: SecretsConfig.k8s_secret_key",
+    "vti-secrets/src/config.rs :: SecretsConfig.seed",
+    "vti-secrets/src/config.rs :: SecretsConfig.vault_approle_secret_id",
+    "vti-secrets/src/config.rs :: SecretsConfig.vault_secret_key",
+    "vti-secrets/src/config.rs :: SecretsConfig.vault_token",
+    "vti-webauthn/src/rp/attestation/info.rs :: AttestationInfo.key_identifiers",
+];
+
+/// The fields `census_of(derive)` flags, excusing `NOT_SECRET`, as
+/// `file :: Type.field` lines (a line can repeat: an enum's variants, or two
+/// types of one name in a file).
+fn flagged(derive: &str) -> (usize, Vec<String>) {
+    let (inspected, found) = census_of(derive);
+    let lines = found
+        .iter()
+        .filter(|f| {
+            !NOT_SECRET
+                .iter()
+                .any(|(file, ty, field, _)| *file == f.file && *ty == f.ty && *field == f.field)
+        })
+        .map(|f| format!("{} :: {}.{}", f.file, f.ty, f.field))
+        .collect();
+    (inspected, lines)
+}
+
+/// Compare what is flagged for `derive` against its frozen baseline.
+fn hold_to_baseline(derive: &str, baseline: &[&str]) {
+    let (inspected, found) = flagged(derive);
+    assert!(
+        inspected > 500,
+        "the census inspected only {inspected} {derive}-deriving types — the walk has \
+         stopped finding them, so a pass here would prove nothing"
+    );
+    let mut rest: Vec<&str> = baseline.to_vec();
+    let mut drift = Vec::new();
+    for f in &found {
+        match rest.iter().position(|e| e == f) {
+            Some(i) => {
+                rest.remove(i);
+            }
+            None => drift.push(format!("  NEW   {f}")),
+        }
+    }
+    drift.extend(rest.iter().map(|e| format!("  GONE  {e}")));
+    assert!(
+        drift.is_empty(),
+        "secret fields in types deriving `{derive}` differ from the baseline:\n\n{}\n\n\
+         NEW: hold the secret in a type that does not derive `{derive}` (`Zeroizing`, \
+         `SecretBox`, a custody handle), or, if the field holds no secret, add it to \
+         NOT_SECRET with what it holds. GONE: remove the entry; the baseline only shrinks.",
+        drift.join("\n")
+    );
+}
+
+#[test]
+fn no_new_type_derives_clone_over_secret_material() {
+    hold_to_baseline("Clone", CLONE_BASELINE);
+}
+
+#[test]
+fn no_new_type_derives_serialize_over_secret_material() {
+    hold_to_baseline("Serialize", SERIALIZE_BASELINE);
 }
