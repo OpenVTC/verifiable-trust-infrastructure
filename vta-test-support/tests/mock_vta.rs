@@ -629,6 +629,114 @@ async fn a_stale_caller_still_conflicts() {
     mock.shutdown().await;
 }
 
+/// VTI-B078: a publish lands but the marker write after it is lost, so the
+/// local marker still names the version a stale caller is pinned to, and the
+/// marker rule alone would excuse it. The host's own head (`did/info`) shows
+/// the caller is behind: it is refused, and the marker is healed.
+#[tokio::test]
+async fn a_publish_whose_marker_write_was_lost_still_refuses_a_stale_caller() {
+    use vta_sdk::client::CreateDidWebvhRequest;
+    use vta_sdk::protocols::did_management::create::WebvhPathMode;
+    use vta_sdk::protocols::did_management::update::UpdateDidWebvhBody;
+
+    let mock = MockVta::start_with_webvh_host().await;
+    let client = signing_client(&mock, 0x11, "admin", vec![]).await;
+
+    let create = client
+        .create_did_webvh(CreateDidWebvhRequest {
+            context_id: "ctx1".into(),
+            server_id: Some(MockVta::WEBVH_SERVER_ID.into()),
+            url: None,
+            path: None,
+            path_mode: Some(WebvhPathMode::AutoAssign),
+            domain: None,
+            label: None,
+            portable: false,
+            add_mediator_service: false,
+            add_tsp_service: false,
+            additional_services: None,
+            pre_rotation_count: 0,
+            did_document: None,
+            did_log: None,
+            set_primary: false,
+            signing_key_id: None,
+            ka_key_id: None,
+            template: None,
+            template_context: None,
+            template_vars: Default::default(),
+        })
+        .await
+        .expect("create server-managed DID against the stub host");
+    let did = create.did;
+
+    let confirmed = |did: &str| {
+        let did = did.to_string();
+        let ks = mock.ctx.webvh_ks.clone();
+        async move {
+            vta_service::webvh_store::get_published_version(&ks, &did)
+                .await
+                .unwrap()
+        }
+    };
+    let update = |label: &str, expected: Option<String>| {
+        let did = did.clone();
+        let client = &client;
+        let body = UpdateDidWebvhBody {
+            document: Some(serde_json::json!({
+                "@context": ["https://www.w3.org/ns/did/v1"],
+                "id": did,
+                "verificationMethod": [{
+                    "id": format!("{did}#key-0"),
+                    "type": "Multikey",
+                    "controller": did,
+                    "publicKeyMultibase": "z6MkExternalPubForTest",
+                }],
+            })),
+            label: Some(label.into()),
+            expected_version_id: expected,
+            ..Default::default()
+        };
+        async move { client.update_did_webvh_by_did(&did, body).await }
+    };
+
+    update("u1", None).await.expect("first update succeeds");
+    let stale = confirmed(&did).await.expect("a landed update confirms");
+
+    // Somebody else updates the DID; both the host and the local head move on,
+    // so `stale` is now genuinely behind rather than merely unpublished.
+    update("u2-by-someone-else", None)
+        .await
+        .expect("second update succeeds");
+    assert_ne!(
+        confirmed(&did).await.as_deref(),
+        Some(stale.as_str()),
+        "the host really did move past the version our caller is pinned to"
+    );
+
+    let landed = confirmed(&did).await.expect("the second update confirmed");
+
+    // The marker write after that publish is lost: the marker still names the
+    // version the caller is pinned to, though the host serves `landed`.
+    vta_service::webvh_store::set_published_version(&mock.ctx.webvh_ks, &did, &stale)
+        .await
+        .unwrap();
+
+    let err = update("u3-stale", Some(stale.clone()))
+        .await
+        .expect_err("the host serves a later version, so the caller is stale (VTI-B078)");
+    assert!(
+        format!("{err:?}").contains(&stale),
+        "the refusal names the stale version the caller sent: {err:?}"
+    );
+    assert_eq!(
+        confirmed(&did).await.as_deref(),
+        Some(landed.as_str()),
+        "the lost marker is healed from the host's head"
+    );
+
+    mock.shutdown().await;
+}
+
 /// Backward-recovery: a DID whose signing-key handle was superseded out of the
 /// active prefix (the state a pre-#730 failed-publish loop left) still updates,
 /// because the resolver re-derives the committed key from the seed.

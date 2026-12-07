@@ -516,6 +516,26 @@ impl<'a> WebvhHostClient<'a> {
             .map(|_| ())
     }
 
+    /// The version the host currently serves for a slot: `did/info/0.1`'s
+    /// `logSummary.latestVersionId`, which the host reads from the log it
+    /// stores, so no resolver cache stands between it and the answer. `None`
+    /// when the host holds no log for the slot.
+    pub async fn latest_version_id(
+        &self,
+        mnemonic: &str,
+        domain: Option<&str>,
+    ) -> Result<Option<String>, AppError> {
+        let mut body = serde_json::json!({ "mnemonic": mnemonic });
+        if let Some(d) = domain {
+            body["domain"] = d.into();
+        }
+        let request: dm::did::info::v0_1::Payload = payload("did/info", body)?;
+        let response = self.call(&request).await?;
+        Ok(response
+            .log_summary
+            .and_then(|summary| summary.latest_version_id))
+    }
+
     /// Delete a slot (`did/delete/0.1`).
     pub async fn delete_did(&self, mnemonic: &str, domain: Option<&str>) -> Result<(), AppError> {
         let mut body = serde_json::json!({ "mnemonic": mnemonic });
