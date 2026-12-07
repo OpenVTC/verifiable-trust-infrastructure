@@ -349,7 +349,7 @@ pub async fn run_acl_update(
     // still the one this update wrote.
     let written = serde_json::to_vec(&entry)?;
     cs.audit_or_undo("acl.update", &did, None, || async {
-        if vti_common::acl::replace_acl_entry_if_unchanged(&acl_ks, written, &before).await? {
+        if vti_common::acl::replace_acl_entry_if_unchanged(&acl_ks, written, &before, None).await? {
             Ok(())
         } else {
             Err(vti_common::error::AppError::Conflict(format!(
@@ -374,7 +374,7 @@ pub async fn run_acl_delete(
     let cs = CliStore::open(&config).await?;
     let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
 
-    let entry = get_acl_entry(&acl_ks, &did)
+    let (entry, bytes) = vti_common::acl::get_acl_entry_with_bytes(&acl_ks, &did)
         .await?
         .ok_or_else(|| format!("no ACL entry found for {did}"))?;
 
@@ -391,9 +391,23 @@ pub async fn run_acl_delete(
         return Ok(());
     }
 
-    delete_acl_entry(&acl_ks, &did).await?;
-    cs.audit_or_undo("acl.delete", &did, None, || {
-        store_acl_entry(&acl_ks, &entry)
+    // Only the entry the operator was shown and confirmed: one changed since
+    // (by the running service, say) is left for the operator to look at again.
+    if !vti_common::acl::delete_acl_entry_if_unchanged(&acl_ks, &did, bytes, None).await? {
+        return Err(format!(
+            "the ACL entry for {did} changed after it was shown; nothing was deleted — run \
+             the command again to see it as it is now"
+        )
+        .into());
+    }
+    // The undo re-creates the entry only while nothing has taken its place.
+    cs.audit_or_undo("acl.delete", &did, None, || async {
+        match vti_common::acl::create_acl_entry_if_absent(&acl_ks, &entry, None).await? {
+            Ok(()) => Ok(()),
+            Err(_) => Err(vti_common::error::AppError::Conflict(format!(
+                "an ACL entry for {did} was written before this delete could be undone"
+            ))),
+        }
     })
     .await?;
     cs.persist().await?;

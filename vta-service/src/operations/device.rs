@@ -15,7 +15,7 @@ use crate::acl::{
     WakeChannel, effective_capabilities, get_acl_entry, is_acl_entry_visible, list_acl_entries,
     validate_role_assignment,
 };
-use vti_common::acl::modify_acl_entry;
+use vti_common::acl::{AclWriteRetry, modify_acl_entry, modify_acl_entry_with};
 
 /// Whether `auth` may manage the device bound to `entry`: it can see the entry
 /// (context scope) *and* is at least as privileged as the entry's role, the
@@ -460,6 +460,7 @@ pub async fn heartbeat_device_with_remote(
         None => None,
     };
     let changes = HeartbeatChanges {
+        device_id: binding.device_id.clone(),
         last_seen_at: now_rfc3339.clone(),
         platform,
         display_name: renamed,
@@ -527,12 +528,31 @@ pub async fn heartbeat_device_with_remote(
 /// change authorized) against one read of the entry.
 #[derive(Debug, Clone)]
 pub(crate) struct HeartbeatChanges {
+    /// The binding the heartbeat read: it applies to that binding only.
+    pub(crate) device_id: String,
     pub(crate) last_seen_at: String,
     pub(crate) platform: Option<String>,
     pub(crate) display_name: Option<String>,
     /// The new UV key, and the key that was current when the change was
     /// authorized.
     pub(crate) uv_key: Option<(UvKey, Option<UvKey>)>,
+}
+
+/// How old a binding's stored `lastSeenAt` may get before a heartbeat that
+/// changes nothing else writes a new one.
+pub(crate) const LAST_SEEN_WRITE_INTERVAL: chrono::Duration = chrono::Duration::seconds(60);
+
+/// Whether `stored` is less than [`LAST_SEEN_WRITE_INTERVAL`] before `now`
+/// (both RFC 3339). Unreadable, absent or future values are not recent.
+fn last_seen_is_recent(stored: Option<&str>, now: &str) -> bool {
+    let parse = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+    match (stored.and_then(parse), parse(now)) {
+        (Some(stored), Some(now)) => {
+            let age = now.signed_duration_since(stored);
+            age >= chrono::Duration::zero() && age < LAST_SEEN_WRITE_INTERVAL
+        }
+        _ => false,
+    }
 }
 
 /// Apply a heartbeat's own fields — and only those — to `entry` as it is
@@ -546,16 +566,39 @@ pub(crate) fn apply_heartbeat(
     entry: &mut AclEntry,
 ) -> Result<(), AppError> {
     let did = entry.did.clone();
-    let binding = entry.device.as_mut().ok_or_else(|| {
-        AppError::NotFound(format!(
-            "device/heartbeat:notRegistered — no DeviceBinding for {did}"
-        ))
-    })?;
-    binding.last_seen_at = Some(changes.last_seen_at.clone());
-    if let Some(platform) = &changes.platform {
-        binding.platform = Some(platform.clone());
+    let binding = entry
+        .device
+        .as_mut()
+        // A binding replaced since the read (the device re-enrolled) is not
+        // the one this heartbeat speaks for.
+        .filter(|b| b.device_id == changes.device_id)
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "device/heartbeat:notRegistered — no DeviceBinding for {did}"
+            ))
+        })?;
+    let platform_changes = changes
+        .platform
+        .as_ref()
+        .is_some_and(|p| binding.platform.as_ref() != Some(p));
+    let name_changes = changes
+        .display_name
+        .as_ref()
+        .is_some_and(|n| *n != binding.display_name);
+    // A heartbeat that changes nothing but `lastSeenAt` is not written while
+    // the stored value is under `LAST_SEEN_WRITE_INTERVAL` old: a device (or a
+    // storm of them) beating fast would otherwise keep the entry changing and
+    // hold off every administrator's write to it.
+    let only_last_seen = !platform_changes && !name_changes && changes.uv_key.is_none();
+    if !(only_last_seen
+        && last_seen_is_recent(binding.last_seen_at.as_deref(), &changes.last_seen_at))
+    {
+        binding.last_seen_at = Some(changes.last_seen_at.clone());
     }
-    if let Some(name) = &changes.display_name {
+    if platform_changes {
+        binding.platform = changes.platform.clone();
+    }
+    if let Some(name) = changes.display_name.as_ref().filter(|_| name_changes) {
         binding.display_name = name.clone();
     }
     if let Some((key, authorized_against)) = &changes.uv_key {
@@ -1161,20 +1204,23 @@ pub async fn disable_device(
 
     // Sets `disabledAt` on the entry as it stands when the write lands, after
     // checking again that it is this device and that the caller may manage it.
-    let (_, disabled_at) = modify_acl_entry(acl_ks, &did, |entry| {
-        let binding = managed_binding(auth, entry, device_id, "device/disable")?;
-        if binding.disabled_at.is_none() {
-            binding.disabled_at = Some(now.clone());
-        }
-        let disabled_at = binding.disabled_at.clone().unwrap_or_else(|| now.clone());
-        // Disabling changes authorization-relevant state — bump the version so
-        // a concurrent ACL edit guarded by If-Match conflicts rather than
-        // racing.
-        entry.version = entry.version.saturating_add(1);
-        Ok(disabled_at)
-    })
-    .await?
-    .ok_or_else(|| AppError::NotFound(format!("device/disable — no device with id {device_id}")))?;
+    let (_, disabled_at) =
+        modify_acl_entry_with(acl_ks, &did, AclWriteRetry::privilege_reducing(), |entry| {
+            let binding = managed_binding(auth, entry, device_id, "device/disable")?;
+            if binding.disabled_at.is_none() {
+                binding.disabled_at = Some(now.clone());
+            }
+            let disabled_at = binding.disabled_at.clone().unwrap_or_else(|| now.clone());
+            // Disabling changes authorization-relevant state — bump the version so
+            // a concurrent ACL edit guarded by If-Match conflicts rather than
+            // racing.
+            entry.version = entry.version.saturating_add(1);
+            Ok(disabled_at)
+        })
+        .await?
+        .ok_or_else(|| {
+            AppError::NotFound(format!("device/disable — no device with id {device_id}"))
+        })?;
 
     info!(did = %did, device_id, "device disabled");
     audit::record_best_effort(
@@ -1215,23 +1261,26 @@ pub async fn wipe_device(
 
     // Marks the binding on the entry as it stands when the write lands, after
     // checking again that it is this device and that the caller may manage it.
-    let (_, wiped_at) = modify_acl_entry(acl_ks, &did, |entry| {
-        let binding = managed_binding(auth, entry, device_id, "device/wipe")?;
-        if binding.wiped_at.is_none() {
-            binding.wiped_at = Some(now.clone());
-        }
-        // A wiped device must not authenticate — disable it too.
-        if binding.disabled_at.is_none() {
-            binding.disabled_at = Some(now.clone());
-        }
-        let wiped_at = binding.wiped_at.clone().unwrap_or_else(|| now.clone());
-        // Wiping changes authorization-relevant state — bump the version so a
-        // concurrent ACL edit guarded by If-Match conflicts rather than racing.
-        entry.version = entry.version.saturating_add(1);
-        Ok(wiped_at)
-    })
-    .await?
-    .ok_or_else(|| AppError::NotFound(format!("device/wipe — no device with id {device_id}")))?;
+    let (_, wiped_at) =
+        modify_acl_entry_with(acl_ks, &did, AclWriteRetry::privilege_reducing(), |entry| {
+            let binding = managed_binding(auth, entry, device_id, "device/wipe")?;
+            if binding.wiped_at.is_none() {
+                binding.wiped_at = Some(now.clone());
+            }
+            // A wiped device must not authenticate — disable it too.
+            if binding.disabled_at.is_none() {
+                binding.disabled_at = Some(now.clone());
+            }
+            let wiped_at = binding.wiped_at.clone().unwrap_or_else(|| now.clone());
+            // Wiping changes authorization-relevant state — bump the version so a
+            // concurrent ACL edit guarded by If-Match conflicts rather than racing.
+            entry.version = entry.version.saturating_add(1);
+            Ok(wiped_at)
+        })
+        .await?
+        .ok_or_else(|| {
+            AppError::NotFound(format!("device/wipe — no device with id {device_id}"))
+        })?;
 
     info!(did = %did, device_id, reason, scope, "device wiped");
     audit::record_best_effort(
@@ -2237,8 +2286,14 @@ mod tests {
         tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(fut))
     }
 
-    fn heartbeat_changes(platform: Option<&str>, name: Option<&str>) -> HeartbeatChanges {
+    async fn heartbeat_changes(
+        acl_ks: &KeyspaceHandle,
+        did: &str,
+        platform: Option<&str>,
+        name: Option<&str>,
+    ) -> HeartbeatChanges {
         HeartbeatChanges {
+            device_id: device_id_of(acl_ks, did).await,
             last_seen_at: chrono::Utc::now().to_rfc3339(),
             platform: platform.map(str::to_string),
             display_name: name.map(str::to_string),
@@ -2254,12 +2309,14 @@ mod tests {
         let (acl_ks, audit, _dir) = fresh().await;
         let did = "did:key:zDevice";
         registered(&acl_ks, &audit, did, "Phone").await;
-        let changes = heartbeat_changes(Some("iOS 20"), None);
+        let changes = heartbeat_changes(&acl_ks, did, Some("iOS 20"), None).await;
 
         let mut calls = 0;
         modify_acl_entry(&acl_ks, did, |entry| {
             calls += 1;
             if calls == 1 {
+                // A writer this process's lock does not hold back (the
+                // offline CLI, another node) narrows the entry.
                 interleave(async {
                     let mut narrowed = get_acl_entry(&acl_ks, did).await.unwrap().unwrap();
                     narrowed.allowed_contexts = vec!["ctx-narrow".into()];
@@ -2287,40 +2344,27 @@ mod tests {
         );
     }
 
-    /// The same race through the operation itself, against a disable: a
-    /// heartbeat landing inside another heartbeat's window keeps both changes,
-    /// and a disable made meanwhile is not undone.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// Two heartbeats, each with a change of its own, do not lose each other's
+    /// change; nor is a disable that lands inside a heartbeat's window undone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_heartbeats_do_not_lose_each_others_change() {
         let (acl_ks, audit, _dir) = fresh().await;
         let did = "did:key:zDevice";
         registered(&acl_ks, &audit, did, "Old name").await;
-        let device_id = get_acl_entry(&acl_ks, did)
-            .await
-            .unwrap()
-            .unwrap()
-            .device
-            .unwrap()
-            .device_id;
-        let rename = heartbeat_changes(None, Some("New name"));
+        let rename = heartbeat_changes(&acl_ks, did, None, Some("New name")).await;
 
         let mut calls = 0;
         modify_acl_entry(&acl_ks, did, |entry| {
             calls += 1;
             if calls == 1 {
+                // Another heartbeat's platform change and a disable, landing
+                // from outside this process's lock inside this one's window.
                 interleave(async {
-                    heartbeat_device(
-                        &acl_ks,
-                        &audit,
-                        &device_auth(did),
-                        Some("iOS 21".into()),
-                        None,
-                    )
-                    .await
-                    .unwrap();
-                    disable_device(&acl_ks, &audit, &admin_auth(), &device_id)
-                        .await
-                        .unwrap();
+                    let mut other = get_acl_entry(&acl_ks, did).await.unwrap().unwrap();
+                    let b = other.device.as_mut().unwrap();
+                    b.platform = Some("iOS 21".into());
+                    b.disabled_at = Some(chrono::Utc::now().to_rfc3339());
+                    store_acl_entry(&acl_ks, &other).await.unwrap();
                 });
             }
             apply_heartbeat(&rename, entry)
@@ -2343,7 +2387,8 @@ mod tests {
         );
         assert!(b.disabled_at.is_some(), "the disable is not undone");
 
-        // And truly concurrent heartbeats, each with a change of its own.
+        // And truly concurrent heartbeats through the operation, each with a
+        // change of its own.
         let auth = device_auth(did);
         for round in 0..20 {
             let ext = name_ext(&format!("name {round}"));
@@ -2374,6 +2419,129 @@ mod tests {
         }
     }
 
+    /// A storm of heartbeats cannot hold off a disable: in-process writers
+    /// take turns on the entry's lock, and the disable lands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn a_heartbeat_storm_does_not_starve_a_disable() {
+        let (acl_ks, audit, _dir) = fresh().await;
+        let did = "did:key:zDevice";
+        registered(&acl_ks, &audit, did, "Phone").await;
+        let device_id = device_id_of(&acl_ks, did).await;
+
+        let mut beats = Vec::new();
+        for i in 0..64 {
+            let (acl_ks, audit) = (acl_ks.clone(), audit.clone());
+            beats.push(tokio::spawn(async move {
+                heartbeat_device(
+                    &acl_ks,
+                    &audit,
+                    &device_auth(did),
+                    Some(format!("platform {i}")),
+                    None,
+                )
+                .await
+            }));
+        }
+        disable_device(&acl_ks, &audit, &admin_auth(), &device_id)
+            .await
+            .expect("the disable lands through the storm");
+        for beat in beats {
+            beat.await
+                .unwrap()
+                .expect("no heartbeat runs out of attempts");
+        }
+        let b = get_acl_entry(&acl_ks, did)
+            .await
+            .unwrap()
+            .unwrap()
+            .device
+            .unwrap();
+        assert!(b.disabled_at.is_some(), "no heartbeat put the binding back");
+    }
+
+    /// A heartbeat that would change only `lastSeenAt`, while the stored value
+    /// is recent, writes nothing; one that changes something else still does.
+    #[tokio::test]
+    async fn a_last_seen_only_heartbeat_inside_the_interval_writes_nothing() {
+        let (acl_ks, audit, _dir) = fresh().await;
+        let did = "did:key:zDevice";
+        registered(&acl_ks, &audit, did, "Phone").await;
+        let (_, before) = vti_common::acl::get_acl_entry_with_bytes(&acl_ks, did)
+            .await
+            .unwrap()
+            .unwrap();
+
+        heartbeat_device(&acl_ks, &audit, &device_auth(did), None, None)
+            .await
+            .unwrap();
+        let (_, after) = vti_common::acl::get_acl_entry_with_bytes(&acl_ks, did)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            before, after,
+            "registration's lastSeenAt is under a minute old"
+        );
+
+        heartbeat_device(
+            &acl_ks,
+            &audit,
+            &device_auth(did),
+            Some("iOS 22".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        let b = get_acl_entry(&acl_ks, did)
+            .await
+            .unwrap()
+            .unwrap()
+            .device
+            .unwrap();
+        assert_eq!(b.platform.as_deref(), Some("iOS 22"));
+
+        // A stale lastSeenAt is refreshed even with nothing else to change.
+        let mut entry = get_acl_entry(&acl_ks, did).await.unwrap().unwrap();
+        let stale = (chrono::Utc::now() - chrono::Duration::seconds(120)).to_rfc3339();
+        entry.device.as_mut().unwrap().last_seen_at = Some(stale.clone());
+        store_acl_entry(&acl_ks, &entry).await.unwrap();
+        heartbeat_device(&acl_ks, &audit, &device_auth(did), None, None)
+            .await
+            .unwrap();
+        let b = get_acl_entry(&acl_ks, did)
+            .await
+            .unwrap()
+            .unwrap()
+            .device
+            .unwrap();
+        assert_ne!(b.last_seen_at, Some(stale));
+    }
+
+    /// A heartbeat speaks for the binding it read: if the device re-enrolled
+    /// meanwhile, nothing of it lands on the new binding.
+    #[tokio::test]
+    async fn a_heartbeat_does_not_land_on_a_binding_replaced_since_its_read() {
+        let (acl_ks, audit, _dir) = fresh().await;
+        let did = "did:key:zDevice";
+        registered(&acl_ks, &audit, did, "Phone").await;
+        let changes = heartbeat_changes(&acl_ks, did, Some("stale"), None).await;
+        let mut entry = get_acl_entry(&acl_ks, did).await.unwrap().unwrap();
+        entry.device.as_mut().unwrap().device_id = "dev-replacement".into();
+        store_acl_entry(&acl_ks, &entry).await.unwrap();
+
+        let err = modify_acl_entry(&acl_ks, did, |e| apply_heartbeat(&changes, e))
+            .await
+            .expect_err("a replaced binding refuses the heartbeat");
+        assert!(matches!(err, AppError::NotFound(_)), "{err:?}");
+        let b = get_acl_entry(&acl_ks, did)
+            .await
+            .unwrap()
+            .unwrap()
+            .device
+            .unwrap();
+        assert_ne!(b.platform.as_deref(), Some("stale"));
+    }
+
     /// When a heartbeat loses every attempt it fails closed: a conflict, and
     /// nothing of it written.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2381,7 +2549,8 @@ mod tests {
         let (acl_ks, audit, _dir) = fresh().await;
         let did = "did:key:zDevice";
         registered(&acl_ks, &audit, did, "Phone").await;
-        let changes = heartbeat_changes(Some("never written"), Some("never written"));
+        let changes =
+            heartbeat_changes(&acl_ks, did, Some("never written"), Some("never written")).await;
 
         let mut calls = 0;
         let result = modify_acl_entry(&acl_ks, did, |entry| {

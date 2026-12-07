@@ -65,7 +65,7 @@ pub async fn sweep_expired(
 
             // Only while the row is still the expired entry just read: an
             // administrator who extended the expiry meanwhile keeps the entry.
-            if !delete_acl_entry_if_unchanged(acl_ks, &did, value.to_vec()).await? {
+            if !delete_acl_entry_if_unchanged(acl_ks, &did, value.to_vec(), None).await? {
                 debug!(did = %did, "sweeper: acl entry changed since it was read; left");
                 continue;
             }
