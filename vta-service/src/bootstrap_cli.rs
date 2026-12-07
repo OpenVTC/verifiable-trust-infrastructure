@@ -942,6 +942,9 @@ pub async fn run_context_create(
         } else {
             entry
         };
+        // The bytes written, so an undo removes only this entry, never one
+        // changed after it.
+        let written = serde_json::to_vec(&entry)?;
         // Only while the DID has no entry: an existing one (with its own roles
         // and contexts) is never replaced by this context-scoped grant.
         if crate::acl::create_acl_entry_if_absent(&acl_ks, &entry, None)
@@ -956,7 +959,7 @@ pub async fn run_context_create(
             .into());
         }
         cs.audit_or_undo("acl.create", &did, Some(&record.id), || {
-            crate::acl::delete_acl_entry(&acl_ks, &did)
+            undo_created_entry(&acl_ks, &did, written)
         })
         .await?;
         eprintln!(
@@ -1415,19 +1418,21 @@ pub async fn run_context_reprovision(
     // Conditional: an entry written for this DID after the check above is kept
     // as it is, the same as one that existed before it.
     let created = match existing {
-        Some(_) => false,
+        Some(_) => None,
         None => {
             use crate::acl::AclEntry;
             use chrono::Utc;
             let entry = AclEntry::new(admin_did.clone(), Role::Admin, auth.did.clone())
                 .with_contexts(vec![id.clone()])
                 .with_created_at(Utc::now().timestamp() as u64);
+            let written = serde_json::to_vec(&entry)?;
             crate::acl::create_acl_entry_if_absent(&state.acl_ks, &entry, None)
                 .await?
                 .is_ok()
+                .then_some(written)
         }
     };
-    if created {
+    if let Some(written) = created {
         // The state's own sink, not the CLI store's: `create_key` above wrote
         // through it, and a second chained sink would start from a stale head.
         if let Err(audit) = vta_audit::record(
@@ -1441,7 +1446,7 @@ pub async fn run_context_reprovision(
         )
         .await
         {
-            crate::acl::delete_acl_entry(&state.acl_ks, &admin_did)
+            undo_created_entry(&state.acl_ks, &admin_did, written)
                 .await
                 .map_err(|undo| {
                     format!(
@@ -1467,6 +1472,23 @@ pub async fn run_context_reprovision(
         out.as_deref(),
     )
     .await
+}
+
+/// Undo an ACL create whose audit row could not be written: remove the entry
+/// only while it is still the one this command wrote. An entry changed since
+/// is left as it is and reported, so an undo never deletes someone else's edit.
+async fn undo_created_entry(
+    acl: &vti_common::store::KeyspaceHandle,
+    did: &str,
+    written: Vec<u8>,
+) -> Result<(), vti_common::error::AppError> {
+    if crate::acl::delete_acl_entry_if_unchanged(acl, did, written, None).await? {
+        Ok(())
+    } else {
+        Err(vti_common::error::AppError::Conflict(format!(
+            "the ACL entry for {did} changed after it was written; it was left as it is"
+        )))
+    }
 }
 
 #[cfg(test)]
