@@ -743,6 +743,27 @@ pub(crate) async fn receive_document(state: &AppState, address: &str, sender: &s
             tracing::debug!("a signal not from the watch's host, room, or lease — dropped");
             return;
         }
+        // The caller's room scope as it stands now, read from its stored entry: a watch
+        // armed while the room was in scope passes nothing on once the entry no longer
+        // reaches it (the room left its list, or its end time, `until`, has passed). The
+        // watch is left for the sweep to forget (`still_stands`); unable to tell, nothing
+        // is passed on either.
+        match crate::acl::get_acl_entry(&state.acl_ks, &watch.caller).await {
+            Ok(entry)
+                if entry
+                    .as_ref()
+                    .is_none_or(|e| e.may_present_in(&watch.room_id)) => {}
+            Ok(_) => {
+                tracing::debug!(
+                    "a signal for a room the watch's caller is no longer scoped to — dropped"
+                );
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the watch's caller's entry; a signal is dropped");
+                return;
+            }
+        }
         // Forgotten before it is passed on: one signal per one-shot arming. A live watch is
         // kept, and passes on every signal as it arrives (item 8) — never compared with an
         // earlier one, which would mean keeping the versions item 6 forbids.

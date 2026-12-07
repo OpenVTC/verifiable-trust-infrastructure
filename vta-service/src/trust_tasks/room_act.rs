@@ -2789,6 +2789,151 @@ mod tests {
         assert_eq!(code(&out), "permissionDenied", "{out}");
     }
 
+    /// A room's end time on the entry (`{ "roomId", "until" }`) and the entry's
+    /// presentation lifetime cap bound the leaf `rooms/keys/present` mints: no end
+    /// time and no cap give the four-hour leaf as before; an end time 30 minutes
+    /// away is the leaf's `validUntil`; a one-hour cap gives a one-hour leaf; and
+    /// once the end time has passed the room is out of scope and nothing is
+    /// minted.
+    #[tokio::test]
+    async fn an_entrys_room_end_time_and_cap_bound_the_leaf() {
+        let f = fixture(&["read", "write"]).await;
+        let client = Party::new();
+        let auth = AuthClaims {
+            did: client.did.clone(),
+            role: Role::Admin,
+            allowed_contexts: vec!["alice".into()],
+            ..crate::test_support::super_admin_claims()
+        };
+        let store = |until: Option<u64>, cap: Option<u64>| {
+            let mut row = json!({
+                "did": client.did, "role": "admin", "label": null,
+                "allowed_contexts": ["alice"], "created_at": 0, "created_by": "test",
+                "presentation_rooms": [f.room.did],
+            });
+            if let Some(until) = until {
+                row["presentation_room_until"] = json!({ f.room.did.clone(): until });
+            }
+            if let Some(cap) = cap {
+                row["presentation_lifetime_secs"] = json!(cap);
+            }
+            let entry: vti_common::acl::AclEntry = serde_json::from_value(row).unwrap();
+            let ks = f.state.acl_ks.clone();
+            async move { vti_common::acl::store_acl_entry(&ks, &entry).await.unwrap() }
+        };
+        let present = || {
+            crate::operations::room_oracle::present(
+                &f.state,
+                &auth,
+                &client.did,
+                &f.room.did,
+                "read",
+            )
+        };
+        // The leaf's own `validUntil`, which is what a host checks, and the
+        // `expiresAt` the caller is told: always the same instant.
+        let valid_until = |m: &crate::operations::room_oracle::MintedPresentation| {
+            let leaf: Value =
+                serde_json::from_str(m.presentation["authority"][0].as_str().unwrap()).unwrap();
+            let t: chrono::DateTime<chrono::Utc> =
+                leaf["validUntil"].as_str().unwrap().parse().unwrap();
+            let told: chrono::DateTime<chrono::Utc> = m.expires_at.parse().unwrap();
+            assert_eq!(t, told, "the leaf and expiresAt agree");
+            t
+        };
+        let near = |a: chrono::DateTime<chrono::Utc>, b: chrono::DateTime<chrono::Utc>| {
+            (a - b).num_seconds().abs() <= 5
+        };
+        let now = chrono::Utc::now;
+
+        // No end time, no cap: the four-hour leaf as before.
+        store(None, None).await;
+        let m = present().await.expect("mint");
+        assert!(near(valid_until(&m), now() + chrono::Duration::hours(4)));
+        assert_eq!(m.room_until, None);
+        assert_eq!(m.lifetime_cap_secs, None);
+
+        // An end time 30 minutes away is the leaf's `validUntil`, exactly.
+        let end = vti_common::auth::session::now_epoch() + 30 * 60;
+        store(Some(end), None).await;
+        let m = present().await.expect("mint");
+        let end_t = chrono::DateTime::<chrono::Utc>::from_timestamp(end as i64, 0).unwrap();
+        assert_eq!(valid_until(&m), end_t);
+        let detail: Value = serde_json::from_str(&m.audit_detail()).unwrap();
+        assert_eq!(
+            detail["roomUntil"],
+            json!(end_t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            "the audit row records the end time applied: {detail}"
+        );
+        assert_eq!(detail["validUntil"], json!(m.expires_at));
+
+        // A one-hour cap gives a one-hour leaf; with an end time 30 minutes away
+        // too, the earlier of the two.
+        store(None, Some(3_600)).await;
+        let m = present().await.expect("mint");
+        assert!(near(valid_until(&m), now() + chrono::Duration::hours(1)));
+        assert_eq!(
+            serde_json::from_str::<Value>(&m.audit_detail()).unwrap()["lifetimeCapSecs"],
+            json!(3_600)
+        );
+        store(Some(end), Some(3_600)).await;
+        assert_eq!(valid_until(&present().await.expect("mint")), end_t);
+
+        // After the end time, the room is out of scope: nothing is minted, the
+        // scope gate every member task uses refuses it too, act and seal with
+        // `signAsPrincipal` are refused, and `rooms/keys/list` drops the room.
+        found_group(&f, &f.alice.did).await;
+        let room_did = f.room.did.as_str();
+        let listed = |auth: AuthClaims| {
+            let state = &f.state;
+            async move {
+                crate::operations::room_member::held_by_caller(state, &auth)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.room_id() == room_did)
+            }
+        };
+        assert!(listed(auth.clone()).await, "listed before its end");
+        let past = vti_common::auth::session::now_epoch() - 1;
+        store(Some(past), None).await;
+        assert!(
+            !listed(auth.clone()).await,
+            "dropped from the list after its end"
+        );
+        let out = act(
+            &f.state,
+            &auth,
+            unsigned(
+                vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE,
+                "did:key:zHost",
+                json!({ "roomId": f.room.did, "key": KEY }),
+            ),
+        )
+        .await;
+        assert_eq!(code(&out), "permissionDenied", "act after the end: {out}");
+        let body = json!({ "roomId": f.room.did, "key": KEY, "version": 1, "author": f.alice.did });
+        let out = seal(
+            &f.state,
+            &auth,
+            json!({
+                "roomId": f.room.did, "key": KEY, "version": 1,
+                "plaintext": b64(&body), "signAsPrincipal": true,
+            }),
+        )
+        .await;
+        assert_eq!(code(&out), "permissionDenied", "seal after the end: {out}");
+        assert!(
+            matches!(present().await, Err(AppError::Forbidden(_))),
+            "present after the end time"
+        );
+        assert!(matches!(
+            crate::operations::room_member::require_room_in_scope(&f.state, &auth, &f.room.did)
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
+    }
+
     /// The stored role wins over the token's: an entry narrowed from `admin` to
     /// `application` after sign-in is a delegate on its next request.
     #[tokio::test]

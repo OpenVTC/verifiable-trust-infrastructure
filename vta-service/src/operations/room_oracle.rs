@@ -95,6 +95,30 @@ pub struct MintedPresentation {
     pub presentation: Value,
     /// When it stops being accepted, so a caller can avoid presenting a stale one.
     pub expires_at: String,
+    /// The caller's entry's end time for this room, where it had one, whether or not it
+    /// was what bounded the leaf. For the audit row; never sent.
+    #[serde(skip)]
+    pub room_until: Option<chrono::DateTime<Utc>>,
+    /// The caller's entry's leaf lifetime cap, in seconds, where it had one. For the audit
+    /// row; never sent.
+    #[serde(skip)]
+    pub lifetime_cap_secs: Option<u64>,
+}
+
+impl MintedPresentation {
+    /// The `rooms.keys.present` audit detail: the leaf's `validUntil` and the entry's limits
+    /// that applied to it (its end time for the room, its lifetime cap), as JSON.
+    pub fn audit_detail(&self) -> String {
+        let mut detail = serde_json::json!({ "validUntil": self.expires_at });
+        if let Some(until) = self.room_until {
+            detail["roomUntil"] =
+                Value::String(until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        }
+        if let Some(cap) = self.lifetime_cap_secs {
+            detail["lifetimeCapSecs"] = Value::from(cap);
+        }
+        detail.to_string()
+    }
 }
 
 /// The member a room's credentials name, as the caller may act as them: the **persona**
@@ -387,7 +411,7 @@ pub async fn present_as(
     // than the principal holds fails in the credential library rather than at a check here
     // that somebody could forget to write.
     let now = Utc::now();
-    let expires = now + PRESENTATION_LIFETIME;
+    let (expires, room_until, lifetime_cap_secs) = leaf_expiry(state, auth, room_id, now).await?;
     // There is no audience argument any more. The leaf is bound to its subject —
     // `agent_did` — and a verifier requires the presenter to be that subject. A second
     // field naming who may present could only repeat the subject or contradict it, which is
@@ -482,7 +506,63 @@ pub async fn present_as(
     Ok(MintedPresentation {
         presentation,
         expires_at: expires.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        room_until,
+        lifetime_cap_secs,
     })
+}
+
+/// When a leaf minted now for `room_id` expires: the earliest of
+/// `now + PRESENTATION_LIFETIME`, `now +` the caller's entry's lifetime cap, and the entry's
+/// end time for the room. Also returns that end time and cap, for the audit row.
+///
+/// Read from the stored entry, as the room scope is, so a cap or end time written a moment
+/// ago binds this leaf. The room scope was checked when the principal was resolved; an end
+/// time reached since then is refused here as the same `permissionDenied`, never minted as
+/// a leaf that is already expired.
+async fn leaf_expiry(
+    state: &AppState,
+    auth: &AuthClaims,
+    room_id: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<
+    (
+        chrono::DateTime<Utc>,
+        Option<chrono::DateTime<Utc>>,
+        Option<u64>,
+    ),
+    AppError,
+> {
+    let entry = crate::acl::get_acl_entry(&state.acl_ks, &auth.did).await?;
+    let room_until = entry
+        .as_ref()
+        .and_then(|e| e.presentation_room_until(room_id))
+        .map(|t| {
+            i64::try_from(t)
+                .ok()
+                .and_then(|t| chrono::DateTime::<Utc>::from_timestamp(t, 0))
+                .unwrap_or(chrono::DateTime::<Utc>::MAX_UTC)
+        });
+    let cap = entry.as_ref().and_then(|e| e.presentation_lifetime_secs);
+
+    let mut expires = now + PRESENTATION_LIFETIME;
+    if let Some(secs) = cap {
+        expires = expires.min(
+            now + Duration::seconds(
+                i64::try_from(secs)
+                    .unwrap_or(i64::MAX)
+                    .min(PRESENTATION_LIFETIME.num_seconds()),
+            ),
+        );
+    }
+    if let Some(until) = room_until {
+        if until <= now {
+            return Err(AppError::Forbidden(format!(
+                "this entry is not scoped to room `{room_id}`"
+            )));
+        }
+        expires = expires.min(until);
+    }
+    Ok((expires, room_until, cap))
 }
 
 /// Every Active credential of `type_tag` issued by `room_id` that the caller's custody scope

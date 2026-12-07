@@ -5486,9 +5486,11 @@ pub(crate) enum AclCommands {
     /// Limit, or stop limiting, the rooms an entry may present or act in as the
     /// person (`rooms/keys/present`, `rooms/keys/act` and the member tasks).
     ///
-    /// Exactly one of `--rooms`, `--rooms-none` or `--rooms-all`. An entry
-    /// limited to rooms is refused `permissionDenied` in any other room; the
-    /// limit is read on every request, so a narrowing binds the next one.
+    /// At most one of `--rooms`, `--rooms-none` or `--rooms-all`, and at most
+    /// one of `--leaf-lifetime` or `--leaf-lifetime-none`. An entry limited to
+    /// rooms is refused `permissionDenied` in any other room, and in a room
+    /// whose `--until` has passed; the limit is read on every request, so a
+    /// narrowing binds the next one.
     Rooms {
         /// DID of the entry to change.
         did: String,
@@ -5503,6 +5505,22 @@ pub(crate) enum AclCommands {
         /// privilege increase.
         #[arg(long)]
         rooms_all: bool,
+        /// End the entry's reach into every room in `--rooms` at this time: an
+        /// RFC 3339 instant (`2026-12-14T00:00:00Z`) or a duration from now
+        /// (`30m`, `7d`). A presentation minted before it expires no later than
+        /// it. Needs a VTA that understands end times; an older one refuses the
+        /// change and keeps the entry as it was.
+        #[arg(long, requires = "rooms")]
+        until: Option<String>,
+        /// Cap each presentation leaf minted for the entry at this lifetime
+        /// (`1h`, `30m`; at least 1m, at most the VTA's own 4h), so turning
+        /// access off binds an issued leaf sooner. Read the entry back with
+        /// `pnm acl get` to confirm: an older VTA ignores the cap.
+        #[arg(long, conflicts_with = "leaf_lifetime_none")]
+        leaf_lifetime: Option<String>,
+        /// Remove the entry's presentation lifetime cap.
+        #[arg(long)]
+        leaf_lifetime_none: bool,
     },
     /// Delete an ACL entry. Irreversible: asks first on a terminal, and
     /// without one needs `--yes`.

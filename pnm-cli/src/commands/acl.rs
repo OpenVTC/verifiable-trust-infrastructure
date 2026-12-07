@@ -110,18 +110,35 @@ pub(crate) async fn run(
             rooms,
             rooms_none,
             rooms_all,
+            until,
+            leaf_lifetime,
+            leaf_lifetime_none,
         } => {
             let scope = match (rooms, rooms_none, rooms_all) {
-                (Some(rooms), false, false) => acl::RoomScope::Only(rooms),
-                (None, true, false) => acl::RoomScope::Only(Vec::new()),
-                (None, false, true) => acl::RoomScope::Every,
+                (Some(rooms), false, false) => Some(acl::RoomScope::Only(rooms)),
+                (None, true, false) => Some(acl::RoomScope::Only(Vec::new())),
+                (None, false, true) => Some(acl::RoomScope::Every),
+                (None, false, false) => None,
                 _ => {
                     return Err(
-                        "name exactly one of --rooms <ids>, --rooms-none or --rooms-all".into(),
+                        "name at most one of --rooms <ids>, --rooms-none or --rooms-all".into(),
                     );
                 }
             };
-            acl::cmd_acl_rooms(client, &did, scope).await
+            let leaf_lifetime_secs = match (leaf_lifetime, leaf_lifetime_none) {
+                (Some(d), false) => Some(Some(vta_cli_common::duration::parse_duration_secs(&d)?)),
+                (None, true) => Some(None),
+                (None, false) => None,
+                (Some(_), true) => {
+                    return Err("name one of --leaf-lifetime or --leaf-lifetime-none".into());
+                }
+            };
+            let change = acl::RoomsChange {
+                scope,
+                until: until.as_deref().map(acl::parse_until).transpose()?,
+                leaf_lifetime_secs,
+            };
+            acl::cmd_acl_rooms(client, &did, change).await
         }
         AclCommands::Delete { did, reason, yes } => {
             acl::cmd_acl_delete(client, &did, reason.as_deref(), yes).await

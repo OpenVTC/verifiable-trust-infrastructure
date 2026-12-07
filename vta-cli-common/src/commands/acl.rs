@@ -275,6 +275,12 @@ pub async fn cmd_acl_list(
             if let Some(a) = approve {
                 fields.push(("Approve", a));
             }
+            if let Some(rooms) = format_rooms(entry) {
+                fields.push(("Rooms", rooms));
+            }
+            if let Some(cap) = format_leaf_lifetime(entry) {
+                fields.push(("Leaf Lifetime", cap));
+            }
             fields.push(("Created By", book.render_inline(&entry.created_by)));
             print_full_entry_owned(&fields);
         }
@@ -394,6 +400,12 @@ pub async fn cmd_acl_get(client: &VtaClient, did: &str) -> Result<(), Box<dyn st
     }
     println!("Created At:       {}", entry.created_at);
     println!("Created By:       {}", entry.created_by);
+    if let Some(rooms) = format_rooms(&entry) {
+        println!("Rooms:            {rooms}");
+    }
+    if let Some(cap) = format_leaf_lifetime(&entry) {
+        println!("Leaf lifetime:    at most {cap}");
+    }
     if entry.handoff() {
         println!("Hand-off:         one-time, not yet exercised (VTI-ACL-054)");
     }
@@ -920,31 +932,255 @@ pub enum RoomScope {
     Every,
 }
 
-/// `pnm acl rooms`: replace an entry's room scope with `acl/update/0.3`,
-/// carrying only `subject` and `ext["org.openvtc.rooms"]` (an array, or `null`
-/// to clear it), so nothing else on the entry changes.
+/// What `acl rooms` changes on an entry. Each `None` leaves that part alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoomsChange {
+    /// Replace the room scope.
+    pub scope: Option<RoomScope>,
+    /// An end time for every room in a [`RoomScope::Only`] scope: at it, the
+    /// entry's reach into those rooms ends.
+    pub until: Option<chrono::DateTime<chrono::Utc>>,
+    /// Replace the cap on each presentation leaf's lifetime, in seconds:
+    /// `Some(None)` clears it.
+    pub leaf_lifetime_secs: Option<Option<u64>>,
+}
+
+/// Parse `--until`: an RFC 3339 instant, or a duration from now
+/// (`30m`, `7d`, as `--expires` takes).
+pub fn parse_until(s: &str) -> Result<chrono::DateTime<chrono::Utc>, Box<dyn std::error::Error>> {
+    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(s.trim()) {
+        return Ok(t.with_timezone(&chrono::Utc));
+    }
+    let secs = crate::duration::parse_duration_secs(s).map_err(|_| {
+        format!("--until takes an RFC 3339 time (2026-12-14T00:00:00Z) or a duration (30m, 7d), found '{s}'")
+    })?;
+    i64::try_from(secs)
+        .ok()
+        .and_then(chrono::TimeDelta::try_seconds)
+        .and_then(|d| chrono::Utc::now().checked_add_signed(d))
+        .ok_or_else(|| format!("--until '{s}' is too far in the future").into())
+}
+
+/// The `acl/update/0.3` payload for a [`RoomsChange`]: only `subject` and the
+/// `ext` members it changes, so nothing else on the entry changes.
+pub fn rooms_change_payload(
+    did: &str,
+    change: &RoomsChange,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use vta_sdk::protocols::acl_management::entry::{
+        PRESENTATION_LIFETIME_EXT_MEMBER, ROOMS_EXT_MEMBER, rooms_into_ext,
+    };
+    let mut ext = serde_json::Map::new();
+    match (&change.scope, change.until) {
+        (None, None) => {}
+        (None, Some(_)) | (Some(RoomScope::Every), Some(_)) => {
+            return Err("--until ends the rooms named with --rooms; name them".into());
+        }
+        (Some(RoomScope::Every), None) => {
+            ext.insert(ROOMS_EXT_MEMBER.to_string(), serde_json::Value::Null);
+        }
+        (Some(RoomScope::Only(rooms)), until) => {
+            let scope = rooms.iter().map(|r| (r.clone(), until)).collect();
+            if let Some(serde_json::Value::Object(m)) = rooms_into_ext(None, Some(&scope)) {
+                ext.extend(m);
+            }
+        }
+    }
+    match change.leaf_lifetime_secs {
+        None => {}
+        Some(None) => {
+            ext.insert(
+                PRESENTATION_LIFETIME_EXT_MEMBER.to_string(),
+                serde_json::Value::Null,
+            );
+        }
+        Some(Some(secs)) => {
+            ext.insert(
+                PRESENTATION_LIFETIME_EXT_MEMBER.to_string(),
+                serde_json::Value::from(secs),
+            );
+        }
+    }
+    if ext.is_empty() {
+        return Err(
+            "nothing to change: name --rooms, --rooms-none, --rooms-all, \
+                    --leaf-lifetime or --leaf-lifetime-none"
+                .into(),
+        );
+    }
+    Ok(serde_json::json!({ "subject": did, "ext": ext }))
+}
+
+/// `pnm acl rooms`: replace an entry's room scope (with an end time for its
+/// rooms, if `--until` is given) and its presentation lifetime cap with
+/// `acl/update/0.3`, carrying only `subject` and the `ext` members changed
+/// (`org.openvtc.rooms`, `org.openvtc.presentation-lifetime-secs`), so nothing
+/// else on the entry changes.
 pub async fn cmd_acl_rooms(
     client: &VtaClient,
     did: &str,
-    scope: RoomScope,
+    change: RoomsChange,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use vta_sdk::protocols::acl_management::entry::ROOMS_EXT_MEMBER;
-    let value = match &scope {
-        RoomScope::Only(rooms) => serde_json::json!(rooms),
-        RoomScope::Every => serde_json::Value::Null,
-    };
-    let mut ext = serde_json::Map::new();
-    ext.insert(ROOMS_EXT_MEMBER.to_string(), value);
-    let payload = serde_json::json!({ "subject": did, "ext": ext });
+    let payload = rooms_change_payload(did, &change)?;
     client
         .dispatch_trust_task(vta_sdk::trust_tasks::TASK_ACL_UPDATE_0_3, payload, 30)
         .await?;
-    match scope {
-        RoomScope::Only(rooms) if rooms.is_empty() => {
+    let until = change
+        .until
+        .map(|t| {
+            format!(
+                " until {}",
+                t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            )
+        })
+        .unwrap_or_default();
+    match change.scope {
+        None => {}
+        Some(RoomScope::Only(rooms)) if rooms.is_empty() => {
             println!("{did}: may present in no room");
         }
-        RoomScope::Only(rooms) => println!("{did}: may present only in {}", rooms.join(", ")),
-        RoomScope::Every => println!("{did}: room limit removed (every room)"),
+        Some(RoomScope::Only(rooms)) => {
+            println!("{did}: may present only in {}{until}", rooms.join(", "))
+        }
+        Some(RoomScope::Every) => println!("{did}: room limit removed (every room)"),
+    }
+    match change.leaf_lifetime_secs {
+        None => {}
+        Some(None) => println!("{did}: presentation lifetime cap removed"),
+        Some(Some(secs)) => println!("{did}: each presentation lives at most {secs}s"),
     }
     Ok(())
+}
+
+/// An entry's room scope for display: `None` when it names no list (every
+/// room). Each room is shown with its end time, if it has one; a list this
+/// build cannot read says so rather than reading as "every room".
+pub fn format_rooms(entry: &AclEntryResponse) -> Option<String> {
+    match entry.rooms() {
+        Err(e) => Some(format!("(unreadable: {e})")),
+        Ok(None) => None,
+        Ok(Some(rooms)) if rooms.is_empty() => Some("(no room)".to_string()),
+        Ok(Some(rooms)) => Some(
+            rooms
+                .iter()
+                .map(|(room, until)| match until {
+                    None => room.clone(),
+                    Some(t) => format!(
+                        "{room} (until {})",
+                        t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    ),
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+    }
+}
+
+/// An entry's presentation lifetime cap for display, if it has one.
+pub fn format_leaf_lifetime(entry: &AclEntryResponse) -> Option<String> {
+    match entry.presentation_lifetime_secs() {
+        Err(e) => Some(format!("(unreadable: {e})")),
+        Ok(None) => None,
+        Ok(Some(secs)) => Some(format!("{secs}s")),
+    }
+}
+
+#[cfg(test)]
+mod rooms_tests {
+    use super::*;
+
+    fn entry(ext: serde_json::Value) -> AclEntryResponse {
+        use vta_sdk::protocols::acl_management::v0_2;
+        let mut wire = v0_2::AclEntry::new(
+            "did:key:zAgent",
+            "application",
+            v0_2::AuthorityScope::Contexts {
+                contexts: vec!["ctx".into()],
+            },
+            v0_2::KeyScope::All,
+            v0_2::CapabilityScope::Ceiling,
+        );
+        wire.ext = Some(ext);
+        serde_json::from_value(serde_json::to_value(&wire).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn show_reads_rooms_with_and_without_end_times() {
+        let plain = entry(serde_json::json!({ "org.openvtc.rooms": ["did:key:zA"] }));
+        assert_eq!(format_rooms(&plain).as_deref(), Some("did:key:zA"));
+        assert_eq!(format_leaf_lifetime(&plain), None);
+
+        let ended = entry(serde_json::json!({
+            "org.openvtc.rooms": [
+                "did:key:zA",
+                { "roomId": "did:key:zB", "until": "2026-12-14T00:00:00Z" },
+            ],
+            "org.openvtc.presentation-lifetime-secs": 3600,
+        }));
+        assert_eq!(
+            format_rooms(&ended).as_deref(),
+            Some("did:key:zA, did:key:zB (until 2026-12-14T00:00:00Z)")
+        );
+        assert_eq!(format_leaf_lifetime(&ended).as_deref(), Some("3600s"));
+
+        let every = entry(serde_json::json!({}));
+        assert_eq!(format_rooms(&every), None);
+        let none = entry(serde_json::json!({ "org.openvtc.rooms": [] }));
+        assert_eq!(format_rooms(&none).as_deref(), Some("(no room)"));
+    }
+
+    #[test]
+    fn parse_until_refuses_a_duration_too_long_to_represent() {
+        assert!(parse_until("99999999999999w").is_err());
+        assert!(parse_until(&format!("{}s", u64::MAX)).is_err());
+        let t = parse_until("30m").unwrap();
+        assert!((t - chrono::Utc::now()).num_minutes() >= 29);
+        assert_eq!(
+            parse_until("2026-12-14T00:00:00Z").unwrap(),
+            "2026-12-14T00:00:00Z"
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn rooms_change_payload_writes_objects_only_with_until() {
+        let plain = RoomsChange {
+            scope: Some(RoomScope::Only(vec!["did:key:zA".into()])),
+            ..Default::default()
+        };
+        assert_eq!(
+            rooms_change_payload("did:key:zAgent", &plain).unwrap(),
+            serde_json::json!({ "subject": "did:key:zAgent",
+                                "ext": { "org.openvtc.rooms": ["did:key:zA"] } })
+        );
+        let until = "2026-12-14T00:00:00Z".parse().unwrap();
+        let ended = RoomsChange {
+            scope: Some(RoomScope::Only(vec!["did:key:zA".into()])),
+            until: Some(until),
+            leaf_lifetime_secs: Some(Some(3600)),
+        };
+        assert_eq!(
+            rooms_change_payload("did:key:zAgent", &ended).unwrap()["ext"],
+            serde_json::json!({
+                "org.openvtc.rooms": [{ "roomId": "did:key:zA", "until": "2026-12-14T00:00:00Z" }],
+                "org.openvtc.presentation-lifetime-secs": 3600,
+            })
+        );
+        let every_until = RoomsChange {
+            scope: Some(RoomScope::Every),
+            until: Some(until),
+            ..Default::default()
+        };
+        assert!(rooms_change_payload("did:key:zAgent", &every_until).is_err());
+        assert!(rooms_change_payload("did:key:zAgent", &RoomsChange::default()).is_err());
+        let clear_cap = RoomsChange {
+            leaf_lifetime_secs: Some(None),
+            ..Default::default()
+        };
+        assert_eq!(
+            rooms_change_payload("did:key:zAgent", &clear_cap).unwrap()["ext"],
+            serde_json::json!({ "org.openvtc.presentation-lifetime-secs": null })
+        );
+    }
 }

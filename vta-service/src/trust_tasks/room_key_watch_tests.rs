@@ -220,6 +220,52 @@ async fn a_watch_through_the_vta_passes_one_signal_on_and_is_forgotten() {
     );
 }
 
+/// A watch armed while its room was in the caller's scope passes nothing on once the room's
+/// end time (`until` on the caller's entry) has passed — before any sweep forgets it. The
+/// signal is dropped before the one-shot watch is spent, so the watch stays for the sweep;
+/// with no end time the same signal fires it (the control).
+#[tokio::test]
+async fn a_watch_passes_nothing_on_after_the_rooms_end_time() {
+    let (host, room, member) = watched_open_room().await;
+    let answer = watch(&member, arm(&member, &host, &[&room.did])).await;
+    assert_eq!(answer["payload"]["watches"][0]["armed"], true, "{answer}");
+    let address = held(&member).await[0].address.clone();
+
+    let caller = admin().did;
+    let original = crate::acl::get_acl_entry(&member.state.acl_ks, &caller)
+        .await
+        .unwrap()
+        .expect("the caller's entry");
+    let mut ended = original.clone();
+    ended.presentation_rooms = Some([room.did.clone()].into());
+    ended.presentation_room_until =
+        [(room.did.clone(), vti_common::auth::session::now_epoch() - 1)].into();
+    vti_common::acl::store_acl_entry(&member.state.acl_ks, &ended)
+        .await
+        .unwrap();
+
+    // The host's signal, straight to the watch's address.
+    let doc = json!({
+        "type": vti_rooms::watch::CHANGED_TYPE, "issuer": host.did, "recipient": address,
+        "payload": { "roomId": room.did, "latestVersion": 1 },
+    });
+    let body = serde_json::to_vec(&doc).unwrap();
+    receive_signal(&member.state, &address, &host.did, &body).await;
+    assert_eq!(
+        held(&member).await.len(),
+        1,
+        "dropped before the watch was spent: nothing passed on"
+    );
+    assert!(passed_on(&member).is_empty());
+
+    // The control: with the entry as it was, the same signal fires the watch.
+    vti_common::acl::store_acl_entry(&member.state.acl_ks, &original)
+        .await
+        .unwrap();
+    receive_signal(&member.state, &address, &host.did, &body).await;
+    assert!(held(&member).await.is_empty(), "the watch fired");
+}
+
 /// Item 5: a re-arm of a watch that has not fired keeps its address (the host's watch is
 /// replaced, not added to); after a signal the next arming takes a new one.
 #[tokio::test]

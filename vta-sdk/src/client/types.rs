@@ -663,6 +663,28 @@ impl AclEntryResponse {
         crate::protocols::acl_management::entry::handoff_from_ext(self.ext.as_ref())
             .unwrap_or(false)
     }
+
+    /// The entry's room scope (`ext["org.openvtc.rooms"]`): `Ok(None)` when it
+    /// names no list (every room), otherwise each room with its end time if it
+    /// has one. A list this build cannot read is an error rather than "every
+    /// room", which would be the widest reading of it.
+    pub fn rooms(
+        &self,
+    ) -> Result<Option<crate::protocols::acl_management::entry::RoomScope>, String> {
+        use crate::protocols::acl_management::entry::{RoomsInExt, rooms_from_ext};
+        match rooms_from_ext(self.ext.as_ref())? {
+            RoomsInExt::Only(rooms) => Ok(Some(rooms)),
+            RoomsInExt::Absent | RoomsInExt::Clear => Ok(None),
+        }
+    }
+
+    /// The entry's cap on the lifetime of the room presentations minted for
+    /// it, in seconds (`ext["org.openvtc.presentation-lifetime-secs"]`), if it
+    /// has one.
+    pub fn presentation_lifetime_secs(&self) -> Result<Option<u64>, String> {
+        crate::protocols::acl_management::entry::presentation_lifetime_from_ext(self.ext.as_ref())
+            .map(Option::flatten)
+    }
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]

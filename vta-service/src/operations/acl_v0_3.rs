@@ -49,7 +49,10 @@
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::Value;
 use vta_sdk::protocols::acl_management::entry::StepUp;
-use vta_sdk::protocols::acl_management::entry::{RoomsInExt, rooms_from_ext, rooms_into_ext};
+use vta_sdk::protocols::acl_management::entry::{
+    RoomScope, RoomsInExt, presentation_lifetime_from_ext, presentation_lifetime_into_ext,
+    rooms_from_ext, rooms_into_ext,
+};
 use vta_sdk::protocols::acl_management::v0_2::{
     AclEntry as WireEntry, ApproveCapabilityScope, AuthorityScope, CapabilityGrant,
     CapabilityScope, KeyScope, ListDirection, Revocation, StepUpReplacement,
@@ -244,8 +247,49 @@ pub(crate) fn render(e: &AclEntry) -> WireEntry {
     if e.handoff.is_some() {
         out.ext = vta_sdk::protocols::acl_management::entry::handoff_into_ext(None, true);
     }
-    out.ext = rooms_into_ext(out.ext.take(), e.presentation_rooms.as_ref());
+    out.ext = rooms_into_ext(out.ext.take(), stored_rooms(e).as_ref());
+    out.ext = presentation_lifetime_into_ext(out.ext.take(), e.presentation_lifetime_secs);
     out
+}
+
+/// A stored entry's room scope as the wire states it: each listed room, with
+/// its end time if it has one. `None` when the entry names no list.
+fn stored_rooms(e: &AclEntry) -> Option<RoomScope> {
+    e.presentation_rooms.as_ref().map(|rooms| {
+        rooms
+            .iter()
+            .map(|r| {
+                // A stored end that is no representable instant is shown as the
+                // latest one RFC 3339 can state, never as "no end": read back as
+                // no end, it would be written back as one, and widen the entry.
+                let until = e.presentation_room_until(r).map(|t| {
+                    i64::try_from(t)
+                        .ok()
+                        .and_then(|t| Utc.timestamp_opt(t, 0).single())
+                        .map_or(latest_rfc3339(), |t| t.min(latest_rfc3339()))
+                });
+                (r.clone(), until)
+            })
+            .collect()
+    })
+}
+
+/// The latest instant RFC 3339 can state (a four-digit year).
+fn latest_rfc3339() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(9999, 12, 31, 23, 59, 59)
+        .single()
+        .expect("a valid date")
+}
+
+/// The end times a wire room scope names, as the store keeps them.
+fn room_until(rooms: &RoomsInExt) -> std::collections::BTreeMap<String, u64> {
+    match rooms {
+        RoomsInExt::Only(rooms) => rooms
+            .iter()
+            .filter_map(|(r, until)| until.map(|t| (r.clone(), to_epoch(t))))
+            .collect(),
+        RoomsInExt::Absent | RoomsInExt::Clear => std::collections::BTreeMap::new(),
+    }
 }
 
 /// Re-read the row an operation wrote and render it. The shared operations
@@ -450,6 +494,8 @@ pub async fn grant(
         .map_err(|r| V03Error::App(AppError::Validation(r)))?;
     let rooms =
         rooms_from_ext(entry.ext.as_ref()).map_err(|r| V03Error::App(AppError::Validation(r)))?;
+    let presentation_lifetime = presentation_lifetime_from_ext(entry.ext.as_ref())
+        .map_err(|r| V03Error::App(AppError::Validation(r)))?;
     let step_up = entry.step_up.clone().unwrap_or_default();
     step_up_require(step_up.require.as_deref())?;
 
@@ -497,6 +543,7 @@ pub async fn grant(
             purposes: (purposes != existing.purposes).then_some(purposes),
             reason: None,
             rooms,
+            presentation_lifetime,
         };
         return update(acl_ks, audit, contexts_ks, auth, body, channel).await;
     }
@@ -519,10 +566,9 @@ pub async fn grant(
                 .keys
                 .to_allowed_keys()
                 .map(|k| k.into_iter().collect()),
-            presentation_rooms: match rooms {
-                RoomsInExt::Only(rooms) => Some(rooms),
-                RoomsInExt::Absent | RoomsInExt::Clear => None,
-            },
+            presentation_room_until: room_until(&rooms),
+            presentation_rooms: rooms.room_ids(),
+            presentation_lifetime_secs: presentation_lifetime.flatten(),
             capabilities,
             handoff,
             purposes,
@@ -892,6 +938,9 @@ pub struct UpdateBody {
     /// `ext["org.openvtc.rooms"]`: the entry's room scope, if the amendment
     /// names one.
     pub rooms: RoomsInExt,
+    /// `ext["org.openvtc.presentation-lifetime-secs"]`: `None` leaves the cap,
+    /// `Some(None)` clears it, `Some(Some(secs))` sets it.
+    pub presentation_lifetime: Option<Option<u64>>,
 }
 
 impl UpdateBody {
@@ -926,6 +975,8 @@ impl UpdateBody {
             purposes: member(p, "purposes")?,
             reason: member(p, "reason")?,
             rooms: rooms_from_ext(p.get("ext"))
+                .map_err(|r| V03Error::App(AppError::Validation(r)))?,
+            presentation_lifetime: presentation_lifetime_from_ext(p.get("ext"))
                 .map_err(|r| V03Error::App(AppError::Validation(r)))?,
         })
     }
@@ -1006,8 +1057,10 @@ pub async fn update(
         presentation_rooms: match &body.rooms {
             RoomsInExt::Absent => None,
             RoomsInExt::Clear => Some(None),
-            RoomsInExt::Only(rooms) => Some(Some(rooms.clone())),
+            RoomsInExt::Only(_) => Some(body.rooms.room_ids()),
         },
+        presentation_room_until: room_until(&body.rooms),
+        presentation_lifetime_secs: body.presentation_lifetime,
     };
     let did = body.subject.clone();
     v1::update_from_params(acl_ks, audit, contexts_ks, auth, &did, params, channel).await?;
@@ -1132,6 +1185,27 @@ mod tests {
         AuthorityScope::Contexts {
             contexts: cs.iter().map(|s| s.to_string()).collect(),
         }
+    }
+
+    /// A stored end time past what RFC 3339 can state renders as the latest
+    /// instant it can, never as "no end", which a reader would write back.
+    #[test]
+    fn an_unrepresentable_room_end_renders_as_the_latest_instant_not_none() {
+        let mut e = AclEntry::new("did:key:zAgent", Role::Application, "did:key:zAdmin");
+        e.presentation_rooms = Some(["did:key:zA".to_string(), "did:key:zB".to_string()].into());
+        e.presentation_room_until = [
+            ("did:key:zA".to_string(), u64::MAX),
+            ("did:key:zB".to_string(), 1_000),
+        ]
+        .into();
+        let rooms = stored_rooms(&e).unwrap();
+        assert_eq!(rooms["did:key:zA"], Some(latest_rfc3339()));
+        assert_eq!(rooms["did:key:zB"], Utc.timestamp_opt(1_000, 0).single());
+        let ext = rooms_into_ext(None, Some(&rooms)).unwrap();
+        assert_eq!(
+            ext["org.openvtc.rooms"][0]["until"],
+            serde_json::json!("9999-12-31T23:59:59Z")
+        );
     }
 
     /// CONVENTIONS §4 rule 3: role and act scope are independent, so the two

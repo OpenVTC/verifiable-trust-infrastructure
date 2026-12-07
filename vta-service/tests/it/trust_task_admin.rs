@@ -364,6 +364,317 @@ async fn acl_room_scope_round_trips_through_ext() {
     );
 }
 
+/// A room in the scope may carry an end time (`{ "roomId", "until" }`) and the
+/// entry a presentation lifetime cap (`org.openvtc.presentation-lifetime-secs`):
+/// both round-trip through grant, update, show and list; a room with no end time
+/// still renders as a plain string, so an entry with none reads as before; and
+/// a cap outside 60 s ..= 4 h is refused.
+#[tokio::test]
+async fn acl_room_end_times_and_lifetime_cap_round_trip_through_ext() {
+    let (app, ctx) = TestApp::new().await;
+    let admin = ctx.login(SEED_ADMIN, "admin", vec![]).await;
+    let subject = "did:key:z6MkRoomEnded";
+    let plain = "did:key:z6MkRoomPlain";
+
+    let grant = |subject: &str, ext: Value| {
+        json!({
+            "entry": {
+                "purposes": {"scope": "any"},
+                "subject": subject,
+                "role": "application",
+                "act": {"scope": "contexts", "contexts": ["ctx1"]},
+                "keys": {"scope": "all"},
+                "capabilities": {"scope": "ceiling"},
+                "ext": ext
+            }
+        })
+    };
+    let ended = json!([
+        "did:key:zRoomA",
+        {"roomId": "did:key:zRoomB", "until": "2030-01-01T00:00:00Z"}
+    ]);
+    let (status, body) = app
+        .task(
+            &ctx,
+            &admin,
+            vta_sdk::trust_tasks::TASK_ACL_GRANT_0_3,
+            grant(
+                subject,
+                json!({
+                    "org.openvtc.rooms": ended,
+                    "org.openvtc.presentation-lifetime-secs": 3600
+                }),
+            ),
+        )
+        .await;
+    assert!(status.is_success(), "grant: {body}");
+    assert_eq!(body["entry"]["ext"]["org.openvtc.rooms"], ended, "{body}");
+    assert_eq!(
+        body["entry"]["ext"]["org.openvtc.presentation-lifetime-secs"],
+        json!(3600),
+        "{body}"
+    );
+    let (status, body) = app
+        .task(
+            &ctx,
+            &admin,
+            vta_sdk::trust_tasks::TASK_ACL_GRANT_0_3,
+            grant(plain, json!({"org.openvtc.rooms": ["did:key:zRoomA"]})),
+        )
+        .await;
+    assert!(status.is_success(), "grant plain: {body}");
+
+    // show: the object only where a room has an end time.
+    let show = |did: &str| json!({ "subject": did });
+    let (_, body) = app
+        .task(
+            &ctx,
+            &admin,
+            vta_sdk::trust_tasks::TASK_ACL_SHOW_0_3,
+            show(subject),
+        )
+        .await;
+    assert_eq!(body["entry"]["ext"]["org.openvtc.rooms"], ended, "{body}");
+    let (_, body) = app
+        .task(
+            &ctx,
+            &admin,
+            vta_sdk::trust_tasks::TASK_ACL_SHOW_0_3,
+            show(plain),
+        )
+        .await;
+    assert_eq!(
+        body["entry"]["ext"],
+        json!({"org.openvtc.rooms": ["did:key:zRoomA"]}),
+        "an entry without end times or a cap renders exactly as before: {body}"
+    );
+
+    // list: the same two renderings.
+    let (_, body) = app
+        .task(
+            &ctx,
+            &admin,
+            vta_sdk::trust_tasks::TASK_ACL_LIST_0_4,
+            json!({}),
+        )
+        .await;
+    let entries = body["entries"].as_array().expect("entries array");
+    let find = |did: &str| {
+        entries
+            .iter()
+            .find(|e| e["subject"] == did)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(find(subject)["ext"]["org.openvtc.rooms"], ended, "{body}");
+    assert_eq!(
+        find(subject)["ext"]["org.openvtc.presentation-lifetime-secs"],
+        json!(3600)
+    );
+    assert_eq!(
+        find(plain)["ext"],
+        json!({"org.openvtc.rooms": ["did:key:zRoomA"]})
+    );
+
+    // update: replacing the list replaces the end times; null clears the cap.
+    let (status, body) = app
+        .task(
+            &ctx,
+            &admin,
+            vta_sdk::trust_tasks::TASK_ACL_UPDATE_0_3,
+            json!({ "subject": subject, "ext": {
+                "org.openvtc.rooms": ["did:key:zRoomB"],
+                "org.openvtc.presentation-lifetime-secs": null
+            }}),
+        )
+        .await;
+    assert!(status.is_success(), "update: {body}");
+    assert_eq!(
+        body["entry"]["ext"],
+        json!({"org.openvtc.rooms": ["did:key:zRoomB"]}),
+        "{body}"
+    );
+
+    // A cap outside 60 s ..= 4 h, or a malformed room object, is refused and
+    // stores nothing.
+    for ext in [
+        json!({"org.openvtc.presentation-lifetime-secs": 14_401}),
+        json!({"org.openvtc.presentation-lifetime-secs": 30}),
+        json!({"org.openvtc.rooms": [{"roomId": "did:key:zRoomB", "until": "soon"}]}),
+        json!({"org.openvtc.rooms": [{"roomId": "did:key:zRoomB", "floor": "2026-01-01T00:00:00Z"}]}),
+    ] {
+        let (status, body) = app
+            .task(
+                &ctx,
+                &admin,
+                vta_sdk::trust_tasks::TASK_ACL_UPDATE_0_3,
+                json!({ "subject": subject, "ext": ext }),
+            )
+            .await;
+        assert!(!status.is_success(), "{ext} must be refused: {body}");
+        assert_eq!(body["code"], "malformedRequest", "{ext}: {body}");
+    }
+    let (_, body) = app
+        .task(
+            &ctx,
+            &admin,
+            vta_sdk::trust_tasks::TASK_ACL_SHOW_0_3,
+            show(subject),
+        )
+        .await;
+    assert_eq!(
+        body["entry"]["ext"],
+        json!({"org.openvtc.rooms": ["did:key:zRoomB"]}),
+        "nothing stored by a refused update: {body}"
+    );
+}
+
+/// VTI-ACL-053 at the Trust Task level: a context admin whose own entry ends
+/// room A and caps its presentations can grant only within both — a grant or
+/// an update clearing or extending the end time, or clearing or lengthening the
+/// cap, is refused and stores nothing.
+#[tokio::test]
+async fn acl_end_times_and_cap_are_bounded_by_the_granters_own() {
+    let (app, ctx) = TestApp::new().await;
+    let scoped = ctx.login(SEED_SCOPED, "admin", vec!["ctx1".into()]).await;
+    let end = "2030-01-01T00:00:00Z";
+    let end_epoch = chrono::DateTime::parse_from_rfc3339(end)
+        .unwrap()
+        .timestamp() as u64;
+    let mut mine = vti_common::acl::get_acl_entry(ctx.acl_ks(), &scoped.did)
+        .await
+        .unwrap()
+        .unwrap();
+    mine.presentation_rooms = Some(["did:key:zRoomA".to_string()].into());
+    mine.presentation_room_until = [("did:key:zRoomA".to_string(), end_epoch)].into();
+    mine.presentation_lifetime_secs = Some(3_600);
+    vti_common::acl::store_acl_entry(ctx.acl_ks(), &mine)
+        .await
+        .unwrap();
+
+    let subject = "did:key:z6MkBoundedAgent";
+    let grant = |ext: Value| {
+        json!({
+            "entry": {
+                "purposes": {"scope": "any"},
+                "subject": subject,
+                "role": "application",
+                "act": {"scope": "contexts", "contexts": ["ctx1"]},
+                "keys": {"scope": "all"},
+                "capabilities": {"scope": "ceiling"},
+                "ext": ext
+            }
+        })
+    };
+    let room = |until: Option<&str>| match until {
+        None => json!(["did:key:zRoomA"]),
+        Some(t) => json!([{ "roomId": "did:key:zRoomA", "until": t }]),
+    };
+    let cap = "org.openvtc.presentation-lifetime-secs";
+
+    for (what, ext) in [
+        (
+            "no end time",
+            json!({"org.openvtc.rooms": room(None), cap: 3600}),
+        ),
+        (
+            "a later end time",
+            json!({"org.openvtc.rooms": room(Some("2030-01-01T00:00:01Z")), cap: 3600}),
+        ),
+        ("no cap", json!({"org.openvtc.rooms": room(Some(end))})),
+        (
+            "a longer cap",
+            json!({"org.openvtc.rooms": room(Some(end)), cap: 7200}),
+        ),
+    ] {
+        let (status, body) = app
+            .task(
+                &ctx,
+                &scoped,
+                vta_sdk::trust_tasks::TASK_ACL_GRANT_0_3,
+                grant(ext),
+            )
+            .await;
+        assert!(
+            !status.is_success(),
+            "grant with {what} must be refused: {body}"
+        );
+    }
+    let (status, body) = app
+        .task(
+            &ctx,
+            &scoped,
+            vta_sdk::trust_tasks::TASK_ACL_SHOW_0_3,
+            json!({"subject": subject}),
+        )
+        .await;
+    assert!(
+        body["entry"].is_null(),
+        "nothing stored by a refused grant: {status} {body}"
+    );
+
+    // Within both: an earlier end and a shorter cap.
+    let (status, body) = app
+        .task(
+            &ctx,
+            &scoped,
+            vta_sdk::trust_tasks::TASK_ACL_GRANT_0_3,
+            grant(json!({
+                "org.openvtc.rooms": room(Some("2029-01-01T00:00:00Z")),
+                cap: 600
+            })),
+        )
+        .await;
+    assert!(
+        status.is_success(),
+        "grant within the granter's own: {body}"
+    );
+
+    // Updates clearing or extending either are refused.
+    for (what, ext) in [
+        (
+            "clearing the end time",
+            json!({"org.openvtc.rooms": room(None)}),
+        ),
+        (
+            "extending the end time",
+            json!({"org.openvtc.rooms": room(Some("2031-01-01T00:00:00Z"))}),
+        ),
+        ("clearing the room list", json!({"org.openvtc.rooms": null})),
+        ("clearing the cap", json!({cap: null})),
+        ("lengthening the cap", json!({cap: 7200})),
+    ] {
+        let (status, body) = app
+            .task(
+                &ctx,
+                &scoped,
+                vta_sdk::trust_tasks::TASK_ACL_UPDATE_0_3,
+                json!({ "subject": subject, "ext": ext }),
+            )
+            .await;
+        assert!(
+            !status.is_success(),
+            "update {what} must be refused: {body}"
+        );
+    }
+    let (_, body) = app
+        .task(
+            &ctx,
+            &scoped,
+            vta_sdk::trust_tasks::TASK_ACL_SHOW_0_3,
+            json!({"subject": subject}),
+        )
+        .await;
+    assert_eq!(
+        body["entry"]["ext"],
+        json!({
+            "org.openvtc.rooms": [{"roomId": "did:key:zRoomA", "until": "2029-01-01T00:00:00Z"}],
+            cap: 600
+        }),
+        "nothing changed by a refused update: {body}"
+    );
+}
+
 /// The `direction` filter (#822): the same `scope` reads two opposite ways, so
 /// a caller sweeping a subtree to revoke it must be able to ask for the
 /// second.
