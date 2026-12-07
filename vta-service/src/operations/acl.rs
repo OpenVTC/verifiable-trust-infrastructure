@@ -4548,6 +4548,131 @@ mod tests {
         );
     }
 
+    /// VTI-ACL-055: a hand-off from an entry whose presentations are capped, or
+    /// whose room list is scoped, is refused like any widening: the successor
+    /// carries neither, and so would hold more than the marked entry.
+    #[tokio::test]
+    async fn vti_acl_055_a_hand_off_from_a_capped_or_room_scoped_entry_is_refused() {
+        let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        seed_contexts(&contexts_ks, &["ctx-h"]).await;
+        let eph = marked_ephemeral(&acl_ks, &audit, &contexts_ks).await;
+        let unscoped = get_acl_entry(&acl_ks, EPHEMERAL).await.unwrap().unwrap();
+        for (what, marked) in [
+            (
+                "capped",
+                AclEntry {
+                    presentation_lifetime_secs: Some(3_600),
+                    ..unscoped.clone()
+                },
+            ),
+            (
+                "an ended room",
+                AclEntry {
+                    presentation_rooms: Some(["did:key:zRoomA".to_string()].into()),
+                    presentation_room_until: [("did:key:zRoomA".to_string(), now_epoch() + 60)]
+                        .into(),
+                    ..unscoped.clone()
+                },
+            ),
+        ] {
+            store_acl_entry(&acl_ks, &marked).await.unwrap();
+            let err = exercise_handoff(
+                &acl_ks,
+                &audit,
+                &contexts_ks,
+                &eph,
+                successor("did:key:zWider", &["ctx-h"]),
+                "test",
+                None,
+            )
+            .await
+            .expect_err(what);
+            assert!(matches!(err, AppError::Forbidden(_)), "{what}: got {err:?}");
+            assert!(
+                get_acl_entry(&acl_ks, "did:key:zWider")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    /// End times name rooms in the list. On the wire they cannot do otherwise (an
+    /// end time is a member of a list item); the operations refuse a stray one
+    /// on create and on update, and storing nothing.
+    #[tokio::test]
+    async fn end_times_for_rooms_not_in_the_list_are_refused() {
+        let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        seed_contexts(&contexts_ks, &["ctx-r"]).await;
+        let admin = seeded(&acl_ks, super_admin("did:key:zRoomAdmin")).await;
+        let stray: std::collections::BTreeMap<String, u64> =
+            [("did:key:zRoomB".to_string(), now_epoch() + 60)].into();
+        for rooms in [None, Some(["did:key:zRoomA".to_string()].into())] {
+            let err = create_acl(
+                &acl_ks,
+                &audit,
+                &contexts_ks,
+                &admin,
+                CreateAclParams {
+                    did: "did:key:zStray".into(),
+                    role: Role::Application,
+                    allowed_contexts: vec!["ctx-r".into()],
+                    presentation_rooms: rooms,
+                    presentation_room_until: stray.clone(),
+                    ..Default::default()
+                },
+                "test",
+            )
+            .await
+            .expect_err("a stray end time on create");
+            assert!(matches!(err, AppError::Validation(_)), "got {err:?}");
+        }
+        assert!(
+            get_acl_entry(&acl_ks, "did:key:zStray")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        create_acl(
+            &acl_ks,
+            &audit,
+            &contexts_ks,
+            &admin,
+            CreateAclParams {
+                did: "did:key:zStray".into(),
+                role: Role::Application,
+                allowed_contexts: vec!["ctx-r".into()],
+                presentation_rooms: Some(["did:key:zRoomA".to_string()].into()),
+                ..Default::default()
+            },
+            "test",
+        )
+        .await
+        .expect("create");
+        let err = update_from_params(
+            &acl_ks,
+            &audit,
+            &contexts_ks,
+            &admin,
+            "did:key:zStray",
+            UpdateAclParams {
+                presentation_rooms: Some(Some(["did:key:zRoomA".to_string()].into())),
+                presentation_room_until: stray,
+                ..UpdateAclParams::unchanged()
+            },
+            "test",
+        )
+        .await
+        .expect_err("a stray end time on update");
+        assert!(matches!(err, AppError::Validation(_)), "got {err:?}");
+        let stored = get_acl_entry(&acl_ks, "did:key:zStray")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.presentation_room_until.is_empty());
+    }
+
     /// VTI-ACL-055: an expired marked entry cannot be exercised.
     #[tokio::test]
     async fn vti_acl_055_a_hand_off_after_expiry_is_refused() {

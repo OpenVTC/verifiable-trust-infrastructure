@@ -2879,10 +2879,50 @@ mod tests {
         store(Some(end), Some(3_600)).await;
         assert_eq!(valid_until(&present().await.expect("mint")), end_t);
 
-        // After the end time, the room is out of scope: nothing is minted, and
-        // the scope gate every member task uses refuses it too.
+        // After the end time, the room is out of scope: nothing is minted, the
+        // scope gate every member task uses refuses it too, act and seal with
+        // `signAsPrincipal` are refused, and `rooms/keys/list` drops the room.
+        found_group(&f, &f.alice.did).await;
+        let room_did = f.room.did.as_str();
+        let listed = |auth: AuthClaims| {
+            let state = &f.state;
+            async move {
+                crate::operations::room_member::held_by_caller(state, &auth)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.room_id() == room_did)
+            }
+        };
+        assert!(listed(auth.clone()).await, "listed before its end");
         let past = vti_common::auth::session::now_epoch() - 1;
         store(Some(past), None).await;
+        assert!(
+            !listed(auth.clone()).await,
+            "dropped from the list after its end"
+        );
+        let out = act(
+            &f.state,
+            &auth,
+            unsigned(
+                vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE,
+                "did:key:zHost",
+                json!({ "roomId": f.room.did, "key": KEY }),
+            ),
+        )
+        .await;
+        assert_eq!(code(&out), "permissionDenied", "act after the end: {out}");
+        let body = json!({ "roomId": f.room.did, "key": KEY, "version": 1, "author": f.alice.did });
+        let out = seal(
+            &f.state,
+            &auth,
+            json!({
+                "roomId": f.room.did, "key": KEY, "version": 1,
+                "plaintext": b64(&body), "signAsPrincipal": true,
+            }),
+        )
+        .await;
+        assert_eq!(code(&out), "permissionDenied", "seal after the end: {out}");
         assert!(
             matches!(present().await, Err(AppError::Forbidden(_))),
             "present after the end time"

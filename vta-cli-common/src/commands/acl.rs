@@ -954,7 +954,11 @@ pub fn parse_until(s: &str) -> Result<chrono::DateTime<chrono::Utc>, Box<dyn std
     let secs = crate::duration::parse_duration_secs(s).map_err(|_| {
         format!("--until takes an RFC 3339 time (2026-12-14T00:00:00Z) or a duration (30m, 7d), found '{s}'")
     })?;
-    Ok(chrono::Utc::now() + chrono::Duration::seconds(i64::try_from(secs)?))
+    i64::try_from(secs)
+        .ok()
+        .and_then(chrono::TimeDelta::try_seconds)
+        .and_then(|d| chrono::Utc::now().checked_add_signed(d))
+        .ok_or_else(|| format!("--until '{s}' is too far in the future").into())
 }
 
 /// The `acl/update/0.3` payload for a [`RoomsChange`]: only `subject` and the
@@ -1123,6 +1127,20 @@ mod rooms_tests {
         assert_eq!(format_rooms(&every), None);
         let none = entry(serde_json::json!({ "org.openvtc.rooms": [] }));
         assert_eq!(format_rooms(&none).as_deref(), Some("(no room)"));
+    }
+
+    #[test]
+    fn parse_until_refuses_a_duration_too_long_to_represent() {
+        assert!(parse_until("99999999999999w").is_err());
+        assert!(parse_until(&format!("{}s", u64::MAX)).is_err());
+        let t = parse_until("30m").unwrap();
+        assert!((t - chrono::Utc::now()).num_minutes() >= 29);
+        assert_eq!(
+            parse_until("2026-12-14T00:00:00Z").unwrap(),
+            "2026-12-14T00:00:00Z"
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap()
+        );
     }
 
     #[test]

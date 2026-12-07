@@ -529,6 +529,152 @@ async fn acl_room_end_times_and_lifetime_cap_round_trip_through_ext() {
     );
 }
 
+/// VTI-ACL-053 at the Trust Task level: a context admin whose own entry ends
+/// room A and caps its presentations can grant only within both — a grant or
+/// an update clearing or extending the end time, or clearing or lengthening the
+/// cap, is refused and stores nothing.
+#[tokio::test]
+async fn acl_end_times_and_cap_are_bounded_by_the_granters_own() {
+    let (app, ctx) = TestApp::new().await;
+    let scoped = ctx.login(SEED_SCOPED, "admin", vec!["ctx1".into()]).await;
+    let end = "2030-01-01T00:00:00Z";
+    let end_epoch = chrono::DateTime::parse_from_rfc3339(end)
+        .unwrap()
+        .timestamp() as u64;
+    let mut mine = vti_common::acl::get_acl_entry(ctx.acl_ks(), &scoped.did)
+        .await
+        .unwrap()
+        .unwrap();
+    mine.presentation_rooms = Some(["did:key:zRoomA".to_string()].into());
+    mine.presentation_room_until = [("did:key:zRoomA".to_string(), end_epoch)].into();
+    mine.presentation_lifetime_secs = Some(3_600);
+    vti_common::acl::store_acl_entry(ctx.acl_ks(), &mine)
+        .await
+        .unwrap();
+
+    let subject = "did:key:z6MkBoundedAgent";
+    let grant = |ext: Value| {
+        json!({
+            "entry": {
+                "purposes": {"scope": "any"},
+                "subject": subject,
+                "role": "application",
+                "act": {"scope": "contexts", "contexts": ["ctx1"]},
+                "keys": {"scope": "all"},
+                "capabilities": {"scope": "ceiling"},
+                "ext": ext
+            }
+        })
+    };
+    let room = |until: Option<&str>| match until {
+        None => json!(["did:key:zRoomA"]),
+        Some(t) => json!([{ "roomId": "did:key:zRoomA", "until": t }]),
+    };
+    let cap = "org.openvtc.presentation-lifetime-secs";
+
+    for (what, ext) in [
+        (
+            "no end time",
+            json!({"org.openvtc.rooms": room(None), cap: 3600}),
+        ),
+        (
+            "a later end time",
+            json!({"org.openvtc.rooms": room(Some("2030-01-01T00:00:01Z")), cap: 3600}),
+        ),
+        ("no cap", json!({"org.openvtc.rooms": room(Some(end))})),
+        (
+            "a longer cap",
+            json!({"org.openvtc.rooms": room(Some(end)), cap: 7200}),
+        ),
+    ] {
+        let (status, body) = app
+            .task(
+                &ctx,
+                &scoped,
+                vta_sdk::trust_tasks::TASK_ACL_GRANT_0_3,
+                grant(ext),
+            )
+            .await;
+        assert!(
+            !status.is_success(),
+            "grant with {what} must be refused: {body}"
+        );
+    }
+    let (status, body) = app
+        .task(
+            &ctx,
+            &scoped,
+            vta_sdk::trust_tasks::TASK_ACL_SHOW_0_3,
+            json!({"subject": subject}),
+        )
+        .await;
+    assert!(
+        body["entry"].is_null(),
+        "nothing stored by a refused grant: {status} {body}"
+    );
+
+    // Within both: an earlier end and a shorter cap.
+    let (status, body) = app
+        .task(
+            &ctx,
+            &scoped,
+            vta_sdk::trust_tasks::TASK_ACL_GRANT_0_3,
+            grant(json!({
+                "org.openvtc.rooms": room(Some("2029-01-01T00:00:00Z")),
+                cap: 600
+            })),
+        )
+        .await;
+    assert!(
+        status.is_success(),
+        "grant within the granter's own: {body}"
+    );
+
+    // Updates clearing or extending either are refused.
+    for (what, ext) in [
+        (
+            "clearing the end time",
+            json!({"org.openvtc.rooms": room(None)}),
+        ),
+        (
+            "extending the end time",
+            json!({"org.openvtc.rooms": room(Some("2031-01-01T00:00:00Z"))}),
+        ),
+        ("clearing the room list", json!({"org.openvtc.rooms": null})),
+        ("clearing the cap", json!({cap: null})),
+        ("lengthening the cap", json!({cap: 7200})),
+    ] {
+        let (status, body) = app
+            .task(
+                &ctx,
+                &scoped,
+                vta_sdk::trust_tasks::TASK_ACL_UPDATE_0_3,
+                json!({ "subject": subject, "ext": ext }),
+            )
+            .await;
+        assert!(
+            !status.is_success(),
+            "update {what} must be refused: {body}"
+        );
+    }
+    let (_, body) = app
+        .task(
+            &ctx,
+            &scoped,
+            vta_sdk::trust_tasks::TASK_ACL_SHOW_0_3,
+            json!({"subject": subject}),
+        )
+        .await;
+    assert_eq!(
+        body["entry"]["ext"],
+        json!({
+            "org.openvtc.rooms": [{"roomId": "did:key:zRoomA", "until": "2029-01-01T00:00:00Z"}],
+            cap: 600
+        }),
+        "nothing changed by a refused update: {body}"
+    );
+}
+
 /// The `direction` filter (#822): the same `scope` reads two opposite ways, so
 /// a caller sweeping a subtree to revoke it must be able to ask for the
 /// second.

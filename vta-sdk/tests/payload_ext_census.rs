@@ -61,6 +61,16 @@ use syn::{Fields, Item, ItemStruct, Meta};
 /// prevent.
 const NO_EXT_BY_DESIGN: &[(&str, &str)] = &[
     (
+        "RoomItem",
+        "One item of the `ext[\"org.openvtc.rooms\"]` room list on an ACL entry \
+         (`{ \"roomId\", \"until\" }`, `protocols::acl_management::entry`), not a \
+         Trust Task payload: it already sits inside an `ext` member, so §4.5.1's \
+         slot belongs to the payload around it. It is closed on purpose: a member \
+         this build does not know (a later per-room floor, say) narrows the entry, \
+         and reading past it would widen what the subject may do, so it is refused \
+         with `malformedRequest` rather than ignored.",
+    ),
+    (
         "AutoGrantConfig",
         "The body of the VTC admin REST `PUT /v1/vetting/auto-grant`, not a Trust \
          Task payload. No Trust Task schema names it, so there is no §4.5.1 slot \

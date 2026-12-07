@@ -1065,6 +1065,13 @@ duration from now, `--until 7d`) writes it for every room named.
   with `malformedRequest`; nothing is stored.
 - Replacing the list replaces the end times: a room the new list names as a
   plain id has no end time afterwards.
+- End times are not sticky. They bind the agent, not the people who manage its
+  entry: any administrator whose own entry covers the agent's and has no end
+  time of its own for the room can lift or extend one with `acl/update`, as the
+  subset rule allows (VTI-ACL-053 bounds a writer by its own entry, never by the
+  entry it writes). The same holds for the cap below.
+- A watch (`rooms/keys/watch`) armed while the room was in scope passes no
+  signal on after `until`; the sweep then forgets it.
 
 **A cap on each leaf's lifetime.** `ext["org.openvtc.presentation-lifetime-secs"]`
 on the entry caps every leaf minted for it, in seconds, from 60 up to the VTA's
@@ -1092,6 +1099,11 @@ entry back (`pnm acl get`) to confirm it holds. Reading does not fail safe: an
 SDK (`rooms_from_ext`) or `pnm` from before end times errors on an entry whose
 list holds an object, so update clients that read entries before writing end
 times.
+
+A VTA downgraded to a version from before end times and the cap drops both:
+it reads the stored row without them, so every room on the list is in scope with
+no end and each leaf lives four hours, and the next write of the entry stores
+them no longer. Re-apply them after upgrading again.
 
 ### Purposes: what an agent may use what it opens for
 
