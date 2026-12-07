@@ -286,6 +286,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/room_act.rs",
             "vta-service/src/operations/room_oracle.rs",
             "vta-service/src/operations/witness.rs",
+            "vta-service/src/routes/attestation.rs",
             "vta-service/src/routes/bootstrap.rs",
             "vta-service/src/trust_tasks/contexts.rs",
             "vta-service/src/trust_tasks/cred_vault.rs",
@@ -294,6 +295,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/trust_tasks/health.rs",
             "vta-service/src/trust_tasks/keys.rs",
             "vta-service/src/trust_tasks/room_group.rs",
+            "vta-service/src/trust_tasks/room_list_delivery.rs",
             "vta-service/src/trust_tasks/room_owner.rs",
             "vta-service/src/trust_tasks/room_owner_group.rs",
             "vta-service/src/trust_tasks/room_owner_revoke.rs",
@@ -311,7 +313,13 @@ const REACH: &[(&str, &[&str])] = &[
     ),
     (
         "notifications_ks",
-        &["vta-service/src/operations/notifications.rs"],
+        &[
+            "vta-service/src/operations/calendar.rs",
+            "vta-service/src/operations/findtime.rs",
+            "vta-service/src/operations/invited_events.rs",
+            "vta-service/src/operations/notifications.rs",
+            "vta-service/src/operations/poll_answering.rs",
+        ],
     ),
     (
         "outbox_ks",
@@ -323,6 +331,7 @@ const REACH: &[(&str, &[&str])] = &[
     (
         "passkey_vms_ks",
         &[
+            "vta-service/src/operations/passkey_requirement.rs",
             "vta-service/src/routes/passkey_vms.rs",
             "vta-service/src/trust_tasks/passkey_vms.rs",
         ],
@@ -331,6 +340,7 @@ const REACH: &[(&str, &[&str])] = &[
         "pcs_engine_ks",
         &[
             "vta-service/src/operations/pcs.rs",
+            "vta-service/src/operations/pcs_member.rs",
             "vta-service/src/operations/pcs_trustee.rs",
             "vta-service/src/operations/pcs_voter.rs",
         ],
@@ -592,8 +602,11 @@ fn appstate_keyspace_fields(server: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The `_ks` fields named on a receiver called `state` or `s`.
+/// The `_ks` fields named on a receiver called `state` or `s`, including a field access
+/// rustfmt breaks across lines (`state` then `.x_ks` on the next), which a plain search for
+/// `state.` would miss.
 fn reached(text: &str) -> BTreeSet<String> {
+    let text = &joined_field_access(text);
     let bytes = text.as_bytes();
     let mut out = BTreeSet::new();
     for receiver in ["state.", "s."] {
@@ -616,6 +629,25 @@ fn reached(text: &str) -> BTreeSet<String> {
                 out.insert(ident);
             }
         }
+    }
+    out
+}
+
+/// `text` with the whitespace before every `.` removed, so `state\n    .x_ks` reads as
+/// `state.x_ks`.
+fn joined_field_access(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending = String::new();
+    for c in text.chars() {
+        if c.is_whitespace() {
+            pending.push(c);
+            continue;
+        }
+        if c != '.' {
+            out.push_str(&pending);
+        }
+        pending.clear();
+        out.push(c);
     }
     out
 }
@@ -669,4 +701,14 @@ fn production_part(text: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+/// A field access rustfmt breaks across lines is still a reach: the census once missed eight.
+#[test]
+fn a_field_access_broken_across_lines_is_a_reach() {
+    let text = "let r = state\n        .keys_ks\n        .get(k);\nlet n = s .vault_ks;";
+    let found = reached(text);
+    assert!(found.contains("keys_ks"), "{found:?}");
+    assert!(found.contains("vault_ks"), "{found:?}");
+    assert!(reached("let x = other_state.keys_ks;").is_empty());
 }

@@ -265,7 +265,7 @@ pub async fn passkey_login_finish(
     //     meet the requirement for the subject's role, re-checked now. Told
     //     only to a caller who has just proved possession of the passkey.
     crate::operations::passkey_requirement::passkey_vm_meets_requirement(
-        &state,
+        &crate::operations::passkey_requirement::PasskeyRequirementDeps::of(&state).await,
         &session.did,
         &req.verification_method,
         "signIn",

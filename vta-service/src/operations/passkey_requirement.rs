@@ -32,6 +32,35 @@ use vti_passkey::AttestationRequirement;
 
 use crate::server::AppState;
 
+/// What the passkey requirement check may reach (§5.8.3 of the post-quantum design): the ACL
+/// a subject's role is read from, the enrolled passkey methods and their attestation records,
+/// the attestation trust store and the `[webauthn.require]` settings. Not the rest of the
+/// configuration (which holds the session key) and no other subsystem's records.
+pub struct PasskeyRequirementDeps<'a> {
+    acl_ks: &'a vti_common::store::KeyspaceHandle,
+    #[cfg(feature = "webvh")]
+    webvh_ks: &'a vti_common::store::KeyspaceHandle,
+    #[cfg(feature = "webvh")]
+    passkey_vms_ks: &'a vti_common::store::KeyspaceHandle,
+    attestation_trust: &'a vti_passkey::AttestationTrustStore,
+    require: vta_config::webauthn_require::PasskeyRequirements,
+}
+
+impl<'a> PasskeyRequirementDeps<'a> {
+    /// The check's share of the service's state, with `[webauthn.require]` read now.
+    pub async fn of(state: &'a AppState) -> Self {
+        Self {
+            acl_ks: &state.acl_ks,
+            #[cfg(feature = "webvh")]
+            webvh_ks: &state.webvh_ks,
+            #[cfg(feature = "webvh")]
+            passkey_vms_ks: &state.passkey_vms_ks,
+            attestation_trust: &state.attestation_trust,
+            require: state.config.read().await.webauthn.require.clone(),
+        }
+    }
+}
+
 /// The one message a refused caller is told when the role cannot be read.
 const ROLE_UNREADABLE: &str = "this passkey cannot be used to sign in here";
 
@@ -39,7 +68,7 @@ const ROLE_UNREADABLE: &str = "this passkey cannot be used to sign in here";
 /// when a requirement is configured but `did`'s role cannot be read (fail
 /// closed); `Ok(None)` when nothing is required of it.
 async fn requirement_of(
-    state: &AppState,
+    state: &PasskeyRequirementDeps<'_>,
     require: &vta_config::webauthn_require::PasskeyRequirements,
     did: &str,
     at: &'static str,
@@ -47,7 +76,7 @@ async fn requirement_of(
     if !require.any_required() {
         return Ok(None);
     }
-    let role = match vti_common::acl::check_acl(&state.acl_ks, did).await {
+    let role = match vti_common::acl::check_acl(state.acl_ks, did).await {
         Ok(role) => role,
         Err(e) => {
             warn!(%did, at, error = %e, "passkey refused: the subject's role cannot be read while a passkey attestation requirement is configured");
@@ -67,7 +96,7 @@ fn now() -> u64 {
 /// Whether the method `vm_id`'s record meets every requirement in
 /// `requirements` now. `Err` names the first one it does not meet.
 async fn check_vm(
-    state: &AppState,
+    state: &PasskeyRequirementDeps<'_>,
     floor: vti_passkey::CertificationFloor,
     requirements: &[(Role, AttestationRequirement)],
     vm_id: &str,
@@ -82,7 +111,7 @@ async fn check_vm(
             *requirement,
             floor.level(),
             info.as_ref(),
-            Some(&state.attestation_trust),
+            Some(state.attestation_trust),
             now,
         )
         .map_err(|why| (role.clone(), *requirement, why))?;
@@ -103,7 +132,7 @@ fn absolute(did: &str, vm_url: &str) -> String {
 /// carries the one message a caller is told — the requirement, not which
 /// check failed; the reason is logged here. `at` names the door.
 pub async fn passkey_vm_meets_requirement(
-    state: &AppState,
+    state: &PasskeyRequirementDeps<'_>,
     did: &str,
     vm_url: &str,
     at: &'static str,
@@ -116,17 +145,17 @@ pub async fn passkey_vm_meets_requirement(
 /// stricter of the two. In self step-up `approver == subject`. `Err` carries
 /// the one message a caller is told; the reason is logged here.
 pub async fn approver_passkey_meets_requirement(
-    state: &AppState,
+    state: &PasskeyRequirementDeps<'_>,
     approver: &str,
     subject: &str,
     vm_url: &str,
     at: &'static str,
 ) -> Result<(), String> {
-    let require = state.config.read().await.webauthn.require.clone();
+    let require = &state.require;
     let mut requirements = Vec::new();
-    requirements.extend(requirement_of(state, &require, approver, at).await?);
+    requirements.extend(requirement_of(state, require, approver, at).await?);
     if subject != approver {
-        requirements.extend(requirement_of(state, &require, subject, at).await?);
+        requirements.extend(requirement_of(state, require, subject, at).await?);
     }
     let vm_id = absolute(approver, vm_url);
     match check_vm(state, require.certification_level, &requirements, &vm_id).await {
@@ -152,8 +181,8 @@ pub async fn approver_passkey_meets_requirement(
 /// whose methods all fail is treated as having none (and a warning says
 /// so), so it is offered `didSigned` rather than a gate it cannot pass.
 #[cfg(feature = "webvh")]
-pub async fn has_qualifying_passkey_vm(state: &AppState, did: &str) -> bool {
-    let vms = match crate::operations::passkey_vms::passkey_vms_of(&state.webvh_ks, did).await {
+pub async fn has_qualifying_passkey_vm(state: &PasskeyRequirementDeps<'_>, did: &str) -> bool {
+    let vms = match crate::operations::passkey_vms::passkey_vms_of(state.webvh_ks, did).await {
         Ok(vms) => vms,
         Err(e) => {
             warn!(%did, error = %e, "could not determine passkey enrolment for step-up gating; treating as none");
@@ -163,8 +192,8 @@ pub async fn has_qualifying_passkey_vm(state: &AppState, did: &str) -> bool {
     if vms.is_empty() {
         return false;
     }
-    let require = state.config.read().await.webauthn.require.clone();
-    let requirements: Vec<_> = match requirement_of(state, &require, did, "stepUpGates").await {
+    let require = &state.require;
+    let requirements: Vec<_> = match requirement_of(state, require, did, "stepUpGates").await {
         Ok(r) => r.into_iter().collect(),
         // The role cannot be read: no passkey would be accepted, so offer
         // the gates of a subject without one.
@@ -197,14 +226,17 @@ pub async fn has_qualifying_passkey_vm(state: &AppState, did: &str) -> bool {
 
 /// Without `webvh` no passkey verification method is enrolled here.
 #[cfg(not(feature = "webvh"))]
-pub async fn has_qualifying_passkey_vm(_state: &AppState, _did: &str) -> bool {
+pub async fn has_qualifying_passkey_vm(_state: &PasskeyRequirementDeps<'_>, _did: &str) -> bool {
     false
 }
 
 /// The attestation record kept for `vm_id`, if any. A read error is logged
 /// and treated as no record (which meets no requirement).
 #[cfg(feature = "webvh")]
-async fn recorded(state: &AppState, vm_id: &str) -> Option<vti_passkey::AttestationInfo> {
+async fn recorded(
+    state: &PasskeyRequirementDeps<'_>,
+    vm_id: &str,
+) -> Option<vti_passkey::AttestationInfo> {
     match state
         .passkey_vms_ks
         .get::<vti_passkey::AttestationInfo>(crate::operations::passkey_vms::attestation_key(vm_id))
@@ -221,6 +253,9 @@ async fn recorded(state: &AppState, vm_id: &str) -> Option<vti_passkey::Attestat
 /// Without `webvh` no passkey verification method is enrolled here, so none
 /// has a record.
 #[cfg(not(feature = "webvh"))]
-async fn recorded(_state: &AppState, _vm_id: &str) -> Option<vti_passkey::AttestationInfo> {
+async fn recorded(
+    _state: &PasskeyRequirementDeps<'_>,
+    _vm_id: &str,
+) -> Option<vti_passkey::AttestationInfo> {
     None
 }
