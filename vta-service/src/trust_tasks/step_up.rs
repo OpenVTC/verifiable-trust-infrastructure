@@ -1827,7 +1827,7 @@ mod tests {
     }
 
     /// A signing `Secret` for `sk` with verification-method `id` — the shape
-    /// `load_vta_issuer_secret` hands the production mint path.
+    /// the production mint path signs with (through `load_vta_issuer_signer`).
     fn issuer_secret(sk: &SigningKey, id: &str) -> Secret {
         Secret::generate_ed25519(Some(id), Some(sk.as_bytes()))
     }

@@ -513,7 +513,7 @@ async fn provision_vta_signing_identity(
 
     // Derive a fresh Ed25519 key at a canonical VTA path, convert to
     // did:key, save a keystore record whose id matches the
-    // `{vta_did}#key-0` convention `load_vta_vc_issuance_secret` looks up.
+    // `{vta_did}#key-0` convention `load_vta_vc_issuance_signer` looks up.
     let vta_base_path = "m/26'/1'/0'";
     let root = ExtendedSigningKey::from_seed(&raw_seed).expect("bip-32 root");
     let dp: DerivationPath = vta_base_path.parse().expect("derivation path");

@@ -539,6 +539,31 @@ pub async fn get_key_secret_internal(
     // under the export action, every VC the VTA issued and every webvh publish
     // it authenticated read as a key export, which buried the real exports an
     // incident review is looking for under the VTA's own routine use.
+    record_internal_use(
+        audit,
+        &authority,
+        key_id,
+        channel,
+        record.context_id.as_deref(),
+    )
+    .await;
+
+    Ok(GetKeySecretResultBody {
+        key_id: record.key_id,
+        key_type: record.key_type,
+        public_key_multibase,
+        private_key_multibase,
+    })
+}
+
+/// The `key.internal_use` row and log line for one load under `authority`.
+async fn record_internal_use(
+    audit: &vta_audit::SharedAuditSink,
+    authority: &crate::operations::internal_authority::InternalAuthority,
+    key_id: &str,
+    channel: &str,
+    context_id: Option<&str>,
+) {
     let actor = authority.audit_actor();
     info!(channel, key_id = %key_id, actor = %actor, "key loaded for internal use");
     audit!(
@@ -554,15 +579,155 @@ pub async fn get_key_secret_internal(
         Some(key_id),
         "success",
         Some(channel),
+        context_id,
+    )
+    .await;
+}
+
+/// Where an [`InternalKeySigner`] makes its signatures: the custody door's
+/// [`RecordKey`](vta_keys::custody::RecordKey) for a derived key, the key
+/// engine for an imported one. Neither holds a private key outside custody.
+enum InternalHeld<'a> {
+    Record(Box<vta_keys::custody::RecordKey>),
+    Imported {
+        engine: &'a crate::keys::engine::KeyEngine,
+        imported_ks: &'a KeyspaceHandle,
+        keys_ks: &'a KeyspaceHandle,
+        key_id: String,
+    },
+}
+
+/// One of this VTA's own keys, loaded under an [`InternalAuthority`] to sign
+/// as the VTA — a Data Integrity [`Signer`](affinidi_data_integrity::signer::Signer)
+/// that never hands out the private key. [`get_key_secret_internal`] returns the
+/// secret itself; this is the same door, gates and `key.internal_use` row, for
+/// a caller that only signs.
+///
+/// [`InternalAuthority`]: crate::operations::internal_authority::InternalAuthority
+pub struct InternalKeySigner<'a> {
+    held: InternalHeld<'a>,
+    key_type: KeyType,
+    /// The verification method every proof names.
+    kid: String,
+}
+
+impl std::fmt::Debug for InternalKeySigner<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InternalKeySigner")
+            .field("key_type", &self.key_type)
+            .field("kid", &self.kid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl InternalKeySigner<'_> {
+    /// Name `kid` as the verification method every proof carries.
+    #[must_use]
+    pub fn with_verification_method(mut self, kid: impl Into<String>) -> Self {
+        self.kid = kid.into();
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl affinidi_data_integrity::signer::Signer for InternalKeySigner<'_> {
+    fn key_type(&self) -> affinidi_secrets_resolver::secrets::KeyType {
+        match self.key_type {
+            KeyType::P256 => affinidi_secrets_resolver::secrets::KeyType::P256,
+            _ => affinidi_secrets_resolver::secrets::KeyType::Ed25519,
+        }
+    }
+    fn verification_method(&self) -> &str {
+        &self.kid
+    }
+    async fn sign(
+        &self,
+        data: &[u8],
+    ) -> Result<Vec<u8>, affinidi_data_integrity::DataIntegrityError> {
+        match &self.held {
+            InternalHeld::Record(key) => key.sign_message(data),
+            InternalHeld::Imported {
+                engine,
+                imported_ks,
+                keys_ks,
+                key_id,
+            } => {
+                engine
+                    .sign_with_imported(imported_ks, keys_ks, key_id, &self.key_type, data)
+                    .await
+            }
+        }
+        .map_err(affinidi_data_integrity::DataIntegrityError::signing)
+    }
+}
+
+/// [`get_key_secret_internal`] for a caller that only signs: the same record
+/// checks (active, never an internal key), the same custody door for a derived
+/// key and the same `key.internal_use` row, but the private key stays in
+/// custody — the result signs and cannot be read. Ed25519 and P-256 only.
+#[allow(clippy::too_many_arguments)]
+pub async fn get_key_signer_internal<'a>(
+    keys_ks: &'a KeyspaceHandle,
+    imported_ks: &'a KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    engine: &'a crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    authority: crate::operations::internal_authority::InternalAuthority,
+    key_id: &str,
+    channel: &str,
+) -> Result<InternalKeySigner<'a>, AppError> {
+    let record: KeyRecord = keys_ks
+        .get(keys::store_key(key_id))
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("key {key_id} not found")))?;
+    if record.status != KeyStatus::Active {
+        return Err(AppError::Forbidden(format!(
+            "key `{key_id}` is not active and is not loaded for use"
+        )));
+    }
+    if !matches!(record.key_type, KeyType::Ed25519 | KeyType::P256) {
+        return Err(AppError::Validation(format!(
+            "key `{key_id}` is {:?}; only an Ed25519 or P-256 key signs here",
+            record.key_type
+        )));
+    }
+    let held = match record.origin {
+        KeyOrigin::Internal => {
+            return Err(AppError::Forbidden(format!(
+                "key `{key_id}` is an internal key and is never exported"
+            )));
+        }
+        KeyOrigin::Imported => InternalHeld::Imported {
+            engine,
+            imported_ks,
+            keys_ks,
+            key_id: key_id.to_string(),
+        },
+        KeyOrigin::Derived => InternalHeld::Record(Box::new(
+            crate::operations::key_custody::derive_record_key(
+                contexts_ks,
+                keys_ks,
+                engine,
+                audit,
+                &authority.audit_actor(),
+                &record,
+                channel,
+            )
+            .await?,
+        )),
+    };
+    record_internal_use(
+        audit,
+        &authority,
+        key_id,
+        channel,
         record.context_id.as_deref(),
     )
     .await;
-
-    Ok(GetKeySecretResultBody {
-        key_id: record.key_id,
+    Ok(InternalKeySigner {
+        held,
         key_type: record.key_type,
-        public_key_multibase,
-        private_key_multibase,
+        kid: key_id.to_string(),
     })
 }
 
@@ -1106,6 +1271,110 @@ mod tests {
             matches!(&err, AppError::Internal(m) if m.contains("VTI-VTA-003")),
             "{err:?}"
         );
+    }
+
+    /// The custody signer signs as the key does: Ed25519 is deterministic, so
+    /// its signature equals the one the key's own secret makes, and the load is
+    /// a `key.internal_use` row like the secret's.
+    #[tokio::test]
+    async fn the_internal_signer_signs_as_the_key_and_records_internal_use() {
+        use affinidi_data_integrity::signer::Signer as _;
+        let h = TestHarness::new().await;
+        mint_derived(&h, "k-issuer").await;
+        let sink = recording_sink(false);
+        let audit: vta_audit::SharedAuditSink = sink.clone();
+        let signer = get_key_signer_internal(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.contexts_ks,
+            &h.engine,
+            &audit,
+            crate::operations::internal_authority::InternalAuthority::new("test"),
+            "k-issuer",
+            "test",
+        )
+        .await
+        .expect("internal signer")
+        .with_verification_method("did:example:vta#key-0");
+        assert_eq!(signer.verification_method(), "did:example:vta#key-0");
+        assert!(
+            sink.rows
+                .lock()
+                .await
+                .iter()
+                .any(|r| r.action == "key.internal_use"),
+            "the load is recorded"
+        );
+
+        let message = b"a credential's signing input";
+        let by_signer = signer.sign(message).await.expect("sign");
+        let secret = get_key_secret_internal(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.contexts_ks,
+            &h.engine,
+            &h.audit,
+            crate::operations::internal_authority::InternalAuthority::new("test"),
+            "k-issuer",
+            "test",
+        )
+        .await
+        .expect("internal load");
+        let seed: [u8; 32] =
+            vta_sdk::did_key::decode_private_key_multibase(&secret.private_key_multibase)
+                .expect("an Ed25519 seed");
+        let by_secret = vta_signing::SigningSecret::ed25519_from_slice(&seed)
+            .expect("Ed25519")
+            .sign_message(message);
+        assert_eq!(by_signer, by_secret);
+    }
+
+    /// A revoked key gives no signer, as it gives no secret.
+    #[tokio::test]
+    async fn a_revoked_key_gives_no_internal_signer() {
+        let h = TestHarness::new().await;
+        let mut record = mint_derived(&h, "k-gone").await;
+        record.status = KeyStatus::Revoked;
+        h.keys_ks
+            .insert(keys::store_key("k-gone"), &record)
+            .await
+            .unwrap();
+        let err = get_key_signer_internal(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.contexts_ks,
+            &h.engine,
+            &h.audit,
+            crate::operations::internal_authority::InternalAuthority::new("test"),
+            "k-gone",
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, AppError::Forbidden(m) if m.contains("not active")),
+            "{err:?}"
+        );
+    }
+
+    /// An internal key is never loaded for use, signer or secret.
+    #[tokio::test]
+    async fn an_internal_key_gives_no_internal_signer() {
+        let h = TestHarness::new().await;
+        mint_internal(&h, "k-internal-sig").await;
+        let err = get_key_signer_internal(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.contexts_ks,
+            &h.engine,
+            &h.audit,
+            crate::operations::internal_authority::InternalAuthority::new("test"),
+            "k-internal-sig",
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(&err, AppError::Forbidden(_)), "{err:?}");
     }
 
     /// The VTA's own use of a key is recorded as `key.internal_use`, never as

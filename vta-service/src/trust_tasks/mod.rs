@@ -1036,7 +1036,7 @@ fn logs_receipt(type_uri: &str) -> bool {
 /// producers not signing and consumers not checking is a mutually consistent
 /// silence.
 ///
-/// # Why the resident secret and not `load_vta_issuer_secret`
+/// # Why the resident secret and not the audited internal door
 ///
 /// That helper reads the keystore, derives, and **writes an audit entry per
 /// access**. Signing every response through it would turn the record of "the
