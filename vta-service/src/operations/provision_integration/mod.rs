@@ -1207,7 +1207,13 @@ async fn register_admin(
         // its row already exists is a retry or an operator-driven refresh:
         // carry on without bumping the row. Only here — a hand-off that lost a
         // race is not a retry, and its successor was never written.
-        Err(AppError::Conflict(_)) => {
+        // A conflict is a reuse only when the row is there: the create also
+        // answers `Conflict` when the caller's own entry changed under it, and
+        // then nothing was written for `admin_did`.
+        Err(AppError::Conflict(reason)) => {
+            if get_acl_entry(&state.acl_ks, admin_did).await?.is_none() {
+                return Err(AppError::Conflict(reason));
+            }
             info!(
                 admin_did = %admin_did,
                 context = %context,

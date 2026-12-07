@@ -2,7 +2,10 @@ use std::path::PathBuf;
 
 use dialoguer::{Confirm, Select};
 
-use crate::acl::{AclEntry, Role, get_acl_entry, store_acl_entry};
+use crate::acl::{
+    AclEntry, Role, create_acl_entry_if_absent, get_acl_entry_with_bytes,
+    replace_acl_entry_if_unchanged,
+};
 use crate::cli_store::CliStore;
 use crate::config::AppConfig;
 
@@ -38,8 +41,10 @@ pub async fn run_import_did(args: ImportDidArgs) -> Result<(), Box<dyn std::erro
         }
     };
 
-    // Check for existing entry
-    if let Some(existing) = get_acl_entry(&acl_ks, &args.did).await? {
+    // Check for existing entry. Its bytes are kept so the write below replaces
+    // only the entry the operator was shown and agreed to overwrite.
+    let existing = get_acl_entry_with_bytes(&acl_ks, &args.did).await?;
+    if let Some((existing, _)) = &existing {
         eprintln!(
             "ACL entry already exists for {} (role: {})",
             args.did, existing.role
@@ -58,7 +63,23 @@ pub async fn run_import_did(args: ImportDidArgs) -> Result<(), Box<dyn std::erro
         .with_label(args.label.clone())
         .with_contexts(args.context.clone());
 
-    store_acl_entry(&acl_ks, &entry).await?;
+    // One conditional write: a create only while the DID still has no entry,
+    // an overwrite only while the entry is still the one shown above. An entry
+    // written or changed meanwhile (by the running service, say) is kept.
+    let written = match existing {
+        None => create_acl_entry_if_absent(&acl_ks, &entry, None)
+            .await?
+            .is_ok(),
+        Some((_, bytes)) => replace_acl_entry_if_unchanged(&acl_ks, bytes, &entry, None).await?,
+    };
+    if !written {
+        return Err(format!(
+            "the ACL entry for {} changed while this import ran; nothing was written — run \
+             the command again to see it as it is now",
+            args.did
+        )
+        .into());
+    }
     cs.persist().await?;
 
     // Print summary

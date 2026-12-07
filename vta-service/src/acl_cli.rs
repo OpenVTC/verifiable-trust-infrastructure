@@ -1,6 +1,6 @@
 use crate::acl::{
     AclEntry, ApproveScope, ContextDirection, Role, acl_entry_matches_context, delete_acl_entry,
-    get_acl_entry, list_acl_entries, store_acl_entry,
+    get_acl_entry, list_acl_entries,
 };
 use crate::cli_store::CliStore;
 use crate::config::AppConfig;
@@ -88,7 +88,18 @@ pub async fn run_acl_create(
         .with_approve_scope(approve_scope)
         .with_capabilities(capabilities);
 
-    store_acl_entry(&acl_ks, &entry).await?;
+    // The check above is for the friendly message; this write is what holds:
+    // it lands only while the DID still has no entry, so an entry written
+    // meanwhile (by the running service, say) is never replaced.
+    if vti_common::acl::create_acl_entry_if_absent(&acl_ks, &entry, None)
+        .await?
+        .is_err()
+    {
+        return Err(format!(
+            "an ACL entry already exists for {did} — use 'vta acl update' to change it"
+        )
+        .into());
+    }
     cs.audit_or_undo("acl.create", &did, None, || delete_acl_entry(&acl_ks, &did))
         .await?;
     cs.persist().await?;

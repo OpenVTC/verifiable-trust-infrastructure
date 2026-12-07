@@ -1621,8 +1621,11 @@ where
 /// Unconditional write — no check of what is stored. Never use it to write
 /// back an entry that was read and changed: that is [`modify_acl_entry`] (or
 /// [`replace_acl_entry_if_unchanged`]), so a change made meanwhile is not
-/// overwritten. This raw store is for writing a new entry whole (admin
-/// import, initial seed, bootstrap).
+/// overwritten. Nor use it to create an entry for a DID that should not have
+/// one yet: that is [`create_acl_entry_if_absent`], so an entry written
+/// between the absence check and the write is refused rather than replaced.
+/// This raw store is for a writer that owns the row outright (a restore, a
+/// first-boot seed retried after a torn write, test fixtures).
 pub async fn store_acl_entry(acl: &KeyspaceHandle, entry: &AclEntry) -> Result<(), AppError> {
     // A batch rather than a plain insert, so it is ordered against
     // `update_acl_entry_versioned`'s conditional write: a plain insert could
@@ -3045,6 +3048,142 @@ mod tests {
             serde_json::to_vec(&stored).unwrap(),
             "what is returned is what is stored"
         );
+    }
+
+    /// A create for a DID with no entry writes the entry as given.
+    #[tokio::test]
+    async fn create_if_absent_writes_a_new_entry() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let entry = sample_entry("did:key:zFresh", Role::Admin).with_contexts(vec!["a".into()]);
+        assert_eq!(
+            create_acl_entry_if_absent(&ks, &entry, None).await.unwrap(),
+            Ok(())
+        );
+        let row = get_acl_entry(&ks, "did:key:zFresh").await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_vec(&row).unwrap(),
+            serde_json::to_vec(&entry).unwrap()
+        );
+    }
+
+    /// Of concurrent creates for one DID exactly one lands, and the entry it
+    /// wrote is the one that stays: no later create replaces it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_creates_of_one_did_keep_the_first_writer() {
+        for round in 0..20 {
+            let (store, _dir) = temp_store();
+            let ks = store.keyspace("acl").unwrap();
+            let did = "did:key:zCreateRace";
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+            let tasks: Vec<_> = (0..8)
+                .map(|i| {
+                    let ks = ks.clone();
+                    let barrier = barrier.clone();
+                    // Writers differ in what they would store: an unrestricted
+                    // admin, or a context-scoped reader.
+                    let entry = if i % 2 == 0 {
+                        sample_entry(did, Role::Admin).with_label(Some(format!("w{i}")))
+                    } else {
+                        sample_entry(did, Role::Reader)
+                            .with_contexts(vec![format!("ctx-{i}")])
+                            .with_label(Some(format!("w{i}")))
+                    };
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        let out = create_acl_entry_if_absent(&ks, &entry, None).await.unwrap();
+                        (entry, out)
+                    })
+                })
+                .collect();
+            let mut winners = Vec::new();
+            for t in tasks {
+                match t.await.unwrap() {
+                    (entry, Ok(())) => winners.push(entry),
+                    (_, Err(refused)) => assert_eq!(refused, CreateRefused::Exists),
+                }
+            }
+            assert_eq!(winners.len(), 1, "round {round}: exactly one create lands");
+            let row = get_acl_entry(&ks, did).await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_vec(&row).unwrap(),
+                serde_json::to_vec(&winners[0]).unwrap(),
+                "round {round}: the stored entry is the one the winning create wrote"
+            );
+        }
+    }
+
+    /// A create racing an update of an existing entry is refused and writes
+    /// nothing; the update lands on the entry as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn a_create_racing_an_update_never_replaces_the_entry() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let did = "did:key:zCreateVsUpdate";
+        let first = sample_entry(did, Role::Admin).with_label(Some("first".into()));
+        assert_eq!(
+            create_acl_entry_if_absent(&ks, &first, None).await.unwrap(),
+            Ok(())
+        );
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(7));
+        let creates: Vec<_> = (0..6)
+            .map(|i| {
+                let ks = ks.clone();
+                let barrier = barrier.clone();
+                let entry = sample_entry(did, Role::Reader).with_contexts(vec![format!("c{i}")]);
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    create_acl_entry_if_absent(&ks, &entry, None).await.unwrap()
+                })
+            })
+            .collect();
+        barrier.wait().await;
+        modify_acl_entry(&ks, did, |e| {
+            e.allowed_contexts = vec!["kept".into()];
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        for t in creates {
+            assert_eq!(t.await.unwrap(), Err(CreateRefused::Exists));
+        }
+        let row = get_acl_entry(&ks, did).await.unwrap().unwrap();
+        assert_eq!(row.role, Role::Admin, "no create replaced the entry");
+        assert_eq!(row.label.as_deref(), Some("first"));
+        assert_eq!(row.allowed_contexts, vec!["kept".to_string()]);
+    }
+
+    /// A create landing inside an update's read-modify-write window is refused
+    /// too, and the update's re-check sees the entry it was changing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_create_inside_an_update_window_is_refused() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let did = "did:key:zCreateInWindow";
+        store_acl_entry(&ks, &sample_entry(did, Role::Admin))
+            .await
+            .unwrap();
+        let mut refused = None;
+        modify_acl_entry(&ks, did, |e| {
+            if refused.is_none() {
+                refused = Some(interleave(async {
+                    let other = sample_entry(did, Role::Reader).with_contexts(vec!["x".into()]);
+                    create_acl_entry_if_absent(&ks, &other, None).await.unwrap()
+                }));
+            }
+            e.label = Some("updated".into());
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(refused, Some(Err(CreateRefused::Exists)));
+        let row = get_acl_entry(&ks, did).await.unwrap().unwrap();
+        assert_eq!(row.role, Role::Admin);
+        assert!(row.allowed_contexts.is_empty());
+        assert_eq!(row.label.as_deref(), Some("updated"));
     }
 
     /// Concurrent read-modify-writes of one entry, each changing something of

@@ -2681,7 +2681,15 @@ async fn seed_initial_admin(
     }
 
     let entry = acl::AclEntry::new(did, acl::Role::Admin, "cli:setup-from-file").with_label(label);
-    acl::store_acl_entry(&acl_ks, &entry).await?;
+    if acl::create_acl_entry_if_absent(&acl_ks, &entry, None)
+        .await?
+        .is_err()
+    {
+        return Err(format!(
+            "an ACL entry already exists for {did}; refusing to replace it during setup"
+        )
+        .into());
+    }
     let _seal_record = seal::seal(&acl_ks, did).await?;
     store.persist().await?;
     Ok(())
@@ -2734,7 +2742,16 @@ async fn seed_staff(
         let entry = acl::AclEntry::new(&s.did, role, "cli:setup-from-file")
             .with_contexts(vec![s.context.clone()])
             .with_label(s.label.clone());
-        acl::store_acl_entry(&acl_ks, &entry).await?;
+        if acl::create_acl_entry_if_absent(&acl_ks, &entry, None)
+            .await?
+            .is_err()
+        {
+            return Err(format!(
+                "an ACL entry already exists for {}; refusing to replace it during setup",
+                s.did
+            )
+            .into());
+        }
     }
     store.persist().await?;
     Ok(())
@@ -2821,6 +2838,58 @@ mod tests {
         assert_eq!(e.role, crate::acl::Role::Application);
         assert_eq!(e.allowed_contexts, vec!["sales".to_string()]);
         assert!(!e.allowed_contexts.is_empty(), "staff must be scoped");
+    }
+
+    /// Seeding never replaces an entry already stored for the DID: the seed is
+    /// refused and the existing entry is left exactly as it was.
+    #[tokio::test]
+    async fn seeding_refuses_to_replace_an_existing_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            Store::open(&StoreConfig {
+                data_dir: dir.path().to_path_buf(),
+            })
+            .unwrap()
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS)
+        };
+        let existing = crate::acl::AclEntry::new("did:key:z6MkTaken", crate::acl::Role::Admin, "x")
+            .with_contexts(vec!["ops".into()]);
+        {
+            let store = open();
+            let acl_ks = store.keyspace(crate::keyspaces::ACL).unwrap();
+            crate::acl::store_acl_entry(&acl_ks, &existing)
+                .await
+                .unwrap();
+            store.persist().await.unwrap();
+        }
+
+        let staff = vec![StaffProvision {
+            did: "did:key:z6MkTaken".into(),
+            context: "sales".into(),
+            label: None,
+            role: Some("reader".into()),
+            context_policy: None,
+        }];
+        let err = seed_staff(dir.path(), &staff, None, &super::SilentUi)
+            .await
+            .expect_err("an existing entry is not replaced");
+        assert!(err.to_string().contains("already exists"), "{err}");
+        let err = seed_initial_admin(dir.path(), "did:key:z6MkTaken", None, None)
+            .await
+            .expect_err("an existing entry is not replaced");
+        assert!(err.to_string().contains("already exists"), "{err}");
+
+        let store = open();
+        let acl_ks = store.keyspace(crate::keyspaces::ACL).unwrap();
+        let row = crate::acl::get_acl_entry(&acl_ks, "did:key:z6MkTaken")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&row).unwrap(),
+            serde_json::to_vec(&existing).unwrap()
+        );
+        assert!(crate::seal::get_seal(&acl_ks).await.unwrap().is_none());
     }
 
     #[test]

@@ -9,7 +9,7 @@ use url::Url;
 use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
 use vta_sdk::protocols::did_management::create::WebvhPathMode;
 
-use crate::acl::{AclEntry, Role, store_acl_entry};
+use crate::acl::{AclEntry, Role};
 use crate::config::AppConfig;
 use crate::keys::seed_store::create_seed_store;
 use crate::operations;
@@ -205,13 +205,24 @@ pub async fn run_create_did_webvh(
     // Optionally grant the new DID admin in the target context. Mirrors
     // `create-did-key --admin` (`vta-service/src/did_key.rs`): same
     // `AclEntry::new(..).with_label(..).with_contexts(..)` +
-    // `store_acl_entry` call, scoped to the target context.
+    // `create_acl_entry_if_absent` call, scoped to the target context.
     if args.admin {
         let acl_ks = store.keyspace(crate::keyspaces::ACL)?;
         let entry = AclEntry::new(final_did.clone(), Role::Admin, "cli:create-did-webvh")
             .with_label(args.label.clone())
             .with_contexts(vec![args.context.clone()]);
-        store_acl_entry(&acl_ks, &entry).await?;
+        // Only while the DID has no entry: one written meanwhile is kept, not
+        // replaced by this one.
+        if vti_common::acl::create_acl_entry_if_absent(&acl_ks, &entry, None)
+            .await?
+            .is_err()
+        {
+            return Err(format!(
+                "an ACL entry already exists for {final_did}; nothing was written — use \
+                 `vta acl update` to change it"
+            )
+            .into());
+        }
         eprintln!(
             "ACL entry created: {final_did} (admin, context: {})",
             args.context

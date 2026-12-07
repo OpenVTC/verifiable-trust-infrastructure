@@ -2959,7 +2959,18 @@ async fn run_bootstrap_admin(
     // Empty contexts = super admin
     let entry =
         acl::AclEntry::new(did.clone(), acl::Role::Admin, "cli:bootstrap-admin").with_label(label);
-    acl::store_acl_entry(&acl_ks, &entry).await?;
+    // Only while the DID has no entry: an existing entry is never silently
+    // replaced (losing its contexts or roles) by this one.
+    if acl::create_acl_entry_if_absent(&acl_ks, &entry, None)
+        .await?
+        .is_err()
+    {
+        return Err(format!(
+            "an ACL entry already exists for {did}; nothing was written and the VTA was not \
+             sealed — use `vta acl update` to change it, or bootstrap a different DID"
+        )
+        .into());
+    }
 
     // Seal the VTA
     let seal_record = seal::seal(&acl_ks, &did).await?;
