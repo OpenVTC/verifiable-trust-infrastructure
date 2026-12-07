@@ -1496,10 +1496,13 @@ async fn purge_context_resources(
         crate::acl::delete_acl_entry(ks.acl, did).await?;
     }
     for did in &preview.acl_entries_updated {
-        if let Some(mut entry) = crate::acl::get_acl_entry(ks.acl, did).await? {
+        // Removes this context and nothing else, on the entry as it stands
+        // when the write lands: a change made to the entry meanwhile is kept.
+        vti_common::acl::modify_acl_entry(ks.acl, did, |entry| {
             entry.allowed_contexts.retain(|c| c != context_id);
-            crate::acl::store_acl_entry(ks.acl, &entry).await?;
-        }
+            Ok(())
+        })
+        .await?;
     }
     crate::did_templates::delete_all_context_templates(ks.did_templates, context_id).await?;
 

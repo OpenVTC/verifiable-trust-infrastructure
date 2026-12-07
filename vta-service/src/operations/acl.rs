@@ -10,8 +10,8 @@ use vta_sdk::protocols::acl_management::{
 use crate::acl::{
     AclEntry, ApproveScope, Capability, PurposeScope, Role, capabilities_beyond_role,
     delete_acl_entry, effective_capabilities, get_acl_entry, is_acl_entry_auditable,
-    is_acl_entry_visible, store_acl_entry, update_acl_entry_versioned, validate_acl_modification,
-    validate_additive_capability_grant, validate_approve_scope_grant, validate_role_assignment,
+    is_acl_entry_visible, validate_acl_modification, validate_additive_capability_grant,
+    validate_approve_scope_grant, validate_role_assignment,
 };
 use crate::auth::AuthClaims;
 use crate::auth::session::now_epoch;
@@ -20,6 +20,7 @@ use crate::error::AppError;
 use crate::store::KeyspaceHandle;
 use vti_common::auth::step_up::StepUpMode;
 
+#[derive(Clone)]
 pub struct UpdateAclParams {
     pub role: Option<Role>,
     pub label: Option<String>,
@@ -1293,182 +1294,201 @@ async fn update_acl(
     auth.require_admin()?;
     refuse_self_modification(auth, did, "update")?;
 
-    let mut entry = get_acl_entry(acl_ks, did)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {did}")))?;
+    // The patch is applied to the entry as read and written only while the row
+    // is still those bytes. When another writer (a device heartbeat, another
+    // administrator) lands in between, the entry is read again and the whole
+    // patch — its checks included — is judged and applied again on the fresh
+    // row. A plain store wrote the patched entry back over whatever had landed,
+    // and a stale writer could equally put back what this update narrowed.
+    let mut attempts = 0;
+    let (entry, purposes_narrowed) = loop {
+        attempts += 1;
+        let params = params.clone();
+        let (mut entry, expected) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, did)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {did}")))?;
 
-    if !is_acl_entry_visible(auth, &entry) {
-        return Err(not_manageable(auth, &entry, did, "update"));
-    }
-    if !caller_covers_entry(auth, &entry) {
-        return Err(not_covered(did, "update"));
-    }
-    let me = caller_entry(acl_ks, auth).await?;
-
-    if let Some(ref role) = params.role {
-        validate_role_assignment(auth, role)?;
-        entry.role = role.clone();
-    }
-    if let Some(label) = params.label {
-        // Empty clears (`acl/update/0.3` `label: null`).
-        entry.label = (!label.is_empty()).then_some(label);
-    }
-    if let Some(capabilities) = params.capabilities {
-        // Checked against the *post-patch* role, so narrowing and a role change
-        // in one request are judged against the role the entry ends up with —
-        // not the one it happened to start from.
-        let beyond = capabilities_beyond_role(&entry.role, &capabilities);
-        if !beyond.is_empty() {
-            // Refused rather than intersected. Silently dropping what the role
-            // cannot carry would store a narrower grant than the operator asked
-            // for and report success, and they would only find out by reading
-            // the entry back.
-            return Err(AppError::Validation(format!(
-                "role {} does not carry {beyond:?}; an entry's capabilities can only \
-                 narrow what its role allows, never widen it",
-                entry.role
-            )));
+        if !is_acl_entry_visible(auth, &entry) {
+            return Err(not_manageable(auth, &entry, did, "update"));
         }
-        // Same gate as the create path, and needed independently: an update is
-        // the other way an entry could acquire holder authority.
-        validate_additive_capability_grant(auth, &capabilities)?;
-        entry.capabilities = capabilities;
-    }
-    if let Some(approver) = params.step_up_approver {
-        // Empty clears (`acl/update/0.3` `stepUp.approver: null`).
-        entry.step_up_approver = (!approver.is_empty()).then_some(approver);
-    }
-    if let Some(require) = params.step_up_require {
-        // Empty string clears the override; otherwise parse + validate.
-        entry.step_up_require = if require.trim().is_empty() {
-            None
-        } else {
-            parse_step_up_require(Some(&require))?
-        };
-    }
-    if let Some(allowed_contexts) = params.allowed_contexts {
-        // Validate the *symmetric difference* of (old, new), not just
-        // the new set. A ctx-A-admin updating an entry whose existing
-        // `allowed_contexts` is `[ctx-A, ctx-B]` would otherwise be
-        // allowed to PATCH it down to `[ctx-A]` — silently evicting
-        // the target from ctx-B, which the caller has no admin over.
-        // Validating only the new set treats removal as a free
-        // operation; symmetric difference forces every context being
-        // added *or* removed to be in caller scope. Super admins
-        // short-circuit inside `validate_acl_modification`, so they
-        // remain unaffected.
-        let changes = symmetric_difference_contexts(&entry.allowed_contexts, &allowed_contexts);
-        if !changes.is_empty() {
-            // Validate the *changes* against caller scope. The
-            // empty-target carve-out in `validate_acl_modification`
-            // (which forbids non-super-admins from creating
-            // unrestricted entries) doesn't apply here — we're
-            // validating a delta, not a final shape — so call
-            // `require_context` directly per changed context.
-            if !auth.is_super_admin() {
-                for ctx in &changes {
-                    auth.require_context(ctx)?;
+        if !caller_covers_entry(auth, &entry) {
+            return Err(not_covered(did, "update"));
+        }
+        let me = caller_entry(acl_ks, auth).await?;
+
+        if let Some(ref role) = params.role {
+            validate_role_assignment(auth, role)?;
+            entry.role = role.clone();
+        }
+        if let Some(label) = params.label {
+            // Empty clears (`acl/update/0.3` `label: null`).
+            entry.label = (!label.is_empty()).then_some(label);
+        }
+        if let Some(capabilities) = params.capabilities {
+            // Checked against the *post-patch* role, so narrowing and a role change
+            // in one request are judged against the role the entry ends up with —
+            // not the one it happened to start from.
+            let beyond = capabilities_beyond_role(&entry.role, &capabilities);
+            if !beyond.is_empty() {
+                // Refused rather than intersected. Silently dropping what the role
+                // cannot carry would store a narrower grant than the operator asked
+                // for and report success, and they would only find out by reading
+                // the entry back.
+                return Err(AppError::Validation(format!(
+                    "role {} does not carry {beyond:?}; an entry's capabilities can only \
+                 narrow what its role allows, never widen it",
+                    entry.role
+                )));
+            }
+            // Same gate as the create path, and needed independently: an update is
+            // the other way an entry could acquire holder authority.
+            validate_additive_capability_grant(auth, &capabilities)?;
+            entry.capabilities = capabilities;
+        }
+        if let Some(approver) = params.step_up_approver {
+            // Empty clears (`acl/update/0.3` `stepUp.approver: null`).
+            entry.step_up_approver = (!approver.is_empty()).then_some(approver);
+        }
+        if let Some(require) = params.step_up_require {
+            // Empty string clears the override; otherwise parse + validate.
+            entry.step_up_require = if require.trim().is_empty() {
+                None
+            } else {
+                parse_step_up_require(Some(&require))?
+            };
+        }
+        if let Some(allowed_contexts) = params.allowed_contexts {
+            // Validate the *symmetric difference* of (old, new), not just
+            // the new set. A ctx-A-admin updating an entry whose existing
+            // `allowed_contexts` is `[ctx-A, ctx-B]` would otherwise be
+            // allowed to PATCH it down to `[ctx-A]` — silently evicting
+            // the target from ctx-B, which the caller has no admin over.
+            // Validating only the new set treats removal as a free
+            // operation; symmetric difference forces every context being
+            // added *or* removed to be in caller scope. Super admins
+            // short-circuit inside `validate_acl_modification`, so they
+            // remain unaffected.
+            let changes = symmetric_difference_contexts(&entry.allowed_contexts, &allowed_contexts);
+            if !changes.is_empty() {
+                // Validate the *changes* against caller scope. The
+                // empty-target carve-out in `validate_acl_modification`
+                // (which forbids non-super-admins from creating
+                // unrestricted entries) doesn't apply here — we're
+                // validating a delta, not a final shape — so call
+                // `require_context` directly per changed context.
+                if !auth.is_super_admin() {
+                    for ctx in &changes {
+                        auth.require_context(ctx)?;
+                    }
                 }
             }
+            // Also keep the full-shape check so the *resulting* entry is one
+            // the caller could have created directly: `entry.role` is the
+            // post-patch role, so an admin+empty result stays super-admin-only
+            // while a non-admin+empty (acts-nowhere) result is allowed — the same
+            // rule as create.
+            validate_acl_modification(auth, &entry.role, &allowed_contexts)?;
+            // Validate only the *added* contexts. Removals are fine
+            // (they only narrow scope); pre-existing contexts were
+            // already validated at their original insertion point and
+            // re-checking them would cause spurious failures if the
+            // contexts keyspace evolved underneath in some other path.
+            let old_set: std::collections::HashSet<&str> =
+                entry.allowed_contexts.iter().map(String::as_str).collect();
+            let added: Vec<String> = allowed_contexts
+                .iter()
+                .filter(|c| !old_set.contains(c.as_str()))
+                .cloned()
+                .collect();
+            require_contexts_exist(contexts_ks, &added).await?;
+            entry.allowed_contexts = allowed_contexts;
         }
-        // Also keep the full-shape check so the *resulting* entry is one
-        // the caller could have created directly: `entry.role` is the
-        // post-patch role, so an admin+empty result stays super-admin-only
-        // while a non-admin+empty (acts-nowhere) result is allowed — the same
-        // rule as create.
-        validate_acl_modification(auth, &entry.role, &allowed_contexts)?;
-        // Validate only the *added* contexts. Removals are fine
-        // (they only narrow scope); pre-existing contexts were
-        // already validated at their original insertion point and
-        // re-checking them would cause spurious failures if the
-        // contexts keyspace evolved underneath in some other path.
-        let old_set: std::collections::HashSet<&str> =
-            entry.allowed_contexts.iter().map(String::as_str).collect();
-        let added: Vec<String> = allowed_contexts
-            .iter()
-            .filter(|c| !old_set.contains(c.as_str()))
-            .cloned()
-            .collect();
-        require_contexts_exist(contexts_ks, &added).await?;
-        entry.allowed_contexts = allowed_contexts;
-    }
 
-    if let Some(replacement) = params.allowed_keys {
-        // Replacement, not merge, per `acl/update/0.1`: the stored filter
-        // becomes exactly this value. `Some(None)` clears it (privilege
-        // increase — admin-gated like everything on this path); `Some(∅)`
-        // is "no keys at all", never a wildcard. A narrowing replacement is
-        // a privilege reduction, and it binds without any session revocation
-        // because `sign_payload` gate 4 reads this row live on every sign
-        // request — the narrowed set applies to the subject's next call even
-        // while its access token stays valid.
-        validate_allowed_keys(replacement.as_ref())?;
-        entry.allowed_keys = replacement;
-    }
-
-    if let Some(replacement) = params.presentation_rooms {
-        // Replacement, as for the key filter. `Some(None)` clears it (every room
-        // again); `Some(∅)` is no room at all, never a wildcard.
-        validate_room_until(replacement.as_ref(), &params.presentation_room_until)?;
-        entry.presentation_rooms = replacement;
-        entry.presentation_room_until = params.presentation_room_until;
-    }
-
-    if let Some(cap) = params.presentation_lifetime_secs {
-        validate_presentation_lifetime(cap)?;
-        entry.presentation_lifetime_secs = cap;
-    }
-
-    if let Some(scope) = params.approve_scope {
-        // The same grant check `create` applies, unchanged: `All` stays
-        // super-admin-only and a scoped grant still requires the caller to hold
-        // each context. Nothing about reaching this by update rather than by
-        // create relaxes who may confer what.
-        validate_approve_scope_grant(auth, &scope)?;
-        // Contexts named in an approve scope must exist, as on create — a scope
-        // naming a context that was never provisioned confers nothing and reads
-        // as though it does.
-        if let ApproveScope::Contexts(ref cs) = scope {
-            require_contexts_exist(contexts_ks, cs).await?;
+        if let Some(replacement) = params.allowed_keys {
+            // Replacement, not merge, per `acl/update/0.1`: the stored filter
+            // becomes exactly this value. `Some(None)` clears it (privilege
+            // increase — admin-gated like everything on this path); `Some(∅)`
+            // is "no keys at all", never a wildcard. A narrowing replacement is
+            // a privilege reduction, and it binds without any session revocation
+            // because `sign_payload` gate 4 reads this row live on every sign
+            // request — the narrowed set applies to the subject's next call even
+            // while its access token stays valid.
+            validate_allowed_keys(replacement.as_ref())?;
+            entry.allowed_keys = replacement;
         }
-        entry.approve_scope = scope;
-    }
 
-    if let Some(expires_at) = params.expires_at {
-        entry.expires_at = Some(expires_at);
-    } else if params.clear_expiry {
-        entry.expires_at = None;
-    }
-
-    // A purposes replacement is bounded by the caller's own (VTI-ACL-107); an
-    // amendment that leaves them alone is not judged on them. A narrowing is
-    // a privilege reduction, recorded as one below.
-    let mut purposes_narrowed = None;
-    if let Some(purposes) = params.purposes {
-        purposes
-            .validate()
-            .map_err(|e| AppError::Validation(e.to_string()))?;
-        validate_purposes_within_caller(&me, &purposes)?;
-        if purposes.is_within(&entry.purposes) && purposes != entry.purposes {
-            purposes_narrowed = Some(format!(
-                "purposes narrowed from {} to {purposes}",
-                entry.purposes
-            ));
+        if let Some(replacement) = params.presentation_rooms {
+            // Replacement, as for the key filter. `Some(None)` clears it (every room
+            // again); `Some(∅)` is no room at all, never a wildcard.
+            validate_room_until(replacement.as_ref(), &params.presentation_room_until)?;
+            entry.presentation_rooms = replacement;
+            entry.presentation_room_until = params.presentation_room_until;
         }
-        entry.purposes = purposes;
-    }
 
-    // The patched entry, judged whole: one the caller could have created
-    // directly, holding nothing the caller does not (VTI-ACL-053). Clearing a
-    // capability narrowing or a key filter, or extending an expiry, is a grant
-    // like any other. Role and act scope are re-judged on the result too: a
-    // role change alone (no `allowed_contexts` in the patch) can still turn an
-    // entry's contexts from "nowhere" into "everywhere".
-    validate_role_assignment(auth, &entry.role)?;
-    validate_acl_modification(auth, &entry.role, &entry.allowed_contexts)?;
-    validate_within_caller(auth, &me, &entry)?;
+        if let Some(cap) = params.presentation_lifetime_secs {
+            validate_presentation_lifetime(cap)?;
+            entry.presentation_lifetime_secs = cap;
+        }
 
-    store_acl_entry(acl_ks, &entry).await?;
+        if let Some(scope) = params.approve_scope {
+            // The same grant check `create` applies, unchanged: `All` stays
+            // super-admin-only and a scoped grant still requires the caller to hold
+            // each context. Nothing about reaching this by update rather than by
+            // create relaxes who may confer what.
+            validate_approve_scope_grant(auth, &scope)?;
+            // Contexts named in an approve scope must exist, as on create — a scope
+            // naming a context that was never provisioned confers nothing and reads
+            // as though it does.
+            if let ApproveScope::Contexts(ref cs) = scope {
+                require_contexts_exist(contexts_ks, cs).await?;
+            }
+            entry.approve_scope = scope;
+        }
+
+        if let Some(expires_at) = params.expires_at {
+            entry.expires_at = Some(expires_at);
+        } else if params.clear_expiry {
+            entry.expires_at = None;
+        }
+
+        // A purposes replacement is bounded by the caller's own (VTI-ACL-107); an
+        // amendment that leaves them alone is not judged on them. A narrowing is
+        // a privilege reduction, recorded as one below.
+        let mut purposes_narrowed = None;
+        if let Some(purposes) = params.purposes {
+            purposes
+                .validate()
+                .map_err(|e| AppError::Validation(e.to_string()))?;
+            validate_purposes_within_caller(&me, &purposes)?;
+            if purposes.is_within(&entry.purposes) && purposes != entry.purposes {
+                purposes_narrowed = Some(format!(
+                    "purposes narrowed from {} to {purposes}",
+                    entry.purposes
+                ));
+            }
+            entry.purposes = purposes;
+        }
+
+        // The patched entry, judged whole: one the caller could have created
+        // directly, holding nothing the caller does not (VTI-ACL-053). Clearing a
+        // capability narrowing or a key filter, or extending an expiry, is a grant
+        // like any other. Role and act scope are re-judged on the result too: a
+        // role change alone (no `allowed_contexts` in the patch) can still turn an
+        // entry's contexts from "nowhere" into "everywhere".
+        validate_role_assignment(auth, &entry.role)?;
+        validate_acl_modification(auth, &entry.role, &entry.allowed_contexts)?;
+        validate_within_caller(auth, &me, &entry)?;
+
+        if vti_common::acl::replace_acl_entry_if_unchanged(acl_ks, expected, &entry).await? {
+            break (entry, purposes_narrowed);
+        }
+        if attempts >= vti_common::acl::ACL_ENTRY_WRITE_ATTEMPTS {
+            return Err(AppError::Conflict(format!(
+                "the ACL entry for {did} kept changing while it was being updated; nothing was \
+             written — re-read it and retry"
+            )));
+        }
+    };
 
     info!(channel, did = %did, "ACL entry updated");
     audit!(
@@ -1535,57 +1555,72 @@ async fn change_role(
     auth.require_admin()?;
     refuse_self_modification(auth, subject, "change the role of")?;
 
-    let mut entry = get_acl_entry(acl_ks, subject)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {subject}")))?;
+    let mut attempts = 0;
+    let entry = loop {
+        attempts += 1;
+        let (mut entry, expected) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, subject)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("ACL entry not found for DID: {subject}")))?;
 
-    if !is_acl_entry_visible(auth, &entry) {
-        return Err(not_manageable(auth, &entry, subject, "change-role"));
-    }
-    if !caller_covers_entry(auth, &entry) {
-        return Err(not_covered(subject, "change-role"));
-    }
+        if !is_acl_entry_visible(auth, &entry) {
+            return Err(not_manageable(auth, &entry, subject, "change-role"));
+        }
+        if !caller_covers_entry(auth, &entry) {
+            return Err(not_covered(subject, "change-role"));
+        }
 
-    // `Role::parse` owns the vocabulary, but maps an unknown value to
-    // `Internal` — a 500 for what is a caller mistake. Re-map it: an
-    // unrecognized role is a bad request, which is also what canonical's
-    // `role_not_recognized` describes.
-    let parse = |raw: &str| -> Result<Role, AppError> {
-        Role::parse(raw).map_err(|_| {
-            AppError::Validation(format!(
-                "role not recognized: {raw}; expected one of admin, initiator, \
+        // `Role::parse` owns the vocabulary, but maps an unknown value to
+        // `Internal` — a 500 for what is a caller mistake. Re-map it: an
+        // unrecognized role is a bad request, which is also what canonical's
+        // `role_not_recognized` describes.
+        let parse = |raw: &str| -> Result<Role, AppError> {
+            Role::parse(raw).map_err(|_| {
+                AppError::Validation(format!(
+                    "role not recognized: {raw}; expected one of admin, initiator, \
                  application, reader, monitor"
-            ))
-        })
-    };
-    let from = parse(from_role)?;
-    let to = parse(to_role)?;
+                ))
+            })
+        };
+        let from = parse(from_role)?;
+        let to = parse(to_role)?;
 
-    // The compare-and-swap. Report what was actually found — an operator
-    // racing another admin needs to see the role they lost to, not just
-    // that they lost.
-    if entry.role != from {
-        return Err(AppError::Conflict(format!(
-            "role of {subject} is {}, not {from} — the change was based on stale state. \
+        // The compare-and-swap. Report what was actually found — an operator
+        // racing another admin needs to see the role they lost to, not just
+        // that they lost.
+        if entry.role != from {
+            return Err(AppError::Conflict(format!(
+                "role of {subject} is {}, not {from} — the change was based on stale state. \
              Re-read the entry and retry with the current role",
-            entry.role,
-        )));
-    }
+                entry.role,
+            )));
+        }
 
-    validate_role_assignment(auth, &to)?;
-    validate_acl_modification(auth, &to, &entry.allowed_contexts)?;
+        validate_role_assignment(auth, &to)?;
+        validate_acl_modification(auth, &to, &entry.allowed_contexts)?;
 
-    let expected_version = entry.version;
-    entry.role = to;
-    // A promotion raises the entry's capability ceiling with its role, so the
-    // result is bounded by the caller's own, as a grant is (VTI-ACL-053).
-    let me = caller_entry(acl_ks, auth).await?;
-    validate_within_caller(auth, &me, &entry)?;
+        entry.role = to.clone();
+        entry.version = entry.version.saturating_add(1);
+        // A promotion raises the entry's capability ceiling with its role, so the
+        // result is bounded by the caller's own, as a grant is (VTI-ACL-053).
+        let me = caller_entry(acl_ks, auth).await?;
+        validate_within_caller(auth, &me, &entry)?;
 
-    // Versioned write rather than a plain store: the role check above is
-    // read-then-compare, so on its own it still leaves a window for another
-    // writer to land between the two. The version guard closes it.
-    update_acl_entry_versioned(acl_ks, entry.clone(), expected_version).await?;
+        // Conditional on the row still being the bytes the role was checked
+        // against: the role check above is read-then-compare, so on its own it
+        // leaves a window for another writer to land between the two. A version
+        // guard did not close it, since not every writer moves the version. On a
+        // lost race the entry is read again and every check above runs again on
+        // it, the role compare-and-swap included.
+        if vti_common::acl::replace_acl_entry_if_unchanged(acl_ks, expected, &entry).await? {
+            break entry;
+        }
+        if attempts >= vti_common::acl::ACL_ENTRY_WRITE_ATTEMPTS {
+            return Err(AppError::Conflict(format!(
+                "the ACL entry for {subject} kept changing while its role was being changed; \
+             nothing was written — re-read it and retry"
+            )));
+        }
+    };
 
     info!(channel, did = %subject, from = %from_role, to = %to_role, "ACL role changed");
     audit!(

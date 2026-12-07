@@ -285,53 +285,77 @@ pub async fn run_acl_update(
     let cs = CliStore::open(&config).await?;
     let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
 
-    let mut entry = get_acl_entry(&acl_ks, &did)
-        .await?
-        .ok_or_else(|| format!("no ACL entry found for {did}"))?;
-    let before = entry.clone();
+    let step_up_require = step_up_require
+        .map(|require| {
+            // Empty string clears the per-entry override; otherwise parse +
+            // validate.
+            if require.trim().is_empty() {
+                Ok(None)
+            } else {
+                crate::operations::acl::parse_step_up_require(Some(&require))
+            }
+        })
+        .transpose()?;
 
-    if let Some(role) = new_role {
-        entry.role = role;
-    }
-    if let Some(label) = label {
-        entry.label = if label.is_empty() { None } else { Some(label) };
-    }
-    if let Some(contexts) = contexts {
-        entry.allowed_contexts = contexts;
-    }
-    if let Some(approver) = step_up_approver {
-        // Empty string clears the delegated approver; any value sets it.
-        entry.step_up_approver = if approver.is_empty() {
-            None
+    // Applied to the entry as it stands when the write lands and written only
+    // while it is still those bytes (re-read and re-applied on a lost race),
+    // so a change the running service made meanwhile is not overwritten.
+    let mut before = None;
+    let (entry, ()) = vti_common::acl::modify_acl_entry(&acl_ks, &did, |entry| {
+        before = Some(entry.clone());
+        if let Some(role) = &new_role {
+            entry.role = role.clone();
+        }
+        if let Some(label) = &label {
+            entry.label = if label.is_empty() {
+                None
+            } else {
+                Some(label.clone())
+            };
+        }
+        if let Some(contexts) = &contexts {
+            entry.allowed_contexts = contexts.clone();
+        }
+        if let Some(approver) = &step_up_approver {
+            // Empty string clears the delegated approver; any value sets it.
+            entry.step_up_approver = if approver.is_empty() {
+                None
+            } else {
+                Some(approver.clone())
+            };
+        }
+        if let Some(require) = &step_up_require {
+            entry.step_up_require = *require;
+        }
+        if let Some(scope) = &approve_scope {
+            entry.approve_scope = scope.clone();
+        }
+        if let Some(names) = &capabilities {
+            // Replaces rather than merges, so an operator can narrow as well
+            // as widen; an empty list (`--capabilities ''`) means "whatever
+            // the role implies", which is what an entry written before
+            // capabilities existed already meant. Checked against the
+            // post-update role, as the `acl/update` operation does.
+            entry.capabilities = parse_capabilities(&entry.role, names)
+                .map_err(|e| vti_common::error::AppError::Validation(e.to_string()))?;
+        }
+        Ok(())
+    })
+    .await?
+    .ok_or_else(|| format!("no ACL entry found for {did}"))?;
+    let before = before.ok_or("the ACL entry was not read")?;
+
+    // The undo puts back the entry as it was read, and only while the row is
+    // still the one this update wrote.
+    let written = serde_json::to_vec(&entry)?;
+    cs.audit_or_undo("acl.update", &did, None, || async {
+        if vti_common::acl::replace_acl_entry_if_unchanged(&acl_ks, written, &before).await? {
+            Ok(())
         } else {
-            Some(approver)
-        };
-    }
-    if let Some(require) = step_up_require {
-        // Empty string clears the per-entry override; otherwise parse + validate.
-        entry.step_up_require = if require.trim().is_empty() {
-            None
-        } else {
-            crate::operations::acl::parse_step_up_require(Some(&require))?
-        };
-    }
-
-    if let Some(scope) = approve_scope {
-        entry.approve_scope = scope;
-    }
-
-    if let Some(names) = capabilities {
-        // Replaces rather than merges, so an operator can narrow as well as
-        // widen; an empty list (`--capabilities ''`) means "whatever the role
-        // implies", which is what an entry written before capabilities existed
-        // already meant. Checked against the post-update role, as the
-        // `acl/update` operation does.
-        entry.capabilities = parse_capabilities(&entry.role, &names)?;
-    }
-
-    store_acl_entry(&acl_ks, &entry).await?;
-    cs.audit_or_undo("acl.update", &did, None, || {
-        store_acl_entry(&acl_ks, &before)
+            Err(vti_common::error::AppError::Conflict(format!(
+                "the ACL entry for {did} changed again before this update could be undone"
+            )))
+        }
     })
     .await?;
     cs.persist().await?;
