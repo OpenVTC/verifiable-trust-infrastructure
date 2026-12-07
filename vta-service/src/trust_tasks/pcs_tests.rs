@@ -639,9 +639,13 @@ async fn recover_restores_the_bound_key_after_the_engine_record_was_lost() {
     burn_paths(&state, "vetter-a", 3).await;
 
     lose_vetter_record(&state, "vetter-a").await;
-    vta_keys::seeds::rotate_seed(&state.keys_ks, &*state.seed_store, None)
-        .await
-        .expect("rotate the seed");
+    vta_keys::seeds::rotate_seed(
+        &state.keys_ks,
+        &**state.key_engine.instance_seed_store(),
+        None,
+    )
+    .await
+    .expect("rotate the seed");
 
     // The next root request makes a fresh key, which the community refuses: a second identifier
     // in the period.

@@ -34,7 +34,7 @@ async fn state() -> (AppState, tempfile::TempDir, String) {
         &state.internal_ks,
         &state.contexts_ks,
         &state.acl_ks,
-        &state.seed_store,
+        &state.key_engine,
         &state.audit_sink,
         CTX,
         "alice-member",

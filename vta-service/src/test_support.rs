@@ -191,7 +191,6 @@ pub fn test_deps(ts: &TestStore) -> ProvisionIntegrationDeps {
         webvh_ks: ts.webvh_ks.clone(),
         webs_ks: ts.webs_ks.clone(),
         sealed_nonces_ks: ts.sealed_nonces_ks.clone(),
-        seed_store: Arc::new(PlaintextSeedStore::new(&ts.data_dir)),
         key_engine: Arc::new(crate::keys::engine::KeyEngine::new(Arc::new(
             PlaintextSeedStore::new(&ts.data_dir),
         ))),
@@ -626,7 +625,6 @@ pub async fn bootstrap_test_vta(ts: &TestStore) -> (String, ProvisionIntegration
         webvh_ks: ts.webvh_ks.clone(),
         webs_ks: ts.webs_ks.clone(),
         sealed_nonces_ks: ts.sealed_nonces_ks.clone(),
-        seed_store: Arc::new(PlaintextSeedStore::new(&ts.data_dir)),
         key_engine: Arc::new(crate::keys::engine::KeyEngine::new(Arc::new(
             PlaintextSeedStore::new(&ts.data_dir),
         ))),
@@ -1647,7 +1645,6 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
         wrapping_cache: crate::keys::wrapping::WrappingKeyCache::new(),
         config: config.clone(),
         key_engine: Arc::new(crate::keys::engine::KeyEngine::new(seed_store.clone())),
-        seed_store,
         store: store.clone(),
         did_resolver,
         status_list_resolver: None,
@@ -2230,8 +2227,8 @@ pub async fn seed_holder_key(
     use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
     use vti_common::slip10::{DerivationPath, ExtendedSigningKey};
 
-    let seed = state
-        .seed_store
+    let seed_store = state.key_engine.instance_seed_store();
+    let seed = seed_store
         .get()
         .await
         .expect("read the seed")

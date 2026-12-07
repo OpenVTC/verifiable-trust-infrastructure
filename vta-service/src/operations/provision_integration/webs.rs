@@ -175,7 +175,6 @@ pub(super) async fn mint<W: WebsHostSource>(
         did_templates_ks: Some(&state.did_templates_ks),
         acl_ks: Some(&state.acl_ks),
         audit: &state.audit,
-        seed_store: &*state.seed_store,
         key_engine: &state.key_engine,
         config: &config,
         did_resolver,

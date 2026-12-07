@@ -227,7 +227,7 @@ async fn invitee_vta(host_did: &str, host_doc: &Value) -> (AppState, tempfile::T
         &state.internal_ks,
         &state.contexts_ks,
         &state.acl_ks,
-        &state.seed_store,
+        &state.key_engine,
         &state.audit_sink,
         CTX,
         "invited-key",

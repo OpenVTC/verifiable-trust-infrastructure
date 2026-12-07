@@ -26,7 +26,6 @@ use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 
 use crate::config::AppConfig;
 use crate::didcomm_bridge::DIDCommBridge;
-use crate::keys::seed_store::SeedStore;
 use crate::messaging::shim::{DIDCommResponse, DIDCommServiceError, HandlerContext, ProblemReport};
 #[cfg(feature = "didcomm")]
 use crate::messaging::shim::{Extension, ServiceProblemReport};
@@ -110,7 +109,6 @@ pub struct VtaState {
     /// transport handlers so `mediator report` is consistent
     /// regardless of which transport posted the inbound event.
     pub telemetry: vti_common::telemetry::SharedTelemetrySink,
-    pub seed_store: Arc<dyn SeedStore>,
     /// Mirrored from `AppState::key_engine`.
     pub key_engine: Arc<crate::keys::engine::KeyEngine>,
     pub config: Arc<RwLock<AppConfig>>,
@@ -144,7 +142,7 @@ impl VtaState {
         crate::restore::BackupAccess {
             store: &self.store,
             in_enclave: self.in_enclave,
-            seed_store: self.seed_store.as_ref(),
+            seed_store: self.key_engine.instance_seed_store().as_ref(),
             config: &self.config,
         }
     }
@@ -170,7 +168,6 @@ impl From<&VtaState> for crate::operations::provision_integration::ProvisionInte
             webvh_ks: state.webvh_ks.clone(),
             webs_ks: state.webs_ks.clone(),
             sealed_nonces_ks: state.sealed_nonces_ks.clone(),
-            seed_store: state.seed_store.clone(),
             key_engine: state.key_engine.clone(),
             config: state.config.clone(),
             did_resolver: state.did_resolver.clone(),
@@ -216,7 +213,6 @@ impl From<&AppState> for VtaState {
             #[cfg(feature = "webvh")]
             drain_sweeper: Arc::clone(&state.drain_sweeper),
             telemetry: Arc::clone(&state.telemetry),
-            seed_store: state.seed_store.clone(),
             key_engine: Arc::clone(&state.key_engine),
             config: Arc::clone(&state.config),
             did_resolver: state.did_resolver.clone(),

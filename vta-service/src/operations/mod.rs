@@ -196,7 +196,7 @@ pub fn descriptor_deps_from_app_state<'a>(
         bundles_ks: &s.backup_bundles_ks,
         blob_dir: &s.backup_blob_dir,
         target: s.backup_access().target(),
-        seed_store: &s.seed_store,
+        seed_store: s.key_engine.instance_seed_store(),
         config: &s.config,
         committer,
     }

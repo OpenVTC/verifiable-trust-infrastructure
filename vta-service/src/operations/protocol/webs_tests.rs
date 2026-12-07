@@ -72,7 +72,6 @@ struct Env {
     ts: TestStore,
     did: String,
     config: Arc<RwLock<AppConfig>>,
-    seed: PlaintextSeedStore,
     engine: crate::keys::engine::KeyEngine,
     resolver: DIDCacheClient,
     bridge: Arc<DIDCommBridge>,
@@ -126,7 +125,6 @@ impl Env {
         let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
             .await
             .expect("resolver");
-        let seed = PlaintextSeedStore::new(&ts.data_dir);
         let host = RecordingHost::default();
 
         let mut params = CreateDidWebsParams::new("acme", "host-1");
@@ -150,7 +148,6 @@ impl Env {
                 webs_ks: &ts.webs_ks,
                 acl_ks: Some(&ts.acl_ks),
                 audit: &ts.audit,
-                seed_store: &seed,
                 key_engine: &crate::keys::engine::KeyEngine::new(Arc::new(
                     PlaintextSeedStore::new(&ts.data_dir),
                 )),
@@ -196,7 +193,6 @@ impl Env {
             engine: crate::keys::engine::KeyEngine::new(Arc::new(PlaintextSeedStore::new(
                 &ts.data_dir,
             ))),
-            seed,
             resolver,
             bridge: Arc::new(DIDCommBridge::placeholder()),
             telemetry,
@@ -222,7 +218,6 @@ impl Env {
             snapshot_ks: &self.ts.snapshot_ks,
             service_state_ks: &self.ts.service_state_ks,
             drains_ks: &self.ts.drains_ks,
-            seed_store: &self.seed,
             key_engine: &self.engine,
             did_resolver: &self.resolver,
             didcomm_bridge: &self.bridge,

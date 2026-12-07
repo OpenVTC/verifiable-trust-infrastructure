@@ -3543,7 +3543,7 @@ mod tests {
             &o.state.internal_ks,
             &o.state.contexts_ks,
             &o.state.acl_ks,
-            &o.state.seed_store,
+            &o.state.key_engine,
             &o.state.audit_sink,
             "bob",
             "bob-persona",
