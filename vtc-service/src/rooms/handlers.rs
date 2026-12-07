@@ -209,6 +209,21 @@ impl RoomHost for VtcRoomHost {
                     }),
                 )
             }
+            // A curation keeps the row it always wrote; the record key names what changed.
+            RoomAudit::Curation { record_key, .. } => {
+                let entry =
+                    rooms_audit::for_operation(room.visibility, authorized, Some(record_key));
+                (
+                    entry.actor,
+                    AuditEvent::RoomOperation(RoomOperationData {
+                        room_id: entry.room_id,
+                        action: action.to_string(),
+                        record_key: entry.record_key,
+                        visibility,
+                        purpose: None,
+                    }),
+                )
+            }
             _ => return,
         };
         if let Err(e) = writer.write(actor.as_str(), None, audit_event).await {

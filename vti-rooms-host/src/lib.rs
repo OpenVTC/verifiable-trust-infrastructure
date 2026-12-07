@@ -87,6 +87,22 @@ pub enum RoomAudit<'a> {
     /// A signal-delay change (`rooms/signal-delay/set/0.1` item 5): the setting replaced, the
     /// one recorded and the reason.
     SignalDelay(&'a vti_rooms::signal_delay::SignalDelayAudit),
+    /// A curation (`rooms/records/curate/0.1`): the record, the standing and pin it now has,
+    /// the version the curation assigned, and the member's stated reason. Each curation
+    /// records its result, so the trail read in order is the record's curation history —
+    /// which the record itself, holding only its latest state, is not (VTI-B022).
+    Curation {
+        /// The record curated.
+        record_key: &'a str,
+        /// The standing it moved to.
+        status: vti_rooms::RecordStatus,
+        /// Whether it is now pinned.
+        pinned: bool,
+        /// The version the curation assigned.
+        version: u64,
+        /// Why, as the member wrote it. Untrusted free text: escape it and bound it.
+        reason: Option<&'a str>,
+    },
 }
 
 impl RoomAudit<'_> {
@@ -96,6 +112,7 @@ impl RoomAudit<'_> {
         match self {
             Self::Operation { operation, .. } | Self::Retention { operation, .. } => *operation,
             Self::SignalDelay(_) => RoomOperation::SetSignalDelay,
+            Self::Curation { .. } => RoomOperation::CurateRecord,
         }
     }
 }

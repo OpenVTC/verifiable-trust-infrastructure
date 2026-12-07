@@ -231,6 +231,14 @@ guard had to overrule. Two things keep the guard's own run short:
   dependency move) finishes in minutes.
 - **The crates.io baselines' rustdoc is cached** on the Release PR's ref, so a
   re-run after release-plz rewrites the PR builds each crate once, not twice.
+- **The subsystem crates are not checked at all.** `EXCLUDED` in
+  `scripts/semver-report.sh` lists them, with the reason: they are on crates.io
+  only because a published crate's dependency closure must be, and nothing
+  consumes their APIs directly, here or outside. Checking them doubled the
+  job's runtime. This is an accepted risk (SEC-4254, VTI-B027): a break in one
+  of them can ship as a patch and is caught only by the `!` in its commit
+  title. A crate that gains a real consumer leaves the list, as `vta-service`
+  did.
 
 When the guard does find an under-bump it prints, per crate,
 `<crate>: proposed 0.16.2 is too small — … needs 0.17.0 or later`, and the

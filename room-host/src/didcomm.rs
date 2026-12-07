@@ -390,6 +390,7 @@ pub async fn serve(
     );
 
     let mut inbound = transport.inbound();
+    let mut budget = SenderBudget::new(SENDER_FRAMES_PER_WINDOW, SENDER_BUDGET_WINDOW);
     while let Some(frame) = inbound.next().await {
         // Handling is its own scope so that every way out of it — answered,
         // refused, unreadable — reaches the ack below. It used to `continue`
@@ -413,6 +414,23 @@ pub async fn serve(
             if !frame.message.verified {
                 tracing::debug!(from = %sender, "inbound frame failed verification — refused");
                 return;
+            }
+            // One sender cannot monopolise the serial loop (VTI-B020): past its
+            // per-window budget a frame is acked and dropped unanswered, before
+            // the unwrap, the proof check and dispatch — the work a flood would
+            // otherwise buy. Answering would cost a send per dropped frame.
+            match budget.admit(&sender, std::time::Instant::now()) {
+                Admit::Yes => {}
+                Admit::FirstRefusal => {
+                    tracing::warn!(
+                        from = %sender,
+                        budget = SENDER_FRAMES_PER_WINDOW,
+                        window_secs = SENDER_BUDGET_WINDOW.as_secs(),
+                        "sender over its inbound frame budget — dropping its frames for the rest of this window"
+                    );
+                    return;
+                }
+                Admit::No => return,
             }
 
             let Some(Request { envelope, thread }) =
@@ -479,6 +497,61 @@ pub async fn serve(
     }
 
     Ok(())
+}
+
+/// Frames one sender may have handled per [`SENDER_BUDGET_WINDOW`]. Generous: ten a second
+/// sustained covers a member streaming file chunks, and still stops one sender from holding
+/// the serial loop for everybody else (VTI-B020).
+const SENDER_FRAMES_PER_WINDOW: u32 = 600;
+const SENDER_BUDGET_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Admit {
+    Yes,
+    /// The first frame past the budget in this window: worth one log line.
+    FirstRefusal,
+    No,
+}
+
+/// A fixed-window per-sender frame budget for the inbound loop.
+///
+/// The whole map is dropped when the window rolls, so it never holds more senders than
+/// the loop handled in one window — the loop is serial, so that is bounded by its own
+/// throughput, and needs no pruning pass.
+struct SenderBudget {
+    limit: u32,
+    window: std::time::Duration,
+    started: std::time::Instant,
+    counts: std::collections::HashMap<String, u32>,
+}
+
+impl SenderBudget {
+    fn new(limit: u32, window: std::time::Duration) -> Self {
+        Self {
+            limit,
+            window,
+            started: std::time::Instant::now(),
+            counts: std::collections::HashMap::new(),
+        }
+    }
+
+    fn admit(&mut self, sender: &str, now: std::time::Instant) -> Admit {
+        if now.saturating_duration_since(self.started) >= self.window {
+            self.started = now;
+            self.counts.clear();
+        }
+        // Keyed by the DID, not the key: one sender's keys share one budget.
+        let did = sender.split('#').next().unwrap_or(sender);
+        let n = self.counts.entry(did.to_string()).or_insert(0);
+        *n = n.saturating_add(1);
+        match (*n).cmp(&self.limit) {
+            std::cmp::Ordering::Less | std::cmp::Ordering::Equal => Admit::Yes,
+            std::cmp::Ordering::Greater if *n == self.limit.saturating_add(1) => {
+                Admit::FirstRefusal
+            }
+            std::cmp::Ordering::Greater => Admit::No,
+        }
+    }
 }
 
 /// How this host signals a watch's address (`rooms/changed/0.1`): over the one mediator
@@ -777,6 +850,26 @@ async fn send_tsp(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// VTI-B020: one sender past its budget is refused for the rest of the window, other
+    /// senders are not, its keys share its budget, and the window rolling restores it.
+    #[test]
+    fn sender_budget_is_per_did_and_per_window() {
+        let window = std::time::Duration::from_secs(60);
+        let mut b = SenderBudget::new(2, window);
+        let t0 = std::time::Instant::now();
+        assert_eq!(b.admit("did:peer:a#key-1", t0), Admit::Yes);
+        assert_eq!(b.admit("did:peer:a#key-2", t0), Admit::Yes);
+        assert_eq!(b.admit("did:peer:a", t0), Admit::FirstRefusal);
+        assert_eq!(b.admit("did:peer:a", t0), Admit::No);
+        assert_eq!(b.admit("did:peer:b", t0), Admit::Yes);
+        assert_eq!(b.admit("did:peer:a", t0 + window), Admit::Yes);
+        assert_eq!(
+            b.counts.len(),
+            1,
+            "the map is cleared when the window rolls"
+        );
+    }
 
     /// A Trust-Task document, as a caller would send one.
     fn document() -> serde_json::Value {

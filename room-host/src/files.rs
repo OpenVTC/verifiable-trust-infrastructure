@@ -2850,6 +2850,32 @@ mod tests {
         assert!(audited.contains(&"room.records.prune"), "{audited:?}");
     }
 
+    /// VTI-B022: a curation's trail line carries what it changed — the standing and pin
+    /// it left, the version it assigned and the member's reason, bounded.
+    #[tokio::test]
+    async fn a_curation_is_audited_with_its_result() {
+        let h = host(eager());
+        let f = room(&h).await;
+        aged(&h, &f, "note", 0, None).await;
+        let long_reason = "x".repeat(500);
+        let (status, out) = call(
+            &h.app,
+            vti_rooms::wire::ROOMS_RECORDS_CURATE_TYPE,
+            json!({ "roomId": f.room.room_id, "key": "note", "presentation": f.as_owner(),
+                    "status": "deprecated", "pinned": true, "reason": long_reason }),
+            &f.owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        let curated = crate::tests_curated();
+        let detail = curated.last().expect("the curation was audited");
+        assert_eq!(detail["status"], "deprecated");
+        assert_eq!(detail["pinned"], true);
+        assert_eq!(detail["version"], out["version"]);
+        let reason = detail["reason"].as_str().unwrap();
+        assert!(reason.chars().count() <= 257, "the reason is bounded");
+    }
+
     /// Item 3: a request none of whose kinds the retention states a rule for is
     /// `noRetention` — with the retention in `details` — never `removed: 0`.
     #[tokio::test]

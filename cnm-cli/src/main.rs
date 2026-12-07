@@ -907,6 +907,14 @@ enum AclCommands {
         /// only narrow, never widen. Omit for no filter.
         #[arg(long, value_delimiter = ',')]
         allowed_keys: Option<Vec<String>>,
+        /// Narrow the new entry to exactly these capabilities (comma-separated,
+        /// kebab-case: `vault-read`, `memory-read`, `room-present`, …).
+        ///
+        /// Set at creation so the entry is never briefly wider than intended.
+        /// Every name must be one the role already carries; one that is not is
+        /// refused by the VTA. Omit for everything the role implies.
+        #[arg(long, value_delimiter = ',')]
+        capabilities: Option<Vec<String>>,
     },
     /// Update an ACL entry
     Update {
@@ -934,6 +942,16 @@ enum AclCommands {
         /// increase — the subject may again use every key in its contexts).
         #[arg(long)]
         allowed_keys_unrestricted: bool,
+        /// Narrow this entry to exactly these capabilities (comma-separated,
+        /// kebab-case). It can only narrow: every name must be one the entry's
+        /// role already carries. Omit to leave the narrowing unchanged.
+        #[arg(long, value_delimiter = ',', conflicts_with = "capabilities_all")]
+        capabilities: Option<Vec<String>>,
+        /// Remove the narrowing — the entry holds everything its role implies.
+        /// A privilege increase, and its own flag because an empty
+        /// `--capabilities` cannot mean both "nothing" and "not narrowed".
+        #[arg(long)]
+        capabilities_all: bool,
         /// Optional rationale, recorded in the audit log.
         #[arg(long)]
         reason: Option<String>,
@@ -1733,6 +1751,7 @@ async fn main() {
                 contexts,
                 expires,
                 allowed_keys,
+                capabilities,
             } => match expires
                 .as_deref()
                 .map(vta_cli_common::duration::duration_to_expires_at)
@@ -1753,9 +1772,9 @@ async fn main() {
                         false,
                         Vec::new(),
                         allowed_keys,
-                        // cnm exposes no capability flags; `None` leaves the
-                        // entry holding everything its role implies.
-                        None,
+                        // `None` (no `--capabilities`) leaves the entry holding
+                        // everything its role implies.
+                        capabilities,
                         false,
                         // Nor purpose flags: `None` grants `any`.
                         None,
@@ -1771,12 +1790,15 @@ async fn main() {
                 contexts,
                 allowed_keys,
                 allowed_keys_unrestricted,
+                capabilities,
+                capabilities_all,
                 reason,
             } => {
                 // cnm exposes no approve-scope flags; pass `None` so the
                 // scope is left unchanged rather than silently cleared.
                 let allowed_keys =
                     acl::allowed_keys_from_flags(allowed_keys, allowed_keys_unrestricted);
+                let capabilities = acl::capabilities_from_flags(capabilities, capabilities_all);
                 acl::cmd_acl_update(
                     &client,
                     &did,
@@ -1787,9 +1809,8 @@ async fn main() {
                     None,
                     None,
                     allowed_keys,
-                    // cnm exposes no capability flags either; `None` leaves
-                    // any narrowing exactly as it is.
-                    None,
+                    // `None` (neither flag) leaves any narrowing as it is.
+                    capabilities,
                     // Purposes are left unchanged.
                     None,
                     reason.as_deref(),
@@ -2783,6 +2804,70 @@ mod tests {
                 panic!("`{}` does not parse: {e}", argv.join(" "));
             }
         }
+    }
+
+    /// VTI-B014: `cnm acl create` / `update` can narrow an entry's
+    /// capabilities, so an admin added through cnm need not hold everything
+    /// its role implies. `--capabilities-all` widens explicitly and cannot be
+    /// combined with a narrowing.
+    #[test]
+    fn acl_create_and_update_carry_capabilities() {
+        use clap::Parser;
+        let cli = super::Cli::try_parse_from([
+            "cnm",
+            "acl",
+            "create",
+            "did:key:z6Mk",
+            "--role",
+            "admin",
+            "--capabilities",
+            "vault-read,memory-read",
+        ])
+        .expect("create --capabilities parses");
+        match cli.command {
+            super::Commands::Acl {
+                command: super::AclCommands::Create { capabilities, .. },
+            } => assert_eq!(
+                capabilities,
+                Some(vec!["vault-read".to_string(), "memory-read".to_string()])
+            ),
+            _ => panic!("expected acl create"),
+        }
+        let cli = super::Cli::try_parse_from([
+            "cnm",
+            "acl",
+            "update",
+            "did:key:z6Mk",
+            "--capabilities",
+            "vault-read",
+        ])
+        .expect("update --capabilities parses");
+        match cli.command {
+            super::Commands::Acl {
+                command:
+                    super::AclCommands::Update {
+                        capabilities,
+                        capabilities_all,
+                        ..
+                    },
+            } => {
+                assert_eq!(capabilities, Some(vec!["vault-read".to_string()]));
+                assert!(!capabilities_all);
+            }
+            _ => panic!("expected acl update"),
+        }
+        assert!(
+            super::Cli::try_parse_from([
+                "cnm",
+                "acl",
+                "update",
+                "did:key:z6Mk",
+                "--capabilities",
+                "vault-read",
+                "--capabilities-all",
+            ])
+            .is_err()
+        );
     }
 
     /// The shared 429 renderer prints `cnm config update --rate-limit-… <N>`;

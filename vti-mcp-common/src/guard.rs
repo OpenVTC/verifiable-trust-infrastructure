@@ -1103,18 +1103,54 @@ pub fn classify(uri: &str) -> Risk {
     }
 }
 
+/// A payload member's value an escalation matches.
+#[derive(Clone, Copy)]
+enum Member {
+    /// The member is this string.
+    Is(&'static str),
+    /// The member is JSON `true`.
+    True,
+}
+
+impl Member {
+    fn matches(self, v: Option<&serde_json::Value>) -> bool {
+        match self {
+            Self::Is(want) => v.and_then(serde_json::Value::as_str) == Some(want),
+            Self::True => v.and_then(serde_json::Value::as_bool) == Some(true),
+        }
+    }
+}
+
 /// Operations whose risk depends on what the payload asks: `(slug, member, value, risk)` —
 /// a call to `slug` whose payload's `member` is `value` is `risk`, never less than
 /// [`classify`] gives the URI.
-const PAYLOAD_ESCALATIONS: &[(&str, &str, &str, Risk)] = &[
+const PAYLOAD_ESCALATIONS: &[(&str, &str, Member, Risk)] = &[
     // `vta/events/invited/respond` with `answer: withdraw` gives up a place at a person's
     // event (VTI-PEV-034) — as `vtc/events/registrations/withdraw` does at a community's,
     // which is `Destructive`. Registering (`going`, `maybe`) stays `Mutating`.
     (
         "vta/events/invited/respond",
         "answer",
-        "withdraw",
+        Member::Is("withdraw"),
         Risk::Destructive,
+    ),
+    // A persona read with `includeSensitive: true` returns card, passport and phone
+    // plaintext — secret material a prompt-injected agent should not read on a whim. The
+    // VTA's gate is the holder capability, which the owner's own session rightly holds;
+    // the agent bridge is where a session that is *not* the owner at the keyboard runs, so
+    // the sensitive tier is gated here: refused by `--read-only`, confirmed per call at
+    // `--confirm sensitive` (VTI-B031). Ordinary values stay `ReadOnly`.
+    (
+        "persona/attribute/list",
+        "includeSensitive",
+        Member::True,
+        Risk::Sensitive,
+    ),
+    (
+        "persona/attribute/get",
+        "includeSensitive",
+        Member::True,
+        Risk::Sensitive,
     ),
 ];
 
@@ -1127,9 +1163,7 @@ pub fn classify_call(uri: &str, payload: &serde_json::Value) -> Risk {
     };
     PAYLOAD_ESCALATIONS
         .iter()
-        .filter(|(s, member, value, _)| {
-            *s == slug && payload.get(*member).and_then(serde_json::Value::as_str) == Some(*value)
-        })
+        .filter(|(s, member, value, _)| *s == slug && value.matches(payload.get(*member)))
         .map(|(_, _, _, r)| *r)
         .fold(risk, |a, b| if b > a { b } else { a })
 }
@@ -1477,6 +1511,41 @@ mod tests {
         }
         for slug in ["vta/findtime/close", "vta/findtime/delete"] {
             assert_eq!(at(slug), Risk::Destructive, "{slug}");
+        }
+    }
+
+    /// VTI-B031: a persona read that asks for the sensitive tier is `Sensitive`, so a
+    /// read-only bridge refuses it and `--confirm sensitive` puts it before a human; the
+    /// same read without it stays `ReadOnly`.
+    #[test]
+    fn a_sensitive_persona_read_is_sensitive() {
+        for slug in ["persona/attribute/list", "persona/attribute/get"] {
+            let uri = vti_specs::schema_index::type_uris()
+                .filter(|u| !u.contains('#'))
+                .find(|u| slug_of(u) == Some(slug))
+                .unwrap_or_else(|| panic!("{slug} is pinned"));
+            assert_eq!(classify(uri), Risk::ReadOnly, "{slug}");
+            assert_eq!(
+                classify_call(uri, &serde_json::json!({ "includeSensitive": true })),
+                Risk::Sensitive,
+                "{slug}"
+            );
+            assert_eq!(
+                classify_call(
+                    uri,
+                    &serde_json::json!({ "includeValues": true, "includeSensitive": false })
+                ),
+                Risk::ReadOnly,
+                "{slug}"
+            );
+            let read_only = Guard {
+                read_only: true,
+                ..Guard::default()
+            };
+            assert!(matches!(
+                read_only.decide_call(uri, &serde_json::json!({ "includeSensitive": true })),
+                Decision::Deny(_)
+            ));
         }
     }
 

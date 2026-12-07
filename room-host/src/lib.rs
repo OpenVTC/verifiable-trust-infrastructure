@@ -406,6 +406,30 @@ impl vti_rooms_host::RoomHost for HostState {
                     "room operation"
                 );
             }
+            // A curation, with the state it left the record in — the record keeps only its
+            // latest, so without this the trail says a record was curated and never how.
+            RoomAudit::Curation {
+                record_key,
+                status,
+                pinned,
+                version,
+                reason,
+            } => {
+                let entry =
+                    rooms_audit::for_operation(room.visibility, authorized, Some(record_key));
+                let detail = curation_detail(status, pinned, version, reason);
+                #[cfg(test)]
+                CURATED.with(|c| c.borrow_mut().push(detail.clone()));
+                tracing::info!(
+                    action = operation.action_name(),
+                    room = %entry.room_id,
+                    actor = %entry.actor.as_str(),
+                    record = entry.record_key.as_deref().unwrap_or("-"),
+                    visibility = ?room.visibility,
+                    detail = %detail,
+                    "room operation"
+                );
+            }
             // A retention act or a signal-delay change, with what the specification asks a
             // host to keep — never anything a removed record said.
             other => {
@@ -428,6 +452,39 @@ impl vti_rooms_host::RoomHost for HostState {
     }
 }
 
+/// Longest member-written curation reason the trail keeps, in characters.
+const CURATION_REASON_MAX_CHARS: usize = 256;
+
+/// A curation's audit detail: the standing, pin and version it left, and the member's
+/// reason. The reason is member-authored, so it is bounded here and goes out as a JSON
+/// string, which escapes the control characters a forged log line would need.
+fn curation_detail(
+    status: vti_rooms::RecordStatus,
+    pinned: bool,
+    version: u64,
+    reason: Option<&str>,
+) -> Value {
+    let reason = reason.map(|r| {
+        let mut kept: String = r.chars().take(CURATION_REASON_MAX_CHARS).collect();
+        if kept.len() < r.len() {
+            kept.push('…');
+        }
+        kept
+    });
+    serde_json::json!({
+        "status": status,
+        "pinned": pinned,
+        "version": version,
+        "reason": reason,
+    })
+}
+
+// The curation details `audit` recorded on this thread (VTI-B022).
+#[cfg(test)]
+thread_local! {
+    static CURATED: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 // What `audit` recorded on this thread, so a test can assert on the trail without
 // capturing log output. A thread-local `tracing` subscriber is not reliable for that when
 // other tests share the process (`cargo test`): a callsite's cached interest can be settled
@@ -435,6 +492,12 @@ impl vti_rooms_host::RoomHost for HostState {
 #[cfg(test)]
 thread_local! {
     static AUDITED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The curation details `audit` recorded on this thread.
+#[cfg(test)]
+pub(crate) fn tests_curated() -> Vec<Value> {
+    CURATED.with(|c| c.borrow().clone())
 }
 
 /// What `audit` recorded on this thread, for a test in any

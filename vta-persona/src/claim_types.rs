@@ -665,8 +665,9 @@ pub enum ExtensionError {
     /// Not a vocabulary token: empty, or with an empty or non-alphanumeric
     /// segment. The core table's own tokens are the model.
     NotAToken(String),
-    /// The same token declared twice, which leaves what it resolves to
-    /// dependent on the order rows happen to sit in.
+    /// The same token declared twice, which would leave what it resolves to
+    /// dependent on the order rows happen to sit in. Reported, and the
+    /// strictest value on each axis across the rows is applied instead.
     Duplicate(String),
     /// The token is one the core table already covers, and this row is looser
     /// on `axis` than core resolves it. Carries both so the message can say
@@ -694,7 +695,11 @@ impl std::fmt::Display for ExtensionError {
                  no client would honour a row declaring one"
             ),
             Self::NotAToken(t) => write!(f, "`{t}` is not a vocabulary token"),
-            Self::Duplicate(t) => write!(f, "`{t}` is declared twice"),
+            Self::Duplicate(t) => write!(
+                f,
+                "`{t}` is declared more than once; the strictest of its rows on each axis \
+                 applies until the file says it once"
+            ),
             Self::Loosens {
                 token,
                 axis,
@@ -738,7 +743,9 @@ pub struct InstallReport {
     /// Rows now in force.
     pub applied: usize,
     /// Rows refused, each with its reason. **Not applied**, so their tokens
-    /// resolve the way they did before the file existed.
+    /// resolve the way they did before the file existed — except a token
+    /// declared more than once, which takes the strictest of its rows on each
+    /// axis (and is counted once in `applied`).
     pub rejected: Vec<RejectedEntry>,
 }
 
@@ -800,11 +807,13 @@ pub fn extension_file_error() -> Option<&'static str> {
 
 /// Split a declared table into what may be applied and what may not.
 ///
-/// A duplicated token disqualifies **every** row that names it, rather than
-/// letting the first win. Applying one of two conflicting declarations is a
-/// guess at which the operator meant, and the guess is invisible; leaving the
-/// token to the core table is the answer that is at least explicable, and the
-/// report names the token so it can be fixed.
+/// A duplicated token is reported against **every** row that names it, rather
+/// than letting the first or last win: which one the operator meant is a guess,
+/// and an invisible one. What applies meanwhile is the strictest value on each
+/// axis across those rows that pass on their own — never looser than any of
+/// them. Dropping them all used to leave the token to the core table, so a
+/// tightening the operator wrote went out of force because it was written
+/// twice: the failure ran towards less protection (VTI-B045).
 fn triage(entries: Vec<ExtensionEntry>) -> (Vec<ExtensionEntry>, Vec<RejectedEntry>) {
     let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for e in &entries {
@@ -818,20 +827,41 @@ fn triage(entries: Vec<ExtensionEntry>) -> (Vec<ExtensionEntry>, Vec<RejectedEnt
 
     let mut usable = Vec::new();
     let mut rejected = Vec::new();
+    // The strictest passing row per duplicated token, in first-seen order.
+    let mut strictest: Vec<ExtensionEntry> = Vec::new();
     for entry in entries {
-        let refusal = if duplicated.contains(&entry.token) {
-            Some(ExtensionError::Duplicate(entry.token.clone()))
-        } else {
-            check_row(&entry).err()
-        };
-        match refusal {
-            Some(e) => rejected.push(RejectedEntry {
+        if duplicated.contains(&entry.token) {
+            let why = match check_row(&entry) {
+                Ok(()) => {
+                    match strictest.iter_mut().find(|s| s.token == entry.token) {
+                        Some(s) => {
+                            s.axes = Axes {
+                                sensitivity: s.axes.sensitivity.min(entry.axes.sensitivity),
+                                release: s.axes.release.min(entry.axes.release),
+                                mask: s.axes.mask.min(entry.axes.mask),
+                            };
+                        }
+                        None => strictest.push(entry.clone()),
+                    }
+                    ExtensionError::Duplicate(entry.token.clone())
+                }
+                Err(e) => e,
+            };
+            rejected.push(RejectedEntry {
+                token: entry.token.clone(),
+                why: why.to_string(),
+            });
+            continue;
+        }
+        match check_row(&entry) {
+            Err(e) => rejected.push(RejectedEntry {
                 token: entry.token.clone(),
                 why: e.to_string(),
             }),
-            None => usable.push(entry),
+            Ok(()) => usable.push(entry),
         }
     }
+    usable.extend(strictest);
     (usable, rejected)
 }
 
@@ -1538,32 +1568,89 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_token_is_refused_rather_than_last_one_wins() {
-        // Two rows for one token leave what it resolves to dependent on the
-        // order they happen to sit in the file.
+    fn a_repeated_token_is_reported_and_its_strictest_axes_apply() {
+        // Two rows for one token would leave what it resolves to dependent on
+        // the order they happen to sit in the file. Both are reported, and
+        // neither wins: the strictest value on each axis applies (VTI-B045).
         let rows = vec![
             ext(
                 "profile.github",
                 Sensitivity::Normal,
-                ReleaseRequirement::Consent,
+                ReleaseRequirement::StepUp,
                 MaskStyle::None,
             ),
             ext(
                 "profile.github",
                 Sensitivity::High,
-                ReleaseRequirement::StepUp,
+                ReleaseRequirement::Consent,
                 MaskStyle::Full,
             ),
         ];
-        // **Both** rows go, not the second. Applying either is a guess at what
-        // the operator meant, and an invisible one; leaving the token to the
-        // core table is at least explicable, and the report names it.
-        let (applied, refused) = triaged(rows);
-        assert_eq!(applied, Vec::<String>::new());
+        let (usable, rejected) = triage(rows);
         assert_eq!(
-            refused,
-            vec!["profile.github".to_owned(), "profile.github".to_owned()]
+            rejected
+                .iter()
+                .map(|r| r.token.as_str())
+                .collect::<Vec<_>>(),
+            ["profile.github", "profile.github"]
         );
+        assert!(
+            rejected[0].why.contains("more than once"),
+            "{}",
+            rejected[0].why
+        );
+        assert_eq!(usable.len(), 1);
+        assert_eq!(
+            usable[0].axes,
+            Axes {
+                sensitivity: Sensitivity::High,
+                release: ReleaseRequirement::StepUp,
+                mask: MaskStyle::Full,
+            }
+        );
+    }
+
+    /// VTI-B045: a second row for a token the operator tightened cannot put the
+    /// token back on the looser core default.
+    #[test]
+    fn a_duplicated_tightening_stays_in_force() {
+        let tightened = ext(
+            "email.work",
+            Sensitivity::High,
+            ReleaseRequirement::StepUp,
+            MaskStyle::Full,
+        );
+        let core = core_defaults_for("email.work");
+        let rows = vec![
+            tightened.clone(),
+            ext("email.work", core.sensitivity, core.release, core.mask),
+        ];
+        let (usable, _) = triage(rows);
+        assert_eq!(usable.len(), 1);
+        assert_eq!(usable[0].axes, tightened.axes);
+    }
+
+    /// A duplicated row that loosens core is refused for that reason and takes
+    /// no part in the merge, so it cannot pull the token below core either.
+    #[test]
+    fn a_loosening_duplicate_is_left_out_of_the_merge() {
+        let rows = vec![
+            ext(
+                "gov.id.passport",
+                Sensitivity::Normal,
+                ReleaseRequirement::Consent,
+                MaskStyle::None,
+            ),
+            ext(
+                "gov.id.passport",
+                Sensitivity::Normal,
+                ReleaseRequirement::Consent,
+                MaskStyle::None,
+            ),
+        ];
+        let (usable, rejected) = triage(rows);
+        assert!(usable.is_empty(), "{usable:?}");
+        assert!(rejected.iter().all(|r| r.why.contains("weaken")));
     }
 
     #[test]
