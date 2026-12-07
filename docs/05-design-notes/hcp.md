@@ -480,7 +480,11 @@ Management Client's own reads still return it.
   `fixedByProvider` with `details.current`, nothing recorded; for `set`/`add`
   a DID that is not a candidate → `notEligible`; every change to a list in
   effect must come from a listed key, else `alreadySet` with
-  `details.current` the primary. Then the action:
+  `details.current` the primary; with no stored list in effect, `remove`,
+  `primary` and `cancelRemoval` come only from the `soleAdmin` key (another
+  admin → `alreadySet`), and under `none` (several candidates, none set) each
+  is `notListed`, since no key is on a list to act (trust-tasks-tf #1511).
+  Then the action:
   - `set` with no list sets `[did]`; the same `[did]` is unchanged
     (`changed: false`); anything else needs `replace: true`, and the old
     keys' periods close with `removedBy` null (`previous`, `removed`);
@@ -521,11 +525,24 @@ Management Client's own reads still return it.
   applying it would empty the list; otherwise the key leaves at
   `effectiveAt` with `removedBy` the requester and any mark applies from
   `compromisedSince`. A pending removal whose target leaves first ends unless
-  it carries a mark, which then waits as a mark on the former key. Under
-  contention a sweep pass may write a removal's audit row twice. **Gap**: no
-  notice reaches the listed keys or the target when a removal is requested,
-  applied or lapses (there is no notice channel to admin keys); the sweep
-  logs it and they see it in `get`.
+  it carries a mark, which then waits as a mark on the former key. Within
+  one process a removal's audit row is written once (`LIST_WRITE` and the
+  retry's audited set).
+  **Held under config** (trust-tasks-tf #1511, Removal delay item 5): while
+  `[hcp] management_client` names the Management Client, no pending removal
+  takes effect, compromise marks on former keys included. The sweep marks
+  each one held (`PendingRemovalRecord::held_since`, audit row
+  `removalHeld`) and applies none; `get` still reports it in
+  `pendingRemovals`, with `effectiveAt` as stored (not final), and the key
+  history keeps deciding provenance. The configuration changes only across a
+  restart, and the sweep's first pass runs at boot. The first pass with no
+  configuration sets each held removal's `effectiveAt` to that time plus the
+  removal delay and clears the mark (`removalResumed`), so a listed key can
+  still cancel it; from then on it is any other pending removal.
+  **Gap**: no notice reaches the listed keys or the target when a removal is
+  requested, applied, lapses or is reset after a hold (there is no notice
+  channel to admin keys, a SHOULD of the spec's item 1); the sweep logs it
+  and they see it in `get`.
 - **No Management Client** refuses a grant request at 0.3 with
   `hcp/grants/request:managementClientNotConfigured`, `details.reason`
   `none` or `ambiguous` and `details.setWith` naming the set task's request
