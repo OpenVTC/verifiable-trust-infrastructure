@@ -138,7 +138,7 @@ resolver = "3"
 edition = "2024"
 publish = true
 authors = ["Glenn Gore <glenn@affinidi.com>"]
-rust-version = "1.100.1"
+rust-version = "1.95.0"
 license = "Apache-2.0"
 repository = "https://github.com/OpenVTC/verifiable-trust-infrastructure"
 
