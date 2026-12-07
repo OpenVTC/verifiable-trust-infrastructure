@@ -232,7 +232,7 @@ sidecar:
 | Keyring → VTA | DIDComm authcrypt from the admin DID, a required document proof by that DID, the ACL admin role; `accessToken` omitted, which the suite allows on the 18 governance requests and on `hcp/entries/create` (question 56): the VTA checks that the proven `issuer` is the enrolled admin DID (§4.4) | Dedicated management tokens (V1) |
 | VTA → Keyring | A VTA-signed `task-consent/request` carrying the held request's HCP 6.1.6 items, with `parentThreadId` set to the held request's `threadId` (the suite's SHOULD, `hcp/grants/request`, "Holding while the person decides"; the VTA always sets it); Keyring accepts it only for the VID it scanned and when `parentThreadId` equals the `threadId` it scanned (§5.2) | Same |
 | VTA → agent client | A VTA-signed notice (`hcp/grants/revoked`), a fresh document per attempt with a stable `noticeId`, pushed over TSP to the VID the client registered for notices (§8) | Security Event Tokens over RFC 8935 (V3) |
-| REST `/trust-tasks` | `hcp/*` refused: REST carries no sender binding | Allowed with a required `issuer` proof (V1) |
+| REST `/trust-tasks` | `hcp/*` refused: REST carries no sender binding | Allowed with a required `issuer` proof (V2+; no current client needs it) |
 | Retained copies | A token is never logged; the accepted-document store keeps the request's digest and never a response carrying a token, the idempotency cache never keys `hcp/grants/request`, and a schema error never quotes a token-carrying payload; a proof is verified at receipt only. `hcp_token_census` (`vta-service/src/trust_tasks/hcp_tests.rs`) asserts it (A8) | Same |
 | Model provider | The demo client answers deterministically from the entries; the token never enters a model's context or a tool result (HCP 10.5, §4.2) | Question 46 (N3), on which the suite takes no assumption yet; a dedicated `vta-mcp` HCP tool (V1, §9.4) |
 | Enclave (Nitro) | The VTA runs inside; the sidecar, when there is one, outside on the parent | §9.3 |
@@ -358,7 +358,9 @@ purposes, whether it is temporary or persistent, and when it expires.
   dedicated HCP tool
   for it, never the generic `vta_call` (§9.4).
 - **Sender binding holds on TSP and DIDComm only**, which is why `hcp/*` is
-  refused over REST until REST carries a required `issuer` proof (V1).
+  refused over REST until REST carries a required `issuer` proof, a V2+
+  item (decided 2026-12-07). No current client needs it: Keyring uses
+  DIDComm, and `vta-hcp-client` uses TSP, then DIDComm.
 
 ### 4.3 Admitting a Context Client that has no ACL entry
 
@@ -1487,7 +1489,7 @@ carries it.
 | 2 | **One instance per VTA**, so per person; trust contexts are partitions; `subject.id` pairwise per client | HCP's Context Subject is one person; pairwise identifiers stop two clients correlating them |
 | 3 | **Consent through task-consent** (`request/0.1`, `decision/0.2`), from a `remote_approval`-style producer with a bound approver | §5.1: the only path built for someone else approving, already in Keyring, bound to the payload digest |
 | 4 | **The hold is `trust-task-next-step`**, never an error | HCP treats a pending request as a state, not a failure |
-| 5 | **Opaque, hashed, sender-bound tokens**; `hcp/*` refused over REST until REST carries an `issuer` proof | Sender binding holds only where the transport authenticates the sender |
+| 5 | **Opaque, hashed, sender-bound tokens**; `hcp/*` refused over REST until REST carries an `issuer` proof (V2+, decided 2026-12-07; no current client needs it) | Sender binding holds only where the transport authenticates the sender |
 | 6 | **No-ACL admission through a counterparty hook**, never `PUBLIC_URIS` | §4.3 |
 | 7 | **Management by DID-proven request** in V0: no `accessToken`, the proven `issuer` must be the enrolled admin DID; management tokens beside it from H0 (§4.4), not yet issuable over the wire | §4.4: there is no session token on Keyring's path to reuse; `accessToken` is OPTIONAL on the 18 governance requests and `hcp/entries/create`, the suite's working assumption, pending HCP confirmation (question 56) |
 | 8 | **Revocation exempt from rate limits**, as a code-level list with a census | HCP's MUST protects the person; a hidden exception would be worse than a recorded one |

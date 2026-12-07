@@ -1,6 +1,7 @@
 # Serving HCP's MCP Binding
 
-Status: **proposal, for decision**. Nothing here is built. It answers one question:
+Status: **decided 2026-12-07: route 1** (section 9). Routes 2 and 3 are parked, and
+nothing here is built. It answers one question:
 what would it take for a VTA to publish an HCP discovery document (HCP 19), which
 HCP allows only under its HTTP or MCP binding, and is the MCP binding the right way
 there?
@@ -213,11 +214,20 @@ For HCP's editors (alongside suite questions 1, 36, 37 and 48):
 - May a discovery document carry a member binding it to a provider VID?
 - When will the conformance suite and the 20.2 hook be published (question 48)?
 
-## 9. Decisions for you
+## 9. Decisions
 
-- **D1. Which route.** Recommended: **route 1 first** (raise questions 1/37 with HCP's
-  editors with this note as the motivation), and hold routes 2 and 3 until either
-  HCP declines or the client team asks for MCP access without the plugin.
+- **D1. Which route. Decided 2026-12-07: route 1.** VTI asks HCP for a Trust Task
+  carriage. The questions went to HCP's editors as hcp-spec #53. The editors moved
+  the carriage identifier and DID-based discovery to hcp-spec #81 (milestone
+  Draft 5). Draft 4 states that a carriage outside the two bindings claims no
+  identifier and that Core applies in full. VTI will offer the informative Trust
+  Task mapping for hcp-spec #74 by 18 Dec, so it can go into Draft 4. Routes 2
+  and 3 are parked; they are reopened only if HCP declines or the client team asks
+  for MCP access without the plugin.
+
+D2–D4 below apply only to routes 2 and 3, so they do not arise while those routes
+are parked. They are kept for the record.
+
 - **D2. Revisit the HTTP Binding?** Route 2 reopens what A10 dropped. Only if a
   third-party OAuth client is a real requirement.
 - **D3. Gateway authorization model** (4.1 (a) relay vs (b) token pass-through), if
@@ -226,9 +236,9 @@ For HCP's editors (alongside suite questions 1, 36, 37 and 48):
 - **D4. Deployable.** A separate `vta-hcp-gateway` (recommended), never `vta-mcp` and
   never inside the VTA.
 
-## 10. Phased plan (if route 2 or 3 is chosen)
+## 10. Phased plan (if route 2 or 3 is reopened)
 
-1. **G0:** this note agreed; D1–D4 decided; the suite questions raised.
+1. **G0:** this note agreed; D2–D4 decided; the suite questions raised.
 2. **G1:** the gateway skeleton over stdio, first-party, the six tools against the
    VTA over TSP, discovery document and `server/discover` extension (route 3, lab only).
 3. **G2:** Streamable HTTP, rate limits, the 4.1 authorization change in the VTA,

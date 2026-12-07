@@ -389,7 +389,8 @@ by raising a count or growing an allowlist.
     response_record_census}.rs`, `vta-sdk/src/{trust_tasks,retry_safety}.rs`,
     `vti-mcp-common/src/guard.rs`.
   - Not done: the HTTP carriage (A10, dropped — no client needs it). Not yet: purpose IRIs from the registry,
-    a notice service on the agent's DID, Go interop. Persistent grants are
+    Go interop. A notice service on the agent's DID was dropped from the
+    VTA plan (2026-12-07); see [hcp-plan.md](hcp-plan.md) H1. Persistent grants are
     done (C9, below). The
     Management Client's `entryId` path is 0.2 with no token (below), and
     with a management token at either version (H0, [hcp.md](hcp.md) §4.4).
@@ -553,7 +554,9 @@ Still open:
   the First-Party claim ([hcp-plan.md](hcp-plan.md) §3.4, V2).
 - [ ] The DTG registry's review of the purpose IRIs (X5).
 - [ ] X1's drafts filed with dtgwg-vti-spec.
-- [ ] Decisions D1–D4 in [hcp-mcp-binding.md](hcp-mcp-binding.md).
+- [x] Decision D1 in [hcp-mcp-binding.md](hcp-mcp-binding.md): route 1
+  (2026-12-07). D2–D4 do not arise while routes 2 and 3 are parked.
+- [ ] The informative Trust Task mapping for hcp-spec #74, offered by 18 Dec.
 - [ ] An HCP task that issues a Management Client token: none does yet
   ([hcp.md](hcp.md) §4.4).
 - [ ] Delegations (HCP 17): none are held.
