@@ -184,6 +184,7 @@ pub async fn forget_secrets_after_restore(
         }
         rec.secret = None;
         rec.provider_setup_required = true;
+        rec.updated_at = chrono::Utc::now();
         put(accounts, &rec).await?;
         changed += 1;
     }
