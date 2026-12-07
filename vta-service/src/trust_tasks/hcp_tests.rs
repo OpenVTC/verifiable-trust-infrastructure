@@ -6194,8 +6194,11 @@ async fn hcp_one_store_memory_and_hcp_read_one_item() {
             .len(),
         1
     );
+    let admin = did(ADMIN);
     store
-        .memory_delete("general", &key, None, &did(ADMIN))
+        .memory_delete_with("general", &key, None, &admin, || {
+            hcp::is_management_key(&vta.state, &admin)
+        })
         .await
         .unwrap();
     let e = vta.state.hcp.stores.entry(&eid).await.unwrap().unwrap();
@@ -6293,8 +6296,9 @@ async fn item_live(vta: &Vta, key: &str) -> bool {
 
 /// Design §10 item 22: a `vta/memory/delete` that would withdraw an HCP entry
 /// is served only for the person's Management Client (any key of the list in
-/// effect) or the entry's writer. Another admin is refused `permissionDenied`
-/// with the one fixed message, the item and the entry untouched. A delete of
+/// effect) or the entry's writer, its creator. Another admin is refused
+/// `permissionDenied` with the one fixed message, the item and the entry
+/// untouched, also after it overwrote the entry. A delete of
 /// an item that is not an entry is unchanged.
 #[tokio::test]
 async fn hcp_one_store_a_memory_delete_withdraws_only_for_the_management_client_or_the_writer() {
@@ -6341,6 +6345,21 @@ async fn hcp_one_store_a_memory_delete_withdraws_only_for_the_management_client_
     assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
     assert!(entry_holding(&vta, "the other admin's").await.is_active());
 
+    // Overwriting another's entry does not make the overwriter its writer:
+    // the creator (version 1's author) is.
+    let reply = memory_put_as(&vta, THIRD_ADMIN, "user/a", "overwritten").await;
+    assert!(code(&reply).is_none(), "overwrite: {reply}");
+    let reply = memory_delete_as(&vta, THIRD_ADMIN, "user/a").await;
+    assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
+    assert_eq!(
+        reply["payload"]["message"],
+        crate::operations::hcp_one_store::WITHDRAW_REFUSED
+    );
+    assert!(item_live(&vta, "user/a").await, "the item is still there");
+    let overwritten = entry_holding(&vta, "overwritten").await;
+    assert!(overwritten.is_active(), "the entry stays");
+    assert_eq!(overwritten.version.get(), 2);
+
     // A plain item: anyone with memory write deletes it, as before.
     let reply = memory_delete_as(&vta, THIRD_ADMIN, "credential/x").await;
     assert!(code(&reply).is_none(), "plain delete: {reply}");
@@ -6361,12 +6380,124 @@ async fn hcp_one_store_a_memory_delete_withdraws_only_for_the_management_client_
         );
         assert!(!item_live(&vta, key).await);
     }
-    assert!(!entry_holding(&vta, "the person's").await.is_active());
+    assert!(!entry_holding(&vta, "overwritten").await.is_active());
     assert!(
         !entry_holding(&vta, "the other admin's, for the person")
             .await
             .is_active()
     );
+}
+
+/// Design §10 item 22: a Management Client key holds no creator's right. A
+/// key that wrote an entry while listed, then removed from the stored list
+/// (its admin ACL kept), is refused the withdrawal; a key the stored list
+/// names (no `[hcp] management_client`) withdraws an entry another wrote.
+#[tokio::test]
+async fn hcp_one_store_a_removed_key_cannot_withdraw_what_it_wrote_while_listed() {
+    let vta = vta().await;
+    assert!(
+        vta.state
+            .config
+            .read()
+            .await
+            .hcp
+            .management_client
+            .is_none()
+    );
+    two_keys(&vta).await;
+    const OTHER_ADMIN: u8 = 0xC3;
+    seed_admin(&vta, OTHER_ADMIN, Vec::new()).await;
+    for (seed, key, value) in [
+        (SECOND_ADMIN, "user/s", "written while listed"),
+        (OTHER_ADMIN, "user/o", "an unlisted admin's"),
+    ] {
+        let reply = memory_put_as(&vta, seed, key, value).await;
+        assert!(code(&reply).is_none(), "put {key}: {reply}");
+    }
+    assert!(matches!(
+        entry_holding(&vta, "written while listed").await.author,
+        vta_hcp::model::EntryAuthorRecord::Person { .. }
+    ));
+
+    // The stored list is the source: SECOND_ADMIN, listed there, withdraws
+    // an entry another admin wrote.
+    let reply = memory_delete_as(&vta, SECOND_ADMIN, "user/o").await;
+    assert!(code(&reply).is_none(), "a stored-list key: {reply}");
+    assert!(!entry_holding(&vta, "an unlisted admin's").await.is_active());
+
+    // Removed from the list, admin ACL kept: its own entry is refused.
+    let removed = management_client_change(
+        &vta,
+        ADMIN,
+        json!({ "action": "remove", "did": did(SECOND_ADMIN) }),
+    )
+    .await;
+    assert!(code(&removed).is_none(), "{removed}");
+    // The removal waits its delay (#1506); let it apply.
+    settle_due(&vta).await;
+    assert!(
+        !hcp::is_management_key(&vta.state, &did(SECOND_ADMIN))
+            .await
+            .unwrap(),
+        "off the list"
+    );
+    assert!(
+        crate::acl::get_acl_entry(&vta.state.acl_ks, &did(SECOND_ADMIN))
+            .await
+            .unwrap()
+            .is_some(),
+        "the admin ACL is kept"
+    );
+    let reply = memory_delete_as(&vta, SECOND_ADMIN, "user/s").await;
+    assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
+    assert_eq!(
+        reply["payload"]["message"],
+        crate::operations::hcp_one_store::WITHDRAW_REFUSED
+    );
+    assert!(item_live(&vta, "user/s").await);
+    assert!(
+        entry_holding(&vta, "written while listed")
+            .await
+            .is_active()
+    );
+    // The key still listed withdraws it.
+    let reply = memory_delete_as(&vta, ADMIN, "user/s").await;
+    assert!(code(&reply).is_none(), "{reply}");
+    assert!(
+        !entry_holding(&vta, "written while listed")
+            .await
+            .is_active()
+    );
+}
+
+/// Design §10 item 22: where an entry's version 1 is not kept, its creator
+/// is unknown, and only the Management Client withdraws it: the creator's
+/// delete is refused and the entry stays.
+#[tokio::test]
+async fn hcp_one_store_a_creator_whose_first_version_is_gone_cannot_withdraw() {
+    let vta = vta().await;
+    vta.state.config.write().await.hcp.management_client = Some(did(ADMIN));
+    const OTHER_ADMIN: u8 = 0xC3;
+    seed_admin(&vta, OTHER_ADMIN, Vec::new()).await;
+    for value in ["first", "second"] {
+        let reply = memory_put_as(&vta, OTHER_ADMIN, "user/v", value).await;
+        assert!(code(&reply).is_none(), "{reply}");
+    }
+    let e = entry_holding(&vta, "second").await;
+    assert_eq!(e.version.get(), 2);
+    vta.state
+        .memory_ks
+        .remove(crate::operations::hcp_one_store::version_key(
+            "general", &e.id, 1,
+        ))
+        .await
+        .unwrap();
+    let reply = memory_delete_as(&vta, OTHER_ADMIN, "user/v").await;
+    assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
+    assert!(item_live(&vta, "user/v").await);
+    assert!(entry_holding(&vta, "second").await.is_active());
+    let reply = memory_delete_as(&vta, ADMIN, "user/v").await;
+    assert!(code(&reply).is_none(), "the Management Client: {reply}");
 }
 
 // ---- the agent's create under a write grant (hcp.md §4.3) -----------------------

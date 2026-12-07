@@ -108,8 +108,8 @@ pub const TOO_LARGE: &str =
 pub const CREDENTIAL_ITEM: &str = "this item holds an issuer-attested HCP entry's content credential: only its issuer revises it, over HCP; withdraw it with vta/memory/delete";
 /// The refusal of a `vta/memory` delete that would withdraw an HCP entry,
 /// from anyone but the person's Management Client (a key of the list in
-/// effect) or the entry's writer (design §10 item 22). One fixed message,
-/// whoever is refused.
+/// effect) or the entry's writer, its creator (design §10 item 22). One
+/// fixed message, whoever is refused.
 pub const WITHDRAW_REFUSED: &str = "this item is an HCP entry: only the person's Management Client or the entry's writer withdraws it";
 
 // A credential that verifies always fits its item: the credential bound
@@ -148,7 +148,7 @@ fn head_key(ctx: &str, id: &EntryId) -> String {
 fn version_prefix(ctx: &str, id: &EntryId) -> String {
     format!("{VERSION}{}\0{}\0", seg(ctx), seg(id.as_str()))
 }
-fn version_key(ctx: &str, id: &EntryId, version: u64) -> String {
+pub(crate) fn version_key(ctx: &str, id: &EntryId, version: u64) -> String {
     format!("{}{version:020}", version_prefix(ctx, id))
 }
 /// The memory key is the last segment (hidden to the end of the key), so only
@@ -919,7 +919,7 @@ impl OneStore {
     /// `vta/memory/delete` in `context_id` by `writer`, where `writer` is not
     /// taken for the person's Management Client: as
     /// [`memory_delete_with`](Self::memory_delete_with), so an item that is
-    /// an HCP entry is withdrawn only by the entry's writer.
+    /// an HCP entry is withdrawn only by the entry's writer, its creator.
     pub async fn memory_delete(
         &self,
         context_id: &str,
@@ -941,9 +941,10 @@ impl OneStore {
     /// withdrawal discloses nothing and writes no content, so it is allowed on
     /// an issuer-attested entry too, as the person withdraws one over HCP.
     ///
-    /// Only the entry's writer (the writer of its current version, from its
-    /// author record) or the person's Management Client withdraws it (design
-    /// §10 item 22): `is_management` says whether `writer` is a key of the
+    /// Only the entry's writer (its creator: the author of version 1, so an
+    /// overwrite does not make its writer the entry's; never as creator a
+    /// Management Client author, which withdraws only while listed) or the
+    /// person's Management Client withdraws it (design §10 item 22): `is_management` says whether `writer` is a key of the
     /// list in effect, asked only when the item is an entry and `writer` did
     /// not write it. Anyone else is refused `PermissionDenied`
     /// ([`WITHDRAW_REFUSED`]) under the namespace lock, before anything is
@@ -972,7 +973,11 @@ impl OneStore {
             None => None,
         };
         if let Some((_, head)) = &active {
-            let by_writer = writer_of(&head.entry.author).is_some_and(|w| w == writer);
+            let by_writer = self
+                .creator(context_id, &head.entry)
+                .await
+                .map_err(to_app)?
+                .is_some_and(|w| w == writer);
             if !by_writer && !is_management().await.map_err(to_app)? {
                 return Err(AppStateError::PermissionDenied(WITHDRAW_REFUSED.into()));
             }
@@ -1014,6 +1019,31 @@ impl OneStore {
         }
         self.memory.apply_batch(batch).await?;
         Ok(out)
+    }
+
+    /// The DID holding the creator's right to withdraw `entry` in `ctx`
+    /// (design §10 item 22): the writer its version 1's author record names,
+    /// read from the kept version where the entry has been revised since,
+    /// where that author is a Context Client or a `vta/memory` writer. A
+    /// Management Client author (the person's key, or the admin that
+    /// imported it) holds none as creator: it withdraws only while its key is
+    /// on the list in effect, so a key since removed or marked compromised
+    /// cannot withdraw what it wrote while listed. `None` too where no writer
+    /// was recorded or version 1 is not kept, so only the Management Client
+    /// withdraws it.
+    async fn creator(&self, ctx: &str, entry: &EntryRecord) -> Result<Option<String>, HcpError> {
+        let first = if entry.version.get() == 1 {
+            Some(entry.clone())
+        } else {
+            let kept: Option<EntryRecord> = self.memory.get(version_key(ctx, &entry.id, 1)).await?;
+            kept.filter(|v| v.id == entry.id && v.version.get() == 1)
+        };
+        Ok(first.and_then(|v| match &v.author {
+            EntryAuthorRecord::Client { .. } | EntryAuthorRecord::Memory { .. } => {
+                writer_of(&v.author)
+            }
+            _ => None,
+        }))
     }
 
     // ---- erasure across a restore, and at boot (HCP 5.4.2) ---------------
@@ -1978,6 +2008,18 @@ mod tests {
         assert!(matches!(refused, Err(AppStateError::PermissionDenied(_))));
         assert_eq!(active().await, 3, "nothing withdrawn");
 
+        // An overwrite does not make its writer the entry's: version 2 is
+        // AGENT's, version 1 (the creator) PERSON's.
+        one.memory_put("general", "user/a", "a2", None, &writer(AGENT, false))
+            .await
+            .unwrap();
+        let refused = one.memory_delete("general", "user/a", None, AGENT).await;
+        assert!(
+            matches!(refused, Err(AppStateError::PermissionDenied(ref m)) if m == WITHDRAW_REFUSED),
+            "{refused:?}"
+        );
+        assert_eq!(active().await, 3, "nothing withdrawn");
+
         // Not an entry: deleted, the check never asked.
         let out = one
             .memory_delete_with("general", "notes/x", None, OTHER, || async {
@@ -1993,7 +2035,11 @@ mod tests {
         })
         .await
         .unwrap();
-        one.memory_delete("general", "user/a", None, PERSON)
+        // A Management Client author holds no creator's right: off the list,
+        // its delete is refused; on it, served.
+        let refused = one.memory_delete("general", "user/a", None, PERSON).await;
+        assert!(matches!(refused, Err(AppStateError::PermissionDenied(_))));
+        one.memory_delete_with("general", "user/a", None, PERSON, || async { Ok(true) })
             .await
             .unwrap();
         // The Management Client, on an entry another key wrote.
@@ -2343,7 +2389,7 @@ mod tests {
         )
         .await
         .unwrap();
-        one.memory_delete("general", "pref/a", None, PERSON)
+        one.memory_delete_with("general", "pref/a", None, PERSON, || async { Ok(true) })
             .await
             .unwrap();
         let gone = stores.entry_for_update(&new).await.unwrap().unwrap();
