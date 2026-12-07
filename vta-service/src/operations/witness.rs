@@ -55,6 +55,48 @@ use crate::auth::AuthClaims;
 use crate::operations::persona::{PersonaStores, Relationship, persona_key_for};
 use crate::operations::room_issuance::{SigningContext, VtaKeySigner};
 use crate::server::AppState;
+
+/// What the witness engine may reach (§5.8.3 of the post-quantum design): the keys it signs
+/// with and the stores the signing oracle gates on, the persona logs a party's key is found
+/// in, the vault the session's credentials live in, its own session records, and the DID
+/// resolver. Not the configuration (which holds the session key: `open` is handed the witness
+/// settings alone) and no other subsystem's records.
+pub struct WitnessDeps<'a> {
+    keys_ks: &'a KeyspaceHandle,
+    imported_ks: &'a KeyspaceHandle,
+    internal_ks: &'a KeyspaceHandle,
+    contexts_ks: &'a KeyspaceHandle,
+    acl_ks: &'a KeyspaceHandle,
+    vault_ks: &'a KeyspaceHandle,
+    witness_sessions_ks: &'a KeyspaceHandle,
+    persona: PersonaStores<'a>,
+    key_engine: &'a crate::keys::engine::KeyEngine,
+    audit_sink: &'a vta_audit::SharedAuditSink,
+    did_resolver: Option<&'a affinidi_did_resolver_cache_sdk::DIDCacheClient>,
+}
+
+impl<'a> WitnessDeps<'a> {
+    /// The witness engine's share of the service's state.
+    pub fn of(state: &'a AppState) -> Self {
+        Self {
+            keys_ks: &state.keys_ks,
+            imported_ks: &state.imported_ks,
+            internal_ks: &state.internal_ks,
+            contexts_ks: &state.contexts_ks,
+            acl_ks: &state.acl_ks,
+            vault_ks: &state.vault_ks,
+            witness_sessions_ks: &state.witness_sessions_ks,
+            persona: PersonaStores::from_state(state),
+            key_engine: &state.key_engine,
+            audit_sink: &state.audit_sink,
+            did_resolver: state.did_resolver.as_ref(),
+        }
+    }
+
+    fn persona(&self) -> PersonaStores<'a> {
+        self.persona.reborrow()
+    }
+}
 use crate::vault::model::{
     CredentialFormat, CredentialPurpose, CredentialStatus, StoredCredential,
 };
@@ -319,7 +361,7 @@ struct PartyKey {
 /// The key of `did` this VTA may sign with for `auth`, listed under `authentication` — or
 /// `permissionDenied`, the same whether the DID is unknown here or held for another context.
 async fn party_key(
-    state: &AppState,
+    state: &WitnessDeps<'_>,
     auth: &AuthClaims,
     did: &str,
 ) -> Result<PartyKey, WitnessError> {
@@ -330,19 +372,14 @@ async fn party_key(
              (a relationship DID created with its keys at this VTA)"
         ))
     };
-    let key = persona_key_for(
-        PersonaStores::from_state(state),
-        auth,
-        did,
-        Relationship::Authentication,
-    )
-    .await?
-    .ok_or_else(not_held)?;
+    let key = persona_key_for(state.persona(), auth, did, Relationship::Authentication)
+        .await?
+        .ok_or_else(not_held)?;
     // The oracle's gates, applied now rather than at the first signature: a refusal here
     // happens before the witness learns anything (`vta/witness/open/0.2` item 1).
     let record = crate::operations::keys::require_key_nameable(
-        &state.keys_ks,
-        &state.acl_ks,
+        state.keys_ks,
+        state.acl_ks,
         auth,
         &key.key_id,
     )
@@ -355,22 +392,22 @@ async fn party_key(
     })
 }
 
-fn signing_context<'a>(state: &'a AppState, auth: &'a AuthClaims) -> SigningContext<'a> {
+fn signing_context<'a>(state: &WitnessDeps<'a>, auth: &'a AuthClaims) -> SigningContext<'a> {
     SigningContext {
-        keys_ks: &state.keys_ks,
-        imported_ks: &state.imported_ks,
-        internal_ks: &state.internal_ks,
-        contexts_ks: &state.contexts_ks,
-        acl_ks: &state.acl_ks,
-        engine: &state.key_engine,
-        audit: &state.audit_sink,
+        keys_ks: state.keys_ks,
+        imported_ks: state.imported_ks,
+        internal_ks: state.internal_ks,
+        contexts_ks: state.contexts_ks,
+        acl_ks: state.acl_ks,
+        engine: state.key_engine,
+        audit: state.audit_sink,
         auth,
     }
 }
 
 /// Attach a Data Integrity proof for `purpose` by `key` to `object`, through the gated oracle.
 async fn sign_as(
-    state: &AppState,
+    state: &WitnessDeps<'_>,
     auth: &AuthClaims,
     key: &PartyKey,
     object: &mut Value,
@@ -425,7 +462,7 @@ fn stored_digest(body: &[u8]) -> String {
 
 /// `id` from the vault: active, in the caller's contexts, a JSON Data Integrity credential.
 async fn read_credential(
-    state: &AppState,
+    state: &WitnessDeps<'_>,
     auth: &AuthClaims,
     id: &str,
 ) -> Result<HeldCredential, WitnessError> {
@@ -435,7 +472,7 @@ async fn read_credential(
              `pnm cred-vault query` lists the handles you can use"
         ))
     };
-    let stored = crate::vault::storage::get(&state.vault_ks, id)
+    let stored = crate::vault::storage::get(state.vault_ks, id)
         .await?
         .filter(|c| {
             c.is_active()
@@ -519,13 +556,13 @@ fn check_role(
 
 /// The resolver every witness proof is verified with: the VTA's own, or `did:key`/`did:peer`
 /// only where it has none.
-fn vm_resolver(state: &AppState) -> TrustTaskVmResolver {
-    TrustTaskVmResolver::from_optional(state.did_resolver.clone())
+fn vm_resolver(state: &WitnessDeps<'_>) -> TrustTaskVmResolver {
+    TrustTaskVmResolver::from_optional(state.did_resolver.cloned())
 }
 
 /// `witnessUnresolvable` unless `witness` resolves (`vta/witness/open/0.2` item 5): nothing it
 /// answers could be verified otherwise.
-async fn require_resolvable(state: &AppState, witness: &str) -> Result<(), WitnessError> {
+async fn require_resolvable(state: &WitnessDeps<'_>, witness: &str) -> Result<(), WitnessError> {
     let unresolvable = |why: String| {
         WitnessError::WitnessUnresolvable(format!(
             "the witness `{witness}` could not be resolved, so no answer from it could be \
@@ -550,7 +587,6 @@ async fn require_resolvable(state: &AppState, witness: &str) -> Result<(), Witne
     }
     let resolver = state
         .did_resolver
-        .as_ref()
         .ok_or_else(|| unresolvable("this agent has no DID resolver".into()))?;
     resolver
         .resolve(witness)
@@ -585,12 +621,12 @@ pub struct Opened {
 
 /// `vta/witness/open/0.2`, items 1–7, in order.
 pub async fn open(
-    state: &AppState,
+    state: &WitnessDeps<'_>,
+    witness_config: &crate::config::WitnessPartyConfig,
     auth: &AuthClaims,
     req: OpenRequest<'_>,
 ) -> Result<Opened, WitnessError> {
     let now = Utc::now();
-    let witness_config = state.config.read().await.witness.clone();
 
     // 1. Custody: a key of the relationship DID, and of the member DID when named.
     let relationship_key = party_key(state, auth, req.relationship_did).await?;
@@ -660,7 +696,7 @@ pub async fn open(
     // A handle already in use would be overwritten, or refused at accept after the witness
     // has seen everything; refuse it before anything is disclosed.
     if let Some(handle) = req.store_as
-        && crate::vault::storage::get(&state.vault_ks, handle)
+        && crate::vault::storage::get(state.vault_ks, handle)
             .await?
             .is_some()
     {
@@ -811,7 +847,7 @@ pub struct Presented {
 /// `key` for `authentication` — the members `vti-witness` reads (`nonce`, `domain`), both
 /// covered by the proof.
 async fn presentation(
-    state: &AppState,
+    state: &WitnessDeps<'_>,
     auth: &AuthClaims,
     key: &PartyKey,
     holder: &str,
@@ -834,7 +870,7 @@ async fn presentation(
 /// The credential `bound` names, as open checked it: still active and in scope (`notFound`),
 /// byte-identical and in its window (`credentialMismatch`).
 async fn reread(
-    state: &AppState,
+    state: &WitnessDeps<'_>,
     auth: &AuthClaims,
     bound: &BoundCredential,
     now: DateTime<Utc>,
@@ -860,14 +896,14 @@ async fn reread(
 
 /// `vta/witness/present/0.2`, items 2–7.
 pub async fn present(
-    state: &AppState,
+    state: &WitnessDeps<'_>,
     auth: &AuthClaims,
     session_id: &str,
     response: &Value,
 ) -> Result<Presented, WitnessError> {
     let now = Utc::now();
     // 2. The record, `opened` or `presented`.
-    let (entry, raw) = find_session(&state.witness_sessions_ks, auth, session_id, now).await?;
+    let (entry, raw) = find_session(state.witness_sessions_ks, auth, session_id, now).await?;
     let record = match entry {
         SessionEntry::Opened(r) | SessionEntry::Presented(r) if opened_at_this_version(&r) => r,
         _ => return Err(WitnessError::SessionUnknown),
@@ -961,10 +997,10 @@ pub async fn present(
     let context_id = record.context_id.clone();
     let witness = record.witness.clone();
     let next = SessionEntry::Presented(record);
-    if let Err(lost) = replace_session(&state.witness_sessions_ks, session_id, raw, &next).await {
+    if let Err(lost) = replace_session(state.witness_sessions_ks, session_id, raw, &next).await {
         // A concurrent present that moved the same record to `presented` is the repeat
         // conventions §5 allows, not a lost session. Anything else is.
-        let now_stored = find_session(&state.witness_sessions_ks, auth, session_id, now)
+        let now_stored = find_session(state.witness_sessions_ks, auth, session_id, now)
             .await
             .map(|(entry, _)| entry);
         if !matches!(now_stored, Ok(ref entry) if *entry == next) {
@@ -1166,7 +1202,7 @@ fn vault_entry(
 
 /// `vta/witness/accept/0.2`, items 2–6.
 pub async fn accept(
-    state: &AppState,
+    state: &WitnessDeps<'_>,
     auth: &AuthClaims,
     session_id: &str,
     response: &Value,
@@ -1174,7 +1210,7 @@ pub async fn accept(
     let now = Utc::now();
     let resolver = vm_resolver(state);
     // 2. The record: `presented`, or an accepted one answering the same outcome again.
-    let (entry, raw) = find_session(&state.witness_sessions_ks, auth, session_id, now).await?;
+    let (entry, raw) = find_session(state.witness_sessions_ks, auth, session_id, now).await?;
     let record = match entry {
         SessionEntry::Presented(r) if opened_at_this_version(&r) => r,
         SessionEntry::Opened(_) | SessionEntry::Presented(_) => {
@@ -1211,7 +1247,7 @@ pub async fn accept(
         })
         .unwrap_or_else(|| format!("urn:uuid:{}", uuid::Uuid::new_v4()));
     let entry = vault_entry(&credential_id, &record, &verified, now)?;
-    match crate::vault::storage::get(&state.vault_ks, &credential_id).await? {
+    match crate::vault::storage::get(state.vault_ks, &credential_id).await? {
         // A retry after a crash between this write and the record's: the same VWC again.
         Some(existing) if existing.body == entry.body => {}
         Some(_) => {
@@ -1222,7 +1258,7 @@ pub async fn accept(
         }
         None => {}
     }
-    crate::vault::storage::put(&state.vault_ks, &entry).await?;
+    crate::vault::storage::put(state.vault_ks, &entry).await?;
 
     // 6. `accepted`, keeping only the stub.
     let stub = AcceptedStub {
@@ -1235,7 +1271,7 @@ pub async fn accept(
         expires_at: record.expires_at,
     };
     replace_session(
-        &state.witness_sessions_ks,
+        state.witness_sessions_ks,
         session_id,
         raw,
         &SessionEntry::Accepted(stub),
@@ -1255,7 +1291,7 @@ pub async fn accept(
 /// Conventions §5: the same outcome handed back for an accepted session is answered again,
 /// storing nothing. A different one is `sessionUnknown`.
 async fn accepted_again(
-    state: &AppState,
+    state: &WitnessDeps<'_>,
     resolver: &TrustTaskVmResolver,
     stub: AcceptedStub,
     response: &Value,
@@ -1278,7 +1314,7 @@ async fn accepted_again(
     if !digests_match(carried, &stub.vwc_digest_multibase) {
         return Err(WitnessError::SessionUnknown);
     }
-    let stored = crate::vault::storage::get(&state.vault_ks, &stub.credential_id)
+    let stored = crate::vault::storage::get(state.vault_ks, &stub.credential_id)
         .await?
         .ok_or(WitnessError::SessionUnknown)?;
     let session_document = stored
@@ -1407,7 +1443,7 @@ fn stored_witnessing(c: &StoredCredential) -> Option<StoredWitnessing> {
 /// matches nothing: the answer is an empty page either way, so it reveals nothing about DIDs the
 /// caller cannot see. The evidence is returned as stored and never rebuilt or re-signed.
 pub async fn list(
-    state: &AppState,
+    state: &WitnessDeps<'_>,
     auth: &AuthClaims,
     req: ListRequest<'_>,
 ) -> Result<Listed, ListError> {
@@ -1425,7 +1461,7 @@ pub async fn list(
     let candidates = match req.witness {
         Some(w) => {
             crate::vault::storage::find_by_index(
-                &state.vault_ks,
+                state.vault_ks,
                 crate::vault::model::IndexField::IssuerDid,
                 w,
             )
@@ -1433,7 +1469,7 @@ pub async fn list(
         }
         None => {
             crate::vault::storage::find_by_index(
-                &state.vault_ks,
+                state.vault_ks,
                 crate::vault::model::IndexField::Purpose,
                 "witness",
             )
