@@ -11,45 +11,64 @@
 //! This reuses the **exact** ACL gate ([`AuthClaims::require_context`]) and
 //! BIP-32 derivation the signing oracle uses — the boundary is not reinvented.
 
+use std::fmt;
+
 use affinidi_sd_jwt::error::SdJwtError;
-use affinidi_secrets_resolver::secrets::Secret;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde_json::Value;
+use vta_keys::custody::RecordKey;
 use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
-use zeroize::Zeroizing;
 
 use crate::auth::AuthClaims;
 use crate::store::KeyspaceHandle;
 use vti_common::error::AppError;
 
-/// A production SD-JWT [`JwtSigner`](affinidi_sd_jwt::signer::JwtSigner)
-/// wrapping a derived holder key — used to sign the presentation `kb-jwt`.
+/// A derived holder key that signs through key custody: the SD-JWT `kb-jwt`
+/// ([`JwtSigner`](affinidi_sd_jwt::signer::JwtSigner)), the Data-Integrity
+/// consent receipt and presentation proof
+/// ([`Signer`](affinidi_data_integrity::signer::Signer)), and an mdoc `DeviceAuth`
+/// ([`CoseSigner`](affinidi_mdoc::CoseSigner)).
 ///
-/// EdDSA for an Ed25519 holder, ES256 for a P-256 one (#1988: a credential
-/// bound to a P-256 `cnf.jwk`, as swiyu and EUDI issue them). The algorithm is
-/// the key's, never a caller's choice.
-///
-/// `Debug` is derived; both signing keys' own `Debug` redacts the secret.
-#[derive(Debug)]
-pub struct HolderSdJwtSigner {
-    key: HolderSigningKey,
+/// It holds the custody door's [`RecordKey`], never a raw secret: each
+/// signature is made by [`RecordKey::sign_message`] and only the signature
+/// leaves. EdDSA for an Ed25519 holder, ES256 for a P-256 one (#1988: a
+/// credential bound to a P-256 `cnf.jwk`, as swiyu and EUDI issue them). The
+/// algorithm is the key's, never a caller's choice. Construction admits only
+/// those two key types.
+pub struct HolderSigner {
+    key: RecordKey,
+    /// The verification method every proof this key makes names.
     kid: String,
 }
 
-#[derive(Debug)]
-enum HolderSigningKey {
-    Ed25519(SigningKey),
-    P256(p256::ecdsa::SigningKey),
+impl fmt::Debug for HolderSigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HolderSigner")
+            .field("key", &self.key)
+            .field("kid", &self.kid)
+            .finish()
+    }
 }
 
-impl affinidi_sd_jwt::signer::JwtSigner for HolderSdJwtSigner {
-    fn algorithm(&self) -> &str {
-        match self.key {
-            HolderSigningKey::Ed25519(_) => "EdDSA",
-            HolderSigningKey::P256(_) => "ES256",
+impl HolderSigner {
+    fn new(key: RecordKey, kid: String) -> Result<Self, AppError> {
+        match key.key_type() {
+            KeyType::Ed25519 | KeyType::P256 => Ok(Self { key, kid }),
+            other => Err(AppError::Validation(format!(
+                "a holder key is Ed25519 or P-256, not {other:?}"
+            ))),
         }
+    }
+
+    fn is_p256(&self) -> bool {
+        *self.key.key_type() == KeyType::P256
+    }
+}
+
+impl affinidi_sd_jwt::signer::JwtSigner for HolderSigner {
+    fn algorithm(&self) -> &str {
+        if self.is_p256() { "ES256" } else { "EdDSA" }
     }
     fn key_id(&self) -> Option<&str> {
         Some(&self.kid)
@@ -63,31 +82,59 @@ impl affinidi_sd_jwt::signer::JwtSigner for HolderSdJwtSigner {
         );
         let input = format!("{h}.{p}");
         // JWS ES256 is the fixed-width `r || s` (RFC 7518 §3.4), which is what
-        // `p256::ecdsa::Signature::to_bytes` gives — not DER.
-        let signature = match &self.key {
-            HolderSigningKey::Ed25519(key) => {
-                let sig: Signature = key.sign(input.as_bytes());
-                sig.to_bytes().to_vec()
-            }
-            HolderSigningKey::P256(key) => {
-                use p256::ecdsa::signature::Signer as _;
-                let sig: p256::ecdsa::Signature = key.sign(input.as_bytes());
-                sig.to_bytes().to_vec()
-            }
-        };
+        // `sign_message` gives for a P-256 key — not DER.
+        let signature = self
+            .key
+            .sign_message(input.as_bytes())
+            .map_err(|e| SdJwtError::Signing(e.to_string()))?;
         Ok(format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature)))
     }
 }
 
-/// The holder's signing material for presenting `subject_did`'s credentials —
-/// the SD-JWT `kb-jwt` signer and the consent-record DI secret, both over the
-/// same derived key.
+#[async_trait::async_trait]
+impl affinidi_data_integrity::signer::Signer for HolderSigner {
+    fn key_type(&self) -> affinidi_secrets_resolver::secrets::KeyType {
+        if self.is_p256() {
+            affinidi_secrets_resolver::secrets::KeyType::P256
+        } else {
+            affinidi_secrets_resolver::secrets::KeyType::Ed25519
+        }
+    }
+    fn verification_method(&self) -> &str {
+        &self.kid
+    }
+    async fn sign(
+        &self,
+        data: &[u8],
+    ) -> Result<Vec<u8>, affinidi_data_integrity::DataIntegrityError> {
+        self.key
+            .sign_message(data)
+            .map_err(affinidi_data_integrity::DataIntegrityError::signing)
+    }
+}
+
+impl affinidi_mdoc::CoseSigner for HolderSigner {
+    fn algorithm(&self) -> coset::iana::Algorithm {
+        if self.is_p256() {
+            coset::iana::Algorithm::ES256
+        } else {
+            coset::iana::Algorithm::EdDSA
+        }
+    }
+    fn sign(&self, data: &[u8]) -> affinidi_mdoc::error::Result<Vec<u8>> {
+        self.key
+            .sign_message(data)
+            .map_err(|e| affinidi_mdoc::error::MdocError::DeviceAuth(e.to_string()))
+    }
+}
+
+/// The holder's signing material for presenting `subject_did`'s credentials:
+/// one custody-held key for the SD-JWT `kb-jwt` and the consent record's DI
+/// proof alike.
 #[derive(Debug)]
 pub struct HolderKeys {
-    /// SD-JWT-VC `kb-jwt` signer.
-    pub signer: HolderSdJwtSigner,
-    /// Data-Integrity secret for signing a (query-scoped) consent record.
-    pub consent_secret: Secret,
+    /// Signs the `kb-jwt`, the consent record and the DI presentation.
+    pub signer: HolderSigner,
 }
 
 /// Resolve the VTA-managed holder key for `subject_did`, **gated by the caller's
@@ -220,37 +267,8 @@ async fn keys_for_record(
         "holder-keys",
     )
     .await?;
-    if record.key_type == KeyType::P256 {
-        let p256_secret = key.p256_secret()?;
-        let private = Zeroizing::new(p256_secret.secret_key.to_bytes().to_vec());
-        let signing_key = p256::ecdsa::SigningKey::from(&p256_secret.secret_key);
-        let consent_secret = Secret::from_multibase(
-            &vta_keys::encode_private_multibase(&KeyType::P256, &private),
-            Some(&key_id),
-        )
-        .map_err(|e| AppError::Internal(format!("build P-256 consent secret: {e}")))?;
-        return Ok(HolderKeys {
-            signer: HolderSdJwtSigner {
-                key: HolderSigningKey::P256(signing_key),
-                kid: key_id,
-            },
-            consent_secret,
-        });
-    }
-
-    let derived_bytes = key.ed25519_signing_key_bytes()?;
-    let signing_key = ed25519_dalek::SigningKey::from_bytes(&derived_bytes);
-
-    let signer = HolderSdJwtSigner {
-        key: HolderSigningKey::Ed25519(signing_key.clone()),
-        kid: key_id.clone(),
-    };
-    let mut consent_secret = Secret::generate_ed25519(Some(&key_id), Some(signing_key.as_bytes()));
-    consent_secret.id = key_id;
-
     Ok(HolderKeys {
-        signer,
-        consent_secret,
+        signer: HolderSigner::new(key, key_id)?,
     })
 }
 
@@ -421,7 +439,10 @@ mod tests {
         let multibase = subject_did.strip_prefix("did:key:").unwrap();
         let key_id = format!("{subject_did}#{multibase}");
         assert_eq!(keys.signer.key_id(), Some(key_id.as_str()));
-        assert_eq!(keys.consent_secret.id, key_id);
+        assert_eq!(
+            affinidi_data_integrity::signer::Signer::verification_method(&keys.signer),
+            key_id
+        );
     }
 
     /// #1988: a P-256 holder (a credential bound to a P-256 `cnf.jwk`) signs
@@ -453,9 +474,74 @@ mod tests {
             .expect("the kb-jwt verifies under the holder's did:key");
         assert_eq!(payload["nonce"], "n-1");
         assert_eq!(
-            vta_vault::consent::holder_suite(&keys.consent_secret).unwrap(),
+            vta_vault::consent::holder_suite(&keys.signer).unwrap(),
             affinidi_data_integrity::crypto_suites::CryptoSuite::EcdsaJcs2019
         );
+    }
+
+    /// The custody-held holder key signs a consent receipt under the suite its
+    /// key type fixes, and the receipt's proof verifies against the subject:
+    /// the DI `Signer` over `RecordKey::sign_message` is a drop-in for the raw
+    /// `Secret` it replaced, for both holder key types.
+    #[tokio::test]
+    async fn a_custody_held_holder_key_signs_a_verifiable_consent_receipt() {
+        for key_type in [KeyType::Ed25519, KeyType::P256] {
+            let f = setup_key(Some("acme"), "m/26'/2'/0'", key_type.clone()).await;
+            let keys = resolve(&f, &admin_of("acme"), &f.subject_did)
+                .await
+                .expect("resolve");
+            let vault = f._store.keyspace(crate::keyspaces::VAULT).unwrap();
+            let record = vta_vault::consent::create(
+                &vault,
+                &vta_vault::consent::ConsentGrant {
+                    holder: vta_vault::consent::HolderIdentity::Subject(&f.subject_did),
+                    credential_id: "cred-1",
+                    verifier_did: "did:web:verifier.example",
+                    purpose: "age check",
+                    claims: vec!["age_over_18".into()],
+                    valid_until: Utc::now() + chrono::Duration::minutes(5),
+                },
+                &keys.signer,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{key_type:?} signs a consent receipt: {e}"));
+            record
+                .verify_proof()
+                .unwrap_or_else(|e| panic!("{key_type:?} receipt verifies: {e}"));
+        }
+    }
+
+    /// An mdoc device key signs its COSE `DeviceAuth` ES256 through custody,
+    /// and the signature verifies under the device key's own `did:key`.
+    #[tokio::test]
+    async fn a_custody_held_mdoc_device_key_signs_es256() {
+        use affinidi_mdoc::CoseVerifier as _;
+        let f = setup_key(Some("acme"), "m/26'/2'/0'", KeyType::P256).await;
+        let multibase = f.subject_did.strip_prefix("did:key:").unwrap();
+        let key_id = format!("{}#{multibase}", f.subject_did);
+        let keys = resolve_mdoc_device_keys(
+            &f.keys_ks,
+            &f.contexts_ks,
+            &f.engine,
+            &f.audit,
+            &admin_of("acme"),
+            &key_id,
+        )
+        .await
+        .expect("an mdoc device key resolves");
+        assert_eq!(keys.device_did, f.subject_did);
+        assert_eq!(
+            affinidi_mdoc::CoseSigner::algorithm(&keys.signer),
+            coset::iana::Algorithm::ES256
+        );
+        let signature = affinidi_mdoc::CoseSigner::sign(&keys.signer, b"device-auth").unwrap();
+        let vta_sdk::jws::JwsKey::P256(sec1) =
+            vta_sdk::jws::JwsKey::from_did_key(&f.subject_did).unwrap()
+        else {
+            panic!("a P-256 did:key");
+        };
+        let verifier = affinidi_mdoc::es256_cose::Es256CoseVerifier::from_bytes(&sec1).unwrap();
+        assert!(verifier.verify(b"device-auth", &signature).unwrap());
     }
 
     #[tokio::test]
@@ -508,12 +594,10 @@ pub struct MdocHolderKeys {
     /// `dpv:hasDataSubject`, which must be the DID whose key signs it —
     /// `ConsentRecord::verify_proof` binds the two.
     pub device_did: String,
-    /// P-256 secret, in Data-Integrity form, for signing the consent receipt
-    /// under `ecdsa-jcs-2019`.
-    pub consent_secret: Secret,
-    /// The same key as raw SEC1 bytes, for the COSE_Sign1 `DeviceAuth` that
-    /// binds the presentation to the verifier's session.
-    pub device_private: Zeroizing<Vec<u8>>,
+    /// The P-256 device key, held by custody: it signs the consent receipt
+    /// under `ecdsa-jcs-2019` and the COSE_Sign1 `DeviceAuth` that binds the
+    /// presentation to the verifier's session.
+    pub signer: HolderSigner,
 }
 
 /// Resolve the VTA-managed **mdoc device key** named by `key_id`, gated by the
@@ -565,7 +649,7 @@ pub async fn resolve_mdoc_device_keys(
         None => auth.require_super_admin()?,
     }
 
-    let p256_secret = crate::operations::key_custody::derive_record_key(
+    let key = crate::operations::key_custody::derive_record_key(
         contexts_ks,
         keys_ks,
         engine,
@@ -574,24 +658,15 @@ pub async fn resolve_mdoc_device_keys(
         &record,
         "holder-keys",
     )
-    .await?
-    .p256_secret()?;
-    let device_private = Zeroizing::new(p256_secret.secret_key.to_bytes().to_vec());
+    .await?;
 
     // The device key's canonical `did:key`, so the receipt has a subject that
     // resolves to the key that signed it.
     let device_did = format!("did:key:{}", record.public_key);
     let vm = format!("{device_did}#{}", record.public_key);
 
-    let consent_secret = Secret::from_multibase(
-        &vta_keys::encode_private_multibase(&KeyType::P256, &device_private),
-        Some(&vm),
-    )
-    .map_err(|e| AppError::Internal(format!("build P-256 consent secret: {e}")))?;
-
     Ok(MdocHolderKeys {
         device_did,
-        consent_secret,
-        device_private,
+        signer: HolderSigner::new(key, vm)?,
     })
 }

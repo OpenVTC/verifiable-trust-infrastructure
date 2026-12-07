@@ -37,7 +37,6 @@ use std::collections::BTreeSet;
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_openid4vp::{CandidateCredential, ClaimPathSegment, DcqlQuery, Oid4vpError};
-use affinidi_secrets_resolver::secrets::Secret;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
@@ -625,10 +624,11 @@ fn meta_type_values(meta: Option<&serde_json::Map<String, Value>>) -> Vec<String
 /// - **SD-JWT-VC** → a compact string (with the mandatory `kb-jwt` holder
 ///   binding, signed by `holder_signer`).
 /// - **W3C Data-Integrity** → a holder-bound VP **object** (signed by
-///   `holder_secret`, the same derived key as a raw `Secret`).
+///   `holder_di_signer`).
 ///
-/// The two key forms are the two abstractions of the same VTA-derived holder
-/// key. The gate enforces consent (disclose exactly the consented claims, refuse
+/// Both signers are the same custody-held holder key
+/// ([`HolderSigner`](crate::operations::holder_keys::HolderSigner)) under the
+/// two libraries' traits. The gate enforces consent (disclose exactly the consented claims, refuse
 /// a revoked/expired credential).
 #[allow(clippy::too_many_arguments)]
 async fn present_single(
@@ -636,7 +636,7 @@ async fn present_single(
     stored: &StoredCredential,
     consent_record_id: &str,
     holder_signer: &dyn affinidi_sd_jwt::signer::JwtSigner,
-    holder_secret: &Secret,
+    holder_di_signer: &dyn affinidi_data_integrity::signer::Signer,
     nonce: &str,
     verifier_aud: &str,
     iat_unix: u64,
@@ -666,7 +666,7 @@ async fn present_single(
                 vault,
                 &stored.id,
                 consent_record_id,
-                holder_secret,
+                holder_di_signer,
                 nonce,
                 verifier_aud,
                 status_resolver,
@@ -761,12 +761,10 @@ fn mdoc_paths_presentable(paths: &[Vec<String>]) -> bool {
 async fn present_mdoc(
     stored: &StoredCredential,
     disclosed_paths: &[Vec<String>],
-    device_private: &[u8],
+    device_signer: &dyn affinidi_mdoc::CoseSigner,
     session: &Oid4vpSession,
     nonce: &str,
 ) -> Result<Value, AppError> {
-    use affinidi_mdoc::es256_cose::Es256CoseSigner;
-
     let issued = affinidi_mdoc::IssuerSigned::from_cbor_bytes(&stored.body).map_err(|e| {
         AppError::Validation(format!(
             "stored mdoc `{}` no longer decodes: {e}",
@@ -811,14 +809,11 @@ async fn present_mdoc(
         &session.response_uri,
     );
 
-    let signer = Es256CoseSigner::from_bytes(device_private)
-        .map_err(|e| AppError::Internal(format!("mdoc device signer: {e}")))?;
-
     let response = affinidi_mdoc::DeviceResponse::create_with_device_auth(
         &issued,
         &requested,
         &transcript,
-        &signer,
+        device_signer,
         None,
     )
     .map_err(|e| AppError::Internal(format!("build mdoc DeviceResponse: {e}")))?;
@@ -925,7 +920,7 @@ async fn present_matched_set(
                     claims,
                     valid_until,
                 },
-                &keys.consent_secret,
+                &keys.signer,
             )
             .await?;
             let _ = &consent;
@@ -943,7 +938,7 @@ async fn present_matched_set(
             present_mdoc(
                 &stored,
                 &m.disclosed_paths,
-                &keys.device_private,
+                &keys.signer,
                 session,
                 &query.nonce,
             )
@@ -969,7 +964,7 @@ async fn present_matched_set(
                     claims,
                     valid_until,
                 },
-                &keys.consent_secret,
+                &keys.signer,
             )
             .await?;
 
@@ -978,7 +973,7 @@ async fn present_matched_set(
                 &stored,
                 &consent.identifier,
                 &keys.signer,
-                &keys.consent_secret,
+                &keys.signer,
                 &query.nonce,
                 verifier_did,
                 now.timestamp() as u64,
@@ -1767,7 +1762,7 @@ async fn present_named(
             claims: claims.to_vec(),
             valid_until: now + chrono::Duration::minutes(5),
         },
-        &keys.consent_secret,
+        &keys.signer,
     )
     .await?;
 
@@ -1776,7 +1771,7 @@ async fn present_named(
         &stored,
         &consent.identifier,
         &keys.signer,
-        &keys.consent_secret,
+        &keys.signer,
         nonce,
         audience,
         now.timestamp() as u64,
@@ -3639,7 +3634,7 @@ mod tests {
                 affinidi_mdoc::EIDAS_PID_NAMESPACE.to_string(),
                 "family_name".to_string(),
             ]],
-            &device_key,
+            &Es256CoseSigner::from_bytes(&device_key).unwrap(),
             &session,
             "nonce-1",
         )
