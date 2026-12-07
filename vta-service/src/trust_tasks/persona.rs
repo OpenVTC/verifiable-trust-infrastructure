@@ -2427,14 +2427,37 @@ pub(super) async fn handle_correlation_analyze(
             Err(e) => return reject(&doc, e),
         }
     }
-    findings.truncate(256);
+    // Most severe first, then capped; what the cap cost is reported rather
+    // than passed off as a complete analysis (VTI-B047).
+    let truncation = vta_persona::correlation::cap_findings(&mut findings);
 
     audit_persona(state, "persona.correlation.analyze", auth, None, None, None).await;
     let findings = findings
         .iter()
         .map(|f| serde_json::to_value(f).unwrap_or_else(|_| json!({})))
         .collect::<Vec<Value>>();
-    success_response(&doc, json!({ "findings": findings }))
+    let mut body = json!({ "findings": findings });
+    if let Some(ext) = correlation_truncation_ext(&truncation) {
+        body["ext"] = ext;
+    }
+    success_response(&doc, body)
+}
+
+/// The `ext` member reporting a capped correlation analysis, or `None` when
+/// nothing was cut.
+///
+/// In `ext` because the finding objects are closed by the published schema
+/// (`additionalProperties: false`), so a per-finding flag would fail the
+/// response's own validation (VTI-B047).
+fn correlation_truncation_ext(t: &vta_persona::correlation::Truncation) -> Option<Value> {
+    (!t.is_empty()).then(|| {
+        json!({
+            "org.openvtc.truncation": {
+                "findingsOmitted": t.findings_omitted,
+                "findingsWithPlacesOmitted": t.findings_with_places_omitted,
+            }
+        })
+    })
 }
 
 pub(super) async fn handle_renderers_list(
@@ -3152,7 +3175,13 @@ pub(super) async fn handle_disclosure_present(
     // consume below re-reads under the store's own lock.
     match store(state).peek_preview(&preview_id).await {
         Ok(Some(preview)) => {
-            if PersonaStore::requires_step_up(&preview) && preview.approved_at.is_none() {
+            // The current release, not only the one frozen at preview time:
+            // a claim raised to `stepUp` since then is gated (VTI-B049).
+            let gated = match store(state).requires_step_up_now(&preview).await {
+                Ok(g) => g,
+                Err(e) => return reject(&doc, e),
+            };
+            if gated && preview.approved_at.is_none() {
                 let claim_types: Vec<String> =
                     preview.claims.iter().map(|c| c.r#type.clone()).collect();
                 return match super::step_up::initiate_disclosure_step_up(
@@ -4088,6 +4117,25 @@ pub(super) async fn handle_contact_lists_delete(
 mod tests {
     use super::*;
     use vti_common::acl::Role;
+
+    /// VTI-B047: a capped correlation analysis says so in `ext`, under a
+    /// reverse-DNS namespace the schema's `Ext` accepts; a complete one adds
+    /// nothing.
+    #[test]
+    fn a_capped_correlation_analysis_reports_its_truncation() {
+        use vta_persona::correlation::Truncation;
+        assert!(correlation_truncation_ext(&Truncation::default()).is_none());
+        let ext = correlation_truncation_ext(&Truncation {
+            findings_omitted: 4,
+            findings_with_places_omitted: 1,
+        })
+        .expect("ext");
+        assert_eq!(ext["org.openvtc.truncation"]["findingsOmitted"], 4);
+        assert_eq!(
+            ext["org.openvtc.truncation"]["findingsWithPlacesOmitted"],
+            1
+        );
+    }
 
     /// VTI-B106: the operator-configuration report — refused tokens, and the
     /// extension file's failure — goes to a super-admin only.

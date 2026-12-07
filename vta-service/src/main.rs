@@ -2844,48 +2844,16 @@ async fn run_hardened_rotate_jwt(
         .await?
         .ok_or("hardened: storage key unavailable")?;
     vta_support::store_format::seal(&store, enc_key).await?;
-    let keys_ks = store.keyspace(crate::keyspaces::KEYS)?;
-    // Legacy rows, if this VTA has not yet booted since the key moved.
-    let bootstrap_ks = store.keyspace(crate::keyspaces::BOOTSTRAP)?;
+    let cs = cli_store::CliStore::from_store(store, None)?;
 
-    let current = keys_ks
-        .get_raw(hardened_bootstrap::HARDENED_JWT_KEY)
-        .await?
-        .is_some();
-    let legacy_ct = bootstrap_ks
-        .get_raw(hardened_bootstrap::LEGACY_JWT_CT_KEY)
-        .await?
-        .is_some();
-    let legacy_fp = bootstrap_ks
-        .get_raw(hardened_bootstrap::LEGACY_JWT_FINGERPRINT_KEY)
-        .await?
-        .is_some();
-
-    if !current && !legacy_ct && !legacy_fp {
+    // Removes the rows and writes the break-glass audit row, or puts the rows
+    // back if the row cannot be written (VTI-B068).
+    let removed = hardened_bootstrap::clear_jwt_signing_key(&cs).await?;
+    if removed.is_empty() {
         eprintln!("Nothing to rotate — no JWT signing key is stored yet.");
         return Ok(());
     }
-
-    let mut removed: Vec<&str> = Vec::new();
-    if current {
-        keys_ks.remove(hardened_bootstrap::HARDENED_JWT_KEY).await?;
-        removed.push("keys/hardened:jwt_key");
-    }
-    // Clear the legacy pair too, so rotating never leaves a stale row that the
-    // next boot would "carry over" as if it were the current key.
-    if legacy_ct {
-        bootstrap_ks
-            .remove(hardened_bootstrap::LEGACY_JWT_CT_KEY)
-            .await?;
-        removed.push("bootstrap/hardened:jwt_ciphertext (legacy)");
-    }
-    if legacy_fp {
-        bootstrap_ks
-            .remove(hardened_bootstrap::LEGACY_JWT_FINGERPRINT_KEY)
-            .await?;
-        removed.push("bootstrap/hardened:jwt_fingerprint (legacy)");
-    }
-    store.persist().await?;
+    cs.persist().await?;
 
     eprintln!();
     eprintln!("\x1b[1;32mJWT signing key rotation prepared.\x1b[0m");

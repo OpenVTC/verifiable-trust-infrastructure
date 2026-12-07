@@ -575,6 +575,67 @@ impl PersonaStore {
         self.push_profile_locked(profile_id).await
     }
 
+    /// Bring every bound projection back in line with the pool, rewriting
+    /// only the ones that disagree. Returns how many were repaired.
+    ///
+    /// The repair for a crash between an attribute write and its push
+    /// ([`Self::push_profile_locked`]): the two are separate keyspace writes,
+    /// so a crash between them leaves bound contexts serving the old value
+    /// with nothing to notice it (VTI-B050). Run once at boot; idempotent,
+    /// and a no-op on a consistent store.
+    ///
+    /// Pool faces only: a context-local face is authored in its context and
+    /// has no pool state to drift from. One face that cannot be resolved is
+    /// logged and skipped, so it cannot hold every other projection stale.
+    pub async fn reconcile_projections(&self) -> Result<usize, AppError> {
+        let _guard = self.write_lock.lock().await;
+        let rows = self.ks.prefix_iter_raw(b"pb:".to_vec()).await?;
+        let mut resolved: std::collections::HashMap<String, Option<Vec<MaterialisedClaim>>> =
+            std::collections::HashMap::new();
+        let mut repaired = 0usize;
+        for (k, v) in rows {
+            let Some(mut record) = BindingRecord::decode(&v) else {
+                continue;
+            };
+            let Some(profile_id) = record.binding.profile_id.clone() else {
+                continue;
+            };
+            if !resolved.contains_key(&profile_id) {
+                let claims = match self.get_profile(&profile_id).await? {
+                    None => None,
+                    Some(_) => match self.materialise(&profile_id).await {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            tracing::warn!(
+                                %profile_id, error = %e,
+                                "persona projection reconcile: face could not be resolved; \
+                                 its bindings keep their current copy"
+                            );
+                            None
+                        }
+                    },
+                };
+                resolved.insert(profile_id.clone(), claims);
+            }
+            let Some(Some(claims)) = resolved.get(&profile_id) else {
+                continue;
+            };
+            if &record.claims != claims {
+                record.claims = claims.clone();
+                // Only over the row as it was read. Request handlers hold
+                // their own store's lock, not this one, so a push that lands
+                // between the read and this write is newer than what was
+                // resolved here and must not be overwritten with it.
+                let mut batch = vti_common::store::Batch::new();
+                batch.require_unchanged(k.clone(), v).insert(k, &record)?;
+                if self.ks.apply_batch(batch).await?.is_applied() {
+                    repaired += 1;
+                }
+            }
+        }
+        Ok(repaired)
+    }
+
     /// The push itself. **Caller must hold `write_lock`.**
     ///
     /// Split out because the writes that need it already hold the lock, and
@@ -717,6 +778,36 @@ mod tests {
     /// breaks a naive `split(':')`: an implementation taking a fixed element
     /// returns `"did"` as the context id, which is not obviously wrong when
     /// read and is completely wrong when acted on.
+    /// VTI-B050: a crash between the attribute write and its push leaves the
+    /// bound copy stale; the boot reconcile repairs it, and only it.
+    #[tokio::test]
+    async fn reconcile_repairs_a_projection_a_crash_left_stale() {
+        let (_d, s) = fresh().await;
+        let (attribute_id, profile) = pool_profile(&s, "+1 555 0100").await;
+        s.set_binding("ctx", "did:p", Some(&profile), vec![], None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(s.reconcile_projections().await.unwrap(), 0, "consistent");
+
+        // The pool write lands and the push does not: what `put` does, cut
+        // short where a crash would cut it.
+        let mut a = s.get(&attribute_id).await.unwrap().unwrap();
+        a.value = Some(serde_json::json!("+1 555 0199"));
+        s.ks.insert(
+            storage::attribute_key(&attribute_id),
+            &crate::store::Slot::Live(a),
+        )
+        .await
+        .unwrap();
+        let stale = s.materialised_claims("ctx", "did:p").await.unwrap();
+        assert_eq!(stale[0].value, Some(serde_json::json!("+1 555 0100")));
+
+        assert_eq!(s.reconcile_projections().await.unwrap(), 1);
+        let now = s.materialised_claims("ctx", "did:p").await.unwrap();
+        assert_eq!(now[0].value, Some(serde_json::json!("+1 555 0199")));
+        assert_eq!(s.reconcile_projections().await.unwrap(), 0, "idempotent");
+    }
+
     /// A record with a fingerprint and one type, for the currency tests.
     fn disclosed(s: &PersonaStore, value: Option<&str>) -> crate::DisclosureRecord {
         crate::new_disclosure(

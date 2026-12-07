@@ -248,6 +248,13 @@ pub struct SharedWith {
     pub persona_did: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub disclosed_to: Vec<String>,
+    /// Verifiers past [`MAX_DISCLOSED_TO`] left out of `disclosed_to`.
+    ///
+    /// Not on the wire: the schema closes this object. It feeds the
+    /// response-level truncation report instead, so a cut list is never
+    /// passed off as complete (VTI-B047).
+    #[serde(skip)]
+    pub disclosed_to_omitted: usize,
 }
 
 /// Verifier DIDs a claim type has actually been presented to, keyed by the
@@ -356,6 +363,56 @@ pub struct Finding {
     /// against the persona actually using it — stays invisible unless the
     /// analysis names it.
     pub remedies: Vec<&'static str>,
+    /// Whether `shared_with`, or a `disclosed_to` inside it, was cut to its
+    /// published cap.
+    ///
+    /// Not on the wire — the finding object is closed by the schema — but
+    /// counted into the response's `ext` truncation report by
+    /// [`cap_findings`] (VTI-B047).
+    #[serde(skip)]
+    pub truncated: bool,
+}
+
+/// What [`cap_findings`] left out, so a holder reading a capped analysis is
+/// told it is capped (VTI-B047).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Truncation {
+    /// Findings dropped past [`MAX_FINDINGS`]. Always the least severe ones.
+    pub findings_omitted: usize,
+    /// Findings kept whose `sharedWith` or a `disclosedTo` was cut.
+    pub findings_with_places_omitted: usize,
+}
+
+impl Truncation {
+    /// Nothing was cut; the analysis is complete as returned.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Cap `findings` at the published `maxItems`, keeping the most severe.
+///
+/// Findings are produced in pool order, so a plain truncate dropped whatever
+/// came last, a `high` finding as readily as a `low` one. A stable sort puts
+/// every `high` first, so the cap only ever costs the holder the weakest
+/// findings, and the returned [`Truncation`] says how many (VTI-B047).
+pub fn cap_findings(findings: &mut Vec<Finding>) -> Truncation {
+    findings.sort_by_key(|f| f.severity != "high");
+    let findings_omitted = findings.len().saturating_sub(MAX_FINDINGS);
+    findings.truncate(MAX_FINDINGS);
+    Truncation {
+        findings_omitted,
+        findings_with_places_omitted: findings.iter().filter(|f| f.truncated).count(),
+    }
+}
+
+/// Cap `sharedWith` at its published `maxItems`; true when anything in it,
+/// places or verifiers, was cut.
+fn cap_places(shared: &mut Vec<SharedWith>) -> bool {
+    let cut = shared.len() > MAX_SHARED_WITH;
+    shared.truncate(MAX_SHARED_WITH);
+    cut || shared.iter().any(|s| s.disclosed_to_omitted > 0)
 }
 
 impl crate::PersonaStore {
@@ -455,7 +512,8 @@ impl crate::PersonaStore {
             .await?;
         }
 
-        out.truncate(MAX_SHARED_WITH);
+        // Uncapped here: the cap is applied where the finding is assembled
+        // ([`cap_places`]), which records that it was applied.
         Ok(out)
     }
 
@@ -501,24 +559,21 @@ impl crate::PersonaStore {
             return Ok(());
         }
         for (context_id, persona_did) in bindings {
-            let disclosed_to = claim_type
-                .and_then(|t| {
-                    disclosures.get(&(context_id.clone(), persona_did.clone(), t.to_string()))
-                })
-                .map(|verifiers| {
-                    verifiers
-                        .iter()
-                        .take(MAX_DISCLOSED_TO)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
+            let verifiers = claim_type.and_then(|t| {
+                disclosures.get(&(context_id.clone(), persona_did.clone(), t.to_string()))
+            });
+            let disclosed_to = verifiers
+                .map(|v| v.iter().take(MAX_DISCLOSED_TO).cloned().collect::<Vec<_>>())
                 .unwrap_or_default();
+            let disclosed_to_omitted =
+                verifiers.map_or(0, |v| v.len().saturating_sub(MAX_DISCLOSED_TO));
             out.push(SharedWith {
                 world_id: world_id.clone(),
                 profile_id: Some(profile_id.to_string()),
                 context_id: Some(context_id),
                 persona_did: Some(persona_did),
                 disclosed_to,
+                disclosed_to_omitted,
             });
         }
         Ok(())
@@ -593,8 +648,9 @@ impl crate::PersonaStore {
             let blind = blind(&self.correlation_key, value);
             let reach = self.reach_of(&blind, None, None).await?;
             if !reach.is_empty() {
-                let shared = self.shared_with(&reach, None, &ctx.0, &ctx.1).await?;
+                let mut shared = self.shared_with(&reach, None, &ctx.0, &ctx.1).await?;
                 let (crosses_worlds, world_ids) = crossing(&shared, &ctx.1);
+                let truncated = cap_places(&mut shared);
                 findings.push(Finding {
                     attribute_id: None,
                     severity: "high",
@@ -612,6 +668,7 @@ impl crate::PersonaStore {
                         "correlateDeliberately",
                         "proceedAndRecord",
                     ],
+                    truncated,
                 });
             }
         }
@@ -650,7 +707,8 @@ impl crate::PersonaStore {
             }
         }
 
-        findings.truncate(MAX_FINDINGS);
+        // Uncapped: the caller merges analyses and caps once with
+        // [`cap_findings`], which reports what it dropped.
         Ok(findings)
     }
 
@@ -717,7 +775,8 @@ impl crate::PersonaStore {
             }
         }
 
-        findings.truncate(MAX_FINDINGS);
+        // Uncapped: the caller merges analyses and caps once with
+        // [`cap_findings`], which reports what it dropped.
         Ok(findings)
     }
 
@@ -814,7 +873,6 @@ impl crate::PersonaStore {
         .await?;
         let claim_type = Some(claim.claim_type.as_str()).filter(|t| !t.is_empty());
         shared.extend(self.shared_with(&reach, claim_type, &ctx.0, &ctx.1).await?);
-        shared.truncate(MAX_SHARED_WITH);
 
         Ok(Some(finding(
             None,
@@ -863,7 +921,7 @@ fn finding(
     attribute_id: Option<String>,
     provenance: &crate::Provenance,
     reach: &Reach,
-    shared_with: Vec<SharedWith>,
+    mut shared_with: Vec<SharedWith>,
     worlds: &WorldIndex,
 ) -> Finding {
     let credential_backed = matches!(provenance, crate::Provenance::CredentialBacked { .. });
@@ -874,7 +932,10 @@ fn finding(
         _ => crate::ProofRung::Whole,
     };
     let sev = severity(true, credential_backed, rung);
+    // Worlds are read from every location before the cap, so a crossing is
+    // not hidden by the entries the cap drops.
     let (crosses_worlds, world_ids) = crossing(&shared_with, worlds);
+    let truncated = cap_places(&mut shared_with);
     Finding {
         attribute_id,
         // The published enum is `{low, high}` — a finding has no "none" rung,
@@ -916,6 +977,7 @@ fn finding(
                 "proceedAndRecord",
             ]
         },
+        truncated,
     }
 }
 
@@ -1036,5 +1098,65 @@ mod world_crossing_tests {
             &worlds,
         );
         assert_eq!(ids, vec!["w1".to_owned(), "w2".to_owned()]);
+    }
+
+    fn bare(severity: &'static str, truncated: bool) -> Finding {
+        Finding {
+            attribute_id: None,
+            severity,
+            why: String::new(),
+            shared_with: Vec::new(),
+            crosses_worlds: None,
+            world_ids: Vec::new(),
+            remedies: Vec::new(),
+            truncated,
+        }
+    }
+
+    /// VTI-B047: past the cap, the findings dropped are the weakest, and the
+    /// count dropped is reported rather than the list passing for complete.
+    #[test]
+    fn capping_findings_keeps_every_high_one_and_reports_the_rest() {
+        // Pool order puts the only high findings last, where a plain
+        // truncate would have dropped them.
+        let mut findings: Vec<Finding> = (0..MAX_FINDINGS + 10)
+            .map(|_| bare("low", false))
+            .chain([bare("high", true), bare("high", false)])
+            .collect();
+        let t = cap_findings(&mut findings);
+        assert_eq!(findings.len(), MAX_FINDINGS);
+        assert_eq!(findings.iter().filter(|f| f.severity == "high").count(), 2);
+        assert_eq!(findings[0].severity, "high");
+        assert_eq!(t.findings_omitted, 12);
+        assert_eq!(t.findings_with_places_omitted, 1);
+        assert!(!t.is_empty());
+    }
+
+    #[test]
+    fn an_uncapped_analysis_reports_no_truncation() {
+        let mut findings = vec![bare("low", false), bare("high", false)];
+        let t = cap_findings(&mut findings);
+        assert!(t.is_empty());
+        assert_eq!(findings.len(), 2);
+    }
+
+    /// VTI-B047: a cut `sharedWith`, or a cut `disclosedTo` inside one, marks
+    /// the finding truncated.
+    #[test]
+    fn capping_places_flags_a_cut_list_or_a_cut_verifier_list() {
+        let mut shared: Vec<SharedWith> = (0..MAX_SHARED_WITH + 1)
+            .map(|i| at(&format!("p{i}"), None))
+            .collect();
+        assert!(cap_places(&mut shared));
+        assert_eq!(shared.len(), MAX_SHARED_WITH);
+
+        let mut one = vec![SharedWith {
+            disclosed_to_omitted: 3,
+            ..at("p", None)
+        }];
+        assert!(cap_places(&mut one));
+
+        let mut whole = vec![at("p", None)];
+        assert!(!cap_places(&mut whole));
     }
 }
