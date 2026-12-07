@@ -532,6 +532,15 @@ pub fn bad_gateway_error(msg: impl Into<String>) -> AppError {
     }
 }
 
+/// Helper to create a `503 Service Unavailable` error: this node cannot complete
+/// the operation now, through no fault of the caller, and a later retry may.
+pub fn service_unavailable_error(msg: impl Into<String>) -> AppError {
+    AppError::ServiceError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        message: msg.into(),
+    }
+}
+
 /// Helper to create a service-specific error for TEE attestation failures.
 pub fn tee_attestation_error(msg: impl Into<String>) -> AppError {
     AppError::ServiceError {

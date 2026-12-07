@@ -638,6 +638,13 @@ When adding a flow, add it here and a line to the root index.
 - **Delegated identities**: `keys/derive-and-sign*` signs as a path without a
   key record. Super-admin only, confined to `m/26'/9'`, audited with a digest
   of what was signed.
+- **No row, no signature** (VTI-VTA-006): the success row of every signing
+  door — `sign_payload_recorded` and `record_delegated_signature` — is written
+  with `audit::record_with_detail_or_withhold` before the signature is
+  returned; a refused write drops the signature and answers `503`. Never make
+  either best effort again. Rows recording a refusal, and rows after a
+  committed change (a revocation), stay best effort: failing those protects
+  nobody.
 
 ### Approvals + task consent (DTTE)
 - **What**: The single answer to "does this operation need an additional
