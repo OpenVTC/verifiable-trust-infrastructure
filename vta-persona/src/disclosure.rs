@@ -67,6 +67,18 @@ pub enum ClaimCurrency {
     Unknown,
 }
 
+/// One edge of the disclosure-reach index: a persona in a context has
+/// presented a claim type to a verifier, at least once (VTI-B046). Derived
+/// from the [`DisclosureRecord`]s, never authoritative over them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisclosureReach {
+    pub context_id: String,
+    pub persona_did: String,
+    pub claim_type: String,
+    pub verifier_did: String,
+}
+
 /// A permanent record of one release.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -135,6 +147,9 @@ impl PersonaStore {
         self.ks
             .insert(storage::disclosure_key(&context_id, seq), &record)
             .await?;
+        // The reach index under the same lock, so it never trails the log a
+        // correlation analysis reads it in place of (VTI-B046).
+        self.index_disclosure_reach(&record).await?;
 
         // Citing after the record lands, deliberately: a citation with no
         // record retains a revision nobody needs, which wastes space. A record
@@ -147,6 +162,81 @@ impl PersonaStore {
         }
 
         Ok(record.disclosure_id)
+    }
+
+    /// Add `record`'s edges to the disclosure-reach index. Idempotent: an edge
+    /// already there is written again unchanged.
+    async fn index_disclosure_reach(&self, record: &DisclosureRecord) -> Result<(), AppError> {
+        for claim in &record.claims {
+            self.ks
+                .insert(
+                    storage::disclosure_reach_key(
+                        &record.context_id,
+                        &record.persona_did,
+                        &claim.r#type,
+                        &record.verifier_did,
+                    ),
+                    &DisclosureReach {
+                        context_id: record.context_id.clone(),
+                        persona_did: record.persona_did.clone(),
+                        claim_type: claim.r#type.clone(),
+                        verifier_did: record.verifier_did.clone(),
+                    },
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Index every disclosure written before the reach index existed, once.
+    ///
+    /// Run from the correlation analysis, its only reader, as the face-value
+    /// index is. Idempotent, so a crash part-way leaves the marker unset and
+    /// the next analysis finishes the job; and under the write lock, so a
+    /// disclosure recorded meanwhile indexes itself after the scan.
+    pub(crate) async fn ensure_disclosure_reach_index(&self) -> Result<(), AppError> {
+        if self
+            .ks
+            .get::<bool>(storage::DISCLOSURE_REACH_BUILT_KEY)
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let _guard = self.write_lock.lock().await;
+        if self
+            .ks
+            .get::<bool>(storage::DISCLOSURE_REACH_BUILT_KEY)
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        for (_k, v) in self.ks.prefix_iter_raw(b"pd:".to_vec()).await? {
+            if let Ok(record) = serde_json::from_slice::<DisclosureRecord>(&v) {
+                self.index_disclosure_reach(&record).await?;
+            }
+        }
+        self.ks
+            .insert(storage::DISCLOSURE_REACH_BUILT_KEY, &true)
+            .await?;
+        Ok(())
+    }
+
+    /// Every edge of the disclosure-reach index, across every context.
+    ///
+    /// One row per distinct (context, persona, claim type, verifier), however
+    /// many times that disclosure was made: what a correlation analysis needs,
+    /// without reading the append-only log (VTI-B046).
+    pub(crate) async fn disclosure_reaches(&self) -> Result<Vec<DisclosureReach>, AppError> {
+        self.ensure_disclosure_reach_index().await?;
+        Ok(self
+            .ks
+            .prefix_iter_raw(storage::DISCLOSURE_REACH_PREFIX.as_bytes().to_vec())
+            .await?
+            .into_iter()
+            .filter_map(|(_k, v)| serde_json::from_slice::<DisclosureReach>(&v).ok())
+            .collect())
     }
 
     /// Query the holder's own disclosure history.
@@ -315,6 +405,133 @@ mod tests {
         assert!(
             text.contains("predicate"),
             "the rung is recorded: same claim at two rungs is two different disclosures"
+        );
+    }
+
+    fn edges(reaches: Vec<DisclosureReach>) -> Vec<(String, String, String, String)> {
+        let mut out: Vec<_> = reaches
+            .into_iter()
+            .map(|r| (r.context_id, r.persona_did, r.claim_type, r.verifier_did))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// VTI-B046: the reach index holds one row per distinct (context, persona,
+    /// claim type, verifier), however often that disclosure is repeated, so
+    /// an analysis reading it does not grow with the log.
+    #[tokio::test]
+    async fn the_reach_index_holds_one_edge_per_distinct_disclosure() {
+        let (_d, s) = fresh().await;
+        for _ in 0..3 {
+            s.record_disclosure(new_disclosure(
+                "ctx",
+                "did:web:bar",
+                "did:p",
+                claims(&[
+                    ("email", ProofRung::Whole),
+                    ("name.display", ProofRung::Whole),
+                ]),
+            ))
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            edges(s.disclosure_reaches().await.unwrap()),
+            vec![
+                (
+                    "ctx".into(),
+                    "did:p".into(),
+                    "email".into(),
+                    "did:web:bar".into()
+                ),
+                (
+                    "ctx".into(),
+                    "did:p".into(),
+                    "name.display".into(),
+                    "did:web:bar".into()
+                ),
+            ]
+        );
+    }
+
+    /// Disclosures recorded before the index existed are indexed by the first
+    /// analysis, once, and the marker then stops it scanning again.
+    #[tokio::test]
+    async fn disclosures_from_before_the_index_are_backfilled_once() {
+        let (_d, s) = fresh().await;
+        // Written as an older store wrote it: the record, no index edge.
+        let rec = new_disclosure(
+            "ctx-old",
+            "did:web:old",
+            "did:p",
+            claims(&[("email", ProofRung::Whole)]),
+        );
+        s.ks.insert(storage::disclosure_key("ctx-old", 1), &rec)
+            .await
+            .unwrap();
+        assert!(
+            s.ks.prefix_keys(storage::DISCLOSURE_REACH_PREFIX.as_bytes().to_vec())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        assert_eq!(
+            edges(s.disclosure_reaches().await.unwrap()),
+            vec![(
+                "ctx-old".into(),
+                "did:p".into(),
+                "email".into(),
+                "did:web:old".into()
+            )]
+        );
+        assert!(
+            s.ks.get::<bool>(storage::DISCLOSURE_REACH_BUILT_KEY)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Built: a record written behind the index's back is no longer swept
+        // up, which is how we know the log is not read again.
+        s.ks.insert(
+            storage::disclosure_key("ctx-old", 2),
+            &new_disclosure(
+                "ctx-old",
+                "did:web:later",
+                "did:p",
+                claims(&[("email", ProofRung::Whole)]),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.disclosure_reaches().await.unwrap().len(), 1);
+    }
+
+    /// A context deletion takes its reach edges with its records.
+    #[tokio::test]
+    async fn purging_a_context_removes_its_reach_edges() {
+        let (_d, s) = fresh().await;
+        for ctx in ["ctx-a", "ctx-b"] {
+            s.record_disclosure(new_disclosure(
+                ctx,
+                "did:web:v",
+                "did:p",
+                claims(&[("email", ProofRung::Whole)]),
+            ))
+            .await
+            .unwrap();
+        }
+        storage::purge_context(&s.ks, "ctx-a").await.unwrap();
+        assert_eq!(
+            edges(s.disclosure_reaches().await.unwrap()),
+            vec![(
+                "ctx-b".into(),
+                "did:p".into(),
+                "email".into(),
+                "did:web:v".into()
+            )]
         );
     }
 

@@ -1056,6 +1056,17 @@ pub const PERSONA_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"pd:",
             segments: &[Segment::hidden(b':'), Segment::hidden_rest()],
         },
+        // `pdx:<context id>:<digest>`: the disclosure-reach index (VTI-B046).
+        Family {
+            name: "disc_reach",
+            head: b"pdx:",
+            segments: &[Segment::hidden(b':'), Segment::hidden_rest()],
+        },
+        Family {
+            name: "disc_reach_built",
+            head: b"pdxv",
+            segments: &[],
+        },
         Family {
             name: "local_prof",
             head: b"plp:",
