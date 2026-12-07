@@ -113,7 +113,8 @@ pub async fn push_trust_task_until_answered(
 
 /// One pass over every push: settle, escalate, and expire. Then, with `hcp`,
 /// queue again every revocation notice still owed that no push carries
-/// (`trust_tasks::hcp::requeue_notices`), and record the end of every one the
+/// (`trust_tasks::hcp::requeue_notices`) and every removal notice likewise
+/// (`operations::hcp::requeue_removal_notices`), and record the end of every one the
 /// engine has stopped sending for 24 hours after its first attempt
 /// (`vta_hcp::notify::expire_due`), and deliver every grant owed to a site
 /// whose request the VTA fetched and that no push carries
@@ -124,6 +125,7 @@ pub async fn sweep(state: &AppState) -> Result<(), AppError> {
     #[cfg(feature = "hcp")]
     {
         crate::trust_tasks::hcp::requeue_notices(state).await;
+        crate::operations::hcp::requeue_removal_notices(state).await;
         crate::trust_tasks::hcp::expire_notices(state).await;
         crate::trust_tasks::hcp::fetch::deliver_due(state).await;
     }

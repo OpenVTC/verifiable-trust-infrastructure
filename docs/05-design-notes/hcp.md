@@ -567,10 +567,24 @@ Management Client's own reads still return it.
   configuration sets each held removal's `effectiveAt` to that time plus the
   removal delay and clears the mark (`removalResumed`), so a listed key can
   still cancel it; from then on it is any other pending removal.
-  **Gap**: no notice reaches the listed keys or the target when a removal is
-  requested, applied, lapses or is reset after a hold (there is no notice
-  channel to admin keys, a SHOULD of the spec's item 1); the sweep logs it
-  and they see it in `get`.
+  **Removal notices** (`hcp/management-client/removal-notice`,
+  trust-tasks-tf #1512; Removal delay items 1 to 5): each removal requested,
+  held, resumed, cancelled (by `cancelRemoval` or a replacement), applied or
+  lapsed (`lapseReason` `requesterNotListed`, `lastKey` or `targetLeft`,
+  including a plain removal ended by `drop_stale`) is one event
+  (`management_client::RemovalEvent`), with one `noticeId`, told to every key
+  on the list in effect, the stored list's keys under config, and the target.
+  Each recipient gets a signed document on its own `threadId`, pushed until
+  answered (TSP before DIDComm, the reconnect resend) for at most 24 hours;
+  its delivery is a `mcnotice:<threadId>` row in `hcp_holds`, settled by that
+  key's empty `#response` or non-retryable `trust-task-error`, and swept an
+  hour after it gives up (`operations::hcp::sweep_holds`). Best effort: the
+  change is recorded first, and a notice that cannot be signed or queued is
+  logged and audited (`management_client.notice`, `notQueued`), never
+  undoing the change; its delivery row is recorded first, so the push
+  engine's sweep queues it again through the same engine
+  (`operations::hcp::requeue_removal_notices`, as `requeue_notices` does for
+  `hcp/grants/revoked`) until its 24 hours end.
 - **No Management Client** refuses a grant request at 0.3 with
   `hcp/grants/request:managementClientNotConfigured`, `details.reason`
   `none` or `ambiguous` and `details.setWith` naming the set task's request
@@ -1458,7 +1472,7 @@ purge declared. No bare keyspace literals.
 | `hcp_clients` | Client registrations made at the person's first approval (§5.2): the confirmed name, the Client Operator, the notice VID | Backed up |
 | `hcp_tokens` | SHA-256 of each token → grant, until the grant ends (revoked, or past `expiresAt`), when the VTA's sweep forgets it (`vta_hcp::check::sweep_ended_tokens`, `operations::hcp::sweep_loop`); a forgotten token answers `hcp:invalidToken` as an unknown one does | Excluded: never restored |
 | `hcp_tombstones` | Revoked grant ids; never removed within one store | Backed up. A revocation made after the backup was taken survives its restore: the restore tombstones every restored grant not already tombstoned or expired, naming `urn:openvtc:hcp:restore` as the revoker, with no notice (it is not the person's act). The first boot with an audit sink records one `grant.revoked` per grant it ended, as the VTA, so `hcp/audit/read` and `hcp/disclosures/summary` show the client disconnected (`vta_hcp::revoke::record_restore_revocations`); a failed row is retried on the next boot, never recorded twice |
-| `hcp_holds` | Held `grants/request` by (`threadId`, `issuer`), with a `fetched:` row beside each request the provider fetched for the Management Client (§5.3: its push state, forgotten with its hold), and ended threads for as long as a resubmission on them would be accepted (§5.2): until the hold's 300 seconds, the approval's 600-second collection window and the one-hour resubmission window have passed (`vta_hcp::request::remembered_until`), when the VTA's sweep forgets the hold and its `consent:` row (`operations::hcp::sweep_loop`); a request on the thread after that is a new request | Excluded |
+| `hcp_holds` | Held `grants/request` by (`threadId`, `issuer`), with a `fetched:` row beside each request the provider fetched for the Management Client (§5.3: its push state, forgotten with its hold), and ended threads for as long as a resubmission on them would be accepted (§5.2): until the hold's 300 seconds, the approval's 600-second collection window and the one-hour resubmission window have passed (`vta_hcp::request::remembered_until`), when the VTA's sweep forgets the hold and its `consent:` row (`operations::hcp::sweep_loop`); a request on the thread after that is a new request. Also the `mcnotice:` delivery rows of removal notices (§4.4), forgotten an hour after their 24 hours | Excluded |
 | `hcp_entries` | Entries written before the one store, with linear versions: migrated into the person's context source (`memory`, with `hcp*` sidecar rows) and never written again; removed in the one store's phase 4 ([hcp-memory-one-store.md](hcp-memory-one-store.md) §9) | Backed up |
 | `hcp_directives` | Directives (A7) | Backed up |
 | `hcp_notices` | The notice schedule per `noticeId`, with its delivery (attempts, the last attempt's time and settled evidence) for `hcp/disclosures/summary` 0.2 | Backed up |

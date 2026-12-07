@@ -377,8 +377,8 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
 
 /// hcp.md §9.4, decision 26, end to end: the agent client — holding no ACL
 /// entry, over TSP — asks `trust-task-discovery/0.4` and is told every served
-/// `hcp/*` task, and not `hcp/grants/revoked` or `hcp/grants/issued`, which
-/// the VTA sends.
+/// `hcp/*` task, and not `hcp/grants/revoked`, `hcp/grants/issued` or
+/// `hcp/management-client/removal-notice`, which the VTA sends.
 #[tokio::test]
 async fn hcp_9_4_the_agent_discovers_the_served_hcp_tasks() {
     let vta = vta().await;
@@ -393,8 +393,9 @@ async fn hcp_9_4_the_agent_discovers_the_served_hcp_tasks() {
     assert_eq!(code(&reply), None, "answered: {reply}");
     let listed = reply.to_string();
     for uri in vta_sdk::trust_tasks::HCP_URIS {
-        let served =
-            *uri != uris::TASK_HCP_GRANTS_REVOKED_0_1 && *uri != uris::TASK_HCP_GRANTS_ISSUED_0_1;
+        let served = *uri != uris::TASK_HCP_GRANTS_REVOKED_0_1
+            && *uri != uris::TASK_HCP_GRANTS_ISSUED_0_1
+            && *uri != uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1;
         assert_eq!(
             listed.contains(&format!("\"{uri}\"")),
             served,
@@ -425,8 +426,9 @@ async fn hcp_9_4_the_agent_discovers_the_served_hcp_tasks() {
 /// `entries/create` under a write grant, H1's
 /// six, and `entries/{get,revise,withdraw}/0.2`, which carry a token when the
 /// agent sends them), `grants/list` (its own token lists its own grant,
-/// question 19), the notice's acknowledgement and a pushed grant's
-/// acknowledgement (`hcp/grants/issued`, from the site).
+/// question 19), the notice's acknowledgement, a pushed grant's
+/// acknowledgement (`hcp/grants/issued`, from the site) and a removal
+/// notice's acknowledgement (from a key that may have left the ACL).
 #[test]
 fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
     let admitted: Vec<String> = vta_sdk::trust_tasks::HCP_URIS
@@ -440,6 +442,10 @@ fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
             uris::TASK_HCP_GRANTS_REQUEST_0_1.to_string(),
             uris::TASK_HCP_GRANTS_REQUEST_0_2.to_string(),
             uris::TASK_HCP_GRANTS_REQUEST_0_3.to_string(),
+            format!(
+                "{}#response",
+                uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1
+            ),
             uris::TASK_HCP_GRANTS_RENEW_0_1.to_string(),
             format!("{}#response", uris::TASK_HCP_GRANTS_REVOKED_0_1),
             format!("{}#response", uris::TASK_HCP_GRANTS_ISSUED_0_1),
@@ -6976,5 +6982,271 @@ async fn hcp_14_a_vc_evidence_entry_lives_in_the_one_store() {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+// ---- removal notices (`hcp/management-client/removal-notice`) --------------
+
+/// The removal notices pushed since the last drain: `(recipient, document)`.
+fn removal_notices(vta: &Vta) -> Vec<(String, Value)> {
+    crate::messaging::push::take_pushes(&vta.state)
+        .into_iter()
+        .filter(|p| p.body["type"] == uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1)
+        .map(|p| (p.recipient_did, p.body))
+        .collect()
+}
+
+/// One event's notices: each recipient once, in any order, each a signed
+/// document from the VTA on its own thread, all under one `noticeId`.
+fn one_event(notices: &[(String, Value)], event: &str, to: &[String]) -> Value {
+    let mut told: Vec<&str> = notices.iter().map(|(r, _)| r.as_str()).collect();
+    told.sort_unstable();
+    let mut want: Vec<&str> = to.iter().map(String::as_str).collect();
+    want.sort_unstable();
+    assert_eq!(told, want, "{notices:?}");
+    let first = &notices[0].1;
+    let mut threads = std::collections::HashSet::new();
+    for (recipient, doc) in notices {
+        assert_eq!(doc["payload"]["event"], event, "{doc}");
+        assert_eq!(doc["payload"]["noticeId"], first["payload"]["noticeId"]);
+        assert_eq!(doc["recipient"], recipient.as_str());
+        assert!(doc.get("proof").is_some(), "signed: {doc}");
+        assert!(threads.insert(doc["threadId"].as_str().unwrap().to_owned()));
+    }
+    first["payload"].clone()
+}
+
+/// Each removal event (requested, cancelled, applied) is told to every
+/// listed key and the target, though the push fails (no messaging session
+/// here): the change stands, and each recipient's send is audited.
+#[tokio::test]
+async fn hcp_management_client_removal_events_are_told_to_every_key_and_the_target() {
+    let vta = vta().await;
+    two_keys(&vta).await;
+    assert!(removal_notices(&vta).is_empty(), "an add is no removal");
+    let both = [did(ADMIN), did(SECOND_ADMIN)];
+    let remove_admin = json!({ "action": "remove", "did": did(ADMIN) });
+
+    let asked = management_client_change(&vta, SECOND_ADMIN, remove_admin.clone()).await;
+    assert!(code(&asked).is_none(), "{asked}");
+    let p = one_event(&removal_notices(&vta), "requested", &both);
+    assert_eq!(p["removal"]["did"], did(ADMIN).as_str());
+    assert_eq!(p["removal"]["requestedBy"], did(SECOND_ADMIN).as_str());
+    assert_eq!(
+        p["removal"]["effectiveAt"],
+        asked["payload"]["pendingRemovals"][0]["effectiveAt"]
+    );
+
+    let cancelled = management_client_change(
+        &vta,
+        ADMIN,
+        json!({ "action": "cancelRemoval", "did": did(ADMIN) }),
+    )
+    .await;
+    assert!(code(&cancelled).is_none(), "{cancelled}");
+    let p = one_event(&removal_notices(&vta), "cancelled", &both);
+    assert_eq!(p["cancelledBy"], did(ADMIN).as_str());
+
+    // A refusal records nothing and tells no one.
+    let none = management_client_change(
+        &vta,
+        ADMIN,
+        json!({ "action": "cancelRemoval", "did": did(ADMIN) }),
+    )
+    .await;
+    assert!(code(&none).is_some(), "{none}");
+    assert!(removal_notices(&vta).is_empty());
+
+    management_client_change(&vta, SECOND_ADMIN, remove_admin).await;
+    removal_notices(&vta);
+    settle_due(&vta).await;
+    one_event(&removal_notices(&vta), "applied", &both);
+    let got = management_client_get(&vta, SECOND_ADMIN).await;
+    assert_eq!(got["payload"]["keys"].as_array().unwrap().len(), 1, "{got}");
+
+    let rows = vta.audit.0.lock().unwrap().clone();
+    let sent: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.action == vta_hcp::management_client::NOTICE_ACTION)
+        .map(|r| r.outcome.as_str())
+        .collect();
+    // requested, cancelled, requested, applied: two recipients each.
+    assert_eq!(sent.len(), 8, "{rows:?}");
+    assert!(sent.iter().all(|o| *o == "notQueued"), "{sent:?}");
+    let set: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.action == vta_hcp::management_client::SET_ACTION)
+        .map(|r| r.outcome.as_str())
+        .skip(2)
+        .collect();
+    assert_eq!(
+        set,
+        [
+            "removalRequested",
+            "removalCancelled",
+            "removalRequested",
+            "removalApplied"
+        ],
+        "every change recorded though no notice was queued"
+    );
+}
+
+/// Held under config: told to the configured key, the stored keys and the
+/// target; resumed once the configuration is gone.
+#[tokio::test]
+async fn hcp_management_client_held_and_resumed_removals_are_told() {
+    let vta = vta().await;
+    two_keys(&vta).await;
+    seed_admin(&vta, THIRD_ADMIN, Vec::new()).await;
+    management_client_change(
+        &vta,
+        SECOND_ADMIN,
+        json!({ "action": "remove", "did": did(ADMIN) }),
+    )
+    .await;
+    removal_notices(&vta);
+    vta.state.config.write().await.hcp.management_client = Some(did(THIRD_ADMIN));
+    settle_due(&vta).await;
+    one_event(
+        &removal_notices(&vta),
+        "held",
+        &[did(THIRD_ADMIN), did(ADMIN), did(SECOND_ADMIN)],
+    );
+    vta.state.config.write().await.hcp.management_client = None;
+    crate::operations::hcp::apply_due_removals(
+        &vta.state,
+        chrono::Utc::now() + chrono::Duration::hours(48),
+    )
+    .await;
+    one_event(
+        &removal_notices(&vta),
+        "resumed",
+        &[did(ADMIN), did(SECOND_ADMIN)],
+    );
+}
+
+/// The recipient's acknowledgement ends delivery to it; another key's is
+/// ignored; a non-retryable error ends it too, a retryable one does not.
+#[tokio::test]
+async fn hcp_management_client_removal_notice_is_settled_by_its_recipient() {
+    let vta = vta().await;
+    two_keys(&vta).await;
+    management_client_change(
+        &vta,
+        SECOND_ADMIN,
+        json!({ "action": "remove", "did": did(ADMIN) }),
+    )
+    .await;
+    let notices = removal_notices(&vta);
+    let to = |seed: u8| {
+        notices
+            .iter()
+            .find(|(r, _)| *r == did(seed))
+            .map(|(_, d)| d.clone())
+            .unwrap()
+    };
+    let (to_admin, to_second) = (to(ADMIN), to(SECOND_ADMIN));
+    let owed = |doc: Value| {
+        let state = vta.state.clone();
+        async move { hcp::notice_still_owed(&state, &doc).await }
+    };
+    assert!(owed(to_admin.clone()).await && owed(to_second.clone()).await);
+
+    let ack = format!(
+        "{}#response",
+        uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1
+    );
+    // SECOND answers on ADMIN's thread: ignored.
+    answer_notice(&vta, SECOND_ADMIN, &to_admin, &ack, json!({})).await;
+    assert!(owed(to_admin.clone()).await);
+    answer_notice(&vta, ADMIN, &to_admin, &ack, json!({})).await;
+    assert!(!owed(to_admin).await, "acknowledged");
+
+    let error_type = "https://trusttasks.org/spec/trust-task-error/0.5";
+    answer_notice(
+        &vta,
+        SECOND_ADMIN,
+        &to_second,
+        error_type,
+        json!({ "code": "unavailable", "message": "busy", "retryable": true }),
+    )
+    .await;
+    assert!(owed(to_second.clone()).await, "retried");
+    answer_notice(
+        &vta,
+        SECOND_ADMIN,
+        &to_second,
+        error_type,
+        json!({ "code": "permissionDenied", "message": "no", "retryable": false }),
+    )
+    .await;
+    assert!(!owed(to_second).await, "refused");
+}
+
+/// A removal notice whose first attempt could not be queued (no messaging
+/// session here) is queued again by the push sweep, once past the requeue
+/// grace, as a fresh signed attempt on the same thread with the same
+/// payload; the recipient's acknowledgement ends it, and nothing is queued
+/// after.
+#[tokio::test]
+async fn hcp_management_client_removal_notice_not_queued_is_queued_again_and_acknowledged() {
+    let vta = vta().await;
+    two_keys(&vta).await;
+    management_client_change(
+        &vta,
+        SECOND_ADMIN,
+        json!({ "action": "remove", "did": did(ADMIN) }),
+    )
+    .await;
+    let first = removal_notices(&vta)
+        .into_iter()
+        .find(|(r, _)| *r == did(ADMIN))
+        .map(|(_, d)| d)
+        .unwrap();
+    let thread = first["threadId"].as_str().unwrap().to_owned();
+    assert!(
+        vti_common::trust_task_push::unsettled_threads(&vta.state.trust_task_pushes_ks)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the first attempt was never queued"
+    );
+    crate::operations::hcp::requeue_removal_notices(&vta.state).await;
+    assert!(
+        removal_notices(&vta).is_empty(),
+        "not while the first attempt may still be queueing"
+    );
+
+    // Both deliveries' first attempts were five minutes ago.
+    for mut row in vta.state.hcp.stores.removal_notices().await.unwrap() {
+        row.first_attempt_at -= chrono::Duration::minutes(5);
+        vta.state.hcp.stores.put_removal_notice(&row).await.unwrap();
+    }
+    crate::operations::hcp::requeue_removal_notices(&vta.state).await;
+    let again = removal_notices(&vta);
+    assert_eq!(again.len(), 2, "each recipient queued again: {again:?}");
+    let (_, again) = again.into_iter().find(|(r, _)| *r == did(ADMIN)).unwrap();
+    assert_ne!(again["id"], first["id"], "a fresh attempt");
+    assert_eq!(again["threadId"], first["threadId"]);
+    assert_eq!(again["payload"], first["payload"]);
+    assert!(again.get("proof").is_some(), "signed");
+
+    let ack = format!(
+        "{}#response",
+        uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1
+    );
+    answer_notice(&vta, ADMIN, &again, &ack, json!({})).await;
+    assert!(
+        !hcp::notice_still_owed(&vta.state, &again).await,
+        "acknowledged"
+    );
+    crate::operations::hcp::requeue_removal_notices(&vta.state).await;
+    let after: Vec<String> = removal_notices(&vta)
+        .into_iter()
+        .map(|(_, d)| d["threadId"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        !after.contains(&thread),
+        "nothing after the acknowledgement"
     );
 }

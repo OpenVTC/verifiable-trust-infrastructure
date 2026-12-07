@@ -1075,7 +1075,11 @@ mod tests {
     #[test]
     fn every_client_sent_hcp_task_has_a_typed_method() {
         /// Sent by the provider to a client, never by a client.
-        const PROVIDER_SENT: &[&str] = &["hcp/grants/revoked", "hcp/grants/issued"];
+        const PROVIDER_SENT: &[&str] = &[
+            "hcp/grants/revoked",
+            "hcp/grants/issued",
+            "hcp/management-client/removal-notice",
+        ];
         let source = concat!(include_str!("hcp.rs"), include_str!("hcp_transfer.rs"));
         let mut current: std::collections::BTreeMap<&str, (&str, &str)> = Default::default();
         for uri in trust_tasks::HCP_URIS {
