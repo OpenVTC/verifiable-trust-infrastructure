@@ -377,8 +377,8 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
 
 /// hcp.md §9.4, decision 26, end to end: the agent client — holding no ACL
 /// entry, over TSP — asks `trust-task-discovery/0.4` and is told every served
-/// `hcp/*` task, and not `hcp/grants/revoked` or `hcp/grants/issued`, which
-/// the VTA sends.
+/// `hcp/*` task, and not `hcp/grants/revoked`, `hcp/grants/issued` or
+/// `hcp/management-client/removal-notice`, which the VTA sends.
 #[tokio::test]
 async fn hcp_9_4_the_agent_discovers_the_served_hcp_tasks() {
     let vta = vta().await;
@@ -393,8 +393,9 @@ async fn hcp_9_4_the_agent_discovers_the_served_hcp_tasks() {
     assert_eq!(code(&reply), None, "answered: {reply}");
     let listed = reply.to_string();
     for uri in vta_sdk::trust_tasks::HCP_URIS {
-        let served =
-            *uri != uris::TASK_HCP_GRANTS_REVOKED_0_1 && *uri != uris::TASK_HCP_GRANTS_ISSUED_0_1;
+        let served = *uri != uris::TASK_HCP_GRANTS_REVOKED_0_1
+            && *uri != uris::TASK_HCP_GRANTS_ISSUED_0_1
+            && *uri != uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1;
         assert_eq!(
             listed.contains(&format!("\"{uri}\"")),
             served,
@@ -425,8 +426,9 @@ async fn hcp_9_4_the_agent_discovers_the_served_hcp_tasks() {
 /// `entries/create` under a write grant, H1's
 /// six, and `entries/{get,revise,withdraw}/0.2`, which carry a token when the
 /// agent sends them), `grants/list` (its own token lists its own grant,
-/// question 19), the notice's acknowledgement and a pushed grant's
-/// acknowledgement (`hcp/grants/issued`, from the site).
+/// question 19), the notice's acknowledgement, a pushed grant's
+/// acknowledgement (`hcp/grants/issued`, from the site) and a removal
+/// notice's acknowledgement (from a key that may have left the ACL).
 #[test]
 fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
     let admitted: Vec<String> = vta_sdk::trust_tasks::HCP_URIS
@@ -440,6 +442,10 @@ fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
             uris::TASK_HCP_GRANTS_REQUEST_0_1.to_string(),
             uris::TASK_HCP_GRANTS_REQUEST_0_2.to_string(),
             uris::TASK_HCP_GRANTS_REQUEST_0_3.to_string(),
+            format!(
+                "{}#response",
+                uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1
+            ),
             uris::TASK_HCP_GRANTS_RENEW_0_1.to_string(),
             format!("{}#response", uris::TASK_HCP_GRANTS_REVOKED_0_1),
             format!("{}#response", uris::TASK_HCP_GRANTS_ISSUED_0_1),
