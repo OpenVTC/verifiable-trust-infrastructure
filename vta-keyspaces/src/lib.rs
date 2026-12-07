@@ -566,6 +566,80 @@ pub const HCP: &[&str] = &[
     HCP_SETTINGS,
 ];
 
+/// The crate that owns each keyspace: the one implementing its record families
+/// (post-quantum-vta design note, §5.8.3). `vta-service` owns what no
+/// subsystem crate has taken yet, and as the composition root it opens every
+/// keyspace at boot to hand the handles out.
+///
+/// `tests/owner_census.rs` fails when a crate other than the owner names a
+/// keyspace and the reach is not listed there with its reason, so a logic or
+/// authorization defect in one subsystem cannot quietly gain another's data.
+/// Every keyspace in [`ALL`] has exactly one owner (`every_keyspace_has_one_owner`).
+pub const OWNERS: &[(&str, &str)] = &[
+    (KEYS, "vta-keys"),
+    (IMPORTED_SECRETS, "vta-keys"),
+    (INTERNAL_KEYS, "vta-keys"),
+    (AUDIT, "vta-audit"),
+    (AUDIT_KEY, "vta-audit"),
+    (AUDIT_CHECKPOINT, "vta-audit"),
+    (VAULT, "vta-vault"),
+    (PERSONA, "vta-persona"),
+    (POLICY, "vta-policy"),
+    (WEBVH, "vta-webvh"),
+    (CONTEXTS, "vta-support"),
+    (BOOTSTRAP, "vta-support"),
+    (BACKUP_BUNDLES, "vta-backup"),
+    (HCP_GRANTS, "vta-hcp"),
+    (HCP_CLIENTS, "vta-hcp"),
+    (HCP_TOKENS, "vta-hcp"),
+    (HCP_TOMBSTONES, "vta-hcp"),
+    (HCP_HOLDS, "vta-hcp"),
+    (HCP_ENTRIES, "vta-hcp"),
+    (HCP_DIRECTIVES, "vta-hcp"),
+    (HCP_NOTICES, "vta-hcp"),
+    (HCP_AUDIT_INDEX, "vta-hcp"),
+    (HCP_TRANSFERS, "vta-hcp"),
+    (HCP_SETTINGS, "vta-hcp"),
+    (SESSIONS, "vta-service"),
+    (ACL, "vta-service"),
+    (DID_TEMPLATES, "vta-service"),
+    (SERVICE_STATE, "vta-service"),
+    (SEALED_NONCES, "vta-service"),
+    (WEBS, "vta-service"),
+    (PASSKEY_VMS, "vta-service"),
+    (DRAINS, "vta-service"),
+    (SNAPSHOT, "vta-service"),
+    (CONSENT, "vta-service"),
+    (CONSENT_APPROVERS, "vta-service"),
+    (ISSUED_CREDENTIALS, "vta-service"),
+    (MEMORY, "vta-service"),
+    (ROOM_GROUPS, "vta-service"),
+    (ROOM_INVITATIONS, "vta-service"),
+    (APP_STATE, "vta-service"),
+    (TASK_CONSENT, "vta-service"),
+    (OUTBOX, "vta-service"),
+    (TRUST_TASK_PUSHES, "vta-service"),
+    (IDEMPOTENCY, "vta-service"),
+    (ACCEPTED_IDS, "vta-service"),
+    (RELATIONSHIPS, "vta-service"),
+    (EXTERNAL_ACCOUNTS, "vta-service"),
+    (EXTERNAL_SECRETS, "vta-service"),
+    (PCS_ENGINE, "vta-service"),
+    (WITNESS_SESSIONS, "vta-service"),
+    (NOTIFICATIONS, "vta-service"),
+    (COLLECTION, "vta-service"),
+    (CALENDAR, "vta-service"),
+    (ROOM_KEY_WATCHES, "vta-service"),
+];
+
+/// The crate owning `keyspace`, per [`OWNERS`].
+pub fn owner_of(keyspace: &str) -> Option<&'static str> {
+    OWNERS
+        .iter()
+        .find(|(ks, _)| *ks == keyspace)
+        .map(|(_, owner)| *owner)
+}
+
 /// Every production keyspace. Partitioned by [`BACKED_UP`] +
 /// [`EXCLUDED_FROM_BACKUP`]; the [`tests::backup_partition_is_total`] guard
 /// asserts the partition stays exhaustive so a newly-added keyspace can't be
@@ -845,6 +919,19 @@ mod tests {
             union, all,
             "backup partition is not exhaustive — every keyspace in ALL must be in \
              exactly one of BACKED_UP / EXCLUDED_FROM_BACKUP"
+        );
+    }
+
+    /// §5.8.3: every production keyspace has exactly one owning crate, and
+    /// the owner table names nothing that is not a keyspace.
+    #[test]
+    fn every_keyspace_has_one_owner() {
+        let all: BTreeSet<&str> = ALL.iter().copied().collect();
+        let owned: BTreeSet<&str> = OWNERS.iter().map(|(ks, _)| *ks).collect();
+        assert_eq!(owned.len(), OWNERS.len(), "OWNERS names a keyspace twice");
+        assert_eq!(
+            owned, all,
+            "OWNERS and ALL differ: every keyspace in ALL needs exactly one owner"
         );
     }
 
