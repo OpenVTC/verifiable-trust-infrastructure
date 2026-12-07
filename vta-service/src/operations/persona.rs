@@ -90,6 +90,17 @@ impl<'a> PersonaStores<'a> {
             webs_ks: &state.webs_ks,
         }
     }
+
+    /// The same stores again, for a holder that keeps one and hands it on.
+    pub fn reborrow(&self) -> Self {
+        Self {
+            keys_ks: self.keys_ks,
+            #[cfg(feature = "webvh")]
+            webvh_ks: self.webvh_ks,
+            #[cfg(feature = "webs")]
+            webs_ks: self.webs_ks,
+        }
+    }
 }
 
 /// The verification relationship a persona's key is wanted for.

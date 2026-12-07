@@ -172,7 +172,8 @@ pub(super) async fn handle_open(
         store_as: str_of(p, "storeAs"),
     };
     let witness = req.witness.to_string();
-    match engine::open(state, auth, req).await {
+    let witness_config = state.config.read().await.witness.clone();
+    match engine::open(&engine::WitnessDeps::of(state), &witness_config, auth, req).await {
         Ok(opened) => {
             audit(
                 state,
@@ -223,7 +224,14 @@ pub(super) async fn handle_present(
         .to_string();
     // The witness's answer exactly as handed back — never a re-serialisation of a parsed copy.
     let response = doc.payload.get("response").cloned().unwrap_or(Value::Null);
-    match engine::present(state, auth, &session_id, &response).await {
+    match engine::present(
+        &engine::WitnessDeps::of(state),
+        auth,
+        &session_id,
+        &response,
+    )
+    .await
+    {
         Ok(presented) => {
             audit(
                 state,
@@ -270,7 +278,14 @@ pub(super) async fn handle_accept(
         .unwrap_or_default()
         .to_string();
     let response = doc.payload.get("response").cloned().unwrap_or(Value::Null);
-    match engine::accept(state, auth, &session_id, &response).await {
+    match engine::accept(
+        &engine::WitnessDeps::of(state),
+        auth,
+        &session_id,
+        &response,
+    )
+    .await
+    {
         Ok(accepted) => {
             if !accepted.repeated {
                 audit(
@@ -335,7 +350,7 @@ pub(super) async fn handle_list(
         page_size: p.get("limit").and_then(Value::as_u64).map(|n| n as usize),
         cursor: str_of(p, "cursor"),
     };
-    match engine::list(state, auth, req).await {
+    match engine::list(&engine::WitnessDeps::of(state), auth, req).await {
         Ok(page) => {
             if let Err(e) = crate::audit::record_with_detail(
                 &state.audit_sink,
