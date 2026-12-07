@@ -42,13 +42,11 @@ use affinidi_keri::controller::{Inception, KeySigner, NextKey};
 use affinidi_keri_core::threshold::Threshold;
 use affinidi_keri_crypto::{Signer, Verfer};
 use serde_json::json;
-use zeroize::Zeroizing;
 
 use crate::auth::AuthClaims;
 use crate::config::AppConfig;
 use crate::error::AppError;
 use crate::keys::seed_store::SeedStore;
-use crate::keys::seeds::{get_active_seed_id, load_seed_bytes};
 use crate::keys::{self, KeyType};
 use crate::operations::protocol::document::{TSP_SERVICE_FRAGMENT, TSP_SERVICE_TYPE};
 use crate::store::KeyspaceHandle;
@@ -363,40 +361,28 @@ pub(crate) fn ed25519_raw(public_multibase: &str) -> Result<[u8; 32], AppError> 
         .ok_or_else(|| AppError::Internal(format!("{public_multibase} is not an Ed25519 key")))
 }
 
-/// A KERI signer over an Ed25519 private key the VTA derived. The bytes are
-/// copied into the signer, which zeroizes them on drop.
-/// The active seed, for keys minted fresh at paths allocated under a context's
-/// base: create's three keys, and an update's or rotation's new successor or
-/// key agreement key. The one raw seed access of this module (key custody
-/// census): no caller names a path or a key id, and a key a record already
+/// A fresh Ed25519 key at a path allocated under `base`, from the key
+/// engine: a successor, or the Ed25519 key whose X25519 image is a new key
+/// agreement key. No caller names a path or a key id; a key a record already
 /// names is re-derived through `key_custody::derive_record_key` instead.
-async fn active_seed(deps: &WebsDeps<'_>) -> Result<(Zeroizing<Vec<u8>>, u32), AppError> {
-    let active_seed_id = get_active_seed_id(deps.keys_ks)
-        .await
-        .map_err(|e| AppError::Internal(format!("{e}")))?;
-    let seed = load_seed_bytes(deps.keys_ks, deps.seed_store, Some(active_seed_id))
-        .await
-        .map_err(|e| AppError::Internal(format!("{e}")))?;
-    Ok((seed, active_seed_id))
-}
-
-/// A fresh Ed25519 key at a path allocated under `base`: a successor, or the
-/// Ed25519 key whose X25519 image is a new key agreement key.
 async fn fresh_key(
     deps: &WebsDeps<'_>,
     base: &str,
     label: &str,
 ) -> Result<(keys::PreRotationKeyData, u32), AppError> {
-    let (seed, seed_id) = active_seed(deps).await?;
-    let (_, mut derived) =
-        keys::derivation::derive_pre_rotation_keys(&seed, base, label, deps.keys_ks, 1).await?;
-    drop(seed);
+    let seed_id = deps.key_engine.active_seed_id(deps.keys_ks).await?;
+    let (_, mut derived) = deps
+        .key_engine
+        .pre_rotation_keys(deps.keys_ks, seed_id, base, label, 1)
+        .await?;
     let key = derived
         .pop()
         .ok_or_else(|| AppError::Internal("no key was derived".into()))?;
     Ok((key, seed_id))
 }
 
+/// A KERI signer over an Ed25519 private key the VTA derived. The bytes are
+/// copied into the signer, which zeroizes them on drop.
 pub(crate) fn ed25519_signer(private: &[u8]) -> Result<Signer, AppError> {
     if private.len() != 32 {
         return Err(AppError::Internal(
@@ -547,20 +533,21 @@ async fn mint<H: WebsHost>(
         .unwrap_or_else(|| format!("did:webs in {}", params.context_id));
 
     // ── Keys, at paths allocated under the context's base ──────────────
-    let (seed, active_seed_id) = active_seed(deps).await?;
-    let derived = keys::derive_entity_keys(
-        &seed,
-        &ctx.base_path,
-        &format!("{label} signing key"),
-        &format!("{label} key-agreement key"),
-        deps.keys_ks,
-    )
-    .await
-    .map_err(|e| AppError::Internal(format!("{e}")))?;
-    let (_, successors) =
-        keys::derivation::derive_pre_rotation_keys(&seed, &ctx.base_path, &label, deps.keys_ks, 1)
-            .await?;
-    drop(seed);
+    let active_seed_id = deps.key_engine.active_seed_id(deps.keys_ks).await?;
+    let derived = deps
+        .key_engine
+        .entity_keys(
+            deps.keys_ks,
+            active_seed_id,
+            &ctx.base_path,
+            &format!("{label} signing key"),
+            &format!("{label} key-agreement key"),
+        )
+        .await?;
+    let (_, successors) = deps
+        .key_engine
+        .pre_rotation_keys(deps.keys_ks, active_seed_id, &ctx.base_path, &label, 1)
+        .await?;
     let successor = successors
         .into_iter()
         .next()

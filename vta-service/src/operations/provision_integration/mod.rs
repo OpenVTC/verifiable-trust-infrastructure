@@ -577,7 +577,6 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
                 webvh_ks: &state.webvh_ks,
                 did_templates_ks: &state.did_templates_ks,
                 audit: &state.audit,
-                seed_store: &*state.seed_store,
                 key_engine: &state.key_engine,
                 config: &config,
                 did_resolver,

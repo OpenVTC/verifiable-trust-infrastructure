@@ -24,7 +24,7 @@ async fn setup() -> (AppState, tempfile::TempDir, CollectedIdentity) {
         &state.keys_ks,
         &state.internal_ks,
         &state.contexts_ks,
-        &state.seed_store,
+        &state.key_engine,
         &state.audit_sink,
         &state.acl_ks,
         &crate::test_support::super_admin_claims(),

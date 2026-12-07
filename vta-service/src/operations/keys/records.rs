@@ -131,7 +131,7 @@ pub async fn create_key(
     keys_ks: &KeyspaceHandle,
     internal_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     acl_ks: &KeyspaceHandle,
     auth: &AuthClaims,
@@ -223,54 +223,10 @@ pub async fn create_key(
         ));
     }
 
-    let active_id = get_active_seed_id(keys_ks)
-        .await
-        .map_err(|e| AppError::Internal(format!("{e}")))?;
-    let seed = load_seed_bytes(keys_ks, &**seed_store, Some(active_id))
-        .await
-        .map_err(|e| AppError::Internal(format!("{e}")))?;
-    let bip32 = vti_common::slip10::ExtendedSigningKey::from_seed(&seed)
-        .map_err(|e| key_derivation_error(format!("failed to create BIP-32 root key: {e}")))?;
-
-    let public_key = match params.key_type {
-        KeyType::Ed25519 => {
-            let s = bip32.derive_ed25519(&derivation_path)?;
-            s.get_public_keymultibase()?
-        }
-        KeyType::X25519 => {
-            let s = bip32.derive_x25519(&derivation_path)?;
-            s.get_public_keymultibase()?
-        }
-        KeyType::P256 => {
-            let p256_secret = bip32.derive_p256(&derivation_path)?;
-            let verifying_key = p256_secret.secret_key.public_key();
-            let encoded = verifying_key.to_sec1_point(true);
-            // Multicodec-prefixed (`p256-pub`), exactly as key custody encodes
-            // the same key when it is exported — so the record, the export and
-            // any DID document built from the record all publish one form, and
-            // a verifier can read the algorithm off the key (VTI-KEY-012). The
-            // bare SEC1 point stored here before named no algorithm at all.
-            encode_public_multibase(&KeyType::P256, encoded.as_bytes())
-        }
-        KeyType::MlDsa44 => {
-            let s = bip32.derive_ml_dsa_44(&derivation_path)?;
-            s.get_public_keymultibase()?
-        }
-        KeyType::MlDsa65 => {
-            let s = bip32.derive_ml_dsa_65(&derivation_path)?;
-            s.get_public_keymultibase()?
-        }
-        // `KeyType` is `#[non_exhaustive]`, so this arm is required. It refuses
-        // rather than falling back, because every branch above derives through a
-        // scheme-specific SLIP-0010 path and there is no generic one — a
-        // wildcard could only mint a key of some *other* algorithm wearing this
-        // label.
-        other => {
-            return Err(AppError::Validation(format!(
-                "key derivation does not support {other} yet"
-            )));
-        }
-    };
+    let active_id = engine.active_seed_id(keys_ks).await?;
+    let public_key = engine
+        .public_key_at(keys_ks, active_id, &derivation_path, &params.key_type)
+        .await?;
 
     let now = Utc::now();
     let key_id = params.key_id.unwrap_or_else(|| derivation_path.clone());
@@ -342,7 +298,7 @@ pub struct ImportKeyParams {
 pub async fn import_key(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
-    seed_store: &Arc<dyn SeedStore>,
+    engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     params: ImportKeyParams,
@@ -462,21 +418,9 @@ pub async fn import_key(
     // removing the record we just claimed so no secret-less record is
     // left behind.
     let stored: Result<(), AppError> = async {
-        let active_id = get_active_seed_id(keys_ks)
+        engine
+            .store_imported_secret(imported_ks, keys_ks, &key_id, key_type_str, &private_bytes)
             .await
-            .map_err(|e| AppError::Internal(format!("{e}")))?;
-        let seed = load_seed_bytes(keys_ks, &**seed_store, Some(active_id))
-            .await
-            .map_err(|e| AppError::Internal(format!("{e}")))?;
-        imported::store_secret(
-            imported_ks,
-            keys_ks,
-            &seed,
-            &key_id,
-            key_type_str,
-            &private_bytes,
-        )
-        .await
     }
     .await;
 
@@ -905,7 +849,7 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &auth,
@@ -927,7 +871,7 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &auth,
@@ -970,7 +914,7 @@ mod tests {
                 &h.keys_ks,
                 &h.internal_ks,
                 &h.contexts_ks,
-                &h.seed_store,
+                &h.engine,
                 &h.audit,
                 &h.acl_ks,
                 &auth,
@@ -999,7 +943,7 @@ mod tests {
         let first = import_key(
             &h.keys_ks,
             &h.imported_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &auth,
             ImportKeyParams {
@@ -1016,7 +960,7 @@ mod tests {
         let err = import_key(
             &h.keys_ks,
             &h.imported_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &auth,
             ImportKeyParams {
@@ -1040,14 +984,11 @@ mod tests {
             .unwrap()
             .expect("first import's record still present");
         assert_eq!(record.public_key, first.public_key);
-        let active_id = get_active_seed_id(&h.keys_ks).await.unwrap();
-        let seed = load_seed_bytes(&h.keys_ks, &*h.seed_store, Some(active_id))
+        let secret = h
+            .engine
+            .imported_secret(&h.imported_ks, &h.keys_ks, "shared-name", "ed25519")
             .await
-            .unwrap();
-        let secret =
-            imported::load_secret(&h.imported_ks, &h.keys_ks, &seed, "shared-name", "ed25519")
-                .await
-                .expect("first import's secret still decryptable");
+            .expect("first import's secret still decryptable");
         assert_eq!(secret.as_slice(), &[0x11u8; 32]);
     }
 
@@ -1062,7 +1003,7 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &auth,
@@ -1105,7 +1046,7 @@ mod tests {
         let err = import_key(
             &h.keys_ks,
             &h.imported_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &auth,
             ImportKeyParams {
@@ -1130,7 +1071,7 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &auth,
@@ -1166,7 +1107,7 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &auth,
@@ -1207,7 +1148,7 @@ mod tests {
             &h.keys_ks,
             &h.internal_ks,
             &h.contexts_ks,
-            &h.seed_store,
+            &h.engine,
             &h.audit,
             &h.acl_ks,
             &admin,
@@ -1296,7 +1237,7 @@ mod tests {
                 &h.keys_ks,
                 &h.internal_ks,
                 &h.contexts_ks,
-                &h.seed_store,
+                &h.engine,
                 &h.audit,
                 &h.acl_ks,
                 &admin,

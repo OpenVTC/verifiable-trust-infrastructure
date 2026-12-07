@@ -829,7 +829,6 @@ mod pre_rotation_e2e_tests {
     #[allow(clippy::too_many_arguments)]
     async fn create_did(
         ts: &TestStore,
-        seed_store: &PlaintextSeedStore,
         cfg: &AppConfig,
         auth: &AuthClaims,
         resolver: &DIDCacheClient,
@@ -839,7 +838,6 @@ mod pre_rotation_e2e_tests {
     ) -> (String, String) {
         let result = try_create_did(
             ts,
-            seed_store,
             cfg,
             auth,
             resolver,
@@ -855,7 +853,6 @@ mod pre_rotation_e2e_tests {
     #[allow(clippy::too_many_arguments)]
     async fn try_create_did(
         ts: &TestStore,
-        seed_store: &PlaintextSeedStore,
         cfg: &AppConfig,
         auth: &AuthClaims,
         resolver: &DIDCacheClient,
@@ -874,7 +871,6 @@ mod pre_rotation_e2e_tests {
             webvh_ks: &ts.webvh_ks,
             did_templates_ks: &ts.did_templates_ks,
             audit: &ts.audit,
-            seed_store,
             key_engine: &key_engine,
             config: cfg,
             did_resolver: resolver,
@@ -958,17 +954,7 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-nopre",
-            0,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-nopre", 0).await;
         sleep(VERSION_TIME_GAP).await;
 
         let result = update_did_webvh(
@@ -1000,17 +986,7 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-refresh",
-            0,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-refresh", 0).await;
         sleep(VERSION_TIME_GAP).await;
 
         update_did_webvh(
@@ -1065,17 +1041,7 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-pre1",
-            1,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-pre1", 1).await;
         sleep(VERSION_TIME_GAP).await;
 
         let result = update_did_webvh(
@@ -1115,17 +1081,7 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-pre1b",
-            1,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-pre1b", 1).await;
         sleep(VERSION_TIME_GAP).await;
 
         update_did_webvh(
@@ -1174,17 +1130,7 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-pre2",
-            2,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-pre2", 2).await;
         sleep(VERSION_TIME_GAP).await;
 
         update_did_webvh(
@@ -1277,7 +1223,6 @@ mod pre_rotation_e2e_tests {
             .expect("peek");
         let err = try_create_did(
             &ts,
-            &seed_store,
             &cfg,
             &auth,
             &resolver,
@@ -1299,17 +1244,7 @@ mod pre_rotation_e2e_tests {
             "a refused create must not consume a derivation path"
         );
 
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-pre-cap",
-            0,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-pre-cap", 0).await;
         let opts = |n: u32| UpdateDidWebvhOptions {
             document: Some(doc_patch(&did, "capped")),
             pre_rotation_count: Some(n),
@@ -1352,17 +1287,8 @@ mod pre_rotation_e2e_tests {
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
         // Genesis without pre-rotation.
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-pre-enable",
-            0,
-        )
-        .await;
+        let (did, scid) =
+            create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-pre-enable", 0).await;
         let genesis_params = head_parameters(&ts, &did).await;
         assert!(
             genesis_params.get("nextKeyHashes").is_none(),
@@ -1455,17 +1381,7 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-pre-off",
-            1,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-pre-off", 1).await;
         sleep(VERSION_TIME_GAP).await;
 
         // Update 1: turn off pre-rotation.
@@ -1516,17 +1432,7 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-rotate",
-            1,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-rotate", 1).await;
         sleep(VERSION_TIME_GAP).await;
 
         let result = rotate_did_webvh_keys(
@@ -1568,17 +1474,7 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-legacy",
-            1,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-legacy", 1).await;
         sleep(VERSION_TIME_GAP).await;
 
         // Wipe the webvh_keys keyspace entries so only the legacy
@@ -1653,17 +1549,7 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-stale",
-            0,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-stale", 0).await;
 
         // Capture the genesis versionId (`1-…`) before anyone updates.
         let log = crate::webvh_store::get_did_log(&ts.webvh_ks, &did)
@@ -1755,22 +1641,12 @@ mod pre_rotation_e2e_tests {
     /// call must reject.
     #[tokio::test]
     async fn update_detects_concurrent_server_id_flip() {
-        let (ts, seed_store) = setup("ctx-svrid").await;
+        let (ts, _seed) = setup("ctx-svrid").await;
         let cfg = ts_app_config(&ts);
         let auth = admin_auth();
         let resolver = build_resolver().await;
         let bridge = dummy_bridge();
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-svrid",
-            0,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-svrid", 0).await;
 
         // Directly flip server_id on the on-disk record — simulates
         // a `register_did_with_server` call that landed AFTER the
@@ -1878,17 +1754,8 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-rotate-cas",
-            0,
-        )
-        .await;
+        let (did, scid) =
+            create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-rotate-cas", 0).await;
 
         // Mutate the record's updated_at on disk to simulate a
         // concurrent op having modified it between
@@ -1971,17 +1838,7 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-current",
-            0,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-current", 0).await;
         let log = crate::webvh_store::get_did_log(&ts.webvh_ks, &did)
             .await
             .expect("get_did_log")
@@ -2056,17 +1913,7 @@ mod pre_rotation_e2e_tests {
 
         // Genesis entry — mirrors `vta setup`'s `create_webvh` (no
         // pre-rotation, the plain serverless case from the bug report).
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-vtime",
-            0,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-vtime", 0).await;
 
         // NO `sleep(VERSION_TIME_GAP)` here — reproducing the operator's
         // back-to-back `setup` → `services didcomm enable`. Read the
@@ -2135,7 +1982,6 @@ mod pre_rotation_e2e_tests {
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
         let (did, scid) = create_did(
             &ts,
-            &seed_store,
             &cfg,
             &auth,
             &resolver,
@@ -2206,7 +2052,6 @@ mod pre_rotation_e2e_tests {
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
         let (did, scid) = create_did(
             &ts,
-            &seed_store,
             &cfg,
             &auth,
             &resolver,
@@ -2281,17 +2126,7 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-plan-ro",
-            0,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-plan-ro", 0).await;
         sleep(VERSION_TIME_GAP).await;
 
         let base_path = crate::contexts::get_context(&ts.contexts_ks, "ctx-plan-ro")
@@ -2404,17 +2239,8 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-plan-keys",
-            0,
-        )
-        .await;
+        let (did, scid) =
+            create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-plan-keys", 0).await;
         sleep(VERSION_TIME_GAP).await;
 
         let opts = || UpdateDidWebvhOptions {
@@ -2459,17 +2285,7 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-plan-pre",
-            2,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-plan-pre", 2).await;
         sleep(VERSION_TIME_GAP).await;
 
         let opts = || UpdateDidWebvhOptions {
@@ -2516,17 +2332,7 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-plan-fx",
-            2,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-plan-fx", 2).await;
         sleep(VERSION_TIME_GAP).await;
 
         let plan = plan_did_webvh_update(
@@ -2605,17 +2411,7 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-class",
-            0,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-class", 0).await;
         sleep(VERSION_TIME_GAP).await;
 
         let plan = plan_did_webvh_update(
@@ -2659,17 +2455,8 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (_did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-plan-noop",
-            0,
-        )
-        .await;
+        let (_did, scid) =
+            create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-plan-noop", 0).await;
         sleep(VERSION_TIME_GAP).await;
 
         let plan = plan_did_webvh_update(
@@ -2718,17 +2505,7 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-inherit",
-            0,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-inherit", 0).await;
         sleep(VERSION_TIME_GAP).await;
 
         // v2: metadata only. No document, no pre-rotation, so nothing forces an
@@ -2824,8 +2601,7 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
 
-        let (did, scid) =
-            create_did(&ts, &seed_store, &cfg, &auth, &resolver, &bridge, ctx_id, 1).await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, ctx_id, 1).await;
 
         // Add an ML-DSA-44 method, held by the VTA, and reference the signing
         // method from the two capability relationships.
@@ -3108,8 +2884,7 @@ mod pre_rotation_e2e_tests {
         let resolver = build_resolver().await;
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
-        let (did, scid) =
-            create_did(&ts, &seed_store, &cfg, &auth, &resolver, &bridge, ctx_id, 0).await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, ctx_id, 0).await;
 
         let (live, _handle) = ThreadedSecretsResolver::new(None).await;
         sleep(VERSION_TIME_GAP).await;
@@ -3158,8 +2933,7 @@ mod pre_rotation_e2e_tests {
         let resolver = build_resolver().await;
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
-        let (_did, scid) =
-            create_did(&ts, &seed_store, &cfg, &auth, &resolver, &bridge, ctx_id, 0).await;
+        let (_did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, ctx_id, 0).await;
 
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
@@ -3215,8 +2989,7 @@ mod pre_rotation_e2e_tests {
         let resolver = build_resolver().await;
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
-        let (did, scid) =
-            create_did(&ts, &seed_store, &cfg, &auth, &resolver, &bridge, ctx_id, 0).await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, ctx_id, 0).await;
         let prior_version = {
             let log = crate::webvh_store::get_did_log(&ts.webvh_ks, &did)
                 .await
@@ -3346,29 +3119,9 @@ mod pre_rotation_e2e_tests {
         let resolver = build_resolver().await;
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
-        let (did_a, scid_a) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-a",
-            0,
-        )
-        .await;
+        let (did_a, scid_a) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-a", 0).await;
         sleep(VERSION_TIME_GAP).await;
-        let (did_b, _) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-b",
-            0,
-        )
-        .await;
+        let (did_b, _) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-b", 0).await;
         let victim_id = format!("{did_b}#key-0");
         let victim: KeyRecord = ts
             .keys_ks
@@ -3488,17 +3241,7 @@ mod pre_rotation_e2e_tests {
         let resolver = build_resolver().await;
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-pubfail",
-            0,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-pubfail", 0).await;
         let id = format!("{did}#key-0");
         let before: KeyRecord = ts
             .keys_ks
@@ -3599,17 +3342,7 @@ mod pre_rotation_e2e_tests {
         let resolver = build_resolver().await;
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
-        let (did, scid) = create_did(
-            &ts,
-            &seed_store,
-            &cfg,
-            &auth,
-            &resolver,
-            &bridge,
-            "ctx-ext",
-            0,
-        )
-        .await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, "ctx-ext", 0).await;
         let log = crate::webvh_store::get_did_log(&ts.webvh_ks, &did)
             .await
             .unwrap()
@@ -3703,8 +3436,7 @@ mod pre_rotation_e2e_tests {
         let resolver = build_resolver().await;
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
-        let (did, scid) =
-            create_did(&ts, &seed_store, &cfg, &auth, &resolver, &bridge, ctx_id, 1).await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, ctx_id, 1).await;
         sleep(VERSION_TIME_GAP).await;
         rotate_did_webvh_keys(
             &deps,
@@ -3736,8 +3468,7 @@ mod pre_rotation_e2e_tests {
         let resolver = build_resolver().await;
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
-        let (did, scid) =
-            create_did(&ts, &seed_store, &cfg, &auth, &resolver, &bridge, ctx_id, 0).await;
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, ctx_id, 0).await;
         let id = format!("{did}#key-0");
         let mut rec: vta_sdk::keys::KeyRecord = ts
             .keys_ks
