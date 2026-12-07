@@ -17,22 +17,51 @@ use ed25519_dalek::SigningKey;
 use tracing::{info, warn};
 use vta_sdk::protocols::audit_management::verify::CheckpointReport;
 
+use std::sync::Arc;
+
+use affinidi_tdk::secrets_resolver::ThreadedSecretsResolver;
+use vti_common::store::KeyspaceHandle;
+
 use crate::server::AppState;
+
+/// What checkpointing may reach (§5.8.3 of the post-quantum design): the audit log, its
+/// checkpoints, the resident key it signs with and the configured cadence. Not the rest of the
+/// configuration (which holds the session key) and no other subsystem's records.
+pub struct CheckpointDeps {
+    audit_ks: KeyspaceHandle,
+    audit_checkpoint_ks: KeyspaceHandle,
+    secrets_resolver: Option<Arc<ThreadedSecretsResolver>>,
+    signing_vm_id: Option<String>,
+    interval_secs: u64,
+}
+
+impl CheckpointDeps {
+    /// Checkpointing's share of the service's state, with the cadence read now.
+    pub async fn of(state: &AppState) -> Self {
+        Self {
+            audit_ks: state.audit_ks.clone(),
+            audit_checkpoint_ks: state.audit_checkpoint_ks.clone(),
+            secrets_resolver: state.secrets_resolver.clone(),
+            signing_vm_id: state.signing_vm_id.clone(),
+            interval_secs: state.config.read().await.audit.checkpoint_interval_secs,
+        }
+    }
+}
 
 /// The resident authentication key and its verification method, if this VTA
 /// has one.
-async fn signer(state: &AppState) -> Option<(SigningKey, String)> {
+async fn signer(deps: &CheckpointDeps) -> Option<(SigningKey, String)> {
     use affinidi_tdk::secrets_resolver::SecretsResolver as _;
-    let vm = state.signing_vm_id.clone()?;
-    let secret = state.secrets_resolver.as_ref()?.get_secret(&vm).await?;
+    let vm = deps.signing_vm_id.clone()?;
+    let secret = deps.secrets_resolver.as_ref()?.get_secret(&vm).await?;
     let bytes: [u8; 32] = secret.get_private_bytes().try_into().ok()?;
     Some((SigningKey::from_bytes(&bytes), vm))
 }
 
 /// Emit a checkpoint every `[audit] checkpoint_interval_secs` until the task
 /// is dropped. Returns at once when checkpoints are disabled (`0`).
-pub async fn checkpoint_loop(state: AppState) {
-    let secs = state.config.read().await.audit.checkpoint_interval_secs;
+pub async fn checkpoint_loop(deps: CheckpointDeps) {
+    let secs = deps.interval_secs;
     if secs == 0 {
         warn!(
             "audit checkpoints are DISABLED ([audit] checkpoint_interval_secs = 0): the audit \
@@ -48,26 +77,26 @@ pub async fn checkpoint_loop(state: AppState) {
     );
     loop {
         tokio::time::sleep(interval).await;
-        let Some((key, vm)) = signer(&state).await else {
+        let Some((key, vm)) = signer(&deps).await else {
             continue;
         };
-        vta_audit::checkpoint::emit_and_log(&state.audit_ks, &state.audit_checkpoint_ks, &key, &vm)
+        vta_audit::checkpoint::emit_and_log(&deps.audit_ks, &deps.audit_checkpoint_ks, &key, &vm)
             .await;
     }
 }
 
 /// Verify the checkpoints and measure the live log against the newest, for
 /// `audit/verify`. Never fails: every problem is a status.
-pub async fn report(state: &AppState) -> CheckpointReport {
-    if state.config.read().await.audit.checkpoint_interval_secs == 0 {
+pub async fn report(deps: &CheckpointDeps) -> CheckpointReport {
+    if deps.interval_secs == 0 {
         return CheckpointReport::with_status("disabled");
     }
     let mut keys = BTreeMap::new();
-    if let Some((key, vm)) = signer(state).await {
+    if let Some((key, vm)) = signer(deps).await {
         keys.insert(vm, key.verifying_key().to_bytes().to_vec());
     }
     let found =
-        vta_audit::checkpoint::verify(&state.audit_ks, &state.audit_checkpoint_ks, &keys).await;
+        vta_audit::checkpoint::verify(&deps.audit_ks, &deps.audit_checkpoint_ks, &keys).await;
     let mut report = CheckpointReport::with_status(found.status);
     report.detail = found.detail;
     report.verified_checkpoints = found.verified_checkpoints;
