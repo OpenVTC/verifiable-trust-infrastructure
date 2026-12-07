@@ -46,7 +46,7 @@ use crate::auth::AuthClaims;
 use crate::cli_store::CliStore;
 use crate::config::AppConfig;
 use crate::didcomm_bridge::DIDCommBridge;
-use crate::keys::seed_store::{SeedStore, create_seed_store};
+use crate::keys::seed_store::create_seed_store;
 #[cfg(feature = "didcomm")]
 use crate::messaging::drain_sweeper::{DrainSweeper, teardown_channel};
 #[cfg(feature = "didcomm")]
@@ -100,7 +100,6 @@ struct OfflineDeps {
     drains_ks: KeyspaceHandle,
     snapshot_ks: KeyspaceHandle,
     service_state_ks: KeyspaceHandle,
-    seed_store: Arc<dyn SeedStore>,
     key_engine: crate::keys::engine::KeyEngine,
     did_resolver: DIDCacheClient,
     didcomm_bridge: Arc<DIDCommBridge>,
@@ -130,7 +129,6 @@ impl OfflineDeps {
             snapshot_ks: &self.snapshot_ks,
             service_state_ks: &self.service_state_ks,
             drains_ks: &self.drains_ks,
-            seed_store: &*self.seed_store,
             key_engine: &self.key_engine,
             did_resolver: &self.did_resolver,
             didcomm_bridge: &self.didcomm_bridge,
@@ -193,8 +191,7 @@ async fn build_offline_deps(
     // the master seed; hardcoding `PlaintextSeedStore(data_dir)`
     // meant any non-plaintext backend failed with
     // "no seed found in external store" (#564).
-    let seed_store: Arc<dyn SeedStore> = Arc::from(create_seed_store(&config)?);
-    let key_engine = crate::keys::engine::KeyEngine::new(seed_store.clone());
+    let key_engine = crate::keys::engine::KeyEngine::new(Arc::from(create_seed_store(&config)?));
     let did_resolver = vta_sdk::resolver::shared_did_resolver_from_env().await?;
     let didcomm_bridge = Arc::new(DIDCommBridge::placeholder());
     let telemetry: SharedTelemetrySink = Arc::new(RingBufferTelemetry::new());
@@ -227,7 +224,6 @@ async fn build_offline_deps(
         drains_ks,
         snapshot_ks,
         service_state_ks,
-        seed_store,
         key_engine,
         did_resolver,
         didcomm_bridge,

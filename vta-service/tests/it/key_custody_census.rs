@@ -42,8 +42,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "vta-keys/src/engine.rs",
-        2,
-        "the key engine (post-quantum design note §5.8.1): the seed load the custody doors derive through (KeyEngine::load_seed, crate-private), and the BIP-32 root behind public_key_at. Minting (entity, pre-rotation, sealed-transfer, did:key and slot keys) happens here, at paths allocated under a base the caller authorized, and returns only the keys minted; imported keys are wrapped and unwrapped here under the seed KEK",
+        3,
+        "the key engine (post-quantum design note §5.8.1): the seed load the custody doors derive through (KeyEngine::load_seed, crate-private), and the BIP-32 root behind public_key_at. Minting (entity, pre-rotation, sealed-transfer, did:key and slot keys) happens here, at paths allocated under a base the caller authorized, and returns only the keys minted; imported keys are wrapped and unwrapped here under the seed KEK; and instance_seed_store, the one accessor of the store itself, for seed rotation, backup and restore",
     ),
     (
         "vta-keys/src/custody.rs",
@@ -65,6 +65,31 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "vta-service/src/operations/seeds.rs",
         2,
         "seed rotation: old and new seed to re-encrypt imported keys; gated by require_instance_authority",
+    ),
+    (
+        "vta-service/src/trust_tasks/seeds.rs",
+        1,
+        "seed rotation: hands the engine's seed store to operations::seeds::rotate_seed, gated by require_instance_authority",
+    ),
+    (
+        "vta-service/src/server.rs",
+        1,
+        "AppState::backup_access: the seed store for a backup's sealed seed and a restore's seed adoption, both instance-authority gated",
+    ),
+    (
+        "vta-service/src/messaging/router.rs",
+        1,
+        "VtaState::backup_access: the DIDComm twin of AppState::backup_access",
+    ),
+    (
+        "vta-service/src/operations/mod.rs",
+        1,
+        "backup descriptor deps: the seed store a backup seals the seed from, instance-authority gated",
+    ),
+    (
+        "vta-service/src/trust_tasks/pcs_tests.rs",
+        1,
+        "test: rotates the seed under a PCS engine to prove its state still opens",
     ),
     // ── Boot, setup, status, offline CLIs: no network caller ─────────────
     (
@@ -95,6 +120,7 @@ const PATTERNS: &[&str] = &[
     "load_seed_bytes(",
     "ExtendedSigningKey::from_seed(",
     "seed_store.get()",
+    "instance_seed_store(",
 ];
 
 /// Crates whose production code can reach the seed, relative to the workspace.

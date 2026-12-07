@@ -137,7 +137,6 @@ async fn mint(
                 did_templates_ks: None,
                 acl_ks: None,
                 audit: &audit,
-                seed_store: &**seed_store,
                 key_engine: &key_engine,
                 config,
                 did_resolver: &did_resolver,

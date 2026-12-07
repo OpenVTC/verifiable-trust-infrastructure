@@ -257,7 +257,6 @@ impl OpInfra {
             snapshot_ks: &fx.store.snapshot_ks,
             service_state_ks: &fx.store.service_state_ks,
             drains_ks: &fx.store.drains_ks,
-            seed_store: &self.seed,
             key_engine: &self.engine,
             did_resolver: &self.resolver,
             didcomm_bridge: &self.bridge,

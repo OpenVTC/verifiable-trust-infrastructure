@@ -46,7 +46,6 @@ use serde_json::json;
 use crate::auth::AuthClaims;
 use crate::config::AppConfig;
 use crate::error::AppError;
-use crate::keys::seed_store::SeedStore;
 use crate::keys::{self, KeyType};
 use crate::operations::protocol::document::{TSP_SERVICE_FRAGMENT, TSP_SERVICE_TYPE};
 use crate::store::KeyspaceHandle;
@@ -71,7 +70,6 @@ pub struct WebsDeps<'a> {
     /// `did:webvh` creation).
     pub acl_ks: Option<&'a KeyspaceHandle>,
     pub audit: &'a vta_audit::SharedAuditSink,
-    pub seed_store: &'a dyn SeedStore,
     /// Derivation through the custody doors, for a caller-named key.
     pub key_engine: &'a crate::keys::engine::KeyEngine,
     pub config: &'a AppConfig,
@@ -93,7 +91,6 @@ impl<'a> WebsDeps<'a> {
             did_templates_ks: Some(&s.did_templates_ks),
             acl_ks: Some(&s.acl_ks),
             audit: &s.audit_sink,
-            seed_store: &*s.seed_store,
             key_engine: &s.key_engine,
             config,
             did_resolver,

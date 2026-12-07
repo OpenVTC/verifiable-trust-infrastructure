@@ -446,7 +446,6 @@ mod tests {
 
     struct Fixture {
         ts: crate::test_support::TestStore,
-        seed: std::sync::Arc<dyn vti_secrets::SeedStore>,
         engine: crate::keys::engine::KeyEngine,
     }
 
@@ -460,7 +459,6 @@ mod tests {
             }
             Self {
                 ts,
-                seed: std::sync::Arc::new(crate::test_support::TestSeedStore(vec![7u8; 32])),
                 engine: crate::keys::engine::KeyEngine::new(std::sync::Arc::new(
                     crate::test_support::TestSeedStore(vec![7u8; 32]),
                 )),
@@ -496,7 +494,7 @@ mod tests {
                 &self.ts.internal_ks,
                 &self.ts.contexts_ks,
                 &self.ts.acl_ks,
-                &self.seed,
+                &self.engine,
                 &self.ts.audit,
                 context,
                 key_id,
@@ -513,7 +511,7 @@ mod tests {
                 &self.ts.contexts_ks,
                 &self.ts.acl_ks,
                 &self.ts.webvh_ks,
-                &self.seed,
+                &self.engine,
                 &self.ts.audit,
                 context,
                 &format!("owner-signing-{context}"),

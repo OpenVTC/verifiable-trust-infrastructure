@@ -377,10 +377,11 @@ pub struct AppState {
     pub telemetry: vti_common::telemetry::SharedTelemetrySink,
     pub wrapping_cache: crate::keys::wrapping::WrappingKeyCache,
     pub config: Arc<RwLock<AppConfig>>,
-    pub seed_store: Arc<dyn SeedStore>,
-    /// The key engine over `seed_store`: the custody doors
-    /// (`operations::key_custody`) derive through it, never from the seed
-    /// store directly.
+    /// The node's key engine, the only holder of the seed store: the custody
+    /// doors (`operations::key_custody`) and every operation that derives,
+    /// signs or unwraps go through it. The seed store itself is reachable only
+    /// by `KeyEngine::instance_seed_store`, for seed rotation, backup and
+    /// restore.
     pub key_engine: Arc<crate::keys::engine::KeyEngine>,
     /// The store every keyspace handle above is opened from, and the at-rest
     /// key they are sealed under. A backup reads *every* keyspace — including
@@ -481,7 +482,7 @@ impl AppState {
         crate::restore::BackupAccess {
             store: &self.store,
             in_enclave: self.tee.is_some(),
-            seed_store: self.seed_store.as_ref(),
+            seed_store: self.key_engine.instance_seed_store().as_ref(),
             config: &self.config,
         }
     }
@@ -927,7 +928,6 @@ pub async fn build_app_state(
         mdoc_trust,
         config: Arc::new(RwLock::new(config)),
         key_engine,
-        seed_store,
         store: store.clone(),
         did_resolver: auth.did_resolver.clone(),
         status_list_resolver: crate::vault::status::default_status_resolver(auth.did_resolver),

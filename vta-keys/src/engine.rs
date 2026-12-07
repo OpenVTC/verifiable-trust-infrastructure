@@ -67,6 +67,15 @@ impl KeyEngine {
         Self { seeds }
     }
 
+    /// The seed store itself, for the few instance-wide operations whose
+    /// purpose is the seed: rotating it, exporting it in a sealed backup or as
+    /// the mnemonic, and restoring it. Each is gated on instance authority
+    /// where it runs and is listed in the key-custody census. Nothing that
+    /// derives, signs or unwraps takes this: use an operation above.
+    pub fn instance_seed_store(&self) -> &Arc<dyn SeedStore> {
+        &self.seeds
+    }
+
     /// The seed generation `seed_id` (the active one for `None`), for a
     /// custody door in this crate. Never public: no caller outside the doors
     /// receives the root secret from the engine.

@@ -196,7 +196,6 @@ pub struct ServiceOpDeps<'a> {
     /// changes go through a drain window; REST/WebAuthn have no drain
     /// semantics).
     pub drains_ks: &'a crate::store::KeyspaceHandle,
-    pub seed_store: &'a dyn vti_common::seed_store::SeedStore,
     /// Derivation through the custody doors.
     pub key_engine: &'a crate::keys::engine::KeyEngine,
     pub did_resolver: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
@@ -237,7 +236,6 @@ impl<'a> ServiceOpDeps<'a> {
             snapshot_ks: &s.snapshot_ks,
             service_state_ks: &s.service_state_ks,
             drains_ks: &s.drains_ks,
-            seed_store: &*s.seed_store,
             key_engine: &s.key_engine,
             did_resolver,
             #[cfg(any(feature = "didcomm", feature = "tsp"))]
@@ -271,7 +269,6 @@ impl<'a> ServiceOpDeps<'a> {
             snapshot_ks: &s.snapshot_ks,
             service_state_ks: &s.service_state_ks,
             drains_ks: &s.drains_ks,
-            seed_store: &*s.seed_store,
             key_engine: &s.key_engine,
             did_resolver,
             #[cfg(any(feature = "didcomm", feature = "tsp"))]

@@ -76,7 +76,6 @@ use crate::auth::AuthClaims;
 use crate::config::AppConfig;
 use crate::didcomm_bridge::DIDCommBridge;
 use crate::error::AppError;
-use crate::keys::seed_store::SeedStore;
 use crate::server::AppState;
 use crate::store::KeyspaceHandle;
 use vta_sdk::provision_integration::{
@@ -130,7 +129,6 @@ pub struct ProvisionIntegrationDeps {
     pub webs_ks: KeyspaceHandle,
     /// Sealed-bundle nonce store, for replay protection.
     pub sealed_nonces_ks: KeyspaceHandle,
-    pub seed_store: Arc<dyn SeedStore>,
     /// Derivation through the custody doors (`AppState::key_engine`).
     pub key_engine: Arc<crate::keys::engine::KeyEngine>,
     pub config: Arc<RwLock<AppConfig>>,
@@ -150,7 +148,6 @@ impl From<&AppState> for ProvisionIntegrationDeps {
             webvh_ks: state.webvh_ks.clone(),
             webs_ks: state.webs_ks.clone(),
             sealed_nonces_ks: state.sealed_nonces_ks.clone(),
-            seed_store: state.seed_store.clone(),
             key_engine: state.key_engine.clone(),
             config: state.config.clone(),
             did_resolver: state.did_resolver.clone(),

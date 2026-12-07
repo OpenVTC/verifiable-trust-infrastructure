@@ -87,7 +87,6 @@ struct Fixture {
     ts: TestStore,
     config: AppConfig,
     audit: vta_audit::SharedAuditSink,
-    seed_store: PlaintextSeedStore,
     key_engine: crate::keys::engine::KeyEngine,
     resolver: DIDCacheClient,
 }
@@ -110,7 +109,6 @@ impl Fixture {
             .expect("resolver");
         Self {
             audit: vta_audit::shared_keyspace_sink(ts.audit_ks.clone()),
-            seed_store: PlaintextSeedStore::new(&ts.data_dir),
             key_engine: crate::keys::engine::KeyEngine::new(std::sync::Arc::new(
                 PlaintextSeedStore::new(&ts.data_dir),
             )),
@@ -129,7 +127,6 @@ impl Fixture {
             did_templates_ks: Some(&self.ts.did_templates_ks),
             acl_ks: Some(&self.ts.acl_ks),
             audit: &self.audit,
-            seed_store: &self.seed_store,
             key_engine: &self.key_engine,
             config: &self.config,
             did_resolver: &self.resolver,
