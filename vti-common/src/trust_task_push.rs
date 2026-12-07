@@ -2948,8 +2948,32 @@ mod receipt_tests {
         }
     }
 
+    /// Long enough for a receipt that will be refused to have been refused.
+    /// Only for the negative case: there is no state change to wait for.
     async fn settle() {
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    impl Fixture {
+        /// Waits until the receipt just handed to the transport from `sender`
+        /// has been handled: the attempt reads `Delivered` and `sender` is
+        /// recorded as sending receipts, which the delivery layer does just
+        /// after. A fixed sleep lost this race on loaded CI runners.
+        async fn receipt_handled(&self, sender: &str) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while self.state().await != OutboxState::Delivered
+                || !self
+                    .service
+                    .receipt_reach()
+                    .sends_receipts(sender, now_ms())
+            {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the receipt from {sender} was not handled within 10s"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
     }
 
     /// VTI-TRN-062: a receipt settles a push's attempt `Delivered` only when
@@ -2969,7 +2993,7 @@ mod receipt_tests {
         assert!(!f.service.receipt_reach().sends_receipts(MALLORY, now_ms()));
 
         f.receipt_from(ALICE, "p1:0:didcomm");
-        settle().await;
+        f.receipt_handled(ALICE).await;
         assert_eq!(f.state().await, OutboxState::Delivered);
         assert!(
             f.service.receipt_reach().sends_receipts(ALICE, now_ms()),
@@ -3139,7 +3163,7 @@ mod receipt_tests {
         f.sent_push(DeliveryScope::Relayed, false).await;
         f.until_answered(1, None, now_ms() + 86_400_000).await;
         f.receipt_from(ALICE, "p1:0:didcomm");
-        settle().await;
+        f.receipt_handled(ALICE).await;
         assert_eq!(f.state().await, OutboxState::Delivered);
         let ctx = PushContext {
             reissuer: Some(&Node { owed: true }),
@@ -3204,7 +3228,7 @@ mod receipt_tests {
         record.document["issuedAt"] = json!(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true));
         f.records.insert(record_key("p1"), &record).await.unwrap();
         f.receipt_from(ALICE, "p1:0:didcomm");
-        settle().await;
+        f.receipt_handled(ALICE).await;
         let node = Recorder(Default::default());
         sweep(&PushContext {
             reissuer: Some(&node),
@@ -3440,7 +3464,7 @@ mod receipt_tests {
         });
         f.records.insert(record_key("p1"), &record).await.unwrap();
         f.receipt_from(ALICE, "p1:0:didcomm");
-        settle().await;
+        f.receipt_handled(ALICE).await;
         sweep(&PushContext {
             reissuer: Some(&Node { owed: true }),
             ..f.ctx()
