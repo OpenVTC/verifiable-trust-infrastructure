@@ -57,6 +57,31 @@ use vti_vetting_pcs::{
 use crate::error::AppError;
 use crate::server::AppState;
 
+/// What the PCS engine may reach (§5.8.3 of the post-quantum design): its own records, the
+/// key records its member keys are allocated in, the contexts those keys derive under, the key
+/// engine and the audit sink custody refusals go to. Nothing else of the service's state, so a
+/// defect here cannot read sessions, the ACL or another subsystem's records.
+pub struct PcsDeps<'a> {
+    pub(super) pcs_engine_ks: &'a vti_common::store::KeyspaceHandle,
+    pub(super) keys_ks: &'a vti_common::store::KeyspaceHandle,
+    pub(super) contexts_ks: &'a vti_common::store::KeyspaceHandle,
+    pub(super) key_engine: &'a crate::keys::engine::KeyEngine,
+    pub(super) audit_sink: &'a vta_audit::SharedAuditSink,
+}
+
+impl<'a> PcsDeps<'a> {
+    /// The PCS engine's share of the service's state.
+    pub fn of(state: &'a AppState) -> Self {
+        Self {
+            pcs_engine_ks: &state.pcs_engine_ks,
+            keys_ks: &state.keys_ks,
+            contexts_ks: &state.contexts_ks,
+            key_engine: &state.key_engine,
+            audit_sink: &state.audit_sink,
+        }
+    }
+}
+
 const VETTER_STATE_TYPE: &str = "pcs-vetter-state";
 const APPLICANT_STATE_TYPE: &str = "pcs-applicant-state";
 
@@ -384,14 +409,14 @@ pub struct Caller<'a> {
 }
 
 pub(super) async fn load_secret_json<T: serde::de::DeserializeOwned>(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     key: &str,
     key_type: &str,
     seed_id: u32,
 ) -> Result<T> {
     let bytes = state
         .key_engine
-        .imported_secret_under(&state.pcs_engine_ks, &state.keys_ks, seed_id, key, key_type)
+        .imported_secret_under(state.pcs_engine_ks, state.keys_ks, seed_id, key, key_type)
         .await?;
     serde_json::from_slice(&bytes).map_err(|e| {
         AppError::Internal(format!("stored PCS engine state is unreadable: {e}")).into()
@@ -399,7 +424,7 @@ pub(super) async fn load_secret_json<T: serde::de::DeserializeOwned>(
 }
 
 pub(super) async fn store_secret_json<T: Serialize>(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     key: &str,
     key_type: &str,
     seed_id: u32,
@@ -412,8 +437,8 @@ pub(super) async fn store_secret_json<T: Serialize>(
     state
         .key_engine
         .store_imported_secret_under(
-            &state.pcs_engine_ks,
-            &state.keys_ks,
+            state.pcs_engine_ks,
+            state.keys_ks,
             seed_id,
             key,
             key_type,
@@ -470,31 +495,31 @@ pub(super) fn proto(e: ProtoError) -> PcsError {
 /// Allocate a fresh path under the context's base, for a new member key. The counter is the
 /// one key records use, so no record is ever given this path.
 pub(super) async fn allocate_member_path(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     context_id: &str,
 ) -> Result<(String, u32)> {
-    let ctx = crate::contexts::get_context(&state.contexts_ks, context_id)
+    let ctx = crate::contexts::get_context(state.contexts_ks, context_id)
         .await?
         .ok_or(PcsError::NotFound)?;
-    let path = vta_keys::paths::allocate_path(&state.keys_ks, &ctx.base_path).await?;
-    let seed_id = vta_keys::seeds::get_active_seed_id(&state.keys_ks)
+    let path = vta_keys::paths::allocate_path(state.keys_ks, &ctx.base_path).await?;
+    let seed_id = vta_keys::seeds::get_active_seed_id(state.keys_ks)
         .await
         .map_err(|e| AppError::Internal(format!("active seed id: {e}")))?;
     Ok((path, seed_id))
 }
 
 pub(super) async fn member_seed(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     context_id: &str,
     path: &str,
     seed_id: u32,
 ) -> Result<Zeroizing<[u8; 32]>> {
     Ok(super::key_custody::derive_pcs_member_seed(
-        &state.contexts_ks,
-        &state.keys_ks,
-        &state.key_engine,
-        &state.audit_sink,
+        state.contexts_ks,
+        state.keys_ks,
+        state.key_engine,
+        state.audit_sink,
         caller.did,
         context_id,
         path,
@@ -514,7 +539,7 @@ struct LoadedVetter {
 }
 
 async fn vetter_record(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     context_id: &str,
     community: &str,
 ) -> Result<Option<VetterRecord>> {
@@ -524,7 +549,7 @@ async fn vetter_record(
         .await?)
 }
 
-async fn load_vetter_state(state: &AppState, record: &VetterRecord) -> Result<VetterState> {
+async fn load_vetter_state(state: &PcsDeps<'_>, record: &VetterRecord) -> Result<VetterState> {
     load_secret_json(
         state,
         &vetter_key(&record.context_id, &record.community),
@@ -535,7 +560,7 @@ async fn load_vetter_state(state: &AppState, record: &VetterRecord) -> Result<Ve
 }
 
 async fn load_vetter(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     record: VetterRecord,
 ) -> Result<LoadedVetter> {
@@ -558,7 +583,7 @@ async fn load_vetter(
     })
 }
 
-async fn save_vetter(state: &AppState, v: &LoadedVetter) -> Result<()> {
+async fn save_vetter(state: &PcsDeps<'_>, v: &LoadedVetter) -> Result<()> {
     let snapshot = v.engine.snapshot().map_err(proto)?.without_key();
     store_secret_json(
         state,
@@ -610,7 +635,7 @@ fn loaded_summary(v: &LoadedVetter) -> Result<Value> {
 /// `vta/pcs/root-request`: the blinded enrolment request for `label`, creating the vetter
 /// engine on first use.
 pub async fn root_request(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     context_id: &str,
     community: &str,
@@ -679,7 +704,7 @@ pub async fn root_request(
 
 /// `vta/pcs/root-accept`: unblind the community's answer into the vetter's class credential.
 pub async fn root_accept(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     context_id: &str,
     community: &str,
@@ -721,7 +746,7 @@ pub async fn root_accept(
 /// `vta/pcs/tokens/request`: one draw of the drip, recorded as in flight.
 #[allow(clippy::too_many_arguments)]
 pub async fn tokens_request(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     context_id: &str,
     community: &str,
@@ -763,7 +788,7 @@ pub async fn tokens_request(
 
 /// `vta/pcs/tokens/accept`: take the community's answer to a draw into the wallet.
 pub async fn tokens_accept(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     context_id: &str,
     community: &str,
@@ -797,7 +822,7 @@ pub async fn tokens_accept(
 /// `vta/pcs/tokens/abandon`: discard a draw the community refused. Needs no parameters and no
 /// key: it edits the stored state alone.
 pub async fn tokens_abandon(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     context_id: &str,
     community: &str,
     label: &str,
@@ -830,7 +855,7 @@ pub async fn tokens_abandon(
 /// its wire form (`vetting/attestation/0.1`, without `ext`).
 #[allow(clippy::too_many_arguments)]
 pub async fn attest(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     context_id: &str,
     community: &str,
@@ -888,7 +913,7 @@ pub async fn attest(
 }
 
 /// `vta/pcs/vetter/show`. Reads stored state alone: no key is derived.
-pub async fn vetter_show(state: &AppState, context_id: &str, community: &str) -> Result<Value> {
+pub async fn vetter_show(state: &PcsDeps<'_>, context_id: &str, community: &str) -> Result<Value> {
     let record = vetter_record(state, context_id, community)
         .await?
         .ok_or(PcsError::NotFound)?;
@@ -947,7 +972,7 @@ pub async fn purge_context(
 /// recovery must not hand to another one. A member's identifier is a function of its seed alone
 /// (not of the community), so a key serving two engines would show one identifier to two
 /// parties — an applicant's key turned vetter's would link the two roles.
-async fn paths_held(state: &AppState) -> Result<std::collections::HashSet<String>> {
+async fn paths_held(state: &PcsDeps<'_>) -> Result<std::collections::HashSet<String>> {
     let mut held = std::collections::HashSet::new();
     for prefix in KEYED_RECORD_PREFIXES {
         for (_, raw) in state.pcs_engine_ks.prefix_iter_raw(*prefix).await? {
@@ -965,7 +990,7 @@ async fn paths_held(state: &AppState) -> Result<std::collections::HashSet<String
 /// The vetter engine for `community` with identifier `id` in a context other than
 /// `context_id` that the caller may act in, if there is one.
 async fn vetter_elsewhere(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     context_id: &str,
     community: &str,
     id: &vti_vetting_pcs::scheme::Id,
@@ -997,7 +1022,7 @@ async fn vetter_elsewhere(
 /// Nothing here logs, audits or returns a key, a seed or a path.
 #[allow(clippy::too_many_arguments)]
 pub async fn vetter_recover(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     context_id: &str,
     community: &str,
@@ -1037,7 +1062,7 @@ pub async fn vetter_recover(
     }
 
     // Rule 5. A context that does not exist derives nothing.
-    if crate::contexts::get_context(&state.contexts_ks, context_id)
+    if crate::contexts::get_context(state.contexts_ks, context_id)
         .await?
         .is_none()
     {
@@ -1050,10 +1075,10 @@ pub async fn vetter_recover(
     })?;
     let skip = paths_held(state).await?;
     let outcome = super::key_custody::search_pcs_member_keys(
-        &state.contexts_ks,
-        &state.keys_ks,
-        &state.key_engine,
-        &state.audit_sink,
+        state.contexts_ks,
+        state.keys_ks,
+        state.key_engine,
+        state.audit_sink,
         caller.did,
         context_id,
         &skip,
@@ -1161,7 +1186,7 @@ fn application_summary(record: &ApplicationRecord, held: &[HeldAttestation]) -> 
 /// The application with this handle, if the caller may see it. A handle in a context the caller
 /// has no standing in reads as absent, so a refusal does not confirm that it exists.
 pub async fn application_record(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     application_id: &str,
     may_act_in: impl Fn(&str) -> bool,
 ) -> Result<ApplicationRecord> {
@@ -1177,7 +1202,7 @@ pub async fn application_record(
 }
 
 async fn load_applicant_state(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     record: &ApplicationRecord,
 ) -> Result<ApplicantState> {
     load_secret_json(
@@ -1193,7 +1218,7 @@ async fn load_applicant_state(
 /// The async half of [`load_applicant`]; nothing here borrows the community's parameters across
 /// an await.
 async fn load_applicant_parts(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     record: &ApplicationRecord,
 ) -> Result<(vti_vetting_pcs::scheme::Usk, ApplicantState)> {
@@ -1229,7 +1254,7 @@ fn load_applicant(
 }
 
 async fn save_applicant(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     record: &ApplicationRecord,
     label: &str,
     held: Vec<HeldAttestation>,
@@ -1249,7 +1274,7 @@ async fn save_applicant(
 
 /// `vta/pcs/applications/create`.
 pub async fn create_application(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     context_id: &str,
     community: &str,
@@ -1286,16 +1311,16 @@ pub async fn create_application(
 }
 
 /// `vta/pcs/applications/show`. Reads stored state alone: no key is derived.
-pub async fn show_application(state: &AppState, record: &ApplicationRecord) -> Result<Value> {
+pub async fn show_application(state: &PcsDeps<'_>, record: &ApplicationRecord) -> Result<Value> {
     let st = load_applicant_state(state, record).await?;
     Ok(application_summary(record, &st.held))
 }
 
 /// `vta/pcs/applications/delete`: the record and the wrapped state. The key goes with them —
 /// it was never stored, and nothing names its path any more.
-pub async fn delete_application(state: &AppState, record: &ApplicationRecord) -> Result<()> {
+pub async fn delete_application(state: &PcsDeps<'_>, record: &ApplicationRecord) -> Result<()> {
     let _guard = write_lock().await;
-    vta_keys::imported::delete_secret(&state.pcs_engine_ks, &app_key(&record.application_id))
+    vta_keys::imported::delete_secret(state.pcs_engine_ks, &app_key(&record.application_id))
         .await?;
     state
         .pcs_engine_ks
@@ -1307,7 +1332,7 @@ pub async fn delete_application(state: &AppState, record: &ApplicationRecord) ->
 /// `vta/pcs/verify-attestation`: check an attestation against the application and keep it,
 /// replacing an earlier one from the same vetter. Returns the summary and the metadata taken.
 pub async fn verify_attestation(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     record: &ApplicationRecord,
     published: &Value,
@@ -1338,7 +1363,7 @@ pub async fn verify_attestation(
 
 /// `vta/pcs/prove`: the `extensions.hiddenVetting` member of a join submission.
 pub async fn prove(
-    state: &AppState,
+    state: &PcsDeps<'_>,
     caller: &Caller<'_>,
     record: &ApplicationRecord,
     published: &Value,

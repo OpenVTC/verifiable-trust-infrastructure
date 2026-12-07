@@ -134,13 +134,15 @@ async fn application(
     not_found: DeclaredErrorCode,
 ) -> Result<engine::ApplicationRecord, TrustTaskOutcome> {
     let id = str_of(doc, "applicationId");
-    engine::application_record(state, id, |ctx| auth.has_context_access(ctx))
-        .await
-        .map_err(|e| {
-            refuse(doc, e, |e| {
-                matches!(e, PcsError::NotFound).then_some(not_found)
-            })
+    engine::application_record(&engine::PcsDeps::of(state), id, |ctx| {
+        auth.has_context_access(ctx)
+    })
+    .await
+    .map_err(|e| {
+        refuse(doc, e, |e| {
+            matches!(e, PcsError::NotFound).then_some(not_found)
         })
+    })
 }
 
 // ─── Applicant ───────────────────────────────────────────────────────────────
@@ -166,7 +168,7 @@ pub(super) async fn handle_applications_create(
     }
     let community = str_of(&doc, "community").to_string();
     match engine::create_application(
-        state,
+        &engine::PcsDeps::of(state),
         &caller(auth),
         &context,
         &community,
@@ -218,7 +220,7 @@ pub(super) async fn handle_applications_show(
         Ok(r) => r,
         Err(r) => return r,
     };
-    match engine::show_application(state, &record).await {
+    match engine::show_application(&engine::PcsDeps::of(state), &record).await {
         Ok(app) => respond::<t::Response>(&doc, json!({ "application": app })),
         Err(e) => refuse(&doc, e, |_| None),
     }
@@ -243,7 +245,7 @@ pub(super) async fn handle_applications_delete(
         Ok(r) => r,
         Err(r) => return r,
     };
-    match engine::delete_application(state, &record).await {
+    match engine::delete_application(&engine::PcsDeps::of(state), &record).await {
         Ok(()) => {
             audit(
                 state,
@@ -283,7 +285,7 @@ pub(super) async fn handle_verify_attestation(
         Err(r) => return r,
     };
     match engine::verify_attestation(
-        state,
+        &engine::PcsDeps::of(state),
         &caller(auth),
         &record,
         &value_of(&doc, "parameters"),
@@ -333,7 +335,7 @@ pub(super) async fn handle_prove(
         Err(r) => return r,
     };
     match engine::prove(
-        state,
+        &engine::PcsDeps::of(state),
         &caller(auth),
         &record,
         &value_of(&doc, "parameters"),
@@ -393,7 +395,7 @@ pub(super) async fn handle_root_request(
     };
     let label = str_of(&doc, "label").to_string();
     match engine::root_request(
-        state,
+        &engine::PcsDeps::of(state),
         &caller(auth),
         &context,
         &community,
@@ -439,7 +441,7 @@ pub(super) async fn handle_root_accept(
     let answer = value_of(&doc, "response");
     let label = answer["label"].as_str().unwrap_or_default().to_string();
     match engine::root_accept(
-        state,
+        &engine::PcsDeps::of(state),
         &caller(auth),
         &context,
         &community,
@@ -495,7 +497,7 @@ pub(super) async fn handle_tokens_request(
     };
     let count = doc.payload["count"].as_u64().unwrap_or_default() as usize;
     match engine::tokens_request(
-        state,
+        &engine::PcsDeps::of(state),
         &caller(auth),
         &context,
         &community,
@@ -556,7 +558,7 @@ pub(super) async fn handle_tokens_accept(
         };
     let detail = format!("{} tick {}", answer.label, answer.tick);
     match engine::tokens_accept(
-        state,
+        &engine::PcsDeps::of(state),
         &caller(auth),
         &context,
         &community,
@@ -611,7 +613,15 @@ pub(super) async fn handle_tokens_abandon(
             },
         );
     };
-    match engine::tokens_abandon(state, &context, &community, &label, tick).await {
+    match engine::tokens_abandon(
+        &engine::PcsDeps::of(state),
+        &context,
+        &community,
+        &label,
+        tick,
+    )
+    .await
+    {
         Ok(vetter) => {
             let detail = format!("{label} tick {tick}");
             audit(
@@ -663,7 +673,7 @@ pub(super) async fn handle_attest(
     };
     let prefer = doc.payload.get("preferLabel").and_then(Value::as_str);
     match engine::attest(
-        state,
+        &engine::PcsDeps::of(state),
         &caller(auth),
         &context,
         &community,
@@ -715,7 +725,7 @@ pub(super) async fn handle_vetter_show(
         Ok(v) => v,
         Err(r) => return r,
     };
-    match engine::vetter_show(state, &context, &community).await {
+    match engine::vetter_show(&engine::PcsDeps::of(state), &context, &community).await {
         Ok(vetter) => respond::<t::Response>(&doc, json!({ "vetter": vetter })),
         Err(e) => refuse(&doc, e, |e| {
             matches!(e, PcsError::NotFound).then_some(t::error_codes::NOT_FOUND)
@@ -739,7 +749,7 @@ pub(super) async fn handle_vetter_recover(
         Err(r) => return r,
     };
     match engine::vetter_recover(
-        state,
+        &engine::PcsDeps::of(state),
         &caller(auth),
         &context,
         &community,

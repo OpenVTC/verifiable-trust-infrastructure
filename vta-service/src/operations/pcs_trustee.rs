@@ -305,7 +305,8 @@ pub async fn enrol(
             existing
         }
         None => {
-            let (path, seed_id) = allocate_member_path(state, context_id).await?;
+            let (path, seed_id) =
+                allocate_member_path(&super::pcs::PcsDeps::of(state), context_id).await?;
             let mut rec = TrusteeRecord {
                 context_id: context_id.to_string(),
                 community: community.to_string(),
@@ -326,7 +327,14 @@ pub async fn enrol(
                 dealt_to: None,
                 decrypted: None,
             };
-            let seed = member_seed(state, caller, context_id, &rec.path, seed_id).await?;
+            let seed = member_seed(
+                &super::pcs::PcsDeps::of(state),
+                caller,
+                context_id,
+                &rec.path,
+                seed_id,
+            )
+            .await?;
             let secret = transport_secret(&seed, index)?;
             let tk = secret.publish(&election_ctx(&rec)?, &mut OsRng);
             rec.transport_key = wire::transport_key_value(&tk);
@@ -474,7 +482,14 @@ pub async fn deal_task(
             state.pcs_engine_ks.insert(key, &rec).await?;
         }
     }
-    let seed = member_seed(state, caller, context_id, &rec.path, rec.seed_id).await?;
+    let seed = member_seed(
+        &super::pcs::PcsDeps::of(state),
+        caller,
+        context_id,
+        &rec.path,
+        rec.seed_id,
+    )
+    .await?;
     let (sd, _) = dealing_for(&rec, &seed, &tks)?;
     let doc = document(
         &signer,
@@ -515,7 +530,14 @@ pub async fn keys(
             "not every trustee has dealt".into(),
         ));
     }
-    let seed = member_seed(state, caller, context_id, &rec.path, rec.seed_id).await?;
+    let seed = member_seed(
+        &super::pcs::PcsDeps::of(state),
+        caller,
+        context_id,
+        &rec.path,
+        rec.seed_id,
+    )
+    .await?;
     let secret = transport_secret(&seed, rec.index)?;
     let mut complaints = BTreeSet::new();
     let mut opened: Vec<Share> = Vec::new();
@@ -577,15 +599,20 @@ pub async fn keys(
     let text = multibase::encode(multibase::Base::Base58Btc, share.to_bytes());
     if rec.key_held {
         // Never replaced: a ceremony that forms another share for this trustee is refused.
-        let st: TrusteeState =
-            load_secret_json(state, &key, TRUSTEE_STATE_TYPE, rec.seed_id).await?;
+        let st: TrusteeState = load_secret_json(
+            &super::pcs::PcsDeps::of(state),
+            &key,
+            TRUSTEE_STATE_TYPE,
+            rec.seed_id,
+        )
+        .await?;
         if st.key_share.as_deref() != Some(text.as_str()) {
             return Err(PcsError::KeyMismatch);
         }
         return Ok(json!({ "complaints": complaints, "keyHeld": true }));
     }
     store_secret_json(
-        state,
+        &super::pcs::PcsDeps::of(state),
         &key,
         TRUSTEE_STATE_TYPE,
         rec.seed_id,
@@ -631,7 +658,14 @@ pub async fn justify(
         return Err(PcsError::NoComplaint);
     }
     let th = threshold(&rec)?;
-    let seed = member_seed(state, caller, context_id, &rec.path, rec.seed_id).await?;
+    let seed = member_seed(
+        &super::pcs::PcsDeps::of(state),
+        caller,
+        context_id,
+        &rec.path,
+        rec.seed_id,
+    )
+    .await?;
     // The polynomial alone, from the same randomness the dealing drew it with.
     let (_, shares) =
         deal(rec.index, th, &election_ctx(&rec)?, &mut deal_rng(&seed)).map_err(internal)?;
@@ -730,7 +764,13 @@ pub async fn decrypt(
             state.pcs_engine_ks.insert(key.clone(), &rec).await?;
         }
     }
-    let st: TrusteeState = load_secret_json(state, &key, TRUSTEE_STATE_TYPE, rec.seed_id).await?;
+    let st: TrusteeState = load_secret_json(
+        &super::pcs::PcsDeps::of(state),
+        &key,
+        TRUSTEE_STATE_TYPE,
+        rec.seed_id,
+    )
+    .await?;
     let text = Zeroizing::new(st.key_share.ok_or(PcsError::KeyNotHeld)?);
     let (_, bytes) = multibase::decode(text.as_str()).map_err(internal)?;
     let bytes: [u8; 32] = bytes.try_into().map_err(|_| internal("key share"))?;
