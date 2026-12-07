@@ -33,7 +33,10 @@ use tracing::info;
 use vti_common::error::AppError;
 
 use crate::acl::resource_grant::{GrantReview, ResourceGrant};
-use crate::acl::{Capability, ResourceQualifier, VtcAclEntry, get_acl_entry, store_acl_entry};
+use crate::acl::{
+    AclWriteRetry, Capability, ResourceQualifier, VtcAclEntry, get_acl_entry, modify_acl_entry,
+    modify_acl_entry_with,
+};
 use crate::server::AppState;
 
 /// What an appointment appoints its holder to run.
@@ -150,7 +153,7 @@ pub async fn appoint(
     reason: Option<String>,
 ) -> Result<(), AppError> {
     let _guard = crate::git_ns::store::write_lock().await;
-    let mut entry = get_acl_entry(&state.acl_ks, subject)
+    let entry = get_acl_entry(&state.acl_ks, subject)
         .await?
         .ok_or_else(|| AppError::NotFound("no access-control entry".into()))?;
     if appointed(&entry, kind, id) {
@@ -168,8 +171,17 @@ pub async fn appoint(
             .is_some(),
     }))
     .map_err(|e| AppError::Internal(format!("{} grant: {e}", kind.label())))?;
-    entry.resource_grants.push(grant);
-    store_acl_entry(&state.acl_ks, &entry).await
+    // Only the grant is added, to the entry as it is stored when the write
+    // lands: a change made to the rest of it meanwhile is kept.
+    modify_acl_entry(&state.acl_ks, subject, |entry| {
+        if !appointed(entry, kind, id) {
+            entry.resource_grants.push(grant.clone());
+        }
+        Ok(())
+    })
+    .await?
+    .ok_or_else(|| AppError::NotFound("no access-control entry".into()))?;
+    Ok(())
 }
 
 /// Remove `subject`'s appointment of `kind` to `id`. `false`: they held none.
@@ -183,16 +195,18 @@ pub async fn withdraw(
     id: &str,
 ) -> Result<bool, AppError> {
     let _guard = crate::git_ns::store::write_lock().await;
-    let Some(mut entry) = get_acl_entry(&state.acl_ks, subject).await? else {
-        return Ok(false);
-    };
-    let before = entry.resource_grants.len();
-    entry.resource_grants.retain(|g| !kind.is(g, id));
-    if entry.resource_grants.len() == before {
-        return Ok(false);
-    }
-    store_acl_entry(&state.acl_ks, &entry).await?;
-    Ok(true)
+    let withdrawn = modify_acl_entry_with(
+        &state.acl_ks,
+        subject,
+        AclWriteRetry::privilege_reducing(),
+        |entry| {
+            let before = entry.resource_grants.len();
+            entry.resource_grants.retain(|g| !kind.is(g, id));
+            Ok(entry.resource_grants.len() != before)
+        },
+    )
+    .await?;
+    Ok(withdrawn.is_some_and(|(_, w)| w))
 }
 
 /// Remove every appointment of `kind` to `id`, as the resource's deletion does.
@@ -202,12 +216,23 @@ pub async fn withdraw(
 pub async fn withdraw_all(state: &AppState, kind: Kind, id: &str) -> Result<usize, AppError> {
     let _guard = crate::git_ns::store::write_lock().await;
     let mut n = 0;
-    for mut entry in crate::acl::list_acl_entries(&state.acl_ks).await? {
-        let before = entry.resource_grants.len();
-        entry.resource_grants.retain(|g| !kind.is(g, id));
-        if entry.resource_grants.len() != before {
-            n += before - entry.resource_grants.len();
-            store_acl_entry(&state.acl_ks, &entry).await?;
+    for entry in crate::acl::list_acl_entries(&state.acl_ks).await? {
+        if !entry.resource_grants.iter().any(|g| kind.is(g, id)) {
+            continue;
+        }
+        if let Some((_, removed)) = modify_acl_entry_with(
+            &state.acl_ks,
+            &entry.did,
+            AclWriteRetry::privilege_reducing(),
+            |entry| {
+                let before = entry.resource_grants.len();
+                entry.resource_grants.retain(|g| !kind.is(g, id));
+                Ok(before - entry.resource_grants.len())
+            },
+        )
+        .await?
+        {
+            n += removed;
         }
     }
     Ok(n)
@@ -317,56 +342,87 @@ pub async fn sweep(state: &AppState, kind: Kind) -> Result<Swept, AppError> {
     let mut raised: BTreeMap<String, Vec<Held>> = BTreeMap::new();
     let mut withdrawn = Vec::new();
     let _guard = crate::git_ns::store::write_lock().await;
-    for mut entry in crate::acl::list_acl_entries(&state.acl_ks).await? {
-        let mut changed = false;
-        let mut kept = Vec::with_capacity(entry.resource_grants.len());
-        for mut g in entry.resource_grants.clone() {
-            let Some(id) = kind.of(&g).map(str::to_string) else {
-                kept.push(g);
-                continue;
-            };
-            // A grant the granter made to themselves has no granter to depart.
-            if g.delegated_by == entry.did {
-                kept.push(g);
+    for listed in crate::acl::list_acl_entries(&state.acl_ks).await? {
+        // Whether each granter still stands behind its appointment, asked
+        // before the write: the write re-reads the entry and applies these to
+        // the grants it holds then, so a change made to it meanwhile is kept.
+        let mut behind_by: BTreeMap<(String, String), bool> = BTreeMap::new();
+        for g in &listed.resource_grants {
+            let Some(id) = kind.of(g) else { continue };
+            if g.delegated_by == listed.did {
                 continue;
             }
-            let behind = stands_behind(state, kind, &g.delegated_by, &id).await?;
-            match (&g.review, behind) {
-                (None, false) => {
-                    g.review = Some(GrantReview {
-                        granter: g.delegated_by.clone(),
-                        raised_at: now,
-                        deadline,
-                    });
-                    raised
-                        .entry(g.delegated_by.clone())
-                        .or_default()
-                        .push(Held {
-                            subject: entry.did.clone(),
-                            id,
-                        });
-                    changed = true;
-                }
-                (Some(r), false) if r.deadline <= now => {
-                    info!(resource = %id, kind = kind.label(), "an appointment was withdrawn: its granter no longer stands behind it");
-                    withdrawn.push(Held {
-                        subject: entry.did.clone(),
-                        id,
-                    });
-                    changed = true;
-                    continue;
-                }
-                (Some(_), true) => {
-                    g.review = None;
-                    changed = true;
-                }
-                _ => {}
+            let k = (g.delegated_by.clone(), id.to_string());
+            if let std::collections::btree_map::Entry::Vacant(slot) = behind_by.entry(k) {
+                slot.insert(stands_behind(state, kind, &g.delegated_by, id).await?);
             }
-            kept.push(g);
         }
-        if changed {
-            entry.resource_grants = kept;
-            store_acl_entry(&state.acl_ks, &entry).await?;
+        if behind_by.is_empty() {
+            continue;
+        }
+        let swept = modify_acl_entry_with(
+            &state.acl_ks,
+            &listed.did,
+            AclWriteRetry::privilege_reducing(),
+            |entry| {
+                let mut put_to_review: Vec<(String, Held)> = Vec::new();
+                let mut gone: Vec<Held> = Vec::new();
+                let mut kept = Vec::with_capacity(entry.resource_grants.len());
+                for mut g in std::mem::take(&mut entry.resource_grants) {
+                    let Some(id) = kind.of(&g).map(str::to_string) else {
+                        kept.push(g);
+                        continue;
+                    };
+                    // A grant the granter made to themselves has no granter to
+                    // depart; one made since the read is the next pass's.
+                    let Some(&behind) = (g.delegated_by != entry.did)
+                        .then(|| behind_by.get(&(g.delegated_by.clone(), id.clone())))
+                        .flatten()
+                    else {
+                        kept.push(g);
+                        continue;
+                    };
+                    match (&g.review, behind) {
+                        (None, false) => {
+                            g.review = Some(GrantReview {
+                                granter: g.delegated_by.clone(),
+                                raised_at: now,
+                                deadline,
+                            });
+                            put_to_review.push((
+                                g.delegated_by.clone(),
+                                Held {
+                                    subject: entry.did.clone(),
+                                    id,
+                                },
+                            ));
+                        }
+                        (Some(r), false) if r.deadline <= now => {
+                            gone.push(Held {
+                                subject: entry.did.clone(),
+                                id,
+                            });
+                            continue;
+                        }
+                        (Some(_), true) => g.review = None,
+                        _ => {}
+                    }
+                    kept.push(g);
+                }
+                entry.resource_grants = kept;
+                Ok((put_to_review, gone))
+            },
+        )
+        .await?;
+        let Some((_, (r, gone))) = swept else {
+            continue;
+        };
+        for (granter, held) in r {
+            raised.entry(granter).or_default().push(held);
+        }
+        for held in gone {
+            info!(resource = %held.id, kind = kind.label(), "an appointment was withdrawn: its granter no longer stands behind it");
+            withdrawn.push(held);
         }
     }
     Ok(Swept {
@@ -397,26 +453,32 @@ pub async fn reaffirm(
     }
     let (mut reaffirmed, mut uncovered) = (0usize, 0usize);
     for item in items {
-        let Some(mut entry) = get_acl_entry(&state.acl_ks, &item.subject).await? else {
-            continue;
-        };
         let decider = deciders.iter().find(|d| {
             d.did != item.subject && d.can(kind.covered_by(), Some(&kind.qualifier(&item.id)))
         });
-        let Some(g) = entry.resource_grants.iter_mut().find(|g| {
-            kind.is(g, &item.id) && g.review.as_ref().is_some_and(|r| r.granter == granter)
-        }) else {
-            continue;
-        };
-        match decider {
-            Some(d) => {
-                g.delegated_by = d.did.clone();
-                g.granted_at = Utc::now();
-                g.review = None;
-                reaffirmed += 1;
-                store_acl_entry(&state.acl_ks, &entry).await?;
-            }
-            None => uncovered += 1,
+        // Re-affirmed on the entry as stored when the write lands, and only
+        // while the grant is still under this granter's review.
+        let outcome = modify_acl_entry(&state.acl_ks, &item.subject, |entry| {
+            let Some(g) = entry.resource_grants.iter_mut().find(|g| {
+                kind.is(g, &item.id) && g.review.as_ref().is_some_and(|r| r.granter == granter)
+            }) else {
+                return Ok(None);
+            };
+            Ok(Some(match decider {
+                Some(d) => {
+                    g.delegated_by = d.did.clone();
+                    g.granted_at = Utc::now();
+                    g.review = None;
+                    true
+                }
+                None => false,
+            }))
+        })
+        .await?;
+        match outcome.and_then(|(_, o)| o) {
+            Some(true) => reaffirmed += 1,
+            Some(false) => uncovered += 1,
+            None => {}
         }
     }
     Ok(serde_json::json!({ "reaffirmed": reaffirmed, "uncovered": uncovered }))
@@ -435,16 +497,19 @@ pub async fn withdraw_reviewed(
 ) -> Result<(), AppError> {
     let _guard = crate::git_ns::store::write_lock().await;
     for item in items {
-        let Some(mut entry) = get_acl_entry(&state.acl_ks, &item.subject).await? else {
-            continue;
-        };
-        let before = entry.resource_grants.len();
-        entry.resource_grants.retain(|g| {
-            !(kind.is(g, &item.id) && g.review.as_ref().is_some_and(|r| r.granter == granter))
-        });
-        if entry.resource_grants.len() != before {
-            store_acl_entry(&state.acl_ks, &entry).await?;
-        }
+        modify_acl_entry_with(
+            &state.acl_ks,
+            &item.subject,
+            AclWriteRetry::privilege_reducing(),
+            |entry| {
+                entry.resource_grants.retain(|g| {
+                    !(kind.is(g, &item.id)
+                        && g.review.as_ref().is_some_and(|r| r.granter == granter))
+                });
+                Ok(())
+            },
+        )
+        .await?;
     }
     Ok(())
 }

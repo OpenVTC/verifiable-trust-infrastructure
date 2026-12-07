@@ -45,7 +45,7 @@ use uuid::Uuid;
 use vti_common::error::AppError;
 
 use super::effects::EffectPlan;
-use crate::acl::{VtcAclEntry, VtcRole, delete_acl_entry, get_acl_entry, store_acl_entry};
+use crate::acl::{VtcAclEntry, VtcRole, delete_acl_entry, get_acl_entry};
 use crate::auth::session::now_epoch;
 use crate::credentials::{
     CredentialStatusRef, RoleVacParams, VmcParams, build_role_vac, build_vmc,
@@ -233,17 +233,55 @@ async fn admit(
     // carries (the bridge, an external signer) — is not a membership: joining
     // turns it into one and keeps those grants. Anything else is a member.
     let _git = crate::git_ns::store::write_lock().await;
-    let prior_grants = match get_acl_entry(&state.acl_ks, subject_did).await? {
-        Some(e) if e.is_application() => e.resource_grants,
-        Some(_) => {
-            return Err(AppError::Conflict(format!(
-                "{subject_did} already has an ACL row; refusing to admit a duplicate membership"
-            )));
-        }
-        None => Vec::new(),
-    };
+    let created_at = now_epoch();
+    // Written only while the row is still what was read here — absent, or the
+    // `application` entry whose grants it keeps — so an entry created or
+    // changed meanwhile is never replaced.
+    crate::acl::upsert_acl_entry(
+        &state.acl_ks,
+        subject_did,
+        crate::acl::AclWriteRetry::attempts(),
+        |stored| {
+            let prior_grants = match stored {
+                Some(e) if e.is_application() => e.resource_grants,
+                Some(_) => {
+                    return Err(AppError::Conflict(format!(
+                        "{subject_did} already has an ACL row; refusing to admit a duplicate \
+                         membership"
+                    )));
+                }
+                None => Vec::new(),
+            };
+            Ok((
+                Some(admitted_entry(
+                    subject_did,
+                    &role,
+                    label.clone(),
+                    created_at,
+                    actor_did,
+                    prior_grants,
+                )),
+                (),
+            ))
+        },
+    )
+    .await?;
+    drop(_git);
 
-    let acl = VtcAclEntry {
+    create_membership(state, subject_did, role, publish_consent).await
+}
+
+/// The entry [`admit`] writes: a membership at `role`, carrying the
+/// resource grants an `application` entry held.
+fn admitted_entry(
+    subject_did: &str,
+    role: &VtcRole,
+    label: Option<String>,
+    created_at: u64,
+    actor_did: &str,
+    prior_grants: Vec<crate::acl::resource_grant::ResourceGrant>,
+) -> VtcAclEntry {
+    VtcAclEntry {
         did: subject_did.to_string(),
         role: role.clone(),
         label,
@@ -252,7 +290,7 @@ async fn admit(
         // issued (`join::invitations`, vtc-admin-roles.md §6.3).
         admin: role.implied_authority(),
         delegated_by: None,
-        created_at: now_epoch(),
+        created_at,
         created_by: actor_did.to_string(),
         updated_at: None,
         updated_by: None,
@@ -261,11 +299,7 @@ async fn admit(
         group_grants: Vec::new(),
         label_set_by_subject: false,
         suspension: None,
-    };
-    store_acl_entry(&state.acl_ks, &acl).await?;
-    drop(_git);
-
-    create_membership(state, subject_did, role, publish_consent).await
+    }
 }
 
 /// Make an existing ACL entry a membership: write the member record and issue
@@ -501,35 +535,45 @@ async fn remint(
 ) -> Result<RemintOutcome, RemintError> {
     let _guard = LAST_ADMIN_LOCK.lock().await;
 
-    let mut acl = get_acl_entry(&state.acl_ks, subject_did)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("member not found: {subject_did}")))?;
-    if let Some(expected) = expected
-        && acl.role != *expected
-    {
-        return Err(RemintError::StateMismatch(acl.role));
-    }
-    let previous_role = acl.role.clone();
-    let now = crate::auth::session::now_epoch();
-    let mut next = acl.clone();
-    next.role = new_role.clone();
-    if crate::acl::ops::expressible_in_v0_1(&acl) {
-        next.admin = new_role.implied_authority();
-    }
+    // The move is made to the entry as read and written only while the row is
+    // still exactly that: when another writer changed it meanwhile (an
+    // administrator's narrowing, a label), it is read again and every check
+    // below runs again on what is stored, so their change is never undone.
+    let mut retry = crate::acl::AclWriteRetry::attempts();
+    let previous_role = loop {
+        let (acl, bytes) = crate::acl::get_acl_entry_with_bytes(&state.acl_ks, subject_did)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("member not found: {subject_did}")))?;
+        if let Some(expected) = expected
+            && acl.role != *expected
+        {
+            return Err(RemintError::StateMismatch(acl.role));
+        }
+        let now = crate::auth::session::now_epoch();
+        let mut next = acl.clone();
+        next.role = new_role.clone();
+        if crate::acl::ops::expressible_in_v0_1(&acl) {
+            next.admin = new_role.implied_authority();
+        }
 
-    if crate::acl::admin_consent::is_live_role_assigner(&acl, now)
-        && !crate::acl::admin_consent::is_live_role_assigner(&next, now)
-    {
-        crate::acl::admin_consent::check_attrition(state, subject_did)
-            .await
-            .map_err(|e| match e {
-                e @ AppError::Conflict(_) => RemintError::LastRoleAssigner(e),
-                e => RemintError::App(e),
-            })?;
-    }
+        if crate::acl::admin_consent::is_live_role_assigner(&acl, now)
+            && !crate::acl::admin_consent::is_live_role_assigner(&next, now)
+        {
+            crate::acl::admin_consent::check_attrition(state, subject_did)
+                .await
+                .map_err(|e| match e {
+                    e @ AppError::Conflict(_) => RemintError::LastRoleAssigner(e),
+                    e => RemintError::App(e),
+                })?;
+        }
 
-    acl = next;
-    store_acl_entry(&state.acl_ks, &acl).await?;
+        if crate::acl::replace_acl_entry_if_unchanged(&state.acl_ks, bytes, &next, None).await? {
+            break acl.role;
+        }
+        if !retry.another() {
+            return Err(retry.exhausted(subject_did).into());
+        }
+    };
 
     // Re-mint the role VAC at the new role + repoint the member — only where
     // there *is* a member. An ACL-only subject has no role assertion to
@@ -658,7 +702,55 @@ async fn depart(
         .await?;
     }
 
-    delete_acl_entry(&state.acl_ks, subject_did).await?;
+    // The entry is removed as the attrition check above read it: changed
+    // meanwhile, it is read again and checked again before it goes. A
+    // departure removes whatever the subject holds, so it keeps trying past a
+    // stream of other writes ([`AclWriteRetry::privilege_reducing`]).
+    // Nothing stored when checked: read again, so an entry written since is
+    // removed only after the same attrition check, never past it.
+    let mut current = acl;
+    if current.is_none() {
+        current = get_acl_entry(&state.acl_ks, subject_did).await?;
+        if let Some(acl) = current.as_ref()
+            && crate::acl::admin_consent::is_live_role_assigner(
+                acl,
+                crate::auth::session::now_epoch(),
+            )
+        {
+            crate::acl::admin_consent::check_attrition(state, subject_did).await?;
+        }
+    }
+    if current.is_some() {
+        let mut retry = crate::acl::AclWriteRetry::privilege_reducing();
+        while let Some(read) = current.as_ref() {
+            if let Some(bytes) = crate::acl::bytes_if_still(&state.acl_ks, read).await?
+                && crate::acl::delete_acl_entry_if_unchanged(
+                    &state.acl_ks,
+                    subject_did,
+                    &bytes,
+                    None,
+                )
+                .await?
+            {
+                break;
+            }
+            if !retry.another() {
+                return Err(retry.exhausted(subject_did));
+            }
+            current = get_acl_entry(&state.acl_ks, subject_did).await?;
+            if let Some(acl) = current.as_ref()
+                && crate::acl::admin_consent::is_live_role_assigner(
+                    acl,
+                    crate::auth::session::now_epoch(),
+                )
+            {
+                crate::acl::admin_consent::check_attrition(state, subject_did).await?;
+            }
+        }
+    } else {
+        // Still nothing stored: clears any stale index row.
+        delete_acl_entry(&state.acl_ks, subject_did).await?;
+    }
     // They leave the rooms the community owns too (`vtc/rooms/community/members/add` item
     // 6). Recorded now, durably, and driven by `rooms::departures` — never waiting on the
     // community's VTA. Here, before the member row changes, so a crash between the two

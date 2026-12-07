@@ -40,7 +40,7 @@ use vti_common::error::AppError;
 use super::bindings::{self, Binding};
 use super::{Group, JoinPolicy};
 use crate::acl::group_grant::GroupGrant;
-use crate::acl::{AdminRole, CapRef, VtcAclEntry, get_acl_entry, store_acl_entry};
+use crate::acl::{AdminRole, CapRef, VtcAclEntry, get_acl_entry};
 use crate::server::AppState;
 
 /// A `grants` or `role` binding's terms.
@@ -285,7 +285,7 @@ impl Provisioned {
 pub async fn provision(state: &AppState, did: &str) -> Result<Provisioned, AppError> {
     let changed = {
         let _guard = crate::git_ns::store::write_lock().await;
-        let Some(mut entry) = get_acl_entry(&state.acl_ks, did).await? else {
+        let Some(entry) = get_acl_entry(&state.acl_ks, did).await? else {
             return Ok(Provisioned::default());
         };
         let want = desired(state, &entry).await?;
@@ -305,8 +305,18 @@ pub async fn provision(state: &AppState, did: &str) -> Result<Provisioned, AppEr
         if changed.is_empty() {
             return Ok(changed);
         }
-        entry.group_grants = want;
-        store_acl_entry(&state.acl_ks, &entry).await?;
+        // Only the group grants are written — this writer's own field, which
+        // nothing else changes outside the lock held here — onto the entry as
+        // stored when the write lands, so a change made to the rest of it
+        // meanwhile (an administrator's narrowing) is kept.
+        let written = crate::acl::modify_acl_entry(&state.acl_ks, did, |stored| {
+            stored.group_grants = want.clone();
+            Ok(())
+        })
+        .await?;
+        if written.is_none() {
+            return Ok(Provisioned::default());
+        }
         changed
     };
     audit(state, did, &changed).await;

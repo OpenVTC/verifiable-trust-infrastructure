@@ -33,7 +33,7 @@ use uuid::Uuid;
 use vtc_audit::{AdminInviteData, AuditEvent};
 use vti_common::error::AppError;
 
-use crate::acl::{VtcAclEntry, VtcRole, get_acl_entry, store_acl_entry};
+use crate::acl::{VtcAclEntry, VtcRole, get_acl_entry};
 use crate::auth::session::now_epoch;
 use crate::error::TaskError;
 use crate::install::{
@@ -334,7 +334,10 @@ pub(crate) async fn commit_invite(
                 // since the check must not be overwritten by an unrestricted
                 // admin row — unless it is itself only provisional.
                 let mut floor = None;
-                if let Some(existing) = get_acl_entry(&state.acl_ks, did).await? {
+                let mut replacing = None;
+                if let Some((existing, bytes)) =
+                    crate::acl::get_acl_entry_with_bytes(&state.acl_ks, did).await?
+                {
                     if !replaceable_by_invite(state, &existing).await? {
                         return Err(AppError::Conflict(format!(
                             "did {did} gained an ACL entry while this invite was being \
@@ -344,6 +347,7 @@ pub(crate) async fn commit_invite(
                     }
                     // Never shorten another open invitation's entry.
                     floor = existing.expires_at;
+                    replacing = Some(bytes);
                 }
                 let label = req
                     .label
@@ -371,6 +375,7 @@ pub(crate) async fn commit_invite(
                     },
                     expires_at,
                     floor,
+                    replacing,
                 )
                 .await?;
                 true
@@ -547,6 +552,7 @@ pub(crate) async fn write_provisional_entry(
     entry: VtcAclEntry,
     invite_expires: DateTime<Utc>,
     floor: Option<u64>,
+    replacing: Option<Vec<u8>>,
 ) -> Result<(), AppError> {
     crate::install::write_invite_entry(
         &state.acl_ks,
@@ -555,6 +561,7 @@ pub(crate) async fn write_provisional_entry(
         entry,
         invite_expires,
         floor,
+        replacing,
     )
     .await
 }
@@ -587,12 +594,18 @@ pub(crate) async fn confirm_invite_grant(state: &AppState, did: &str) -> Result<
     if grants.is_empty() {
         return Ok(());
     }
-    if let Some(mut entry) = get_acl_entry(&state.acl_ks, did).await?
-        && grants.iter().any(|(_, g)| g.is_unchanged(&entry))
-        && !entry.is_expired(now_epoch())
-    {
-        entry.expires_at = None;
-        store_acl_entry(&state.acl_ks, &entry).await?;
+    // Decided on the entry as stored when the write lands: rewritten since,
+    // it is left as it is.
+    let now = now_epoch();
+    let confirmed = crate::acl::modify_acl_entry(&state.acl_ks, did, |entry| {
+        if grants.iter().any(|(_, g)| g.is_unchanged(entry)) && !entry.is_expired(now) {
+            entry.expires_at = None;
+            return Ok(true);
+        }
+        Ok(false)
+    })
+    .await?;
+    if confirmed.is_some_and(|(_, c)| c) {
         crate::admin_actions::record_effect(state).await;
     }
     for (jti, _) in grants {
@@ -613,13 +626,27 @@ pub(crate) async fn withdraw_invite_grant(
         return Ok(None);
     };
     let _admin_set = crate::ceremony::lock_admin_set().await;
-    let Some(entry) = get_acl_entry(&state.acl_ks, &grant.did).await? else {
-        return Ok(None);
-    };
-    if !grant.is_unchanged(&entry) {
-        return Ok(None);
+    // Removed only while the row is still exactly the provisional entry
+    // checked here: rewritten meanwhile, it is re-read and left alone.
+    let mut retry = crate::acl::AclWriteRetry::privilege_reducing();
+    loop {
+        let Some((entry, bytes)) =
+            crate::acl::get_acl_entry_with_bytes(&state.acl_ks, &grant.did).await?
+        else {
+            return Ok(None);
+        };
+        if !grant.is_unchanged(&entry) {
+            return Ok(None);
+        }
+        if crate::acl::delete_acl_entry_if_unchanged(&state.acl_ks, &grant.did, &bytes, None)
+            .await?
+        {
+            break;
+        }
+        if !retry.another() {
+            return Err(retry.exhausted(&grant.did));
+        }
     }
-    crate::acl::delete_acl_entry(&state.acl_ks, &grant.did).await?;
     crate::admin_actions::record_effect(state).await;
     drop(_admin_set);
     crate::routes::auth::revoke_sessions_for_did(&state.sessions_ks, &grant.did).await?;
