@@ -9,14 +9,12 @@ use affinidi_tdk::messaging::config::ATMConfig;
 use affinidi_tdk::messaging::profiles::ATMProfile;
 use affinidi_tdk::messaging::protocols::trust_ping::TrustPing;
 use affinidi_tdk::secrets_resolver::SecretsResolver;
-use vti_common::slip10::ExtendedSigningKey;
 
 use crate::acl::{self, Role};
 use crate::auth::session::{self, SessionState};
 use crate::cli_store::{CliStore, load_storage_key_for_cli};
 use crate::config::AppConfig;
 use crate::contexts;
-use crate::keys::derivation::Bip32Extension;
 use crate::keys::seed_store::create_seed_store;
 use crate::keys::{KeyRecord, KeyStatus, KeyType};
 use crate::store::Store;
@@ -346,6 +344,24 @@ pub async fn run_status(config_path: Option<PathBuf>) -> Result<(), Box<dyn std:
     Ok(())
 }
 
+/// One of this VTA's own key records, through key custody's record door: under
+/// the seed generation the record names, and held to its context's base.
+async fn own_record_key(
+    keys_ks: &crate::store::KeyspaceHandle,
+    contexts_ks: &crate::store::KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    record: &KeyRecord,
+) -> Result<crate::keys::custody::RecordKey, Box<dyn std::error::Error>> {
+    let base = match record.context_id.as_deref() {
+        Some(ctx) => contexts::get_context(contexts_ks, ctx)
+            .await?
+            .map(|c| c.base_path),
+        None => None,
+    };
+    let authorized = crate::keys::custody::authorize_record_derivation(record, base.as_deref())?;
+    Ok(authorized.load(keys_ks, engine).await?)
+}
+
 /// Send a DIDComm trust-ping to the mediator and return latency in milliseconds.
 async fn send_trust_ping(
     config: &AppConfig,
@@ -353,13 +369,9 @@ async fn send_trust_ping(
     vta_did: &str,
     mediator_did: &str,
 ) -> Result<u128, Box<dyn std::error::Error>> {
-    let seed_store = create_seed_store(config)?;
-    // Master seed in plaintext — wipe on drop (P0.7).
-    let seed = zeroize::Zeroizing::new(seed_store.get().await?.ok_or("no master seed available")?);
-
-    let root = ExtendedSigningKey::from_seed(&seed)?;
-
+    let engine = crate::keys::engine::KeyEngine::new(Arc::from(create_seed_store(config)?));
     let keys_ks = store.keyspace(crate::keyspaces::KEYS)?;
+    let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS)?;
 
     // Which keys are which, from this VTA's own document (VTI-KEY-150). A
     // did:key VTA stores only its signing record, at `#key-0`; its X25519 key
@@ -383,10 +395,9 @@ async fn send_trust_ping(
     if vta_did.starts_with("did:key:") {
         // did:key: X25519 is curve-converted from Ed25519, and verification method
         // IDs use multibase-encoded public key fragments, not #key-0/#key-1.
-        let dp: vti_common::slip10::DerivationPath = signing.derivation_path.parse()?;
-        let derived = root.derive(&dp)?;
-        let seed_bytes: &[u8; 32] = derived.signing_key.as_bytes();
-        let secrets = vta_sdk::did_key::secrets_from_did_key(vta_did, seed_bytes)?;
+        let signing_key = own_record_key(&keys_ks, &contexts_ks, &engine, &signing).await?;
+        let seed_bytes = signing_key.ed25519_signing_key_bytes()?;
+        let secrets = vta_sdk::did_key::secrets_from_did_key(vta_did, &seed_bytes)?;
         tdk.secrets_resolver().insert(secrets.signing).await;
         tdk.secrets_resolver().insert(secrets.key_agreement).await;
     } else {
@@ -401,11 +412,15 @@ async fn send_trust_ping(
             .await?
             .ok_or("VTA key-agreement key record not found")?;
 
-        let mut signing_secret = root.derive_ed25519(&signing.derivation_path)?;
+        let mut signing_secret = own_record_key(&keys_ks, &contexts_ks, &engine, &signing)
+            .await?
+            .ed25519_secret()?;
         signing_secret.id = self_keys.authentication.vm_id.clone();
         tdk.secrets_resolver().insert(signing_secret).await;
 
-        let mut ka_secret = root.derive_x25519(&ka.derivation_path)?;
+        let mut ka_secret = own_record_key(&keys_ks, &contexts_ks, &engine, &ka)
+            .await?
+            .x25519_secret()?;
         ka_secret.id = ka_key.vm_id;
         tdk.secrets_resolver().insert(ka_secret).await;
     }

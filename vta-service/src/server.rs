@@ -8,7 +8,6 @@ use affinidi_tdk::common::config::TDKConfig;
 use affinidi_tdk::messaging::ATM;
 use affinidi_tdk::messaging::config::ATMConfig;
 use affinidi_tdk::secrets_resolver::{SecretsResolver, ThreadedSecretsResolver};
-use vti_common::slip10::ExtendedSigningKey;
 
 use crate::auth::AuthState;
 use crate::auth::jwt::{JwtKeys, SessionTokenKey};
@@ -18,9 +17,7 @@ use crate::config::{AppConfig, AuthConfig};
 use crate::didcomm_bridge::DIDCommBridge;
 use crate::error::AppError;
 use crate::keys::KeyRecord;
-use crate::keys::derivation::Bip32Extension;
 use crate::keys::seed_store::SeedStore;
-use crate::keys::seeds::load_seed_bytes;
 #[cfg(feature = "rest")]
 use crate::routes;
 use crate::store::{KeyspaceHandle, Store};
@@ -759,10 +756,22 @@ pub async fn build_app_state(
         Err(e) => warn!(error = %e, "could not read staged did:webs rotations"),
     }
 
+    // Default sink = the audit keyspace, i.e. unchanged behaviour. A caller
+    // that supplied its own keeps the keyspace handle too (`audit_ks` above),
+    // because reads and retention deliberately do not route through the sink.
+    let audit_sink: vta_audit::SharedAuditSink = parts
+        .audit_sink
+        .unwrap_or_else(|| vta_audit::shared_chained_sink(audit_ks.clone(), audit_key_ks.clone()));
+
+    // The node's key engine: the one holder of the seed store past this point.
+    let key_engine = Arc::new(crate::keys::engine::KeyEngine::new(seed_store.clone()));
+
     let auth = init_auth(
         &config,
-        &*seed_store,
+        &key_engine,
         &keys_ks,
+        &contexts_ks,
+        &audit_sink,
         #[cfg(feature = "webvh")]
         Some(&webvh_ks),
         #[cfg(not(feature = "webvh"))]
@@ -821,13 +830,6 @@ pub async fn build_app_state(
             tx,
         ))
     });
-
-    // Default sink = the audit keyspace, i.e. unchanged behaviour. A caller
-    // that supplied its own keeps the keyspace handle too (`audit_ks` above),
-    // because reads and retention deliberately do not route through the sink.
-    let audit_sink: vta_audit::SharedAuditSink = parts
-        .audit_sink
-        .unwrap_or_else(|| vta_audit::shared_chained_sink(audit_ks.clone(), audit_key_ks.clone()));
 
     let readiness = vti_common::health::ReadinessProbe::new(keys_ks.clone());
     let state = AppState {
@@ -901,7 +903,7 @@ pub async fn build_app_state(
         wrapping_cache: crate::keys::wrapping::WrappingKeyCache::new(),
         mdoc_trust,
         config: Arc::new(RwLock::new(config)),
-        key_engine: Arc::new(crate::keys::engine::KeyEngine::new(seed_store.clone())),
+        key_engine,
         seed_store,
         store: store.clone(),
         did_resolver: auth.did_resolver.clone(),
@@ -3186,8 +3188,12 @@ fn missing_identity_message(config: &AppConfig) -> String {
 
 async fn init_auth(
     config: &AppConfig,
-    seed_store: &dyn SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
     keys_ks: &KeyspaceHandle,
+    // The VTA's own keys load through key custody like any other record's: its
+    // context's base read from here, a refusal audited to `audit_sink`.
+    contexts_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
     // Local `did.jsonl` source for the self-DID resolver preload (webvh only).
     // Always present in the signature; the caller passes `None` when the
     // `webvh` feature is off. Keeps the signature identical across feature sets.
@@ -3211,9 +3217,10 @@ async fn init_auth(
     // under the identity's own (VTI-KEY-161).
     let self_keys = crate::self_keys::self_keys(&vta_did, webvh_ks, webs_ks).await;
 
-    // Look up VTA key paths from stored key records
-    let (signing_path, ka_path, vta_seed_id) = match find_vta_key_paths(&self_keys, keys_ks).await {
-        Ok(paths) => paths,
+    // The VTA's own key records: its authentication key, and (for any method
+    // but did:key) its key-agreement key.
+    let (signing_record, ka_record) = match find_vta_key_records(&self_keys, keys_ks).await {
+        Ok(records) => records,
         Err(e) => {
             warn!(
                 "failed to find VTA key records: {e} — auth endpoints will not work (run setup first)"
@@ -3222,21 +3229,43 @@ async fn init_auth(
         }
     };
 
-    // Load seed for VTA keys (uses the seed generation from the key record)
-    let seed = match load_seed_bytes(keys_ks, seed_store, vta_seed_id).await {
-        Ok(s) => s,
+    // Each key through key custody's record door, under the seed generation its
+    // own record names: never a path derived outside it.
+    let own_key = |record: KeyRecord| async move {
+        crate::operations::key_custody::derive_record_key(
+            contexts_ks,
+            keys_ks,
+            engine,
+            audit_sink,
+            VTA_IDENTITY_ACTOR,
+            &record,
+            "boot",
+        )
+        .await
+    };
+    let signing_key_material = match own_key(signing_record).await {
+        Ok(k) => k,
         Err(e) => {
-            warn!("failed to load seed: {e} — auth endpoints will not work");
+            error!(
+                security_alert = matches!(e, AppError::Forbidden(_)),
+                "VTA signing key refused or underivable: {e} — auth endpoints will not work"
+            );
             return AuthInit::empty();
         }
     };
-
-    let root = match ExtendedSigningKey::from_seed(&seed) {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("failed to create BIP-32 root key: {e} — auth endpoints will not work");
-            return AuthInit::empty();
-        }
+    let ka_key_material = match ka_record {
+        Some(record) => match own_key(record).await {
+            Ok(k) => Some(k),
+            Err(e) => {
+                error!(
+                    security_alert = matches!(e, AppError::Forbidden(_)),
+                    "VTA key-agreement key refused or underivable: {e} — auth endpoints will \
+                     not work"
+                );
+                return AuthInit::empty();
+            }
+        },
+        None => None,
     };
 
     // 1. DID resolver (network mode if resolver_url is set, local mode otherwise)
@@ -3293,19 +3322,9 @@ async fn init_auth(
         // did:key uses fragment IDs like {did}#{ed_pub_mb} and {did}#{x_pub_mb},
         // and the X25519 key is derived FROM the Ed25519 key (not independently).
         // Use the SDK helper which handles both correctly.
-        let dp: vti_common::slip10::DerivationPath = match signing_path.parse() {
-            Ok(p) => p,
-            Err(e) => {
-                warn!("invalid signing derivation path: {e}");
-                return AuthInit {
-                    did_resolver: Some(did_resolver),
-                    ..AuthInit::empty()
-                };
-            }
-        };
-        match root.derive(&dp) {
+        match signing_key_material.ed25519_signing_key_bytes() {
             Ok(derived) => {
-                let seed_bytes: &[u8; 32] = derived.signing_key.as_bytes();
+                let seed_bytes: &[u8; 32] = &derived;
                 match vta_sdk::did_key::secrets_from_did_key(&vta_did, seed_bytes) {
                     Ok(secrets) => {
                         signing_vm_id = Some(secrets.signing.id.clone());
@@ -3328,8 +3347,8 @@ async fn init_auth(
     } else {
         // did:webvh, did:webs and other methods: independently derived Ed25519
         // + X25519 keys, under the ids this VTA's own document gives them.
-        let ka_path = match ka_path {
-            Some(p) => p,
+        let ka_key_material = match ka_key_material {
+            Some(k) => k,
             None => {
                 warn!(
                     "VTA key-agreement record missing — auth endpoints will not work (run setup first)"
@@ -3351,7 +3370,7 @@ async fn init_auth(
                 ..AuthInit::empty()
             };
         };
-        // The authentication key: see `find_vta_key_paths`.
+        // The authentication key: see `find_vta_key_records`.
         let signing_key = self_keys.authentication.clone();
         signing_vm_id = Some(signing_key.vm_id.clone());
         ka_vm_id = Some(ka_key.vm_id.clone());
@@ -3369,7 +3388,7 @@ async fn init_auth(
             .flatten();
 
         // Derive and insert VTA signing secret (Ed25519)
-        match root.derive_ed25519(&signing_path) {
+        match signing_key_material.ed25519_secret() {
             Ok(signing_secret) => {
                 if let Some(ref record) = stored_signing {
                     match signing_secret.get_public_keymultibase() {
@@ -3400,7 +3419,7 @@ async fn init_auth(
         }
 
         // Derive and insert VTA key-agreement secret (X25519)
-        match root.derive_x25519(&ka_path) {
+        match ka_key_material.x25519_secret() {
             Ok(ka_secret) => {
                 if let Some(ref record) = stored_ka {
                     match ka_secret.get_public_keymultibase() {
@@ -3755,10 +3774,10 @@ fn self_secret_ids(vta_did: &str, fragment: &str) -> Vec<String> {
 ///
 /// Returns `(signing_path, ka_path, seed_id)` where `ka_path` is `None` for
 /// `did:key` and `seed_id` comes from the signing key record.
-async fn find_vta_key_paths(
+async fn find_vta_key_records(
     self_keys: &crate::self_keys::SelfKeys,
     keys_ks: &KeyspaceHandle,
-) -> Result<(String, Option<String>, Option<u32>), AppError> {
+) -> Result<(KeyRecord, Option<KeyRecord>), AppError> {
     // The resident key is the one this VTA authenticates with — its requests,
     // responses and DIDComm sender all carry `proofPurpose: authentication` —
     // which is a key-role identity's `operational` key and a webvh VTA's
@@ -3769,7 +3788,7 @@ async fn find_vta_key_paths(
         .ok_or_else(|| AppError::NotFound("VTA signing key not found".into()))?;
     require_active(&signing)?;
 
-    let ka_path = if self_keys.authentication.vm_id.starts_with("did:key:") {
+    let ka = if self_keys.authentication.vm_id.starts_with("did:key:") {
         None
     } else {
         let ka_key_id = self_keys
@@ -3782,12 +3801,19 @@ async fn find_vta_key_paths(
             .await?
             .ok_or_else(|| AppError::NotFound("VTA key-agreement key not found".into()))?;
         require_active(&ka)?;
-        Some(ka.derivation_path)
+        Some(ka)
     };
 
-    debug!(signing_path = %signing.derivation_path, ka_path = ?ka_path, "VTA key paths resolved");
-    Ok((signing.derivation_path, ka_path, signing.seed_id))
+    debug!(
+        signing_path = %signing.derivation_path,
+        ka_path = ?ka.as_ref().map(|k| &k.derivation_path),
+        "VTA key records resolved"
+    );
+    Ok((signing, ka))
 }
+
+/// Who a custody refusal of the VTA's own identity keys is audited against.
+const VTA_IDENTITY_ACTOR: &str = "internal:vta-identity";
 
 /// The VTA loads only active records as its own identity: a revoked record
 /// (retired by a rotation, or revoked outright) or a rotation's inert staging
@@ -4652,9 +4678,9 @@ mod tests {
     /// `did:key` VTAs only store the Ed25519 signing record at `#key-0`;
     /// the X25519 key-agreement secret is curve-converted from Ed25519 at
     /// runtime, so a `#key-1` record is intentionally absent.
-    /// `find_vta_key_paths` must succeed without it.
+    /// `find_vta_key_records` must succeed without it.
     #[tokio::test]
-    async fn find_vta_key_paths_returns_none_ka_for_did_key() {
+    async fn find_vta_key_records_returns_none_ka_for_did_key() {
         let (_store, keys_ks, _dir) = temp_keys_ks();
         let did = "did:key:z6MkTestKey";
 
@@ -4671,20 +4697,20 @@ mod tests {
         .await
         .unwrap();
 
-        let (signing_path, ka_path, seed_id) = find_vta_key_paths(&test_self_keys(did), &keys_ks)
+        let (signing, ka) = find_vta_key_records(&test_self_keys(did), &keys_ks)
             .await
-            .expect("paths");
+            .expect("records");
 
-        assert_eq!(signing_path, "m/44'/0'/0'");
-        assert!(ka_path.is_none(), "did:key must not require #key-1 lookup");
-        assert_eq!(seed_id, Some(0));
+        assert_eq!(signing.derivation_path, "m/44'/0'/0'");
+        assert!(ka.is_none(), "did:key must not require #key-1 lookup");
+        assert_eq!(signing.seed_id, Some(0));
     }
 
     /// `did:webvh` (and any non-`did:key` method) keeps the
     /// independently-derived X25519 record at `#key-1`, and
-    /// `find_vta_key_paths` must surface it.
+    /// `find_vta_key_records` must surface it.
     #[tokio::test]
-    async fn find_vta_key_paths_loads_ka_for_did_webvh() {
+    async fn find_vta_key_records_loads_ka_for_did_webvh() {
         let (_store, keys_ks, _dir) = temp_keys_ks();
         let did = "did:webvh:abc:example.com:vta";
 
@@ -4713,21 +4739,103 @@ mod tests {
         .await
         .unwrap();
 
-        let (signing_path, ka_path, _seed_id) = find_vta_key_paths(&test_self_keys(did), &keys_ks)
+        let (signing, ka) = find_vta_key_records(&test_self_keys(did), &keys_ks)
             .await
-            .expect("paths");
+            .expect("records");
 
-        assert_eq!(signing_path, "m/44'/0'/0'");
-        assert_eq!(ka_path.as_deref(), Some("m/44'/0'/1'"));
+        assert_eq!(signing.derivation_path, "m/44'/0'/0'");
+        assert_eq!(
+            ka.map(|k| k.derivation_path).as_deref(),
+            Some("m/44'/0'/1'")
+        );
+    }
+
+    /// The VTA's own identity keys load through key custody's record door
+    /// (rule 6): a signing record in the `vta` context whose path lies in
+    /// another context's subtree is refused at boot and audited, rather than
+    /// derived and served as this VTA's key. The control loads the same record
+    /// at a path inside the base.
+    #[tokio::test]
+    async fn boot_refuses_an_own_identity_key_outside_its_context_base() {
+        use crate::operations::key_custody::CUSTODY_VIOLATION_ACTION;
+        use vta_sdk::contexts::ContextRecord;
+        use vta_sdk::protocols::audit_management::list::AuditLogEntry;
+
+        async fn boot_with(path: &str) -> (bool, usize) {
+            let (store, keys_ks, _dir) = temp_keys_ks();
+            let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
+            let audit_ks = store.keyspace(crate::keyspaces::AUDIT).unwrap();
+            crate::contexts::store_context(
+                &contexts_ks,
+                &ContextRecord {
+                    id: "vta".into(),
+                    name: "vta".into(),
+                    did: None,
+                    description: None,
+                    parent: None,
+                    base_path: "m/26'/2'/0'".into(),
+                    index: 0,
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                    context_policy: None,
+                },
+            )
+            .await
+            .unwrap();
+            let engine = crate::keys::engine::KeyEngine::new(Arc::new(
+                crate::test_support::TestSeedStore(vec![7; 64]),
+            ));
+            // The DID is the key the record names, so only custody can refuse it.
+            let public = engine
+                .public_key_at(&keys_ks, 0, path, &KeyType::Ed25519)
+                .await
+                .unwrap();
+            let did = format!("did:key:{public}");
+            save_key_record(
+                &keys_ks,
+                &format!("{did}#key-0"),
+                path,
+                KeyType::Ed25519,
+                &public,
+                "VTA signing key",
+                Some("vta"),
+                Some(0),
+            )
+            .await
+            .unwrap();
+            let sink = vta_audit::shared_keyspace_sink(audit_ks.clone());
+            let config = cfg(&format!("vta_did = \"{did}\"\n"));
+            let auth = init_auth(&config, &engine, &keys_ks, &contexts_ks, &sink, None, None).await;
+            let denied = audit_ks
+                .prefix_iter_raw("log:")
+                .await
+                .unwrap()
+                .iter()
+                .filter_map(|(_, v)| serde_json::from_slice::<AuditLogEntry>(v).ok())
+                .filter(|r| r.action == CUSTODY_VIOLATION_ACTION && r.outcome == "denied")
+                .count();
+            (auth.signing_vm_id.is_some(), denied)
+        }
+
+        assert_eq!(
+            boot_with("m/26'/2'/0'/0'").await,
+            (true, 0),
+            "a key inside the vta context's base loads"
+        );
+        assert_eq!(
+            boot_with("m/26'/2'/1'/0'").await,
+            (false, 1),
+            "a key in another context's subtree is refused and audited"
+        );
     }
 
     /// A `did:webvh` setup that is missing its `#key-1` record is broken —
-    /// `find_vta_key_paths` must return `NotFound` rather than silently
+    /// `find_vta_key_records` must return `NotFound` rather than silently
     /// degrading to a `None` ka_path. (The `did:key` short-circuit is
     /// keyed off the DID prefix, not off record presence, so a missing
     /// record for non-`did:key` is genuinely an error.)
     #[tokio::test]
-    async fn find_vta_key_paths_errors_when_did_webvh_missing_ka() {
+    async fn find_vta_key_records_errors_when_did_webvh_missing_ka() {
         let (_store, keys_ks, _dir) = temp_keys_ks();
         let did = "did:webvh:abc:example.com:vta";
 
@@ -4744,7 +4852,7 @@ mod tests {
         .await
         .unwrap();
 
-        let result = find_vta_key_paths(&test_self_keys(did), &keys_ks).await;
+        let result = find_vta_key_records(&test_self_keys(did), &keys_ks).await;
         assert!(
             matches!(result, Err(AppError::NotFound(_))),
             "expected NotFound for did:webvh missing #key-1, got {result:?}"
