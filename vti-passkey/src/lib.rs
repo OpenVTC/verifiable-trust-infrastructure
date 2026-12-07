@@ -47,10 +47,10 @@ use uuid::Uuid;
 
 pub use vti_webauthn::rp as webauthn;
 pub use vti_webauthn::rp::{
-    AttestationConveyance, AttestationInfo, AttestationTrustStore, AuthenticationResult,
-    CoseAlgorithm, CreationChallengeResponse, CredentialId, Passkey, PasskeyAuthentication,
-    PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, RelyingParty,
-    RequestChallengeResponse, WebauthnError,
+    AttestationConveyance, AttestationInfo, AttestationRequirement, AttestationTrustStore,
+    AuthenticationResult, CertificationFloor, CoseAlgorithm, CreationChallengeResponse,
+    CredentialId, Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
+    RegisterPublicKeyCredential, RelyingParty, RequestChallengeResponse, WebauthnError,
 };
 
 use vti_common::auth::extractor::AuthState;

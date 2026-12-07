@@ -88,6 +88,9 @@ pub mod outbound;
 /// Drives `vta/auth/passkey-login-{start,finish}/1.0` trust-tasks.
 /// Distinct from [`passkey_vms`] which handles VM *enrolment*.
 pub mod passkey_login;
+/// `[webauthn.require]`: whether a passkey verification method may sign in
+/// for its subject's role.
+pub mod passkey_requirement;
 /// Passkey-as-verificationMethod enrolment. Lets a browser wallet
 /// (`pnm-browser-plugin`) add a WebAuthn passkey as a Multikey VM
 /// (purpose `authentication`) on a VTA-managed webvh DID. See

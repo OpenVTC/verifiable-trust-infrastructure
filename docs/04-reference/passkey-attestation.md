@@ -4,11 +4,13 @@ When an authenticator registers a passkey it may send an **attestation
 statement**: a signature by a key its manufacturer certified, saying what
 make and model of authenticator made the credential. The VTA and the VTC
 check that statement, verify its certificate chain against trusted roots,
-and **record** what was established beside the passkey. Nothing is decided
-from it: attestation is recorded, never required.
+and **record** what was established beside the passkey. By default nothing is
+decided from it. An operator can **require** attestation per role — "the
+community's administrators must use a FIDO-certified security key" — see
+[Requiring attestation](#requiring-attestation).
 
-This page is for operators: what is recorded, how to configure it, and what
-it costs. The verification rules are in `vti-webauthn`'s README and its `rp`
+This page is for operators: what is recorded, how to configure it, how to
+require it without locking yourself out, and what it costs. The verification rules are in `vti-webauthn`'s README and its `rp`
 module documentation.
 
 ## What is recorded
@@ -42,7 +44,7 @@ Passkeys registered before this release show no record.
 
 ## What is refused
 
-A statement that is **cryptographically invalid or inconsistent** with the
+With no [requirement](#requiring-attestation) configured, a statement that is **cryptographically invalid or inconsistent** with the
 registration — a bad signature, a certificate for another key, a certificate
 AAGUID that contradicts the authenticator data, a TPM `certInfo` or Android
 key description that does not match, a wrong Apple nonce — fails the
@@ -75,10 +77,19 @@ Both services read a `[webauthn.attestation]` section. Every key is optional.
 ```toml
 [webauthn.attestation]
 # VTC only — what each ceremony asks the authenticator for:
-# "none", "indirect" or "direct".
+# "none", "indirect" or "direct". Unset, the default shown; a role with a
+# requirement (below) always asks for "direct".
 admin = "direct"     # console passkeys, and the first administrator's at install
 step_up = "direct"   # step-up (approval) passkeys
 member = "none"      # member-portal passkeys
+
+# VTC only — what each role's passkeys must establish (see "Requiring
+# attestation"). All "any" by default.
+[webauthn.attestation.require]
+admin = "any"
+step_up = "any"
+member = "any"
+certification_level = "L1"   # the floor for "certified"
 
 [webauthn.attestation.mds]
 enabled = true                              # use the FIDO Metadata Service
@@ -170,8 +181,209 @@ Certificate revocation lists are not checked, for the metadata chain or the
 attestation chains: revocation of an authenticator model reaches the service
 through the metadata's status reports.
 
-## Using it later
+## Requiring attestation
 
-The record is data a policy can read; nothing reads it today. A later rule
-such as "administrators must use a FIDO-certified L2 key" is a check of
-`trust == verified` and `certificationStatus` at enrolment.
+### Levels
+
+From weakest to strongest:
+
+| Level | A passkey qualifies when its attestation was … |
+|---|---|
+| `any` | anything, or nothing at all. The default: today's behaviour. |
+| `attested` | `verified`: its certificate chain reaches a FIDO metadata root or a configured `trust_roots` root. |
+| `configured` | `verified` to a root **you configured** (`trust_roots`) — corporate-issued keys from your own CA. FIDO metadata alone does not qualify. |
+| `certified` | `verified` through FIDO metadata **and** FIDO-certified at `certification_level` or above (`L1`, `L1plus`, `L2`, `L2plus`, `L3`, `L3plus`; default `L1`). |
+
+Above `any`, a passkey never qualifies if it is recorded `untrusted`
+(revoked or compromised), `unverified`, `selfAttested` or `none`, or has no
+record at all — every passkey registered before attestation was recorded.
+`configured` and `certified` are alternatives: a key verified by your own
+root carries no FIDO certification, and a FIDO-certified key does not chain
+to your root.
+
+**A configured root counts only while it is configured.** A record verified
+through one of your `trust_roots` keeps that root's SHA-256 fingerprint, and
+meets `attested` or `configured` only while a root with that fingerprint is
+still configured. Removing a root from `trust_roots` (and restarting)
+withdraws every key it vouched for: they stop signing in for any role that
+requires more than `any`. A configured-root record made before the
+fingerprint was kept does not name its root, and does not qualify either;
+re-register the key (or lower the requirement) after upgrading.
+
+**Phone and platform passkeys usually cannot meet `attested`.** iCloud
+Keychain, Google Password Manager, Windows Hello synced passkeys and password
+managers (1Password, Bitwarden, …) almost always send no attestation, or a
+self or anonymised one, whatever is asked. Setting a requirement above `any`
+for a role in practice means **security keys** (YubiKey, Feitian, Token2,
+Google Titan, …) or a corporate authenticator under your own root for it.
+Tell the people holding that role before you turn it on.
+
+### VTC: `[webauthn.attestation.require]`
+
+| Key | Governs | Enforced at |
+|---|---|---|
+| `admin` | administrator console passkeys | registering one (console, and the **install claim** — the first administrator's passkey is held to it too); console sign-in; console step-up; a console passkey answering an operation-bound step-up or a decision's `webauthn` evidence |
+| `step_up` | step-up (approval) passkeys | redeeming a step-up passkey invite; every assertion with one (an operation-bound step-up, a decision's `webauthn` evidence). **For a holder who is an administrator, `admin` applies as well** (the stricter of the two: both must be met), so `admin` cannot be bypassed through a step-up passkey. Promoting a member to administrator tightens their step-up passkeys from that moment. |
+| `member` | member-portal passkeys | registering one; portal sign-in (checked after membership, so a non-member is told only that they are not a member, never the configured level) |
+
+- **Unknown values fail startup** — a level, a key, a `certification_level`.
+- **Conveyance follows the requirement.** A role with a requirement asks for
+  `"direct"` attestation automatically (and an `"indirect"` setting is asked
+  as `"direct"`); without it no authenticator could meet the requirement.
+  Setting that role's conveyance to `"none"` beside a requirement **fails
+  startup** with an error naming both settings.
+- **One refusal.** A passkey that does not qualify is refused with one
+  message naming the role and the level — *"this passkey does not meet the
+  attestation requirement for administrator passkeys (certified)"* — and
+  never which check failed. The reason (`notRecorded`, `notVerified`,
+  `compromised`, `wrongTrustSource`, `notCertified`, `rootNotConfigured`) is
+  logged at `warn` with
+  the DID and credential id; `compromised` is logged with
+  `security_alert = true`. At registration nothing is bound; at sign-in or
+  step-up nothing is minted or elevated.
+- **What does not check it:** revoking a passkey, and the gesture an
+  existing passkey gives to add another (console enrolment's `uvCredential`,
+  a further step-up passkey's gesture). Both stay possible with a passkey that
+  no longer qualifies, so a holder can always move to a qualifying key and
+  retire the old one. (Revocation has its own guard: see "Lockout and
+  recovery".)
+- **Sessions run to their expiry.** The requirement is checked when a
+  passkey signs in or answers a step-up. A session it minted records no
+  credential, so a refresh does not re-check it: a session minted before the
+  requirement was raised, or before the passkey's model was revoked, lasts
+  until its refresh token expires (`[auth] refresh_token_expiry`). Sign the
+  holder out (or revoke their sessions) to end it sooner.
+- **Listings say whether each passkey qualifies.** `auth/passkey/list` and
+  `auth/passkey/admin-list` add, when the role has a requirement,
+  `ext["org.openvtc.webauthn"].requirement`: `{"role": "admin", "level":
+  "certified", "met": {"<credentialIdHex>": true|false}}`. The member
+  portal's `GET /v1/member/passkeys` adds `meetsRequirement` to each passkey.
+- Wallet sign-in (a VTA identity) and DI-signed `cnm` / API sign-in are not
+  passkeys and are not affected.
+
+### VTA: `[webauthn.require]`
+
+```toml
+[webauthn.require]           # by the signer's ACL role; all "any" by default
+admin = "certified"
+initiator = "any"
+application = "any"
+reader = "any"
+monitor = "any"
+certification_level = "L1"
+```
+
+Enforced where a passkey verification method authenticates: passkey login
+(`/auth/passkey-login/finish`) and the `webauthn` gate of
+`auth/step-up/approve-response`. At the gate the approver's passkey must meet
+**both** the approver's role requirement and the subject's (the stricter):
+in a delegated step-up a lower-role approver cannot answer an
+administrator's step-up with a passkey the administrator could not use. The method's
+record from its enrolment here is checked; a method with no record — enrolled
+before records were kept, restored from a backup (records are not backed
+up), or not enrolled at this VTA — does not qualify. It is a separate table
+from `[webauthn.attestation]`, which is the trust configuration the VTA shares
+with the VTC.
+
+Not enforced at enrolment: the wallet builds the creation options and chooses
+the conveyance (`vta/passkey-vms/enroll-challenge` carries none), so the VTA
+cannot ask for `"direct"`; a method that does not qualify enrols, is listed
+with its record, and cannot sign in for a role that requires more. A VTA has
+no passkey lockout: every ACL subject can still authenticate with its DID
+key, and step-up never strands one either. Once a subject has a passkey
+method, step-up normally offers only the `webauthn` gate (passkey-only
+step-up); a subject none of whose passkey methods meets its requirement is
+offered the gates of a subject with none — `didSigned` beside `webauthn` —
+and a warning is logged saying so.
+
+**Backup and restore.** Attestation records are not part of a VTA backup.
+After a restore every passkey method has no record, so none meets a
+requirement above `any`: passkey login is refused for those roles, and
+step-up falls back to `didSigned` as above. Re-enrol the passkeys (or lower
+the requirement) after restoring.
+
+### Re-checked at every sign-in
+
+A record says what was true at registration. Each sign-in and step-up also
+asks the FIDO metadata **held now** about the record's authenticator — by its
+AAGUID, or for a `fido-u2f` key (which has none) by the attestation
+certificate's key identifier (hex SHA-1 of its public key, as metadata's
+`attestationCertificateKeyIdentifiers` lists it), which the record keeps:
+
+- a compromise status published since (`REVOKED`,
+  `ATTESTATION_KEY_COMPROMISE` of that attestation certificate,
+  `USER_VERIFICATION_BYPASS`, `USER_KEY_REMOTE_COMPROMISE`,
+  `USER_KEY_PHYSICAL_COMPROMISE`) fails every level above `any`, whichever
+  root the chain reached — the model stops signing in the day the metadata
+  that reports it is fetched;
+- for `certified`, the current certification status replaces the recorded
+  one, so a withdrawn certification stops qualifying.
+
+**A metadata outage never locks anyone out.** When the metadata cannot answer
+— disabled, not yet fetched, past its `nextUpdate`, no entry, or a record
+that kept neither an AAGUID nor a key identifier (`fido-u2f` keys recorded
+before key identifiers were kept) — the stored record decides: a passkey
+recorded `verified` still qualifies. "No current revocation information" is
+not evidence of a revocation, and failing closed on it would let an
+unreachable `mds3.fidoalliance.org` lock out every administrator at once.
+Everything else fails closed: anything not positively established, or an
+error reading a record, means not met.
+
+Known limit: the record keeps the fingerprint of the attestation (leaf)
+certificate only, so an `ATTESTATION_KEY_COMPROMISE` naming an
+**intermediate** of the chain is applied at registration but not at the
+re-check. A model-wide status (`REVOKED`, the `USER_*` statuses) always is.
+
+### Lockout and recovery (VTC)
+
+The VTC never refuses to start because of the requirement: administrators
+can always sign in with a wallet or DI-signed `cnm`, which are not passkeys,
+so a community whose administrators sign in that way (or have yet to
+register a qualifying key) is not locked out. Instead:
+
+- **At startup** it counts its live administrators and those holding a
+  console passkey that meets `require.admin` (from the stored records: FIDO
+  metadata is not loaded yet, and an outage must not decide this). Every
+  administrator without one is named at **error** level (the count and their
+  DIDs); when **none** qualifies, a separate error line says so and names
+  the fix.
+- **At runtime** it refuses to **revoke** a console passkey when that is the
+  last passkey meeting `require.admin` held by any administrator, while
+  `require.admin` is above `any` (`auth/passkey/revoke/start` and `finish`,
+  `lastCredential`, with a message saying why). Register another qualifying
+  key first, or lower the requirement.
+- A community not yet installed (no administrator) starts: the install claim
+  registers the first administrator's passkey under the same requirement. If
+  it is `certified`, the FIDO metadata must have been fetched before the claim
+  (it is fetched at startup; retry the claim if it was refused for want of
+  it). With metadata disabled (an enclave, no egress), use `configured` with
+  your own root.
+
+The requirement is read from the configuration file only (it is not a
+`config/patch` key), so it changes only at a restart, and the report runs on
+every one.
+
+**Turning it on without stranding anyone:** leave it at `"any"`, have each
+administrator register a qualifying security key (the console's passkey
+enrolment asks for `"direct"` attestation by default) and check the
+listing's attestation record, then set the requirement and restart. Read
+the startup error lines for anyone still without one.
+
+**Recovery**, from least to most drastic:
+
+1. **Lower the requirement.** Set `[webauthn.attestation.require] admin =
+   "any"` (or remove it) and restart. Every registered passkey signs in again;
+   register qualifying keys, then raise it again.
+2. **Sign in another way.** Wallet sign-in (a VTA identity) and DI-signed
+   `cnm` sign-in are not passkeys and are not affected by the requirement.
+3. **Create a new administrator offline** with `vtc create-did-key --admin`
+   ([bootstrap runbook](../03-vtc/bootstrap-runbook.md)), then sign in with
+   that `did:key` through `cnm`.
+4. **Emergency bootstrap** — `vtc admin emergency-bootstrap`, on a stopped
+   daemon, authorised by your PNM admin credential at the VTA. Destructive: it
+   clears every administrator entry and console passkey
+   ([administrator access](../03-vtc/admin-access.md), §3.5).
+
+A model revoked in FIDO metadata after it registered stops signing in at the
+next metadata refresh, not at a restart; if that takes out every
+administrator's key, use 1 (temporarily) or 2 while you replace the keys.

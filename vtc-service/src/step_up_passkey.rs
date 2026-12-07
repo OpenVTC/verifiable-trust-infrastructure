@@ -503,7 +503,16 @@ pub async fn admin_list(
     });
     // What each registration recorded about its attestation, under `ext`
     // (the response is `additionalProperties: false`).
-    if let Some(ext) = crate::webauthn::attestation_ext(&held) {
+    let cfg = state.config.read().await.webauthn.attestation.clone();
+    // For an administrator's step-up passkeys, `admin`'s level as well.
+    let requirement = crate::webauthn::requirement_for_holder(
+        state,
+        &cfg,
+        crate::config::PasskeyRole::StepUp,
+        subject,
+    )
+    .await;
+    if let Some(ext) = crate::webauthn::attestation_ext_with(&held, Some(&requirement)) {
         response["ext"] = ext;
     }
     serde_json::from_value(response).map_err(|e| {
@@ -774,7 +783,13 @@ pub async fn redeem_start(
     let held: Vec<Passkey> = existing.map(|u| u.credentials).unwrap_or_default();
     let exclude = held.iter().map(|p| p.cred_id().clone()).collect::<Vec<_>>();
     let name = vti_passkey::AuthenticatorName::for_did(&subject);
-    let conveyance = state.config.read().await.webauthn.attestation.step_up;
+    let conveyance = state
+        .config
+        .read()
+        .await
+        .webauthn
+        .attestation
+        .conveyance(crate::config::PasskeyRole::StepUp);
     let (ccr, reg_state) = crate::webauthn::start_passkey_registration(
         webauthn,
         user_uuid,
@@ -942,6 +957,17 @@ pub async fn redeem_finish(
     let passkey = done
         .result
         .map_err(|_| attestation_invalid("the new passkey's attestation did not verify"))?;
+    // `[webauthn.attestation.require] step_up`: refused before the invite
+    // is consumed, so the member can redeem it again with a qualifying key.
+    crate::webauthn::passkey_meets_requirement(
+        state,
+        crate::config::PasskeyRole::StepUp,
+        &passkey,
+        &c.subject,
+        "register",
+    )
+    .await
+    .map_err(|m| refused(codes::ATTESTATION_INVALID, AppError::Forbidden(m)))?;
     let hex_id = cred_hex(&passkey);
     // A credential id names one credential to this relying party. One already
     // bound — as anyone's session, step-up or member-portal passkey — would make

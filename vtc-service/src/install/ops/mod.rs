@@ -332,7 +332,13 @@ pub(crate) async fn claim_start(
         .map_err(token_error(START_ERR_INVALID_TOKEN))?;
 
     // Item 3: exactly EdDSA and ES256, and (item 5) no DID in `user`.
-    let conveyance = state.config.read().await.webauthn.attestation.admin;
+    let conveyance = state
+        .config
+        .read()
+        .await
+        .webauthn
+        .attestation
+        .conveyance(crate::config::PasskeyRole::Admin);
     let (ccr, reg_state) =
         crate::webauthn::start_install_passkey_registration(webauthn, jti, conveyance)?;
 
@@ -493,6 +499,23 @@ pub(crate) async fn claim_finish(
             "that credential is already registered with this community",
         ))
         .await);
+    }
+
+    // `[webauthn.attestation.require] admin`: the install claim registers
+    // an administrator's console passkey, so it is held to the same
+    // requirement as every later one. A passkey that does not meet it spends
+    // this registration (its challenges are single-use) but not the token:
+    // the installer starts again with a qualifying key.
+    if let Err(why) = crate::webauthn::passkey_meets_requirement(
+        state,
+        crate::config::PasskeyRole::Admin,
+        &passkey,
+        &format!("install claim {jti}"),
+        "installClaim",
+    )
+    .await
+    {
+        return Err(abandon(declared(FINISH_ERR_BINDING_INVALID, why)).await);
     }
 
     // Items 4 and 5: the DID, from the attested credential data alone.
