@@ -1032,8 +1032,21 @@ absent is every room, an array is only those rooms, an empty array is no room
 The VTA reads the stored entry on every request, so a narrowing binds the agent's
 next call. `rooms/keys/present`, `rooms/keys/act`, `rooms/keys/seal` with
 `signAsPrincipal` and every member task acting as a persona refuse a room outside
-the list with `permissionDenied`, and `rooms/keys/list` leaves such rooms out. A
-granter whose own entry is limited can only grant a subset of its rooms
+the list with `permissionDenied`, and `rooms/keys/list` leaves such rooms out.
+
+The list also bounds what the agent may do as a room's **owner**. Every
+`rooms/owner/*` task — `invite`, `issue-membership`, `issue-authority` (0.2 and
+0.3), `register` (0.2 and 0.3), `anchor`, `group/create`, `group/add`,
+`group/remove`, `group/renew` and `revoke` — refuses a room outside the list, or
+past its end time, with `permissionDenied` before the room's key is named or
+used, a host is contacted or anything is stored. Holding `credentialWrite` and a
+key the agent may name is no longer enough to issue for a room the list does
+not reach. None of these tasks creates a room's identity: `register` tells a
+host about a room whose DID already exists, so an agent whose list does not name
+the room cannot register it either. An entry with no list reaches every room, as
+before.
+
+A granter whose own entry is limited can only grant a subset of its rooms
 (VTI-ACL-053). The member is still a persona: limit an agent to one persona by
 its contexts, and to some of that persona's rooms with this list.
 

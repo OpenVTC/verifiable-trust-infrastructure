@@ -21,6 +21,22 @@
 //! strictly more than the task needs: an agent that may ask a room to admit a member is not
 //! thereby an agent that may sign anything at all with its principal's keys. Issuing a
 //! credential is what `CredentialWrite` is for, and these are credentials.
+//!
+//! # The room list on the caller's entry bounds them
+//!
+//! An entry that names rooms (`ext["org.openvtc.rooms"]`,
+//! [`vti_common::acl::AclEntry::presentation_rooms`]) may act for only those rooms, and for
+//! each only until its end time.
+//! That is as true of acting as a room's owner as of acting as one of its members: an entry
+//! scoped to room A that holds `CredentialWrite` and may name room B's key must not invite to,
+//! admit to, grant authority in, anchor or register room B. Every `rooms/owner/*` task names
+//! the room it acts on, so each checks it ([`require_owner_room_scope`]) after parsing the
+//! request and before a key is named or used, a host is contacted or anything is stored —
+//! the same gate, refusal (`permissionDenied`) and stored-entry read as the member tasks. An
+//! entry with no list reaches every room, as before. No owner task creates a room's identity:
+//! `register` tells a host about a room whose DID already exists, so it is gated by that
+//! room like the rest, and an entry whose list does not name the room cannot register it. The
+//! `group/*` tasks and `revoke` take the same gate.
 
 use serde_json::Value;
 use trust_tasks_rs::TrustTask;
@@ -29,6 +45,7 @@ use vti_common::acl::Capability;
 use crate::auth::AuthClaims;
 use crate::operations::room_host::RoomTaskError;
 use crate::operations::room_issuance::{SigningContext, sign_as_room};
+use crate::operations::room_member;
 use crate::server::AppState;
 
 use super::TrustTaskOutcome;
@@ -47,6 +64,22 @@ fn signing_context<'a>(state: &'a AppState, auth: &'a AuthClaims) -> SigningCont
         audit: &state.audit_sink,
         auth,
     }
+}
+
+/// Refuse unless the caller's ACL entry reaches `room_id` now — named in its room list and
+/// before that room's end time, or no list at all ([`room_member::require_room_in_scope`],
+/// read from the stored entry). Called by every `rooms/owner/*` task before a key is named
+/// or used, a host is contacted or anything is stored. A refusal is `permissionDenied`; a
+/// store error refuses too, never admits.
+pub(super) async fn require_owner_room_scope(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    room_id: &str,
+) -> Result<(), TrustTaskOutcome> {
+    room_member::require_room_in_scope(state, auth, room_id)
+        .await
+        .map_err(|e| app_error_to_reject(doc, e))
 }
 
 /// Give the credential an `id` before signing.
@@ -108,6 +141,9 @@ pub(super) async fn handle_invite(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    if let Err(r) = require_owner_room_scope(state, auth, &doc, &req.room_id).await {
+        return r;
+    }
 
     // `issuerScope: public`: the room issues as itself, under the one DID every
     // party that verifies a room credential already knows — the room's scope.
@@ -152,6 +188,9 @@ pub(super) async fn handle_issue_membership(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    if let Err(r) = require_owner_room_scope(state, auth, &doc, &req.room_id).await {
+        return r;
+    }
 
     // The grant half of the pair. Room authorization verifies this one — it compares the
     // presented membership's subject against the authority chain's root — and never looks
@@ -301,6 +340,9 @@ async fn issue_authority(
         valid_until,
         purposes,
     } = grant;
+    if let Err(r) = require_owner_room_scope(state, auth, doc, &room_id).await {
+        return r;
+    }
     // A credential is a grant the caller writes: it may not grant purposes the caller's own
     // entry does not, and one stating none grants `any` (VTI-ACL-107, issue-authority/0.3
     // *Purpose of use* item 2 — refused, never issued narrower or wider than asked).
@@ -435,6 +477,9 @@ async fn anchor_inner(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    if let Err(r) = require_owner_room_scope(state, auth, &doc, &req.room_id).await {
+        return r;
+    }
 
     let resolver = match super::room_group::outbound_resolver(state, &doc) {
         Ok(v) => v,
@@ -619,6 +664,11 @@ async fn register_at(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    // The room's DID exists before it is registered, so the room list bounds this as it
+    // bounds every owner task: an entry whose list does not reach the room cannot register it.
+    if let Err(r) = require_owner_room_scope(state, auth, &doc, &req.room_id).await {
+        return r;
+    }
 
     let vta_did = state.config.read().await.vta_did.clone();
     let Some(resolver) = state.did_resolver.clone() else {
