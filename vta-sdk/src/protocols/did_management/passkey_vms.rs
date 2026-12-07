@@ -27,7 +27,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Trust-task payload for `spec/vta/passkey-vms/enroll-challenge/0.1`.
+/// Trust-task payload for `spec/vta/passkey-vms/enroll-challenge/0.2`
+/// (and 0.1, whose request is the same).
 /// Requests a fresh WebAuthn registration challenge for a DID.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -70,7 +71,9 @@ pub struct RevokePasskeyVmBody {
 pub struct RevokePasskeyVmResponse {}
 
 /// Server-issued WebAuthn registration challenge. Returned by
-/// `POST /did/verification-methods/passkey/challenge`.
+/// `POST /did/verification-methods/passkey/challenge`, and the response
+/// body of `spec/vta/passkey-vms/enroll-challenge/0.2` (0.1's, with
+/// `attestation` cleared: that version has no member for it).
 ///
 /// All byte-valued fields are base64url-encoded (no padding). The
 /// browser passes the decoded bytes to `navigator.credentials.create`.
@@ -116,7 +119,23 @@ pub struct EnrollPasskeyChallengeResponse {
         alias = "timeout_ms"
     )]
     pub timeout_ms: Option<u32>,
+
+    /// The VTA's attestation conveyance preference — WebAuthn's
+    /// `AttestationConveyancePreference` — for the wallet to pass as
+    /// `PublicKeyCredentialCreationOptions.attestation`. A preference only:
+    /// the VTA verifies whatever statement the submission carries and
+    /// enrols one that is weaker than asked, or `none`. Absent (a 0.1
+    /// response, or an older VTA), WebAuthn's default, `none`, applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
+    pub attestation: Option<AttestationConveyancePreference>,
 }
+
+/// WebAuthn's `AttestationConveyancePreference`, as
+/// `spec/vta/passkey-vms/enroll-challenge/0.2` carries it in
+/// [`EnrollPasskeyChallengeResponse::attestation`]: `none`, `indirect`,
+/// `direct` or `enterprise`.
+pub use crate::specs::vta::passkey_vms::enroll_challenge::v0_2::ResponseAttestation as AttestationConveyancePreference;
 
 /// Browser-supplied enrolment payload posted to
 /// `POST /did/verification-methods/passkey`.

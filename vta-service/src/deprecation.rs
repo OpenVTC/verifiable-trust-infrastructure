@@ -81,7 +81,7 @@ const REST_EXCEPTIONS: &[RestException] = &[
         method: "POST",
         path: "/did/verification-methods/passkey/challenge",
         protocol: "WebAuthn",
-        twin: Some(trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1),
+        twin: Some(trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2),
         reason: PASSKEY_VM_REASON,
     },
     RestException {
@@ -220,13 +220,18 @@ pub struct SupersededTask {
 /// never be rows here. Only 0.2 is declared; 0.1 differed only in spelling
 /// the `purpose` value `step-up`, which these routes never read.
 ///
-/// Empty since every superseded version this VTA served was retired outright
-/// (the `trust-tasks-rs` 0.35 sweep). The machinery stays, because the next
-/// supersession needs it: a row here is how a client still on an old version
-/// is told its successor and counted. Unit tests run against
-/// [`TEST_SUPERSEDED_TASKS`] instead, so the notice path is exercised while
-/// the production table is empty.
-const SUPERSEDED_TASKS: &[SupersededTask] = &[];
+/// Emptied when every superseded version this VTA served was retired outright
+/// (the `trust-tasks-rs` 0.35 sweep); `vta/passkey-vms/enroll-challenge/0.1`
+/// is the next supersession, served until its counter reads zero. A row here
+/// is how a client still on an old version is told its successor and
+/// counted. Unit tests run against [`TEST_SUPERSEDED_TASKS`] instead, so the
+/// notice path is exercised whatever the production table holds.
+const SUPERSEDED_TASKS: &[SupersededTask] = &[SupersededTask {
+    uri: trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1,
+    successor: trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2,
+    reason: "0.2's response carries the VTA's attestation conveyance preference; the request \
+             is unchanged",
+}];
 
 /// A stand-in table for the unit tests: real, dispatched URIs posing as a
 /// superseded task and its successor, so the spine's notice path has something

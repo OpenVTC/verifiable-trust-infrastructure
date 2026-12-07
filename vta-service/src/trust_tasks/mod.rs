@@ -258,6 +258,7 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     // parity harness when both features are on; this allowlist covers builds
     // where either feature is off.
     vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1,
+    vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2,
     vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_SUBMIT_0_2,
     vta_sdk::trust_tasks::TASK_PASSKEY_VMS_LIST_0_1,
     vta_sdk::trust_tasks::TASK_PASSKEY_VMS_REVOKE_0_1,
@@ -4013,8 +4014,14 @@ dispatch_table! {
         [ None Metadata false ],
     // ─── Passkey-VMs slice (feature-gated: webvh + didcomm) ─────
     //
-    // Canonical 0.1 only — the pre-spec 1.0 aliases were removed (the browser
-    // plugin migrated to 0.1; a 1.0 doc now gets UnsupportedType).
+    // The pre-spec 1.0 aliases were removed (the browser plugin migrated to
+    // 0.1; a 1.0 doc now gets UnsupportedType). enroll-challenge is served at
+    // 0.2 (the response states the attestation conveyance) and at the 0.1 it
+    // supersedes, whose response carries no conveyance.
+    #[cfg(all(feature = "webvh", feature = "didcomm"))]
+    vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2
+        => passkey_vms::handle_enroll_challenge
+        [ None None false ],
     #[cfg(all(feature = "webvh", feature = "didcomm"))]
     vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1
         => passkey_vms::handle_enroll_challenge
@@ -5070,7 +5077,8 @@ mod tests {
     }
 
     /// Passkey-VMs: the canonical URIs are dispatched — `enroll-submit` at 0.2
-    /// (`clientDataJSON`), the rest at 0.1. The pre-spec `…/1.0` aliases were
+    /// (`clientDataJSON`), `enroll-challenge` at 0.2 (the attestation
+    /// conveyance) and the 0.1 it supersedes, the rest at 0.1. The pre-spec `…/1.0` aliases were
     /// removed (the browser plugin migrated), so a 1.0 document now falls
     /// through to `UnsupportedType`.
     #[test]
@@ -5078,6 +5086,10 @@ mod tests {
         let dispatched = dispatched_uris();
         let tracked = |u: &&str| dispatched.contains(u) || KNOWN_FEATURE_GATED_URIS.contains(u);
         for (uri, version) in [
+            (
+                vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2,
+                "/0.2",
+            ),
             (
                 vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1,
                 "/0.1",

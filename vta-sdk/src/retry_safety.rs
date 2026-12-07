@@ -342,6 +342,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
         trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1,
         RetrySafe,
     ),
+    (
+        trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2,
+        RetrySafe,
+    ),
     // Enrolment adds a verification method to the DID document — a second
     // submission adds a second.
     (trust_tasks::TASK_PASSKEY_VMS_ENROLL_SUBMIT_0_2, Keyed),
