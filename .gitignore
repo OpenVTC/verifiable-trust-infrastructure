@@ -55,3 +55,6 @@ Thumbs.db
 # into the history the way #888 swept a CI log.
 /local-dev/vta-local-*.toml
 .vscode
+# Python bytecode. A cpython-314 .pyc of a CI script was committed once; the
+# interpreter rebuilds these on every run, so none belongs in the tree.
+__pycache__/

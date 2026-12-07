@@ -588,7 +588,35 @@ impl PersonaStore {
     /// and the holder would have no way to tell, because the console reads the
     /// pool while the verifier is shown the copy.
     pub(crate) async fn push_profile_locked(&self, profile_id: &str) -> Result<usize, AppError> {
-        let claims = self.materialise(profile_id).await?;
+        self.push_profiles_locked([profile_id]).await
+    }
+
+    /// Push several profiles in **one** scan of the binding rows. **Caller
+    /// must hold `write_lock`.**
+    ///
+    /// Bindings are keyed by context, not by profile, so finding a profile's
+    /// bindings walks every `pb:` row. Pushing k profiles one at a time walked
+    /// them k times, all under the store-wide write lock: an attribute edit or
+    /// cascade delete touching k profiles cost k × bindings (VTI-B170,
+    /// VTI-B172). Here each profile is materialised once and the rows are
+    /// walked once, so the cost is k materialisations plus one pass. Dropping
+    /// the pass itself needs a by-profile index of the bindings, which is a
+    /// new key family and a migration — not worth it for a cost only the
+    /// holder can cause on their own store.
+    pub(crate) async fn push_profiles_locked<'a>(
+        &self,
+        profile_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<usize, AppError> {
+        let mut claims: std::collections::HashMap<&'a str, Vec<MaterialisedClaim>> =
+            std::collections::HashMap::new();
+        for profile_id in profile_ids {
+            if !claims.contains_key(profile_id) {
+                claims.insert(profile_id, self.materialise(profile_id).await?);
+            }
+        }
+        if claims.is_empty() {
+            return Ok(0);
+        }
 
         let mut refreshed = 0usize;
         let rows = self.ks.prefix_iter_raw(b"pb:".to_vec()).await?;
@@ -596,10 +624,15 @@ impl PersonaStore {
             let Some(mut record) = BindingRecord::decode(&v) else {
                 continue;
             };
-            if record.binding.profile_id.as_deref() != Some(profile_id) {
+            let Some(fresh) = record
+                .binding
+                .profile_id
+                .as_deref()
+                .and_then(|p| claims.get(p))
+            else {
                 continue;
-            }
-            record.claims = claims.clone();
+            };
+            record.claims = fresh.clone();
             self.ks.insert(k, &record).await?;
             refreshed += 1;
         }
@@ -660,11 +693,9 @@ impl PersonaStore {
         &self,
         attribute_id: &str,
     ) -> Result<usize, AppError> {
-        let mut refreshed = 0usize;
-        for profile_id in self.referring_profiles(attribute_id).await? {
-            refreshed += self.push_profile_locked(&profile_id).await?;
-        }
-        Ok(refreshed)
+        let referring = self.referring_profiles(attribute_id).await?;
+        self.push_profiles_locked(referring.iter().map(String::as_str))
+            .await
     }
 }
 
@@ -730,6 +761,72 @@ mod tests {
                     .map(|v| crate::correlation::blind(&s.correlation_key, &serde_json::json!(v))),
             }],
         )
+    }
+
+    /// VTI-B170 / VTI-B172: an edit reaching several profiles refreshes every
+    /// binding of each in one pass, leaves an unrelated binding alone, and a
+    /// cascade delete does the same.
+    #[tokio::test]
+    async fn vti_b170_shared_attribute_pushes_every_referring_binding_once() {
+        let (_d, s) = fresh().await;
+        let (attr, p1) = pool_profile(&s, "+61 400").await;
+        let p2 = new_profile(
+            "Home",
+            vec![ProfileEntry::Ref {
+                slot: None,
+                r#ref: attr.clone(),
+            }],
+        );
+        s.put_profile(p2.clone(), None).await.unwrap();
+        let (_other_attr, other) = pool_profile(&s, "+61 111").await;
+
+        for (ctx, profile) in [
+            ("c1", &p1),
+            ("c2", &p1),
+            ("c3", &p2.profile_id),
+            ("c4", &other),
+        ] {
+            s.set_binding(ctx, "did:p", Some(profile), vec![], None, None, None)
+                .await
+                .unwrap();
+        }
+
+        let mut a = s.get(&attr).await.unwrap().unwrap();
+        a.value = Some(serde_json::json!("+61 999"));
+        s.put(a, None).await.unwrap();
+
+        let value = |claims: Vec<MaterialisedClaim>| claims[0].value.clone();
+        for ctx in ["c1", "c2", "c3"] {
+            assert_eq!(
+                value(s.materialised_claims(ctx, "did:p").await.unwrap()),
+                Some(serde_json::json!("+61 999")),
+                "{ctx} follows the edit"
+            );
+        }
+        assert_eq!(
+            value(s.materialised_claims("c4", "did:p").await.unwrap()),
+            Some(serde_json::json!("+61 111")),
+            "an unrelated binding is untouched"
+        );
+
+        {
+            let _guard = s.write_lock.lock().await;
+            assert_eq!(
+                s.push_profiles_locked([p1.as_str(), p2.profile_id.as_str(), p1.as_str()])
+                    .await
+                    .unwrap(),
+                3,
+                "a repeated profile is materialised and counted once"
+            );
+        }
+
+        s.delete(&attr, true).await.unwrap();
+        for ctx in ["c1", "c2", "c3"] {
+            assert!(
+                s.materialised_claims(ctx, "did:p").await.unwrap()[0].stale,
+                "{ctx} is told the deleted claim is stale"
+            );
+        }
     }
 
     #[tokio::test]

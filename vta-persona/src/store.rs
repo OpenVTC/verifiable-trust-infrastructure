@@ -431,9 +431,8 @@ impl PersonaStore {
         // dropping it — which is the honest answer, and one the bound contexts
         // must be given too. Without this push they would go on presenting the
         // deleted value as though it were current.
-        for profile_id in &referring {
-            self.push_profile_locked(profile_id).await?;
-        }
+        self.push_profiles_locked(referring.iter().map(String::as_str))
+            .await?;
 
         Ok(Deleted {
             existed: true,

@@ -344,7 +344,12 @@ async fn get_item(
 ) -> Result<Option<Item>, Box<dyn std::error::Error>> {
     let resp: get_spec::Response =
         serde_json::from_value(client.memory_get_for(context, &[key], purpose).await?)?;
-    Ok(resp.items.into_iter().find_map(live_item))
+    for record in resp.items {
+        if let Some(item) = live_item(record)? {
+            return Ok(Some(item));
+        }
+    }
+    Ok(None)
 }
 
 /// Typed decode of one `vta/memory/list/0.3` page: its live items and the
@@ -353,25 +358,45 @@ async fn get_item(
 #[allow(deprecated)] // list 0.3 is superseded by 0.4; pnm still sends 0.3 so older VTAs answer
 fn decode_page(resp: serde_json::Value) -> Result<(Vec<Item>, Option<String>), serde_json::Error> {
     let page: list_spec::Response = serde_json::from_value(resp)?;
-    Ok((
-        page.items.into_iter().filter_map(live_item).collect(),
-        page.next_cursor,
-    ))
+    let items = page
+        .items
+        .into_iter()
+        .map(live_item)
+        .filter_map(Result::transpose)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((items, page.next_cursor))
 }
 
-/// A live item from a generated record; a tombstone (no value) is none.
-fn live_item<R: serde::Serialize>(record: R) -> Option<Item> {
+/// A live item from a generated record; a tombstone is `Ok(None)`.
+///
+/// A record that is not a tombstone but lacks its key, value or version is an
+/// error, never `None` (VTI-B168). The schema makes `value` optional for
+/// tombstones and metadata-only views, and neither caller asks for a
+/// metadata-only view, so a live record without one is a server breaking its
+/// contract. Dropping it would shorten the list `recall` prints and, worse, the
+/// list `wipe` deletes from and then re-checks: the wipe would report the
+/// context empty while the record survived.
+fn live_item<R: serde::Serialize>(record: R) -> Result<Option<Item>, serde_json::Error> {
     // Read through JSON rather than the generated newtypes: the two response
     // modules each generate their own `MemoryRecord`, with the same shape.
-    let v = serde_json::to_value(record).ok()?;
+    let v = serde_json::to_value(record)?;
     if v.get("deleted").and_then(|d| d.as_bool()) == Some(true) {
-        return None;
+        return Ok(None);
     }
-    Some(Item {
-        key: v.get("key")?.as_str()?.to_string(),
-        value: v.get("value")?.as_str()?.to_string(),
-        version: v.get("version")?.as_u64()?,
-    })
+    let key = v.get("key").and_then(|k| k.as_str());
+    let value = v.get("value").and_then(|x| x.as_str());
+    let version = v.get("version").and_then(|n| n.as_u64());
+    match (key, value, version) {
+        (Some(key), Some(value), Some(version)) => Ok(Some(Item {
+            key: key.to_string(),
+            value: value.to_string(),
+            version,
+        })),
+        _ => Err(<serde_json::Error as serde::de::Error>::custom(
+            "a live memory record came back without its key, value or version; \
+             refusing to drop it from the list",
+        )),
+    }
 }
 
 /// What `wipe` should do about the confirmation, given the two inputs that
@@ -471,6 +496,22 @@ mod tests {
         let v = json!({ "items": [ { "contextId": "c", "key": "a", "value": 7, "version": 1,
                                      "deleted": false, "updatedAt": "2026-11-09T00:00:00Z" } ],
                         "highWatermark": 1 });
+        assert!(decode_page(v).is_err());
+    }
+
+    /// VTI-B168: a live record without a value fails the decode. Dropped, it
+    /// would vanish from the list `wipe` deletes from and re-checks, and the
+    /// wipe would report the context empty with the record still there.
+    #[test]
+    fn vti_b168_live_record_without_value_errors_rather_than_vanishing() {
+        let v = json!({
+            "items": [
+                record("a", "1", 3),
+                { "contextId": "c", "key": "b", "version": 4, "deleted": false,
+                  "updatedAt": "2026-11-09T00:00:00Z" },
+            ],
+            "highWatermark": 4
+        });
         assert!(decode_page(v).is_err());
     }
 

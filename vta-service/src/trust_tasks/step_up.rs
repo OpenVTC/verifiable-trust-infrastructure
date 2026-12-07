@@ -64,7 +64,8 @@ use crate::operations::passkey_login::{VtaVmResolver, verify_passkey_login};
 use crate::server::AppState;
 use vti_common::acl::{delegated_any_approver_covers, get_acl_entry};
 use vti_common::auth::step_up::{
-    ConsumeOutcome, consume_pending_step_up, new_pending_step_up, store_pending_step_up,
+    ConsumeOutcome, PendingStepUp, consume_pending_step_up, get_pending_step_up,
+    new_pending_step_up, store_pending_step_up,
 };
 use vti_common::store::KeyspaceHandle;
 
@@ -262,6 +263,81 @@ async fn verify_webauthn_gate(
     .map_err(|_| invalid())
 }
 
+/// The checks that tie an approve-response's signer to the step-up it answers:
+/// the echoed subject and session, and that the issuer is the approver the
+/// relying party addressed (or, for delegated-any, an admin covering the
+/// subject). Read-only, so it can run on a peeked record before the
+/// single-use consume as well as on the consumed one (VTI-B180).
+async fn authorize_step_up_signer(
+    state: &AppState,
+    doc: &TrustTask<Value>,
+    pending: &PendingStepUp,
+    subject: &str,
+    payload: &approve_response::Payload,
+    issuer: &str,
+) -> Result<(), TrustTaskOutcome> {
+    // Echoes: `sessionId` is present exactly when the pending step-up has a
+    // session, and equals it when present (0.4 let a bound approval carry none).
+    let pending_session = (!pending.session_id.is_empty()).then_some(pending.session_id.as_str());
+    if pending.subject != subject
+        || payload.session_id.as_deref().map(String::as_str) != pending_session
+    {
+        return Err(reject_with(
+            doc,
+            step_up_failure("auth/step-up/approve-response:subjectMismatch"),
+        ));
+    }
+    // 4b. Authorize the signer. The gate (4/5) proves the proof VM == issuer;
+    //     this ties that issuer to the step-up the relying party minted.
+    if pending.approver_any {
+        // delegated-any: no single bound approver. The issuer must meet the
+        // maintainer's criterion — an admin whose contexts cover the subject's
+        // (super-admin covers all). Expired approver entries can't ratify.
+        let now = now_epoch();
+        let issuer_entry = match get_acl_entry(&state.acl_ks, issuer).await {
+            Ok(Some(e)) if !e.is_expired(now) => e,
+            _ => {
+                return Err(reject_with(
+                    doc,
+                    step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
+                ));
+            }
+        };
+        let subject_entry = match get_acl_entry(&state.acl_ks, subject).await {
+            Ok(Some(e)) => e,
+            _ => {
+                return Err(reject_with(
+                    doc,
+                    step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
+                ));
+            }
+        };
+        if !delegated_any_approver_covers(&issuer_entry, &subject_entry) {
+            return Err(reject_with(
+                doc,
+                step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
+            ));
+        }
+    } else {
+        // self / delegated: the relying party elevates only for the approver it
+        // addressed the request to — the subject itself (self) or the delegated
+        // approver recorded at mint. An in-flight record written before the
+        // `approver` field existed has it empty → fall back to self.
+        let authorized_signer = if pending.approver.is_empty() {
+            subject
+        } else {
+            pending.approver.as_str()
+        };
+        if issuer != authorized_signer {
+            return Err(reject_with(
+                doc,
+                step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Handler for `auth/step-up/approve-response/0.7`.
 ///
 /// Consumes the approver's ratification of a pending step-up and, on a verified
@@ -345,7 +421,23 @@ pub(super) async fn handle_approve_response(
         return reject_with(&doc, RejectReason::ProofRequired);
     }
 
-    // 3. Locate + consume the pending step-up by echoed challenge (single use).
+    // 3. Authorize the signer against the pending step-up BEFORE consuming it
+    //    (VTI-B180). An unproved `webauthn` approval passes step 2a with no
+    //    signature checked yet, so a sender who knew a live challenge but was
+    //    not its approver used to take the row and only then be refused —
+    //    burning the real approver's step-up. Peek, refuse an unauthorized
+    //    issuer with the row left in place, then consume; the checks are run
+    //    again on the consumed record, which is what the rest of the handler
+    //    acts on.
+    if let Ok(Some(peeked)) = get_pending_step_up(&state.sessions_ks, &challenge).await
+        && peeked.expires_at > now_epoch()
+        && let Err(refused) =
+            authorize_step_up_signer(state, &doc, &peeked, &subject, &payload, &issuer).await
+    {
+        return refused;
+    }
+
+    // 3a. Locate + consume the pending step-up by echoed challenge (single use).
     let pending = match consume_pending_step_up(&state.sessions_ks, &challenge, now_epoch()).await {
         Ok(ConsumeOutcome::Found(p)) => *p,
         Ok(ConsumeOutcome::NotFound) => {
@@ -370,67 +462,12 @@ pub(super) async fn handle_approve_response(
             );
         }
     };
-    // Echoes: `sessionId` is present exactly when the pending step-up has a
-    // session, and equals it when present (0.4 let a bound approval carry none).
-    let pending_session = (!pending.session_id.is_empty()).then_some(pending.session_id.as_str());
-    if pending.subject != subject
-        || payload.session_id.as_deref().map(String::as_str) != pending_session
+    if let Err(refused) =
+        authorize_step_up_signer(state, &doc, &pending, &subject, &payload, &issuer).await
     {
-        return reject_with(
-            &doc,
-            step_up_failure("auth/step-up/approve-response:subjectMismatch"),
-        );
+        return refused;
     }
     let session_id = pending.session_id.clone();
-
-    // 4b. Authorize the signer. The gate (4/5) proves the proof VM == issuer;
-    //     this ties that issuer to the step-up the relying party minted.
-    if pending.approver_any {
-        // delegated-any: no single bound approver. The issuer must meet the
-        // maintainer's criterion — an admin whose contexts cover the subject's
-        // (super-admin covers all). Expired approver entries can't ratify.
-        let now = now_epoch();
-        let issuer_entry = match get_acl_entry(&state.acl_ks, &issuer).await {
-            Ok(Some(e)) if !e.is_expired(now) => e,
-            _ => {
-                return reject_with(
-                    &doc,
-                    step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
-                );
-            }
-        };
-        let subject_entry = match get_acl_entry(&state.acl_ks, &subject).await {
-            Ok(Some(e)) => e,
-            _ => {
-                return reject_with(
-                    &doc,
-                    step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
-                );
-            }
-        };
-        if !delegated_any_approver_covers(&issuer_entry, &subject_entry) {
-            return reject_with(
-                &doc,
-                step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
-            );
-        }
-    } else {
-        // self / delegated: the relying party elevates only for the approver it
-        // addressed the request to — the subject itself (self) or the delegated
-        // approver recorded at mint. An in-flight record written before the
-        // `approver` field existed has it empty → fall back to self.
-        let authorized_signer = if pending.approver.is_empty() {
-            subject.as_str()
-        } else {
-            pending.approver.as_str()
-        };
-        if issuer != authorized_signer {
-            return reject_with(
-                &doc,
-                step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
-            );
-        }
-    }
 
     // 4. A `denied` decision is a signed refusal — its proof, by the
     //    approver/issuer key, was verified in 2a — so audit, and elevate
@@ -2655,6 +2692,77 @@ mod tests {
     /// an assertion that is user-verified, made over the challenge this step-up
     /// minted, and presented once. Each refusal leaves the session at `aal1`.
     #[cfg(feature = "webvh")]
+    /// VTI-B180: an unproved `webauthn` approval from a DID that is not the
+    /// step-up's approver is refused **without** consuming the pending row,
+    /// so the real approver can still answer it.
+    #[tokio::test]
+    async fn vti_b180_an_outsider_cannot_burn_a_pending_step_up() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let subject = "did:key:z6MkSubjectB180";
+        let outsider = "did:key:z6MkOutsiderB180";
+        let challenge = "b180-challenge-0123456789abcdef";
+        let session_id = "sess-b180";
+        store_pending_step_up(
+            &state.sessions_ks,
+            &new_pending_step_up(
+                challenge,
+                session_id,
+                subject,
+                subject,
+                false,
+                "aal2",
+                vec!["webauthn".into()],
+                300,
+            ),
+        )
+        .await
+        .unwrap();
+
+        let approval: TrustTask<Value> = serde_json::from_value(json!({
+            "id": format!("urn:uuid:{}", Uuid::new_v4()),
+            "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
+            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuer": outsider,
+            "recipient": "did:web:vta.example",
+            "payload": {
+                "subject": subject,
+                "sessionId": session_id,
+                "challenge": challenge,
+                "decision": "approved",
+                "evidence": {
+                    "kind": "webauthn",
+                    "assertion": {
+                        "id": "AA", "rawId": "AA", "type": "public-key",
+                        "response": {
+                            "authenticatorData": "AA",
+                            "clientDataJSON": "AA",
+                            "signature": "AA",
+                        },
+                    },
+                },
+            },
+        }))
+        .unwrap();
+        let out = handle_approve_response(
+            &state,
+            &auth_claims_for(outsider, "sess-outsider"),
+            approval,
+        )
+        .await;
+        assert!(
+            body_text(&out).contains("approverUnauthorized"),
+            "the outsider is refused: {}",
+            body_text(&out)
+        );
+        assert!(
+            get_pending_step_up(&state.sessions_ks, challenge)
+                .await
+                .unwrap()
+                .is_some(),
+            "the pending step-up survives for its real approver"
+        );
+    }
+
     #[tokio::test]
     async fn webauthn_step_up_refuses_no_uv_wrong_challenge_and_replay() {
         use crate::test_support::SoftAuthenticator;
