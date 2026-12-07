@@ -21,7 +21,7 @@
 
 use std::sync::Arc;
 
-use crate::acl::{VtcAclEntry, VtcRole, list_acl_entries, store_acl_entry};
+use crate::acl::{VtcAclEntry, VtcRole, create_acl_entry_if_absent, list_acl_entries};
 use axum::http::StatusCode;
 use chrono::Utc;
 use serde::Serialize;
@@ -200,7 +200,21 @@ pub(crate) async fn bootstrap(
         label_set_by_subject: false,
         suspension: None,
     };
-    store_acl_entry(&state.acl_ks, &acl_entry).await?;
+    // Created only while the DID has no entry: a concurrent bootstrap of the
+    // same DID, or any entry written for it since the check above, refuses
+    // this one rather than being replaced.
+    if create_acl_entry_if_absent(&state.acl_ks, &acl_entry, None)
+        .await?
+        .is_err()
+    {
+        return Err(TaskError::declared(
+            BOOTSTRAP_ERR_ALREADY_BOOTSTRAPPED,
+            AppError::Conflict(format!(
+                "{admin_did} gained an ACL entry while the community was being bootstrapped; \
+                 refusing to replace it"
+            )),
+        ));
+    }
 
     // The founder's step-up approver, claimed with the install token (R1,
     // `enrolledVia: install`) — bound now that its subject is an administrator.
@@ -230,25 +244,38 @@ pub(crate) async fn bootstrap(
                 label_set_by_subject: false,
                 suspension: None,
             };
-            store_acl_entry(&state.acl_ks, &entry).await?;
-            // The sister record a promotion writes, so the co-admin can enrol a
-            // passkey later for the console. Consenting needs none.
-            if crate::acl::admin::get_admin_entry(&state.passkey_ks, &did)
+            // Never over an entry the DID already holds: that one is kept as it
+            // is, and no co-administrator is installed.
+            if create_acl_entry_if_absent(&state.acl_ks, &entry, None)
                 .await?
-                .is_none()
+                .is_err()
             {
-                store_admin_entry(
-                    &state.passkey_ks,
-                    &AdminEntry {
-                        did: did.clone(),
-                        passkeys: Vec::new(),
-                        extensions: serde_json::Value::Null,
-                        created_at: now,
-                    },
-                )
-                .await?;
+                tracing::warn!(
+                    co_admin = %did,
+                    "the co-administrator already holds an ACL entry; it was left as it is \
+                     and not installed as a co-administrator"
+                );
+                None
+            } else {
+                // The sister record a promotion writes, so the co-admin can
+                // enrol a passkey later for the console. Consenting needs none.
+                if crate::acl::admin::get_admin_entry(&state.passkey_ks, &did)
+                    .await?
+                    .is_none()
+                {
+                    store_admin_entry(
+                        &state.passkey_ks,
+                        &AdminEntry {
+                            did: did.clone(),
+                            passkeys: Vec::new(),
+                            extensions: serde_json::Value::Null,
+                            created_at: now,
+                        },
+                    )
+                    .await?;
+                }
+                Some(entry)
             }
-            Some(entry)
         }
         _ => None,
     };

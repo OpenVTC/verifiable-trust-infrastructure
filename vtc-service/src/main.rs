@@ -1088,6 +1088,8 @@ async fn run_invite_cli(
                     entry.clone(),
                     exp,
                     None,
+                    // Created only while the DID still has no entry.
+                    None,
                 )
                 .await?;
                 // An unrestricted admin made offline, without the consent the

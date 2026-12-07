@@ -281,46 +281,39 @@ pub(crate) async fn update_member_inner(
         } else {
             Some(trimmed.to_string())
         };
-        if new_label != acl.label {
-            changes.push(FieldChange {
-                field: "label".into(),
-                old: acl.label.clone().map(JsonValue::String),
-                new: new_label.clone().map(JsonValue::String),
-            });
-            let mut updated = acl.clone();
+        // Set on the entry as stored when the write lands, so a change made to
+        // the rest of it meanwhile is kept; what changed is read from that
+        // entry, not from the earlier read.
+        let self_set = self_edit && new_label.is_some();
+        let now = now_epoch();
+        let written = crate::acl::modify_acl_entry(&state.acl_ks, &acl.did, |stored| {
+            if new_label == stored.label {
+                return Ok(None);
+            }
+            let was = (stored.label.clone(), stored.label_set_by_subject);
             // Set by the subject: marked self-set, wherever it is shown to
             // another party; set by anyone else: the mark goes (VTI-ACL-052
             // item 2).
-            let self_set = self_edit && new_label.is_some();
-            if self_set || acl.label_set_by_subject {
+            stored.label = new_label.clone();
+            stored.label_set_by_subject = self_set;
+            stored.updated_at = Some(now);
+            stored.updated_by = Some(auth.did.clone());
+            Ok(Some(was))
+        })
+        .await?;
+        if let Some((_, Some((old_label, old_self_set)))) = written {
+            changes.push(FieldChange {
+                field: "label".into(),
+                old: old_label.map(JsonValue::String),
+                new: new_label.clone().map(JsonValue::String),
+            });
+            if self_set || old_self_set {
                 changes.push(FieldChange {
                     field: crate::acl::ops::LABEL_SET_BY_SUBJECT.into(),
-                    old: Some(JsonValue::Bool(acl.label_set_by_subject)),
+                    old: Some(JsonValue::Bool(old_self_set)),
                     new: Some(JsonValue::Bool(self_set)),
                 });
                 fields_changed.push(crate::acl::ops::LABEL_SET_BY_SUBJECT.into());
-            }
-            updated.label = new_label;
-            updated.label_set_by_subject = self_set;
-            updated.updated_at = Some(now_epoch());
-            updated.updated_by = Some(auth.did.clone());
-            // Only the label changes, on the entry as stored now: whatever
-            // else changed since `acl` was read stays.
-            let changed = || {
-                AppError::Conflict(format!(
-                    "{did}'s ACL entry changed while its label was being set — re-read it and \
-                     retry"
-                ))
-            };
-            let (mut stored, as_read) = crate::acl::get_acl_entry_with_bytes(&state.acl_ks, did)
-                .await?
-                .ok_or_else(changed)?;
-            stored.label = updated.label;
-            stored.label_set_by_subject = updated.label_set_by_subject;
-            stored.updated_at = updated.updated_at;
-            stored.updated_by = updated.updated_by;
-            if !crate::acl::replace_acl_entry_if_unchanged(&state.acl_ks, as_read, &stored).await? {
-                return Err(changed().into());
             }
             fields_changed.push("label".into());
         }

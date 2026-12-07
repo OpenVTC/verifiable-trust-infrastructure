@@ -45,7 +45,10 @@ use tracing::{info, warn};
 use vtc_audit::{AclChangeData, AuditEvent};
 use vti_common::error::AppError;
 
-use super::{AdminAuthority, VtcAclEntry, get_acl_entry, list_acl_entries, store_acl_entry};
+use super::{
+    AclWriteRetry, AdminAuthority, VtcAclEntry, get_acl_entry, list_acl_entries, modify_acl_entry,
+    modify_acl_entry_with,
+};
 use crate::auth::session::now_epoch;
 use crate::server::AppState;
 
@@ -170,33 +173,43 @@ pub async fn repoint(state: &AppState, old: &str, new: &str) -> Result<u32, AppE
         super::resource_grant::index_holder(&state.acl_ks, new, true).await?;
     }
     super::resource_grant::index_holder(&state.acl_ks, old, false).await?;
-    for mut e in list_acl_entries(&state.acl_ks).await? {
-        let mut changed = false;
-        if e.delegated_by.as_deref() == Some(old) {
-            e.delegated_by = Some(new.to_string());
-            changed = true;
+    for listed in list_acl_entries(&state.acl_ks).await? {
+        let names_old = listed.delegated_by.as_deref() == Some(old)
+            || listed.resource_grants.iter().any(|g| {
+                g.delegated_by == old || g.review.as_ref().is_some_and(|r| r.granter == old)
+            })
+            || listed.group_grants.iter().any(|g| g.delegated_by == old);
+        if !names_old {
+            continue;
+        }
+        // Re-pointed on the entry as stored when the write lands: only the
+        // granter names move, and a change made to the rest meanwhile is kept.
+        let moved = modify_acl_entry(&state.acl_ks, &listed.did, |e| {
+            let mut entry_moved = false;
+            if e.delegated_by.as_deref() == Some(old) {
+                e.delegated_by = Some(new.to_string());
+                entry_moved = true;
+            }
+            for g in e.resource_grants.iter_mut() {
+                if g.delegated_by == old {
+                    g.delegated_by = new.to_string();
+                }
+                if let Some(r) = g.review.as_mut()
+                    && r.granter == old
+                {
+                    r.granter = new.to_string();
+                }
+            }
+            for g in e.group_grants.iter_mut() {
+                if g.delegated_by == old {
+                    g.delegated_by = new.to_string();
+                }
+            }
+            Ok(entry_moved)
+        })
+        .await?;
+        if moved.is_some_and(|(_, m)| m) {
             repointed += 1;
-        }
-        for g in e.resource_grants.iter_mut() {
-            if g.delegated_by == old {
-                g.delegated_by = new.to_string();
-                changed = true;
-            }
-            if let Some(r) = g.review.as_mut()
-                && r.granter == old
-            {
-                r.granter = new.to_string();
-                changed = true;
-            }
-        }
-        for g in e.group_grants.iter_mut() {
-            if g.delegated_by == old {
-                g.delegated_by = new.to_string();
-                changed = true;
-            }
-        }
-        if changed {
-            store_acl_entry(&state.acl_ks, &e).await?;
         }
     }
     drop(_git);
@@ -244,26 +257,36 @@ pub async fn reaffirm(
     }
     let (mut reaffirmed, mut uncovered) = (Vec::new(), Vec::new());
     for subject in subjects {
-        let Some(mut entry) = get_acl_entry(&state.acl_ks, subject).await? else {
-            continue;
-        };
-        // Re-affirmed or rewritten since: nothing left of this review.
-        if entry.delegated_by.as_deref() != Some(granter)
-            || review_for(state, subject).await?.is_none()
-        {
+        if review_for(state, subject).await?.is_none() {
             continue;
         }
-        let Some(by) = deciders
-            .iter()
-            .find(|d| super::granting::covers_entry(d, &entry, now))
-        else {
-            uncovered.push(subject.clone());
-            continue;
+        // Decided on the entry as stored when the write lands — re-affirmed or
+        // rewritten since, nothing is left of this review; widened since, it
+        // is re-affirmed only by a decider covering what it holds now.
+        let decided = modify_acl_entry(&state.acl_ks, subject, |entry| {
+            if entry.delegated_by.as_deref() != Some(granter) {
+                return Ok(None);
+            }
+            let Some(by) = deciders
+                .iter()
+                .find(|d| super::granting::covers_entry(d, entry, now))
+            else {
+                return Ok(Some(None));
+            };
+            entry.delegated_by = Some(by.did.clone());
+            entry.updated_at = Some(now);
+            entry.updated_by = Some(by.did.clone());
+            Ok(Some(Some(by)))
+        })
+        .await?;
+        let (entry, by) = match decided {
+            Some((entry, Some(Some(by)))) => (entry, by),
+            Some((_, Some(None))) => {
+                uncovered.push(subject.clone());
+                continue;
+            }
+            _ => continue,
         };
-        entry.delegated_by = Some(by.did.clone());
-        entry.updated_at = Some(now);
-        entry.updated_by = Some(by.did.clone());
-        store_acl_entry(&state.acl_ks, &entry).await?;
         clear(state, subject).await?;
         if let Some(writer) = state.audit_writer.as_ref() {
             writer
@@ -402,11 +425,31 @@ pub async fn sweep(state: &AppState) -> Result<usize, AppError> {
 
 async fn withdraw(state: &AppState, entry: &mut VtcAclEntry, now: u64) -> Result<(), AppError> {
     let granter = entry.delegated_by.clone().unwrap_or_default();
-    entry.admin = AdminAuthority::none();
-    entry.delegated_by = None;
-    entry.updated_at = Some(now);
-    entry.updated_by = Some("vtc:delegation-review".into());
-    store_acl_entry(&state.acl_ks, entry).await?;
+    // Withdrawn on the entry as stored when the write lands, and only while it
+    // is still the delegation under review: re-affirmed meanwhile (a newer
+    // granter recorded), it is left as it is.
+    let under_review = entry.delegated_by.clone();
+    let did = entry.did.clone();
+    let written = modify_acl_entry_with(
+        &state.acl_ks,
+        &did,
+        AclWriteRetry::privilege_reducing(),
+        |e| {
+            if e.delegated_by != under_review {
+                return Ok(false);
+            }
+            e.admin = AdminAuthority::none();
+            e.delegated_by = None;
+            e.updated_at = Some(now);
+            e.updated_by = Some("vtc:delegation-review".into());
+            Ok(true)
+        },
+    )
+    .await?;
+    let Some((stored, true)) = written else {
+        return Ok(());
+    };
+    *entry = stored;
     let _ = crate::routes::auth::revoke_sessions_for_did(&state.sessions_ks, &entry.did).await;
     if let Some(writer) = state.audit_writer.as_ref() {
         writer
