@@ -30,8 +30,12 @@
 //! [`set`] checks in the specification's order: configured →
 //! `fixedByProvider`; for `set` and `add`, not a candidate → `notEligible`;
 //! then the action. Every change to a list in effect is the act of a key on
-//! it; anyone else is `alreadySet`. A change is recorded by compare-and-set,
-//! after an audit row that must land (VTI-AUD-003).
+//! it; anyone else is `alreadySet`. With no list in effect from the store,
+//! `remove`, `primary` and `cancelRemoval` come only from the `soleAdmin`
+//! key (another admin is `alreadySet`); under `none` (several candidates,
+//! none set) no key is on a list to act, so each is `notListed`. A change is
+//! recorded by compare-and-set, after an audit row that must land
+//! (VTI-AUD-003).
 //!
 //! # Removal delay (trust-tasks-tf #1506)
 //!
@@ -46,9 +50,18 @@
 //! `compromisedSince`. A pending removal whose target leaves first ends,
 //! unless it carries a mark, which then waits as a mark on the former key.
 //!
+//! While `[hcp] management_client` names the Management Client (`config`),
+//! no pending removal takes effect: the sweep holds each
+//! ([`PendingRemovalRecord::held_since`]) and applies none. `get` still
+//! reports them, with `effectiveAt` as stored (a held one's may be past), and
+//! `formerKeys`. Once the configuration no longer names one, the sweep's
+//! first pass resets each held removal's `effectiveAt` to that time plus the
+//! removal delay, so a listed key can still cancel it before it applies.
+//!
 //! # Provenance ("Provenance")
 //!
-//! The key history decides whether a write is the person's:
+//! The key history decides whether a write is the person's, under `config`
+//! as under any other source:
 //! [`withheld_by_compromise`] holds back from Context Clients a person's
 //! write made by a key marked compromised from before it, until the person
 //! confirms it from a key that is not.
@@ -792,15 +805,20 @@ fn plan(
     // A remove, primary or cancelRemoval with no list in effect from the
     // store: only the key in effect as `soleAdmin` acts. It can mark a key in
     // the history compromised (a pending removal like any other) or cancel
-    // one; it is never removed itself (lastKey).
+    // one; it is never removed itself (lastKey). With no key in effect at
+    // all (`none`: several candidates, none set), no key is on a list to
+    // act, so each is `notListed`, never `alreadySet` naming the issuer.
     if !listed {
         let sole = match candidates {
             [only] => Some(only),
             _ => None,
         };
-        if sole.is_none_or(|s| s != issuer) {
+        let Some(only) = sole else {
+            return Err(HcpError::ManagementClientNotListed);
+        };
+        if only != issuer {
             return Err(HcpError::ManagementClientAlreadySet {
-                current: sole.cloned().unwrap_or_else(|| issuer.clone()),
+                current: only.clone(),
             });
         }
         return match (req.action, record) {
@@ -968,6 +986,7 @@ fn request_removal(
         effective_at: now + delay,
         compromised: req.marks_compromised(),
         compromised_since: req.compromised_since,
+        held_since: None,
     });
     Ok(())
 }
@@ -1003,17 +1022,52 @@ pub struct DueOutcome {
     pub applied: usize,
     /// Pending removals that lapsed.
     pub lapsed: usize,
+    /// Pending removals newly held because `[hcp] management_client` names
+    /// the Management Client.
+    pub held: usize,
+    /// Held removals released once the configuration no longer names one,
+    /// each `effective_at` reset to the pass's time plus the removal delay.
+    pub resumed: usize,
 }
 
-/// Apply the pending removals due at `now` (trust-tasks-tf #1506, "Removal
-/// delay"), soonest first. Each lapses where its requester is no longer
-/// listed (on the stored list and still a candidate, or the sole candidate
-/// where no stored key is) or applying it would empty the list; otherwise the
-/// key leaves with `until` its `effectiveAt` and `removedBy` its requester,
-/// and a mark applies from its `compromisedSince`. One audit row per removal
-/// (`management_client.set`, `removalApplied` / `removalLapsed`), which must
-/// land, then one compare-and-set; a write that loses a race is retried, at
-/// most [`CAS_ATTEMPTS`] times, and the rest wait for the next pass.
+impl DueOutcome {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// One pending removal a pass settled, holds or releases, and the audit
+/// row's outcome for it.
+type DueRow = (PendingRemovalRecord, &'static str);
+
+/// Settle the pending removals at `now` (trust-tasks-tf #1506, "Removal
+/// delay"), the sweep's one pass over them.
+///
+/// While `configured` (`[hcp] management_client`) names the Management
+/// Client, no pending removal takes effect: each is held
+/// ([`PendingRemovalRecord::held_since`], `removalHeld`), whether due or
+/// not, and nothing is applied or lapses. A held removal's `effectiveAt` is
+/// left as stored, and `hcp/management-client/get` reports it so. The
+/// configuration changes only across a restart, and the sweep runs at boot,
+/// so every removal stored when the configuration came in is held before it
+/// could fall due.
+///
+/// Once the configuration no longer names one, each held removal's
+/// `effectiveAt` is reset to `now` plus the policy's removal delay and its
+/// mark cleared (`removalResumed`), so a listed key can still cancel it; it
+/// applies only after that fresh delay.
+///
+/// With no configuration, each due removal, soonest first, lapses where its
+/// requester is no longer listed (on the stored list and still a candidate,
+/// or the sole candidate where no stored key is) or applying it would empty
+/// the list; otherwise the key leaves with `until` its `effectiveAt` and
+/// `removedBy` its requester, and a mark applies from its
+/// `compromisedSince`.
+///
+/// One audit row per removal (`management_client.set`, `removalApplied` /
+/// `removalLapsed` / `removalHeld` / `removalResumed`), which must land, then
+/// one compare-and-set; a write that loses a race is retried, at most
+/// [`CAS_ATTEMPTS`] times, and the rest wait for the next pass.
 ///
 /// Idempotent under contention: passes are serialised with every other writer
 /// in this process ([`LIST_WRITE`]), and a retry after a lost compare-and-set
@@ -1023,9 +1077,13 @@ pub struct DueOutcome {
 pub async fn apply_due(
     stores: &HcpStores,
     audit: &vta_audit::SharedAuditSink,
+    configured: Option<&str>,
     candidates: &[Vid],
+    policy: &crate::policy::HcpPolicy,
     now: DateTime<Utc>,
 ) -> Result<DueOutcome, HcpError> {
+    let delay = chrono::Duration::from_std(policy.removal_delay())
+        .map_err(|e| HcpError::Internal(format!("removal delay: {e}")))?;
     let _write = LIST_WRITE.lock().await;
     let mut audited: Vec<(Vid, Vid, DateTime<Utc>, &'static str)> = Vec::new();
     for _ in 0..CAS_ATTEMPTS {
@@ -1033,51 +1091,14 @@ pub async fn apply_due(
             return Ok(DueOutcome::default());
         };
         let mut next = read.record.clone();
-        let mut due: Vec<PendingRemovalRecord> = next
-            .pending
-            .iter()
-            .filter(|p| p.effective_at <= now)
-            .cloned()
-            .collect();
-        if due.is_empty() {
+        let (rows, outcome) = if configured.is_some() {
+            hold_pending(&mut next, now)
+        } else {
+            settle_pending(&mut next, candidates, now, delay)
+        };
+        if outcome.is_empty() {
             return Ok(DueOutcome::default());
         }
-        due.sort_by_key(|p| p.effective_at);
-        let mut rows = Vec::with_capacity(due.len());
-        let mut outcome = DueOutcome::default();
-        for p in &due {
-            next.pending.retain(|q| q.did != p.did);
-            let any_listed_candidate = next.keys.iter().any(|k| candidates.contains(&k.did));
-            let requester_listed = candidates.contains(&p.requested_by)
-                && (next.lists(&p.requested_by)
-                    || (!any_listed_candidate && candidates == [p.requested_by.clone()]));
-            let applies = requester_listed
-                && if next.lists(&p.did) {
-                    next.keys.len() > 1
-                } else {
-                    p.compromised && next.history.iter().any(|h| h.did == p.did)
-                };
-            if applies {
-                if next.lists(&p.did) {
-                    close(&mut next, &p.did, p.effective_at, Some(&p.requested_by));
-                }
-                if p.compromised {
-                    mark(&mut next, &p.did, p.compromised_since);
-                }
-                outcome.applied += 1;
-            } else {
-                outcome.lapsed += 1;
-            }
-            rows.push((
-                p,
-                if applies {
-                    "removalApplied"
-                } else {
-                    "removalLapsed"
-                },
-            ));
-        }
-        settle_departed(&mut next);
         next.changed_at = now;
         for (p, result) in &rows {
             let removal = (
@@ -1096,6 +1117,7 @@ pub async fn apply_due(
                 "effectiveAt": at(p.effective_at),
                 "compromised": p.compromised,
                 "compromisedSince": p.compromised_since.map(at),
+                "heldSince": p.held_since.map(at),
                 "keys": next.keys.iter().map(|k| k.did.as_str()).collect::<Vec<_>>(),
             })
             .to_string();
@@ -1131,6 +1153,84 @@ pub async fn apply_due(
         }
     }
     Ok(DueOutcome::default())
+}
+
+/// Under `[hcp] management_client`: mark every pending removal not yet held
+/// as held from `now`. Nothing applies or lapses.
+fn hold_pending(
+    record: &mut ManagementClientRecord,
+    now: DateTime<Utc>,
+) -> (Vec<DueRow>, DueOutcome) {
+    let mut rows = Vec::new();
+    let mut outcome = DueOutcome::default();
+    for p in record.pending.iter_mut().filter(|p| p.held_since.is_none()) {
+        p.held_since = Some(now);
+        rows.push((p.clone(), "removalHeld"));
+        outcome.held += 1;
+    }
+    (rows, outcome)
+}
+
+/// With no `[hcp] management_client`: release each held removal with a
+/// fresh delay from `now`, then apply or lapse each due one.
+fn settle_pending(
+    record: &mut ManagementClientRecord,
+    candidates: &[Vid],
+    now: DateTime<Utc>,
+    delay: chrono::Duration,
+) -> (Vec<DueRow>, DueOutcome) {
+    let mut rows = Vec::new();
+    let mut outcome = DueOutcome::default();
+    for p in record.pending.iter_mut().filter(|p| p.held_since.is_some()) {
+        p.effective_at = now + delay;
+        // The row names when it was held and its new `effectiveAt`.
+        rows.push((p.clone(), "removalResumed"));
+        p.held_since = None;
+        outcome.resumed += 1;
+    }
+    let mut due: Vec<PendingRemovalRecord> = record
+        .pending
+        .iter()
+        .filter(|p| p.effective_at <= now)
+        .cloned()
+        .collect();
+    due.sort_by_key(|p| p.effective_at);
+    for p in due {
+        record.pending.retain(|q| q.did != p.did);
+        let any_listed_candidate = record.keys.iter().any(|k| candidates.contains(&k.did));
+        let requester_listed = candidates.contains(&p.requested_by)
+            && (record.lists(&p.requested_by)
+                || (!any_listed_candidate && candidates == [p.requested_by.clone()]));
+        let applies = requester_listed
+            && if record.lists(&p.did) {
+                record.keys.len() > 1
+            } else {
+                p.compromised && record.history.iter().any(|h| h.did == p.did)
+            };
+        if applies {
+            if record.lists(&p.did) {
+                close(record, &p.did, p.effective_at, Some(&p.requested_by));
+            }
+            if p.compromised {
+                mark(record, &p.did, p.compromised_since);
+            }
+            outcome.applied += 1;
+        } else {
+            outcome.lapsed += 1;
+        }
+        rows.push((
+            p,
+            if applies {
+                "removalApplied"
+            } else {
+                "removalLapsed"
+            },
+        ));
+    }
+    if outcome.applied + outcome.lapsed > 0 {
+        settle_departed(record);
+    }
+    (rows, outcome)
 }
 
 /// The audit row of a change, which must land before the list is recorded

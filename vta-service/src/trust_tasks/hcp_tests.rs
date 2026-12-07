@@ -5683,6 +5683,95 @@ async fn settle_due(vta: &Vta) {
     .await;
 }
 
+/// While `[hcp] management_client` names the Management Client, the sweep
+/// holds a due removal and `get` still lists it; once the configuration is
+/// gone, the removal waits a fresh delay from that pass, then applies.
+#[tokio::test]
+async fn hcp_management_client_removals_are_held_under_config() {
+    let vta = vta().await;
+    two_keys(&vta).await;
+    let asked = management_client_change(
+        &vta,
+        SECOND_ADMIN,
+        json!({ "action": "remove", "did": did(ADMIN) }),
+    )
+    .await;
+    assert!(code(&asked).is_none(), "{asked}");
+    let stored_at = asked["payload"]["pendingRemovals"][0]["effectiveAt"].clone();
+
+    vta.state.config.write().await.hcp.management_client = Some(did(SECOND_ADMIN));
+    settle_due(&vta).await;
+    let got = management_client_get(&vta, ADMIN).await;
+    assert_eq!(got["payload"]["source"], "config", "{got}");
+    assert_eq!(
+        got["payload"]["pendingRemovals"][0]["did"],
+        did(ADMIN).as_str(),
+        "{got}"
+    );
+    assert_eq!(
+        got["payload"]["pendingRemovals"][0]["effectiveAt"],
+        stored_at
+    );
+
+    vta.state.config.write().await.hcp.management_client = None;
+    let released = chrono::Utc::now() + chrono::Duration::hours(48);
+    crate::operations::hcp::apply_due_removals(&vta.state, released).await;
+    let got = management_client_get(&vta, ADMIN).await;
+    assert_eq!(got["payload"]["source"], "store", "{got}");
+    assert_eq!(got["payload"]["keys"].as_array().unwrap().len(), 2, "{got}");
+    assert_eq!(
+        got["payload"]["pendingRemovals"][0]["effectiveAt"],
+        (released + chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    crate::operations::hcp::apply_due_removals(
+        &vta.state,
+        released + chrono::Duration::hours(24) + chrono::Duration::minutes(1),
+    )
+    .await;
+    let got = management_client_get(&vta, SECOND_ADMIN).await;
+    assert_eq!(got["payload"]["keys"].as_array().unwrap().len(), 1, "{got}");
+    assert_eq!(got["payload"]["pendingRemovals"], json!([]));
+
+    let rows = vta.audit.0.lock().unwrap().clone();
+    let audited: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.action == vta_hcp::management_client::SET_ACTION)
+        .map(|r| r.outcome.as_str())
+        .skip(2)
+        .collect();
+    assert_eq!(
+        audited,
+        [
+            "removalRequested",
+            "removalHeld",
+            "removalResumed",
+            "removalApplied"
+        ],
+        "{rows:?}"
+    );
+}
+
+/// With several unrestricted admins and none set (`none`), `remove`,
+/// `primary` and `cancelRemoval` are `notListed`.
+#[tokio::test]
+async fn hcp_management_client_acts_under_none_are_not_listed() {
+    let vta = vta().await;
+    seed_admin(&vta, SECOND_ADMIN, Vec::new()).await;
+    for action in ["remove", "primary", "cancelRemoval"] {
+        let refused = management_client_change(
+            &vta,
+            ADMIN,
+            json!({ "action": action, "did": did(SECOND_ADMIN) }),
+        )
+        .await;
+        assert_eq!(
+            code(&refused),
+            Some("hcp/management-client/set:notListed"),
+            "{action}: {refused}"
+        );
+    }
+}
+
 /// At most `maxPendingRemovals` removals pending at once:
 /// `tooManyPendingRemovals` with `details.maxPendingRemovals`.
 #[tokio::test]
