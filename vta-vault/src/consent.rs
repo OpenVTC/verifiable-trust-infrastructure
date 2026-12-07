@@ -49,7 +49,6 @@
 use affinidi_data_integrity::{
     DataIntegrityProof, SignOptions, VerifyOptions, crypto_suites::CryptoSuite,
 };
-use affinidi_secrets_resolver::secrets::Secret;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -220,7 +219,10 @@ impl ConsentRecord {
     /// Re-sign the record in place with the holder key. Used by [`create`]
     /// (first signature) and [`withdraw`] (re-signature after the status log
     /// changes). The `proof` field is excluded from the signed bytes.
-    async fn sign_with(&mut self, holder_key: &Secret) -> Result<(), AppError> {
+    async fn sign_with(
+        &mut self,
+        holder_key: &dyn affinidi_data_integrity::signer::Signer,
+    ) -> Result<(), AppError> {
         self.proof = Value::Null;
         let signing_doc = self.signing_doc()?;
         let proof = DataIntegrityProof::sign(
@@ -301,9 +303,11 @@ impl ConsentRecord {
 /// P-256 SD-JWT-VC holder). Anything else has no suite here and is refused —
 /// before this choice existed, a P-256 key was asked to sign `eddsa-jcs-2022`
 /// and every mdoc consent receipt failed to sign.
-pub fn holder_suite(holder_key: &Secret) -> Result<CryptoSuite, AppError> {
+pub fn holder_suite(
+    holder_key: &dyn affinidi_data_integrity::signer::Signer,
+) -> Result<CryptoSuite, AppError> {
     use affinidi_secrets_resolver::secrets::KeyType;
-    match holder_key.get_key_type() {
+    match holder_key.key_type() {
         KeyType::Ed25519 => Ok(CryptoSuite::EddsaJcs2022),
         KeyType::P256 => Ok(CryptoSuite::EcdsaJcs2019),
         other => Err(AppError::Validation(format!(
@@ -367,7 +371,7 @@ pub struct ConsentGrant<'a> {
 /// Build, sign, and store a consent record on the holder's authorization.
 ///
 /// The record is born with a single `dpv:ConsentGiven` status event, signed
-/// with the holder key (`holder_key`, a VTA-managed `Secret`), and persisted
+/// with the holder key (`holder_key`, a VTA-managed signer), and persisted
 /// under `consent:<id>`. Returns the stored, signed record.
 ///
 /// `holder_key`'s verification method must be under `grant.holder.did()` — the
@@ -378,7 +382,7 @@ pub struct ConsentGrant<'a> {
 pub async fn create(
     vault: &KeyspaceHandle,
     grant: &ConsentGrant<'_>,
-    holder_key: &Secret,
+    holder_key: &dyn affinidi_data_integrity::signer::Signer,
 ) -> Result<ConsentRecord, AppError> {
     if grant.holder.did().trim().is_empty() {
         return Err(AppError::Validation(
@@ -464,7 +468,7 @@ pub async fn get(vault: &KeyspaceHandle, id: &str) -> Result<Option<ConsentRecor
 pub async fn withdraw(
     vault: &KeyspaceHandle,
     id: &str,
-    holder_key: &Secret,
+    holder_key: &dyn affinidi_data_integrity::signer::Signer,
 ) -> Result<Option<ConsentRecord>, AppError> {
     let Some(mut record) = get(vault, id).await? else {
         return Ok(None);
@@ -581,6 +585,7 @@ fn rfc3339(dt: DateTime<Utc>) -> String {
 mod tests {
     use super::*;
     use affinidi_crypto::did_key as did_key_helpers;
+    use affinidi_secrets_resolver::secrets::Secret;
     use chrono::Duration;
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;

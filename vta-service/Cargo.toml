@@ -322,6 +322,8 @@ affinidi-openid4vp = { workspace = true }
 # ISO 18013-5 mdoc — the receive handler decodes an inbound IssuerSigned to read
 # its x5chain before asking the trust store which issuer key to demand.
 affinidi-mdoc = { workspace = true }
+# The COSE algorithm a custody-held mdoc device key names (`HolderSigner`).
+coset = { workspace = true }
 # OID4VCI offer/request types + wallet builders — the holder `offer → request`
 # leg (task 3.2). Same crate vta-sdk's OfferBody / RequestBody use.
 affinidi-openid4vci = { workspace = true }

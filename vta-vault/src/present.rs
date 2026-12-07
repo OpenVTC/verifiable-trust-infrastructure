@@ -55,7 +55,6 @@ use affinidi_sd_jwt::SdJwt;
 use affinidi_sd_jwt::hasher::Sha256Hasher;
 use affinidi_sd_jwt::holder::{KbJwtInput, present, select_disclosures};
 use affinidi_sd_jwt::signer::JwtSigner;
-use affinidi_secrets_resolver::secrets::Secret;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use vti_common::error::AppError;
@@ -300,14 +299,15 @@ pub(super) async fn gate_present(
 /// `eddsa-jcs-2022` DI proof, so freshness + audience are covered by the
 /// signature.
 ///
-/// `holder_secret` is the holder's VTA-managed DI signing key. Returns the VP as
+/// `holder_secret` signs as the holder's VTA-managed DI key; the VTA passes a
+/// custody-held signer, so no raw secret reaches this crate. Returns the VP as
 /// a JSON string.
 #[allow(clippy::too_many_arguments)]
 pub async fn present_di_vc(
     vault: &KeyspaceHandle,
     credential_id: &str,
     consent_record_id: &str,
-    holder_secret: &Secret,
+    holder_secret: &dyn affinidi_data_integrity::signer::Signer,
     nonce: &str,
     aud: &str,
     status_resolver: Option<&dyn super::status::StatusListResolver>,
@@ -355,11 +355,11 @@ pub async fn present_di_vc(
 
     // Build the VP wrapping the VC, carrying the verifier nonce + domain so the
     // holder proof binds freshness + audience.
-    let holder_did = holder_secret
-        .id
+    let holder_vm = holder_secret.verification_method();
+    let holder_did = holder_vm
         .split_once('#')
         .map(|(d, _)| d)
-        .unwrap_or(holder_secret.id.as_str());
+        .unwrap_or(holder_vm);
     let mut vp = serde_json::json!({
         "@context": ["https://www.w3.org/ns/credentials/v2"],
         "type": ["VerifiablePresentation"],

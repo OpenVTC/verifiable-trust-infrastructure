@@ -12076,6 +12076,7 @@ dependencies = [
  "chrono-tz",
  "ciborium",
  "clap",
+ "coset 0.4.2",
  "dialoguer",
  "didwebvh-rs",
  "dirs",
