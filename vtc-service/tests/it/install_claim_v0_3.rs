@@ -531,6 +531,10 @@ async fn wallet_invitation(fix: &Fixture, admin_did: &str, ttl: i64) -> (String,
         "did:key:z6MkInviter".to_string(),
     );
     entry.created_at = vtc_service::auth::session::now_epoch();
+    let replacing = vtc_service::acl::get_acl_entry_with_bytes(&fix.vtc.state.acl_ks, admin_did)
+        .await
+        .unwrap()
+        .map(|(_, bytes)| bytes);
     vtc_service::install::write_invite_entry(
         &fix.vtc.state.acl_ks,
         &fix.vtc.state.install_store,
@@ -538,6 +542,7 @@ async fn wallet_invitation(fix: &Fixture, admin_did: &str, ttl: i64) -> (String,
         entry,
         exp,
         None,
+        replacing,
     )
     .await
     .unwrap();

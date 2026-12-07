@@ -61,7 +61,7 @@ use vti_passkey::webauthn::ceremony::{self, TakeError};
 use vti_passkey::{RegisterPublicKeyCredential, RelyingParty, WebauthnError};
 
 use crate::acl::admin::{AdminEntry, RegisteredPasskey, get_admin_entry, store_admin_entry};
-use crate::acl::{VtcAclEntry, VtcRole, get_acl_entry, list_acl_entries, store_acl_entry};
+use crate::acl::{VtcAclEntry, VtcRole, get_acl_entry, list_acl_entries};
 use crate::error::TaskError;
 use crate::install::{
     INSTALL_SESSION_DEFAULT_TTL_SECS, InstallTokenSigner, InstallTokenState, InvitedAuthority,
@@ -676,7 +676,12 @@ pub(crate) async fn claim_finish(
             label_set_by_subject: false,
             suspension: None,
         };
-        store_acl_entry(&state.acl_ks, &entry).await?;
+        // Created only while the DID still has no entry (checked above,
+        // before the token was consumed): one written meanwhile is never
+        // replaced.
+        crate::acl::create_acl_entry_if_absent(&state.acl_ks, &entry, None)
+            .await?
+            .map_err(|r| crate::acl::create_refusal(&admin_did, r))?;
         crate::admin_actions::record_effect(state).await;
         if let Some(writer) = state.audit_writer.as_ref() {
             writer

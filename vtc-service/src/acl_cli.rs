@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::acl::{
     AdminAuthority, AdminRole, CapRef, CapabilityGrant, CapabilityScope, VtcAclEntry, VtcRole,
-    delete_acl_entry, get_acl_entry, list_acl_entries, store_acl_entry,
+    delete_acl_entry, get_acl_entry, list_acl_entries, upsert_acl_entry,
 };
 use crate::config::AppConfig;
 
@@ -156,33 +156,46 @@ pub async fn run_acl_add(args: AclAddArgs) -> CliResult {
     let acl_ks = store.keyspace(keyspaces::ACL)?;
 
     let now = now_epoch();
-    let existing = get_acl_entry(&acl_ks, &args.did).await?;
-    let entry = VtcAclEntry {
-        did: args.did.clone(),
-        role,
-        label: args.label,
-        admin,
-        // An operator-written entry derives from no granter's authority.
-        delegated_by: None,
-        // Preserve the original creation time on update.
-        created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
-        created_by: "cli:acl-add".into(),
-        updated_at: None,
-        updated_by: None,
-        expires_at: args.expires.map(|ttl| now.saturating_add(ttl)),
-        resource_grants: existing
-            .as_ref()
-            .map(|e| e.resource_grants.clone())
-            .unwrap_or_default(),
-        group_grants: existing
-            .as_ref()
-            .map(|e| e.group_grants.clone())
-            .unwrap_or_default(),
-        // Written by the operator, not by the subject (VTI-ACL-052 item 2).
-        label_set_by_subject: false,
-        suspension: None,
-    };
-    store_acl_entry(&acl_ks, &entry).await?;
+    let label = args.label;
+    let expires_at = args.expires.map(|ttl| now.saturating_add(ttl));
+    // Built on the entry as stored when the write lands — created only while
+    // the DID has none, replaced only while it is still the one read — so the
+    // grants and creation time it carries over are never stale.
+    let (entry, existed) = upsert_acl_entry(
+        &acl_ks,
+        &args.did,
+        crate::acl::AclWriteRetry::attempts(),
+        |existing| {
+            let entry = VtcAclEntry {
+                did: args.did.clone(),
+                role: role.clone(),
+                label: label.clone(),
+                admin: admin.clone(),
+                // An operator-written entry derives from no granter's authority.
+                delegated_by: None,
+                // Preserve the original creation time on update.
+                created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
+                created_by: "cli:acl-add".into(),
+                updated_at: None,
+                updated_by: None,
+                expires_at,
+                resource_grants: existing
+                    .as_ref()
+                    .map(|e| e.resource_grants.clone())
+                    .unwrap_or_default(),
+                group_grants: existing
+                    .as_ref()
+                    .map(|e| e.group_grants.clone())
+                    .unwrap_or_default(),
+                // Written by the operator, not by the subject (VTI-ACL-052 item 2).
+                label_set_by_subject: false,
+                suspension: None,
+            };
+            Ok((Some(entry), existing.is_some()))
+        },
+    )
+    .await?;
+    let entry = entry.ok_or("the ACL entry was not written")?;
     // The break-glass bypasses the consent and attrition rules; the daemon
     // audits that it did on its next boot (VTI-APV-014).
     crate::install::record_offline_acl_write(
@@ -203,11 +216,7 @@ pub async fn run_acl_add(args: AclAddArgs) -> CliResult {
 
     println!(
         "{} ACL entry for {} (role {}; {}).",
-        if existing.is_some() {
-            "Updated"
-        } else {
-            "Added"
-        },
+        if existed { "Updated" } else { "Added" },
         args.did,
         entry.role,
         describe_authority(&entry.admin)

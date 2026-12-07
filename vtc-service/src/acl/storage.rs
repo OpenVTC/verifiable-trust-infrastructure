@@ -415,6 +415,15 @@ pub async fn move_acl_entry(
 /// The entry and its index rows — the git grant-holder index and the
 /// authority index ([`list_authority_entries`]) — are one store batch, so a
 /// crash can never leave an entry its index rows disagree with.
+///
+/// Unconditional: no check of what is stored. Never use it to write back an
+/// entry that was read and changed — that is [`modify_acl_entry`] (or
+/// [`replace_acl_entry_if_unchanged`]), so a change made meanwhile is not
+/// overwritten — nor to create an entry for a DID that should not have one
+/// yet — that is [`create_acl_entry_if_absent`], so an entry written between
+/// the absence check and the write is refused rather than replaced. This raw
+/// store is for a writer that owns the row outright (a restore, test
+/// fixtures).
 pub async fn store_acl_entry(ks: &KeyspaceHandle, entry: &VtcAclEntry) -> Result<(), AppError> {
     let mut batch = Batch::new();
     batch.insert(acl_key(&entry.did), entry)?;
@@ -426,9 +435,325 @@ pub async fn store_acl_entry(ks: &KeyspaceHandle, entry: &VtcAclEntry) -> Result
     Ok(())
 }
 
+// ---------- conditional writes ----------
+//
+// Every write that depends on what an entry held — a creation that must not
+// replace an entry, a change made to an entry as read, a removal of the entry
+// that was checked — is one conditional store batch: applied only while the
+// row is still absent, or still exactly the bytes that were read. A plain
+// read, change and store let a concurrent creation be replaced (losing the
+// roles it held) and let a writer holding an older read put back what an
+// administrator had just narrowed.
+
+pub use vti_common::acl::{ACL_ENTRY_WRITE_ATTEMPTS, AclWriteRetry, CreateRefused, lock_acl_entry};
+
+/// Another row a conditional write is bound to, as `(did, bytes)` from
+/// [`get_acl_entry_with_bytes`]: typically the writer's own entry, as read
+/// when its authority was checked. The write applies only while that row is
+/// still exactly those bytes, so a writer demoted or revoked meanwhile does not
+/// act on authority it no longer holds.
+pub type BoundRow<'a> = Option<(&'a str, Vec<u8>)>;
+
+/// [`get_acl_entry`], with the row's stored bytes for a later conditional
+/// write ([`replace_acl_entry_if_unchanged`], [`delete_acl_entry_if_unchanged`],
+/// or a [`BoundRow`]).
+pub async fn get_acl_entry_with_bytes(
+    ks: &KeyspaceHandle,
+    did: &str,
+) -> Result<Option<(VtcAclEntry, Vec<u8>)>, AppError> {
+    let Some(bytes) = ks.get_raw(acl_key(did).as_bytes()).await? else {
+        return Ok(None);
+    };
+    let mut entry = decode(&bytes)?;
+    super::roles::resolve(ks, &mut entry).await?;
+    entry.suspension = get_suspension(ks, did).await?;
+    Ok(Some((entry, bytes)))
+}
+
+/// The stored form of `entry`: what a write of it puts on the row. Fields
+/// resolved at read time (a custom role's definition, a suspension) are not
+/// part of it.
+fn stored_form(entry: &VtcAclEntry) -> Result<serde_json::Value, AppError> {
+    Ok(serde_json::to_value(entry)?)
+}
+
+/// The bytes `did`'s row holds now, when it still stores what `as_read` held
+/// — an entry a caller read earlier through [`get_acl_entry`] and checked —
+/// for a conditional write bound to it. `None` when the row is gone or holds
+/// anything else: the caller's checks no longer describe it.
+pub async fn bytes_if_still(
+    ks: &KeyspaceHandle,
+    as_read: &VtcAclEntry,
+) -> Result<Option<Vec<u8>>, AppError> {
+    let Some(bytes) = ks.get_raw(acl_key(&as_read.did).as_bytes()).await? else {
+        return Ok(None);
+    };
+    let Ok(stored) = decode(&bytes) else {
+        return Ok(None);
+    };
+    Ok((stored_form(&stored)? == stored_form(as_read)?).then_some(bytes))
+}
+
+/// Create `entry` in one conditional write: only while `entry.did` has no
+/// entry, and — with `granter` — only while the granter's row is still exactly
+/// the bytes its authority was checked against. Two creations of one DID
+/// cannot both pass an absence check and both write: the later one is
+/// refused with [`CreateRefused::Exists`] and writes nothing.
+pub async fn create_acl_entry_if_absent(
+    ks: &KeyspaceHandle,
+    entry: &VtcAclEntry,
+    granter: BoundRow<'_>,
+) -> Result<Result<(), CreateRefused>, AppError> {
+    use vti_common::store::BatchOutcome;
+    let mut batch = Batch::new();
+    batch.require_absent(acl_key(&entry.did));
+    if let Some((did, bytes)) = granter {
+        batch.require_unchanged(acl_key(did), bytes);
+    }
+    batch.insert(acl_key(&entry.did), entry)?;
+    index_rows(&mut batch, entry);
+    match ks.apply_batch(batch).await? {
+        BatchOutcome::Applied => {}
+        BatchOutcome::Refused { check: 0 } => return Ok(Err(CreateRefused::Exists)),
+        BatchOutcome::Refused { .. } => return Ok(Err(CreateRefused::GranterChanged)),
+    }
+    crate::admin_events::notify_authority();
+    Ok(Ok(()))
+}
+
+/// The refusal for a creation that lost to another writer: nothing was
+/// written.
+pub fn create_refusal(did: &str, refused: CreateRefused) -> AppError {
+    match refused {
+        CreateRefused::Exists => AppError::Conflict(format!(
+            "an ACL entry for {did} was written while this one was being created; nothing was \
+             written — re-read it and retry"
+        )),
+        CreateRefused::GranterChanged => AppError::Conflict(format!(
+            "the granting entry changed while the ACL entry for {did} was being created; \
+             nothing was written — retry"
+        )),
+    }
+}
+
+/// Replace `entry.did`'s row with `entry`, only while the row still holds
+/// exactly `expected` — the bytes [`get_acl_entry_with_bytes`] (or
+/// [`bytes_if_still`]) returned — and, with `bound`, while that row is
+/// unchanged too. `Ok(false)` when either changed or went meanwhile: nothing
+/// is written, and the caller re-reads and re-applies its change.
+pub async fn replace_acl_entry_if_unchanged(
+    ks: &KeyspaceHandle,
+    expected: Vec<u8>,
+    entry: &VtcAclEntry,
+    bound: BoundRow<'_>,
+) -> Result<bool, AppError> {
+    let key = acl_key(&entry.did);
+    let mut batch = Batch::new();
+    batch.require_unchanged(key.clone(), expected);
+    if let Some((did, bytes)) = bound {
+        batch.require_unchanged(acl_key(did), bytes);
+    }
+    batch.insert(key, entry)?;
+    index_rows(&mut batch, entry);
+    if !ks.apply_batch(batch).await?.is_applied() {
+        return Ok(false);
+    }
+    crate::admin_events::notify_authority();
+    Ok(true)
+}
+
+/// Read-modify-write of `did`'s entry as one compare-and-set, with
+/// [`AclWriteRetry::attempts`]. See [`modify_acl_entry_with`].
+pub async fn modify_acl_entry<T, F>(
+    ks: &KeyspaceHandle,
+    did: &str,
+    apply: F,
+) -> Result<Option<(VtcAclEntry, T)>, AppError>
+where
+    F: FnMut(&mut VtcAclEntry) -> Result<T, AppError>,
+{
+    modify_acl_entry_with(ks, did, AclWriteRetry::attempts(), apply).await
+}
+
+/// Read-modify-write of `did`'s entry as one compare-and-set.
+///
+/// Runs under this process's lock on `did` ([`lock_acl_entry`]). `apply`
+/// changes the entry as read; the result is written only while the row still
+/// holds exactly the bytes that were read. When another writer got there
+/// first, the entry is read again and `apply` runs again on the fresh one, for
+/// as long as `retry` allows. So `apply` sets only the fields its caller owns
+/// and re-checks, on the entry it is given, whatever its change depends on —
+/// it never writes back a field as an earlier read had it.
+///
+/// - `Ok(None)`: `did` has no entry (or it went meanwhile); nothing is written.
+/// - `Ok(Some((entry, t)))`: `entry` is what is stored now and `t` is what the
+///   last `apply` returned. When `apply` left the entry as it was, nothing is
+///   written.
+/// - An error from `apply` is returned as is, with nothing written.
+/// - [`AppError::Conflict`] when every attempt lost the race; nothing was
+///   written. It never falls back to an unconditional write.
+pub async fn modify_acl_entry_with<T, F>(
+    ks: &KeyspaceHandle,
+    did: &str,
+    mut retry: AclWriteRetry,
+    mut apply: F,
+) -> Result<Option<(VtcAclEntry, T)>, AppError>
+where
+    F: FnMut(&mut VtcAclEntry) -> Result<T, AppError>,
+{
+    let _lock = lock_acl_entry(did).await;
+    loop {
+        let Some((mut entry, expected)) = get_acl_entry_with_bytes(ks, did).await? else {
+            return Ok(None);
+        };
+        let before = stored_form(&entry)?;
+        let out = apply(&mut entry)?;
+        if entry.did != did {
+            return Err(AppError::Internal(format!(
+                "an ACL entry update may not change the entry's DID ({did})"
+            )));
+        }
+        if stored_form(&entry)? == before {
+            return Ok(Some((entry, out)));
+        }
+        if replace_acl_entry_if_unchanged(ks, expected, &entry, None).await? {
+            return Ok(Some((entry, out)));
+        }
+        if !retry.another() {
+            return Err(retry.exhausted(did));
+        }
+    }
+}
+
+/// Write `did`'s entry from what is stored now, creating it when there is
+/// none: `apply` is given the entry as read (`None` when absent) and returns
+/// the entry to store, or `None` to write nothing. Written only while the row
+/// is still what was read — absent for a creation — and, when another writer
+/// got there first, read again and `apply` run again, for as long as `retry`
+/// allows. Under this process's lock on `did`.
+///
+/// Returns what is stored now (`None`: absent and nothing written), with what
+/// the last `apply` returned. [`AppError::Conflict`] when every attempt lost
+/// the race; nothing was written.
+pub async fn upsert_acl_entry<T, F>(
+    ks: &KeyspaceHandle,
+    did: &str,
+    mut retry: AclWriteRetry,
+    mut apply: F,
+) -> Result<(Option<VtcAclEntry>, T), AppError>
+where
+    F: FnMut(Option<VtcAclEntry>) -> Result<(Option<VtcAclEntry>, T), AppError>,
+{
+    let _lock = lock_acl_entry(did).await;
+    loop {
+        let read = get_acl_entry_with_bytes(ks, did).await?;
+        let (prior, expected) = match read {
+            Some((e, bytes)) => (Some(e), Some(bytes)),
+            None => (None, None),
+        };
+        let before = prior.as_ref().map(stored_form).transpose()?;
+        let (next, out) = apply(prior.clone())?;
+        let Some(next) = next else {
+            return Ok((prior, out));
+        };
+        if next.did != did {
+            return Err(AppError::Internal(format!(
+                "an ACL entry write may not change the entry's DID ({did})"
+            )));
+        }
+        let written = match expected {
+            Some(_) if before.as_ref() == Some(&stored_form(&next)?) => {
+                return Ok((Some(next), out));
+            }
+            Some(bytes) => replace_acl_entry_if_unchanged(ks, bytes, &next, None).await?,
+            None => create_acl_entry_if_absent(ks, &next, None).await?.is_ok(),
+        };
+        if written {
+            return Ok((Some(next), out));
+        }
+        if !retry.another() {
+            return Err(retry.exhausted(did));
+        }
+    }
+}
+
 /// How many times [`delete_acl_entry`] re-reads the rows it changes after
 /// another writer changed one between its read and its conditional write.
 const DELETE_ATTEMPTS: usize = 64;
+
+/// Which row a [`try_delete`] removes.
+enum DeleteWhen<'a> {
+    /// Whatever is stored.
+    Any,
+    /// Only the row holding exactly these bytes.
+    Unchanged(&'a [u8]),
+}
+
+/// One attempt at removing `did`'s entry with its index rows, as one
+/// conditional store batch. `keep_grants`: the resource grants the entry held
+/// are kept aside for the git-namespace lifecycle (see [`delete_acl_entry`]).
+/// `Ok(false)` when the row (or `bound`, or the kept grants) changed between
+/// the read and the write, or — with [`DeleteWhen::Unchanged`] — is no longer
+/// the expected one: nothing was written.
+async fn try_delete(
+    ks: &KeyspaceHandle,
+    did: &str,
+    when: DeleteWhen<'_>,
+    bound: BoundRow<'_>,
+    keep_grants: bool,
+) -> Result<bool, AppError> {
+    let key = acl_key(did);
+    let departed_key = super::resource_grant::departed_key(did);
+    let mut batch = Batch::new();
+    match ks.get_raw(key.as_bytes()).await? {
+        Some(bytes) => {
+            if let DeleteWhen::Unchanged(expected) = when
+                && bytes.as_slice() != expected
+            {
+                return Ok(false);
+            }
+            let grants = if keep_grants {
+                decode(&bytes)
+                    .map(|e| e.resource_grants)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            batch.require_unchanged(key.clone(), bytes);
+            if !grants.is_empty() {
+                let kept_raw = ks.get_raw(departed_key.as_bytes()).await?;
+                let mut kept: Vec<super::resource_grant::ResourceGrant> = match &kept_raw {
+                    Some(raw) => serde_json::from_slice(raw)?,
+                    None => Vec::new(),
+                };
+                match kept_raw {
+                    Some(raw) => batch.require_unchanged(departed_key.clone(), raw),
+                    None => batch.require_absent(departed_key.clone()),
+                };
+                kept.extend(grants);
+                batch.insert(departed_key.clone(), &kept)?;
+            }
+            batch.remove(key.clone());
+        }
+        // The expected row went meanwhile: nothing of it is left to remove.
+        None if matches!(when, DeleteWhen::Unchanged(_)) => return Ok(false),
+        // Nothing to remove but a stale index row — and only while no entry
+        // has appeared, or this would strip a fresh entry's index.
+        None => {
+            batch.require_absent(key.clone());
+        }
+    }
+    if let Some((other, bytes)) = bound {
+        batch.require_unchanged(acl_key(other), bytes);
+    }
+    batch.remove(super::resource_grant::holder_key(did));
+    batch.remove(authority_key(did));
+    if ks.apply_batch(batch).await?.is_applied() {
+        crate::admin_events::notify_authority();
+        return Ok(true);
+    }
+    Ok(false)
+}
 
 /// Delete an ACL entry by DID. Idempotent — `Ok(())` whether the
 /// row existed or not.
@@ -443,48 +768,43 @@ const DELETE_ATTEMPTS: usize = 64;
 /// what was read. Written separately, a crash between them lost the departed
 /// grants or left them kept for an entry still in place, and a concurrent
 /// rewrite of the entry could have its grants dropped unrecorded.
+///
+/// Removes whatever entry is stored. A removal decided on the entry as it was
+/// read (its holder's coverage, an invitation's provisional entry) is
+/// [`delete_acl_entry_if_unchanged`].
 pub async fn delete_acl_entry(ks: &KeyspaceHandle, did: &str) -> Result<(), AppError> {
-    let key = acl_key(did);
-    let departed_key = super::resource_grant::departed_key(did);
     for _ in 0..DELETE_ATTEMPTS {
-        let mut batch = Batch::new();
-        match ks.get_raw(key.as_bytes()).await? {
-            Some(bytes) => {
-                let grants = decode(&bytes)
-                    .map(|e| e.resource_grants)
-                    .unwrap_or_default();
-                batch.require_unchanged(key.clone(), bytes);
-                if !grants.is_empty() {
-                    let kept_raw = ks.get_raw(departed_key.as_bytes()).await?;
-                    let mut kept: Vec<super::resource_grant::ResourceGrant> = match &kept_raw {
-                        Some(raw) => serde_json::from_slice(raw)?,
-                        None => Vec::new(),
-                    };
-                    match kept_raw {
-                        Some(raw) => batch.require_unchanged(departed_key.clone(), raw),
-                        None => batch.require_absent(departed_key.clone()),
-                    };
-                    kept.extend(grants);
-                    batch.insert(departed_key.clone(), &kept)?;
-                }
-                batch.remove(key.clone());
-            }
-            // Nothing to remove but a stale index row — and only while no entry
-            // has appeared, or this would strip a fresh entry's index.
-            None => {
-                batch.require_absent(key.clone());
-            }
-        }
-        batch.remove(super::resource_grant::holder_key(did));
-        batch.remove(authority_key(did));
-        if ks.apply_batch(batch).await?.is_applied() {
-            crate::admin_events::notify_authority();
+        if try_delete(ks, did, DeleteWhen::Any, None, true).await? {
             return Ok(());
         }
     }
     Err(AppError::Conflict(format!(
         "ACL entry for {did} kept changing while it was being deleted"
     )))
+}
+
+/// [`delete_acl_entry`], only while `did`'s row still holds exactly
+/// `expected` (and `bound`, when given, is unchanged too). `Ok(false)` when
+/// either changed or went meanwhile; nothing is deleted.
+pub async fn delete_acl_entry_if_unchanged(
+    ks: &KeyspaceHandle,
+    did: &str,
+    expected: &[u8],
+    bound: BoundRow<'_>,
+) -> Result<bool, AppError> {
+    try_delete(ks, did, DeleteWhen::Unchanged(expected), bound, true).await
+}
+
+/// Remove `did`'s row and its index rows only while it still holds exactly
+/// `expected`, keeping none of its resource grants aside: for the git
+/// namespace's own writer ([`crate::git_ns::store::put_rights`]), removing an
+/// `application` entry whose grants it has itself withdrawn.
+pub(crate) async fn drop_acl_entry_if_unchanged(
+    ks: &KeyspaceHandle,
+    did: &str,
+    expected: &[u8],
+) -> Result<bool, AppError> {
+    try_delete(ks, did, DeleteWhen::Unchanged(expected), None, false).await
 }
 
 /// Return every ACL entry in the keyspace. Unbounded — intended
@@ -610,6 +930,266 @@ mod tests {
             single_admin: None,
         }];
         e
+    }
+
+    /// Run `fut` to completion from inside a synchronous `apply`: another
+    /// writer landing between a read-modify-write's read and its write.
+    fn interleave<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(fut))
+    }
+
+    fn admin_entry(did: &str) -> VtcAclEntry {
+        let mut e = entry(did, VtcRole::Admin);
+        e.admin = AdminAuthority::community_admin();
+        e
+    }
+
+    /// Concurrent creations of one DID: exactly one lands, and the entry is
+    /// that writer's — never replaced by a later one that also found the DID
+    /// absent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_creates_keep_the_first_writer() {
+        let (ks, _dir) = temp_ks().await;
+        for round in 0..40 {
+            let did = format!("did:key:zCreated{round}");
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+            let mut tasks = Vec::new();
+            for i in 0..8 {
+                let (ks, barrier, did) = (ks.clone(), barrier.clone(), did.clone());
+                tasks.push(tokio::spawn(async move {
+                    let mut e = if i == 0 {
+                        admin_entry(&did)
+                    } else {
+                        entry(&did, VtcRole::Member)
+                    };
+                    e.label = Some(format!("writer {i}"));
+                    barrier.wait().await;
+                    let created = create_acl_entry_if_absent(&ks, &e, None).await.unwrap();
+                    (i, created)
+                }));
+            }
+            let mut winners = Vec::new();
+            for t in tasks {
+                let (i, created) = t.await.unwrap();
+                match created {
+                    Ok(()) => winners.push(i),
+                    Err(refused) => assert_eq!(refused, CreateRefused::Exists),
+                }
+            }
+            assert_eq!(winners.len(), 1, "exactly one creation lands: {winners:?}");
+            let stored = get_acl_entry(&ks, &did).await.unwrap().unwrap();
+            assert_eq!(
+                stored.label,
+                Some(format!("writer {}", winners[0])),
+                "the entry is the first writer's"
+            );
+            assert_eq!(
+                list_authority_entries(&ks)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.did == did),
+                winners[0] == 0,
+                "the authority index follows the entry that landed"
+            );
+        }
+    }
+
+    /// A creation racing an update of an existing entry never replaces it: the
+    /// creation is refused, and the update lands on the entry as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn a_create_racing_an_update_never_replaces_the_entry() {
+        let (ks, _dir) = temp_ks().await;
+        for round in 0..40 {
+            let did = format!("did:key:zRaced{round}");
+            store_acl_entry(&ks, &admin_entry(&did)).await.unwrap();
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let create = {
+                let (ks, barrier, did) = (ks.clone(), barrier.clone(), did.clone());
+                tokio::spawn(async move {
+                    let e = entry(&did, VtcRole::Member);
+                    barrier.wait().await;
+                    create_acl_entry_if_absent(&ks, &e, None).await.unwrap()
+                })
+            };
+            let update = {
+                let (ks, barrier, did) = (ks.clone(), barrier.clone(), did.clone());
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    modify_acl_entry(&ks, &did, |e| {
+                        e.label = Some("updated".into());
+                        Ok(())
+                    })
+                    .await
+                    .unwrap()
+                })
+            };
+            assert_eq!(create.await.unwrap(), Err(CreateRefused::Exists));
+            assert!(update.await.unwrap().is_some());
+            let stored = get_acl_entry(&ks, &did).await.unwrap().unwrap();
+            assert_eq!(stored.role, VtcRole::Admin, "the entry was not replaced");
+            assert_eq!(stored.admin, AdminAuthority::community_admin());
+            assert_eq!(stored.label.as_deref(), Some("updated"));
+        }
+    }
+
+    /// An administrator's narrowing that lands between a writer's read and its
+    /// write survives: the writer re-reads and re-applies only its own change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_narrowing_landing_mid_read_modify_write_survives() {
+        let (ks, _dir) = temp_ks().await;
+        let did = "did:key:zNarrowed";
+        store_acl_entry(&ks, &admin_entry(did)).await.unwrap();
+
+        let mut calls = 0;
+        let (written, ()) = modify_acl_entry(&ks, did, |e| {
+            calls += 1;
+            if calls == 1 {
+                // The narrowing lands after this writer's read.
+                interleave(async {
+                    let (mut narrowed, bytes) =
+                        get_acl_entry_with_bytes(&ks, did).await.unwrap().unwrap();
+                    narrowed.admin = AdminAuthority::none();
+                    assert!(
+                        replace_acl_entry_if_unchanged(&ks, bytes, &narrowed, None)
+                            .await
+                            .unwrap()
+                    );
+                });
+            }
+            e.label = Some("relabelled".into());
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(calls, 2, "the change was re-applied to the narrowed entry");
+        let stored = get_acl_entry(&ks, did).await.unwrap().unwrap();
+        assert_eq!(stored, written);
+        assert_eq!(
+            stored.admin,
+            AdminAuthority::none(),
+            "the narrowing is kept"
+        );
+        assert_eq!(stored.label.as_deref(), Some("relabelled"));
+        assert!(
+            !list_authority_entries(&ks)
+                .await
+                .unwrap()
+                .iter()
+                .any(|e| e.did == did),
+            "the authority index follows the narrowed entry"
+        );
+
+        // A write made from a read taken before the narrowing is refused, not
+        // applied over it.
+        let stale = admin_entry(did);
+        let stale_bytes = serde_json::to_vec(&stale).unwrap();
+        assert!(
+            !replace_acl_entry_if_unchanged(&ks, stale_bytes.clone(), &stale, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !delete_acl_entry_if_unchanged(&ks, did, &stale_bytes, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(get_acl_entry(&ks, did).await.unwrap().unwrap(), stored);
+    }
+
+    /// When every attempt loses the race, the write fails closed with a
+    /// conflict and writes nothing — never a blind overwrite.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exhausted_retries_are_a_conflict_and_write_nothing() {
+        let (ks, _dir) = temp_ks().await;
+        let did = "did:key:zContended";
+        store_acl_entry(&ks, &admin_entry(did)).await.unwrap();
+
+        let mut calls = 0;
+        let result = modify_acl_entry(&ks, did, |e| {
+            calls += 1;
+            let n = calls;
+            interleave(async {
+                let mut other = get_acl_entry(&ks, did).await.unwrap().unwrap();
+                other.label = Some(format!("other writer {n}"));
+                store_acl_entry(&ks, &other).await.unwrap();
+            });
+            e.admin = AdminAuthority::none();
+            Ok(())
+        })
+        .await;
+        assert!(matches!(result, Err(AppError::Conflict(_))), "{result:?}");
+        assert_eq!(calls, ACL_ENTRY_WRITE_ATTEMPTS);
+        let stored = get_acl_entry(&ks, did).await.unwrap().unwrap();
+        assert_eq!(
+            stored.admin,
+            AdminAuthority::community_admin(),
+            "nothing of the failed write is written"
+        );
+        assert_eq!(
+            stored.label,
+            Some(format!("other writer {ACL_ENTRY_WRITE_ATTEMPTS}"))
+        );
+
+        // The same for a create-or-update that keeps losing.
+        let mut calls = 0;
+        let result = upsert_acl_entry(&ks, did, AclWriteRetry::attempts(), |read| {
+            calls += 1;
+            let n = calls;
+            interleave(async {
+                let mut other = get_acl_entry(&ks, did).await.unwrap().unwrap();
+                other.label = Some(format!("upsert rival {n}"));
+                store_acl_entry(&ks, &other).await.unwrap();
+            });
+            let mut next = read.expect("present");
+            next.role = VtcRole::Member;
+            Ok((Some(next), ()))
+        })
+        .await;
+        assert!(matches!(result, Err(AppError::Conflict(_))), "{result:?}");
+        let stored = get_acl_entry(&ks, did).await.unwrap().unwrap();
+        assert_eq!(stored.role, VtcRole::Admin, "nothing of the failed write");
+    }
+
+    /// Concurrent read-modify-writes of one entry, each changing something of
+    /// its own, all land.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_modifications_keep_every_change() {
+        let (ks, _dir) = temp_ks().await;
+        let did = "did:key:zEveryChange";
+        store_acl_entry(&ks, &entry(did, VtcRole::Member))
+            .await
+            .unwrap();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(6));
+        let mut tasks = Vec::new();
+        for i in 0..6 {
+            let (ks, barrier) = (ks.clone(), barrier.clone());
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                modify_acl_entry(&ks, did, |e| {
+                    let mut label = e.label.clone().unwrap_or_default();
+                    label.push_str(&format!("[{i}]"));
+                    e.label = Some(label);
+                    Ok(())
+                })
+                .await
+                .unwrap()
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let label = get_acl_entry(&ks, did)
+            .await
+            .unwrap()
+            .unwrap()
+            .label
+            .unwrap();
+        for i in 0..6 {
+            assert!(label.contains(&format!("[{i}]")), "{label}");
+        }
     }
 
     /// An entry and its holder index (and, on removal, its kept grants) are

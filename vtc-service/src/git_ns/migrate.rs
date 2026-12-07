@@ -96,35 +96,52 @@ pub async fn migrate_rights(state: &AppState, how: &str) -> Result<RightsMigrati
                 continue;
             };
             let grant = store::grant_of(row, q);
-            let entry = crate::acl::get_acl_entry(&state.acl_ks, &row.subject).await?;
-            let mut entry = match entry {
-                Some(e) if !(e.is_application() && row.right.is_elevated()) => e,
-                Some(_) | None if row.right.is_elevated() => {
+            // Decided and written on the entry as stored when the write
+            // lands — created only while the subject has none — so an entry
+            // written or changed meanwhile is neither replaced nor undone.
+            let (_, fate) = crate::acl::upsert_acl_entry(
+                &state.acl_ks,
+                &row.subject,
+                crate::acl::AclWriteRetry::attempts(),
+                |stored| {
+                    let (mut entry, application) = match stored {
+                        Some(e) if !(e.is_application() && row.right.is_elevated()) => (e, false),
+                        Some(_) | None if row.right.is_elevated() => {
+                            return Ok((None, None));
+                        }
+                        _ => {
+                            let mut e = crate::acl::VtcAclEntry::new(
+                                row.subject.clone(),
+                                crate::acl::VtcRole::Application,
+                                crate::acl::AdminAuthority::none(),
+                                row.granted_by.clone(),
+                            );
+                            e.label = Some("holds git rights without membership".into());
+                            (e, true)
+                        }
+                    };
+                    let migrated = !holds(&entry.resource_grants, &grant);
+                    if migrated {
+                        entry.resource_grants.push(grant.clone());
+                    }
+                    Ok((Some(entry), Some((application, migrated))))
+                },
+            )
+            .await?;
+            match fate {
+                None => {
                     out.unmappable.push(format!(
                         "{} → {} (no member entry)",
                         grant.display(),
                         row.subject
                     ));
                     unmapped.rows.push(row.clone());
-                    continue;
                 }
-                _ => {
-                    out.applications += 1;
-                    let mut e = crate::acl::VtcAclEntry::new(
-                        row.subject.clone(),
-                        crate::acl::VtcRole::Application,
-                        crate::acl::AdminAuthority::none(),
-                        row.granted_by.clone(),
-                    );
-                    e.label = Some("holds git rights without membership".into());
-                    e
+                Some((application, migrated)) => {
+                    out.applications += u32::from(application);
+                    out.migrated += u32::from(migrated);
                 }
-            };
-            if !holds(&entry.resource_grants, &grant) {
-                entry.resource_grants.push(grant);
-                out.migrated += 1;
             }
-            crate::acl::store_acl_entry(&state.acl_ks, &entry).await?;
         }
         if !unmapped.rows.is_empty() {
             move_unmapped(state, &key, rest, &unmapped).await?;

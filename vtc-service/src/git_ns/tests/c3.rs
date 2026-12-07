@@ -117,6 +117,83 @@ async fn vti_vtc_020_a_grant_is_a_qualified_capability_on_the_holders_entry() {
     assert_eq!(after.resource_grants, carol.resource_grants);
 }
 
+/// An ACL write is committed only onto the entry it was planned and checked
+/// on: a change landing between the plan and the commit (another
+/// administrator's narrowing) refuses the commit, which writes nothing; and a
+/// creation planned on an absent entry never replaces one created meanwhile.
+#[tokio::test]
+async fn a_commit_never_overwrites_a_change_made_since_its_plan() {
+    let f = fixture().await;
+    let carol = entry(&f, &f.carol.did).await.unwrap();
+    let mut rewritten = carol.clone();
+    rewritten.label = Some("renamed".into());
+    let planned = crate::acl::ops::plan_write(
+        &f.vtc.state,
+        &f.admin.did,
+        rewritten,
+        Some(carol.clone()),
+        crate::acl::ops::PlanEvent::Updated,
+        None,
+    )
+    .await
+    .map_err(|_| ())
+    .expect("a label change plans");
+    // Another writer narrows the entry before the commit lands.
+    let mut narrowed = carol.clone();
+    narrowed.expires_at = Some(crate::auth::session::now_epoch() + 3600);
+    crate::acl::store_acl_entry(&f.vtc.state.acl_ks, &narrowed)
+        .await
+        .unwrap();
+    let refused = crate::acl::ops::commit_grant(&f.vtc.state, &f.admin.did, planned).await;
+    assert!(
+        matches!(refused, Err(vti_common::error::AppError::Conflict(_))),
+        "{:?}",
+        refused.map(|(_, e)| e)
+    );
+    let after = entry(&f, &f.carol.did).await.unwrap();
+    assert_eq!(after, narrowed, "the narrowing stands; nothing was written");
+
+    // A creation, planned while the DID had no entry.
+    let did = "did:key:z6MkCreatedMeanwhile";
+    let planned = crate::acl::ops::plan_write(
+        &f.vtc.state,
+        &f.admin.did,
+        VtcAclEntry::new(
+            did,
+            VtcRole::Member,
+            crate::acl::AdminAuthority::none(),
+            &f.admin.did,
+        ),
+        None,
+        crate::acl::ops::PlanEvent::Granted,
+        None,
+    )
+    .await
+    .map_err(|_| ())
+    .expect("a member entry plans");
+    let mut first = VtcAclEntry::new(
+        did,
+        VtcRole::Member,
+        crate::acl::AdminAuthority::none(),
+        &f.admin.did,
+    );
+    first.label = Some("created meanwhile".into());
+    crate::acl::create_acl_entry_if_absent(&f.vtc.state.acl_ks, &first, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let refused = crate::acl::ops::commit_grant(&f.vtc.state, &f.admin.did, planned).await;
+    assert!(matches!(
+        refused,
+        Err(vti_common::error::AppError::Conflict(_))
+    ));
+    assert_eq!(
+        entry(&f, did).await.unwrap().label.as_deref(),
+        Some("created meanwhile"),
+        "the entry created first is kept"
+    );
+}
+
 /// VTI-ACL-037: a grant confers nothing without a live entry — so a
 /// non-member granted a non-elevated right gets an `application` entry, which
 /// is never a membership, and loses it with its last grant.
