@@ -1,11 +1,12 @@
 # Data rooms: limits on what an agent's read credential reaches
 
-Status: **proposal** (2026-12-07). Nothing here is built or specified beyond
-what §1 describes as existing. It is the VTI half of a layered design whose
+Status: **proposal for review, not a plan** (2026-12-07). Nothing here is built
+or specified beyond what §1 describes as existing. It is the VTI half of a layered design whose
 client half is a proposal to Keyring's agent-connect plan (layered room read
 access for agents), which holds the client detail: Keyring's screens, the
 plugin's enforcement and the consent model. This note is meant to be read on its
-own. Any change to a task or a credential below goes to the specification first.
+own. Any change to a task or a credential below goes to its specification first
+(§7, *Where each change is specified*).
 The Keyring proposal calls this note's layers 1, 2 and 3 its VTA layers (a), (b)
 and (c), and cites the decisions in §8 as "VTI note D1" to "D5".
 
@@ -47,7 +48,8 @@ why a host cannot hold them cheaply.
 
 ## 1. How an agent reads a room today
 
-Verified against `main` at `ca2cff429` (2026-12-06).
+Verified against `main` at `ca2cff429` (2026-12-06), and re-checked at
+`7cb3300e4`, which changes none of the files cited here.
 
 **Minting** (`vta-service/src/trust_tasks/room_keys.rs`,
 `vta-service/src/operations/room_oracle.rs`):
@@ -55,8 +57,8 @@ Verified against `main` at `ca2cff429` (2026-12-06).
 - Request `{ roomId, action, ext? }`; the schema is closed
   (`additionalProperties: false`), so the generated type rejects an unknown
   member with `malformedRequest`. `ext` is the framework's reverse-DNS extension
-  object; the handler reads only `roomId` and `action`, so anything under `ext`
-  is accepted and ignored.
+  object (each key a reverse-DNS namespace); the handler reads only `roomId` and
+  `action`, so anything under `ext` is accepted and ignored.
 - Gates in order: the `roomPresent` capability; the entry's room list
   (`require_room_in_scope`, `operations/room_member.rs`); a persona the caller
   may act as that holds the room's VAC and VMC; and attenuation, which refuses
@@ -71,9 +73,15 @@ Verified against `main` at `ca2cff429` (2026-12-06).
 
 **Which rooms.** Since vta-service 0.93.0 (#2993) an entry may carry
 `ext["org.openvtc.rooms"]` on `acl/grant/0.3` / `acl/update/0.3`: absent is
-every room, an array is only those rooms, an empty array is none. The VTA reads
-the stored entry on every call, so a change binds the agent's next request
-(`docs/02-vta/data-rooms.md`, *Rooms: which rooms an agent may present in*).
+every room, an array is only those rooms, an empty array is none. It is a VTI
+extension member, read by `rooms_from_ext` (`vta-sdk`, `acl_management::entry`),
+which accepts only an array of room ids or `null` and refuses anything else as
+`malformedRequest`; it is stored as `AclEntry::presentation_rooms`
+(`vti-common`). The VTA reads the stored entry on every call, so a change binds
+the agent's next request. The same list gates `rooms/keys/act`,
+`rooms/keys/seal` with `signAsPrincipal` and every member task acting as a
+persona, not only `present` (`docs/02-vta/data-rooms.md`, *Rooms: which rooms
+an agent may present in*).
 
 **Reading** (`vti-rooms-host/src/records.rs`, `vti-rooms/src/authz.rs`): the
 host verifies the chain, binds the leaf to the presenter and checks the room's
@@ -144,8 +152,8 @@ messages is never labelled as enforced.
    client to limit an agent to the rooms the owner offered it, and that a client
    should set it on every offer and withdrawal (§5.1, D1).
 2. Accept, in principle, a per-room end time on that list, with the leaf's
-   `validUntil` capped by it, announced by the ACL task version that reads it
-   in `trust-task-discovery` (§5.2, D3).
+   `validUntil` capped by it, announced by the ACL task versions that read it
+   in `trust-task-discovery`, or by the lighter path in §5.2 (§5.2, D3).
 3. Choose where the client's description of a grant travels on `present`
    (`ext` member now, a first-class member in a later version, §5.3, D2).
 4. Say whether a host-enforced record floor (§5.4) is worth taking to the
@@ -192,22 +200,40 @@ Let each room in the entry's list optionally carry an end time:
 At `present` (every version, since it is the entry's limit, not the request's):
 
 - After `until`, the room is out of scope: `permissionDenied`, the same as a
-  room not listed.
-- Before it, the leaf's `validUntil` is `min(now + 4 h, until)`. Hosts already
-  refuse an expired chain, so the end time binds the read itself, not just the
-  next mint, and holds while the owner's phone is offline.
-- The audit row records the end time applied.
+  room not listed. Because the check is the existing room-list check
+  (`AclEntry::may_present_in`, behind `require_room_in_scope`), the end time
+  also ends everything else that list gates for that room (§1), which is the
+  plain reading of "offered until".
+- Before it, the leaf's `validUntil` is `min(now + 4 h, until)`, applied where
+  `present_as` (`operations/room_oracle.rs`) computes the leaf's expiry today.
+  `PRESENTATION_LIFETIME` stays the ceiling. Hosts already refuse an expired
+  chain, so the end time binds the read itself, not just the next mint, and
+  holds while the owner's phone is offline.
+- The audit row records the end time applied (in its detail, which
+  `rooms.keys.present` leaves empty today).
+- The subset rule extends to end times: a granter whose own entry ends a room
+  at a time cannot write a later or absent end time for that room on another
+  entry (VTI-ACL-053, as for the room list itself).
+- Stored rows written before the change read as "no end time"
+  (`#[serde(default)]`, as `purposes` was added to `AclEntry`), so no store
+  migration is needed.
 
 Why this is the smallest useful change: it touches one entry member, one
 comparison and one `min`, needs no credential or host change, and turns the
 owner's most visible promise ("until 14 Dec") into a bound. Layer 3 (§5.4), if
 built, adds an optional `notBefore` to the same per-room object.
 
-**Assumption:** extending the array to allow objects needs a new version of the
-ACL tasks' `ext` reading rather than a silent reinterpretation, because an older
-VTA would refuse or misread an object. Fallback, same tier: a sibling member
-(`ext["org.openvtc.roomsUntil"]`, a map of room to end time) that an older VTA
-ignores; then Keyring must check the VTA's version before relying on it (§6).
+**Assumption:** objects in the array are announced by new versions of the ACL
+tasks that carry the list (`acl/grant`, `acl/update`, `acl/show`, `acl/list`),
+so a client can see support in `trust-task-discovery` before writing one.
+Investigated: an older VTA does not misread an object, it refuses it
+(`rooms_from_ext` takes only strings, `malformedRequest`), so writing one early
+fails closed with nothing stored. That makes a lighter path possible if the
+maintainers prefer it: the same 0.3 versions, newer VTAs accepting objects, and
+a client treating the refusal as "not supported". Fallback, same tier: a
+sibling member (`ext["org.openvtc.roomsUntil"]`, a map of room to end time);
+an older VTA does not read it, so Keyring must check the VTA's version before
+relying on it (§6).
 
 ### 5.3 The client's description of the grant on `present`
 
@@ -300,8 +326,10 @@ nothing older.
 - **How it travels:** a credential member, with a chain rule like purposes: a
   link stating none takes its parent's; a link may raise the floor but never
   lower it. That needs the credential specification to define the member (as
-  `trustoverip/dtgwg-cred-spec#84` did for purposes), the library to apply the
-  rule, the VTA to write it into the leaf (from the entry, an optional
+  `trustoverip/dtgwg-cred-spec#84` did for purposes), the chain rule stated
+  beside *Purposes along a chain* in a new `rooms/owner/issue-authority`
+  version, the library (`dtg-credentials`) and the DTG verifier
+  (`vti-rooms-dtg`) to apply the rule, the VTA to write it into the leaf (from the entry, an optional
   per-room `notBefore` beside §5.2's `until` that the client writes from the
   grant, or from the request, §5.3, whichever is later), and the hosts to
   enforce it. The entry's floor is what holds whether or not the agent sends
@@ -321,10 +349,12 @@ client says "held by the host" only where it is.
 ### 5.5 Optional: a room-level ceiling at the host
 
 The client half sets a room-level ceiling ("Not allowed" / "See mentions only"
-/ "May read recent messages", §3) on the room record that clients honour: a new
-member `agentReads` (`"recentPosts"` for "May read recent messages", anything
-else "See mentions only"), with "Not allowed" kept as the existing
-`agents: "notAllowed"` on the same record.
+/ "May read recent messages", §3) on the community's room record, as members
+that Keyring writes and reads and VTI does not define: a new member
+`agentReads` (`"recentPosts"` for "May read recent messages", anything else
+"See mentions only"), with "Not allowed" kept as Keyring's existing
+`agents: "notAllowed"` on the same record. Whether VTI should define an
+`agents` room setting is a separate question already put to VTI by Keyring.
 A host could enforce "not allowed" for agent readers by refusing a `read` chain
 whose leaf subject is not the member it descends from
 (`VerifiedChain.subject != member`). Listed for completeness; not part of this
@@ -367,10 +397,27 @@ definition of "agent reader" that does not catch a member's own second device.
    Keyring writes per-room floors, and clients show "held by the host", where a
    host serves it.
 
+**Where each change is specified.** The room list and its end time are a VTI
+extension member, so §5.2 is documented in `docs/02-vta/data-rooms.md` and, if
+the maintainers want it normative, as a VTI-ACL requirement in the VTI
+specification; new ACL task versions, if chosen, are specified in
+dtgwg-trust-tasks-tf and pinned in `vti-specs-core`. `rooms/keys/present/0.3`
+(§5.3) and any new `rooms/records/get`/`list` versions (§5.4) land in
+dtgwg-trust-tasks-tf first and are pinned in `vti-specs-rooms`; each new served
+version is classified in `vta_sdk::retry_safety` and covered by the
+`spec_pin_census` tests. The floor's credential member (§5.4) goes to
+dtgwg-cred-spec.
+
 **Tests (VTI side):**
 
 - Entry with room A only: `present` for B is `permissionDenied`; for A it mints
-  (exists for #2993; add a case with an end time).
+  (exists for #2993 as `an_entrys_room_scope_limits_where_it_presents` in
+  `vta-service/src/trust_tasks/room_act.rs`; add a case with an end time,
+  beside `may_present_in`'s unit test in `vti-common/src/acl/mod.rs` and the
+  `ext` round trip in `vta-service/tests/it/trust_task_admin.rs`).
+- A granter whose entry ends room A at T cannot write a later or absent end
+  time for A (VTI-ACL-053); an object in the room list sent to a VTA without
+  the change is `malformedRequest` and stores nothing.
 - End time 30 minutes away: the leaf's `validUntil` equals it; after it,
   `present` is refused and a host refuses the earlier leaf once it expires.
 - An entry without end times mints exactly the 4-hour leaf it does today
@@ -390,8 +437,8 @@ definition of "agent reader" that does not catch a member's own second device.
 | Piece | Size |
 |---|---|
 | §5.1 | none (documentation of the intended use) |
-| §5.2 entry end time, leaf cap, audit, `pnm acl rooms --until` | S, about 2-3 days with tests and spec text |
-| §5.3 `present/0.3` with `readGrant` | S, about 1-2 days, plus the spec bundle |
+| §5.2 entry end time, leaf cap, subset rule, audit, `pnm acl rooms --until` | S, about 2-4 days with tests and docs (#2993, of similar reach, touched 14 files); more if new ACL task versions are cut |
+| §5.3 `present/0.3` with `readGrant` | S, about 1-2 days, plus the dtgwg-trust-tasks-tf change and pin |
 | §5.4 floor: credential member, library rule, VTA mint, both hosts | M-L, about 1-2 weeks, gated on the credential specification |
 | §5.5 host-side ceiling | M, not proposed now |
 
@@ -421,8 +468,9 @@ withdrawal.
 
 - Pros: small; makes the owner's end time hold even with the phone offline; no
   host or credential change.
-- Cons: a shape change on the ACL tasks' `ext` (needs a version or a sibling
-  member); one more thing an entry can say.
+- Cons: a shape change on the ACL tasks' `ext` (new task versions, or the
+  lighter path in §5.2, which an older VTA refuses cleanly); one more thing an
+  entry can say, and the subset rule (VTI-ACL-053) has to cover it.
 
 **D4. Take a record floor (§5.4) to the credential specification?**
 Recommendation: **yes, after D3, following the purposes path**; no
@@ -493,14 +541,15 @@ end time passes:
 | Where | Assumption | Fallback |
 |---|---|---|
 | §5.1 | Keyring may amend the agent's entry's room list | the owner runs `pnm acl rooms` |
-| §5.2 | Objects in the room list need a new ACL `ext` reading | a sibling `roomsUntil` member, version-checked by the client |
+| §5.2 | Objects in the room list are announced by new ACL task versions (an older VTA refuses them; investigated) | the same versions, refusal read as "not supported"; or a sibling `roomsUntil` member, version-checked by the client |
 | §5.3 | The maintainers choose the namespace before Keyring uses it | a Keyring-owned namespace the VTA ignores |
 | §5.3 | The grant is signed as the grantor persona (the Keyring proposal's assumption) | signed by the administrator key that created the agent's entry |
 | §5.4 | An older host ignores an unknown credential member | the plugin's own floor; "held by the host" shown only where announced |
 
 Investigated in code, not assumed: the `present/0.2` request and response
 shapes and closed schema; what the leaf contains and its lifetime; the room
-list (#2993) and where it is checked; that the host, not the VTA, serves and
+list (#2993), where it is checked, how an older VTA treats an object in it,
+and the subset rule; that the host, not the VTA, serves and
 checks reads; which record fields a floor can use; and how purposes travel
 from credential to host. Not investigated here: the Keyring and plugin code,
 which the Keyring proposal covers.
