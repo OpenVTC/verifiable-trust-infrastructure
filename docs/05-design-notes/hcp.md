@@ -1466,10 +1466,14 @@ purge declared. No bare keyspace literals.
 | `hcp_audit_index` | The HCP read index over the `hcp.*` audit rows (§7) | Excluded: rebuilt from the audit chain after a restore |
 | `hcp_transfers` | Chunked export and import transfers (§6): bundle records, chunk plans and each transfer's binding (owner, the opening token's expiry, the import options, the entry ids its bytes name); the bytes themselves in `<data_dir>/hcp-transfers`. Swept by `operations::hcp::sweep_loop` with the backup family's sweeper | Excluded: a staged export is a copy of the whole context, and a transfer outlives no restart of its authority |
 
-HCP is one instance per VTA and its records carry no context id, so a context
-deletion leaves every HCP keyspace as it is; its rows name client VIDs, never a
-DID the VTA holds keys for, so a DID deletion does too (both `Unrelated` in
-`vta-keyspaces`). The `subject.id` and disclosure-`ref` keys are instance
+HCP is one instance per VTA and the keyspaces above carry no context id, so a
+context deletion leaves each of them as it is (`Unrelated` in `vta-keyspaces`).
+The entries themselves live in the one store's context source, so deleting a
+context that holds any (a source of the setting in effect, or one with any
+sidecar head) is refused `permissionDenied` unless the caller is a key on the
+Management Client list in effect (#3127; [hcp-memory-one-store.md](hcp-memory-one-store.md)
+§6). The rows name client VIDs, never a DID the VTA holds keys for, so a DID
+deletion leaves them as they are too (`Unrelated`). The `subject.id` and disclosure-`ref` keys are instance
 secrets derived from the seed at a fixed node in the reserved `m/26'/10'`
 subtree (`vta_keys::custody::derive_instance_secret`, custody rule 8), so they
 need no stored secret and survive a restore.
@@ -1550,7 +1554,7 @@ Three registers hold them:
 | The client is registered at the person's first approval, and a request from an unregistered `issuer` is held, not refused | `hcp/grants/request` 0.1, Authorization (MUST refuse); HCP 6.1.7 leaves when to the profile | The VTA's divergence from the suite; question 52 (N9), which records it as the demo's |
 | A custom directive action URI for "answers other people", on a Keyring-controlled domain | HCP 6.4, A.3 | Question 51 (N8) |
 | A demo-only pairing (QR and number) | Keyring's agent-connect pairing | The Keyring companion plan; merged in V1 |
-| A backup taken before a hard delete still holds the entry. Restoring it does not bring the entry back: the delete leaves an `erased:<entryId>` marker beside the entries (id only), a restore carries every marker id across its wipe in `bootstrap` and erases each restored entry again before the store is read (`operations::hcp::{carry_erased_across_restore, erase_entries_after_restore}`). The backup file itself, held elsewhere, still holds the content until it is destroyed: the VTA does not encrypt entries under per-entry keys, so it cannot reach copies outside its store | HCP 5.4.2 (every copy, backups included) | Appendix F (to file): only copies outside the VTA's store remain |
+| A backup taken before a hard delete still holds the entry. Restoring it does not bring the entry back: the delete leaves an `erased:<entryId>` marker beside the entries (id only), a restore carries every marker id across its wipe in `bootstrap` and erases each restored entry again before the store is read (`operations::hcp::{carry_erased_across_restore, erase_entries_after_restore}`). The backup file itself, held elsewhere, still holds the content until it is destroyed: the VTA does not encrypt entries under per-entry keys, so it cannot reach copies outside its store | HCP 5.4.2 (every copy, backups included) | Not Appendix F: a departure from HCP, not from a VTI requirement (VTI-HCP-067 of dtgwg-vti-spec #183 holds only that a restore cannot undo a hard delete, which the VTA meets). Only copies outside the VTA's store remain |
 | A redelivery inside the acceptance window of a document answered before a hard delete is absorbed with no body: the delete strips every stored `hcp/*` response that names the entry, and every stored `hcp/entries/query` response (which names entries only by a grant-scoped `ref`), from the duplicate-execution record (`trust_tasks::hcp::forget_disclosures_of`). This includes `hcp/export`, whose *Repeated requests* section otherwise answers a redelivery with the original response: erasure wins over it | HCP 5.4.2 against hcp/export/0.1 *Repeated requests* | Raise with the suite: a hard delete should release a provider from answering a redelivery with a response that carried the erased entry |
 
 Editor questions raised by this work. Each is now in the suite's
