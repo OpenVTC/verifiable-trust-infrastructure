@@ -35,7 +35,7 @@ useful alone:
 
 | Layer | Limit | Enforced by | VTI change |
 |---|---|---|---|
-| 1 | Which rooms | VTA, at `present` | **None**: the ACL entry's room list exists (#2993). Keyring starts setting it |
+| 1 | Which rooms | VTA, at `present` | **None**: the ACL entry's room list exists (#2993); Keyring writes it on every offer and withdrawal |
 | 2 | Until when | VTA, at `present`, and the host through the leaf's `validUntil` | **Small**: a per-room end time on the entry's room list; the leaf never outlives it |
 | 3 | Nothing older than the notice | Host, on `list` and `get` | **Larger, optional**: a record floor stated in the credential, like purposes (VTI-ACL-110) |
 
@@ -66,8 +66,7 @@ Verified against `main` at `ca2cff429` (2026-12-06), and re-checked at
 - The leaf: issued by the persona under `IssuerScope::Directed`, subject = the
   DID the transport authenticated (never a payload value), actions =
   `[action]`, `validFrom` = now, `validUntil` = now + `PRESENTATION_LIFETIME`
-  (4 hours, a constant). It states no purposes of its own and nothing about
-  which records it reaches.
+  (4 hours, a constant). It states nothing about which records it reaches.
 - Audited as `rooms.keys.present`, with the room as resource and the agent as
   actor.
 
