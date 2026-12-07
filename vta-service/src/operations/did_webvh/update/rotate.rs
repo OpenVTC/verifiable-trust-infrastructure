@@ -76,9 +76,7 @@ use super::orchestrator::{Commit, OnCommit, update_did_webvh_tracked};
 use super::state::{find_record_by_scid, state_from_jsonl};
 use crate::auth::AuthClaims;
 use crate::error::AppError;
-use crate::keys::derivation::Bip32Extension;
-use crate::keys::seeds::{get_active_seed_id, load_seed_bytes};
-use crate::keys::{encode_public_multibase, store_key};
+use crate::keys::store_key;
 use crate::operations::did_webvh::concurrency::DID_UPDATE_LOCKS;
 use crate::store::KeyspaceHandle;
 use crate::webvh_store;
@@ -163,14 +161,10 @@ pub async fn rotate_did_webvh_keys(
 
     // 3. Replace the key of every method, wherever it is declared.
     let mut new_doc = current_doc.clone();
-    let seed_id = get_active_seed_id(deps.keys_ks).await.map_err(|e| {
+    let engine = deps.key_engine;
+    let seed_id = engine.active_seed_id(deps.keys_ks).await.map_err(|e| {
         UpdateDidWebvhError::Persistence(format!("could not load active seed id: {e}"))
     })?;
-    let seed = load_seed_bytes(deps.keys_ks, deps.seed_store, Some(seed_id))
-        .await
-        .map_err(|e| UpdateDidWebvhError::Persistence(format!("could not load seed: {e}")))?;
-    let root = vti_common::slip10::ExtendedSigningKey::from_seed(&seed)
-        .map_err(|e| UpdateDidWebvhError::Persistence(format!("BIP-32 root derivation: {e}")))?;
 
     let mut rotated: Vec<Rotated> = Vec::new();
     {
@@ -200,7 +194,8 @@ pub async fn rotate_did_webvh_keys(
         for (i, vm) in methods.into_iter().enumerate() {
             let Some(entry) = rotate_one(
                 deps.keys_ks,
-                &root,
+                engine,
+                seed_id,
                 &context.base_path,
                 &record.did,
                 &record.context_id,
@@ -253,7 +248,11 @@ pub async fn rotate_did_webvh_keys(
     //    to read anything sent to it after the rotation published.
     let own_identity = if vta_did == Some(record.did.as_str()) {
         match identity_secrets {
-            Some(resolver) => Some((resolver.clone(), own_identity_secrets(&root, &rotated))),
+            Some(resolver) => Some((
+                resolver.clone(),
+                own_identity_secrets(deps.keys_ks, engine, seed_id, &context.base_path, &rotated)
+                    .await,
+            )),
             None => {
                 tracing::warn!(
                     did = %record.did,
@@ -375,17 +374,27 @@ pub async fn rotate_did_webvh_keys(
 /// retiring key usable for decryption (VTI-KEY-122's overlap) needs the new
 /// key-agreement key under a new method id, which the VTA's and VTC's fixed
 /// `#key-1` addressing does not yet allow.
-fn own_identity_secrets(
-    root: &vti_common::slip10::ExtendedSigningKey,
+async fn own_identity_secrets(
+    keys_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    seed_id: u32,
+    base_path: &str,
     rotated: &[Rotated],
 ) -> Vec<Secret> {
     let mut secrets = Vec::new();
     for r in rotated {
         let secret = match r.key_type {
-            KeyType::Ed25519 => root.derive_ed25519(&r.path),
-            KeyType::X25519 => root.derive_x25519(&r.path),
-            KeyType::MlDsa44 => root.derive_ml_dsa_44(&r.path),
-            KeyType::MlDsa65 => root.derive_ml_dsa_65(&r.path),
+            KeyType::Ed25519 | KeyType::X25519 | KeyType::MlDsa44 | KeyType::MlDsa65 => {
+                crate::keys::custody::derive_secret_in_base(
+                    keys_ks,
+                    engine,
+                    Some(seed_id),
+                    base_path,
+                    &r.path,
+                    &r.key_type,
+                )
+                .await
+            }
             _ => {
                 tracing::warn!(
                     vm_id = %r.vm_id,
@@ -687,7 +696,8 @@ fn new_record(
 ///   stale record would otherwise decide the replacement's algorithm.
 async fn rotate_one(
     keys_ks: &KeyspaceHandle,
-    root: &vti_common::slip10::ExtendedSigningKey,
+    engine: &crate::keys::engine::KeyEngine,
+    seed_id: u32,
     base_path: &str,
     did: &str,
     context_id: &str,
@@ -773,7 +783,13 @@ async fn rotate_one(
     let path = crate::keys::paths::allocate_path(keys_ks, base_path)
         .await
         .map_err(|e| UpdateDidWebvhError::Persistence(format!("allocate_path: {e}")))?;
-    let public_key = derive_public(root, &key_type, &path)?;
+    let public_key = engine
+        .public_key_at(keys_ks, seed_id, &path, &key_type)
+        .await
+        .map_err(|e| match e {
+            crate::error::AppError::Validation(m) => UpdateDidWebvhError::InvalidDocument(m),
+            e => UpdateDidWebvhError::Persistence(format!("derive {key_type:?} at `{path}`: {e}")),
+        })?;
     obj.insert(
         "publicKeyMultibase".into(),
         Value::String(public_key.clone()),
@@ -786,38 +802,4 @@ async fn rotate_one(
         public_key,
         previous: Some(previous),
     }))
-}
-
-/// The public key at `path` for `key_type`, multicodec-prefixed multibase — the
-/// same derivation key custody performs when the key is later used, so what is
-/// published is what signs and decrypts.
-fn derive_public(
-    root: &vti_common::slip10::ExtendedSigningKey,
-    key_type: &KeyType,
-    path: &str,
-) -> Result<String, UpdateDidWebvhError> {
-    let err = |e: crate::error::AppError| {
-        UpdateDidWebvhError::Persistence(format!("derive {key_type:?} at `{path}`: {e}"))
-    };
-    let secret = match key_type {
-        KeyType::Ed25519 => root.derive_ed25519(path).map_err(err)?,
-        KeyType::X25519 => root.derive_x25519(path).map_err(err)?,
-        KeyType::MlDsa44 => root.derive_ml_dsa_44(path).map_err(err)?,
-        KeyType::MlDsa65 => root.derive_ml_dsa_65(path).map_err(err)?,
-        KeyType::P256 => {
-            use p256::elliptic_curve::sec1::ToSec1Point;
-            let secret = root.derive_p256(path).map_err(err)?;
-            let point = secret.secret_key.public_key().to_sec1_point(true);
-            return Ok(encode_public_multibase(&KeyType::P256, point.as_bytes()));
-        }
-        #[allow(unreachable_patterns)]
-        other => {
-            return Err(UpdateDidWebvhError::InvalidDocument(format!(
-                "rotation cannot mint a {other:?} key"
-            )));
-        }
-    };
-    secret
-        .get_public_keymultibase()
-        .map_err(|e| UpdateDidWebvhError::Persistence(format!("public key encoding: {e}")))
 }

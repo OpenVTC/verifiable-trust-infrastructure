@@ -156,7 +156,7 @@ pub async fn disable_webauthn(
         deps.contexts_ks,
         deps.webvh_ks,
         deps.audit,
-        deps.seed_store,
+        deps.key_engine,
         deps.did_resolver,
         deps.didcomm_bridge,
         auth,

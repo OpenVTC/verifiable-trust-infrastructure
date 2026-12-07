@@ -11,14 +11,11 @@
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use chrono::Utc;
 use didwebvh_rs::multibase_type::Multibase;
-use vti_common::slip10::{DerivationPath, ExtendedSigningKey};
 
 use super::errors::UpdateDidWebvhError;
 use super::legacy::{legacy_lookup_by_public_key, legacy_lookup_pre_rotation_by_hash};
 use super::options::DerivedWebvhKey;
 use crate::keys::paths::{allocate_paths, path_at, peek_path_counter, peek_paths};
-use crate::keys::seed_store::SeedStore;
-use crate::keys::seeds::{get_active_seed_id, load_seed_bytes};
 use crate::operations::did_webvh::webvh_keys::{self, WebvhKeyHandle, WebvhKeyRole};
 use crate::store::KeyspaceHandle;
 
@@ -39,7 +36,7 @@ use crate::store::KeyspaceHandle;
 /// keys the approver saw are *probably* the keys that execute" into a guarantee.
 pub(in crate::operations::did_webvh) async fn derive_webvh_keys_block(
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
     base_path: &str,
     count: u32,
     expected_start: Option<u32>,
@@ -50,7 +47,7 @@ pub(in crate::operations::did_webvh) async fn derive_webvh_keys_block(
     let paths = allocate_paths(keys_ks, base_path, count, expected_start)
         .await
         .map_err(|e| UpdateDidWebvhError::Persistence(format!("allocate_paths: {e}")))?;
-    derive_webvh_keys_at(keys_ks, seed_store, &paths).await
+    derive_webvh_keys_at(keys_ks, engine, &paths).await
 }
 
 /// Predict the keys [`derive_webvh_keys_block`] would produce, **without** allocating.
@@ -67,7 +64,7 @@ pub(in crate::operations::did_webvh) async fn derive_webvh_keys_block(
 /// re-check it before committing.
 pub(in crate::operations::did_webvh) async fn peek_webvh_keys(
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
     base_path: &str,
     count: u32,
 ) -> Result<Vec<DerivedWebvhKey>, UpdateDidWebvhError> {
@@ -77,7 +74,7 @@ pub(in crate::operations::did_webvh) async fn peek_webvh_keys(
     let paths = peek_paths(keys_ks, base_path, count)
         .await
         .map_err(|e| UpdateDidWebvhError::Persistence(format!("peek_paths: {e}")))?;
-    derive_webvh_keys_at(keys_ks, seed_store, &paths).await
+    derive_webvh_keys_at(keys_ks, engine, &paths).await
 }
 
 /// The derivation itself: seed → BIP-32 root → one key per path. Shared by the
@@ -85,33 +82,21 @@ pub(in crate::operations::did_webvh) async fn peek_webvh_keys(
 /// predicts cannot drift apart. Pure with respect to the keyspace.
 async fn derive_webvh_keys_at(
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
     paths: &[String],
 ) -> Result<Vec<DerivedWebvhKey>, UpdateDidWebvhError> {
-    let seed_id = get_active_seed_id(keys_ks).await.map_err(|e| {
+    let seed_id = engine.active_seed_id(keys_ks).await.map_err(|e| {
         UpdateDidWebvhError::Persistence(format!("could not load active seed id: {e}"))
     })?;
-    let seed = load_seed_bytes(keys_ks, seed_store, Some(seed_id))
-        .await
-        .map_err(|e| UpdateDidWebvhError::Persistence(format!("could not load seed: {e}")))?;
-
-    let root = ExtendedSigningKey::from_seed(&seed)
-        .map_err(|e| UpdateDidWebvhError::Persistence(format!("BIP-32 root derivation: {e}")))?;
-
     let mut derived = Vec::with_capacity(paths.len());
     for path in paths {
-        let parsed: DerivationPath = path.parse().map_err(|e| {
-            UpdateDidWebvhError::Persistence(format!("parse derivation path `{path}`: {e}"))
-        })?;
-        let key = root
-            .derive(&parsed)
+        // Only the public key leaves the engine: an authorization key's secret
+        // is re-derived through key custody when it signs.
+        let public_key = engine
+            .public_key_at(keys_ks, seed_id, path, &vta_sdk::keys::KeyType::Ed25519)
+            .await
             .map_err(|e| UpdateDidWebvhError::Persistence(format!("derive at `{path}`: {e}")))?;
-        let secret = Secret::generate_ed25519(None, Some(key.signing_key.as_bytes()));
-        let public_key = secret
-            .get_public_keymultibase()
-            .map_err(|e| UpdateDidWebvhError::Persistence(format!("public key encoding: {e}")))?;
-        let hash = secret
-            .get_public_keymultibase_hash()
+        let hash = Secret::base58_hash_string(&public_key)
             .map_err(|e| UpdateDidWebvhError::Persistence(format!("public key hash: {e}")))?;
         derived.push(DerivedWebvhKey {
             public_key,
@@ -188,7 +173,7 @@ fn hash_public_key_multibase(pubkey_multibase: &str) -> Result<String, UpdateDid
 /// `derivation_path` + the active seed.
 pub(in crate::operations::did_webvh) async fn load_active_update_key(
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
     base_path: &str,
     scid: &str,
     update_keys: &[Multibase],
@@ -233,7 +218,7 @@ pub(in crate::operations::did_webvh) async fn load_active_update_key(
         // Recovery fallback: the handle cache doesn't have it. Re-derive from
         // the seed. See `recover_signing_key_by_hash`.
         if let Some(handle) =
-            recover_signing_key_by_hash(keys_ks, seed_store, base_path, scid, &hash).await?
+            recover_signing_key_by_hash(keys_ks, engine, base_path, scid, &hash).await?
         {
             return Ok(handle);
         }
@@ -263,7 +248,7 @@ pub(in crate::operations::did_webvh) async fn load_active_update_key(
 /// produced — genuinely foreign key material, not ours to sign with.
 async fn recover_signing_key_by_hash(
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
     base_path: &str,
     scid: &str,
     target_hash: &str,
@@ -273,8 +258,7 @@ async fn recover_signing_key_by_hash(
     })?;
     for i in 0..=counter {
         let path = path_at(base_path, i);
-        let derived =
-            derive_webvh_keys_at(keys_ks, seed_store, std::slice::from_ref(&path)).await?;
+        let derived = derive_webvh_keys_at(keys_ks, engine, std::slice::from_ref(&path)).await?;
         let Some(key) = derived.into_iter().find(|k| k.hash == target_hash) else {
             continue;
         };
@@ -316,7 +300,7 @@ async fn recover_signing_key_by_hash(
 /// re-derives the secret via [`derive_secret_for_handle`].
 pub(in crate::operations::did_webvh) async fn load_pre_rotation_signing_key(
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
     base_path: &str,
     scid: &str,
     committed_hashes: &[String],
@@ -366,7 +350,7 @@ pub(in crate::operations::did_webvh) async fn load_pre_rotation_signing_key(
         // seed when the handle cache lost it (superseded by a local-only
         // version). See `recover_signing_key_by_hash`.
         if let Some(handle) =
-            recover_signing_key_by_hash(keys_ks, seed_store, base_path, scid, hash).await?
+            recover_signing_key_by_hash(keys_ks, engine, base_path, scid, hash).await?
         {
             return Ok(handle);
         }
@@ -391,21 +375,30 @@ pub(in crate::operations::did_webvh) async fn load_pre_rotation_signing_key(
 /// `verification_method 'X' must contain '#' with multibase key`.
 pub(in crate::operations::did_webvh) async fn derive_secret_for_handle(
     keys_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &crate::keys::engine::KeyEngine,
+    base_path: &str,
     handle: &WebvhKeyHandle,
 ) -> Result<Secret, UpdateDidWebvhError> {
-    let seed = load_seed_bytes(keys_ks, seed_store, handle.seed_id)
-        .await
-        .map_err(|e| UpdateDidWebvhError::Persistence(format!("load seed: {e}")))?;
-    let root = ExtendedSigningKey::from_seed(&seed)
-        .map_err(|e| UpdateDidWebvhError::Persistence(format!("BIP-32 root: {e}")))?;
-    let path: DerivationPath = handle.derivation_path.parse().map_err(|e| {
-        UpdateDidWebvhError::Persistence(format!("parse path `{}`: {e}", handle.derivation_path))
+    // Through key custody: the handle's path must lie under the DID's context
+    // base, as every key minted for it was (VTI-KEY-030).
+    let mut secret = crate::keys::custody::derive_secret_in_base(
+        keys_ks,
+        engine,
+        handle.seed_id,
+        base_path,
+        &handle.derivation_path,
+        &vta_sdk::keys::KeyType::Ed25519,
+    )
+    .await
+    .map_err(|e| match e {
+        crate::error::AppError::Forbidden(m) => {
+            tracing::warn!(security_alert = true, scid = %handle.scid, "{m}");
+            UpdateDidWebvhError::Forbidden(m)
+        }
+        e => {
+            UpdateDidWebvhError::Persistence(format!("derive at `{}`: {e}", handle.derivation_path))
+        }
     })?;
-    let derived = root.derive(&path).map_err(|e| {
-        UpdateDidWebvhError::Persistence(format!("derive at `{}`: {e}", handle.derivation_path))
-    })?;
-    let mut secret = Secret::generate_ed25519(None, Some(derived.signing_key.as_bytes()));
     secret.id = format!("did:key:{mb}#{mb}", mb = handle.public_key);
     Ok(secret)
 }

@@ -73,7 +73,6 @@ use vta_sdk::webvh::{WebvhDidRecord, WebvhServerRecord};
 use crate::auth::AuthClaims;
 use crate::config::AppConfig;
 use crate::error::AppError;
-use crate::keys::seed_store::SeedStore;
 use crate::keys::seeds::get_active_seed_id;
 use crate::keys::{self, KeyType as SdkKeyType, encode_private_multibase};
 use crate::store::KeyspaceHandle;
@@ -135,7 +134,8 @@ pub struct WebvhDeps<'a> {
     /// is not something a construction site gets to opt into by omission.
     pub delete_cascade: Option<DeleteCascadeDeps<'a>>,
     pub audit: &'a vta_audit::SharedAuditSink,
-    pub seed_store: &'a dyn SeedStore,
+    /// Derivation through the key engine and key custody.
+    pub key_engine: &'a crate::keys::engine::KeyEngine,
     pub did_resolver: &'a DIDCacheClient,
     pub didcomm_bridge: &'a Arc<DIDCommBridge>,
     /// What lets the outbound seam choose TSP when talking to a webvh host.
@@ -178,7 +178,7 @@ impl<'a> WebvhDeps<'a> {
                 issued_credentials_ks: &s.issued_credentials_ks,
             }),
             audit: &s.audit_sink,
-            seed_store: &*s.seed_store,
+            key_engine: &s.key_engine,
             did_resolver,
             #[cfg(any(feature = "didcomm", feature = "tsp"))]
             didcomm_bridge: &s.didcomm_bridge,
@@ -208,7 +208,7 @@ impl<'a> WebvhDeps<'a> {
                 issued_credentials_ks: &s.issued_credentials_ks,
             }),
             audit: &s.audit_sink,
-            seed_store: &*s.seed_store,
+            key_engine: &s.key_engine,
             did_resolver,
             #[cfg(any(feature = "didcomm", feature = "tsp"))]
             didcomm_bridge: &s.didcomm_bridge,

@@ -296,7 +296,7 @@ mod tests {
             webs_ks: None,
             delete_cascade: None,
             audit: &audit,
-            seed_store: &fx.seed,
+            key_engine: &crate::keys::engine::KeyEngine::new(Arc::new(TestSeedStore(vec![7; 64]))),
             did_resolver: &resolver,
             didcomm_bridge: &bridge,
             // Offline: no mediator socket to lend, so the seam cannot choose

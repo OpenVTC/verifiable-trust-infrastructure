@@ -597,7 +597,7 @@ async fn run_update(
         contexts_ks,
         webvh_ks,
         audit,
-        seed_store,
+        key_engine,
         did_resolver,
         ..
     } = *deps;
@@ -1120,11 +1120,11 @@ async fn run_update(
     // approver never saw. Allocating the auth and pre-rotation keys separately, as
     // this once did, left a window for exactly that between the two calls.
     let derived_all = match mode {
-        Mode::Plan => peek_webvh_keys(keys_ks, seed_store, &context.base_path, total_keys).await?,
+        Mode::Plan => peek_webvh_keys(keys_ks, key_engine, &context.base_path, total_keys).await?,
         Mode::Execute => {
             super::keys::derive_webvh_keys_block(
                 keys_ks,
-                seed_store,
+                key_engine,
                 &context.base_path,
                 total_keys,
                 Some(path_counter_pin),
@@ -1153,7 +1153,7 @@ async fn run_update(
     let signing_handle = if pre_rotation_active {
         load_pre_rotation_signing_key(
             keys_ks,
-            seed_store,
+            key_engine,
             &context.base_path,
             scid,
             &last_next_key_hashes,
@@ -1162,7 +1162,7 @@ async fn run_update(
     } else {
         load_active_update_key(
             keys_ks,
-            seed_store,
+            key_engine,
             &context.base_path,
             scid,
             &last_update_keys,
@@ -1177,7 +1177,8 @@ async fn run_update(
         signing_version = %signing_handle.version_id,
         "update_did_webvh: signing key resolved"
     );
-    let signing_secret = derive_secret_for_handle(keys_ks, seed_store, &signing_handle).await?;
+    let signing_secret =
+        derive_secret_for_handle(keys_ks, key_engine, &context.base_path, &signing_handle).await?;
 
     // 9. Build the library config.
     let mut builder = UpdateDIDConfig::<Secret, Secret>::builder_generic()
