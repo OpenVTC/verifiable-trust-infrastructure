@@ -202,9 +202,10 @@ item names where the VTA side is held; an item not yet built names its task.
 
 ## 3. The VTI specification drafts (X1)
 
-Three separate texts, as [hcp.md](hcp.md) §12 requires. Each is a draft, not
-filed in V0; the final text follows A9, and each is filed to dtgwg-vti-spec as
-its own PR before any VTI PR leaves draft ([hcp-plan.md](hcp-plan.md) §3.1).
+Three separate texts, as [hcp.md](hcp.md) §12 requires, each filed to
+dtgwg-vti-spec as its own PR on 2026-12-06 (#184, #183 and #185, the last
+waiting on the DTG registry review). The copies below match the pull requests
+as opened.
 
 - [Appendix F divergence entries](hcp-spec-drafts/appendix-f-divergences.md):
   what the VTA does instead of VTI-ACL-001, VTI-TRN-029 and

@@ -60,6 +60,11 @@ by raising a count or growing an allowlist.
     with the bare name as a deprecated alias mapped to the IRI before the
     exact comparison (VTI-ACL-109). None is filed in V0.
   - Verify: the three drafts are linked from the demo contract.
+  - Filed 2026-12-06, refreshed against spec `main` `d45928c`:
+    trustoverip/dtgwg-vti-spec #184 (Appendix F.5h), #183 (the chapter
+    `spec/10d-vta-hcp.md`, VTI-HCP-001 – 100) and #185 (Appendix H, marked as
+    depending on the DTG registry review). The copies in `hcp-spec-drafts/`
+    match the pull requests as opened.
   - Deps: none; final text after A9.
 
 - [x] **X2 — Editor questions.**
