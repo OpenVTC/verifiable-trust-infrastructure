@@ -444,16 +444,7 @@ pub async fn present_as(
     // leaves the key store, and its context, the caller's key scope and the context's
     // signing policy are checked again where the signature is made.
     let signer = crate::operations::room_issuance::VtaKeySigner::new(
-        crate::operations::room_issuance::SigningContext {
-            keys_ks: &state.keys_ks,
-            imported_ks: &state.imported_ks,
-            internal_ks: &state.internal_ks,
-            contexts_ks: &state.contexts_ks,
-            acl_ks: &state.acl_ks,
-            engine: &state.key_engine,
-            audit: &state.audit_sink,
-            auth,
-        },
+        crate::operations::room_issuance::SigningContext::of(state, auth),
         principal.key.key_id.clone(),
         principal.key.verification_method.clone(),
     );

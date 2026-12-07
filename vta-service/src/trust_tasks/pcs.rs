@@ -1362,7 +1362,7 @@ pub(super) async fn handle_trustee_enrol(
             Err(r) => return r,
         };
     match crate::operations::pcs_trustee::enrol(
-        state,
+        &crate::operations::pcs_trustee::TrusteeDeps::of(state),
         &caller(auth),
         auth,
         &context,
@@ -1398,7 +1398,7 @@ pub(super) async fn handle_trustee_deal(
             Err(r) => return r,
         };
     match crate::operations::pcs_trustee::deal_task(
-        state,
+        &crate::operations::pcs_trustee::TrusteeDeps::of(state),
         &caller(auth),
         auth,
         &context,
@@ -1438,7 +1438,7 @@ pub(super) async fn handle_trustee_keys(
             Err(r) => return r,
         };
     match crate::operations::pcs_trustee::keys(
-        state,
+        &crate::operations::pcs_trustee::TrusteeDeps::of(state),
         &caller(auth),
         auth,
         &context,
@@ -1479,7 +1479,7 @@ pub(super) async fn handle_trustee_justify(
         };
     let recipient = doc.payload["recipient"].as_u64().unwrap_or_default() as u32;
     match crate::operations::pcs_trustee::justify(
-        state,
+        &crate::operations::pcs_trustee::TrusteeDeps::of(state),
         &caller(auth),
         auth,
         &context,
@@ -1544,7 +1544,7 @@ pub(super) async fn handle_trustee_read(
         <show::Payload as trust_tasks_rs::Payload>::TYPE_URI
     };
     match crate::operations::pcs_trustee::sign_read(
-        state,
+        &crate::operations::pcs_trustee::TrusteeDeps::of(state),
         auth,
         &trustee,
         &community,
@@ -1583,7 +1583,7 @@ pub(super) async fn handle_trustee_decrypt(
             Err(r) => return r,
         };
     match crate::operations::pcs_trustee::decrypt(
-        state,
+        &crate::operations::pcs_trustee::TrusteeDeps::of(state),
         auth,
         &context,
         &community,

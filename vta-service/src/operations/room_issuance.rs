@@ -72,6 +72,63 @@ pub struct SigningContext<'a> {
     pub auth: &'a AuthClaims,
 }
 
+/// The stores the gated oracle reads, without the caller: what a deps struct keeps so it can
+/// make a [`SigningContext`] for whoever it acts for.
+pub struct SigningStores<'a> {
+    keys_ks: &'a KeyspaceHandle,
+    imported_ks: &'a KeyspaceHandle,
+    internal_ks: &'a KeyspaceHandle,
+    contexts_ks: &'a KeyspaceHandle,
+    acl_ks: &'a KeyspaceHandle,
+    engine: &'a crate::keys::engine::KeyEngine,
+    audit: &'a vta_audit::SharedAuditSink,
+}
+
+impl<'a> SigningStores<'a> {
+    /// The oracle's stores from the running service. The one place they are read off
+    /// `AppState`, so a holder keeps these and nothing else.
+    pub fn of(state: &'a crate::server::AppState) -> Self {
+        Self {
+            keys_ks: &state.keys_ks,
+            imported_ks: &state.imported_ks,
+            internal_ks: &state.internal_ks,
+            contexts_ks: &state.contexts_ks,
+            acl_ks: &state.acl_ks,
+            engine: &state.key_engine,
+            audit: &state.audit_sink,
+        }
+    }
+
+    /// A signing context over these stores, gated for `auth`.
+    pub fn for_caller<'b>(&self, auth: &'b AuthClaims) -> SigningContext<'b>
+    where
+        'a: 'b,
+    {
+        SigningContext {
+            keys_ks: self.keys_ks,
+            imported_ks: self.imported_ks,
+            internal_ks: self.internal_ks,
+            contexts_ks: self.contexts_ks,
+            acl_ks: self.acl_ks,
+            engine: self.engine,
+            audit: self.audit,
+            auth,
+        }
+    }
+}
+
+impl<'a> SigningContext<'a> {
+    /// The oracle's stores from the running service, for `auth`.
+    pub fn of(state: &'a crate::server::AppState, auth: &'a AuthClaims) -> Self {
+        SigningStores::of(state).for_caller(auth)
+    }
+
+    /// The same context again, for a holder that keeps one and hands it to a signer.
+    pub fn reborrow(&self) -> SigningContext<'a> {
+        SigningContext { ..*self }
+    }
+}
+
 /// Signs with a room's key, through the gated oracle, without ever holding it.
 pub struct RoomKeySigner<'a> {
     ctx: SigningContext<'a>,

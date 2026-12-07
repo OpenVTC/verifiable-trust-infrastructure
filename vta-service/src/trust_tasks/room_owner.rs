@@ -54,16 +54,7 @@ use super::room_group::record;
 
 /// The signing context, assembled from state so each handler does not repeat it.
 fn signing_context<'a>(state: &'a AppState, auth: &'a AuthClaims) -> SigningContext<'a> {
-    SigningContext {
-        keys_ks: &state.keys_ks,
-        imported_ks: &state.imported_ks,
-        internal_ks: &state.internal_ks,
-        contexts_ks: &state.contexts_ks,
-        acl_ks: &state.acl_ks,
-        engine: &state.key_engine,
-        audit: &state.audit_sink,
-        auth,
-    }
+    crate::operations::room_issuance::SigningContext::of(state, auth)
 }
 
 /// Refuse unless the caller's ACL entry reaches `room_id` now — named in its room list and

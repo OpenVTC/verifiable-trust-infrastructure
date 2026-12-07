@@ -274,16 +274,7 @@ pub async fn sign_as(
     obj.insert("issuer".into(), Value::String(did.to_string()));
 
     let signer = VtaKeySigner::new(
-        crate::operations::room_issuance::SigningContext {
-            keys_ks: &state.keys_ks,
-            imported_ks: &state.imported_ks,
-            internal_ks: &state.internal_ks,
-            contexts_ks: &state.contexts_ks,
-            acl_ks: &state.acl_ks,
-            engine: &state.key_engine,
-            audit: &state.audit_sink,
-            auth,
-        },
+        crate::operations::room_issuance::SigningContext::of(state, auth),
         key.key_id,
         key.verification_method,
     );
