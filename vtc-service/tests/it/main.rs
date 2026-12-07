@@ -106,6 +106,7 @@ mod members_role_set;
 mod networks;
 mod no_rebuild;
 mod notifications_admin;
+mod npm_install_scripts;
 mod openapi_response_census;
 mod openapi_schema_names;
 mod openapi_snapshot;

@@ -50,11 +50,37 @@ pub const MAX_PER_WINDOW: usize = 60;
 /// The window [`MAX_PER_WINDOW`] is measured over.
 pub const WINDOW_SECS: i64 = 60;
 
+/// The map size below which no sweep runs at all.
+const SWEEP_FLOOR: usize = 1024;
+
 /// A sliding window of recent publications, keyed by HMAC of the member's DID.
 #[derive(Clone)]
 pub struct PublishRateLimiter {
-    inner: Arc<Mutex<HashMap<[u8; 32], Vec<DateTime<Utc>>>>>,
+    inner: Arc<Mutex<Windows>>,
     key: Arc<[u8; 32]>,
+}
+
+/// The windows, and the size at which the next sweep runs.
+///
+/// The sweep threshold doubles past what a sweep leaves behind (SEC-4254
+/// VTI-B135). A fixed threshold made every call past it scan the whole map
+/// under the lock whenever the entries were all still inside the window,
+/// which is exactly the state a flood of fresh signer DIDs produces; doubling
+/// makes the scan amortised O(1) per call, and memory stays within twice the
+/// live window.
+#[derive(Default)]
+struct Windows {
+    hits: HashMap<[u8; 32], Vec<DateTime<Utc>>>,
+    sweep_at: usize,
+    #[cfg(test)]
+    sweeps: usize,
+}
+
+impl std::ops::Deref for Windows {
+    type Target = HashMap<[u8; 32], Vec<DateTime<Utc>>>;
+    fn deref(&self) -> &Self::Target {
+        &self.hits
+    }
 }
 
 impl std::fmt::Debug for PublishRateLimiter {
@@ -73,7 +99,10 @@ impl PublishRateLimiter {
     #[must_use]
     pub fn new(key: [u8; 32]) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(HashMap::new())),
+            inner: Arc::new(Mutex::new(Windows {
+                sweep_at: SWEEP_FLOOR,
+                ..Windows::default()
+            })),
             key: Arc::new(key),
         }
     }
@@ -96,9 +125,9 @@ impl PublishRateLimiter {
     pub async fn check_and_record(&self, did: &str, now: DateTime<Utc>) -> Result<(), u64> {
         let cutoff = now - Duration::seconds(WINDOW_SECS);
         let k = self.hash(did);
-        let mut map = self.inner.lock().await;
+        let mut windows = self.inner.lock().await;
 
-        let hits = map.entry(k).or_default();
+        let hits = windows.hits.entry(k).or_default();
         hits.retain(|t| *t > cutoff);
         if hits.len() >= MAX_PER_WINDOW {
             return Err(retry_after_secs(hits, now));
@@ -107,8 +136,15 @@ impl PublishRateLimiter {
 
         // Drop members whose window has emptied, so an idle community does not
         // hold one entry per member who has ever published.
-        if map.len() > 1024 {
-            map.retain(|_, hits| hits.iter().any(|t| *t > cutoff));
+        if windows.hits.len() > windows.sweep_at {
+            windows
+                .hits
+                .retain(|_, hits| hits.iter().any(|t| *t > cutoff));
+            windows.sweep_at = (windows.hits.len() * 2).max(SWEEP_FLOOR);
+            #[cfg(test)]
+            {
+                windows.sweeps += 1;
+            }
         }
         Ok(())
     }
@@ -219,6 +255,37 @@ mod tests {
         // At the named moment the oldest publication has left the window.
         let at_edge = start + Duration::seconds(WINDOW_SECS);
         assert!(l.check_and_record("did:key:zA", at_edge).await.is_ok());
+    }
+
+    /// SEC-4254 VTI-B135: a flood of distinct signers whose entries are all
+    /// still in the window does not make every call rescan the map — sweeps
+    /// stay logarithmic in the map size — and emptied windows are still
+    /// dropped once a sweep runs.
+    #[tokio::test]
+    async fn a_flood_of_distinct_signers_does_not_rescan_on_every_call() {
+        let l = limiter();
+        let now = Utc::now();
+        for i in 0..20_000 {
+            l.check_and_record(&format!("did:key:z{i}"), now)
+                .await
+                .unwrap();
+        }
+        let sweeps = l.inner.lock().await.sweeps;
+        assert!(sweeps <= 6, "{sweeps} sweeps for 20000 live signers");
+
+        // Past the window, the next sweep drops them all.
+        let later = now + Duration::seconds(WINDOW_SECS + 1);
+        let mut i = 0;
+        while l.inner.lock().await.sweeps == sweeps {
+            l.check_and_record(&format!("did:key:zNew{i}"), later)
+                .await
+                .unwrap();
+            i += 1;
+        }
+        assert!(
+            l.inner.lock().await.len() <= i,
+            "expired windows were dropped"
+        );
     }
 
     /// The stored key is an HMAC, not the DID. Nothing in the map should be

@@ -311,6 +311,22 @@ pub async fn passkey_login_finish(
         resource = &session.session_id,
         outcome = "success"
     );
+    // The macro is a log line only; a sign-in has to be in the queryable trail
+    // too (SEC-4254 VTI-B096). Only the success is persisted: it is reachable
+    // only with the passkey, so a caller cannot use it to grow the audit store.
+    // Refusals and `start` stay in tracing — both are reachable without any
+    // credential, and a durable row per attempt would be an unauthenticated
+    // write amplifier.
+    crate::audit::record_best_effort(
+        &state.audit_sink,
+        "auth.passkey_login_finish",
+        &session.did,
+        Some(&session.session_id),
+        "success",
+        Some("rest"),
+        None,
+    )
+    .await;
 
     Ok(Json(resp))
 }
@@ -467,6 +483,22 @@ mod tests {
             );
         }
         assert_eq!(seen[0], seen[1]);
+
+        // SEC-4254 VTI-B096: the enrolled sign-in is a durable audit row, and
+        // nothing the stranger (or the refused attempts) did is.
+        let rows: Vec<String> = ctx
+            .state
+            .audit_ks
+            .prefix_iter_raw("")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, v)| String::from_utf8_lossy(&v).into_owned())
+            .filter(|r| r.contains("auth.passkey_login_finish"))
+            .collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains(&enrolled), "{rows:?}");
+        assert!(!rows[0].contains(&stranger), "{rows:?}");
     }
 
     /// `[webauthn.require]`: an administrator's passkey verification method

@@ -412,7 +412,7 @@ jobs:
       # if `package.json` and `package-lock.json` disagree, instead of quietly
       # re-resolving.
       - name: Install dependencies (lockfile)
-        run: npm ci --no-audit --no-fund
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       # `openapi.json` → `src/lib/wire.ts` must be regenerated when the spec
       # changes; this fails when the committed `wire.ts` is stale.

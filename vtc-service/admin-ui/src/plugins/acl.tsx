@@ -50,6 +50,7 @@ import {
 import { useConfirm } from "@/components/ConfirmDialog";
 import { TypedConfirmDialog } from "@/components/TypedConfirmDialog";
 import { immediateConfirmMatches } from "@/lib/immediate";
+import { regenerateInvite } from "@/lib/invite-regenerate";
 import { Field } from "@/components/Field";
 import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
@@ -587,39 +588,38 @@ function InvitesPanel({ openRequest = 0 }: { openRequest?: number }) {
   });
 
   const regenerate = useMutation({
-    mutationFn: async (args: { oldJti: string; targetDid?: string }) => {
-      // Mint a fresh invite first so a failure here leaves the
-      // existing invite intact — the operator can retry without
-      // losing access to a working URL. Only after the new invite
-      // is in hand do we revoke the old one.
+    mutationFn: (args: { oldJti: string; targetDid?: string }) =>
+      // Mint a fresh invite first so a failure here leaves the existing
+      // invite intact. The old one is revoked after, with retries; one that
+      // still cannot be revoked stays claimable with its own claim code until
+      // it expires, so it is reported as live, not as a success (VTI-B121).
       // A passkey invitation names no DID: its replacement names none either.
-      const fresh = await createInvite(
-        args.targetDid === undefined ? {} : { did: args.targetDid },
-        confirmGesture,
-      );
-      try {
-        await revokeInvite(args.oldJti);
-      } catch (err) {
-        // Surface the warning but keep the new invite: the worst
-        // case is two valid invites for the same administrator, which
-        // is not a security regression (the new code is required to
-        // claim either one).
+      regenerateInvite({
+        oldJti: args.oldJti,
+        create: () =>
+          createInvite(
+            args.targetDid === undefined ? {} : { did: args.targetDid },
+            confirmGesture,
+          ),
+        revoke: revokeInvite,
+      }),
+    onSuccess: ({ fresh, oldStillValid }, args) => {
+      if (oldStillValid) {
         toast.push(
-          "info",
-          `New invite minted but old one (${shorten(args.oldJti)}) wasn't revoked: ${
-            (err as Error).message
-          }`,
+          "error",
+          `New invite minted, but the old invite (${shorten(
+            oldStillValid.jti,
+          )}) could not be revoked and can still be claimed with its own claim code ` +
+            `until it expires. Remove it from the list below: ${oldStillValid.error}`,
+        );
+      } else {
+        toast.push(
+          "success",
+          args.targetDid
+            ? `Regenerated invite for ${args.targetDid}`
+            : "Regenerated passkey invite",
         );
       }
-      return fresh;
-    },
-    onSuccess: (fresh, args) => {
-      toast.push(
-        "success",
-        args.targetDid
-          ? `Regenerated invite for ${args.targetDid}`
-          : "Regenerated passkey invite",
-      );
       void queryClient.invalidateQueries({ queryKey: ["admin-invites"] });
       setRegenerated(fresh);
     },

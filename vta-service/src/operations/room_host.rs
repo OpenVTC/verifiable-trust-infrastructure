@@ -139,20 +139,47 @@ pub fn read_reply_typed(doc: &Value, expected: &str, host: &str) -> Result<Value
     ))
 }
 
-/// Room tasks that CHANGE a room, as opposed to reading one.
+/// Room tasks that only READ a room. Everything else is treated as a write.
 ///
 /// The list is by URI rather than by a flag on the task, because the decision it
 /// feeds is this agent's and not the specification's: a host is entitled to
 /// serve all of these, and what changes is whether *this* agent is willing to
 /// hand it more material.
-const MUTATING_ROOM_TASKS: &[&str] = &[
-    vti_rooms::wire::ROOMS_RECORDS_PUT_V3_TYPE,
-    vti_rooms::wire::ROOMS_RECORDS_CURATE_TYPE,
-    vti_rooms::wire::ROOMS_RECORDS_PRUNE_V2_TYPE,
-    vti_rooms::wire::ROOMS_RECORDS_RETENTION_SET_TYPE,
-    vti_rooms::wire::ROOMS_EPOCH_MINT_TYPE,
-    vti_rooms::wire::ROOMS_OWNER_TRANSFER_TYPE,
+///
+/// It is an allowlist of reads, not a list of writes (SEC-4254 VTI-B093). A
+/// hand-kept list of writes went stale as soon as a new write version shipped:
+/// `rooms/create/0.2`/`0.3`, `rooms/revocations/put/0.1`, `rooms/records/put/0.4`/`0.5`
+/// and `rooms/epoch/prune/0.2` all reached caught hosts. Here, a task nobody
+/// classified is refused on a caught host, and the cost of a missed entry is
+/// a refused read on a host already caught, not a write to one.
+const READ_ROOM_TASKS: &[&str] = &[
+    vti_rooms::wire::ROOMS_INFO_V3_TYPE,
+    vti_rooms::wire::ROOMS_INFO_V4_TYPE,
+    vti_rooms::wire::ROOMS_INFO_V5_TYPE,
+    vti_rooms::wire::ROOMS_RECORDS_LIST_V5_TYPE,
+    vti_rooms::wire::ROOMS_RECORDS_LIST_V6_TYPE,
+    vti_rooms::wire::ROOMS_RECORDS_LIST_V7_TYPE,
+    vti_rooms::wire::ROOMS_RECORDS_LIST_V8_TYPE,
+    vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE,
+    vti_rooms::wire::ROOMS_RECORDS_GET_V3_TYPE,
+    vti_rooms::wire::ROOMS_RECORDS_GET_V4_TYPE,
+    vti_rooms::wire::ROOMS_EPOCH_CHAIN_V2_TYPE,
+    vti_rooms::wire::ROOMS_EPOCH_CHAIN_V3_TYPE,
+    vti_rooms::wire::ROOMS_EPOCH_COMMITS_TYPE,
+    vti_rooms::wire::ROOMS_BLOBS_GET_V2_TYPE,
+    vti_rooms::wire::ROOMS_BLOBS_CHUNK_TYPE,
+    vti_rooms::wire::ROOMS_USAGE_TYPE,
+    vti_rooms::wire::ROOMS_REVOCATIONS_GET_TYPE,
+    // A watch arms a change signal under a `read`-narrowed presentation; it is
+    // how a member keeps observing, and hands the host no room material.
+    vti_rooms::wire::ROOMS_WATCH_TYPE,
+    vti_rooms::wire::ROOMS_WATCH_V2_TYPE,
 ];
+
+/// Whether `task` is a write for the caught-host rule: anything not a known read.
+fn is_room_write(task: &str) -> bool {
+    !READ_ROOM_TASKS.contains(&task)
+}
 
 /// Refuse to write to a host this agent has caught contradicting itself.
 ///
@@ -185,7 +212,7 @@ pub async fn refuse_if_caught(
     member: &crate::operations::room_groups::Member,
     task: &str,
 ) -> Result<(), AppError> {
-    if !MUTATING_ROOM_TASKS.contains(&task) {
+    if !is_room_write(task) {
         return Ok(());
     }
     let room_id = member.room_id();
@@ -802,6 +829,43 @@ mod write_gate_tests {
         refuse_if_caught(&ks, &member(), vti_rooms::wire::ROOMS_RECORDS_GET_V2_TYPE)
             .await
             .expect("reads never consult the history");
+    }
+
+    /// SEC-4254 VTI-B093: every write the agent sends is refused on a caught
+    /// host, including the ones the old hand-kept write list missed, and a type
+    /// nobody classified is treated as a write.
+    #[tokio::test]
+    async fn every_write_including_unlisted_ones_is_refused_on_a_caught_host() {
+        let (_d, ks) = open().await;
+        observe_head(&ks, &member(), 7, A).await.unwrap();
+        observe_head(&ks, &member(), 7, B).await.unwrap();
+        for task in [
+            vti_rooms::wire::ROOMS_CREATE_V2_TYPE,
+            vti_rooms::wire::ROOMS_CREATE_V3_TYPE,
+            vti_rooms::wire::ROOMS_REVOCATIONS_PUT_TYPE,
+            vti_rooms::wire::ROOMS_RECORDS_PUT_V3_TYPE,
+            vti_rooms::wire::ROOMS_RECORDS_PUT_V4_TYPE,
+            vti_rooms::wire::ROOMS_RECORDS_PUT_V5_TYPE,
+            vti_rooms::wire::ROOMS_EPOCH_PRUNE_V2_TYPE,
+            vti_rooms::wire::ROOMS_EPOCH_MINT_TYPE,
+            vti_rooms::wire::ROOMS_OWNER_TRANSFER_TYPE,
+            vti_rooms::wire::ROOMS_OWNER_CLAIM_TYPE,
+            vti_rooms::wire::ROOMS_SIGNAL_DELAY_SET_TYPE,
+            vti_rooms::wire::ROOMS_BLOBS_UPLOAD_BEGIN_V2_TYPE,
+            vti_rooms::wire::ROOMS_BLOBS_UPLOAD_COMMIT_V2_TYPE,
+            "urn:example:a-room-task-nobody-classified",
+            "",
+        ] {
+            assert!(
+                refuse_if_caught(&ks, &member(), task).await.is_err(),
+                "a write to a caught host must be refused: {task:?}"
+            );
+        }
+        for &task in READ_ROOM_TASKS {
+            refuse_if_caught(&ks, &member(), task)
+                .await
+                .unwrap_or_else(|e| panic!("a read must still be served: {task}: {e}"));
+        }
     }
 
     /// Nothing observed is not something caught.
