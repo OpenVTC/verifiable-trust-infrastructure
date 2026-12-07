@@ -64,6 +64,9 @@ pub(super) async fn handle_revoke(
         .flatten()
         .map(|w| serde_json::to_value(w).unwrap_or(Value::Null))
         .collect();
+    if let Err(r) = super::room_owner::require_owner_room_scope(state, auth, &doc, &room_id).await {
+        return r;
+    }
 
     // Item 1: `roomSubject` — never the room itself.
     if withdraw

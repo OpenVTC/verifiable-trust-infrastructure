@@ -71,6 +71,10 @@ pub(super) async fn handle_create(
         Err(resp) => return resp,
     };
     let room_id = req.room_id.as_str();
+    // The room list on the caller's entry, before the key is named or anything is stored.
+    if let Err(r) = super::room_owner::require_owner_room_scope(state, auth, &doc, room_id).await {
+        return r;
+    }
 
     // Item 1: control of the room's signing key, the gate issuing its credentials uses —
     // checked without signing anything, since founding produces no signature.
@@ -173,6 +177,9 @@ pub(super) async fn handle_add_v0_3(
     let room_id = req.room_id.as_str().to_string();
     let host = req.host.as_str().to_string();
     let member = req.member.as_str().to_string();
+    if let Err(r) = super::room_owner::require_owner_room_scope(state, auth, &doc, &room_id).await {
+        return r;
+    }
 
     if let Err(r) = require_group(state, auth, &doc, &room_id, codes::NO_GROUP).await {
         return r;
@@ -379,6 +386,9 @@ pub(super) async fn handle_renew_v0_2(
     };
     let room_id = req.room_id.as_str().to_string();
     let host = req.host.as_str().to_string();
+    if let Err(r) = super::room_owner::require_owner_room_scope(state, auth, &doc, &room_id).await {
+        return r;
+    }
 
     // Item 1: `noGroup` — an `open` room has none and renews with rooms/epoch/mint.
     if let Err(r) = require_group(state, auth, &doc, &room_id, codes::NO_GROUP).await {
@@ -1407,6 +1417,9 @@ pub(super) async fn handle_remove_v0_4(
         .flatten()
         .map(|m| m.as_str().to_string())
         .collect();
+    if let Err(r) = super::room_owner::require_owner_room_scope(state, auth, &doc, &room_id).await {
+        return r;
+    }
 
     // Item 1: noGroup, ownLeaf, noSigningKey, noAuthority — before anything else.
     match require_group(state, auth, &doc, &room_id, codes::NO_GROUP).await {
@@ -5413,5 +5426,302 @@ mod tests {
         assert_eq!(bounded("permissionDenied", 128), "permissionDenied");
         let long = "é".repeat(600);
         assert_eq!(bounded(&long, 500).chars().count(), 500);
+    }
+
+    // ─── The room list on the caller's entry bounds every owner task ─────────────────────
+
+    /// How the caller's entry reaches the owner's room for one run.
+    #[derive(Clone, Copy, Debug)]
+    enum Reach {
+        /// No room list: every room, as before lists existed.
+        NoList,
+        /// A list naming only some other room.
+        Elsewhere,
+        /// A list naming this room, with an end time already passed.
+        Ended,
+        /// A list naming this room, with an end time an hour away.
+        InScope,
+    }
+
+    /// Store the super admin's entry with `reach`'s room list.
+    async fn reach_room(o: &Owner, reach: Reach) {
+        let admin = crate::test_support::super_admin_claims();
+        let mut entry = crate::acl::get_acl_entry(&o.state.acl_ks, &admin.did)
+            .await
+            .unwrap()
+            .expect("the super admin's entry");
+        let now = vti_common::auth::session::now_epoch();
+        let room = o.room.did.clone();
+        let (rooms, until) = match reach {
+            Reach::NoList => (None, Default::default()),
+            Reach::Elsewhere => (Some([Party::new().did].into()), Default::default()),
+            Reach::Ended => (Some([room.clone()].into()), [(room, now - 1)].into()),
+            Reach::InScope => (Some([room.clone()].into()), [(room, now + 3600)].into()),
+        };
+        entry.presentation_rooms = rooms;
+        entry.presentation_room_until = until;
+        vti_common::acl::store_acl_entry(&o.state.acl_ks, &entry)
+            .await
+            .unwrap();
+    }
+
+    /// Every `rooms/owner/*` task this agent serves.
+    #[derive(Clone, Copy, Debug)]
+    enum OwnerTask {
+        Invite,
+        IssueMembership,
+        IssueAuthorityV2,
+        IssueAuthorityV3,
+        RegisterV2,
+        RegisterV3,
+        #[cfg(feature = "webvh")]
+        Anchor,
+        GroupCreate,
+        GroupAdd,
+        GroupRenew,
+        GroupRemove,
+        Revoke,
+    }
+
+    const OWNER_TASKS: &[OwnerTask] = &[
+        OwnerTask::Invite,
+        OwnerTask::IssueMembership,
+        OwnerTask::IssueAuthorityV2,
+        OwnerTask::IssueAuthorityV3,
+        OwnerTask::RegisterV2,
+        OwnerTask::RegisterV3,
+        #[cfg(feature = "webvh")]
+        OwnerTask::Anchor,
+        OwnerTask::GroupCreate,
+        OwnerTask::GroupAdd,
+        OwnerTask::GroupRenew,
+        OwnerTask::GroupRemove,
+        OwnerTask::Revoke,
+    ];
+
+    /// What a task needs set up before it runs — done with no room list on the entry.
+    struct Prepared {
+        /// A joiner's DID and KeyPackage (`add`) or an admitted member's DID (`remove`).
+        member: Option<(String, String)>,
+        _joiner: Option<(AppState, tempfile::TempDir)>,
+    }
+
+    async fn prepare(o: &Owner, task: OwnerTask) -> Prepared {
+        let mut prepared = Prepared {
+            member: None,
+            _joiner: None,
+        };
+        match task {
+            OwnerTask::GroupAdd => {
+                create(o, &o.room_key).await;
+                let (state, dir, did, kp) = joiner(&o.room.did).await;
+                prepared.member = Some((did, kp));
+                prepared._joiner = Some((state, dir));
+            }
+            OwnerTask::GroupRemove => {
+                create(o, &o.room_key).await;
+                let (state, dir, did) = admitted(o).await;
+                prepared.member = Some((did, String::new()));
+                prepared._joiner = Some((state, dir));
+            }
+            OwnerTask::GroupRenew => {
+                create(o, &o.room_key).await;
+            }
+            #[cfg(feature = "webvh")]
+            OwnerTask::Anchor => {
+                create(o, &o.room_key).await;
+            }
+            _ => {}
+        }
+        prepared
+    }
+
+    async fn run_owner_task(o: &Owner, task: OwnerTask, prepared: &Prepared) -> Value {
+        use super::super::room_owner as owner_tasks;
+        use vta_sdk::trust_tasks as uris;
+        let auth = crate::test_support::super_admin_claims();
+        let until = (Utc::now() + Span::days(7)).to_rfc3339();
+        let subject = Party::new().did;
+        let credential = |uri: &str, extra: Value| {
+            let mut payload = serde_json::json!({
+                "roomId": o.room.did, "signingKeyId": o.room_key, "subject": subject,
+                "validUntil": until,
+            });
+            if let (Some(p), Value::Object(extra)) = (payload.as_object_mut(), extra) {
+                p.extend(extra);
+            }
+            request(uri, payload)
+        };
+        let register = |uri: &str| {
+            request(
+                uri,
+                serde_json::json!({
+                    "roomId": o.room.did, "host": o.host.did,
+                    "visibility": "attributed", "ownerDid": o.member,
+                }),
+            )
+        };
+        let state = &o.state;
+        match task {
+            OwnerTask::Invite => body(
+                owner_tasks::handle_invite(
+                    state,
+                    &auth,
+                    credential(uris::TASK_ROOMS_OWNER_INVITE_0_1, Value::Null),
+                )
+                .await,
+            ),
+            OwnerTask::IssueMembership => body(
+                owner_tasks::handle_issue_membership(
+                    state,
+                    &auth,
+                    credential(uris::TASK_ROOMS_OWNER_ISSUE_MEMBERSHIP_0_1, Value::Null),
+                )
+                .await,
+            ),
+            OwnerTask::IssueAuthorityV2 => body(
+                owner_tasks::handle_issue_authority(
+                    state,
+                    &auth,
+                    credential(
+                        uris::TASK_ROOMS_OWNER_ISSUE_AUTHORITY_0_2,
+                        serde_json::json!({ "actions": ["read"] }),
+                    ),
+                )
+                .await,
+            ),
+            OwnerTask::IssueAuthorityV3 => body(
+                owner_tasks::handle_issue_authority_v0_3(
+                    state,
+                    &auth,
+                    credential(
+                        uris::TASK_ROOMS_OWNER_ISSUE_AUTHORITY_0_3,
+                        serde_json::json!({ "actions": ["read"] }),
+                    ),
+                )
+                .await,
+            ),
+            OwnerTask::RegisterV2 => body(
+                owner_tasks::handle_register_v0_2(
+                    state,
+                    &auth,
+                    register(uris::TASK_ROOMS_OWNER_REGISTER_0_2),
+                )
+                .await,
+            ),
+            OwnerTask::RegisterV3 => body(
+                owner_tasks::handle_register_v0_3(
+                    state,
+                    &auth,
+                    register(uris::TASK_ROOMS_OWNER_REGISTER_0_3),
+                )
+                .await,
+            ),
+            #[cfg(feature = "webvh")]
+            OwnerTask::Anchor => body(
+                owner_tasks::handle_anchor(
+                    state,
+                    &auth,
+                    request(
+                        uris::TASK_ROOMS_OWNER_ANCHOR_0_1,
+                        serde_json::json!({
+                            "roomId": o.room.did, "host": o.host.did,
+                            "signingKeyId": o.room_key,
+                        }),
+                    ),
+                )
+                .await,
+            ),
+            OwnerTask::GroupCreate => create(o, &o.room_key).await,
+            OwnerTask::GroupAdd => {
+                let (did, kp) = prepared.member.as_ref().expect("a joiner");
+                add(o, did, kp).await
+            }
+            OwnerTask::GroupRenew => renew(o).await,
+            OwnerTask::GroupRemove => {
+                let (did, _) = prepared.member.as_ref().expect("an admitted member");
+                remove(o, did).await
+            }
+            OwnerTask::Revoke => revoke(o, serde_json::json!([{ "kind": "room" }])).await,
+        }
+    }
+
+    /// Everything a task could have changed: what the host was sent, the group this agent
+    /// holds for the room (its epoch and any pending advance), and the revocation list.
+    async fn footprint(o: &Owner) -> (Vec<String>, Option<u32>, bool, Option<u64>) {
+        let group = match room_groups::load(&o.state.room_groups_ks, &om(o))
+            .await
+            .unwrap()
+        {
+            Some(_) => Some(live_epoch(o).await),
+            None => None,
+        };
+        (
+            host_log(o),
+            group,
+            pending(o).await.is_some(),
+            held_list(o).await.map(|l| l.sequence()),
+        )
+    }
+
+    /// Every owner task is refused `permissionDenied` for a room its caller's entry does not
+    /// reach — one outside the entry's room list, and one on it whose end time has passed —
+    /// before a key is used, a host contacted or anything built or stored.
+    #[tokio::test]
+    async fn each_owner_task_is_refused_outside_the_room_list_and_past_the_rooms_end() {
+        for &task in OWNER_TASKS {
+            for reach in [Reach::Elsewhere, Reach::Ended] {
+                let o = owner().await;
+                let prepared = prepare(&o, task).await;
+                let before = footprint(&o).await;
+                reach_room(&o, reach).await;
+                let out = run_owner_task(&o, task, &prepared).await;
+                assert_eq!(
+                    out["payload"]["code"], "permissionDenied",
+                    "{task:?} {reach:?}: {out}"
+                );
+                assert!(
+                    out.to_string().contains("not scoped to room"),
+                    "{task:?} {reach:?}: the room scope refused it: {out}"
+                );
+                assert_eq!(
+                    footprint(&o).await,
+                    before,
+                    "{task:?} {reach:?}: nothing sent, built or stored"
+                );
+            }
+        }
+    }
+
+    /// The same tasks are served for a room the entry's list names before its end time, and
+    /// for an entry with no list, exactly as before room lists bounded them.
+    #[tokio::test]
+    async fn each_owner_task_is_served_in_scope_and_unchanged_without_a_list() {
+        for &task in OWNER_TASKS {
+            for reach in [Reach::InScope, Reach::NoList] {
+                let o = owner().await;
+                let prepared = prepare(&o, task).await;
+                reach_room(&o, reach).await;
+                let out = run_owner_task(&o, task, &prepared).await;
+                #[cfg(feature = "webvh")]
+                if matches!(task, OwnerTask::Anchor) {
+                    // Past the gate: the head is asked for at the host, which this stub does
+                    // not serve, so the anchor stops there with the host's refusal.
+                    assert!(
+                        !out.to_string().contains("not scoped to room"),
+                        "{reach:?}: the room scope let it through: {out}"
+                    );
+                    assert!(
+                        host_log(&o).contains(&vti_rooms::wire::ROOMS_RECORDS_LIST_V5_TYPE.into()),
+                        "{reach:?}: the anchor reached the host: {out}"
+                    );
+                    continue;
+                }
+                assert!(
+                    out["payload"].get("code").is_none(),
+                    "{task:?} {reach:?} is served: {out}"
+                );
+            }
+        }
     }
 }

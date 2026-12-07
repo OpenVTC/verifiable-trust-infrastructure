@@ -1165,7 +1165,12 @@ When adding a flow, add it here and a line to the root index.
   wildcard — read through `AclEntry::may_present_in`, never by testing emptiness.
   The gate is `room_member::require_room_in_scope`, reading the **stored** entry,
   at every chokepoint that acts as a persona: `room_oracle::principals`,
-  `room_member::{acting, acting_as, member_as}`; `held_by_caller` leaves
+  `room_member::{acting, acting_as, member_as}`, and every `rooms/owner/*` task
+  (`invite`, `issue-membership`, `issue-authority`, `register`, `anchor`,
+  `group/{create,add,remove,renew}`, `revoke`) through
+  `room_owner::require_owner_room_scope`, right after parsing and before a key
+  is named or used, a host contacted or anything stored — no owner task mints a
+  room id, so `register` is gated by the room it names; `held_by_caller` leaves
   out-of-scope rooms unlisted, and the background passes use the yes-or-no
   `in_room_scope` (`room_key_watch::still_stands` ends such a watch; the read-marker
   `moved` fan-out skips the caller) rather than an error. A refusal is `AppError::Forbidden` →
@@ -1183,6 +1188,7 @@ When adding a flow, add it here and a line to the root index.
   Render a room as a plain string unless it has an end time, so entries without
   one read as before.
 - **Code**: `vti-common/src/acl/mod.rs`, `vta-service/src/operations/{acl,acl_v0_3,room_member,room_oracle}.rs`,
+  `vta-service/src/trust_tasks/{room_owner,room_owner_group,room_owner_revoke}.rs`,
   `vta_sdk::protocols::acl_management::entry::{rooms_from_ext, rooms_into_ext,
   presentation_lifetime_from_ext}`,
   `vta-cli-common/src/commands/acl.rs` (`cmd_acl_rooms`).
