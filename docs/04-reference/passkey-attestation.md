@@ -93,7 +93,8 @@ certification_level = "L1"   # the floor for "certified"
 
 [webauthn.attestation.mds]
 enabled = true                              # use the FIDO Metadata Service (default: on;
-                                            # off in an enclave VTA build)
+                                            # off in an enclave VTA build unless
+                                            # blob_file is set)
 url = "https://mds3.fidoalliance.org/"      # the BLOB's URL (https, public host)
 # blob_file = "/var/lib/vta/fido-mds.jwt"   # read the BLOB from a file instead (no fetching)
 # crl_files = ["/var/lib/vta/mds-crls.pem"] # with blob_file: the signing chain's CRLs
@@ -137,6 +138,23 @@ conveyance setting. The VTA verifies and records whatever statement the
 wallet's authenticator sends.
 
 ### FIDO metadata
+
+> **Upgrade note — CRL egress.** From this release, fetching the BLOB also
+> means fetching the CRLs of its signing chain, over **plain `http`** (port
+> 80) from **`crl.globalsign.com`**, as GlobalSign publishes them. A host
+> whose egress allows only HTTPS to `mds3.fidoalliance.org` must also allow
+> that, or FIDO metadata goes dark: no new BLOB is accepted, and once the
+> BLOB held passes its `nextUpdate` (at most about a month), attestation is
+> recorded `unverified` (`metadataUnavailable`). Registrations still work.
+> The log says so at `warn` (`revocation status … could not be
+> determined`), and the metadata status shows the error. A host that
+> cannot allow it can use `blob_file` with `crl_files` instead (below).
+>
+> **Upgrade note — attested config digest (enclave VTA).** `mds.enabled`
+> is now omitted from the effective configuration when it is not set, so a
+> configuration with a `[webauthn]` section and no explicit `enabled`
+> serialises differently and its attested config digest changes once, on
+> upgrade.
 
 With `mds.enabled` (the default, except in an enclave VTA build: see
 below) the service fetches the FIDO Metadata
@@ -187,8 +205,9 @@ and only configured roots verify.
 #### Revocation of the signing chain
 
 FIDO MDS3 requires the BLOB's signing chain to be checked for revocation.
-Before a BLOB is used — fetched, or loaded from the cache at startup — the
-service fetches the CRL of each certificate in its chain (the signing leaf
+Before a BLOB is used — fetched, read from `blob_file`, or loaded from the
+cache at startup — and only **after** it has fully verified (signature,
+signer name, `nextUpdate`, serial floor), the service fetches the CRL of each certificate in its chain (the signing leaf
 and each intermediate; the root is a trust anchor and is not checked) from
 the certificate's own CRL distribution points. They are plain `http` URLs,
 as GlobalSign publishes them (`crl.globalsign.com`, a few KB each); a CRL is
@@ -197,16 +216,24 @@ of its transport. The fetch uses the same hardened client as the BLOB: public
 addresses only, redirects re-checked, a 30-second timeout (or `timeout_secs`
 if shorter), a 4 MiB cap, and the same backoff on failure. A CRL is used only
 if its issuer is the certificate's issuer, its signature verifies (by the
-same algorithm allowlist as certificates), its `thisUpdate` has come and its
-`nextUpdate` has not passed, and it carries no critical extension other than
-an issuing distribution point that covers the certificate (delta, indirect
-and reason-partitioned CRLs are not used). CRLs are kept in memory until
-their `nextUpdate`.
+same algorithm allowlist as certificates), its `thisUpdate` has come, is
+before its `nextUpdate`, and that has not passed, and it carries no critical
+extension other than an issuing distribution point that covers the
+certificate (delta, indirect and reason-partitioned CRLs are not used). Of
+several usable CRLs for a certificate, the one with the latest `thisUpdate`
+decides. CRLs are kept in memory until their `nextUpdate`, a newer one
+replacing an older one.
 
-- **A revoked certificate** in the chain: the BLOB is refused, and the BLOB
-  held is dropped too (it may be signed by the same certificate).
-  Attestation is recorded `unverified` (`metadataUnavailable`) until a BLOB
-  whose chain is not revoked is accepted.
+- **A revoked certificate** in the chain: the BLOB is refused. The BLOB held
+  is dropped only if its **own** signing chain, checked again, is revoked
+  (it usually is: the same signer). A revoked certificate on a new BLOB does
+  not drop a BLOB held under another signer, and bytes that do not verify
+  are never judged at all — a chain reaching GlobalSign's root says nothing
+  by itself, as anyone can obtain a certificate under it. Once the held BLOB
+  is dropped, attestation is recorded `unverified` (`metadataUnavailable`)
+  until a BLOB whose chain is not revoked is accepted. The serial floor
+  stays: an older BLOB than the one dropped is still refused while the
+  dropped one would have been current.
 - **Status undetermined** (a CRL unreachable, invalid, expired, or missing):
   the BLOB is refused, as an unreachable metadata service is; the BLOB held
   stays until its `nextUpdate`. Registrations and startup never wait on it.
@@ -228,7 +255,6 @@ host, and set:
 
 ```toml
 [webauthn.attestation.mds]
-enabled = true                              # needed in an enclave build (off by default there)
 blob_file = "/var/lib/vta/fido-mds.jwt"
 crl_files = ["/var/lib/vta/mds-crls.pem"]   # see below
 refresh_hours = 24
@@ -269,11 +295,12 @@ matters.
 
 In an enclave VTA build (`vta-enclave`, the `tee` feature), `mds.enabled`
 defaults to `false`: an enclave has no general egress, so the default VTA
-behaviour would only log fetch failures. Set `enabled = true` with
-`blob_file` to use metadata there (the file must be in the image or the
-enclave's store path), or `enabled = true` alone if the enclave does have a
-route out. An explicit `enabled` always wins, in either direction, and
-every other build keeps the default `true`.
+behaviour would only log fetch failures. Setting `blob_file` turns it on
+(naming a BLOB file is asking for metadata); the file must be in the image or
+the enclave's store path. Set `enabled = true` alone if the enclave does have
+a route out (including plain `http` to `crl.globalsign.com`). An explicit
+`enabled` always wins, in either direction — `enabled = false` with a
+`blob_file` reads nothing — and every other build keeps the default `true`.
 
 #### When the root expires
 

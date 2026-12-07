@@ -164,6 +164,7 @@ pub use origin::RpOrigin;
 pub use state::{PasskeyAuthentication, PasskeyRegistration, UserVerificationPolicy};
 pub use trust::{
     AttestationTrustStore, ConfiguredRoot, MdsStatus, MetadataRecheck, TrustRootError,
+    VerifiedMdsBlob,
 };
 pub use wire::{
     AuthenticatorAssertionResponseRaw, AuthenticatorAttestationResponseRaw,

@@ -115,13 +115,18 @@ impl Pki {
     }
 
     fn blob(&self) -> Vec<u8> {
+        self.blob_no(7, "2099-01-01")
+    }
+
+    /// A BLOB `no`, current until `next_update`.
+    fn blob_no(&self, no: u64, next_update: &str) -> Vec<u8> {
         let header = json!({
             "alg": "ES256",
             "typ": "JWT",
             "x5c": [STANDARD.encode(&self.leaf_der), STANDARD.encode(&self.int_der)],
         });
         let payload =
-            json!({ "legalHeader": "test", "no": 7, "nextUpdate": "2099-01-01", "entries": [] });
+            json!({ "legalHeader": "test", "no": no, "nextUpdate": next_update, "entries": [] });
         let input = format!(
             "{}.{}",
             B64.encode(serde_json::to_vec(&header).unwrap()),
@@ -405,4 +410,85 @@ fn the_store_reads_the_chain_and_drops_its_blob_on_revocation() {
     assert_eq!(st.serial, None);
     assert_eq!(st.last_error.as_deref(), Some("revoked"));
     assert_eq!(st.consecutive_failures, 1);
+}
+
+#[test]
+fn the_newest_crl_decides() {
+    let pki = Pki::new();
+    let chain = pki.chain();
+    let root = current(&pki.root, &[]);
+    let older_clean = crl_by(&pki.int, &[], -5, 7, None);
+    let newer_revoked = crl_by(&pki.int, &[LEAF_SERIAL], -1, 7, None);
+    for crls in [
+        vec![older_clean.clone(), newer_revoked.clone(), root.clone()],
+        vec![newer_revoked.clone(), older_clean.clone(), root.clone()],
+    ] {
+        assert_eq!(
+            chain.check_revocation(&crls, now()),
+            Err(RevocationError::Revoked { position: 0 })
+        );
+    }
+    // A hold lifted in a later CRL lifts it.
+    let older_revoked = crl_by(&pki.int, &[LEAF_SERIAL], -5, 7, None);
+    let newer_clean = crl_by(&pki.int, &[], -1, 7, None);
+    assert_eq!(
+        chain.check_revocation(&[older_revoked, newer_clean, root], now()),
+        Ok(())
+    );
+}
+
+/// `YYYY-MM-DD`, `days` from now.
+fn date(days: i64) -> String {
+    let (y, m, d) = ymd(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+#[test]
+fn verify_then_hold_and_the_floor_outlives_a_dropped_blob() {
+    let pki = Pki::new();
+    let store = AttestationTrustStore::new(true, vec![])
+        .with_mds_anchors(vec![pki.root_der.clone()])
+        .unwrap();
+    let t = now();
+    let v = store.verify_blob(&pki.blob_no(5, &date(30)), t).unwrap();
+    assert_eq!(v.serial(), 5);
+    assert_eq!(v.signing_chain().len(), 2);
+    // Verified is not held.
+    assert_eq!(store.serial(), None);
+    assert_eq!(store.hold_blob(v, t).unwrap(), 5);
+    assert_eq!(store.held_signing_chain().unwrap().len(), 2);
+
+    store.discard_blob("the held chain is revoked", t);
+    assert_eq!(store.serial(), None);
+    assert!(store.held_signing_chain().is_none());
+    // An older genuine BLOB is still a rollback.
+    assert!(matches!(
+        store.load_blob(&pki.blob_no(4, &date(30)), t),
+        Err(vti_webauthn::rp::mds::MdsError::NotNewer { got: 4, held: 5 })
+    ));
+    assert_eq!(store.load_blob(&pki.blob_no(5, &date(30)), t).unwrap(), 5);
+    assert_eq!(store.load_blob(&pki.blob_no(6, &date(30)), t).unwrap(), 6);
+    // Once the floor's BLOB would be stale, a lower serial is accepted.
+    assert_eq!(
+        store
+            .load_blob(&pki.blob_no(2, &date(60)), t + 40 * 86_400)
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn junk_with_a_revocable_chain_does_not_verify() {
+    // A chain that reaches the root but a payload not signed by its leaf.
+    let pki = Pki::new();
+    let store = AttestationTrustStore::new(true, vec![])
+        .with_mds_anchors(vec![pki.root_der.clone()])
+        .unwrap();
+    let mut junk = pki.blob_no(9, &date(30));
+    let dot = junk.iter().position(|b| *b == b'.').unwrap();
+    junk[dot + 3] = if junk[dot + 3] == b'A' { b'B' } else { b'A' };
+    // Its chain reads...
+    assert!(store.mds_signing_chain(&junk, now()).is_ok());
+    // ...but it never verifies, so it is never judged for revocation.
+    assert!(store.verify_blob(&junk, now()).is_err());
 }

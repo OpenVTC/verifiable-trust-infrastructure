@@ -20,9 +20,10 @@
 //! - Before a BLOB is used, the revocation of its signing chain is checked by
 //!   CRL ([`vti_webauthn::rp::crl`]; MDS3 §3.1.7 step 4): fetched from the
 //!   certificates' distribution points, or read from
-//!   [`MdsConfig::crl_files`] in file mode. A BLOB whose status cannot be
-//!   determined is not used; one whose chain is revoked is not used and the
-//!   BLOB held is dropped too.
+//!   [`MdsConfig::crl_files`] in file mode — only once the BLOB has fully
+//!   verified. A BLOB whose status cannot be determined is not used; one
+//!   whose chain is revoked is not used, and the BLOB held is dropped only if
+//!   its own chain is revoked too (the serial floor survives the drop).
 //!
 //! ## Network behaviour (vti-stack-development-guide R1.x)
 //!
@@ -56,7 +57,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use vti_common::store::KeyspaceHandle;
 use vti_webauthn::rp::mds::{DEFAULT_MDS_SIGNER, DEFAULT_MDS_URL, MAX_BLOB_LEN, MdsError};
-use vti_webauthn::rp::{AttestationConveyance, AttestationTrustStore, ConfiguredRoot};
+use vti_webauthn::rp::{
+    AttestationConveyance, AttestationTrustStore, ConfiguredRoot, VerifiedMdsBlob,
+};
 
 /// The key the last accepted BLOB is cached under, in the host's passkey
 /// keyspace (excluded from backups on both hosts: it is re-fetched).
@@ -81,10 +84,10 @@ pub const RETRY_MAX: Duration = Duration::from_secs(6 * 3600);
 #[non_exhaustive]
 pub struct MdsConfig {
     /// Use FIDO metadata. Off, only `trust_roots` are trusted and nothing
-    /// is fetched. Unset, the host's default applies: on, except in an
-    /// enclave (TEE) VTA build, which has no general egress — there it is
-    /// off unless set (`true`, normally with [`Self::blob_file`]). An
-    /// explicit setting always wins. See
+    /// is fetched. Unset, it is on when [`Self::blob_file`] is set, and
+    /// otherwise the host's default applies: on, except in an enclave (TEE)
+    /// VTA build, which has no general egress — there it is off. An explicit
+    /// setting always wins (`false` with a `blob_file` reads nothing). See
     /// [`AttestationTrustConfig::build_store_with_mds_default`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
@@ -149,10 +152,11 @@ impl Default for MdsConfig {
 }
 
 impl MdsConfig {
-    /// Whether metadata is used: [`Self::enabled`], or `default` when it is
-    /// unset.
+    /// Whether metadata is used: [`Self::enabled`]; when it is unset, on if
+    /// [`Self::blob_file`] is set (naming a BLOB file is asking for it, in an
+    /// enclave build too), and `default` otherwise.
     pub fn enabled_or(&self, default: bool) -> bool {
-        self.enabled.unwrap_or(default)
+        self.enabled.unwrap_or(default || self.blob_file.is_some())
     }
 
     /// Where the BLOB comes from, for logs: the URL, or `file <path>`.
@@ -358,16 +362,16 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// [`AttestationTrustStore::load_blob`] off the async workers: verifying
+/// [`AttestationTrustStore::verify_blob`] off the async workers: verifying
 /// and parsing a BLOB of about 11 MB is CPU work of tens of milliseconds.
-async fn load_blob_blocking(
+async fn verify_blocking(
     store: &Arc<AttestationTrustStore>,
     blob: Vec<u8>,
-) -> (Vec<u8>, Result<u64, String>) {
+) -> (Vec<u8>, Result<VerifiedMdsBlob, String>) {
     let store = Arc::clone(store);
     tokio::task::spawn_blocking(move || {
         let r = store
-            .load_blob(&blob, now())
+            .verify_blob(&blob, now())
             .map_err(|e: MdsError| e.to_string());
         (blob, r)
     })
@@ -375,8 +379,8 @@ async fn load_blob_blocking(
     .unwrap_or_else(|e| (Vec::new(), Err(format!("verifying the BLOB panicked: {e}"))))
 }
 
-/// Why a BLOB was not taken: its signing chain is revoked (the BLOB held is
-/// dropped too), or anything else (the BLOB held stays).
+/// Why a BLOB was not taken: the BLOB held was found revoked too (and is
+/// dropped), or anything else (the BLOB held stays).
 enum Refusal {
     Revoked(String),
     Other(String),
@@ -398,18 +402,46 @@ impl Refusal {
     }
 }
 
-/// Check `blob`'s signing chain for revocation as `crls` says, then verify
-/// and hold it. Returns the bytes (for the cache) and the serial held.
+/// Verify `blob` fully (signature, signer, `nextUpdate`, serial floor),
+/// then check its signing chain for revocation as `crls` says, then hold
+/// it. Returns the bytes (for the cache) and the serial held.
+///
+/// A revoked BLOB is refused. The BLOB held is dropped only when its own
+/// signing chain, re-checked, is revoked — a revoked certificate on a new
+/// BLOB says nothing about one signed under another leaf, and junk bytes
+/// never get this far.
 async fn take_blob(
     store: &Arc<AttestationTrustStore>,
     blob: Vec<u8>,
     crls: revocation::Crls<'_>,
 ) -> Result<(Vec<u8>, u64), Refusal> {
-    revocation::check(store, &blob, crls).await?;
-    match load_blob_blocking(store, blob).await {
-        (blob, Ok(serial)) => Ok((blob, serial)),
-        (_, Err(e)) => Err(Refusal::Other(e)),
+    let (blob, verified) = verify_blocking(store, blob).await;
+    let verified = verified.map_err(Refusal::Other)?;
+    match revocation::check(verified.signing_chain(), crls).await {
+        Ok(()) => {}
+        Err(revocation::Finding::Undetermined(e)) => return Err(Refusal::Other(e)),
+        Err(revocation::Finding::Revoked(e)) => {
+            let held = store.held_signing_chain();
+            let held_revoked = match &held {
+                Some(chain) => matches!(
+                    revocation::check(chain, crls).await,
+                    Err(revocation::Finding::Revoked(_))
+                ),
+                None => false,
+            };
+            return Err(if held_revoked {
+                Refusal::Revoked(format!(
+                    "{e}; the BLOB held is signed under a revoked chain too, and is dropped"
+                ))
+            } else {
+                Refusal::Other(e)
+            });
+        }
     }
+    let serial = store
+        .hold_blob(verified, now())
+        .map_err(|e| Refusal::Other(e.to_string()))?;
+    Ok((blob, serial))
 }
 
 /// The line logged when a BLOB with a new serial is taken.
@@ -518,7 +550,26 @@ pub(crate) async fn read_file_capped(path: &Path, max: usize) -> Result<Vec<u8>,
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
         let shown = path.display();
-        let f = std::fs::File::open(&path).map_err(|e| format!("opening {shown}: {e}"))?;
+        // Refuse anything but a regular file before opening it: opening a
+        // FIFO for reading blocks until a writer appears, which would hang
+        // the refresh task. The open itself is non-blocking too (Unix), in
+        // case the path is swapped between the check and the open; the file
+        // is checked again once open.
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return Err(format!("{shown} is not a regular file")),
+            Err(e) => return Err(format!("opening {shown}: {e}")),
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NONBLOCK);
+        }
+        let f = opts
+            .open(&path)
+            .map_err(|e| format!("opening {shown}: {e}"))?;
         let meta = f.metadata().map_err(|e| format!("reading {shown}: {e}"))?;
         if !meta.is_file() {
             return Err(format!("{shown} is not a regular file"));

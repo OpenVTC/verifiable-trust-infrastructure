@@ -31,7 +31,9 @@ use super::attestation::x509;
 
 // The MDS BLOB's revocation hooks (`super::crl`).
 mod mds_revocation;
+
 use super::mds::{DEFAULT_MDS_SIGNER, FIDO_MDS_ROOT_DER, MdsBlob, MdsEntry, MdsError};
+pub use mds_revocation::VerifiedMdsBlob;
 
 /// A root the operator configured.
 #[derive(Clone, PartialEq, Eq)]
@@ -172,6 +174,12 @@ pub enum MetadataRecheck {
 #[derive(Default)]
 struct State {
     blob: Option<Arc<MdsBlob>>,
+    /// The signing chain of `blob`, for re-checking its revocation.
+    held_chain: Option<crate::rp::crl::SigningChain>,
+    /// The serial floor: the highest serial accepted, and the end of the
+    /// `nextUpdate` day of the BLOB that set it. It binds until then, and
+    /// is not lowered when the BLOB held is dropped.
+    floor: Option<(u64, u64)>,
     last_success_at: Option<u64>,
     last_attempt_at: Option<u64>,
     last_error: Option<String>,
@@ -271,47 +279,25 @@ impl AttestationTrustStore {
     /// ([`MdsBlob::verify`]), one past its `nextUpdate`
     /// ([`MdsError::Expired`]), one whose `nextUpdate` is more than
     /// [`MAX_NEXT_UPDATE_AHEAD_SECS`](super::mds::MAX_NEXT_UPDATE_AHEAD_SECS)
-    /// ahead ([`MdsError::TooFarAhead`]), and — while the held BLOB is still
-    /// current — one whose `no` is lower than the held one's
-    /// ([`MdsError::NotNewer`], a rollback). One with the same `no` is
-    /// accepted as a successful refresh and changes nothing else.
+    /// ahead ([`MdsError::TooFarAhead`]), and — while the serial floor
+    /// binds — one whose `no` is lower than the floor
+    /// ([`MdsError::NotNewer`], a rollback). One with the held BLOB's `no`
+    /// is accepted as a successful refresh and changes nothing else.
     ///
-    /// The serial floor lasts only while the BLOB that set it is current: once
-    /// it is past its `nextUpdate`, any valid current BLOB replaces it,
-    /// whatever its `no`. With the `nextUpdate` ceiling, a BLOB with an
-    /// absurd serial holds its place for at most 90 days. The floor is held
-    /// in memory, and survives a restart only through the host's cache of the
+    /// The serial floor is the highest `no` accepted, and lasts only while
+    /// the BLOB that set it is current: once that BLOB is past its
+    /// `nextUpdate`, any valid current BLOB is accepted, whatever its `no`.
+    /// With the `nextUpdate` ceiling, a BLOB with an absurd serial holds the
+    /// floor for at most 90 days. Dropping the BLOB held
+    /// ([`Self::discard_blob`]) does not lower it. The floor is held in
+    /// memory, and survives a restart only through the host's cache of the
     /// BLOB itself.
+    ///
+    /// This is [`Self::verify_blob`] then [`Self::hold_blob`]; a host that
+    /// checks the signing chain's revocation does so between the two.
     pub fn load_blob(&self, jws: &[u8], now: u64) -> Result<u64, MdsError> {
-        let anchors: Vec<&[u8]> = self.mds_anchors.iter().map(Vec::as_slice).collect();
-        let blob = MdsBlob::verify(jws, &anchors, &self.mds_signer, now)?;
-        if !blob.is_current(now) {
-            return Err(MdsError::Expired(blob.next_update().to_string()));
-        }
-        if blob.is_too_far_ahead(now) {
-            return Err(MdsError::TooFarAhead(blob.next_update().to_string()));
-        }
-        let mut st = self.write();
-        let held = st
-            .blob
-            .as_ref()
-            .filter(|b| b.is_current(now))
-            .map(|b| b.serial());
-        match held {
-            Some(h) if blob.serial() < h => {
-                return Err(MdsError::NotNewer {
-                    got: blob.serial(),
-                    held: h,
-                });
-            }
-            Some(h) if blob.serial() == h => {}
-            _ => st.blob = Some(Arc::new(blob)),
-        }
-        st.last_success_at = Some(now);
-        st.last_attempt_at = Some(now);
-        st.last_error = None;
-        st.consecutive_failures = 0;
-        Ok(st.blob.as_ref().map_or(0, |b| b.serial()))
+        let verified = self.verify_blob(jws, now)?;
+        self.hold_blob(verified, now)
     }
 
     /// Record a refresh that failed (fetching or [`Self::load_blob`]).

@@ -11,10 +11,13 @@
 //! - **Unchecked**: file mode without `crl_files` (warned once by the
 //!   caller).
 //!
-//! A revoked certificate refuses the BLOB and drops the one held
-//! ([`super::Refusal::Revoked`]). An undetermined status — a CRL that
-//! cannot be fetched, read or verified, or none for some certificate —
-//! refuses the BLOB and keeps the one held, as a fetch failure does. Neither
+//! Only a BLOB that has fully verified is checked (a chain that merely
+//! reaches the MDS root, a public WebPKI root, says nothing about the
+//! bytes). A revoked certificate refuses the BLOB; the BLOB held is dropped
+//! only if its **own** signing chain, re-checked, is revoked too. An
+//! undetermined status — a CRL that cannot be fetched, read or verified, or
+//! none for some certificate — refuses the BLOB and keeps the one held, as
+//! a fetch failure does. Neither
 //! ever fails a registration or startup: attestations are recorded
 //! unverified (`metadataUnavailable`) while no current BLOB is held.
 
@@ -23,10 +26,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use vti_webauthn::rp::AttestationTrustStore;
 use vti_webauthn::rp::crl::{self, MAX_CRL_LEN, RevocationError, SigningChain};
 
-use super::{MdsConfig, Refusal, fetch_capped, now, read_file_capped};
+use super::{MdsConfig, fetch_capped, now, read_file_capped};
 
 /// The longest one CRL fetch may take (or `mds.timeout_secs`, if shorter).
 pub const CRL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -38,11 +40,19 @@ const MAX_CACHED_CRLS: usize = 32;
 /// The largest CRL file read: a [`MAX_CRL_LEN`] CRL as PEM, with room.
 const MAX_CRL_FILE_LEN: usize = MAX_CRL_LEN * 2;
 
+/// A CRL held: its DER, `thisUpdate` and `nextUpdate`.
+#[derive(Clone)]
+struct Cached {
+    der: Arc<Vec<u8>>,
+    this_update: u64,
+    next_update: u64,
+}
+
 /// CRLs fetched for the signing chain, by URL, each kept until its
 /// `nextUpdate` (and re-verified against the chain whenever used).
 #[derive(Default)]
 pub struct CrlCache {
-    by_url: Mutex<HashMap<String, (Arc<Vec<u8>>, u64)>>,
+    by_url: Mutex<HashMap<String, Cached>>,
 }
 
 impl std::fmt::Debug for CrlCache {
@@ -65,17 +75,29 @@ impl CrlCache {
     fn get(&self, url: &str, now: u64) -> Option<Arc<Vec<u8>>> {
         let map = self.by_url.lock().unwrap_or_else(PoisonError::into_inner);
         map.get(url)
-            .filter(|(_, next)| now < *next)
-            .map(|(der, _)| Arc::clone(der))
+            .filter(|c| now < c.next_update)
+            .map(|c| Arc::clone(&c.der))
     }
 
-    fn put(&self, url: &str, der: Arc<Vec<u8>>, next_update: u64, now: u64) {
+    /// Hold `der` for `url`, unless a current CRL with a later
+    /// `thisUpdate` is held for it already: a newer CRL always replaces an
+    /// older one, never the reverse.
+    fn put(&self, url: &str, der: Arc<Vec<u8>>, this_update: u64, next_update: u64, now: u64) {
         let mut map = self.by_url.lock().unwrap_or_else(PoisonError::into_inner);
-        map.retain(|_, (_, next)| now < *next);
-        if map.len() >= MAX_CACHED_CRLS && !map.contains_key(url) {
-            return;
+        map.retain(|_, c| now < c.next_update);
+        match map.get(url) {
+            Some(c) if c.this_update > this_update => return,
+            None if map.len() >= MAX_CACHED_CRLS => return,
+            _ => {}
         }
-        map.insert(url.to_string(), (der, next_update));
+        map.insert(
+            url.to_string(),
+            Cached {
+                der,
+                this_update,
+                next_update,
+            },
+        );
     }
 
     /// How many CRLs it holds.
@@ -93,6 +115,7 @@ impl CrlCache {
 }
 
 /// Where the CRLs for a check come from.
+#[derive(Clone, Copy)]
 pub(super) enum Crls<'a> {
     /// Fetched (timeouts from the config), held in the cache.
     Fetch(&'a MdsConfig, &'a CrlCache),
@@ -159,7 +182,7 @@ async fn gather_online(
                 Ok(der) => match chain.verify_crl(i, &der, now) {
                     Ok(v) => {
                         let der = Arc::new(der);
-                        cache.put(url, Arc::clone(&der), v.next_update(), now);
+                        cache.put(url, Arc::clone(&der), v.this_update(), v.next_update(), now);
                         crls.push(der.as_ref().clone());
                         got = true;
                         break;
@@ -191,37 +214,38 @@ async fn read_files(files: &[PathBuf]) -> Result<Vec<Vec<u8>>, String> {
     Ok(out)
 }
 
-/// Check `blob`'s signing chain (validated to `store`'s MDS roots) for
-/// revocation.
-pub(super) async fn check(
-    store: &AttestationTrustStore,
-    blob: &[u8],
-    crls: Crls<'_>,
-) -> Result<(), Refusal> {
-    if let Crls::Unchecked = crls {
-        return Ok(());
-    }
+/// What a revocation check found, when it did not pass.
+pub(super) enum Finding {
+    /// A certificate of the chain is revoked.
+    Revoked(String),
+    /// The status could not be determined.
+    Undetermined(String),
+}
+
+/// Check `chain` — the signing chain of a BLOB that has already verified
+/// ([`AttestationTrustStore::verify_blob`]), or of the BLOB held — for
+/// revocation, with CRLs from `crls`.
+pub(super) async fn check(chain: &SigningChain, crls: Crls<'_>) -> Result<(), Finding> {
     let t = now();
-    let chain = store
-        .mds_signing_chain(blob, t)
-        .map_err(|e| Refusal::Other(e.to_string()))?;
     let (got, missing) = match crls {
-        Crls::Fetch(cfg, cache) => gather_online(&chain, cfg, cache, t).await,
+        Crls::Unchecked => return Ok(()),
+        Crls::Fetch(cfg, cache) => gather_online(chain, cfg, cache, t).await,
         Crls::Files(files) => match read_files(files).await {
             Ok(got) => (got, None),
             Err(e) => {
-                return Err(Refusal::Other(format!(
+                return Err(Finding::Undetermined(format!(
                     "revocation of the metadata BLOB's signing chain not determined: {e}"
                 )));
             }
         },
-        Crls::Unchecked => return Ok(()),
     };
     match chain.check_revocation(&got, t) {
         Ok(()) => Ok(()),
-        Err(e @ RevocationError::Revoked { .. }) => Err(Refusal::Revoked(e.to_string())),
+        Err(e @ RevocationError::Revoked { .. }) => Err(Finding::Revoked(e.to_string())),
         // A fetch failure says more than "no CRL".
-        Err(e) => Err(Refusal::Other(missing.unwrap_or_else(|| e.to_string()))),
+        Err(e) => Err(Finding::Undetermined(
+            missing.unwrap_or_else(|| e.to_string()),
+        )),
     }
 }
 
@@ -257,15 +281,25 @@ mod tests {
     #[test]
     fn the_cache_honours_next_update_and_its_bound() {
         let c = CrlCache::new();
-        c.put("http://a/", Arc::new(vec![1]), 100, 10);
+        c.put("http://a/", Arc::new(vec![1]), 5, 100, 10);
         assert_eq!(c.get("http://a/", 99).as_deref(), Some(&vec![1]));
         assert!(c.get("http://a/", 100).is_none());
         for i in 0..MAX_CACHED_CRLS + 5 {
-            c.put(&format!("http://{i}/"), Arc::new(vec![]), 1_000, 10);
+            c.put(&format!("http://{i}/"), Arc::new(vec![]), 5, 1_000, 10);
         }
         assert_eq!(c.len(), MAX_CACHED_CRLS);
         // Expired ones make room.
-        c.put("http://late/", Arc::new(vec![]), 5_000, 2_000);
+        c.put("http://late/", Arc::new(vec![]), 5, 5_000, 2_000);
         assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn a_newer_crl_replaces_an_older_one_and_never_the_reverse() {
+        let c = CrlCache::new();
+        c.put("http://a/", Arc::new(vec![1]), 100, 1_000, 150);
+        c.put("http://a/", Arc::new(vec![2]), 200, 1_000, 250);
+        assert_eq!(c.get("http://a/", 300).as_deref(), Some(&vec![2]));
+        c.put("http://a/", Arc::new(vec![3]), 150, 2_000, 300);
+        assert_eq!(c.get("http://a/", 300).as_deref(), Some(&vec![2]));
     }
 }

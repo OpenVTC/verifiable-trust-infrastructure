@@ -31,8 +31,9 @@
 //! [`AttestationTrustStore::load_blob`](super::AttestationTrustStore::load_blob).
 //!
 //! The signing chain's revocation (MDS3 §3.1.7 step 4: its CRLs) is checked
-//! by the host before it hands a BLOB to the store: [`super::crl`] reads the
-//! chain ([`AttestationTrustStore::mds_signing_chain`](super::AttestationTrustStore::mds_signing_chain))
+//! by the host between verifying a BLOB and holding it: [`super::crl`] reads
+//! the chain of the verified BLOB
+//! ([`AttestationTrustStore::verify_blob`](super::AttestationTrustStore::verify_blob))
 //! and judges each certificate against its issuer's CRL.
 //!
 //! ## The embedded root
@@ -593,6 +594,11 @@ impl MdsBlob {
     /// `nextUpdate` as published (`YYYY-MM-DD`).
     pub fn next_update(&self) -> &str {
         &self.next_update
+    }
+
+    /// The end of the `nextUpdate` day (UTC), Unix seconds.
+    pub(crate) fn next_update_end(&self) -> u64 {
+        self.next_update_end
     }
 
     /// Whether `now` (Unix seconds) is no later than the end of the

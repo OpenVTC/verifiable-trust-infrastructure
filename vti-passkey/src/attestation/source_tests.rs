@@ -117,10 +117,33 @@ impl Pki {
     }
 
     fn blob(&self, no: u64, next_update: &str) -> Vec<u8> {
+        self.blob_by(&self.leaf_der, &self.leaf_key, no, next_update)
+    }
+
+    /// Another signer under the same intermediate, named `name`, with
+    /// serial `serial`.
+    fn other_leaf(&self, name: &str, serial: u64) -> (Vec<u8>, EcdsaKeyPair) {
+        let lk = KeyPair::generate().unwrap();
+        let mut lp = CertificateParams::default();
+        lp.distinguished_name = DistinguishedName::new();
+        lp.distinguished_name.push(DnType::CommonName, name);
+        lp.subject_alt_names = vec![rcgen::SanType::DnsName(name.try_into().unwrap())];
+        lp.serial_number = Some(SerialNumber::from(serial));
+        lp.crl_distribution_points = vec![CrlDistributionPoint {
+            uris: vec!["http://crl.example.com/int.crl".into()],
+        }];
+        let der = lp.signed_by(&lk, &self.int).unwrap().der().to_vec();
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &lk.serialize_der())
+            .unwrap();
+        (der, key)
+    }
+
+    /// A BLOB signed by `leaf` (with `key`), under the intermediate.
+    fn blob_by(&self, leaf: &[u8], key: &EcdsaKeyPair, no: u64, next_update: &str) -> Vec<u8> {
         let header = json!({
             "alg": "ES256",
             "typ": "JWT",
-            "x5c": [STANDARD.encode(&self.leaf_der), STANDARD.encode(&self.int_der)],
+            "x5c": [STANDARD.encode(leaf), STANDARD.encode(&self.int_der)],
         });
         let payload =
             json!({ "legalHeader": "test", "no": no, "nextUpdate": next_update, "entries": [] });
@@ -129,8 +152,7 @@ impl Pki {
             B64.encode(serde_json::to_vec(&header).unwrap()),
             B64.encode(serde_json::to_vec(&payload).unwrap())
         );
-        let sig = self
-            .leaf_key
+        let sig = key
             .sign(&aws_lc_rs::rand::SystemRandom::new(), input.as_bytes())
             .unwrap();
         format!("{input}.{}", B64.encode(sig)).into_bytes()
@@ -468,4 +490,182 @@ async fn an_unreachable_crl_leaves_the_blob_unusable_and_keeps_the_held_one() {
     let Err(e) = r else { panic!("refused") };
     e.record(&store);
     assert_eq!(store.serial(), Some(3));
+}
+
+// ------------------------------------------------------------ the order
+
+const LEAF2_SERIAL: u64 = 0x1002;
+
+/// Point `cfg`'s BLOB file at `blob`, and its first CRL file (the
+/// intermediate's) at a CRL listing `revoked`.
+fn rewrite(cfg: &MdsConfig, pki: &Pki, blob: &[u8], revoked: &[u64]) {
+    std::fs::write(cfg.blob_file.as_ref().unwrap(), blob).unwrap();
+    std::fs::write(&cfg.crl_files[0], crl(&pki.int, revoked)).unwrap();
+}
+
+fn with_crls(dir: &tempfile::TempDir, pki: &Pki, blob: &[u8]) -> MdsConfig {
+    file_cfg(
+        dir,
+        blob,
+        &[
+            ("int.crl", crl(&pki.int, &[])),
+            ("root.crl", crl(&pki.root, &[])),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn junk_or_another_signer_with_a_revoked_chain_leaves_the_held_blob() {
+    let pki = Pki::official();
+    let store = pki.store();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = with_crls(&dir, &pki, &pki.blob(5, &date(30)));
+    assert_eq!(refresh_from_file(&store, &cfg, &mut true).await, Ok(5));
+
+    // The held BLOB's own signer revoked, under junk bytes: a bad
+    // signature never reaches the revocation check.
+    let mut junk = pki.blob(6, &date(30));
+    let dot = junk.iter().position(|b| *b == b'.').unwrap();
+    junk[dot + 5] = if junk[dot + 5] == b'A' { b'B' } else { b'A' };
+    rewrite(&cfg, &pki, &junk, &[LEAF_SERIAL]);
+    let e = refresh_from_file(&store, &cfg, &mut true)
+        .await
+        .unwrap_err();
+    assert!(e.contains("does not verify"), "{e}");
+    assert_eq!(store.serial(), Some(5), "the held BLOB stays");
+
+    // A revoked certificate of the same root, but not the expected signer.
+    let (other, key) = pki.other_leaf("www.example.com", LEAF2_SERIAL);
+    rewrite(
+        &cfg,
+        &pki,
+        &pki.blob_by(&other, &key, 6, &date(30)),
+        &[LEAF2_SERIAL],
+    );
+    let e = refresh_from_file(&store, &cfg, &mut true)
+        .await
+        .unwrap_err();
+    assert!(e.contains("expected publisher"), "{e}");
+    assert_eq!(store.serial(), Some(5), "the held BLOB stays");
+}
+
+#[tokio::test]
+async fn a_revoked_new_signer_does_not_drop_a_blob_held_under_another() {
+    let pki = Pki::official();
+    let store = pki.store();
+    let dir = tempfile::tempdir().unwrap();
+    // Held: signed by a second official signer, not revoked.
+    let (leaf2, key2) = pki.other_leaf(DEFAULT_MDS_SIGNER, LEAF2_SERIAL);
+    let cfg = with_crls(&dir, &pki, &pki.blob_by(&leaf2, &key2, 5, &date(30)));
+    assert_eq!(refresh_from_file(&store, &cfg, &mut true).await, Ok(5));
+    // New: genuine, newer, but its signer is revoked.
+    rewrite(&cfg, &pki, &pki.blob(6, &date(30)), &[LEAF_SERIAL]);
+    let e = refresh_from_file(&store, &cfg, &mut true)
+        .await
+        .unwrap_err();
+    assert!(e.contains("revoked"), "{e}");
+    assert!(!e.contains("dropped"), "{e}");
+    assert_eq!(
+        store.serial(),
+        Some(5),
+        "the held BLOB's chain is not revoked"
+    );
+}
+
+#[tokio::test]
+async fn after_a_held_blob_is_dropped_an_older_one_is_still_refused() {
+    let pki = Pki::official();
+    let store = pki.store();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = with_crls(&dir, &pki, &pki.blob(5, &date(30)));
+    assert_eq!(refresh_from_file(&store, &cfg, &mut true).await, Ok(5));
+    // Its signer is revoked: a newer BLOB from it is refused, and the held
+    // one (same chain) dropped.
+    rewrite(&cfg, &pki, &pki.blob(6, &date(30)), &[LEAF_SERIAL]);
+    let e = refresh_from_file(&store, &cfg, &mut true)
+        .await
+        .unwrap_err();
+    assert!(e.contains("dropped"), "{e}");
+    assert_eq!(store.serial(), None);
+    // A genuine older BLOB from a signer that is not revoked: still a
+    // rollback.
+    let (leaf2, key2) = pki.other_leaf(DEFAULT_MDS_SIGNER, LEAF2_SERIAL);
+    rewrite(
+        &cfg,
+        &pki,
+        &pki.blob_by(&leaf2, &key2, 4, &date(30)),
+        &[LEAF_SERIAL],
+    );
+    let e = refresh_from_file(&store, &cfg, &mut true)
+        .await
+        .unwrap_err();
+    assert!(e.contains("older"), "{e}");
+    assert_eq!(store.serial(), None);
+    // The same signer's next BLOB is taken.
+    rewrite(
+        &cfg,
+        &pki,
+        &pki.blob_by(&leaf2, &key2, 7, &date(30)),
+        &[LEAF_SERIAL],
+    );
+    assert_eq!(refresh_from_file(&store, &cfg, &mut true).await, Ok(7));
+}
+
+#[tokio::test]
+async fn a_cached_blob_is_verified_before_its_revocation_is_judged() {
+    // `load_cached_blob` goes through `take_blob`, as a refresh does: junk
+    // with a revocable chain never drops the BLOB held.
+    let pki = Pki::official();
+    let store = pki.store();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = with_crls(&dir, &pki, &pki.blob(5, &date(30)));
+    assert_eq!(refresh_from_file(&store, &cfg, &mut true).await, Ok(5));
+    let mut junk = pki.blob(6, &date(30));
+    let dot = junk.iter().position(|b| *b == b'.').unwrap();
+    junk[dot + 5] = if junk[dot + 5] == b'A' { b'B' } else { b'A' };
+    let files = [cfg.crl_files[0].clone()];
+    std::fs::write(&files[0], crl(&pki.int, &[LEAF_SERIAL])).unwrap();
+    let r = take_blob(&store, junk, revocation::Crls::Files(&files)).await;
+    let Err(Refusal::Other(e)) = r else {
+        panic!("junk must be refused without dropping anything")
+    };
+    assert!(e.contains("does not verify"), "{e}");
+    assert_eq!(store.serial(), Some(5));
+}
+
+#[test]
+fn a_fifo_in_place_of_a_blob_file_does_not_hang() {
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("blob.jwt");
+        // `mkfifo(1)`: the crate forbids `unsafe`, so not `libc::mkfifo`.
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|s| s.success()) {
+            return;
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let e = rt.block_on(read_file_capped(&fifo, 1024)).unwrap_err();
+        assert!(e.contains("not a regular file"), "{e}");
+    }
+}
+
+#[test]
+fn a_blob_file_turns_metadata_on_unless_disabled() {
+    let file: AttestationTrustConfig =
+        serde_json::from_value(json!({ "mds": { "blob_file": "/b.jwt" } })).unwrap();
+    // In an enclave build too: naming the file is asking for metadata.
+    assert!(
+        file.build_store_with_mds_default(false)
+            .unwrap()
+            .mds_enabled()
+    );
+    let off: AttestationTrustConfig =
+        serde_json::from_value(json!({ "mds": { "blob_file": "/b.jwt", "enabled": false } }))
+            .unwrap();
+    assert!(
+        !off.build_store_with_mds_default(true)
+            .unwrap()
+            .mds_enabled()
+    );
 }

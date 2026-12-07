@@ -1,12 +1,13 @@
 //! Revocation of the FIDO MDS3 BLOB's signing chain, by CRL (FIDO Metadata
 //! Service v3.0 §3.1.7 step 4; RFC 5280 §5 and §6.3, the parts that apply).
 //!
-//! This module judges; it does not fetch. The host reads the chain
-//! ([`SigningChain::from_jws`], or
-//! [`AttestationTrustStore::mds_signing_chain`](super::AttestationTrustStore::mds_signing_chain)),
+//! This module judges; it does not fetch. The host reads the chain of a
+//! verified BLOB
+//! ([`VerifiedMdsBlob::signing_chain`](super::VerifiedMdsBlob::signing_chain)),
 //! obtains the CRLs its certificates name ([`SigningChain::crl_urls`]) or
 //! that an operator supplied, and asks [`SigningChain::check_revocation`]
-//! before it hands the BLOB to the store.
+//! before it holds the BLOB
+//! ([`AttestationTrustStore::hold_blob`](super::AttestationTrustStore::hold_blob)).
 //!
 //! ## What is checked
 //!
@@ -22,8 +23,8 @@
 //!    table in `attestation::x509` (the same allowlist as a certificate
 //!    signature: no SHA-1, no RSA below 2048 bits);
 //! 4. is current: `thisUpdate` no later than now (plus
-//!    [`MAX_CLOCK_SKEW_SECS`]), and `nextUpdate` present and not yet
-//!    passed;
+//!    [`MAX_CLOCK_SKEW_SECS`]), and `nextUpdate` present, after
+//!    `thisUpdate`, and not yet passed;
 //! 5. carries no critical extension other than an issuing distribution point,
 //!    and no critical entry extension: a delta CRL, an indirect CRL
 //!    (`certificateIssuer`), or one partitioned by reason is not used;
@@ -31,12 +32,18 @@
 //!    CA certificates only) fits it, and a distribution point name it gives
 //!    is one of the certificate's own.
 //!
-//! A certificate whose serial number such a CRL lists is **revoked**
+//! Of several such CRLs, the one with the latest `thisUpdate` decides. A
+//! certificate whose serial number it lists is **revoked**
 //! ([`RevocationError::Revoked`]; a `certificateHold` counts). A certificate
 //! no such CRL covers has an **undetermined** status
-//! ([`RevocationError::Undetermined`]). Either way the BLOB is not used: what
-//! a host does with the difference is its policy (`vti_passkey` drops the
-//! BLOB it holds on a revocation, and keeps it on an undetermined status).
+//! ([`RevocationError::Undetermined`]). Either way the BLOB is not used.
+//!
+//! Judge only the chain of a BLOB that has fully verified
+//! ([`AttestationTrustStore::verify_blob`](super::AttestationTrustStore::verify_blob)):
+//! the MDS root is a public WebPKI root, so a chain reaching it proves
+//! nothing about the bytes it came with. `vti_passkey` refuses a revoked
+//! BLOB, and drops the BLOB it holds only when that BLOB's own chain is
+//! revoked.
 //!
 //! The CRLs are fetched over plain HTTP, as published; what makes them
 //! trustworthy is the issuer's signature, not the transport.
@@ -254,6 +261,9 @@ pub fn verify_crl(der: &[u8], issuer: &[u8], now: u64) -> Result<VerifiedCrl, Cr
         .next_update()
         .ok_or(CrlError::NoNextUpdate)
         .and_then(|t| unix(t).ok_or(CrlError::Malformed("nextUpdate")))?;
+    if this_update >= next_update {
+        return Err(CrlError::Malformed("thisUpdate is not before nextUpdate"));
+    }
     if now >= next_update {
         return Err(CrlError::Expired);
     }
@@ -492,8 +502,9 @@ impl SigningChain {
     }
 
     /// Judge every certificate against `crls` (DER, any order; each is tried
-    /// for each certificate) at `now`. A revoked certificate anywhere wins
-    /// over an undetermined one.
+    /// for each certificate) at `now`, by the usable CRL with the latest
+    /// `thisUpdate`. A revoked certificate anywhere wins over an
+    /// undetermined one.
     pub fn check_revocation(&self, crls: &[Vec<u8>], now: u64) -> Result<(), RevocationError> {
         let mut undetermined = None;
         for i in 0..self.certs.len() {
@@ -501,9 +512,15 @@ impl SigningChain {
             let mut why: Option<CrlError> = None;
             for der in crls.iter().take(MAX_CRLS) {
                 match self.verify_crl(i, der, now) {
+                    // The newest usable CRL decides (a later one may list a
+                    // revocation an earlier one predates).
                     Ok(v) => {
-                        found = Some(v);
-                        break;
+                        if found
+                            .as_ref()
+                            .is_none_or(|f: &VerifiedCrl| v.this_update > f.this_update)
+                        {
+                            found = Some(v);
+                        }
                     }
                     // Another issuer's CRL says nothing about this
                     // certificate; keep the more telling failure.

@@ -50,6 +50,12 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 
+# `O_NONBLOCK` when opening `mds.blob_file` / `mds.crl_files`, so a FIFO put
+# in their place cannot hang the refresh task. Already a workspace
+# dependency (and in every Unix build's graph through tokio).
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 # Test MDS PKI for the BLOB-file and CRL tests (`attestation::source_tests`):
