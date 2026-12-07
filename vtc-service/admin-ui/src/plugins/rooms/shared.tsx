@@ -143,6 +143,33 @@ export function RepliesChoice({
   );
 }
 
+/** Whether a room's members' names may show: the record members `kind` and
+ *  `memberProfile` in the room's profile. Without them each member shows by the end of
+ *  their DID. */
+export function NamesChoice({
+  checked,
+  onChange,
+}: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <fieldset className="choice-group">
+      <legend className="field-label">Members&rsquo; names</legend>
+      <label className="checkbox">
+        <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+        <span className="checkbox-text">
+          Let members&rsquo; display names show in this room
+          <span className="choice-hint">
+            Each name is the member&rsquo;s own choice, not checked. Off, members show by the end of
+            their DID.
+          </span>
+        </span>
+      </label>
+    </fieldset>
+  );
+}
+
 /** Whether a room's watch signals wait: the room's signal delay, chosen at creation and
  *  changed on its page. Says what `none` gives up whenever it is the choice. */
 export function SignalDelayChoice({
