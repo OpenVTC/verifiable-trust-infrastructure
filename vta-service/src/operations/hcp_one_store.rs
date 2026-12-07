@@ -20,6 +20,7 @@
 //! | `hcperased:<entryId>` | [`ErasedMarker`]: the entry id, when a hard delete erased it (HCP 5.4.2) and where its content lived; no content |
 //! | `hcpmig:<entryId>` | `{id, at}`: when the phase 3 migration moved it out of `hcp_entries`; no content |
 //! | `hcpdone:migration` | set once a migration run leaves nothing to move |
+//! | `hcpcnt:<contextId>\0<clientDid>` | [`ClientCount`]: how many live entries (neither withdrawn nor erased) that Context Client created in that context, for the per-client cap (`[hcp] max_entries_per_client`) |
 //!
 //! Every value names the entry it is about (a head's `entry.id`, a version's
 //! `id`, an item index's value, a marker's `id`): nothing decodes an id from
@@ -49,6 +50,17 @@
 //!   anyone but a Management Client key in effect at the time is
 //!   `EntryAuthorRecord::Memory` (`model-inferred`), served only to the
 //!   Management Client's reads (design §5).
+//! - A Context Client's create is refused once it holds
+//!   `HcpPolicy::max_entries_per_client` live entries it created in the
+//!   source context ([`EntryBackend::insert_client_entry`]): counted from its
+//!   `hcpcnt:` row, under the namespace lock that also covers the audit row
+//!   and the store, so concurrent creates cannot pass the cap. Every write
+//!   that makes such an entry live or not live (create, withdrawal through
+//!   either surface, a drifted item's withdrawal, a governance change of
+//!   status, hard delete and erasure, migration) changes the row in the same
+//!   batch, and [`OneStore::recount`] rebuilds every row from the heads at
+//!   boot, so a row can never stay wrong past a restart. The Management
+//!   Client's creates and imports are not counted.
 //! - Entries recorded in `hcp_entries` before the one store move into the
 //!   source at boot ([`OneStore::migrate_legacy`], design §9 phase 3,
 //!   idempotent, `hcp_entries` never written); until then, and for one that
@@ -80,6 +92,7 @@ const HEAD: &str = "hcpmeta:";
 const VERSION: &str = "hcpver:";
 const ITEM: &str = "hcpkey:";
 const ID: &str = "hcpid:";
+const COUNT: &str = "hcpcnt:";
 /// The prefix of the marker a hard delete leaves in the one store.
 pub const ERASED: &str = "hcperased:";
 /// The prefix of the marker the phase 3 migration leaves for each entry it
@@ -167,6 +180,26 @@ fn erased_key(id: &EntryId) -> String {
 }
 fn migrated_key(id: &EntryId) -> String {
     format!("{MIGRATED}{}", seg(id.as_str()))
+}
+fn count_prefix(ctx: &str) -> String {
+    format!("{COUNT}{}\0", seg(ctx))
+}
+/// The client's DID is the last segment; a DID holds no NUL.
+fn count_key(ctx: &str, client: &str) -> String {
+    format!("{}{}", count_prefix(ctx), seg(client))
+}
+
+/// How many live entries one Context Client created in one context
+/// (`hcpcnt:<contextId>\0<clientDid>`), for the per-client cap. Names the
+/// context and the client in the value: nothing decodes either from the key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientCount {
+    /// The context the entries are in.
+    pub context_id: String,
+    /// The Context Client's DID.
+    pub client: String,
+    /// Its live entries (neither withdrawn nor erased) in the context.
+    pub live: u64,
 }
 
 /// What an entry's item holds (design §10 item 12).
@@ -421,6 +454,20 @@ fn writer_of(author: &EntryAuthorRecord) -> Option<String> {
         }
         EntryAuthorRecord::Client { client, .. } => Some(client.to_string()),
         EntryAuthorRecord::Memory { writer } => writer.as_ref().map(ToString::to_string),
+        _ => None,
+    }
+}
+
+/// Whether an entry in `status` counts toward its creator's cap: live, that
+/// is not withdrawn (an erased entry has no head at all).
+fn is_live(status: &EntryStatus) -> bool {
+    *status != EntryStatus::Deleted
+}
+
+/// The Context Client named by `author`, where it is one.
+fn client_of(author: &EntryAuthorRecord) -> Option<String> {
+    match author {
+        EntryAuthorRecord::Client { client, .. } => Some(client.to_string()),
         _ => None,
     }
 }
@@ -718,6 +765,10 @@ impl OneStore {
             batch.remove(key);
         }
         batch.remove(head_key(ctx, id)).remove(id_key(id));
+        if let Some(h) = head {
+            self.stage_liveness(batch, ctx, &h.entry, is_live(&h.entry.status), false)
+                .await?;
+        }
         let marker = match head {
             Some(h) => self.address_of(ctx, id, h).await?,
             None => ErasedMarker::now(id),
@@ -869,6 +920,9 @@ impl OneStore {
                 // The key is freed, or (a new entry) taken over below.
                 Self::stage_drift_withdrawal(&mut batch, &head, category.is_none())
                     .map_err(to_app)?;
+                self.stage_liveness(&mut batch, context_id, &head.entry, true, false)
+                    .await
+                    .map_err(to_app)?;
                 None
             }
             None => None,
@@ -1017,6 +1071,15 @@ impl OneStore {
         }
         match (active, current) {
             (Some((_, head)), Some(mut entry)) => {
+                self.stage_liveness(
+                    &mut batch,
+                    context_id,
+                    &entry,
+                    is_live(&entry.status),
+                    false,
+                )
+                .await
+                .map_err(to_app)?;
                 entry.status = EntryStatus::Deleted;
                 let head = Head {
                     entry,
@@ -1028,8 +1091,12 @@ impl OneStore {
                     .insert(head_key(context_id, &head.entry.id), &head)
                     .map_err(|e| AppStateError::Internal(e.to_string()))?;
             }
-            (Some((_, head)), None) => Self::stage_drift_withdrawal(&mut batch, &head, true)
-                .map_err(|e| AppStateError::Internal(format!("hcp one store: {e}")))?,
+            (Some((_, head)), None) => {
+                Self::stage_drift_withdrawal(&mut batch, &head, true).map_err(to_app)?;
+                self.stage_liveness(&mut batch, context_id, &head.entry, true, false)
+                    .await
+                    .map_err(to_app)?;
+            }
             _ => {}
         }
         self.memory.apply_batch(batch).await?;
@@ -1059,6 +1126,244 @@ impl OneStore {
             }
             _ => None,
         }))
+    }
+
+    // ---- the per-client cap (`[hcp] max_entries_per_client`) -------------
+
+    /// The Context Client that created `entry` (its version 1's author,
+    /// read from the kept version where the entry has been revised since),
+    /// where a Context Client did: whose cap the entry counts toward. `None`
+    /// for the person's, an import's and a `vta/memory` writer's entries, and
+    /// where version 1 is not kept.
+    async fn client_creator(
+        &self,
+        ctx: &str,
+        entry: &EntryRecord,
+    ) -> Result<Option<String>, HcpError> {
+        if entry.version.get() == 1 {
+            return Ok(client_of(&entry.author));
+        }
+        let kept: Option<EntryRecord> = self.memory.get(version_key(ctx, &entry.id, 1)).await?;
+        Ok(kept
+            .filter(|v| v.id == entry.id && v.version.get() == 1)
+            .and_then(|v| client_of(&v.author)))
+    }
+
+    /// How many live entries `client` created in `ctx`, from its count row.
+    async fn live_count(&self, ctx: &str, client: &str) -> Result<u64, HcpError> {
+        let row: Option<ClientCount> = self.memory.get(count_key(ctx, client)).await?;
+        Ok(row
+            .filter(|r| r.client == client && r.context_id == ctx)
+            .map_or(0, |r| r.live))
+    }
+
+    /// Stage `client`'s count row in `ctx` moved by `delta` (never below
+    /// zero; a zero count leaves no row). The caller holds the lock, and
+    /// stages at most one change of one row per batch.
+    async fn stage_count(
+        &self,
+        batch: &mut Batch,
+        ctx: &str,
+        client: &str,
+        delta: i64,
+    ) -> Result<(), HcpError> {
+        if delta == 0 {
+            return Ok(());
+        }
+        if !vta_hcp::model::is_key_segment(client) {
+            return Err(HcpError::Internal(
+                "one store: a client DID is not a key segment".into(),
+            ));
+        }
+        let live = self
+            .live_count(ctx, client)
+            .await?
+            .saturating_add_signed(delta);
+        if live == 0 {
+            batch.remove(count_key(ctx, client));
+        } else {
+            batch.insert(
+                count_key(ctx, client),
+                &ClientCount {
+                    context_id: ctx.to_owned(),
+                    client: client.to_owned(),
+                    live,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Stage the change to the count of the client that created `entry`
+    /// when it goes from `was_live` to `now_live`. The caller holds the lock.
+    async fn stage_liveness(
+        &self,
+        batch: &mut Batch,
+        ctx: &str,
+        entry: &EntryRecord,
+        was_live: bool,
+        now_live: bool,
+    ) -> Result<(), HcpError> {
+        if was_live == now_live {
+            return Ok(());
+        }
+        if let Some(client) = self.client_creator(ctx, entry).await? {
+            self.stage_count(batch, ctx, &client, if now_live { 1 } else { -1 })
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Rebuild every `hcpcnt:` row from the heads, each context under its
+    /// namespace lock: rows that disagree are rewritten, rows no head
+    /// supports removed. Run at boot, after the migration and the
+    /// materialization, so a count left wrong by a crash or an older release
+    /// is corrected before anything is served. Idempotent; returns how many
+    /// rows it changed.
+    pub async fn recount(&self) -> Result<usize, HcpError> {
+        let mut contexts: BTreeSet<String> = BTreeSet::new();
+        for (key, raw) in self.memory.prefix_iter_raw(HEAD).await? {
+            let head: Head = decode(&String::from_utf8_lossy(&key), &raw)?;
+            contexts.insert(head.context_id);
+        }
+        // Every context a count row names, so a row no head supports is
+        // found and removed too.
+        for (_, raw) in self.memory.prefix_iter_raw(COUNT).await? {
+            if let Ok(row) = serde_json::from_slice::<ClientCount>(&raw) {
+                contexts.insert(row.context_id);
+            }
+        }
+        let mut changed = 0;
+        for ctx in &contexts {
+            let _guard = self.locks.acquire(ctx, NAMESPACE).await;
+            let mut want: std::collections::BTreeMap<String, u64> = Default::default();
+            let prefix = head_prefix(ctx);
+            for (_, raw) in self.memory.prefix_iter_raw(prefix.clone()).await? {
+                let head: Head = decode(&prefix, &raw)?;
+                if head.context_id != *ctx || !is_live(&head.entry.status) {
+                    continue;
+                }
+                if let Some(client) = self.client_creator(ctx, &head.entry).await? {
+                    *want.entry(client).or_default() += 1;
+                }
+            }
+            let mut batch = Batch::new();
+            let mut held: BTreeSet<String> = BTreeSet::new();
+            for (key, raw) in self.memory.prefix_iter_raw(count_prefix(ctx)).await? {
+                let row = serde_json::from_slice::<ClientCount>(&raw)
+                    .ok()
+                    .filter(|r| r.context_id == *ctx);
+                match row.and_then(|r| want.get(&r.client).map(|w| (r, *w))) {
+                    Some((r, live)) => {
+                        if r.live != live {
+                            batch.insert(
+                                count_key(ctx, &r.client),
+                                &ClientCount {
+                                    context_id: ctx.clone(),
+                                    client: r.client.clone(),
+                                    live,
+                                },
+                            )?;
+                            changed += 1;
+                        }
+                        held.insert(r.client);
+                    }
+                    None => {
+                        batch.remove(key);
+                        changed += 1;
+                    }
+                }
+            }
+            for (client, live) in want {
+                if held.contains(&client) || !vta_hcp::model::is_key_segment(&client) {
+                    continue;
+                }
+                batch.insert(
+                    count_key(ctx, &client),
+                    &ClientCount {
+                        context_id: ctx.clone(),
+                        client: client.clone(),
+                        live,
+                    },
+                )?;
+                changed += 1;
+            }
+            if !batch.is_empty() {
+                self.memory.apply_batch(batch).await?;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Store `rec`, a new entry, in the first source. With `capped` (a
+    /// Context Client's create: its cap and the audit write), the creator's
+    /// live entries in that context are counted under the namespace lock,
+    /// the create refused at the cap before the audit runs, and the audit,
+    /// the store and the count's increment all happen under that one lock.
+    async fn insert_new(
+        &self,
+        rec: &EntryRecord,
+        capped: Option<(u64, vta_hcp::store::AuditStep<'_>)>,
+    ) -> Result<bool, HcpError> {
+        let id = &rec.id;
+        if self.locate(id).await?.is_some()
+            || self.is_erased(id).await?
+            || self.legacy.entry(id).await?.is_some()
+        {
+            return Ok(false);
+        }
+        let setting = self.setting().await?;
+        let Some(source) = setting.as_ref().and_then(|s| s.sources.first()) else {
+            return Err(HcpError::NotPermitted(
+                vta_hcp::error::NotPermittedCause::NoContextSource,
+            ));
+        };
+        let (form, item) = storable(rec)?;
+        let categories = rec.categories();
+        let first = categories.first().map(String::as_str).unwrap_or_default();
+        let ctx = source.context_id.as_str();
+        let key = context_sources::created_key(source, first, id.as_str());
+        let counted = match &capped {
+            Some(_) => Some(client_of(&rec.author).ok_or_else(|| {
+                HcpError::Internal("one store: a client create without a client author".into())
+            })?),
+            None => None,
+        };
+        let _guard = self.locks.acquire(ctx, NAMESPACE).await;
+        if self.locate(id).await?.is_some() {
+            return Ok(false);
+        }
+        if let (Some((max_entries, record)), Some(client)) = (capped, counted.as_deref()) {
+            if self.live_count(ctx, client).await? >= max_entries {
+                return Err(HcpError::EntryLimitReached { max_entries });
+            }
+            // Audit before the state change, failing closed (VTI-AUD-003),
+            // under the lock the count was read in.
+            record.await?;
+        }
+        let mut batch = Batch::new();
+        let out = app_state::stage_put_one(
+            &self.memory,
+            &mut batch,
+            ctx,
+            NAMESPACE,
+            &key,
+            &Value::String(item),
+            Some(0),
+            ValueMeasure::Utf8Text,
+            writer_of(&rec.author).as_deref(),
+        )
+        .await
+        .map_err(|e| match e {
+            AppStateError::ValueTooLarge { .. } => HcpError::Malformed(TOO_LARGE),
+            other => HcpError::Internal(format!("one store put: {other}")),
+        })?;
+        stage_new(&mut batch, ctx, &key, rec, form, out.version)?;
+        if let Some(client) = &counted {
+            self.stage_count(&mut batch, ctx, client, 1).await?;
+        }
+        self.memory.apply_batch(batch).await?;
+        Ok(true)
     }
 
     // ---- erasure across a restore, and at boot (HCP 5.4.2) ---------------
@@ -1338,6 +1643,19 @@ impl OneStore {
             for v in &versions {
                 batch.insert(version_key(ctx, id, v.version.get()), v)?;
             }
+            // A live entry a Context Client created counts toward its cap
+            // here as it would had it been created here.
+            let creator = if entry.version.get() == 1 {
+                client_of(&entry.author)
+            } else {
+                versions
+                    .iter()
+                    .find(|v| v.version.get() == 1)
+                    .and_then(|v| client_of(&v.author))
+            };
+            if let Some(client) = creator.filter(|_| is_live(&entry.status)) {
+                self.stage_count(&mut batch, ctx, &client, 1).await?;
+            }
             batch.insert(head_key(ctx, id), &head)?;
             batch.insert_raw(id_key(id), ctx.as_bytes().to_vec());
             // The id in the value too: nothing decodes it from the key.
@@ -1564,48 +1882,16 @@ impl EntryBackend for OneStore {
     }
 
     async fn insert_entry(&self, rec: &EntryRecord) -> Result<bool, HcpError> {
-        let id = &rec.id;
-        if self.locate(id).await?.is_some()
-            || self.is_erased(id).await?
-            || self.legacy.entry(id).await?.is_some()
-        {
-            return Ok(false);
-        }
-        let setting = self.setting().await?;
-        let Some(source) = setting.as_ref().and_then(|s| s.sources.first()) else {
-            return Err(HcpError::NotPermitted(
-                vta_hcp::error::NotPermittedCause::NoContextSource,
-            ));
-        };
-        let (form, item) = storable(rec)?;
-        let categories = rec.categories();
-        let first = categories.first().map(String::as_str).unwrap_or_default();
-        let ctx = source.context_id.as_str();
-        let key = context_sources::created_key(source, first, id.as_str());
-        let _guard = self.locks.acquire(ctx, NAMESPACE).await;
-        if self.locate(id).await?.is_some() {
-            return Ok(false);
-        }
-        let mut batch = Batch::new();
-        let out = app_state::stage_put_one(
-            &self.memory,
-            &mut batch,
-            ctx,
-            NAMESPACE,
-            &key,
-            &Value::String(item),
-            Some(0),
-            ValueMeasure::Utf8Text,
-            writer_of(&rec.author).as_deref(),
-        )
-        .await
-        .map_err(|e| match e {
-            AppStateError::ValueTooLarge { .. } => HcpError::Malformed(TOO_LARGE),
-            other => HcpError::Internal(format!("one store put: {other}")),
-        })?;
-        stage_new(&mut batch, ctx, &key, rec, form, out.version)?;
-        self.memory.apply_batch(batch).await?;
-        Ok(true)
+        self.insert_new(rec, None).await
+    }
+
+    async fn insert_client_entry(
+        &self,
+        rec: &EntryRecord,
+        max_entries: u64,
+        record: vta_hcp::store::AuditStep<'_>,
+    ) -> Result<bool, HcpError> {
+        self.insert_new(rec, Some((max_entries, record))).await
     }
 
     async fn entry_for_update(&self, id: &EntryId) -> Result<Option<Read<EntryRecord>>, HcpError> {
@@ -1642,6 +1928,16 @@ impl EntryBackend for OneStore {
             return Ok(false);
         }
         let mut batch = Batch::new();
+        // A withdrawal, or a confirmation's `rejected`/`confirmed`, changes
+        // whether the entry counts toward its creator's cap.
+        self.stage_liveness(
+            &mut batch,
+            &ctx,
+            &head.entry,
+            is_live(&head.entry.status),
+            is_live(&new.status),
+        )
+        .await?;
         let head = if new.status == EntryStatus::Deleted && head.memory_version.is_some() {
             // A withdrawal (design §3.4): the item becomes a tombstone and the
             // content, as read, moves into the sidecar.
@@ -1729,6 +2025,14 @@ impl EntryBackend for OneStore {
             Err(e) => return Err(internal("revise")(e)),
         };
         let prior = &read.record;
+        self.stage_liveness(
+            &mut batch,
+            &ctx,
+            &head.entry,
+            is_live(&head.entry.status),
+            is_live(&new.status),
+        )
+        .await?;
         batch.insert(version_key(&ctx, id, prior.version.get()), prior)?;
         let head = Head {
             entry: with_item(new, form, None)?,
@@ -1914,9 +2218,12 @@ mod tests {
 
     fn fixture() -> (tempfile::TempDir, HcpStores, OneStore) {
         let dir = tempfile::tempdir().unwrap();
+        // The key-layout census on, so every one-store key and scan is held
+        // to `vta_keyspaces::layouts`.
         let store =
             vti_common::store::test_fixture::open_with_keyspaces(dir.path(), vta_keyspaces::ALL)
-                .unwrap();
+                .unwrap()
+                .with_layouts(vta_keyspaces::layouts::LAYOUTS);
         let raw = HcpStores::open(&store).unwrap();
         let one = OneStore::new(
             store.keyspace(vta_keyspaces::MEMORY).unwrap(),
@@ -1968,6 +2275,334 @@ mod tests {
             },
             Utc::now(),
         )
+    }
+
+    // ---- the per-client cap (`[hcp] max_entries_per_client`) -------------
+
+    const OTHER_AGENT: &str = "did:key:z6MkOtherAgent";
+
+    /// An entry a Context Client `client` creates under a grant.
+    fn client_entry(client: &str, text: &str) -> EntryRecord {
+        let write = memory_write(&["general_preferences".into()], text, true, "urn:x:s").unwrap();
+        EntryRecord::new(
+            EntryId::mint(),
+            write,
+            EntryAuthorRecord::Client {
+                client: Vid::new(client),
+                grant_id: vta_hcp::model::GrantId::mint(),
+            },
+            Utc::now(),
+        )
+    }
+
+    /// The audit step of a create, noting in `ran` that it ran.
+    fn audit_step(
+        ran: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> vta_hcp::store::AuditStep<'static> {
+        let ran = ran.clone();
+        Box::pin(async move {
+            ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+    }
+
+    async fn create_as(
+        stores: &HcpStores,
+        client: &str,
+        text: &str,
+        max: u64,
+    ) -> Result<EntryRecord, HcpError> {
+        let rec = client_entry(client, text);
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stored = stores
+            .insert_client_entry(&rec, max, audit_step(&ran))
+            .await?;
+        assert!(stored, "a fresh id is stored");
+        assert_eq!(
+            ran.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "audited once"
+        );
+        Ok(rec)
+    }
+
+    /// The one source is `ctx`.
+    async fn source_is(stores: &HcpStores, ctx: &str) {
+        stores
+            .put_context_sources(&ContextSourcesRecord {
+                sources: vec![ContextSource {
+                    context_id: ctx.into(),
+                    prefixes: Vec::new(),
+                    excluded_prefixes: None,
+                    default_category: "general_preferences".into(),
+                }],
+                set_by: PERSON.into(),
+                set_at: Utc::now(),
+                request: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// At the cap a Context Client's create is refused
+    /// `EntryLimitReached`, before its audit step runs and with nothing
+    /// stored: no item, no head, no index, the count unchanged.
+    #[tokio::test]
+    async fn at_the_cap_a_client_create_is_refused_and_nothing_is_stored() {
+        let (_d, stores, one) = fixture();
+        set(&stores, &[], &[]).await;
+        for t in ["a", "b"] {
+            create_as(&stores, AGENT, t, 2).await.unwrap();
+        }
+        assert_eq!(one.live_count("general", AGENT).await.unwrap(), 2);
+
+        let rec = client_entry(AGENT, "c");
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let err = stores
+            .insert_client_entry(&rec, 2, audit_step(&ran))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, HcpError::EntryLimitReached { max_entries: 2 }),
+            "{err:?}"
+        );
+        assert_eq!(
+            ran.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "not audited"
+        );
+        assert!(one.locate(&rec.id).await.unwrap().is_none());
+        assert!(one.head("general", &rec.id).await.unwrap().is_none());
+        assert_eq!(stores.entries_managed().await.unwrap().len(), 2);
+        assert_eq!(one.live_count("general", AGENT).await.unwrap(), 2);
+        let refusal = err.refusal(vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CREATE_0_1);
+        assert_eq!(
+            refusal.code(),
+            vta_hcp::RefusalCode::Standard(trust_tasks_rs::StandardCode::Unavailable)
+        );
+        assert_eq!(
+            refusal.retry_after(),
+            Some(vta_hcp::error::ENTRY_LIMIT_RETRY_AFTER)
+        );
+    }
+
+    /// A withdrawal (over HCP or through `vta/memory`), a governance
+    /// rejection and a hard delete each free a slot; a revision by someone
+    /// else keeps the entry the creator's; a confirmation back to active
+    /// counts it again.
+    #[tokio::test]
+    async fn withdrawing_or_erasing_frees_a_slot_and_a_revision_keeps_the_creator() {
+        let (_d, stores, one) = fixture();
+        set(&stores, &[], &[]).await;
+        let a = create_as(&stores, AGENT, "a", 3).await.unwrap();
+        let b = create_as(&stores, AGENT, "b", 3).await.unwrap();
+        let c = create_as(&stores, AGENT, "c", 3).await.unwrap();
+        assert!(create_as(&stores, AGENT, "d", 3).await.is_err());
+
+        // The person revises `a`: still the agent's entry, still counted.
+        let read = stores.entry_for_update(&a.id).await.unwrap().unwrap();
+        let write = memory_write(&["general_preferences".into()], "a2", true, "urn:x:s").unwrap();
+        let next = read.record.next_version(
+            write,
+            EntryAuthorRecord::Person {
+                admin: Vid::new(PERSON),
+            },
+            Utc::now(),
+        );
+        assert!(stores.revise_entry(&read, &next).await.unwrap());
+        assert_eq!(one.live_count("general", AGENT).await.unwrap(), 3);
+
+        // Withdrawn over HCP: one slot.
+        let read = stores.entry_for_update(&a.id).await.unwrap().unwrap();
+        let mut withdrawn = read.record.clone();
+        withdrawn.status = EntryStatus::Deleted;
+        assert!(stores.replace_entry(&read, &withdrawn).await.unwrap());
+        assert_eq!(one.live_count("general", AGENT).await.unwrap(), 2);
+        let d = create_as(&stores, AGENT, "d", 3).await.unwrap();
+        assert!(create_as(&stores, AGENT, "e", 3).await.is_err());
+
+        // Confirmed back to active by the person: counted again (the cap
+        // binds a client's creates, never the person's governance).
+        let read = stores.entry_for_update(&a.id).await.unwrap().unwrap();
+        let mut active = read.record.clone();
+        active.status = EntryStatus::Active;
+        assert!(stores.replace_entry(&read, &active).await.unwrap());
+        assert_eq!(one.live_count("general", AGENT).await.unwrap(), 4);
+
+        // Hard deleted: one slot, and an already withdrawn entry's erasure
+        // frees nothing more.
+        for id in [&a.id, &b.id] {
+            let read = stores.entry_for_update(id).await.unwrap().unwrap();
+            assert!(stores.hard_delete_entry(&read).await.unwrap());
+        }
+        assert_eq!(one.live_count("general", AGENT).await.unwrap(), 2);
+
+        // Withdrawn through `vta/memory` by its creator.
+        let key = one.head("general", &c.id).await.unwrap().unwrap().1.key;
+        one.memory_delete("general", &key, None, AGENT)
+            .await
+            .unwrap();
+        assert_eq!(one.live_count("general", AGENT).await.unwrap(), 1);
+        let read = stores.entry_for_update(&d.id).await.unwrap().unwrap();
+        let mut withdrawn = read.record.clone();
+        withdrawn.status = EntryStatus::Deleted;
+        assert!(stores.replace_entry(&read, &withdrawn).await.unwrap());
+        assert_eq!(one.live_count("general", AGENT).await.unwrap(), 0);
+        assert!(
+            one.memory
+                .get_raw(count_key("general", AGENT))
+                .await
+                .unwrap()
+                .is_none(),
+            "a zero count leaves no row"
+        );
+    }
+
+    /// The count is per client and per context: another client has its own,
+    /// and a client at its cap in one source creates in another.
+    #[tokio::test]
+    async fn the_cap_is_per_client_and_per_context() {
+        let (_d, stores, one) = fixture();
+        set(&stores, &[], &[]).await;
+        create_as(&stores, AGENT, "a", 1).await.unwrap();
+        assert!(matches!(
+            create_as(&stores, AGENT, "b", 1).await,
+            Err(HcpError::EntryLimitReached { .. })
+        ));
+        create_as(&stores, OTHER_AGENT, "a", 1).await.unwrap();
+        assert_eq!(one.live_count("general", OTHER_AGENT).await.unwrap(), 1);
+
+        source_is(&stores, "work").await;
+        create_as(&stores, AGENT, "b", 1).await.unwrap();
+        assert_eq!(one.live_count("work", AGENT).await.unwrap(), 1);
+        assert_eq!(one.live_count("general", AGENT).await.unwrap(), 1);
+        assert!(create_as(&stores, AGENT, "c", 1).await.is_err());
+    }
+
+    /// The Management Client's creates and imports go through the uncapped
+    /// insert and are never counted, so they neither pass through the cap
+    /// nor use a client's slots.
+    #[tokio::test]
+    async fn the_persons_creates_and_imports_are_not_counted() {
+        let (_d, stores, one) = fixture();
+        set(&stores, &[], &[]).await;
+        for t in ["a", "b", "c"] {
+            assert!(
+                stores
+                    .insert_entry(&person_entry("general_preferences", t))
+                    .await
+                    .unwrap()
+            );
+        }
+        let mut imported = person_entry("general_preferences", "imported");
+        imported.author = EntryAuthorRecord::Imported {
+            admin: Vid::new(PERSON),
+            provenance: json!({ "source": "integration", "submittedByClient": AGENT }),
+        };
+        assert!(stores.insert_entry(&imported).await.unwrap());
+        assert_eq!(one.live_count("general", AGENT).await.unwrap(), 0);
+        assert_eq!(one.live_count("general", PERSON).await.unwrap(), 0);
+        create_as(&stores, AGENT, "mine", 1).await.unwrap();
+        assert_eq!(stores.entries_managed().await.unwrap().len(), 5);
+    }
+
+    /// Concurrent creates by one client never pass the cap: the count, the
+    /// audit and the store share the namespace lock.
+    #[tokio::test]
+    async fn concurrent_creates_never_pass_the_cap() {
+        let (_d, stores, one) = fixture();
+        set(&stores, &[], &[]).await;
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tasks: Vec<_> = (0..16)
+            .map(|i| {
+                let stores = stores.clone();
+                let ran = ran.clone();
+                tokio::spawn(async move {
+                    let rec = client_entry(AGENT, &format!("t{i}"));
+                    stores.insert_client_entry(&rec, 5, audit_step(&ran)).await
+                })
+            })
+            .collect();
+        let mut stored = 0;
+        let mut refused = 0;
+        for t in tasks {
+            match t.await.unwrap() {
+                Ok(true) => stored += 1,
+                Err(HcpError::EntryLimitReached { .. }) => refused += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!((stored, refused), (5, 11));
+        assert_eq!(
+            ran.load(std::sync::atomic::Ordering::SeqCst),
+            5,
+            "one audit per create"
+        );
+        assert_eq!(one.live_count("general", AGENT).await.unwrap(), 5);
+        assert_eq!(stores.entries_managed().await.unwrap().len(), 5);
+    }
+
+    /// The boot recount rebuilds every row from the heads: a wrong count is
+    /// corrected, a row no head supports is removed, a missing one written;
+    /// a second run changes nothing.
+    #[tokio::test]
+    async fn the_recount_rebuilds_the_counts_from_the_heads() {
+        let (_d, stores, one) = fixture();
+        set(&stores, &[], &[]).await;
+        for t in ["a", "b", "c"] {
+            create_as(&stores, AGENT, t, 10).await.unwrap();
+        }
+        let gone = create_as(&stores, OTHER_AGENT, "x", 10).await.unwrap();
+        let read = stores.entry_for_update(&gone.id).await.unwrap().unwrap();
+        let mut withdrawn = read.record.clone();
+        withdrawn.status = EntryStatus::Deleted;
+        assert!(stores.replace_entry(&read, &withdrawn).await.unwrap());
+
+        one.memory
+            .insert(
+                count_key("general", AGENT),
+                &ClientCount {
+                    context_id: "general".into(),
+                    client: AGENT.into(),
+                    live: 99,
+                },
+            )
+            .await
+            .unwrap();
+        one.memory
+            .insert(
+                count_key("general", OTHER_AGENT),
+                &ClientCount {
+                    context_id: "general".into(),
+                    client: OTHER_AGENT.into(),
+                    live: 4,
+                },
+            )
+            .await
+            .unwrap();
+        one.memory
+            .insert(
+                count_key("other", AGENT),
+                &ClientCount {
+                    context_id: "other".into(),
+                    client: AGENT.into(),
+                    live: 7,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(one.recount().await.unwrap(), 3);
+        assert_eq!(one.live_count("general", AGENT).await.unwrap(), 3);
+        assert_eq!(one.live_count("general", OTHER_AGENT).await.unwrap(), 0);
+        assert_eq!(one.live_count("other", AGENT).await.unwrap(), 0);
+
+        one.memory
+            .remove(count_key("general", AGENT))
+            .await
+            .unwrap();
+        assert_eq!(one.recount().await.unwrap(), 1, "a missing row is written");
+        assert_eq!(one.live_count("general", AGENT).await.unwrap(), 3);
+        assert_eq!(one.recount().await.unwrap(), 0, "idempotent");
     }
 
     /// Design §10 item 22: a delete that would withdraw an entry is served

@@ -204,7 +204,9 @@ impl HcpState {
 /// The provider policy from `[hcp]` (task X5's VTA half; hcp.md §4.1,
 /// decision 9): the configured purposes, Client Operator, Management Client
 /// removal delay (refused outside 3600..=604800 seconds), persistence election
-/// window (60..=3600 seconds) and renewal horizon (1..=365 days). The lifetimes
+/// window (60..=3600 seconds), renewal horizon (1..=365 days), credential
+/// status interval (60..=86400 seconds) and per-client entry cap
+/// (1..=1000000). The lifetimes
 /// stay the provider's defaults: a 300-second hold, a one-hour resubmission
 /// window, a 4-hour grant, a 5-second `retryAfter`.
 pub fn policy_from(
@@ -281,6 +283,18 @@ pub fn policy_from(
             )));
         }
         policy.credential_status_interval = interval;
+    }
+    if let Some(max) = config.max_entries_per_client {
+        if !(vta_hcp::policy::MIN_MAX_ENTRIES_PER_CLIENT
+            ..=vta_hcp::policy::MAX_MAX_ENTRIES_PER_CLIENT)
+            .contains(&max)
+        {
+            return Err(AppError::Config(format!(
+                "[hcp] max_entries_per_client = {max} is outside 1..=1000000 \
+                 (live entries one Context Client may create in one context)"
+            )));
+        }
+        policy.max_entries_per_client = max;
     }
     if policy.client_operator.is_none() {
         // HCP 3.2.8: the person must be shown an operator they can
@@ -821,6 +835,31 @@ mod tests {
             config.renewal_horizon_days = Some(days);
             let err = policy_from(&config, None).unwrap_err().to_string();
             assert!(err.contains("renewal_horizon_days"), "{days}: {err}");
+        }
+    }
+
+    /// `[hcp] max_entries_per_client`: unset is 10000, in range it is used,
+    /// and out of range refuses to start, never clamped.
+    #[test]
+    fn the_per_client_entry_cap_is_configurable_within_bounds() {
+        let mut config = crate::config::HcpConfig::default();
+        let p = policy_from(&config, None).unwrap();
+        assert_eq!(
+            p.max_entries_per_client(),
+            vta_hcp::policy::DEFAULT_MAX_ENTRIES_PER_CLIENT
+        );
+        assert_eq!(p.max_entries_per_client(), 10_000);
+        for max in [1, 250, 1_000_000] {
+            config.max_entries_per_client = Some(max);
+            assert_eq!(
+                policy_from(&config, None).unwrap().max_entries_per_client(),
+                max
+            );
+        }
+        for max in [0, 1_000_001, u64::MAX] {
+            config.max_entries_per_client = Some(max);
+            let err = policy_from(&config, None).unwrap_err().to_string();
+            assert!(err.contains("max_entries_per_client"), "{max}: {err}");
         }
     }
 

@@ -295,7 +295,8 @@ pub async fn purge_context(ks: &KeyspaceHandle, context_id: &str) -> Result<usiz
 /// Remove the HCP one store's sidecar rows of `context_id`
 /// (`operations::hcp_one_store`; `docs/05-design-notes/hcp-memory-one-store.md`
 /// §8: the context purge also removes sidecars): the heads, prior versions,
-/// item index and each entry's `hcpid:` row. Read from the keys alone
+/// item index, each entry's `hcpid:` row and the per-client counts
+/// (`hcpcnt:`). Read from the keys alone
 /// (`hcpmeta:<contextId>\0<entryId>`), so it runs with or without `hcp`. A
 /// purge leaves no erasure marker, as it leaves no memory tombstone.
 async fn purge_hcp_sidecars(ks: &KeyspaceHandle, context_id: &str) -> Result<(), AppError> {
@@ -324,6 +325,7 @@ async fn purge_hcp_sidecars(ks: &KeyspaceHandle, context_id: &str) -> Result<(),
     for prefix in [
         format!("hcpver:{context_id}\0"),
         format!("hcpkey:{context_id}\0"),
+        format!("hcpcnt:{context_id}\0"),
     ] {
         for key in ks.prefix_keys(prefix).await? {
             batch.remove(key);

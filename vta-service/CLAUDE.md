@@ -1642,7 +1642,15 @@ When adding a flow, add it here and a line to the root index.
   `hcp_entries` copy and the migration serialise on `LEGACY_LOCK`, taken
   before a source's namespace lock — never the other order. Every path
   that reads entries opens the stores with `operations::hcp::one_store_stores`
-  (the restore's erase passes included). **No token is retained**: the
+  (the restore's erase passes included). **The per-client entry cap**
+  (`[hcp] max_entries_per_client`, design §10 item 23): a Context Client's
+  live entries in a context are an `hcpcnt:` row, read, audited and
+  incremented with the create under the namespace lock
+  (`OneStore::insert_client_entry`); every write that makes a client-created
+  entry live or not changes it in the same batch (`stage_liveness`, keyed by
+  the creator, version 1's author), and boot rebuilds every row from the
+  heads (`OneStore::recount`, in `hcp::boot_one_store`) — never add a write
+  that changes an entry's status or erases it without `stage_liveness`. **No token is retained**: the
   grants/request response is never in the duplicate-execution record
   (`hcp::response_carries_token` → `records_response`), a re-delivered copy
   reaches the handler again and gets a new token for the same grant

@@ -266,6 +266,29 @@ pub trait EntryBackend: Send + Sync {
     async fn entry(&self, id: &EntryId, managed: bool) -> Result<Option<EntryRecord>, HcpError>;
     /// Store a new entry; `false` if the id is taken.
     async fn insert_entry(&self, rec: &EntryRecord) -> Result<bool, HcpError>;
+    /// Store a new entry a Context Client created under a grant
+    /// ([`HcpStores::insert_client_entry`]): where the client already holds
+    /// `max_entries` live entries it created in the context the entry would
+    /// go to, refuse it with [`HcpError::EntryLimitReached`], before `record`
+    /// runs and before anything is stored. `record` (the `context.created`
+    /// audit row) runs once the count allows the create, and the entry is
+    /// stored after it; an implementation holds one lock across the count,
+    /// `record` and the store, so concurrent creates cannot pass the cap.
+    /// `false`, with `record` not run, if the id is taken.
+    ///
+    /// The default counts nothing: it runs `record`, then
+    /// [`insert_entry`](Self::insert_entry). An implementation that holds
+    /// contexts overrides it.
+    async fn insert_client_entry(
+        &self,
+        rec: &EntryRecord,
+        max_entries: u64,
+        record: AuditStep<'_>,
+    ) -> Result<bool, HcpError> {
+        let _ = max_entries;
+        record.await?;
+        self.insert_entry(rec).await
+    }
     /// An entry in any state, read for a compare-and-set.
     async fn entry_for_update(&self, id: &EntryId) -> Result<Option<Read<EntryRecord>>, HcpError>;
     /// [`HcpStores::replace_entry`].
@@ -300,6 +323,11 @@ pub trait EntryBackend: Send + Sync {
     /// Context Clients.
     async fn entries(&self, managed: bool) -> Result<Vec<EntryRecord>, HcpError>;
 }
+
+/// The audit write a create runs once its count allows it
+/// ([`EntryBackend::insert_client_entry`]).
+pub type AuditStep<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), HcpError>> + Send + 'a>>;
 
 /// The HCP keyspace handles.
 #[derive(Clone)]
@@ -811,6 +839,27 @@ impl HcpStores {
             return b.entry(id, true).await;
         }
         Ok(self.entries.get(entry_key(id)).await?)
+    }
+
+    /// Store a new entry a Context Client created under a grant, refused
+    /// with [`HcpError::EntryLimitReached`] where the client already holds
+    /// `max_entries` live entries it created in that context
+    /// ([`EntryBackend::insert_client_entry`]); `record` runs only once the
+    /// count allows it, before the entry is stored. Without a backend
+    /// (`hcp_entries`, which holds no contexts) nothing is counted: `record`
+    /// runs, then [`insert_entry`](Self::insert_entry). A VTA built with
+    /// `hcp` always installs the one store.
+    pub async fn insert_client_entry(
+        &self,
+        rec: &EntryRecord,
+        max_entries: u64,
+        record: AuditStep<'_>,
+    ) -> Result<bool, HcpError> {
+        if let Some(b) = &self.backend {
+            return b.insert_client_entry(rec, max_entries, record).await;
+        }
+        record.await?;
+        self.insert_entry(rec).await
     }
 
     /// Store a new entry; `false` if the id is taken.
