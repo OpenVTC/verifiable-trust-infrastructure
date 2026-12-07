@@ -1319,7 +1319,7 @@ pub async fn run_context_reprovision(
                 &state.keys_ks,
                 &state.internal_ks,
                 &state.contexts_ks,
-                &state.seed_store,
+                &state.key_engine,
                 &state.audit_sink,
                 &state.acl_ks,
                 &auth,

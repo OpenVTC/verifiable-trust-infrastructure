@@ -73,7 +73,7 @@ pub(super) async fn handle_create(
         &state.keys_ks,
         &state.internal_ks,
         &state.contexts_ks,
-        &state.seed_store,
+        &state.key_engine,
         &state.audit_sink,
         &state.acl_ks,
         auth,
@@ -1058,7 +1058,7 @@ pub(super) async fn handle_import(
     match operations::keys::import_key(
         &state.keys_ks,
         &state.imported_ks,
-        &state.seed_store,
+        &state.key_engine,
         &state.audit_sink,
         auth,
         operations::keys::ImportKeyParams {

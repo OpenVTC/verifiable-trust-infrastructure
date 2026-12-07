@@ -1212,7 +1212,6 @@ pub async fn apply_inputs(
                 &webvh_ks,
                 &audit,
                 &did_templates_ks,
-                &*wizard_seed_store,
                 &wizard_engine,
                 &wizard_config,
             )
@@ -1363,7 +1362,6 @@ pub async fn apply_inputs(
                 &webvh_ks,
                 &audit,
                 &did_templates_ks,
-                &*wizard_seed_store,
                 &wizard_engine,
                 &wizard_config,
             )
@@ -2475,7 +2473,6 @@ async fn create_simple_webvh_did(
     webvh_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
     did_templates_ks: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
     key_engine: &crate::keys::engine::KeyEngine,
     config: &AppConfig,
 ) -> Result<String, Box<dyn std::error::Error>> {
@@ -2537,7 +2534,6 @@ async fn create_simple_webvh_did(
         webvh_ks,
         did_templates_ks,
         audit,
-        seed_store,
         key_engine,
         config,
         did_resolver: &did_resolver,

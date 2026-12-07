@@ -293,7 +293,6 @@ pub async fn run_create_did(
         webvh_ks: &webvh_ks,
         did_templates_ks: &did_templates_ks,
         audit: &audit,
-        seed_store: &*seed_store,
         key_engine: &key_engine,
         config: &config,
         did_resolver: &did_resolver,

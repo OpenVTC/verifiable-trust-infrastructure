@@ -13,12 +13,9 @@
 use crate::audit::{self, audit};
 use crate::auth::AuthClaims;
 use crate::contexts::get_context;
-use crate::error::{AppError, key_derivation_error};
-use crate::keys::derivation::Bip32Extension;
+use crate::error::AppError;
 use crate::keys::imported;
 use crate::keys::paths::allocate_path;
-use crate::keys::seed_store::SeedStore;
-use crate::keys::seeds::{get_active_seed_id, load_seed_bytes};
 use crate::keys::{
     self, KeyOrigin, KeyRecord, KeyStatus, KeyType, encode_private_multibase,
     encode_public_multibase,
@@ -29,7 +26,6 @@ use affinidi_secrets_resolver::secrets::Secret;
 use base64::Engine;
 use chrono::Utc;
 use p256::elliptic_curve::sec1::ToSec1Point;
-use std::sync::Arc;
 use tracing::info;
 use vta_sdk::protocols::key_management::{
     create::CreateKeyResultBody,

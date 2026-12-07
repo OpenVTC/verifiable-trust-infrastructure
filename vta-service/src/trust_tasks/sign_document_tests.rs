@@ -288,7 +288,7 @@ async fn sign_document_refuses_what_its_specification_declares() {
         &f.state.keys_ks,
         &f.state.internal_ks,
         &f.state.contexts_ks,
-        &f.state.seed_store,
+        &f.state.key_engine,
         &f.state.audit_sink,
         &f.state.acl_ks,
         &crate::test_support::super_admin_claims(),
