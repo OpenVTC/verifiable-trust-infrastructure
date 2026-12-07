@@ -45,6 +45,21 @@ pub async fn publish_log_to_server(
         .await
 }
 
+/// The version the hosting server currently serves for a slot, read from its
+/// stored log (`did/info/0.1`); `None` when it holds none.
+pub async fn latest_version_on_server(
+    deps: &super::WebvhDeps<'_>,
+    vta_did: &str,
+    server: &WebvhServerRecord,
+    mnemonic: &str,
+    domain: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    host_client(deps, vta_did, server)
+        .await?
+        .latest_version_id(mnemonic, domain)
+        .await
+}
+
 /// Delete a slot on the hosting server.
 pub async fn delete_log_on_server(
     deps: &super::WebvhDeps<'_>,

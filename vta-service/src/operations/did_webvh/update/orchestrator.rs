@@ -576,6 +576,34 @@ fn caller_is_merely_ahead_of_an_unpublished_head(
     }
 }
 
+/// What the host's own head says about a caller the confirmed-marker rule
+/// excused (VTI-B078).
+#[derive(Debug, PartialEq, Eq)]
+enum HostHead {
+    /// The host serves `expected` or an earlier version of our chain, or no log
+    /// at all: nothing after `expected` reached it, so the caller is merely
+    /// ahead of a publish that never landed.
+    NothingBeyondExpected,
+    /// The host serves this later version of our chain: the publish landed and
+    /// only our marker of it was lost, so the caller really is stale.
+    Beyond(String),
+    /// The host serves a version our chain does not hold.
+    Unknown(String),
+}
+
+/// Place the host's head against `expected` in our chain (oldest first).
+fn read_host_head(chain: &[&str], host_head: Option<&str>, expected: &str) -> HostHead {
+    let Some(head) = host_head else {
+        return HostHead::NothingBeyondExpected;
+    };
+    let position = |v: &str| chain.iter().position(|c| *c == v);
+    match (position(head), position(expected)) {
+        (Some(h), Some(e)) if h <= e => HostHead::NothingBeyondExpected,
+        (Some(_), Some(_)) => HostHead::Beyond(head.to_string()),
+        _ => HostHead::Unknown(head.to_string()),
+    }
+}
+
 async fn run_update(
     deps: &super::super::WebvhDeps<'_>,
     auth: &AuthClaims,
@@ -831,17 +859,84 @@ async fn run_update(
                 None
             };
 
+            let stale = || {
+                UpdateDidWebvhError::Conflict(format!(
+                    "DID {} has been updated since you read it (expected versionId `{expected}`, \
+                     current is `{latest}`). Re-fetch the document and re-apply your edits.",
+                    record.did
+                ))
+            };
             if !caller_is_merely_ahead_of_an_unpublished_head(
                 hosted,
                 caller_read_a_real_version,
                 confirmed.as_deref(),
                 expected,
             ) {
-                return Err(UpdateDidWebvhError::Conflict(format!(
-                    "DID {} has been updated since you read it (expected versionId `{expected}`, \
-                     current is `{latest}`). Re-fetch the document and re-apply your edits.",
-                    record.did
-                )));
+                return Err(stale());
+            }
+
+            // VTI-B078: the marker is written after the publish, so a publish
+            // that landed with its marker write lost reads, locally, exactly
+            // like one that never landed — and the rule above would excuse a
+            // caller the host has really moved past. Only the host can tell
+            // the two apart, so ask it for the head it serves (`did/info`,
+            // read from its stored log; no resolver cache). This runs only on
+            // this rare excused path, and a host that cannot answer refuses
+            // the update rather than excusing it: retryable, where proceeding
+            // could lose an update.
+            let server = webvh_store::get_server(webvh_ks, &record.server_id)
+                .await
+                .map_err(|e| UpdateDidWebvhError::Persistence(format!("get_server: {e}")))?
+                .ok_or_else(|| {
+                    UpdateDidWebvhError::Publish(format!(
+                        "webvh server `{}` referenced by DID is missing",
+                        record.server_id
+                    ))
+                })?;
+            let vta_did_ref = vta_did.ok_or_else(|| {
+                UpdateDidWebvhError::Publish(
+                    "VTA DID is not configured — cannot ask the webvh hosting server which \
+                     version it serves."
+                        .to_string(),
+                )
+            })?;
+            let host_head = super::super::host::latest_version_on_server(
+                deps,
+                vta_did_ref,
+                &server,
+                &record.mnemonic,
+                None,
+            )
+            .await
+            .map_err(|e| UpdateDidWebvhError::publish_failed("did/info", e))?;
+            let chain: Vec<&str> = state
+                .log_entries()
+                .iter()
+                .map(|e| e.get_version_id())
+                .collect();
+            match read_host_head(&chain, host_head.as_deref(), expected) {
+                HostHead::NothingBeyondExpected => {}
+                HostHead::Beyond(served) => {
+                    // Heal the lost marker, so the next update does not ask
+                    // again. Execute only: a plan writes nothing.
+                    if mode == Mode::Execute {
+                        webvh_store::set_published_version(webvh_ks, &record.did, &served)
+                            .await
+                            .map_err(|e| {
+                                UpdateDidWebvhError::Persistence(format!(
+                                    "set_published_version: {e}"
+                                ))
+                            })?;
+                    }
+                    return Err(stale());
+                }
+                HostHead::Unknown(served) => {
+                    return Err(UpdateDidWebvhError::Conflict(format!(
+                        "DID {}: the hosting server serves versionId `{served}`, which is not in \
+                         this VTA's log of it. Refusing to update over a divergence.",
+                        record.did
+                    )));
+                }
             }
             // Proceed against the local head. In Execute mode 4b republishes it
             // and the host catches up; the new version is then built on top. No
@@ -1834,6 +1929,57 @@ mod agent_name_tests {
 /// ever stops satisfying that parser, nothing errors anywhere — the claim is
 /// simply never indexed and the name silently 404s. So these tests use the
 /// host's own parser rather than re-asserting our format against itself.
+#[cfg(test)]
+mod host_head {
+    use super::{HostHead, read_host_head};
+
+    const CHAIN: [&str; 3] = ["1-QmA", "2-QmB", "3-QmC"];
+
+    /// VTI-B078: v3's publish landed but its marker write was lost, so the
+    /// marker still names v2 and a caller pinned to v2 was excused. The host
+    /// serves v3, so that caller is stale and must be refused.
+    #[test]
+    fn a_publish_that_landed_without_its_marker_leaves_the_caller_stale() {
+        assert_eq!(
+            read_host_head(&CHAIN, Some("3-QmC"), "2-QmB"),
+            HostHead::Beyond("3-QmC".into())
+        );
+    }
+
+    /// The case the relaxation exists for: the host still serves what the
+    /// caller read, because the later publish never landed.
+    #[test]
+    fn a_host_still_serving_what_the_caller_read_excuses_it() {
+        assert_eq!(
+            read_host_head(&CHAIN, Some("2-QmB"), "2-QmB"),
+            HostHead::NothingBeyondExpected
+        );
+    }
+
+    /// Nothing after the caller's version reached the host: an older head, or
+    /// no log at all, still excuses it.
+    #[test]
+    fn a_host_behind_the_caller_or_empty_excuses_it() {
+        assert_eq!(
+            read_host_head(&CHAIN, Some("1-QmA"), "2-QmB"),
+            HostHead::NothingBeyondExpected
+        );
+        assert_eq!(
+            read_host_head(&CHAIN, None, "2-QmB"),
+            HostHead::NothingBeyondExpected
+        );
+    }
+
+    /// A head our chain does not hold is a divergence, never an excuse.
+    #[test]
+    fn a_host_serving_a_version_we_never_issued_is_refused() {
+        assert_eq!(
+            read_host_head(&CHAIN, Some("9-QmX"), "2-QmB"),
+            HostHead::Unknown("9-QmX".into())
+        );
+    }
+}
+
 #[cfg(test)]
 mod concurrency_precondition {
     use super::caller_is_merely_ahead_of_an_unpublished_head as merely_ahead;

@@ -55,6 +55,9 @@ pub struct StubWebvhHost {
     /// Number of `did/delete` requests the host has accepted, so a test can
     /// tell a deletion that reached the host from one that did not.
     deletes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The `versionId` of the last log published to each slot, so `did/info`
+    /// answers what the host serves.
+    heads: StubHeads,
     /// When set, replies are signed by a key that is not the host's, while
     /// still naming the host's verification method — a forged answer.
     forge_replies: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -115,25 +118,29 @@ impl StubWebvhHost {
 
         let fail_puts = Arc::new(AtomicUsize::new(0));
         let deletes = Arc::new(AtomicUsize::new(0));
+        let heads = StubHeads::default();
         let forge_replies = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-        let router =
-            axum::Router::new().route(
-                "/api/trust-tasks",
-                post({
+        let router = axum::Router::new().route(
+            "/api/trust-tasks",
+            post({
+                let fail_puts = fail_puts.clone();
+                let deletes = deletes.clone();
+                let heads = heads.clone();
+                let forge_replies = forge_replies.clone();
+                move |axum::Json(doc): axum::Json<serde_json::Value>| {
                     let fail_puts = fail_puts.clone();
                     let deletes = deletes.clone();
-                    let forge_replies = forge_replies.clone();
-                    move |axum::Json(doc): axum::Json<serde_json::Value>| {
-                        let fail_puts = fail_puts.clone();
-                        let deletes = deletes.clone();
-                        let forge = forge_replies.load(std::sync::atomic::Ordering::SeqCst);
-                        async move {
-                            axum::Json(stub_host_answer(&doc, &fail_puts, &deletes, forge).await)
-                        }
+                    let heads = heads.clone();
+                    let forge = forge_replies.load(std::sync::atomic::Ordering::SeqCst);
+                    async move {
+                        axum::Json(
+                            stub_host_answer(&doc, &fail_puts, &deletes, &heads, forge).await,
+                        )
                     }
-                }),
-            );
+                }
+            }),
+        );
 
         // The VTA reaches this loopback host over plain http, which its
         // outbound REST send allows only with private endpoints enabled for
@@ -158,6 +165,7 @@ impl StubWebvhHost {
             base_url,
             fail_puts,
             deletes,
+            heads,
             forge_replies,
             shutdown: Some(tx),
             handle: Some(handle),
@@ -176,6 +184,11 @@ impl StubWebvhHost {
         self.fail_puts.store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// The `versionId` the host serves for `slot`, as `did/info` reports it.
+    pub fn served_version(&self, slot: &str) -> Option<String> {
+        self.heads.lock().unwrap().get(slot).cloned()
+    }
+
     /// How many `did/delete` requests the host has accepted.
     pub fn deletes(&self) -> usize {
         self.deletes.load(std::sync::atomic::Ordering::SeqCst)
@@ -188,11 +201,25 @@ impl StubWebvhHost {
     }
 }
 
+/// The `versionId` of the last log each slot was published with.
+type StubHeads = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>;
+
+/// The `versionId` of a `did.jsonl`'s last entry.
+fn last_version_id(did_log: &str) -> Option<String> {
+    did_log
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .and_then(|e| e["versionId"].as_str().map(str::to_string))
+}
+
 /// The stub hosting service's answer to one request document.
 async fn stub_host_answer(
     doc: &serde_json::Value,
     fail_puts: &std::sync::atomic::AtomicUsize,
     deletes: &std::sync::atomic::AtomicUsize,
+    heads: &StubHeads,
     forge: bool,
 ) -> serde_json::Value {
     use serde_json::{Value, json};
@@ -328,10 +355,24 @@ async fn stub_host_answer(
                 // A transient outage: the publish did not land.
                 return error("internalError", "the host is unavailable");
             }
+            if let (Some(path), Some(version)) = (
+                payload["path"].as_str(),
+                payload["didData"].as_str().and_then(last_version_id),
+            ) {
+                heads.lock().unwrap().insert(path.to_string(), version);
+            }
             (
                 conforms::<dm::did::register::v0_1::Payload>(&payload),
                 json!({ "record": record("stub-mnemonic") }),
             )
+        }
+        "did/info/0.1" => {
+            let mnemonic = payload["mnemonic"].as_str().unwrap_or("stub-mnemonic");
+            let mut answer = json!({ "record": record(mnemonic) });
+            if let Some(version) = heads.lock().unwrap().get(mnemonic) {
+                answer["logSummary"] = json!({ "latestVersionId": version });
+            }
+            (conforms::<dm::did::info::v0_1::Payload>(&payload), answer)
         }
         "did/delete/0.1" => {
             let ok = conforms::<dm::did::delete::v0_1::Payload>(&payload);
