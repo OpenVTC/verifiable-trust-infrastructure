@@ -43,7 +43,7 @@ is only known gets rediscovered by whoever composes the system next.
 
 ### Prerequisites
 
-- **Rust 1.95.0+** (`rustup default stable`)
+- **Rust 1.95.0+** (`rustup default stable` as of 28 May, 2026)
 - **libdbus-1-dev** (Linux) or equivalent (for keyring feature)
 - **Docker** (for enclave builds only)
 
