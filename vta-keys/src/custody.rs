@@ -947,6 +947,28 @@ impl RecordKey {
         self.root.derive_p256(&self.path_str)
     }
 
+    /// Sign `message` with the record's key, as its key type says: EdDSA for
+    /// Ed25519, ES256 for P-256. The secret is built in zeroizing memory and
+    /// dropped here; only the signature leaves. Any other key type is refused.
+    pub fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>, AppError> {
+        let secret = match self.key_type {
+            KeyType::P256 => {
+                vta_signing::SigningSecret::from_p256_secret(&self.p256_secret()?.secret_key)
+            }
+            KeyType::Ed25519 => {
+                let bytes = self.ed25519_signing_key_bytes()?;
+                vta_signing::SigningSecret::ed25519_from_slice(bytes.as_slice())
+                    .map_err(|e| AppError::Internal(format!("invalid Ed25519 key: {e}")))?
+            }
+            ref other => {
+                return Err(AppError::Validation(format!(
+                    "signing with a {other} key is not supported"
+                )));
+            }
+        };
+        Ok(secret.sign_message(message))
+    }
+
     /// `(public, private)` multibase for the record's key type. This is the one
     /// place the per-type encoding for export lives.
     pub fn multibase_pair(&self) -> Result<(String, Zeroizing<String>), AppError> {
@@ -1256,6 +1278,79 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(*a, *other);
+    }
+
+    /// A record key signs inside custody: the Ed25519 and P-256 signatures it
+    /// returns verify against the key at the record's path, and a key type it
+    /// cannot sign with is refused rather than signed with the wrong scheme.
+    #[tokio::test]
+    async fn a_record_key_signs_with_its_own_key_and_type() {
+        type Fut<'a, T> =
+            std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, AppError>> + Send + 'a>>;
+        struct Mem(Vec<u8>);
+        impl crate::seed_store::SeedStore for Mem {
+            fn get(&self) -> Fut<'_, Option<Vec<u8>>> {
+                let s = self.0.clone();
+                Box::pin(async move { Ok(Some(s)) })
+            }
+            fn set(&self, _: &[u8]) -> Fut<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
+        let keys = store.keyspace("keys").unwrap();
+        let engine = KeyEngine::new(std::sync::Arc::new(Mem(vec![7u8; 32])));
+        let root = ExtendedSigningKey::from_seed(&[7u8; 32]).unwrap();
+        let path = "m/26'/2'/1'/4'";
+        let message = b"the bytes a caller asked to have signed";
+
+        let mut ed = record(None, path);
+        ed.key_type = KeyType::Ed25519;
+        let sig = authorize_record_derivation(&ed, None)
+            .unwrap()
+            .load(&keys, &engine)
+            .await
+            .unwrap()
+            .sign_message(message)
+            .unwrap();
+        let node = root.derive(&p(path)).unwrap();
+        let vk = ed25519_dalek::SigningKey::from_bytes(node.signing_key.as_bytes()).verifying_key();
+        vk.verify_strict(
+            message,
+            &ed25519_dalek::Signature::from_slice(&sig).unwrap(),
+        )
+        .expect("the Ed25519 signature verifies under the record's key");
+
+        let mut ec = record(None, path);
+        ec.key_type = KeyType::P256;
+        let sig = authorize_record_derivation(&ec, None)
+            .unwrap()
+            .load(&keys, &engine)
+            .await
+            .unwrap()
+            .sign_message(message)
+            .unwrap();
+        let secret = root.derive_p256(path).unwrap().secret_key;
+        let vk = p256::ecdsa::VerifyingKey::from(secret.public_key());
+        use p256::ecdsa::signature::Verifier as _;
+        vk.verify(message, &p256::ecdsa::Signature::from_slice(&sig).unwrap())
+            .expect("the ES256 signature verifies under the record's key");
+
+        let mut x = record(None, path);
+        x.key_type = KeyType::X25519;
+        let err = authorize_record_derivation(&x, None)
+            .unwrap()
+            .load(&keys, &engine)
+            .await
+            .unwrap()
+            .sign_message(message)
+            .unwrap_err();
+        assert!(matches!(err, AppError::Validation(_)), "{err}");
     }
 
     /// `derive_secret_in_base` derives only inside the stored base, and never

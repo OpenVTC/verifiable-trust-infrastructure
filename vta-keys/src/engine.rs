@@ -108,6 +108,37 @@ impl KeyEngine {
             .map(Zeroizing::new)
     }
 
+    /// Sign `message` with an imported key, unwrapped under the active seed's
+    /// KEK: EdDSA for an Ed25519 key, ES256 for a P-256 key. The secret is
+    /// zeroized here; only the signature leaves. Which key a caller may sign
+    /// with is the operation's question, asked before this.
+    pub async fn sign_with_imported(
+        &self,
+        imported_ks: &KeyspaceHandle,
+        keys_ks: &KeyspaceHandle,
+        key_id: &str,
+        key_type: &crate::KeyType,
+        message: &[u8],
+    ) -> Result<Vec<u8>, AppError> {
+        let secret_bytes = self
+            .imported_secret(imported_ks, keys_ks, key_id, &key_type.to_string())
+            .await?;
+        let secret = match key_type {
+            crate::KeyType::Ed25519 => {
+                vta_signing::SigningSecret::ed25519_from_slice(&secret_bytes)
+                    .map_err(|e| AppError::Internal(format!("invalid Ed25519 key: {e}")))?
+            }
+            crate::KeyType::P256 => vta_signing::SigningSecret::p256_from_slice(&secret_bytes)
+                .map_err(|e| AppError::Internal(format!("invalid P-256 key: {e}")))?,
+            other => {
+                return Err(AppError::Validation(format!(
+                    "signing with a {other} key is not supported"
+                )));
+            }
+        };
+        Ok(secret.sign_message(message))
+    }
+
     /// The seed generation new keys are minted from.
     pub async fn active_seed_id(&self, keys_ks: &KeyspaceHandle) -> Result<u32, AppError> {
         get_active_seed_id(keys_ks).await.map_err(internal)
