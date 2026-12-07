@@ -16,6 +16,7 @@ use vti_rooms_dtg::test_support::Party;
 use super::*;
 use crate::operations::room_groups::Member;
 use crate::operations::room_oracle::{AUTHORITY_TYPE, MEMBERSHIP_TYPE};
+use vti_common::acl::Role;
 
 const READ: &str = vta_sdk::trust_tasks::TASK_ROOMS_KEYS_PROFILE_READ_0_1;
 const WRITE: &str = vta_sdk::trust_tasks::TASK_ROOMS_KEYS_PROFILE_WRITE_0_1;
@@ -204,8 +205,32 @@ struct Vta {
 }
 
 async fn vta(room: &Party, host: &Host, key_path: &str, actions: &[&str]) -> Vta {
+    vta_in(room, host, key_path, actions, None).await
+}
+
+/// [`vta`], the persona's key held in `context` (created here) rather than in none — so a
+/// caller scoped to that context, not only a super-admin, may act as it.
+async fn vta_in(
+    room: &Party,
+    host: &Host,
+    key_path: &str,
+    actions: &[&str],
+    context: Option<&str>,
+) -> Vta {
     let (mut state, dir) = crate::test_support::build_signing_test_app_state().await;
-    let persona = crate::test_support::seed_holder_key(&state, key_path, None).await;
+    // A key in a context is derived beneath that context's base path, as key custody
+    // requires before it signs with it.
+    let path = match context {
+        Some(ctx) => {
+            let record = crate::contexts::create_context(&state.contexts_ks, ctx, ctx)
+                .await
+                .expect("create the context");
+            let leaf = key_path.rsplit('/').next().expect("a path");
+            format!("{}/{leaf}", record.base_path)
+        }
+        None => key_path.to_string(),
+    };
+    let persona = crate::test_support::seed_holder_key(&state, &path, context).await;
     let now = Utc::now();
     let mut vac = DTGCredential::new_vac(
         room.did.clone(),
@@ -357,12 +382,18 @@ async fn sealed_room() -> Sealed {
 
 /// [`sealed_room`], on `host`.
 async fn sealed_room_on(host: Host) -> Sealed {
+    sealed_room_with_owner_in(host, None).await
+}
+
+/// [`sealed_room_on`], the owner's persona held in `context`.
+async fn sealed_room_with_owner_in(host: Host, context: Option<&str>) -> Sealed {
     let room = Party::new();
-    let owner = vta(
+    let owner = vta_in(
         &room,
         &host,
         OWNER_KEY_PATH,
         &["read", "write", "curate", "admin"],
+        context,
     )
     .await;
     seed_room(
@@ -2438,4 +2469,117 @@ async fn issue_authority_0_3_states_the_purposes_asked_within_the_callers() {
             "{why}: {refused}"
         );
     }
+}
+
+// ─── The delegate gate, decided for the member written as ─────────────────
+
+/// The context a community's VTA holds the community's own DID in, as `vtc setup` mints it.
+const COMMUNITY_CONTEXT: &str = "vtc";
+
+/// An ACL entry for `did` at `v`, of `role` and (when given) declared `kind`, acting in
+/// [`COMMUNITY_CONTEXT`], and the claims it signs in with.
+async fn entry_for(v: &Vta, did: &str, role: Role, kind: Option<Value>) -> AuthClaims {
+    let mut row = json!({
+        "did": did, "role": role.to_string(), "label": null,
+        "allowed_contexts": [COMMUNITY_CONTEXT], "created_at": 0, "created_by": "test",
+    });
+    if let Some(k) = kind {
+        row["kind"] = k;
+    }
+    let entry: vti_common::acl::AclEntry = serde_json::from_value(row).unwrap();
+    vti_common::acl::store_acl_entry(&v.state.acl_ks, &entry)
+        .await
+        .unwrap();
+    AuthClaims {
+        did: did.to_string(),
+        role,
+        allowed_contexts: vec![COMMUNITY_CONTEXT.into()],
+        ..crate::test_support::super_admin_claims()
+    }
+}
+
+/// `rooms/keys/profile/write` as `auth`, naming `member` in `ext["org.openvtc.rooms"]` as a
+/// VTC's `write_at_vta` does (or naming nobody).
+async fn write_as(s: &Sealed, auth: &AuthClaims, member: Option<&str>) -> Value {
+    let mut payload = json!({ "roomId": s.room.did, "host": s.host.did, "profile": board() });
+    if let Some(m) = member {
+        payload["ext"] = json!({ "org.openvtc.rooms": { "member": m } });
+    }
+    body(handle_write(&s.owner.state, auth, request(WRITE, payload)).await)
+}
+
+/// The VTC's case: the community's DID is a persona its VTA holds, and the VTC signs in to
+/// that VTA *as that DID* on an `initiator` entry (`docs/03-vtc/community-rooms.md`). It
+/// writes the room's profile as the member it names — itself. Nobody is stood in for, so
+/// the delegate gate admits it, and the host records the community as the author.
+#[tokio::test]
+async fn a_delegate_writing_as_its_own_did_is_admitted() {
+    let s = sealed_room_with_owner_in(start_host().await, Some(COMMUNITY_CONTEXT)).await;
+    let community = s.owner.persona.clone();
+    let vtc = entry_for(&s.owner, &community, Role::Initiator, None).await;
+
+    let out = write_as(&s, &vtc, Some(&community)).await;
+    assert_eq!(out["payload"]["outcome"], "written", "{out}");
+    let key = out["payload"]["key"].as_str().unwrap().to_string();
+    let stored = vti_rooms::storage::get_record(s.host.state.records(), &s.room.did, &key)
+        .await
+        .expect("stored");
+    assert_eq!(stored.author.as_deref(), Some(community.as_str()));
+
+    // Unnamed, the member resolves to the one persona it may act as — itself.
+    let out = write_as(&s, &vtc, None).await;
+    assert_eq!(out["payload"]["outcome"], "written", "{out}");
+}
+
+/// Naming anybody but itself never gets a delegate past the gate, whatever its role or
+/// declared kind: an `initiator`, an `application`, and an `admin` that declared itself an
+/// AI agent or a mediator, each in the community's context and so able to act as the
+/// community's persona, are refused `permissionDenied` writing as the community — the
+/// principal — named or resolved. Nothing reaches the host.
+#[tokio::test]
+async fn a_delegate_writing_as_another_member_is_refused() {
+    let s = sealed_room_with_owner_in(start_host().await, Some(COMMUNITY_CONTEXT)).await;
+    let community = s.owner.persona.clone();
+    for (role, kind) in [
+        (Role::Initiator, None),
+        (Role::Application, None),
+        (
+            Role::Admin,
+            Some(json!({ "kind": "service", "serviceKind": "ai-agent" })),
+        ),
+        (
+            Role::Admin,
+            Some(json!({ "kind": "service", "serviceKind": "mediator" })),
+        ),
+    ] {
+        let agent = Party::new();
+        let auth = entry_for(&s.owner, &agent.did, role.clone(), kind.clone()).await;
+        let out = write_as(&s, &auth, Some(&community)).await;
+        assert_eq!(
+            out["payload"]["code"], "permissionDenied",
+            "{role} {kind:?}: {out}"
+        );
+        let out = write_as(&s, &auth, None).await;
+        assert_eq!(
+            out["payload"]["code"], "permissionDenied",
+            "{role} {kind:?} unnamed: {out}"
+        );
+    }
+    let out = read(&s.owner, &s.room.did, &s.host).await;
+    assert_eq!(
+        out["payload"]["status"], "absent",
+        "nothing was written: {out}"
+    );
+}
+
+/// The member's own client — an `admin` entry that is not the member's DID — is unchanged:
+/// it writes as the persona it acts as.
+#[tokio::test]
+async fn an_admin_client_still_writes_as_its_persona() {
+    let s = sealed_room_with_owner_in(start_host().await, Some(COMMUNITY_CONTEXT)).await;
+    let community = s.owner.persona.clone();
+    let client = Party::new();
+    let auth = entry_for(&s.owner, &client.did, Role::Admin, None).await;
+    let out = write_as(&s, &auth, Some(&community)).await;
+    assert_eq!(out["payload"]["outcome"], "written", "{out}");
 }
