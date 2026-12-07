@@ -91,6 +91,7 @@ pub fn enrol(data_dir: &Path, vta_did: &str) -> anyhow::Result<Enrolment> {
 /// is at a terminal, and the difference between "grant this DID" and a line they can paste is
 /// most of whether this gets done correctly.
 pub fn grant_instructions(ephemeral_did: &str, vta_did: &str) -> String {
+    let ephemeral_did = &shell_arg(ephemeral_did);
     format!(
         "This host is not yet enrolled with {vta_did}.\n\
          \n\
@@ -240,6 +241,7 @@ async fn diagnose_contextless_did(
 
 /// The text of that guidance, split out so it can be read by a test.
 fn contextless_did_help(context: &str, vta_did: &str) -> String {
+    let context = &shell_arg(context);
     format!(
         "Context `{context}` on {vta_did} has no DID, so there is no identity for this host \
          to serve as.\n\
@@ -263,6 +265,29 @@ fn contextless_did_help(context: &str, vta_did: &str) -> String {
          \n\
          Then start this host again — it will fetch that DID and its keys on boot."
     )
+}
+
+/// `value` as one word an operator can paste into a POSIX shell (SEC-4254 VTI-B165).
+///
+/// The commands above are printed to be pasted, so a value spliced into one must not be
+/// able to end it and start another. A value made only of characters no shell treats
+/// specially — every DID and every ordinary context name — is printed as it is, so the
+/// usual command reads as before; anything else is single-quoted. Control characters are
+/// replaced, not quoted: they would act on the terminal the instructions are printed to.
+fn shell_arg(value: &str) -> String {
+    let value: String = value
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    let plain = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ":._-/@%+=,".contains(c));
+    if plain {
+        value
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
 }
 
 /// Turn the VTA's bundle into the secrets a resolver takes.
@@ -357,6 +382,34 @@ mod tests {
             "{told}"
         );
         assert!(!told.contains("--role application"), "{told}");
+    }
+
+    /// SEC-4254 VTI-B165: a context name or DID that a shell would read as more than one
+    /// word is printed quoted, so pasting the command cannot run anything else; ordinary
+    /// values are printed unchanged.
+    #[test]
+    fn interpolated_values_cannot_break_out_of_the_pasteable_command() {
+        assert_eq!(shell_arg("rooms"), "rooms");
+        assert_eq!(
+            shell_arg("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"),
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
+        );
+        assert_eq!(shell_arg("a;touch /tmp/x"), "'a;touch /tmp/x'");
+        assert_eq!(shell_arg("it's"), "'it'\\''s'");
+        assert_eq!(shell_arg("$(id)"), "'$(id)'");
+        assert_eq!(shell_arg(""), "''");
+        assert_eq!(shell_arg("a\u{1b}[2Jb"), "'a?[2Jb'");
+
+        let rendered = contextless_did_help("x; rm -rf ~", "did:webvh:example:vta");
+        assert!(
+            rendered.contains("pnm did-mgmt dids create --context 'x; rm -rf ~' --server"),
+            "{rendered}"
+        );
+        let told = grant_instructions("did:key:z$(id)", "did:webvh:example:vta");
+        assert!(
+            told.contains("--did 'did:key:z$(id)' --role admin"),
+            "{told}"
+        );
     }
 
     /// The instructions are the deliverable, so they get read here rather than

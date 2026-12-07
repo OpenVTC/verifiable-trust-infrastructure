@@ -209,6 +209,18 @@ async fn push_one(
         // At debug it is invisible on a normal deployment, so the symptom
         // ("nothing pops up") is indistinguishable from a sleeping device, and
         // the operator has no way to tell which. That is not routine.
+        //
+        // Once per approver per window, not once per request (SEC-4254 VTI-B101):
+        // a requester can raise a consent request as often as its budget allows,
+        // and the operator needs the fact, not a copy of it per request. The rest
+        // drop to `debug`.
+        super::step_up::DevicePush::NoRoute {
+            configured_mediator,
+        } if !first_no_route_in_window(approver, now_secs()) => tracing::debug!(
+            approver = %vta_sdk::untrusted_text::sanitize_display(approver),
+            configured_mediator = ?configured_mediator,
+            "no mediator route for consent approver — NOT notifying (already warned this window)"
+        ),
         super::step_up::DevicePush::NoRoute {
             configured_mediator,
         } => tracing::warn!(
@@ -223,6 +235,91 @@ async fn push_one(
              it too. The preceding log line says which."
         ),
         super::step_up::DevicePush::Refused => {}
+    }
+}
+
+/// How long one approver's "no mediator route" warning covers (VTI-B101).
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+const NO_ROUTE_WARN_WINDOW_SECS: u64 = 600;
+
+/// Approvers tracked at most; past it the map is cleared, which can only make a
+/// warning repeat early, never go missing.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+const NO_ROUTE_WARN_MAX_APPROVERS: usize = 1024;
+
+/// When each approver last got a full "no mediator route" warning.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+static NO_ROUTE_WARNED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Whether this is the first "no mediator route" for `approver` in the current
+/// window, recording it if so.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+fn first_no_route_in_window(approver: &str, now: u64) -> bool {
+    let mut warned = NO_ROUTE_WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    admit_no_route(&mut warned, approver, now)
+}
+
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+fn admit_no_route(
+    warned: &mut std::collections::HashMap<String, u64>,
+    approver: &str,
+    now: u64,
+) -> bool {
+    if let Some(&last) = warned.get(approver)
+        && now >= last
+        && now - last < NO_ROUTE_WARN_WINDOW_SECS
+    {
+        return false;
+    }
+    if warned.len() >= NO_ROUTE_WARN_MAX_APPROVERS && !warned.contains_key(approver) {
+        warned.clear();
+    }
+    warned.insert(approver.to_string(), now);
+    true
+}
+
+#[cfg(all(test, any(feature = "didcomm", feature = "tsp")))]
+mod no_route_warn_tests {
+    use super::*;
+
+    /// SEC-4254 VTI-B101: one full warning per approver per window, however
+    /// many requests hit the missing route.
+    #[test]
+    fn no_route_warns_once_per_approver_per_window() {
+        let mut m = std::collections::HashMap::new();
+        assert!(admit_no_route(&mut m, "did:key:zA", 1_000));
+        for t in 1_001..1_100 {
+            assert!(!admit_no_route(&mut m, "did:key:zA", t));
+        }
+        assert!(admit_no_route(&mut m, "did:key:zB", 1_050), "per approver");
+        assert!(admit_no_route(
+            &mut m,
+            "did:key:zA",
+            1_000 + NO_ROUTE_WARN_WINDOW_SECS
+        ));
+        // A clock that steps backwards warns again rather than going quiet.
+        assert!(admit_no_route(&mut m, "did:key:zB", 10));
+    }
+
+    #[test]
+    fn the_map_is_bounded() {
+        let mut m = std::collections::HashMap::new();
+        for i in 0..(NO_ROUTE_WARN_MAX_APPROVERS + 10) {
+            assert!(admit_no_route(&mut m, &format!("did:key:z{i}"), 5));
+        }
+        assert!(m.len() <= NO_ROUTE_WARN_MAX_APPROVERS);
     }
 }
 
