@@ -853,7 +853,7 @@ mod write_gate_tests {
             vti_rooms::wire::ROOMS_SIGNAL_DELAY_SET_TYPE,
             vti_rooms::wire::ROOMS_BLOBS_UPLOAD_BEGIN_V2_TYPE,
             vti_rooms::wire::ROOMS_BLOBS_UPLOAD_COMMIT_V2_TYPE,
-            "https://trusttasks.org/spec/rooms/some-future-write/0.1",
+            "urn:example:a-room-task-nobody-classified",
             "",
         ] {
             assert!(
