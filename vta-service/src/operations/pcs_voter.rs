@@ -157,7 +157,14 @@ pub(super) fn casts_key(voter_key: &str) -> String {
 
 /// The wrapped [`VoterCasts`], empty before the first cast.
 async fn load_casts(state: &AppState, key: &str, seed_id: u32) -> Result<VoterCasts> {
-    match load_secret_json(state, &casts_key(key), VOTER_CASTS_TYPE, seed_id).await {
+    match load_secret_json(
+        &super::pcs::PcsDeps::of(state),
+        &casts_key(key),
+        VOTER_CASTS_TYPE,
+        seed_id,
+    )
+    .await
+    {
         Err(PcsError::App(AppError::NotFound(_))) => Ok(VoterCasts::default()),
         other => other,
     }
@@ -207,7 +214,14 @@ async fn voter(
     r: &VoterRecord,
     params: &VotingParams,
 ) -> Result<Voter> {
-    let seed = member_seed(state, caller, &r.context_id, &r.path, r.seed_id).await?;
+    let seed = member_seed(
+        &super::pcs::PcsDeps::of(state),
+        caller,
+        &r.context_id,
+        &r.path,
+        r.seed_id,
+    )
+    .await?;
     Voter::from_seed(params, &seed)
         .map_err(|e| PcsError::App(AppError::Internal(format!("voter key: {e}"))))
 }
@@ -554,8 +568,15 @@ pub async fn register(
         return Ok(answer);
     }
 
-    let (path, seed_id) = allocate_member_path(state, context_id).await?;
-    let seed = member_seed(state, caller, context_id, &path, seed_id).await?;
+    let (path, seed_id) = allocate_member_path(&super::pcs::PcsDeps::of(state), context_id).await?;
+    let seed = member_seed(
+        &super::pcs::PcsDeps::of(state),
+        caller,
+        context_id,
+        &path,
+        seed_id,
+    )
+    .await?;
     let v = Voter::from_seed(&params, &seed)
         .map_err(|e| PcsError::App(AppError::Internal(format!("voter key: {e}"))))?;
     let election = Election::new(
@@ -597,7 +618,7 @@ pub async fn register(
         created_at: Utc::now(),
     };
     store_secret_json(
-        state,
+        &super::pcs::PcsDeps::of(state),
         &key,
         VOTER_STATE_TYPE,
         seed_id,
@@ -652,7 +673,13 @@ pub async fn accept(
             "another voting key than registered".into(),
         ));
     }
-    let mut st: VoterState = load_secret_json(state, &key, VOTER_STATE_TYPE, rec.seed_id).await?;
+    let mut st: VoterState = load_secret_json(
+        &super::pcs::PcsDeps::of(state),
+        &key,
+        VOTER_STATE_TYPE,
+        rec.seed_id,
+    )
+    .await?;
     let Some(encoded) = st.blinding.clone() else {
         return Err(PcsError::NoRequestInFlight);
     };
@@ -675,7 +702,14 @@ pub async fn accept(
             .map_err(|e| PcsError::App(AppError::Internal(e.to_string())))?,
     );
     st.blinding = None;
-    store_secret_json(state, &key, VOTER_STATE_TYPE, rec.seed_id, &st).await?;
+    store_secret_json(
+        &super::pcs::PcsDeps::of(state),
+        &key,
+        VOTER_STATE_TYPE,
+        rec.seed_id,
+        &st,
+    )
+    .await?;
     rec.ticket_held = true;
     rec.ticket_documents.clear();
     rec.request = Value::Null;
@@ -724,7 +758,13 @@ pub async fn vote(
     if now < manifest.voting_opens_at || now >= manifest.voting_closes_at {
         return Err(PcsError::NotOpen);
     }
-    let st: VoterState = load_secret_json(state, &key, VOTER_STATE_TYPE, rec.seed_id).await?;
+    let st: VoterState = load_secret_json(
+        &super::pcs::PcsDeps::of(state),
+        &key,
+        VOTER_STATE_TYPE,
+        rec.seed_id,
+    )
+    .await?;
     let Some(ticket_text) = st.ticket else {
         return Err(PcsError::NotFound);
     };
@@ -757,7 +797,7 @@ async fn remember_leaf(
         .leaves
         .push(rules::digest_multibase(&board::leaf_hash(&entry_jcs)));
     store_secret_json(
-        state,
+        &super::pcs::PcsDeps::of(state),
         &casts_key(key),
         VOTER_CASTS_TYPE,
         rec.seed_id,
@@ -817,7 +857,13 @@ pub async fn vote_encrypted(
     if now < manifest.voting_opens_at || now >= manifest.voting_closes_at {
         return Err(PcsError::NotOpen);
     }
-    let st: VoterState = load_secret_json(state, &key, VOTER_STATE_TYPE, rec.seed_id).await?;
+    let st: VoterState = load_secret_json(
+        &super::pcs::PcsDeps::of(state),
+        &key,
+        VOTER_STATE_TYPE,
+        rec.seed_id,
+    )
+    .await?;
     let Some(ticket_text) = st.ticket else {
         return Err(PcsError::NotFound);
     };
@@ -975,7 +1021,7 @@ pub async fn receipt(
         if !casts.receipts.contains(receipt) {
             casts.receipts.push(receipt.clone());
             store_secret_json(
-                state,
+                &super::pcs::PcsDeps::of(state),
                 &casts_key(&key),
                 VOTER_CASTS_TYPE,
                 rec.seed_id,

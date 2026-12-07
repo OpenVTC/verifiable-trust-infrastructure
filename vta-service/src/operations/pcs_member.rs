@@ -210,7 +210,7 @@ async fn record_of(
 
 async fn load_state(state: &AppState, record: &MemberRecord) -> Result<MemberState> {
     load_secret_json(
-        state,
+        &super::pcs::PcsDeps::of(state),
         &member_key(&record.context_id, &record.community),
         MEMBER_STATE_TYPE,
         record.seed_id,
@@ -220,7 +220,7 @@ async fn load_state(state: &AppState, record: &MemberRecord) -> Result<MemberSta
 
 async fn save_state(state: &AppState, record: &MemberRecord, st: &MemberState) -> Result<()> {
     store_secret_json(
-        state,
+        &super::pcs::PcsDeps::of(state),
         &member_key(&record.context_id, &record.community),
         MEMBER_STATE_TYPE,
         record.seed_id,
@@ -290,7 +290,8 @@ async fn ensure_record(
         }
         Some(r) => Ok(r),
         None => {
-            let (path, seed_id) = allocate_member_path(state, context_id).await?;
+            let (path, seed_id) =
+                allocate_member_path(&super::pcs::PcsDeps::of(state), context_id).await?;
             let seed = events_seed(state, caller, context_id, &path, seed_id).await?;
             let engine = MemberEngine::from_seed(community, &seed).map_err(proto)?;
             let record = MemberRecord {
