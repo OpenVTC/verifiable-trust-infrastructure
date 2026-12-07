@@ -435,6 +435,11 @@ Others:
   epoch authenticator and version watermark in the room's witnessed log, but not
   where in the log entry they go. Three candidate shapes, the metadata cost of
   a public anchor, and what settling it unblocks. Open question, not a plan.
+- **[Data rooms — limits on an agent's read credential](05-design-notes/data-rooms-agent-read-limits.md)** —
+  proposal: hold an agent reading a room to the owner's grant at the VTA and,
+  optionally, the host. Which rooms (the entry's room list, already built), until
+  when (a per-room end time capping the leaf), and which records (a floor carried
+  in the credential like purposes). Decisions for the maintainers in §8.
 - **[VTC MVP spec](05-design-notes/vtc-mvp.md)** — full
   specification for the VTC's Phase 0–5 build (the source of truth
   the implementation tracks).
