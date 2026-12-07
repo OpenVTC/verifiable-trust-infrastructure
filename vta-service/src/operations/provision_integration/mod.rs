@@ -95,7 +95,7 @@ use vta_sdk::sealed_transfer::{
 pub enum AssertionMode {
     /// Sign the producer assertion with the VTA's purpose-specific
     /// `{vta_did}#sealed-transfer-0` key. Default for production.
-    /// See `vta_keys::load_vta_sealed_transfer_secret` (private to the
+    /// See `vta_keys::load_vta_sealed_transfer_signer` (private to the
     /// `provision_integration` module).
     #[default]
     DidSigned,
