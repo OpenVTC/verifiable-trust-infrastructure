@@ -1069,6 +1069,8 @@ impl Rig {
             force,
             "test",
             Some(&cleanup),
+            #[cfg(feature = "hcp")]
+            &crate::operations::contexts::hcp_guard_for_tests(&self.state),
         )
         .await
     }

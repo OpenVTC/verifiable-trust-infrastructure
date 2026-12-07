@@ -418,6 +418,49 @@ fn hcp_to_app(e: HcpError) -> AppError {
     AppError::Internal(format!("hcp: {e}"))
 }
 
+/// The admins in `acl_ks` unrestricted in scope (through `act_scope()`, never
+/// an empty context list) and unexpired: the candidates for the person's
+/// Management Client (the suite's `hcp/management-client/set`, Definitions).
+pub(crate) async fn management_candidates_in(
+    acl_ks: &KeyspaceHandle,
+) -> Result<Vec<Vid>, HcpError> {
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let entries = crate::acl::list_acl_entries(acl_ks)
+        .await
+        .map_err(|e| HcpError::Internal(format!("acl: {e}")))?;
+    let mut candidates: Vec<Vid> = entries
+        .into_iter()
+        .filter(|e| {
+            e.role == crate::acl::Role::Admin
+                && e.act_scope().is_unrestricted()
+                && !e.is_expired(now)
+        })
+        .map(|e| Vid::new(e.did))
+        .collect();
+    candidates.sort();
+    candidates.dedup();
+    Ok(candidates)
+}
+
+/// Whether `did` is a key on the Management Client list in effect (`config`,
+/// `store` or `soleAdmin`), chosen from `configured` (`[hcp]
+/// management_client`), the stored list and the candidates in `acl_ks`. Read
+/// only: no stale key is dropped. An error resolving the list is returned, so
+/// a caller fails closed; with no list in effect, no key is listed.
+pub(crate) async fn is_management_key_in(
+    stores: &HcpStores,
+    configured: Option<&str>,
+    acl_ks: &KeyspaceHandle,
+    did: &str,
+) -> Result<bool, HcpError> {
+    let candidates = management_candidates_in(acl_ks).await?;
+    Ok(
+        vta_hcp::management_client::resolve(stores, configured, &candidates)
+            .await?
+            .lists(&Vid::new(did)),
+    )
+}
+
 /// Rebuild the HCP read index from the restored audit chain (the index is
 /// never backed up). Run by the restore before its stage is dropped, so a crash
 /// re-runs it.

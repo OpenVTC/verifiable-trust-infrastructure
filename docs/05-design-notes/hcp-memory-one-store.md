@@ -111,7 +111,8 @@ There were two options. **The recommendation is the second.**
    - No `vta/memory` task can read or write these rows: memory's
      application-state layout scans only its own namespace prefix.
    - They share the keyspace's encryption at rest, its backup partition
-     (`BACKED_UP`) and its context-deletion purge.
+     (`BACKED_UP`) and its context-deletion purge (which only the
+     Management Client may run over a context holding entries, §6).
    - Because they share a keyspace with the item, a write updates both in one
      batch, so item and sidecar can never disagree after a crash. The
      implementation must confirm the store's batch spans both prefixes
@@ -272,6 +273,32 @@ Each surface keeps its own gate, and neither widens the other.
   - VTI purpose names map to the DTG purpose IRIs through the configured
     `[[hcp.purposes]]`.
   - An unmapped purpose against a narrowed item is withheld: fail closed.
+- **Deleting a context that holds the person's entries** is the Management
+  Client's alone (decided 2026-12-06). A context deletion purges every item,
+  entry, prior version and sidecar of the contexts it removes, with no erasure
+  marker and no `hcp.*` event (§10 item 16), so with the `hcp` feature
+  `operations::contexts::delete_context` refuses it unless the caller is a key
+  on the Management Client list in effect (`config`, `store` or
+  `soleAdmin`), whatever the caller's admin scope.
+  - A context holds entries when it is a source of the setting in effect or
+    has any sidecar head (`hcpmeta:`), whatever the setting now says
+    (`OneStore::holds_entries`). The whole subtree being deleted is checked,
+    before anything is decided or removed.
+  - Anyone else is refused `permissionDenied` with one fixed message
+    (`operations::contexts::HCP_DELETE_REFUSED`). A failure reading the
+    holdings or the Management Client list fails the deletion (closed). A
+    subtree with no entries is deleted as before, and the list is not read.
+  - Every path goes through the one operation: `vta/contexts/delete` (over
+    every transport) and the offline `vta contexts delete`. The offline
+    caller (`cli:context-delete`) is on no list, so it cannot delete such a
+    context; the Management Client deletes it online, or hard-deletes its
+    entries and takes it out of the setting first.
+  - Deleting a source does not change the setting: a context created again
+    under the same id is a source again.
+  - An allowed deletion writes no `hcp.*` row. The only event that fits is
+    `context.hardDeleted` (HCP 5.4.2), and a purge is not a hard delete: it
+    writes no `hcperased:` marker, so a restore of an earlier backup brings
+    the entries back.
 
 ## 7. Semantics HCP still requires
 
@@ -501,7 +528,8 @@ Each surface keeps its own gate, and neither widens the other.
     it withdraws the entry, audited as `memory.delete` only: HCP's log records
     what was done over HCP. An HCP withdrawal's memory tombstone records no
     writer. A context purge removes the sidecars and leaves no erasure
-    marker, as it leaves no memory tombstone.
+    marker, as it leaves no memory tombstone; where the context holds
+    entries, only the Management Client may delete it (§6).
 17. **Transition** (decided, phase 2): entries in `hcp_entries` keep being
     read and written there until phase 3 moves them; an id the one store holds
     or erased is never served from `hcp_entries`, and a hard delete of such an
